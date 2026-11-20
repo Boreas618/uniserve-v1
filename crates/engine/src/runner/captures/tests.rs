@@ -2,10 +2,10 @@
 //! request per resolution, kind, timeline, capacity and rung, the condition sets each layout opens
 //! with, and the warm prompts, over a model that declares its mathematics and loads nothing.
 
-use std::sync::Arc;
+use nn::family::{ConditionBounds, ConditionMedia, Description, RequestKind};
+use nn::{ConditionRole, ConditionShape, MediaFormat};
 
-use nn::family::{ConditionBounds, ConditionMedia, Description, RequestKind, VideoModel};
-use nn::{ConditionRole, ConditionShape, DType, Decoder, Denoiser, Encoder, MediaFormat, Splicer};
+use crate::runner::fake::{Fake, Rules};
 
 use super::{LEAST_CONDITION_RUNG, VideoServing, candidates, condition_ladder, warm_prompts};
 
@@ -67,33 +67,9 @@ fn rows(condition: &ConditionShape) -> u32 {
         + condition.audio_samples / 1000
 }
 
-impl VideoModel for Declared {
-    fn text_encoder(&self) -> Option<Arc<dyn Encoder + Send + Sync>> {
-        None
-    }
-
+impl Rules for Declared {
     fn text_width(&self) -> u32 {
         16
-    }
-
-    fn denoiser(&self) -> Option<Arc<dyn Denoiser + Send + Sync>> {
-        None
-    }
-
-    fn sample_type(&self) -> DType {
-        DType::F32
-    }
-
-    fn video_decoder(&self) -> Option<Arc<dyn Decoder + Send + Sync>> {
-        None
-    }
-
-    fn splicer(&self) -> Option<Arc<dyn Splicer + Send + Sync>> {
-        None
-    }
-
-    fn audio_decoder(&self) -> Option<Arc<dyn Decoder + Send + Sync>> {
-        None
     }
 
     fn audio_rate(&self) -> u32 {
@@ -209,9 +185,9 @@ fn a_ladder_doubles_from_one_keyframe_to_the_capacity() {
 /// kind's roles and none of its conditions.
 #[test]
 fn a_deployment_captures_a_request_per_resolution_kind_timeline_capacity_and_rung() {
-    let model = Declared {
+    let model = Fake(Declared {
         kinds: vec![plain(), keyframes()],
-    };
+    });
     let captured = candidates(&model, &serving()).unwrap();
 
     let stated: Vec<(u32, u32, usize, Option<u32>)> = captured
@@ -257,9 +233,9 @@ fn a_deployment_captures_a_request_per_resolution_kind_timeline_capacity_and_run
 /// holds none; a plain request opens with nothing.
 #[test]
 fn a_keyframe_set_opens_the_smallest_rung_that_holds_it() {
-    let model = Declared {
+    let model = Fake(Declared {
         kinds: vec![plain(), keyframes()],
-    };
+    });
     let keyframe = |role| ConditionShape {
         role,
         frames: 1,
@@ -306,9 +282,9 @@ fn a_keyframe_set_opens_the_smallest_rung_that_holds_it() {
 /// is the 1024-row rung's, and its image of 1024 cells is the 1024-row rung's own.
 #[test]
 fn a_reference_opens_the_smallest_rung_that_holds_it_once() {
-    let model = Declared {
+    let model = Fake(Declared {
         kinds: vec![references()],
-    };
+    });
     let captured = candidates(&model, &serving()).unwrap();
 
     let shapes = |rung| -> Vec<(u32, u32, u32)> {
@@ -333,9 +309,9 @@ fn a_reference_opens_the_smallest_rung_that_holds_it_once() {
 /// A size the model does not generate is refused by name, with the sizes it generates.
 #[test]
 fn a_size_the_model_does_not_generate_is_refused() {
-    let model = Declared {
+    let model = Fake(Declared {
         kinds: vec![plain()],
-    };
+    });
     let unserved = VideoServing {
         sizes: vec![(1000, 1000)],
         ..serving()
@@ -352,9 +328,9 @@ fn a_size_the_model_does_not_generate_is_refused() {
 /// block's run of placeholders between two markers. A plain kind warms none.
 #[test]
 fn keyframes_warm_a_prompt_per_count_at_each_size() {
-    let model = Declared {
+    let model = Fake(Declared {
         kinds: vec![plain(), keyframes()],
-    };
+    });
     let prompts = warm_prompts(&model, &serving()).unwrap();
 
     let grids: Vec<&Vec<[u32; 3]>> = prompts.iter().map(|(grids, _)| grids).collect();
@@ -375,7 +351,7 @@ fn keyframes_warm_a_prompt_per_count_at_each_size() {
     let plain = Declared {
         kinds: vec![plain()],
     };
-    assert!(warm_prompts(&plain, &serving()).unwrap().is_empty());
+    assert!(warm_prompts(&Fake(plain), &serving()).unwrap().is_empty());
 }
 
 /// References warm, per prompt capacity, the capacity's tokens presenting vision rows in one
@@ -383,9 +359,9 @@ fn keyframes_warm_a_prompt_per_count_at_each_size() {
 /// vision row, each block's grid merging to its run of placeholders.
 #[test]
 fn references_warm_the_most_vision_rows_each_capacity_presents() {
-    let model = Declared {
+    let model = Fake(Declared {
         kinds: vec![references()],
-    };
+    });
     let deployment = VideoServing {
         text_capacities: vec![1024, 8192],
         ..serving()

@@ -1,7 +1,11 @@
-//! `DenoiserRunner`: the runner of a diffusion model's denoiser (`nn::Denoiser`), which prepares
-//! a video request's latents and advances them one denoising step per call.
+//! `DenoiserRunner`: the runner of a video pipeline's denoiser, which prepares a video request's
+//! latents and advances them one denoising step per call.
 //!
-//! The runner holds its model through `nn::Denoiser` and names no concrete model. A media row
+//! The runner holds the rank's video pipeline (`nn::family::VideoModel`) and names no concrete
+//! model: a preparation is the model's functions `noise`, `condition`, `condition_noise`,
+//! `condition_audio`, `condition_media` and `start`, a step its function `denoise`, each called
+//! by name over the contexts the runner lends ([`Lend`]); a request's layout, schedule and
+//! condition pieces are the model's rules. A media row
 //! names the products its call reads and writes as positions in the request's product table
 //! (`crate::batch::MediaRow::results`); the runner tells them apart by the class whose entry the
 //! rank's device block tables hold at each position, and finds their blocks in the product
@@ -77,8 +81,9 @@ use crate::batch::{
 };
 use ::storage::manifest::{Encoding, Field, Logical, Segment, Span, StorageLayout};
 use ::storage::runtime;
-use nn::{ConditionPiece, ConditionShape, Conditioning, Denoiser};
-use nn::{LatentShape, MediaInput, Step, VideoRequest};
+use nn::family::{Fields, Lend, VideoModel};
+use nn::{ConditionPiece, ConditionRole, ConditionShape};
+use nn::{LatentShape, Step, VideoRequest};
 use platform::{Event, EventFlags, PitchedBatch, SourceOrder, Stream};
 use proto::video::Layout;
 use tensor::{DType, Tensor};
@@ -100,8 +105,7 @@ use crate::worker::{Error, Result};
 /// form `nn::MediaFormat` states for the encoders the conditioner runs.
 pub(crate) const CONDITION_MEDIA: DType = DType::F32;
 
-/// The products a latent preparation reads, in the order the denoiser takes them
-/// (`nn::Denoiser::prepare_latents`).
+/// The products a latent preparation reads, in the order the denoiser opens them.
 const READS: [Product; 3] = [
     Product::Conditioning,
     Product::ConditionPixels,
@@ -162,9 +166,28 @@ pub(crate) struct DenoiserConfig {
     pub first: bool,
 }
 
+/// The raw media of one piece of a request's conditions, lent to the model's preparation in the
+/// order of the pieces, beside the draw it is anchored at.
+struct Piece {
+    /// Where the piece anchors.
+    role: ConditionRole,
+    /// The packed rows the layout reserves for the piece's visual condition.
+    rows: u32,
+    /// The packed rows the layout reserves for the piece's soundtrack.
+    audio_rows: u32,
+    /// `[channels, frames, height, width]` pixels, in the encoder's own channel order and
+    /// normalization, when the condition is visual.
+    pixels: Option<Tensor>,
+    /// Samples in the encoder's shape, when the condition has a soundtrack.
+    audio: Option<Tensor>,
+    /// The condition's anchoring draw, `[channels, frames, height, width]` at the piece's latent
+    /// raster in the sample type, when the piece is visual.
+    noise: Option<Tensor>,
+}
+
 /// The runner of a denoiser (module documentation).
 pub(crate) struct DenoiserRunner {
-    model: Arc<dyn Denoiser + Send + Sync>,
+    model: Arc<dyn VideoModel>,
     config: DenoiserConfig,
     graphs: Graphs,
     /// The rank's media memory, which every media runner of the rank shares.
@@ -206,14 +229,14 @@ impl DenoiserRunner {
     /// - `stream` is the stream `graphs` replay on, on which the runner issues its copies; `None`
     ///   for graphs that hold no device, whose runner computes over meta tensors.
     ///
-    /// The model's tables are filled here on a device ([`Denoiser::initialize`]).
+    /// The model's tables are filled here on a device (its function `initialize`).
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] for no candidate, no rank, a stream without a device or the reverse;
     /// what the model refuses of a candidate; the driver's refusal of the state buffer.
     pub(crate) fn new(
-        model: Arc<dyn Denoiser + Send + Sync>,
+        model: Arc<dyn VideoModel>,
         config: DenoiserConfig,
         graphs: Graphs,
         stream: Option<Stream>,
@@ -227,7 +250,7 @@ impl DenoiserRunner {
             ));
         }
         let served = served(&*model, &config.candidates)?;
-        let text_width = model.text_width().unwrap_or(config.width);
+        let text_width = model.conditioning_width().unwrap_or(config.width);
         let (bytes, largest) = extents(&served, &config, text_width)?;
 
         // The trajectory class, by the largest trajectory a row holds: one host copy whatever
@@ -279,8 +302,8 @@ impl DenoiserRunner {
     /// # Errors
     ///
     /// No candidate, what the model refuses of one, or an element type with no whole bytes.
-    pub(crate) fn row_bytes(model: &dyn Denoiser, config: &DenoiserConfig) -> Result<u64> {
-        let text_width = model.text_width().unwrap_or(config.width);
+    pub(crate) fn row_bytes(model: &dyn VideoModel, config: &DenoiserConfig) -> Result<u64> {
+        let text_width = model.conditioning_width().unwrap_or(config.width);
         let served = served(model, &config.candidates)?;
 
         extents(&served, config, text_width).map(|(bytes, _)| bytes)
@@ -331,7 +354,7 @@ impl DenoiserRunner {
 
         {
             let _guard = self.graphs.enter()?;
-            self.model.initialize()?;
+            self.model.forward("initialize", Lend::default())?;
         }
         Ok(stream.synchronize()?)
     }
@@ -537,12 +560,11 @@ impl DenoiserRunner {
         Ok((row.clone(), request, pieces, products))
     }
 
-    /// Opens `request` of `layout` over `state` (module documentation): its conditioning from the
+    /// Opens `request` over `state` (module documentation): its conditioning from the
     /// `products` it reads, its noise from `seed` unless it was `restored`, and the model's
     /// preparation of both.
     fn open(
         &self,
-        layout: &Layout,
         (request, pieces): (&VideoRequest, &[ConditionPiece]),
         (seed, restored): (u64, bool),
         (video, audio, text, source): State,
@@ -561,28 +583,152 @@ impl DenoiserRunner {
         }
 
         let media = self.media(request, pieces, seed, (pixels, samples))?;
-        let cond = Conditioning {
-            text,
-            source: Some(source),
-            media,
-            images: None,
-            audio: None,
-        };
 
-        // The request's own condition draws lead its stream, so its noise is drawn at their end.
-        let drawn = Layout {
-            condition_elements: self.model.layout(request)?.condition_elements,
-            ..*layout
-        };
+        // The request's own condition draws lead its stream, so its noise is drawn at their end:
+        // the model's `noise` from the seed, past the elements of the conditions' draws.
+        let served = self.model.layout(request)?;
         if !restored {
-            self.model
-                .draw_noise(seed, &drawn, &video, audio.as_ref())?;
+            let noise = Fields::of(&[
+                ("seed", seed.to_string()),
+                ("condition_elements", served.condition_elements.to_string()),
+            ]);
+            self.model.forward(
+                "noise",
+                Lend {
+                    video: (None, Some(&video)),
+                    audio: (None, audio.as_ref()),
+                    record: Some(&noise),
+                    ..Lend::default()
+                },
+            )?;
         }
-        self.model.prepare_conditioning(request, &cond)?;
+        self.condition(request, &served, (&source, &text), &media)?;
         if !restored {
-            self.model.prepare_latents(&cond, &video, audio.as_ref())?;
+            // The schedule's first level: the model's `start`.
+            self.model.forward(
+                "start",
+                Lend {
+                    video: (None, Some(&video)),
+                    audio: (None, audio.as_ref()),
+                    ..Lend::default()
+                },
+            )?;
         }
         Ok(())
+    }
+
+    /// The conditioning rows the network reads of `request`, served in `layout`, written into
+    /// `text` from the encoder's rows `source`: the refined prompt rows (the model's
+    /// `condition`), then each condition's rows after the prompt's capacity in the order of the
+    /// pieces, a soundtrack's encoded from its samples (`condition_audio`) and then a visual
+    /// condition's encoded from its pixels and anchored at its draw (`condition_media`).
+    fn condition(
+        &self,
+        request: &VideoRequest,
+        layout: &Layout,
+        (source, text): (&Tensor, &Tensor),
+        media: &[Piece],
+    ) -> Result<()> {
+        let facts = self.record(request, layout, (0, 0));
+        self.model.forward(
+            "condition",
+            Lend {
+                text: (Some(source), None),
+                conditioning: (None, Some(text)),
+                record: Some(&facts),
+                ..Lend::default()
+            },
+        )?;
+
+        let mut start = layout.text_rows;
+        for piece in media {
+            // A piece's soundtrack rows lead its visual rows.
+            if piece.audio_rows > 0 {
+                let Some(track) = &piece.audio else {
+                    return Err(Error::Invalid(format!(
+                        "condition {:?} states {} audio rows without its samples",
+                        piece.role, piece.audio_rows
+                    )));
+                };
+                let at = Fields::of(&[("start", start.to_string())]);
+                self.model.forward(
+                    "condition_audio",
+                    Lend {
+                        conditioning: (None, Some(text)),
+                        audio: (Some(track), None),
+                        record: Some(&at),
+                        ..Lend::default()
+                    },
+                )?;
+                start += piece.audio_rows;
+            }
+            if piece.rows == 0 {
+                continue;
+            }
+            let (Some(pixels), Some(draw)) = (&piece.pixels, &piece.noise) else {
+                return Err(Error::Invalid(format!(
+                    "condition {:?} states {} visual rows without its pixels and its draw",
+                    piece.role, piece.rows
+                )));
+            };
+            let at = Fields::of(&[("start", start.to_string())]);
+            self.model.forward(
+                "condition_media",
+                Lend {
+                    conditioning: (None, Some(text)),
+                    video: (Some(pixels), Some(draw)),
+                    record: Some(&at),
+                    ..Lend::default()
+                },
+            )?;
+            start += piece.rows;
+        }
+        Ok(())
+    }
+
+    /// The record of `request` served in `layout`: what the request states and the capacities
+    /// the deployment lays it out in, the denoising steps it computed and those that wait.
+    fn record(&self, request: &VideoRequest, layout: &Layout, steps: (u32, u32)) -> Fields {
+        let role = |role: ConditionRole| match role {
+            ConditionRole::FirstFrame => "first",
+            ConditionRole::LastFrame => "last",
+            _ => "reference",
+        };
+        let conditions: Vec<String> = request
+            .conditions
+            .iter()
+            .map(|condition| {
+                format!(
+                    "{}:{}:{}:{}:{}",
+                    role(condition.role),
+                    condition.frames,
+                    condition.height,
+                    condition.width,
+                    condition.audio_samples
+                )
+            })
+            .collect();
+        let spans: Vec<String> = request
+            .vision_spans
+            .iter()
+            .map(|(first, rows)| format!("{first}:{rows}"))
+            .collect();
+        let capacity = self.model.capacity();
+        let mut fields = Fields::of(&[
+            ("width", request.width.to_string()),
+            ("height", request.height.to_string()),
+            ("frames", request.frames.to_string()),
+            ("fps", request.fps.to_string()),
+            ("text_tokens", request.text_tokens.to_string()),
+            ("conditions", conditions.join(",")),
+            ("vision_spans", spans.join(",")),
+            ("text_rows", layout.text_rows.to_string()),
+            ("condition_rows", layout.condition_rows.to_string()),
+            ("condition_capacity", capacity.condition_rows.to_string()),
+            ("frame_capacity", capacity.frames.to_string()),
+        ]);
+        (fields.generated, fields.pending) = steps;
+        fields
     }
 
     /// The raw media of a request's conditions, in the order of `pieces`, each visual piece with
@@ -594,7 +740,7 @@ impl DenoiserRunner {
         pieces: &[ConditionPiece],
         seed: u64,
         (pixels, samples): (Option<Tensor>, Option<Tensor>),
-    ) -> Result<Vec<MediaInput>> {
+    ) -> Result<Vec<Piece>> {
         let mut offsets = vec![(0, 0); request.conditions.len()];
         let mut ordered: Vec<&ConditionPiece> = pieces.iter().collect();
         ordered.sort_by_key(|piece| piece.condition);
@@ -623,13 +769,28 @@ impl DenoiserRunner {
                 Some(draw) => {
                     let dims = [draw.channels, draw.frames, draw.height, draw.width];
                     let out = ops::empty(&dims.map(|d| d as usize)[..], self.config.sample)?;
-                    self.model
-                        .draw_condition_noise(seed, request, piece, &out)?;
+
+                    // The model draws a piece's anchor from the request's seed and its latents'
+                    // extents, which its record states with the condition the piece is of.
+                    let layout = self.model.layout(request)?;
+                    let mut record = self.record(request, &layout, (0, 0));
+                    record.extra.extend([
+                        ("seed".to_owned(), seed.to_string()),
+                        ("condition".to_owned(), piece.condition.to_string()),
+                    ]);
+                    self.model.forward(
+                        "condition_noise",
+                        Lend {
+                            video: (None, Some(&out)),
+                            record: Some(&record),
+                            ..Lend::default()
+                        },
+                    )?;
                     Some(out)
                 }
                 None => None,
             };
-            media.push(MediaInput {
+            media.push(Piece {
                 role: piece.role,
                 rows: piece.rows,
                 audio_rows: piece.audio_rows,
@@ -865,29 +1026,34 @@ impl Forward for DenoiserRunner {
                 }
             };
             let (video, audio, text, _) = self.state(layout, None)?;
-            let cond = Conditioning {
-                text,
-                source: None,
-                media: Vec::new(),
-                images: None,
-                audio: None,
-            };
 
-            self.model
-                .forward(step, &request, &video, audio.as_ref(), &cond)?;
+            // One evaluation and the solver's step: the model's `denoise`, its record stating
+            // the steps computed and those that wait.
+            let served = self.model.layout(&request)?;
+            let record = self.record(&request, &served, (step.index, step.count - step.index));
+            self.model.forward(
+                "denoise",
+                Lend {
+                    conditioning: (Some(&text), None),
+                    video: (None, Some(&video)),
+                    audio: (None, audio.as_ref()),
+                    record: Some(&record),
+                    ..Lend::default()
+                },
+            )?;
             return Ok(Vec::new());
         }
 
         if let Some((row, request, pieces, products)) = self.current_opening.borrow().clone() {
             let state = self.state(layout, Some(row.slot))?;
             let seed = (row.seed, row.step > 0);
-            self.open(layout, (&request, &pieces), seed, state, products)?;
+            self.open((&request, &pieces), seed, state, products)?;
             return Ok(Vec::new());
         }
 
         // A profile run: the model's initialization, then the candidate and each condition set
         // it may open with, over the state buffer and products of their own extents.
-        self.model.initialize()?;
+        self.model.forward("initialize", Lend::default())?;
         let requests = std::iter::once(warm.clone()).chain(
             sets.iter()
                 .map(|set| opened(warm, set.clone(), warm.text_tokens, Vec::new())),
@@ -913,7 +1079,7 @@ impl Forward for DenoiserRunner {
             ];
 
             let state = self.state(layout, None)?;
-            self.open(layout, (&request, &pieces), (0, false), state, products)?;
+            self.open((&request, &pieces), (0, false), state, products)?;
         }
         Ok(Vec::new())
     }
@@ -1046,7 +1212,7 @@ impl Runner for DenoiserRunner {
 /// One bucket per distinct layout of each served request shape (module documentation), with
 /// the candidate the first of it states and the condition sets of every candidate it collapses.
 fn served(
-    model: &dyn Denoiser,
+    model: &dyn VideoModel,
     candidates: &[(VideoRequest, Vec<Vec<ConditionShape>>)],
 ) -> Result<Vec<Served>> {
     let mut served: Vec<Served> = Vec::new();

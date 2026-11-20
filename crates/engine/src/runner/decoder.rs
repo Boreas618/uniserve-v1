@@ -1,8 +1,10 @@
 //! `DecoderRunner`: the runner of every decoder, a video decoder with its splicer and an audio
 //! decoder alike.
 //!
-//! The runner holds its model through `nn::Decoder`, and a video decoder's splicer through
-//! `nn::Splicer`; it names no concrete model. A media row names the products its call reads and
+//! The runner holds the rank's video pipeline (`nn::family::VideoModel`) and names no concrete
+//! model: a clip's decode is the model's functions `gather_video` and `decode_video`, its splice
+//! the function `splice`, and a track's decode the function `decode_audio`, each called by name
+//! over the buffers the runner lends; the clip arithmetic and the splices are the model's rules. A media row names the products its call reads and
 //! writes as positions in the request's product table (`crate::batch::MediaRow::results`), and the
 //! runner finds their blocks through the rank's device block tables, in the product buffer of
 //! the rank's [`BufferMemory`].
@@ -16,7 +18,7 @@
 //! of it. Each unit a rank decodes is issued on the runner's stream, in unit order:
 //!
 //! 1. **The decode.** The unit's latents are copied into the runner's latent buffer (a clip's
-//!    window of the trajectory, the latent frames from `Decoder::clip_start`, or the whole track)
+//!    window of the trajectory, the latent frames from `VideoModel::clip_start`, or the whole track)
 //!    and its bucket's graph replays: the window gathered and decoded into the runner's raster
 //!    buffer, or the track decoded and interleaved into 16-bit PCM. A clip that a successor fades
 //!    against then copies the raster's last frames into its tail block, and exchanges tails with
@@ -37,7 +39,7 @@
 //! ## Why a clip's splice runs eagerly
 //!
 //! A splice's runs, their number and their frames, follow from the clip's place in its timeline
-//! (`Splicer::splice`), which is a request's value, and a captured graph's launches follow from
+//! (`VideoModel::splices`), which is a request's value, and a captured graph's launches follow from
 //! its bucket alone: a graph would place the clip under every distinct splice of the deployment's
 //! timelines to keep one. The splice runs eagerly instead, as the forward of a splice bucket
 //! ([`Forward::eager_buckets`]): a clip's bucket stating the timeline it serves, whose forward
@@ -50,10 +52,10 @@
 //!
 //! | Product | Bytes |
 //! | --- | --- |
-//! | Video latents | The trajectory, `[channels, frames · rows · columns]` in `Decoder::latent_type`, `frames` the timeline's latent frames ([`DecoderConfig::timelines`]) |
+//! | Video latents | The trajectory, `[channels, frames · rows · columns]` in `VideoModel::sample_type`, `frames` the timeline's latent frames ([`DecoderConfig::timelines`]) |
 //! | Video units | The timeline's frames, `[frames, rows, columns, 3]` bytes, each unit's kept frames from its splice's `first`; without a splicer, unit `u`'s raster in the decoder's element type at `u` times its bytes |
 //! | Video tail of unit `u` | The last frames of unit `u`'s raster that unit `u + 1` fades against, `[3, frames, rows, columns]` in the decoder's element type |
-//! | Audio latents | The track's elements in `Decoder::latent_type` |
+//! | Audio latents | The track's elements in `VideoModel::sample_type` |
 //! | Audio samples | `[samples, 2]` interleaved `i16` |
 //!
 //! ## The deal
@@ -94,7 +96,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::batch::{Batch, BatchOutput, Extent, MediaRow, Phase, TimingCounters};
-use nn::{Clip, Decoder, Splice, Splicer};
+use nn::family::{Fields, Lend, VideoModel};
+use nn::{Clip, Splice};
 use ops::pcm::{self, PcmInterleave};
 use ops::rgb::{self, RgbBytes};
 use platform::{
@@ -219,9 +222,14 @@ impl RoundConfig {
 
 /// The runner of a decoder (module documentation).
 pub(crate) struct DecoderRunner {
-    model: Arc<dyn Decoder + Send + Sync>,
-    /// A video decoder's splicer; `None` for a track's decoder, or a clip's that places none.
-    splicer: Option<Arc<dyn Splicer + Send + Sync>>,
+    model: Arc<dyn VideoModel>,
+    /// Whether the runner places its clips into the timeline by the model's splices: a video
+    /// decoder of a pipeline that splices; false for a track's decoder, or a clip's that places
+    /// none.
+    splices: bool,
+    /// The element type the runner's decodes write: a raster's for a video decoder, a
+    /// waveform's for a track's.
+    element: DType,
     config: DecoderConfig,
     graphs: Graphs,
     /// The rank's media memory, which every media runner of the rank shares.
@@ -252,8 +260,8 @@ pub(crate) struct DecoderRunner {
 }
 
 impl DecoderRunner {
-    /// A runner of `model`, with `splicer` for a video decoder that places its clips, under
-    /// `config`, over `memory`.
+    /// A runner of `model`'s decodes of `config`'s phase, placing its clips by the model's
+    /// splices when `splices`, under `config`, over `memory`.
     ///
     /// - `graphs` are made for no input tensors: a decode's host values are its forward's.
     /// - `stream` is the stream `graphs` replay on, on which the runner issues its copies; `None`
@@ -273,8 +281,8 @@ impl DecoderRunner {
     /// round's ranks with this rank at its place; what the model or the splicer refuses: a resolution the model lays out no
     /// clip of, a timeline the splicer has no splices of; the driver's refusal of the buffers.
     pub(crate) fn new(
-        model: Arc<dyn Decoder + Send + Sync>,
-        splicer: Option<Arc<dyn Splicer + Send + Sync>>,
+        model: Arc<dyn VideoModel>,
+        splices: bool,
         config: DecoderConfig,
         graphs: Graphs,
         (stream, group): (Option<Stream>, Option<Arc<ops::Group>>),
@@ -318,28 +326,29 @@ impl DecoderRunner {
                 },
             )));
         }
-        if let Some(splicer) = &splicer
-            && splicer.element_type() != model.element_type()
-        {
-            return Err(Error::Invalid(
-                "the splicer places rasters of another element type than the decoder's".into(),
-            ));
-        }
-
         // The most frames a splice of the deployment's timelines fades.
         let mut overlap = 0;
-        if let Some(splicer) = &splicer {
+        if splices {
             for &(frames, _) in &config.timelines {
-                let splices = splicer.splices(frames)?;
-                let faded = splices.iter().map(|splice| splice.overlap).max();
+                let faded = model
+                    .splices(frames)?
+                    .iter()
+                    .map(|splice| splice.overlap)
+                    .max();
                 overlap = overlap.max(faded.unwrap_or(0));
             }
         }
 
+        // A video decoder writes rasters, a track's decoder waveforms.
+        let dtype = match config.phases.contains(&Phase::VideoDecode) {
+            true => model.raster_type(),
+            false => model.waveform_type(),
+        };
+
         // Each bucket's layout, and the bytes its latents, a clip's raster and the tail a clip
         // fades against take.
-        let latent = element_bytes(model.latent_type())?;
-        let element = element_bytes(model.element_type())?;
+        let latent = element_bytes(model.sample_type())?;
+        let element = element_bytes(dtype)?;
         let (mut layouts, mut latents, mut tails, mut rasters) = (Vec::new(), 0, 0, 0);
         for bucket in config.buckets.iter().copied() {
             let layout = match bucket.extent {
@@ -432,7 +441,8 @@ impl DecoderRunner {
         Ok(Self {
             done: stream.as_ref().map(|_| Event::new(EventFlags::default())),
             model,
-            splicer,
+            splices,
+            element: dtype,
             config,
             graphs,
             memory,
@@ -568,9 +578,9 @@ impl DecoderRunner {
             .find(|(served, _)| *served == row.frames)
             .map(|(_, latent)| *latent)
             .ok_or_else(|| refused(format!("of {} frames serves no timeline", row.frames)))?;
-        let schedule = match &self.splicer {
-            Some(splicer) => Some(splicer.splices(row.frames)?),
-            None => None,
+        let schedule = match self.splices {
+            true => Some(self.model.splices(row.frames)?),
+            false => None,
         };
 
         // The rank that decodes each unit: for a row that names a rank, that rank, which the
@@ -604,13 +614,13 @@ impl DecoderRunner {
         // A latent frame's bytes of one channel, and a decoded frame's in the raster and packed.
         let video = self.layout(bucket)?.video;
         let plane = u64::from(video.height) * u64::from(video.width);
-        let plane = plane * element_bytes(self.model.latent_type())?;
+        let plane = plane * element_bytes(self.model.sample_type())?;
         let (window, pitch) = (
             u64::from(video.frames) * plane,
             u64::from(trajectory) * plane,
         );
         let pixels = u64::from(height) * u64::from(width);
-        let raster = pixels * element_bytes(self.model.element_type())?;
+        let raster = pixels * element_bytes(self.element)?;
         let base = self.buffers.as_ref().map_or(0, |storage| storage.address());
         let copies = || PitchedBatch::new(SourceOrder::Stream);
 
@@ -755,7 +765,7 @@ impl DecoderRunner {
             )));
         };
 
-        let bytes = elements(&track) * element_bytes(self.model.latent_type())?;
+        let bytes = elements(&track) * element_bytes(self.model.sample_type())?;
         let source = self.place(tables, row, (latents_class, latents), false, (0, bytes))?;
         let (window, channels) = self.model.pcm_window(&track)?;
         let pcm = (0, window * u64::from(channels) * 2);
@@ -916,9 +926,10 @@ impl DecoderRunner {
         (frames, height, width): (u32, u32, u32),
     ) -> Result<Vec<Tensor>> {
         let video = layout.video;
-        let (latent, dtype) = (self.model.latent_type(), self.model.element_type());
+        let (latent, dtype) = (self.model.sample_type(), self.element);
 
-        // The window the unit's copy left in the latent buffer, gathered into the decode's rows.
+        // The window the unit's copy left in the latent buffer, gathered into the decode's rows:
+        // the model's `gather_video` over the window and the block.
         let channels = video.channels as usize;
         let window = self.buffer(0, (channels, voxels(&video) as usize), latent)?;
         let rows = match self.model.latent_rows(layout)? {
@@ -926,8 +937,17 @@ impl DecoderRunner {
             None => voxels(&video) as usize,
         };
         let block = ops::empty((rows, channels), latent)?;
-        self.model.gather_latents(layout, &window, 0, &block)?;
+        let record = clip(layout, 0);
+        self.model.forward(
+            "gather_video",
+            Lend {
+                video: (Some(&window), Some(&block)),
+                record: Some(&record),
+                ..Lend::default()
+            },
+        )?;
 
+        // The block decoded into the raster buffer: the model's `decode_video`.
         let shape = (
             CHANNELS as usize,
             frames as usize,
@@ -935,7 +955,14 @@ impl DecoderRunner {
             width as usize,
         );
         let raster = self.buffer(self.raster, shape, dtype)?;
-        self.model.decode(layout, &block, Some(&raster), None)?;
+        self.model.forward(
+            "decode_video",
+            Lend {
+                video: (Some(&block), Some(&raster)),
+                record: Some(&record),
+                ..Lend::default()
+            },
+        )?;
         Ok(vec![raster])
     }
 
@@ -948,14 +975,16 @@ impl DecoderRunner {
         timeline: u32,
         (frames, height, width): (u32, u32, u32),
     ) -> Result<Vec<Tensor>> {
-        let splicer = self.splicer.as_ref().ok_or_else(|| {
-            Error::Invariant("a decoder that places no clip runs no splice".into())
-        })?;
+        if !self.splices {
+            return Err(Error::Invariant(
+                "a decoder that places no clip runs no splice".into(),
+            ));
+        }
         let splices = match self.staged.get() {
             Some(splice) => vec![splice],
             None => {
                 let mut distinct = Vec::new();
-                for splice in splicer.splices(timeline)? {
+                for splice in self.model.splices(timeline)? {
                     let splice = Splice { first: 0, ..splice };
                     if !distinct.contains(&splice) {
                         distinct.push(splice);
@@ -966,11 +995,11 @@ impl DecoderRunner {
         };
 
         let (rgb, height, width) = (CHANNELS as usize, height as usize, width as usize);
-        let dtype = self.model.element_type();
+        let dtype = self.element;
         let raster = self.buffer(self.raster, (rgb, frames as usize, height, width), dtype)?;
 
         // The de-normalization's constants: the three means, then the three deviations.
-        let norm = splicer.pixel_norm();
+        let norm = self.model.pixel_norm();
         let constants: Vec<f32> = norm.mean.iter().chain(&norm.std).copied().collect();
         let constants =
             Tensor::from_slice(&constants, 2 * rgb, &Device::Cpu)?.to_device(raster.device())?;
@@ -984,7 +1013,7 @@ impl DecoderRunner {
             };
             let bytes = ops::empty((splice.keep as usize, height, width, rgb), DType::U8)?;
 
-            for (run, frame) in splicer.splice(previous.as_ref(), &raster, splice)? {
+            for (run, frame) in self.runs(previous.as_ref(), &raster, splice)? {
                 let length = run.dims().get(1).copied().unwrap_or(0);
                 let out = bytes.narrow(0, frame as usize, length)?;
                 ops::call::<RgbBytes>(rgb::Args {
@@ -1004,13 +1033,22 @@ impl DecoderRunner {
         let track = layout
             .audio
             .ok_or_else(|| Error::Invariant("a track's layout states no track".into()))?;
-        let latent = self.model.latent_type();
+        let latent = self.model.sample_type();
         let shape = (voxels(&track) as usize, track.channels as usize);
         let latents = self.buffer(0, shape, latent)?;
 
+        // The model's `decode_audio` of the track's latents into its waveform.
         let (samples, channels) = self.model.pcm_window(&track)?;
         let waveform = ops::empty((channels as usize, samples as usize), DType::F32)?;
-        self.model.decode(layout, &latents, None, Some(&waveform))?;
+        let record = Fields::of(&[("latent_frames", track.frames.to_string())]);
+        self.model.forward(
+            "decode_audio",
+            Lend {
+                audio: (Some(&latents), Some(&waveform)),
+                record: Some(&record),
+                ..Lend::default()
+            },
+        )?;
 
         let pcm = ops::empty((samples as usize, channels as usize), DType::I16)?;
         ops::call::<PcmInterleave>(pcm::Args {
@@ -1024,6 +1062,59 @@ impl DecoderRunner {
     }
 }
 
+impl DecoderRunner {
+    /// The model's runs of `clip` under `splice`: its function `splice` over the clip's
+    /// raster and the tail it fades against: each run a raster, and the destination frame it
+    /// starts at, which the model states as its output `places`, a host tensor of one entry per
+    /// run.
+    fn runs(
+        &self,
+        previous: Option<&Tensor>,
+        clip: &Tensor,
+        splice: Splice,
+    ) -> Result<Vec<(Tensor, u32)>> {
+        let record = Fields::of(&[
+            ("keep", splice.keep.to_string()),
+            ("overlap", splice.overlap.to_string()),
+        ]);
+        let outputs = self.model.forward(
+            "splice",
+            Lend {
+                video: (previous, Some(clip)),
+                record: Some(&record),
+                ..Lend::default()
+            },
+        )?;
+
+        let mut runs = Vec::new();
+        let mut places = Vec::new();
+        for (name, tensor) in outputs {
+            match name.as_str() {
+                "places" => places = tensor.flatten_all()?.to_vec1::<u32>()?,
+                _ => runs.push(tensor),
+            }
+        }
+        if places.len() != runs.len() {
+            return Err(Error::Invalid(format!(
+                "a splice stated {} runs and {} places",
+                runs.len(),
+                places.len()
+            )));
+        }
+        Ok(runs.into_iter().zip(places).collect())
+    }
+}
+
+/// The record of a clip of `layout`'s latents from latent frame `first` of the window lent.
+fn clip(layout: &Layout, first: u32) -> Fields {
+    Fields::of(&[
+        ("latent_frames", layout.video.frames.to_string()),
+        ("latent_height", layout.video.height.to_string()),
+        ("latent_width", layout.video.width.to_string()),
+        ("first", first.to_string()),
+    ])
+}
+
 impl Forward for DecoderRunner {
     fn buckets(&self) -> Vec<Bucket> {
         self.config.buckets.capture_order().copied().collect()
@@ -1032,7 +1123,7 @@ impl Forward for DecoderRunner {
     /// With a splicer, the splice of each clip bucket into each timeline the deployment serves:
     /// the clip's bucket stating the request it serves (module documentation).
     fn eager_buckets(&self) -> Vec<Bucket> {
-        if self.splicer.is_none() {
+        if !self.splices {
             return Vec::new();
         }
         let clips = self.config.buckets.capture_order();
@@ -1094,7 +1185,8 @@ impl Runner for DecoderRunner {
 
         Ok(Box::new(Self {
             model: Arc::clone(&self.model),
-            splicer: self.splicer.clone(),
+            splices: self.splices,
+            element: self.element,
             config: self.config.clone(),
             graphs,
             memory: Arc::clone(&self.memory),

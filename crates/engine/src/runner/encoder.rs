@@ -1,5 +1,6 @@
-//! `EncoderRunner`: the runner of a text encoder (`nn::capability::Encoder`), which encodes a
-//! video request's prompt into its conditioning.
+//! `EncoderRunner`: the runner of a video pipeline's text encoder, which encodes a video
+//! request's prompt into its conditioning: the model's function `encode`
+//! (`nn::family::VideoModel::forward`), shaped by the rules' encoder layout.
 //!
 //! A text encoding batch carries one row of token columns per request, its prompt, and one
 //! media row per request naming its results as positions in the request's product table: the
@@ -34,7 +35,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::batch::{Batch, BatchOutput, Phase, TimingCounters, Variant};
-use nn::capability::{Encoder, PatchFormat};
+use nn::capability::PatchFormat;
+use nn::family::{Fields, Lend, VideoModel};
 use nn::{NO_SLOT, TokenBatch};
 use platform::Stream;
 use tensor::{DType, Tensor};
@@ -94,7 +96,7 @@ pub(crate) struct EncoderConfig {
 
 /// The runner of a text encoder (module documentation).
 pub(crate) struct EncoderRunner {
-    model: Arc<dyn Encoder + Send + Sync>,
+    model: Arc<dyn VideoModel>,
     config: EncoderConfig,
     graphs: Graphs,
     /// The stream the graphs replay on; `None` for graphs that hold no device.
@@ -104,7 +106,7 @@ pub(crate) struct EncoderRunner {
     /// Each input column's byte offset in the input block.
     offsets: [u64; 6],
     /// The prompt ids of the step being prepared, padded to its bucket's tokens: what the
-    /// encode computes its host values from (`Encoder::encode`).
+    /// encode computes its host values from (the model's `encode`).
     prompt: RefCell<Vec<u32>>,
     /// The vision blocks of the prompt being encoded eagerly: each block's grid and its patch
     /// rows in the vision pixels product.
@@ -176,7 +178,7 @@ impl EncoderRunner {
     /// [`Error::Invalid`] for a config with no bucket or a bucket that is no encode, a stream
     /// without a device or the reverse, or graphs that hold fewer bytes than the input tensors.
     pub(crate) fn new(
-        model: Arc<dyn Encoder + Send + Sync>,
+        model: Arc<dyn VideoModel>,
         config: EncoderConfig,
         graphs: Graphs,
         stream: Option<Stream>,
@@ -262,13 +264,37 @@ impl EncoderRunner {
         grids: &[[u32; 3]],
         pixels: &[Tensor],
     ) -> Result<Tensor> {
-        let layout = self.model.layout(batch, grids)?;
+        let layout = self.model.encoder_layout(batch.num_tokens, grids)?;
         let shape = (layout.rows as usize, self.config.width as usize);
 
         // SAFETY: the encode writes every row of its layout before anything reads them.
         let out = unsafe { Tensor::empty(shape, self.config.dtype, &self.graphs.device()) }?;
-        self.model
-            .encode(prompt, ids, batch, pixels, &layout, &out)?;
+
+        // The prompt's ids and the patch grids of its images are lent in its record, the
+        // images' packed patches as the prompt context's earlier half, one image after another,
+        // and the output as its present half.
+        let joined = match pixels {
+            [] => None,
+            [image] => Some(image.clone()),
+            images => Some(Tensor::cat(images, 0)?),
+        };
+        let prompt: Vec<String> = prompt.iter().map(u32::to_string).collect();
+        let grids: Vec<String> = layout
+            .images
+            .iter()
+            .map(|[time, height, width]| format!("{time}:{height}:{width}"))
+            .collect();
+        let record = Fields::of(&[("prompt", prompt.join(",")), ("images", grids.join(","))]);
+
+        self.model.forward(
+            "encode",
+            Lend {
+                text: (joined.as_ref(), Some(&out)),
+                inputs: [Some(ids), None, Some(&batch.query_offsets), None, None],
+                record: Some(&record),
+                ..Lend::default()
+            },
+        )?;
         Ok(out)
     }
 
@@ -691,8 +717,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crate::batch::{Batch, BatchId, Columns, Extent, MediaRow, Phase, Rows, Shape, Variant};
-    use nn::TokenBatch;
-    use nn::capability::{Encoder, EncoderLayout, PatchFormat, PixelNorm};
+    use nn::capability::{EncoderLayout, PatchFormat, PixelNorm};
+    use nn::family::Lend;
     use proto::request::RequestId;
     use storage::Key;
     use storage::runtime::{Completion, GroupId, OwnerId, Request};
@@ -702,6 +728,7 @@ mod tests {
     use crate::memory::buffers::BufferMemory;
     use crate::memory::tables::BlockTables;
     use crate::runner::buckets::{Bucket, Buckets};
+    use crate::runner::fake::{Fake, Rules};
     use crate::runner::graphs::Graphs;
     use crate::runner::{Forward, Runner};
 
@@ -716,30 +743,39 @@ mod tests {
     /// The bytes of a conditioning row: four BF16 elements.
     const ROW: usize = 8;
 
+    /// The layout of an encode of `tokens` tokens presenting `images`: a row per token.
+    fn rows(tokens: u32, images: &[[u32; 3]]) -> EncoderLayout {
+        EncoderLayout {
+            rows: tokens,
+            tokens,
+            images: images.to_vec(),
+        }
+    }
+
+    /// The prompt an encode's record states.
+    fn prompt(lend: &Lend<'_>) -> Vec<u32> {
+        let record = lend.record.expect("an encode states its request's record");
+        record.extra["prompt"]
+            .split(',')
+            .filter(|id| !id.is_empty())
+            .map(|id| id.parse().unwrap())
+            .collect()
+    }
+
     /// An encoder whose encode writes nothing: the tests read where its output goes.
     struct Silent;
 
-    impl Encoder for Silent {
-        fn layout(&self, batch: &TokenBatch, images: &[[u32; 3]]) -> nn::Result<EncoderLayout> {
-            Ok(EncoderLayout {
-                rows: batch.num_tokens,
-                tokens: batch.num_tokens,
-                images: images.to_vec(),
-            })
+    impl Rules for Silent {
+        fn encoder_layout(&self, tokens: u32, images: &[[u32; 3]]) -> nn::Result<EncoderLayout> {
+            Ok(rows(tokens, images))
         }
 
-        fn encode(
-            &self,
-            prompt: &[u32],
-            ids: &Tensor,
-            _: &TokenBatch,
-            _: &[Tensor],
-            layout: &EncoderLayout,
-            out: &Tensor,
-        ) -> nn::Result<()> {
-            assert_eq!(prompt.len(), ids.elem_count());
-            assert_eq!(out.dims(), [layout.rows as usize, 4]);
-            Ok(())
+        fn forward(&self, function: &str, lend: Lend<'_>) -> nn::Result<Vec<(String, Tensor)>> {
+            assert_eq!(function, "encode");
+            let (ids, out) = (lend.inputs[0].unwrap(), lend.text.1.unwrap());
+            assert_eq!(prompt(&lend).len(), ids.elem_count());
+            assert_eq!(out.dims()[1], 4);
+            Ok(Vec::new())
         }
     }
 
@@ -765,8 +801,14 @@ mod tests {
             EncoderRunner::input_bytes(&config),
         );
         let memory = BufferMemory::meta(0, (PRODUCTS, 64), (SLOTS, 4), 0, &[]).unwrap();
-        let runner =
-            EncoderRunner::new(Arc::new(Silent), config, graphs, None, Arc::new(memory)).unwrap();
+        let runner = EncoderRunner::new(
+            Arc::new(Fake(Silent)),
+            config,
+            graphs,
+            None,
+            Arc::new(memory),
+        )
+        .unwrap();
 
         runner.graphs().profile_run(&runner).unwrap();
         for bucket in runner.buckets() {
@@ -941,32 +983,32 @@ mod tests {
     #[derive(Default)]
     struct Recording(Mutex<Vec<(Vec<[u32; 3]>, usize)>>);
 
-    impl Encoder for Recording {
-        fn layout(&self, batch: &TokenBatch, images: &[[u32; 3]]) -> nn::Result<EncoderLayout> {
-            Silent.layout(batch, images)
+    impl Rules for Recording {
+        fn encoder_layout(&self, tokens: u32, images: &[[u32; 3]]) -> nn::Result<EncoderLayout> {
+            Ok(rows(tokens, images))
         }
 
-        fn encode(
-            &self,
-            prompt: &[u32],
-            _: &Tensor,
-            _: &TokenBatch,
-            images: &[Tensor],
-            layout: &EncoderLayout,
-            _: &Tensor,
-        ) -> nn::Result<()> {
-            // Each grid's patch rows, twelve elements wide.
-            for (grid, pixels) in layout.images.iter().zip(images) {
-                let patches: u32 = grid.iter().product();
-                assert_eq!(pixels.dims(), [patches as usize, 12]);
-            }
-            assert_eq!(images.len(), layout.images.len());
+        fn forward(&self, function: &str, lend: Lend<'_>) -> nn::Result<Vec<(String, Tensor)>> {
+            assert_eq!(function, "encode");
+            let record = lend.record.expect("an encode states its request's record");
+            let grids: Vec<[u32; 3]> = record.extra["images"]
+                .split(',')
+                .filter(|grid| !grid.is_empty())
+                .map(|grid| {
+                    let extents: Vec<u32> = grid.split(':').map(|e| e.parse().unwrap()).collect();
+                    [extents[0], extents[1], extents[2]]
+                })
+                .collect();
 
-            self.0
-                .lock()
-                .unwrap()
-                .push((layout.images.clone(), prompt.len()));
-            Ok(())
+            // The grids' patch rows, one image after another, twelve elements wide.
+            let patches: u32 = grids.iter().map(|grid| grid.iter().product::<u32>()).sum();
+            match lend.text.0 {
+                Some(pixels) => assert_eq!(pixels.dims(), [patches as usize, 12]),
+                None => assert_eq!(patches, 0),
+            }
+
+            self.0.lock().unwrap().push((grids, prompt(&lend).len()));
+            Ok(Vec::new())
         }
     }
 
@@ -1010,7 +1052,7 @@ mod tests {
             EncoderRunner::input_bytes(&config),
         );
         let memory = BufferMemory::meta(0, (PRODUCTS, 64), (SLOTS, 4), 0, &[]).unwrap();
-        let model = Arc::new(Recording::default());
+        let model = Arc::new(Fake(Recording::default()));
         let runner = EncoderRunner::new(
             Arc::clone(&model) as _,
             config,
@@ -1035,6 +1077,7 @@ mod tests {
         // bucket's tokens, beside the captured buckets' text encodes.
         runner.graphs().profile_run(&runner).unwrap();
         let mut vision: Vec<(Vec<[u32; 3]>, usize)> = model
+            .0
             .0
             .lock()
             .unwrap()

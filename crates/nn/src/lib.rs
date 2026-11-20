@@ -85,9 +85,8 @@ pub mod weights;
 
 pub use adapter::{Adapter, Fusion};
 pub use capability::{
-    AudioFormat, Clip, ConditionPiece, ConditionShape, Conditioning, Decoder, Denoiser, Encoder,
-    EncoderLayout, ExpertExchange, ImageRows, MediaFormat, MediaInput, NO_SLOT, PatchFormat,
-    PixelNorm, Splice, Splicer, Step, TokenBatch, VideoRequest,
+    AudioFormat, Clip, ConditionPiece, ConditionShape, EncoderLayout, ExpertExchange, ImageRows,
+    MediaFormat, NO_SLOT, PatchFormat, PixelNorm, Splice, Step, TokenBatch, VideoRequest,
 };
 pub use checkpoint::{
     Checkpoint, CheckpointFile, FileIdentity, Library, PipelineIndex, Snapshot, Source, Sources,

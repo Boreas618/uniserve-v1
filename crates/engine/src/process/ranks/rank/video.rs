@@ -733,7 +733,6 @@ impl ModelRunner {
             bail!("the rank decodes and holds no layout of the requests the deployment serves");
         }
 
-        check_latents(model)?;
         let window = model.decode_window();
         let (mut clips, mut timelines, mut tracks) = (Vec::new(), Vec::new(), Vec::new());
         let mut served: Vec<u32> = Vec::new();
@@ -864,7 +863,7 @@ impl ModelRunner {
         let (partition, text_split) = self.video_split()?;
 
         let encoder = if phases.contains(&Phase::TextEncode) {
-            let text = model.text_encoder().context(
+            model.serves(Phase::TextEncode).then_some(()).context(
                 "the rank encodes prompts and its share of the checkpoint holds no text encoder",
             )?;
             let config = self.encoder_config(model.as_ref(), classes)?;
@@ -872,16 +871,23 @@ impl ModelRunner {
             let (rank, ranks) =
                 super::split(text_split.rank() as usize, text_split.size() as usize);
             graphs.set_group(tensor, rank, ranks)?;
-            let runner = EncoderRunner::new(text, config, graphs, stream, Arc::clone(memory))
-                .context("building the rank's text encoder")?;
+            let runner = EncoderRunner::new(
+                Arc::clone(model),
+                config,
+                graphs,
+                stream,
+                Arc::clone(memory),
+            )
+            .context("building the rank's text encoder")?;
             Some(runner)
         } else {
             None
         };
 
         let denoiser = if phases.contains(&Phase::Denoise) {
-            let network = model
-                .denoiser()
+            model
+                .serves(Phase::Denoise)
+                .then_some(())
                 .context("the rank denoises and its share of the checkpoint holds no denoiser")?;
             let config = self.denoiser_config(model.as_ref(), classes)?;
             let (graphs, stream) = graphs(DENOISER, 0)?;
@@ -902,8 +908,14 @@ impl ModelRunner {
                 })
                 .collect();
             graphs.set_axes(axes)?;
-            let runner = DenoiserRunner::new(network, config, graphs, stream, Arc::clone(memory))
-                .context("building the rank's denoiser")?;
+            let runner = DenoiserRunner::new(
+                Arc::clone(model),
+                config,
+                graphs,
+                stream,
+                Arc::clone(memory),
+            )
+            .context("building the rank's denoiser")?;
             Some(runner)
         } else {
             None
@@ -912,14 +924,14 @@ impl ModelRunner {
         let (video, audio) = self.decoder_configs(model.as_ref(), laid, classes)?;
         let video = match video {
             Some(config) => {
-                let network = model.video_decoder().context(
+                model.serves(Phase::VideoDecode).then_some(()).context(
                     "the rank decodes video and its share of the checkpoint holds no video decoder",
                 )?;
                 let (graphs, stream) = graphs(VIDEO_DECODER, 0)?;
-                let splicer = model.splicer();
+                // A video decoder places its clips into the timeline by the model's splices.
                 let runner = DecoderRunner::new(
-                    network,
-                    splicer,
+                    Arc::clone(model),
+                    true,
                     config,
                     graphs,
                     (stream, decoder),
@@ -932,14 +944,14 @@ impl ModelRunner {
         };
         let audio = match audio {
             Some(config) => {
-                let network = model.audio_decoder().context(
+                model.serves(Phase::AudioDecode).then_some(()).context(
                     "the denoiser's layouts carry a track and the rank's share of the checkpoint \
                      holds no audio decoder",
                 )?;
                 let (graphs, stream) = graphs(AUDIO_DECODER, 0)?;
                 let runner = DecoderRunner::new(
-                    network,
-                    None,
+                    Arc::clone(model),
+                    false,
                     config,
                     graphs,
                     (stream, None),
@@ -1120,11 +1132,12 @@ impl ModelRunner {
         if !self.media_phases()?.contains(&Phase::Denoise) {
             return Ok(0);
         }
-        let denoiser = model
-            .denoiser()
+        model
+            .serves(Phase::Denoise)
+            .then_some(())
             .context("the rank denoises and its share of the checkpoint holds no denoiser")?;
         let config = self.denoiser_config(model, classes)?;
-        Ok(DenoiserRunner::row_bytes(denoiser.as_ref(), &config)?)
+        Ok(DenoiserRunner::row_bytes(model, &config)?)
     }
 
     /// Per captured request shape of the rank's denoiser (`DenoiserRunner::media_shapes`): the
@@ -1163,19 +1176,18 @@ impl ModelRunner {
         shapes: &[(Shape, u64, [u64; 2])],
         laid: &[(VideoRequest, Layout)],
     ) -> Result<(Vec<(Shape, u64, Vec<u64>)>, u32)> {
-        let decoder = model.video_decoder().context(
+        // The profile's load places the decoders wherever the deployment places them, and a
+        // video decoder places its clips by the model's splices.
+        model.serves(Phase::VideoDecode).then_some(()).context(
             "the denoising rank sizes the decoded products, and the deployment places no video \
              decoder",
         )?;
-        check_latents(model)?;
-        let track = model.audio_decoder();
+        let track = model.serves(Phase::AudioDecode);
 
         let bounds = model.condition_bounds();
         let format = model.format().ok();
-        let splicer = model.splicer();
         let stack = element(self.dtype())?;
-        let raster = element(decoder.element_type())?;
-        let window = u64::from(model.decode_window());
+        let raster = element(model.raster_type())?;
 
         let mut most_units = 0;
         let mut sized = Vec::with_capacity(shapes.len());
@@ -1222,9 +1234,9 @@ impl ModelRunner {
             let conditioning = u64::from(text_rows) * u64::from(model.text_width()) * stack;
 
             // The decoded media of the timeline and the tail each unit leaves its successor.
-            let (video_units, tail) = match &splicer {
-                Some(splicer) => {
-                    let splices = splicer.splices(frames)?;
+            let (video_units, tail) = {
+                {
+                    let splices = model.splices(frames)?;
                     let end = splices
                         .iter()
                         .map(|splice| u64::from(splice.first) + u64::from(splice.keep))
@@ -1237,15 +1249,14 @@ impl ModelRunner {
                         u64::from(overlap.unwrap_or(0)) * 3 * pixels * raster,
                     )
                 }
-                None => (units.len() as u64 * 3 * window * pixels * raster, 0),
             };
             let encoded = MediaHost::encoded_bytes(&units, height, width);
-            let samples = match (&layout.audio, &track) {
-                (Some(audio), Some(track)) => {
-                    let (samples, channels) = track.pcm_window(audio)?;
+            let samples = match (&layout.audio, track) {
+                (Some(audio), true) => {
+                    let (samples, channels) = model.pcm_window(audio)?;
                     samples * u64::from(channels) * 2
                 }
-                (Some(_), None) => bail!(
+                (Some(_), false) => bail!(
                     "the denoiser's layouts carry a track and the deployment places no audio \
                      decoder"
                 ),
@@ -1919,31 +1930,6 @@ fn element(dtype: DType) -> Result<u64> {
         .with_context(|| format!("{} has no whole-byte element", ops::abi::name(dtype)))
 }
 
-/// Checks that `model`'s decoders read their latents in the element type its denoiser keeps the
-/// trajectory in, which the last denoising step writes the latents products in.
-///
-/// # Errors
-///
-/// A decoder that reads latents of another element type.
-fn check_latents(model: &dyn VideoModel) -> Result<()> {
-    let sample = model.sample_type();
-    for (name, decoder) in [
-        ("video", model.video_decoder()),
-        ("audio", model.audio_decoder()),
-    ] {
-        if let Some(decoder) = decoder
-            && decoder.latent_type() != sample
-        {
-            bail!(
-                "the {name} decoder reads latents of {} and the denoiser keeps its trajectory in {}",
-                ops::abi::name(decoder.latent_type()),
-                ops::abi::name(sample)
-            );
-        }
-    }
-    Ok(())
-}
-
 /// The requests the deployment `serving` captures its denoiser for
 /// ([`captures::candidates`]), each with the denoiser's layout of it.
 ///
@@ -1951,8 +1937,9 @@ fn check_latents(model: &dyn VideoModel) -> Result<()> {
 ///
 /// A model that places no denoiser, or a layout it refuses.
 fn laid_out(model: &dyn VideoModel, serving: &VideoServing) -> Result<Vec<(VideoRequest, Layout)>> {
-    let denoiser = model
-        .denoiser()
+    model
+        .serves(Phase::Denoise)
+        .then_some(())
         .context("the rank's share of the checkpoint holds no denoiser to lay requests out")?;
     let candidates = captures::candidates(model, serving)?;
     if candidates.is_empty() {
@@ -1961,7 +1948,7 @@ fn laid_out(model: &dyn VideoModel, serving: &VideoServing) -> Result<Vec<(Video
     candidates
         .into_iter()
         .map(|(request, _)| {
-            let layout = denoiser.layout(&request)?;
+            let layout = model.layout(&request)?;
             Ok((request, layout))
         })
         .collect()
