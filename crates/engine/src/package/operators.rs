@@ -477,14 +477,6 @@ impl TensorHost {
                 Ok(vec![self.made(made)])
             })(),
 
-            ("philox_normal", [Write(out), Integer(low), Integer(high), Integer(offset)]) => {
-                (|| {
-                    let seed = (*high << 32) | (*low & 0xffff_ffff);
-                    f::philox_normal(self.tensor(*out)?, seed, 0, 0, *offset).map_err(fail)?;
-                    Ok(Vec::new())
-                })()
-            }
-
             ("rope_frequencies", [Float(theta), Integer(dim), Integer(axes), Output]) => (|| {
                 let config = RotaryConfig {
                     theta: *theta,
@@ -1106,6 +1098,40 @@ impl TensorHost {
                     _ => x.index_add(indices, src, *axis as usize),
                 }
                 .map_err(tensor_fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            (
+                "dense_attention",
+                [
+                    Read(query),
+                    Read(key),
+                    Read(value),
+                    Float(scale),
+                    Integer(causal),
+                    Output,
+                ],
+            ) => (|| {
+                let made = f::dense_attention(
+                    self.tensor(*query)?,
+                    self.tensor(*key)?,
+                    self.tensor(*value)?,
+                    *scale,
+                    *causal != 0,
+                    None,
+                )
+                .map_err(fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("snake", [Read(x), Read(alpha), Output]) => (|| {
+                let made = f::snake(self.tensor(*x)?, self.tensor(*alpha)?).map_err(fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("adaptive_avg_pool", [Read(x), Integer(columns), Output]) => (|| {
+                let made =
+                    f::adaptive_avg_pool2d(self.tensor(*x)?, [1, *columns as u32]).map_err(fail)?;
                 Ok(vec![self.made(made)])
             })(),
 

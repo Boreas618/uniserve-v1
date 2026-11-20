@@ -95,8 +95,8 @@ const LAUNCH_ARGUMENTS: u32 = 1;
 /// The base's side of a model's instance on a rank.
 pub(crate) struct TensorHost {
     pub(crate) tensors: Handles<Slot>,
-    /// The checkpoint's directory, whose files a model reads.
-    root: PathBuf,
+    /// The checkpoint's files a model reads.
+    files: Files,
     /// The weights a model's `open` reads, lent for that call alone
     /// ([`TensorHost::lend_loader`]).
     loader: Option<*const WeightLoader<'static>>,
@@ -431,11 +431,11 @@ fn record_field(record: Option<&Record>, field: u32) -> u64 {
 unsafe impl Send for TensorHost {}
 
 impl TensorHost {
-    /// The host of a model opened from the checkpoint at `root`.
-    pub(crate) fn new(root: PathBuf) -> Self {
+    /// The host of a model opened from the checkpoint whose files are `files`.
+    pub(crate) fn new(files: Files) -> Self {
         Self {
             tensors: Handles::new(),
-            root,
+            files,
             loader: None,
             opened: HashMap::new(),
             opened_stacks: HashMap::new(),
@@ -510,11 +510,11 @@ impl TensorHost {
         self
     }
 
-    /// The host of a model opened again from the checkpoint at `root`, in a new instance of its
+    /// The host of a model opened again from the checkpoint of `files`, in a new instance of its
     /// module: it holds what the earlier host's `open` read (`opened`), so the new `open` needs
     /// no loader and binds the same device memory.
     pub(crate) fn reopened(
-        root: PathBuf,
+        files: Files,
         (opened, opened_stacks, opened_projections): Read,
     ) -> Self {
         Self {
@@ -522,7 +522,7 @@ impl TensorHost {
             opened_stacks,
             opened_projections,
             opening: true,
-            ..Self::new(root)
+            ..Self::new(files)
         }
     }
 
@@ -2292,7 +2292,7 @@ impl Host for TensorHost {
     }
 
     fn checkpoint_file(&mut self, _checkpoint: u32, name: &str) -> Result<Vec<u8>, String> {
-        checkpoint_file(&self.root, name)
+        self.files.read(name)
     }
 
     fn checkpoint_tensor(
@@ -2443,7 +2443,7 @@ impl Host for TensorHost {
         if let Some(mesh) = self.components.get(component) {
             return Ok(*mesh);
         }
-        match self.root.join(component).is_dir() {
+        match self.files.holds(component) {
             true => Ok(DeviceMesh::WHOLE),
             false => Err(format!("the checkpoint has no component `{component}`")),
         }
@@ -2690,17 +2690,90 @@ impl Host for TensorHost {
     }
 }
 
-/// The file `name` of the checkpoint at `root`: a file of its directory, or of a component's
-/// directory below it (`transformer/config.json`).
-fn checkpoint_file(root: &std::path::Path, name: &str) -> Result<Vec<u8>, String> {
-    let path = std::path::Path::new(name);
-    let inside = path
-        .components()
-        .all(|part| matches!(part, std::path::Component::Normal(_)));
-    if !inside || name.starts_with('.') {
-        return Err(format!("`{name}` is no file of the checkpoint's directory"));
+/// Where a model reads its checkpoint's files from: the checkpoint's own directory, each
+/// pipeline component's directory wherever its source put it (an export reads the components it
+/// omits from the base release it continues), and the directory of an adapter fused into it,
+/// whose statements of the student it is (its contract) are read before the checkpoint's own.
+/// A component the rank does not compute with, a network of a release it does not denoise with,
+/// holds no file the model reads.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Files {
+    root: PathBuf,
+    components: BTreeMap<String, PathBuf>,
+    adapter: Option<PathBuf>,
+    hidden: BTreeSet<String>,
+}
+
+impl Files {
+    /// The files of the one directory `root`, components below it.
+    pub(crate) fn at(root: PathBuf) -> Self {
+        Self {
+            root,
+            ..Self::default()
+        }
     }
-    std::fs::read(root.join(path)).map_err(|error| format!("reading {name}: {error}"))
+
+    /// The files of `checkpoint`: its own directory's and each of its components'.
+    pub(crate) fn of(checkpoint: &nn::Checkpoint) -> Self {
+        Self {
+            components: checkpoint
+                .components()
+                .filter_map(|name| {
+                    let directory = checkpoint.component(name)?;
+                    Some((name.to_owned(), directory.to_path_buf()))
+                })
+                .collect(),
+            ..Self::at(checkpoint.root().to_path_buf())
+        }
+    }
+
+    /// These files with the directory of the adapter fused into the checkpoint, when one is.
+    pub(crate) fn with_adapter(self, adapter: Option<PathBuf>) -> Self {
+        Self { adapter, ..self }
+    }
+
+    /// These files without those of the components `hidden`.
+    pub(crate) fn without<'a>(mut self, hidden: impl IntoIterator<Item = &'a str>) -> Self {
+        self.hidden.extend(hidden.into_iter().map(str::to_owned));
+        self
+    }
+
+    /// Whether the checkpoint holds the component `name` and the rank computes with it.
+    fn holds(&self, name: &str) -> bool {
+        !self.hidden.contains(name)
+            && (self.components.contains_key(name) || self.root.join(name).is_dir())
+    }
+
+    /// The file `name`: a file of a component's directory (`transformer/config.json`), or of
+    /// the adapter's directory and then the checkpoint's own.
+    fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+        let path = std::path::Path::new(name);
+        let inside = path
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)));
+        if !inside || name.starts_with('.') {
+            return Err(format!("`{name}` is no file of the checkpoint's directory"));
+        }
+        let read =
+            |path: PathBuf| std::fs::read(path).map_err(|error| format!("reading {name}: {error}"));
+
+        if let Some((component, file)) = name.split_once('/') {
+            if self.hidden.contains(component) {
+                return Err(format!(
+                    "reading {name}: this rank computes with no `{component}` of the checkpoint"
+                ));
+            }
+            if let Some(directory) = self.components.get(component) {
+                return read(directory.join(file));
+            }
+        }
+        if let Some(adapter) = &self.adapter
+            && adapter.join(path).is_file()
+        {
+            return read(adapter.join(path));
+        }
+        read(self.root.join(path))
+    }
 }
 
 /// The checkpoint's tensor `name` as `loader` reads it, its elements converted to `pinned` when
@@ -3373,13 +3446,13 @@ fn broadcast(left: &[usize], right: &[usize]) -> Result<Vec<usize>, String> {
 
 impl Host for ShapeHost {
     fn checkpoint_file(&mut self, _checkpoint: u32, name: &str) -> Result<Vec<u8>, String> {
-        checkpoint_file(self.checkpoint.root(), name)
+        Files::of(&self.checkpoint).read(name)
     }
 
     /// A pipeline's component over extents alone, as the scheduler's model and a profile run
     /// open it: whole, since no rank's block places it here.
     fn checkpoint_mesh(&mut self, _checkpoint: u32, component: &str) -> Result<DeviceMesh, String> {
-        match self.checkpoint.root().join(component).is_dir() {
+        match Files::of(&self.checkpoint).holds(component) {
             true => Ok(DeviceMesh::WHOLE),
             false => Err(format!("the checkpoint has no component `{component}`")),
         }
@@ -3917,7 +3990,7 @@ mod tests {
     use tensor::{DType, Device, Tensor};
     use uniserve::mesh::Split;
 
-    use super::TensorHost;
+    use super::{Files, TensorHost};
 
     /// A model opened again after a trap reads its weights from what its first `open` read: the
     /// new instance's host has no loader, and a weight stored as it is read binds the tensor the
@@ -3927,7 +4000,7 @@ mod tests {
         let weight = Tensor::zeros((2, 3), DType::BF16, &Device::Cpu).unwrap();
         let opened = HashMap::from([("layers.0.mlp.down_proj.weight".to_owned(), weight)]);
         let mut host = TensorHost::reopened(
-            PathBuf::from("/nonexistent"),
+            Files::at(PathBuf::from("/nonexistent")),
             (opened, HashMap::new(), HashMap::new()),
         );
 

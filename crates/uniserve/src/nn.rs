@@ -129,6 +129,15 @@ impl Linear {
         }
     }
 
+    /// The same map with `bias`, whole on every rank, added to its product: the bias of a map
+    /// whose weight the caller read, such as a window of a fused matrix.
+    pub fn with_bias(self, bias: Tensor) -> Self {
+        Self {
+            bias: Some(bias),
+            ..self
+        }
+    }
+
     /// The same map with its weight and bias in `dtype`, as a model that computes a projection
     /// in another type than the checkpoint stores it loads it.
     pub fn to_dtype(self, dtype: DType) -> Result<Self> {

@@ -49,7 +49,7 @@ use uniserve::request::{Request, RequestId};
 use crate::memory::cache::Blocks;
 use crate::memory::context::{self, Backing, Extent, IndexKeys, StateField};
 use crate::runner::model::{Buffers, CausalLm, Drafter, Images, TextModel};
-use host::{ExchangedLayer, Keys, Overwritten, Record, Select, ShapeHost, TensorHost};
+use host::{ExchangedLayer, Files, Keys, Overwritten, Record, Select, ShapeHost, TensorHost};
 
 /// The interface a model is registered under.
 const MODEL: &str = "Model";
@@ -377,8 +377,8 @@ pub(crate) fn serves(
 ) -> nn::Result<bool> {
     // Registration reads no weight, so the instance's host opens nothing: a pipeline's root,
     // whose components hold the shards, is asked the same way as a transformers checkpoint.
-    let root = checkpoint.root().to_path_buf();
-    let host = || TensorHost::new(root.clone());
+    let files = Files::of(checkpoint);
+    let host = || TensorHost::new(files.clone());
     Ok(Implementation::of(module, architecture, host)?.is_some())
 }
 
@@ -394,7 +394,7 @@ pub(crate) fn kernels(package: Option<&proto::config::Package>) -> nn::Result<BT
         return Ok(BTreeSet::new());
     };
     let module = module(package)?;
-    let host = TensorHost::new(PathBuf::new());
+    let host = TensorHost::new(Files::default());
     let instance = Instance::new(&module, host, Budget::MODEL).map_err(refused)?;
     Ok(instance
         .table()
@@ -492,7 +492,7 @@ pub(crate) fn load(
         None => Vec::new(),
     };
     let tensor_host = || {
-        TensorHost::new(checkpoint.root().to_path_buf())
+        TensorHost::new(Files::of(checkpoint))
             .bracketing(bracketed.clone())
             .placed(mesh, order.clone())
     };
@@ -529,7 +529,7 @@ pub(crate) fn load(
         module: served,
         deployment: module.cloned(),
         bracketed,
-        root: checkpoint.root().to_path_buf(),
+        files: Files::of(checkpoint),
         architecture: architecture.to_owned(),
         mesh,
         order: order.clone(),
@@ -919,13 +919,13 @@ struct PackageModel {
     retired: Mutex<Vec<Implementation<TensorHost>>>,
     /// The deployment's module of a model the module registers (its probed copy when probes
     /// attach to its functions, which `bracketed` names), `None` for a built-in package's, and
-    /// the checkpoint's directory, to load the model again from.
+    /// the checkpoint's files, to load the model again from.
     module: Option<Module>,
     /// The deployment's module, whether or not it registers the model: the module the rank's
     /// other packages (its runner) resolve in.
     deployment: Option<Module>,
     bracketed: Vec<String>,
-    root: PathBuf,
+    files: Files,
     architecture: String,
     /// The rank's place in the mesh the model is opened at, and the order its routed blocks'
     /// experts are held in.
@@ -1066,7 +1066,7 @@ impl PackageModel {
             .as_ref()
             .ok_or_else(|| refused("a built-in package's model is not loaded again"))?;
         let opened = loaded.0.host_mut().take_opened();
-        let mut host = TensorHost::reopened(self.root.clone(), opened)
+        let mut host = TensorHost::reopened(self.files.clone(), opened)
             .bracketing(self.bracketed.clone())
             .placed(self.mesh, self.order.clone());
         // The reloaded instance replaces what the trapped one replaced.

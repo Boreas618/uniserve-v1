@@ -119,6 +119,9 @@ pub(crate) struct TransformerConfig {
     pub(crate) rope_theta: f32,
     pub(crate) norm_eps: f32,
     pub(crate) qk_norm_eps: f32,
+    /// The output heads each modality stacks: a parallel-decoding student's one per interval of
+    /// its fine grid (`pdd_steps`), one for every other network.
+    pub(crate) output_heads: u32,
 }
 
 impl TransformerConfig {
@@ -132,12 +135,18 @@ impl TransformerConfig {
                 "{file}.patch_size is {patch:?}: the packing is written for [1, 2, 2] patches"
             )));
         }
-        if value.get("pdd_steps").is_some() {
-            return Err(Error::new(format!(
-                "{file} states a parallel-decoding student's stacked heads, which this package \
-                 does not compute"
-            )));
-        }
+        let output_heads = match value.get("pdd_steps") {
+            None => 1,
+            Some(_) => match count(value, file, "pdd_steps")? {
+                heads @ 2.. => heads,
+                heads => {
+                    return Err(Error::new(format!(
+                        "{file}.pdd_steps is {heads}: a parallel-decoding student stacks a head \
+                         for each of at least two intervals"
+                    )));
+                }
+            },
+        };
 
         Ok(Self {
             hidden_size: count(value, file, "hidden_size")?,
@@ -155,6 +164,7 @@ impl TransformerConfig {
             rope_theta: number(value, file, "rope_theta")? as f32,
             norm_eps: number(value, file, "norm_eps")? as f32,
             qk_norm_eps: number(value, file, "qk_norm_eps")? as f32,
+            output_heads,
         })
     }
 
@@ -214,6 +224,14 @@ fn time_shift(value: f64, shift: f64) -> f64 {
 pub(crate) struct ScheduleConfig {
     pub(crate) video_sigmas: Vec<f32>,
     pub(crate) audio_sigmas: Vec<f32>,
+    /// The schedulers' shifts `(video, audio)`.
+    pub(crate) shifts: (f32, f32),
+    /// A parallel-decoding student's block boundaries on its fine grid, from zero to its
+    /// interval count; empty for a network with one head per evaluation.
+    pub(crate) nodes: Vec<u32>,
+    /// The fixed point of both shifts on a parallel-decoding student's fine grid; one where
+    /// there is no such grid.
+    pub(crate) max_t: f32,
 }
 
 impl ScheduleConfig {
@@ -244,6 +262,9 @@ impl ScheduleConfig {
         Self {
             video_sigmas: sigmas(video_shift),
             audio_sigmas: sigmas(audio_shift),
+            shifts: (video_shift, audio_shift),
+            nodes: Vec::new(),
+            max_t: 1.0,
         }
     }
 
@@ -264,14 +285,130 @@ impl ScheduleConfig {
         Self {
             video_sigmas: sigmas(video_shift),
             audio_sigmas: sigmas(audio_shift),
+            shifts: (video_shift, audio_shift),
+            nodes: Vec::new(),
+            max_t: 1.0,
         }
+    }
+
+    /// A parallel-decoding student's block grid: one evaluation per block of a fine grid of
+    /// `intervals` intervals from `max_t` to zero, the blocks bounded by `nodes`. A node's level
+    /// is the fine grid's `u = linspace(max_t, 0, intervals + 1)[node]` under the fixed-point
+    /// shift `f_s(u) = s · u · max_t / (u · (s − 1) + max_t)`, in FP64 and rounded once.
+    fn blocks(
+        intervals: u32,
+        nodes: &[u32],
+        max_t: f32,
+        (video_shift, audio_shift): (f32, f32),
+    ) -> Result<Self> {
+        if nodes.len() < 2
+            || nodes[0] != 0
+            || nodes.last() != Some(&intervals)
+            || nodes.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(Error::new(format!(
+                "parallel-decoding nodes {nodes:?} do not rise from 0 to the {intervals} \
+                 intervals of the student's heads"
+            )));
+        }
+        if !max_t.is_finite() || max_t <= 0.0 || max_t > 1.0 {
+            return Err(Error::new(format!(
+                "a parallel-decoding grid's largest time is in (0, 1], not {max_t}"
+            )));
+        }
+
+        let grid = linspace(f64::from(max_t), 0.0, intervals as usize + 1);
+        let sigmas = |shift: f32| -> Vec<f32> {
+            let (shift, max_t) = (f64::from(shift), f64::from(max_t));
+            nodes
+                .iter()
+                .map(|node| {
+                    let level = grid[*node as usize];
+                    (shift * level * max_t / (level * (shift - 1.0) + max_t)) as f32
+                })
+                .collect()
+        };
+
+        Ok(Self {
+            video_sigmas: sigmas(video_shift),
+            audio_sigmas: sigmas(audio_shift),
+            shifts: (video_shift, audio_shift),
+            nodes: nodes.to_vec(),
+            max_t,
+        })
     }
 
     /// The evaluations of the schedule.
     pub(crate) fn num_steps(&self) -> usize {
         self.video_sigmas.len().saturating_sub(1)
     }
+
+    /// The levels `(video, audio)` a fresh draw is scaled to before the first evaluation: a
+    /// parallel-decoding grid's first nodes. The released and the distilled grids start from
+    /// unit noise, though a distilled grid's first level is below one too, so the grid's kind
+    /// decides and not its first number.
+    pub(crate) fn start_sigmas(&self) -> Option<(f32, f32)> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        Some((*self.video_sigmas.first()?, *self.audio_sigmas.first()?))
+    }
+
+    /// The fusion weights of a parallel-decoding student's stacked heads under `shift`,
+    /// `[blocks, intervals]` row-major in FP32: row `b` holds block `b`'s fine-grid increments
+    /// `f_s(u[j + 1]) − f_s(u[j])` at its own intervals, in the cancellation-free form
+    /// `s · M² · (b − a) / (D(a) · D(b))` with `D(u) = M + (s − 1) · u`, normalized by their
+    /// sum in FP64 and rounded once, and zeros elsewhere. Their sum is the block's node-level
+    /// increment, so an Euler step between the node levels applies the fused head.
+    pub(crate) fn head_weights(&self, shift: f32) -> Result<Vec<f32>> {
+        let Some(intervals) = self.nodes.last().copied() else {
+            return Err(Error::new(
+                "a schedule of one head per evaluation fuses no heads",
+            ));
+        };
+        let (shift, max_t) = (f64::from(shift), f64::from(self.max_t));
+        let grid = linspace(max_t, 0.0, intervals as usize + 1);
+        let increments: Vec<f64> = grid
+            .windows(2)
+            .map(|pair| {
+                let (start, end) = (pair[0], pair[1]);
+                shift * max_t * max_t * (end - start)
+                    / ((max_t + (shift - 1.0) * start) * (max_t + (shift - 1.0) * end))
+            })
+            .collect();
+
+        let intervals = intervals as usize;
+        let mut weights = vec![0.0_f32; (self.nodes.len() - 1) * intervals];
+        for (block, span) in self.nodes.windows(2).enumerate() {
+            let (start, end) = (span[0] as usize, span[1] as usize);
+            let total: f64 = increments[start..end].iter().sum();
+            if !total.is_finite() || total == 0.0 {
+                return Err(Error::new(format!(
+                    "the integration weights of parallel-decoding block {block} sum to {total}"
+                )));
+            }
+            for interval in start..end {
+                weights[block * intervals + interval] = (increments[interval] / total) as f32;
+            }
+        }
+        Ok(weights)
+    }
 }
+
+/// `count` evenly spaced values from `start` to `end`, both ends exact.
+fn linspace(start: f64, end: f64, count: usize) -> Vec<f64> {
+    let step = (end - start) / (count.max(2) - 1) as f64;
+    (0..count)
+        .map(|index| match index {
+            0 => start,
+            last if last == count - 1 => end,
+            _ => start + index as f64 * step,
+        })
+        .collect()
+}
+
+/// The networks a release holds, of which a rank denoises with the one its checkpoint presents.
+const NETWORKS: [&str; 2] = ["transformer", "transformer_ref"];
 
 /// The network the deployment denoises with: its transformer, its schedule and its attention.
 #[derive(Clone, Debug, PartialEq)]
@@ -285,7 +422,9 @@ pub(crate) struct DenoiserConfig {
 
 impl DenoiserConfig {
     /// The denoiser of `checkpoint`: a student's network as its contract states it, or the
-    /// released `transformer` on the released grid.
+    /// release's network on the released grid. A release holds the base network and the
+    /// reference-conditioned one, and the checkpoint a rank opens presents the one the rank
+    /// denoises with.
     pub(crate) fn read(checkpoint: &Checkpoint) -> Result<Self> {
         let shift = |name: &str| -> Result<f32> {
             let file = format!("{name}/scheduler_config.json");
@@ -302,21 +441,46 @@ impl DenoiserConfig {
         }
 
         let contract = checkpoint.file(CONTRACT).ok();
-        let (network, schedule, vsa) = match contract {
-            None => (
-                "transformer",
-                ScheduleConfig::uniform(UNIFORM_GRID_POINTS, shifts.0, shifts.1),
-                None,
-            ),
+        let (network, stated) = match &contract {
+            None => {
+                let network = NETWORKS
+                    .into_iter()
+                    .find(|network| checkpoint.file(&format!("{network}/config.json")).is_ok())
+                    .ok_or_else(|| {
+                        Error::new(format!(
+                            "the checkpoint presents none of the networks {NETWORKS:?}"
+                        ))
+                    })?;
+                (network, None)
+            }
             Some(bytes) => {
-                let contract: Value = serde_json::from_slice(&bytes)?;
-                student(&contract, shifts)?
+                let contract: Value = serde_json::from_slice(bytes)?;
+                (student_network(&contract)?, Some(contract))
             }
         };
 
         let file = format!("{network}/config.json");
+        let transformer = TransformerConfig::read(&sidecar(checkpoint, &file)?, &file)?;
+        let (schedule, vsa) = match &stated {
+            None => (
+                ScheduleConfig::uniform(UNIFORM_GRID_POINTS, shifts.0, shifts.1),
+                None,
+            ),
+            Some(contract) => student(contract, &transformer, shifts)?,
+        };
+
+        // Only a parallel-decoding schedule has more than one head, one for each interval.
+        let intervals = schedule.nodes.last().copied();
+        if intervals != (transformer.output_heads > 1).then_some(transformer.output_heads) {
+            return Err(Error::new(format!(
+                "{file} states {} output heads for a schedule of {intervals:?} parallel-decoding \
+                 intervals",
+                transformer.output_heads
+            )));
+        }
+
         Ok(Self {
-            transformer: TransformerConfig::read(&sidecar(checkpoint, &file)?, &file)?,
+            transformer,
             schedule,
             vsa,
             network,
@@ -324,21 +488,36 @@ impl DenoiserConfig {
     }
 }
 
-/// A student's network, schedule and attention from its contract, over the schedulers' shifts.
-fn student(
-    contract: &Value,
-    shifts: (f32, f32),
-) -> Result<(&'static str, ScheduleConfig, Option<VsaConfig>)> {
+/// The network a student's contract distils: a `t2av` student's `transformer` (`task`), or a
+/// `ref2va` student's `transformer_component` (`model_type`), which its task names.
+fn student_network(contract: &Value) -> Result<&'static str> {
     let text = |name: &str| contract.get(name).and_then(Value::as_str);
 
-    let network = match text("task").or_else(|| text("model_type")) {
-        Some("t2av") => "transformer",
-        other => {
-            return Err(Error::new(format!(
-                "{CONTRACT} states the task {other:?}; this package denoises t2av students"
-            )));
-        }
-    };
+    match (text("task"), text("model_type")) {
+        (Some("t2av"), None) => Ok("transformer"),
+        (None, Some("ref2va")) => match text("transformer_component") {
+            None | Some("transformer_ref") => Ok("transformer_ref"),
+            Some(other) => Err(Error::new(format!(
+                "{CONTRACT} states a ref2va student of the network `{other}`; ref2va is \
+                 `transformer_ref`'s task"
+            ))),
+        },
+        (task, model_type) => Err(Error::new(format!(
+            "{CONTRACT} states the task {task:?} and the model type {model_type:?}; this package \
+             denoises t2av and ref2va students"
+        ))),
+    }
+}
+
+/// A student's schedule and attention from its contract, over the schedulers' shifts: a DMD
+/// ladder of training-schedule rungs, or a parallel-decoding block grid over the network's
+/// stacked heads.
+fn student(
+    contract: &Value,
+    transformer: &TransformerConfig,
+    shifts: (f32, f32),
+) -> Result<(ScheduleConfig, Option<VsaConfig>)> {
+    let text = |name: &str| contract.get(name).and_then(Value::as_str);
     for (key, shift) in [
         ("video_scheduler_shift", shifts.0),
         ("audio_scheduler_shift", shifts.1),
@@ -352,20 +531,30 @@ fn student(
         }
     }
 
-    let rungs: Vec<u32> = field(contract, CONTRACT, "dmd_denoising_steps")?
-        .as_array()
-        .map(|rungs| {
-            rungs
+    let indices = |name: &str| -> Option<Vec<u32>> {
+        contract.get(name).and_then(Value::as_array).map(|values| {
+            values
                 .iter()
-                .filter_map(|rung| rung.as_u64().map(|rung| rung as u32))
+                .filter_map(|value| value.as_u64().map(|value| value as u32))
                 .collect()
         })
-        .unwrap_or_default();
-    if rungs.is_empty() {
-        return Err(Error::new(format!(
-            "{CONTRACT} states no dmd_denoising_steps"
-        )));
-    }
+    };
+    let schedule = match (indices("dmd_denoising_steps"), indices("pdd_step_indices")) {
+        (Some(rungs), None) if !rungs.is_empty() => {
+            ScheduleConfig::ladder(&rungs, shifts.0, shifts.1)
+        }
+        (None, Some(nodes)) => ScheduleConfig::blocks(
+            transformer.output_heads,
+            &nodes,
+            number(contract, CONTRACT, "grid_max_t")? as f32,
+            shifts,
+        )?,
+        _ => {
+            return Err(Error::new(format!(
+                "{CONTRACT} states one schedule: dmd_denoising_steps or pdd_step_indices"
+            )));
+        }
+    };
 
     let vsa = match text("attention_backend") {
         Some("DENSE") => None,
@@ -381,9 +570,5 @@ fn student(
         }
     };
 
-    Ok((
-        network,
-        ScheduleConfig::ladder(&rungs, shifts.0, shifts.1),
-        vsa,
-    ))
+    Ok((schedule, vsa))
 }
