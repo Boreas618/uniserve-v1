@@ -25,14 +25,14 @@ use service::lock;
 pub(crate) fn subscribe() {
     match platform::cupti::subscriber::subscribe() {
         Ok(()) => tracing::info!("CUPTI is subscribed ({})", platform::cupti::library()),
-        Err(error) => tracing::warn!(
-            "CUPTI is not subscribed, and no CUPTI counter is available: {error}"
-        ),
+        Err(error) => {
+            tracing::warn!("CUPTI is not subscribed, and no CUPTI counter is available: {error}")
+        }
     }
 }
 
 /// Has CUPTI record each graph launch as one record from here on, as the counters do for as long
-/// as the process serves ([`Counters::start`] with `whole_graphs`), before the process
+/// as the process serves ([`Counters::start`]), before the process
 /// instantiates its first graph executable.
 ///
 /// An executable replays in the tracing mode it was instantiated in, and a change of the mode
@@ -65,10 +65,10 @@ pub(crate) struct Counters {
 
 impl Counters {
     /// Start the counters, recording the device time of `streams` by name (`device`, `copy`), a
-    /// graph's launch as one record unless the deployment keeps PC sampling enabled, which refuses
-    /// that record; `None` when the process is not subscribed. When [`record_whole_graphs`] held
-    /// that record already, no executable's tracing mode changes here.
-    pub(crate) fn start(streams: &[(&'static str, Stream)], whole_graphs: bool) -> Option<Self> {
+    /// graph's launch as one record; `None` when the process is not subscribed. When
+    /// [`record_whole_graphs`] held that record already, no executable's tracing mode changes
+    /// here.
+    pub(crate) fn start(streams: &[(&'static str, Stream)]) -> Option<Self> {
         if !platform::cupti::subscriber::subscribed() {
             return None;
         }
@@ -77,15 +77,15 @@ impl Counters {
                 tracing::warn!("the blocking driver calls are not counted: {error}");
             })
             .ok()?;
-        let activity = StreamActivity::start(
-            streams.iter().map(|(name, stream)| (*name, stream)),
-            whole_graphs,
-        )
-        .inspect_err(|error| {
-            tracing::warn!("the device time of the process's streams is not recorded: {error}");
-        })
-        .ok();
-        if activity.is_some() && whole_graphs {
+        let activity =
+            StreamActivity::start(streams.iter().map(|(name, stream)| (*name, stream)), true)
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        "the device time of the process's streams is not recorded: {error}"
+                    );
+                })
+                .ok();
+        if activity.is_some() {
             super::trace_whole_graphs();
         }
         Some(Self {
