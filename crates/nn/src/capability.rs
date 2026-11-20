@@ -956,17 +956,21 @@ pub trait Denoiser {
         )))
     }
 
-    /// Draws `piece`'s anchoring noise into `out`, the piece's [`MediaInput::noise`] buffer, at
-    /// its place in the request's stream.
-    ///
-    /// The conditions' draws lead the stream [`Self::draw_noise`] continues, so one seed names
-    /// both.
+    /// Draws `piece`'s anchoring noise into `out`, the piece's [`MediaInput::noise`] buffer, for
+    /// `request`, a function of the seed and of the request alone: of the piece's place in the
+    /// request's stream, or of the request's latents the draw is shaped by.
     ///
     /// # Errors
     ///
     /// A denoiser that draws no condition noise.
-    fn draw_condition_noise(&self, seed: u64, piece: &ConditionPiece, out: &Tensor) -> Result<()> {
-        let _ = (seed, out);
+    fn draw_condition_noise(
+        &self,
+        seed: u64,
+        request: &VideoRequest,
+        piece: &ConditionPiece,
+        out: &Tensor,
+    ) -> Result<()> {
+        let _ = (seed, request, out);
         Err(Error::Unsupported(format!(
             "a denoiser that draws no condition noise, asked for condition {}",
             piece.condition

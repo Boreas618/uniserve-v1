@@ -543,6 +543,25 @@ impl Checkpoint {
         self.source.directory()
     }
 
+    /// The directory of the pipeline component `name`, wherever its source put it: a stage's,
+    /// or that of a component that holds no weights; `None` for a name the pipeline composes no
+    /// component of.
+    pub fn component(&self, name: &str) -> Option<&Path> {
+        self.stages
+            .get(name)
+            .map(Checkpoint::root)
+            .or_else(|| self.directories.get(name).map(Source::directory))
+    }
+
+    /// The names of the pipeline's components, those that hold weights and those that hold
+    /// none.
+    pub fn components(&self) -> impl Iterator<Item = &str> {
+        self.stages
+            .keys()
+            .chain(self.directories.keys())
+            .map(String::as_str)
+    }
+
     /// Whether this checkpoint is a pipeline of components rather than one model's shards.
     pub fn is_pipeline(&self) -> bool {
         !self.stages.is_empty()

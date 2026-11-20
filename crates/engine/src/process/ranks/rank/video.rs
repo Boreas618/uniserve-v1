@@ -31,6 +31,7 @@
 //! regions from them (`crate::process::ranks::layout`).
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::batch::Capacity;
@@ -348,9 +349,10 @@ impl ModelRunner {
                     &placement,
                 )?;
 
+                let adapter = self.engine_config().model.lora_path.as_ref();
                 return Ok(crate::package::video::load(
                     &module,
-                    (&architecture, &opened),
+                    (&architecture, &opened, adapter.map(PathBuf::from)),
                     &loader,
                     rules,
                     (placement.capacity, placement.denoiser, placement.tensor),

@@ -30,16 +30,24 @@ fn made(launch: impl FnOnce(&mut Tensor) -> Result<()>) -> Result<Tensor> {
     Ok(out)
 }
 
-/// The audio VAE's configuration, `audio_vae/config.json`: what the decoder reads of it.
+/// The audio VAE's configuration, `audio_vae/config.json`: what its encoder and its decoder
+/// read of it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AudioVaeConfig {
-    latent_channels: u32,
+    /// The DAC encoder's first width, doubled by each of its stages of stride `encoder_rates`.
+    pub(crate) encoder_dim: u32,
+    pub(crate) encoder_rates: Vec<u32>,
+    /// The features the encoder writes per latent frame, and the heads its projection attends
+    /// them in.
+    pub(crate) latent_dim: u32,
+    pub(crate) num_attention_heads: u32,
+    pub(crate) latent_channels: u32,
     rates: Vec<u32>,
     kernels: Vec<u32>,
     resblock_kernels: Vec<u32>,
     resblock_dilations: Vec<Vec<u32>>,
-    latents_mean: Vec<f32>,
-    latents_std: Vec<f32>,
+    pub(crate) latents_mean: Vec<f32>,
+    pub(crate) latents_std: Vec<f32>,
 }
 
 impl AudioVaeConfig {
@@ -77,6 +85,10 @@ impl AudioVaeConfig {
         };
 
         Ok(Self {
+            encoder_dim: field("encoder_dim")?.as_u64().unwrap_or(0) as u32,
+            encoder_rates: counts(field("encoder_rates")?),
+            latent_dim: field("latent_dim")?.as_u64().unwrap_or(0) as u32,
+            num_attention_heads: field("num_attention_heads")?.as_u64().unwrap_or(0) as u32,
             latent_channels: field("latent_channels")?.as_u64().unwrap_or(0) as u32,
             rates: counts(field("decoder_rates")?),
             kernels: counts(field("decoder_kernel_sizes")?),
@@ -92,7 +104,7 @@ impl AudioVaeConfig {
 }
 
 /// A one-dimensional convolution and its config.
-struct Convolution {
+pub(crate) struct Convolution {
     weight: Tensor,
     bias: Option<Tensor>,
     stride: usize,
@@ -103,7 +115,8 @@ struct Convolution {
 }
 
 impl Convolution {
-    fn new(
+    /// The convolution at `weights` without a bias, at `(stride, padding, dilation)`.
+    pub(crate) fn new(
         weights: &Weights<'_>,
         (stride, padding, dilation): (usize, usize, usize),
     ) -> Result<Self> {
@@ -117,14 +130,21 @@ impl Convolution {
         })
     }
 
-    fn biased(weights: &Weights<'_>, config: (usize, usize, usize)) -> Result<Self> {
+    /// The convolution at `weights` with its bias.
+    pub(crate) fn biased(weights: &Weights<'_>, config: (usize, usize, usize)) -> Result<Self> {
         Ok(Self {
             bias: Some(weights.at("bias").tensor(Parallel::None)?),
             ..Self::new(weights, config)?
         })
     }
 
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+    /// The convolution's weight, `[out, in, taps]`.
+    pub(crate) fn weight(&self) -> &Tensor {
+        &self.weight
+    }
+
+    /// The convolution of `x`, `[batch, channels, length]`.
+    pub(crate) fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let unbound = Tensor::unbound();
         let bias = self.bias.as_ref().unwrap_or(&unbound);
 

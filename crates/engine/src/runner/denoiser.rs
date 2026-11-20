@@ -621,7 +621,8 @@ impl DenoiserRunner {
                 Some(draw) => {
                     let dims = [draw.channels, draw.frames, draw.height, draw.width];
                     let out = ops::empty(&dims.map(|d| d as usize)[..], self.config.sample)?;
-                    self.model.draw_condition_noise(seed, piece, &out)?;
+                    self.model
+                        .draw_condition_noise(seed, request, piece, &out)?;
                     Some(out)
                 }
                 None => None,

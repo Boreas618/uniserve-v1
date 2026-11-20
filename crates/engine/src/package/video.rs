@@ -15,6 +15,7 @@
 //! (`conditioning`) and the latents (`video`, `audio`).
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use nn::family::{
@@ -32,7 +33,7 @@ use uniserve::mesh::{Axis, DeviceMesh, Split};
 use uniserve::model::Outputs;
 use uniserve::request::{Request, RequestId};
 
-use super::host::{Record, TensorHost};
+use super::host::{Files, Record, TensorHost};
 use super::{FORWARD, MODEL, OPEN, WHOLE, refused};
 
 /// The contexts a video model declares, in the order its functions are lent them.
@@ -71,7 +72,8 @@ const ENCODER_AXES: &[Axis] = &[Axis::Tensor];
 const DECODER_AXES: &[Axis] = &[];
 
 /// The model a deployment's module registers for `architecture`, opened on this rank over
-/// `loader`'s weights, as the rank's video pipeline.
+/// `loader`'s weights of `checkpoint`, with the directory of the `adapter` fused into it, as the
+/// rank's video pipeline.
 ///
 /// `rules` is the family's pipeline loaded over extents alone: what it states of requests and
 /// of their media is the pipeline's; `capacity` is the deployment's, which a request's record
@@ -84,7 +86,7 @@ const DECODER_AXES: &[Axis] = &[];
 /// A module that registers no model for the architecture, or an `open` that fails.
 pub(crate) fn load(
     module: &Module,
-    (architecture, checkpoint): (&str, &nn::Checkpoint),
+    (architecture, checkpoint, adapter): (&str, &nn::Checkpoint, Option<PathBuf>),
     loader: &WeightLoader<'_>,
     rules: Arc<dyn VideoModel>,
     (capacity, split, text): (LayoutCapacity, DenoiserSplit, nn::Split),
@@ -116,12 +118,14 @@ pub(crate) fn load(
         },
     );
 
-    let mut instance = Instance::new(
-        module,
-        TensorHost::new(checkpoint.root().to_path_buf()).components(components),
-        Budget::MODEL,
-    )
-    .map_err(refused)?;
+    // The checkpoint the model opens presents the one network the rank denoises with, and the
+    // student contract of an adapter fused into it.
+    let denoised = rules.denoiser_stage();
+    let files = Files::of(checkpoint)
+        .with_adapter(adapter)
+        .without(NETWORKS.into_iter().filter(|network| *network != denoised));
+    let host = TensorHost::new(files).components(components);
+    let mut instance = Instance::new(module, host, Budget::MODEL).map_err(refused)?;
 
     // SAFETY: the loader outlives the `open` below, after which the lending ends.
     unsafe { instance.host_mut().lend_loader(loader) };
@@ -780,27 +784,34 @@ impl nn::Denoiser for PackageDenoiser {
         )
     }
 
+    /// The model draws a piece's anchor from the request's seed and its latents' extents, which
+    /// its record states with the condition the piece is of.
     fn draw_condition_noise(
         &self,
         seed: u64,
+        request: &VideoRequest,
         piece: &ConditionPiece,
         out: &Tensor,
     ) -> nn::Result<()> {
+        let layout = self.rules.layout(request)?;
+        let mut record = self.record(request, &layout, (0, 0));
+        record.extra.extend([
+            ("seed".to_owned(), seed.to_string()),
+            ("condition".to_owned(), piece.condition.to_string()),
+        ]);
+
         self.call(
             "condition_noise",
             (
                 [(None, None), (None, None), (None, Some(out)), (None, None)],
-                Some(record(&[
-                    ("seed", seed.to_string()),
-                    ("offset", piece.draw_offset.to_string()),
-                ])),
+                Some(record),
             ),
         )
     }
 
     /// The refined prompt rows, then each condition's rows after the prompt's capacity in the
-    /// order of the pieces, a visual condition's encoded from its pixels and anchored at its
-    /// draw.
+    /// order of the pieces: a soundtrack's encoded from its samples, then a visual condition's
+    /// encoded from its pixels and anchored at its draw.
     fn prepare_conditioning(&self, request: &VideoRequest, cond: &Conditioning) -> nn::Result<()> {
         let layout = self.rules.layout(request)?;
         let facts = self.record(request, &layout, (0, 0));
@@ -820,11 +831,27 @@ impl nn::Denoiser for PackageDenoiser {
 
         let mut start = layout.text_rows;
         for piece in &cond.media {
+            // A piece's soundtrack rows lead its visual rows.
             if piece.audio_rows > 0 {
-                return Err(refused(format!(
-                    "{} encodes no condition's soundtrack",
-                    self.model.architecture
-                )));
+                let Some(track) = &piece.audio else {
+                    return Err(refused(format!(
+                        "condition {:?} states {} audio rows without its samples",
+                        piece.role, piece.audio_rows
+                    )));
+                };
+                self.call(
+                    "condition_audio",
+                    (
+                        [
+                            (None, None),
+                            (None, Some(&cond.text)),
+                            (None, None),
+                            (Some(track), None),
+                        ],
+                        Some(record(&[("start", start.to_string())])),
+                    ),
+                )?;
+                start += piece.audio_rows;
             }
             if piece.rows == 0 {
                 continue;

@@ -60,7 +60,7 @@ pub(crate) const VISUAL_CONDITION_TIME: f32 = 0.999;
 const AUDIO_CONDITION_TIME: f32 = 1.0;
 
 /// A tensor the operator `launch` binds.
-fn made(launch: impl FnOnce(&mut Tensor) -> Result<()>) -> Result<Tensor> {
+pub(crate) fn made(launch: impl FnOnce(&mut Tensor) -> Result<()>) -> Result<Tensor> {
     let mut out = Tensor::unbound();
     launch(&mut out)?;
     Ok(out)
@@ -610,6 +610,131 @@ impl Block {
     }
 }
 
+/// One modality's output head: the FP32 projection of the final norm's rows into its velocity
+/// rows.
+///
+/// A parallel-decoding student stacks one head per fine interval of its grid and predicts a
+/// block's velocity with the block's weighted sum of its heads, weights and sum in FP32
+/// (`vllm-omni:models/minimax_h3/pdd.py:41-70`). The sums are tables of the schedule, reserved
+/// when the model opens and written once the weights are read ([`OutputHead::fill`]); a forward
+/// gathers its step's row of them.
+enum OutputHead {
+    /// One head, `[out, hidden]` with its bias.
+    Single(Linear),
+    /// A student's stacked heads, fused per block.
+    Fused {
+        /// `[heads · out, hidden]` and `[heads · out]`, FP32.
+        stacked: (Tensor, Tensor),
+        /// `[blocks, heads]` FP32: each block's normalized integration weights.
+        weights: Tensor,
+        /// Each block's fused head, `[blocks, out · hidden]` and `[blocks, out]` FP32, written
+        /// in place by [`OutputHead::fill`].
+        fused: std::cell::RefCell<(Tensor, Tensor)>,
+        out: usize,
+        hidden: usize,
+    },
+}
+
+impl OutputHead {
+    /// The head at `weights` (`proj_out`, `audio_proj_out`), `out` wide over `hidden` features,
+    /// with a student's fusion weights `fusion` (`[blocks, heads]` row-major) over its stacked
+    /// heads, `None` for one head.
+    fn new(
+        weights: Weights<'_>,
+        (out, hidden): (usize, usize),
+        fusion: Option<Vec<f32>>,
+    ) -> Result<Self> {
+        let Some(fusion) = fusion else {
+            return Ok(Self::Single(
+                Linear::biased(weights, Parallel::None)?.to_dtype(DType::F32)?,
+            ));
+        };
+
+        let weight = weights
+            .at("weight")
+            .tensor(Parallel::None)?
+            .to_dtype(DType::F32)?;
+        let bias = weights
+            .at("bias")
+            .tensor(Parallel::None)?
+            .to_dtype(DType::F32)?;
+        let heads = weight.len() / out;
+        if heads == 0 || fusion.is_empty() || !fusion.len().is_multiple_of(heads) {
+            return Err(Error::new(format!(
+                "{} fusion weights for {heads} stacked heads of {out} rows",
+                fusion.len()
+            )));
+        }
+        let blocks = fusion.len() / heads;
+
+        Ok(Self::Fused {
+            weights: Tensor::host(&fusion, &[blocks, heads])?.to_device(&weight)?,
+            fused: std::cell::RefCell::new((
+                weight.zeros_on(&[blocks, out * hidden], DType::F32)?,
+                weight.zeros_on(&[blocks, out], DType::F32)?,
+            )),
+            stacked: (weight, bias),
+            out,
+            hidden,
+        })
+    }
+
+    /// Fuses a student's stacked heads into its per-block tables, `fused[b] = Σ_n weights[b,
+    /// n] · head[n]` in FP32; one head has nothing to fuse.
+    fn fill(&self) -> Result<()> {
+        let Self::Fused {
+            stacked: (weight, bias),
+            weights,
+            fused,
+            out,
+            hidden,
+        } = self
+        else {
+            return Ok(());
+        };
+        let heads = weight.len() / out;
+        let mut fused = fused.borrow_mut();
+
+        let table = weights.matmul(&weight.reshape(&[heads, out * hidden])?)?;
+        fused.0.slice_set(&table, 0, 0)?;
+        let table = weights.matmul(&bias.reshape(&[heads, *out])?)?;
+        fused.1.slice_set(&table, 0, 0)?;
+        Ok(())
+    }
+
+    /// The velocity rows of `normalized`, `[rows, hidden]` FP32, at evaluation `step`:
+    /// `[rows, out]` FP32.
+    fn forward(&self, normalized: &Tensor, step: usize) -> Result<Tensor> {
+        let (fused, out, hidden) = match self {
+            Self::Single(head) => return head.forward(normalized),
+            Self::Fused {
+                fused, out, hidden, ..
+            } => (fused.borrow(), *out, *hidden),
+        };
+        let (weight, bias) = &*fused;
+        let blocks = weight.len();
+        if step >= blocks {
+            return Err(Error::new(format!(
+                "evaluation {step} is past the {blocks} fused heads of the student"
+            )));
+        }
+
+        // The step is a host value of the forward: its index is moved to the device and the
+        // block's row gathered there.
+        let index = Tensor::host(&[step as u32], &[1])?.to_device(weight)?;
+        let weight = weight.take(&index, 0)?.reshape(&[out, hidden])?;
+        let bias = bias.take(&index, 0)?.reshape(&[out])?;
+        made(|out| {
+            call::<uniserve::ops::Linear>(uniserve::ops::LinearArgs {
+                x: normalized,
+                weight: &weight,
+                bias: &bias,
+                out,
+            })
+        })
+    }
+}
+
 /// The network's stack with its input and output projections.
 pub(crate) struct Transformer {
     proj_in: Linear,
@@ -624,8 +749,8 @@ pub(crate) struct Transformer {
     /// block's rows interval by interval ([`Block::forward_exchanged`]).
     overlapped: bool,
     norm_out: AdaLnOut,
-    proj_out: Linear,
-    audio_proj_out: Linear,
+    proj_out: OutputHead,
+    audio_proj_out: OutputHead,
     hidden: usize,
 }
 
@@ -663,6 +788,13 @@ impl Transformer {
         let projection = |name: &str| -> Result<Linear> {
             Linear::biased(weights.at(name), Parallel::None)?.to_dtype(DType::F32)
         };
+        // A parallel-decoding student's heads fuse under each modality's shift.
+        let head = |name: &str, out: usize, shift: f32| -> Result<OutputHead> {
+            let fusion = (transformer.output_heads > 1)
+                .then(|| config.schedule.head_weights(shift))
+                .transpose()?;
+            OutputHead::new(weights.at(name), (out, hidden), fusion)
+        };
         let blocks = stage
             .clone()
             .map(|index| {
@@ -696,10 +828,24 @@ impl Transformer {
                 hidden,
                 transformer.norm_eps,
             )?,
-            proj_out: projection("proj_out")?,
-            audio_proj_out: projection("audio_proj_out")?,
+            proj_out: head(
+                "proj_out",
+                transformer.patch_width() as usize,
+                config.schedule.shifts.0,
+            )?,
+            audio_proj_out: head(
+                "audio_proj_out",
+                transformer.audio_channels as usize,
+                config.schedule.shifts.1,
+            )?,
             hidden,
         })
+    }
+
+    /// Fills the tables the network computes from its weights: a student's fused heads.
+    pub(crate) fn fill(&self) -> Result<()> {
+        self.proj_out.fill()?;
+        self.audio_proj_out.fill()
     }
 
     /// The rotary factor tables of `positions`, `[3, rows]` coordinates.
@@ -877,13 +1023,14 @@ impl Transformer {
         Ok(hidden)
     }
 
-    /// The velocity rows of both modalities, FP32: the stack's output normalized by the output
-    /// modulation at each row's timestep group `groups`, and projected by each head.
+    /// The velocity rows of both modalities at evaluation `step`, FP32: the stack's output
+    /// normalized by the output modulation at each row's timestep group `groups`, and projected
+    /// by each head.
     pub(crate) fn velocities(
         &self,
         modulation: &Modulation,
         entries: &Tensor,
-        hidden: &Tensor,
+        (hidden, step): (&Tensor, usize),
         groups: &Tensor,
     ) -> Result<(Tensor, Tensor)> {
         let table = modulation.output()?.take(entries, 0)?;
@@ -893,8 +1040,8 @@ impl Transformer {
             .to_dtype(DType::F32)?;
 
         Ok((
-            self.proj_out.forward(&normalized)?,
-            self.audio_proj_out.forward(&normalized)?,
+            self.proj_out.forward(&normalized, step)?,
+            self.audio_proj_out.forward(&normalized, step)?,
         ))
     }
 }

@@ -67,14 +67,16 @@ operator! {
 }
 
 operator! {
-    /// Fills `out` with standard normal draws of the counter-based stream of `seed`, element `i`
-    /// the draw at `offset + i`: a draw is a function of the seed and its place alone.
-    PhiloxNormal, PhiloxNormalArgs = "philox_normal" {
-        out: write,
-        /// The seed's low and high 32 bits.
-        seed_low: integer,
-        seed_high: integer,
-        offset: integer,
+    /// Attention of one sequence, `[rows, heads, head_dim]` each: every query over every key,
+    /// or with `causal` over the keys up to its own row.
+    DenseAttention, DenseAttentionArgs = "dense_attention" {
+        query: read,
+        key: read,
+        value: read,
+        scale: float,
+        /// `1` masks each query's later keys.
+        causal: integer,
+        out: output,
     }
 }
 
@@ -415,6 +417,23 @@ operator! {
         padding: integer,
         dilation: integer,
         groups: integer,
+        out: output,
+    }
+}
+
+operator! {
+    /// DAC's Snake activation of `x`, `[rows, channels, width]`: `x + sin²(alpha · x) / (alpha +
+    /// 1e-9)` with `alpha` the channel's frequency, `[channels]`.
+    Snake, SnakeArgs = "snake" { x: read, alpha: read, out: output }
+}
+
+operator! {
+    /// The adaptive average pool of `x`, `[batch, rows, width]`, to one row of `columns`
+    /// columns per batch entry: each output column the mean of every row over its window of
+    /// `width / columns` input columns, `[batch, 1, columns]`.
+    AdaptiveAvgPool, AdaptiveAvgPoolArgs = "adaptive_avg_pool" {
+        x: read,
+        columns: integer,
         out: output,
     }
 }

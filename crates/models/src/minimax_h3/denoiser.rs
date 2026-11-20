@@ -566,9 +566,11 @@ impl nn::Denoiser for Denoiser {
         Ok(pieces)
     }
 
+    /// The piece's draw at its place in the request's stream, which the conditions' draws lead.
     fn draw_condition_noise(
         &self,
         seed: u64,
+        _request: &VideoRequest,
         piece: &ConditionPiece,
         out: &Tensor,
     ) -> nn::Result<()> {

@@ -322,20 +322,21 @@ fn main() {
 }
 ```
 
-The model reads its checkpoint itself: the network's `transformer/config.json`, the schedulers' shifts, and a FastH3 export's `fastvideo_inference.json` (its DMD ladder and its attention, dense or video sparse); the base release runs its 50-point grid. A request keeps four contexts: the prompt's features and the conditioning the network reads, appended and keyed by content, and the video and audio latents, which every denoising step overwrites. Its `next` names the functions a request computes in turn and their calls: `encode`, `condition` (the latent preparation), the schedule's `denoise` steps, `decode_audio` and one `decode_video` per media unit; the scheduler plans the request's calls from these answers. Its `forward` computes the function each call of the pipeline names:
+The model reads its checkpoint itself: the network's `transformer/config.json`, the schedulers' shifts, and a FastH3 student's `fastvideo_inference.json` (a DMD ladder or a parallel-decoding block grid, and its attention, dense or video sparse); the base release runs its 50-point grid. The checkpoint a rank opens presents the network it denoises with (`transformer`, or `transformer_ref` for `ref2va`), an export's components from the base release it continues, and an adapter's contract from the adapter's directory, whose edits are fused into the network's weights as they are read ([FastH3 adapters](#fasth3-adapters)). A request keeps four contexts: the prompt's features and the conditioning the network reads, appended and keyed by content, and the video and audio latents, which every denoising step overwrites. Its `next` names the functions a request computes in turn and their calls: `encode`, `condition` (the latent preparation), the schedule's `denoise` steps, `decode_audio` and one `decode_video` per media unit; the scheduler plans the request's calls from these answers. Its `forward` computes the function each call of the pipeline names:
 
 | Function | Computes |
 | --- | --- |
-| `encode` | The prompt's features: Qwen3-VL's first 50 language layers over its tokens, a keyframe's merged patches from the vision tower in place of its placeholders and its DeepStack features added |
-| `initialize` | Every schedule level's modulation, once the weights are read |
-| `noise`, `condition_noise` | The request's seeded draws: each keyframe's anchoring draw, then the video and the audio latents |
-| `condition`, `condition_media` | The refined prompt rows, and each keyframe's rows: its pixels encoded by the video VAE's encoder, anchored at its draw and projected |
+| `encode` | The prompt's features: Qwen3-VL's first 50 language layers over its tokens, each image's and video's merged patches from the vision tower in place of its placeholders and its DeepStack features added |
+| `initialize` | Every schedule level's modulation, and a parallel-decoding student's stacked output heads fused per block, once the weights are read |
+| `noise`, `start` | The request's initial latents, drawn as the reference draws them for the seed (`torch.randn` on a CPU generator seeded with it, one for each modality), and a parallel-decoding student's draw scaled to its first node's level |
+| `condition_noise` | A visual condition's anchoring draw as the reference draws it: a generator of its own seeded with the request's seed, its normals over the generated video's latent frames and one frame for each visual condition, the condition's leading frames kept |
+| `condition`, `condition_media`, `condition_audio` | The refined prompt rows; a keyframe's, an image's or a video's rows: its pixels encoded by the video VAE's encoder, anchored at its draw and projected; a soundtrack's rows: its samples encoded by the audio VAE's encoder (the DAC encoder and the attention projection to the mean of its posterior) and projected |
 | `denoise` | One evaluation of the diffusion transformer over the request's packed rows and the Euler step of both latents |
 | `gather_video`, `decode_video` | A clip's latent block and its frames from the video VAE's ViT decoder, in 256-pixel tiles |
 | `decode_audio` | The track's waveform from the BigVGAN vocoder |
 | `splice` | A decoded clip's runs on the timeline, its first frames faded against its predecessor |
 
-A deployment of the package serves text-to-video (`t2va`) and keyframe (`fl2va`) requests with the pipeline placed whole on each of its ranks, and its responses are the engine's own family's, byte for byte, for the 8-step and the 4-step FastH3 checkpoints; a deployment that splits the network (Ulysses, an all-gather degree, a tensor or layer split) or its text encoder over ranks is refused when the rank loads, and so are a request's reference conditions (`ref2va`, a condition's soundtrack) and a packed NVFP4 checkpoint's weights.
+A deployment of the package serves the requests and checkpoints of the table above: text-to-video (`t2va`), keyframe (`fl2va`) and reference (`ref2va`) requests, on the base release's `transformer` and `transformer_ref`, the FastH3 DMD students, the OmniRef exports (their 128-row tiles of 4 latent frames by 4 by 8 tokens, their parallel-decoding block grid) and an adapter fused over the base release, in their dense representation; a deployment's `quantization` and a packed NVFP4 checkpoint's weights are refused. A deployment that splits the network (Ulysses, an all-gather degree, a tensor or layer split) or its text encoder over ranks is refused when the rank loads.
 
 ## Precision
 
