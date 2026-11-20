@@ -32,7 +32,7 @@ const NUM_TRAIN_TIMESTEPS: f64 = 1000.0;
 const UNIFORM_GRID_POINTS: usize = 50;
 
 /// A student's contract, beside its network.
-const CONTRACT: &str = "fastvideo_inference.json";
+pub(crate) const CONTRACT: &str = "fastvideo_inference.json";
 
 /// The tile shapes `[frames, rows, columns]` of the sparse attention's tile sizes.
 const TILE_SHAPES: [(u32, [u32; 3]); 2] = [(64, [4, 4, 4]), (128, [4, 4, 8])];
@@ -479,7 +479,7 @@ impl DenoiserConfig {
 
 /// The network a student's contract distils: a `t2av` student's `transformer` (`task`), or a
 /// `ref2va` student's `transformer_component` (`model_type`), which its task names.
-fn student_network(contract: &Value) -> Result<&'static str> {
+pub(crate) fn student_network(contract: &Value) -> Result<&'static str> {
     let text = |name: &str| contract.get(name).and_then(Value::as_str);
 
     match (text("task"), text("model_type")) {

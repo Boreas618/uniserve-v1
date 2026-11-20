@@ -34,6 +34,7 @@ mod config;
 mod encoder;
 mod network;
 mod packing;
+mod rules;
 mod splice;
 mod text;
 mod vae;
@@ -55,9 +56,11 @@ use crate::vae::{VideoDecoder, VideoVaeConfig};
 /// The pipeline class a checkpoint's `model_index.json` names.
 pub const ARCHITECTURE: &str = "MiniMaxH3ModularPipeline";
 
-/// Registers the model for checkpoints of [`ARCHITECTURE`].
+pub use crate::rules::MinimaxH3Pipeline;
+
+/// Registers the model and its pipeline's rules for checkpoints of [`ARCHITECTURE`].
 pub fn register() {
-    register::model::<MinimaxH3>(ARCHITECTURE);
+    register::video::<MinimaxH3, MinimaxH3Pipeline>(ARCHITECTURE);
 }
 
 /// The longest video, in seconds, and the largest resolution, in latent cells: the bound of a
