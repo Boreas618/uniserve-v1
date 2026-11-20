@@ -1,7 +1,5 @@
 """The hybrid Qwen3.6 model served by a module and by the built-in package.
 
-``specs/design.md`` §6.2 and §14.2, stage 3.
-
 Qwen3.6-35B-A3B serves as the model package ``packages/qwen36``: the
 deployment is a crate that depends on the interface crate and on the
 package, and whose ``main`` registers it, so the engines build its module

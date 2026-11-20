@@ -1375,7 +1375,7 @@ def test_a_request_that_ends_at_once_leaves_its_blocks_in_the_host_tier(
     A request of one output token ends with the step that fills its blocks,
     and nothing else runs, so the copies its stores need have no later batch
     to go with: the scheduler sends its executor an empty batch, which runs
-    them on the device's copy stream (``specs/buffer-pool.md`` §10).
+    them on the device's copy stream.
     """
     name = "qwen3-live-copies-alone"
     prompt = " ".join(f"entry {index} of the table" for index in range(800))
@@ -1406,8 +1406,7 @@ def test_host_hits_beyond_the_device_cache_all_finish(
     request keeps its units until it ends. Admitted together, requests whose
     tails run past their first chunk would hold every unit with none left for
     those tails, so admission keeps available the units the running requests
-    still need to reach their next call and low watermark
-    (``specs/scheduler-design.md`` §4.4).
+    still need to reach their next call and low watermark.
     """  # noqa: D205
     name = "qwen3-live-host-hits"
     prompts = [
@@ -1506,7 +1505,7 @@ def test_requests_that_outgrow_the_cache_in_decode_all_finish(
     admitted last gives its units back and continues from the tokens it
     generated, so every count ends whole and none starves. A count alone that
     fills the whole cache ends at the length the cache holds, with the finish
-    reason ``cache_capacity`` (``specs/scheduler-design.md`` §3.6).
+    reason ``cache_capacity``.
     """
     name = "qwen3-live-decode-growth"
     options = merged(

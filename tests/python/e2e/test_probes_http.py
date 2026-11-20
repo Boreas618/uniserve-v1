@@ -1,7 +1,5 @@
 """Probes: any function a probe point, a probe a package attached by an update.
 
-The cases of ``specs/design.md`` §14.2 stage 6 (§9).
-
 Qwen3-32B, a dense Qwen3, serves on one GPU as a deployment crate whose one
 dependency is the model package ``packages/qwen3``, under a closed loop of
 greedy requests. One run shows the probes' whole life:

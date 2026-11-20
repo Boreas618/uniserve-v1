@@ -1,8 +1,5 @@
 """A module root populated by ``uniserve serve``, reused read-only by a next.
 
-The case of ``specs/design.md`` §7 (sharing, hosts without a toolchain) and
-§14.2 stage 2.
-
 A first ``uniserve serve`` starts the dense Qwen3 deployment on the case's GPU
 with ``compile_config.read_only_roots`` empty and
 ``compile_config.writable_root`` set to ``shipped``, then shuts down cleanly

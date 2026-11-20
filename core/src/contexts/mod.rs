@@ -1,4 +1,4 @@
-//! Context layer state machine (`specs/core.md` §2.2, §6.2, §8 C3; `specs/design.md` §6.2–§6.4).
+//! Context layer state machine.
 //!
 //! Verified in place with Verus (zero `assume`, `admit`, `external_body`, or `unsafe`) and
 //! aligned 1:1 with `tools/verification/context-layer/model/Contexts.tla` and

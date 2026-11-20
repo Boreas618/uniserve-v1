@@ -3,8 +3,7 @@
 Qwen3 responds to a long prompt twice, the engine process is replaced, and
 the prompt is asked once more. Every full block the first response fills is
 committed under its key, and the scheduler's write policy stores it to the
-host tier (``specs/buffer-pool.md`` §13, ``specs/scheduler-design.md``
-§4.4): a host block of the deployment's buffer pool, which the daemon serves
+host tier: a host block of the deployment's buffer pool, which the daemon serves
 on a thread of its own, so it outlives the engine process. The second
 response pins the blocks on the device, and the prompt tokens it states as
 cached are the prompt's reuse limit (:mod:`uniserve_testing.caching`). The
@@ -18,8 +17,8 @@ tokens.
 - An engine that stops at an epoch change, the prompt responded with one
   token, ends with the step that fills its blocks, and no batch follows it:
   the copies its stores need are sent to the executor in a batch of their
-  own (``specs/buffer-pool.md`` §10), and the copies still in flight when it
-  drains are given their grace time (§20). The next epoch's engine, whose
+  own, and the copies still in flight when it drains are given their grace time.
+  The next epoch's engine, whose
   device regions hold no block, loads them all the same: it reuses as many
   tokens as the same prompt asked again on it, once its own response put
   every block on the device.

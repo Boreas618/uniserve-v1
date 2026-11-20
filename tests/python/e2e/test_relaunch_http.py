@@ -4,7 +4,7 @@ Qwen3 streams a long greedy count to a client. While it streams, the engine
 process that serves it is killed: the process holds the scheduler and every
 rank of the deployment's groups on this host, one executor thread per
 device. The buffer pool sees the process exit and detaches its owners; what
-the request committed stays cached (``specs/buffer-pool.md`` §12.4, §14). The
+the request committed stays cached. The
 leader's daemon starts a new engine process, which finds its weights retained
 at the Storage Server, and submits the request again with the tokens it
 generated once the new engine serves; the request continues the count where

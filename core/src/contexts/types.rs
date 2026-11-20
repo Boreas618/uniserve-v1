@@ -12,7 +12,7 @@ verus! {
 /// Token identifier in a request's token sequence.
 pub type Token = u32;
 
-/// How a declared context evolves across steps (`specs/design.md` §6.2).
+/// How a declared context evolves across steps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     /// Positions are appended at the tail and never overwritten once written.

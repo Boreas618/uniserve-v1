@@ -1,7 +1,5 @@
 """Qwen3.8 Flash Next served by a module and by the built-in package.
 
-``specs/design.md`` §14.2, stage 3.
-
 The NVFP4 export of Qwen3.8 Flash Next (``Qwen4ExpForConditionalGeneration``:
 gated delta networks and indexed attention, routed experts over four
 hyper-connected residual streams, and a PLE layer whose n-gram embedding

@@ -1,7 +1,5 @@
 """A kernel package replaced under load, compared function by function.
 
-The cases of ``specs/design.md`` §14.2 stage 2 (§5.4, §7).
-
 Qwen3-32B, a dense Qwen3, serves on one GPU as a deployment crate of the model
 package ``packages/qwen3``. While a closed loop of requests runs, the crate's
 `main` changes and the command runs again: every path the new module

@@ -1,7 +1,5 @@
 """A model package that traps is loaded again, and its requests go on.
 
-``specs/design.md`` §8.4 and §14.2, stage 3.
-
 Qwen3-32B, a dense Qwen3, serves on one GPU as the model package
 ``packages/qwen3``: the deployment is a crate that depends on the interface
 crate and on the package, and whose ``main`` registers it. While a closed

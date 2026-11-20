@@ -1,4 +1,4 @@
-"""The runner as a package (``specs/design.md`` §4.5, §14.2 stage 7).
+"""The runner as a package.
 
 How a step executes is the runner registered at the key ``runner``: the
 built-in package ``graph-runner`` captures every shape the base prepared and

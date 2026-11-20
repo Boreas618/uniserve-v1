@@ -7,7 +7,7 @@ Qwen3-MoE streams a long greedy count. While it streams, ``uniserve
 serve`` run again changes what only a new epoch executes: the target's engines
 start beside the serving ones on the same GPUs, open their sessions with the
 host's buffer pool, map the weights they share and park. The switch then lets
-both epochs step (``specs/updates.md`` §3.7): the target is promoted and
+both epochs step: the target is promoted and
 admits every new request, and the serving engines drain beside it, stepping
 their running requests until each ends or the drain's deadline
 (``update_config.drain_s``) ends it as migratable, its blocks committed under

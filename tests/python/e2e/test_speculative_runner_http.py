@@ -1,8 +1,5 @@
 """A speculating deployment's steps through its runner, and its step times.
 
-The step times are those a schedule reads (``specs/design.md`` §4.4, §4.5,
-§14.2 stages 4 and 7).
-
 Qwen3.6-35B-A3B with its multi-token-prediction drafter serves on one GPU as
 the built-in model package ``packages/qwen36-mtp``. Each step of a
 speculating deployment computes two functions, the step's own (a prefill, or
