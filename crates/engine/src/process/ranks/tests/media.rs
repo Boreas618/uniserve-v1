@@ -560,6 +560,49 @@ fn the_drafting_qwen36_deployment_divides_a_gb200_s_quota_at_a_fraction_of_0_85(
         .unwrap();
     eprintln!("qwen-mtp: request slots {slots}, cache units {units}");
     assert_eq!(slots, 128);
+
+    // At the default `mem_fraction_static` (0.70) with four drafts (`state_blocks(4) == 6`),
+    // all 128 slots' state blocks exceed the GB200's quota alone; `fewest_bytes` must clamp the
+    // slots to what fits `alone` just as `divide_unreserved` does, so a sole starting rank does
+    // not ask a nonexistent serving epoch for room past its own quota.
+    let mut tight = qwen36_mtp_launch();
+    tight.engine_config.mem_fraction_static = 0.70;
+    tight.engine_config.speculative.num_draft_tokens = 4;
+    let tight_ranks = loaded_of(&tight, models::qwen3::family::HYBRID_FAMILY);
+    let tight_rank = &tight_ranks[0];
+    let tight_text = tight_rank.text().unwrap();
+    let tight_model = tight_text.model.as_ref();
+    let tight_layout = std::sync::Arc::clone(service::lock(&tight_text.cache).layout());
+    let tight_limit = crate::memory::client::quota_limit(GB200_BYTES, 0.70);
+    let tight_unreserved = tight_limit - QWEN36_RETAINED_WEIGHTS - QWEN36_PROCESS;
+
+    let tight_fewest = tight_rank
+        .model_runner
+        .fewest_bytes(
+            tight_unreserved,
+            GB200_GRANULARITY,
+            tight_model,
+            &tight_layout,
+            &regions,
+        )
+        .unwrap();
+    assert!(
+        tight_fewest <= tight_unreserved,
+        "fewest {tight_fewest} exceeds alone quota {tight_unreserved}"
+    );
+    let (tight_slots, (tight_units, _)) = tight_rank
+        .model_runner
+        .divide_unreserved(
+            (tight_unreserved, tight_unreserved),
+            GB200_GRANULARITY,
+            &host,
+            tight_model,
+            &tight_layout,
+            &regions,
+        )
+        .unwrap();
+    assert!(tight_slots > 0 && tight_slots < 128, "slots={tight_slots}");
+    assert!(tight_units > 0, "units={tight_units}");
 }
 
 /// The head of `launch`'s epoch on `server`, its session open over the layout of `ranks`, and
