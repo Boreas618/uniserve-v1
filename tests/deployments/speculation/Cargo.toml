@@ -7,7 +7,7 @@ publish = false
 description = "A deployment whose schedule is the package `speculation`, which the end-to-end cases serve as `package`."
 
 [dependencies]
-speculation = { path = "../../../packages/speculation" }
+speculation = { path = "../../../packages/schedules/speculation" }
 uniserve.workspace = true
 
 [lints]

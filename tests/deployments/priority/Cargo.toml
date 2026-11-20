@@ -7,7 +7,7 @@ publish = false
 description = "A deployment whose schedule is the package `priority`, which the end-to-end cases serve as `package`."
 
 [dependencies]
-priority = { path = "../../../packages/priority" }
+priority = { path = "../../../packages/schedules/priority" }
 uniserve.workspace = true
 
 [lints]

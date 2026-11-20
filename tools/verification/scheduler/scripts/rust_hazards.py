@@ -7,7 +7,7 @@ Covers ALL 11 hazards listed in `tools/verification/scheduler/scripts/suite.sh`:
   - 3 Executor hazards: `LargestWord`, `LaunchReport`, `EndedStamp`
 
 Every hazard applies a surgical 1-guard mutation to a temporary copy of shipped
-`crates/core/src/scheduler.rs` (verified verbatim against shipped source; workspace
+`core/src/scheduler.rs` (verified verbatim against shipped source; workspace
 files are NEVER touched). Compiles ONLY `(collections, handles, fault, machine,
 scheduler)` via `rustc --edition=2024 -C panic=abort` against cached `vstd`/
 `verus_builtin`/`verus_builtin_macros` rlibs, reusing `tools/verification/rust_hazards.py`.
@@ -18,15 +18,15 @@ S1-S6 + X1-X4 Rust safety harness runs and MUST pass on unmutated baseline and F
 reporting `VIOLATED:<expected_prop>` on each mutated copy.
 
 For the 2 KV-view/host-tier hazards whose executable engine implementations live in
-`crates/engine/src/scheduler/kv/{mod.rs,cache.rs}` and whose S3/S5 laws are proved
-in-place as Verus lemmas in `crates/core/src/scheduler.rs` (`NoResync` ->
+`backends/engine/src/scheduler/kv/{mod.rs,cache.rs}` and whose S3/S5 laws are proved
+in-place as Verus lemmas in `core/src/scheduler.rs` (`NoResync` ->
 `lemma_kv_s3_preserved`, `StoreLoop` -> `lemma_kv_s5_no_immediate_reoffer`), this
 runner:
   1. Verifies the corresponding sibling engine guards exist verbatim in
-     `crates/engine/src/scheduler/kv/{mod.rs,cache.rs}` (as well as `ViewUnheld`
-     and `TrustView` engine guards in `crates/engine/src/scheduler/`).
+     `backends/engine/src/scheduler/kv/{mod.rs,cache.rs}` (as well as `ViewUnheld`
+     and `TrustView` engine guards in `backends/engine/src/scheduler/`).
   2. Verifies the unmutated baseline passes Verus on both lemmas (`0 errors`).
-  3. Applies the surgical 1-guard mutation to `crates/core/src/scheduler.rs`, verifies
+  3. Applies the surgical 1-guard mutation to `core/src/scheduler.rs`, verifies
      the mutated copy compiles under `rustc`, runs Verus `--verify-only-module scheduler
      --verify-function <lemma>`, and asserts verification FAILS reporting
      `VIOLATED:NoFullLoop` / `VIOLATED:NoStoreLoop`.
@@ -60,32 +60,32 @@ VERUS_BIN = Path(
     os.environ.get("VERUS", "/workspace/dev/tools/verus/verus-arm64-linux/verus")
 )
 
-# Sibling engine-level guards documented alongside `crates/core/src/scheduler.rs`.
+# Sibling engine-level guards documented alongside `core/src/scheduler.rs`.
 # Verified verbatim on baseline so drift in engine guards is caught immediately.
 ENGINE_SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
     (
         "ViewUnheld",
-        "crates/engine/src/scheduler/mod.rs",
+        "backends/engine/src/scheduler/mod.rs",
         "let callable = holds && room;",
     ),
     (
         "NoResync",
-        "crates/engine/src/scheduler/kv/mod.rs",
+        "backends/engine/src/scheduler/kv/mod.rs",
         "self.stale[region] = true;",
     ),
     (
         "NoResync_beyond",
-        "crates/engine/src/scheduler/kv/mod.rs",
+        "backends/engine/src/scheduler/kv/mod.rs",
         "let beyond = if self.stale[region] {",
     ),
     (
         "TrustView",
-        "crates/engine/src/scheduler/kv/tables.rs",
+        "backends/engine/src/scheduler/kv/tables.rs",
         "request.num_cached_tokens = hit;",
     ),
     (
         "StoreLoop",
-        "crates/engine/src/scheduler/kv/cache.rs",
+        "backends/engine/src/scheduler/kv/cache.rs",
         "stored == stores && word.is_none_or(|word| self.word(region, 0) <= word)",
     ),
 )
@@ -470,7 +470,7 @@ RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Batched",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/scheduler.rs",
+                    rel_path="core/src/scheduler.rs",
                     old="r.pending > 0 && r.group.is_none()",
                     new="r.group.is_none()",
                 ),
@@ -481,7 +481,7 @@ RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Batched",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/scheduler.rs",
+                    rel_path="core/src/scheduler.rs",
                     old="if next_idle > self.stall && stalled.is_none() {",
                     new="if false && next_idle > self.stall && stalled.is_none() {",
                 ),
@@ -492,7 +492,7 @@ RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Reads|Writes|NoDefect",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/scheduler.rs",
+                    rel_path="core/src/scheduler.rs",
                     old="if work.tokens > req_pending {",
                     new="if false && work.tokens > req_pending {",
                 ),
@@ -503,7 +503,7 @@ RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Reads|Writes|NoDefect",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/scheduler.rs",
+                    rel_path="core/src/scheduler.rs",
                     old="if g_idx >= self.running.len() || self.running[g_idx] || !seen_groups.insert(g_idx) {",
                     new="if g_idx >= self.running.len() || false || !seen_groups.insert(g_idx) {",
                 ),
@@ -514,7 +514,7 @@ RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Stamps",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/scheduler.rs",
+                    rel_path="core/src/scheduler.rs",
                     old="stamp: max_s,",
                     new="stamp: 0,",
                 ),
@@ -525,7 +525,7 @@ RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Reads",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/scheduler.rs",
+                    rel_path="core/src/scheduler.rs",
                     old="if self.requests[idx].1.group.is_none() {",
                     new="if false && self.requests[idx].1.group.is_none() {",
                 ),
@@ -536,7 +536,7 @@ RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Completed",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/scheduler.rs",
+                    rel_path="core/src/scheduler.rs",
                     old="if e < level {",
                     new="if e > level {",
                 ),
@@ -547,7 +547,7 @@ RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Completed",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/scheduler.rs",
+                    rel_path="core/src/scheduler.rs",
                     old="let done_val = self.ranks[r_idx].done;",
                     new="let done_val = self.ranks[r_idx].launched;",
                 ),
@@ -558,7 +558,7 @@ RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Stamped",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/scheduler.rs",
+                    rel_path="core/src/scheduler.rs",
                     old="let launched = rk.launched;",
                     new="let launched = rk.done;",
                 ),
@@ -572,7 +572,7 @@ RUNTIME_MODEL = shared_hazards.ModelSpec(
 class VerusLawHazard:
     """KV-view/host-tier hazard verified by Verus S3/S5 laws in `scheduler.rs`.
 
-    The executable engine guards live in `crates/engine/src/scheduler/kv/`.
+    The executable engine guards live in `backends/engine/src/scheduler/kv/`.
     """
 
     name: str
@@ -587,10 +587,10 @@ VERUS_LAW_HAZARDS: tuple[VerusLawHazard, ...] = (
         name="NoResync",
         expected_prop="NoFullLoop",
         verus_fn="lemma_kv_s3_preserved",
-        engine_note="engine guard in crates/engine/src/scheduler/kv/mod.rs (`self.stale[region] = true;`)",
+        engine_note="engine guard in backends/engine/src/scheduler/kv/mod.rs (`self.stale[region] = true;`)",
         mutations=(
             shared_hazards.Mutation(
-                rel_path="crates/core/src/scheduler.rs",
+                rel_path="core/src/scheduler.rs",
                 old="let stale1 = pre.stale || got_full;",
                 new="let stale1 = pre.stale;",
             ),
@@ -600,10 +600,10 @@ VERUS_LAW_HAZARDS: tuple[VerusLawHazard, ...] = (
         name="StoreLoop",
         expected_prop="NoStoreLoop",
         verus_fn="lemma_kv_s5_no_immediate_reoffer",
-        engine_note="engine guard in crates/engine/src/scheduler/kv/cache.rs (`store_refused`)",
+        engine_note="engine guard in backends/engine/src/scheduler/kv/cache.rs (`store_refused`)",
         mutations=(
             shared_hazards.Mutation(
-                rel_path="crates/core/src/scheduler.rs",
+                rel_path="core/src/scheduler.rs",
                 old="&& (v.host_stores > v.refused[key].0 || v.word_host_free > v.refused[key].1)",
                 new="&& true",
             ),

@@ -7,7 +7,7 @@ publish = false
 description = "A deployment whose schedule is the package `prefill-share`, which the end-to-end cases serve as `package`."
 
 [dependencies]
-prefill-share = { path = "../../../packages/prefill-share" }
+prefill-share = { path = "../../../packages/schedules/prefill-share" }
 uniserve.workspace = true
 
 [lints]

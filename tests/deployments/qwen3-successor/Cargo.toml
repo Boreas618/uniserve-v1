@@ -7,7 +7,7 @@ publish = false
 description = "The deployment an update replaces `deployment-qwen3` with: the dense Qwen3 model alone, built as a module of its own."
 
 [dependencies]
-qwen3 = { path = "../../../packages/qwen3" }
+qwen3 = { path = "../../../packages/models/qwen3" }
 uniserve.workspace = true
 
 [lints]

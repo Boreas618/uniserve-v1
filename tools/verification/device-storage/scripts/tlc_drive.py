@@ -5,7 +5,7 @@
 Generates genuine TLA+ behaviours from `DeviceStorage.tla` via `tla2tools.jar
 -simulate` across all 5 design configurations (`MC_Tasks`, `MC_Quota`,
 `MC_Restart`, `MC_Foreign`, `MC_Claims`), compiles a Rust replay driver directly
-against the shipped Verus-verified `crates/core/src/device_storage.rs` (using an
+against the shipped Verus-verified `core/src/device_storage.rs` (using an
 isolated minimal `uniserve_core` crate containing ONLY `collections`, `machine`,
 and `device_storage`), feeds every TLC action step-by-step into `DeviceStorage`
 via `Machine::take` / `drain(&mut m)`, and asserts at EVERY step:
@@ -471,7 +471,7 @@ fn tla_id_set(v: &JVal) -> BTreeSet<(String, String)> {
 
 // ---------------------------------------------------------------------------
 // Recursive parser for `format!("{m:?}")` to inspect ALL DeviceStorage fields
-// without modifying `crates/core/src/device_storage.rs`.
+// without modifying `core/src/device_storage.rs`.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]

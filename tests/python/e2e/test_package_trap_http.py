@@ -134,8 +134,8 @@ def test_a_trapped_package_is_loaded_again_and_its_requests_go_on(
     deployments: Deployments, repository: Path
 ) -> None:
     dependencies = {
-        "uniserve": {"path": str(repository / "crates" / "uniserve")},
-        "qwen3": {"path": str(repository / "packages" / "qwen3")},
+        "uniserve": {"path": str(repository / "sdk" / "uniserve")},
+        "qwen3": {"path": str(repository / "packages" / "models" / "qwen3")},
     }
     trapping = repository / "tests" / "deployments" / "qwen3-trap" / "src"
 

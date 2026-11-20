@@ -10,7 +10,7 @@ chunks, as an assumption of a module that extends ``Updater``.
 Two sources:
 
 - ``steps.py enumeration DIR``: the files ``*.jsonl`` the updater's enumeration wrote
-  (``crates/daemon/src/updates/enumeration.rs``), one transition per line.
+  (``backends/daemon/src/updates/enumeration.rs``), one transition per line.
 - ``steps.py trace FILE...``: daemons' traces (``update_config.trace``), each a run of records
   ``{"input", "out", "daemon"}`` and ``{"input", "revisions"}`` (the revision `current` names and
   each stored revision's result, ``cur`` and ``revs`` of ``Updater.tla``). A trace is replayed from its

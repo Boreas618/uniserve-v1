@@ -41,6 +41,7 @@ import pytest
 from uniserve_testing import admin, chat
 from uniserve_testing.assets import CHECKPOINTS
 from uniserve_testing.deployments import Deployments
+from uniserve_testing.packages import package_dir
 from uniserve_testing.servers import Server
 
 pytestmark = [
@@ -136,10 +137,10 @@ def dependencies(repository: Path, *packages: str) -> dict[str, Any]:
     packages `packages` of the tree's ``packages`` directory.
     """  # noqa: D205
     found: dict[str, Any] = {
-        "uniserve": {"path": str(repository / "crates" / "uniserve")}
+        "uniserve": {"path": str(repository / "sdk" / "uniserve")}
     }
     for package in packages:
-        found[package] = {"path": str(repository / "packages" / package)}
+        found[package] = {"path": str(package_dir(repository, package))}
     return found
 
 

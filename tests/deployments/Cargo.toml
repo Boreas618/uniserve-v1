@@ -1,0 +1,56 @@
+# Standalone workspace for test deployment fixtures, excluded from the main
+# UniServe workspace so test-only shells do not pollute the root member graph.
+
+[workspace]
+resolver = "3"
+members = [
+    "cache-aware",
+    "chunked-prefill",
+    "deepseek-v41",
+    "disaggregation",
+    "minimax-h3",
+    "prefill-share",
+    "priority",
+    "qwen3",
+    "qwen3-chunked-norm",
+    "qwen3-echo",
+    "qwen3-mock",
+    "qwen3-successor",
+    "qwen3-trap",
+    "qwen36",
+    "qwen36-chunked-delta",
+    "qwen36-f16",
+    "qwen36-mock",
+    "qwen36-mtp",
+    "qwen36-trap",
+    "qwen4-exp",
+    "reclaim",
+    "shortest-first",
+    "speculation",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.96"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+uniserve = { path = "../../sdk/uniserve" }
+layers = { path = "../../packages/layers" }
+qwen3 = { path = "../../packages/models/qwen3" }
+qwen36 = { path = "../../packages/models/qwen36" }
+qwen36-mtp = { path = "../../packages/models/qwen36-mtp" }
+mock = { path = "../packages/mock" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.145", features = ["preserve_order"] }
+
+[workspace.lints.clippy]
+clone_on_ref_ptr = "warn"
+unwrap_used = "deny"
+expect_used = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unreachable_pub = "deny"

@@ -161,11 +161,11 @@ def dependencies(repository: Path, *names: str) -> dict[str, Any]:
     packages `names` of the tree's ``packages`` directory.
     """  # noqa: D205
     stated: dict[str, Any] = {
-        "uniserve": {"path": str(repository / "crates" / "uniserve")},
-        "layers": {"path": str(repository / "crates" / "layers")},
+        "uniserve": {"path": str(repository / "sdk" / "uniserve")},
+        "layers": {"path": str(repository / "packages" / "layers")},
     }
     for name in names:
-        stated[name] = {"path": str(repository / "packages" / name)}
+        stated[name] = {"path": str(packages.package_dir(repository, name))}
     return stated
 
 

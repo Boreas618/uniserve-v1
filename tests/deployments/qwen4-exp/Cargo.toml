@@ -7,7 +7,7 @@ publish = false
 description = "A deployment of the Qwen3.8 Flash Next model package, which the end-to-end cases serve as `package`."
 
 [dependencies]
-qwen4-exp = { path = "../../../packages/qwen4-exp" }
+qwen4-exp = { path = "../../../packages/models/qwen4-exp" }
 uniserve.workspace = true
 
 [lints]

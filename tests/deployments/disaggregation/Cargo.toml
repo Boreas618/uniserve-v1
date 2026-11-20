@@ -7,7 +7,7 @@ publish = false
 description = "A deployment whose schedule is the package `disaggregation`, which the end-to-end cases serve as `package`."
 
 [dependencies]
-disaggregation = { path = "../../../packages/disaggregation" }
+disaggregation = { path = "../../../packages/schedules/disaggregation" }
 uniserve.workspace = true
 
 [lints]

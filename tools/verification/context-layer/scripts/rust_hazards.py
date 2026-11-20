@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # ruff: noqa: E501
-"""Rust-side hazard verification runner for `Contexts` (`crates/core/src/contexts.rs`).
+"""Rust-side hazard verification runner for `Contexts` (`core/src/contexts.rs`).
 
 Covers the unmutated baseline (all 8 properties C1-C8 hold) PLUS ALL 11 hazards
 listed in `tools/verification/context-layer/scripts/suite.sh`:
 
   10 direct `Contexts` runtime exec-guard hazards (surgical verbatim 1-guard
-  mutations in a temp copy of shipped `crates/core/src/contexts.rs`, compiled
+  mutations in a temp copy of shipped `core/src/contexts.rs`, compiled
   with `rustc --edition=2024 -C panic=abort`):
     1.  `CommitAll`     -> `Coherent`                     (C1)
     3.  `SnapshotDraft` -> `Snapshotted`                  (C4)
@@ -21,15 +21,15 @@ listed in `tools/verification/context-layer/scripts/suite.sh`:
 
   1 ghost-content + runner-speculation guard hazard (`KeepLive` -> `Coherent`, C1):
     2.  `KeepLive`      -> `Coherent`                     (C1)
-        In `crates/core/src/contexts.rs`, `Block.val` is ghost-tracked by Verus
+        In `core/src/contexts.rs`, `Block.val` is ghost-tracked by Verus
         and rolled back to `m` via `self.commit_write_live(r, m, &r2);` in
         `commit_install_running`; the corresponding device-side settle copy lives
-        in `crates/engine/src/runner/step/speculation.rs`. For `KeepLive`, this
+        in `backends/engine/src/runner/step/speculation.rs`. For `KeepLive`, this
         runner:
           a. Verifies the exact engine runner guard exists verbatim (`count == 1`)
-             in `crates/engine/src/runner/step/speculation.rs`;
+             in `backends/engine/src/runner/step/speculation.rs`;
           b. Mutates `self.commit_write_live(r, m, &r2);` (`count == 1`) in a
-             temp copy of `crates/core/src/contexts.rs`, compiles cleanly with
+             temp copy of `core/src/contexts.rs`, compiles cleanly with
              `rustc --edition=2024 -C panic=abort`, and runs Verus
              (`--verify-only-module contexts --verify-function Contexts::commit_install_running`)
              asserting Verus REJECTS the mutated code while the unmutated
@@ -82,12 +82,12 @@ VERUS_BIN = Path(
     os.environ.get("VERUS", "/workspace/dev/tools/verus/verus-arm64-linux/verus")
 )
 
-# Verbatim engine-runner guard in `crates/engine/src/runner/step/speculation.rs`
+# Verbatim engine-runner guard in `backends/engine/src/runner/step/speculation.rs`
 # corresponding to `KeepLive` (copying recurrent state frames of `last` into live).
 ENGINE_SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
     (
         "KeepLive_settle_live_state",
-        "crates/engine/src/runner/step/speculation.rs",
+        "backends/engine/src/runner/step/speculation.rs",
         """            let read = self
                 .column(Column::TokenFrames, (tokens, frames))?
                 .index_select(&last, 0)?;""",
@@ -939,7 +939,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Coherent",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/contexts.rs",
+                    rel_path="core/src/contexts.rs",
                     old="""            m = rec_len + accepted;
             let mut r2_buf = match &self.reqs[r].step {
                 Some(s) => slice_tokens(&s.inputs, 0, m),""",
@@ -955,7 +955,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Snapshotted",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/contexts.rs",
+                    rel_path="core/src/contexts.rs",
                     old="        let q = m / bs;",
                     new="        let q = top / bs;",
                 ),
@@ -966,7 +966,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Retained|Isolated|Coherent",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/contexts.rs",
+                    rel_path="core/src/contexts.rs",
                     old="""        if self.is_block_held(b) {
             return false;
         }""",
@@ -981,7 +981,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Retained",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/contexts.rs",
+                    rel_path="core/src/contexts.rs",
                     old="                    let unheld = win > 0 && win <= m && end <= m - win;",
                     new="                    let unheld = win > 0 && win <= m + 1 && end <= m + 1 - win;",
                 ),
@@ -992,7 +992,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Retained|Coherent",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/contexts.rs",
+                    rel_path="core/src/contexts.rs",
                     old="""            if !self.context_reaches(r, g, c, d) {
                 return false;
             }
@@ -1013,7 +1013,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Coherent",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/contexts.rs",
+                    rel_path="core/src/contexts.rs",
                     old="                    if is_fwd && has_ow {",
                     new="                    if false && is_fwd && has_ow {",
                 ),
@@ -1024,7 +1024,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Keyed|Coherent",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/contexts.rs",
+                    rel_path="core/src/contexts.rs",
                     old="""        if self.decls[c].by_content {
             let start = k * bs;
             let toks = slice_tokens(rec, start, end);
@@ -1043,7 +1043,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
         }""",
                 ),
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/contexts.rs",
+                    rel_path="core/src/contexts.rs",
                     old="        BlockKey { ver: self.ver, ctx: c, form: KeyForm::Snapshot, tokens: toks }",
                     new="        BlockKey { ver: 1, ctx: c, form: KeyForm::Snapshot, tokens: toks }",
                 ),
@@ -1054,7 +1054,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="Isolated|Coherent",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/contexts.rs",
+                    rel_path="core/src/contexts.rs",
                     old="""        if !matches!(self.reqs[r].state, RequestState::Running) || self.reqs[r].step.is_some() {
             return None;
         }
@@ -1073,7 +1073,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="HandoffKeeps",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/contexts.rs",
+                    rel_path="core/src/contexts.rs",
                     old="""        if matches!(self.reqs[r].state, RequestState::Waiting) {
             self.move_group_waiting(r, g2);
             Some((from, Vec::new(), Vec::new()))
@@ -1104,7 +1104,7 @@ CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
             expected_prop="FaultKeeps",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/contexts.rs",
+                    rel_path="core/src/contexts.rs",
                     old="                    if is_fwd && has_ow {",
                     new="                    if true || (is_fwd && has_ow) {",
                 ),
@@ -1129,9 +1129,9 @@ KEEP_LIVE_HAZARD = GhostRunnerHazard(
     name="KeepLive",
     expected_prop="Coherent",
     verus_fn="Contexts::commit_install_running",
-    sibling_note="crates/engine/src/runner/step/speculation.rs (`place_rows_` settle-to-`last`)",
+    sibling_note="backends/engine/src/runner/step/speculation.rs (`place_rows_` settle-to-`last`)",
     core_mutation=shared_hazards.Mutation(
-        rel_path="crates/core/src/contexts.rs",
+        rel_path="core/src/contexts.rs",
         old="        self.commit_write_live(r, m, &r2);",
         new="        // KeepLive: self.commit_write_live(r, m, &r2);",
     ),

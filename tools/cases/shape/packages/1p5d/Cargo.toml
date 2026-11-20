@@ -6,9 +6,9 @@ edition = "2024"
 publish = false
 
 [dependencies]
-chunk = { path = "../../../../../packages/chunk" }
-pd-schedule = { path = "../../../../../packages/pd-schedule" }
-uniserve = { path = "../../../../../crates/uniserve" }
+chunk = { path = "../../../../../packages/controllers/chunk" }
+pd-schedule = { path = "../../../../../packages/schedules/pd-schedule" }
+uniserve = { path = "../../../../../sdk/uniserve" }
 
 [package.metadata.uniserve]
 model_dir = "/workspace/models/Qwen3.6-35B-A3B"

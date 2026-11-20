@@ -56,7 +56,7 @@ def dependencies(packages: list[str]) -> list[str]:
     if not packages:
         return []
     lines = [f'{p} = {{ path = "{ROOT}/packages/{p}" }}' for p in packages]
-    return lines + [f'uniserve = {{ path = "{ROOT}/crates/uniserve" }}']
+    return lines + [f'uniserve = {{ path = "{ROOT}/sdk/uniserve" }}']
 
 
 def cargo_toml(name: str, c: dict, packages: list[str] | None = None) -> str:
@@ -145,7 +145,7 @@ def dsv41() -> None:
         (directory / "src").mkdir(parents=True)
         deps = [
             f'deepseek-v41 = {{ path = "{ROOT}/packages/deepseek-v41" }}',
-            f'uniserve = {{ path = "{ROOT}/crates/uniserve" }}',
+            f'uniserve = {{ path = "{ROOT}/sdk/uniserve" }}',
         ]
         if with_probes:
             deps.insert(1, f'latency = {{ path = "{ROOT}/packages/latency" }}')
@@ -224,7 +224,7 @@ def video() -> None:
                 "",
                 "[dependencies]",
                 f'minimax-h3 = {{ path = "{ROOT}/packages/minimax-h3" }}',
-                f'uniserve = {{ path = "{ROOT}/crates/uniserve" }}',
+                f'uniserve = {{ path = "{ROOT}/sdk/uniserve" }}',
                 "",
                 "[package.metadata.uniserve]",
                 f'model_dir = "{c["model"]}"',

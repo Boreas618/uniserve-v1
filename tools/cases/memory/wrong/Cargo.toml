@@ -7,6 +7,6 @@ edition = "2024"
 publish = false
 
 [dependencies]
-uniserve = { path = "../../../../crates/uniserve" }
+uniserve = { path = "../../../../sdk/uniserve" }
 
 [workspace]

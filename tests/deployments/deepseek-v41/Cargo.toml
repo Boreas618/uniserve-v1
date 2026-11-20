@@ -7,7 +7,7 @@ publish = false
 description = "DeepSeek-V4.1-Flash's text model served by its package on four GPUs of one host, tensor-parallel."
 
 [dependencies]
-deepseek-v41 = { path = "../../../packages/deepseek-v41" }
+deepseek-v41 = { path = "../../../packages/models/deepseek-v41" }
 uniserve.workspace = true
 
 [lints]

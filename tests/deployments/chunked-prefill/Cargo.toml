@@ -7,7 +7,7 @@ publish = false
 description = "A deployment whose schedule is the package `chunked-prefill`, which the end-to-end cases serve as `package`."
 
 [dependencies]
-chunked-prefill = { path = "../../../packages/chunked-prefill" }
+chunked-prefill = { path = "../../../packages/schedules/chunked-prefill" }
 uniserve.workspace = true
 
 [lints]

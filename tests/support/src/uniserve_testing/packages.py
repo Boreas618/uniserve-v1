@@ -102,18 +102,46 @@ def manifest(
     return tomli_w.dumps(tree)
 
 
+def package_dir(repository: Path, name: str) -> Path:
+    """Resolve a workspace SDK crate or WebAssembly package by name."""
+    if name == "uniserve":
+        return repository / "sdk" / "uniserve"
+    if name == "layers":
+        return repository / "packages" / "layers"
+    for group in (
+        "builtins",
+        "controllers",
+        "kernels",
+        "models",
+        "probes",
+        "protocols",
+        "runners",
+        "schedules",
+    ):
+        candidate = repository / "packages" / group / name
+        if (candidate / MANIFEST).exists():
+            return candidate
+    direct = repository / "packages" / name
+    if (direct / MANIFEST).exists():
+        return direct
+    test_pkg = repository / "tests" / "packages" / name
+    if (test_pkg / MANIFEST).exists():
+        return test_pkg
+    raise FileNotFoundError(f"package {name!r} not found under {repository}")
+
+
 def minimax_h3(repository: Path) -> dict[str, Any]:
     """What a deployment of MiniMax-H3 is composed of, as :func:`write` and
     ``Deployments.serve`` take it: the interface crate and the tree's
-    ``packages/minimax-h3`` as its ``dependencies``, the ``main`` that
+    ``packages/models/minimax-h3`` as its ``dependencies``, the ``main`` that
     registers the package (:data:`MINIMAX_H3_MAIN`), and the tree's lock
     file as its ``lock``, so that the deployment's registry dependencies
     resolve offline at the versions the tree builds with.
     """  # noqa: D205
     return {
         "dependencies": {
-            "minimax-h3": {"path": str(repository / "packages" / "minimax-h3")},
-            "uniserve": {"path": str(repository / "crates" / "uniserve")},
+            "minimax-h3": {"path": str(package_dir(repository, "minimax-h3"))},
+            "uniserve": {"path": str(package_dir(repository, "uniserve"))},
         },
         "main": MINIMAX_H3_MAIN,
         "lock": repository / LOCK,

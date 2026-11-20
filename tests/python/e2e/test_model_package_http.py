@@ -123,8 +123,8 @@ def dependencies(repository: Path) -> dict[str, Any]:
     Qwen3 package.
     """  # noqa: D205
     return {
-        "uniserve": {"path": str(repository / "crates" / "uniserve")},
-        "qwen3": {"path": str(repository / "packages" / "qwen3")},
+        "uniserve": {"path": str(repository / "sdk" / "uniserve")},
+        "qwen3": {"path": str(repository / "packages" / "models" / "qwen3")},
     }
 
 

@@ -98,9 +98,9 @@ for part in $parts; do
         verus)
             out=$(./verus.sh 2>&1)
             if echo "$out" | grep -q "0 errors"; then
-                echo "ok    Verus crates/core/src/device_storage.rs: $(echo "$out" | grep 'verification results' | tail -1)" >> "$results"
+                echo "ok    Verus core/src/device_storage.rs: $(echo "$out" | grep 'verification results' | tail -1)" >> "$results"
             else
-                echo "FAIL  Verus crates/core/src/device_storage.rs: $(echo "$out" | tail -3 | tr '\n' ' ')" >> "$results"
+                echo "FAIL  Verus core/src/device_storage.rs: $(echo "$out" | tail -3 | tr '\n' ' ')" >> "$results"
             fi ;;
         trace)
             if out=$(./tests.sh 2>&1); then

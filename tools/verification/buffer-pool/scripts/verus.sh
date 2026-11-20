@@ -1,5 +1,5 @@
 #!/bin/bash
-# Verifies the shipped `BufferPool` state machine in place (`crates/core/src/buffer_pool/`).
+# Verifies the shipped `BufferPool` state machine in place (`core/src/buffer_pool/`).
 #   verus.sh [extra verus args...]
 set -euo pipefail
 
@@ -16,7 +16,7 @@ LOG="$LOGS/verus-buffer-pool.log"
     --triggers-mode silent \
     --num-threads "${VERUS_THREADS:-8}" \
     --verify-only-module buffer_pool \
-    "$ROOT/crates/core/src/lib.rs" \
+    "$ROOT/core/src/lib.rs" \
     "$@" 2>&1 | tee "$LOG"
 
 grep -q "0 errors" "$LOG"

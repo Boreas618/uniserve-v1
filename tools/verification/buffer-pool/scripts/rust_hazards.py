@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ruff: noqa: E501
-"""Rust-side hazard verification runner for `BufferPool` (`crates/core/src/buffer_pool/`).
+"""Rust-side hazard verification runner for `BufferPool` (`core/src/buffer_pool/`).
 
 Covers ALL 13 hazards listed in `tools/verification/buffer-pool/scripts/suite.sh`:
   - H1  (`TaskIsolation`): Detach prematurely drops in-flight import write blocks
@@ -18,7 +18,7 @@ Covers ALL 13 hazards listed in `tools/verification/buffer-pool/scripts/suite.sh
   - H14 (`ReadIsolation`): Replicate hands runs to reader before crossing copies to its memory
 
 Every hazard applies a surgical 1-guard mutation to a temporary copy of shipped
-`crates/core/src/buffer_pool/*.rs` (verified verbatim against shipped source;
+`core/src/buffer_pool/*.rs` (verified verbatim against shipped source;
 workspace files are NEVER touched). Compiles ONLY `(collections, handles, fault,
 key, sha256, storage, machine, buffer_pool)` via `rustc --edition=2024 -C panic=abort`
 (WITHOUT `--cfg feature="serde"`) against cached `vstd`/`verus_builtin`/
@@ -1104,7 +1104,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="TaskIsolation",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/buffer_pool/mod.rs",
+                    rel_path="core/src/buffer_pool/mod.rs",
                     old="            self.disown_block(writes[wi]);\n            self.touch(writes[wi]);",
                     new="            self.disown_block(writes[wi]);\n            self.reclaim(writes[wi]);\n            self.touch(writes[wi]);",
                 ),
@@ -1115,7 +1115,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="CopyIsolation",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/buffer_pool/copies.rs",
+                    rel_path="core/src/buffer_pool/copies.rs",
                     old="        self.defer(\n            queue.0,\n            after,\n            Deferred::Finish {",
                     new="        self.defer(\n            queue.0,\n            if ok { after } else { Vec::new() },\n            Deferred::Finish {",
                 ),
@@ -1126,7 +1126,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="Exactness",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/buffer_pool/copies.rs",
+                    rel_path="core/src/buffer_pool/copies.rs",
                     old="""        self.hold_copies((queue, id), copies);
         Ok(Some(Completion::Copy {
             group,
@@ -1147,7 +1147,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="CopyIsolation|FreeUnheld",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/buffer_pool/mod.rs",
+                    rel_path="core/src/buffer_pool/mod.rs",
                     old="""        self.orphan(queue.0, owner);
         let found = match self.owners_remove(queue.0, owner) {""",
                     new="""        self.orphan(queue.0, owner);
@@ -1175,7 +1175,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="TaskFinality",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/buffer_pool/tasks.rs",
+                    rel_path="core/src/buffer_pool/tasks.rs",
                     old="""                        if t <= now {
                             due.push((t, (task.0, task.1.0)));
                         }""",
@@ -1190,7 +1190,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="WriteIsolation|ReadIsolation",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/buffer_pool/mod.rs",
+                    rel_path="core/src/buffer_pool/mod.rs",
                     old="            if self.owners[i].0.0 == client && self.owners[i].0.1.0 == owner.0 {",
                     new="            if self.owners[i].0.1.0 == owner.0 {",
                 ),
@@ -1201,7 +1201,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="WriteIsolation|ReadIsolation",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/buffer_pool/mod.rs",
+                    rel_path="core/src/buffer_pool/mod.rs",
                     old="""            if let Some(gidx) = self.groups_find(client, group) {
                 if self.groups[gidx].1.completed < stamp {""",
                     new="""            if let Some(gidx) = self.groups_find(client, group) {
@@ -1214,7 +1214,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="Exclusive|WriteIsolation|ReadIsolation",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/buffer_pool/mod.rs",
+                    rel_path="core/src/buffer_pool/mod.rs",
                     old="""                if self.block_refs(bid) == 1
                     && !contains_usize(skip, bid)""",
                     new="""                if true
@@ -1222,7 +1222,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
                     count=2,
                 ),
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/buffer_pool/mod.rs",
+                    rel_path="core/src/buffer_pool/mod.rs",
                     old="            if self.block_region(bid) == region && self.block_refs(bid) == 1 {",
                     new="            if self.block_region(bid) == region {",
                 ),
@@ -1233,7 +1233,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="WriteIsolation|SharedUnwritten",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/buffer_pool/mod.rs",
+                    rel_path="core/src/buffer_pool/mod.rs",
                     old="                        self.defer(queue.0, after, commit);",
                     new="                        self.defer(queue.0, Vec::new(), commit);",
                 ),
@@ -1244,7 +1244,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="Exactness",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/buffer_pool/mod.rs",
+                    rel_path="core/src/buffer_pool/mod.rs",
                     old="                if self.evict_in(&key, regions[ri]) {",
                     new="                if true { let _ = regions[ri];",
                 ),
@@ -1255,7 +1255,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="NoLeak",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/buffer_pool/mod.rs",
+                    rel_path="core/src/buffer_pool/mod.rs",
                     old="        self.set_block_cached(left, None);\n        self.reclaim(left);",
                     new="        self.set_block_cached(left, None);\n        let _ = left;",
                 ),
@@ -1266,7 +1266,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="CopyFinality",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/buffer_pool/copies.rs",
+                    rel_path="core/src/buffer_pool/copies.rs",
                     old="        if !run_by_worker || waits {",
                     new="        if !run_by_worker || waits || !ok {",
                 ),
@@ -1277,7 +1277,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="ReadIsolation",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="crates/core/src/buffer_pool/tasks.rs",
+                    rel_path="core/src/buffer_pool/tasks.rs",
                     old="        if targets.is_empty() {",
                     new="        if true || targets.is_empty() {",
                 ),

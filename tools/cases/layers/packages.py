@@ -215,7 +215,7 @@ def cargo_toml(name: str, what: str, s: dict) -> str:
     # A package that registers nothing has no module: it does not depend on
     # the interface crate, and the base serves what is built in.
     if s["dependencies"]:
-        lines.append(f'uniserve = {{ path = "{ROOT}/crates/uniserve" }}')
+        lines.append(f'uniserve = {{ path = "{ROOT}/sdk/uniserve" }}')
     lines += [
         f'{k} = {{ path = "{v}" }}'
         for k, v in sorted(s["dependencies"].items())
@@ -331,7 +331,7 @@ impl SparseMoe {
 
 def model_copy(name: str) -> None:
     """Writes packages/<name>: the tree's packages/qwen36 with MOE_FORWARD."""
-    source = HERE.parents[2] / "packages" / "qwen36"
+    source = HERE.parents[2] / "packages" / "models" / "qwen36"
     directory = PACKAGES / name
     if directory.exists():
         shutil.rmtree(directory)
@@ -343,7 +343,7 @@ def model_copy(name: str) -> None:
         'edition = "2024"\npublish = false\n\n'
         f'[dependencies]\nqwen3-vl = {{ path = "{ROOT}/packages/qwen3-vl" }}\n'
         'serde = { version = "1", features = ["derive"] }\n'
-        f'uniserve = {{ path = "{ROOT}/crates/uniserve" }}\n'
+        f'uniserve = {{ path = "{ROOT}/sdk/uniserve" }}\n'
     )
     moe = directory / "src" / "moe.rs"
     text = moe.read_text()

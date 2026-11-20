@@ -59,7 +59,7 @@ from typing import Any
 
 import httpx
 import pytest
-from uniserve_testing import admin, chat
+from uniserve_testing import admin, chat, packages
 from uniserve_testing.assets import CHECKPOINTS
 from uniserve_testing.deployments import Deployments
 from uniserve_testing.packages import merged
@@ -89,8 +89,8 @@ def crate(repository: Path, name: str) -> dict[str, Any]:
     main = repository / "tests" / "deployments" / name / "src" / "main.rs"
     return {
         "dependencies": {
-            "uniserve": {"path": str(repository / "crates" / "uniserve")},
-            name: {"path": str(repository / "packages" / name)},
+            "uniserve": {"path": str(repository / "sdk" / "uniserve")},
+            name: {"path": str(packages.package_dir(repository, name))},
         },
         "main": main.read_text(),
     }
@@ -701,8 +701,10 @@ def test_a_value_the_interface_refuses_rolls_the_schedules_trial_back(
     # The deployment starts on the built-in schedule, registered by its
     # module, which the update replaces.
     dependencies = {
-        "uniserve": {"path": str(repository / "crates" / "uniserve")},
-        "arrival": {"path": str(repository / "packages" / "arrival")},
+        "uniserve": {"path": str(repository / "sdk" / "uniserve")},
+        "arrival": {
+            "path": str(repository / "packages" / "schedules" / "arrival")
+        },
     }
     responses: list[str] = []
     failures: list[str] = []
@@ -818,8 +820,10 @@ def test_a_schedule_that_traps_is_served_again_and_its_requests_go_on(
     in a fresh instance; the requests go on without computing again.
     """  # noqa: D205
     dependencies = {
-        "uniserve": {"path": str(repository / "crates" / "uniserve")},
-        "arrival": {"path": str(repository / "packages" / "arrival")},
+        "uniserve": {"path": str(repository / "sdk" / "uniserve")},
+        "arrival": {
+            "path": str(repository / "packages" / "schedules" / "arrival")
+        },
     }
     with deployments.serve(
         deployment(),

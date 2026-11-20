@@ -58,9 +58,9 @@ class ModelSpec:
     """Rust-side hazard verification spec for one `uniserve-core` model."""
 
     name: str
-    # Module filenames under crates/core/src/ needed to compile the minimal lib.rs.
+    # Module filenames under core/src/ needed to compile the minimal lib.rs.
     core_modules: tuple[str, ...]
-    # Extra top-level files/dirs under crates/core/src/ (e.g. "updater", "buffer_pool").
+    # Extra top-level files/dirs under core/src/ (e.g. "updater", "buffer_pool").
     core_dirs: tuple[str, ...]
     # Rust safety harness source compiled as an executable linking `uniserve_core`.
     harness_rs: str
@@ -183,7 +183,7 @@ def find_compatible_verus_deps(explicit: Path | None) -> tuple[Path, Path, Path,
 
 def copy_core_subset(model: ModelSpec, dest_src: Path) -> None:
     """Copy the shipped core files for `model` into `dest_src` and synthesize `lib.rs`."""
-    core_src = REPO / "crates" / "core" / "src"
+    core_src = REPO / "core" / "src"
     dest_src.mkdir(parents=True, exist_ok=True)
     mods: list[str] = []
     for mod in model.core_modules:
@@ -209,10 +209,10 @@ def copy_core_subset(model: ModelSpec, dest_src: Path) -> None:
 def apply_mutations(root: Path, mutations: tuple[Mutation, ...]) -> None:
     """Apply exact guard mutations inside the temporary copy `root`."""
     for mut in mutations:
-        # Map `crates/core/src/<rest>` -> `root/<rest>`.
-        prefix = "crates/core/src/"
+        # Map `core/src/<rest>` -> `root/<rest>`.
+        prefix = "core/src/"
         if not mut.rel_path.startswith(prefix):
-            raise ValueError(f"unsupported mutation path outside crates/core/src/: {mut.rel_path}")
+            raise ValueError(f"unsupported mutation path outside core/src/: {mut.rel_path}")
         shipped = REPO / mut.rel_path
         target = root / mut.rel_path[len(prefix) :]
         text = shipped.read_text()
@@ -341,7 +341,7 @@ def build_and_run_case(
 
 
 # ===========================================================================
-# Model 1: Registry (`crates/core/src/handles.rs`, `crates/core/src/registry.rs`)
+# Model 1: Registry (`core/src/handles.rs`, `core/src/registry.rs`)
 # ===========================================================================
 
 REGISTRY_HARNESS_RS = r"""
@@ -510,7 +510,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R1",
             mutations=(
                 Mutation(
-                    rel_path="crates/core/src/handles.rs",
+                    rel_path="core/src/handles.rs",
                     old="while !self.lent.is_empty()",
                     new="while false",
                 ),
@@ -521,7 +521,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R1",
             mutations=(
                 Mutation(
-                    rel_path="crates/core/src/handles.rs",
+                    rel_path="core/src/handles.rs",
                     old="""        let entry = Entry {
             object,
             interface,
@@ -542,7 +542,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R1",
             mutations=(
                 Mutation(
-                    rel_path="crates/core/src/handles.rs",
+                    rel_path="core/src/handles.rs",
                     old="""            if let Err(fault) = self.check(handle, interface, access) {
                 return Err(fault);
             }""",
@@ -555,7 +555,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R2",
             mutations=(
                 Mutation(
-                    rel_path="crates/core/src/handles.rs",
+                    rel_path="core/src/handles.rs",
                     old="""        if access_lt(entry.access, access) {
             return Err(Fault::ReadOnly(handle));
         }""",
@@ -571,7 +571,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R2",
             mutations=(
                 Mutation(
-                    rel_path="crates/core/src/handles.rs",
+                    rel_path="core/src/handles.rs",
                     old="if other == handle && writes {",
                     new="if false && other == handle && writes {",
                 ),
@@ -582,7 +582,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R2",
             mutations=(
                 Mutation(
-                    rel_path="crates/core/src/handles.rs",
+                    rel_path="core/src/handles.rs",
                     old="""        let entry = Entry {
             object,
             interface,
@@ -603,7 +603,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R2",
             mutations=(
                 Mutation(
-                    rel_path="crates/core/src/handles.rs",
+                    rel_path="core/src/handles.rs",
                     old="""        let entry = Entry {
             object,
             interface,
@@ -624,7 +624,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R3|R4",
             mutations=(
                 Mutation(
-                    rel_path="crates/core/src/registry.rs",
+                    rel_path="core/src/registry.rs",
                     old="""        if self.kept.is_some() {
             return false;
         }""",
@@ -639,7 +639,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R4",
             mutations=(
                 Mutation(
-                    rel_path="crates/core/src/registry.rs",
+                    rel_path="core/src/registry.rs",
                     old="""            Some(mut kept) => {
                 core::mem::swap(&mut self.serving, &mut kept);
                 Some(kept)
@@ -655,7 +655,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R5_UnregisterFallback",
             mutations=(
                 Mutation(
-                    rel_path="crates/core/src/registry.rs",
+                    rel_path="core/src/registry.rs",
                     old="let stack_empty = self.table[ii].paths[pi].stack.is_empty();",
                     new="self.table[ii].paths[pi].stack.clear(); let stack_empty = true;",
                 ),
@@ -666,7 +666,7 @@ REGISTRY_MODEL = ModelSpec(
 
 
 # ===========================================================================
-# Model 2: Requests (`crates/core/src/requests.rs`)
+# Model 2: Requests (`core/src/requests.rs`)
 # ===========================================================================
 
 REQUESTS_HARNESS_RS = r"""
@@ -870,7 +870,7 @@ REQUESTS_MODEL = ModelSpec(
             expected_prop="Q1_TokenFromCompletedStep",
             mutations=(
                 Mutation(
-                    rel_path="crates/core/src/requests.rs",
+                    rel_path="core/src/requests.rs",
                     old="|| !all_ranks_done",
                     new="|| false",
                 ),
@@ -881,7 +881,7 @@ REQUESTS_MODEL = ModelSpec(
             expected_prop="Q1_TokenFromCompletedStep",
             mutations=(
                 Mutation(
-                    rel_path="crates/core/src/requests.rs",
+                    rel_path="core/src/requests.rs",
                     old="""        if !matches!(self.records.entries[pos].1.state, RecordState::Running)
             || !self.records.entries[pos].1.mounted
             || !step_committed
@@ -924,7 +924,7 @@ REQUESTS_MODEL = ModelSpec(
             expected_prop="Q1_TokenFromCompletedStep",
             mutations=(
                 Mutation(
-                    rel_path="crates/core/src/requests.rs",
+                    rel_path="core/src/requests.rs",
                     old="""        self.records.entries[pos].1.origins.push(TokenOrigin {
             engine_gen: step.engine_gen,
             request,
@@ -943,7 +943,7 @@ REQUESTS_MODEL = ModelSpec(
             expected_prop="Q2_TokensAppendOnly",
             mutations=(
                 Mutation(
-                    rel_path="crates/core/src/requests.rs",
+                    rel_path="core/src/requests.rs",
                     old="self.records.entries[pos].1.generated.push(token);",
                     new="""if self.records.entries[pos].1.generated.is_empty() {
             self.records.entries[pos].1.generated.push(token);
@@ -959,7 +959,7 @@ REQUESTS_MODEL = ModelSpec(
             expected_prop="Q3_PositionCommitted",
             mutations=(
                 Mutation(
-                    rel_path="crates/core/src/requests.rs",
+                    rel_path="core/src/requests.rs",
                     old="""        if !matches!(self.records.entries[pos].1.state, RecordState::Running)
             || !self.records.entries[pos].1.mounted
             || !step_committed
@@ -982,7 +982,7 @@ REQUESTS_MODEL = ModelSpec(
             expected_prop="Q4_ResumableAfterLoss",
             mutations=(
                 Mutation(
-                    rel_path="crates/core/src/requests.rs",
+                    rel_path="core/src/requests.rs",
                     old="""            self.records.entries[i].1.mounted = false;
             self.records.entries[i].1.ctx_committed = 0;
             self.records.entries[i].1.step = None;""",
@@ -998,7 +998,7 @@ REQUESTS_MODEL = ModelSpec(
             expected_prop="Q3_PositionCommitted|Q4_ResumableAfterLoss",
             mutations=(
                 Mutation(
-                    rel_path="crates/core/src/requests.rs",
+                    rel_path="core/src/requests.rs",
                     old="""            self.records.entries[i].1.mounted = false;
             self.records.entries[i].1.ctx_committed = 0;
             self.records.entries[i].1.step = None;""",
@@ -1014,7 +1014,7 @@ REQUESTS_MODEL = ModelSpec(
             expected_prop="Q4_ResumableAfterLoss",
             mutations=(
                 Mutation(
-                    rel_path="crates/core/src/requests.rs",
+                    rel_path="core/src/requests.rs",
                     old="""            self.records.entries[i].1.mounted = false;
             self.records.entries[i].1.ctx_committed = 0;
             self.records.entries[i].1.step = None;""",
@@ -1028,7 +1028,7 @@ REQUESTS_MODEL = ModelSpec(
             expected_prop="Q2_TokensAppendOnly|Q4_ResumableAfterLoss",
             mutations=(
                 Mutation(
-                    rel_path="crates/core/src/requests.rs",
+                    rel_path="core/src/requests.rs",
                     old="""            self.records.entries[i].1.mounted = false;
             self.records.entries[i].1.ctx_committed = 0;
             self.records.entries[i].1.step = None;""",

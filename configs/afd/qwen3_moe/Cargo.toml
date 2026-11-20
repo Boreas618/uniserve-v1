@@ -31,6 +31,3 @@ id = "experts"
 role = "experts"
 ranks = ["rank-2/cuda:0-1"]
 queue_depth = 2
-
-# A deployment is a repository of its own, outside the UniServe workspace.
-[workspace]

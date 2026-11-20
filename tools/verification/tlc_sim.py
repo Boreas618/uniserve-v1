@@ -4,7 +4,7 @@ TLA+ -> Rust cross-checking across all 8 `uniserve-core` models.
 
 Invokes TLC with `-simulate num=N,file=... -depth D -seed S` to generate genuine
 model behaviours with exact action names, arguments, and full post-states, and
-serializes them as structured JSON for Rust replay drivers (`crates/core/tests/tlc_replay.rs`).
+serializes them as structured JSON for Rust replay drivers (`core/tests/tlc_replay.rs`).
 """
 
 from __future__ import annotations

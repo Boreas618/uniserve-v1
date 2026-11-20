@@ -7,7 +7,7 @@ publish = false
 description = "A deployment whose schedule is the package `cache-aware`, which the end-to-end cases serve as `package`."
 
 [dependencies]
-cache-aware = { path = "../../../packages/cache-aware" }
+cache-aware = { path = "../../../packages/schedules/cache-aware" }
 uniserve.workspace = true
 
 [lints]

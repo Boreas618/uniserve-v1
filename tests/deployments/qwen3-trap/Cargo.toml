@@ -7,7 +7,7 @@ publish = false
 description = "A deployment of the dense Qwen3 model package whose instance traps once, on its first forward of a decode batch of eight rows after its first four forwards, which the end-to-end cases serve as `package`."
 
 [dependencies]
-qwen3 = { path = "../../../packages/qwen3" }
+qwen3 = { path = "../../../packages/models/qwen3" }
 uniserve.workspace = true
 
 [lints]

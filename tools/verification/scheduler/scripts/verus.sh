@@ -1,6 +1,6 @@
 #!/bin/bash
 # Verifies the shipped `Scheduler` and `Executor` state machines in place
-# (`crates/core/src/scheduler.rs`).
+# (`core/src/scheduler.rs`).
 #   verus.sh [extra verus args...]
 set -euo pipefail
 
@@ -17,7 +17,7 @@ LOG="$LOGS/verus-scheduler.log"
     --triggers-mode silent \
     --num-threads "${VERUS_THREADS:-8}" \
     --verify-only-module scheduler \
-    "$ROOT/crates/core/src/lib.rs" \
+    "$ROOT/core/src/lib.rs" \
     "$@" 2>&1 | tee "$LOG"
 
 grep -q "0 errors" "$LOG"

@@ -74,9 +74,11 @@ def dependencies(repository: Path) -> dict[str, Any]:
     Qwen3 package and the OpenAI endpoints it wraps.
     """  # noqa: D205
     return {
-        "uniserve": {"path": str(repository / "crates" / "uniserve")},
-        "qwen3": {"path": str(repository / "packages" / "qwen3")},
-        "openai": {"path": str(repository / "packages" / "openai")},
+        "uniserve": {"path": str(repository / "sdk" / "uniserve")},
+        "qwen3": {"path": str(repository / "packages" / "models" / "qwen3")},
+        "openai": {
+            "path": str(repository / "packages" / "protocols" / "openai")
+        },
         "serde_json": "1",
     }
 

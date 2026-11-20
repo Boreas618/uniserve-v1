@@ -121,7 +121,7 @@ struct SchedDebugSnap {
 }
 
 /// Parses `format!("{sched:?}")` to verify private fields (`idle`, `group`, `running`)
-/// alongside every public `Scheduler` getter without modifying `crates/core/src/scheduler.rs`.
+/// alongside every public `Scheduler` getter without modifying `core/src/scheduler.rs`.
 fn parse_sched_debug(sched: &Scheduler) -> SchedDebugSnap {
     let s = format!("{sched:?}");
     let req_marker = "requests: [";
@@ -656,7 +656,7 @@ struct ExecDebugSnap {
 
 /// Minimal recursive parser for `format!("{exec:?}")` so we verify every rank table,
 /// running stream queue (including read snapshots), pending stamp table, and word
-/// against `KvExecutor.tla` without altering `crates/core/src/scheduler.rs`.
+/// against `KvExecutor.tla` without altering `core/src/scheduler.rs`.
 struct Dbg<'a> {
     b: &'a [u8],
     i: usize,
