@@ -11,8 +11,8 @@
 //!
 //! An n-gram hashes the tokenizer's normalized ids, with multipliers and prime moduli the
 //! checkpoint's view states (`engram.token_map`, `engram.multipliers`, `engram.primes`,
-//! `engram.offsets`). A request keeps the normalized ids of its last `ngram` positions in its
-//! state. Over a tensor-parallel group each rank holds a share of each table's rows and the
+//! `engram.offsets`). The ids before a step's first position of a request are the base's
+//! history of the request's ids. Over a tensor-parallel group each rank holds a share of each table's rows and the
 //! group adds the decoded rows.
 
 use std::ops::Range;
@@ -21,11 +21,11 @@ use uniserve::checkpoint::Selection;
 use uniserve::compute::collective;
 use uniserve::prelude::*;
 
-use crate::attention::Lent;
+use uniserve::ops::{TokenHistory, TokenHistoryArgs};
+
 use crate::config::Config;
 use crate::kernels::{
     EngramGate, EngramGateArgs, EngramHash, EngramHashArgs, EngramLookup, EngramLookupArgs,
-    EngramRecord, EngramRecordArgs,
 };
 use crate::linear::BlockScaled;
 
@@ -64,45 +64,30 @@ impl Hashing {
     }
 
     /// The table rows of the step's tokens `ids`: `[tokens, layers, (ngram - 1) · heads]` I32,
-    /// the earlier positions' ids read from the state's history at `history`.
-    pub fn hash(&self, ids: &Tensor, batch: &Lent<'_>, history: usize) -> Result<Tensor> {
+    /// the ids before each request's first position of the step read from the base's history of
+    /// its ids ([`TokenHistory`], `[requests, ngram - 1]`).
+    pub fn hash(&self, ids: &Tensor, positions: &Tensor, offsets: &Tensor) -> Result<Tensor> {
+        let mut history = Tensor::unbound();
+        call::<TokenHistory>(TokenHistoryArgs {
+            width: self.ngram - 1,
+            fill: self.pad,
+            out: &mut history,
+        })?;
+
         let shape = self.starts.shape();
         let mut out = Tensor::temporary(&[ids.len(), shape[0], shape[1]], DType::I32);
-
         call::<EngramHash>(EngramHashArgs {
             ids,
-            positions: batch.positions,
-            offsets: batch.offsets,
-            slots: batch.slots,
-            state: &batch.state.borrow(),
+            positions,
+            offsets,
+            history: &history,
             map: &self.map,
             multipliers: &self.multipliers,
             primes: &self.primes,
             starts: &self.starts,
-            history,
-            pad: self.pad,
             out: &mut out,
         })?;
         Ok(out)
-    }
-
-    /// The step's last normalized ids of each request written into its state's history.
-    pub fn record(&self, ids: &Tensor, batch: &Lent<'_>, history: usize) -> Result<()> {
-        call::<EngramRecord>(EngramRecordArgs {
-            ids,
-            positions: batch.positions,
-            offsets: batch.offsets,
-            slots: batch.slots,
-            map: &self.map,
-            history,
-            ngram: self.ngram,
-            state: &mut batch.state.borrow_mut(),
-        })
-    }
-
-    /// The bytes of a request's history.
-    pub fn history_bytes(&self) -> usize {
-        self.ngram * DType::I32.size()
     }
 }
 

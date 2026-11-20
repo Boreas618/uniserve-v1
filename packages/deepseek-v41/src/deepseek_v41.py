@@ -2,20 +2,24 @@
 
 The Triton programs of DeepSeek-V4.1: its block-scaled products, routed
 experts, engram lookups, hyper-connections and its attention over a request's
-overwritten state.
+rows of the appended context.
 
 Every tensor is contiguous unless a stride argument states its rows' pitch.
-A request's state is its block ``slots[request]`` of the base's frames ``state``
-``[frames, state_bytes]``: the bytes from ``slots[request] · state_bytes`` on,
-``state_bytes`` being the frames' stride, read and written in place. Integer arguments are
+A request's attention state is one row of ``width`` BF16 elements a position
+of the base's paged context, ``rows`` ``[pages · PAGE, width]``: position
+``p`` of the request whose page table row is ``tables[request]`` lies in row
+``tables[request, p // PAGE] · PAGE + p % PAGE``, and each layer's and each
+source's values lie at their own elements of it. Integer arguments are
 ``i64``; a block-scaled weight stores one E8M0 exponent byte per block (``2 **
 (e - 127)``), an FP4 weight two E2M1 codes a byte, the element of the even
 column in the low nibble.
 
-Quantized operands are decoded to BF16 before a product: an E4M3 code times a
-power of two, and an E2M1 code times one, are exact in BF16, so a product of
-decoded operands accumulated in FP32 is the reference's block-scaled product
-up to the order of its sums.
+A product of quantized operands is a block-scaled product of the tensor cores
+(``tl.dot_scaled``): E4M3 activations with an E8M0 scale per 32 against E4M3 or
+E2M1 weights with theirs, each product of two codes exact and the sums FP32, so
+it is the reference's block-scaled product up to the order of its sums. The
+weight is the product's first operand, so a decode's few rows are its narrow
+side.
 """
 
 import triton
@@ -44,23 +48,6 @@ def _pow2_ceil(x):
 def _e8m0(code):
     """The FP32 value ``2 ** (code - 127)`` of E8M0 exponent bytes."""
     return (code.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-
-
-@triton.jit
-def _fp4(code):
-    """The FP32 values of E2M1 codes.
-
-    The FP32 value of E2M1 codes (four bits each): sign, two exponent
-    bits and one mantissa bit, ``0.5`` the one subnormal step.
-    """
-    magnitude = code & 0x7
-    exponent = magnitude >> 1
-    mantissa = (magnitude & 1).to(tl.float32)
-    normal = (1.0 + 0.5 * mantissa) * (1 << tl.maximum(exponent - 1, 0)).to(
-        tl.float32
-    )
-    value = tl.where(exponent == 0, 0.5 * mantissa, normal)
-    return tl.where((code & 0x8) != 0, -value, value)
 
 
 @triton.jit
@@ -120,6 +107,27 @@ def _fp4_dequant(x, GROUP: tl.constexpr, E4M3: tl.constexpr):  # noqa: N803
 
 
 @triton.jit
+def _e4m3_codes(x, GROUP: tl.constexpr):  # noqa: N803
+    """A tile's E4M3 codes and E8M0 scales per run of channels.
+
+    A tile ``x`` ``[rows, n]`` FP32 quantized to E4M3 per ``GROUP``
+    channels at a power-of-two scale, as ``_fp8_dequant`` rounds it: the
+    codes ``[rows, n]`` FP8 and each run's scale as its E8M0 exponent byte
+    ``[rows, n / GROUP]`` U8, the operands of a scaled product.
+    """
+    rows: tl.constexpr = x.shape[0]
+    n: tl.constexpr = x.shape[1]
+    blocks = tl.reshape(x, (rows, n // GROUP, GROUP))
+    amax = tl.maximum(tl.max(tl.abs(blocks), axis=2), 1e-4)
+    scale = _pow2_ceil(amax * (1.0 / FP8_MAX))
+    codes = tl.clamp(blocks / scale[:, :, None], -FP8_MAX, FP8_MAX).to(
+        tl.float8e4nv
+    )
+    exponent = ((scale.to(tl.uint32, bitcast=True) >> 23) & 0xFF).to(tl.uint8)
+    return tl.reshape(codes, (rows, n)), exponent
+
+
+@triton.jit
 def block_linear(
     x_ptr,
     w_ptr,
@@ -130,70 +138,104 @@ def block_linear(
     depth,
     x_pitch,
     out_pitch,
+    chunk,
+    groups,
     BLOCK_M: tl.constexpr,  # noqa: N803
     BLOCK_N: tl.constexpr,  # noqa: N803
+    BLOCK_K: tl.constexpr,  # noqa: N803
     WEIGHT: tl.constexpr,  # noqa: N803
-    QUANT: tl.constexpr,  # noqa: N803
+    SPLIT: tl.constexpr,  # noqa: N803
 ):
-    """A block-scaled product of each group of columns.
+    """A block-scaled product of each group of columns, over a run of the depth.
 
-    ``out[:, g] = x[:, g] · w[g]ᵀ`` for each group ``g`` of the third grid
-    axis: ``x`` is ``[rows, groups · depth]`` with rows ``x_pitch`` apart,
-    ``w`` ``[groups · columns, depth]``, ``out`` ``[rows, groups · columns]``
-    with rows ``out_pitch`` apart, in its own element type.
+    ``out[:, g] = x[:, g] · w[g]ᵀ`` for each group ``g``: ``x`` is ``[rows,
+    groups · depth]`` with rows ``x_pitch`` apart, ``w`` ``[groups · columns,
+    depth]``, ``out`` ``[rows, groups · columns]`` with rows ``out_pitch``
+    apart, in its own element type. The third grid axis is ``groups`` times
+    the runs of ``chunk`` channels of the depth each program sums; with
+    ``SPLIT`` each run's FP32 sum is written to its own ``[rows, groups ·
+    columns]`` plane of ``out`` (``linear_sum`` adds them in order), else
+    the program's run is the whole depth.
 
-    ``WEIGHT`` 0 reads a 16-bit weight; 1 an E4M3 weight with one scale a
-    32 × 32 block (``s`` ``[groups · columns / 32, depth / 32]``). With
-    ``QUANT`` each row's activations are quantized to E4M3 per 32 at a
-    power-of-two scale. Both operands are decoded to BF16 and the products
-    accumulate in FP32.
+    ``WEIGHT`` 0 reads a 16-bit weight, multiplied by the 16-bit rows; 1 an
+    E4M3 weight with one E8M0 scale a 32 × 32 block (``s`` ``[groups ·
+    columns / 32, depth / 32]``), whose rows' activations are quantized to
+    E4M3 per 32 at a power-of-two scale and multiplied as a block-scaled
+    product (MXFP8 by MXFP8). The weight's rows are the product's first
+    operand, so a decode's few rows are its narrow side.
     """
     pid_n = tl.program_id(0)
     pid_m = tl.program_id(1)
-    group = tl.program_id(2)
+    split = tl.program_id(2) // groups
+    group = tl.program_id(2) % groups
 
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    offs_k = tl.arange(0, 128)
+    offs_k = tl.arange(0, BLOCK_K)
     m_mask = offs_m < rows
     n_mask = offs_n < columns
+    w_index = tl.minimum(group * columns + offs_n, groups * columns - 1)
 
     x_rows = x_ptr + offs_m[:, None].to(tl.int64) * x_pitch + group * depth
-    w_rows = w_ptr + (group * columns + offs_n[:, None]).to(tl.int64) * depth
-    s_rows = s_ptr + ((group * columns + offs_n) // 32 * (depth // 32))[:, None]
+    w_rows = w_ptr + w_index[:, None].to(tl.int64) * depth
+    s_rows = s_ptr + (w_index // 32 * (depth // 32))[:, None]
 
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k in range(0, depth, 128):
+    start = split * chunk
+    acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
+    for k in range(start, tl.minimum(start + chunk, depth), BLOCK_K):
         a = tl.load(
             x_rows + k + offs_k[None, :], mask=m_mask[:, None], other=0.0
-        ).to(tl.float32)
-        if QUANT:
-            a = _fp8_dequant(a, 32)
-        w = tl.load(
-            w_rows + k + offs_k[None, :], mask=n_mask[:, None], other=0.0
         )
+        w = tl.load(w_rows + k + offs_k[None, :])
         if WEIGHT == 1:
-            scale = _e8m0(
-                tl.load(
-                    s_rows + k // 32 + tl.arange(0, 4)[None, :],
-                    mask=n_mask[:, None],
-                    other=127,
-                )
+            codes, a_scale = _e4m3_codes(a.to(tl.float32), 32)
+            w_scale = tl.load(
+                s_rows + k // 32 + tl.arange(0, BLOCK_K // 32)[None, :]
             )
-            w = tl.reshape(
-                tl.reshape(w.to(tl.float32), (BLOCK_N, 4, 32))
-                * scale[:, :, None],
-                (BLOCK_N, 128),
+            acc = tl.dot_scaled(
+                w, w_scale, "e4m3", tl.trans(codes), a_scale, "e4m3", acc
             )
-        acc = tl.dot(a.to(tl.bfloat16), tl.trans(w.to(tl.bfloat16)), acc)
+        else:
+            acc = tl.dot(w.to(tl.bfloat16), tl.trans(a.to(tl.bfloat16)), acc)
 
-    out = (
-        out_ptr
-        + offs_m[:, None].to(tl.int64) * out_pitch
-        + group * columns
-        + offs_n[None, :]
-    )
+    acc = tl.trans(acc)
+    if SPLIT:
+        plane = out_ptr + split.to(tl.int64) * rows * groups * columns
+        out = (
+            plane
+            + offs_m[:, None].to(tl.int64) * groups * columns
+            + group * columns
+            + offs_n[None, :]
+        )
+    else:
+        out = (
+            out_ptr
+            + offs_m[:, None].to(tl.int64) * out_pitch
+            + group * columns
+            + offs_n[None, :]
+        )
     tl.store(out, acc, mask=m_mask[:, None] & n_mask[None, :])
+
+
+@triton.jit
+def linear_sum(
+    partial_ptr,
+    out_ptr,
+    count,
+    splits,
+    BLOCK: tl.constexpr,  # noqa: N803
+):
+    """``out = Σ_s partial[s]`` in order, rounded once into ``out``'s type.
+
+    ``partial`` ``[splits, count]`` FP32, ``block_linear``'s planes; ``out``
+    ``[count]`` contiguous.
+    """
+    at = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = at < count
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    for split in range(0, splits):
+        acc += tl.load(partial_ptr + split * count + at, mask=mask, other=0.0)
+    tl.store(out_ptr + at, acc, mask=mask)
 
 
 @triton.jit
@@ -380,68 +422,69 @@ def align(
 
 
 @triton.jit
-def _fp4_tile(w_ptr, s_ptr, rows, k, depth, n_mask):
-    """A BF16 tile of an FP4 weight.
+def quantize(
+    x_ptr,
+    codes_ptr,
+    scales_ptr,
+    rows,
+    width,
+    BLOCK: tl.constexpr,  # noqa: N803
+):
+    """Rows rounded to E4M3 per 32 channels at power-of-two scales.
 
-    The BF16 tile ``[BLOCK_N, 128]`` of an FP4 weight ``[n, depth]``
-    (``depth / 2`` bytes a row, one E8M0 scale per 32 elements) at
-    columns ``k .. k + 128``: every value exact in BF16.
+    ``x`` ``[rows, width]`` BF16 as ``codes`` ``[rows, width]`` E4M3 and the
+    E8M0 exponent of each run of 32, ``scales`` ``[rows, width / 32]`` U8:
+    the reference's ``act_quant(x, 32, "ue8m0")`` as a scaled product's
+    operand. One program a run of ``BLOCK`` channels of a row.
     """
-    half = tl.arange(0, 64)
-    codes = tl.load(
-        w_ptr + rows[:, None] * (depth // 2) + k // 2 + half[None, :],
-        mask=n_mask[:, None],
-        other=0,
-    ).to(tl.uint8)
-    low = _fp4(codes & 0xF)
-    high = _fp4(codes >> 4)
-    scales = _e8m0(
-        tl.load(
-            s_ptr
-            + rows[:, None] * (depth // 32)
-            + k // 32
-            + tl.arange(0, 4)[None, :],
-            mask=n_mask[:, None],
-            other=127,
-        )
+    row = tl.program_id(0).to(tl.int64)
+    at = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = at < width
+    x = tl.load(x_ptr + row * width + at, mask=mask, other=0.0).to(tl.float32)
+    codes, exponent = _e4m3_codes(tl.reshape(x, (1, BLOCK)), 32)
+    tl.store(
+        codes_ptr + row * width + at, tl.reshape(codes, (BLOCK,)), mask=mask
     )
-    # Element 2j is pair j's low code and 2j + 1 its high one; pair j lies in
-    # scale block j // 16.
-    pairs = tl.reshape(tl.join(low, high), (low.shape[0], 128))
-    pair_scale = tl.reshape(
-        tl.broadcast_to(scales[:, :, None], (scales.shape[0], 4, 32)),
-        (scales.shape[0], 128),
+    runs = tl.program_id(1) * (BLOCK // 32) + tl.arange(0, BLOCK // 32)
+    tl.store(
+        scales_ptr + row * (width // 32) + runs,
+        tl.reshape(exponent, (BLOCK // 32,)),
+        mask=runs < width // 32,
     )
-    return (pairs * pair_scale).to(tl.bfloat16)
 
 
 @triton.jit
-def expert_up(
-    x_ptr,
+def expert_gemm(
+    codes_ptr,
+    scales_ptr,
     aligned_ptr,
-    routes_ptr,
-    w13_ptr,
-    s13_ptr,
+    w_ptr,
+    s_ptr,
     out_ptr,
     width,
     depth,
-    limit,
     held,
     capacity,
     TOP: tl.constexpr,  # noqa: N803
+    BY_TOKEN: tl.constexpr,  # noqa: N803
     BLOCK_M: tl.constexpr,  # noqa: N803
     BLOCK_N: tl.constexpr,  # noqa: N803
+    BLOCK_K: tl.constexpr,  # noqa: N803
 ):
-    """The experts' first product and its activation.
+    """One tile of routes times its expert's FP4 rows, as an MXFP4 product.
 
-    The first product of one tile of routes and its activation: for each
-    slot of tile ``program_id(1)``, ``out[slot] = weight · silu(min(g, limit))
-    · clamp(u, ±limit)`` with ``g`` and ``u`` the expert's gate and up
-    products of the route's token, each rounded to BF16. ``x`` ``[tokens,
-    depth]`` BF16, quantized to E4M3 per 32; ``w13`` the held experts' FP4
-    stacks ``[held, 2 · width, depth / 2]`` (gate rows, then up rows),
-    ``s13`` their scales; ``out`` ``[capacity, width]`` BF16. ``aligned`` is
-    ``align``'s output, ``routes`` ``route``'s.
+    For each slot of tile ``program_id(1)`` (``aligned``, ``align``'s
+    output), the product of its activations by its expert's rows
+    ``program_id(0) · BLOCK_N ..``: ``w`` the held experts' E2M1 stacks
+    ``[held, width, depth / 2]`` (two codes a byte, the even column's in the
+    low nibble) with one E8M0 scale per 32 (``s`` ``[held, width, depth /
+    32]``), the activations ``codes`` E4M3 with ``scales`` E8M0 per 32
+    (``quantize``'s output) at the slot's token (``BY_TOKEN``, rows
+    ``[tokens, depth]``) or at the slot itself (rows ``[capacity,
+    depth]``). Every product of a code pair is exact and the sums are FP32,
+    as the decoded operands' are. ``out`` BF16: ``[capacity, width]`` at
+    each slot with ``BY_TOKEN``, else ``[routes, width]`` at each slot's
+    route.
     """
     order_ptr = aligned_ptr + held
     blocks_ptr = aligned_ptr + held + capacity
@@ -454,36 +497,89 @@ def expert_up(
     slots = block * BLOCK_M + tl.arange(0, BLOCK_M)
     routes = tl.load(order_ptr + slots)
     live = routes >= 0
-    tokens = tl.where(live, routes // TOP, 0).to(tl.int64)
+    if BY_TOKEN:
+        a_rows = tl.where(live, routes // TOP, 0).to(tl.int64)
+    else:
+        a_rows = slots.to(tl.int64)
 
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    n_mask = offs_n < width
-    gate_rows = expert.to(tl.int64) * 2 * width + offs_n
-    up_rows = gate_rows + width
-    offs_k = tl.arange(0, 128)
+    w_rows = expert.to(tl.int64) * width + offs_n
+    offs_k = tl.arange(0, BLOCK_K)
+    pairs = tl.arange(0, BLOCK_K // 2)
+    runs = tl.arange(0, BLOCK_K // 32)
 
-    gate = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    up = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k in range(0, depth, 128):
-        a = tl.load(
-            x_ptr + tokens[:, None] * depth + k + offs_k[None, :],
-            mask=live[:, None],
-            other=0.0,
-        ).to(tl.float32)
-        a16 = _fp8_dequant(a, 32).to(tl.bfloat16)
-        gate = tl.dot(
-            a16,
-            tl.trans(_fp4_tile(w13_ptr, s13_ptr, gate_rows, k, depth, n_mask)),
-            gate,
+    acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
+    for k in range(0, depth, BLOCK_K):
+        a = tl.load(codes_ptr + a_rows[:, None] * depth + k + offs_k[None, :])
+        a_scale = tl.load(
+            scales_ptr
+            + a_rows[:, None] * (depth // 32)
+            + k // 32
+            + runs[None, :]
         )
-        up = tl.dot(
-            a16,
-            tl.trans(_fp4_tile(w13_ptr, s13_ptr, up_rows, k, depth, n_mask)),
-            up,
+        w = tl.load(
+            w_ptr + w_rows[:, None] * (depth // 2) + k // 2 + pairs[None, :]
+        )
+        w_scale = tl.load(
+            s_ptr + w_rows[:, None] * (depth // 32) + k // 32 + runs[None, :]
+        )
+        acc = tl.dot_scaled(
+            w, w_scale, "e2m1", tl.trans(a), a_scale, "e4m3", acc
         )
 
-    gate = tl.minimum(gate.to(tl.bfloat16).to(tl.float32), limit)
-    up = tl.clamp(up.to(tl.bfloat16).to(tl.float32), -limit, limit)
+    acc = tl.trans(acc).to(tl.bfloat16)
+    if BY_TOKEN:
+        out = out_ptr + slots[:, None].to(tl.int64) * width + offs_n[None, :]
+        tl.store(out, acc)
+    else:
+        out = (
+            out_ptr
+            + tl.where(live, routes, 0)[:, None].to(tl.int64) * width
+            + offs_n[None, :]
+        )
+        tl.store(out, acc, mask=live[:, None])
+
+
+@triton.jit
+def expert_act(
+    x_ptr,
+    aligned_ptr,
+    routes_ptr,
+    out_ptr,
+    width,
+    limit,
+    held,
+    capacity,
+    TOP: tl.constexpr,  # noqa: N803
+    BLOCK_M: tl.constexpr,  # noqa: N803
+    BLOCK: tl.constexpr,  # noqa: N803
+):
+    """The experts' gated activation of one tile of routes.
+
+    ``out[slot] = weight · silu(min(g, limit)) · clamp(u, ±limit)`` for each
+    slot of tile ``program_id(1)``, ``g`` and ``u`` its gate and up products
+    ``x`` ``[capacity, 2 · width]`` BF16 (gate columns, then up), the weight
+    its route's (``routes``, ``route``'s output): ``out`` ``[capacity,
+    width]`` BF16.
+    """
+    blocks_ptr = aligned_ptr + held + capacity
+    block = tl.program_id(1)
+    if tl.load(blocks_ptr + block) < 0:
+        return
+
+    slots = block * BLOCK_M + tl.arange(0, BLOCK_M)
+    routes = tl.load(aligned_ptr + held + slots)
+    live = routes >= 0
+    at = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = at < width
+    rows = slots[:, None].to(tl.int64) * 2 * width
+
+    gate = tl.load(x_ptr + rows + at[None, :], mask=mask[None, :], other=0.0)
+    up = tl.load(
+        x_ptr + rows + width + at[None, :], mask=mask[None, :], other=0.0
+    )
+    gate = tl.minimum(gate.to(tl.float32), limit)
+    up = tl.clamp(up.to(tl.float32), -limit, limit)
     route = tl.where(live, routes, 0)
     bits = tl.load(
         routes_ptr + route // TOP * 2 * TOP + TOP + route % TOP,
@@ -493,65 +589,8 @@ def expert_up(
     weight = bits.to(tl.float32, bitcast=True)
     h = gate / (1.0 + tl.exp(-gate)) * up * weight[:, None]
 
-    out = out_ptr + slots[:, None].to(tl.int64) * width + offs_n[None, :]
-    tl.store(out, h, mask=n_mask[None, :])
-
-
-@triton.jit
-def expert_down(
-    h_ptr,
-    aligned_ptr,
-    w2_ptr,
-    s2_ptr,
-    out_ptr,
-    width,
-    depth,
-    held,
-    capacity,
-    BLOCK_M: tl.constexpr,  # noqa: N803
-    BLOCK_N: tl.constexpr,  # noqa: N803
-):
-    """The experts' second product.
-
-    The second product of one tile of routes: ``out[route] = h[slot] ·
-    w2ᵀ``, ``h`` ``[capacity, depth]`` BF16 quantized to E4M3 per 32, ``w2``
-    the held experts' FP4 stacks ``[held, width, depth / 2]``, ``out``
-    ``[routes, width]`` BF16 at each slot's route.
-    """
-    order_ptr = aligned_ptr + held
-    blocks_ptr = aligned_ptr + held + capacity
-    pid_n = tl.program_id(0)
-    block = tl.program_id(1)
-    expert = tl.load(blocks_ptr + block)
-    if expert < 0:
-        return
-
-    slots = block * BLOCK_M + tl.arange(0, BLOCK_M)
-    routes = tl.load(order_ptr + slots)
-    live = routes >= 0
-
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    n_mask = offs_n < width
-    rows = expert.to(tl.int64) * width + offs_n
-    offs_k = tl.arange(0, 128)
-
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k in range(0, depth, 128):
-        a = tl.load(
-            h_ptr + slots[:, None].to(tl.int64) * depth + k + offs_k[None, :]
-        ).to(tl.float32)
-        acc = tl.dot(
-            _fp8_dequant(a, 32).to(tl.bfloat16),
-            tl.trans(_fp4_tile(w2_ptr, s2_ptr, rows, k, depth, n_mask)),
-            acc,
-        )
-
-    out = (
-        out_ptr
-        + tl.where(live, routes, 0)[:, None].to(tl.int64) * width
-        + offs_n[None, :]
-    )
-    tl.store(out, acc, mask=live[:, None] & n_mask[None, :])
+    out = out_ptr + slots[:, None].to(tl.int64) * width + at[None, :]
+    tl.store(out, h, mask=mask[None, :])
 
 
 @triton.jit
@@ -608,23 +647,26 @@ def add_round(
 def hc_mix(
     x_ptr,
     fn_ptr,
-    out_ptr,
+    partial_ptr,
     tokens,
     width,
-    eps,
+    chunk,
     MIXES: tl.constexpr,  # noqa: N803
     PADDED: tl.constexpr,  # noqa: N803
     BLOCK_T: tl.constexpr,  # noqa: N803
     BLOCK_K: tl.constexpr,  # noqa: N803
 ):
-    """The mixes of a hyper-connection.
+    """A run of the depth of a hyper-connection's mixes.
 
-    The mixes of a hyper-connection: ``out[t] = (x[t] · fnᵀ) ·
-    rsqrt(mean(x[t]²) + eps)`` over each token's streams flattened, ``x``
-    ``[tokens, width]`` BF16, ``fn`` ``[MIXES, width]`` FP32, ``out``
-    ``[tokens, MIXES]`` FP32; the product is FP32's.
+    The products ``x[t] · fnᵀ`` and the squares ``Σ x[t]²`` over the run of
+    ``chunk`` channels ``program_id(1) · chunk ..`` of each token's streams
+    flattened, ``x`` ``[tokens, width]`` BF16, ``fn`` ``[MIXES, width]`` FP32,
+    in FP32: ``partial`` ``[runs, tokens, PADDED + 1]``, a token's mixes then
+    its squares, which ``hc_mix_sum`` adds. The products run on the tensor
+    cores as two TF32 products, of the weight's TF32 head and of its rest.
     """
     offs_t = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
+    run = tl.program_id(1)
     t_mask = offs_t < tokens
     offs_m = tl.arange(0, PADDED)
     m_mask = offs_m < MIXES
@@ -632,7 +674,8 @@ def hc_mix(
 
     acc = tl.zeros((BLOCK_T, PADDED), dtype=tl.float32)
     squares = tl.zeros([BLOCK_T], dtype=tl.float32)
-    for k in range(0, width, BLOCK_K):
+    start = run * chunk
+    for k in range(start, tl.minimum(start + chunk, width), BLOCK_K):
         x = tl.load(
             x_ptr + offs_t[:, None].to(tl.int64) * width + k + offs_k[None, :],
             mask=t_mask[:, None],
@@ -644,11 +687,48 @@ def hc_mix(
             other=0.0,
         )
         squares += tl.sum(x * x, axis=1)
-        acc = tl.dot(x, fn, acc, input_precision="ieee")
+        # A BF16 row is exact in TF32; the weight is its TF32 head plus
+        # the FP32 rest, each product exact in FP32 but for the rest's
+        # last bits (2^-21 of the weight).
+        head = (fn.to(tl.uint32, bitcast=True) & 0xFFFFE000).to(
+            tl.float32, bitcast=True
+        )
+        acc = tl.dot(x, head, acc, input_precision="tf32")
+        acc = tl.dot(x, fn - head, acc, input_precision="tf32")
 
+    row = (PADDED + 1) * (run.to(tl.int64) * tokens + offs_t)
+    tl.store(
+        partial_ptr + row[:, None] + offs_m[None, :], acc, mask=t_mask[:, None]
+    )
+    tl.store(partial_ptr + row + PADDED, squares, mask=t_mask)
+
+
+@triton.jit
+def hc_mix_sum(
+    partial_ptr,
+    out_ptr,
+    tokens,
+    width,
+    runs,
+    eps,
+    MIXES: tl.constexpr,  # noqa: N803
+    PADDED: tl.constexpr,  # noqa: N803
+):
+    """A hyper-connection's mixes from ``hc_mix``'s runs.
+
+    ``out[t] = (Σ_r products) · rsqrt(Σ_r squares / width + eps)``, the runs
+    added in order: ``out`` ``[tokens, MIXES]`` FP32. One program a token.
+    """
+    token = tl.program_id(0).to(tl.int64)
+    lanes = tl.arange(0, PADDED)
+    acc = tl.zeros([PADDED], dtype=tl.float32)
+    squares = tl.zeros([1], dtype=tl.float32)
+    for run in range(0, runs):
+        row = partial_ptr + (PADDED + 1) * (run * tokens + token)
+        acc += tl.load(row + lanes)
+        squares += tl.load(row + PADDED + tl.arange(0, 1))
     rsqrt = 1.0 / tl.sqrt(squares / width + eps)
-    out = out_ptr + offs_t[:, None] * MIXES + offs_m[None, :]
-    tl.store(out, acc * rsqrt[:, None], mask=t_mask[:, None] & m_mask[None, :])
+    tl.store(out_ptr + token * MIXES + lanes, acc * rsqrt, mask=lanes < MIXES)
 
 
 @triton.jit
@@ -938,29 +1018,96 @@ def _place(
     slots_ptr,
     requests,
     tokens,
-    pool_rows,
     REQUESTS: tl.constexpr,  # noqa: N803
 ):
-    """A token's place in its request and the state pool.
+    """A token's place in the step.
 
-    A token's position, its request's first and last positions of the step
-    and the request's row of the state pool, and whether that row is one of
-    the pool's: an idle batch's rows (a rehearsal's) may name none.
+    The token's request (its row of the page tables), its position, the
+    request's first position of the step and whether the step writes the
+    token's row (``slots`` I32, negative for a padding token, which writes
+    none and whose reads nothing uses).
     """
     request = _request(offsets_ptr, requests, token, REQUESTS)
     start = tl.minimum(
         tl.maximum(tl.load(offsets_ptr + request).to(tl.int32), 0), tokens - 1
     )
-    end = tl.minimum(
-        tl.maximum(tl.load(offsets_ptr + request + 1).to(tl.int32), start + 1),
-        tokens,
-    )
-    position = tl.load(positions_ptr + token).to(tl.int32)
+    position = tl.maximum(tl.load(positions_ptr + token).to(tl.int32), 0)
     first = tl.load(positions_ptr + start).to(tl.int32)
-    last = tl.load(positions_ptr + end - 1).to(tl.int32)
-    slot = tl.load(slots_ptr + request).to(tl.int64)
-    held = (slot >= 0) & (slot < pool_rows)
-    return position, first, last, tl.where(held, slot, 0), held
+    writes = tl.load(slots_ptr + token).to(tl.int32) >= 0
+    return request, position, first, writes
+
+
+@triton.jit
+def _rows(tables_ptr, request, at, valid, pitch, PAGE: tl.constexpr):  # noqa: N803
+    """The cache rows of a request's positions.
+
+    Position ``at`` of request ``request`` lies on its page ``tables[request,
+    at // PAGE]`` (``tables`` ``[requests, pitch]`` U32), in row ``at %
+    PAGE`` of it: the row ``page · PAGE + at % PAGE`` of the context's rows.
+    A position that is not ``valid`` names row 0, the padding page's.
+    """
+    at = tl.where(valid, at, 0)
+    page = tl.load(
+        tables_ptr + request.to(tl.int64) * pitch + at // PAGE,
+        mask=valid,
+        other=0,
+    ).to(tl.int64)
+    return page * PAGE + (at % PAGE).to(tl.int64)
+
+
+@triton.jit
+def commit(
+    keys_ptr,
+    proj_ptr,
+    rows_ptr,
+    tables_ptr,
+    slots_ptr,
+    positions_ptr,
+    offsets_ptr,
+    requests,
+    tokens,
+    width,
+    pitch,
+    window,
+    pool,
+    RATIO: tl.constexpr,  # noqa: N803
+    DIM: tl.constexpr,  # noqa: N803
+    BLOCK: tl.constexpr,  # noqa: N803
+    PAGE: tl.constexpr,  # noqa: N803
+    REQUESTS: tl.constexpr,  # noqa: N803
+):
+    """The step's tokens' rows of a layer.
+
+    Each token's window key of ``keys`` ``[tokens, DIM]`` BF16 into its row
+    of the context ``rows`` (``width`` BF16 elements a row) at element
+    ``window`` and, in a source that pools ``RATIO`` > 1 positions an entry,
+    its projections ``proj`` ``[tokens, 2 · DIM]`` FP32 (keys, then scores)
+    at element ``pool``, as ``2 · DIM`` FP32.
+    """
+    token = tl.program_id(0)
+    request, position, first, writes = _place(
+        token, positions_ptr, offsets_ptr, slots_ptr, requests, tokens, REQUESTS
+    )
+    if not writes:
+        return
+    row = (
+        rows_ptr
+        + _rows(tables_ptr, request, position, True, pitch, PAGE) * width
+    )
+    channels = tl.arange(0, DIM)
+    tl.store(
+        row + window + channels,
+        tl.load(keys_ptr + token.to(tl.int64) * DIM + channels),
+    )
+
+    if RATIO > 1:
+        pooled = (row + pool).to(tl.pointer_type(tl.float32))
+        for c in range(0, 2 * DIM, BLOCK):
+            at = c + tl.arange(0, BLOCK)
+            tl.store(
+                pooled + at,
+                tl.load(proj_ptr + token.to(tl.int64) * 2 * DIM + at),
+            )
 
 
 @triton.jit
@@ -970,19 +1117,18 @@ def compress(
     wk_ptr,
     k_norm_ptr,
     freq_ptr,
-    state_ptr,
+    rows_ptr,
+    tables_ptr,
     slots_ptr,
     positions_ptr,
     offsets_ptr,
     requests,
     tokens,
-    pool_rows,
-    state_bytes,
-    pool_kv,
-    pool_score,
-    stored,
-    keys,
-    capacity,
+    width,
+    pitch,
+    entry,
+    key,
+    pool,
     eps,
     factor,
     low,
@@ -993,82 +1139,49 @@ def compress(
     INDEX: tl.constexpr,  # noqa: N803
     ROPE: tl.constexpr,  # noqa: N803
     BLOCK_C: tl.constexpr,  # noqa: N803
+    PAGE: tl.constexpr,  # noqa: N803
     REQUESTS: tl.constexpr,  # noqa: N803
     YARN: tl.constexpr,  # noqa: N803
 ):
-    """The entries and index keys the step completes, written to the state.
+    """The entries and index keys the step completes, written to its rows.
 
     For each token that ends a group of ``RATIO`` positions: the group's
     latent, the softmax-weighted pool of its keys per channel (``RATIO`` 1:
     the token's key), rounded to BF16 and RMS-normalized with ``norm``. Its
     index key ``k_norm(wk · latent)`` (``wk`` ``[INDEX, DIM]`` BF16), turned
     at the group's first position and rounded to E2M1 per 32 at a
-    power-of-two scale, is written to the state's ``keys``; the latent,
-    turned there and rounded to E2M1 per 16 at an E4M3 scale, to its
-    ``stored`` entries (one row a group, ``capacity`` of them). ``proj``
-    ``[tokens, PROJ]`` FP32 (``2 · DIM`` with ``RATIO`` > 1, else ``DIM``)
-    holds the step's keys then scores; positions before the request's first
-    of the step are read from the state's pool ring (``pool_kv``,
-    ``pool_score`` byte offsets, one row of ``DIM`` FP32 a position, ``RATIO``
-    rows).
+    power-of-two scale, is written at element ``key`` of the token's row;
+    the latent, turned there and rounded to E2M1 per 16 at an E4M3 scale, at
+    element ``entry``. ``proj`` ``[tokens, PROJ]`` FP32 holds the step's
+    keys (``RATIO`` 1); a pooling source reads every position's keys and
+    scores from its rows (``pool``, written by ``commit`` first).
     """
     token = tl.program_id(0)
-    position, first, last, slot, held = _place(
-        token,
-        positions_ptr,
-        offsets_ptr,
-        slots_ptr,
-        requests,
-        tokens,
-        pool_rows,
-        REQUESTS,
+    request, position, first, writes = _place(
+        token, positions_ptr, offsets_ptr, slots_ptr, requests, tokens, REQUESTS
     )
-    group = position // RATIO
-    if (
-        ((position + 1) % RATIO != 0)
-        | (position < 0)
-        | (not held)
-        | (group >= capacity)
-    ):
+    if ((position + 1) % RATIO != 0) | (not writes):
         return
-    state = state_ptr + slot * state_bytes
-    width: tl.constexpr = PROJ
+    group = position // RATIO
+    own = (
+        rows_ptr
+        + _rows(tables_ptr, request, position, True, pitch, PAGE) * width
+    )
     channels = tl.arange(0, DIM)
-    entries = (state + stored).to(tl.pointer_type(tl.bfloat16))
-    entry_row = entries + group.to(tl.int64) * DIM
+    entry_row = own + entry
 
     if RATIO == 1:
-        latent = tl.load(proj_ptr + token.to(tl.int64) * width + channels)
+        latent = tl.load(proj_ptr + token.to(tl.int64) * PROJ + channels)
     else:
-        ring_kv = (state + pool_kv).to(tl.pointer_type(tl.float32))
-        ring_score = (state + pool_score).to(tl.pointer_type(tl.float32))
         j = tl.arange(0, RATIO)
-        source = group * RATIO + j
-        step_row = token - position + source
-        in_step = (source >= first) & (step_row >= 0) & (step_row < tokens)
-        in_state = source < first
-        step_rows = step_row.to(tl.int64) * width
-        ring_rows = (source % RATIO).to(tl.int64) * DIM
-        kv = tl.load(
-            proj_ptr + step_rows[:, None] + channels[None, :],
-            mask=in_step[:, None],
-            other=0.0,
+        members = _rows(
+            tables_ptr, request, group * RATIO + j, j >= 0, pitch, PAGE
         )
-        kv += tl.load(
-            ring_kv + ring_rows[:, None] + channels[None, :],
-            mask=in_state[:, None],
-            other=0.0,
+        pooled = (rows_ptr + members * width + pool).to(
+            tl.pointer_type(tl.float32)
         )
-        score = tl.load(
-            proj_ptr + step_rows[:, None] + DIM + channels[None, :],
-            mask=in_step[:, None],
-            other=0.0,
-        )
-        score += tl.load(
-            ring_score + ring_rows[:, None] + channels[None, :],
-            mask=in_state[:, None],
-            other=0.0,
-        )
+        kv = tl.load(pooled[:, None] + channels[None, :])
+        score = tl.load(pooled[:, None] + DIM + channels[None, :])
         weights = tl.exp(score - tl.max(score, axis=0)[None, :])
         weights = weights / tl.sum(weights, axis=0)[None, :]
         latent = tl.sum(weights * kv, axis=0)
@@ -1082,23 +1195,27 @@ def compress(
     start = (group * RATIO).to(tl.float32)
 
     # The index key: k_norm(wk · latent), turned and rounded to E2M1 per 32;
-    # the product reads the latent from the entry's row, which the entry
+    # the product reads the latent from the entry's place, which the entry
     # itself overwrites after.
     tl.store(entry_row + channels, latent)
     tl.debug_barrier()
     rows = tl.arange(0, INDEX)
-    key = tl.zeros([INDEX], dtype=tl.float32)
+    index_key = tl.zeros([INDEX], dtype=tl.float32)
     for c in range(0, DIM, BLOCK_C):
         part = c + tl.arange(0, BLOCK_C)
         w = tl.load(wk_ptr + rows[:, None] * DIM + part[None, :]).to(tl.float32)
         piece = tl.load(entry_row + part).to(tl.float32)
-        key += tl.sum(w * piece[None, :], axis=1)
+        index_key += tl.sum(w * piece[None, :], axis=1)
     tl.debug_barrier()
-    key = key.to(tl.bfloat16).to(tl.float32)
-    key = key / tl.sqrt(tl.sum(key * key, axis=0) / INDEX + eps)
-    key = (key * tl.load(k_norm_ptr + rows).to(tl.float32)).to(tl.bfloat16)
-    key = _turned(
-        key.to(tl.float32),
+    index_key = index_key.to(tl.bfloat16).to(tl.float32)
+    index_key = index_key / tl.sqrt(
+        tl.sum(index_key * index_key, axis=0) / INDEX + eps
+    )
+    index_key = (index_key * tl.load(k_norm_ptr + rows).to(tl.float32)).to(
+        tl.bfloat16
+    )
+    index_key = _turned(
+        index_key.to(tl.float32),
         start,
         freq_ptr,
         factor,
@@ -1109,16 +1226,13 @@ def compress(
         YARN,
         False,
     )
-    key = tl.reshape(
-        _fp4_dequant(tl.reshape(key, (1, INDEX)), 32, False), (INDEX,)
+    index_key = tl.reshape(
+        _fp4_dequant(tl.reshape(index_key, (1, INDEX)), 32, False), (INDEX,)
     )
-    index_keys = (state + keys).to(tl.pointer_type(tl.bfloat16))
-    tl.store(
-        index_keys + group.to(tl.int64) * INDEX + rows, key.to(tl.bfloat16)
-    )
+    tl.store(own + key + rows, index_key.to(tl.bfloat16))
 
     # The entry: the latent turned and rounded to E2M1 per 16 at E4M3 scales.
-    entry = _turned(
+    value = _turned(
         latent.to(tl.float32),
         start,
         freq_ptr,
@@ -1130,17 +1244,18 @@ def compress(
         YARN,
         False,
     )
-    entry = tl.reshape(
-        _fp4_dequant(tl.reshape(entry, (1, DIM)), 16, True), (DIM,)
+    value = tl.reshape(
+        _fp4_dequant(tl.reshape(value, (1, DIM)), 16, True), (DIM,)
     )
-    tl.store(entry_row + channels, entry.to(tl.bfloat16))
+    tl.store(entry_row + channels, value.to(tl.bfloat16))
 
 
 @triton.jit
 def select_entries(
     q_ptr,
     w_ptr,
-    state_ptr,
+    rows_ptr,
+    tables_ptr,
     slots_ptr,
     positions_ptr,
     offsets_ptr,
@@ -1148,9 +1263,9 @@ def select_entries(
     out_ptr,
     requests,
     tokens,
-    pool_rows,
-    state_bytes,
-    keys,
+    width,
+    pitch,
+    key,
     capacity,
     scale,
     RATIO: tl.constexpr,  # noqa: N803
@@ -1158,6 +1273,7 @@ def select_entries(
     INDEX: tl.constexpr,  # noqa: N803
     TOPK: tl.constexpr,  # noqa: N803
     BLOCK: tl.constexpr,  # noqa: N803
+    PAGE: tl.constexpr,  # noqa: N803
     REQUESTS: tl.constexpr,  # noqa: N803
 ):
     """The entries a token's attention reads: the indexer's top ``TOPK``.
@@ -1166,25 +1282,17 @@ def select_entries(
     or before it), ``Σ_h relu(q_h · k) · w_h · scale`` over its ``HEADS``
     index queries ``q`` ``[tokens, HEADS, INDEX]`` BF16 and weights ``w``
     ``[tokens, HEADS]`` BF16 (rounded to BF16 after ``scale``) against the
-    state's index keys, in FP32 into the scratch row ``scores`` ``[tokens,
-    capacity]``. ``out`` ``[tokens, TOPK]`` I32 lists the ``TOPK`` highest
-    in increasing order, every visible entry while they number no more, the
-    lowest indices first among equal scores; ``-1`` fills the rest.
+    index keys at element ``key`` of each group's last position's row, in
+    FP32 into the scratch row ``scores`` ``[tokens, capacity]``. ``out``
+    ``[tokens, TOPK]`` I32 lists the ``TOPK`` highest in increasing order,
+    every visible entry while they number no more, the lowest indices first
+    among equal scores; ``-1`` fills the rest.
     """
     token = tl.program_id(0)
-    position, first, last, slot, held = _place(
-        token,
-        positions_ptr,
-        offsets_ptr,
-        slots_ptr,
-        requests,
-        tokens,
-        pool_rows,
-        REQUESTS,
+    request, position, first, writes = _place(
+        token, positions_ptr, offsets_ptr, slots_ptr, requests, tokens, REQUESTS
     )
-    visible = tl.where(
-        held, tl.minimum(tl.maximum(position + 1, 0) // RATIO, capacity), 0
-    )
+    visible = tl.where(writes, tl.minimum((position + 1) // RATIO, capacity), 0)
     lanes = tl.arange(0, BLOCK)
     out = out_ptr + token.to(tl.int64) * TOPK
     for start in range(0, TOPK, BLOCK):
@@ -1193,8 +1301,6 @@ def select_entries(
     if visible <= TOPK:
         return
 
-    state = state_ptr + slot * state_bytes
-    index_keys = (state + keys).to(tl.pointer_type(tl.bfloat16))
     heads = tl.arange(0, HEADS)
     dims = tl.arange(0, INDEX)
     q = tl.load(
@@ -1210,8 +1316,11 @@ def select_entries(
     for start in range(0, visible, BLOCK):
         at = start + lanes
         valid = at < visible
+        held = _rows(
+            tables_ptr, request, at * RATIO + RATIO - 1, valid, pitch, PAGE
+        )
         k = tl.load(
-            index_keys + at.to(tl.int64)[:, None] * INDEX + dims[None, :],
+            rows_ptr + held[:, None] * width + key + dims[None, :],
             mask=valid[:, None],
             other=0.0,
         )
@@ -1287,9 +1396,9 @@ def _attend_block(q, k, valid, m, total, acc, scale):
 @triton.jit
 def attend(
     q_ptr,
-    keys_ptr,
     list_ptr,
-    state_ptr,
+    rows_ptr,
+    tables_ptr,
     slots_ptr,
     sink_ptr,
     positions_ptr,
@@ -1297,47 +1406,37 @@ def attend(
     out_ptr,
     requests,
     tokens,
-    pool_rows,
-    state_bytes,
-    ring,
-    stored,
+    width,
+    pitch,
+    window,
+    entry,
     scale,
     HEADS: tl.constexpr,  # noqa: N803
     GROUP: tl.constexpr,  # noqa: N803
     DIM: tl.constexpr,  # noqa: N803
     WINDOW: tl.constexpr,  # noqa: N803
     TOPK: tl.constexpr,  # noqa: N803
+    RATIO: tl.constexpr,  # noqa: N803
     BLOCK: tl.constexpr,  # noqa: N803
+    PAGE: tl.constexpr,  # noqa: N803
     REQUESTS: tl.constexpr,  # noqa: N803
 ):
     """A token's heads over its window and its listed entries.
 
     A token's ``GROUP`` heads from ``program_id(1) · GROUP`` of ``q``
-    ``[tokens, HEADS, DIM]`` attending its window's keys and, with ``TOPK``,
-    the entries ``list`` ``[tokens, TOPK]`` I32 names (``-1`` none) of the
-    state's ``stored`` entries, with a sink of logit ``sink[h]`` in each
-    head's softmax: ``out`` ``[tokens, HEADS, DIM]`` BF16. The request's
-    window positions before its first of the step are read from the state's
-    ``ring`` (one key a position modulo ``WINDOW``), its step's from ``keys``
-    ``[tokens, DIM]``.
+    ``[tokens, HEADS, DIM]`` attending its window's keys (element ``window``
+    of the rows of its last ``WINDOW`` positions, its own included) and, with
+    ``TOPK``, the entries ``list`` ``[tokens, TOPK]`` I32 names (``-1``
+    none; element ``entry`` of each group's last position's row), with a
+    sink of logit ``sink[h]`` in each head's softmax: ``out`` ``[tokens,
+    HEADS, DIM]`` BF16.
     """
     token = tl.program_id(0)
-    position, first, last, slot, held = _place(
-        token,
-        positions_ptr,
-        offsets_ptr,
-        slots_ptr,
-        requests,
-        tokens,
-        pool_rows,
-        REQUESTS,
+    request, position, first, writes = _place(
+        token, positions_ptr, offsets_ptr, slots_ptr, requests, tokens, REQUESTS
     )
-    # A row of no request (an idle batch's) attends its own key alone.
-    position = tl.where(held, tl.maximum(position, 0), 0)
-    first = tl.where(held, first, 0)
-    state = state_ptr + slot * state_bytes
-    ring_keys = (state + ring).to(tl.pointer_type(tl.bfloat16))
-    stored_entries = (state + stored).to(tl.pointer_type(tl.bfloat16))
+    # A padding token reads its request's first row alone.
+    position = tl.where(writes, position, 0)
 
     heads = tl.program_id(1) * GROUP + tl.arange(0, GROUP)
     channels = tl.arange(0, DIM)
@@ -1357,37 +1456,32 @@ def attend(
         tl.maximum(position - WINDOW + 1, 0), position + 1, BLOCK
     ):
         source = start + lanes
-        step_row = token - position + source
         valid = source <= position
-        in_step = (
-            valid & (source >= first) & (step_row >= 0) & (step_row < tokens)
-        )
-        in_state = valid & (source < first)
-        step_rows = step_row.to(tl.int64) * DIM
-        ring_rows = (source % WINDOW).to(tl.int64) * DIM
+        held = _rows(tables_ptr, request, source, valid, pitch, PAGE)
         k = tl.load(
-            keys_ptr + step_rows[:, None] + channels[None, :],
-            mask=in_step[:, None],
-            other=0.0,
-        )
-        k += tl.load(
-            ring_keys + ring_rows[:, None] + channels[None, :],
-            mask=in_state[:, None],
+            rows_ptr + held[:, None] * width + window + channels[None, :],
+            mask=valid[:, None],
             other=0.0,
         )
         m, total, acc = _attend_block(q, k, valid, m, total, acc, scale)
 
-    # The listed entries, every one already in the state.
+    # The listed entries, every one already written.
     if TOPK > 0:
         listed = list_ptr + token.to(tl.int64) * TOPK
         for start in range(0, TOPK, BLOCK):
             at = start + lanes
             group = tl.load(listed + at, mask=at < TOPK, other=-1)
-            valid = (group >= 0) & held
+            valid = (group >= 0) & writes
+            held = _rows(
+                tables_ptr,
+                request,
+                group * RATIO + RATIO - 1,
+                valid,
+                pitch,
+                PAGE,
+            )
             k = tl.load(
-                stored_entries
-                + tl.maximum(group, 0).to(tl.int64)[:, None] * DIM
-                + channels[None, :],
+                rows_ptr + held[:, None] * width + entry + channels[None, :],
                 mask=valid[:, None],
                 other=0.0,
             )
@@ -1404,81 +1498,11 @@ def attend(
 
 
 @triton.jit
-def commit(
-    keys_ptr,
-    proj_ptr,
-    positions_ptr,
-    offsets_ptr,
-    state_ptr,
-    slots_ptr,
-    requests,
-    tokens,
-    pool_rows,
-    state_bytes,
-    ring,
-    pool_kv,
-    pool_score,
-    RATIO: tl.constexpr,  # noqa: N803
-    DIM: tl.constexpr,  # noqa: N803
-    WINDOW: tl.constexpr,  # noqa: N803
-    BLOCK: tl.constexpr,  # noqa: N803
-    REQUESTS: tl.constexpr,  # noqa: N803
-):
-    """The step's tokens written into their requests' state.
-
-    A token's rows written into its request's state: its key into the
-    ring at its position modulo ``WINDOW`` and, in a layer that pools
-    ``RATIO`` > 1 positions an entry, its projections into the pool ring; a
-    ring slot a later token of the same step takes is left to it.
-    """
-    token = tl.program_id(0)
-    position, first, last, slot, held = _place(
-        token,
-        positions_ptr,
-        offsets_ptr,
-        slots_ptr,
-        requests,
-        tokens,
-        pool_rows,
-        REQUESTS,
-    )
-    if (not held) | (position < 0):
-        return
-    state = state_ptr + slot * state_bytes
-    row = token.to(tl.int64)
-
-    if position + WINDOW > last:
-        channels = tl.arange(0, DIM)
-        ring_keys = (state + ring).to(tl.pointer_type(tl.bfloat16))
-        key = tl.load(keys_ptr + row * DIM + channels)
-        tl.store(
-            ring_keys + (position % WINDOW).to(tl.int64) * DIM + channels, key
-        )
-
-    if RATIO > 1:
-        if position + RATIO > last:
-            at_row = (position % RATIO).to(tl.int64) * DIM
-            ring_kv = (state + pool_kv).to(tl.pointer_type(tl.float32))
-            ring_score = (state + pool_score).to(tl.pointer_type(tl.float32))
-            for c in range(0, DIM, BLOCK):
-                at = c + tl.arange(0, BLOCK)
-                tl.store(
-                    ring_kv + at_row + at,
-                    tl.load(proj_ptr + row * 2 * DIM + at),
-                )
-                tl.store(
-                    ring_score + at_row + at,
-                    tl.load(proj_ptr + row * 2 * DIM + DIM + at),
-                )
-
-
-@triton.jit
 def engram_hash(
     ids_ptr,
     positions_ptr,
     offsets_ptr,
-    slots_ptr,
-    state_ptr,
+    history_ptr,
     map_ptr,
     multipliers_ptr,
     primes_ptr,
@@ -1486,11 +1510,7 @@ def engram_hash(
     out_ptr,
     requests,
     tokens,
-    pool_rows,
-    state_bytes,
-    history,
     vocabulary,
-    pad,
     LAYERS: tl.constexpr,  # noqa: N803
     NGRAM: tl.constexpr,  # noqa: N803
     HEADS: tl.constexpr,  # noqa: N803
@@ -1499,34 +1519,25 @@ def engram_hash(
     """Each token's engram table rows: the hashes of the n-grams ending at it.
 
     The token and the ``NGRAM - 1`` before it, each as its normalized id
-    (``map`` ``[vocabulary]`` I32; a position before the sequence's start as
-    the token ``pad``'s), multiplied by the layer's multipliers
+    (``map`` ``[vocabulary]`` I32), multiplied by the layer's multipliers
     (``multipliers`` ``[LAYERS, NGRAM, 2]`` U32, the I64's low and high words)
-    and folded by XOR one
-    look-back at a time: after look-back ``n`` the running value is the
-    ``n + 1``-gram's hash, taken modulo each head's prime (``primes``
-    ``[LAYERS, NGRAM - 1, HEADS]``) and offset to its range of the table
-    (``starts`` ``[LAYERS, (NGRAM - 1) · HEADS]``). ``out`` ``[tokens, LAYERS,
-    (NGRAM - 1) · HEADS]`` I32. The request's ids before its first position
-    of the step are its state's ``history`` (one normalized id a position
-    modulo ``NGRAM``).
+    and folded by XOR one look-back at a time: after look-back ``n`` the
+    running value is the ``n + 1``-gram's hash, taken modulo each head's
+    prime (``primes`` ``[LAYERS, NGRAM - 1, HEADS]``) and offset to its range
+    of the table (``starts`` ``[LAYERS, (NGRAM - 1) · HEADS]``). ``out``
+    ``[tokens, LAYERS, (NGRAM - 1) · HEADS]`` I32. The ids before the
+    request's first position of the step are its ``history`` row
+    (``[requests, NGRAM - 1]`` U32, oldest first, the pad token's before the
+    sequence).
     """
     token = tl.program_id(0)
-    position, first, last, slot, held = _place(
-        token,
-        positions_ptr,
-        offsets_ptr,
-        slots_ptr,
-        requests,
-        tokens,
-        pool_rows,
-        REQUESTS,
+    request = _request(offsets_ptr, requests, token, REQUESTS)
+    start = tl.minimum(
+        tl.maximum(tl.load(offsets_ptr + request).to(tl.int32), 0), tokens - 1
     )
-    position = tl.where(held, tl.maximum(position, 0), 0)
-    first = tl.where(held, first, 0)
-    ring = (state_ptr + slot * state_bytes + history).to(
-        tl.pointer_type(tl.int32)
-    )
+    position = tl.maximum(tl.load(positions_ptr + token).to(tl.int32), 0)
+    first = tl.load(positions_ptr + start).to(tl.int32)
+    history = history_ptr + request.to(tl.int64) * (NGRAM - 1)
     cols: tl.constexpr = (NGRAM - 1) * HEADS
     heads = tl.arange(0, HEADS)
 
@@ -1534,26 +1545,24 @@ def engram_hash(
         rolling = _normalized(
             ids_ptr,
             map_ptr,
-            ring,
+            history,
             token,
             position,
             first,
             0,
             vocabulary,
-            pad,
             NGRAM,
         ) * _multiplier(multipliers_ptr, layer * NGRAM)
         for shift in tl.static_range(1, NGRAM):
             normalized = _normalized(
                 ids_ptr,
                 map_ptr,
-                ring,
+                history,
                 token,
                 position,
                 first,
                 shift,
                 vocabulary,
-                pad,
                 NGRAM,
             )
             rolling = rolling ^ (
@@ -1575,27 +1584,29 @@ def engram_hash(
 def _normalized(
     ids_ptr,
     map_ptr,
-    ring,
+    history,
     token,
     position,
     first,
     shift,
     vocabulary,
-    pad,
     NGRAM: tl.constexpr,  # noqa: N803
 ):  # noqa: N803, E501
     """The normalized id ``shift`` positions before a token's.
 
     From the step's ids at or after the request's first position of the
-    step, else from the state's history; ``pad`` before the sequence.
+    step, else from the request's history row, whose last id is the one
+    before that first position.
     """
     source = position - shift
-    id = tl.load(ids_ptr + tl.maximum(token - shift, 0)).to(tl.int64)
-    stepped = tl.load(map_ptr + tl.where(id < vocabulary, id, 0)).to(tl.int64)
-    kept = tl.load(ring + tl.maximum(source, 0) % NGRAM).to(tl.int64)
-    normalized = tl.where(source >= first, stepped, kept)
-    padded = tl.load(map_ptr + pad).to(tl.int64)
-    return tl.where(source < 0, padded, normalized)
+    in_step = source >= first
+    back = tl.minimum(tl.maximum(first - source, 1), NGRAM - 1)
+    stepped = tl.load(ids_ptr + tl.maximum(token - shift, 0)).to(tl.int64)
+    earlier = tl.load(history + (NGRAM - 1) - back).to(tl.int64)
+    id = tl.where(in_step, stepped, earlier)
+    return tl.load(map_ptr + tl.where((id >= 0) & (id < vocabulary), id, 0)).to(
+        tl.int64
+    )
 
 
 @triton.jit
@@ -1604,45 +1615,6 @@ def _multiplier(words_ptr, index):
     low = tl.load(words_ptr + index * 2).to(tl.int64) & 0xFFFFFFFF
     high = tl.load(words_ptr + index * 2 + 1).to(tl.int64)
     return low | (high << 32)
-
-
-@triton.jit
-def engram_record(
-    ids_ptr,
-    positions_ptr,
-    offsets_ptr,
-    slots_ptr,
-    state_ptr,
-    map_ptr,
-    requests,
-    tokens,
-    pool_rows,
-    state_bytes,
-    history,
-    vocabulary,
-    NGRAM: tl.constexpr,  # noqa: N803
-    REQUESTS: tl.constexpr,  # noqa: N803
-):
-    """A step's last ``NGRAM`` normalized ids of a request, into its history."""
-    token = tl.program_id(0)
-    position, first, last, slot, held = _place(
-        token,
-        positions_ptr,
-        offsets_ptr,
-        slots_ptr,
-        requests,
-        tokens,
-        pool_rows,
-        REQUESTS,
-    )
-    if (not held) | (position < 0) | (position + NGRAM <= last):
-        return
-    ring = (state_ptr + slot * state_bytes + history).to(
-        tl.pointer_type(tl.int32)
-    )
-    id = tl.load(ids_ptr + token).to(tl.int64)
-    normalized = tl.load(map_ptr + tl.where(id < vocabulary, id, 0))
-    tl.store(ring + position % NGRAM, normalized)
 
 
 @triton.jit

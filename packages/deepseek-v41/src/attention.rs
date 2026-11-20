@@ -17,16 +17,18 @@
 //! index source (`index_source_layer_ids`) selects the entries by its indexer, and the layers
 //! up to the next one attend its selection.
 //!
-//! A request keeps every layer's window ring and every source's pooled projections, entries and
-//! index keys in one overwritten context. A step reads the state as its request left it: a
-//! source writes the entries and index keys its tokens complete into the state first, so the
-//! selection and the attention read every entry from it; the window keys and pooled
-//! projections are written after the attention, as a later token of the step may take a ring
-//! slot an earlier one reads.
+//! A request keeps its attention state in the appended context, one row a position
+//! ([`Layout`]): every layer's window key, and for every source the entry and the index key of
+//! a group in the row of the group's last position, and a pooling source's projections of the
+//! position. A step first writes its tokens' window keys and projections into their rows, then
+//! a source writes the entries and index keys its tokens complete, so the selection and the
+//! attention read every key and entry from the rows. The context is the base's: it pages it,
+//! shares the pages of a common prefix between requests, and offloads them to the host tier; a
+//! group never spans a page, so a prefix the base shares ends at a group's end.
 //!
 //! The indexer's first level (the candidate blocks of `candidate_source_layer_id`) keeps every
-//! entry within `candidate_topk_blocks · candidate_block_size` positions, which the state holds
-//! (`Config::positions`): the selection is the second level's alone.
+//! entry within `candidate_topk_blocks · candidate_block_size` positions, the longest context
+//! the deployment admits (`Config::positions`): the selection is the second level's alone.
 
 use uniserve::checkpoint::Selection;
 use uniserve::nn::RmsNorm;
@@ -36,52 +38,48 @@ use uniserve::prelude::*;
 use crate::config::Config;
 use crate::kernels::{
     Attend, AttendArgs, Commit, CommitArgs, Compress, CompressArgs, KeyPrepare, KeyPrepareArgs,
-    RopeHeads, RopeHeadsArgs, Rotation, SelectEntries, SelectEntriesArgs, SourceRows,
+    Place, RopeHeads, RopeHeadsArgs, Rotation, SelectEntries, SelectEntriesArgs, SourceRows,
 };
 use crate::linear::BlockScaled;
 
-/// Where one layer's attention state lies in a request's state row.
+/// Where one layer's values lie in a position's row, in BF16 elements.
 #[derive(Clone, Copy, Debug)]
 pub struct LayerRows {
-    /// The keys of the last `window` positions, one BF16 row of `head_dim` a position modulo
-    /// `window`.
-    pub ring: usize,
+    /// The layer's window key, `head_dim` BF16.
+    pub window: usize,
     /// The positions one of the entries it attends pools, `0` for none.
     pub ratio: usize,
     /// The source whose entries it attends, an index of [`Layout::sources`].
     pub source: Option<usize>,
 }
 
-/// The state of every layer, every source and the engram history in one request's context.
+/// A position's row of the appended context: every layer's window key and every source's
+/// values, `width` BF16 elements.
 #[derive(Clone, Debug)]
 pub struct Layout {
     pub layers: Vec<LayerRows>,
     pub sources: Vec<SourceRows>,
+    /// The positions a window holds.
     pub window: usize,
-    /// The positions a request's state holds the entries of.
-    pub positions: usize,
-    /// The byte offset of the engram's history.
-    pub history: usize,
-    bytes: usize,
+    pub width: usize,
 }
 
 impl Layout {
-    /// The layout of `config`'s layers, with `history` bytes of engram history.
-    pub fn new(config: &Config, history: usize) -> Result<Self> {
+    /// The layout of `config`'s layers.
+    pub fn new(config: &Config) -> Result<Self> {
         let dim = config.head_dim;
-        let window = config.sliding_window;
         let positions = config.positions();
 
-        let mut bytes = 0;
-        let mut take = |size: usize| {
-            let at = bytes;
-            bytes += size.div_ceil(16) * 16;
+        let mut width = 0;
+        let mut take = |elements: usize| {
+            let at = width;
+            width += elements.div_ceil(16) * 16;
             at
         };
         let mut sources = Vec::new();
         let mut layers = Vec::new();
         for layer in 0..config.num_hidden_layers {
-            let ring = take(window * dim * 2);
+            let window = take(dim);
             let ratio = config.ratio(layer);
             let source = match ratio {
                 0 => None,
@@ -97,44 +95,36 @@ impl Layout {
                         )));
                     }
                     if owner == layer {
+                        // A pooling source keeps the position's keys and scores, FP32, two
+                        // elements of the row each.
                         let pool = match ratio {
                             1 => 0,
-                            _ => ratio * dim * 4,
+                            _ => take(2 * dim * 2),
                         };
-                        let capacity = positions / ratio;
                         sources.push(SourceRows {
                             ratio,
-                            pool_kv: take(pool),
-                            pool_score: take(pool),
-                            stored: take(capacity * dim * 2),
-                            keys: take(capacity * config.index_head_dim * 2),
-                            capacity,
+                            entry: take(dim),
+                            key: take(config.index_head_dim),
+                            pool,
+                            capacity: positions / ratio,
                         });
                     }
                     Some(sources.len() - 1)
                 }
             };
             layers.push(LayerRows {
-                ring,
+                window,
                 ratio,
                 source,
             });
         }
-        let history = take(history);
 
         Ok(Self {
             layers,
             sources,
-            window,
-            positions,
-            history,
-            bytes,
+            window: config.sliding_window,
+            width,
         })
-    }
-
-    /// The bytes of one request's state.
-    pub fn bytes(&self) -> usize {
-        self.bytes
     }
 }
 
@@ -312,9 +302,9 @@ impl Attention {
         })
     }
 
-    /// The layer over the step's tokens `x` `[tokens, hidden]` BF16, reading and advancing each
-    /// request's state: `[tokens, hidden]` BF16. `selection` is the entries the last index
-    /// source selected, `[tokens, topk]` I32, which an index source replaces.
+    /// The layer over the step's tokens `x` `[tokens, hidden]` BF16, writing their rows and
+    /// reading every earlier one: `[tokens, hidden]` BF16. `selection` is the entries the last
+    /// index source selected, `[tokens, topk]` I32, which an index source replaces.
     pub fn forward(
         &self,
         x: &Tensor,
@@ -325,6 +315,7 @@ impl Attention {
         let tokens = x.len();
         let (heads, dim) = (self.heads, self.head_dim);
         let rotation = rope.of(self.rows.ratio > 0);
+        let place = batch.place();
 
         let qr = self.q_norm.forward(&self.wq_a.forward(x, DType::Bf16)?)?;
         let mut query = self
@@ -346,71 +337,62 @@ impl Attention {
             rotation,
         })?;
 
-        // A source writes the entries and index keys its tokens complete into the state.
-        let projections = match &self.compressor {
-            Some(compressor) => {
-                let projections = compressor.projections.forward(x, DType::F32)?;
-                call::<Compress>(CompressArgs {
-                    projections: &projections,
-                    norm: compressor.norm.weight(),
-                    wk: &compressor.wk,
-                    k_norm: &compressor.k_norm,
-                    rotation,
-                    state: &mut batch.state.borrow_mut(),
-                    slots: batch.slots,
-                    positions: batch.positions,
-                    offsets: batch.offsets,
-                    rows: compressor.rows,
-                    eps: compressor.norm.eps(),
-                })?;
-                Some(projections)
-            }
+        // The step's rows first: its window keys and a pooling source's projections; then the
+        // entries and index keys its tokens complete.
+        let compressor = self.compressor.as_ref();
+        let projections = match compressor {
+            Some(compressor) => Some(compressor.projections.forward(x, DType::F32)?),
             None => None,
         };
+        let pools = compressor.map(|compressor| compressor.rows);
+        call::<Commit>(CommitArgs {
+            keys: &keys,
+            projections: projections.as_ref().unwrap_or(&keys),
+            rows: &mut batch.rows.borrow_mut(),
+            place,
+            window: self.rows.window,
+            ratio: pools.map_or(0, |rows| rows.ratio),
+            pool: pools.map_or(0, |rows| rows.pool),
+        })?;
+        drop(keys);
+        if let (Some(compressor), Some(projections)) = (compressor, &projections) {
+            call::<Compress>(CompressArgs {
+                projections,
+                norm: compressor.norm.weight(),
+                wk: &compressor.wk,
+                k_norm: &compressor.k_norm,
+                rotation,
+                rows: &mut batch.rows.borrow_mut(),
+                place,
+                source: compressor.rows,
+                eps: compressor.norm.eps(),
+            })?;
+        }
+        drop(projections);
 
         if let (Some(indexer), Some(source)) = (&self.indexer, self.source) {
             *selection = Some(indexer.select(&qr, x, batch, rotation, source)?);
         }
         drop(qr);
 
-        let (list, topk, stored) = match (self.source, selection.as_ref()) {
-            (Some(source), Some(list)) => (list, list.width(), source.stored),
-            _ => (&keys, 0, 0),
+        let (list, source) = match (self.source, selection.as_ref()) {
+            (Some(source), Some(list)) => (list, Some(source)),
+            _ => (&query, None),
         };
         let mut attended = query.like();
         call::<Attend>(AttendArgs {
             query: &query,
-            keys: &keys,
             list,
-            state: &batch.state.borrow(),
-            slots: batch.slots,
+            rows: &batch.rows.borrow(),
+            place,
             sink: &self.sink,
-            positions: batch.positions,
-            offsets: batch.offsets,
-            ring: self.rows.ring,
-            stored,
-            window: self.window,
-            topk,
+            window: self.rows.window,
+            positions: self.window,
+            source,
             scale: 1.0 / (dim as f32).sqrt(),
             out: &mut attended,
         })?;
         drop(query);
-
-        let pools = self.compressor.as_ref().map(|compressor| compressor.rows);
-        call::<Commit>(CommitArgs {
-            keys: &keys,
-            projections: projections.as_ref().unwrap_or(&keys),
-            positions: batch.positions,
-            offsets: batch.offsets,
-            slots: batch.slots,
-            ring: self.rows.ring,
-            window: self.window,
-            ratio: pools.map_or(0, |rows| rows.ratio),
-            pool_kv: pools.map_or(0, |rows| rows.pool_kv),
-            pool_score: pools.map_or(0, |rows| rows.pool_score),
-            state: &mut batch.state.borrow_mut(),
-        })?;
-        drop((projections, keys));
 
         // Each head's output turned back from its position, then the grouped low-rank output
         // projection of its E4M3 rounding.
@@ -461,13 +443,9 @@ impl Indexer {
         call::<SelectEntries>(SelectEntriesArgs {
             query: &query,
             weights: &weights,
-            state: &batch.state.borrow(),
-            slots: batch.slots,
-            positions: batch.positions,
-            offsets: batch.offsets,
-            keys: source.keys,
-            capacity: source.capacity,
-            ratio: source.ratio,
+            rows: &batch.rows.borrow(),
+            place: batch.place(),
+            source,
             scale: 1.0 / ((self.dim * self.heads) as f32).sqrt(),
             scores: &mut scores,
             out: &mut list,
@@ -477,10 +455,23 @@ impl Indexer {
 }
 
 /// What a layer reads of the batch: each token's position, where each request's tokens begin,
-/// the state pool and each request's row of it.
+/// and the step's place in the appended context ([`Place`]) with its rows, written in place.
 pub struct Lent<'a> {
     pub positions: &'a Tensor,
     pub offsets: &'a Tensor,
-    pub slots: &'a Tensor,
-    pub state: std::cell::RefCell<&'a mut Tensor>,
+    pub tables: Tensor,
+    pub slots: Tensor,
+    pub rows: std::cell::RefCell<Tensor>,
+}
+
+impl Lent<'_> {
+    /// The step's place in the context.
+    pub fn place(&self) -> Place<'_> {
+        Place {
+            tables: &self.tables,
+            slots: &self.slots,
+            positions: self.positions,
+            offsets: self.offsets,
+        }
+    }
 }

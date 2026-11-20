@@ -22,9 +22,9 @@ model_dir = "/workspace/dev/uniserve-v1/target/agents/dsv4-writer/checkpoint41"
 served_model_name = "DeepSeek-V4.1-Flash"
 tensor_parallel_size = 4
 max_model_len = 16384
-max_running_requests = 16
-mem_fraction_static = 0.9
+max_running_requests = 128
+mem_fraction_static = 0.85
 admin_config = { port = 18190 }
-kv_cache_config = { prefix_caching = false, host_tier = false, max_tokens = 65536 }
+kv_cache_config = { prefix_caching = true, host_tier = true }
 compile_config = { max_jobs = 16 }
-cuda_graph_config = { prefill_token_sizes = [2048], decode_batch_sizes = [1, 2, 4, 8, 16] }
+cuda_graph_config = { prefill_token_sizes = [2048], decode_batch_sizes = [1, 2, 4, 8, 16, 32, 64, 96, 128] }
