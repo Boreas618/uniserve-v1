@@ -543,8 +543,17 @@ pub(crate) fn start(
     liveness: Arc<Liveness>,
     room: Arc<dyn RoomAsk>,
 ) -> Result<Engine> {
-    let family =
-        crate::process::family::resolve(registry, Path::new(&launch.engine_config.model.model))?;
+    // A video architecture the deployment's module registers is the checkpoint's family; any
+    // other checkpoint resolves to the families the engine holds.
+    let checkpoint = Path::new(&launch.engine_config.model.model);
+    let packaged = match &launch.engine_config.package {
+        Some(package) => crate::package::pipeline::family(package, checkpoint)?,
+        None => None,
+    };
+    let family = match packaged {
+        Some(family) => family,
+        None => crate::process::family::resolve(registry, checkpoint)?,
+    };
     let model_runner = ModelRunner::of(launch, family)?;
     let meta = launch.engine_config.device.device == DeviceKind::Meta;
 

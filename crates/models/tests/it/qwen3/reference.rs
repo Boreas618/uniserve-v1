@@ -268,7 +268,7 @@ fn the_vl_encoder_computes_the_references_states() {
         ("prompt.encoded", 3, &whole),
         ("prompt.truncated", 2, &load(2, false)),
     ] {
-        let layout = encoder.layout(&batch, &[image_grid, video_grid]);
+        let layout = encoder.layout(&batch, &[image_grid, video_grid]).unwrap();
         assert_eq!((layout.rows, layout.tokens), (tokens, tokens));
 
         let out = zeros(
@@ -290,7 +290,7 @@ fn the_vl_encoder_computes_the_references_states() {
 
     // A prompt whose placeholders do not hold its grids is refused before anything is
     // written.
-    let layout = whole.layout(&batch, &[image_grid]);
+    let layout = whole.layout(&batch, &[image_grid]).unwrap();
     let out = zeros(Shape::from((tokens as usize, 16)), DType::F32);
     let refused = whole.encode(&ids, &column(&ids), &batch, &pixels[..1], &layout, &out);
     assert!(refused.is_err());

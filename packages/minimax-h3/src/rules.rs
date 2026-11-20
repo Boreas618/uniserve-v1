@@ -32,16 +32,18 @@ use processing::minimax_h3::{
 };
 use processing::qwen_vl::ProcessorConfig;
 use serde_json::Value;
+use uniserve::options::Quantization;
 use uniserve::prelude::*;
 use uniserve::video::{
     AudioFormat, Block, Clip, Component, ConditionBounds, ConditionMedia, ConditionPiece,
     ConditionRole, ConditionShape, Description, EncoderLayout, Extent, LatentShape, Layout,
-    LayoutCapacity, MediaFormat, Partition, PatchFormat, Phase, Pipeline, PixelNorm, Product,
-    ProductSpec, RequestKind, Sources, Splice, Step, Video, VideoRequest, VisionTokens,
+    LayoutCapacity, MediaFormat, Partition, PatchFormat, Phase, Pipeline, PixelNorm, Precision,
+    Product, ProductSpec, RequestKind, Sources, Splice, Step, Video, VideoRequest, VisionTokens,
 };
 
 use crate::config::{self, DenoiserConfig, LATENT_COMPRESSION};
 use crate::packing;
+use crate::precision;
 use crate::vae;
 
 /// The pipeline class a checkpoint's pipeline index names.
@@ -699,7 +701,7 @@ fn check(request: &VideoRequest, layout: &Layout) -> Result<()> {
 
 impl Video for MinimaxH3Pipeline {
     /// The components the sources compose to (module documentation).
-    fn compose(sources: &Sources) -> Result<Vec<Component>> {
+    fn compose(sources: &Sources, quantization: &Quantization) -> Result<Vec<Component>> {
         let checkpoint = &sources.checkpoint;
         let (class, declared) = index(checkpoint)?;
         if class != crate::ARCHITECTURE {
@@ -769,6 +771,22 @@ impl Video for MinimaxH3Pipeline {
                 }
             };
 
+        // Each component's precision: a packed export's calibration, which takes no policy, or
+        // the deployment's policy.
+        let precisions = match sidecar(checkpoint, precision::MANIFEST)? {
+            Some(_) if !quantization.is_empty() => {
+                return Err(Error::new(format!(
+                    "`quantization = {quantization}`: checkpoint format 'modelopt_nvfp4' owns its \
+                     numerical configuration (its `{}` states each module's representation); \
+                     drop `quantization`",
+                    precision::MANIFEST
+                )));
+            }
+            Some(manifest) => precision::calibrated(&manifest)?,
+            None => precision::converted(quantization, &held)?,
+        };
+        let precise = |name: &str| precisions.get(name).cloned().unwrap_or(Precision::Dense);
+
         let mut components: Vec<Component> = COMPONENTS
             .iter()
             .map(|&(name, weights)| Component {
@@ -777,9 +795,10 @@ impl Video for MinimaxH3Pipeline {
                 // A student's schedulers are the export's, the rest of its pipeline the base's.
                 base: from_base && !STUDENT.contains(&name),
                 adapted: false,
+                precision: precise(name),
             })
             .collect();
-        for network in held {
+        for network in held.iter().copied() {
             if !declared.iter().any(|name| name == network) && !from_base {
                 return Err(Error::new(format!(
                     "{PIPELINE_INDEX} declares no `{network}`, the network the checkpoint serves"
@@ -790,6 +809,7 @@ impl Video for MinimaxH3Pipeline {
                 weights: true,
                 base: false,
                 adapted: adapted == Some(network),
+                precision: precise(network),
             });
         }
         Ok(components)
@@ -903,10 +923,11 @@ impl Video for MinimaxH3Pipeline {
             reader,
             extent,
         };
-        let block = |name: &str, phases: &[Phase], partition| Block {
+        let block = |name: &str, phases: &[Phase], partition, components: &[&str]| Block {
             name: name.to_owned(),
             phases: phases.to_vec(),
             partition,
+            components: components.iter().map(|name| (*name).to_owned()).collect(),
         };
         Pipeline {
             phases: vec![
@@ -933,16 +954,42 @@ impl Video for MinimaxH3Pipeline {
                 product(Product::AudioSamples, AudioDecode, AudioEncode, Request),
             ],
             blocks: vec![
-                block(TEXT_ENCODER, &[TextEncode], Partition::Group),
-                block(TRANSFORMER, &[LatentPrepare, Denoise], Partition::Group),
-                block(TRANSFORMER_REF, &[LatentPrepare, Denoise], Partition::Group),
+                block(
+                    TEXT_ENCODER,
+                    &[TextEncode],
+                    Partition::Group,
+                    &["text_encoder"],
+                ),
+                block(
+                    TRANSFORMER,
+                    &[LatentPrepare, Denoise],
+                    Partition::Group,
+                    &[TRANSFORMER],
+                ),
+                block(
+                    TRANSFORMER_REF,
+                    &[LatentPrepare, Denoise],
+                    Partition::Group,
+                    &[TRANSFORMER_REF],
+                ),
                 block(
                     VIDEO_DECODER,
                     &[VideoDecode],
                     Partition::Units { carries: true },
+                    &["vae"],
                 ),
-                block(AUDIO_DECODER, &[AudioDecode], Partition::First),
-                block(LATENT_ENCODER, &[], Partition::With(LatentPrepare)),
+                block(
+                    AUDIO_DECODER,
+                    &[AudioDecode],
+                    Partition::First,
+                    &["audio_vae"],
+                ),
+                block(
+                    LATENT_ENCODER,
+                    &[],
+                    Partition::With(LatentPrepare),
+                    &["vae", "audio_vae"],
+                ),
             ],
         }
     }

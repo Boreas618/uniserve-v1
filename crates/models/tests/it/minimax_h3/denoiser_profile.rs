@@ -212,11 +212,7 @@ fn step(model: &dyn VideoModel, sequence: DenoiserSplit, request: &VideoRequest)
 fn profile(release: Release, network: Stage, sequence: DenoiserSplit) {
     let model = load(release, network, sequence).unwrap();
     let denoiser = model.denoiser().unwrap();
-    let name = format!(
-        "{} {} {sequence:?}",
-        release.repository,
-        model.denoiser_stage(),
-    );
+    let name = format!("{} {} {sequence:?}", release.repository, network.name(),);
 
     let (result, recording) = record(&sequence.axes(), || denoiser.initialize());
     result.unwrap();

@@ -667,7 +667,11 @@ pub struct Conditioning {
 pub trait Encoder {
     /// The shape an encode of `batch`'s rows and of images of the patch grids `images`
     /// (`[time, rows, columns]` each) has.
-    fn layout(&self, batch: &TokenBatch, images: &[[u32; 3]]) -> EncoderLayout;
+    ///
+    /// # Errors
+    ///
+    /// An encoder that cannot state the shape.
+    fn layout(&self, batch: &TokenBatch, images: &[[u32; 3]]) -> Result<EncoderLayout>;
 
     /// Encodes one prompt into `out`, `[tokens, width]`: the runner's product buffer, which the
     /// stage that reads the conditioning is lent later.
@@ -921,9 +925,13 @@ pub trait Decoder {
     /// A clip reads a window of the trajectory, and clips overlap by the frames the next one
     /// also reads, so where a window starts is the decoder's arithmetic. A timeline of one clip
     /// starts at zero.
-    fn clip_start(&self, clip: u32) -> u32 {
+    ///
+    /// # Errors
+    ///
+    /// A decoder that cannot state where a clip starts.
+    fn clip_start(&self, clip: u32) -> Result<u32> {
         let _ = clip;
-        0
+        Ok(0)
     }
 
     /// The latent layout one clip's raster decodes from.

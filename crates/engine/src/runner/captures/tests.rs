@@ -80,10 +80,6 @@ impl VideoModel for Declared {
         None
     }
 
-    fn denoiser_stage(&self) -> &'static str {
-        "transformer"
-    }
-
     fn sample_type(&self) -> DType {
         DType::F32
     }

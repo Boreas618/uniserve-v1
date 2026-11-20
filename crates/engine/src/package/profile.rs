@@ -258,7 +258,8 @@ fn loaded(
         };
         super::module(&deployment).unwrap_or_else(|error| panic!("the package: {error}"))
     });
-    let architecture = super::architecture(&checkpoint).expect("the checkpoint's architecture");
+    let architecture =
+        super::architecture(checkpoint.root()).expect("the checkpoint's architecture");
     let loader = super::loader(&checkpoint, &store).expect("the checkpoint's declaration");
     super::load(
         module.as_ref(),

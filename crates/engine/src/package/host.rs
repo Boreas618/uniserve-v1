@@ -227,7 +227,7 @@ pub(crate) struct TensorHost {
     axes: Option<Vec<Axis>>,
     /// The rank's place in the group of each pipeline component's block, by the component's
     /// directory ([`TensorHost::components`]).
-    components: BTreeMap<String, DeviceMesh>,
+    components: Option<BTreeMap<String, DeviceMesh>>,
 }
 
 /// One routed layer whose experts an expert group exchanges, as the model's forward computes it:
@@ -510,7 +510,7 @@ impl TensorHost {
             order: ExpertOrder::new(),
             exchange: None,
             axes: None,
-            components: BTreeMap::new(),
+            components: None,
         }
     }
 
@@ -521,9 +521,10 @@ impl TensorHost {
     }
 
     /// This host for a pipeline whose components' blocks place the rank at `components`, by
-    /// the component's directory (`Checkpoint::mesh`).
+    /// the component's directory (`Checkpoint::mesh`): every component the rank computes with,
+    /// and no other.
     pub(crate) fn components(mut self, components: BTreeMap<String, DeviceMesh>) -> Self {
-        self.components = components;
+        self.components = Some(components);
         self
     }
 
@@ -2612,8 +2613,12 @@ impl Host for TensorHost {
     /// The rank's place in the block of `component`, as the deployment placed it: a component
     /// of the checkpoint that no block splits is whole on the rank.
     fn checkpoint_mesh(&mut self, _checkpoint: u32, component: &str) -> Result<DeviceMesh, String> {
-        if let Some(mesh) = self.components.get(component) {
-            return Ok(*mesh);
+        // A pipeline's rank states every component it computes with; one it states not is
+        // computed by other ranks' blocks.
+        if let Some(components) = &self.components {
+            return components.get(component).copied().ok_or_else(|| {
+                format!("this rank computes with no `{component}` of the checkpoint")
+            });
         }
         match self.files.holds(component) {
             true => Ok(DeviceMesh::WHOLE),

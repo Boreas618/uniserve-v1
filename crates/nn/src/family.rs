@@ -425,10 +425,6 @@ pub trait VideoModel: Send + Sync {
     /// The denoiser network this rank places.
     fn denoiser(&self) -> Option<Arc<dyn Denoiser + Send + Sync>>;
 
-    /// The deployment stage the placed denoiser is, one of
-    /// [`VideoCheckpoint::denoisers`].
-    fn denoiser_stage(&self) -> &'static str;
-
     /// The element type the denoiser's trajectory and noise are kept in.
     fn sample_type(&self) -> DType;
 

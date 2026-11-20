@@ -1,13 +1,16 @@
 //! A media model package served on a rank: the `Model` a deployment's module registers for a
-//! diffusers pipeline's class, computing the pipeline's denoiser in an instance of the module.
+//! diffusers pipeline's class, computing every stage of the pipeline the rank places in an
+//! instance of the module.
 //!
 //! The rank's video pipeline is the engine's media runners over [`VideoModel`]. A package's model
-//! computes the denoiser's functions: `initialize` (its tables, once the weights are read),
-//! `noise` (a request's initial latents), `start` (the schedule's first level), `condition` (the
-//! rows the network reads of the request) and `denoise` (one evaluation and the solver's step).
-//! The pipeline's request rules (the layout of a request, its schedule, the pieces of its
-//! conditions) are the family's, read from a load of its stages over extents alone, and the
-//! stages the package does not compute are the family's own, loaded on the rank.
+//! computes the pipeline's functions: `encode` (a prompt's features), `initialize` (its tables,
+//! once the weights are read), `noise` (a request's initial latents), `start` (the schedule's
+//! first level), `condition` and `condition_media` (the rows the network reads of the request),
+//! `denoise` (one evaluation and the solver's step), `gather_video`, `decode_video` and
+//! `decode_audio` (a clip's frames and the track's waveform) and `splice` (a clip's runs on the
+//! timeline). The pipeline's request rules (the layout of a request, its schedule, the pieces of
+//! its conditions, the clip arithmetic) are the package's too, which it states through its
+//! rules ([`RankRules`]).
 //!
 //! A function's request is lent as one record whose fields are what the base resolved of the
 //! request and the layout it serves it in ([`Record`]); its tensors are lent as the model's
@@ -24,7 +27,7 @@ use nn::family::{
 };
 use nn::{
     ConditionPiece, ConditionRole, ConditionShape, Conditioning, DType, Decoder, Encoder,
-    MediaFormat, Splicer, Step, Tensor, VideoRequest, WeightLoader,
+    MediaFormat, PixelNorm, Splicer, Step, Tensor, VideoRequest, WeightLoader,
 };
 use proto::video::Layout;
 use registry::{Budget, Instance, Module};
@@ -32,19 +35,14 @@ use service::lock;
 use uniserve::mesh::{Axis, DeviceMesh, Split};
 use uniserve::model::Outputs;
 use uniserve::request::{Request, RequestId};
+use uniserve::video::Phase;
 
 use super::host::{Files, Record, TensorHost};
+use super::pipeline::RankRules;
 use super::{FORWARD, MODEL, OPEN, WHOLE, refused};
 
 /// The contexts a video model declares, in the order its functions are lent them.
 const CONTEXTS: [&str; 4] = ["text", "conditioning", "video", "audio"];
-
-/// The networks of a pipeline: a rank that places one serves the package's model, which computes
-/// every stage of the pipeline the rank places.
-pub(crate) const NETWORKS: [&str; 2] = ["transformer", "transformer_ref"];
-
-/// The pipeline's text encoder component.
-const TEXT_ENCODER: &str = "text_encoder";
 
 /// What one call lends: each context's two halves by its place in [`CONTEXTS`], and the record
 /// of the call's request.
@@ -76,21 +74,23 @@ const DECODER_AXES: &[Axis] = &[];
 /// rank's video pipeline. Each component reads its weights by its declaration of
 /// `declarations`: a projection its representation encodes is the base's.
 ///
-/// `rules` is the family's pipeline loaded over extents alone: what it states of requests and
-/// of their media is the pipeline's; `capacity` is the deployment's, which a request's record
-/// states with it. `split` is the rank's place in the denoiser's partition, the mesh the model
-/// is opened at, and `text` the text encoder's tensor split: the mesh of the pipeline's text
-/// encoder component (`Checkpoint::mesh`).
+/// `rules` are the package's rules of the blocks the rank places: what it states of requests and
+/// of their media, which of the pipeline's stages the rank serves and which of the checkpoint's
+/// components it computes with; `capacity` is the deployment's, which a request's record states
+/// with it. `split` is the rank's place in the denoiser's partition, the mesh the model is opened
+/// at, and `text` the text encoder's tensor split: the mesh of the components the text encoder
+/// computes with (`Checkpoint::mesh`).
 ///
 /// # Errors
 ///
-/// A module that registers no model for the architecture, or an `open` that fails.
+/// A module that registers no model for the architecture, an `open` that fails, or rules that
+/// do not state the facts a stage is sized by.
 pub(crate) fn load(
     module: &Module,
     (architecture, checkpoint, adapter): (&str, &nn::Checkpoint, Option<PathBuf>),
     declarations: BTreeMap<String, nn::quantization::Declaration>,
     loader: &WeightLoader<'_>,
-    rules: Arc<dyn VideoModel>,
+    rules: Arc<RankRules>,
     (capacity, split, text): (LayoutCapacity, DenoiserSplit, nn::Split),
 ) -> nn::Result<Arc<dyn VideoModel>> {
     let place = |split: nn::Split| Split {
@@ -106,26 +106,30 @@ pub(crate) fn load(
         ..WHOLE
     };
 
-    // Each network is computed at the denoiser's place and the text encoder at its tensor split;
-    // the pipeline's other components are whole on every rank that computes them.
-    let mut components: BTreeMap<String, DeviceMesh> = NETWORKS
-        .iter()
-        .map(|network| ((*network).to_owned(), mesh))
+    // Each component a denoising block computes with is computed at the denoiser's place, each a
+    // text-encoding block computes with at the text encoder's tensor split, and every other
+    // component the rank's blocks compute with whole; the rank computes with no other.
+    let components: BTreeMap<String, DeviceMesh> = rules
+        .components()
+        .into_iter()
+        .map(|(component, phases)| {
+            let placed = match phases {
+                phases if phases.contains(&Phase::Denoise) => mesh,
+                phases if phases.contains(&Phase::TextEncode) => DeviceMesh {
+                    tensor: place(text),
+                    ..WHOLE
+                },
+                _ => WHOLE,
+            };
+            (component, placed)
+        })
         .collect();
-    components.insert(
-        TEXT_ENCODER.to_owned(),
-        DeviceMesh {
-            tensor: place(text),
-            ..WHOLE
-        },
-    );
 
-    // The checkpoint the model opens presents the one network the rank denoises with, and the
-    // student contract of an adapter fused into it.
-    let denoised = rules.denoiser_stage();
+    // The checkpoint the model opens presents the network the deployment denoises with, and
+    // the student contract of an adapter fused into it.
     let files = Files::of(checkpoint)
         .with_adapter(adapter)
-        .without(NETWORKS.into_iter().filter(|network| *network != denoised));
+        .without(rules.unplaced_networks().iter().map(String::as_str));
     let host = TensorHost::new(files)
         .components(components)
         .declaring(declarations);
@@ -141,40 +145,65 @@ pub(crate) fn load(
         instance: Mutex::new((instance, model)),
         architecture: architecture.to_owned(),
     });
-    let denoiser = rules.denoiser().map(|rules| {
+    // The facts every stage is sized by, which the rules state once.
+    let types = Types {
+        sample: rules.sample_type()?,
+        raster: rules.raster_type()?,
+        waveform: rules.waveform_type()?,
+    };
+
+    // Each stage the rank's blocks place, computed by the model.
+    let width = rules.conditioning_width()?;
+    let denoiser = rules.serves(Phase::Denoise).then(|| {
         Arc::new(PackageDenoiser {
-            rules,
+            rules: Arc::clone(&rules),
             model: Arc::clone(&opened),
             capacity,
+            width,
         }) as Arc<dyn nn::Denoiser + Send + Sync>
     });
-    let video_decoder = rules.video_decoder().map(|rules| {
+    let decodes = rules.serves(Phase::VideoDecode);
+    let video_decoder = decodes.then(|| {
         Arc::new(PackageVideoDecoder {
-            rules,
+            rules: Arc::clone(&rules),
             model: Arc::clone(&opened),
+            types,
         }) as Arc<dyn Decoder + Send + Sync>
     });
-
-    let text_encoder = rules.text_encoder().map(|rules| {
+    let text_encoder = rules.serves(Phase::TextEncode).then(|| {
         Arc::new(PackageEncoder {
-            rules,
+            rules: Arc::clone(&rules),
             model: Arc::clone(&opened),
         }) as Arc<dyn Encoder + Send + Sync>
     });
-    let splicer = rules.splicer().map(|rules| {
-        Arc::new(PackageSplicer {
-            rules,
+    // The splice places the video decoder's clips into the timeline, wherever it decodes.
+    let splicer = match decodes {
+        true => Some(Arc::new(PackageSplicer {
+            norm: rules.pixel_norm()?,
+            rules: Arc::clone(&rules),
             model: Arc::clone(&opened),
-        }) as Arc<dyn Splicer + Send + Sync>
-    });
-    let audio_decoder = rules.audio_decoder().map(|rules| {
+            types,
+        }) as Arc<dyn Splicer + Send + Sync>),
+        false => None,
+    };
+    let audio_decoder = rules.serves(Phase::AudioDecode).then(|| {
         Arc::new(PackageAudioDecoder {
-            rules,
+            rules: Arc::clone(&rules),
             model: Arc::clone(&opened),
+            types,
         }) as Arc<dyn Decoder + Send + Sync>
     });
 
     Ok(Arc::new(PackageVideo {
+        facts: Facts {
+            text_width: rules.text_width()?,
+            audio_rate: rules.audio_rate()?,
+            frame_rate: rules.frame_rate()?,
+            decode_window: rules.decode_window()?,
+            bounds: rules.condition_bounds()?,
+            requests: rules.requests()?,
+            types,
+        },
         rules,
         denoiser,
         video_decoder,
@@ -186,12 +215,34 @@ pub(crate) fn load(
 
 /// A rank's video pipeline computed by a package's model.
 struct PackageVideo {
-    rules: Arc<dyn VideoModel>,
+    rules: Arc<RankRules>,
+    facts: Facts,
     denoiser: Option<Arc<dyn nn::Denoiser + Send + Sync>>,
     video_decoder: Option<Arc<dyn Decoder + Send + Sync>>,
     audio_decoder: Option<Arc<dyn Decoder + Send + Sync>>,
     text_encoder: Option<Arc<dyn Encoder + Send + Sync>>,
     splicer: Option<Arc<dyn Splicer + Send + Sync>>,
+}
+
+/// What the rules state of the rank's pipeline once, which its stages are sized by.
+#[derive(Clone, Debug)]
+struct Facts {
+    text_width: u32,
+    audio_rate: u32,
+    frame_rate: u32,
+    decode_window: u32,
+    bounds: ConditionBounds,
+    requests: Vec<RequestKind>,
+    types: Types,
+}
+
+/// The element types the rules state: of a request's latents, of a decoded raster and of a
+/// decoded waveform.
+#[derive(Clone, Copy, Debug)]
+struct Types {
+    sample: DType,
+    raster: DType,
+    waveform: DType,
 }
 
 impl VideoModel for PackageVideo {
@@ -200,19 +251,15 @@ impl VideoModel for PackageVideo {
     }
 
     fn text_width(&self) -> u32 {
-        self.rules.text_width()
+        self.facts.text_width
     }
 
     fn denoiser(&self) -> Option<Arc<dyn nn::Denoiser + Send + Sync>> {
         self.denoiser.clone()
     }
 
-    fn denoiser_stage(&self) -> &'static str {
-        self.rules.denoiser_stage()
-    }
-
     fn sample_type(&self) -> DType {
-        self.rules.sample_type()
+        self.facts.types.sample
     }
 
     fn video_decoder(&self) -> Option<Arc<dyn Decoder + Send + Sync>> {
@@ -228,15 +275,15 @@ impl VideoModel for PackageVideo {
     }
 
     fn audio_rate(&self) -> u32 {
-        self.rules.audio_rate()
+        self.facts.audio_rate
     }
 
     fn frame_rate(&self) -> u32 {
-        self.rules.frame_rate()
+        self.facts.frame_rate
     }
 
     fn decode_window(&self) -> u32 {
-        self.rules.decode_window()
+        self.facts.decode_window
     }
 
     fn format(&self) -> nn::Result<MediaFormat> {
@@ -252,7 +299,7 @@ impl VideoModel for PackageVideo {
     }
 
     fn condition_bounds(&self) -> ConditionBounds {
-        self.rules.condition_bounds()
+        self.facts.bounds
     }
 
     fn resolutions(&self) -> nn::Result<Vec<(u32, u32)>> {
@@ -264,7 +311,7 @@ impl VideoModel for PackageVideo {
     }
 
     fn requests(&self) -> Vec<RequestKind> {
-        self.rules.requests()
+        self.facts.requests.clone()
     }
 
     fn capacity_unit(&self) -> nn::Result<u32> {
@@ -308,12 +355,14 @@ struct Opened {
     architecture: String,
 }
 
-/// A pipeline's denoiser computed by a package's model: the request rules of the family's, and
+/// A pipeline's denoiser computed by a package's model: the request rules its rules state, and
 /// every computation of the model's.
 struct PackageDenoiser {
-    rules: Arc<dyn nn::Denoiser + Send + Sync>,
+    rules: Arc<RankRules>,
     model: Arc<Opened>,
     capacity: LayoutCapacity,
+    /// The width of the conditioning rows the network reads, as the rules state it.
+    width: Option<u32>,
 }
 
 /// A condition's role as a request's record names it.
@@ -412,12 +461,13 @@ fn record(fields: &[(&str, String)]) -> Record {
     }
 }
 
-/// A pipeline's video decoder computed by a package's model: the clip arithmetic of the family's
-/// (which clip a decode reads, and how its rows lie in the trajectory), and every computation of
-/// the model's.
+/// A pipeline's video decoder computed by a package's model: the clip arithmetic its rules
+/// state (which clip a decode reads, and how its rows lie in the trajectory), and every
+/// computation of the model's.
 struct PackageVideoDecoder {
-    rules: Arc<dyn Decoder + Send + Sync>,
+    rules: Arc<RankRules>,
     model: Arc<Opened>,
+    types: Types,
 }
 
 impl PackageVideoDecoder {
@@ -434,11 +484,11 @@ impl PackageVideoDecoder {
 
 impl Decoder for PackageVideoDecoder {
     fn element_type(&self) -> DType {
-        self.rules.element_type()
+        self.types.raster
     }
 
     fn latent_type(&self) -> DType {
-        self.rules.latent_type()
+        self.types.sample
     }
 
     fn gather_latents(
@@ -467,7 +517,7 @@ impl Decoder for PackageVideoDecoder {
         self.rules.latent_rows(layout)
     }
 
-    fn clip_start(&self, clip: u32) -> u32 {
+    fn clip_start(&self, clip: u32) -> nn::Result<u32> {
         self.rules.clip_start(clip)
     }
 
@@ -502,19 +552,22 @@ impl Decoder for PackageVideoDecoder {
 }
 
 /// The step that writes a pipeline's decoded clips into one timeline, computed by a package's
-/// model: the schedule of splices the family states, and each splice the model computes.
+/// model: the schedule of splices its rules state, and each splice the model computes.
 struct PackageSplicer {
-    rules: Arc<dyn Splicer + Send + Sync>,
+    rules: Arc<RankRules>,
     model: Arc<Opened>,
+    types: Types,
+    /// How a decoded raster's values relate to pixel intensities, as the rules state it.
+    norm: PixelNorm,
 }
 
 impl Splicer for PackageSplicer {
     fn element_type(&self) -> DType {
-        self.rules.element_type()
+        self.types.raster
     }
 
-    fn pixel_norm(&self) -> nn::PixelNorm {
-        self.rules.pixel_norm()
+    fn pixel_norm(&self) -> PixelNorm {
+        self.norm
     }
 
     fn splices(&self, frames: u32) -> nn::Result<Vec<nn::Splice>> {
@@ -566,16 +619,16 @@ impl Splicer for PackageSplicer {
     }
 }
 
-/// A pipeline's text encoder computed by a package's model: the encode's layout the family
-/// states, and the encode the model computes.
+/// A pipeline's text encoder computed by a package's model: the encode's layout its rules
+/// state, and the encode the model computes.
 struct PackageEncoder {
-    rules: Arc<dyn Encoder + Send + Sync>,
+    rules: Arc<RankRules>,
     model: Arc<Opened>,
 }
 
 impl Encoder for PackageEncoder {
-    fn layout(&self, batch: &nn::TokenBatch, images: &[[u32; 3]]) -> nn::EncoderLayout {
-        self.rules.layout(batch, images)
+    fn layout(&self, batch: &nn::TokenBatch, images: &[[u32; 3]]) -> nn::Result<nn::EncoderLayout> {
+        self.rules.encoder_layout(batch.num_tokens, images)
     }
 
     /// The prompt's ids and the patch grids of its images are lent in its record, the images'
@@ -621,20 +674,21 @@ impl Encoder for PackageEncoder {
     }
 }
 
-/// A pipeline's audio decoder computed by a package's model: the waveform's extent the family
-/// states, and the decode the model computes.
+/// A pipeline's audio decoder computed by a package's model: the waveform's extent its rules
+/// state, and the decode the model computes.
 struct PackageAudioDecoder {
-    rules: Arc<dyn Decoder + Send + Sync>,
+    rules: Arc<RankRules>,
     model: Arc<Opened>,
+    types: Types,
 }
 
 impl Decoder for PackageAudioDecoder {
     fn element_type(&self) -> DType {
-        self.rules.element_type()
+        self.types.waveform
     }
 
     fn latent_type(&self) -> DType {
-        self.rules.latent_type()
+        self.types.sample
     }
 
     fn pcm_window(&self, audio: &nn::LatentShape) -> nn::Result<(u64, u32)> {
@@ -735,7 +789,7 @@ impl nn::Denoiser for PackageDenoiser {
     }
 
     fn text_width(&self) -> Option<u32> {
-        self.rules.text_width()
+        self.width
     }
 
     fn draw_noise(
