@@ -1166,8 +1166,9 @@ impl Scheduler {
     }
 
     /// A response to a request of an admission (SD §3.5): a `Full` returns the request to the
-    /// waiting queue; the requests the response calls for (`follow`, from `filled`) join the
-    /// admission; and the last response settles it.
+    /// waiting queue, an allocation's after the cached blocks that make room for it are given up
+    /// ([`Scheduler::make_room`]); the requests the response calls for (`follow`, from `filled`)
+    /// join the admission; and the last response settles it.
     fn admission_responded(
         &mut self,
         id: RequestId,
@@ -1197,7 +1198,7 @@ impl Scheduler {
                 return self.response_arrived(id);
             }
         }
-        if let Completion::Full { .. } = completion {
+        if let Completion::Full { region } = completion {
             // An owner whose `Attach` found no room was never created, and takes no `Detach`.
             if let runtime::Request::Attach { .. } = request {
                 if let Some(row) = self.requests.get_mut(&id) {
@@ -1205,6 +1206,11 @@ impl Scheduler {
                 }
                 self.owners.remove(&owner);
                 self.drop_unmapped(owner);
+            }
+            // An allocation the counted units did not hold gives up cached blocks for the
+            // admission's next round.
+            if let runtime::Request::Allocate { .. } = request {
+                self.make_room(id, *region);
             }
             return self.requeue(id);
         }

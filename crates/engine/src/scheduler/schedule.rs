@@ -1377,6 +1377,69 @@ impl Scheduler {
 
 /// Preemption (SD §3.6).
 impl Scheduler {
+    /// Makes room in the region `region` (its number) for the admission of request `id`, which
+    /// the buffer pool responded to with `Full` there although the units it counted, its free
+    /// units and those of the cached blocks no request holds, cover what the admission takes (SD
+    /// §3.5 `fits`): the free units lie in runs too short for one of its blocks, a sized
+    /// product's block of many units, past cached blocks the pool's allocations had no need to
+    /// evict for the blocks before it. The schedule names the cached blocks to give up for the
+    /// admission's units there, as for a running request's shortage (`specs/design.md` §5.3),
+    /// and their `Evict` precedes the admission's next round, whose blocks then lie in the runs
+    /// they free. A request the schedule names is not preempted for a request that waits.
+    pub(super) fn make_room(&mut self, id: RequestId, region: u8) {
+        let Some(index) = self.kv.region_index(region) else {
+            return;
+        };
+        let Some(request) = self.requests.get(&id) else {
+            return;
+        };
+        let need = self
+            .units_needed(request, 0)
+            .get(index)
+            .copied()
+            .unwrap_or(0);
+        if need == 0 {
+            return;
+        }
+        let blocks = self.kv.blocks(index, need);
+        if blocks.is_empty() {
+            return;
+        }
+
+        // The shortage is stated as a running request's is: the group the admission takes, the
+        // positions its units hold, and the region's cached blocks no request holds.
+        let group = request
+            .placement
+            .iter()
+            .flatten()
+            .next()
+            .copied()
+            .and_then(|group| self.group_index(group))
+            .unwrap_or(0);
+        let units = self.kv.block_units(0, 0).unwrap_or(1).max(1);
+        let positions = need
+            .div_ceil(units)
+            .saturating_mul(self.config.block_tokens.max(1));
+        let victims = match self.victims(group, positions, blocks) {
+            Ok(victims) => victims,
+            Err(fault) => return self.schedule_failed(fault),
+        };
+
+        let (mut evict, mut freed) = (Vec::new(), 0u32);
+        for victim in victims {
+            if let Victim::Block(BlockId(block)) = victim
+                && freed < need
+                && let Some((key, class)) = self.kv.victim(block, index, &self.groups)
+            {
+                evict.push(key);
+                freed += self.kv.class_units(class, index).max(1);
+            }
+        }
+        if !evict.is_empty() {
+            self.submit(runtime::Request::Evict { keys: evict });
+        }
+    }
+
     /// Running request `id` is short in `region`, an index into the session's regions as a
     /// group's layout names them (not the number completions name it by): `available` did not
     /// cover what it asks for ahead, or the buffer pool responded to its `Allocate` with `Full`, after

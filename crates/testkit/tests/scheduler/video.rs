@@ -785,3 +785,28 @@ fn a_call_reading_another_groups_product_waits_for_it_to_complete() {
         }
     }
 }
+
+/// A request of other inputs is admitted after one whose conditioning the cache keeps, on
+/// buffers that hold one request alone: the kept block lies where the second request's smaller
+/// products are placed first, and the free units past them make no run for its largest product.
+/// The admission's `Full` gives up the kept block, which the scheduler counted as room, and the
+/// next round's products lie in the units it frees (SD §3.5 `fits`, §4.5).
+#[test]
+fn a_request_after_a_kept_conditioning_is_admitted_on_buffers_of_one_request() {
+    let mut harness = Deployment::video(&[&pipeline().phases])
+        .encoder_identity("text-encoder")
+        .build();
+    // A text request of one unit holds 49 units of the buffers, 4 of them its conditioning's.
+    assert_eq!(harness.resize("buffers", 49), 49);
+    let first = harness.submit_video(digested(video(1, 1), 1));
+    harness.settle(200);
+    completed(&harness, first);
+
+    let other = harness.submit_video(digested(video(2, 1), 2));
+    harness.settle(300);
+    completed(&harness, other);
+    let evicted = harness.responses().into_iter().any(|response| {
+        matches!(response, (Request::Evict { keys }, Completion::Evicted { .. }) if keys.len() == 1)
+    });
+    assert!(evicted, "the kept conditioning is given up");
+}
