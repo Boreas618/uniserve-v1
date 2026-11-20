@@ -899,12 +899,52 @@ impl Scheduler {
     /// with it: how long it made no progress, the call it waits to make, the blocks it asks for
     /// ahead of it and whether the blocks it holds cover that call, the units of a region it
     /// waits to see since a shortage with the region's `available` and `retiring` words, its
-    /// tables' counts, and the event credit its consumer left it. What the request's end with
+    /// tables' counts, and the event credit its consumer left it; and where the buffer pool
+    /// requests of its owners stand (held unwritten, waiting for a release's stamps, or written
+    /// and not responded to) beside the scheduler's own counts of each and the first request held,
+    /// which every request behind it waits for. What the request's end with
     /// `FinishReason::Error`, or the scheduler's failure, states nothing more of.
     fn trace_starved(&self, id: RequestId, now: Instant) {
         let Some(request) = self.requests.get(&id) else {
             return;
         };
+        let owners: Vec<OwnerId> = request
+            .attachments
+            .iter()
+            .map(|attached| attached.1)
+            .collect();
+        let mine = |asked: &runtime::Request| {
+            super::owner_of(asked).is_some_and(|owner| owners.contains(&owner))
+        };
+        let following = self
+            .stamping
+            .values()
+            .flat_map(|(_, _, following)| following);
+        let requests = (
+            self.held.iter().filter(|asked| mine(asked)).count(),
+            following.filter(|asked| mine(asked)).count(),
+            self.outstanding
+                .values()
+                .filter(|(_, asked, _)| mine(asked))
+                .count(),
+        );
+        let owed: usize = self.outstanding.values().map(|&(.., bytes)| bytes).sum();
+        let scheduler = (
+            self.held.len(),
+            self.stamping.len(),
+            self.outstanding.len(),
+            owed,
+        );
+        // The first held request's variant and owner: its keys and runs would fill the line.
+        let first_held: Option<String> = self.held.first().map(|asked| {
+            let variant = format!("{asked:?}");
+            let variant = variant
+                .split([' ', '{', '('])
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            format!("{variant} of {:?}", super::owner_of(asked))
+        });
         let step = self.kv_step();
         let call = kv::next_call(request, &step);
         let holds = call.map(|(phase, start, end)| {
@@ -927,6 +967,9 @@ impl Scheduler {
             ?short,
             blocks = ?request.blocks,
             event_credit = request.event_credit,
+            ?requests,
+            ?scheduler,
+            ?first_held,
             "the starvation bound ends a running request that made no progress"
         );
     }
