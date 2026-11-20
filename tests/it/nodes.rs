@@ -69,7 +69,6 @@ fn a_follower_joins_the_first_host() {
             // The `uniserve` executable the follower runs: the leader starts its engines as its
             // `engine` command, as a daemon of it starts them from its own image.
             image: env!("CARGO_BIN_EXE_uniserve").into(),
-            package: None,
         },
         Some(join),
     )

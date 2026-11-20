@@ -19,11 +19,10 @@
 
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use registry::{Budget, Module, Registry};
+use registry::{Budget, Registry};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -303,11 +302,7 @@ fn load(
     let Some(package) = package else {
         return Ok(None);
     };
-    let cache = service::cache_directory()
-        .map_err(|error| format!("finding the user's cache directory: {error}"))?
-        .join("packages");
-    let module =
-        Module::build(Path::new(&package.directory), &cache).map_err(|error| error.to_string())?;
+    let module = crate::package::copy::module(package)?;
     let host = || Host {
         stats: store.stats(),
         names: Vec::new(),

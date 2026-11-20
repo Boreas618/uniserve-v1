@@ -291,7 +291,14 @@ pub(crate) fn module(package: &proto::config::Package) -> nn::Result<Module> {
             source,
         })?
         .join("packages");
-    let module = Module::build(Path::new(&package.directory), &cache).map_err(refused)?;
+    // This host's copy of the package's source once its daemon holds one (every node of a
+    // deployment of several nodes), the leader's directory otherwise.
+    let directory = service::module_source(&package.digest, Path::new(&package.directory))
+        .map_err(|source| nn::Error::Io {
+            path: PathBuf::from("$XDG_CACHE_HOME"),
+            source,
+        })?;
+    let module = Module::build(&directory, &cache).map_err(refused)?;
     modules.insert(package.clone(), module.clone());
     Ok(module)
 }

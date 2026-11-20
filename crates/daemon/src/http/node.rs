@@ -428,10 +428,17 @@ impl Node {
         held: CancellationToken,
         connection: Option<OwnedFd>,
     ) -> Result<Record, String> {
-        let package = tokio::task::spawn_blocking(move || Package::read(&address))
-            .await
-            .map_err(|error| format!("reading the package did not complete: {error}"))?
-            .map_err(|error| format!("{error:#}"))?;
+        // The other nodes build the module of a deployment of several from the leader's copy of
+        // its source, which the leader keeps as it reads the package.
+        let package = tokio::task::spawn_blocking(move || {
+            let package = Package::read(&address)?;
+            crate::package::copy::keep(&package)
+                .context("keeping the source of the package's module")?;
+            anyhow::Ok(package)
+        })
+        .await
+        .map_err(|error| format!("reading the package did not complete: {error}"))?
+        .map_err(|error| format!("{error:#}"))?;
         if package.name != self.deployment {
             return Err(format!(
                 "the package is named {}, and this daemon serves {}",

@@ -851,6 +851,17 @@ impl Update {
     /// for, its package among them, whose module the engines load: its model, its schedule and
     /// the probes that place the graphs' probe points.
     fn prepare_generation(&mut self, processes: &mut Processes) {
+        // Each node's engines build the target's module from that node's copy of its source.
+        if let Some(package) = &self.target.engine.package {
+            let hosts: BTreeSet<String> = self.nodes.iter().map(|node| node.host.clone()).collect();
+            for host in hosts {
+                // No engine prepared anything yet: the update ends with nothing to discard.
+                if let Err(reason) = processes.copy_source(&host, package) {
+                    self.failure = Some(Failure::new(FailureKind::PrepareFailed, reason));
+                    return self.enter(Phase::Abandoned);
+                }
+            }
+        }
         let prepare = command(command::Kind::Prepare(process::Prepare {
             graphs: Some((&self.target.engine.graph_options()).into()),
         }));

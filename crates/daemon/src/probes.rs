@@ -17,12 +17,11 @@
 //! A change of the deployment's module loads the runtime again from the converged package
 //! ([`Probes::load`]): a probe attached by the command is attached while it serves.
 
-use std::path::Path;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
-use registry::{Budget, Closed, Module, Runtime};
+use registry::{Budget, Closed, Runtime};
 use tracing::{info, warn};
 use uniserve::probe::Function;
 
@@ -153,11 +152,7 @@ fn loaded(package: Option<&proto::config::Package>, stats: &Stats) -> Option<Run
     let module = match package {
         None => None,
         Some(package) => {
-            let cache = service::cache_directory()
-                .inspect_err(|error| warn!("the deployment's probes do not load: {error}"))
-                .ok()?
-                .join("packages");
-            let built = Module::build(Path::new(&package.directory), &cache)
+            let built = crate::package::copy::module(package)
                 .inspect_err(|error| warn!("the deployment's probes do not load: {error}"))
                 .ok()?;
             Some(built)

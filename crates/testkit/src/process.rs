@@ -356,6 +356,9 @@ pub fn node_reply(request: &process::Request, refusals: &Refusals) -> process::R
         (Some(Kind::Stop(_)), _) => {
             reply.kind = Some(reply::Kind::Stopped(process::Stopped {}));
         }
+        (Some(Kind::CopySource(_)), _) => {
+            reply.kind = Some(reply::Kind::SourceCopied(process::SourceCopied {}));
+        }
         (Some(Kind::KeepWeights(keep)), _) => {
             let refused = keep
                 .to_host
