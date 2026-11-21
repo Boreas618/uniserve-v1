@@ -167,6 +167,28 @@ impl Scheduler {
         };
         let generated = request.generated_ids();
 
+        // A chunk of a prompt that does not end it states the input after it, the prompt's next
+        // token, which a context that reads ahead of its positions embeds at the chunk's last
+        // one; the row that samples, and one whose next position holds no token id (an image
+        // block's), states none.
+        let next = if is_ingest && !samples {
+            let mut held = Vec::new();
+            let range = end..end.checked_add(1)?;
+            context(
+                request,
+                range,
+                bos,
+                &mut held,
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )
+            .and_then(|_| held.first().copied())
+            .filter(|id| *id >= 0)
+            .unwrap_or(-1)
+        } else {
+            -1
+        };
+
         // The tokens the row may not sample: under the `min_tokens` floor counted with the
         // tokens in flight, the end-of-sequence tokens; and the last token of each bad word.
         // A row joins behind steps in flight only where its bans are the same at every count
@@ -367,6 +389,7 @@ impl Scheduler {
 
         // The optional columns: each stays empty until a row needs it.
         put(&mut columns.checkpoints, calls, vec![checkpoint], 0);
+        put(&mut columns.next_ids, calls, vec![next], -1);
         put(&mut columns.state_flags, calls, vec![state_flag], 0);
         // A restore copies the checkpoint into the request's live block before the forward; a
         // kept boundary is written by the forward itself into its block, which the row's

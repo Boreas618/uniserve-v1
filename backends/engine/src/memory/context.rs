@@ -114,6 +114,10 @@ pub struct ContextLayout {
     pub fields: Vec<Vec<StateField>>,
     /// True when this appended context carries ephemeral step rows rather than pool blocks.
     pub ephemeral: bool,
+    /// The inputs after a position its entry depends on, for an appended context of attention
+    /// planes whose model declares it (`uniserve::context::Context::reads_ahead`); zero
+    /// otherwise.
+    pub ahead: u32,
 }
 
 impl ContextLayout {
@@ -133,6 +137,7 @@ impl ContextLayout {
             fields: vec![fields; planes.layers as usize],
             planes: Some(planes),
             ephemeral: false,
+            ahead: 0,
         }
     }
 
@@ -151,6 +156,7 @@ impl ContextLayout {
             planes: None,
             fields,
             ephemeral: false,
+            ahead: 0,
         }
     }
 
@@ -169,6 +175,7 @@ impl ContextLayout {
             planes: None,
             fields: vec![fields],
             ephemeral: false,
+            ahead: 0,
         }
     }
 
@@ -183,7 +190,16 @@ impl ContextLayout {
             planes: None,
             fields: Vec::new(),
             ephemeral: true,
+            ahead: 0,
         }
+    }
+
+    /// This appended context of attention planes, its entries also depending on the `inputs`
+    /// inputs after their position.
+    #[must_use]
+    pub fn reading_ahead(mut self, inputs: u32) -> Self {
+        self.ahead = inputs;
+        self
     }
 
     /// Whether this context is keyed by content.

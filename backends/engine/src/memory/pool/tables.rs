@@ -483,7 +483,7 @@ mod tests {
     #[test]
     fn a_spanned_attention_group_expands_each_unit_across_its_columns() -> Result<()> {
         let layout = CacheLayout::dense(4, 2, 1, 4, PrefixCacheDtype::BFloat16)
-            .with_appended("mtp", 1, 1, 4)?;
+            .with_appended("mtp", 1, 1, 4, 0)?;
         let mut pooled = PageTables::meta(Arc::new(layout), 2, 5, 16)?;
 
         pooled.apply(

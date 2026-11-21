@@ -127,6 +127,10 @@ pub struct TokenBatch {
     /// `[2, tokens]` F32: per-token sampling and acceptance Philox draws, produced by
     /// `prepare_inputs` and lent to `Model::forward` as `Batch::draws`.
     pub draws: Option<Tensor>,
+    /// `[rows]` U32: the input after each row's tokens where its request already holds it, the
+    /// prompt token after a chunk that does not end its prompt, [`NO_SLOT`] where the token the
+    /// step chooses comes next; lent to `Model::forward` as `Batch::next`.
+    pub next_ids: Option<Tensor>,
     /// `[drafts]` F32: per-offset conditional acceptance rates (`< 0` for standard token-equality
     /// acceptance), lent to models through `compute::accept_rates()`.
     pub accept_rates: Option<Tensor>,
@@ -274,6 +278,19 @@ impl TokenBatch {
             return Err(Error::shape(
                 OWNER,
                 format!("a decode of {rows} rows lays {tokens} tokens out in no whole spans"),
+            ));
+        }
+
+        if let Some(next) = &self.next_ids
+            && (next.elem_count() != rows || next.dtype() != DType::U32)
+        {
+            return Err(Error::shape(
+                OWNER,
+                format!(
+                    "next_ids is {} {} elements, {rows} u32 expected",
+                    next.elem_count(),
+                    ops::abi::name(next.dtype())
+                ),
             ));
         }
 
@@ -582,6 +599,7 @@ mod tests {
             token_blocks: None,
             parents: None,
             draws: None,
+            next_ids: None,
             accept_rates: None,
         }
     }

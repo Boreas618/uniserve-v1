@@ -389,6 +389,70 @@ fn keys_chain_the_prompt_under_the_seed_and_the_isolation_key() {
     assert_eq!(keys, expected);
 }
 
+/// A class whose entry at a position embeds the token after it (a drafter's, SD §4.3) keys a
+/// block over that token too: two prompts that part right after a block share the block of
+/// every other class and not the drafter's, and a block whose next token the request does not
+/// hold yet is neither keyed nor published.
+#[test]
+fn a_block_that_reads_ahead_is_keyed_and_published_with_the_token_after_it() {
+    let drafter = (ContextPolicy::append().reading_ahead(1), 4);
+    let mut session = serving(&[full(4), drafter], KvCacheConfig::default());
+    let id = session.request(1, (1..=8).collect());
+    let parted = session.request(2, [1, 2, 3, 4, 50, 6, 7, 8].into());
+
+    // The drafter's first block covers tokens 1..=5; its second waits for the token after 8.
+    let keys = session.row(id).keys.clone();
+    assert_eq!((keys[0].len(), keys[1].len()), (2, 1));
+    let root = crate::scheduler::tests::numerics().key(&Key([0; 32]));
+    let expected = storage::key::page_key(
+        &storage::key::page_root(&root, None),
+        1,
+        0,
+        &[1, 2, 3, 4, 5],
+    );
+    assert_eq!(keys[1][0], expected);
+    let other = &session.row(parted).keys;
+    assert_eq!(other[0][0], keys[0][0]);
+    assert_ne!(other[1][0], keys[1][0]);
+
+    // The prompt computed and its first token sampled: every block of the attention class and
+    // the drafter's first are published; the drafter's second once the step after it lands.
+    let request = session.row_mut(id);
+    request.status = RequestStatus::Running;
+    request.queued = false;
+    request.num_computed_tokens = 8;
+    for class in [0, 1] {
+        request.blocks[class] = Blocks {
+            first: 0,
+            shared: 0,
+            end: 3,
+            asked: 3,
+        };
+    }
+    let committed = |session: &Session| -> Vec<(u8, u32)> {
+        session
+            .stamped()
+            .into_iter()
+            .filter_map(|request| match request {
+                runtime::Request::Commit { class, at, .. } => Some((class, at)),
+                _ => None,
+            })
+            .collect()
+    };
+    session
+        .scheduler
+        .commit_filled(id, (&batch("prefill", 0), 0, 0));
+    assert_eq!(committed(&session), [(0, 0), (0, 1), (1, 0)]);
+
+    session.row_mut(id).token_ids.push(9);
+    session.row_mut(id).num_computed_tokens = 9;
+    session
+        .scheduler
+        .commit_filled(id, (&batch("decode", 0), 0, 8));
+    assert_eq!(committed(&session), [(1, 1)]);
+    assert_eq!(session.row(id).keys[1].len(), 2);
+}
+
 #[test]
 fn the_hit_is_the_deepest_boundary_every_class_accepts_read_by_pins_then_loads() {
     // A full-attention class and a window of one block, blocks of 4 tokens; a 25-token

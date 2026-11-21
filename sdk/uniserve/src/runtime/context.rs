@@ -14,6 +14,7 @@
 //! | Does a written position change later? | No: [`Context::append`] | A full page is published and other requests map it |
 //! | | Yes: [`Context::overwrite`] | The context is private; a copy is published at page boundaries |
 //! | What does a position depend on? | Every input up to it: the default | The key is the digest of the input prefix |
+//! | | Every input up to some after it: [`Context::reads_ahead`] | The key of a page also covers the inputs after it its last position reads, and a page is published once they are known |
 //! | | The input of the call that wrote it: [`Context::content`] | The key is the digest of that input |
 //!
 //! ## A context keyed by content
@@ -43,6 +44,10 @@ pub struct Context {
     appends: bool,
     window: Option<usize>,
     content: bool,
+    /// The inputs after a position its entry depends on beside every input up to it
+    /// ([`Context::reads_ahead`]).
+    #[serde(default)]
+    ahead: usize,
     /// The layers the context keeps, each the same fields.
     layers: usize,
     /// What each layer keeps, in layout order: a field's name, its element type, and the extents
@@ -143,6 +148,16 @@ impl Context {
         self
     }
 
+    /// States that an appended context's entry at a position depends on the `inputs` inputs
+    /// after it beside every input up to it, as a drafter's entry at a position embeds the token
+    /// after it. The base keys a page by those inputs too and publishes it only once they are
+    /// known; a step that computes the position is lent them where the request holds them
+    /// ([`Batch::next`](crate::model::Batch::next)).
+    pub fn reads_ahead(mut self, inputs: usize) -> Self {
+        self.ahead = inputs;
+        self
+    }
+
     /// The two halves a forward borrows: the positions earlier steps wrote, read-only, and the
     /// positions this step writes.
     pub fn split(&mut self) -> (&Tensor, &mut Tensor) {
@@ -170,6 +185,7 @@ impl Context {
             appends,
             window: None,
             content: false,
+            ahead: 0,
             layers: 0,
             fields: Vec::new(),
             strides: Vec::new(),
@@ -183,6 +199,7 @@ impl Context {
         Self {
             window: self.window,
             content: self.content,
+            ahead: self.ahead,
             layers: self.layers,
             fields: self.fields.clone(),
             strides: self.strides.clone(),
@@ -214,6 +231,12 @@ impl Context {
     /// Whether the context is keyed by content rather than by prefix.
     pub fn keyed_by_content(&self) -> bool {
         self.content
+    }
+
+    /// The inputs after a position its entry depends on ([`Self::reads_ahead`]); zero for an
+    /// entry of the inputs up to its position alone.
+    pub fn ahead(&self) -> usize {
+        self.ahead
     }
 
     /// The layers the context keeps.

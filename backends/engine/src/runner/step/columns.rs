@@ -21,6 +21,7 @@
 //! | [`Column::QueryOffsets`] | U32 `[R + 1]` | where each row's span of tokens begins | the batch's token count |
 //! | [`Column::Queries`] | U32 `[R]` | the queries each row holds, the first tokens of its span | `0` |
 //! | [`Column::LogitsRows`] | U32 `[R]` | the hidden row each row's logits are computed from | `0` |
+//! | [`Column::NextIds`] | U32 `[R]` | the input after each row's tokens where its request holds it, which a context that reads ahead of its positions embeds at the row's last one (`uniserve::model::Batch::next`); [`NO_SLOT`] where the row's own choice comes next | [`NO_SLOT`] |
 //! | [`Column::Slots`] | U32 `[R]` | each row's request slot, as the sampler and the recurrent state read it | [`NO_SLOT`] |
 //! | [`Column::TableRows`] | U32 `[R]` | each row's row of the page tables the forward gathers | the padding row |
 //! | [`Column::SlotRows`] | U32 `[R]` | each row's row of the slots' next input tokens | the padding row |
@@ -168,6 +169,7 @@ pub(crate) enum Column {
     QueryOffsets,
     Queries,
     LogitsRows,
+    NextIds,
     Slots,
     TableRows,
     SlotRows,
@@ -763,6 +765,17 @@ pub(crate) fn fill(
         layout
             .slice_mut::<u32>(block, Column::Queries, bucket_rows)?
             .copy_from_slice(&spans);
+    }
+
+    // The input after each row's tokens where its request holds it; a row past the batch's, and
+    // one whose own choice comes next, states none.
+    {
+        let next = layout.slice_mut::<u32>(block, Column::NextIds, bucket_rows)?;
+        let n = columns.next_ids.len().min(bucket_rows);
+        for (id, held) in next[..n].iter_mut().zip(&columns.next_ids) {
+            *id = index(*held, NO_SLOT);
+        }
+        next[n..].fill(NO_SLOT);
     }
 
     // ---- Progress rows (`prepare_inputs`) ----
@@ -1850,6 +1863,10 @@ pub(crate) fn fill_verification(
     layout
         .slice_mut::<u32>(block, Column::Queries, bucket_rows)?
         .fill(0);
+    // A verification's next token is the one it commits: no row states one.
+    layout
+        .slice_mut::<u32>(block, Column::NextIds, bucket_rows)?
+        .fill(NO_SLOT);
     {
         let query_offsets =
             layout.slice_mut::<u32>(block, Column::QueryOffsets, bucket_rows + 1)?;
@@ -2300,6 +2317,58 @@ mod tests {
                 covered.iter().all(|&c| c),
                 "bucket {bucket}: uncovered tokens in progress"
             );
+        }
+    }
+
+    /// Each row's input after its tokens reaches the device as its request stated it, and a row
+    /// that states none, a row past the batch's and every row of a batch that states none read
+    /// [`NO_SLOT`].
+    #[test]
+    fn the_next_input_of_each_row_is_stated_where_its_request_holds_it() {
+        let bucket = Bucket::prefill(4, 64, crate::batch::StepMode::PREFILL_WRITE);
+        let layout = Layout::of([&bucket], 0, (0, 0)).unwrap();
+        let prefill = |next_ids: Vec<i32>| Columns {
+            rows: Rows {
+                calls: (0..2)
+                    .map(|row| Row {
+                        slot: row + 1,
+                        function: Cow::Borrowed("prefill"),
+                        cache_group: 0,
+                        rows: row..row + 1,
+                    })
+                    .collect(),
+                positions: vec![0, 1, 0, 1],
+                cache_positions: vec![0, 1, 0, 1],
+                seq_lens: vec![2, 2],
+                query_offsets: vec![0, 2, 4],
+                logits_rows: vec![-1, 1],
+            },
+            input_ids: vec![42; 4],
+            slots: vec![1, 2],
+            parameters: vec![0.0; 2 * PARAMETER_COLUMNS as usize],
+            draws: vec![DrawAddress::default(); 2],
+            commit: crate::batch::columns::inert_commit(2),
+            next_ids,
+            ..Columns::default()
+        };
+
+        for (next_ids, expected) in [
+            (vec![7, -1], [7, NO_SLOT, NO_SLOT, NO_SLOT]),
+            (Vec::new(), [NO_SLOT; 4]),
+        ] {
+            let mut block = vec![0xff; layout.bytes() as usize];
+            fill(
+                &layout,
+                16,
+                128,
+                &prefill(next_ids),
+                &bucket,
+                &[NO_SLOT; 4],
+                None,
+                &mut block,
+            )
+            .unwrap();
+            assert_eq!(read(&layout, &mut block, Column::NextIds, 4), expected);
         }
     }
 

@@ -2,7 +2,7 @@
 //!
 //! Replaces the fixed `CacheGroupKind` enum with [`ContextPolicy`], parameterized solely by the
 //! properties a model's `Model::state` declares (`Kind::{Append, Overwrite}`, `window`,
-//! `by_content`). Every context group draws its pages from the same unified unit pool.
+//! `by_content`, `ahead`). Every context group draws its pages from the same unified unit pool.
 
 use serde::{Deserialize, Serialize};
 use uniserve_core::contexts::Kind;
@@ -24,6 +24,12 @@ pub struct ContextPolicy {
     pub window: u32,
     /// Whether positions are keyed by content alone rather than prefix.
     pub by_content: bool,
+    /// The inputs after a position its entry depends on beside every input up to it, as a
+    /// drafter's entry embeds the token after its position
+    /// (`uniserve::context::Context::reads_ahead`): the key of a block also covers the inputs
+    /// after it its last position reads. Zero for an entry of the inputs up to its position.
+    #[serde(default)]
+    pub ahead: u32,
 }
 
 impl Default for ContextPolicy {
@@ -39,6 +45,7 @@ impl ContextPolicy {
             kind: Kind::Append,
             window: 0,
             by_content: false,
+            ahead: 0,
         }
     }
 
@@ -48,6 +55,7 @@ impl ContextPolicy {
             kind: Kind::Append,
             window,
             by_content: false,
+            ahead: 0,
         }
     }
 
@@ -57,7 +65,15 @@ impl ContextPolicy {
             kind: Kind::Overwrite,
             window: 0,
             by_content: false,
+            ahead: 0,
         }
+    }
+
+    /// This policy for entries that also depend on the `inputs` inputs after their position.
+    #[must_use]
+    pub const fn reading_ahead(mut self, inputs: u32) -> Self {
+        self.ahead = inputs;
+        self
     }
 
     /// Returns the sliding-window bound in positions, or `None` when unbounded or overwritten.

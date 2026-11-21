@@ -204,13 +204,28 @@ impl ModelRunner {
         };
 
         // Secondary appended contexts (such as embedded MTP/DSpark KV layers) share the same
-        // unit pool as spanned attention groups with their own pooled page tables.
-        let mut layout = layout;
-        for (name, (layers, kv_heads, head_dim, _)) in
-            context::all_pages(&contexts).into_iter().skip(1)
+        // unit pool as spanned attention groups with their own pooled page tables, each with
+        // the inputs ahead of its positions its entries read. The context of every layer's keys
+        // and values reads none: its blocks' keys are those every other group's chain follows.
+        let ahead = |name: &str| {
+            contexts
+                .iter()
+                .find(|context| context.name == name)
+                .map_or(0, |context| context.ahead)
+        };
+        let mut pages = context::all_pages(&contexts).into_iter();
+        if let Some((name, _)) = pages.next()
+            && ahead(name) > 0
         {
+            bail!(
+                "the model's context `{name}` of every layer's keys and values reads inputs ahead \
+                 of its positions"
+            );
+        }
+        let mut layout = layout;
+        for (name, (layers, kv_heads, head_dim, _)) in pages {
             layout = layout
-                .with_appended(name, layers, kv_heads, head_dim)
+                .with_appended(name, layers, kv_heads, head_dim, ahead(name))
                 .with_context(|| format!("describing the model's appended context `{name}`"))?;
         }
 

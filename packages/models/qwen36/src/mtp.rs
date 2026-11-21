@@ -101,10 +101,11 @@ impl Mtp {
         })
     }
 
-    /// The single-layer appended KV context kept for the MTP drafter.
+    /// The single-layer appended KV context kept for the MTP drafter. Its entry at a position
+    /// embeds the token after it, so the context reads one input ahead of its positions.
     pub fn context(&self) -> Context {
         let (kv_heads, head_dim, dtype) = self.kv;
-        attention_context(1, kv_heads, head_dim, dtype)
+        attention_context(1, kv_heads, head_dim, dtype).reads_ahead(1)
     }
 
     /// Number of speculative draft tokens proposed per step.
@@ -218,12 +219,15 @@ impl Mtp {
     }
 
     /// Runs the MTP entry pass over the step's hidden states followed by `self.drafts - 1`
-    /// chained draft steps, returning the `[rows, drafts]` [`Proposal`].
+    /// chained draft steps, returning the `[rows, drafts]` [`Proposal`]. `next` is the input
+    /// after each row's tokens where the request holds it (`Batch::next`), which the entry at a
+    /// prompt chunk's last position embeds; `chosen_or_committed` the tokens the step chose, or
+    /// committed in a verification.
     #[allow(clippy::too_many_arguments)]
     pub fn propose(
         &self,
         target: &Qwen36,
-        ids: &Tensor,
+        (ids, next): (&Tensor, &Tensor),
         positions: &Tensor,
         entry_rope: (&Tensor, &Tensor),
         offsets: &Tensor,
@@ -282,6 +286,7 @@ impl Mtp {
                 Arg::Read(&tables),
                 Arg::Read(chosen_or_committed),
                 Arg::Read(commit_arg),
+                Arg::Read(next),
                 Arg::Write(&mut next_ids),
                 Arg::Write(&mut entry_slots),
                 Arg::Write(&mut last_idx),

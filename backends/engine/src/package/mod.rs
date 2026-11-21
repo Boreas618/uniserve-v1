@@ -672,6 +672,16 @@ fn layout(
                  by name"
             )));
         }
+        // Only the keys a prefix chains name inputs after a position: an entry of any other
+        // context that read ahead would be published under a key that does not cover them.
+        if context.ahead() > 0
+            && (context.keyed_by_content() || !context.appends() || !paged.contains(name))
+        {
+            return Err(refused(format!(
+                "its context `{name}` reads inputs ahead of its positions, which only an \
+                 appended context of attention planes does"
+            )));
+        }
         let bytes = context.bytes();
         let window = context.kept().unwrap_or(0);
         let entry = if context.keyed_by_content() {
@@ -685,12 +695,18 @@ fn layout(
         } else if !context.appends() {
             ContextLayout::overwritten(name.clone(), bytes as u64, overwritten(name, context)?)
         } else if paged.contains(name) {
+            let ahead = u32::try_from(context.ahead()).map_err(|_| {
+                refused(format!(
+                    "its context `{name}` reads more inputs ahead than a u32 counts"
+                ))
+            })?;
             ContextLayout::appended_planes(
                 name.clone(),
                 (window, bytes as u64),
                 pages(name, context)?,
                 host::declared_fields(context),
             )
+            .reading_ahead(ahead)
         } else if let Some((shape, dtype)) = rows.get(name) {
             let width = shape.last().copied().unwrap_or(0);
             let row = width * dtype.size_in_bytes().unwrap_or(0);
@@ -939,7 +955,7 @@ impl PackageModel {
                 MODEL,
                 &model.architecture,
                 FORWARD,
-                &(handle, ENCODE, 0u32, [0u32; 7], contexts, &requests[..]),
+                &(handle, ENCODE, 0u32, [0u32; 8], contexts, &requests[..]),
             );
             let ended = computed.map_err(refused).and_then(|outputs| {
                 let mut host = lock(&loaded.host);
@@ -1069,12 +1085,17 @@ impl PackageModel {
                 Some(draws) => host.lend(handles, draws.clone(), Access::Read),
                 None => 0,
             };
+            let next = match &batch.next_ids {
+                Some(next) => host.lend(handles, next.clone(), Access::Read),
+                None => 0,
+            };
             let inputs = [
                 host.lend(handles, ids.clone(), Access::Read),
                 parents,
                 host.lend(handles, positions.clone(), Access::Read),
                 host.lend(handles, batch.query_offsets.clone(), Access::Read),
                 host.lend(handles, logits.clone(), Access::Read),
+                next,
                 draws,
                 host.lend(handles, parameters.clone(), Access::Read),
             ];

@@ -19,6 +19,7 @@ def compile(request):
             "tables": "*u32",
             "chosen": "*u32",
             "commit": "*u32",
+            "next": "*u32",
             "next_ids": "*u32",
             "entry_slots": "*u32",
             "last_idx": "*u32",

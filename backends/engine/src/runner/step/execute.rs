@@ -395,6 +395,7 @@ impl Forward for StepRunner {
                 .transpose()?,
             parents: Some(prepared.parents.clone()),
             draws: Some(prepared.draws.clone()),
+            next_ids: Some(self.column(Column::NextIds, rows)?),
             accept_rates: verify
                 .then(|| self.column(Column::AcceptRates, drafts))
                 .transpose()?,

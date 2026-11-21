@@ -4,7 +4,10 @@
 //
 // - `uniserve_mtp_prepare`: builds entry-pass `next_ids`, `entry_slots`, `last_idx`,
 //   `chain_offsets`, `chain_queries`, AND precomputes all `drafts - 1` chained steps'
-//   rotary positions, visible KV lengths, and MTP KV write slots in one launch.
+//   rotary positions, visible KV lengths, and MTP KV write slots in one launch. The entry at a
+//   position embeds the token after it: the row's next input id inside its span, at its last
+//   position the input the base states after the span (`next`, the prompt's next token after a
+//   chunk that does not end the prompt) or else the token the step chose.
 // - `uniserve_mtp_pack_proposal`: packs up to 4 draft token vectors (`[rows] u32`) into
 //   `Proposal { tokens: [rows, drafts] u32, parents: [rows, drafts] i32 }` in one launch.
 
@@ -60,6 +63,7 @@ extern "C" __global__ void __launch_bounds__(128) uniserve_mtp_prepare(
     const uint32_t* __restrict__ tables,
     const uint32_t* __restrict__ chosen,
     const uint32_t* __restrict__ commit,
+    const uint32_t* __restrict__ next,
     uint32_t* __restrict__ next_ids,
     uint32_t* __restrict__ entry_slots,
     uint32_t* __restrict__ last_idx,
@@ -144,14 +148,17 @@ extern "C" __global__ void __launch_bounds__(128) uniserve_mtp_prepare(
       last_kv = is_real ? (kv_start + best) : 0;
     }
   } else {
-    uint32_t row_chosen = chosen[row];
-    if (row_chosen > vocab_cap) {
-      row_chosen = vocab_cap;
+    // The token after the row's span: the input the base states (a prompt's next token after
+    // a chunk that does not end the prompt), else the one the step chose for the row.
+    const uint32_t row_next = next[row];
+    uint32_t row_after = (row_next != kNoSlot) ? row_next : chosen[row];
+    if (row_after > vocab_cap) {
+      row_after = vocab_cap;
     }
     for (int32_t j = tid; j < count; j += 128) {
       const int32_t pos = start + j;
       const bool is_last = (j == count - 1);
-      uint32_t nxt = is_last ? row_chosen : ids[pos + 1];
+      uint32_t nxt = is_last ? row_after : ids[pos + 1];
       if (nxt > vocab_cap) {
         nxt = vocab_cap;
       }

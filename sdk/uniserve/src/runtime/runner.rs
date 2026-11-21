@@ -75,13 +75,22 @@ impl Interface for dyn Runner {
                 output(&runner.warm_up(&prepared)?)
             }
 
-            // run(forward, batch, [ids, parents, positions, offsets, logits, draws, sampling],
-            // requests): the step's function and tokens, and the batch's inputs lent for the call.
+            // run(forward, batch, [ids, parents, positions, offsets, logits, next, draws,
+            // sampling], requests): the step's function and tokens, and the batch's inputs lent
+            // for the call.
             2 => {
-                type Lent = (Forward, u32, [u32; 7], Vec<Request>);
+                type Lent = (Forward, u32, [u32; 8], Vec<Request>);
                 let (forward, id, inputs, requests): Lent = abi::decode(input)?;
-                let [ids, parents, positions, offsets, logits, draws, sampling] =
-                    inputs.map(Tensor::from_handle);
+                let [
+                    ids,
+                    parents,
+                    positions,
+                    offsets,
+                    logits,
+                    next,
+                    draws,
+                    sampling,
+                ] = inputs.map(Tensor::from_handle);
 
                 runner.run(
                     &mut Batch {
@@ -90,6 +99,7 @@ impl Interface for dyn Runner {
                         positions: &positions,
                         offsets: &offsets,
                         logits: &logits,
+                        next: &next,
                         draws: &draws,
                         sampling: &sampling,
                         requests: &requests,

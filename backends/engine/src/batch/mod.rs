@@ -506,6 +506,12 @@ pub struct Columns {
     /// whose prefix the generated tokens end with. They move with a row's history, so they are
     /// stated per batch; empty when no row bans any.
     pub banned: Vec<Vec<u32>>,
+    /// `[rows]` the input after each row's tokens where its request already holds it, `-1` where
+    /// the token the row chooses comes next: a chunk of a prompt that does not end it states the
+    /// prompt token after it, which a context that reads ahead of its positions embeds at the
+    /// chunk's last one (`uniserve::model::Batch::next`). Empty when no row states one.
+    #[serde(default)]
+    pub next_ids: Vec<i32>,
     /// `[tokens]` the prompt token each token's logits score, `-1` for a token that scores none;
     /// empty for a batch that scores no prompt token. A call that scores its prompt names, for
     /// each of its tokens, the prompt token after it: the next input token, and for its last the
@@ -1254,6 +1260,7 @@ impl Columns {
         for (name, actual, expected) in [
             ("targets", self.targets.len(), tokens),
             ("checkpoints", self.checkpoints.len(), rows),
+            ("next_ids", self.next_ids.len(), rows),
             ("state_flags", self.state_flags.len(), rows),
             ("biased", self.biased.len(), rows),
             ("banned", self.banned.len(), rows),

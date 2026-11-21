@@ -697,6 +697,34 @@ fn a_context_that_ends_with_an_image_decodes_from_its_first_token() {
 /// the next input, then the next chunk's first, and nothing after the prompt's last; its
 /// batch is served by the scoring mode. A prefill beside it that scores nothing names none,
 /// and a batch of such prefills alone states no column.
+/// A chunk of a prompt that does not end it states the prompt token after it, which a context
+/// that reads ahead of its positions embeds at the chunk's last one; the chunk that ends the
+/// prompt states none, its own sample coming next, and a batch of such chunks alone states no
+/// column.
+#[test]
+fn a_prefill_chunk_states_the_prompt_token_after_it() {
+    let mut scheduler = scheduler(&[]);
+    // Request 1 computes tokens 9..=12 of its prompt 1..=16; request 2 ends its prompt.
+    scheduler
+        .requests
+        .insert(RequestId(1), request(1, (1..=16).collect(), 1, 8));
+    scheduler
+        .requests
+        .insert(RequestId(2), request(2, (21..=34).collect(), 2, 12));
+    let mut batch = batch("prefill");
+    assert!(scheduler.push_token_rows(&mut batch, RequestId(1), "prefill", 4));
+    assert!(scheduler.push_token_rows(&mut batch, RequestId(2), "prefill", 2));
+    assert_eq!(batch.columns.next_ids, vec![13, -1]);
+
+    let ending = one(
+        &mut scheduler,
+        request(3, (41..=44).collect(), 3, 0),
+        "prefill",
+        4,
+    );
+    assert!(ending.columns.next_ids.is_empty());
+}
+
 #[test]
 fn a_scored_prefill_names_the_prompt_token_after_each_of_its_tokens() {
     let mut scheduler = scheduler(&[]);
