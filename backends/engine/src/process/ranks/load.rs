@@ -5,7 +5,7 @@ use std::sync::{Arc, Barrier, Mutex, OnceLock, Weak};
 
 use anyhow::{Context as _, Result, bail};
 use nn::WeightKey;
-use nn::family::{ExpertOrder, Family};
+use nn::family::ExpertOrder;
 use ops::Generation;
 use ops::collective::Meet;
 use platform::{DeviceId, Stream};
@@ -123,14 +123,13 @@ impl crate::process::binding::ModelLoad for RankModel {
 impl ModelRunner {
     /// The epoch `launch` builds, with this node's arguments resolved against it.
     #[cfg(test)]
-    pub(crate) fn of(launch: &EngineArgs, family: Family) -> Result<Self> {
-        Self::of_with_video(launch, family, None)
+    pub(crate) fn of(launch: &EngineArgs) -> Result<Self> {
+        Self::of_with_video(launch, None)
     }
 
     /// The epoch `launch` builds, with an optional packaged video pipeline family.
     pub(crate) fn of_with_video(
         launch: &EngineArgs,
-        family: Family,
         video_family: Option<Arc<dyn VideoFamily>>,
     ) -> Result<Self> {
         let build = &launch.engine_config;
@@ -156,7 +155,6 @@ impl ModelRunner {
         let rows_bound = u32::try_from(build.max_running_requests.get())
             .context("more request slots than the protocol addresses")?;
         let mut runner = Self {
-            family,
             launch: Arc::new(launch.clone()),
             devices,
             slots: rows_bound,

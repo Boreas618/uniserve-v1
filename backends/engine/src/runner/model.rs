@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use nn::{PatchFormat, PixelNorm, Result, Tensor};
-use processing::ImageProcessor;
 use tensor::DType;
+
+use crate::package::processor::WasmImageProcessor;
 
 /// A loaded model served by execution: a text model package or a video pipeline package.
 #[derive(Clone)]
@@ -109,10 +110,10 @@ impl Scores {
 pub type StateViews = Vec<Vec<Tensor>>;
 
 /// The images a model encodes, as execution sizes them, lays their pixels out and places their
-/// rows: the checkpoint's image processor (`processing::ImageProcessor`), how the tower reads an
+/// rows: the checkpoint's image processor ([`WasmImageProcessor`]), how the tower reads an
 /// image's pixels, and the rotary axes of a row's coordinates.
 pub struct Images {
-    processor: Box<dyn ImageProcessor>,
+    processor: WasmImageProcessor,
     /// The rotary axes of a row's coordinates.
     axes: u32,
     /// The processor's patch rows, in the model's activation type.
@@ -125,7 +126,7 @@ impl Images {
     /// # Errors
     ///
     /// A processor that states no coordinates of its smallest block.
-    pub fn new(processor: Box<dyn ImageProcessor>, dtype: DType) -> Result<Self> {
+    pub(crate) fn new(processor: WasmImageProcessor, dtype: DType) -> Result<Self> {
         let patches = processor.patches();
         let axes = processor
             .coordinates([1, patches.merge, patches.merge])

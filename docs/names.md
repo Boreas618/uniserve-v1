@@ -7,7 +7,7 @@ A documented option, metric, wire or API name that changed is listed here beside
 | `canvas_rule` | `resolution_rule` | `video.model` of `/v1/capabilities` ([MiniMax-H3](minimax_h3/minimax_h3.md#start-the-server)) |
 | `uniserve.request.Canvas` | `uniserve.request.Resolution` | the engine interface's video messages (`sdk/proto/src/request.proto`) |
 | `VideoClip.canvas` | `VideoClip.resolution` | the engine interface's video messages |
-| `VideoDenoiser.canvases`, `ServedCanvas.canvas` | `VideoDenoiser.resolutions`, `ServedResolution.resolution` | a MiniMax-H3 denoiser's description in `EngineInfo.video_denoiser` (`backends/processing/src/minimax_h3/wire.rs`) |
+| `VideoDenoiser.canvases`, `ServedCanvas.canvas` | `VideoDenoiser.resolutions`, `ServedResolution.resolution` | a MiniMax-H3 denoiser's description in `EngineInfo.video_denoiser` (`packages/models/minimax-h3/src/request/wire.rs`) |
 | `outcome` label of `uniserve_requests_total` | `finish_reason` | the observation store's `stats` ([admin](admin.md#observation)) |
 | `outcome` field of a `request` event | `finish_reason` | the observation store's `events` ([admin](admin.md#observation)) |
 | `outcome` label of `uniserve_scheduler_domain_calls_total` | `status` | the observation store's `stats` |

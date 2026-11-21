@@ -219,8 +219,8 @@ impl StateSeeds {
 pub struct EngineInfo {
     /// The limits every request is checked against.
     pub limits: GenerationLimits,
-    /// The video denoiser as its model family describes it to its request
-    /// processing (`processing::VideoBinding::description`); empty when the
+    /// The video denoiser as its model package describes it to its request
+    /// processor (`uniserve::video_processor::VideoBinding::description`); empty when the
     /// engine generates no video.
     pub video_denoiser: Vec<u8>,
     /// The engine's schedulers, one per DP rank.

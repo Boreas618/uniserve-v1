@@ -598,20 +598,28 @@ impl MainProcess {
             .map(|engine| engine.video.as_slice())
             .filter(|bytes| !bytes.is_empty())?;
         let model = &self.launch.engine_config.model;
-        let max_seconds = self
-            .launch
-            .engine_config
-            .video
-            .max_seconds
-            .unwrap_or(processing::minimax_h3::MAX_SECONDS);
+        let max_seconds = self.launch.engine_config.video.max_seconds;
+        let builtins_pkg = &self.options.builtins;
+        let deployment_pkg = self.options.package.as_ref();
         let loaded = self.video.get_or_insert_with(|| {
-            match super::video::VideoEngine::load(
-                std::path::Path::new(&model.model),
-                denoiser,
-                max_seconds,
-                model.max_model_len,
-                &serde_json::Map::new(),
-            ) {
+            let bound = (|| -> Result<super::video::VideoEngine, String> {
+                let builtins =
+                    crate::package::module(builtins_pkg).map_err(|err| err.to_string())?;
+                let package = deployment_pkg
+                    .map(crate::package::module)
+                    .transpose()
+                    .map_err(|err| err.to_string())?;
+                super::video::VideoEngine::load(
+                    &builtins,
+                    package.as_ref(),
+                    std::path::Path::new(&model.model),
+                    denoiser,
+                    max_seconds,
+                    model.max_model_len,
+                    &serde_json::Map::new(),
+                )
+            })();
+            match bound {
                 Ok(engine) => Ok(Arc::new(engine)),
                 Err(error) => {
                     tracing::error!(%error, "binding video request processor failed");

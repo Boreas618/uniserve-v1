@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
 use nn::Split;
-use nn::family::{ExpertOrder, Family, SequenceSplit, TextPlacement};
+use nn::family::{ExpertOrder, SequenceSplit, TextPlacement};
 use platform::DeviceId;
 use proto::config::{EngineArgs, WorkerGroupConfig, WorkerGroupRole};
 use uniserve::video::Pipeline;
@@ -23,8 +23,6 @@ use crate::runner::thread_pool::ThreadPool;
 /// share the process's launch arguments; the rest is each rank's own.
 #[derive(Clone)]
 pub(crate) struct ModelRunner {
-    /// The family the checkpoint's declared class resolved to.
-    pub(super) family: Family,
     /// The process's arguments, which every rank of it shares: the epoch's engine configuration,
     /// the checkpoint, the epoch and the node's interfaces.
     pub(super) launch: Arc<EngineArgs>,
@@ -177,13 +175,12 @@ impl ModelRunner {
         config.builtins.clone_from(&target.builtins);
         if model_runner.is_video()
             && let Some(package) = &target.package
-            && let Some((request, video_family)) = crate::package::pipeline::family(
+            && let Some(video_family) = crate::package::pipeline::family(
                 &target.builtins,
                 package,
                 model_runner.checkpoint(),
             )?
         {
-            model_runner.family = Family { request };
             model_runner.video_family = Some(video_family);
         }
         Ok(model_runner)
@@ -456,7 +453,7 @@ impl ModelRunner {
         };
         Ok(crate::package::load_with_format(
             (&built, module.as_ref()),
-            (&architecture, &self.family.request),
+            &architecture,
             (
                 &opened,
                 crate::package::mesh(&placement, self.union.is_some()),

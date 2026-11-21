@@ -24,6 +24,13 @@
 //! A model that computes a prompt whole (a text encoder) places its images itself, by the
 //! prompt's coordinates ([`rope_index`]) and image rows ([`vision_rows`]).
 
+pub mod processor;
+
+pub use processor::{
+    IMAGE_PAD as PROCESSOR_IMAGE_PAD, ImageRules, ProcessorConfig, SAMPLE_FPS, VIDEO_PAD,
+    VISION_END, VISION_START, VisionError, block_coordinates, position_span, sample_frames,
+};
+
 use layers::quantization::Quantization;
 use layers::nn::{Linear, Rotary};
 use layers::ops::{

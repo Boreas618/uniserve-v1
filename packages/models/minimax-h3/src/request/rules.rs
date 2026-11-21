@@ -26,23 +26,23 @@
 
 use std::num::NonZeroU32;
 
-use crate::protocol::video::{
-    ConditionMedia, ConditionRole, ConditionVision, ImageFit, Resolution, VisionGrid,
-};
+use qwen3_vl::{ProcessorConfig, sample_frames};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use uniserve::video::{
+    ConditionMedia, ConditionRole, ConditionVision, ImageFit, Resolution, VisionGrid,
+};
 
+use super::video::frames::requested_frames;
+use super::video::media::{
+    AudioMetadata, ImageMetadata, MediaMetadata, VideoMetadata, resampled_len,
+};
+use super::video::resolution::{CoverCrop, cover_crop};
+use super::video::{ConditionInput, InputError, Length, Reference, ReferenceKind, VideoSpec};
 use super::{
     AUDIO_SAMPLE_RATE, ConditionPacking, FPS, FRAMES, MIN_SECONDS, PATCH_PIXELS, RESOLUTION_RULE,
     ReferenceLimits, VideoTask, audio_latents, patch_rows, track_rows,
 };
-use crate::qwen_vl::{ProcessorConfig, sample_frames};
-use crate::video::frames::requested_frames;
-use crate::video::media::{
-    AudioMetadata, ImageMetadata, MediaMetadata, VideoMetadata, resampled_len,
-};
-use crate::video::resolution::{CoverCrop, cover_crop};
-use crate::video::{ConditionInput, InputError, Length, Reference, ReferenceKind, VideoSpec};
 
 /// The keyframe sets a request may anchor, by the generated frames their `frame_index` values
 /// name: the first, the last, or both. A `ref2va` request may also anchor none.
@@ -196,8 +196,8 @@ impl AudioClip {
     }
 
     /// What the media reader decodes.
-    const fn media(&self) -> crate::protocol::video::AudioClip {
-        crate::protocol::video::AudioClip {
+    const fn media(&self) -> uniserve::video::AudioClip {
+        uniserve::video::AudioClip {
             sample_rate: self.sample_rate,
             start_sample: self.start_sample,
             source_samples: self.source_samples,
@@ -358,7 +358,7 @@ impl PreparedCondition {
             Preparation::Video(clip) => (
                 ConditionRole::Reference,
                 ConditionMedia::Video {
-                    clip: crate::protocol::video::VideoClip {
+                    clip: uniserve::video::VideoClip {
                         resolution: clip.resolution,
                         start_frame: clip.start_frame,
                         frames: clip.frames,
@@ -827,10 +827,10 @@ pub(super) mod tests {
     use super::super::prompt::tests::CharacterTokenizer;
     use super::super::{DenoiserInfo, REFERENCE_LIMITS, ServedResolution, vectors};
     use super::*;
-    use crate::video::media::FrameRate;
+    use super::super::video::media::FrameRate;
 
     /// The conditioner's processor the vectors were generated with.
-    pub(in crate::minimax_h3) fn vision(vectors: &Value) -> ProcessorConfig {
+    pub(in crate::request) fn vision(vectors: &Value) -> ProcessorConfig {
         ProcessorConfig::deserialize(&vectors["vision"]).unwrap()
     }
 
@@ -876,7 +876,7 @@ pub(super) mod tests {
 
     /// A processor that serves every task and duration the model does, at the resolutions of the
     /// vectors, sized as the released pipeline sizes references (which the vectors follow).
-    pub(in crate::minimax_h3) fn processor() -> H3Processor {
+    pub(in crate::request) fn processor() -> H3Processor {
         let vectors = vectors();
         let resolutions = vector_resolutions();
         H3Processor::from_parts(
@@ -954,14 +954,14 @@ pub(super) mod tests {
     }
 
     /// A vectors request, stated in the public schema, and the media of its references.
-    pub(in crate::minimax_h3) struct Request {
+    pub(in crate::request) struct Request {
         spec: VideoSpec,
         media: Vec<MediaMetadata>,
     }
 
     impl Request {
         /// The public request of `case`, which states the task its references select.
-        pub(in crate::minimax_h3) fn parse(case: &Value) -> Self {
+        pub(in crate::request) fn parse(case: &Value) -> Self {
             let request = &case["request"];
             let references: Vec<Reference> = request["input_references"]
                 .as_array()
@@ -992,7 +992,7 @@ pub(super) mod tests {
                 num_inference_steps: None,
                 guidance_scale: None,
                 references,
-                extra_params: Map::new(),
+                extra_params_json: Vec::new(),
             };
             assert_eq!(
                 task(&spec),
@@ -1012,13 +1012,13 @@ pub(super) mod tests {
         }
 
         /// The request's prompt.
-        pub(in crate::minimax_h3) fn prompt(&self) -> &str {
+        pub(in crate::request) fn prompt(&self) -> &str {
             &self.spec.prompt
         }
 
         /// What the request generates, its request-only rules applied first as the server applies
         /// them before fetching media.
-        pub(in crate::minimax_h3) fn prepare(&self) -> Result<Generation, InputError> {
+        pub(in crate::request) fn prepare(&self) -> Result<Generation, InputError> {
             let processor = processor();
             processor.check_request(&self.spec)?;
             processor.prepare(&self.spec, &self.media)
@@ -1045,7 +1045,7 @@ pub(super) mod tests {
             num_inference_steps: None,
             guidance_scale: None,
             references,
-            extra_params: Map::new(),
+            extra_params_json: Vec::new(),
         }
     }
 

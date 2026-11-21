@@ -9,6 +9,7 @@ use crate::checkpoint::Checkpoint;
 use crate::context::Context;
 use crate::controller::Controller;
 use crate::handler::Handler;
+use crate::image::{self, ImageProcessing, ImageProcessor};
 use crate::interface::{self, Interface, output, unknown};
 use crate::kernel::{Kernel, Op};
 use crate::kv::KvPolicy;
@@ -23,6 +24,9 @@ use crate::runner::Runner;
 use crate::schedule::Schedule;
 use crate::tensor::Tensor;
 use crate::tier::Tier;
+#[cfg(not(uniserve_slice = "device"))]
+use crate::video_processor::{self, VideoProcessing};
+use crate::video_processor::VideoProcessor;
 use crate::{Error, Result, abi};
 
 /// A model as the loop calls it: its type's functions without its type.
@@ -304,6 +308,30 @@ pub fn processor<P: Processor>(architecture: &str) {
     #[cfg(not(uniserve_slice = "device"))]
     {
         interface::register::<dyn Processing>(architecture, Box::new(processor::Typed::<P>::new()));
+    }
+    #[cfg(uniserve_slice = "device")]
+    {
+        let _ = architecture;
+    }
+}
+
+/// Registers the image processor `P` for checkpoints whose `config.json` states `architecture`.
+///
+/// Stays in the device slice because worker ranks query patch geometry, rotary axes, and vision
+/// bucket ceilings through it.
+pub fn image_processor<P: ImageProcessor>(architecture: &str) {
+    interface::register::<dyn ImageProcessing>(architecture, Box::new(image::Typed::<P>::new()));
+}
+
+/// Registers the video request processor `P` for checkpoints whose pipeline index states
+/// `architecture`.
+pub fn video_processor<P: VideoProcessor>(architecture: &str) {
+    #[cfg(not(uniserve_slice = "device"))]
+    {
+        interface::register::<dyn VideoProcessing>(
+            architecture,
+            Box::new(video_processor::Typed::<P>::new()),
+        );
     }
     #[cfg(uniserve_slice = "device")]
     {

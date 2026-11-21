@@ -165,6 +165,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
+name = "chat"
+version = "2.0.0"
+dependencies = [
+ "actson",
+ "base64",
+ "getrandom",
+ "indexmap 2.14.0",
+ "jsonschema",
+ "minijinja",
+ "minijinja-contrib",
+ "serde",
+ "serde-json-fmt",
+ "serde_json",
+ "serde_with",
+ "thiserror",
+ "thiserror-ext",
+ "uniserve",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -289,6 +309,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 name = "deepseek-v41"
 version = "2.0.0"
 dependencies = [
+ "chat",
  "layers",
  "serde",
  "serde_json",
@@ -910,10 +931,11 @@ name = "minimax-h3"
 version = "2.0.0"
 dependencies = [
  "layers",
- "processing",
+ "prost",
  "qwen3-vl",
  "serde",
  "serde_json",
+ "thiserror",
  "uniserve",
 ]
 
@@ -1107,25 +1129,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "processing"
-version = "2.0.0"
-dependencies = [
- "actson",
- "indexmap 2.14.0",
- "jsonschema",
- "minijinja",
- "minijinja-contrib",
- "prost",
- "serde",
- "serde-json-fmt",
- "serde_json",
- "serde_with",
- "thiserror",
- "thiserror-ext",
- "uniserve",
-]
-
-[[package]]
 name = "prost"
 version = "0.14.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1161,6 +1164,7 @@ dependencies = [
 name = "qwen3"
 version = "2.0.0"
 dependencies = [
+ "chat",
  "layers",
  "serde",
  "uniserve",
@@ -1171,7 +1175,9 @@ name = "qwen3-vl"
 version = "2.0.0"
 dependencies = [
  "layers",
+ "serde",
  "serde_json",
+ "thiserror",
  "uniserve",
 ]
 
@@ -1179,6 +1185,7 @@ dependencies = [
 name = "qwen36"
 version = "2.0.0"
 dependencies = [
+ "chat",
  "layers",
  "qwen3-vl",
  "serde",
@@ -1198,7 +1205,9 @@ dependencies = [
 name = "qwen4-exp"
 version = "2.0.0"
 dependencies = [
+ "chat",
  "layers",
+ "qwen3-vl",
  "serde",
  "uniserve",
 ]

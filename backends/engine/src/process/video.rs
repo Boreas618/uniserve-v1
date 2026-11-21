@@ -7,16 +7,10 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use processing::minimax_h3::{
-    DenoiserInfo, FPS, FRAMES, H3Processor, MAX_SECONDS, MIN_SECONDS, PROCESSOR_FILES,
-};
-use processing::protocol::video::{
-    ConditionInput, InputError, Length, Reference, ReferenceKind, Resolution, VideoSpec,
-};
-use processing::{VideoBinding, VideoProcessor, Vocabulary, VocabularyError};
 use proto::request::{
     DiffusionRequest, DiffusionSamplingParams, EncoderInputs, RequestId, Trajectory,
 };
@@ -27,6 +21,12 @@ use serde_json::{Map, Value, json};
 use storage::key::Digest;
 use tokenizers::{AddedToken, Tokenizer};
 use uniserve::handler::{Failure, Job, JobStatus};
+use uniserve::video::Resolution;
+use uniserve::video_processor::{
+    ConditionInput, InputError, Length, Reference, ReferenceKind, VideoBinding, VideoSpec,
+};
+
+use crate::package::processor::{HostVocabulary, WasmVideoProcessor};
 
 /// Public field names of [`VideoGenerationRequest`] reported by `GET /v1/capabilities`.
 pub(crate) const REQUEST_FIELDS: &[&str] = &[
@@ -196,53 +196,58 @@ impl LoadedVideoTokenizer {
     }
 }
 
-impl Vocabulary for LoadedVideoTokenizer {
+impl HostVocabulary for LoadedVideoTokenizer {
     fn token_id(&self, token: &str) -> Option<u32> {
         self.inner.token_to_id(token)
     }
 
-    fn encode(&self, text: &str) -> Result<Vec<u32>, VocabularyError> {
+    fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
         self.inner
             .encode(text, false)
             .map(|encoding| encoding.get_ids().to_vec())
-            .map_err(VocabularyError)
+            .map_err(|err| err.to_string())
     }
 }
 
-/// Checkpoint-bound video request processor and tokenizer cached on `MainProcess`.
+/// Checkpoint-bound video request processor cached on `MainProcess`.
 pub(crate) struct VideoEngine {
-    processor: H3Processor,
-    tokenizer: LoadedVideoTokenizer,
+    processor: WasmVideoProcessor,
     max_model_len: u32,
 }
 
 impl VideoEngine {
-    /// Binds [`H3Processor`] from `checkpoint_dir` and the placed denoiser description bytes
-    /// `denoiser_bytes`, and loads the checkpoint's conditioner tokenizer.
+    /// Opens the wasm `VideoProcessor` registered for `checkpoint_dir`'s architecture in
+    /// `(builtins, package)`, binds it with `denoiser_bytes`, `max_seconds`, and
+    /// `processor_options`, and lends the checkpoint's tokenizer as `Vocabulary`.
     pub(crate) fn load(
+        builtins: &registry::Module,
+        package: Option<&registry::Module>,
         checkpoint_dir: &Path,
         denoiser_bytes: &[u8],
-        max_seconds: f64,
+        max_seconds: Option<f64>,
         max_model_len: u32,
         processor_options: &Map<String, Value>,
     ) -> Result<Self, String> {
-        let mut files = Vec::with_capacity(PROCESSOR_FILES.len());
-        for (stage, file) in PROCESSOR_FILES {
-            let path = checkpoint_dir.join(stage).join(file);
-            let text = std::fs::read_to_string(&path)
-                .map_err(|err| format!("reading {}: {err}", path.display()))?;
-            files.push(text);
-        }
-        let processor = H3Processor::bind(VideoBinding {
-            description: denoiser_bytes,
+        let architecture =
+            crate::package::architecture(checkpoint_dir).map_err(|err| err.to_string())?;
+        let tokenizer = Arc::new(LoadedVideoTokenizer::load(checkpoint_dir)?);
+        let options_json =
+            serde_json::to_vec(processor_options).map_err(|err| err.to_string())?;
+        let binding = VideoBinding {
+            description: denoiser_bytes.to_vec(),
             max_seconds,
-            processor_options,
-            files: &files,
-        })?;
-        let tokenizer = LoadedVideoTokenizer::load(checkpoint_dir)?;
+            processor_options_json: options_json,
+        };
+        let processor = WasmVideoProcessor::open(
+            builtins,
+            package,
+            &architecture,
+            checkpoint_dir,
+            &binding,
+            tokenizer,
+        )?;
         Ok(Self {
             processor,
-            tokenizer,
             max_model_len,
         })
     }
@@ -285,7 +290,7 @@ impl VideoEngine {
         }
         let input = self
             .processor
-            .process(&spec, &[], &self.tokenizer)
+            .process(&spec, &[])
             .map_err(input_error_to_failure)?;
 
         if input.prompt_token_ids.len() > self.max_model_len as usize {
@@ -370,242 +375,6 @@ impl VideoEngine {
         );
         Ok((job, diffusion))
     }
-}
-
-/// Fallback capabilities payload when no checkpoint-bound [`VideoEngine`] is loaded (unit tests).
-pub(crate) fn fallback_capabilities(
-    denoiser: Option<&DenoiserInfo>,
-    configured_sizes: &[String],
-    max_seconds: Option<f64>,
-    fps: Option<u32>,
-    denoise_steps: Option<u32>,
-) -> Value {
-    let sizes: Vec<String> = if let Some(info) = denoiser {
-        info.resolutions
-            .iter()
-            .map(|r| format!("{}x{}", r.resolution.width, r.resolution.height))
-            .collect()
-    } else if !configured_sizes.is_empty() {
-        configured_sizes.to_vec()
-    } else {
-        vec!["1344x768".to_owned(), "768x1344".to_owned()]
-    };
-    let tasks: Vec<&str> = match denoiser {
-        Some(info) => info.tasks.iter().map(|t| t.as_str()).collect(),
-        None => vec!["t2va"],
-    };
-    let max_seconds = max_seconds.unwrap_or(MAX_SECONDS);
-    let fps = fps.unwrap_or(FPS);
-    let steps = denoiser
-        .map(DenoiserInfo::denoise_steps)
-        .or(denoise_steps)
-        .unwrap_or(8);
-    let schedule = denoiser.map_or_else(
-        || json!({"flow_shift": 12.0, "audio_flow_shift": 3.0}),
-        |info| {
-            json!({
-                "flow_shift": info.video_shift,
-                "audio_flow_shift": info.audio_shift,
-            })
-        },
-    );
-    json!({
-        "model": {
-            "tasks": tasks,
-            "sizes": sizes,
-            "fps": fps,
-            "min_seconds": MIN_SECONDS,
-            "max_seconds": max_seconds,
-            "model_max_seconds": MAX_SECONDS,
-            "num_inference_steps": steps,
-            "schedule": schedule,
-        },
-        "request_fields": REQUEST_FIELDS,
-    })
-}
-
-/// Fallback request lowering for unit tests that construct [`HandlerHost`] without a checkpoint
-/// directory on disk. Uses the same strict schema parser and `EncoderInputs` digesting.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "accepts the raw video bridge fallback fields directly for checkpoint-less unit tests"
-)]
-pub(crate) fn lower_video_request_fallback(
-    content_type: &str,
-    body: &[u8],
-    denoiser: Option<&DenoiserInfo>,
-    configured_sizes: &[String],
-    max_seconds: Option<f64>,
-    fps: Option<u32>,
-    denoise_steps: Option<u32>,
-    default_model: &str,
-) -> Result<(Job, DiffusionRequest), Failure> {
-    let invalid = |param: Option<&str>, message: String| Failure {
-        status: 400,
-        code: "invalid_request_error".to_owned(),
-        message,
-        param: param.map(str::to_owned),
-    };
-
-    let request = parse_video_request(content_type, body)?;
-    let spec = video_spec(&request).map_err(input_error_to_failure)?;
-
-    if spec.negative_prompt.is_some() {
-        return Err(invalid(
-            Some("negative_prompt"),
-            "negative_prompt is not supported on this distilled schedule".to_owned(),
-        ));
-    }
-    if spec.guidance_scale.is_some() {
-        return Err(invalid(
-            Some("guidance_scale"),
-            "guidance_scale is not supported on this distilled schedule".to_owned(),
-        ));
-    }
-    if let Some(name) = spec.extra_params.keys().next() {
-        return Err(invalid(
-            Some(&format!("extra_params.{name}")),
-            "MiniMax-H3 takes no extra parameter".to_owned(),
-        ));
-    }
-
-    let served_sizes: Vec<(u32, u32)> = if let Some(info) = denoiser {
-        info.resolutions
-            .iter()
-            .map(|r| (r.resolution.width, r.resolution.height))
-            .collect()
-    } else {
-        configured_sizes
-            .iter()
-            .filter_map(|s| parse_size(s).ok().map(|r| (r.width, r.height)))
-            .collect()
-    };
-    let (width, height) = match spec.size {
-        Some(res) => {
-            let pair = (res.width, res.height);
-            if !served_sizes.is_empty() && !served_sizes.contains(&pair) {
-                let allowed: Vec<String> = served_sizes
-                    .iter()
-                    .map(|(w, h)| format!("{w}x{h}"))
-                    .collect();
-                return Err(invalid(
-                    Some("size"),
-                    format!(
-                        "{}x{} is not served; this deployment serves {}",
-                        pair.0,
-                        pair.1,
-                        allowed.join(", ")
-                    ),
-                ));
-            }
-            pair
-        }
-        None => served_sizes.first().copied().unwrap_or((1344, 768)),
-    };
-
-    let default_fps = fps.unwrap_or(FPS);
-    if let Some(req_fps) = spec.fps
-        && req_fps != default_fps
-    {
-        return Err(invalid(
-            Some("fps"),
-            format!("this deployment generates {default_fps} frames per second"),
-        ));
-    }
-    let max_seconds = max_seconds.unwrap_or(MAX_SECONDS);
-    let total_steps = denoiser
-        .map(DenoiserInfo::denoise_steps)
-        .or(denoise_steps)
-        .unwrap_or(8);
-    if let Some(steps) = spec.num_inference_steps
-        && steps != total_steps
-    {
-        return Err(invalid(
-            Some("num_inference_steps"),
-            format!("this deployment's schedule runs {total_steps} denoiser evaluations"),
-        ));
-    }
-
-    let num_frames = match spec.length {
-        Some(Length::Frames(frames)) => {
-            if !FRAMES.is_legal(frames) {
-                return Err(invalid(
-                    Some("num_frames"),
-                    format!("{frames} is not a legal frame count (must satisfy 17n + 5 >= 22)"),
-                ));
-            }
-            let max_frames =
-                FRAMES.align_up(processing::requested_frames(max_seconds, default_fps));
-            if frames > max_frames {
-                return Err(invalid(
-                    Some("num_frames"),
-                    format!("num_frames {frames} exceeds maximum {max_frames} for {max_seconds}s"),
-                ));
-            }
-            frames
-        }
-        Some(Length::Seconds(seconds)) => {
-            if !seconds.is_finite() || seconds <= 0.0 || seconds > max_seconds {
-                return Err(invalid(
-                    Some("seconds"),
-                    format!("seconds must be positive and at most {max_seconds}, got {seconds}"),
-                ));
-            }
-            FRAMES.align_up(processing::requested_frames(seconds, default_fps))
-        }
-        None => {
-            let seconds = MIN_SECONDS.min(max_seconds);
-            FRAMES.align_up(processing::requested_frames(seconds, default_fps))
-        }
-    };
-
-    let prompt_token_ids: Vec<u32> = spec
-        .prompt
-        .bytes()
-        .map(|byte| u32::from(byte).saturating_add(1))
-        .collect();
-    let conditions = Conditions {
-        conditions: Vec::new(),
-        prompt_tokens: u32::try_from(prompt_token_ids.len()).unwrap_or(u32::MAX),
-        vision_spans: Vec::new(),
-    };
-    let enc_inputs =
-        encoder_inputs(&conditions, &prompt_token_ids, &[]).map_err(|error| Failure {
-            status: 500,
-            code: "server_error".to_owned(),
-            message: format!("digesting video encoder inputs failed: {error}"),
-            param: None,
-        })?;
-    let video_units = FRAMES.units(num_frames).max(1);
-    let diffusion = DiffusionRequest {
-        request_id: RequestId(0),
-        trace: 0,
-        conditioning: conditions.encode(),
-        prompt_token_ids,
-        conditions: Vec::new(),
-        media: Vec::new(),
-        priority: request.priority.unwrap_or(0),
-        sampling: DiffusionSamplingParams {
-            num_frames,
-            video_units,
-            seed: spec.seed,
-            width,
-            height,
-            condition_rows: 0,
-        },
-        trajectory: Trajectory::default(),
-        encoder_inputs: Some(Box::new(enc_inputs)),
-    };
-    diffusion
-        .validate()
-        .map_err(|err| invalid(None, err.to_string()))?;
-
-    let model = request
-        .model
-        .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| default_model.to_owned());
-    let job = build_queued_job(model, width, height, num_frames, default_fps, total_steps);
-    Ok((job, diffusion))
 }
 
 fn build_queued_job(
@@ -739,6 +508,13 @@ fn video_spec(request: &VideoGenerationRequest) -> Result<VideoSpec, InputError>
         })
         .collect::<Result<Vec<_>, InputError>>()?;
 
+    let extra_params_json = if request.extra_params.is_empty() {
+        Vec::new()
+    } else {
+        serde_json::to_vec(&request.extra_params)
+            .map_err(|err| InputError::invalid("extra_params", err.to_string()))?
+    };
+
     Ok(VideoSpec {
         prompt: request.prompt.clone(),
         negative_prompt: request.negative_prompt.clone(),
@@ -749,7 +525,7 @@ fn video_spec(request: &VideoGenerationRequest) -> Result<VideoSpec, InputError>
         num_inference_steps: request.num_inference_steps,
         guidance_scale: request.guidance_scale,
         references,
-        extra_params: request.extra_params.clone(),
+        extra_params_json,
     })
 }
 

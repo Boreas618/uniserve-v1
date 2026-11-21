@@ -228,3 +228,12 @@ pub trait ObservationObject: Send {
     /// `after_id`, capped at `limit`.
     fn events_snapshot(&self, kinds: &[String], after_id: u64, limit: u32) -> Result<Vec<u8>>;
 }
+
+/// Tokenizer vocabulary lent by the host to request processors that frame and tokenize prompts.
+#[interface(name = "Vocabulary")]
+pub trait VocabularyObject: Send {
+    /// The token identifier whose text is exactly `token`, if present in the vocabulary.
+    fn token_id(&self, token: &str) -> Option<u32>;
+    /// Encodes `text` into token identifiers without adding special tokens.
+    fn encode(&self, text: &str) -> Result<Vec<u32>>;
+}

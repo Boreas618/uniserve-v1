@@ -13,34 +13,6 @@ pub use proto::video::{
     RequestKind, VisionTokens,
 };
 
-/// One model family's request-processing metadata.
-#[derive(Clone)]
-pub struct Family {
-    /// How the family's checkpoints declare it and what request processing serves of it.
-    pub request: processing::Family,
-}
-
-impl Family {
-    /// The family's stable identifier, as the daemon reports it.
-    pub fn id(&self) -> &'static str {
-        self.request.id
-    }
-}
-
-impl std::fmt::Debug for Family {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.request.fmt(formatter)
-    }
-}
-
-impl PartialEq for Family {
-    fn eq(&self, other: &Self) -> bool {
-        self.request == other.request
-    }
-}
-
-impl Eq for Family {}
-
 /// The expert slots of each routed layer, by module path: entry `i` is the checkpoint expert
 /// held in slot `i`.
 pub type ExpertOrder = BTreeMap<String, Vec<u32>>;
@@ -107,18 +79,3 @@ pub enum Projection {
     Gather,
     Exchange,
 }
-
-/// The `Qwen3ForCausalLM` and `Qwen3MoeForCausalLM` test fixture family.
-pub const QWEN3: Family = Family {
-    request: processing::qwen::QWEN3,
-};
-
-/// The `Qwen3_5MoeForConditionalGeneration` test fixture family.
-pub const QWEN3_5_MOE: Family = Family {
-    request: processing::qwen::QWEN3_5_MOE,
-};
-
-/// The `Qwen4ExpForConditionalGeneration` test fixture family.
-pub const QWEN4_EXP: Family = Family {
-    request: processing::qwen::QWEN4_EXP,
-};

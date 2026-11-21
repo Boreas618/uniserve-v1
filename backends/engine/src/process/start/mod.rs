@@ -529,51 +529,13 @@ impl Engine {
     }
 }
 
-/// Resolves the checkpoint's model family from the built-in [`processing::qwen`] families (so
-/// vision/hybrid checkpoints like Qwen3.6 and Qwen4-Exp retain their image processor and
-/// tool/reasoning profiles) before falling back to a generic `"package"` family.
-pub(crate) fn resolve_family(checkpoint: &Path) -> Result<nn::family::Family> {
-    let config_path = checkpoint.join(processing::RootFile::Config.name());
-    if let Ok(config_text) = std::fs::read_to_string(&config_path)
-        && let Ok(builtin_claims) = processing::Registry::new([
-            processing::qwen::QWEN3,
-            processing::qwen::QWEN3_5_MOE,
-            processing::qwen::QWEN4_EXP,
-        ])
-        && let Ok(request) =
-            builtin_claims.resolve([(processing::RootFile::Config, config_text.as_str())])
-    {
-        return Ok(nn::family::Family { request });
-    }
-
-    let _architecture = crate::package::architecture(checkpoint)?;
-    Ok(nn::family::Family {
-        request: processing::Family {
-            id: "package",
-            root: processing::RootFile::Config,
-            classes: &[],
-            serving: processing::Serving::Chat(processing::ChatProfile {
-                reasoning: None,
-                tool_calls: None,
-                images: None,
-                checkpoint: processing::ChatCheckpoint {
-                    context_length: &["max_position_embeddings"],
-                    chat_template: processing::ChatTemplate::FileOrTokenizerConfig(
-                        "chat_template.jinja",
-                    ),
-                },
-            }),
-        },
-    })
-}
-
 /// Starts the epoch `launch` describes on this node: its ranks, the session with the buffer
-/// pool, the workers and the schedulers (module documentation). Its checkpoint's family is
-/// resolved dynamically, its ranks' storage is at the Storage Server the daemon's claim responded
-/// with (`storage`), their kernels are compiled through the compile cache, and `schedule` is the
-/// launch's built-in packages' module and deployment's module, every scheduler's schedule being
-/// registered from them ([`crate::process::generation::schedule`]). `liveness` is what a lost
-/// peer link marks; an engine of one main process holds it nowhere.
+/// pool, the workers and the schedulers (module documentation). Its ranks' storage is at the
+/// Storage Server the daemon's claim responded with (`storage`), their kernels are compiled
+/// through the compile cache, and `schedule` is the launch's built-in packages' module and
+/// deployment's module, every scheduler's schedule being registered from them
+/// ([`crate::process::generation::schedule`]). `liveness` is what a lost peer link marks; an
+/// engine of one main process holds it nowhere.
 ///
 /// The ranks load onto the meta device when the launch's `engine_config.device.device` is
 /// `meta`: nothing is allocated, no kernel is resolved, and the generation served holds none.
@@ -584,7 +546,7 @@ pub(crate) fn resolve_family(checkpoint: &Path) -> Result<nn::family::Family> {
 ///
 /// # Errors
 ///
-/// What the family, a rank's load or opening, the session, a warm-up, a scheduler or the
+/// What the package, a rank's load or opening, the session, a warm-up, a scheduler or the
 /// deployment's module refuses; a module a rank's calls reach that does not compile or load; a peer that
 /// failed its start or whose link was lost; and segments the ranks of one region created
 /// differently, here and on peers.
@@ -595,21 +557,18 @@ pub(crate) fn start(
     liveness: Arc<Liveness>,
     room: Arc<dyn RoomAsk>,
 ) -> Result<Engine> {
-    // Every generation the start makes, from the family's resolution on, keys its packages'
-    // kernels by the kernel sources the launch records.
+    // Every generation the start makes, from resolution on, keys its packages' kernels by the
+    // kernel sources the launch records.
     crate::modules::kernels::serve(launch)?;
 
-    // Resolve packaged video families first, then text families.
+    // Resolve packaged video families when a deployment package registers one for this checkpoint.
     let checkpoint = Path::new(&launch.engine_config.model.model);
     let builtins = &launch.engine_config.builtins;
-    let (family, video_family) = match &launch.engine_config.package {
-        Some(package) => match crate::package::pipeline::family(builtins, package, checkpoint)? {
-            Some((request, video)) => (nn::family::Family { request }, Some(video)),
-            None => (resolve_family(checkpoint)?, None),
-        },
-        None => (resolve_family(checkpoint)?, None),
+    let video_family = match &launch.engine_config.package {
+        Some(package) => crate::package::pipeline::family(builtins, package, checkpoint)?,
+        None => None,
     };
-    let model_runner = ModelRunner::of_with_video(launch, family, video_family)?;
+    let model_runner = ModelRunner::of_with_video(launch, video_family)?;
     let meta = launch.engine_config.device.device == DeviceKind::Meta;
 
     // The built-in kernels as the base every generation resolves its calls in, keyed for the

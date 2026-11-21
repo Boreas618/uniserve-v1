@@ -44,8 +44,8 @@ pub use capability::{
     ExpertExchange, ImageRows, NO_SLOT, PatchFormat, PixelNorm, Step, TokenBatch, spans,
 };
 pub use checkpoint::{
-    Checkpoint, CheckpointFile, FileIdentity, Library, PipelineIndex, Snapshot, Source, Sources,
-    TensorLocation,
+    Checkpoint, CheckpointFile, FileIdentity, Library, PipelineIndex, RootFile, Snapshot, Source,
+    Sources, TensorLocation,
 };
 pub use collective::Split;
 pub use error::{Error, ModelId, Refusal, Result};

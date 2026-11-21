@@ -2,7 +2,7 @@
 //! processing interface's types (`crate::protocol::video`), and the length of a resampled
 //! track.
 
-pub use crate::protocol::video::{
+pub use uniserve::video_processor::{
     AudioMetadata, FrameRate, ImageMetadata, MediaMetadata, VideoMetadata,
 };
 

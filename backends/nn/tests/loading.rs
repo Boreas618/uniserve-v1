@@ -17,7 +17,7 @@ use nn::{
     Tensor, Tiles, WeightKey, WeightLoader, WeightSource,
 };
 use nn_testing::{CpuWeights, Stored, encode, stored, values, write_checkpoint, write_file};
-use processing::RootFile;
+use nn::RootFile;
 
 /// The local directory `directory`.
 fn local(directory: &Path) -> Source {

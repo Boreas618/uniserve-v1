@@ -77,7 +77,7 @@ pub(crate) fn family(
     builtins: &proto::config::Package,
     package: &proto::config::Package,
     checkpoint: &Path,
-) -> nn::Result<Option<(processing::Family, Arc<dyn VideoFamily>)>> {
+) -> nn::Result<Option<Arc<dyn VideoFamily>>> {
     static FAMILIES: OnceLock<FamilyCache> = OnceLock::new();
 
     let module = super::module(package)?;
@@ -91,13 +91,6 @@ pub(crate) fn family(
         return Ok(None);
     }
 
-    let claims = processing::Registry::new([processing::minimax_h3::FAMILY]).map_err(refused)?;
-    let request = claims.by_class(&architecture).ok_or_else(|| {
-        refused(format!(
-            "request processing serves no family of {architecture}, which the module registers"
-        ))
-    })?;
-
     // The built-in packages' module builds here, so a family whose ranks cannot open their
     // model over it fails its resolution rather than a rank's load.
     super::module(builtins)?;
@@ -109,9 +102,9 @@ pub(crate) fn family(
         package: package.clone(),
         module,
         architecture,
-        root: request.root,
+        root: nn::RootFile::ModularIndex,
     });
-    Ok(Some((request, model)))
+    Ok(Some(model))
 }
 
 /// A video architecture of a deployment's module, as a family execution opens its checkpoints
@@ -124,7 +117,7 @@ struct PackageFamily {
     module: Module,
     architecture: String,
     /// The root file its checkpoints declare their pipeline in.
-    root: processing::RootFile,
+    root: nn::RootFile,
 }
 
 impl VideoFamily for PackageFamily {
@@ -201,7 +194,7 @@ impl VideoFamily for PackageFamily {
 /// component absent from its source.
 fn compose(
     sources: &Sources,
-    root: processing::RootFile,
+    root: nn::RootFile,
     components: &[Component],
 ) -> nn::Result<Checkpoint> {
     let checkpoint = &sources.checkpoint;
@@ -374,7 +367,7 @@ mod tests {
         ];
         let composed = compose(
             &sources(export.path(), Some(base.path())),
-            processing::RootFile::ModularIndex,
+            nn::RootFile::ModularIndex,
             &components,
         )
         .unwrap();
@@ -447,7 +440,7 @@ mod tests {
         ];
         let Err(both) = compose(
             &sources(export.path(), Some(base.path())),
-            processing::RootFile::ModularIndex,
+            nn::RootFile::ModularIndex,
             &components,
         ) else {
             panic!("a component of two sources composed");
@@ -456,7 +449,7 @@ mod tests {
 
         let Err(none) = compose(
             &sources(export.path(), None),
-            processing::RootFile::ModularIndex,
+            nn::RootFile::ModularIndex,
             &components,
         ) else {
             panic!("a component of a base the deployment does not state composed");

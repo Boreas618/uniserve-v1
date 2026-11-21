@@ -41,7 +41,6 @@ members = [
     "backends/ops/derive",
     "backends/nn",
     "backends/compile",
-    "backends/processing",
 
     # Layer 3: WebAssembly packages
     "packages/layers",
@@ -130,7 +129,6 @@ ops = { path = "backends/ops" }
 ops-derive = { path = "backends/ops/derive" }
 nn = { path = "backends/nn" }
 compile = { path = "backends/compile" }
-processing = { path = "backends/processing" }
 
 # ---- Layer 3: WebAssembly packages ----
 layers = { path = "packages/layers" }

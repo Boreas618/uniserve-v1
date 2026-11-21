@@ -345,14 +345,14 @@ pub(crate) fn serves(
 #[cfg(test)]
 pub(crate) fn load(
     (builtins, module): (&Module, Option<&Module>),
-    (architecture, family): (&str, &processing::Family),
+    architecture: &str,
     (checkpoint, mesh, order): (&nn::Checkpoint, DeviceMesh, &ExpertOrder),
     loader: &WeightLoader<'_>,
     bracketed: &[String],
 ) -> nn::Result<Arc<crate::package::PackageModel>> {
     load_with_format(
         (builtins, module),
-        (architecture, family),
+        architecture,
         (checkpoint, mesh, order),
         loader,
         bracketed,
@@ -373,7 +373,7 @@ pub(crate) fn load(
 /// or a forward that lays out no context of every layer's keys and values.
 pub(crate) fn load_with_format(
     (builtins, module): (&Module, Option<&Module>),
-    (architecture, family): (&str, &processing::Family),
+    architecture: &str,
     (checkpoint, mesh, order): (&nn::Checkpoint, DeviceMesh, &ExpertOrder),
     loader: &WeightLoader<'_>,
     bracketed: &[String],
@@ -444,12 +444,15 @@ pub(crate) fn load_with_format(
         )));
     }
 
-    // A model that encodes images sizes and lays them out by its family's image processor.
+    // A model that encodes images sizes and lays them out by the image processor registered for
+    // its architecture.
     let encodes = context::has_content(&backings);
     let images = match encodes {
         // A dummy deployment with only `config.json` may omit image processor sidecars.
-        true if load_format == "dummy" => images(family, checkpoint, dtype).ok(),
-        true => Some(images(family, checkpoint, dtype)?),
+        true if load_format == "dummy" => {
+            images((builtins, module), architecture, checkpoint, dtype).ok()
+        }
+        true => Some(images((builtins, module), architecture, checkpoint, dtype)?),
         false => None,
     };
 
@@ -629,45 +632,34 @@ fn row_bytes(width: usize, dtype: DType) -> nn::Result<usize> {
     Ok(width * element)
 }
 
-/// The images of a model that encodes images: the image processor `family` binds to
-/// `checkpoint`'s processor files, as request processing binds it to size the images' blocks,
-/// read as patch rows of `dtype`. The worker binds it with no option: a deployment's processor
-/// options are request processing's.
+/// The images of a model that encodes images: the image processor registered for `architecture`
+/// in `(builtins, module)`, opened over `checkpoint`'s files, read as patch rows of `dtype`.
 ///
 /// # Errors
 ///
-/// A family that takes no images, processor files the checkpoint lacks or the family refuses.
+/// No image processor registered for `architecture`, or processor files the checkpoint lacks or
+/// the processor refuses.
 fn images(
-    family: &processing::Family,
+    (builtins, module): (&Module, Option<&Module>),
+    architecture: &str,
     checkpoint: &nn::Checkpoint,
     dtype: DType,
 ) -> nn::Result<Images> {
-    let processor: Box<dyn processing::ImageProcessor> =
-        if let processing::Serving::Chat(processing::ChatProfile {
-            images: Some(images),
-            ..
-        }) = family.serving
-        {
-            let files = images
-                .processor_files()
-                .iter()
-                .map(|name| {
-                    let path = checkpoint.root().join(name);
-                    std::fs::read_to_string(&path).map_err(|source| nn::Error::Io { path, source })
-                })
-                .collect::<nn::Result<Vec<_>>>()?;
-            images
-                .bind(&files, &serde_json::Map::new())
-                .map_err(|problem| nn::Error::Checkpoint {
-                    path: checkpoint.root().to_path_buf(),
-                    problem,
-                })?
-        } else {
-            return Err(refused(format!(
-                "it encodes images, and the family {} takes none",
-                family.id
-            )));
-        };
+    let processor = processor::WasmImageProcessor::open(
+        builtins,
+        module,
+        architecture,
+        checkpoint.root(),
+    )
+    .map_err(|problem| nn::Error::Checkpoint {
+        path: checkpoint.root().to_path_buf(),
+        problem,
+    })?
+    .ok_or_else(|| {
+        refused(format!(
+            "it encodes images, and no image processor is registered for {architecture}"
+        ))
+    })?;
 
     Images::new(processor, dtype).map_err(refused)
 }

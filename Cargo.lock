@@ -1402,7 +1402,6 @@ dependencies = [
  "nvtx",
  "ops",
  "platform",
- "processing",
  "proto",
  "registry",
  "rmp-serde",
@@ -2893,10 +2892,11 @@ name = "minimax-h3"
 version = "2.0.0"
 dependencies = [
  "layers",
- "processing",
+ "prost",
  "qwen3-vl",
  "serde",
  "serde_json",
+ "thiserror 2.0.18",
  "uniserve",
  "uniserve-testing",
 ]
@@ -3004,7 +3004,6 @@ dependencies = [
  "memmap2",
  "nn-testing",
  "ops",
- "processing",
  "proto",
  "safetensors",
  "serde",
@@ -3024,7 +3023,6 @@ dependencies = [
  "hf-hub",
  "nn",
  "ops",
- "processing",
  "proto",
  "safetensors",
  "serde_json",
@@ -3533,17 +3531,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "processing"
-version = "2.0.0"
-dependencies = [
- "prost",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "uniserve",
-]
-
-[[package]]
 name = "procfs"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3840,7 +3827,9 @@ name = "qwen3-vl"
 version = "2.0.0"
 dependencies = [
  "layers",
+ "serde",
  "serde_json",
+ "thiserror 2.0.18",
  "uniserve",
 ]
 

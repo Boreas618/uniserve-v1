@@ -8,9 +8,17 @@
 //! aligns up to the `17n + 5` frame rule, and a frame count must already be one of it. Every
 //! refusal names the public request parameter at fault.
 
-use crate::protocol::video::{ConditionRole, Resolution};
-use serde_json::{Value, json};
+use qwen3_vl::ProcessorConfig;
+use serde_json::{Map, Value, json};
+use uniserve::checkpoint::Checkpoint;
+use uniserve::video::{ConditionRole, Resolution};
+use uniserve::video_processor::{
+    AudioMetadata, InputError, Length, MediaMetadata, Reference, ReferenceKind, VideoBinding,
+    VideoInput, VideoProcessor, VideoSpec, Vocabulary as SdkVocabulary,
+};
+use uniserve::{Error as SdkError, Result as SdkResult};
 
+use super::Vocabulary;
 use super::prompt::present;
 use super::rules::{
     Generation, KEYFRAME_ANCHORS, Preparation, PreparedCondition, REFERENCES, ReferenceSizing,
@@ -21,13 +29,6 @@ use super::{
     AUDIO_SAMPLE_RATE, DenoiserInfo, FPS, FRAMES, MAX_SECONDS, MIN_SECONDS, PROCESSOR_FILES,
     RESOLUTION_RULE, VideoTask,
 };
-use crate::qwen_vl::ProcessorConfig;
-use crate::video::media::{AudioMetadata, MediaMetadata};
-use crate::video::{
-    InputError, Length, Reference, ReferenceKind, VideoBinding, VideoInput, VideoProcessor,
-    VideoSpec,
-};
-use crate::vocabulary::Vocabulary;
 
 /// A deployment's MiniMax-H3 processor: what its placed denoiser serves and how it sizes
 /// references.
@@ -46,22 +47,20 @@ pub struct H3Processor {
 
 impl H3Processor {
     /// Binds the processor of a deployment whose workers described its denoiser in
-    /// `binding.description`.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the deployment's longest output lies outside the model's bounds, the description
-    /// is not a MiniMax-H3 denoiser's or names a task this model does not have, the processor
-    /// options are refused, or the processor files are not the conditioner's.
-    pub fn bind(binding: VideoBinding<'_>) -> Result<Self, String> {
-        if !(MIN_SECONDS..=MAX_SECONDS).contains(&binding.max_seconds) {
+    /// `description`.
+    pub fn bind_parts(
+        description: &[u8],
+        max_seconds: f64,
+        processor_options: &Map<String, Value>,
+        files: &[String],
+    ) -> Result<Self, String> {
+        if !(MIN_SECONDS..=MAX_SECONDS).contains(&max_seconds) {
             return Err(format!(
                 "`video_config.max_seconds` must lie in [{MIN_SECONDS}, {MAX_SECONDS}] for \
-                 MiniMax-H3, got {}",
-                binding.max_seconds
+                 MiniMax-H3, got {max_seconds}"
             ));
         }
-        let denoiser = DenoiserInfo::decode(binding.description)
+        let denoiser = DenoiserInfo::decode(description)
             .map_err(|error| format!("the video worker's denoiser: {error}"))?;
         let default_resolution = denoiser
             .resolutions
@@ -69,14 +68,14 @@ impl H3Processor {
             .map(|served| served.resolution)
             .ok_or_else(|| "the video worker's denoiser serves no resolution".to_owned())?;
 
-        let sizing = ReferenceSizing::from_options(binding.processor_options, &denoiser.references)
+        let sizing = ReferenceSizing::from_options(processor_options, &denoiser.references)
             .map_err(|message| format!("invalid mm_processor_kwargs: {message}"))?;
 
-        let [image, video] = binding.files else {
+        let [image, video] = files else {
             return Err(format!(
                 "the conditioner's processor is {} files, not {}",
                 PROCESSOR_FILES.len(),
-                binding.files.len()
+                files.len()
             ));
         };
         let vision = ProcessorConfig::parse(image, video)?;
@@ -84,7 +83,7 @@ impl H3Processor {
         Ok(Self {
             denoiser,
             default_resolution,
-            max_seconds: binding.max_seconds,
+            max_seconds,
             sizing,
             vision,
         })
@@ -104,7 +103,8 @@ impl H3Processor {
                 "MiniMax-H3 runs a distilled schedule without classifier-free guidance",
             ));
         }
-        if let Some(name) = request.extra_params.keys().next() {
+        let extra_params = request.extra_params()?;
+        if let Some(name) = extra_params.keys().next() {
             return Err(InputError::invalid(
                 format!("extra_params.{name}"),
                 "MiniMax-H3 takes no extra parameter",
@@ -119,13 +119,13 @@ impl H3Processor {
             ));
         }
         if let Some(steps) = request.num_inference_steps
-            && steps != self.denoise_steps()
+            && steps != self.denoiser.denoise_steps()
         {
             return Err(InputError::invalid(
                 "num_inference_steps",
                 format!(
                     "this deployment's schedule runs {} denoiser evaluations",
-                    self.denoise_steps()
+                    self.denoiser.denoise_steps()
                 ),
             ));
         }
@@ -497,67 +497,9 @@ impl H3Processor {
     }
 }
 
-impl VideoProcessor for H3Processor {
-    fn capabilities(&self) -> Value {
-        let limits = &self.denoiser.references;
-        let task_references: serde_json::Map<String, Value> = self
-            .denoiser
-            .tasks
-            .iter()
-            .map(|task| {
-                let rules = match task {
-                    VideoTask::TextToVideoAudio => json!({"input_references": []}),
-                    VideoTask::FirstLastToVideoAudio => json!({
-                        "keyframe_frame_indices": KEYFRAME_ANCHORS,
-                    }),
-                    VideoTask::ReferenceToVideoAudio => json!({
-                        "max_images": limits.images,
-                        "max_videos": limits.videos,
-                        "max_audios": limits.audios,
-                        "max_references": limits.total,
-                        "keyframe_frame_indices": std::iter::once(&[][..])
-                            .chain(KEYFRAME_ANCHORS)
-                            .collect::<Vec<&[i64]>>(),
-                        "reference_image_short_edge": self.sizing.image_short_edge,
-                        "enlarge_references": self.sizing.enlarge,
-                    }),
-                };
-                (task.as_str().to_owned(), rules)
-            })
-            .collect();
-        json!({
-            "tasks": self.denoiser.tasks.iter().map(|task| task.as_str()).collect::<Vec<_>>(),
-            "task_references": task_references,
-            "sizes": self.served_sizes(),
-            "resolution_rule": {
-                "short_edge": RESOLUTION_RULE.short_edge,
-                "multiple": RESOLUTION_RULE.multiple,
-                "max_pixels": RESOLUTION_RULE.max_pixels,
-            },
-            "fps": FPS,
-            "audio_sample_rate": AUDIO_SAMPLE_RATE,
-            "frames": FRAMES,
-            "min_seconds": MIN_SECONDS,
-            "max_seconds": self.max_seconds,
-            "model_max_seconds": MAX_SECONDS,
-            "num_inference_steps": self.denoise_steps(),
-            "schedule": {
-                "flow_shift": self.denoiser.video_shift,
-                "audio_flow_shift": self.denoiser.audio_shift,
-            },
-        })
-    }
-
-    fn denoise_steps(&self) -> u32 {
-        self.denoiser.denoise_steps()
-    }
-
-    fn check(&self, request: &VideoSpec) -> Result<(), InputError> {
-        self.check_options(request)?;
-        self.check_request(request)
-    }
-
-    fn process(
+impl H3Processor {
+    /// Processes `request` using any [`Vocabulary`] implementation.
+    pub fn process_with(
         &self,
         request: &VideoSpec,
         media: &[MediaMetadata],
@@ -599,6 +541,96 @@ impl VideoProcessor for H3Processor {
             condition_rows,
         })
     }
+
+    /// Capabilities JSON value advertised for this deployment.
+    pub fn capabilities_value(&self) -> Value {
+        let limits = &self.denoiser.references;
+        let task_references: serde_json::Map<String, Value> = self
+            .denoiser
+            .tasks
+            .iter()
+            .map(|task| {
+                let rules = match task {
+                    VideoTask::TextToVideoAudio => json!({"input_references": []}),
+                    VideoTask::FirstLastToVideoAudio => json!({
+                        "keyframe_frame_indices": KEYFRAME_ANCHORS,
+                    }),
+                    VideoTask::ReferenceToVideoAudio => json!({
+                        "max_images": limits.images,
+                        "max_videos": limits.videos,
+                        "max_audios": limits.audios,
+                        "max_references": limits.total,
+                        "keyframe_frame_indices": std::iter::once(&[][..])
+                            .chain(KEYFRAME_ANCHORS)
+                            .collect::<Vec<&[i64]>>(),
+                        "reference_image_short_edge": self.sizing.image_short_edge,
+                        "enlarge_references": self.sizing.enlarge,
+                    }),
+                };
+                (task.as_str().to_owned(), rules)
+            })
+            .collect();
+        json!({
+            "tasks": self.denoiser.tasks.iter().map(|task| task.as_str()).collect::<Vec<_>>(),
+            "task_references": task_references,
+            "sizes": self.served_sizes(),
+            "resolution_rule": {
+                "short_edge": RESOLUTION_RULE.short_edge,
+                "multiple": RESOLUTION_RULE.multiple,
+                "max_pixels": RESOLUTION_RULE.max_pixels,
+            },
+            "fps": FPS,
+            "audio_sample_rate": AUDIO_SAMPLE_RATE,
+            "frames": FRAMES,
+            "min_seconds": MIN_SECONDS,
+            "max_seconds": self.max_seconds,
+            "model_max_seconds": MAX_SECONDS,
+            "num_inference_steps": self.denoiser.denoise_steps(),
+            "schedule": {
+                "flow_shift": self.denoiser.video_shift,
+                "audio_flow_shift": self.denoiser.audio_shift,
+            },
+        })
+    }
+}
+
+impl VideoProcessor for H3Processor {
+    fn open(checkpoint: &Checkpoint, binding: &VideoBinding) -> SdkResult<Self> {
+        let max_seconds = binding.max_seconds.unwrap_or(MAX_SECONDS);
+        let options = binding.processor_options()?;
+        let mut files = Vec::with_capacity(PROCESSOR_FILES.len());
+        for (stage, file) in PROCESSOR_FILES {
+            let path = format!("{stage}/{file}");
+            let bytes = checkpoint.file(&path)?;
+            let text = String::from_utf8(bytes)
+                .map_err(|err| SdkError::new(format!("{path}: {err}")))?;
+            files.push(text);
+        }
+        Self::bind_parts(&binding.description, max_seconds, &options, &files)
+            .map_err(SdkError::new)
+    }
+
+    fn capabilities(&self) -> SdkResult<Vec<u8>> {
+        serde_json::to_vec(&self.capabilities_value()).map_err(SdkError::from)
+    }
+
+    fn denoise_steps(&self) -> u32 {
+        self.denoiser.denoise_steps()
+    }
+
+    fn check(&self, request: &VideoSpec) -> Result<(), InputError> {
+        self.check_options(request)?;
+        self.check_request(request)
+    }
+
+    fn process(
+        &self,
+        request: &VideoSpec,
+        media: &[MediaMetadata],
+        vocabulary: &SdkVocabulary,
+    ) -> Result<VideoInput, InputError> {
+        self.process_with(request, media, vocabulary)
+    }
 }
 
 #[cfg(test)]
@@ -610,7 +642,7 @@ mod tests {
         ConditionPacking, DescriptionError, ReferenceLimits, ServedResolution, vectors,
     };
     use super::*;
-    use crate::video::{Length, Reference, ReferenceKind};
+    use uniserve::video_processor::{ImageMetadata, Length, Reference, ReferenceKind};
 
     /// A base denoiser serving `tasks` at 768p 16:9 and 9:16, on a 9-point schedule.
     fn description(tasks: &[VideoTask]) -> DenoiserInfo {
@@ -661,12 +693,12 @@ mod tests {
             })
             .to_string()
         };
-        H3Processor::bind(VideoBinding {
-            description: &description,
+        H3Processor::bind_parts(
+            &description,
             max_seconds,
-            processor_options: &Map::new(),
-            files: &[file("image"), file("video")],
-        })
+            &Map::new(),
+            &[file("image"), file("video")],
+        )
     }
 
     fn spec(size: Option<(u32, u32)>, length: Option<Length>) -> VideoSpec {
@@ -680,7 +712,7 @@ mod tests {
             num_inference_steps: None,
             guidance_scale: None,
             references: Vec::new(),
-            extra_params: Map::new(),
+            extra_params_json: Vec::new(),
         }
     }
 
@@ -699,7 +731,7 @@ mod tests {
         let request = spec(Some((768, 1344)), Some(Length::Seconds(5.0)));
         processor.check(&request).unwrap();
         let input = processor
-            .process(&request, &[], &CharacterTokenizer)
+            .process_with(&request, &[], &CharacterTokenizer)
             .unwrap();
         assert_eq!((input.size.width, input.size.height), (768, 1344));
         assert_eq!(input.num_frames, 124, "5 s at 24 fps aligns up to 17n + 5");
@@ -713,7 +745,7 @@ mod tests {
         let frames = spec(None, Some(Length::Frames(124)));
         assert_eq!(
             processor
-                .process(&frames, &[], &CharacterTokenizer)
+                .process_with(&frames, &[], &CharacterTokenizer)
                 .unwrap()
                 .num_frames,
             124,
@@ -763,13 +795,13 @@ mod tests {
             frame_index: Some(0),
             start_time_seconds: None,
         });
-        let keyframe = [MediaMetadata::Image(crate::ImageMetadata {
+        let keyframe = [MediaMetadata::Image(ImageMetadata {
             width: 1344,
             height: 768,
         })];
         processor.check(&keyframed).unwrap();
         let refused = processor
-            .process(&keyframed, &keyframe, &CharacterTokenizer)
+            .process_with(&keyframed, &keyframe, &CharacterTokenizer)
             .unwrap_err();
         assert_eq!(
             refused,
@@ -799,7 +831,7 @@ mod tests {
         );
         assert_eq!(described.denoise_steps(), 8);
 
-        let mut message: crate::minimax_h3::wire::VideoDenoiser =
+        let mut message: super::super::wire::VideoDenoiser =
             prost::Message::decode(described.encode().as_slice()).unwrap();
         message.tasks = vec!["t3va".to_owned()];
         assert_eq!(
