@@ -755,6 +755,8 @@ impl Graphs {
         context.set_kernels(Arc::clone(kernels));
         let (table, prints, copies, shadow) = self.meta_forward(&context, runner, bucket, true)?;
 
+        let written = context.take_written_layouts();
+        self.state.borrow_mut().written_layouts.extend(written);
         self.keep_profile(bucket, &table, &copies, shadow);
         let launches = Launches {
             table,
