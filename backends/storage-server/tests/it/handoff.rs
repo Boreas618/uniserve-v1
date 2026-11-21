@@ -16,7 +16,9 @@ mod device {
     use platform::{CopyBatch, DeviceAllocation, DeviceId, PinnedBuffer, SourceOrder, Stream};
 
     use crate::server::PutWhole as _;
-    use crate::server::{Running, engine_head, head, key, memfd, scope, tensor, transfer_child};
+    use crate::server::{
+        Running, engine_head, key, memfd, peer_head, scope, tensor, transfer_child,
+    };
     use crate::sessions::{
         HEADS, KV, Scheduler, attach_decode, imported_units, kv_bytes, kv_layout, kv_runs, layout,
         lend_pages, lend_two_pages, rank, write_pages,
@@ -158,7 +160,7 @@ mod device {
     fn on_one_host(push: bool) {
         let [first, second, third] = gpus::<3>();
         let server = gpu_server(&[], false);
-        let claim = head(&server.socket)
+        let claim = peer_head(&server.socket)
             .claim(
                 Claimant::Head,
                 0,
@@ -220,10 +222,10 @@ mod device {
         let [first, second, third] = gpus::<3>();
         let lending = gpu_server(&[transport], false);
         let importing = gpu_server(&[transport], false);
-        let lending_claim = head(&lending.socket)
+        let lending_claim = peer_head(&lending.socket)
             .claim(Claimant::Head, 0, vec![scope("prefill", 0)], Vec::new())
             .unwrap();
-        let importing_claim = head(&importing.socket)
+        let importing_claim = peer_head(&importing.socket)
             .claim(
                 Claimant::Head,
                 0,
@@ -323,7 +325,7 @@ mod device {
 
         let [first] = gpus::<1>();
         let lending = gpu_server(&[Transport::Nixl, Transport::Mooncake], true);
-        let claim = head(&lending.socket)
+        let claim = peer_head(&lending.socket)
             .claim(Claimant::Head, 0, vec![scope("prefill", 0)], Vec::new())
             .unwrap();
         let prefill = device_rank(
@@ -418,7 +420,7 @@ mod device {
     fn across_hosts(push: bool, transport: Transport) {
         let [first, second] = gpus::<2>();
         let importing = gpu_server(&[transport], true);
-        let claim = head(&importing.socket)
+        let claim = peer_head(&importing.socket)
             .claim(
                 Claimant::Head,
                 0,

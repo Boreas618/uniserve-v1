@@ -98,16 +98,70 @@ pub enum Role {
     /// context there, at the bytes its host's calibration states
     /// ([`Request::Measured`]), and any staging it reserves ([`Request::Quota`]).
     Transfer,
-    /// A process of another host, connected to the server's TCP endpoint:
-    /// that host's Transfer Server, which READs storage of this host through
-    /// NIXL for the tasks of its own host and asks the server to expose
-    /// regions ([`Request::Expose`]), or that host's Storage Server, which
-    /// borrows a handoff's lend ([`Request::Borrow`]). A peer states no credential: the
-    /// endpoint is unauthenticated and relies on network isolation.
-    Peer,
+    /// A process of another host of `deployment`, connected to the server's TCP endpoint:
+    /// that host's Transfer Server, which READs and WRITEs storage of this host through NIXL
+    /// or Mooncake Transfer Engine for the tasks of its own host and asks the server to expose
+    /// regions ([`Request::Expose`]), or that host's Storage Server, which borrows a handoff's
+    /// lend ([`Request::Borrow`]) and reports to the cluster directory. Like a head of another
+    /// host, a peer proves at its hello that it holds the deployment's peer secret
+    /// ([`Hello::proof`]), and reaches only that deployment's storage.
+    ///
+    /// [`Request::Expose`]: crate::protocol::Request::Expose
+    /// [`Request::Borrow`]: crate::protocol::Request::Borrow
+    Peer { deployment: String },
     /// An operator's client, which lists what the server holds, changes the settings it serves
     /// with, and stops or restarts it.
     Operator,
+}
+
+impl Role {
+    /// The deployment whose peer secret a connection from another host of this role proves:
+    /// a head's or a peer's; `None` for a role another host never takes.
+    pub fn deployment_proven(&self) -> Option<&str> {
+        match self {
+            Self::Head { deployment, .. } | Self::Peer { deployment } => Some(deployment),
+            Self::Worker { .. } | Self::Connector | Self::Transfer | Self::Operator => None,
+        }
+    }
+}
+
+/// The secret a deployment's hosts share, which every connection from another host of the
+/// deployment proves it holds before it is served ([`Hello::proof`]). The leader's daemon issues
+/// one per deployment with the deployment's claims and gives it to each host's daemon, which
+/// states it to its Storage Server over the claim it holds
+/// ([`Request::Peers`](crate::protocol::Request::Peers)). It never travels between hosts.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PeerSecret(pub [u8; 32]);
+
+impl std::fmt::Debug for PeerSecret {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A secret is never written to a log or a listing.
+        formatter.write_str("PeerSecret(..)")
+    }
+}
+
+/// What a connection from another host sends in answer to the server's challenge
+/// ([`ServerMessage::Challenge`](crate::protocol::ServerMessage::Challenge)): the HMAC-SHA-256
+/// of its hello and the challenge under its deployment's [`PeerSecret`] ([`Hello::proof`]).
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proof(pub [u8; 32]);
+
+impl std::fmt::Debug for Proof {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Proof(..)")
+    }
+}
+
+impl Proof {
+    /// Whether `self` and `other` are the same proof, compared in time independent of where they
+    /// differ, so that the server's answer tells nothing of a guessed proof's bytes.
+    pub fn matches(&self, other: &Self) -> bool {
+        self.0
+            .iter()
+            .zip(other.0.iter())
+            .fold(0_u8, |differ, (a, b)| differ | (a ^ b))
+            == 0
+    }
 }
 
 /// The first message on a connection: the window of versions the client
@@ -134,6 +188,24 @@ impl Hello {
         }
     }
 
+    /// The proof that a client which said this hello holds `secret`, in answer to the server's
+    /// challenge `nonce`: HMAC-SHA-256 (RFC 2104) under the secret of the protocol's label, the
+    /// nonce and the hello as the connection encodes it. The proof binds the role the hello
+    /// states, so a proof made for one role or deployment proves no other, and the server's
+    /// fresh nonce, so a proof seen on one connection proves nothing on the next.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the hello does not encode.
+    pub fn proof(&self, secret: &PeerSecret, nonce: &[u8; 32]) -> std::io::Result<Proof> {
+        let hello = crate::protocol::encode(self)?;
+        let mut message = Vec::with_capacity(PROOF_LABEL.len() + nonce.len() + hello.len());
+        message.extend_from_slice(PROOF_LABEL);
+        message.extend_from_slice(nonce);
+        message.extend_from_slice(&hello);
+        Ok(Proof(hmac_sha256(&secret.0, &message)))
+    }
+
     /// The version a server of the window `spoken` serves this hello in: the newest both
     /// speak.
     ///
@@ -150,6 +222,34 @@ impl Hello {
                 spoken_oldest: Some(spoken.oldest()),
             }))
     }
+}
+
+/// The label every proof of a hello begins with, so that no other use of a deployment's secret
+/// yields one.
+const PROOF_LABEL: &[u8] = b"evoserve storage-server hello proof\0";
+
+/// HMAC-SHA-256 of `message` under `key` (RFC 2104, a block of 64 bytes): a key of at most one
+/// block, as a [`PeerSecret`] is, is padded with zeros to the block.
+fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
+    use evoserve_core::sha256::Sha256;
+
+    const BLOCK: usize = 64;
+    let mut inner_pad = [0x36_u8; BLOCK];
+    let mut outer_pad = [0x5c_u8; BLOCK];
+    for (index, byte) in key.iter().enumerate() {
+        inner_pad[index] ^= byte;
+        outer_pad[index] ^= byte;
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(&inner_pad);
+    inner.update(message);
+    let inner = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(&outer_pad);
+    outer.update(&inner);
+    outer.finalize()
 }
 
 /// The server's response to [`Hello`].
@@ -259,6 +359,11 @@ pub enum Refusal {
     /// peer's.
     #[error("a connection from another host is a head's or a peer's")]
     Remote,
+    /// A connection from another host did not prove that it holds its deployment's peer
+    /// secret: its proof was wrong, it sent none, or the server holds no secret of the
+    /// deployment (no head of this host claimed it yet).
+    #[error("a connection from another host proves the peer secret of its deployment ({reason})")]
+    Unproven { reason: String },
     /// A connection states the role of one of the server's children (its connector's or its
     /// Transfer Server's) on a connection that is not that child's channel, or a child's channel
     /// states another role: the server makes each child's connection itself.
@@ -308,4 +413,55 @@ pub enum ErrorKind {
     /// A reservation or a new device storage would take a GPU's quota past
     /// its quota.
     Quota,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The MAC is HMAC-SHA-256: RFC 4231's first test case, whose key of twenty `0x0b` bytes a
+    /// secret holds padded with zeros, as HMAC pads every key shorter than its block.
+    #[test]
+    fn the_proof_s_mac_is_hmac_sha256() {
+        let mut key = [0_u8; 32];
+        key[..20].fill(0x0b);
+        let expected = "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7";
+        let mac: String = hmac_sha256(&key, b"Hi There")
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(mac, expected);
+    }
+
+    /// A proof answers one challenge for one hello under one secret: another nonce, another
+    /// deployment or role, or another secret makes another proof.
+    #[test]
+    fn a_proof_proves_one_hello_one_challenge_and_one_secret() {
+        let versions = crate::protocol::VERSIONS;
+        let peer = |deployment: &str| {
+            Hello::new(
+                versions,
+                Role::Peer {
+                    deployment: deployment.to_owned(),
+                },
+            )
+        };
+        let secret = PeerSecret([7; 32]);
+        let proof = peer("model").proof(&secret, &[1; 32]).unwrap();
+        assert!(proof.matches(&peer("model").proof(&secret, &[1; 32]).unwrap()));
+        assert!(!proof.matches(&peer("model").proof(&secret, &[2; 32]).unwrap()));
+        assert!(!proof.matches(&peer("other").proof(&secret, &[1; 32]).unwrap()));
+        assert!(!proof.matches(&peer("model").proof(&PeerSecret([8; 32]), &[1; 32]).unwrap()));
+        let head = Hello::new(
+            versions,
+            Role::Head {
+                deployment: "model".into(),
+                epoch: 0,
+                generation: 0,
+                claim: None,
+            },
+        );
+        assert!(!proof.matches(&head.proof(&secret, &[1; 32]).unwrap()));
+        assert_eq!(format!("{secret:?}"), "PeerSecret(..)");
+    }
 }

@@ -26,7 +26,7 @@ use ::storage::{Claimant, Client, Role, Sharing};
 use storage_server::Children;
 
 use crate::server::PutWhole as _;
-use crate::server::{Running, head, helper, host, key, memfd, scope, tensor, worker};
+use crate::server::{Running, helper, host, key, memfd, peer_head, scope, tensor, worker};
 use crate::transfer::{
     Gpus, Paths, calibration, end_of, pattern, read, remote_region, serving, span, tensor_region,
     transfer_pid,
@@ -77,7 +77,7 @@ fn first_difference(actual: &[u8], expected: &[u8]) -> Option<usize> {
 #[test]
 fn a_read_from_another_host_fails_when_that_host_cannot_expose_its_source() {
     let destination_host = serving(Gpus::Hidden);
-    let mut head = head(&destination_host.socket);
+    let mut head = peer_head(&destination_host.socket);
     let claim = head
         .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
         .unwrap();
@@ -104,7 +104,7 @@ fn a_read_from_another_host_fails_when_that_host_cannot_expose_its_source() {
     let unreachable = std::net::SocketAddr::try_from(bound).unwrap().to_string();
     // A host that holds the source, whose server runs no Transfer Server.
     let bare = Running::with_children(None);
-    let mut bare_head = crate::server::head(&bare.socket);
+    let mut bare_head = crate::server::peer_head(&bare.socket);
     let bare_claim = bare_head
         .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
         .unwrap();
@@ -118,6 +118,9 @@ fn a_read_from_another_host_fails_when_that_host_cannot_expose_its_source() {
         .unwrap();
     // A host whose Transfer Server runs, holding no such tensor.
     let empty = serving(Gpus::Hidden);
+    peer_head(&empty.socket)
+        .claim(Claimant::Head, 0, Vec::new(), Vec::new())
+        .unwrap();
 
     let cases = [
         (unreachable, TaskFailure::Unreachable),
@@ -172,7 +175,7 @@ mod device {
 
     use super::{endpoint, first_difference, rdma_host};
     use crate::server::PutWhole as _;
-    use crate::server::{head, host, key, memfd, scope, tensor, worker};
+    use crate::server::{PEER_SECRET, host, key, memfd, peer_head, scope, tensor, worker};
     use crate::transfer::device::{device_bytes, device_storage, gpus, record};
     use crate::transfer::{end_of, pattern, remote_region, span, tensor_region, transfer_pid};
 
@@ -192,7 +195,7 @@ mod device {
 
         // The source host: read-only weights on the first GPU, 4 KiB into
         // their storage, and an exclusive tensor in host storage.
-        let mut source_head = head(&source_host.socket);
+        let mut source_head = peer_head(&source_host.socket);
         let claim = source_head
             .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
             .unwrap();
@@ -217,7 +220,7 @@ mod device {
             .unwrap();
 
         // The destination host: one exclusive tensor on the last GPU.
-        let mut destination_head = head(&destination_host.socket);
+        let mut destination_head = peer_head(&destination_host.socket);
         let claim = destination_head
             .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
             .unwrap();
@@ -351,7 +354,7 @@ mod device {
         let last = first;
         let granularity = DeviceAllocation::granularity(first).unwrap();
 
-        let mut source_head = head(&source_host.socket);
+        let mut source_head = peer_head(&source_host.socket);
         let claim = source_head
             .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
             .unwrap();
@@ -365,7 +368,7 @@ mod device {
             )
             .unwrap();
 
-        let mut destination_head = head(&destination_host.socket);
+        let mut destination_head = peer_head(&destination_host.socket);
         let claim = destination_head
             .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
             .unwrap();
@@ -450,7 +453,7 @@ mod device {
         // The sources: storage this process created and holds, one published
         // with the fabric handle it exports, the other with a handle that
         // names no allocation.
-        let mut source_head = head(&source_host.socket);
+        let mut source_head = peer_head(&source_host.socket);
         let claim = source_head
             .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
             .unwrap();
@@ -482,7 +485,7 @@ mod device {
             .unwrap();
 
         let endpoint = endpoint(&source_host.socket);
-        let mut peer = Client::connect_peer(&endpoint).unwrap();
+        let mut peer = Client::connect_peer(&endpoint, "model", &PEER_SECRET).unwrap();
         let (exposure, _, registered) = peer
             .expose(
                 "model".into(),
@@ -519,7 +522,7 @@ mod device {
         );
         peer.unexpose(exposure).unwrap();
 
-        let mut destination_head = head(&destination_host.socket);
+        let mut destination_head = peer_head(&destination_host.socket);
         let claim = destination_head
             .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
             .unwrap();
@@ -606,7 +609,7 @@ mod device {
         // The sources: host storage, device storage with its fabric
         // handle recorded, and device storage recorded with a handle that
         // names no allocation, which is READ.
-        let mut source_head = head(&source_host.socket);
+        let mut source_head = peer_head(&source_host.socket);
         let claim = source_head
             .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
             .unwrap();
@@ -641,7 +644,7 @@ mod device {
 
         // The destination: one tensor on the last GPU, a third of it for
         // each source.
-        let mut destination_head = head(&destination_host.socket);
+        let mut destination_head = peer_head(&destination_host.socket);
         let claim = destination_head
             .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
             .unwrap();
@@ -739,7 +742,7 @@ mod device {
         let granularity = DeviceAllocation::granularity(first).unwrap();
         let len = BYTES.next_multiple_of(granularity);
 
-        let mut source_head = head(&source_host.socket);
+        let mut source_head = peer_head(&source_host.socket);
         let claim = source_head
             .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
             .unwrap();
@@ -753,7 +756,7 @@ mod device {
             )
             .unwrap();
 
-        let mut destination_head = head(&destination_host.socket);
+        let mut destination_head = peer_head(&destination_host.socket);
         let claim = destination_head
             .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
             .unwrap();

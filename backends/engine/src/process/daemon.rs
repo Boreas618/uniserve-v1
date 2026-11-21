@@ -143,6 +143,8 @@ pub(crate) fn claim(
                 epoch: launch.epoch,
                 retire: Vec::new(),
                 release: Vec::new(),
+                // The leader's daemon states the deployment's peer secret.
+                peer_secret: Vec::new(),
             })),
         })),
     })?;

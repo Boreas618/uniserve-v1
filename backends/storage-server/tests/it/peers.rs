@@ -1,4 +1,5 @@
-//! What another host reaches of a server: an exposure reaches exactly the byte ranges it names,
+//! What another host reaches of a server: a connection from another host is served only once it
+//! proved its deployment's peer secret; an exposure reaches exactly the byte ranges it names,
 //! each within its region, and writes none it was not checked for; and a lend's blocks that
 //! another host borrowed are given to no other request until whatever may still read them was
 //! revoked, also once the borrower's connection closed.
@@ -9,14 +10,182 @@
 use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
-use ::storage::protocol::{self, ErrorKind, Extent, Lent, Region};
+use ::storage::protocol::{
+    self, ClientMessage, ErrorKind, Extent, Hello, Lent, PeerSecret, Refusal, Region, Response,
+    Role, ServerMessage, VERSIONS, Welcome,
+};
 use ::storage::runtime::{Completion, OwnerId, Request};
 use ::storage::{Claimant, Client, Error, Sharing};
+use service::Connection;
 
 use crate::PATIENCE;
-use crate::server::{engine_head, head, host, key, memfd, scope, server_error, tensor, worker};
+use crate::server::PutWhole as _;
+use crate::server::{
+    PEER_SECRET, Running, engine_head, host, key, memfd, peer_head, scope, server_error, tensor,
+    worker,
+};
 use crate::sessions::{KV, PREFILL, Scheduler, attach, handoff_ranks, layout};
 use crate::transfer::{Gpus, serving, span, tensor_region, transfer_pid};
+
+/// A head of the deployment of another host, as a buffer pool's helper connects.
+fn remote_head() -> Role {
+    Role::Head {
+        deployment: "model".into(),
+        epoch: 0,
+        generation: 0,
+        claim: None,
+    }
+}
+
+/// A raw connection to the TCP endpoint of `server` that said `hello`, and the server's answer.
+fn hello_at(server: &Running, hello: Hello) -> (Connection, ServerMessage) {
+    let stream = std::net::TcpStream::connect(&server.tcp).unwrap();
+    let mut connection = Connection::new(stream).unwrap();
+    connection.send(&ClientMessage::Hello(hello)).unwrap();
+    let answer = connection.recv(PATIENCE).unwrap().unwrap();
+    (connection, answer)
+}
+
+/// Whether the server closed `connection`, which reads nothing more.
+fn closed(connection: &mut Connection) -> bool {
+    matches!(
+        connection.recv::<ServerMessage>(PATIENCE),
+        Ok(None) | Err(_)
+    )
+}
+
+/// A connection from another host is served only once it proved the deployment's peer secret:
+/// before its proof it has no role, so a `Submit`, an `Expose` and a `Close` it sends are each
+/// refused; a wrong proof, a hello of a version before proofs, and a deployment whose secret no
+/// head of the host stated are refused at the hello, and the connection closed; the right
+/// proof is welcomed, and reaches its own deployment's storage alone.
+#[test]
+fn an_unproven_connection_from_another_host_is_served_nothing() {
+    let server = serving(Gpus::Hidden);
+
+    // No head of this host stated the deployment's secret yet.
+    let refused = Client::connect_remote(&server.tcp, remote_head(), &PEER_SECRET);
+    assert!(
+        matches!(refused, Err(Error::Refused(Refusal::Unproven { .. }))),
+        "{:?}",
+        refused.err()
+    );
+
+    let mut daemon = peer_head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    let mut source = worker(&server.socket, scope("text", 0), 1, claim);
+    let storage = memfd(&[7; 64]);
+    source
+        .put_whole(
+            vec![tensor(key(1), "cache", 0, 0, Sharing::Private)],
+            &[(host(64), storage.as_fd())],
+        )
+        .unwrap();
+
+    // A connection that answers the challenge with requests instead of its proof: each is
+    // refused, and changes nothing.
+    let (mut unproven, answer) = hello_at(&server, Hello::new(VERSIONS, remote_head()));
+    assert!(
+        matches!(answer, ServerMessage::Challenge { .. }),
+        "{answer:?}"
+    );
+    let requests = [
+        protocol::Request::Submit {
+            spans: vec![span(tensor_region(1), 0, tensor_region(1), 32, 16)],
+            priority: protocol::Priority::Background,
+            update: 0,
+        },
+        protocol::Request::Expose {
+            deployment: "model".into(),
+            ranges: vec![Extent {
+                region: tensor_region(1),
+                offset: 0,
+                bytes: 64,
+            }],
+            transport: evoserve::kv::Transport::Nixl,
+            write: true,
+        },
+        protocol::Request::Close,
+    ];
+    for (id, request) in requests.into_iter().enumerate() {
+        let name = <&str>::from(&request);
+        unproven
+            .send(&ClientMessage::Request {
+                id: id as u64,
+                request,
+            })
+            .unwrap();
+        match unproven.recv(PATIENCE).unwrap().unwrap() {
+            ServerMessage::Response {
+                response: Response::Error { kind, .. },
+                ..
+            } => assert_eq!(kind, ErrorKind::Invalid, "{name}"),
+            other => panic!("an unproven connection's {name} was answered {other:?}"),
+        }
+    }
+
+    // A wrong proof is refused, and the connection closed.
+    let wrong = Client::connect_remote(&server.tcp, remote_head(), &PeerSecret([1; 32]));
+    assert!(
+        matches!(wrong, Err(Error::Refused(Refusal::Unproven { .. }))),
+        "{:?}",
+        wrong.err()
+    );
+    let (mut proving, answer) = hello_at(&server, Hello::new(VERSIONS, remote_head()));
+    let ServerMessage::Challenge { nonce } = answer else {
+        panic!("no challenge: {answer:?}");
+    };
+    let proof = Hello::new(VERSIONS, remote_head())
+        .proof(&PeerSecret([1; 32]), &nonce)
+        .unwrap();
+    proving.send(&ClientMessage::Proof(proof)).unwrap();
+    assert!(matches!(
+        proving.recv(PATIENCE).unwrap().unwrap(),
+        ServerMessage::Welcome(Welcome::Refused { .. })
+    ));
+    assert!(closed(&mut proving), "a refused connection stays open");
+
+    // A peer of a version before proofs is refused at its hello.
+    let old = Hello::new(
+        service::Versions::new(VERSIONS.oldest(), protocol::PROVEN - 1),
+        remote_head(),
+    );
+    let (mut old, answer) = hello_at(&server, old);
+    assert!(
+        matches!(
+            answer,
+            ServerMessage::Welcome(Welcome::Refused {
+                refusal: Refusal::Unproven { .. }
+            })
+        ),
+        "{answer:?}"
+    );
+    assert!(closed(&mut old));
+
+    // The right proof is welcomed; the peer reaches its own deployment alone.
+    let mut peer = Client::connect_peer(&server.tcp, "model", &PEER_SECRET).unwrap();
+    let other = Extent {
+        region: tensor_region(1),
+        offset: 0,
+        bytes: 4,
+    };
+    let reached = peer.expose(
+        "other".into(),
+        vec![other],
+        evoserve::kv::Transport::Nixl,
+        false,
+    );
+    assert_eq!(server_error(reached), ErrorKind::Invalid);
+    let mut head = Client::connect_remote(&server.tcp, remote_head(), &PEER_SECRET).unwrap();
+    head.copy(
+        vec![span(tensor_region(1), 0, tensor_region(1), 32, 16)],
+        protocol::Priority::Background,
+        0,
+    )
+    .unwrap();
+}
 
 /// The extent a read of `bytes` from `offset` of tensor `key`'s region names.
 fn extent(byte: u8, offset: u64, bytes: u64) -> Extent {
@@ -34,7 +203,7 @@ fn extent(byte: u8, offset: u64, bytes: u64) -> Extent {
 #[test]
 fn an_exposure_reaches_its_ranges_alone_and_writes_none_it_may_not() {
     let server = serving(Gpus::Hidden);
-    let claim = head(&server.socket)
+    let claim = peer_head(&server.socket)
         .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
         .unwrap();
     let mut source = worker(&server.socket, scope("text", 0), 1, claim);
@@ -49,7 +218,7 @@ fn an_exposure_reaches_its_ranges_alone_and_writes_none_it_may_not() {
         .put(vec![weights, cache], &[(host(64), storage.as_fd())])
         .unwrap();
 
-    let mut peer = Client::connect_peer(&server.tcp).unwrap();
+    let mut peer = Client::connect_peer(&server.tcp, "model", &PEER_SECRET).unwrap();
     let mut expose = |ranges: Vec<Extent>, write: bool| {
         peer.expose("model".into(), ranges, evoserve::kv::Transport::Nixl, write)
     };
@@ -152,7 +321,7 @@ fn signal(pid: i32, signal: rustix::process::Signal) {
 #[test]
 fn a_borrow_whose_connection_closes_mid_read_keeps_its_blocks_until_the_read_is_revoked() {
     let lender = serving(Gpus::Hidden);
-    let claim = head(&lender.socket)
+    let claim = peer_head(&lender.socket)
         .claim(
             Claimant::Head,
             0,
@@ -182,7 +351,7 @@ fn a_borrow_whose_connection_closes_mid_read_keeps_its_blocks_until_the_read_is_
     // while this host's Transfer Server is stopped: the exposure waits for its registration.
     // The borrower's connection then closes, the read still in flight.
     let transfer = transfer_pid(&lender.socket, None);
-    let mut borrower = Client::connect_peer(&lender.tcp).unwrap();
+    let mut borrower = Client::connect_peer(&lender.tcp, "model", &PEER_SECRET).unwrap();
     let lent = borrower.borrow("model".into(), opened.session, 1).unwrap();
     let ranges = lent_extents(&lent);
     assert!(!ranges.is_empty());

@@ -1187,6 +1187,14 @@ impl LeaderService {
                     .storage
                     .get_or_insert_with(|| self.local.claims.default_storage_settings());
                 self.direct(&claim.host, storage);
+                // Every node's server admits the deployment's other hosts by the one secret the
+                // leader issues for the deployment.
+                if claim.peer_secret.is_empty() {
+                    match self.local.claims.peer_secret() {
+                        Ok(secret) => claim.peer_secret = secret.0.to_vec(),
+                        Err(error) => return Some(failed(request, format!("{error:#}"))),
+                    }
+                }
                 stated = Request {
                     id: request.id,
                     kind: Some(request::Kind::Claim(claim)),

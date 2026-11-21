@@ -4,6 +4,7 @@
 mod exec;
 mod kv_storage;
 mod moves;
+mod peers;
 mod quota;
 mod serve;
 mod sessions;
@@ -35,6 +36,7 @@ use crate::child::{Children, Program};
 use crate::{child, directory, host_name, memory};
 pub use exec::Handoff;
 use kv_storage::{KvStorage, Task};
+pub(crate) use peers::Secrets;
 pub use serve::{Rendering, Storage, list};
 use shoot::ShootDowns;
 
@@ -148,6 +150,9 @@ struct Client {
     /// Whether a request taken from the queue waits for the Transfer
     /// Server, which holds the queue until it gets its response.
     held: bool,
+    /// For a connection from another host that said hello and has not proved its deployment's
+    /// peer secret yet, the challenge its proof answers ([`peers`]).
+    challenge: Option<peers::Challenge>,
 }
 
 struct StorageEntry {
@@ -614,6 +619,7 @@ impl Server {
                     child: None,
                     queue: VecDeque::new(),
                     held: false,
+                    challenge: None,
                 },
             );
         }
@@ -650,6 +656,7 @@ impl Server {
                     child: Some(child),
                     queue: VecDeque::new(),
                     held: false,
+                    challenge: None,
                 },
             );
         }
@@ -670,6 +677,7 @@ impl Server {
             child: None,
             queue: VecDeque::new(),
             held: false,
+            challenge: None,
         })
     }
 
@@ -701,13 +709,27 @@ impl Server {
         for (message, descriptors) in frames {
             match message {
                 ClientMessage::Hello(hello) => {
-                    let welcome = self.welcome(id, hello);
+                    let answer = self.welcome(id, hello);
+                    // A connection from another host refused at its hello is served no more.
+                    failed |= matches!(
+                        answer,
+                        ServerMessage::Welcome(Welcome::Refused {
+                            refusal: Refusal::Unproven { .. } | Refusal::Remote
+                        })
+                    );
                     if let Some(client) = self.clients.get_mut(&id) {
-                        let _ = client.connection.send(&ServerMessage::Welcome(welcome));
+                        let _ = client.connection.send(&answer);
                     }
                     if self.kv_storage.client() == Some(id) {
                         self.offer_parts();
                         self.send_events();
+                    }
+                }
+                ClientMessage::Proof(proof) => {
+                    let welcome = self.proven(id, &proof);
+                    failed |= matches!(welcome, Welcome::Refused { .. });
+                    if let Some(client) = self.clients.get_mut(&id) {
+                        let _ = client.connection.send(&ServerMessage::Welcome(welcome));
                     }
                 }
                 ClientMessage::Request {
@@ -732,22 +754,71 @@ impl Server {
         }
     }
 
-    /// Admit a client's role in the newest version of the protocol both speak, or refuse it.
-    fn welcome(&mut self, id: ClientId, hello: Hello) -> Welcome {
-        let refused = |refusal| Welcome::Refused { refusal };
+    /// Answer a client's hello: admit its role in the newest version of the protocol both speak,
+    /// or refuse it; a connection from another host, which must prove its deployment's peer
+    /// secret first, is challenged instead ([`peers`]).
+    fn welcome(&mut self, id: ClientId, hello: Hello) -> ServerMessage {
+        let refused = |refusal| ServerMessage::Welcome(Welcome::Refused { refusal });
         let version = match hello.agree(VERSIONS) {
             Ok(version) => version,
             Err(refusal) => return refused(refusal),
         };
+        let secrets = self.sessions.secrets();
         let Some(client) = self.clients.get_mut(&id) else {
             return refused(Refusal::Repeated);
         };
-        if client.role.is_some() {
+        if client.role.is_some() || client.challenge.is_some() {
             return refused(Refusal::Repeated);
         }
-        if client.pidfd.is_none() && !matches!(hello.role, Role::Head { .. } | Role::Peer) {
-            return refused(Refusal::Remote);
+        if client.pidfd.is_none() {
+            // Another host: a head or a peer of one deployment, served once it proved the
+            // deployment's peer secret.
+            return match peers::Challenge::new(hello, version, &secrets) {
+                Ok(challenge) => {
+                    let nonce = challenge.nonce();
+                    client.challenge = Some(challenge);
+                    ServerMessage::Challenge { nonce }
+                }
+                Err(refusal) => {
+                    tracing::warn!(%refusal, "refused a connection from another host");
+                    refused(refusal)
+                }
+            };
         }
+        ServerMessage::Welcome(self.admit_role(id, hello, version))
+    }
+
+    /// Answer the proof of a connection from another host that the server challenged: admit its
+    /// hello's role once the proof is right under its deployment's peer secret, or refuse it.
+    fn proven(&mut self, id: ClientId, proof: &::storage::protocol::Proof) -> Welcome {
+        let secrets = self.sessions.secrets();
+        let Some(challenge) = self
+            .clients
+            .get_mut(&id)
+            .and_then(|client| client.challenge.take())
+        else {
+            return Welcome::Refused {
+                refusal: Refusal::Unproven {
+                    reason: "it sent a proof the server did not ask for".into(),
+                },
+            };
+        };
+        match challenge.proven(proof, &secrets) {
+            Ok((hello, version)) => self.admit_role(id, hello, version),
+            Err(refusal) => {
+                tracing::warn!(%refusal, "refused a connection from another host");
+                Welcome::Refused { refusal }
+            }
+        }
+    }
+
+    /// Admit a client's role, which its hello states, in `version`: a connection from another
+    /// host only once it proved its deployment's peer secret.
+    fn admit_role(&mut self, id: ClientId, hello: Hello, version: u32) -> Welcome {
+        let refused = |refusal| Welcome::Refused { refusal };
+        let Some(client) = self.clients.get_mut(&id) else {
+            return refused(Refusal::Repeated);
+        };
         let stated = match hello.role {
             Role::Connector => Some(Child::Connector),
             Role::Transfer => Some(Child::TransferServer),
@@ -771,6 +842,8 @@ impl Server {
                 self.transfers.client = Some(id);
                 self.transfers.process.connected();
                 tracing::info!(pid, "the Transfer Server connected");
+                // Its own connections to other hosts prove the deployments' secrets.
+                self.give_peer_secrets();
             }
             None => {}
         }
@@ -937,9 +1010,13 @@ impl Server {
                     transport,
                     write,
                 },
-                Role::Peer,
-            ) => self.expose(deployment, ranges, *transport, *write),
-            (Request::Unexpose { exposure }, Role::Peer) => Ok(self.unexpose(id, *exposure)),
+                role @ Role::Peer { .. },
+            ) => {
+                Self::peer_of(&role, deployment)?;
+                self.expose(deployment, ranges, *transport, *write)
+            }
+            (Request::Unexpose { exposure }, Role::Peer { .. }) => Ok(self.unexpose(id, *exposure)),
+            (Request::Peers { secret }, role) => self.admit_peers(id, &role, *secret),
             (Request::Finished { task, results }, Role::Connector) => {
                 self.finished(*task, results);
                 Ok(Handling::Response(Response::Finished, Vec::new()))
@@ -1047,20 +1124,24 @@ impl Server {
                     session,
                     owner,
                 },
-                Role::Peer,
-            ) => self
-                .sessions
-                .borrow_lend(id, deployment, (*session, *owner)),
+                role @ Role::Peer { .. },
+            ) => {
+                Self::peer_of(&role, deployment)?;
+                self.sessions
+                    .borrow_lend(id, deployment, (*session, *owner))
+            }
             (
                 Request::Return {
                     deployment,
                     session,
                     owner,
                 },
-                Role::Peer,
-            ) => self
-                .sessions
-                .return_lend(id, deployment, (*session, *owner)),
+                role @ Role::Peer { .. },
+            ) => {
+                Self::peer_of(&role, deployment)?;
+                self.sessions
+                    .return_lend(id, deployment, (*session, *owner))
+            }
             (
                 Request::Pages {
                     region,
@@ -1122,7 +1203,7 @@ impl Server {
                 let deployment = match &role {
                     Role::Head { deployment, .. } => Some(deployment.clone()),
                     Role::Worker { scope, .. } => Some(scope.deployment.clone()),
-                    Role::Transfer | Role::Peer | Role::Operator | Role::Connector => None,
+                    Role::Transfer | Role::Peer { .. } | Role::Operator | Role::Connector => None,
                 };
                 let quotas = self.quotas_of(gpus, deployment.as_deref());
                 let tasks = deployment
@@ -1201,8 +1282,9 @@ impl Server {
                     node,
                     tiers,
                 },
-                Role::Peer,
+                role @ Role::Peer { .. },
             ) => {
+                Self::peer_of(&role, deployment)?;
                 self.directory
                     .record(deployment, node.clone(), Some(id), tiers.clone());
                 Ok(Handling::Response(Response::Recorded, Vec::new()))
@@ -1534,7 +1616,7 @@ impl Server {
     /// Handles a closed connection's effect on open buffer pool sessions and peer borrows.
     fn sessions_client_gone(&mut self, id: ClientId, client: &Client) {
         match &client.role {
-            Some(Role::Peer) => {
+            Some(Role::Peer { .. }) => {
                 // Its borrows are released only once what may still read their blocks is
                 // revoked (`transfers`), never on the close alone.
                 let asked = self.sessions.peer_gone(id);
@@ -1842,7 +1924,7 @@ impl Server {
             return;
         }
         match self.sessions.holdings() {
-            Ok(holdings) => self.directory.report(holdings),
+            Ok(holdings) => self.directory.report(holdings, &self.sessions.secrets()),
             Err(error) => tracing::warn!(%error, "the buffer pools' holdings are not read"),
         }
     }

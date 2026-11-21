@@ -1,7 +1,14 @@
 //! The messages a Storage Server and its clients exchange.
 //!
 //! A connection opens with the client's [`Hello`], which states the protocol
-//! version and the client's [`Role`], and the server's [`Welcome`]. Every
+//! version and the client's [`Role`], and the server's [`Welcome`]. A
+//! connection from another host (a head's or a peer's, over the server's TCP
+//! endpoint) proves between the two that it holds its deployment's peer
+//! secret ([`PeerSecret`]): the server answers its hello with a fresh
+//! challenge ([`ServerMessage::Challenge`]), the client sends the proof of
+//! its hello and the challenge under the secret ([`ClientMessage::Proof`],
+//! [`Hello::proof`]), and only a right proof is welcomed; until then the
+//! connection has no role, and every request it sends is refused. Every
 //! later client message is a [`Request`] with an identity of the client's
 //! choosing; the server responds to requests in order on their connection,
 //! each with one [`Response`] that repeats the identity, and sends
@@ -161,11 +168,6 @@
 //! of its own: it revokes every exposure and stops every task of its own
 //! that touches the lent blocks, and frees them only once its Transfer
 //! Server reported each revocation and task end.
-//!
-//! A peer connection states no credential: the TCP endpoint is
-//! unauthenticated, and a host relies on the isolation of the network it
-//! listens on to keep other processes from reading the host tensors and host
-//! copies it serves.
 
 use std::time::Duration;
 
@@ -187,8 +189,16 @@ use crate::runtime::{Open, Opened};
 ///
 /// In version 36 an exposure states the byte ranges it reaches and whether it
 /// writes them ([`Request::Expose`]), and the Transfer Server reports the end
-/// of an exposure's registrations ([`Request::Deregistered`]).
-pub const VERSIONS: service::Versions = service::Versions::new(33, 36);
+/// of an exposure's registrations ([`Request::Deregistered`]). In version 37 a
+/// connection from another host proves that it holds its deployment's peer
+/// secret at its hello ([`ServerMessage::Challenge`], [`ClientMessage::Proof`])
+/// and a peer states its deployment ([`Role::Peer`]): the server serves no
+/// connection from another host of an earlier version.
+pub const VERSIONS: service::Versions = service::Versions::new(33, 37);
+
+/// The first version a connection from another host speaks: the version that proves the
+/// deployment's peer secret at the hello.
+pub const PROVEN: u32 = 37;
 
 /// How long a server of another host may take to respond to a request it responds from what it holds
 /// (a hello, a borrow or return of a lend, a task's submission, a connector's
@@ -417,9 +427,9 @@ pub enum Request {
         bytes: u64,
         status: Option<TaskStatus>,
     },
-    /// From another host's Transfer Server ([`Role::Peer`]): have this host's Transfer Server
-    /// register `ranges`, byte ranges of retained tensors or host regions' parts of
-    /// `deployment` on this host, with its agent of `transport` (its NIXL
+    /// From another host's Transfer Server ([`Role::Peer`] of `deployment`): have this
+    /// host's Transfer Server register `ranges`, byte ranges of retained tensors or host
+    /// regions' parts of the deployment on this host, with its agent of `transport` (its NIXL
     /// agent, or its Mooncake Transfer Engine), for that Transfer Server's READs, and for its
     /// WRITEs too when `write`. Responded with [`Response::Exposed`] once they are registered,
     /// each range exactly; refused when a range does not lie within its region, when a region
@@ -458,6 +468,12 @@ pub enum Request {
     /// their ranges any more, and what the exposure held (its mappings, its GPUs' contexts) is
     /// let go.
     Deregistered { request: u64 },
+    /// From the claim's holder (a head of this host whose connection holds the deployment's
+    /// claim): the deployment's peer secret, which every connection from another host of the
+    /// deployment proves it holds from now on ([`ServerMessage::Challenge`]), and which this
+    /// server's own connections to other hosts of the deployment prove. It replaces the one
+    /// stated before. Responded with [`Response::Noted`].
+    Peers { secret: PeerSecret },
     /// From the Transfer Server: the device storage of the server's
     /// [`Event::Allocate`] `request`, `bytes` long, whose POSIX descriptor
     /// travels with the request; or `failure` says why there is none.
@@ -951,6 +967,12 @@ pub enum Event {
     /// registrations, after which no RDMA operation of another host reaches their ranges, let
     /// go of what it held, and report with [`Request::Deregistered`].
     Deregister { request: u64 },
+    /// To the Transfer Server: the peer secret of `deployment`, which its connections to other
+    /// hosts' servers for the deployment's tasks prove ([`Request::Peers`]).
+    Peers {
+        deployment: String,
+        secret: PeerSecret,
+    },
     /// To the connector: a pool of pages, a rank's part of a buffer pool's
     /// host region, whose memfd travels with the event.
     Pool {
@@ -986,7 +1008,13 @@ pub enum Event {
 #[serde(rename_all = "snake_case")]
 pub enum ClientMessage {
     Hello(Hello),
-    Request { id: u64, request: Request },
+    /// The proof, answering the server's challenge, that a connection from another host holds
+    /// its deployment's peer secret ([`Hello::proof`]).
+    Proof(Proof),
+    Request {
+        id: u64,
+        request: Request,
+    },
 }
 
 /// A message from the server.
@@ -994,7 +1022,16 @@ pub enum ClientMessage {
 #[serde(rename_all = "snake_case")]
 pub enum ServerMessage {
     Welcome(Welcome),
-    Response { id: u64, response: Response },
+    /// The answer to the hello of a connection from another host: the client proves it holds
+    /// its deployment's peer secret by its proof of the hello and this fresh `nonce`
+    /// ([`ClientMessage::Proof`]), which the server's [`Welcome`] then answers.
+    Challenge {
+        nonce: [u8; 32],
+    },
+    Response {
+        id: u64,
+        response: Response,
+    },
     Event(Event),
 }
 

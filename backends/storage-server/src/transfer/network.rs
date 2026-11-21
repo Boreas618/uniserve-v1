@@ -28,8 +28,9 @@
 //!   Storage Server by its endpoint; so does a move into another host, which
 //!   a WRITE copies, read from this host's storage. Before the task's pieces are queued,
 //!   [`Network::pieces`] asks that server, over this process's connection to
-//!   it as a [`Role::Peer`], to expose the byte ranges the task's moves reach
-//!   there ([`Request::Expose`]), the ranges it WRITEs
+//!   it as a [`Role::Peer`] of the task's deployment, which proves the
+//!   deployment's peer secret ([`Network::admit`]), to expose the byte ranges
+//!   the task's moves reach there ([`Request::Expose`]), the ranges it WRITEs
 //!   apart from those it READs; loads the metadata of the agent that
 //!   registered them, checks each span against its range and registers each
 //!   destination with this agent; network copy threads then post the READs
@@ -74,7 +75,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use ::storage::Client;
-use ::storage::protocol::{Extent, FabricExport, LinkEnd, Region, Registration, TaskFailure};
+use ::storage::protocol::{
+    Extent, FabricExport, LinkEnd, PeerSecret, Region, Registration, TaskFailure,
+};
 use ::storage::settings::Transports;
 use evoserve::kv::Transport;
 
@@ -104,6 +107,9 @@ pub(super) struct Network {
     /// slot so waiting helpers exit immediately when cancelled instead of blocking behind an
     /// active peer exposure RPC. Bounded by `max_hosts` with LRU eviction of idle entries.
     hosts: Mutex<HostsTable>,
+    /// The peer secret of each deployment, as the server stated it ([`Network::admit`]): what
+    /// this process's connections to other hosts' servers for the deployment's tasks prove.
+    secrets: Mutex<HashMap<String, PeerSecret>>,
 }
 
 /// Bounded LRU map of peer Storage Server slots.
@@ -160,7 +166,7 @@ impl HostsTable {
                     if state.busy {
                         return None;
                     }
-                    let connected = state.host.as_ref().is_some_and(|h| h.client.is_some());
+                    let connected = state.host.as_ref().is_some_and(|h| h.connection.is_some());
                     // Evict disconnected idle entries before connected ones, then oldest first.
                     Some(((connected, entry.last_used), key.clone()))
                 })
@@ -196,7 +202,7 @@ impl HostsTable {
                 return false;
             }
             let state = ::service::lock(&entry.slot.state);
-            !state.busy && state.host.as_ref().is_none_or(|h| h.client.is_none())
+            !state.busy && state.host.as_ref().is_none_or(|h| h.connection.is_none())
         });
         if !removable {
             return None;
@@ -288,8 +294,9 @@ impl HostSlot {
 /// Another host's Storage Server, as this process reaches it.
 #[derive(Default)]
 struct Host {
-    /// The connection, while it works.
-    client: Option<Client>,
+    /// The connection, while it works, with the deployment it proved the peer secret of: a
+    /// connection serves that deployment's exposures alone.
+    connection: Option<(String, Client)>,
     /// The agent of that host's Transfer Server whose metadata was loaded
     /// last.
     peer: Option<String>,
@@ -451,7 +458,29 @@ impl Network {
             agent: OnceLock::new(),
             engine: OnceLock::new(),
             hosts: Mutex::new(HostsTable::new(max_hosts)),
+            secrets: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The peer secret of `deployment`, which this process's connections to other hosts'
+    /// servers for the deployment's tasks prove from now on ([`Event::Peers`]).
+    ///
+    /// [`Event::Peers`]: ::storage::protocol::Event::Peers
+    pub(super) fn admit(&self, deployment: String, secret: PeerSecret) {
+        ::service::lock(&self.secrets).insert(deployment, secret);
+    }
+
+    /// The peer secret of `deployment`, as the server stated it.
+    fn secret(&self, deployment: &str) -> Result<PeerSecret, (TaskFailure, String)> {
+        ::service::lock(&self.secrets)
+            .get(deployment)
+            .copied()
+            .ok_or_else(|| {
+                copy(format!(
+                    "the server stated no peer secret of {deployment}, which another host's \
+                     server asks this host to prove"
+                ))
+            })
     }
 
     /// The process's Transfer Engine, started at the first call: other hosts' engines reach it
@@ -812,13 +841,13 @@ impl Network {
                 let Ok(mut host) = slot.acquire(None) else {
                     continue;
                 };
-                if let Some(client) = &mut host.client
+                if let Some((_, client)) = &mut host.connection
                     && let Err(error) = client.unexpose(lease.exposure)
                 {
                     tracing::warn!(%error, endpoint = lease.endpoint, "ending an exposure failed");
-                    host.client = None;
+                    host.connection = None;
                 }
-                host.client.is_none()
+                host.connection.is_none()
             };
             drop(slot);
             if disconnected {
@@ -896,6 +925,7 @@ impl Network {
                 "the task was cancelled before exposing regions".into(),
             ));
         }
+        let secret = self.secret(deployment)?;
         let slot = self.host(endpoint);
         let result = (|| {
             let mut host = slot.acquire(Some(cancelled))?;
@@ -907,7 +937,7 @@ impl Network {
                 "asking another host to expose ranges"
             );
             let (exposure, metadata, ranges) = host
-                .expose(endpoint, deployment, (ranges, write), transport)
+                .expose(endpoint, (deployment, &secret), (ranges, write), transport)
                 .map_err(|error| {
                     let failure = match &error {
                         ::storage::Error::Server { kind, .. } => {
@@ -996,31 +1026,34 @@ enum Peer {
 }
 
 impl Host {
-    /// One exposure on the connection to the server at `endpoint`: the open
-    /// connection while the server keeps it, a new one otherwise.
+    /// One exposure on the connection to the server at `endpoint` for `deployment`, whose peer
+    /// secret it proves: the open connection while the server keeps it, a new one otherwise.
     fn expose(
         &mut self,
         endpoint: &str,
-        deployment: &str,
+        (deployment, secret): (&str, &PeerSecret),
         (ranges, write): (Vec<Extent>, bool),
         transport: Transport,
     ) -> ::storage::Result<(u64, Vec<u8>, Vec<Registration>)> {
         // A server that ended or restarted since the last task closed the
-        // connection: reading what it sent shows the end.
-        if let Some(client) = &mut self.client
-            && client.pump().is_err()
+        // connection: reading what it sent shows the end. A connection proves one deployment.
+        if let Some((proven, client)) = &mut self.connection
+            && (proven != deployment || client.pump().is_err())
         {
-            self.client = None;
+            self.connection = None;
         }
-        let client = match &mut self.client {
-            Some(client) => client,
-            None => self.client.insert(Client::connect_peer(endpoint)?),
+        let client = match &mut self.connection {
+            Some((_, client)) => client,
+            None => {
+                let client = Client::connect_peer(endpoint, deployment, secret)?;
+                &mut self.connection.insert((deployment.to_owned(), client)).1
+            }
         };
         let responded = client.expose(deployment.to_owned(), ranges, transport, write);
         // The server's response, an exposure or a refusal, leaves the
         // connection usable; a failed connection is not used again.
         if let Err(::storage::Error::Io(_) | ::storage::Error::Protocol(_)) = &responded {
-            self.client = None;
+            self.connection = None;
         }
         responded
     }
@@ -1173,6 +1206,7 @@ mod tests {
     #[test]
     fn a_cancelled_exposure_wakes_immediately_while_peer_is_busy() {
         let network = Arc::new(Network::new(Transports::Rdma));
+        network.admit("test".into(), PeerSecret([1; 32]));
         let slot = network.host("127.0.0.1:1");
         let _busy = slot.acquire(None).unwrap();
 
@@ -1213,6 +1247,7 @@ mod tests {
         drop(listener);
 
         let network = Network::new(Transports::Rdma);
+        network.admit("test".into(), PeerSecret([1; 32]));
         let cancelled = AtomicBool::new(false);
         let result = network.expose(
             &endpoint,

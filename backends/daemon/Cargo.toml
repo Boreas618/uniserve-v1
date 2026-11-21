@@ -24,7 +24,8 @@ ignore.workspace = true
 libc.workspace = true
 prost.workspace = true
 proto.workspace = true
-rustix = { workspace = true, features = ["net", "time"] }
+# The kernel's random source draws a deployment's peer secret (`supervision::claims`).
+rustix = { workspace = true, features = ["net", "rand", "time"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true

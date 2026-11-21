@@ -1122,7 +1122,7 @@ fn a_region_s_storage_is_mapped_writable_by_another_epoch_without_taking_its_wri
 /// 7 on the device and on the host, in unit 0 of the host region; with the
 /// parts' memfds, by rank.
 pub(crate) fn host_copy(server: &Running) -> (Client, Vec<Scheduler>, Opened, Vec<OwnedFd>) {
-    let claim = head(&server.socket)
+    let claim = crate::server::peer_head(&server.socket)
         .claim(
             Claimant::Head,
             0,

@@ -525,6 +525,7 @@ impl Server {
                     child: None,
                     queue: VecDeque::new(),
                     held: false,
+                    challenge: None,
                 },
             );
         }

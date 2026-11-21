@@ -39,6 +39,7 @@ use evoserve::kv::Transport;
 
 use super::Pages;
 use super::polling::{Notice, Notifier};
+use crate::server::peers::Secrets;
 
 /// Which end of a span that runs on another host is storage of this host, which that host
 /// reaches as a region of another host ([`Region::Remote`]) at the address the connection leaves
@@ -91,15 +92,16 @@ impl Stop {
 /// the host whose Storage Server listens at `endpoint`, submitted there as
 /// a head of `deployment`'s `epoch`. Each span's ends are that host's own
 /// storage or another host's region, or, as its [`Here`] states, storage of
-/// this host, whose server listens on `port`. Notices the main loop of its end
-/// ([`Notice::TaskEnded`]) or its loss ([`Notice::PartsLost`]). Its stop (`cancel`, [`Stop`])
-/// cancels it there, as does `limit` passing, and the helper goes on waiting for its end.
+/// this host, whose server listens on `port`. The connection proves the deployment's peer
+/// secret, as `secrets` states it. Notices the main loop of its end ([`Notice::TaskEnded`]) or
+/// its loss ([`Notice::PartsLost`]). Its stop (`cancel`, [`Stop`]) cancels it there, as does
+/// `limit` passing, and the helper goes on waiting for its end.
 ///
 /// # Errors
 ///
 /// Fails when the helper thread cannot be started.
 pub(super) fn transfer_at(
-    notifier: Notifier,
+    (notifier, secrets): (Notifier, Secrets),
     number: u64,
     endpoint: String,
     session: (String, u64),
@@ -110,7 +112,13 @@ pub(super) fn transfer_at(
     std::thread::Builder::new()
         .name("remote-transfer".into())
         .spawn(move || {
-            let notice = match transfer(&endpoint, session, spans, port, &cancel, limit) {
+            let notice = match transfer(
+                &endpoint,
+                (session, &secrets),
+                spans,
+                port,
+                (&cancel, limit),
+            ) {
                 Heard::Ended(ok) => Notice::TaskEnded { number, ok },
                 Heard::Lost => Notice::PartsLost { number, parts: 1 },
             };
@@ -126,19 +134,26 @@ pub(super) fn transfer_at(
 /// then ends it as having copied nothing.
 fn transfer(
     endpoint: &str,
-    (deployment, epoch): (String, u64),
+    ((deployment, epoch), secrets): ((String, u64), &Secrets),
     spans: Vec<(Span, Here)>,
     port: Option<u16>,
-    cancel: &OwnedFd,
-    limit: Duration,
+    (cancel, limit): (&OwnedFd, Duration),
 ) -> Heard<bool> {
+    let Some(secret) = secrets.get(&deployment) else {
+        tracing::warn!(
+            endpoint,
+            deployment,
+            "a transfer into a rank of another host cannot be submitted: no peer secret of the deployment was stated"
+        );
+        return Heard::Ended(false);
+    };
     let role = Role::Head {
         deployment,
         epoch,
         generation: 0,
         claim: None,
     };
-    let connected = Client::connect_remote(endpoint, role).and_then(|client| {
+    let connected = Client::connect_remote(endpoint, role, &secret).and_then(|client| {
         let spans = reached(&client, spans, port)?;
         Ok((client, spans))
     });
@@ -342,7 +357,7 @@ fn ended(
 ///
 /// Fails when the helper thread cannot be started.
 pub(super) fn pages_at(
-    notifier: Notifier,
+    (notifier, secrets): (Notifier, Secrets),
     number: u64,
     endpoint: String,
     (session, upload): ((String, u64), bool),
@@ -351,7 +366,7 @@ pub(super) fn pages_at(
     std::thread::Builder::new()
         .name("remote-pages".into())
         .spawn(move || {
-            let heard = pages_there(&endpoint, session, upload, &parts);
+            let heard = pages_there(&endpoint, (session, &secrets), upload, &parts);
             let mut lost = 0;
             let mut moved_parts = Vec::with_capacity(parts.len());
             for ((.., (_, keys)), heard) in parts.into_iter().zip(heard) {
@@ -382,17 +397,25 @@ pub(super) fn pages_at(
 /// its pages may move there.
 fn pages_there(
     endpoint: &str,
-    (deployment, epoch): (String, u64),
+    ((deployment, epoch), secrets): ((String, u64), &Secrets),
     upload: bool,
     parts: &[(String, u32, Pages)],
 ) -> Vec<Heard<Vec<bool>>> {
+    let Some(secret) = secrets.get(&deployment) else {
+        tracing::warn!(
+            endpoint,
+            deployment,
+            "pages of a rank of another host cannot be asked: no peer secret of the deployment was stated"
+        );
+        return parts.iter().map(|_| Heard::Ended(Vec::new())).collect();
+    };
     let role = Role::Head {
         deployment,
         epoch,
         generation: 0,
         claim: None,
     };
-    let mut client = match Client::connect_remote(endpoint, role) {
+    let mut client = match Client::connect_remote(endpoint, role, &secret) {
         Ok(client) => client,
         Err(error) => {
             tracing::warn!(endpoint, %error, "pages of a rank of another host cannot be asked");
@@ -452,7 +475,7 @@ mod tests {
     use std::sync::mpsc;
 
     use storage::protocol::{
-        ClientMessage, ErrorKind, Event, Key, Response, ServerMessage, Welcome,
+        ClientMessage, ErrorKind, Event, Key, PeerSecret, Response, ServerMessage, Welcome,
     };
 
     use super::*;
@@ -460,13 +483,38 @@ mod tests {
     /// How long a test lets a helper run to show that it has not returned.
     const WHILE: Duration = Duration::from_millis(300);
 
+    /// The peer secret of the deployment `test` the helpers' connections prove.
+    const SECRET: PeerSecret = PeerSecret([3; 32]);
+
+    /// The nonce the scripted server challenges a connection with.
+    const NONCE: [u8; 32] = [5; 32];
+
+    /// The secrets a helper finds its deployment's in.
+    fn secrets() -> Secrets {
+        Secrets::of(vec![("test".into(), SECRET)])
+    }
+
     /// Another host's Storage Server as a helper reaches it: accepts the helper's connection on
-    /// `listener` and welcomes its hello.
+    /// `listener`, challenges its hello, and welcomes it once it proved the deployment's peer
+    /// secret.
     fn accept(listener: &TcpListener) -> service::Connection {
         let (stream, _) = listener.accept().unwrap();
         let mut connection = service::Connection::new(stream).unwrap();
-        let hello: ClientMessage = connection.recv(Duration::from_secs(5)).unwrap().unwrap();
-        assert!(matches!(hello, ClientMessage::Hello(_)));
+        let ClientMessage::Hello(hello) = connection.recv(Duration::from_secs(5)).unwrap().unwrap()
+        else {
+            panic!("the helper said no hello");
+        };
+        connection
+            .send(&ServerMessage::Challenge { nonce: NONCE })
+            .unwrap();
+        let ClientMessage::Proof(proof) = connection.recv(Duration::from_secs(5)).unwrap().unwrap()
+        else {
+            panic!("the helper answered the challenge with no proof");
+        };
+        assert!(
+            proof.matches(&hello.proof(&SECRET, &NONCE).unwrap()),
+            "the helper proved another secret"
+        );
         connection
             .send(&ServerMessage::Welcome(Welcome::Accepted))
             .unwrap();
@@ -550,11 +598,10 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let heard = transfer(
                 &endpoint,
-                ("test".into(), 1),
+                (("test".into(), 1), &secrets()),
                 vec![(span(1, 2), Here::Neither)],
                 None,
-                &cancel_fd,
-                Duration::from_millis(80),
+                (&cancel_fd, Duration::from_millis(80)),
             );
             let _ = done_tx.send(heard);
         });
@@ -591,11 +638,10 @@ mod tests {
         let (_stop, cancel_fd) = Stop::new().unwrap();
         let heard = transfer(
             &endpoint,
-            ("test".into(), 1),
+            (("test".into(), 1), &secrets()),
             vec![(span(3, 4), Here::Neither)],
             None,
-            &cancel_fd,
-            Duration::from_millis(100),
+            (&cancel_fd, Duration::from_millis(100)),
         );
         assert_eq!(heard, Heard::Lost);
         peer.join().unwrap();
@@ -640,12 +686,11 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let heard = transfer(
                 &endpoint,
-                ("test".into(), 1),
+                (("test".into(), 1), &secrets()),
                 vec![(span(5, 6), Here::Neither)],
                 None,
-                &cancel_fd,
                 // The limit lies far beyond the test: only the peer's answers end the waits.
-                Duration::from_secs(600),
+                (&cancel_fd, Duration::from_secs(600)),
             );
             let _ = done_tx.send(heard);
         });
@@ -690,11 +735,10 @@ mod tests {
         let (_stop, cancel_fd) = Stop::new().unwrap();
         let heard = transfer(
             &endpoint,
-            ("test".into(), 1),
+            (("test".into(), 1), &secrets()),
             vec![(span(7, 8), Here::Neither)],
             None,
-            &cancel_fd,
-            Duration::from_secs(600),
+            (&cancel_fd, Duration::from_secs(600)),
         );
         assert_eq!(heard, Heard::Lost);
         peer.join().unwrap();
@@ -719,11 +763,10 @@ mod tests {
         let (_stop, cancel_fd) = Stop::new().unwrap();
         let heard = transfer(
             &endpoint,
-            ("test".into(), 1),
+            (("test".into(), 1), &secrets()),
             vec![(span(5, 6), Here::Neither)],
             None,
-            &cancel_fd,
-            Duration::from_millis(100),
+            (&cancel_fd, Duration::from_millis(100)),
         );
         assert_eq!(heard, Heard::Ended(false));
         peer.join().unwrap();
@@ -759,7 +802,12 @@ mod tests {
 
         let (done_tx, done_rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let heard = pages_there(&endpoint, ("test".into(), 1), false, &[part(0), part(1)]);
+            let heard = pages_there(
+                &endpoint,
+                (("test".into(), 1), &secrets()),
+                false,
+                &[part(0), part(1)],
+            );
             let _ = done_tx.send(heard);
         });
 
@@ -788,7 +836,12 @@ mod tests {
             drop(connection);
         });
 
-        let heard = pages_there(&endpoint, ("test".into(), 1), true, &[part(0)]);
+        let heard = pages_there(
+            &endpoint,
+            (("test".into(), 1), &secrets()),
+            true,
+            &[part(0)],
+        );
         assert_eq!(heard, [Heard::Lost]);
         peer.join().unwrap();
     }

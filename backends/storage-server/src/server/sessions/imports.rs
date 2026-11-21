@@ -33,6 +33,7 @@ use super::polling::{Notice, Notifier};
 use super::{Dispatch, PoolTask, Running, Session, Sessions};
 use crate::ClientId;
 use crate::buffer_pool::{ImportWork, NamedRun};
+use crate::server::peers::Secrets;
 use crate::server::{Handling, invalid, resource};
 
 /// The spans of an import, by the host whose Transfer Server runs them (`None` for this one).
@@ -128,7 +129,7 @@ impl Sessions {
     ) -> std::result::Result<(), String> {
         let (release, released) = mpsc::channel();
         borrow_at(
-            self.thread.notifier(),
+            (self.thread.notifier(), self.secrets.clone()),
             number,
             (endpoint.to_owned(), session.0.clone()),
             work,
@@ -481,13 +482,14 @@ fn units(runs: &[NamedRun]) -> Vec<u32> {
 }
 
 /// A helper that borrows the lend of `work.lender` at the Storage Server at `endpoint` for the
-/// import `number` of `deployment` ([`Server::borrowed`]), keeps the borrow until `release`
-/// fires, which the task's end does once its parts all ended ([`Server::end_pool_task`]), then
+/// import `number` of `deployment` ([`Server::borrowed`]), over a connection that proves the
+/// deployment's peer secret, as `secrets` states it, keeps the borrow until `release` fires,
+/// which the task's end does once its parts all ended ([`Server::end_pool_task`]), then
 /// returns the lend and reports whether the lender acknowledged it ([`Notice::Returned`]),
 /// which ends the task. A `release` dropped unfired (the task quarantined) keeps the borrow
 /// for as long as this process serves.
 fn borrow_at(
-    notifier: Notifier,
+    (notifier, secrets): (Notifier, Secrets),
     number: u64,
     (endpoint, deployment): (String, String),
     work: ImportWork,
@@ -497,8 +499,16 @@ fn borrow_at(
         .name("lend-borrow".into())
         .spawn(move || {
             let (session, owner) = (work.lender.session, work.lender.owner.0);
-            let borrowed: Result<(Client, Lent)> =
-                Client::connect_peer(&endpoint).and_then(|mut client| {
+            let borrowed: Result<(Client, Lent)> = secrets
+                .get(&deployment)
+                .ok_or_else(|| {
+                    storage::Error::Protocol(format!(
+                        "no peer secret of {deployment} was stated, which the lender's server \
+                         asks this host to prove"
+                    ))
+                })
+                .and_then(|secret| Client::connect_peer(&endpoint, &deployment, &secret))
+                .and_then(|mut client| {
                     let lent = client.borrow(deployment.clone(), session, owner)?;
                     Ok((client, lent))
                 });

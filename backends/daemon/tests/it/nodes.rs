@@ -299,6 +299,7 @@ fn claim(engine: &mut Engine, host: &str, epoch: u64, rank: u32) {
         epoch,
         retire: Vec::new(),
         release: Vec::new(),
+        peer_secret: Vec::new(),
     }));
     assert!(
         matches!(claimed.kind, Some(reply::Kind::Claimed(_))),
