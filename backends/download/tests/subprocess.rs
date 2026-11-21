@@ -43,6 +43,8 @@ fn subprocess_reuses_single_child_across_local_and_cached_hub_requests() {
         endpoint: None,
         token: None,
         offline: true,
+        timeout: Duration::from_secs(10),
+        listing_timeout: Duration::from_secs(10),
     };
     let cached = client
         .resolve_checkpoint("Org/Model/weights", None, Some(settings.clone()), true)

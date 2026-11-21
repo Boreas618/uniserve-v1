@@ -16,8 +16,8 @@ pub enum Error {
     #[error("failed to resolve `{model}` on the Hugging Face Hub: {message}")]
     Remote { model: String, message: String },
     #[error(
-        "the Hugging Face cache holds no snapshot of `{asset}` ({}), and HF_HUB_OFFLINE forbids \
-         downloading it",
+        "the Hugging Face cache holds no complete snapshot of `{asset}` ({}), and HF_HUB_OFFLINE \
+         forbids downloading it",
         path.display()
     )]
     NotCached { asset: String, path: PathBuf },
