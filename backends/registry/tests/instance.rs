@@ -1317,7 +1317,7 @@ fn probes_attach_rewrite_and_close_spans_without_host_trait() {
         registry::interface_functions::<dyn uniserve::schedule::Schedule>().collect();
     known.push(uniserve::probe::Function::new(WAITING_FIRST, false));
     known.push(registry::kernel_function("double"));
-    let mut probes = registry::Probes::attach(&mut registry, &known).expect("probes attach");
+    let mut probes = registry::Probes::attach(&mut registry, &known);
     assert_eq!(
         probes.functions().collect::<Vec<_>>(),
         ["Schedule::pick", WAITING_FIRST]
@@ -1381,4 +1381,36 @@ fn probes_attach_rewrite_and_close_spans_without_host_trait() {
         .expect("probed schedule picks");
     assert_eq!(batches[0].work.len(), 2);
     assert_eq!(*points.lock().expect("points"), [(0, false), (0, true)]);
+}
+
+/// A probe that traps stating what it attaches to attaches to nothing, and the other probes
+/// attach as they answer: beside a deployment whose probe faults, the built-in request probes
+/// still observe `Handler::respond`.
+#[test]
+fn a_probe_that_faults_attaching_leaves_the_others_attached() {
+    let builtins = registry::tree_builtins().expect("the built-in packages build");
+    let mut functions: Vec<uniserve::probe::Function> =
+        registry::interface_functions::<dyn uniserve::handler::Handler>().collect();
+    functions.push(uniserve::probe::Function::new(
+        "registry_deployment::faults",
+        false,
+    ));
+
+    let runtime = registry::Runtime::new(
+        builtins,
+        Some(&module()),
+        &functions,
+        Box::new(registry::Unread),
+        Budget::MODEL,
+    )
+    .expect("the modules load");
+
+    let probes = runtime.probes();
+    assert!(probes.attached("Handler::respond"));
+    assert!(!probes.attached("registry_deployment::faults"));
+    assert!(
+        !probes.probes().contains(&"faulty"),
+        "{:?}",
+        probes.probes()
+    );
 }

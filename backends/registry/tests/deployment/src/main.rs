@@ -9,6 +9,8 @@
 //!   function `waiting_first`, which a probed copy of the module brackets.
 //! - `Picks`: a probe of `Schedule::pick` and of `waiting_first`: the queue's waiting requests as
 //!   a gauge, and each call's duration as a histogram labelled by the function.
+//! - `Faulty`: a probe that attaches to nothing and traps when asked about the function
+//!   `registry_deployment::faults`.
 
 use layers::ops::{Add, AddArgs, Cat, CatArgs};
 use layers::prelude::*;
@@ -222,10 +224,28 @@ impl Probe for Picks {
     }
 }
 
+/// The function [`Faulty`] traps when asked whether it attaches to.
+const FAULTS: &str = "registry_deployment::faults";
+
+/// A probe that attaches to nothing, and traps when asked whether it attaches to [`FAULTS`].
+struct Faulty;
+
+impl Probe for Faulty {
+    fn enabled(&self, function: &Function) -> bool {
+        if function.is(FAULTS) {
+            panic!("the probe traps on purpose");
+        }
+        false
+    }
+
+    fn on_close(&mut self, _span: &Span) {}
+}
+
 fn main() {
     register::model::<Toy>("ToyForCausalLM");
     register::kernel::<Double>("", Adding);
     register::kernel::<Double>("fast", Concatenating);
     register::schedule(Fifo);
     register::probe("picks", Picks);
+    register::probe("faulty", Faulty);
 }

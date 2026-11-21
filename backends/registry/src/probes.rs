@@ -45,24 +45,53 @@ pub struct Probes {
 impl Probes {
     /// Asks every probe `registry` holds whether it attaches to each of `functions`.
     ///
-    /// # Errors
-    ///
-    /// What a probe's `enabled` fails with: the probe's package trapped or refused.
-    pub fn attach(registry: &mut Registry, functions: &[Function]) -> Result<Self> {
+    /// A probe whose `enabled` fails (its package trapped or refused) attaches to nothing and is
+    /// unregistered, as a probe that faults closing a span is: the implementation its key
+    /// covered, the built-in one beneath a deployment's, is asked in its place, and every other
+    /// probe attaches as it answers. Each failure is logged.
+    pub fn attach(registry: &mut Registry, functions: &[Function]) -> Self {
         let mut attached: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
         for key in registry.keys(PROBE) {
-            for function in functions {
-                let enabled: bool = registry.call(PROBE, &key, ENABLED, &(function,))?;
-                if enabled {
-                    attached
-                        .entry(function.name().to_owned())
-                        .or_default()
-                        .push(key.clone());
+            let Some(enabled) = Self::enabled(registry, &key, functions) else {
+                continue;
+            };
+            for function in enabled {
+                attached.entry(function).or_default().push(key.clone());
+            }
+        }
+        Self { attached }
+    }
+
+    /// The names of the `functions` the probe at `key` attaches to, as the first implementation
+    /// at `key` that answers for every one of them states; `None` once no implementation at
+    /// `key` remains.
+    fn enabled(registry: &mut Registry, key: &str, functions: &[Function]) -> Option<Vec<String>> {
+        loop {
+            let answered: Result<Vec<String>> = functions
+                .iter()
+                .filter_map(|function| {
+                    match registry.call::<_, bool>(PROBE, key, ENABLED, &(function,)) {
+                        Ok(true) => Some(Ok(function.name().to_owned())),
+                        Ok(false) => None,
+                        Err(error) => Some(Err(error)),
+                    }
+                })
+                .collect();
+
+            match answered {
+                Ok(names) => return Some(names),
+                Err(error) => {
+                    tracing::warn!(
+                        probe = key,
+                        "a probe failed stating what it attaches to and is unregistered: {error}"
+                    );
+                    if !registry.unregister(PROBE, key) {
+                        return None;
+                    }
                 }
             }
         }
-        Ok(Self { attached })
     }
 
     /// Whether some probe attached to the function `function`.
@@ -542,11 +571,12 @@ pub struct Runtime {
 
 impl Runtime {
     /// Attaches the probes of the built-in packages' module `builtins` and of the deployment's
-    /// `module` to `functions`.
+    /// `module` to `functions`; a probe that fails stating what it attaches to attaches to
+    /// nothing ([`Probes::attach`]).
     ///
     /// # Errors
     ///
-    /// What loading the module or a probe's `enabled` fails with.
+    /// What loading the modules fails with.
     pub fn new(
         builtins: &crate::Module,
         module: Option<&crate::Module>,
@@ -558,7 +588,7 @@ impl Runtime {
         let mut objects = Objects::new();
         observer.register_on(&mut objects);
         let mut registry = Registry::with_builtins(builtins, module, objects, budget)?;
-        let probes = Probes::attach(&mut registry, functions)?;
+        let probes = Probes::attach(&mut registry, functions);
 
         Ok(Self {
             registry,
