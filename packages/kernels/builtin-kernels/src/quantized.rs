@@ -76,12 +76,12 @@ const NVFP4_QUANTIZE: Source = Source::Triton {
     kernel: "_nvfp4_quantize_kernel",
 };
 
-/// The CuTe DSL product: its build module, the patch it applies to CUTLASS's pinned tutorial
-/// kernel, its C entry and the entry's call structure.
+/// The CuTe DSL product: its build module, its kernel source, its C entry and the entry's call
+/// structure.
 const NVFP4_GEMM: Source = Source::CuteDsl {
     files: &[
         uniserve::kernel_file!("build.py", "linear/nvfp4/build.py"),
-        uniserve::kernel_file!("nvfp4_gemm.patch", "linear/nvfp4/nvfp4_gemm.patch"),
+        uniserve::kernel_file!("nvfp4_gemm.py", "linear/nvfp4/nvfp4_gemm.py"),
         uniserve::kernel_file!("entry.cpp", "linear/nvfp4/entry.cpp"),
         uniserve::kernel_file!("nvfp4_gemm.h", "linear/nvfp4/nvfp4_gemm.h"),
     ],

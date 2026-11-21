@@ -15,16 +15,11 @@ module's C entry, whose call structure (``nvfp4_gemm.h``) the compile base
 packs from this module's ``metadata.json``.
 """
 
-import importlib
+import importlib.util
 import json
 
 import cutlass
 from uniserve_compile import cute_dsl as driver
-from uniserve_compile import fetch
-
-#: The pinned source of the kernel, and its module once the pin is loaded.
-PIN = "cutlass-nvfp4-gemm"
-MODULE = "tutorial_gemm.nvfp4_gemm_0"
 
 #: The name the export gives the launcher and its header
 #: (``nvfp4_product.h``), which the entry unit includes.
@@ -67,26 +62,14 @@ METADATA = {
 
 
 def kernels(request):
-    """The kernel's module: the pin, patched in the build's scratch and loaded.
-
-    The pin is fetched into the cache of pinned sources from the locked
-    distribution, staged as a copy (the patch changes it, the cache keeps the
-    distribution's bytes) under the build's output, in a dot directory the
-    cache does not publish, and imported from there (``fetch.load``). The
-    staged file stays while the build runs: the DSL reads a kernel's source
-    when it traces it.
-    """
-    pinned = fetch.pin(PIN)
-    staged = request.output / f".{PIN}"
-    try:
-        names = list(fetch.manifest(pinned, request.cache))
-        fetch.fetch(pinned, request.cache, names, request.jobs)
-        fetch.stage(pinned, request.cache, staged, names, copy=True)
-        fetch.apply_patch(staged, request.package / "nvfp4_gemm.patch")
-        fetch.load(pinned, staged)
-    except fetch.FetchError as error:
-        raise SystemExit(str(error)) from error
-    return importlib.import_module(MODULE)
+    """Loads this package's CuTe DSL NVFP4 GEMM kernel module."""
+    source = request.package / "nvfp4_gemm.py"
+    spec = importlib.util.spec_from_file_location("uniserve_nvfp4_gemm", source)
+    if spec is None or spec.loader is None:
+        raise SystemExit(f"{request.key}: cannot load {source}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def spec(request):

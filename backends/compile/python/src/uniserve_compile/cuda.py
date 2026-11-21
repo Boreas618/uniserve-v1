@@ -45,9 +45,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
-from typing import Any
 
-from uniserve_compile import fetch
 from uniserve_compile.request import Request
 
 #: The optimization level of every unit.
@@ -114,6 +112,7 @@ class Kernel:
     warps: int
     signature: Mapping[str, str]
     shared: int = 0
+    pdl: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -211,7 +210,10 @@ def compile_command(
         numbers = ",".join(str(number) for number in unit.suppressed)
         command.append(f"--diag-suppress={numbers}")
     if not cubin:
-        command += ["-Xcompiler", "-fPIC"]
+        # Disable STB_GNU_UNIQUE so static locals in header-only C++ templates
+        # stay isolated per dlopen'd module across live-update generations and
+        # do not pin unloaded libraries with implicit NODELETE.
+        command += ["-Xcompiler", "-fPIC,-fno-gnu-unique"]
         if not unit.host_contraction:
             command += ["-Xcompiler", "-ffp-contract=off"]
     command += [f"-I{one}" for one in [*includes(request), *unit.includes]]
@@ -292,24 +294,39 @@ def link(
     the module needs it by the soname the file states.
     """  # noqa: D205
     found = [library(request, name) for name in libraries]
-    command = [
-        request.toolchain.require_cuda().nvcc,
-        "--shared",
-        OPTIMIZATION,
-        f"-std={standard}",
-        f"-arch={request.target}",
-        "-Xcompiler",
-        "-fPIC",
-        *[str(one) for one in linked],
-        *[f"-L{directory}" for one in found for directory in one.directories],
-        *[f"-l{one.name}" for one in found],
-        *[f"-L{file.parent}" for file in shared],
-        *[f"-l:{file.name}" for file in shared],
-        "-lcudart",
-        "-o",
-        str(output),
-    ]
-    run(request, [(command, f"linking {output.name}")])
+    with scratch(request) as link_scratch:
+        # Export only `uniserve_*` C ABI entries so internal C++ symbols never
+        # interpose across concurrent module generations in one engine process.
+        exports = link_scratch / "exports.map"
+        exports.write_text(
+            "{\n  global:\n    uniserve_*;\n  local:\n    *;\n};\n"
+        )
+        command = [
+            request.toolchain.require_cuda().nvcc,
+            "--shared",
+            OPTIMIZATION,
+            f"-std={standard}",
+            f"-arch={request.target}",
+            "-Xcompiler",
+            "-fPIC,-fno-gnu-unique",
+            "-Xlinker",
+            f"--version-script={exports}",
+            "-Xlinker",
+            "-Bsymbolic",
+            *[str(one) for one in linked],
+            *[
+                f"-L{directory}"
+                for one in found
+                for directory in one.directories
+            ],
+            *[f"-l{one.name}" for one in found],
+            *[f"-L{file.parent}" for file in shared],
+            *[f"-l:{file.name}" for file in shared],
+            "-lcudart",
+            "-o",
+            str(output),
+        ]
+        run(request, [(command, f"linking {output.name}")])
 
 
 def native(
@@ -374,7 +391,7 @@ def cubin(request: Request, unit: Unit, kernel: Kernel) -> None:
         "num_warps": kernel.warps,
         "num_ctas": 1,
         "shared": kernel.shared,
-        "launch_pdl": False,
+        "launch_pdl": bool(kernel.pdl and request.target.dependent_launch),
         "launch_cooperative_grid": False,
         "global_scratch_size": 0,
         "global_scratch_align": 1,
