@@ -1,10 +1,11 @@
 //! `Machine` implementation for [`BufferPool`].
 //!
 //! Every event reaching a buffer pool (a queue-pair request, a group's `completed` word, the
-//! monotonic clock, a task progress/end report, a session open/close, an update commit/rollback,
-//! a segment grant/withdrawal, a hold/borrow lifecycle event) is one variant of [`Input`]. Every
-//! action the pool asks its backend to perform (a queue-pair completion, a task start/stop, a
-//! handoff span event, or a synchronous control response) leaves in order via [`Machine::next`].
+//! monotonic clock, a task progress/end report or the loss of its executor, a session
+//! open/close, an update commit/rollback, a segment grant/withdrawal, a hold/borrow lifecycle
+//! event) is one variant of [`Input`]. Every action the pool asks its backend to perform (a
+//! queue-pair completion, a task start/stop, a handoff span event, or a synchronous control
+//! response) leaves in order via [`Machine::next`].
 
 use vstd::prelude::*;
 
@@ -56,6 +57,9 @@ pub enum Input {
         request: RequestId,
         ok: bool,
     },
+    /// Report that the executor of an active task was lost before it reported the task's end
+    /// ([`BufferPool::lost`]): the task failed, and holds its blocks until `Ended`.
+    Lost { queue: QueueId, request: RequestId },
     /// Publish copies produced by trial epoch `epoch`.
     CommitUpdate(u64),
     /// Roll back trial epoch `epoch` and sweep its unshared copies.
@@ -140,6 +144,7 @@ impl Machine for BufferPool {
             | Input::Advance {.. }
             | Input::Done {.. }
             | Input::Ended {.. }
+            | Input::Lost {.. }
             | Input::CommitUpdate(_)
             | Input::RollBack(_)
             | Input::Hold {.. }
@@ -178,6 +183,7 @@ impl Machine for BufferPool {
                 tokens,
             } => self.done((queue, request), tokens),
             Input::Ended { queue, request, ok } => self.ended((queue, request), ok),
+            Input::Lost { queue, request } => self.lost((queue, request)),
             Input::CommitUpdate(epoch) => self.commit_update(epoch),
             Input::RollBack(epoch) => self.roll_back(epoch),
             Input::Hold { holder, keys } => {
@@ -279,6 +285,10 @@ impl Clone for Input {
                 queue: *queue,
                 request: *request,
                 ok: *ok,
+            },
+            Self::Lost { queue, request } => Self::Lost {
+                queue: *queue,
+                request: *request,
             },
             Self::CommitUpdate(e) => Self::CommitUpdate(*e),
             Self::RollBack(e) => Self::RollBack(*e),
