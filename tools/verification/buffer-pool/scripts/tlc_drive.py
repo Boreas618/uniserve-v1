@@ -2428,7 +2428,7 @@ impl Driver {
                     .active_borrows
                     .remove(&(o.to_owned(), units))
                     .unwrap_or_else(|| panic!("missing active borrow for {o} at step {step_idx}"));
-                let changed = self.pool.release_borrows(peer, Some((client, oid)));
+                let changed = self.pool.release_borrows(peer, (client, oid));
                 assert!(changed, "step {step_idx} SimReleaseBorrow({o}) returned false");
                 self.drain_outputs();
             }

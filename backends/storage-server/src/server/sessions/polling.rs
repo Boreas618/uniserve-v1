@@ -78,7 +78,7 @@ use super::{PoolTask, Session};
 use crate::buffer_pool::trace::Input;
 #[cfg(feature = "verification")]
 use crate::buffer_pool::trace::Trace;
-use crate::buffer_pool::{BufferPool, ClientId, ImportWork, QueueId, Validity};
+use crate::buffer_pool::{BufferPool, ClientId, ImportWork, QueueId, Revoke, Validity};
 use crate::timer::monotonic;
 
 /// The bytes of each ring of a queue pair. The largest record a ring takes
@@ -128,6 +128,14 @@ pub(super) enum Notice {
         endpoint: String,
         work: ImportWork,
         lent: Result<Lent, String>,
+    },
+    /// The helper of the import `number` returned its lend of another host, which that host
+    /// acknowledged (`returned`), or could not: the borrow's connection failed meanwhile, so
+    /// that host may have revoked the borrow and given the lent blocks again before the import
+    /// read them.
+    Returned {
+        number: u64,
+        returned: bool,
     },
 }
 
@@ -1140,12 +1148,33 @@ impl Pools {
         }
     }
 
-    /// The peer's connection closed: its borrows in every pool end.
-    pub(super) fn peer_gone(&mut self, peer: u64) {
+    /// The peer's connection closed: each of its borrows in every pool is held by its
+    /// revocation from now on, which each returned [`Revoke`] asks for, by deployment
+    /// ([`BufferPool::borrower_gone`]).
+    pub(super) fn peer_gone(&mut self, peer: u64) -> Vec<(String, Revoke)> {
+        let mut asked = Vec::new();
         for (deployment, hosted) in &mut self.deployments {
-            hosted.dirty |= hosted.pool.release_borrows(peer, None);
-            let input = || Input::ReleaseBorrows(peer, None);
-            hosted.watch.acted(deployment, input);
+            let revocations = hosted.pool.borrower_gone(peer);
+            hosted.dirty |= !revocations.is_empty();
+            hosted.watch.acted(deployment, || Input::BorrowerGone(peer));
+            asked.extend(
+                revocations
+                    .into_iter()
+                    .map(|revoke| (deployment.clone(), revoke)),
+            );
+        }
+        asked
+    }
+
+    /// The revocation `revoke` of a borrow of `deployment`'s pool is done: nothing reads the
+    /// borrowed blocks any more ([`BufferPool::revoked`]).
+    pub(super) fn revoked(&mut self, deployment: &str, revoke: Revoke) {
+        if let Some(hosted) = self.deployments.get_mut(deployment) {
+            let (peer, lend) = (revoke.peer(), revoke.lend());
+            hosted.dirty |= hosted.pool.revoked(revoke.revoked());
+            hosted
+                .watch
+                .acted(deployment, || Input::Revoked(peer, lend));
         }
     }
 
@@ -1167,13 +1196,13 @@ impl Pools {
         lent
     }
 
-    /// The borrows of `peer` in `deployment`'s pool end: of one lend, or every one
+    /// `peer` returned its borrow of `lend` in `deployment`'s pool on its connection
     /// ([`BufferPool::release_borrows`]).
     pub(super) fn release_borrows(
         &mut self,
         deployment: &str,
         peer: u64,
-        lend: Option<(ClientId, storage::runtime::OwnerId)>,
+        lend: (ClientId, storage::runtime::OwnerId),
     ) {
         if let Some(hosted) = self.deployments.get_mut(deployment) {
             hosted.dirty |= hosted.pool.release_borrows(peer, lend);

@@ -61,8 +61,8 @@ use std::time::Duration;
 use storage::ServerSettings;
 
 pub use evoserve_core::buffer_pool::{
-    BufferPool, Class, ClientId, FORMATS, Group, ImportWork, Input, LentBlocks, Memories,
-    NamedRun, Output, QueueId, SpanEvent, Validity,
+    BufferPool, Class, ClientId, FORMATS, Group, ImportWork, Input, LentBlocks, Memories, NamedRun,
+    Output, QueueId, Revoke, SpanEvent, Validity,
 };
 
 /// How long a transfer and a put to the remote store may take under `settings`, in nanoseconds.

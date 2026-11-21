@@ -407,3 +407,112 @@ impl Drop for HostMapping {
         unmapped.unwrap();
     }
 }
+
+/// Device storage registered for reads alone, as an exposure that is not written registers a
+/// rank's device storage: another agent READs it through the network adapter, and its WRITE of
+/// the same bytes is refused by this agent's adapter, the bytes unchanged.
+#[test]
+#[ignore = "requires a CUDA device, a usable RDMA port and NIXL with read-only registration"]
+fn device_storage_registered_for_reads_alone_is_read_and_never_written() {
+    let device = device();
+    let backend = Backend::of_host(Transports::Rdma).unwrap();
+    let owner = Agent::new("owner", &backend).unwrap();
+    let other = Agent::new("other", &backend).unwrap();
+
+    let bytes: Vec<u8> = (0..REGION_BYTES).map(source_byte).collect();
+    let allocation = DeviceAllocation::exportable(device, REGION_BYTES, &[]).unwrap();
+    upload(device, allocation.address(), &bytes);
+    let region = Region {
+        segment: Segment::Device,
+        address: allocation.address(),
+        len: REGION_BYTES,
+        key: SOURCE_KEY,
+    };
+    // SAFETY: the allocation outlives the registration, and only the other agent's operations
+    // touch it while it is registered.
+    let registration = unsafe { owner.register(region, Access::Read) }.unwrap();
+    let peer = other.load_peer(&owner.metadata().unwrap()).unwrap();
+    read_into_device(device, &other, &peer, region);
+
+    // The other agent's WRITE from storage of its own into the region.
+    let written: Vec<u8> = vec![0x5a; REGION_BYTES];
+    let local = DeviceAllocation::exportable(device, REGION_BYTES, &[]).unwrap();
+    upload(device, local.address(), &written);
+    let source = Region {
+        segment: Segment::Device,
+        address: local.address(),
+        len: REGION_BYTES,
+        key: DESTINATION_KEY + 10,
+    };
+    // SAFETY: the allocation outlives the registration; the host reads it only after the
+    // WRITE's end.
+    let _local = unsafe { other.register(source, Access::ReadWrite) }.unwrap();
+    let span = Span {
+        source,
+        destination: region,
+    };
+    let wrote = other
+        .write(&peer, &[span])
+        .and_then(|mut transfer| transfer.wait(Instant::now(), Duration::from_secs(10)));
+    assert!(
+        wrote.is_err(),
+        "a WRITE into storage registered for reads alone completed"
+    );
+    assert!(
+        download(device, allocation.address(), REGION_BYTES) == bytes,
+        "a WRITE changed storage registered for reads alone"
+    );
+    drop(registration);
+}
+
+/// Once its owner deregisters a region, as a Transfer Server undoes an exposure's
+/// registrations, another agent that loaded the registration's metadata reaches it no more: its
+/// READ fails, and its destination keeps its bytes.
+#[test]
+#[ignore = "requires a CUDA device, a usable RDMA port and NIXL"]
+fn a_deregistered_region_is_read_no_more() {
+    let device = device();
+    let backend = Backend::of_host(Transports::Rdma).unwrap();
+    let owner = Agent::new("owner", &backend).unwrap();
+    let other = Agent::new("other", &backend).unwrap();
+
+    let bytes: Vec<u8> = (0..REGION_BYTES).map(source_byte).collect();
+    let source = HostMapping::of(&bytes, None, ProtFlags::READ | ProtFlags::WRITE);
+    let region = Region {
+        segment: Segment::Host,
+        address: source.address,
+        len: REGION_BYTES,
+        key: SOURCE_KEY,
+    };
+    // SAFETY: the mapping outlives the registration, and only the other agent's READs touch it
+    // while it is registered.
+    let registration = unsafe { owner.register(region, Access::Read) }.unwrap();
+    let peer = other.load_peer(&owner.metadata().unwrap()).unwrap();
+    read_into_device(device, &other, &peer, region);
+    drop(registration);
+
+    let before: Vec<u8> = (0..REGION_BYTES).map(destination_byte).collect();
+    let local = DeviceAllocation::exportable(device, REGION_BYTES, &[]).unwrap();
+    upload(device, local.address(), &before);
+    let destination = Region {
+        segment: Segment::Device,
+        address: local.address(),
+        len: REGION_BYTES,
+        key: DESTINATION_KEY + 10,
+    };
+    // SAFETY: the allocation outlives the registration; the host reads it only after the READ's
+    // end.
+    let _local = unsafe { other.register(destination, Access::ReadWrite) }.unwrap();
+    let span = Span {
+        source: region,
+        destination,
+    };
+    let read = other
+        .read(&peer, &[span])
+        .and_then(|mut transfer| transfer.wait(Instant::now(), Duration::from_secs(10)));
+    assert!(read.is_err(), "a READ of a deregistered region completed");
+    assert!(
+        download(device, local.address(), REGION_BYTES) == before,
+        "a READ of a deregistered region wrote its destination"
+    );
+}

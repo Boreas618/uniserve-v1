@@ -105,11 +105,11 @@ use storage::protocol::{
     BufferPoolListing, ErrorKind, Holding, Key, PageShape, Region, Response, Segment, Span,
     UnitLayout, UnitRun,
 };
-use storage::runtime::{Open, RequestId, Medium};
+use storage::runtime::{Medium, Open, RequestId};
 
 use super::{Handling, StorageId, invalid, resource};
 use crate::ClientId;
-use crate::buffer_pool::{ClientId as PoolSession, QueueId};
+use crate::buffer_pool::{ClientId as PoolSession, QueueId, Revoke};
 use hosts::Here;
 use polling::{HostPart, Notice};
 
@@ -217,6 +217,11 @@ pub(crate) struct Sessions {
     /// The tasks of a child whose connection closed, with the child's
     /// process: each ends once that process has exited.
     lost: Vec<(u32, u64)>,
+    /// The parts of the pools' tasks this host's Transfer Server reported lost
+    /// (`TaskStatus::Lost`: a copy with another host it did not see end), each with that
+    /// process: the part ends, as failed, once the process has exited, which ends every copy
+    /// it posted, and is never heard of otherwise.
+    lost_here: Vec<(u32, u64)>,
     /// The pools' tasks, by deployment, whose every part that did not end is lost
     /// ([`Sessions::parts_lost`]): no end of theirs is heard any more, so they never end
     /// here, and the pool keeps their blocks. Each keeps what holds the borrow of its import's
@@ -388,9 +393,64 @@ impl Sessions {
         by_region.into_values().collect()
     }
 
-    /// A peer connection closed: release all of its borrows across every deployment's pool.
-    pub(super) fn peer_gone(&self, peer: ClientId) {
-        self.thread.send(move |pools| pools.peer_gone(peer));
+    /// A peer connection closed: its borrows in every deployment's pool are held from now on by
+    /// their revocations, which the returned [`Revoke`]s ask for, by deployment. A closed
+    /// connection is no end of the reads its host may still run, so no borrow ends here.
+    pub(super) fn peer_gone(&self, peer: ClientId) -> Vec<(String, Revoke)> {
+        match self.thread.call(move |pools| pools.peer_gone(peer)) {
+            Ok(asked) => asked,
+            Err(error) => {
+                tracing::error!(%error, "the buffer pools' thread ended; no borrow is revoked");
+                Vec::new()
+            }
+        }
+    }
+
+    /// The revocation `revoke` of a borrow of `deployment`'s pool is done: nothing can read the
+    /// borrowed blocks any more, and the pool releases them.
+    pub(super) fn revoked(&self, deployment: &str, revoke: Revoke) {
+        let named = deployment.to_owned();
+        self.thread.send(move |pools| pools.revoked(&named, revoke));
+    }
+
+    /// The tensor byte ranges, on this host, of the runs `runs` of `deployment`'s regions in the
+    /// memories `memories` (every memory that maps a region, for none named): per local rank of
+    /// each, every field's bytes of the run's units, as `(tensor key, location, first byte, end)`
+    /// with bytes counted from the tensor's first.
+    pub(super) fn run_bytes(
+        &self,
+        deployment: &str,
+        memories: &[String],
+        runs: &[crate::buffer_pool::NamedRun],
+    ) -> Vec<(Key, storage::Location, u64, u64)> {
+        let mut bytes = Vec::new();
+        for ((of, region, memory, _), rank) in &self.places {
+            if of != deployment
+                || rank.endpoint.is_some()
+                || !(memories.is_empty() || memories.iter().any(|named| named == memory))
+            {
+                continue;
+            }
+            for (named, first, count) in runs {
+                if named != region {
+                    continue;
+                }
+                let end = first.saturating_add(*count);
+                for run in &rank.runs {
+                    let (from, to) = (
+                        (*first).max(run.first),
+                        end.min(run.first.saturating_add(run.count)),
+                    );
+                    if from >= to {
+                        continue;
+                    }
+                    let start = run.offset + u64::from(from - run.first) * run.bytes;
+                    let stop = start + u64::from(to - from) * run.bytes;
+                    bytes.push((run.key, run.location, start, stop));
+                }
+            }
+        }
+        bytes
     }
 
     /// The head published `epoch` of `deployment`: its update is committed,
@@ -433,6 +493,7 @@ impl Sessions {
             running: BTreeMap::new(),
             next: 1,
             lost: Vec::new(),
+            lost_here: Vec::new(),
             quarantined: BTreeMap::new(),
             rolled: BTreeSet::new(),
             versions: BTreeMap::new(),
@@ -441,17 +502,37 @@ impl Sessions {
     }
 
     /// Whether no pool task runs on a child or another host and the buffer pool's thread is
-    /// frozen with no task outstanding but the quarantined ones: a restart may hand it over.
+    /// frozen with no task outstanding but the quarantined ones and those that wait only for
+    /// parts lost on this host's Transfer Server, which end once it exited: a restart may hand
+    /// it over, having stopped that process ([`Self::settle_lost`]).
     ///
     /// # Errors
     ///
     /// The buffer pool's thread ended, so nothing can be passed on.
     pub(crate) fn quiet(&self) -> io::Result<bool> {
-        if !self.running.is_empty() || !self.lost.is_empty() {
+        let unheard = |number: &u64, running: &Running| {
+            let here = self.lost_here.iter().filter(|(_, of)| of == number).count();
+            running.waiting <= running.lost + here
+        };
+        if !self.lost.is_empty()
+            || !self
+                .running
+                .iter()
+                .all(|(number, running)| unheard(number, running))
+        {
             return Ok(false);
         }
-        let quarantined: BTreeSet<(String, PoolTask)> = self.quarantined.keys().cloned().collect();
-        self.thread.call(move |pools| pools.quiet(&quarantined))
+        let disregarded: BTreeSet<(String, PoolTask)> = self
+            .quarantined
+            .keys()
+            .cloned()
+            .chain(
+                self.running
+                    .values()
+                    .map(|running| (running.session.0.clone(), running.task)),
+            )
+            .collect();
+        self.thread.call(move |pools| pools.quiet(&disregarded))
     }
 
     /// The sessions for a successor, with the queue pairs' descriptors; the
@@ -460,6 +541,12 @@ impl Sessions {
         &mut self,
         mut pidfd: impl FnMut(&Arc<OwnedFd>) -> usize,
     ) -> io::Result<(SessionsHandoff, Vec<OwnedFd>)> {
+        // A task that waits only for parts no end of which this process heard (its Transfer
+        // Server did not exit when the restart stopped it) is quarantined in the successor.
+        for (_, running) in std::mem::take(&mut self.running) {
+            self.quarantine(running);
+        }
+        self.lost_here.clear();
         let (image, descriptors) = self.thread.call(|pools| pools.hand_over())??;
         let handoff = SessionsHandoff {
             image,
@@ -1029,6 +1116,10 @@ impl Sessions {
                 work,
                 lent,
             } => self.borrowed(number, &endpoint, &work, lent),
+            Notice::Returned { number, returned } => {
+                self.returned(number, returned);
+                None
+            }
         }
     }
 
@@ -1124,10 +1215,10 @@ impl Sessions {
 
     /// A part of a pool's task ended on a child or on another host, which
     /// touches its blocks no more: the task ends with its last part, as
-    /// having copied everything when every part did. An import's lend ends after its task:
-    /// the pool learns of the task's end, and
-    /// then the lend is given back, by this pool or, for a lend of another host, by the
-    /// helper that borrowed it.
+    /// having copied everything when every part did. An import's lend of this host ends after
+    /// its task: the pool learns of the task's end, and then gives the lend back. One of another
+    /// host is returned by the helper that borrowed it first, and the task ends once the
+    /// lender acknowledged it ([`Self::returned`]).
     pub(super) fn end_pool_task(&mut self, number: u64, ok: bool) {
         self.end_pool_parts(number, 1, ok);
     }
@@ -1150,31 +1241,89 @@ impl Sessions {
             self.quarantine(running);
             return;
         }
+        if let Some(release) = &running.release {
+            // A lend of another host: the import read what that host held lent only if the
+            // borrow still stood once its reads ended, which the lender's acknowledgment of its
+            // return shows (a borrow whose connection failed is revoked there, and its blocks
+            // given again). The helper returns it now, and the task ends once it reported.
+            let _ = release.send(());
+            self.running.insert(number, running);
+            return;
+        }
         let ((deployment, _), task, ok) = (running.session, running.task, running.ok);
-        let (lend, release) = (running.lend, running.release);
+        let lend = running.lend;
         self.thread.send(move |pools| {
             pools.ended(&deployment, task, ok);
             // An import's lend of this host ends once the pool took the task's end.
             if let Some((session, owner)) = lend {
                 pools.give_back(&deployment, session, owner);
             }
-            // A lend of another host: the helper returns it once this sender is gone, which the
-            // pool's thread drops only here, after it took the task's end. Dropped on this
-            // thread instead, the return could reach the lender before the pool took the end.
-            drop(release);
         });
     }
 
-    /// This host's Transfer Server reported the end of its part of the pool task `number`: the
-    /// part ends with it, except a part whose copies it did not see end
-    /// ([`storage::protocol::TaskStatus::Lost`]), which is lost as a part on another host is.
-    pub(super) fn transfer_ended(&mut self, number: u64, status: &storage::protocol::TaskStatus) {
-        match status {
-            storage::protocol::TaskStatus::Complete => self.end_pool_task(number, true),
-            storage::protocol::TaskStatus::Lost { .. } => self.parts_lost(number, 1),
-            storage::protocol::TaskStatus::Cancelled
-            | storage::protocol::TaskStatus::Failed { .. } => self.end_pool_task(number, false),
+    /// The helper of the import `number` returned its lend of another host (`returned`), or
+    /// could not, the borrow's connection having failed: the task, whose parts all ended,
+    /// ends, as having copied everything only when every part did and the lender acknowledged
+    /// the return. A borrow whose connection failed may have been revoked and its blocks given
+    /// again while the import read them, so what the import copied is not taken then.
+    fn returned(&mut self, number: u64, returned: bool) {
+        let Some(running) = self.running.remove(&number) else {
+            return;
+        };
+        if !returned {
+            tracing::warn!(
+                deployment = running.session.0,
+                "the borrow of a handoff's lend of another host ended with its connection; the import failed"
+            );
         }
+        let ((deployment, _), task, ok) = (running.session, running.task, running.ok && returned);
+        self.thread
+            .send(move |pools| pools.ended(&deployment, task, ok));
+    }
+
+    /// This host's Transfer Server, the process `pid`, reported the end of its part of the pool
+    /// task `number`: the part ends with it, except a part whose copies it did not see end
+    /// ([`storage::protocol::TaskStatus::Lost`]). That one fails the task at once, as a part
+    /// lost on another host does, but ends, as failed, once that process has exited
+    /// ([`Self::settle_lost`]): every copy it posted ends with it. With no process known (`pid`
+    /// `None`), the one that reported it has exited already.
+    pub(super) fn transfer_ended(
+        &mut self,
+        number: u64,
+        status: &storage::protocol::TaskStatus,
+        pid: Option<u32>,
+    ) {
+        match (status, pid) {
+            (storage::protocol::TaskStatus::Complete, _) => self.end_pool_task(number, true),
+            (storage::protocol::TaskStatus::Lost { .. }, Some(pid)) => {
+                self.part_lost_here(number, pid);
+            }
+            (storage::protocol::TaskStatus::Lost { .. }, None)
+            | (
+                storage::protocol::TaskStatus::Cancelled
+                | storage::protocol::TaskStatus::Failed { .. },
+                _,
+            ) => self.end_pool_task(number, false),
+        }
+    }
+
+    /// The part of the pool task `number` on this host's Transfer Server, the process `pid`, is
+    /// lost: its copies may still read or write the task's blocks until that process exits. The
+    /// pool fails the task at once ([`polling::Pools::lost`]), which answers its request, stops
+    /// its other parts and keeps its blocks; the part ends once the process has exited.
+    fn part_lost_here(&mut self, number: u64, pid: u32) {
+        let Some(running) = self.running.get_mut(&number) else {
+            return;
+        };
+        running.ok = false;
+        let ((deployment, _), task) = (running.session.clone(), running.task);
+        tracing::warn!(
+            deployment,
+            pid,
+            "the Transfer Server lost a copy of a buffer pool task; the task failed and its blocks stay held until that process exits"
+        );
+        self.thread.send(move |pools| pools.lost(&deployment, task));
+        self.lost_here.push((pid, number));
     }
 
     /// `parts` of the pool task `number` were lost: the helper's connection to the host that runs
@@ -1243,6 +1392,19 @@ impl Sessions {
             .partition(|(pid, _)| running.contains(&Some(*pid)));
         self.lost = still;
         for (_, number) in out {
+            self.end_pool_task(number, false);
+        }
+        // A part lost on this host's Transfer Server ends once that process has exited: the
+        // process's end ends every copy it posted, the proof its report could not give.
+        let (still, out): (Vec<_>, Vec<_>) = std::mem::take(&mut self.lost_here)
+            .into_iter()
+            .partition(|(pid, _)| running.contains(&Some(*pid)));
+        self.lost_here = still;
+        for (pid, number) in out {
+            tracing::info!(
+                pid,
+                "the Transfer Server that lost a copy of a buffer pool task exited; the part ends"
+            );
             self.end_pool_task(number, false);
         }
     }

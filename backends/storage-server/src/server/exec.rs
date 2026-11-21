@@ -331,7 +331,13 @@ impl Server {
         // The next image starts a connector and a Transfer Server of its own; the channels of
         // these end with them.
         self.kv_storage.stop();
-        self.transfers.process.stop();
+        if self.transfers.process.stop() {
+            // What its process held ended with it: the copies it lost and its exposures'
+            // registrations, which the buffer pools' lost parts and the revocations of borrows
+            // wait for. Those of a process that did not exit stay held in the successor.
+            self.settle_lost_tasks();
+            self.settle_lost();
+        }
         self.clients.retain(|_, client| client.child.is_none());
         // The quotas carry the reservations of the clients the state carries: the children's
         // end with their connections, and the next image's Transfer Server reserves its own

@@ -25,9 +25,10 @@ use ::storage::runtime::{
     Cause, Class, Completion, Group, GroupId, Lender, Medium, Open, OwnerId, Request, RequestId,
     VERSIONS,
 };
-use ::storage::{Sharing, Claimant, Key, Location};
+use ::storage::{Claimant, Key, Location, Sharing};
 use service::Connection;
 
+use crate::server::PutWhole as _;
 use crate::server::{Running, engine_head, head, host, key, memfd, scope, tensor, transfer_child};
 use crate::sessions::{
     HEADS, KV, Scheduler, assert_imported, handoff_ranks, imported_units, layout, lend_two_pages,
@@ -262,7 +263,7 @@ fn a_crossing_copies_a_product_into_a_main_process_of_another_host_through_that_
         let mut worker = rank(&server.socket, group, 0, claim);
         let buffer_tensor = tensor(key(name), "products", 0, 0, Sharing::Private);
         worker
-            .put(vec![buffer_tensor], &[(host(1024), buffer.as_fd())])
+            .put_whole(vec![buffer_tensor], &[(host(1024), buffer.as_fd())])
             .unwrap();
         ranks.push(worker);
     }
@@ -435,7 +436,7 @@ fn writing_for(here: &Running, peer: &str) -> (Scheduler, u8, u8, Vec<Box<dyn st
     let mut worker = rank(&here.socket, "writer", 0, claim);
     let products_tensor = tensor(key(10), "products", 0, 0, Sharing::Private);
     worker
-        .put(vec![products_tensor], &[(host(1024), buffer.as_fd())])
+        .put_whole(vec![products_tensor], &[(host(1024), buffer.as_fd())])
         .unwrap();
     worker
         .place(

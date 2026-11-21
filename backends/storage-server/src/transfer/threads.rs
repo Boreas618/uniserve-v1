@@ -1293,30 +1293,17 @@ fn build_pieces(
             ));
         }
         let transport = copy.transport;
-        let Some(source) = sources.get(&(copy.endpoint, copy.deployment, transport, copy.region))
-        else {
-            return Err(copy_err("a region was not exposed".into()));
-        };
-        // Another host checked the region; the span is checked here,
-        // against the range it registered from the region's first byte:
-        // from its first row's start to its last row's end.
-        let within = (copy.rows - 1)
-            .checked_mul(copy.remote_pitch)
-            .and_then(|start| start.checked_add(copy.remote_offset))
-            .and_then(|start| start.checked_add(copy.bytes))
-            .is_some_and(|end| end <= source.len);
-        if !within {
+        // Another host checked each range against its region and registered it alone: the
+        // span lies in one of them, from its first row's start to its last row's end, and its
+        // offsets count from that range's first byte from here on.
+        let Some(source) = super::network::exposed_source(sources, &copy) else {
             return Err(copy_err(format!(
-                "a span's end of {} rows of {} bytes at offset {} and pitch {} reaches \
-                 past the {} bytes of its region at {}",
-                copy.rows,
-                copy.bytes,
-                copy.remote_offset,
-                copy.remote_pitch,
-                source.len,
-                source.endpoint
+                "a span of {} rows of {} bytes at offset {} and pitch {} lies in no range {} \
+                 exposed",
+                copy.rows, copy.bytes, copy.remote_offset, copy.remote_pitch, copy.endpoint
             )));
-        }
+        };
+        let remote_offset = copy.remote_offset - source.offset;
         let local = End::Given {
             mapped: Arc::clone(&copy.local),
             hold: copy.hold.clone(),
@@ -1341,7 +1328,7 @@ fn build_pieces(
                     source: local,
                     source_offset: copy.local_offset,
                     destination: End::Remote(Arc::clone(source)),
-                    destination_offset: copy.remote_offset,
+                    destination_offset: remote_offset,
                     bytes: copy.bytes,
                     rows: copy.rows,
                     source_pitch: copy.local_pitch,
@@ -1353,7 +1340,7 @@ fn build_pieces(
         let read = Piece {
             task,
             source: End::Remote(Arc::clone(source)),
-            source_offset: copy.remote_offset,
+            source_offset: remote_offset,
             destination: local,
             destination_offset: copy.local_offset,
             bytes: copy.bytes,

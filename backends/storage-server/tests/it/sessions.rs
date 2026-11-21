@@ -26,6 +26,7 @@ use ::storage::{
     Segment, Sharing,
 };
 
+use crate::server::PutWhole as _;
 use crate::server::{
     Running, claimed, engine_head, head, host, key, memfd, scope, server_error, tensor, worker,
 };
@@ -722,7 +723,7 @@ pub(crate) fn handoff_ranks(socket: &Path, claim: Claim) -> [(Client, OwnedFd); 
             let storage = memfd(&vec![0; kv_bytes(heads) as usize]);
             let name = 20 + number as u8 + if group == "decode" { 10 } else { 0 };
             let values = tensor(key(name), "kv", 0, 0, Sharing::Private);
-            rank.put(vec![values], &[(host(kv_bytes(heads)), storage.as_fd())])
+            rank.put_whole(vec![values], &[(host(kv_bytes(heads)), storage.as_fd())])
                 .unwrap();
             let layout = Some(kv_layout(offset, heads));
             rank.place(
@@ -755,7 +756,7 @@ pub(crate) fn lend_two_pages(
 }
 
 /// Attaches owner `owner` to `group` through `scheduler`.
-fn attach(scheduler: &mut Scheduler, owner: u64, group: GroupId) {
+pub(crate) fn attach(scheduler: &mut Scheduler, owner: u64, group: GroupId) {
     let attach = Request::Attach {
         owner: OwnerId(owner),
         group,
@@ -934,7 +935,7 @@ fn an_import_copies_a_lent_recurrent_state_block_unit_by_unit() {
         let storage = memfd(&vec![0; kv_bytes(1) as usize]);
         let name = 20 + number as u8 + if group == "decode" { 10 } else { 0 };
         let values = tensor(key(name), "kv", 0, 0, Sharing::Private);
-        rank.put(vec![values], &[(host(kv_bytes(1)), storage.as_fd())])
+        rank.put_whole(vec![values], &[(host(kv_bytes(1)), storage.as_fd())])
             .unwrap();
         rank.place(
             "units".into(),

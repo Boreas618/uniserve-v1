@@ -41,11 +41,15 @@
 //! the chunks, priorities and budget of every copy thread.
 //!
 //! The same agent, or engine, serves other hosts' READs and WRITEs of this host's storage: the
-//! server has it register the allocations a peer asks to expose
-//! ([`Event::Register`]), and it reports the ranges and its metadata
-//! ([`Request::Registered`]); the registrations, and the GPU contexts they
-//! need, stay until the peer ends the exposure ([`Event::Deregister`]). A
-//! task READing from another host ends its exposures there once it ended.
+//! server has it register the byte ranges a peer asks to expose ([`Event::Register`]), each
+//! range alone, for remote reads alone unless the exposure is written, and it reports the
+//! ranges and its metadata ([`Request::Registered`]); the registrations, the allocations they
+//! lie in and the GPU contexts they need stay until the server ends the exposure
+//! ([`Event::Deregister`]), whose registrations are then undone before anything else of it goes,
+//! and the Transfer Server reports that no RDMA operation reaches them any more
+//! ([`Request::Deregistered`]). An exposure's registrations are its own: none stays warm in a
+//! GPU's session after it. A task READing from another host ends its exposures there once it
+//! ended.
 //! What waits on another host, on a GPU's context or on a registration runs
 //! on a helper or copy thread, so the main thread keeps taking the server's
 //! events and the copy threads' reports meanwhile, and places the reservations the
@@ -93,7 +97,7 @@ use rustix::event::{PollFd, PollFlags, poll};
 pub use calibration::Calibration;
 use contexts::{Contexts, GpuContext, Hold, Reservation, Reservations};
 use devices::Gpus;
-use network::{Direction, Inbound, Lease, Network};
+use network::{Direction, Exposure, Inbound, Lease, Network};
 use storage::{Fabric, Mapping};
 use threads::{CopyThreads, End, Piece, Policy, Runner, Sources, ThreadKey};
 
@@ -338,15 +342,16 @@ enum Done {
         priority: Priority,
         pieces: Result<Sources, (TaskFailure, String)>,
     },
-    /// The registrations of the server's `request`: the agent's metadata
-    /// and each allocation's range, or why they failed; and the holds on
-    /// the GPUs of the exposed device allocations, which the exposure
-    /// keeps.
+    /// The registrations of the server's exposure `request`: the agent's metadata, each range's
+    /// registration and what holds them until the server ends the exposure; or why they failed,
+    /// nothing of them registered any more.
     Registered {
         request: u64,
-        holds: Vec<Hold>,
-        registered: Result<(Vec<u8>, Vec<Registration>), String>,
+        registered: Result<(Vec<u8>, Vec<Registration>, Exposure), String>,
     },
+    /// The registrations of the server's exposure `request` are undone, and what it held let
+    /// go: no RDMA operation of another host reaches its ranges any more.
+    Deregistered { request: u64 },
     /// The device storage of the server's allocation `request`: its POSIX
     /// descriptor and its size, rounded up to the GPU's granularity; or
     /// why it could not be created.
@@ -446,9 +451,9 @@ struct TransferServer {
     /// The tasks whose sources other hosts are exposing, with an atomic flag flipped on
     /// cancellation so helpers queued behind `Host` bail immediately without issuing remote RPCs.
     exposing: HashMap<u64, Arc<AtomicBool>>,
-    /// Exposures to other hosts, by the server's register request, with the
-    /// holds on the GPUs of their device allocations.
-    exposures: HashMap<u64, Vec<Hold>>,
+    /// Exposures to other hosts, by the server's register request: each one's registrations,
+    /// the allocations they lie in and the holds on the GPUs of the device ones.
+    exposures: HashMap<u64, Exposure>,
     /// Explicit operation scopes keep contexts between successive tasks.
     sessions: HashMap<u64, Vec<Hold>>,
     /// The exposures of other hosts each running task READs, which end
@@ -635,19 +640,16 @@ impl TransferServer {
             }
             Event::Register {
                 request,
-                allocations,
+                ranges,
                 transport,
-            } => self.register(request, &allocations, transport),
+                write,
+            } => self.register(request, &ranges, transport, write),
             Event::Allocate {
                 request,
                 gpu,
                 bytes,
             } => self.allocate(request, gpu, bytes),
-            Event::Deregister { request } => {
-                if let Some(holds) = self.exposures.remove(&request) {
-                    self.contexts.release(holds);
-                }
-            }
+            Event::Deregister { request } => self.deregister(request),
             Event::TaskProgress { .. }
             | Event::TaskEnded { .. }
             | Event::Pool { .. }
@@ -781,39 +783,57 @@ impl TransferServer {
         }
     }
 
-    /// Register `allocations` with the agent of `transport` for another host's READs and
-    /// WRITEs, on a helper: registering device storage retains its GPU's context and
-    /// pins the storage, which takes a while for a large host region's part.
+    /// Register `ranges` for the exposure `request` with the agent of `transport`, for another
+    /// host's READs and, when `write`, its WRITEs, on a helper: registering device storage
+    /// retains its GPU's context and pins the storage, which takes a while for a large host
+    /// region's part.
     fn register(
         &mut self,
         request: u64,
-        allocations: &[Allocation],
+        ranges: &[::storage::protocol::Exposed],
         transport: evoserve::kv::Transport,
+        write: bool,
     ) {
         let mut holds = TaskHolds::new();
-        let exposed = allocations
+        let exposed = ranges
             .iter()
-            .map(|allocation| {
-                let mapped = self.given(allocation)?;
+            .map(|range| {
+                let mapped = self.given(&range.allocation)?;
                 let hold = if mapped.is_device() {
                     Some(self.hold(&mut holds, mapped.device()?)?)
                 } else {
                     None
                 };
-                Ok((mapped, hold))
+                Ok(network::Exposing {
+                    mapped,
+                    hold,
+                    offset: range.offset,
+                    bytes: range.bytes,
+                })
             })
             .collect::<Result<Vec<_>, String>>();
+        // Each range holds its GPU; the task-wide holds taken to find them go with the helper.
         let network = Arc::clone(&self.network);
         self.helpers.spawn(move || {
-            let registered = exposed
-                .as_deref()
-                .map_err(Clone::clone)
-                .and_then(|exposed| network::register(&network, exposed, transport));
+            let registered =
+                exposed.and_then(|exposed| network::register(&network, exposed, transport, write));
+            drop(holds);
             Some(Done::Registered {
                 request,
-                holds: holds.into_values().collect(),
                 registered,
             })
+        });
+    }
+
+    /// End the exposure `request`, on a helper: its registrations are undone first (each a
+    /// driver call), then its allocations and holds go, and the server is told that no RDMA
+    /// operation reaches its ranges any more. An exposure this process does not hold (its
+    /// registration failed) is reported at once.
+    fn deregister(&mut self, request: u64) {
+        let exposure = self.exposures.remove(&request);
+        self.helpers.spawn(move || {
+            drop(exposure);
+            Some(Done::Deregistered { request })
         });
     }
 
@@ -897,14 +917,14 @@ impl TransferServer {
                     )
                 }
             }),
+            Done::Deregistered { request } => Some((Request::Deregistered { request }, None)),
             Done::Registered {
                 request,
-                holds,
                 registered,
             } => Some((
                 match registered {
-                    Ok((metadata, ranges)) => {
-                        self.exposures.insert(request, holds);
+                    Ok((metadata, ranges, exposure)) => {
+                        self.exposures.insert(request, exposure);
                         Request::Registered {
                             request,
                             metadata,
@@ -914,7 +934,6 @@ impl TransferServer {
                     }
                     Err(message) => {
                         tracing::warn!(message, "registering storage for another host failed");
-                        self.contexts.release(holds);
                         Request::Registered {
                             request,
                             metadata: Vec::new(),

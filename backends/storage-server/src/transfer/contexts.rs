@@ -22,8 +22,12 @@
 //!   passes its quota for the context. Everything the Transfer Server
 //!   creates in the context lives in the session or under one of its holds:
 //!   device mappings of the server's allocations, host allocations
-//!   registered for the GPU's copy engines, NIXL registrations of device
-//!   storage, and the copy threads' streams and events.
+//!   registered for the GPU's copy engines, the RDMA registrations of device
+//!   storage this host's own READs and WRITEs with another host take, and the
+//!   copy threads' streams and events. An exposure to another host registers
+//!   its ranges apart and holds them itself, until the server ends it
+//!   ([`super::network::Exposure`]): none of them stays in the session, or
+//!   usable by another host, past the exposure.
 //! - When the last hold of a GPU ends, its session closes ([`Slot::release`]):
 //!   the registrations, then the mappings, then the context are released,
 //!   the process waits for the driver calls it deferred (`platform::reclaim`),
@@ -60,7 +64,9 @@ const IDLE_GRACE: Duration = Duration::from_secs(2);
 /// How long an idle GPU transfer session that holds cross-host NIXL or Mooncake DMABUF
 /// registrations stays warm after its last hold drops. Tearing down and re-registering hundreds of
 /// segmented KV regions takes tens of seconds in the RDMA driver, so cross-host sessions stay warm
-/// across serving phase lulls and still release when the deployment goes idle or shuts down.
+/// across serving phase lulls and still release when the deployment goes idle or shuts down. The
+/// registrations a session keeps are the local ends of this host's own copies with other hosts,
+/// which no exposure hands another host.
 const RDMA_IDLE_GRACE: Duration = Duration::from_secs(120);
 
 /// A value made once, or why it could not be made.
@@ -640,8 +646,10 @@ impl Session {
     }
 
     /// Registers `mapped` (a device allocation on this GPU) with `network` for `transport` on
-    /// first use and returns its [`LocalRegion`]. Registrations live in the session and drop
-    /// before the underlying device mapping (`Live`'s field order and [`Session::forget`]).
+    /// first use and returns its [`LocalRegion`], the local end of this host's own READs and
+    /// WRITEs with another host. Registrations live in the session and drop before the underlying
+    /// device mapping (`Live`'s field order and [`Session::forget`]); an exposure's ranges are
+    /// registered apart ([`super::network::register`]).
     pub(super) fn device_region(
         &self,
         transport: Transport,

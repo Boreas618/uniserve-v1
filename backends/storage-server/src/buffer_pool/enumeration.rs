@@ -737,7 +737,13 @@ impl Driver {
     /// Acts on an input as the buffer pool's thread does, and counts the
     /// copies its completions ask for.
     fn act(&mut self, input: &Input) -> Result<(), String> {
-        apply(&mut self.pool, input)?;
+        self.act_with(&mut Vec::new(), input)
+    }
+
+    /// [`Self::act`], with the revocations the pool asked and no input answered yet in
+    /// `revoking`.
+    fn act_with(&mut self, revoking: &mut Vec<super::Revoke>, input: &Input) -> Result<(), String> {
+        apply(&mut self.pool, revoking, input)?;
         self.names.update(&self.pool.open_sessions());
         while let Some((_, _, completion)) = self.pool.next_completion() {
             self.copies += copies_asked(&completion);
@@ -1020,9 +1026,20 @@ impl Driver {
             },
             Step::GiveBack(o) => return self.acted(Input::GiveBack(queue.0, owner(o))),
             Step::Borrow(o) => return self.acted(Input::Borrow(PEER, queue.0, owner(o))),
-            Step::ReleaseBorrows(lend) => {
-                let lend = lend.map(|o| (queue.0, owner(o)));
-                return self.acted(Input::ReleaseBorrows(PEER, lend));
+            Step::ReleaseBorrows(Some(o)) => {
+                return self.acted(Input::ReleaseBorrows(PEER, (queue.0, owner(o))));
+            }
+            // The peer's connection closes: the pool holds each borrow for its revocation,
+            // which nothing here reads past, so each is answered at once, in the one step.
+            Step::ReleaseBorrows(None) => {
+                let mut revoking = Vec::new();
+                let gone = Input::BorrowerGone(PEER);
+                self.act_with(&mut revoking, &gone)?;
+                let lends: Vec<_> = revoking.iter().map(|revoke| revoke.lend()).collect();
+                for lend in lends {
+                    self.act_with(&mut revoking, &Input::Revoked(PEER, lend))?;
+                }
+                return Ok(gone);
             }
             Step::Finish(copy, ok, mask) => Request::Finish {
                 copy: self.in_flight(false)[copy].1,

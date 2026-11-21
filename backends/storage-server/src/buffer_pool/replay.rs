@@ -14,28 +14,31 @@ use std::io::Write;
 use std::path::Path;
 
 use storage::protocol::{Key, Segment};
-use storage::runtime::{Completion, GroupId, OwnerId, Request, RequestId, Medium};
+use storage::runtime::{Completion, GroupId, Medium, OwnerId, Request, RequestId};
 
 use super::trace::{
-    BORROW, CLOCK, CLOSE, COMPLETED, COMPLETION, DONE, ENDED, GIVE_BACK, GRANT, HOLD, HOLDINGS,
-    IMAGE, Input, LOST, OPEN, PUBLISH, RELEASE_BORROWS, RELEASE_HOLDS, REQUEST, ROLL_BACK, START,
-    TICK, Task, WITHDRAW,
+    BORROW, BORROWER_GONE, CLOCK, CLOSE, COMPLETED, COMPLETION, DONE, ENDED, GIVE_BACK, GRANT,
+    HOLD, HOLDINGS, IMAGE, Input, LOST, OPEN, PUBLISH, RELEASE_BORROWS, RELEASE_HOLDS, REQUEST,
+    REVOKED, ROLL_BACK, START, TICK, Task, WITHDRAW,
 };
+use super::{BufferPool, ClientId, QueueId, Revoke};
 pub(crate) use evoserve_core::buffer_pool::model::{SessionNames, joined, stated_request};
-use super::{BufferPool, ClientId, QueueId};
 
 /// Acts on an input as the buffer pool's thread does: the replay's pool and
 /// the enumeration's are driven by the same inputs the thread records. An
-/// unreadable request is responded to by the thread and changes nothing.
+/// unreadable request is responded to by the thread and changes nothing. The revocations the
+/// pool asked and that no input answered yet wait in `revoking`: an answer is made from the
+/// revocation it answers, as the server makes it.
 ///
 /// Returns the pool's response to an input that has one (an `Open`, a grant, a
 /// withdrawal): admitted, or refused and why, having changed nothing.
 ///
 /// # Errors
 ///
-/// Fails on an image that is not one.
+/// Fails on an image that is not one, and on an answer to a revocation the pool did not ask.
 pub(crate) fn apply(
     pool: &mut BufferPool,
+    revoking: &mut Vec<Revoke>,
     input: &Input,
 ) -> Result<Option<Result<(), String>>, String> {
     match input {
@@ -90,6 +93,20 @@ pub(crate) fn apply(
         }
         Input::ReleaseBorrows(peer, lend) => {
             pool.release_borrows(*peer, *lend);
+        }
+        Input::BorrowerGone(peer) => revoking.extend(pool.borrower_gone(*peer)),
+        Input::Revoked(peer, lend) => {
+            let asked = revoking
+                .iter()
+                .position(|revoke| revoke.peer() == *peer && revoke.lend() == *lend)
+                .ok_or_else(|| {
+                    format!(
+                        "an answer to a revocation of the borrow of {}.{} by {peer} the pool did \
+                         not ask",
+                        lend.0, lend.1.0
+                    )
+                })?;
+            pool.revoked(revoking.remove(asked).revoked());
         }
     }
     Ok(None)
@@ -185,6 +202,7 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
     }
 
     let mut pool = BufferPool::new((0, 0));
+    let mut revoking = Vec::new();
     let mut granted = Grants::default();
     let mut names = SessionNames::default();
     let mut started = VecDeque::new();
@@ -223,7 +241,7 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
         // The input as the pool it acts on names it: a closing session's
         // epoch is named before it closes.
         let text = stated_input(&pool, &names, input);
-        let response = apply(&mut pool, input)
+        let response = apply(&mut pool, &mut revoking, input)
             .map_err(|error| format!("{}: {error}", named(&pool, &names)))?;
         // The replay's pool responds to an `Open`, a grant and a withdrawal as the run's did.
         if let (Some(ran), Some(replayed)) = (recorded_response(input), &response)
@@ -493,14 +511,14 @@ pub(crate) fn stated_input(pool: &BufferPool, names: &SessionNames, input: &Inpu
         Input::Withdraw(_, _, response) => format!("withdraw ok={}", u8::from(response.is_ok())),
         Input::Borrow(_, client, owner) => format!("borrow o={}.{}", session(*client), owner.0),
         Input::GiveBack(client, owner) => format!("give-back o={}.{}", session(*client), owner.0),
-        // The borrows of one lend, or every borrow of the peer.
-        Input::ReleaseBorrows(_, Some((client, owner))) => {
+        // A return of a borrow, and the answer to a revocation, end one borrow; a closed
+        // connection ends none.
+        Input::ReleaseBorrows(_, (client, owner)) | Input::Revoked(_, (client, owner)) => {
             format!("release-borrows o={}.{}", session(*client), owner.0)
         }
-        Input::ReleaseBorrows(_, None) => "release-borrows".into(),
+        Input::BorrowerGone(_) => "borrower-gone".into(),
     }
 }
-
 
 impl Input {
     /// The input of a record of the kind `kind` with the body `body`.
@@ -560,18 +578,19 @@ impl Input {
                 u32::from_le_bytes(field(body)?),
                 OwnerId(u64::from_le_bytes(field(body)?)),
             ),
-            RELEASE_BORROWS => {
+            RELEASE_BORROWS | REVOKED => {
                 let peer = u64::from_le_bytes(field(body)?);
-                let lend = if body.is_empty() {
-                    None
+                let lend = (
+                    u32::from_le_bytes(field(body)?),
+                    OwnerId(u64::from_le_bytes(field(body)?)),
+                );
+                if kind == REVOKED {
+                    Self::Revoked(peer, lend)
                 } else {
-                    Some((
-                        u32::from_le_bytes(field(body)?),
-                        OwnerId(u64::from_le_bytes(field(body)?)),
-                    ))
-                };
-                Self::ReleaseBorrows(peer, lend)
+                    Self::ReleaseBorrows(peer, lend)
+                }
             }
+            BORROWER_GONE => Self::BorrowerGone(u64::from_le_bytes(field(body)?)),
             other => return Err(format!("no input is of the kind {other}")),
         };
         if body.is_empty() {

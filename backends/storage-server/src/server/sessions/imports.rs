@@ -6,15 +6,17 @@
 //!   and the pool holds the blocks the task reads. A read and a push are the same copy here.
 //! - **A lender of another host** is borrowed from its Storage Server
 //!   ([`storage::protocol::Request::Borrow`]) by a helper, which keeps the connection, and with
-//!   it the borrow, until the task ended, then returns the lend
-//!   ([`storage::protocol::Request::Return`]). A read runs on the Transfer Server of each
-//!   destination's host, which READs the lender's units; a push runs on the lender's host,
-//!   whose Transfer Server WRITEs them into this host's units, which it reaches at the address
-//!   the connection leaves this host from.
+//!   it the borrow, until the task's parts ended, then returns the lend
+//!   ([`storage::protocol::Request::Return`]). The task ends well only once the lender
+//!   acknowledged the return: a borrow whose connection failed meanwhile may have been revoked
+//!   there and its blocks given again while the import read them. A read runs on the Transfer
+//!   Server of each destination's host, which READs the lender's units; a push runs on the
+//!   lender's host, whose Transfer Server WRITEs them into this host's units, which it reaches
+//!   at the address the connection leaves this host from.
 //!
-//! Every import ends its lend once its task ended, whatever its result: a lend of this host by
-//! the pool ([`crate::buffer_pool::BufferPool::give_back`]), one of another host by the
-//! helper's return.
+//! Every import ends its lend once its task's parts ended, whatever its result: a lend of this
+//! host by the pool ([`crate::buffer_pool::BufferPool::give_back`]) once the pool took the
+//! task's end, one of another host by the helper's return before it.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -373,7 +375,7 @@ impl Sessions {
     ) -> std::result::Result<Handling, (storage::protocol::ErrorKind, String)> {
         let named = deployment.to_owned();
         self.thread.send(move |pools| {
-            pools.release_borrows(&named, id, Some((session, OwnerId(owner))));
+            pools.release_borrows(&named, id, (session, OwnerId(owner)));
             pools.give_back(&named, session, OwnerId(owner));
         });
         Ok(Handling::Response(
@@ -480,8 +482,10 @@ fn units(runs: &[NamedRun]) -> Vec<u32> {
 
 /// A helper that borrows the lend of `work.lender` at the Storage Server at `endpoint` for the
 /// import `number` of `deployment` ([`Server::borrowed`]), keeps the borrow until `release`
-/// fires or is dropped, which the task's end does once the pool took it
-/// ([`Server::end_pool_task`]), then returns the lend.
+/// fires, which the task's end does once its parts all ended ([`Server::end_pool_task`]), then
+/// returns the lend and reports whether the lender acknowledged it ([`Notice::Returned`]),
+/// which ends the task. A `release` dropped unfired (the task quarantined) keeps the borrow
+/// for as long as this process serves.
 fn borrow_at(
     notifier: Notifier,
     number: u64,
@@ -512,13 +516,24 @@ fn borrow_at(
                 lent,
             });
 
-            // The task's end drops the sender; the lend ends then.
-            let _ = release.recv();
-            if let Some(mut client) = client
-                && let Err(error) = client.give_back(deployment, session, owner)
-            {
-                tracing::warn!(endpoint, %error, "returning a handoff's lend failed");
+            // The task's end, once its parts all ended, sends the word; the lend ends then. A
+            // task quarantined, or gone, drops the sender, and a borrow it held for good is
+            // returned by this process's end alone. The lender's acknowledgment of the return
+            // shows that the borrow stood all along, so what the import read was lent.
+            if release.recv().is_err() {
+                return;
             }
+            let returned = match client {
+                Some(mut client) => match client.give_back(deployment, session, owner) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::warn!(endpoint, %error, "returning a handoff's lend failed");
+                        false
+                    }
+                },
+                None => false,
+            };
+            notifier.send(Notice::Returned { number, returned });
         })?;
     Ok(())
 }

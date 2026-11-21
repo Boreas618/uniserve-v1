@@ -99,6 +99,12 @@ pub(super) const CLOCK: u8 = 24;
 pub(super) const HOLDINGS: u8 = 25;
 #[cfg(feature = "verification")]
 pub(super) const LOST: u8 = 26;
+/// The kind of the records of a peer's connection that closed, whose borrows the pool holds
+/// for their revocation from then on, and of the answer to one of those revocations.
+#[cfg(feature = "verification")]
+pub(super) const BORROWER_GONE: u8 = 27;
+#[cfg(feature = "verification")]
+pub(super) const REVOKED: u8 = 28;
 
 /// An input the buffer pool's thread acts on, as a trace records it.
 #[cfg_attr(
@@ -145,8 +151,12 @@ pub(crate) enum Input {
     Borrow(u64, ClientId, OwnerId),
     /// The lend of a session's owner ends.
     GiveBack(ClientId, OwnerId),
-    /// The borrows of a connection end: of one lend, or every one.
-    ReleaseBorrows(u64, Option<(ClientId, OwnerId)>),
+    /// A connection returned its borrow of a session's owner's lend.
+    ReleaseBorrows(u64, (ClientId, OwnerId)),
+    /// A connection that held borrows closed: the pool asks for their revocations.
+    BorrowerGone(u64),
+    /// The revocation of a connection's borrow of a session's owner's lend is answered.
+    Revoked(u64, (ClientId, OwnerId)),
 }
 
 #[cfg(feature = "verification")]
@@ -250,13 +260,21 @@ mod recording {
                     body.extend_from_slice(&owner.0.to_le_bytes());
                     GIVE_BACK
                 }
-                Self::ReleaseBorrows(peer, lend) => {
+                Self::ReleaseBorrows(peer, (client, owner)) => {
                     body.extend_from_slice(&peer.to_le_bytes());
-                    if let Some((client, owner)) = lend {
-                        body.extend_from_slice(&client.to_le_bytes());
-                        body.extend_from_slice(&owner.0.to_le_bytes());
-                    }
+                    body.extend_from_slice(&client.to_le_bytes());
+                    body.extend_from_slice(&owner.0.to_le_bytes());
                     RELEASE_BORROWS
+                }
+                Self::BorrowerGone(peer) => {
+                    body.extend_from_slice(&peer.to_le_bytes());
+                    BORROWER_GONE
+                }
+                Self::Revoked(peer, (client, owner)) => {
+                    body.extend_from_slice(&peer.to_le_bytes());
+                    body.extend_from_slice(&client.to_le_bytes());
+                    body.extend_from_slice(&owner.0.to_le_bytes());
+                    REVOKED
                 }
             };
             Ok((kind, body))
@@ -512,7 +530,9 @@ mod recording {
                 Input::Withdraw("units".into(), segment, Err("a unit is in a region".into())),
                 Input::Borrow(20, 2, OwnerId(21)),
                 Input::GiveBack(2, OwnerId(21)),
-                Input::ReleaseBorrows(20, Some((2, OwnerId(21)))),
+                Input::ReleaseBorrows(20, (2, OwnerId(21))),
+                Input::BorrowerGone(20),
+                Input::Revoked(20, (2, OwnerId(21))),
             ];
             let mut kinds = std::collections::BTreeMap::new();
             for input in inputs {

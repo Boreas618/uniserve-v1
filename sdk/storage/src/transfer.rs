@@ -16,8 +16,9 @@ use crate::records::{
 pub enum Region {
     /// The storage of the retained tensor `key`, which a scope of the
     /// caller's deployment holds. Offsets count from the tensor's first
-    /// byte, and a copy may reach every byte of the storage from there (the
-    /// other tensors packed in it included). Only an exclusive tensor is
+    /// byte, and a copy reaches the tensor's own bytes alone (its elements'
+    /// extent): a span or an exposure that reaches past them, into the other
+    /// tensors packed in its storage, is refused. Only an exclusive tensor is
     /// written: a read-only tensor is immutable. A key with copies at
     /// several locations names the copy at `at`; `None` names the key's
     /// only copy.
@@ -53,9 +54,12 @@ pub enum Region {
     /// they do in `region`. A span's source lies on another host, and this host
     /// posts a READ, or its destination does, of a span whose source is this
     /// host's, and this host posts a WRITE; never both. That host's server
-    /// checks the region and its Transfer Server registers it with the
-    /// transport once the task runs, so a region of another deployment, or a
-    /// span past its end, fails the task instead of refusing it.
+    /// checks each range the task copies against its region (a range it
+    /// writes against a read-only tensor too) once the task runs, and its
+    /// Transfer Server registers exactly those ranges with the transport, for
+    /// reads alone unless the task writes them, so a region of another
+    /// deployment, a span past its end or a write of a read-only tensor fails
+    /// the task instead of refusing it.
     Remote {
         endpoint: String,
         region: Box<Region>,
@@ -313,6 +317,25 @@ pub struct Registration {
     /// GPU imports it copies the range over the NVLink fabric rather than
     /// READ it.
     pub fabric: Option<FabricExport>,
+}
+
+/// A byte range of a region another host's Transfer Server copies, as its exposure names it
+/// ([`Request::Expose`]): `bytes` from byte `offset` of `region`, a retained tensor or a host
+/// region's part of this host, its offsets counted as a span's are.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Extent {
+    pub region: Region,
+    pub offset: u64,
+    pub bytes: u64,
+}
+
+/// A byte range the server has its Transfer Server register for one exposure
+/// ([`Event::Register`]): `bytes` from byte `offset` of `allocation`, an allocation given before.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Exposed {
+    pub allocation: Allocation,
+    pub offset: u64,
+    pub bytes: u64,
 }
 
 /// A device allocation's fabric handle, as an exposure names it: the

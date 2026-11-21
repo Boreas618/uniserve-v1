@@ -67,7 +67,7 @@ TypeInv ==
          /\ t.o \in Owners \cup {NONE} /\ t.to \in Groups \cup {NONE}
          /\ t.p \in Positions \cup {NONE}
          /\ t.places \subseteq Positions \X Units
-         /\ t.kind \in {"import", "lend", "borrow", "replicate"} <=> t.k = NONE
+         /\ t.kind \in {"import", "lend", "borrow", "replicate", "lost"} <=> t.k = NONE
          /\ t.kind = "prefetch" => t.to \in Groups
     /\ \A r \in requests :
          /\ r.e \in Epochs /\ r.after \in Stamps /\ r.ps \subseteq Positions
@@ -220,16 +220,17 @@ CopiesOk ==
         \* An owner a copy writes for is not lent.
         /\ (c.o \in Owners /\ Live(c.o)) => ogroup[c.o] = c.g /\ ~Lending(c.o)
 
-(* The blocks an import or a borrow reads: those of a lend.                *)
+(* The blocks an import or a borrow reads, or a lost import may still     *)
+(* read: those of a lend.                                                  *)
 \* @type: ($task) => Set(Str);
-Reads(t) == IF t.kind \in {"import", "borrow"} THEN t.units \ t.writes ELSE {}
+Reads(t) == IF t.kind \in {"import", "borrow", "lost"} THEN t.units \ t.writes ELSE {}
 
 TasksOk ==
     \A t \in tasks :
         /\ t.held
         \* A crossing's task, CrossingsOk.
-        /\ t.kind \in {"import", "lend", "borrow", "prefetch", "put", "replicate"}
-        /\ t.kind \in {"import", "lend", "borrow"} =>
+        /\ t.kind \in {"import", "lend", "borrow", "prefetch", "put", "replicate", "lost"}
+        /\ t.kind \in {"import", "lend", "borrow", "lost"} =>
              /\ t.h = NONE /\ t.p = NONE /\ t.to = NONE
              /\ t.o \in Owners /\ ostate[t.o] # "new"
              /\ t.units \subseteq Units
@@ -262,6 +263,18 @@ TasksOk ==
              /\ \A x \in tasks : (x.kind = "import" /\ x.o = t.o) => x = t
              /\ ~Lending(t.o)
              /\ Live(t.o) => \A x \in t.places : table[t.o][x[1]] = Empty /\ ~CopyFor(t.o, x[1])
+        \* A lost import holds the new blocks it wrote, one per position, which are its
+        \* owner's and held by nothing else; its owner takes requests again.
+        /\ t.kind = "lost" =>
+             /\ t.writes = {x[2] : x \in t.places} /\ t.writes \subseteq t.units
+             /\ \A x, y \in t.places : (x[1] = y[1] \/ x[2] = y[2]) => x = y
+             /\ \A u \in t.writes :
+                  /\ alloc[u] = t.o
+                  /\ \A o \in Owners, p \in Positions : table[o][p].u # u
+                  /\ \A k \in Keys : cache[k] # u
+                  /\ \A d \in deferred : u \notin d.units
+                  /\ \A c \in copies : c.read # u /\ c.write # u
+                  /\ \A x \in tasks : x # t => u \notin x.units
         \* What an import or a borrow reads is shared, or a block of a lent owner
         \* or of one that is gone.
         /\ \A u \in Reads(t) :
