@@ -1,11 +1,14 @@
-//! A rank's place in its deployment's parallel shape.
+//! A rank as a member of its worker group. A worker group is the GPUs that hold one complete copy
+//! of the model, one rank on each; a member is one rank's place in it: its position in the
+//! group's member order, its split along the group's one parallel axis, and its rank in the
+//! group's communicator.
 
 use anyhow::{Context as _, Result, bail};
 use nn::Split;
 use nn::family::{Projection, SequenceSplit};
 use proto::config::{BlockConfig, HeadProjection, SequenceParallel, WorkerGroupConfig};
 
-use super::model::{Collective, ModelRunner, parallel_order};
+use super::model::{Collective, ModelRunner, member_order};
 
 /// The head projection a deployment states for a Ulysses split, as a model takes it.
 pub(super) fn head_projection(stated: HeadProjection) -> Projection {
@@ -68,7 +71,7 @@ impl ModelRunner {
     }
 
     /// This model runner as the deployment's rank `rank` in the text group that places it: its
-    /// group, its position in the group's parallel order (`parallel_order`) and its split along
+    /// group, its position in the group's member order (`member_order`) and its split along
     /// the group's one axis. The group's `model` block
     /// states its degrees, of which one is the group's rank count and the others one.
     ///
@@ -130,7 +133,7 @@ impl ModelRunner {
         }
         // Expert parallelism outside an expert union shards a group's routed experts over its
         // tensor-parallel ranks; a group split along its pipeline or its sequence has none.
-        if self.mapping.group_experts && block.tensor_parallel_size == 1 && ranks > 1 {
+        if self.member.group_experts && block.tensor_parallel_size == 1 && ranks > 1 {
             bail!(
                 "worker group {} splits its model over pipeline and sequence degrees ({}, {}) \
                  with `moe_config.expert_parallel`: expert parallelism shards a group's routed \
@@ -156,7 +159,7 @@ impl ModelRunner {
                 group.id
             );
         }
-        let position = parallel_order(group)
+        let position = member_order(group)
             .iter()
             .position(|held| *held == member)
             .with_context(|| {
@@ -184,24 +187,24 @@ impl ModelRunner {
         placed.rank = rank;
         placed.group = group.id.0.clone();
         placed.world_size = ranks;
-        placed.mapping.tensor_parallel = tensor.size();
-        placed.mapping.tensor_rank = tensor.rank();
-        placed.mapping.pipeline_parallel = pipeline.size();
-        placed.mapping.pipeline_rank = pipeline.rank();
-        placed.mapping.sequence = SequenceSplit {
+        placed.member.tensor_parallel = tensor.size();
+        placed.member.tensor_rank = tensor.rank();
+        placed.member.pipeline_parallel = pipeline.size();
+        placed.member.pipeline_rank = pipeline.rank();
+        placed.member.sequence = SequenceSplit {
             split: sequence,
             projection,
         };
-        placed.mapping.position = position;
+        placed.member.position = position;
         Ok(placed)
     }
 
     /// The parallel groups of a deployment whose ranks are each one group's
     /// ([`Self::ranks`]), with this rank's place among them: every worker group of more than one
     /// rank, its ranks as members of the host group, whose members are the deployment's ranks,
-    /// in the group's parallel order (`parallel_order`), so a rank's place in its communicator is
-    /// its position. `None` for a member of an expert union, whose tensor group is the parallel
-    /// shape's over the whole host group.
+    /// in the group's member order (`member_order`), so a rank's place in its communicator is
+    /// its position. `None` for a member of an expert union, whose tensor group spans the whole
+    /// host group.
     ///
     /// # Errors
     ///
@@ -216,7 +219,7 @@ impl ModelRunner {
             .iter()
             .zip(groups)
             .map(|(first, group)| {
-                parallel_order(group)
+                member_order(group)
                     .into_iter()
                     .map(|member| first + member)
                     .collect()
@@ -229,7 +232,7 @@ impl ModelRunner {
             })?;
         Ok(Some(Collective {
             groups: members,
-            member: Some((group, placed.mapping.position as usize)),
+            member: Some((group, placed.member.position as usize)),
         }))
     }
 }

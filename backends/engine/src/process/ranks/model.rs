@@ -1,4 +1,5 @@
-//! Core per-rank model runner configuration, parallel mapping, and graph bucket resolution.
+//! Core per-rank model runner configuration, worker-group membership, and graph bucket
+//! resolution.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
@@ -13,7 +14,7 @@ use proto::config::{EngineArgs, WorkerGroupConfig, WorkerGroupRole};
 
 use crate::parallel::HostGroup;
 use crate::runner::buckets::Buckets;
-use crate::runner::step::experts::{JoinHook, Member};
+use crate::runner::step::experts::{self, JoinHook};
 
 /// One rank's model runner: it loads the rank's model on its device, divides what the device's
 /// quota leaves among the rank's storages and builds the rank's runner. The ranks of a process
@@ -42,8 +43,8 @@ pub(crate) struct ModelRunner {
     pub(super) group: String,
     /// Ranks in this rank's worker group on every host.
     pub(super) world_size: usize,
-    /// This rank's part of the epoch's parallel shape, resolved with the model runner.
-    pub(super) mapping: Mapping,
+    /// This rank's place as a member of its worker group, resolved with the model runner.
+    pub(super) member: Member,
     /// The members of the expert union of this node's ranks, on a deployment whose experts are
     /// split; `None` outside a union.
     pub(super) union: Option<u32>,
@@ -223,7 +224,7 @@ impl ModelRunner {
 
     /// The stages of this rank's pipeline, one for a rank of no pipeline.
     pub(crate) fn pipeline_stages(&self) -> u32 {
-        self.mapping.pipeline_parallel
+        self.member.pipeline_parallel
     }
 
     /// The worker group this rank serves in.
@@ -262,13 +263,13 @@ impl ModelRunner {
         model: &crate::package::PackageModel,
         group: Arc<HostGroup>,
         join: JoinHook,
-    ) -> Result<Option<Member>> {
+    ) -> Result<Option<experts::Member>> {
         if self.union.is_none() {
             return Ok(None);
         }
         let shape = self.transport_shape((device, multiprocessors), model)?;
         let beside = self.engine_config().moe.beside_rows.get();
-        Ok(Some(Member::new(group, shape, join, beside)?))
+        Ok(Some(experts::Member::new(group, shape, join, beside)?))
     }
 
     /// The shape of the transport a member of an expert union creates on `device`, whose
@@ -286,8 +287,8 @@ impl ModelRunner {
             .experts()
             .context("an expert union exchanges routed experts, and this model has none")?;
         let shape = ops::moe::exchange::TransportShape {
-            ranks: self.mapping.expert_parallel + self.mapping.attention_ranks,
-            rank: self.mapping.union_rank,
+            ranks: self.member.expert_parallel + self.member.attention_ranks,
+            rank: self.member.union_rank,
             experts: experts.experts,
             hidden: model.hidden(),
             max_tokens: u32::try_from(self.exchange_capacity())
@@ -296,7 +297,7 @@ impl ModelRunner {
             dtype: model.dtype(),
             device: device.0,
             multiprocessors,
-            attention_ranks: self.mapping.attention_ranks,
+            attention_ranks: self.member.attention_ranks,
         };
         Ok(shape)
     }
@@ -320,7 +321,7 @@ impl ModelRunner {
     /// The expert union this rank is a member of: its members and this rank's place among them;
     /// `None` outside a union.
     pub(crate) fn union(&self) -> Option<(u32, u32)> {
-        self.union.map(|members| (members, self.mapping.union_rank))
+        self.union.map(|members| (members, self.member.union_rank))
     }
 
     /// This rank's ordinal among the deployment's ranks.
@@ -393,11 +394,11 @@ impl ModelRunner {
             .with_context(|| format!("the configuration places no worker group {}", self.group))
     }
 
-    /// The rank's position in its worker group's parallel order, which names its part of the
-    /// units of the session's regions at the Storage Server: the ranks of one position, in every
-    /// group and replica, hold the same share of every unit.
+    /// The rank's position in its worker group's member order (`member_order`), which names its
+    /// part of the units of the session's regions at the Storage Server: the members of one
+    /// position, in every group and replica, hold the same share of every unit.
     pub(crate) fn part(&self) -> u32 {
-        self.mapping.position
+        self.member.position
     }
 
     /// The ranks of this rank's worker group on every host.
@@ -453,7 +454,7 @@ impl ModelRunner {
         // mesh. A model package serves the checkpoint as its export declares it stored, and no
         // other precision policy.
         let architecture = crate::package::architecture(opened.root())?;
-        let split = self.mapping.text_split(drafts)?;
+        let split = self.member.text_split(drafts)?;
         // The deployment's module and the built-in packages' module of the configuration's
         // generation, which the model's registries layer one over the other.
         let (builtins, package) = (
@@ -502,7 +503,7 @@ impl ModelRunner {
     ///
     /// A split whose rank lies outside its degree.
     pub(crate) fn text_split(&self) -> Result<TextSplit> {
-        self.mapping
+        self.member
             .text_split(self.engine_config().speculative.num_draft_tokens)
     }
 }
@@ -528,24 +529,25 @@ impl ModelRunner {
     }
 }
 
-/// The deployment's ranks the main process of `launch` holds, in rank order, each as its number in
-/// the deployment, the index of its worker group there, its position in the group and the device
-/// that places it: every rank of every worker group the deployment places on the process's host
-/// (`EngineArgs::host`). A rank's number is its place among the ranks of the deployment's groups
-/// in their order (`WorkerGroupConfig::first_ranks`), whatever order the hosts hold them in, so
-/// the ranks of one host need not be consecutive; it is what the rank meets the deployment's host
-/// group under and what its storage scope names. The one rule of a text and a media deployment,
-/// and of the scopes the process claims at its host's Storage Server.
+/// The members of the deployment's worker groups the main process of `launch` holds, in rank
+/// order, each as its rank number in the deployment, the index of its worker group there, its
+/// position in the group's rank list and the device that places it: every member of every worker
+/// group the deployment places on the process's host (`EngineArgs::host`). A rank's number is its
+/// place among the ranks of the deployment's groups in their order
+/// (`WorkerGroupConfig::first_ranks`), whatever order the hosts hold them in, so the ranks of one
+/// host need not be consecutive; it is what the rank meets the deployment's host group under and
+/// what its storage scope names. The one rule of a text and a media deployment, and of the scopes
+/// the process claims at its host's Storage Server.
 ///
 /// # Errors
 ///
 /// A rank on this host placed on a device that is not a CUDA device the process serves
 /// (`EngineArgs::devices`), or a rank past what the protocol numbers.
-pub(crate) fn placed_ranks(launch: &EngineArgs) -> Result<Vec<(u32, usize, usize, DeviceId)>> {
+pub(crate) fn members(launch: &EngineArgs) -> Result<Vec<(u32, usize, usize, DeviceId)>> {
     let groups = &launch.engine_config.parallel.worker_groups;
     let firsts = WorkerGroupConfig::first_ranks(groups);
 
-    let mut placed = Vec::new();
+    let mut members = Vec::new();
     for (index, (first, group)) in firsts.iter().zip(groups).enumerate() {
         for (position, rank) in group.ranks.iter().enumerate() {
             if rank.host != launch.host {
@@ -567,30 +569,30 @@ pub(crate) fn placed_ranks(launch: &EngineArgs) -> Result<Vec<(u32, usize, usize
                     launch.devices
                 );
             };
-            placed.push((number, index, position, DeviceId(device)));
+            members.push((number, index, position, DeviceId(device)));
         }
     }
-    placed.sort_unstable_by_key(|(number, ..)| *number);
-    Ok(placed)
+    members.sort_unstable_by_key(|(number, ..)| *number);
+    Ok(members)
 }
 
-/// The ranks of `group` in its parallel order, as indices into its rank list: the order its
+/// The members of `group` in its member order, as indices into its rank list: the order its
 /// `model` block lists them in, which assigns each its position along the group's axis and its
 /// part of every unit (`docs/configuration.md`, the block table), or the group's own order for a
 /// group that places no `model` block.
-pub(crate) fn parallel_order(group: &WorkerGroupConfig) -> Vec<usize> {
+pub(crate) fn member_order(group: &WorkerGroupConfig) -> Vec<usize> {
     match group.blocks.get(proto::config::DEFAULT_BLOCK) {
         Some(block) if !block.ranks.is_empty() => block.ranks.clone(),
         _ => (0..group.ranks.len()).collect(),
     }
 }
 
-/// The split a runner's graphs state for this rank, member `rank` of a parallel group of `ranks`
-/// (`crate::runner::graphs::Graphs::set_group`): a group of one rank is no partition
-/// (`nn::collective::Split::WHOLE`) and forms no communicator (`process::ranks::group_over`), so
-/// its forwards state none, `(0, 0)`; a context that launches refuses a split without a
-/// communicator.
-pub(crate) fn split(rank: usize, ranks: usize) -> (u64, u64) {
+/// The member a runner's graphs state for member `rank` of a worker group of `ranks` members, as
+/// `(rank, ranks)` (`crate::runner::graphs::Graphs::set_group`). A group of one member is no
+/// partition (`nn::collective::Split::WHOLE`) and forms no communicator
+/// (`process::ranks::group_over`), so its forwards state none, `(0, 0)`; a context that launches
+/// refuses a split without a communicator.
+pub(crate) fn member(rank: usize, ranks: usize) -> (u64, u64) {
     if ranks > 1 {
         (rank as u64, ranks as u64)
     } else {
@@ -618,19 +620,21 @@ impl ModelRunner {
             .find(|group| group.id.0 == self.group)
     }
 
-    /// This rank's position in its worker group.
-    pub(crate) fn position(&self) -> Result<usize> {
+    /// This rank's index as a member of its worker group: its position in the group's rank list.
+    pub(crate) fn member_index(&self) -> Result<usize> {
         let groups = &self.engine_config().parallel.worker_groups;
         WorkerGroupConfig::member_rank(groups, self.rank as usize)
-            .map(|(_, position)| position)
+            .map(|(_, index)| index)
             .with_context(|| format!("the deployment's worker groups place no rank {}", self.rank))
     }
 }
 
-/// How this rank takes part in the deployment's parallel shape, as the build config
-/// fixes it and the daemon's launch places it.
+/// This rank as a member of its worker group, the GPUs that hold one complete copy of the model,
+/// one rank on each: its place along the group's tensor, pipeline and sequence degrees, its share
+/// of the routed experts and its place in the node's expert union, as the build config fixes it
+/// and the daemon's launch places it.
 #[derive(Clone)]
-pub(crate) struct Mapping {
+pub(crate) struct Member {
     pub(super) tensor_parallel: u32,
     pub(super) tensor_rank: u32,
     /// The stages of a text group's pipeline, and this rank's stage.
@@ -638,7 +642,7 @@ pub(crate) struct Mapping {
     pub(super) pipeline_rank: u32,
     /// A text group's Ulysses sequence split and this rank's member of it.
     pub(super) sequence: SequenceSplit,
-    /// This rank's position in its worker group's parallel order (`parallel_order`): its place
+    /// This rank's position in its worker group's member order (`member_order`): its place
     /// along the group's one axis and its part of every unit of the session's regions.
     pub(super) position: u32,
     /// The ranks of the expert union that share the routed experts, and which share this rank
@@ -656,8 +660,9 @@ pub(crate) struct Mapping {
     pub(super) group_experts: bool,
 }
 
-impl Mapping {
-    /// This rank's part of the epoch's parallel shape.
+impl Member {
+    /// This rank as a member of its worker group as the build config fixes it, before
+    /// `ModelRunner::ranks` places it in its worker group or the node's expert union.
     ///
     /// Tensor parallelism splits every layer of the group's ranks. Expert parallelism splits the
     /// routed experts of the deployment's schedulers when they form an expert union, and

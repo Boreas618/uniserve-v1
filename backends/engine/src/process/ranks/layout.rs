@@ -7,7 +7,7 @@ use proto::config::{EngineArgs, WorkerGroupConfig};
 use storage::runtime::{Class, Group, GroupId, Medium, Open, Region, VERSIONS};
 
 use super::load::{Loaded, LoadedRank};
-use super::model::parallel_order;
+use super::model::member_order;
 use super::text::{encodes, feature_tensors};
 use crate::memory::buffers::UNIT_BYTES;
 use crate::memory::encoders;
@@ -369,11 +369,11 @@ pub fn text_layout(
                 memory: String::new(),
             });
             // The host parts the group's ranks copy each class's host copies with: a KV page's
-            // share of the rank at position `i` of the group's parallel order lies in part `i` on
-            // that rank's host; an encoder output, which every rank holds whole, in part 0 on each
-            // host of the group's ranks.
+            // share of the member at position `i` of the group's member order lies in part `i` on
+            // that member's host; an encoder output, which every rank holds whole, in part 0 on
+            // each host of the group's ranks.
             let ranks: Vec<(String, u32)> = (0..)
-                .zip(parallel_order(group))
+                .zip(member_order(group))
                 .map(|(part, member)| (group.ranks[member].host.clone(), part))
                 .collect();
             let mut parts: Vec<Vec<(String, u32)>> = host_regions

@@ -12,9 +12,7 @@ use platform::{DeviceId, Stream};
 use proto::config::EngineArgs;
 
 use super::memory::{Peaks, fewest_units, replaces};
-use super::model::{
-    Collective, Mapping, ModelRunner, graph_buckets_with_modules, placed_ranks,
-};
+use super::model::{Collective, Member, ModelRunner, graph_buckets_with_modules, members};
 use super::text::{Keys, encoder_class, keys, profile};
 use crate::batch::Batch;
 use crate::memory::buffers::{BufferMemory, UNIT_BYTES};
@@ -85,7 +83,7 @@ impl ModelRunner {
         modules: Option<(&registry::Module, Option<&registry::Module>)>,
     ) -> Result<Self> {
         let build = &launch.engine_config;
-        let mapping = Mapping::of(launch, build)?;
+        let member = Member::of(launch, build)?;
         if launch.devices.is_empty() {
             bail!(
                 "rank {} of group {} was started with no device to serve",
@@ -119,23 +117,23 @@ impl ModelRunner {
             rank: launch.rank,
             group: launch.group.clone(),
             world_size: launch.world_size as usize,
-            mapping,
+            member,
             union: None,
         })
     }
 
     /// One model runner per rank this process serves (one main process drives every device of its
     /// node, one worker each), in rank order, each numbered and placed as the deployment places it
-    /// on this process's host ([`placed_ranks`]).
+    /// on this process's host: the members of its worker groups there ([`members`]).
     pub(crate) fn ranks(&self) -> Result<Vec<Self>> {
         let attention = self.attention_ranks()?;
         // Dedicated expert ranks hold the experts between them, whatever the schedulers number.
         let expert_ranks = match attention {
-            0 => self.mapping.expert_parallel,
+            0 => self.member.expert_parallel,
             _ => self.devices.len() as u32 - attention,
         };
         let union_ranks = expert_ranks + attention;
-        let tensor = self.mapping.tensor_parallel;
+        let tensor = self.member.tensor_parallel;
         if tensor > 1 && union_ranks > 1 {
             bail!(
                 "a deployment of {tensor} tensor ranks and {union_ranks} expert ranks in one \
@@ -144,11 +142,12 @@ impl ModelRunner {
             );
         }
         self.check_text_groups(union_ranks)?;
-        // This process's ranks, each on the device that places it ([`placed_ranks`]).
-        let placed = placed_ranks(&self.launch)?;
-        let count = placed.len();
+        // This process's members of the deployment's worker groups, each on the device that
+        // places it ([`members`]).
+        let members = members(&self.launch)?;
+        let count = members.len();
         if union_ranks == 1 {
-            return placed
+            return members
                 .into_iter()
                 .map(|(rank, _, _, device)| {
                     let mut rank_runner = self.placed(rank)?;
@@ -164,7 +163,7 @@ impl ModelRunner {
             );
         }
         let groups = &self.engine_config().parallel.worker_groups;
-        placed
+        members
             .into_iter()
             .enumerate()
             .map(|(index, (rank, group, _, device))| {
@@ -173,10 +172,10 @@ impl ModelRunner {
                 rank_runner.rank = rank;
                 rank_runner.world_size = 1;
                 rank_runner.group.clone_from(&groups[group].id.0);
-                rank_runner.mapping.union_rank = index as u32;
-                rank_runner.mapping.attention_ranks = attention;
-                rank_runner.mapping.expert_parallel = expert_ranks;
-                rank_runner.mapping.expert_rank = (index as u32).saturating_sub(attention);
+                rank_runner.member.union_rank = index as u32;
+                rank_runner.member.attention_ranks = attention;
+                rank_runner.member.expert_parallel = expert_ranks;
+                rank_runner.member.expert_rank = (index as u32).saturating_sub(attention);
                 rank_runner.union = Some(union_ranks);
                 Ok(rank_runner)
             })

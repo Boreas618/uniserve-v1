@@ -875,7 +875,7 @@ pub(crate) fn spawn(
 /// the number the response gave the host region: what a copy's response names the parts it writes by
 /// (`storage::runtime::Completion::Copy::parts`), `None` where they do not include it. A rank
 /// copies a region whose units it holds a share of with the part of its position in its group's
-/// parallel order, and a region of blocks one rank holds whole with part 0, each on its own host.
+/// member order, and a region of blocks one rank holds whole with part 0, each on its own host.
 /// A class whose group states no host part is not named.
 ///
 /// # Errors

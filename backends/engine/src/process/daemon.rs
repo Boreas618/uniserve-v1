@@ -121,10 +121,11 @@ pub(crate) fn claim(
         bail!("the daemon admitted this engine but listed no node of the deployment");
     }
 
-    // The scopes are this process's ranks, each of the worker group that places it under its
-    // number in the deployment, as each rank connects to the Storage Server.
+    // The scopes are this process's ranks, the members of the deployment's worker groups it holds,
+    // each of its worker group under its number in the deployment, as each rank connects to the
+    // Storage Server.
     let groups = &launch.engine_config.parallel.worker_groups;
-    let ranks = crate::process::ranks::placed_ranks(launch)?
+    let ranks = crate::process::ranks::members(launch)?
         .into_iter()
         .map(|(rank, group, ..)| (groups[group].id.0.clone(), rank));
     process.deliver(&proto::process::Upstream {
