@@ -251,6 +251,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bands"
+version = "2.0.0"
+dependencies = [
+ "uniserve",
+ "uniserve-testing",
+]
+
+[[package]]
 name = "base64"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4938,6 +4946,7 @@ version = "2.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
+ "bands",
  "crossbeam-channel",
  "engine",
  "media",

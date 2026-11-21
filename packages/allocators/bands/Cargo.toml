@@ -1,0 +1,17 @@
+[package]
+name = "bands"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "An allocator with SGLang's unified memory layout: a model's appended keys and values fill each arena from its end, its other pages from its start, and a shortage moves just enough pages of the other band."
+
+[dependencies]
+uniserve.workspace = true
+
+[dev-dependencies]
+# The base the unit tests serve the allocator's calls from: the arenas and the pages held.
+uniserve-testing.workspace = true
+
+[lints]
+workspace = true

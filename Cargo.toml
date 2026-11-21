@@ -44,6 +44,7 @@ members = [
 
     # Layer 3: WebAssembly packages
     "packages/layers",
+    "packages/allocators/bands",
     "packages/allocators/slab",
     "packages/chat",
     "packages/builtins",
@@ -134,6 +135,7 @@ compile = { path = "backends/compile" }
 
 # ---- Layer 3: WebAssembly packages ----
 layers = { path = "packages/layers" }
+bands = { path = "packages/allocators/bands" }
 slab = { path = "packages/allocators/slab" }
 chat = { path = "packages/chat" }
 builtin-kernels = { path = "packages/kernels/builtin-kernels" }

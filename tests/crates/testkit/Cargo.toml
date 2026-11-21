@@ -71,8 +71,9 @@ wasmtime = { workspace = true, optional = true }
 [dev-dependencies]
 # The step values a scheduler of the harness reads at every step, which a case replaces.
 arc-swap.workspace = true
-# The allocator the arena suite replays, the base it serves its calls from, and the digest that
-# pins its workloads to the published traces.
+# The allocators the arena suite replays, the base it serves their calls from, and the digest
+# that pins its workloads to the published traces.
+bands.workspace = true
 sha2.workspace = true
 slab.workspace = true
 uniserve.workspace = true
