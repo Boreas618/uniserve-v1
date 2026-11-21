@@ -9,11 +9,9 @@
 //!    `[rows, drafts]` with chain parent indices `[-1, 0, 1, ...]`.
 
 use layers::nn::{Linear, Partial, RmsNorm, attention_context};
-use layers::ops::{
-    Cat, CatArgs, DEFAULT_SPAN, IndexSelect, IndexSelectArgs, KEYS,
-};
+use layers::ops::{Cat, CatArgs, DEFAULT_SPAN, IndexSelect, IndexSelectArgs, KEYS};
 use layers::prelude::*;
-use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
+use uniserve::compute::{self, Arg, Grid, Source, Value};
 use uniserve::context;
 use uniserve::model::Proposal;
 
@@ -21,39 +19,20 @@ use crate::attention::AttentionCoords;
 use crate::config::{Config, LayerType};
 use crate::model::{DecoderLayer, Qwen36};
 
-const MTP_STEP_FILES: &[File] = &[uniserve::kernel_file!("mtp_step.py", "mtp_step.py")];
-
-const PREPARE_ENTRIES: Source = Source::Triton {
-    files: MTP_STEP_FILES,
-    module: "mtp_step",
-    kernel: "mtp_prepare_entries",
+const MTP_STEP_CUDA: Source = Source::Cuda {
+    files: &[
+        uniserve::kernel_file!("build.py", "mtp_step_build.py"),
+        uniserve::kernel_file!("mtp_step.cu", "mtp_step.cu"),
+    ],
+    module: "build",
 };
 
-const PREPARE_CHAIN: Source = Source::Triton {
-    files: MTP_STEP_FILES,
-    module: "mtp_step",
-    kernel: "mtp_prepare_chain",
-};
-
-const PACK_PROPOSAL: Source = Source::Triton {
-    files: MTP_STEP_FILES,
-    module: "mtp_step",
-    kernel: "mtp_pack_proposal",
-};
-
-const U32_PTR: Value = Value::Type {
-    name: "*u32",
-    aligned: false,
-};
-
-const I32_PTR: Value = Value::Type {
-    name: "*i32",
-    aligned: false,
-};
-
-const I64_ARG: Value = Value::Type {
-    name: "i64",
-    aligned: false,
+const DUAL_NORM_CAT: Source = Source::Cuda {
+    files: &[
+        uniserve::kernel_file!("build.py", "dual_norm_cat_build.py"),
+        uniserve::kernel_file!("dual_norm_cat.cu", "dual_norm_cat.cu"),
+    ],
+    module: "build",
 };
 
 /// The multi-token-prediction drafter of a Qwen3.6 checkpoint (`mtp.*`).
@@ -139,36 +118,100 @@ impl Mtp {
         target: &Qwen36,
         ids: &Tensor,
         hidden: &Tensor,
-        positions: &Tensor,
+        rope: (&Tensor, &Tensor),
         context: &mut Context,
         coords: AttentionCoords<'_>,
     ) -> Result<Tensor> {
-        let embedded = target.embed_input_ids(ids)?;
-        let embedded = self.pre_fc_norm_embedding.forward(&embedded)?;
-        let hidden = self.pre_fc_norm_hidden.forward(hidden)?;
-        let mut joined = Tensor::temporary(
-            &[embedded.len(), embedded.width() + hidden.width()],
-            embedded.dtype(),
-        );
-        call::<Cat>(CatArgs {
-            left: &embedded,
-            right: &hidden,
-            out: &mut joined,
-        })?;
-        drop((embedded, hidden));
+        let tokens = ids.len();
+        let norm_matches = self.pre_fc_norm_embedding.eps() == self.pre_fc_norm_hidden.eps()
+            && self.pre_fc_norm_embedding.is_centred() == self.pre_fc_norm_hidden.is_centred();
+
+        let joined = if let Some(table) = target.embed_table()
+            && table.dtype() == DType::Bf16
+            && hidden.dtype() == DType::Bf16
+            && table.width() == hidden.width()
+            && ids.dtype() == DType::U32
+            && norm_matches
+        {
+            let width = table.width();
+            let mut joined = Tensor::temporary(&[tokens, 2 * width], DType::Bf16);
+            if tokens > 0 {
+                let program = compute::module(
+                    DUAL_NORM_CAT,
+                    &[("KERNEL", Value::Text("uniserve_embed_dual_rms_norm_cat_bf16"))],
+                )?;
+                compute::launch(
+                    &program,
+                    Grid::new([tokens, 2, 1]),
+                    &mut [
+                        Arg::Read(ids),
+                        Arg::Read(table),
+                        Arg::Read(self.pre_fc_norm_embedding.weight()),
+                        Arg::Read(hidden),
+                        Arg::Read(self.pre_fc_norm_hidden.weight()),
+                        Arg::Write(&mut joined),
+                        Arg::from(table.len()),
+                        Arg::from(width),
+                        Arg::from(self.pre_fc_norm_embedding.eps()),
+                        Arg::from(usize::from(self.pre_fc_norm_embedding.is_centred())),
+                    ],
+                )?;
+            }
+            joined
+        } else {
+            let embedded = target.embed_input_ids(ids)?;
+            let width = embedded.width();
+            let mut joined = Tensor::temporary(&[tokens, width + hidden.width()], embedded.dtype());
+            if embedded.dtype() == DType::Bf16
+                && hidden.dtype() == DType::Bf16
+                && width == hidden.width()
+                && norm_matches
+            {
+                if tokens > 0 {
+                    let program = compute::module(
+                        DUAL_NORM_CAT,
+                        &[("KERNEL", Value::Text("uniserve_dual_rms_norm_cat_bf16"))],
+                    )?;
+                    compute::launch(
+                        &program,
+                        Grid::new([tokens, 2, 1]),
+                        &mut [
+                            Arg::Read(&embedded),
+                            Arg::Read(self.pre_fc_norm_embedding.weight()),
+                            Arg::Read(hidden),
+                            Arg::Read(self.pre_fc_norm_hidden.weight()),
+                            Arg::Write(&mut joined),
+                            Arg::from(width),
+                            Arg::from(self.pre_fc_norm_embedding.eps()),
+                            Arg::from(usize::from(self.pre_fc_norm_embedding.is_centred())),
+                        ],
+                    )?;
+                }
+                drop(embedded);
+            } else {
+                let embedded = self.pre_fc_norm_embedding.forward(&embedded)?;
+                let hidden = self.pre_fc_norm_hidden.forward(hidden)?;
+                call::<Cat>(CatArgs {
+                    left: &embedded,
+                    right: &hidden,
+                    out: &mut joined,
+                })?;
+                drop((embedded, hidden));
+            }
+            joined
+        };
+
         let stream = self.fc.forward(&joined)?;
         drop(joined);
 
-        let (cos, sin) = target.rope(positions)?;
         let mut residual = None;
         let output = self.layer.forward_over(
             Partial::from(stream),
             &mut residual,
-            (&cos, &sin),
+            rope,
             context,
             coords,
         )?;
-        drop((cos, sin));
         let mut residual =
             residual.ok_or_else(|| Error::new("the drafter's layer opens its residual stream"))?;
         self.norm.add(output, &mut residual)
@@ -182,6 +225,7 @@ impl Mtp {
         target: &Qwen36,
         ids: &Tensor,
         positions: &Tensor,
+        entry_rope: (&Tensor, &Tensor),
         offsets: &Tensor,
         hidden: &Tensor,
         chosen_or_committed: &Tensor,
@@ -201,57 +245,31 @@ impl Mtp {
         };
         let max_pages = tables.shape().get(1).copied().unwrap_or(1);
         let vocab_cap = self.vocab_size.saturating_sub(1);
+        let chain_steps = self.drafts.saturating_sub(1);
 
-        // 1. Compute entry-pass next_ids, MTP KV write slots, and per-row last-standing coordinates.
+        // 1. Prepare entry-pass inputs, standing indices, and all chained-step coordinates in one
+        //    PDL CUDA launch (eliminating per-step `mtp_prepare_chain` Triton launches).
         let mut next_ids = Tensor::temporary(&[tokens], DType::U32);
         let mut entry_slots = Tensor::temporary(&[tokens], DType::U32);
         let mut last_idx = Tensor::temporary(&[rows], DType::U32);
-        let mut last_kv_pos = Tensor::temporary(&[rows], DType::U32);
-        let last_rope_shape: Vec<usize> = if pos_axes == 1 {
-            vec![rows]
-        } else {
-            vec![pos_axes, rows]
-        };
-        let mut last_rope_pos = Tensor::temporary(&last_rope_shape, DType::I32);
         let mut chain_offsets = Tensor::temporary(&[rows + 1], DType::U32);
         let mut chain_queries = Tensor::temporary(&[rows], DType::U32);
 
-        let is_verify = commit.is_some();
-        let entry_block = if is_verify {
-            (tokens / rows.max(1))
-                .max(self.drafts + 1)
-                .next_power_of_two()
-                .max(4)
+        let chain_pos_shape: Vec<usize> = if pos_axes == 1 {
+            vec![chain_steps.max(1) * rows]
         } else {
-            128
+            vec![chain_steps.max(1), pos_axes, rows]
         };
-        let prep_constants: [Constant; 23] = [
-            ("ids_ptr", U32_PTR),
-            ("positions_ptr", I32_PTR),
-            ("offsets_ptr", U32_PTR),
-            ("lengths_ptr", U32_PTR),
-            ("queries_ptr", U32_PTR),
-            ("tables_ptr", U32_PTR),
-            ("chosen_ptr", U32_PTR),
-            ("commit_ptr", U32_PTR),
-            ("next_ids_ptr", U32_PTR),
-            ("entry_slots_ptr", U32_PTR),
-            ("last_idx_ptr", U32_PTR),
-            ("last_kv_pos_ptr", U32_PTR),
-            ("last_rope_pos_ptr", I32_PTR),
-            ("chain_offsets_ptr", U32_PTR),
-            ("chain_queries_ptr", U32_PTR),
-            ("rows", I64_ARG),
-            ("tokens", I64_ARG),
-            ("max_pages", I64_ARG),
-            ("vocab_cap", I64_ARG),
-            ("PAGE", Value::from(page)),
-            ("POS_AXES", Value::from(pos_axes)),
-            ("IS_VERIFY", Value::Bool(is_verify)),
-            ("BLOCK", Value::from(entry_block)),
-        ];
-        let prep_module = compute::module(PREPARE_ENTRIES, &prep_constants)?;
+        let mut chain_pos = Tensor::temporary(&chain_pos_shape, DType::I32);
+        let mut chain_lens = Tensor::temporary(&[chain_steps.max(1), rows], DType::U32);
+        let mut chain_slots = Tensor::temporary(&[chain_steps.max(1), rows], DType::U32);
+
+        let is_verify = commit.is_some();
         let commit_arg = commit.unwrap_or(ids);
+        let prep_module = compute::module(
+            MTP_STEP_CUDA,
+            &[("KERNEL", Value::Text("uniserve_mtp_prepare"))],
+        )?;
         compute::launch(
             &prep_module,
             Grid::linear(rows.max(1)),
@@ -267,25 +285,30 @@ impl Mtp {
                 Arg::Write(&mut next_ids),
                 Arg::Write(&mut entry_slots),
                 Arg::Write(&mut last_idx),
-                Arg::Write(&mut last_kv_pos),
-                Arg::Write(&mut last_rope_pos),
                 Arg::Write(&mut chain_offsets),
                 Arg::Write(&mut chain_queries),
+                Arg::Write(&mut chain_pos),
+                Arg::Write(&mut chain_lens),
+                Arg::Write(&mut chain_slots),
                 Arg::from(rows),
                 Arg::from(tokens),
                 Arg::from(max_pages),
                 Arg::from(vocab_cap),
+                Arg::from(page),
+                Arg::from(pos_axes),
+                Arg::from(self.drafts),
+                Arg::from(usize::from(is_verify)),
             ],
         )?;
-        drop((lengths, queries));
+        drop((lengths, queries, tables));
 
-        // 2. Entry pass over all tokens of the step, overriding only the MTP KV write slots.
+        // 2. Entry pass over all tokens of the step, reusing the target model's RoPE factors.
         let unbound = Tensor::unbound();
         let entry_hidden = self.step_layer(
             target,
             &next_ids,
             hidden,
-            positions,
+            entry_rope,
             context,
             AttentionCoords {
                 lengths: &unbound,
@@ -297,7 +320,6 @@ impl Mtp {
         )?;
         drop((next_ids, entry_slots));
 
-        let d0 = target.greedy_tokens(&entry_hidden, &last_idx)?;
         let mut current_hidden =
             Tensor::temporary(&[rows, entry_hidden.width()], entry_hidden.dtype());
         call::<IndexSelect>(IndexSelectArgs {
@@ -307,116 +329,91 @@ impl Mtp {
         })?;
         drop((entry_hidden, last_idx));
 
-        // 3. Allocate `Proposal { tokens: [R, D] U32, parents: [R, D] I32 }` and pack d_0.
-        let mut prop_tokens = Tensor::temporary(&[rows, self.drafts], DType::U32);
-        let mut prop_parents = Tensor::temporary(&[rows, self.drafts], DType::I32);
-        let pack_block = 64usize;
-        let pack_constants: [Constant; 10] = [
-            ("draft_ptr", U32_PTR),
-            ("chain_queries_ptr", U32_PTR),
-            ("tokens_out_ptr", U32_PTR),
-            ("parents_out_ptr", I32_PTR),
-            ("rows", I64_ARG),
-            ("step", I64_ARG),
-            ("vocab_cap", I64_ARG),
-            ("DRAFTS", Value::from(self.drafts)),
-            ("BLOCK", Value::from(pack_block)),
-            ("num_warps", Value::Integer(1)),
-        ];
-        let pack_module = compute::module(PACK_PROPOSAL, &pack_constants)?;
-        let pack_step = |draft: &Tensor,
-                         step: usize,
-                         tokens_out: &mut Tensor,
-                         parents_out: &mut Tensor|
-         -> Result<()> {
-            compute::launch(
-                &pack_module,
-                Grid::linear(rows.div_ceil(pack_block).max(1)),
-                &mut [
-                    Arg::Read(draft),
-                    Arg::Read(&chain_queries),
-                    Arg::Write(tokens_out),
-                    Arg::Write(parents_out),
-                    Arg::from(rows),
-                    Arg::from(step),
-                    Arg::from(vocab_cap),
-                ],
-            )
-        };
-        pack_step(&d0, 0, &mut prop_tokens, &mut prop_parents)?;
+        let mut draft_cols: Vec<Tensor> = Vec::with_capacity(self.drafts);
+        draft_cols.push(target.greedy_tokens_rows(&current_hidden)?);
 
-        // 4. Chained draft steps `1..self.drafts`, one token per row (`span = 1`).
-        if self.drafts > 1 {
-            let chain_block = 64usize;
-            let chain_constants: [Constant; 14] = [
-                ("last_kv_pos_ptr", U32_PTR),
-                ("last_rope_pos_ptr", I32_PTR),
-                ("chain_queries_ptr", U32_PTR),
-                ("tables_ptr", U32_PTR),
-                ("chain_pos_ptr", I32_PTR),
-                ("chain_lens_ptr", U32_PTR),
-                ("chain_slots_ptr", U32_PTR),
-                ("rows", I64_ARG),
-                ("max_pages", I64_ARG),
-                ("step", I64_ARG),
-                ("PAGE", Value::from(page)),
-                ("POS_AXES", Value::from(pos_axes)),
-                ("BLOCK", Value::from(chain_block)),
-                ("num_warps", Value::Integer(1)),
-            ];
-            let chain_module = compute::module(PREPARE_CHAIN, &chain_constants)?;
-            let row_indices = chain_offsets.narrow(0, 0, rows)?;
-            let mut prev_draft = d0;
+        // 3. Chained draft steps `1..self.drafts`, one token per row (`span = 1`).
+        //    When `pos_axes == 1`, evaluate RoPE once across all chained steps to avoid
+        //    per-step `rotary` launches.
+        if chain_steps > 0 {
+            let batched_rope = if pos_axes == 1 {
+                Some(target.rope(&chain_pos)?)
+            } else {
+                None
+            };
 
-            for step in 1..self.drafts {
-                let mut chain_pos = Tensor::temporary(&last_rope_shape, DType::I32);
-                let mut chain_lens = Tensor::temporary(&[rows], DType::U32);
-                let mut chain_slots = Tensor::temporary(&[rows], DType::U32);
-
-                compute::launch(
-                    &chain_module,
-                    Grid::linear(rows.div_ceil(chain_block).max(1)),
-                    &mut [
-                        Arg::Read(&last_kv_pos),
-                        Arg::Read(&last_rope_pos),
-                        Arg::Read(&chain_queries),
-                        Arg::Read(&tables),
-                        Arg::Write(&mut chain_pos),
-                        Arg::Write(&mut chain_lens),
-                        Arg::Write(&mut chain_slots),
-                        Arg::from(rows),
-                        Arg::from(max_pages),
-                        Arg::from(step),
-                    ],
-                )?;
+            for s in 0..chain_steps {
+                let step_lens = chain_lens.narrow(0, s, 1)?.reshape(&[rows])?;
+                let step_slots = chain_slots.narrow(0, s, 1)?.reshape(&[rows])?;
+                let (step_cos, step_sin) = if let Some((all_cos, all_sin)) = &batched_rope {
+                    (
+                        all_cos.narrow(0, s * rows, rows)?,
+                        all_sin.narrow(0, s * rows, rows)?,
+                    )
+                } else {
+                    let step_pos = chain_pos.narrow(0, s, 1)?.reshape(&[pos_axes, rows])?;
+                    target.rope(&step_pos)?
+                };
 
                 let next_hidden = self.step_layer(
                     target,
-                    &prev_draft,
+                    &draft_cols[s],
                     &current_hidden,
-                    &chain_pos,
+                    (&step_cos, &step_sin),
                     context,
                     AttentionCoords {
-                        lengths: &chain_lens,
+                        lengths: &step_lens,
                         offsets: &chain_offsets,
                         queries: &chain_queries,
-                        slots: &chain_slots,
+                        slots: &step_slots,
                         span: 1,
                     },
                 )?;
-                drop((chain_pos, chain_lens, chain_slots, prev_draft, current_hidden));
+                drop((step_cos, step_sin, step_lens, step_slots, current_hidden));
 
-                let next_draft = target.greedy_tokens(&next_hidden, &row_indices)?;
-                pack_step(&next_draft, step, &mut prop_tokens, &mut prop_parents)?;
-                prev_draft = next_draft;
+                draft_cols.push(target.greedy_tokens_rows(&next_hidden)?);
                 current_hidden = next_hidden;
             }
-            drop((prev_draft, current_hidden, row_indices));
-        } else {
-            drop((d0, current_hidden));
+            drop(batched_rope);
         }
+        drop((current_hidden, chain_pos, chain_lens, chain_slots, chain_offsets));
 
-        drop((last_kv_pos, last_rope_pos, chain_offsets, chain_queries, tables));
+        // 4. Pack all proposed draft columns into `Proposal { tokens: [R, D] U32, parents: [R, D] I32 }`
+        //    in batches of up to 4 per PDL CUDA launch (1 launch for `drafts <= 4`).
+        let mut prop_tokens = Tensor::temporary(&[rows, self.drafts], DType::U32);
+        let mut prop_parents = Tensor::temporary(&[rows, self.drafts], DType::I32);
+        let pack_module = compute::module(
+            MTP_STEP_CUDA,
+            &[("KERNEL", Value::Text("uniserve_mtp_pack_proposal"))],
+        )?;
+        let pack_grid = Grid::linear(rows.div_ceil(64).max(1));
+        for step_base in (0..self.drafts).step_by(4) {
+            let batch_count = (self.drafts - step_base).min(4);
+            let d0 = &draft_cols[step_base];
+            let d1 = draft_cols.get(step_base + 1).unwrap_or(d0);
+            let d2 = draft_cols.get(step_base + 2).unwrap_or(d0);
+            let d3 = draft_cols.get(step_base + 3).unwrap_or(d0);
+            compute::launch(
+                &pack_module,
+                pack_grid,
+                &mut [
+                    Arg::Read(d0),
+                    Arg::Read(d1),
+                    Arg::Read(d2),
+                    Arg::Read(d3),
+                    Arg::Read(&chain_queries),
+                    Arg::Write(&mut prop_tokens),
+                    Arg::Write(&mut prop_parents),
+                    Arg::from(rows),
+                    Arg::from(self.drafts),
+                    Arg::from(step_base),
+                    Arg::from(batch_count),
+                    Arg::from(vocab_cap),
+                ],
+            )?;
+        }
+        drop((draft_cols, chain_queries));
+
         Ok(Proposal {
             tokens: prop_tokens,
             parents: prop_parents,

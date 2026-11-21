@@ -14,8 +14,8 @@ use std::ops::Range;
 
 use layers::nn::{Heads, Linear, Partial, RmsNorm, RowLinear};
 use layers::ops::{
-    ActAndMul, ActAndMulArgs, DEFAULT_SPAN, PagedAttention, PagedAttentionArgs, QkNormRope,
-    QkNormRopeArgs, activation,
+    DEFAULT_SPAN, GatedScatter, GatedScatterArgs, RopeKvStage, RopeKvStageArgs, StagedAttention,
+    StagedAttentionArgs,
 };
 use layers::prelude::*;
 
@@ -167,29 +167,38 @@ impl GatedAttention {
         // slice zero-copy strided views for Q, Gate, K, and V.
         let projected = self.qkv_gate.forward(x)?;
         let heads_view = projected.reshape(&[tokens, total_heads, head_dim])?;
-        let mut query = heads_view.narrow(1, 0, heads)?;
+        let query = heads_view.narrow(1, 0, heads)?;
         let gate = projected.narrow(1, heads * head_dim, heads * head_dim)?;
-        let mut key = heads_view.narrow(1, 2 * heads, kv_heads)?;
+        let key = heads_view.narrow(1, 2 * heads, kv_heads)?;
         let value = heads_view.narrow(1, 2 * heads + kv_heads, kv_heads)?;
 
-        call::<QkNormRope>(QkNormRopeArgs {
-            query: &mut query,
-            key: &mut key,
+        let (past, present) = context.split();
+
+        // Fused Q/K RMSNorm + RoPE + paged KV cache write + verification query staging.
+        let mut staged_q = Tensor::temporary(&[tokens, heads, head_dim], query.dtype());
+        call::<RopeKvStage>(RopeKvStageArgs {
+            query: &query,
+            key: &key,
+            value: &value,
             query_weight: self.query_norm.weight(),
             key_weight: self.key_norm.weight(),
             cos: rope.0,
             sin: rope.1,
             eps: self.query_norm.eps(),
             centred: self.query_norm.is_centred(),
+            past,
+            present,
+            layer,
+            queries: coords.queries,
+            slots: coords.slots,
+            span: coords.span,
+            out: &mut staged_q,
         })?;
+        drop((query, key, value, heads_view));
 
-        let (past, present) = context.split();
-        let mut attended = query.like();
-
-        call::<PagedAttention>(PagedAttentionArgs {
-            query: &query,
-            key: &key,
-            value: &value,
+        let mut attended = staged_q.like();
+        call::<StagedAttention>(StagedAttentionArgs {
+            query: &staged_q,
             past,
             present,
             layer,
@@ -202,15 +211,18 @@ impl GatedAttention {
             slots: coords.slots,
             span: coords.span,
         })?;
-        drop((query, key, value, heads_view));
+        drop(staged_q);
 
-        // Each attended head scaled by the sigmoid of its own gate, rounded once.
-        let mut gated = Tensor::unbound();
-        call::<ActAndMul>(ActAndMulArgs {
+        // Fused verification output un-staging + sigmoid head gating, rounded once.
+        let mut gated = Tensor::temporary(&[tokens, heads * head_dim], attended.dtype());
+        call::<GatedScatter>(GatedScatterArgs {
+            attended: &attended,
             gate: &gate,
-            value: &attended.reshape(&[tokens, heads * head_dim])?,
-            activation: activation::SIGMOID,
-            stepwise: 0,
+            past,
+            present,
+            layer,
+            queries: coords.queries,
+            span: coords.span,
             out: &mut gated,
         })?;
         drop((attended, gate, projected));
