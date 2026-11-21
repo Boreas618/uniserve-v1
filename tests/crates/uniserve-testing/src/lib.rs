@@ -1,17 +1,19 @@
 //! A base for the unit tests of packages.
 //!
 //! [`Base`] implements the base-object `#[interface]` traits (`QueueObject`, `RequestStoreObject`,
-//! `StatsObject`, `SeriesObject`, `ClockObject`) directly over in-memory test records, and installs
-//! them safely on the test thread via [`uniserve::base::test_objects`] while a package's method
-//! runs.
+//! `AllocatorHostObject`, `StatsObject`, `SeriesObject`, `ClockObject`) directly over in-memory test
+//! records, and installs them safely on the test thread via [`uniserve::base::test_objects`] while
+//! a package's method runs.
 
 use std::collections::BTreeMap;
 
+use uniserve::allocator::{Arena, Page};
 use uniserve::base::test_objects::{Dispatcher, scope};
 use uniserve::controller::Trial;
 use uniserve::interface::Interface;
 use uniserve::objects::{
-    ClockObject, ControllerHostObject, QueueObject, RequestStoreObject, SeriesObject, StatsObject,
+    AllocatorHostObject, ClockObject, ControllerHostObject, QueueObject, RequestStoreObject,
+    SeriesObject, StatsObject,
 };
 use uniserve::options::Options;
 use uniserve::request::{Request, RequestId};
@@ -42,12 +44,17 @@ pub struct Record {
 }
 
 /// The base of a test: request records by identifier, the serving options, each group's hit of
-/// each request, the value each time series reads, and the instant of the step.
+/// each request, the arenas of the host and the pages held in them, the value each time series
+/// reads, and the instant of the step.
 #[derive(Clone, Debug)]
 pub struct Base {
     records: BTreeMap<u64, Record>,
     hits: BTreeMap<(u32, u64), u32>,
     options: Options,
+    /// The arenas of the host, in the order the test stated them.
+    arenas: Vec<Arena>,
+    /// The pages the base holds, in the order the test stated them.
+    held: Vec<Page>,
     /// Each named series and the value every window of it reads, by the series' handle (its
     /// index plus one: the handle `0` names no series).
     series: Vec<(String, f64)>,
@@ -78,6 +85,8 @@ impl Base {
             records: BTreeMap::new(),
             hits: BTreeMap::new(),
             options,
+            arenas: Vec::new(),
+            held: Vec::new(),
             series: Vec::new(),
             now: 0,
             trial: None,
@@ -120,6 +129,18 @@ impl Base {
     /// next.
     pub fn hit(&mut self, group: GroupId, request: u64, positions: u32) {
         self.hits.insert((group as u32, request), positions);
+    }
+
+    /// States an arena of the host, replacing the one of the same number.
+    pub fn arena(&mut self, arena: Arena) {
+        self.arenas.retain(|known| known.index != arena.index);
+        self.arenas.push(arena);
+    }
+
+    /// States that the base holds `page` in its arena, as a page an earlier allocator instance
+    /// placed: an allocator reads it the first time it names the arena.
+    pub fn hold(&mut self, page: Page) {
+        self.held.push(page);
     }
 
     /// States that every window of the time series `name` reads `value`: its quantiles and its
@@ -208,6 +229,9 @@ impl Dispatcher for SharedBase {
             "Queue" => <dyn QueueObject as Interface>::dispatch(&mut *base, method, input),
             "RequestStore" => {
                 <dyn RequestStoreObject as Interface>::dispatch(&mut *base, method, input)
+            }
+            "AllocatorHost" => {
+                <dyn AllocatorHostObject as Interface>::dispatch(&mut *base, method, input)
             }
             "Stats" => <dyn StatsObject as Interface>::dispatch(&mut *base, method, input),
             "Series" => {
@@ -304,6 +328,20 @@ impl RequestStoreObject for Base {
             .iter()
             .find(|(extra, _)| extra == name)
             .map(|(_, value)| value.clone())
+    }
+}
+
+impl AllocatorHostObject for Base {
+    fn arenas(&self) -> Vec<Arena> {
+        self.arenas.clone()
+    }
+
+    fn held(&self, arena: u32) -> Vec<Page> {
+        self.held
+            .iter()
+            .filter(|page| page.arena == arena)
+            .copied()
+            .collect()
     }
 }
 

@@ -5,6 +5,7 @@
 
 use std::marker::PhantomData;
 
+use crate::allocator::Allocator;
 use crate::checkpoint::Checkpoint;
 use crate::context::Context;
 use crate::controller::Controller;
@@ -334,9 +335,17 @@ pub fn kv(policy: impl KvPolicy + 'static) {
     });
 }
 
-/// Registers `implementation`, a host-side implementation (a [`Schedule`], [`Handler`],
-/// [`Processor`], [`Controller`], [`KvPolicy`] or [`Probe`]: code the base calls on the host, never
-/// while a device computes), through `register`.
+/// Registers the deployment's allocator, which places every page in the arenas of the host
+/// ([`crate::allocator`]), at the key `allocator`.
+pub fn allocator(allocator: impl Allocator + 'static) {
+    host(allocator, |allocator| {
+        interface::register::<dyn Allocator>("allocator", Box::new(allocator));
+    });
+}
+
+/// Registers `implementation`, a host-side implementation (a [`Schedule`], [`Allocator`],
+/// [`Handler`], [`Processor`], [`Controller`], [`KvPolicy`] or [`Probe`]: code the base calls on
+/// the host, never while a device computes), through `register`.
 ///
 /// A module's device slice is the module built with `--cfg uniserve_slice="device"`: the program
 /// slice of the module whose criterion is its device-side registrations (`Model`, `Kernel`,
@@ -407,7 +416,8 @@ mod tests {
                 .expect("non-token forward with unbound ids must succeed without querying handle 0");
         let _outputs: Outputs = abi::decode(&forward_reply[1..]).unwrap();
 
-        // Reclaim the leaked model handle created by `open`.
+        // SAFETY: `model` is the handle `open` returned, a leaked `Box<Opened<DummyModel>>` that
+        // nothing else reclaims.
         let _ = unsafe { Box::from_raw(model as usize as *mut Opened<DummyModel>) };
     }
 }
