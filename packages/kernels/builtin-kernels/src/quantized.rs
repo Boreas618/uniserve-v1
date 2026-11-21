@@ -12,7 +12,8 @@
 //!   one fold that writes the scale (`linear/dynamic_scale`).
 //! - `fp8_quantize` and `nvfp4_quantize` are Triton programs over a row's blocks
 //!   (`linear/fp8/fp8_quantize.py`, `linear/nvfp4/nvfp4_quantize.py`); the NVFP4 encoder writes
-//!   its block scales in the 128x4 swizzle the block-scaled tensor cores read, padding included.
+//!   its block scales in the 128x4 swizzle the block-scaled tensor cores read, padding included,
+//!   or row-major for a product that gathers its rows ([`encode_nvfp4`]).
 //! - `nvfp4_gemm` encodes its activation with the NVFP4 encoder into two temporaries and runs
 //!   CUTLASS's block-scaled FP4 product (`linear/nvfp4`, a CuTe DSL module compiled per output
 //!   columns, contraction, output type and bias), whose epilogue reads both tensor scales, adds
@@ -29,14 +30,15 @@ use layers::ops::{
     Fp8Quantize, Fp8QuantizeArgs, NVFP4_BLOCK, Nvfp4Gemm, Nvfp4GemmArgs, Nvfp4Quantize,
     Nvfp4QuantizeArgs,
 };
+use uniserve::checkpoint::Layout;
 use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
 use uniserve::kernel::Kernel;
 use uniserve::tensor::{DType, Tensor};
 use uniserve::{Error, Result, register};
 
 use crate::triton::{
-    F32_ARG, F32_PTR_UNALIGNED, I32_ARG, I64_ARG, abi_dtype_name, contiguous_strides, extent,
-    launch_gemm, numel, ptr_name, row_stride,
+    F32_ARG, F32_PTR_UNALIGNED, I32_ARG, I64_ARG, abi_dtype_name, bound, contiguous_strides,
+    extent, launch_gemm, numel, ptr_name, row_stride,
 };
 
 const ABSMAX: Source = Source::Triton {
@@ -111,7 +113,7 @@ const NVFP4_CHUNK: usize = 1024;
 const _: () = assert!(NVFP4_CHUNK.is_multiple_of(NVFP4_BLOCK));
 
 /// The output columns a weight-only product's program covers.
-const DEQUANT_BLOCK_N: usize = 64;
+pub(crate) const DEQUANT_BLOCK_N: usize = 64;
 
 pub(crate) fn register() {
     register::kernel::<DynamicScale>("", Measure);
@@ -124,7 +126,7 @@ pub(crate) fn register() {
 
 /// The Triton launch type of a pointer to `tensor`'s first element: aligned when the view starts
 /// on a sixteen-byte boundary of its storage, which the base's allocations start on.
-fn pointer(tensor: &Tensor) -> Value {
+pub(crate) fn pointer(tensor: &Tensor) -> Value {
     let dtype = tensor.dtype();
     Value::Type {
         name: ptr_name(dtype),
@@ -132,17 +134,8 @@ fn pointer(tensor: &Tensor) -> Value {
     }
 }
 
-/// A tensor a program reads when it is bound, as a launch argument: a null pointer for an unbound
-/// one (no bias, no tensor scale).
-fn bound(tensor: &Tensor) -> Arg<'_> {
-    match tensor.is_bound() {
-        true => Arg::Read(tensor),
-        false => Arg::from(0),
-    }
-}
-
 /// Refuses an element type other than the 16-bit activations every encoder and product reads.
-fn require_half(operator: &str, what: &str, tensor: &Tensor) -> Result<()> {
+pub(crate) fn require_half(operator: &str, what: &str, tensor: &Tensor) -> Result<()> {
     match tensor.dtype() {
         DType::Bf16 | DType::F16 => Ok(()),
         other => Err(Error::new(format!(
@@ -153,7 +146,7 @@ fn require_half(operator: &str, what: &str, tensor: &Tensor) -> Result<()> {
 }
 
 /// The `[rows, columns]` extents of `tensor`, a matrix whose columns are contiguous.
-fn matrix(operator: &str, what: &str, tensor: &Tensor) -> Result<(usize, usize)> {
+pub(crate) fn matrix(operator: &str, what: &str, tensor: &Tensor) -> Result<(usize, usize)> {
     let shape = tensor.shape();
     let [rows, columns] = shape[..] else {
         return Err(Error::new(format!(
@@ -169,7 +162,7 @@ fn matrix(operator: &str, what: &str, tensor: &Tensor) -> Result<(usize, usize)>
 }
 
 /// Refuses `tensor` unless it holds exactly `shape` contiguous elements of one of `dtypes`.
-fn require_dense(
+pub(crate) fn require_dense(
     operator: &str,
     what: &str,
     tensor: &Tensor,
@@ -194,8 +187,19 @@ fn require_dense(
 }
 
 /// Refuses a tensor scale other than one F32 word.
-fn require_scale(operator: &str, what: &str, scale: &Tensor) -> Result<()> {
+pub(crate) fn require_scale(operator: &str, what: &str, scale: &Tensor) -> Result<()> {
     require_dense(operator, what, scale, &[1], &[DType::F32])
+}
+
+/// Refuses a bound tensor where an encoding reads none: FP8 blocks carry every factor in their
+/// table, so their tensor scale is unbound.
+pub(crate) fn require_unbound(operator: &str, what: &str, tensor: &Tensor) -> Result<()> {
+    match tensor.is_bound() {
+        true => Err(Error::new(format!(
+            "{operator}: FP8 blocks carry every factor in their table; {what} is unbound"
+        ))),
+        false => Ok(()),
+    }
 }
 
 /// Refuses a bias other than `[n]` of the output's type; an unbound one is none.
@@ -343,18 +347,20 @@ struct Nvfp4Encode;
 
 impl Kernel<Nvfp4Quantize> for Nvfp4Encode {
     fn launch(&self, a: Nvfp4QuantizeArgs<'_>) -> Result<()> {
-        encode_nvfp4(a.x, a.scale, a.values, a.scales)
+        encode_nvfp4(a.x, a.scale, a.values, a.scales, Nvfp4Quantize::SCALES)
     }
 }
 
 /// Encodes `x` `[rows, columns]` under `scale` into the packed E2M1 `values` and the E4M3 block
-/// `scales` in [`Nvfp4Quantize::SCALES`] (`nvfp4_quantize`): the encoder `nvfp4_quantize`
-/// launches and the one `nvfp4_gemm` encodes its activation with.
-fn encode_nvfp4(
+/// `scales` in `layout` (`nvfp4_quantize`'s formula): the encoder `nvfp4_quantize` launches, the
+/// one `nvfp4_gemm` encodes its activation with, both in [`Nvfp4Quantize::SCALES`], and the one
+/// a routed product that gathers its rows encodes them with, in [`Layout::ROW_MAJOR`].
+pub(crate) fn encode_nvfp4(
     x: &Tensor,
     scale: &Tensor,
     values: &mut Tensor,
     scales: &mut Tensor,
+    layout: Layout,
 ) -> Result<()> {
     const NAME: &str = "nvfp4_quantize";
 
@@ -365,16 +371,26 @@ fn encode_nvfp4(
             "{NAME}: {columns} columns are not whole {NVFP4_BLOCK}-element blocks"
         )));
     }
+    let swizzled = match layout {
+        Nvfp4Quantize::SCALES => true,
+        Layout::ROW_MAJOR => false,
+        other => {
+            return Err(Error::new(format!(
+                "{NAME}: block scales are written swizzled or row-major, not {other}"
+            )));
+        }
+    };
     require_scale(NAME, "scale", scale)?;
     require_dense(NAME, "values", values, &[rows, columns / 2], &[DType::U8])?;
-    let held = Nvfp4Quantize::SCALES.extents(&[rows, columns / NVFP4_BLOCK]);
+    let held = layout.extents(&[rows, columns / NVFP4_BLOCK]);
     require_dense(NAME, "scales", scales, &held, &[DType::U8, DType::Fp8])?;
     if rows == 0 || columns == 0 {
         return Ok(());
     }
 
     // A chunk is a power of two of whole blocks; the row's last chunk masks the blocks past its
-    // columns. The padded scale columns are zeroed in one tile of their power of two.
+    // columns. The padded scale columns of the swizzle are zeroed in one tile of their power of
+    // two; a row-major table has no padding.
     let chunk = columns.next_power_of_two().min(NVFP4_CHUNK);
     let padded_columns = held[1];
     let program = compute::module(
@@ -400,6 +416,7 @@ fn encode_nvfp4(
             ("x_row_stride", I64_ARG),
             ("COLUMNS", Value::from(columns)),
             ("BLOCK", Value::from(chunk)),
+            ("SWIZZLED", Value::Bool(swizzled)),
             ("PADDED_COLUMNS", Value::from(padded_columns)),
             (
                 "PADDED_TILE",
@@ -459,7 +476,13 @@ impl Kernel<Nvfp4Gemm> for Nvfp4Product {
             &Nvfp4Quantize::SCALES.extents(&[rows, k / NVFP4_BLOCK]),
             DType::U8,
         );
-        encode_nvfp4(a.x, a.x_scale, &mut x_values, &mut x_scales)?;
+        encode_nvfp4(
+            a.x,
+            a.x_scale,
+            &mut x_values,
+            &mut x_scales,
+            Nvfp4Quantize::SCALES,
+        )?;
 
         let program = compute::module(
             NVFP4_GEMM,
@@ -539,9 +562,10 @@ impl Kernel<Fp8Gemm> for Fp8Product {
     }
 }
 
-/// The weight-only encodings `dequant_gemm` reads, by the element type of their values.
+/// The weight-only encodings the weight-only products (`dequant_gemm`, `dequant_fused_moe`)
+/// read, by the element type of their values (`DequantGemm`'s contract).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Packing {
+pub(crate) enum Packing {
     /// Packed E2M1 bytes with linear E4M3 block scales of sixteen elements and a tensor scale.
     Nvfp4,
     /// E4M3 codes with an F32 factor per block of `rows × columns` elements.
@@ -549,11 +573,114 @@ enum Packing {
 }
 
 impl Packing {
+    /// The encoding of weight-only `values` of element type `values` with blocks of
+    /// `block_rows × block_columns` elements, or a refusal naming what does not hold.
+    pub(crate) fn of(
+        operator: &str,
+        values: DType,
+        (block_rows, block_columns): (usize, usize),
+    ) -> Result<Self> {
+        match values {
+            DType::U8 if (block_rows, block_columns) == (1, NVFP4_BLOCK) => Ok(Self::Nvfp4),
+            DType::U8 => Err(Error::new(format!(
+                "{operator}: an NVFP4 weight's blocks are 1 x {NVFP4_BLOCK}, not {block_rows} x \
+                 {block_columns}"
+            ))),
+            // One tensor-core step covers a block's columns, so they are a power of two of at
+            // least sixteen.
+            DType::Fp8
+                if block_rows > 0 && block_columns >= 16 && block_columns.is_power_of_two() =>
+            {
+                Ok(Self::Fp8Blocks {
+                    rows: block_rows,
+                    columns: block_columns,
+                })
+            }
+            DType::Fp8 => Err(Error::new(format!(
+                "{operator}: blocks of {block_rows} x {block_columns}; a block's columns are a \
+                 power of two of at least 16"
+            ))),
+            other => Err(Error::new(format!(
+                "{operator}: values of {}; the encodings are u8 (NVFP4) and fp8 (FP8 blocks)",
+                other.name()
+            ))),
+        }
+    }
+
+    /// Refuses `values` and `scales` unless they encode `leading` matrices (none for one matrix,
+    /// `[held]` for a stack of experts) of `n × k` elements: NVFP4 values `[n, k / 2]` U8 with
+    /// block scales `[n, k / 16]` E4M3 (U8 or FP8 bytes) over whole blocks, or FP8 values `[n, k]`
+    /// with a factor table `[⌈n / rows⌉, ⌈k / columns⌉]` F32.
+    pub(crate) fn require(
+        self,
+        operator: &str,
+        (what, values, scales): (&str, &Tensor, &Tensor),
+        leading: &[usize],
+        (n, k): (usize, usize),
+    ) -> Result<()> {
+        let (value_extents, scale_extents, scale_types) = match self {
+            Self::Nvfp4 => {
+                if !k.is_multiple_of(NVFP4_BLOCK) {
+                    return Err(Error::new(format!(
+                        "{operator}: {what} contracts {k} elements, not whole {NVFP4_BLOCK}-element \
+                         blocks"
+                    )));
+                }
+                (
+                    [n, k / 2],
+                    [n, k / NVFP4_BLOCK],
+                    &[DType::U8, DType::Fp8][..],
+                )
+            }
+            Self::Fp8Blocks { rows, columns } => (
+                [n, k],
+                [n.div_ceil(rows), k.div_ceil(columns)],
+                &[DType::F32][..],
+            ),
+        };
+        let stacked = |extents: [usize; 2]| [leading, &extents[..]].concat();
+        require_dense(
+            operator,
+            what,
+            values,
+            &stacked(value_extents),
+            &[values.dtype()],
+        )?;
+        require_dense(
+            operator,
+            &format!("{what}'s block scales"),
+            scales,
+            &stacked(scale_extents),
+            scale_types,
+        )
+    }
+
     /// The program's name of the packing (`dequant_tile.py`).
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Nvfp4 => "nvfp4",
             Self::Fp8Blocks { .. } => "fp8_blocks",
+        }
+    }
+
+    /// The Triton type a program reads the block scales as: E4M3 whether a checkpoint labels
+    /// them so or as bytes, or the F32 factors of FP8 blocks.
+    pub(crate) fn scales_pointer(self) -> Value {
+        Value::Type {
+            name: match self {
+                Self::Nvfp4 => "*fp8e4nv",
+                Self::Fp8Blocks { .. } => "*fp32",
+            },
+            aligned: true,
+        }
+    }
+
+    /// The contraction elements a program decodes a step and the rows one factor covers
+    /// (`BLOCK_K`, `BLOCK_ROWS`): four NVFP4 block scales, or one FP8 block.
+    pub(crate) fn step(self) -> (usize, usize) {
+        match self {
+            Self::Nvfp4 => (DEQUANT_NVFP4_STEP, 1),
+            Self::Fp8Blocks { rows, columns } => (columns, rows),
         }
     }
 }
@@ -563,7 +690,7 @@ impl Packing {
 /// captured bucket launches the programs its capture compiled. A product of at most sixteen rows
 /// (a decode step's) takes sixteen-row tiles, a wider one 32-row tiles, each [`DEQUANT_BLOCK_N`]
 /// output columns: the fastest of a sweep over Qwen3.6-35B-A3B's projections on a GB200.
-const fn dequant_tile(rows: usize) -> (usize, i64, i64) {
+pub(crate) const fn dequant_tile(rows: usize) -> (usize, i64, i64) {
     if rows <= 16 { (16, 4, 3) } else { (32, 4, 3) }
 }
 
@@ -583,58 +710,12 @@ impl Kernel<DequantGemm> for DequantProduct {
         let dtype = a.x.dtype();
 
         // The encoding is the element type of the values; each states its blocks and scales.
-        let packing = match a.values.dtype() {
-            DType::U8 => {
-                if (a.block_rows, a.block_columns) != (1, NVFP4_BLOCK) {
-                    return Err(Error::new(format!(
-                        "{NAME}: an NVFP4 weight's blocks are 1 x {NVFP4_BLOCK}, not {} x {}",
-                        a.block_rows, a.block_columns
-                    )));
-                }
-                if !k.is_multiple_of(NVFP4_BLOCK) {
-                    return Err(Error::new(format!(
-                        "{NAME}: {k} elements are not whole {NVFP4_BLOCK}-element blocks"
-                    )));
-                }
-                require_dense(NAME, "values", a.values, &[n, k / 2], &[DType::U8])?;
-                require_dense(
-                    NAME,
-                    "scales",
-                    a.scales,
-                    &[n, k / NVFP4_BLOCK],
-                    &[DType::U8, DType::Fp8],
-                )?;
-                require_scale(NAME, "scale", a.scale)?;
-                Packing::Nvfp4
-            }
-            DType::Fp8 => {
-                // One tensor-core step covers a block's columns, so they are a power of two of
-                // at least sixteen.
-                let (rows, columns) = (a.block_rows, a.block_columns);
-                if rows == 0 || columns < 16 || !columns.is_power_of_two() {
-                    return Err(Error::new(format!(
-                        "{NAME}: blocks of {rows} x {columns}; a block's columns are a power of \
-                         two of at least 16"
-                    )));
-                }
-                require_dense(NAME, "values", a.values, &[n, k], &[DType::Fp8])?;
-                let blocks = [n.div_ceil(rows), k.div_ceil(columns)];
-                require_dense(NAME, "scales", a.scales, &blocks, &[DType::F32])?;
-                if a.scale.is_bound() {
-                    return Err(Error::new(format!(
-                        "{NAME}: FP8 blocks carry every factor in their table; the tensor scale \
-                         is unbound"
-                    )));
-                }
-                Packing::Fp8Blocks { rows, columns }
-            }
-            other => {
-                return Err(Error::new(format!(
-                    "{NAME}: values of {}; the encodings are u8 (NVFP4) and fp8 (FP8 blocks)",
-                    other.name()
-                )));
-            }
-        };
+        let packing = Packing::of(NAME, a.values.dtype(), (a.block_rows, a.block_columns))?;
+        packing.require(NAME, ("weight", a.values, a.scales), &[], (n, k))?;
+        match packing {
+            Packing::Nvfp4 => require_scale(NAME, "scale", a.scale)?,
+            Packing::Fp8Blocks { .. } => require_unbound(NAME, "scale", a.scale)?,
+        }
         require_bias(NAME, a.bias, n, dtype)?;
         if a.out.dtype() != dtype || matrix(NAME, "out", a.out)? != (m, n) {
             return Err(Error::new(format!(
@@ -656,25 +737,11 @@ impl Kernel<DequantGemm> for DequantProduct {
         }
 
         let (block_m, warps, stages) = dequant_tile(m);
-        let (block_k, block_rows) = match packing {
-            Packing::Nvfp4 => (DEQUANT_NVFP4_STEP, 1),
-            Packing::Fp8Blocks { rows, columns } => (columns, rows),
-        };
+        let (block_k, block_rows) = packing.step();
         let constants: [Constant; 19] = [
             ("x_ptr", pointer(a.x)),
             ("values_ptr", pointer(a.values)),
-            (
-                "scales_ptr",
-                Value::Type {
-                    // E4M3 block scales are read as E4M3 whether the checkpoint labels them so
-                    // or as bytes.
-                    name: match packing {
-                        Packing::Nvfp4 => "*fp8e4nv",
-                        Packing::Fp8Blocks { .. } => "*fp32",
-                    },
-                    aligned: true,
-                },
-            ),
+            ("scales_ptr", packing.scales_pointer()),
             ("scale_ptr", F32_PTR_UNALIGNED),
             (
                 "bias_ptr",

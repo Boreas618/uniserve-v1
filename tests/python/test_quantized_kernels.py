@@ -217,14 +217,24 @@ class NativeModule:
         assert done.returncode == 0, done.stderr[-8000:]
 
         metadata = json.loads((output / "metadata.json").read_text())
-        types = {"i64": ctypes.c_int64, "fp32": ctypes.c_float}
         fields_ = [
-            (name, ctypes.c_uint64 if kind_.startswith("*") else types[kind_])
+            (name, field_type(kind_))
             for name, kind_ in metadata["signature"].items()
         ]
-        fields_.append(("error", ctypes.c_char * metadata["error_bytes"]))
+        if metadata["error_bytes"]:
+            fields_.append(("error", ctypes.c_char * metadata["error_bytes"]))
         self.call = type("Call", (ctypes.Structure,), {"_fields_": fields_})
-        self.library = ctypes.CDLL(str(output / "module.so"))
+        # The library is opened as the base opens a native module, its
+        # symbols bound lazily and kept local, and its load entry, when it
+        # has one, is handed the directory of its files (the cubins a
+        # trtllm-gen module reads).
+        self.library = ctypes.CDLL(
+            str(output / "module.so"), mode=os.RTLD_LAZY | os.RTLD_LOCAL
+        )
+        if hasattr(self.library, "uniserve_load"):
+            loaded = LoadCall(str(output).encode())
+            status = self.library.uniserve_load(ctypes.byref(loaded), None)
+            assert status == 0, loaded.error.decode()
         self.library.uniserve_launch.restype = ctypes.c_int32
         self.library.uniserve_launch.argtypes = [
             ctypes.c_void_p,
@@ -233,7 +243,8 @@ class NativeModule:
 
     def launch(self, *arguments):
         """Launch with the call's fields in order: a tensor is its address,
-        ``None`` a null pointer.
+        ``None`` a null pointer, and an error buffer inside the signature is
+        passed as ``b""``.
         """  # noqa: D205
         words = [
             0
@@ -247,6 +258,23 @@ class NativeModule:
         stream = torch.cuda.current_stream().cuda_stream
         status = self.library.uniserve_launch(ctypes.byref(call), stream)
         assert status == 0, call.error.decode()
+
+
+class LoadCall(ctypes.Structure):
+    """A native module's load entry's call (``uniserve_load.h``)."""
+
+    _fields_ = (("directory", ctypes.c_char_p), ("error", ctypes.c_char * 512))
+
+
+def field_type(kind: str):
+    """The ctypes type of a call structure's field, as a signature names it:
+    a pointer, an ``i64``, an ``fp32`` or a ``char[N]`` buffer.
+    """  # noqa: D205
+    if kind.startswith("*"):
+        return ctypes.c_uint64
+    if kind.startswith("char["):
+        return ctypes.c_char * int(kind[len("char[") : -1])
+    return {"i64": ctypes.c_int64, "fp32": ctypes.c_float}[kind]
 
 
 @functools.cache
@@ -357,10 +385,15 @@ def swizzled_extents(rows: int, columns: int) -> tuple[int, int]:
     return -(-rows // 128) * 128, -(-columns // 4) * 4
 
 
-def nvfp4_quantize(root, x: torch.Tensor, scale: torch.Tensor):
+def nvfp4_quantize(root, x: torch.Tensor, scale: torch.Tensor, swizzled=True):
+    """The encoding of ``x``, its block scales swizzled or row-major."""
     rows, columns = x.shape
     chunk = min(1 << (columns - 1).bit_length(), 1024)
-    padded = swizzled_extents(rows, columns // 16)
+    padded = (
+        swizzled_extents(rows, columns // 16)
+        if swizzled
+        else (rows, columns // 16)
+    )
     values = torch.empty(rows, columns // 2, dtype=torch.uint8, device="cuda")
     # The encoder writes every byte, padding included: fill the buffer with
     # bytes it must overwrite.
@@ -379,6 +412,7 @@ def nvfp4_quantize(root, x: torch.Tensor, scale: torch.Tensor):
             "x_row_stride": I64,
             "COLUMNS": columns,
             "BLOCK": chunk,
+            "SWIZZLED": swizzled,
             "PADDED_COLUMNS": padded[1],
             "PADDED_TILE": 1 << (padded[1] - 1).bit_length(),
             "num_warps": 4,
@@ -672,7 +706,10 @@ def test_fp8_quantize_writes_the_formulas_codes(workspace):
         assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
 
 
-def test_nvfp4_quantize_writes_the_formulas_bytes_and_swizzle(workspace):
+@pytest.mark.parametrize("swizzled", [True, False])
+def test_nvfp4_quantize_writes_the_formulas_bytes_in_its_layout(
+    workspace, swizzled
+):
     torch.manual_seed(2)
     # Rows past one 128-row tile, 65 blocks a row (three padding scale
     # columns, a chunk past the row's end), a block of zeros and a block whose
@@ -681,11 +718,12 @@ def test_nvfp4_quantize_writes_the_formulas_bytes_and_swizzle(workspace):
     x[3, 32:48] = 0
     x[4, 48:64] = 1e-30
     scale = scalar(x.float().abs().max().item() / NVFP4_RANGE)
-    values, scales = nvfp4_quantize(workspace, x, scale)
+    values, scales = nvfp4_quantize(workspace, x, scale, swizzled)
     expected = nvfp4_encode(x, scale)
     torch.cuda.synchronize()
     assert torch.equal(values, expected.values)
-    assert torch.equal(scales, swizzle(expected.scales))
+    layout = swizzle if swizzled else lambda table: table
+    assert torch.equal(scales, layout(expected.scales))
 
 
 @pytest.mark.parametrize(
@@ -793,3 +831,750 @@ def test_dequant_gemm_decodes_fp8_blocks_in_the_product(workspace, rows):
     spread = x.float().abs() @ w_decoded.abs().T
     torch.cuda.synchronize()
     assert_rounded(out, reference, spread, k)
+
+
+# ---------------------------------------------------------------------------
+# The routed experts' sums, as `src/quantized_moe.rs` launches them over the
+# routed pipeline of `src/moe.rs`: the sort, the two products and the
+# combine.
+
+SORT = {
+    "build.py": "moe/sort_build.py",
+    "sort.cpp": "moe/sort.cpp",
+    "sort_routing.cu": "moe/sort_routing.cu",
+    "sort.h": "moe/sort.h",
+}
+COMBINE = {
+    "build.py": "moe/combine_build.py",
+    "combine.cpp": "moe/combine.cpp",
+    "combine.h": "moe/combine.h",
+}
+NVFP4_ALPHAS = {"nvfp4_alphas.py": "moe/nvfp4_alphas.py"}
+NVFP4_PRODUCTS = {
+    product: {
+        "build.py": f"moe/nvfp4_{product}_build.py",
+        "nvfp4_options.py": "moe/nvfp4_options.py",
+        f"nvfp4_{product}.cu": f"moe/nvfp4_{product}.cu",
+        f"nvfp4_{product}.h": f"moe/nvfp4_{product}.h",
+        "routed_gemm.h": "moe/routed_gemm.h",
+    }
+    for product in ("gate_up", "down")
+}
+DEQUANT_EXPERTS = {
+    "dequant_experts.py": "moe/dequant_experts.py",
+    "dequant_tile.py": "linear/dequant/dequant_tile.py",
+    "act_and_mul.py": "element/activation/act_and_mul.py",
+}
+
+#: The token tiles of the routed NVFP4 products and of the weight-only
+#: program, the routed products' tile of weight rows, and their scratch.
+TILE_TOKENS = (8, 16, 32, 64, 128)
+DEQUANT_TILES = (16, 32)
+TILE_COLUMNS = 128
+GEMM_WORKSPACE = 65536
+
+
+def abi_code(dtype: torch.dtype) -> int:
+    """An element type's number in a call structure (``uniserve_abi.h``)."""
+    return {
+        torch.uint8: 0,
+        torch.float16: 3,
+        torch.bfloat16: 4,
+        torch.float32: 5,
+    }[dtype]
+
+
+def token_tile(routes: int, held: int, tiles) -> int:
+    """``moe::token_tile``: the busiest expert's expected routes."""
+    busiest = 1 << (max(routes // held * 13 // 10, 1) - 1).bit_length()
+    return next((tile for tile in tiles if tile >= busiest), tiles[-1])
+
+
+def cluster(tile: int, width: int, hidden: int) -> tuple[int, int]:
+    """``moe::cluster``: two along the rows where the extents fill it."""
+    clustered = (2 * width) % 256 == 0 and hidden % 256 == 0
+    return (2, 1) if tile >= 64 and clustered else (1, 1)
+
+
+def max_tiles(routes: int, held: int, tile: int) -> int:
+    """``moe::max_tiles``: the tiles of the worst routing."""
+    if routes <= held:
+        return routes
+    return (routes + (tile - 1) * held) // tile
+
+
+@dataclasses.dataclass
+class Sorted:
+    """The sort's maps (``moe::Sorted``)."""
+
+    rows: int
+    tile_to_expert: torch.Tensor
+    tile_to_limit: torch.Tensor
+    expanded_to_permuted: torch.Tensor
+    permuted_to_expanded: torch.Tensor
+    permuted_to_token: torch.Tensor
+    padded: torch.Tensor
+    working: torch.Tensor
+
+
+def moe_sort(root, ids, weights, live, window, tile) -> Sorted:
+    """``moe::sort`` of ``ids`` over the slot window ``(experts, first,
+    held)``.
+    """  # noqa: D205
+    experts, first, held = window
+    tokens, top = ids.shape
+    tiles = max_tiles(tokens * top, held, tile)
+    rows = tiles * tile
+
+    def maps(*shape):
+        return torch.empty(*shape, dtype=torch.int32, device="cuda")
+
+    sorted_ = Sorted(
+        rows,
+        maps(tiles),
+        maps(tiles),
+        maps(tokens, top),
+        maps(rows),
+        maps(rows),
+        maps(1),
+        maps(1),
+    )
+    module(root, "cuda", SORT, {}, "moe-sort").launch(
+        ids,
+        weights,
+        sorted_.tile_to_expert,
+        sorted_.tile_to_limit,
+        sorted_.expanded_to_permuted,
+        sorted_.permuted_to_expanded,
+        sorted_.padded,
+        sorted_.working,
+        tokens,
+        top,
+        experts,
+        held,
+        first,
+        tile,
+        abi_code(weights.dtype),
+        b"",
+        live,
+        sorted_.permuted_to_token,
+    )
+    return sorted_
+
+
+def moe_combine(root, products, expanded_to_permuted, weights, out):
+    """``moe::combine``: each token's weighted sum of its routes."""
+    tokens, top = weights.shape
+    module(root, "cuda", COMBINE, {}, "moe-combine").launch(
+        products,
+        out,
+        expanded_to_permuted,
+        weights,
+        tokens,
+        top,
+        out.shape[1],
+        products.shape[0],
+        abi_code(products.dtype),
+        abi_code(weights.dtype),
+        abi_code(out.dtype),
+        0,
+    )
+
+
+@dataclasses.dataclass
+class Routing:
+    """A step's routes (``FusedMoe``'s ``ids``, ``weights``, ``live``) over
+    the slot window ``experts``, ``first`` and ``held``.
+    """  # noqa: D205
+
+    ids: torch.Tensor
+    weights: torch.Tensor
+    live: torch.Tensor | None
+    experts: int
+    first: int
+    held: int
+
+    @property
+    def window(self):
+        return self.experts, self.first, self.held
+
+    @property
+    def live_rows(self) -> int:
+        return self.ids.shape[0] if self.live is None else self.live.item()
+
+
+def routing(tokens, top, window, live=None) -> Routing:
+    """``top`` distinct slots a token with their weights; the first token's
+    routes are all other ranks' slots.
+    """  # noqa: D205
+    experts, first, held = window
+    ids = torch.rand(tokens, experts, device="cuda").argsort(dim=1)[:, :top]
+    others = [s for s in range(experts) if not first <= s < first + held]
+    ids[0] = torch.tensor(others[:top], device="cuda")
+    weights = torch.rand(tokens, top, device="cuda").softmax(dim=1)
+    count = None
+    if live is not None:
+        count = torch.tensor([live], dtype=torch.int32, device="cuda")
+    return Routing(ids.to(torch.int32), weights, count, *window)
+
+
+def nvfp4_fused_moe(root, hidden, scales, stacks, route, activation):
+    """``nvfp4_fused_moe``'s launches: ``scales`` is ``(hidden_scale,
+    gated_scale)``, ``stacks`` the arranged ``(up_gate, up_gate_scales,
+    up_gate_scale, down, down_scales, down_scale)``.
+    """  # noqa: D205
+    hidden_scale, gated_scale = scales
+    up_gate, up_gate_scales, up_gate_scale, down, down_scales, down_scale = (
+        stacks
+    )
+    tokens, k = hidden.shape
+    held, width = up_gate.shape[0], up_gate.shape[1] // 2
+    top = route.ids.shape[1]
+
+    alphas = [
+        torch.empty(held, dtype=torch.float32, device="cuda") for _ in range(3)
+    ]
+    program(
+        root,
+        NVFP4_ALPHAS,
+        "nvfp4_alphas",
+        "_nvfp4_alphas_kernel",
+        {
+            **dict.fromkeys(
+                (
+                    "hidden_scale_ptr",
+                    "gated_scale_ptr",
+                    "up_gate_scale_ptr",
+                    "down_scale_ptr",
+                    "up_ptr",
+                    "gate_ptr",
+                    "down_ptr",
+                ),
+                pointer("*fp32"),
+            ),
+            "held": I32,
+            "BLOCK": 256,
+            "num_warps": 4,
+        },
+    ).launch(
+        (-(-held // 256), 1, 1),
+        hidden_scale,
+        gated_scale,
+        up_gate_scale,
+        down_scale,
+        *alphas,
+        held,
+    )
+    up_alpha, gate_alpha, down_alpha = alphas
+    x_values, x_scales = nvfp4_quantize(root, hidden, hidden_scale, False)
+
+    tile = token_tile(tokens * top, held, TILE_TOKENS)
+    rows_cluster = cluster(tile, width, k)
+    sorted_ = moe_sort(
+        root, route.ids, route.weights, route.live, route.window, tile
+    )
+    rows = sorted_.rows
+
+    def product(name, fields):
+        fields = {
+            "hidden": k,
+            "intermediate": width,
+            "experts": held,
+            "top": top,
+            "tile": [tile, TILE_COLUMNS],
+            "cluster": list(rows_cluster),
+            **fields,
+        }
+        key = "-".join(
+            ["nvfp4", name, str(k), str(width), str(held), str(top)]
+            + [str(tile), *map(str, rows_cluster), fields.get("activation", "")]
+        )
+        return module(root, "cuda", NVFP4_PRODUCTS[name], fields, key)
+
+    tactic = (
+        tokens,
+        rows,
+        k,
+        width,
+        held,
+        top,
+        tile,
+        TILE_COLUMNS,
+        *rows_cluster,
+    )
+    gated = torch.empty(rows, width // 2, dtype=torch.uint8, device="cuda")
+    gated_scales = torch.empty(
+        swizzled_extents(rows, width // 16), dtype=torch.uint8, device="cuda"
+    )
+    workspace = torch.empty(GEMM_WORKSPACE, dtype=torch.uint8, device="cuda")
+    product("gate_up", {"activation": activation}).launch(
+        x_values,
+        x_scales,
+        up_gate,
+        up_gate_scales,
+        up_alpha,
+        gate_alpha,
+        sorted_.tile_to_expert,
+        sorted_.tile_to_limit,
+        sorted_.permuted_to_token,
+        sorted_.working,
+        sorted_.padded,
+        gated,
+        gated_scales,
+        workspace,
+        GEMM_WORKSPACE,
+        *tactic,
+        abi_code(torch.uint8),
+    )
+    products = torch.empty(rows, k, dtype=torch.bfloat16, device="cuda")
+    product("down", {}).launch(
+        gated,
+        gated_scales,
+        down,
+        down_scales,
+        down_alpha,
+        sorted_.tile_to_expert,
+        sorted_.tile_to_limit,
+        sorted_.working,
+        sorted_.padded,
+        products,
+        workspace,
+        GEMM_WORKSPACE,
+        *tactic,
+        abi_code(torch.bfloat16),
+    )
+    out = torch.empty(tokens, k, dtype=torch.bfloat16, device="cuda")
+    moe_combine(
+        root, products, sorted_.expanded_to_permuted, route.weights, out
+    )
+    return out
+
+
+def dequant_fused_moe(root, hidden, stacks, blocks, route, activation):
+    """``dequant_fused_moe``'s launches: ``stacks`` is ``(up_gate,
+    up_gate_scales, up_gate_scale, down, down_scales, down_scale)``, the
+    tensor scales ``None`` for FP8 blocks.
+    """  # noqa: D205
+    up_gate, up_gate_scales, up_gate_scale, down, down_scales, down_scale = (
+        stacks
+    )
+    tokens, k = hidden.shape
+    held, width = up_gate.shape[0], up_gate.shape[1] // 2
+    top = route.ids.shape[1]
+    nvfp4 = up_gate.dtype == torch.uint8
+
+    tile = token_tile(tokens * top, held, DEQUANT_TILES)
+    sorted_ = moe_sort(
+        root, route.ids, route.weights, route.live, route.window, tile
+    )
+    rows = sorted_.rows
+    block_k, block_rows = (64, 1) if nvfp4 else (blocks[1], blocks[0])
+
+    def launch(x, values, scales, scale, gated, n, depth, out):
+        program(
+            root,
+            DEQUANT_EXPERTS,
+            "dequant_experts",
+            "_dequant_experts_kernel",
+            {
+                "x_ptr": pointer(element(x.dtype)),
+                "values_ptr": pointer(element(values.dtype)),
+                "scales_ptr": pointer("*fp8e4nv" if nvfp4 else "*fp32"),
+                "tensor_scales_ptr": pointer("*fp32", False),
+                "tile_to_expert_ptr": pointer("*u32"),
+                "tile_to_limit_ptr": pointer("*u32"),
+                "permuted_to_token_ptr": pointer("*u32"),
+                "working_ptr": pointer("*u32"),
+                "out_ptr": pointer(element(out.dtype)),
+                "width": extent(n),
+                "k": extent(depth),
+                "held": I32,
+                "x_row_stride": extent(x.stride(0)),
+                "PACKING": "nvfp4" if nvfp4 else "fp8_blocks",
+                "GATED": gated,
+                "ACTIVATION": activation,
+                "BLOCK_M": tile,
+                "BLOCK_N": 64,
+                "BLOCK_K": block_k,
+                "BLOCK_ROWS": block_rows,
+                "num_warps": 4,
+                "num_stages": 3,
+            },
+        ).launch(
+            (rows // tile, -(-n // 64), 1),
+            x,
+            values,
+            scales,
+            0 if scale is None else scale,
+            sorted_.tile_to_expert,
+            sorted_.tile_to_limit,
+            sorted_.permuted_to_token,
+            sorted_.working,
+            out,
+            n,
+            depth,
+            held,
+            x.stride(0),
+        )
+
+    gated = torch.empty(rows, width, dtype=hidden.dtype, device="cuda")
+    launch(
+        hidden, up_gate, up_gate_scales, up_gate_scale, True, width, k, gated
+    )
+    products = torch.empty(rows, k, dtype=hidden.dtype, device="cuda")
+    launch(gated, down, down_scales, down_scale, False, k, width, products)
+    out = torch.empty(tokens, k, dtype=hidden.dtype, device="cuda")
+    moe_combine(
+        root, products, sorted_.expanded_to_permuted, route.weights, out
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# The stacks, and the operators' formulas in FP32 with the bound of the
+# device's roundings.
+
+
+def shuffled(rows: int, gated: bool) -> torch.Tensor:
+    """Where each row of a matrix of ``rows`` rows lies in
+    ``Rows::Shuffled { gated }``: the two halves interleaved when gated, then
+    within each block of 32 rows row ``r`` at ``(r mod 4) · 8 + r / 4``.
+    """  # noqa: D205
+    row = torch.arange(rows, device="cuda")
+    half = rows // 2
+    if gated:
+        row = torch.where(row < half, 2 * row, 2 * (row - half) + 1)
+    within = row % 32
+    return (row // 32) * 32 + (within % 4) * 8 + within // 4
+
+
+def arranged(stack: torch.Tensor, gated: bool) -> torch.Tensor:
+    """A stack's matrices with their rows in ``Rows::Shuffled { gated }``."""
+    out = torch.empty_like(stack)
+    out[:, shuffled(stack.shape[1], gated)] = stack
+    return out
+
+
+@dataclasses.dataclass
+class Stack:
+    """An expert stack: its stored operands and its decoded FP32 matrices
+    without the tensor scales, which ``scale`` holds per expert and
+    projection (``[projections, held]``, ``None`` for FP8 blocks).
+    """  # noqa: D205
+
+    values: torch.Tensor
+    scales: torch.Tensor
+    scale: torch.Tensor | None
+    decoded: torch.Tensor
+
+
+def nvfp4_stack(weights: torch.Tensor, projections: int) -> Stack:
+    """``weights`` ``[held, rows, k]`` encoded as an NVFP4 stack, each of an
+    expert's ``projections`` row halves under its own tensor scale, block
+    scales row-major.
+    """  # noqa: D205
+    held, rows, k = weights.shape
+    share = rows // projections
+    parts = weights.reshape(held, projections, share, k)
+    scale = parts.abs().amax(dim=(2, 3)) / NVFP4_RANGE
+    encodings = [
+        [
+            nvfp4_encode(parts[e, p], scale[e, p].reshape(1))
+            for p in range(projections)
+        ]
+        for e in range(held)
+    ]
+
+    def stacked(field):
+        return torch.stack(
+            [torch.cat([field(one) for one in expert]) for expert in encodings]
+        )
+
+    return Stack(
+        stacked(lambda one: one.values),
+        stacked(lambda one: one.scales),
+        scale.T.contiguous(),
+        stacked(lambda one: one.decoded()),
+    )
+
+
+def fp8_block_stack(held, rows, k, blocks) -> Stack:
+    """A stack of E4M3 codes with an F32 factor per block of ``blocks``."""
+    codes = e4m3(normal(held, rows, k, dtype=torch.float32, scale=100.0))
+    extents = (-(-rows // blocks[0]), -(-k // blocks[1]))
+    factors = torch.rand(held, *extents, device="cuda") * 1e-4
+    expanded = factors.repeat_interleave(blocks[0], 1).repeat_interleave(
+        blocks[1], 2
+    )
+    return Stack(codes, factors, None, codes.float() * expanded[:, :rows, :k])
+
+
+def activate(x: torch.Tensor, activation: str) -> torch.Tensor:
+    """The gate's activation in FP32."""
+    if activation == "silu":
+        return torch.nn.functional.silu(x)
+    return torch.nn.functional.gelu(x, approximate="tanh")
+
+
+#: The unit roundoff of FP32, and the relative error the devices' gated rows
+#: carry beyond their sums' (the alphas' products, the approximate exponential
+#: and reciprocal of the activation, the encoder's reciprocal): sixteen ulps.
+UNIT = 2.0**-24
+APPROXIMATE = 2.0**-19
+
+#: The largest slope of the gate activations (silu's 1.0998, gelu_tanh's
+#: 1.1289).
+SLOPE = 1.13
+
+
+def nvfp4_rounding(y: torch.Tensor, error: torch.Tensor):
+    """``y``'s NVFP4 encoding of unit tensor scale, decoded, and the most the
+    decoding of any encoding of values within ``error`` of ``y`` differs from
+    it: a value at a code's rounding midpoint, or a block whose largest
+    magnitude is at a block scale's, may round either way.
+    """  # noqa: D205
+    rows, width = y.shape
+    blocks = y.reshape(rows, width // 16, 16)
+    errors = error.reshape(rows, width // 16, 16)
+    amax = blocks.abs().amax(dim=-1)
+    slack = errors.amax(dim=-1) + amax * 2.0**-22
+    six = torch.full_like(amax, 6.0)
+
+    def block_scale(magnitude):
+        return e4m3(divide(magnitude, six)).float()[..., None]
+
+    def decoded(values, scale):
+        quotient = torch.where(
+            scale != 0, divide(values, scale), torch.zeros_like(values)
+        )
+        return e2m1_value(e2m1(quotient)) * scale
+
+    reference = decoded(blocks, block_scale(amax))
+    deviation = torch.zeros_like(reference)
+    for magnitude in ((amax - slack).clamp_min(0.0), amax + slack):
+        for values in (blocks - errors, blocks + errors):
+            candidate = decoded(values, block_scale(magnitude))
+            deviation = torch.maximum(deviation, (candidate - reference).abs())
+    return reference.reshape(rows, width), deviation.reshape(rows, width)
+
+
+def routed_reference(x, stacks, alphas, route, activation, dtype, encoded):
+    """The routed experts' sum in FP32 and the bound of the device's
+    roundings, for the live rows of ``x`` (the rows the first product reads,
+    as FP32 values): ``stacks`` is the decoded ``(up_gate, down)`` without
+    tensor scales, ``alphas`` the ``(up, gate, down)`` factors of each held
+    expert, and the gated rows are NVFP4-encoded (``encoded``) or rounded to
+    ``dtype``, the products' and the output's type.
+
+    The bound is half an ulp of ``dtype`` of each rounded value, the FP32
+    error of each sum (``2 · terms · 2^-24`` of the sum of its terms'
+    magnitudes) and of the gated rows' approximations, carried through the
+    second product with the encoding's worst deviation (``nvfp4_rounding``).
+    """  # noqa: D205
+    up_gate, down = stacks
+    tokens, k = x.shape
+    held, width = up_gate.shape[0], up_gate.shape[1] // 2
+    top = route.ids.shape[1]
+    half = torch.finfo(dtype).eps / 2
+    out = torch.zeros(tokens, down.shape[1], device="cuda")
+    bound = torch.zeros_like(out)
+    live = torch.arange(tokens, device="cuda")[:, None] < route.live_rows
+    for e in range(held):
+        token, k_ = ((route.ids == route.first + e) & live).nonzero(
+            as_tuple=True
+        )
+        if len(token) == 0:
+            continue
+        rows = x[token]
+        up_w, gate_w = up_gate[e, :width], up_gate[e, width:]
+        up_alpha, gate_alpha, down_alpha = (alpha[e] for alpha in alphas)
+        up = (rows @ up_w.T) * up_alpha
+        gate = (rows @ gate_w.T) * gate_alpha
+        activated = activate(gate, activation)
+        y = activated * up
+        error = (
+            2
+            * k
+            * UNIT
+            * (
+                up_alpha.abs() * (rows.abs() @ up_w.abs().T) * activated.abs()
+                + SLOPE
+                * gate_alpha.abs()
+                * (rows.abs() @ gate_w.abs().T)
+                * up.abs()
+            )
+            + APPROXIMATE * y.abs()
+        )
+        if encoded:
+            y, deviation = nvfp4_rounding(y, error)
+        else:
+            deviation = y.abs() * half + error
+
+        down_w = down[e]
+        product = (y @ down_w.T) * down_alpha
+        spread = (y.abs() + deviation) @ down_w.abs().T
+        product_bound = (
+            down_alpha.abs()
+            * (2 * width * UNIT * spread + deviation @ down_w.abs().T)
+            + product.abs() * half
+        )
+        weight = route.weights[token, k_].float()[:, None]
+        out.index_add_(0, token, weight * product)
+        bound.index_add_(
+            0,
+            token,
+            weight.abs() * product_bound
+            + top * UNIT * (weight * product).abs(),
+        )
+    return out, bound + (out.abs() + bound) * half
+
+
+def gated_amax(x, up_gate: Stack, hidden_scale, route) -> torch.Tensor:
+    """The largest magnitude of the gated rows of the held live routes,
+    ``silu(gate · x · s_gate) · (up · x · s_up)``: what a calibration
+    measures a gated scale by.
+    """  # noqa: D205
+    held, width = up_gate.decoded.shape[0], up_gate.decoded.shape[1] // 2
+    tokens = x.shape[0]
+    live = torch.arange(tokens, device="cuda")[:, None] < route.live_rows
+    amax = torch.zeros(1, device="cuda")
+    for e in range(held):
+        token, _ = ((route.ids == route.first + e) & live).nonzero(
+            as_tuple=True
+        )
+        if len(token) == 0:
+            continue
+        product = x[token] @ up_gate.decoded[e].T
+        up = product[:, :width] * (hidden_scale * up_gate.scale[0, e])
+        gate = product[:, width:] * (hidden_scale * up_gate.scale[1, e])
+        gated = activate(gate, "silu") * up
+        amax = torch.maximum(amax, gated.abs().amax().reshape(1))
+    return amax
+
+
+def assert_within(out, reference, bound, rows):
+    """``out``'s first ``rows`` rows lie within ``bound`` of ``reference``."""
+    error = (out[:rows].float() - reference[:rows]).abs()
+    excess = error - bound[:rows]
+    worst = excess.max().item()
+    assert worst <= 0, (
+        f"{(excess > 0).sum().item()} elements past their bound, the worst "
+        f"by {worst} (error {error.max().item()})"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The routed experts' tests.
+
+#: A decode step and a prefill step: tokens, routes a token, the live rows
+#: (``None`` for every row).
+STEPS = {"decode": (6, 4, 4), "prefill": (300, 4, None)}
+
+
+@pytest.mark.parametrize("step", ["decode", "prefill"])
+def test_nvfp4_fused_moe_is_the_routed_sum_of_the_encoded_products(
+    workspace, step
+):
+    torch.manual_seed(7)
+    tokens, top, live = STEPS[step]
+    # Eight held experts of 128 columns over 256 features, slots 8 .. 16 of
+    # 16; the prefill step's tiles of 128 rows run in clusters of two.
+    held, width, k, window = 8, 128, 256, (16, 8, 8)
+    route = routing(tokens, top, window, live)
+    up_gate = nvfp4_stack(normal(held, 2 * width, k, scale=0.05).float(), 2)
+    down = nvfp4_stack(normal(held, k, width, scale=0.05).float(), 1)
+    hidden = normal(tokens, k)
+    hidden_scale = scalar(hidden.float().abs().max().item() / NVFP4_RANGE)
+    x = nvfp4_encode(hidden, hidden_scale).decoded()
+
+    # The gated rows' calibrated scale: their largest magnitude over the
+    # range.
+    gated_scale = gated_amax(x, up_gate, hidden_scale, route) / NVFP4_RANGE
+    up_scale, gate_scale = up_gate.scale
+
+    stacks = (
+        arranged(up_gate.values, True),
+        torch.stack([swizzle(one) for one in arranged(up_gate.scales, True)]),
+        up_gate.scale,
+        arranged(down.values, False),
+        torch.stack([swizzle(one) for one in arranged(down.scales, False)]),
+        down.scale[0].contiguous(),
+    )
+    out = nvfp4_fused_moe(
+        workspace, hidden, (hidden_scale, gated_scale), stacks, route, "silu"
+    )
+
+    alphas = (
+        (hidden_scale * up_scale) / gated_scale,
+        hidden_scale * gate_scale,
+        gated_scale * down.scale[0],
+    )
+    reference, bound = routed_reference(
+        x,
+        (up_gate.decoded, down.decoded),
+        alphas,
+        route,
+        "silu",
+        torch.bfloat16,
+        True,
+    )
+    torch.cuda.synchronize()
+    assert_within(out, reference, bound, route.live_rows)
+
+
+#: The weight-only stacks: NVFP4 (blocks of 1 x 16) and FP8 scaled by blocks
+#: of 128 x 128, the latter in FP16 rows with the tanh GELU.
+PACKINGS = {
+    "nvfp4": ((1, 16), torch.bfloat16, "silu"),
+    "fp8_blocks": ((128, 128), torch.float16, "gelu_tanh"),
+}
+
+
+@pytest.mark.parametrize("step", ["decode", "prefill"])
+@pytest.mark.parametrize("packing", ["nvfp4", "fp8_blocks"])
+def test_dequant_fused_moe_is_the_routed_sum_of_the_decoded_products(
+    workspace, packing, step
+):
+    torch.manual_seed(8)
+    tokens, top, live = STEPS[step]
+    blocks, dtype, activation = PACKINGS[packing]
+    # Six held experts of 96 columns over 320 features, slots 3 .. 9 of 12:
+    # routes to slots on both sides of the window are other ranks'. The FP8
+    # blocks straddle the up and the gate rows and end inside the extents.
+    held, width, k, window = 6, 96, 320, (12, 3, 6)
+    route = routing(tokens, top, window, live)
+    if packing == "nvfp4":
+        up_gate = nvfp4_stack(normal(held, 2 * width, k, scale=0.05).float(), 2)
+        down = nvfp4_stack(normal(held, k, width, scale=0.05).float(), 1)
+        tensor_scales = (up_gate.scale, down.scale[0].contiguous())
+        alphas = (*up_gate.scale, down.scale[0])
+    else:
+        up_gate = fp8_block_stack(held, 2 * width, k, blocks)
+        down = fp8_block_stack(held, k, width, blocks)
+        tensor_scales = (None, None)
+        alphas = (torch.ones(held, device="cuda"),) * 3
+    hidden = normal(tokens, k, dtype=dtype)
+
+    stacks = (
+        up_gate.values,
+        up_gate.scales,
+        tensor_scales[0],
+        down.values,
+        down.scales,
+        tensor_scales[1],
+    )
+    out = dequant_fused_moe(
+        workspace, hidden, stacks, blocks, route, activation
+    )
+
+    reference, bound = routed_reference(
+        hidden.float(),
+        (up_gate.decoded, down.decoded),
+        alphas,
+        route,
+        activation,
+        dtype,
+        False,
+    )
+    torch.cuda.synchronize()
+    assert_within(out, reference, bound, route.live_rows)
