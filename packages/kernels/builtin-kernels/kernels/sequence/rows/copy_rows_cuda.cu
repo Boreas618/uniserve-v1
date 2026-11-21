@@ -97,7 +97,10 @@ __device__ __forceinline__ void copy_row_bytes(
 
 // Vectorized direct row-to-row copy kernel:
 //   destination[dst_idx[r]] = source[src_idx[r]]
-// Skips rows where dst_idx[r] < 0, src_idx[r] < 0, or (same_buf && dst_idx[r] == src_idx[r]).
+// Skips rows where dst_idx[r] < 0, src_idx[r] < 0, an index names no row of its view
+// (src_idx[r] >= src_rows, dst_idx[r] >= dst_rows), or (same_buf && dst_idx[r] == src_idx[r]).
+// The indices come from the device (a verification's accepted token), so the bounds are what
+// keeps a wrong index from reading or writing past the views.
 // Grid: (count, blocks_per_row, 1), Block: 256 threads (8 warps).
 extern "C" __global__ void __launch_bounds__(256) uniserve_copy_rows_bytes(
     const uint8_t* __restrict__ source,
@@ -106,7 +109,9 @@ extern "C" __global__ void __launch_bounds__(256) uniserve_copy_rows_bytes(
     const int32_t* __restrict__ dst_indices,
     int32_t count,
     int64_t row_bytes,
-    int32_t same_buf) {
+    int32_t same_buf,
+    int64_t src_rows,
+    int64_t dst_rows) {
     const int32_t row = blockIdx.x;
     if (row >= count) {
         return;
@@ -118,7 +123,7 @@ extern "C" __global__ void __launch_bounds__(256) uniserve_copy_rows_bytes(
 
     const int32_t dst_row = dst_indices[row];
     const int32_t src_row = src_indices[row];
-    if (dst_row < 0 || src_row < 0) {
+    if (dst_row < 0 || src_row < 0 || src_row >= src_rows || dst_row >= dst_rows) {
         return;
     }
     if (same_buf != 0 && dst_row == src_row) {
@@ -141,7 +146,9 @@ extern "C" __global__ void __launch_bounds__(256) uniserve_copy_rows_bytes(
 // one `(src_indices, dst_indices)` mapping:
 //   dsts[v][dst_idx[r]] = srcs[v][src_idx[r]]
 // A null source view reads its destination: a copy within one view, which the caller passes once.
-// Skips rows where dst_idx[r] < 0, src_idx[r] < 0, or (dsts[v] == srcs[v] && dst_idx[r] == src_idx[r]).
+// Skips rows where dst_idx[r] < 0, src_idx[r] < 0, an index names no row of every view of its side
+// (src_idx[r] >= src_rows, dst_idx[r] >= dst_rows: the fewest rows of the launch's source and
+// destination views), or (dsts[v] == srcs[v] && dst_idx[r] == src_idx[r]).
 // Grid: (count, blocks_per_row, num_views), Block: 256 threads (8 warps).
 extern "C" __global__ void __launch_bounds__(256) uniserve_copy_rows_batch32_bytes(
     uint8_t* d0, uint8_t* d1, uint8_t* d2, uint8_t* d3,
@@ -164,7 +171,9 @@ extern "C" __global__ void __launch_bounds__(256) uniserve_copy_rows_batch32_byt
     const int32_t* __restrict__ dst_indices,
     int32_t count,
     int64_t row_bytes,
-    int32_t num_views) {
+    int32_t num_views,
+    int64_t src_rows,
+    int64_t dst_rows) {
     const int32_t row = blockIdx.x;
     const int32_t view_idx = blockIdx.z;
     if (row >= count || view_idx >= num_views) {
@@ -197,7 +206,7 @@ extern "C" __global__ void __launch_bounds__(256) uniserve_copy_rows_batch32_byt
 
     const int32_t dst_row = dst_indices[row];
     const int32_t src_row = src_indices[row];
-    if (dst_row < 0 || src_row < 0) {
+    if (dst_row < 0 || src_row < 0 || src_row >= src_rows || dst_row >= dst_rows) {
         return;
     }
     if (d_base == s_base && dst_row == src_row) {

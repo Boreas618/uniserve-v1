@@ -42,6 +42,11 @@ fn row_bytes(view: &Tensor) -> Result<usize> {
     Ok(columns * view.dtype().size())
 }
 
+/// The fewest rows any of `views`, row-major `[rows, columns]` tensors, holds.
+fn rows_of<'a>(views: impl Iterator<Item = &'a Tensor>) -> usize {
+    views.map(|view| view.shape()[0]).min().unwrap_or(0)
+}
+
 /// `copy_rows_batch` on its CUDA program.
 struct CopyRowsCuda;
 
@@ -85,6 +90,14 @@ impl Kernel<CopyRowsBatch> for CopyRowsCuda {
             return Ok(());
         }
 
+        // The rows every view of a side holds: the program copies no row an index names past
+        // them, whatever the indices, which the device computes.
+        let into_rows = rows_of(args.destinations.iter().map(|view| &**view));
+        let from_rows = match args.sources.is_empty() {
+            true => into_rows,
+            false => rows_of(args.sources.iter().copied()),
+        };
+
         let blocks = width.div_ceil(BLOCK_BYTES).clamp(1, 16);
         let module = compute::module(
             COPY_ROWS,
@@ -118,6 +131,8 @@ impl Kernel<CopyRowsBatch> for CopyRowsCuda {
             arguments.push(Arg::from(count));
             arguments.push(Arg::from(width));
             arguments.push(Arg::from(views));
+            arguments.push(Arg::from(from_rows));
+            arguments.push(Arg::from(into_rows));
             compute::launch(&module, Grid::new([count, blocks, views]), &mut arguments)?;
         }
         Ok(())
