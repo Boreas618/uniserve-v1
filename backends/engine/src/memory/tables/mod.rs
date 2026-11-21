@@ -681,7 +681,8 @@ impl BlockTables {
     ///   holds what a copy reads and writes until then;
     /// - `Commit`, `Replicate`: the entry it names becomes read-only, and stays so whatever the
     ///   response: a crossing reads the block once no batch in flight writes it, and none launched
-    ///   after the stamp does;
+    ///   after the stamp does. An entry that was writable is a change, which clears its writable
+    ///   bit in the device block table before the next batch;
     /// - `Finish` that reports a copy run: the copy is offered to no further batch, which it
     ///   already is once started;
     /// - `Finish` that gives a copy up: a copy that no batch has started is dropped and never
@@ -728,14 +729,15 @@ impl BlockTables {
             | Request::Replicate {
                 owner, class, at, ..
             } => {
+                let key = self.slot(*owner).map(|slot| (slot, *class, *at));
                 let mut protected = None;
-                let entry = self
-                    .slot(*owner)
-                    .and_then(|slot| self.entries.get_mut(&(slot, *class, *at)));
+                let mut turned = false;
+                let entry = key.and_then(|key| self.entries.get_mut(&key));
                 if let Some((runs, writable, holder)) = entry
                     && holder == owner
                 {
                     if *writable {
+                        turned = true;
                         protected = runs
                             .iter()
                             .copied()
@@ -745,6 +747,12 @@ impl BlockTables {
                 }
                 if let Some(run) = protected {
                     self.protections.push((run, false));
+                }
+                // The entry's writable bit in the device block table clears with the next write
+                // of the tables: the position is a change, its unit unchanged. An allocation not
+                // yet written stays marked as one, and is reset by no change: it is read-only.
+                if let Some(key) = key.filter(|_| turned) {
+                    self.changed.entry(key).or_insert(false);
                 }
                 Ok(())
             }

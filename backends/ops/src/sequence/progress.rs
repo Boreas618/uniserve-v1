@@ -39,6 +39,8 @@ pub struct PrepareArgs {
     pub staged_slots: Operand,
     /// `[rows, pages]` u32: each row's page table, the call's own.
     pub tables: Operand,
+    /// `[rows, pages]` u32: each entry's writable bit, nonzero where a batch may write it.
+    pub writable: Operand,
     /// `[rows, 2]` u32: each row's random stream, the low and high words of its key.
     pub seeds: Operand,
     /// `[rows, state_pages]` u32: each row's writable state checkpoint block table (`u32::MAX`
@@ -68,6 +70,10 @@ pub struct PrepareArgs {
     /// `[rows]` u32: receives the physical block each row writes its state checkpoint into.
     #[written]
     pub checkpoint_blocks: Operand,
+    /// `[rows]` u32: receives 1 for a row whose device-placed tokens name an entry it may not
+    /// write, 0 otherwise.
+    #[written]
+    pub refused: Operand,
     /// The tokens of a page of `tables`.
     pub page: u64,
     /// The tokens per state checkpoint block of `state_tables`; `0` disables checkpoints.
