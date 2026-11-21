@@ -268,7 +268,7 @@ impl DecoderBlock {
                         x: &hidden,
                         weight: &self.norm1,
                         eps: self.eps,
-                        dtype: uniserve::abi::dtype_code(ACTIVATION) as usize,
+                        dtype: evoserve::abi::dtype_code(ACTIVATION) as usize,
                         out,
                     })
                 })?;

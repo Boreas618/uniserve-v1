@@ -66,14 +66,14 @@ impl Module {
     }
 }
 
-/// The C entry every native module exports: `int32_t uniserve_launch(const <call>* call, void*
+/// The C entry every native module exports: `int32_t evoserve_launch(const <call>* call, void*
 /// stream)`, its call structure being the kernel's own.
-pub const LAUNCH_ENTRY: &str = "uniserve_launch";
+pub const LAUNCH_ENTRY: &str = "evoserve_launch";
 
 /// The C entry a native module that reads files published beside its library exports:
-/// `int32_t uniserve_load(LoadCall* call, void* stream)`, called once when the module is loaded
+/// `int32_t evoserve_load(LoadCall* call, void* stream)`, called once when the module is loaded
 /// with the directory of its files.
-pub const LOAD_ENTRY: &str = "uniserve_load";
+pub const LOAD_ENTRY: &str = "evoserve_load";
 
 /// A compiled module read from disk on the host, ready to load into a CUDA context with
 /// [`load_staged`].

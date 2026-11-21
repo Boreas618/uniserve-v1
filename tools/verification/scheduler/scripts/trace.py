@@ -61,9 +61,9 @@ CORE_MODULES = ("collections", "handles", "fault", "machine", "scheduler")
 
 TRACE_EXPORTER_RS = r"""
 use std::collections::BTreeMap;
-use uniserve_core::fault::Fault;
-use uniserve_core::machine::{Machine, drain};
-use uniserve_core::scheduler::{
+use evoserve_core::fault::Fault;
+use evoserve_core::machine::{Machine, drain};
+use evoserve_core::scheduler::{
     Batch, BatchSeq, Budget, Executor, ExecutorInput, ExecutorOutput, Input, Output, Position,
     Scheduler, Unit, Work,
 };

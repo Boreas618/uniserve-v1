@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Self-authored Blackwell sm_100a CUDA C++ / inline PTX `tcgen05.mma.kind::mxf8f6f4.block_scale`
-// 128K Indexer Suite for DeepSeek-V4.1-Flash (compiled via `uniserve_compile.cuda.cubin`).
+// 128K Indexer Suite for DeepSeek-V4.1-Flash (compiled via `evoserve_compile.cuda.cubin`).
 //
-// Kernels (selected via -DUNISERVE_KERNEL_<NAME>):
+// Kernels (selected via -DEVOSERVE_KERNEL_<NAME>):
 //   1. `index_score_full_sm100` (Level-1 full-context 64K/128K indexer):
 //      Persistent wave-exact `grid = min(requests * splits, 304)` (2 CTAs/SM), 7-warp (224 thr),
 //      STAGES=4 (85 KB dyn SMEM) hardware 2D-TMA (`16U4_ALIGN16B`, `SWIZZLE_128B`,
@@ -46,7 +46,7 @@
 #define DSV41_TOPK_BLOCKS 2048
 #endif
 
-#ifdef UNISERVE_KERNEL_INDEX_SCORE_FULL
+#ifdef EVOSERVE_KERNEL_INDEX_SCORE_FULL
 static constexpr uint64_t L2_EVICT_LAST = 0x14F0000000000000ULL;
 #endif
 
@@ -75,7 +75,7 @@ __device__ __forceinline__ void mbar_arrive(uint32_t addr) {
   asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" : : "r"(addr));
 }
 
-#ifdef UNISERVE_KERNEL_INDEX_SCORE_FULL
+#ifdef EVOSERVE_KERNEL_INDEX_SCORE_FULL
 __device__ __forceinline__ void mbar_expect_tx(uint32_t addr, uint32_t tx_bytes) {
   asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                :
@@ -131,7 +131,7 @@ __device__ __forceinline__ void tcgen05_commit(uint32_t mbar) {
                : "r"(mbar));
 }
 
-#ifdef UNISERVE_KERNEL_INDEX_SCORE_FULL
+#ifdef EVOSERVE_KERNEL_INDEX_SCORE_FULL
 template <uint32_t ELEM_TYPE, uint32_t BOX0, uint32_t BOX1>
 __device__ __forceinline__ void init_tensormap_2d(
     uint8_t* tmap_gmem,
@@ -219,7 +219,7 @@ __device__ __forceinline__ uint32_t float_to_ordered_u32(float v) {
   return (bits >> 31) ? ~bits : (bits | 0x80000000u);
 }
 
-#if defined(UNISERVE_KERNEL_INDEX_SCORE_FULL) || defined(UNISERVE_KERNEL_INDEX_SCORE_CAND_G4)
+#if defined(EVOSERVE_KERNEL_INDEX_SCORE_FULL) || defined(EVOSERVE_KERNEL_INDEX_SCORE_CAND_G4)
 __device__ __forceinline__ void st_global_cs_u32(uint32_t* ptr, uint32_t v) {
   asm volatile("st.global.cs.u32 [%0], %1;" : : "l"(ptr), "r"(v) : "memory");
 }
@@ -238,7 +238,7 @@ __device__ __forceinline__ bool same_req_table_4pt(
 }
 #endif
 
-#ifdef UNISERVE_KERNEL_INDEX_SCORE_CAND
+#ifdef EVOSERVE_KERNEL_INDEX_SCORE_CAND
 __device__ __forceinline__ int32_t find_request(
     const int32_t* __restrict__ offsets, int32_t requests, int32_t token) {
   int32_t lo = 0, hi = requests - 1;
@@ -279,17 +279,17 @@ __device__ __forceinline__ float reduce32_relu_weighted(const float v[32], const
 
 }  // namespace
 
-#ifdef UNISERVE_KERNEL_INDEX_SCORE_FULL
+#ifdef EVOSERVE_KERNEL_INDEX_SCORE_FULL
 // Persistent Wave-Exact 2D-TMA Level-1 Indexer:
 // Grid: [min(requests * splits, 304), 1, 1], Block: 224 threads (7 warps), 2 CTAs/SM.
 // Dynamic SMEM: 86,016 B (STAGES = 4 -> 2 CTAs/SM with 256 TMEM cols).
 // Warp 4 issues 4-deep hardware 2D-TMA loads (`L2_EVICT_LAST`), warp 6 independently loads
 // UE8M0 scales, warp 5 issues `tcgen05` MXFP4xE4M3 MMA, and warps 0..3 drain TMEM via x32
 // loads and emit streaming `st.global.cs.u32` scores.
-// When `UNISERVE_EMIT_BLKMAX` is defined, also emits 8-key block-maxima `blk_max[q, b]` via
+// When `EVOSERVE_EMIT_BLKMAX` is defined, also emits 8-key block-maxima `blk_max[q, b]` via
 // 3 warp-shuffle reductions and a single coalesced `uint4` store per warp for exact block-max
 // superset top-k selection (`SelectTopkFullBlkmax` & `SelectCandidateBlocksBlkmax`).
-#ifdef UNISERVE_EMIT_BLKMAX
+#ifdef EVOSERVE_EMIT_BLKMAX
 extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_blkmax_sm100(
     const uint8_t* __restrict__ q_codes_ptr,
     const uint8_t* __restrict__ q_scales_ptr,
@@ -702,7 +702,7 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
         uint32_t* out1 = scores_ptr + (local_t0 + 1) * capacity;
         uint32_t* out2 = scores_ptr + (local_t0 + 2) * capacity;
         uint32_t* out3 = scores_ptr + (local_t0 + 3) * capacity;
-#ifdef UNISERVE_EMIT_BLKMAX
+#ifdef EVOSERVE_EMIT_BLKMAX
         uint32_t* bm0 = blk_max_ptr + (local_t0 + 0) * max_blocks;
         uint32_t* bm1 = blk_max_ptr + (local_t0 + 1) * max_blocks;
         uint32_t* bm2 = blk_max_ptr + (local_t0 + 2) * max_blocks;
@@ -741,7 +741,7 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
             }
             sums[g] = reduce32_relu_weighted(v, s_w[g]);
           }
-#ifdef UNISERVE_EMIT_BLKMAX
+#ifdef EVOSERVE_EMIT_BLKMAX
           const bool in_range = (at < s_end);
           const int32_t blk0 = (s_start + bi * 128 + warp * 32) >> 3;
           const bool can_vec4 = ((max_blocks & 3) == 0) && (blk0 + 4 <= max_blocks);
@@ -803,7 +803,7 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
 }
 #endif
 
-#ifdef UNISERVE_KERNEL_INDEX_SCORE_CAND
+#ifdef EVOSERVE_KERNEL_INDEX_SCORE_CAND
 // Level-2 candidate-block indexer (low-BS `tokens < 48`):
 //   - Persistent `grid = min(tokens * splits, 608)` (TRUE 4 CTAs/SM = 608 slots).
 //   - STAGES = 2 (~39 KB static SMEM), ACC_BUFS = 2 (double-buffered TMEM acc[0..1] = 64 cols),
@@ -1090,7 +1090,7 @@ extern "C" __global__ void __launch_bounds__(288, 4) dsv41_index_score_cand_sm10
 }
 #endif
 
-#ifdef UNISERVE_KERNEL_INDEX_SCORE_CAND_G4
+#ifdef EVOSERVE_KERNEL_INDEX_SCORE_CAND_G4
 // 4-Token Request-Grouped Level-2 Candidate Indexer (`dsv41_index_score_cand_g4_sm100`):
 //   - 9 warps (288 threads), 2 CTAs/SM (`94,208 B` dyn SMEM, 256 TMEM cols, STAGES=2).
 //   - Groups up to 4 consecutive tokens of a request (`M=128 x N=128 x K=128` tcgen05).

@@ -1,4 +1,4 @@
-//! `uniserve stats <address>`: a serving deployment's time series on the command line.
+//! `evoserve stats <address>`: a serving deployment's time series on the command line.
 //!
 //! The command reads the package at the address for its name, the deployment's, connects to the
 //! socket of the daemon that serves that name on this node (`daemon::connections::command::socket`) and
@@ -60,7 +60,7 @@ pub(crate) fn run(args: &StatsArgs) -> Result<ExitCode> {
             refused: Some(refused),
             ..
         } => {
-            eprintln!("uniserve: refused: {refused}");
+            eprintln!("evoserve: refused: {refused}");
             Ok(ExitCode::FAILURE)
         }
         other => anyhow::bail!("the daemon responded {other:?} to a request for its series"),

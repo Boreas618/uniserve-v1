@@ -5,7 +5,7 @@
 //! `by_content`, `ahead`). Every context group draws its pages from the same unified unit pool.
 
 use serde::{Deserialize, Serialize};
-use uniserve_core::contexts::Kind;
+use evoserve_core::contexts::Kind;
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "Kind", rename_all = "snake_case")]
@@ -26,7 +26,7 @@ pub struct ContextPolicy {
     pub by_content: bool,
     /// The inputs after a position its entry depends on beside every input up to it, as a
     /// drafter's entry embeds the token after its position
-    /// (`uniserve::context::Context::reads_ahead`): the key of a block also covers the inputs
+    /// (`evoserve::context::Context::reads_ahead`): the key of a block also covers the inputs
     /// after it its last position reads. Zero for an entry of the inputs up to its position.
     #[serde(default)]
     pub ahead: u32,

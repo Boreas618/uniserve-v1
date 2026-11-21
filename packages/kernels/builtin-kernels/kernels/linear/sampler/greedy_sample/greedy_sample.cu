@@ -18,32 +18,32 @@
 #include <math.h>
 #include <stdint.h>
 
-#ifndef UNISERVE_LOGITS_DTYPE
-#define UNISERVE_LOGITS_DTYPE 0
+#ifndef EVOSERVE_LOGITS_DTYPE
+#define EVOSERVE_LOGITS_DTYPE 0
 #endif
-#ifndef UNISERVE_EXTRAS
-#define UNISERVE_EXTRAS 0
+#ifndef EVOSERVE_EXTRAS
+#define EVOSERVE_EXTRAS 0
 #endif
-#ifndef UNISERVE_WARPS
-#define UNISERVE_WARPS 16
+#ifndef EVOSERVE_WARPS
+#define EVOSERVE_WARPS 16
 #endif
 
 namespace {
 
-constexpr int kThreads = UNISERVE_WARPS * 32;
+constexpr int kThreads = EVOSERVE_WARPS * 32;
 constexpr float kNegInf = -__builtin_huge_valf();
 
-#if UNISERVE_LOGITS_DTYPE == 0
+#if EVOSERVE_LOGITS_DTYPE == 0
 using LogitT = float;
 __device__ __forceinline__ float to_f32(float v) { return v; }
-#elif UNISERVE_LOGITS_DTYPE == 1
+#elif EVOSERVE_LOGITS_DTYPE == 1
 using LogitT = __nv_bfloat16;
 __device__ __forceinline__ float to_f32(__nv_bfloat16 v) { return __bfloat162float(v); }
-#elif UNISERVE_LOGITS_DTYPE == 2
+#elif EVOSERVE_LOGITS_DTYPE == 2
 using LogitT = __half;
 __device__ __forceinline__ float to_f32(__half v) { return __half2float(v); }
 #else
-#error "unsupported UNISERVE_LOGITS_DTYPE"
+#error "unsupported EVOSERVE_LOGITS_DTYPE"
 #endif
 
 __device__ __forceinline__ void update_best(
@@ -65,7 +65,7 @@ __device__ __forceinline__ void warp_reduce_best(float& val, int32_t& idx) {
 
 }  // namespace
 
-extern "C" __global__ void __launch_bounds__(kThreads) uniserve_greedy_sample(
+extern "C" __global__ void __launch_bounds__(kThreads) evoserve_greedy_sample(
     const LogitT* __restrict__ logits,
     const int32_t* __restrict__ counts,
     const int32_t* __restrict__ slots,
@@ -104,7 +104,7 @@ extern "C" __global__ void __launch_bounds__(kThreads) uniserve_greedy_sample(
     // Dividing by a positive finite `divisor` preserves strict order and finite/inf/NaN class
     // except when overflow turns large finite logits into +inf; apply division only if != 1.0f.
     const bool divide = (divisor != 1.0f);
-#if UNISERVE_LOGITS_DTYPE == 0
+#if EVOSERVE_LOGITS_DTYPE == 0
     const bool vec_ok = (reinterpret_cast<uintptr_t>(row_logits) & 15u) == 0;
     const int32_t vec_end = vec_ok ? (vocabulary & ~3) : 0;
     const float4* row4 = reinterpret_cast<const float4*>(row_logits);
@@ -152,10 +152,10 @@ extern "C" __global__ void __launch_bounds__(kThreads) uniserve_greedy_sample(
     const float* row_bias = biased ? (bias + slot * vocab64) : nullptr;
     const int32_t* row_bans = banning ? (bans + mask_row * words) : nullptr;
     const int32_t* row_counts = (penalizing && slot >= 0) ? (counts + slot * vocab64) : nullptr;
-    int32_t extra_ids[UNISERVE_EXTRAS > 0 ? UNISERVE_EXTRAS : 1];
+    int32_t extra_ids[EVOSERVE_EXTRAS > 0 ? EVOSERVE_EXTRAS : 1];
     #pragma unroll
-    for (int e = 0; e < UNISERVE_EXTRAS; ++e) {
-      extra_ids[e] = extras[row * UNISERVE_EXTRAS + e];
+    for (int e = 0; e < EVOSERVE_EXTRAS; ++e) {
+      extra_ids[e] = extras[row * EVOSERVE_EXTRAS + e];
     }
 
     for (int32_t c = tid; c < vocabulary; c += kThreads) {
@@ -172,7 +172,7 @@ extern "C" __global__ void __launch_bounds__(kThreads) uniserve_greedy_sample(
       if (penalizing) {
         float cnt = (row_counts != nullptr) ? static_cast<float>(__ldg(row_counts + c)) : 0.0f;
         #pragma unroll
-        for (int e = 0; e < UNISERVE_EXTRAS; ++e) {
+        for (int e = 0; e < EVOSERVE_EXTRAS; ++e) {
           if (c == extra_ids[e]) {
             cnt += 1.0f;
           }
@@ -193,8 +193,8 @@ extern "C" __global__ void __launch_bounds__(kThreads) uniserve_greedy_sample(
   // CTA-wide reduction across warps.
   warp_reduce_best(best_val, best_idx);
 
-  __shared__ float s_val[UNISERVE_WARPS];
-  __shared__ int32_t s_idx[UNISERVE_WARPS];
+  __shared__ float s_val[EVOSERVE_WARPS];
+  __shared__ int32_t s_idx[EVOSERVE_WARPS];
   const int lane = tid & 31;
   const int warp = tid >> 5;
   if (lane == 0) {
@@ -204,8 +204,8 @@ extern "C" __global__ void __launch_bounds__(kThreads) uniserve_greedy_sample(
   __syncthreads();
 
   if (warp == 0) {
-    float v = (lane < UNISERVE_WARPS) ? s_val[lane] : kNegInf;
-    int32_t i = (lane < UNISERVE_WARPS) ? s_idx[lane] : vocabulary;
+    float v = (lane < EVOSERVE_WARPS) ? s_val[lane] : kNegInf;
+    int32_t i = (lane < EVOSERVE_WARPS) ? s_idx[lane] : vocabulary;
     warp_reduce_best(v, i);
     if (lane == 0) {
       out[row] = (v > kNegInf) ? i : vocabulary;

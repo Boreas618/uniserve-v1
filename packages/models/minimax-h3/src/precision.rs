@@ -27,8 +27,8 @@ use std::collections::BTreeMap;
 
 use layers::quantization::{Encoding, Fields, Quantization as LayerQuantization};
 use serde_json::{Map, Value};
-use uniserve::options::{PrecisionMode, Quantization, WeightFormat};
-use uniserve::prelude::*;
+use evoserve::options::{PrecisionMode, Quantization, WeightFormat};
+use evoserve::prelude::*;
 
 /// A packed export's manifest, at the root of the export.
 pub(crate) const MANIFEST: &str = "modelopt_manifest.json";

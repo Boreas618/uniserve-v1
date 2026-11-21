@@ -1,6 +1,6 @@
 # Evaluation
 
-The evaluator, `uniserve-eval` (`tools/eval`), runs fixed workloads against the deployments in the [guide](minimax_h3.md) and validates every MP4 against the shape its request states: size, frame count, frame rate and stereo soundtrack, and for UniServe also the shape the server reports generating. Each run writes its resolved commands, request data, per-request latencies, media validation and GPU storage observations into one bundle per point. The evaluator knows no model and no campaign: a run is given a profile, a TOML file stating the servers it starts and the points it measures, which is written at use from the protocol below. Resolve a profile with `plan` before running it, and run points serially, one server and one harness at a time.
+The evaluator, `evoserve-eval` (`tools/eval`), runs fixed workloads against the deployments in the [guide](minimax_h3.md) and validates every MP4 against the shape its request states: size, frame count, frame rate and stereo soundtrack, and for EvoServe also the shape the server reports generating. Each run writes its resolved commands, request data, per-request latencies, media validation and GPU storage observations into one bundle per point. The evaluator knows no model and no campaign: a run is given a profile, a TOML file stating the servers it starts and the points it measures, which is written at use from the protocol below. Resolve a profile with `plan` before running it, and run points serially, one server and one harness at a time.
 
 The protocol's inputs lie beside this page, under `evaluation/`: the request manifests (`workloads/`), the source of the fixed-length prompt (`fixed-length.json`) and the FastVideo baseline's server configuration (`fastvideo-omniref.yaml`). Each manifest row is one request; a referenced row's `metadata.condition_media` gives every reference file's path under the inputs directory, its source URL and its SHA-256.
 
@@ -10,10 +10,10 @@ The shell functions below write the parts of a profile; every campaign of this p
 
 ```bash
 cargo build --release -p eval
-EVAL=$PWD/target/release/uniserve-eval
+EVAL=$PWD/target/release/evoserve-eval
 E=$PWD/docs/minimax_h3/evaluation
-UNISERVE=$(command -v uniserve)            # the executable every UniServe server runs
-INPUTS=/workspace/uniserve/artifacts/minimax_h3/inputs   # the referenced workloads' media
+EVOSERVE=$(command -v evoserve)            # the executable every EvoServe server runs
+INPUTS=/workspace/evoserve/artifacts/minimax_h3/inputs   # the referenced workloads' media
 
 # words WORD...: the words as a TOML array of literal strings.
 words() {
@@ -35,7 +35,7 @@ server() {
 
 # package NAME MODEL SERVED LAYOUT [OPTION...]: write the package of the server NAME, a copy of the
 # crate configs/minimax_h3/LAYOUT at artifacts/minimax_h3/packages/NAME, and print its path: its
-# `[package] name` is NAME, which names the deployment, and its `[package.metadata.uniserve]` serves
+# `[package] name` is NAME, which names the deployment, and its `[package.metadata.evoserve]` serves
 # the checkpoint directory MODEL under the name SERVED on this host's port 18083, with each OPTION
 # as one TOML line of it (`max_running_requests = 2`, `video_config.max_seconds = 15`) beside the
 # layout's own options and its worker groups.
@@ -53,14 +53,14 @@ package() {
     /^name = / { print "name = \"" name "\""; next }
     /^(model|served_model_name) = / { next }
     { print }
-    /^\[package\.metadata\.uniserve\]$/ { print ENVIRON["OPTIONS"] }
+    /^\[package\.metadata\.evoserve\]$/ { print ENVIRON["OPTIONS"] }
   ' "$layout/Cargo.toml" > "$package/Cargo.toml"
   printf '%s' "$package"
 }
 
-# uniserve NAME MODEL SERVED LAYOUT [OPTION...]: a UniServe server of that package.
-uniserve() {
-  server "$1" -- "$UNISERVE" serve "$(package "$@")"
+# evoserve NAME MODEL SERVED LAYOUT [OPTION...]: an EvoServe server of that package.
+evoserve() {
+  server "$1" -- "$EVOSERVE" serve "$(package "$@")"
 }
 
 # video NAME SERVER SERVED WORKLOAD MEASURED [FIELD...]: a point that sends the rows of
@@ -105,11 +105,11 @@ suite() {
 }
 ```
 
-`plan` prints the points a selection resolves to, with every server command and environment as it will run; `run` measures them into `<output root>/<point>`, and `--reuse-deployment` keeps one server for consecutive points of the same server. A two-host server's package lists both hosts, the leader first, and places ranks on the second, as the crate of its layout does (`hosts` in the `-two-host` crates); for each server the run starts, start `uniserve serve` with a copy of the same package on the second host, as in [Two hosts](minimax_h3.md#two-hosts).
+`plan` prints the points a selection resolves to, with every server command and environment as it will run; `run` measures them into `<output root>/<point>`, and `--reuse-deployment` keeps one server for consecutive points of the same server. A two-host server's package lists both hosts, the leader first, and places ranks on the second, as the crate of its layout does (`hosts` in the `-two-host` crates); for each server the run starts, start `evoserve serve` with a copy of the same package on the second host, as in [Two hosts](minimax_h3.md#two-hosts).
 
 ## FastH3 post
 
-The [UniServe FastH3 post](https://hao-ai-lab.github.io/blogs/uniserve-fasth3/) measures FastH3 8-Step V2 and its NVFP4 export. The workload is 72 latency requests one at a time, 12 for each combination of a 5, 10 or 15 second clip and a 1000- or 10000-token prompt (`fasth3-latency`), and 32 throughput requests at each concurrency after the priming requests of that concurrency (`fasth3-throughput`, `fasth3-priming-c<N>`), all preceded by six unmeasured warmup requests (`fasth3-warmup`). Each hardware configuration serves a latency deployment and a throughput deployment of each checkpoint:
+The [EvoServe FastH3 post](https://hao-ai-lab.github.io/blogs/evoserve-fasth3/) measures FastH3 8-Step V2 and its NVFP4 export. The workload is 72 latency requests one at a time, 12 for each combination of a 5, 10 or 15 second clip and a 1000- or 10000-token prompt (`fasth3-latency`), and 32 throughput requests at each concurrency after the priming requests of that concurrency (`fasth3-throughput`, `fasth3-priming-c<N>`), all preceded by six unmeasured warmup requests (`fasth3-warmup`). Each hardware configuration serves a latency deployment and a throughput deployment of each checkpoint:
 
 | Configuration | Latency deployment | Throughput deployment | Concurrencies | Memory fraction |
 | --- | --- | --- | --- | --- |
@@ -145,17 +145,17 @@ for precision in bf16 nvfp4; do
   model=$BF16 quality=('quantization.mode = "quality"')
   [ $precision = nvfp4 ] && model=$NVFP4 quality=()
   {
-    uniserve gb200-4-$precision $model FastH3 ulysses4 'max_running_requests = 2' "${FASTH3[@]}" 'mem_fraction_static = 0.70' "${quality[@]}"
+    evoserve gb200-4-$precision $model FastH3 ulysses4 'max_running_requests = 2' "${FASTH3[@]}" 'mem_fraction_static = 0.70' "${quality[@]}"
     fasth3 gb200-4 $precision gb200-4-$precision gb200-4-$precision "1 2 4 8"
   } > artifacts/minimax_h3/fasth3-gb200-4-$precision.toml
   {
-    uniserve gb200-8-$precision-latency $model FastH3 ulysses8-two-host 'max_running_requests = 2' "${FASTH3[@]}" 'mem_fraction_static = 0.70' "${quality[@]}"
-    uniserve gb200-8-$precision-throughput $model FastH3 fasth3-ulysses4x2-two-host 'max_running_requests = 4' "${FASTH3[@]}" 'mem_fraction_static = 0.70' "${quality[@]}"
+    evoserve gb200-8-$precision-latency $model FastH3 ulysses8-two-host 'max_running_requests = 2' "${FASTH3[@]}" 'mem_fraction_static = 0.70' "${quality[@]}"
+    evoserve gb200-8-$precision-throughput $model FastH3 fasth3-ulysses4x2-two-host 'max_running_requests = 4' "${FASTH3[@]}" 'mem_fraction_static = 0.70' "${quality[@]}"
     fasth3 gb200-8 $precision gb200-8-$precision-latency gb200-8-$precision-throughput "1 2 4 8 16"
   } > artifacts/minimax_h3/fasth3-gb200-8-$precision.toml
   {
-    uniserve rtx-pro-6000-8-$precision-latency $model FastH3 ulysses8 'max_running_requests = 2' "${FASTH3[@]}" 'mem_fraction_static = 0.92' 'video_config.text_capacities = [1024, 10240]' "${quality[@]}"
-    uniserve rtx-pro-6000-8-$precision-throughput $model FastH3 fasth3-ulysses4x2 'max_running_requests = 4' "${FASTH3[@]}" 'mem_fraction_static = 0.92' 'video_config.text_capacities = [1024, 10240]' "${quality[@]}"
+    evoserve rtx-pro-6000-8-$precision-latency $model FastH3 ulysses8 'max_running_requests = 2' "${FASTH3[@]}" 'mem_fraction_static = 0.92' 'video_config.text_capacities = [1024, 10240]' "${quality[@]}"
+    evoserve rtx-pro-6000-8-$precision-throughput $model FastH3 fasth3-ulysses4x2 'max_running_requests = 4' "${FASTH3[@]}" 'mem_fraction_static = 0.92' 'video_config.text_capacities = [1024, 10240]' "${quality[@]}"
     fasth3 rtx-pro-6000-8 $precision rtx-pro-6000-8-$precision-latency rtx-pro-6000-8-$precision-throughput "1 2 4 8 16"
   } > artifacts/minimax_h3/fasth3-rtx-pro-6000-8-$precision.toml
 done
@@ -209,7 +209,7 @@ EOF
 }
 
 {
-  server h200-ulysses8 "${H200[@]}" -- "$UNISERVE" serve "$(package h200-ulysses8 $BF16 FastH3 ulysses8 \
+  server h200-ulysses8 "${H200[@]}" -- "$EVOSERVE" serve "$(package h200-ulysses8 $BF16 FastH3 ulysses8 \
     'max_model_len = 10240' 'video_config.text_capacities = [1024]' 'video_config.max_seconds = 15' \
     'max_running_requests = 2' 'mem_fraction_static = 0.92' 'quantization.mode = "quality"')"
   points=
@@ -234,7 +234,7 @@ They state `max_running_requests = 8`, `max_model_len = 10240`, `video_config.ma
 
 ```bash
 {
-  uniserve rtx-pro-6000-8-dp8-nvfp4 $NVFP4 FastH3 fasth3-dp8-text-tp8 'max_running_requests = 8' 'max_model_len = 10240' \
+  evoserve rtx-pro-6000-8-dp8-nvfp4 $NVFP4 FastH3 fasth3-dp8-text-tp8 'max_running_requests = 8' 'max_model_len = 10240' \
     'video_config.max_seconds = 15' 'dtype = "bfloat16"' 'mem_fraction_static = 0.92' \
     'video_config.text_capacities = [1024]' 'video_config.sizes = ["1344x768"]'
   for c in 8 16; do
@@ -254,7 +254,7 @@ No measurement of these configurations is recorded.
 
 ## MiniMax-H3 workloads
 
-These workloads run on UniServe, SGLang, vLLM-Omni and FastVideo:
+These workloads run on EvoServe, SGLang, vLLM-Omni and FastVideo:
 
 | Workload | Request | Output | Measured seeds |
 | --- | --- | --- | --- |
@@ -264,9 +264,9 @@ These workloads run on UniServe, SGLang, vLLM-Omni and FastVideo:
 | W4 | ref2va, reference image and voice | 1344×768, 124 frames | 0–7 |
 | W5 | ref2va, reference video with its soundtrack and a reference voice | 1344×768, 124 frames | 0–7 |
 
-Every output is 24 fps with a stereo 32-kHz soundtrack. A point states the output's `size`, `fps`, `audio_sample_rate` and `audio_channels` in its `video` table, and each manifest row states its `num_frames`, which must be a count the model generates; UniServe receives exactly that shape in its `/v1/videos` body and derives the task from the row's `input_references`. A baseline point also states the requested target its native MiniMax-H3 form names: SGLang and vLLM-Omni an `aspect_ratio` (`16:9`, or `auto` where the resolution follows the keyframe or the default) and a `duration_seconds` (5, 8 or 15) that resolve to the stated shape, FastVideo the `duration_seconds`.
+Every output is 24 fps with a stereo 32-kHz soundtrack. A point states the output's `size`, `fps`, `audio_sample_rate` and `audio_channels` in its `video` table, and each manifest row states its `num_frames`, which must be a count the model generates; EvoServe receives exactly that shape in its `/v1/videos` body and derives the task from the row's `input_references`. A baseline point also states the requested target its native MiniMax-H3 form names: SGLang and vLLM-Omni an `aspect_ratio` (`16:9`, or `auto` where the resolution follows the keyframe or the default) and a `duration_seconds` (5, 8 or 15) that resolve to the stated shape, FastVideo the `duration_seconds`.
 
-Each point sends one unmeasured warmup at seed 42, then its measured requests one at a time: 8 for W1, W3, W4 and W5 and 4 for W2. A referenced workload's point states the inputs directory as `video.reference_root`, and its UniServe server reads media from it (`media_config.directory`). Reference media decode through the FFmpeg 8.1 libraries the `uniserve` executable links. The UniServe deployments of MiniMax-H3 (`/workspace/models/MiniMax-H3`) and of FastH3 OmniRef (`FastVideo/FastVideo-FastH3-Omni-8-Step-V1`, with the base revision it pins in the Hugging Face cache) are:
+Each point sends one unmeasured warmup at seed 42, then its measured requests one at a time: 8 for W1, W3, W4 and W5 and 4 for W2. A referenced workload's point states the inputs directory as `video.reference_root`, and its EvoServe server reads media from it (`media_config.directory`). Reference media decode through the FFmpeg 8.1 libraries the `evoserve` executable links. The EvoServe deployments of MiniMax-H3 (`/workspace/models/MiniMax-H3`) and of FastH3 OmniRef (`FastVideo/FastVideo-FastH3-Omni-8-Step-V1`, with the base revision it pins in the Hugging Face cache) are:
 
 | Server | Checkpoint | Layout | Options beyond `max_running_requests = 2`, `mem_fraction_static = 0.70`, `dtype = "bfloat16"` and `quantization.mode = "quality"` | Workloads |
 | --- | --- | --- | --- | --- |
@@ -282,7 +282,7 @@ The reference servers enlarge references to their encoding size (`enlarge_refere
 ```bash
 H3=/workspace/models/MiniMax-H3
 {
-  uniserve gb200-4-keyframe $H3 MiniMax-H3 ulysses4 'max_running_requests = 2' 'max_model_len = 2048' \
+  evoserve gb200-4-keyframe $H3 MiniMax-H3 ulysses4 'max_running_requests = 2' 'max_model_len = 2048' \
     'video_config.text_capacities = [2048]' 'video_config.max_seconds = 8' \
     "media_config.directory = \"$INPUTS\"" 'mem_fraction_static = 0.70' 'dtype = "bfloat16"' \
     'quantization.mode = "quality"'
@@ -329,7 +329,7 @@ A point sends one warmup at seed 42 and three measured requests one at a time, s
 ```bash
 OMNIREF=/workspace/models/FastVideo-FastH3-Omni-8-Step-V1
 {
-  uniserve gb200-8-omniref-refs $OMNIREF MiniMax-H3 ulysses8-reference-two-host 'max_running_requests = 2' \
+  evoserve gb200-8-omniref-refs $OMNIREF MiniMax-H3 ulysses8-reference-two-host 'max_running_requests = 2' \
     'max_model_len = 24576' 'video_config.text_capacities = [4096, 7168, 8192, 9216, 10240, 12288, 15360]' \
     'video_config.max_seconds = 15' 'video_config.max_condition_rows = 56192' \
     "media_config.directory = \"$INPUTS\"" 'mem_fraction_static = 0.70' 'dtype = "bfloat16"' \
@@ -386,10 +386,10 @@ check() {
 }
 
 {
-  uniserve fasth3-dmd $BF16 FastH3 ulysses4 "${TRANSFORMER[@]}"
-  uniserve fasth3-omniref $OMNIREF MiniMax-H3 ulysses4-reference "${REFERENCE[@]}" 'video_config.max_condition_rows = 49152'
-  uniserve base-transformer $H3 MiniMax-H3 ulysses4 "${TRANSFORMER[@]}"
-  uniserve base-reference $H3 MiniMax-H3 ulysses4-reference "${REFERENCE[@]}" 'video_config.max_condition_rows = 40960'
+  evoserve fasth3-dmd $BF16 FastH3 ulysses4 "${TRANSFORMER[@]}"
+  evoserve fasth3-omniref $OMNIREF MiniMax-H3 ulysses4-reference "${REFERENCE[@]}" 'video_config.max_condition_rows = 49152'
+  evoserve base-transformer $H3 MiniMax-H3 ulysses4 "${TRANSFORMER[@]}"
+  evoserve base-reference $H3 MiniMax-H3 ulysses4-reference "${REFERENCE[@]}" 'video_config.max_condition_rows = 40960'
   for order in check check-reversed; do
     [ $order = check ] && check $order base-reference MiniMaxAI/MiniMax-H3 ref2va
     check $order fasth3-dmd FastVideo/FastVideo-FastH3-8-Step-V2 t2va

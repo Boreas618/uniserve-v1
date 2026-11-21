@@ -1,5 +1,5 @@
-//! Prometheus text exposition (`/metrics` [`Handler`](uniserve::handler::Handler)) and
-//! OTLP/HTTP Protobuf push ([`Probe`](uniserve::probe::Probe)) packaged for `wasm32-unknown-unknown`.
+//! Prometheus text exposition (`/metrics` [`Handler`](evoserve::handler::Handler)) and
+//! OTLP/HTTP Protobuf push ([`Probe`](evoserve::probe::Probe)) packaged for `wasm32-unknown-unknown`.
 //!
 //! Encodes Prometheus 0.0.4 text and OTLP Protobuf wire messages in pure Rust without linking
 //! `reqwest`, `opentelemetry-proto`, or `axum` into the daemon.
@@ -10,9 +10,9 @@ pub mod prometheus;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use uniserve::handler::{Handler, Output, http};
-use uniserve::probe::{Function, Probe, Span};
-use uniserve::request::{Action, Request};
+use evoserve::handler::{Handler, Output, http};
+use evoserve::probe::{Function, Probe, Span};
+use evoserve::request::{Action, Request};
 
 pub use otlp::{ExportCursor, OtlpConfig, encode_logs_request, encode_metrics_request};
 pub use prometheus::exposition;
@@ -121,14 +121,14 @@ impl Prometheus {
 }
 
 impl Handler for Prometheus {
-    fn accept(&self, bytes: &[u8]) -> uniserve::Result<Option<(usize, Request)>> {
+    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
         let Some((consumed, req)) = http::parse_request(bytes)? else {
             return Ok(None);
         };
         let resp = if req.method() != "GET" {
             self.handle_http(&req, &[])
         } else {
-            match uniserve::base::observation_stats(&[]) {
+            match evoserve::base::observation_stats(&[]) {
                 Ok(raw) => self.handle_http_raw(&req, &raw),
                 Err(error) => http::Response::new(500)
                     .header("content-type", "text/plain; charset=utf-8")
@@ -138,10 +138,10 @@ impl Handler for Prometheus {
         Ok(Some((consumed, Request::reply(resp.to_http1_bytes()))))
     }
 
-    fn respond(&self, request: &Request, _outputs: &[Output]) -> uniserve::handler::Response {
+    fn respond(&self, request: &Request, _outputs: &[Output]) -> evoserve::handler::Response {
         match request.action() {
-            Some(Action::Reply(bytes)) => uniserve::handler::Response::finished(bytes.clone()),
-            _ => uniserve::handler::Response::finished(Vec::new()),
+            Some(Action::Reply(bytes)) => evoserve::handler::Response::finished(bytes.clone()),
+            _ => evoserve::handler::Response::finished(Vec::new()),
         }
     }
 }
@@ -165,7 +165,7 @@ impl OtlpProbe {
 
     /// Creates an OTLP probe configured from deployment options (`telemetry.otlp.*`), staying
     /// idle when no collector endpoint is set.
-    pub fn from_options(options: &uniserve::options::Options) -> Self {
+    pub fn from_options(options: &evoserve::options::Options) -> Self {
         Self::new(OtlpConfig::from_options(options))
     }
 
@@ -208,10 +208,10 @@ impl OtlpProbe {
     }
 }
 
-fn send_http(address: &str, wire: &[u8]) -> uniserve::Result<()> {
-    let conn = uniserve::base::connect(address)?;
-    let res = uniserve::base::connection_write(conn, wire);
-    let _ = uniserve::base::connection_close(conn);
+fn send_http(address: &str, wire: &[u8]) -> evoserve::Result<()> {
+    let conn = evoserve::base::connect(address)?;
+    let res = evoserve::base::connection_write(conn, wire);
+    let _ = evoserve::base::connection_close(conn);
     res
 }
 
@@ -221,40 +221,40 @@ impl Probe for OtlpProbe {
     }
 
     fn on_close(&mut self, span: &Span) {
-        let points: Vec<MetricPoint> = match uniserve::base::observation_stats(&[]) {
+        let points: Vec<MetricPoint> = match evoserve::base::observation_stats(&[]) {
             Ok(raw) => match serde_json::from_slice(&raw) {
                 Ok(points) => points,
                 Err(error) => {
-                    uniserve::base::log(
-                        uniserve::abi::Level::Warn,
+                    evoserve::base::log(
+                        evoserve::abi::Level::Warn,
                         &format!("telemetry.otlp failed to decode observation stats: {error}"),
                     );
                     return;
                 }
             },
             Err(error) => {
-                uniserve::base::log(
-                    uniserve::abi::Level::Warn,
+                evoserve::base::log(
+                    evoserve::abi::Level::Warn,
                     &format!("telemetry.otlp failed to read observation stats: {error}"),
                 );
                 return;
             }
         };
         let events: Vec<EventRecord> =
-            match uniserve::base::observation_events(&[], self.cursor.after_event_id, 65_536) {
+            match evoserve::base::observation_events(&[], self.cursor.after_event_id, 65_536) {
                 Ok(raw) => match serde_json::from_slice(&raw) {
                     Ok(events) => events,
                     Err(error) => {
-                        uniserve::base::log(
-                            uniserve::abi::Level::Warn,
+                        evoserve::base::log(
+                            evoserve::abi::Level::Warn,
                             &format!("telemetry.otlp failed to decode observation events: {error}"),
                         );
                         return;
                     }
                 },
                 Err(error) => {
-                    uniserve::base::log(
-                        uniserve::abi::Level::Warn,
+                    evoserve::base::log(
+                        evoserve::abi::Level::Warn,
                         &format!("telemetry.otlp failed to read observation events: {error}"),
                     );
                     return;
@@ -269,8 +269,8 @@ impl Probe for OtlpProbe {
 /// The built-in `telemetry.otlp` probe starts idle until a deployment package overrides the
 /// `"telemetry.otlp"` key with [`OtlpProbe::new`] or [`OtlpProbe::from_options`].
 pub fn register() {
-    uniserve::register::handler("/metrics", Prometheus);
-    uniserve::register::probe("telemetry.otlp", OtlpProbe::new(None));
+    evoserve::register::handler("/metrics", Prometheus);
+    evoserve::register::probe("telemetry.otlp", OtlpProbe::new(None));
 }
 
 #[cfg(test)]
@@ -371,7 +371,7 @@ mod tests {
         let points = vec![MetricPoint {
             start_ns: 1_000_000_000,
             end_ns: 2_000_000_000,
-            name: "uniserve_requests_total".to_owned(),
+            name: "evoserve_requests_total".to_owned(),
             instrument: Instrument::Counter,
             labels: BTreeMap::from([("replica".to_owned(), "0".to_owned())]),
             value: 3.0,
@@ -388,7 +388,7 @@ mod tests {
         }];
 
         let metrics_pb = encode_metrics_request("sim", &points);
-        assert!(metrics_pb.windows(b"uniserve_requests_total".len()).any(|w| w == b"uniserve_requests_total"));
+        assert!(metrics_pb.windows(b"evoserve_requests_total".len()).any(|w| w == b"evoserve_requests_total"));
         assert!(metrics_pb.windows(b"sim".len()).any(|w| w == b"sim"));
 
         let logs_pb = encode_logs_request("sim", &events);
@@ -477,7 +477,7 @@ mod tests {
         assert!(probe.enabled(&pick));
         assert!(!probe.enabled(&other));
 
-        let opts = uniserve::options::Options {
+        let opts = evoserve::options::Options {
             model: "m".to_owned(),
             max_model_len: 1024,
             max_num_batched_tokens: 1024,

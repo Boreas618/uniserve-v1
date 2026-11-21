@@ -32,7 +32,7 @@ pub use model::{DecoderLayer, Qwen36, Qwen36State};
 pub use mtp::Mtp;
 pub use processor::Qwen36Processor;
 
-use uniserve::register;
+use evoserve::register;
 
 /// The architecture the checkpoint's `config.json` names.
 pub const ARCHITECTURE: &str = "Qwen3_5MoeForConditionalGeneration";

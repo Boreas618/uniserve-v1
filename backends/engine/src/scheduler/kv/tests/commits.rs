@@ -379,7 +379,7 @@ fn a_continuation_from_inside_a_block_is_settled_on_its_imported_state() {
 fn a_multimodal_handoff_imports_state_and_settles_without_reencoding() {
     use proto::request::{ImageEncoder, ImageEncoderInput, ImageInput};
     use storage::runtime::Lender;
-    use uniserve::kv::{Path, Transport};
+    use evoserve::kv::{Path, Transport};
 
     let state = (ContextPolicy::overwrite(), 4);
     for (prompt_text_len, image_rows) in [(6usize, 12u32), (4usize, 12u32)] {

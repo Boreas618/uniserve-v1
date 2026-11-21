@@ -1,17 +1,17 @@
 //! The calling user's data and cache directories, as the XDG Base Directory
 //! Specification states them, and the directory of one deployment inside each of
-//! UniServe's directories: the one place a deployment's servers find where they
+//! EvoServe's directories: the one place a deployment's servers find where they
 //! keep what they write.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// The directory inside each of UniServe's directories that holds one directory per
+/// The directory inside each of EvoServe's directories that holds one directory per
 /// deployment, named after it.
 const DEPLOYMENTS: &str = "deployments";
 
-/// The directory of this user's UniServe data: `$XDG_DATA_HOME/uniserve`, or
-/// `$HOME/.local/share/uniserve` when `XDG_DATA_HOME` is unset or empty.
+/// The directory of this user's EvoServe data: `$XDG_DATA_HOME/evoserve`, or
+/// `$HOME/.local/share/evoserve` when `XDG_DATA_HOME` is unset or empty.
 ///
 /// # Errors
 ///
@@ -20,8 +20,8 @@ pub fn data_directory() -> io::Result<PathBuf> {
     base("XDG_DATA_HOME", ".local/share")
 }
 
-/// The directory of this user's UniServe caches: `$XDG_CACHE_HOME/uniserve`,
-/// or `$HOME/.cache/uniserve` when `XDG_CACHE_HOME` is unset or empty.
+/// The directory of this user's EvoServe caches: `$XDG_CACHE_HOME/evoserve`,
+/// or `$HOME/.cache/evoserve` when `XDG_CACHE_HOME` is unset or empty.
 ///
 /// # Errors
 ///
@@ -30,16 +30,16 @@ pub fn cache_directory() -> io::Result<PathBuf> {
     base("XDG_CACHE_HOME", ".cache")
 }
 
-/// The directory inside UniServe's cache that holds this host's copies of the sources
+/// The directory inside EvoServe's cache that holds this host's copies of the sources
 /// deployments' modules are built from, one per digest.
 const SOURCES: &str = "sources";
 
-/// The directory inside UniServe's cache that holds this host's kernel sources, one file per
+/// The directory inside EvoServe's cache that holds this host's kernel sources, one file per
 /// digest.
 const KERNELS: &str = "kernels";
 
 /// The name of a kernel source of digest `digest` on this host: the file
-/// `$XDG_CACHE_HOME/uniserve/kernels/<digest>`, which holds the bytes of the file of a package's
+/// `$XDG_CACHE_HOME/evoserve/kernels/<digest>`, which holds the bytes of the file of a package's
 /// `kernels` directory whose lowercase hexadecimal SHA-256 is `digest`. The daemon that read a
 /// package keeps each of its kernel sources there as it digests it (and a node of a deployment of
 /// several nodes as the leader sends it), so every engine of the host compiles the bytes a
@@ -85,7 +85,7 @@ pub fn keep_kernel_source(digest: &str, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// This host's copy of the source of digest `digest` that a deployment's module is built from:
-/// `$XDG_CACHE_HOME/uniserve/sources/<digest>`, under which every file
+/// `$XDG_CACHE_HOME/evoserve/sources/<digest>`, under which every file
 /// lies at its absolute path on the deployment's leader, so the root package and the path
 /// packages it names by relative paths keep their places to one another. The daemon of a node of
 /// a deployment of several nodes writes it, from the leader's, before an engine there builds the
@@ -117,7 +117,7 @@ pub fn module_source(digest: &str, directory: &Path) -> io::Result<PathBuf> {
     })
 }
 
-/// The directory of the deployment `name` inside `directory`, one of UniServe's own
+/// The directory of the deployment `name` inside `directory`, one of EvoServe's own
 /// (`deployments/<name>`): every file a deployment's servers keep there lies inside it, so no
 /// other deployment's server reads or writes it. A deployment is named by its policy package's
 /// directory, so the name is one path component.
@@ -137,7 +137,7 @@ pub fn deployment(directory: &Path, name: &str) -> io::Result<PathBuf> {
     Ok(directory.join(DEPLOYMENTS).join(name))
 }
 
-/// `$variable/uniserve`, or `$HOME/<fallback>/uniserve` as the specification
+/// `$variable/evoserve`, or `$HOME/<fallback>/evoserve` as the specification
 /// defaults it. A relative value is ignored, as the specification requires.
 fn base(variable: &str, fallback: &str) -> io::Result<PathBuf> {
     let stated = |name: &str| {
@@ -156,7 +156,7 @@ fn base(variable: &str, fallback: &str) -> io::Result<PathBuf> {
                 )
             })?,
     };
-    Ok(root.join("uniserve"))
+    Ok(root.join("evoserve"))
 }
 
 #[cfg(test)]
@@ -167,10 +167,10 @@ mod tests {
     /// would lead elsewhere is refused.
     #[test]
     fn a_deployment_names_its_own_directory() {
-        let root = Path::new("/data/uniserve");
+        let root = Path::new("/data/evoserve");
         assert_eq!(
             deployment(root, "qwen3").unwrap(),
-            Path::new("/data/uniserve/deployments/qwen3")
+            Path::new("/data/evoserve/deployments/qwen3")
         );
         for name in ["", ".", "..", "a/b", "a\0b"] {
             let refused = deployment(root, name).unwrap_err();

@@ -5,7 +5,7 @@ cache (``kv_cache_config.dtype=float16``), with CUDA graphs captured for
 prefill and decode. The FP16 deployment's attention reads and writes its KV
 blocks in FP16, so its greedy outputs differ from the BF16 deployment's only
 by rounding. They are compared by the rule of vLLM's
-``check_logprobs_close`` (:func:`uniserve_testing.chat.assert_logprobs_close`):
+``check_logprobs_close`` (:func:`evoserve_testing.chat.assert_logprobs_close`):
 the two outputs of a prompt agree token for token until their first
 difference, where each output's token is among the other's ``TOP_LOGPROBS``
 most likely tokens.
@@ -14,10 +14,10 @@ most likely tokens.
 from __future__ import annotations
 
 import pytest
-from uniserve_testing import chat
-from uniserve_testing.assets import CHECKPOINTS
-from uniserve_testing.deployments import Deployments
-from uniserve_testing.packages import Config, merged
+from evoserve_testing import chat
+from evoserve_testing.assets import CHECKPOINTS
+from evoserve_testing.deployments import Deployments
+from evoserve_testing.packages import Config, merged
 
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen3")]
 

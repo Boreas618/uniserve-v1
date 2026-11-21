@@ -8,7 +8,7 @@ use layers::ops::{Accept, AcceptArgs, DEFAULT_SPAN};
 use layers::prelude::*;
 use layers::quantization::Quantization;
 use qwen3_vl::{ImageRules, VisionConfig, VisionTower};
-use uniserve::compute;
+use evoserve::compute;
 
 use crate::attention::{AttentionCoords, GatedAttention};
 use crate::config::{Config, LayerType, TextConfig};

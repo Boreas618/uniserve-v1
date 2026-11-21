@@ -11,12 +11,12 @@
 //! - A move copies, then repoints, then frees the source: [`Arena::relocate`] returns the new
 //!   `Private` and the source as `Retired`.
 //!
-//! The allocator sees offsets alone ([`uniserve::allocator::Page`] is `Copy` and grants nothing),
+//! The allocator sees offsets alone ([`evoserve::allocator::Page`] is `Copy` and grants nothing),
 //! so no choice it makes reaches a page's bytes.
 
 use std::collections::BTreeMap;
 
-use uniserve::allocator::Page;
+use evoserve::allocator::Page;
 
 /// A page one request owns and writes.
 #[derive(Debug)]

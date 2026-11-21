@@ -851,7 +851,7 @@ impl Scheduler {
     /// Stall watchdog: when any group has room and a ready running or
     /// waiting request has gone past `starvation_timeout` without progress, fires
     /// `Fault::Stalled` so the schedule rolls back (on trial) or is unregistered to let
-    /// `uniserve-builtins` `arrival` take over without failing any request.
+    /// `evoserve-builtins` `arrival` take over without failing any request.
     fn watch_stall(&mut self, now: Instant) -> bool {
         let timeout = self.config.starvation_timeout;
         let starved_running = self

@@ -7,12 +7,12 @@ publish = false
 description = "The built-in allocator: every arena in slabs of 2 MiB, each run of slabs side by side holding pages of one size, the fullest run first; a shortage empties the window of slabs that holds the fewest live bytes."
 
 [dependencies]
-uniserve.workspace = true
+evoserve.workspace = true
 
 [dev-dependencies]
 # The base the unit tests serve the allocator's calls from: the arenas, the pages held, and the
 # request records its optional copies read.
-uniserve-testing.workspace = true
+evoserve-testing.workspace = true
 
 [lints]
 workspace = true

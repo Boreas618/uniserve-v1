@@ -1,6 +1,6 @@
 //! The allocator packages over the core's checks of one arena: the shifting workload of the
 //! comparison with SGLang's unified memory replayed for Qwen3.6-35B-A3B on one GPU, each
-//! allocator called natively with its base functions served by `uniserve_testing::Base`. Each
+//! allocator called natively with its base functions served by `evoserve_testing::Base`. Each
 //! replay reproduces the published measures of its workload, and the indexed `slab` answers
 //! every call as the scanning rule it implements does.
 
@@ -13,8 +13,8 @@ mod scan;
 mod trace;
 
 use sha2::{Digest, Sha256};
-use uniserve::allocator::{Allocator, Arena, Demand, Medium, Move, Page};
-use uniserve_testing::Base;
+use evoserve::allocator::{Allocator, Arena, Demand, Medium, Move, Page};
+use evoserve_testing::Base;
 
 use replay::{Measures, Model, replay};
 use trace::SEEDS;

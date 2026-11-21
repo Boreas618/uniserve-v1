@@ -214,26 +214,26 @@ fn sample(leader: &Leader, recorder: &Recorder) {
     };
 
     set(
-        "uniserve_requests_held",
+        "evoserve_requests_held",
         &Labels::new(),
         leader.held() as f64,
     );
     for (ordinal, replica) in leader.replicas().iter().enumerate() {
         let status = replica.status();
         let at: Labels = [("replica".to_owned(), ordinal.to_string())].into();
-        set("uniserve_requests_in_flight", &at, status.in_flight as f64);
-        set("uniserve_replica_epoch", &at, status.epoch as f64);
+        set("evoserve_requests_in_flight", &at, status.in_flight as f64);
+        set("evoserve_replica_epoch", &at, status.epoch as f64);
         let mut state = at.clone();
         state.insert("state".to_owned(), status.engine.name().to_owned());
-        set("uniserve_replica_state", &state, 1.0);
+        set("evoserve_replica_state", &state, 1.0);
         if let Some(generation) = status.generation {
-            set("uniserve_replica_generation", &at, generation as f64);
+            set("evoserve_replica_generation", &at, generation as f64);
         }
         for (member, generation) in status.standby.iter().enumerate() {
             let mut labels = at.clone();
             labels.insert("member".to_owned(), member.to_string());
             set(
-                "uniserve_replica_standby_generation",
+                "evoserve_replica_standby_generation",
                 &labels,
                 *generation as f64,
             );
@@ -245,7 +245,7 @@ fn sample(leader: &Leader, recorder: &Recorder) {
             ("state".to_owned(), name_of(&epoch.status)),
         ]
         .into();
-        set("uniserve_epoch_state", &labels, 1.0);
+        set("evoserve_epoch_state", &labels, 1.0);
     }
 
     let Some(reports) = leader.storage_reports() else {
@@ -283,9 +283,9 @@ fn storage(node: &NodeUsage, set: &impl Fn(&str, &Labels, f64)) {
             "deployment".to_owned(),
             quota.deployment.clone().unwrap_or_default(),
         );
-        set("uniserve_gpu_total_bytes", &gpu, quota.total as f64);
+        set("evoserve_gpu_total_bytes", &gpu, quota.total as f64);
         if let Some(limit) = quota.limit {
-            set("uniserve_gpu_quota_bytes", &gpu, limit as f64);
+            set("evoserve_gpu_quota_bytes", &gpu, limit as f64);
         }
         let mut reserved: BTreeMap<Labels, u64> = BTreeMap::new();
         for reservation in &quota.reservations {
@@ -311,14 +311,14 @@ fn storage(node: &NodeUsage, set: &impl Fn(&str, &Labels, f64)) {
             *reserved.entry(labels).or_default() += reservation.bytes;
         }
         for (labels, bytes) in &reserved {
-            set("uniserve_gpu_reserved_bytes", labels, *bytes as f64);
+            set("evoserve_gpu_reserved_bytes", labels, *bytes as f64);
         }
     }
     let host_storage = &node.host_storage;
     for (name, bytes) in [
-        ("uniserve_host_available_bytes", host_storage.available),
-        ("uniserve_host_reserve_bytes", host_storage.reserve),
-        ("uniserve_host_unallocated_bytes", host_storage.unallocated),
+        ("evoserve_host_available_bytes", host_storage.available),
+        ("evoserve_host_reserve_bytes", host_storage.reserve),
+        ("evoserve_host_unallocated_bytes", host_storage.unallocated),
     ] {
         set(name, &host, bytes as f64);
     }
@@ -364,7 +364,7 @@ mod tests {
         let span = Duration::from_secs(60);
         assert_eq!(
             stats
-                .series("uniserve_replica_state")
+                .series("evoserve_replica_state")
                 .label("replica", "0")
                 .label("state", "serving")
                 .window(span)
@@ -372,12 +372,12 @@ mod tests {
             Some(1.0)
         );
         assert_eq!(
-            stats.series("uniserve_requests_held").window(span).last(),
+            stats.series("evoserve_requests_held").window(span).last(),
             Some(0.0)
         );
         assert_eq!(
             stats
-                .series("uniserve_requests_in_flight")
+                .series("evoserve_requests_in_flight")
                 .label("replica", "0")
                 .window(span)
                 .last(),
@@ -445,20 +445,20 @@ mod tests {
         written.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let scope = worker.to_string();
         let expected = [
-            ("uniserve_gpu_total_bytes", "", "", "", 100.0),
-            ("uniserve_gpu_quota_bytes", "", "", "", 80.0),
+            ("evoserve_gpu_total_bytes", "", "", "", 100.0),
+            ("evoserve_gpu_quota_bytes", "", "", "", 80.0),
             (
-                "uniserve_gpu_reserved_bytes",
+                "evoserve_gpu_reserved_bytes",
                 "process",
                 scope.as_str(),
                 "2",
                 3.0,
             ),
-            ("uniserve_gpu_reserved_bytes", "weights", "", "1,2", 15.0),
-            ("uniserve_gpu_reserved_bytes", "weights", "", "2", 7.0),
-            ("uniserve_host_available_bytes", "", "", "", 1000.0),
-            ("uniserve_host_reserve_bytes", "", "", "", 100.0),
-            ("uniserve_host_unallocated_bytes", "", "", "", 50.0),
+            ("evoserve_gpu_reserved_bytes", "weights", "", "1,2", 15.0),
+            ("evoserve_gpu_reserved_bytes", "weights", "", "2", 7.0),
+            ("evoserve_host_available_bytes", "", "", "", 1000.0),
+            ("evoserve_host_reserve_bytes", "", "", "", 100.0),
+            ("evoserve_host_unallocated_bytes", "", "", "", 50.0),
         ]
         .map(|(name, item, scope, epochs, value)| {
             (

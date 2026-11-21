@@ -2,7 +2,7 @@
 //! probability [`Wrong::probability`] per call of the kinds it corrupts, returns instead a value
 //! drawn from the ones the interface does not allow. Every illegal value it returns is counted in
 //! the counter [`ILLEGAL`], labelled by its kind, so that a run holds the base's refusals
-//! (`uniserve_schedule_refusals_total`) to it.
+//! (`evoserve_schedule_refusals_total`) to it.
 //!
 //! The kinds, each a value the architecture documentation states the base refuses:
 //!
@@ -17,8 +17,8 @@
 
 use std::collections::HashSet;
 
-use uniserve::request::RequestId;
-use uniserve::schedule::{Batch, BlockId, Budget, Queue, Schedule, Shortage, Victim, Work};
+use evoserve::request::RequestId;
+use evoserve::schedule::{Batch, BlockId, Budget, Queue, Schedule, Shortage, Victim, Work};
 
 /// The counter of the illegal values the wrapper returned, labelled `kind` and `value`.
 pub const ILLEGAL: &str = "wrong_values_total";
@@ -78,7 +78,7 @@ impl<S> Wrong<S> {
 }
 
 fn count(kind: &str, value: &str) {
-    uniserve::counter!(ILLEGAL, "kind" => kind, "value" => value).increment(1);
+    evoserve::counter!(ILLEGAL, "kind" => kind, "value" => value).increment(1);
 }
 
 impl<S: Schedule> Schedule for Wrong<S> {

@@ -62,7 +62,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use ops::{Arguments, Image, LaunchGrid};
 use platform::{DeviceAllocation, DeviceId, DevicePtr, PinnedBuffer, Stream};
 use registry::Closed;
-use uniserve::probe::Function;
+use evoserve::probe::Function;
 
 use crate::error::{Error, Result};
 use service::lock;

@@ -126,7 +126,7 @@ fn an_update_target_that_exits_before_it_dials_ends_its_join_with_the_update() {
         (5, "exit status: 1")
     );
 
-    // The daemon's runtime, as `uniserve serve` builds it.
+    // The daemon's runtime, as `evoserve serve` builds it.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

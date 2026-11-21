@@ -8,7 +8,7 @@ one object serves every call.
 
 import json
 
-from uniserve_compile import cuda
+from evoserve_compile import cuda
 
 
 def compile(request):
@@ -17,11 +17,11 @@ def compile(request):
         standard="c++17",
     )
     cuda.native(request, [unit])
-    # The fields of `uniserve_all_reduce_add_rms_norm_call` in declaration
+    # The fields of `evoserve_all_reduce_add_rms_norm_call` in declaration
     # order, by which the compile base packs a launch's arguments, the
     # error buffer trailing them.
     metadata = {
-        "name": "uniserve_launch",
+        "name": "evoserve_launch",
         "signature": {
             "x": "*u8",
             "residual": "*u8",

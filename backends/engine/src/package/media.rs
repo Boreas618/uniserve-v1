@@ -18,10 +18,10 @@ use media::probe::{decoded_track, probe_container, probe_image, readable};
 use media::read::{AudioTransform, ImageTransform, VideoClip, read_audio, read_image, read_video};
 use media::resample::lanczos_resize;
 use serde_json::json;
-use uniserve::objects::MediaObject;
-use uniserve::{Error, Result};
+use evoserve::objects::MediaObject;
+use evoserve::{Error, Result};
 
-/// Default timeout for container probes executed through `uniserve-media`.
+/// Default timeout for container probes executed through `evoserve-media`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The most bytes one media call returns to a package: the result is copied into the package's

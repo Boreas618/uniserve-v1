@@ -36,7 +36,7 @@ use crate::metrics::percentile;
 pub const REPORT_PERIOD_S: f64 = 1.0;
 
 /// The daemon's counter of calls left out of a step for late blocks.
-pub const COUNTER: &str = "uniserve_scheduler_calls_without_blocks_total";
+pub const COUNTER: &str = "evoserve_scheduler_calls_without_blocks_total";
 
 /// The width in seconds of the store's buckets the run's `stats.jsonl` holds.
 pub const BUCKET_S: f64 = 1.0;

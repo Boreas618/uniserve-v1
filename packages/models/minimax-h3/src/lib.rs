@@ -59,8 +59,8 @@ pub const ARCHITECTURE: &str = "MiniMaxH3ModularPipeline";
 
 /// Registers the model and its request processor for checkpoints of [`ARCHITECTURE`].
 pub fn register() {
-    uniserve::register::model::<MinimaxH3>(ARCHITECTURE);
-    uniserve::register::processor::<crate::request::H3Processor>(ARCHITECTURE);
+    evoserve::register::model::<MinimaxH3>(ARCHITECTURE);
+    evoserve::register::processor::<crate::request::H3Processor>(ARCHITECTURE);
 }
 
 /// The longest video, in seconds, and the largest resolution, in latent cells: the bound of a
@@ -913,8 +913,8 @@ impl Model for MinimaxH3 {
 
 #[cfg(test)]
 mod tests {
-    use uniserve::request::{Request, RequestId};
-    use uniserve_testing::{Base, Record};
+    use evoserve::request::{Request, RequestId};
+    use evoserve_testing::{Base, Record};
 
     use super::next_call;
 

@@ -2,13 +2,13 @@
 name = "tensor"
 version.workspace = true
 edition.workspace = true
-description = "Inference tensors for UniServe: views, tensor operations, a CPU backend and an open device-backend interface, derived from candle-core"
+description = "Inference tensors for EvoServe: views, tensor operations, a CPU backend and an open device-backend interface, derived from candle-core"
 # The library keeps candle-core's dual license, under which it is derived (`LICENSE-MIT`,
 # `LICENSE-APACHE`), not the workspace's.
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 
-# The library knows nothing of UniServe: it depends on no crate of the workspace.
+# The library knows nothing of EvoServe: it depends on no crate of the workspace.
 [dependencies]
 byteorder = "1.4.3"
 float8 = { workspace = true, features = ["num-traits"] }
@@ -38,7 +38,7 @@ harness = false
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(uniserve_slice, values("device"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(evoserve_slice, values("device"))'] }
 
 [lints.clippy]
 clone_on_ref_ptr = "warn"

@@ -90,7 +90,7 @@ pub struct NodeUsage {
     pub tasks: Vec<storage::protocol::TaskTotal>,
 }
 
-/// One epoch's record (`uniserve_epoch_state` names its state): its number, the build
+/// One epoch's record (`evoserve_epoch_state` names its state): its number, the build
 /// configuration, the generation its engines numbered, and where the epoch is in its life.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EpochStatus {

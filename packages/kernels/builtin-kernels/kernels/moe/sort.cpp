@@ -10,20 +10,20 @@
 #include <exception>
 
 /// Starts the routing pipeline; 0 on success, or the stage that failed.
-int32_t uniserve_moe_sort_launch(const uniserve_moe_sort_call* call, void* stream);
+int32_t evoserve_moe_sort_launch(const evoserve_moe_sort_call* call, void* stream);
 
 namespace {
 
 // The message an entry writes before it returns a nonzero status.
-int32_t refuse(const uniserve_moe_sort_call* call, const char* message) {
-  std::snprintf(const_cast<uniserve_moe_sort_call*>(call)->error,
+int32_t refuse(const evoserve_moe_sort_call* call, const char* message) {
+  std::snprintf(const_cast<evoserve_moe_sort_call*>(call)->error,
                 sizeof(call->error), "%s", message);
   return 1;
 }
 
 }  // namespace
 
-int32_t launch(const uniserve_moe_sort_call* call, void* stream) {
+int32_t launch(const evoserve_moe_sort_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }
@@ -35,8 +35,8 @@ int32_t launch(const uniserve_moe_sort_call* call, void* stream) {
   }
   // The sort writes indices alone, but the weights it is passed must still be
   // route weights: a call whose scales are another type is no sort's.
-  if (call->scales_dtype != UNISERVE_DTYPE_F32 && call->scales_dtype != UNISERVE_DTYPE_BF16 &&
-      call->scales_dtype != UNISERVE_DTYPE_F16) {
+  if (call->scales_dtype != EVOSERVE_DTYPE_F32 && call->scales_dtype != EVOSERVE_DTYPE_BF16 &&
+      call->scales_dtype != EVOSERVE_DTYPE_F16) {
     return refuse(call, "moe_sort serves f32, bf16 or fp16 route weights");
   }
   if (call->tokens < 0 || call->top < 0 || call->experts <= 0 || call->local_experts <= 0 ||
@@ -51,7 +51,7 @@ int32_t launch(const uniserve_moe_sort_call* call, void* stream) {
   if (call->tokens * call->top > 0x7fffffffLL) {
     return refuse(call, "moe_sort's expanded routes do not fit the metadata's int32 indexes");
   }
-  switch (uniserve_moe_sort_launch(call, stream)) {
+  switch (evoserve_moe_sort_launch(call, stream)) {
     case 0:
       return 0;
     case 2:
@@ -76,15 +76,15 @@ int32_t launch(const uniserve_moe_sort_call* call, void* stream) {
 /// own (`internal error: entered unreachable code`), which names neither the operator nor the
 /// reason. A thrown exception states one, so it goes into the call's error buffer and the entry
 /// returns a refusal like every other one it makes.
-extern "C" int32_t uniserve_launch(const uniserve_moe_sort_call* call, void* stream) {
+extern "C" int32_t evoserve_launch(const evoserve_moe_sort_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }
   try {
-    return launch(const_cast<uniserve_moe_sort_call*>(call), stream);
+    return launch(const_cast<evoserve_moe_sort_call*>(call), stream);
   } catch (std::exception const& thrown) {
-    return refuse(const_cast<uniserve_moe_sort_call*>(call), thrown.what());
+    return refuse(const_cast<evoserve_moe_sort_call*>(call), thrown.what());
   } catch (...) {
-    return refuse(const_cast<uniserve_moe_sort_call*>(call), "the kernel's launch failed without stating why");
+    return refuse(const_cast<evoserve_moe_sort_call*>(call), "the kernel's launch failed without stating why");
   }
 }

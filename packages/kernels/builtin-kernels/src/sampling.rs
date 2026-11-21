@@ -1,17 +1,17 @@
-//! The kernels of what a step does with the tokens it chooses (`uniserve::sampling`): the choice
+//! The kernels of what a step does with the tokens it chooses (`evoserve::sampling`): the choice
 //! of each row's token over the sampling record the step lends (`sample`), the scores of the
 //! chosen tokens, and their commit into the slots' device state (`slot_commit`).
 
 use layers::ops::{Sample, SampleArgs};
-use uniserve::compute::{self, Arg, Grid, Source, Value};
-use uniserve::kernel::Kernel;
-use uniserve::sampling::commit::COMMIT_FIELDS;
-use uniserve::sampling::{
+use evoserve::compute::{self, Arg, Grid, Source, Value};
+use evoserve::kernel::Kernel;
+use evoserve::sampling::commit::COMMIT_FIELDS;
+use evoserve::sampling::{
     self, Logprobs, LogprobsArgs, Sampling, SlotCommit, SlotCommitArgs, VerifyCommit,
     VerifyCommitArgs,
 };
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result, kernel_file, register};
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, kernel_file, register};
 
 const SLOT_COMMIT: Source = Source::Triton {
     files: &[kernel_file!(
@@ -981,7 +981,7 @@ fn score(
 // The kernel
 // ---------------------------------------------------------------------------
 
-/// `sample` over the record the step lends (`uniserve::sampling::lent`): a step with no draws
+/// `sample` over the record the step lends (`evoserve::sampling::lent`): a step with no draws
 /// takes each row's largest shaped logit in one fused pass; any other shapes its rows and draws
 /// from them, writing each row's validity. A step that reports scores has its chosen tokens, and
 /// a verification's drafts, scored under the rows' raw logits. A step that lends no record (a

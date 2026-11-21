@@ -1,4 +1,4 @@
-//! The launch an engine process is started with (`uniserve engine --launch <fd>`): one
+//! The launch an engine process is started with (`evoserve engine --launch <fd>`): one
 //! inherited descriptor of a sealed anonymous file holding the process's [`EngineArgs`]. The
 //! daemon starts every engine from its own image, so a launch is read by the build that wrote it.
 //!
@@ -36,7 +36,7 @@ pub(crate) fn memfd(launch: &EngineArgs) -> io::Result<OwnedFd> {
     // function owns.
     let descriptor = unsafe {
         libc::memfd_create(
-            c"uniserve-launch".as_ptr(),
+            c"evoserve-launch".as_ptr(),
             libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
         )
     };

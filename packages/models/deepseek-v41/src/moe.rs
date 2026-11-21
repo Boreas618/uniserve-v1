@@ -19,7 +19,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 
 use layers::prelude::*;
-use uniserve::checkpoint::Selection;
+use evoserve::checkpoint::Selection;
 
 use crate::config::Config;
 use crate::kernels::{

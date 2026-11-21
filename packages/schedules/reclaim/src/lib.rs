@@ -20,9 +20,9 @@
 
 use std::cmp::Reverse;
 
-use uniserve::register;
-use uniserve::request::{Request, RequestId};
-use uniserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
+use evoserve::register;
+use evoserve::request::{Request, RequestId};
+use evoserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
 
 /// Shared blocks first, least recently used; then the lowest-priority, latest requests.
 pub struct Reclaim;
@@ -111,9 +111,9 @@ pub fn register() {
 
 #[cfg(test)]
 mod tests {
-    use uniserve::schedule::BlockId;
-    use uniserve::time::Instant;
-    use uniserve_testing::{Base, Record, budget, victims, work};
+    use evoserve::schedule::BlockId;
+    use evoserve::time::Instant;
+    use evoserve_testing::{Base, Record, budget, victims, work};
 
     use super::*;
 

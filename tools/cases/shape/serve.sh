@@ -1,6 +1,6 @@
 #!/bin/bash
 # Serves case 2's deployment (artifacts/cases/shape/protocol-2.md) over rank-4, the leader, and
-# rank-0: `serve.sh serve <package> [--ready-fd N]`, the `uniserve serve` command of
+# rank-0: `serve.sh serve <package> [--ready-fd N]`, the `evoserve serve` command of
 # docs/configuration.md on both hosts.
 #
 # The first run (no daemon of the deployment on the leader) starts it fresh: it clears both hosts'
@@ -12,22 +12,22 @@
 # run of the name), and then runs the update on this host, ending with its status. An update
 # refused because another one is in flight (the `chunk` controller's) is submitted again.
 #
-# The executable is the one built in the export of the tree under test (UNISERVE_TREE). Every
+# The executable is the one built in the export of the tree under test (EVOSERVE_TREE). Every
 # process it starts carries TMPDIR under target/agents/cases/, so the serial runner stops what a
 # point leaves on its GPUs.
 set -uo pipefail
 
-REPO=${UNISERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
-CASES_WORK=${UNISERVE_CASES_WORK:-$REPO/target/agents/cases}
-TOOLS_BIN=${UNISERVE_TOOLS_BIN:-/root/.cargo/bin:/workspace/tools/uv}
-TREE=${UNISERVE_TREE:?the export of the tree under test}
-BIN=${UNISERVE_BIN:-$TREE/target/release/uniserve}
+REPO=${EVOSERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
+CASES_WORK=${EVOSERVE_CASES_WORK:-$REPO/target/agents/cases}
+TOOLS_BIN=${EVOSERVE_TOOLS_BIN:-/root/.cargo/bin:/workspace/tools/uv}
+TREE=${EVOSERVE_TREE:?the export of the tree under test}
+BIN=${EVOSERVE_BIN:-$TREE/target/release/evoserve}
 WORK=$CASES_WORK/shape
-if [ -n "${UNISERVE_HOSTS:-}" ]; then
-  IFS=',' read -r _primary _secondary <<< "$UNISERVE_HOSTS"
+if [ -n "${EVOSERVE_HOSTS:-}" ]; then
+  IFS=',' read -r _primary _secondary <<< "$EVOSERVE_HOSTS"
   RANK0=${RANK0:-${_secondary:-$_primary}}
 fi
-PEER=${UNISERVE_PEER:-${RANK0:-rank-0}}
+PEER=${EVOSERVE_PEER:-${RANK0:-rank-0}}
 NAME=shape
 CALIBRATION=/var/tmp/cases-shape/transfer-calibration.json
 
@@ -50,7 +50,7 @@ environment() {
 
 # Whether a daemon of the deployment serves on host $1.
 serving() {
-  ssh -n "$1" "pgrep -f 'uniserve serve .*/tools/cases/shape/packages' > /dev/null"
+  ssh -n "$1" "pgrep -f 'evoserve serve .*/tools/cases/shape/packages' > /dev/null"
 }
 
 # Whether the package lists host $1.
@@ -91,8 +91,8 @@ for argument in "$@"; do
 done
 if [ $start = 1 ]; then
   for h in "$host" "$PEER"; do
-    ssh -n "$h" "pkill -TERM -f 'uniserve serve .*/tools/cases/shape/packages'; sleep 5; \
-      for p in \$(pgrep -f 'uniserve|/proc/self/exe'); do grep -qaF $WORK/state /proc/\$p/environ 2>/dev/null && kill -9 \$p; done; true"
+    ssh -n "$h" "pkill -TERM -f 'evoserve serve .*/tools/cases/shape/packages'; sleep 5; \
+      for p in \$(pgrep -f 'evoserve|/proc/self/exe'); do grep -qaF $WORK/state /proc/\$p/environ 2>/dev/null && kill -9 \$p; done; true"
   done
 fi
 
@@ -103,7 +103,7 @@ if ! serving "$host"; then
   # shared file system.
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   for h in "$host" "$PEER"; do
-    ssh -n "$h" "rm -rf $WORK/state/$h /tmp/cases-shape-run/uniserve; mkdir -p $WORK/tmp/$h /tmp/cases-shape-run; \
+    ssh -n "$h" "rm -rf $WORK/state/$h /tmp/cases-shape-run/evoserve; mkdir -p $WORK/tmp/$h /tmp/cases-shape-run; \
       cd /var/tmp/cases-shape 2>/dev/null && for run in \$(ls traces 2>/dev/null); do \
         mkdir -p $WORK/traces/\$run/$h && cp -r traces/\$run/. $WORK/traces/\$run/$h/ && rm -rf traces/\$run; done; \
       mkdir -p /var/tmp/cases-shape/traces/$stamp && ln -sfn /var/tmp/cases-shape/traces/$stamp /var/tmp/cases-shape/trace"

@@ -8,7 +8,7 @@ description = "DeepSeek-V4.1-Flash's text model served by its package on four GP
 
 [dependencies]
 deepseek-v41 = { path = "../../../packages/models/deepseek-v41" }
-uniserve.workspace = true
+evoserve.workspace = true
 
 [lints]
 workspace = true
@@ -17,7 +17,7 @@ workspace = true
 # writes of `/workspace/models/DeepSeek-V4.1-Flash-1017` (its text tensors restated in the operator ABI's
 # element types, its text configuration at the top level under a class the base resolves, the engram
 # hashing constants the reference derives at load). The context is the reach of the indexer's first level.
-[package.metadata.uniserve]
+[package.metadata.evoserve]
 model_dir = "/workspace/dev/uniserve-v1/target/agents/dsv4-writer/checkpoint41"
 served_model_name = "DeepSeek-V4.1-Flash"
 tensor_parallel_size = 4

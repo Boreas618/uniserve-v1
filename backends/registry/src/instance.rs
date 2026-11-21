@@ -1,6 +1,6 @@
-//! The wasmtime backend for package modules: compiles modules (rejecting non-`uniserve` imports
-//! per W1), hosts `uniserve-builtins` and the deployment module in one `Store`, enforces fuel,
-//! memory, and epoch deadlines, checks every handle call in `uniserve_core::Handles`, and seals
+//! The wasmtime backend for package modules: compiles modules (rejecting non-`evoserve` imports
+//! per W1), hosts `evoserve-builtins` and the deployment module in one `Store`, enforces fuel,
+//! memory, and epoch deadlines, checks every handle call in `evoserve_core::Handles`, and seals
 //! the registration table when `main` returns.
 
 use std::path::{Path, PathBuf};
@@ -9,8 +9,8 @@ use std::time::Instant as Clock;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use uniserve::abi::{self, ARG_ENTRY, ArgKind, Argument};
-use uniserve_core::{Access, Fault, Handle, Holder, Passed, Registry as CoreRegistry};
+use evoserve::abi::{self, ARG_ENTRY, ArgKind, Argument};
+use evoserve_core::{Access, Fault, Handle, Holder, Passed, Registry as CoreRegistry};
 use wasmtime::{
     AsContextMut, CallHook, Caller, Linker, Memory, Store, StoreLimits, StoreLimitsBuilder,
     TypedFunc,
@@ -38,7 +38,7 @@ pub struct Entry {
 /// Which module inside a [`crate::Registry`] registered an entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
-    /// The precompiled `uniserve-builtins` module.
+    /// The precompiled `evoserve-builtins` module.
     Builtin,
     /// The deployment's own module.
     Deployment,
@@ -72,12 +72,12 @@ impl std::fmt::Debug for Module {
 }
 
 impl Module {
-    /// Compiles the module `bytes` once they are verified to import only from `"uniserve"` (no
+    /// Compiles the module `bytes` once they are verified to import only from `"evoserve"` (no
     /// WASI, W1) and to speak this base's SDK.
     ///
     /// # Errors
     ///
-    /// [`Error::Load`] for invalid bytes, any import outside `"uniserve"`, or another SDK's ABI.
+    /// [`Error::Load`] for invalid bytes, any import outside `"evoserve"`, or another SDK's ABI.
     pub fn new(bytes: &[u8]) -> Result<Self> {
         checked(bytes)?;
         let module = wasmtime::Module::new(crate::engine()?, bytes)
@@ -216,7 +216,7 @@ impl Module {
                     let unsourced = path
                         .file_name()
                         .and_then(|name| name.to_str())
-                        .is_some_and(|name| uniserve::compute::UNSOURCED.contains(&name));
+                        .is_some_and(|name| evoserve::compute::UNSOURCED.contains(&name));
                     if !unsourced {
                         walk(root, &path, files)?;
                     }
@@ -355,7 +355,7 @@ pub(crate) struct ModuleExports {
     pub(crate) free: TypedFunc<(u32, u32), ()>,
     pub(crate) invoke: InvokeFunc,
     /// Optional fast-path invoke that frees `Ok(())` replies inside wasm and returns `0`,
-    /// eliminating the `uniserve_free` host→guest crossing on `()`-returning calls.
+    /// eliminating the `evoserve_free` host→guest crossing on `()`-returning calls.
     pub(crate) invoke_fast: Option<InvokeFunc>,
     /// Optional fast-path intra-instance `Kernel::launch(typed)` export that runs in 1 crossing
     /// instead of 3 (`alloc` + `invoke` + `free`).
@@ -387,10 +387,10 @@ impl ModuleExports {
             .typed(&*store)
             .map_err(typed)?;
         let invoke_fast = instance
-            .get_func(&mut *store, "uniserve_invoke_fast")
+            .get_func(&mut *store, "evoserve_invoke_fast")
             .and_then(|func| func.typed(&*store).ok());
         let launch = instance
-            .get_func(&mut *store, "uniserve_launch")
+            .get_func(&mut *store, "evoserve_launch")
             .and_then(|func| func.typed(&*store).ok());
         let main: TypedFunc<(i32, i32), i32> = export(&mut *store, abi::MAIN)?
             .typed(&*store)
@@ -425,9 +425,9 @@ pub(crate) struct StoreState {
     /// Exported handles of the instantiated modules, indexed by [`Origin`].
     pub(crate) builtins_exports: Option<ModuleExports>,
     pub(crate) deployment_exports: Option<ModuleExports>,
-    /// Text of the last boundary error read by `uniserve::error`.
+    /// Text of the last boundary error read by `evoserve::error`.
     pub(crate) error: String,
-    /// Panic text reported by `uniserve::panic` right before a wasm trap.
+    /// Panic text reported by `evoserve::panic` right before a wasm trap.
     pub(crate) panic: Option<String>,
     /// Named boundary fault that aborted the call in progress (`NoHandle`, `WrongInterface`,
     /// `ReadOnly`, `Aliased`, `Sealed`).
@@ -590,7 +590,7 @@ pub(crate) fn arm_budget(store: &mut Store<StoreState>, budget: Budget) -> Resul
     Ok(())
 }
 
-/// Process-wide pre-linked `uniserve` boundary import linker shared across instantiations.
+/// Process-wide pre-linked `evoserve` boundary import linker shared across instantiations.
 pub(crate) fn shared_linker() -> Result<&'static Linker<StoreState>> {
     static LINKER: OnceLock<std::result::Result<Linker<StoreState>, String>> = OnceLock::new();
     let linker = LINKER.get_or_init(|| {
@@ -777,7 +777,7 @@ fn memory_slice(data: &[u8], pointer: u32, len: u32) -> wasmtime::Result<&[u8]> 
 }
 
 /// Writes `input` into `exports`'s linear memory (skipping `alloc` for empty inputs), invokes
-/// `entry::method`, and reads the raw reply bytes (skipping `free` when `uniserve_invoke_fast`
+/// `entry::method`, and reads the raw reply bytes (skipping `free` when `evoserve_invoke_fast`
 /// collapses an `Ok(())` reply inside wasm).
 pub(crate) fn exchange(
     mut ctx: impl AsContextMut<Data = StoreState>,
@@ -922,8 +922,8 @@ fn active_memory(caller: &mut Caller<'_, StoreState>) -> wasmtime::Result<Memory
 
 /// Allocates and copies `bytes` into the calling module's linear memory, returning packed `(ptr, len)`.
 ///
-/// Empty slices return `0` (`pack(0, 0)`) directly without calling `uniserve_alloc`: the guest's
-/// `abi::guest::take(0)` returns an empty `Vec` without calling `uniserve_free`.
+/// Empty slices return `0` (`pack(0, 0)`) directly without calling `evoserve_alloc`: the guest's
+/// `abi::guest::take(0)` returns an empty `Vec` without calling `evoserve_free`.
 fn give(caller: &mut Caller<'_, StoreState>, bytes: &[u8]) -> wasmtime::Result<u64> {
     if bytes.is_empty() {
         return Ok(0);
@@ -953,10 +953,10 @@ fn give(caller: &mut Caller<'_, StoreState>, bytes: &[u8]) -> wasmtime::Result<u
 }
 
 /// Encodes a unit (`[]` / `[0]`) or short (`1..=7`-byte) base-object reply directly inside the
-/// `i64` return register of `uniserve::object`, bypassing `uniserve_alloc` + `memory.write` +
-/// `uniserve_free`.
+/// `i64` return register of `evoserve::object`, bypassing `evoserve_alloc` + `memory.write` +
+/// `evoserve_free`.
 ///
-/// Encoding layout (matches `uniserve::base::decode_inline_object_reply`):
+/// Encoding layout (matches `evoserve::base::decode_inline_object_reply`):
 /// - `0`: `Ok(())` (`[0u8]` envelope)
 /// - top byte `0x81..=0x87`: `len = tag & 0x07` raw reply bytes stored little-endian in bits `0..56`
 /// - `-1` (`0xFF..FF`): reserved for `abi::FAILED`
@@ -975,7 +975,7 @@ fn encode_inline_object_reply(reply: &[u8]) -> Option<i64> {
     None
 }
 
-/// Records an application error for `uniserve::error` and returns [`abi::FAILED`].
+/// Records an application error for `evoserve::error` and returns [`abi::FAILED`].
 fn failed(caller: &mut Caller<'_, StoreState>, error: String) -> i32 {
     caller.data_mut().error = error;
     abi::FAILED
@@ -991,12 +991,12 @@ fn fault_trap(caller: &mut Caller<'_, StoreState>, fault: Fault) -> wasmtime::Er
 /// Checks the module `bytes` before anything compiles, reads or keeps code of them: they speak
 /// the encodings of this base's SDK (a module speaks those of the SDK it was built against, and
 /// only one of this base's SDK reads and writes what this base does), and they import only from
-/// `"uniserve"` (W1), as the bytes themselves state it.
+/// `"evoserve"` (W1), as the bytes themselves state it.
 ///
 /// # Errors
 ///
 /// [`Error::Load`] for bytes that do not parse, another SDK's ABI identity, or an import
-/// outside `"uniserve"`.
+/// outside `"evoserve"`.
 fn checked(bytes: &[u8]) -> Result<()> {
     let built = identity(bytes)?;
     if built.as_deref() != Some(abi::IDENTITY) {
@@ -1050,7 +1050,7 @@ fn identity(bytes: &[u8]) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// The kind and the 128-bit value of one [`ARG_ENTRY`]-byte entry (`uniserve::abi::ArgEntry`).
+/// The kind and the 128-bit value of one [`ARG_ENTRY`]-byte entry (`evoserve::abi::ArgEntry`).
 fn entry_of(entry: &[u8; ARG_ENTRY]) -> (u32, u128) {
     let mut kind = [0; 4];
     kind.copy_from_slice(&entry[..4]);
@@ -1060,10 +1060,10 @@ fn entry_of(entry: &[u8; ARG_ENTRY]) -> (u32, u128) {
 }
 
 /// Validates raw [`ARG_ENTRY`] argument kinds and checks every referenced tensor handle in
-/// `uniserve_core::Handles` directly from linear memory without allocating `Vec<Argument>`.
+/// `evoserve_core::Handles` directly from linear memory without allocating `Vec<Argument>`.
 fn check_raw_operator_arguments(
     data: &[u8],
-    handles: &uniserve_core::Handles<crate::objects::ObjectEntry>,
+    handles: &evoserve_core::Handles<crate::objects::ObjectEntry>,
     pointer: u32,
     count: u32,
 ) -> wasmtime::Result<std::result::Result<(), Fault>> {
@@ -1149,7 +1149,7 @@ fn decode_arguments(
 
 /// Invokes a registered wasm kernel in the SAME instance via method 0 (`launch(typed)`).
 ///
-/// Uses the guest's `uniserve_launch` fast-path export when present so intra-instance dispatch
+/// Uses the guest's `evoserve_launch` fast-path export when present so intra-instance dispatch
 /// completes in 1 boundary crossing (zero host `alloc`/`memory.write`/`free` crossings on
 /// `Ok(())`), falling back to stack-encoded `alloc` + `invoke` + `free` for older modules.
 fn launch_same_instance(
@@ -1427,10 +1427,10 @@ fn compared_module(
     Ok(operators.rerun(handles, key, &written, (candidate, reference)))
 }
 
-/// Inline stack buffer size for zero-allocation kernel key reads on the hot `uniserve::call` path.
+/// Inline stack buffer size for zero-allocation kernel key reads on the hot `evoserve::call` path.
 const INLINE_KEY_BYTES: usize = 128;
 
-/// Links the 6 unified `uniserve` boundary imports (`register`, `object`, `call`, `error`,
+/// Links the 6 unified `evoserve` boundary imports (`register`, `object`, `call`, `error`,
 /// `panic`, `probe`) onto `linker`.
 pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
     const M: &str = abi::IMPORTS;
@@ -1680,7 +1680,7 @@ pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
 fn compiled_name(engine: &wasmtime::Engine, bytes: &[u8]) -> String {
     use std::hash::{Hash as _, Hasher as _};
 
-    let mut digest = uniserve_core::sha256::Sha256::new();
+    let mut digest = evoserve_core::sha256::Sha256::new();
     digest.update(bytes);
     let digest: String = digest
         .finalize()
@@ -1707,7 +1707,7 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let module = |name: &str| {
             wat::parse_str(format!(
-                r#"(module (@custom "uniserve_abi" "{}") (func (export "{name}")))"#,
+                r#"(module (@custom "evoserve_abi" "{}") (func (export "{name}")))"#,
                 abi::IDENTITY
             ))
             .unwrap()
@@ -1763,7 +1763,7 @@ mod tests {
         assert!(matches!(err, Error::Load(ref msg) if msg.contains("ABI identity none")));
 
         let wrong = wat::parse_str(
-            r#"(module (@custom "uniserve_abi" "0000000000000000000000000000000000000000000000000000000000000000") (func (export "f")))"#,
+            r#"(module (@custom "evoserve_abi" "0000000000000000000000000000000000000000000000000000000000000000") (func (export "f")))"#,
         )
         .unwrap();
         let err = Module::new(&wrong).expect_err("mismatched ABI section must fail");
@@ -1817,11 +1817,11 @@ mod tests {
             Instance::new(builtins, Objects::new(), Budget::MODEL).expect("builtins instantiate");
         assert!(
             instance.exports.invoke_fast.is_some(),
-            "uniserve-builtins must export uniserve_invoke_fast"
+            "evoserve-builtins must export evoserve_invoke_fast"
         );
         assert!(
             instance.exports.launch.is_some(),
-            "uniserve-builtins must export uniserve_launch"
+            "evoserve-builtins must export evoserve_launch"
         );
     }
 }

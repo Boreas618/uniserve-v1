@@ -6,7 +6,7 @@ Generates genuine TLA+ behaviours from `Contexts.tla` via `tla2tools.jar
 -simulate` across all 6 design configurations (`MC_Text`, `MC_Hybrid`,
 `MC_Window`, `MC_Content`, `MC_Handoff`, `MC_Groups`), compiles a Rust replay
 driver directly against the shipped Verus-verified `core/src/contexts/`
-(using an isolated minimal `uniserve_core` crate containing ONLY `collections`,
+(using an isolated minimal `evoserve_core` crate containing ONLY `collections`,
 `machine`, and `contexts`), feeds every TLC action step-by-step into `Contexts`
 via `Machine::take` / `drain(&mut m)`, and asserts at EVERY step:
 
@@ -266,11 +266,11 @@ CONTEXTS_DRIVER_RS = (
     shared_drive.RUST_JSON_PARSER
     + r"""
 use std::collections::{BTreeMap, BTreeSet};
-use uniserve_core::contexts::{
+use evoserve_core::contexts::{
     Block, BlockKey, BlockState, ContextDecl, Contexts, Input, KeyForm, Kind, Output, Request,
     RequestState, Step, Token,
 };
-use uniserve_core::machine::{Machine, drain};
+use evoserve_core::machine::{Machine, drain};
 
 fn ran_count(steps: &[Step]) -> usize {
     steps.iter().take_while(|s| s.forwarded).count()
@@ -1574,7 +1574,7 @@ fn main() {
 
 
 def compile_driver(tmp_path: Path, deps_tuple: tuple[Path, Path, Path, Path]) -> Path:
-    """Compile isolated `uniserve_core` (`collections`, `machine`, `contexts`) + driver binary."""
+    """Compile isolated `evoserve_core` (`collections`, `machine`, `contexts`) + driver binary."""
     deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
     rustc = _tool_paths.find_rustc()
     src_dir = tmp_path / "src"
@@ -1587,7 +1587,7 @@ def compile_driver(tmp_path: Path, deps_tuple: tuple[Path, Path, Path, Path]) ->
     )
     shared_hazards.copy_core_subset(model_stub, src_dir)
 
-    core_rlib = tmp_path / "libuniserve_core.rlib"
+    core_rlib = tmp_path / "libevoserve_core.rlib"
     res_lib = subprocess.run(
         [
             rustc,
@@ -1595,7 +1595,7 @@ def compile_driver(tmp_path: Path, deps_tuple: tuple[Path, Path, Path, Path]) ->
             "-C",
             "panic=abort",
             "--crate-type=rlib",
-            "--crate-name=uniserve_core",
+            "--crate-name=evoserve_core",
             "-Awarnings",
             "-L",
             f"dependency={deps}",
@@ -1613,7 +1613,7 @@ def compile_driver(tmp_path: Path, deps_tuple: tuple[Path, Path, Path, Path]) ->
         text=True,
     )
     if res_lib.returncode != 0:
-        raise RuntimeError(f"Failed compiling isolated uniserve_core:\n{res_lib.stderr}")
+        raise RuntimeError(f"Failed compiling isolated evoserve_core:\n{res_lib.stderr}")
 
     drv_src = tmp_path / "driver.rs"
     drv_src.write_text(CONTEXTS_DRIVER_RS)
@@ -1631,7 +1631,7 @@ def compile_driver(tmp_path: Path, deps_tuple: tuple[Path, Path, Path, Path]) ->
             "-L",
             f"dependency={tmp_path}",
             "--extern",
-            f"uniserve_core={core_rlib}",
+            f"evoserve_core={core_rlib}",
             str(drv_src),
             "-o",
             str(drv_bin),

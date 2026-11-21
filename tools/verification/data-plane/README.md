@@ -13,7 +13,7 @@ The model of `specs/kv-data-plane.md`: the KV cache stack's data plane across re
 | `scripts/` | `tlc.sh`, one configuration; `suite.sh`, every run with the verdict expected of it; `prove.sh`, the TLAPS proof; `apalache.sh` and `apalache_step.sh`, Apalache |
 | `log.md` | Every run with the prediction written before it and its outcome |
 
-The tools are TLC (`tla2tools.jar` 1.8.0) under a JDK 21, Apalache 0.63.0 and TLAPS (`tlapm`) with z3, in `TLA_TOOLS` (resolved via `$TLA_TOOLS` or `${UNISERVE_TOOLS_DIR:-../tools}/tla`). A configuration runs from `configs/` with `model/`, `properties/` and `proof/` as TLC's library; TLAPS proves a module in `proof/` with the other two folders on its include path. TLC's states and logs go to `$TLC_LOGS`, by default `artifacts/verification/data-plane/` under the repository, and the states are removed when a run ends.
+The tools are TLC (`tla2tools.jar` 1.8.0) under a JDK 21, Apalache 0.63.0 and TLAPS (`tlapm`) with z3, in `TLA_TOOLS` (resolved via `$TLA_TOOLS` or `${EVOSERVE_TOOLS_DIR:-../tools}/tla`). A configuration runs from `configs/` with `model/`, `properties/` and `proof/` as TLC's library; TLAPS proves a module in `proof/` with the other two folders on its include path. TLC's states and logs go to `$TLC_LOGS`, by default `artifacts/verification/data-plane/` under the repository, and the states are removed when a run ends.
 
 | Configuration | What it searches |
 | --- | --- |

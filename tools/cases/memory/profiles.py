@@ -1,4 +1,4 @@
-"""Writes profiles.toml: case 5's points for `uniserve-eval run`.
+"""Writes profiles.toml: case 5's points for `evoserve-eval run`.
 
 The protocol is artifacts/cases/memory/protocol.md. `python3 profiles.py <tree>`
 writes the profile beside this script for the export of the tree under test at
@@ -22,13 +22,13 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-REPO = Path(os.environ.get("UNISERVE_ROOT", HERE.parents[2]))
-ARTIFACTS = Path(os.environ.get("UNISERVE_ARTIFACTS_DIR", REPO / "artifacts"))
+REPO = Path(os.environ.get("EVOSERVE_ROOT", HERE.parents[2]))
+ARTIFACTS = Path(os.environ.get("EVOSERVE_ARTIFACTS_DIR", REPO / "artifacts"))
 PROMPTS = str(ARTIFACTS / "cases/prompts/fixed-512.jsonl")
 
 _hosts = [
     h.strip()
-    for h in os.environ.get("UNISERVE_HOSTS", "").split(",")
+    for h in os.environ.get("EVOSERVE_HOSTS", "").split(",")
     if h.strip()
 ]
 PRIMARY_HOST = os.environ.get("RANK4", _hosts[0] if _hosts else "rank-4")
@@ -113,7 +113,7 @@ def server(name: str, tree: Path) -> list[str]:
         f'command = ["{case}/serve.sh", "serve", "{case}/packages/{name}"]',
         "",
         f"[servers.{name}.environment]",
-        f'UNISERVE_TREE = "{tree}"',
+        f'EVOSERVE_TREE = "{tree}"',
         "",
     ]
 

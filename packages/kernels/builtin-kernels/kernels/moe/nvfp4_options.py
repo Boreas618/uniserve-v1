@@ -4,7 +4,7 @@ Both products are trtllm-gen's routed block-scaled batched GEMMs over the E2M1
 codes of both operands (`MatrixLayout::MajorK`, `useShuffledMatrix = true`,
 sixteen-element E4M3 block scales, the weights' in 128x4 tiles), compiled
 against the pinned `trtllm-gen-bmm` artifact by
-`uniserve_compile.trtllm.build_routed_gemm`. Their build modules
+`evoserve_compile.trtllm.build_routed_gemm`. Their build modules
 (`nvfp4_gate_up_build.py`, `nvfp4_down_build.py`) select the library's kernels
 with :func:`gate_up` and :func:`down`, which agree on the layout of the gated
 rows' block scales the first product writes and the second reads.

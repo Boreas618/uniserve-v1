@@ -8,14 +8,14 @@
 //!   RMSNorm, low-rank gated mixing, and deferred per-stream injection);
 //! - [`centred_rms_norm`]: zero-centred RMS normalization (`(1 + weight)`) over contiguous rows.
 
-use uniserve::Result;
-use uniserve::checkpoint::Weights;
-use uniserve::kernel::call;
-use uniserve::mesh::Parallel;
-use uniserve::tensor::{DType, Tensor};
+use evoserve::Result;
+use evoserve::checkpoint::Weights;
+use evoserve::kernel::call;
+use evoserve::mesh::Parallel;
+use evoserve::tensor::{DType, Tensor};
 
 use super::layers::{Linear, RmsNorm};
-use uniserve::primitives::Unary;
+use evoserve::primitives::Unary;
 
 use crate::quantization::Quantization;
 use crate::ops::{RmsNorm as RmsNormOp, RmsNormArgs, TensorExt, concat};

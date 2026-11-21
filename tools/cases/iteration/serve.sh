@@ -1,19 +1,19 @@
 #!/bin/bash
 # Serves case 1's deployment (artifacts/cases/iteration/protocol.md) on one GB200 (rank-0 GPU 0):
 #   serve.sh serve <package> [--ready-fd N]
-#   serve.sh stats [package] [uniserve stats args...]
+#   serve.sh stats [package] [evoserve stats args...]
 #
 # On a fresh start (`--ready-fd`), copies `<package>` into a fresh git checkout at
-# `$WORK/checkout`, installs `$WORK/bin/uniserve` so the harness and operator run literal
-# `uniserve stats` / `uniserve serve` commands with the deployment's Lustre caches and update
+# `$WORK/checkout`, installs `$WORK/bin/evoserve` so the harness and operator run literal
+# `evoserve stats` / `evoserve serve` commands with the deployment's Lustre caches and update
 # serialization lock, archives any earlier buffer-pool trace, and starts the daemon.
 set -uo pipefail
 
-REPO=${UNISERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
-CASES_WORK=${UNISERVE_CASES_WORK:-$REPO/target/agents/cases}
-TOOLS_BIN=${UNISERVE_TOOLS_BIN:-/root/.cargo/bin:/workspace/tools/uv}
-TREE=${UNISERVE_TREE:?the export of the tree under test}
-BIN=${UNISERVE_BIN:-$TREE/target/release/uniserve}
+REPO=${EVOSERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
+CASES_WORK=${EVOSERVE_CASES_WORK:-$REPO/target/agents/cases}
+TOOLS_BIN=${EVOSERVE_TOOLS_BIN:-/root/.cargo/bin:/workspace/tools/uv}
+TREE=${EVOSERVE_TREE:?the export of the tree under test}
+BIN=${EVOSERVE_BIN:-$TREE/target/release/evoserve}
 WORK=$CASES_WORK/iteration
 RUNTIME=/tmp/cases-iteration-run
 GPU=${GPU:-0}
@@ -59,14 +59,14 @@ done
 
 if [ $start = 1 ]; then
   # Stop any prior case-1 daemon on this host before starting fresh.
-  pkill -TERM -f 'uniserve serve .*/target/agents/cases/iteration/' 2>/dev/null || true
+  pkill -TERM -f 'evoserve serve .*/target/agents/cases/iteration/' 2>/dev/null || true
   sleep 3
-  for p in $(pgrep -f 'uniserve|/proc/self/exe' 2>/dev/null || true); do
+  for p in $(pgrep -f 'evoserve|/proc/self/exe' 2>/dev/null || true); do
     grep -qaF "$WORK/state" "/proc/$p/environ" 2>/dev/null && kill -9 "$p" 2>/dev/null || true
   done
 
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
-  rm -rf "$WORK/state" "$RUNTIME/uniserve" "$WORK/checkout"
+  rm -rf "$WORK/state" "$RUNTIME/evoserve" "$WORK/checkout"
   mkdir -p "$WORK/state" "$WORK/tmp" "$WORK/cache" "$WORK/runs/$stamp/harness" \
     "$WORK/runs/$stamp/operator" "$RUNTIME"
   ln -sfn "$WORK/runs/$stamp" "$WORK/run"
@@ -87,13 +87,13 @@ if [ $start = 1 ]; then
   cp -a "$package" "$WORK/checkout"
   git -C "$WORK/checkout" init -q
   git -C "$WORK/checkout" config user.name "Case 1 Harness"
-  git -C "$WORK/checkout" config user.email "case1@uniserve.local"
+  git -C "$WORK/checkout" config user.email "case1@evoserve.local"
   git -C "$WORK/checkout" add -A
-  git -C "$WORK/checkout" commit -q -m "Initial uniserve-qwen36 reference deployment"
+  git -C "$WORK/checkout" commit -q -m "Initial evoserve-qwen36 reference deployment"
 
-  # Wrapper placed first on Qwen Code's PATH so `uniserve stats` and `uniserve serve`
+  # Wrapper placed first on Qwen Code's PATH so `evoserve stats` and `evoserve serve`
   # target this deployment with serialized updates and shared Lustre compile caches.
-  cat > "$WORK/bin/uniserve" <<WRAPPER
+  cat > "$WORK/bin/evoserve" <<WRAPPER
 #!/bin/bash
 set -uo pipefail
 export PATH="$TOOLS_BIN:/usr/local/bin:/usr/bin:/bin"
@@ -118,7 +118,7 @@ if [ "\$sub" = serve ]; then
 fi
 exec "$BIN" "\$@"
 WRAPPER
-  chmod +x "$WORK/bin/uniserve"
+  chmod +x "$WORK/bin/evoserve"
 
   cd /tmp
   exec run_env "$BIN" serve "$WORK/checkout" "$@"

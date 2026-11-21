@@ -1,11 +1,11 @@
 //! Shared Triton/CUDA source descriptors, type helpers, strided traversal helpers, and shape
-//! arithmetic for built-in kernels compiled into `uniserve-builtins`.
+//! arithmetic for built-in kernels compiled into `evoserve-builtins`.
 
 use layers::ops::activation;
-use uniserve::compute::{Arg, Constant, File, Grid, Source, Value};
-use uniserve::primitives::{CopyStrided, CopyStridedArgs, Fill, FillArgs};
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result, abi, compute, kernel};
+use evoserve::compute::{Arg, Constant, File, Grid, Source, Value};
+use evoserve::primitives::{CopyStrided, CopyStridedArgs, Fill, FillArgs};
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, abi, compute, kernel};
 
 pub(crate) const I32_ARG: Value = Value::Type {
     name: "i32",
@@ -127,7 +127,7 @@ pub(crate) fn contiguous_strides(shape: &[usize]) -> Vec<usize> {
     strides
 }
 
-/// Native C ABI element-type code matching `ops::abi::ElementType` (`uniserve_abi.h`).
+/// Native C ABI element-type code matching `ops::abi::ElementType` (`evoserve_abi.h`).
 pub(crate) const fn native_dtype_code(dtype: DType) -> usize {
     match dtype {
         DType::U8 => 0,
@@ -265,9 +265,9 @@ pub(crate) fn row_stride(tensor: &Tensor) -> usize {
 /// same positional `compute::launch` interface as Triton cubins.
 pub(crate) const GEMM_SOURCE: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "linear/gemm/build.py"),
-        uniserve::kernel_file!("gemm.cpp", "linear/gemm/gemm.cpp"),
-        uniserve::kernel_file!("gemm.h", "linear/gemm/gemm.h"),
+        evoserve::kernel_file!("build.py", "linear/gemm/build.py"),
+        evoserve::kernel_file!("gemm.cpp", "linear/gemm/gemm.cpp"),
+        evoserve::kernel_file!("gemm.h", "linear/gemm/gemm.h"),
     ],
     module: "build",
 };
@@ -275,8 +275,8 @@ pub(crate) const GEMM_SOURCE: Source = Source::Cuda {
 /// Blackwell PDL-enabled small-M BF16 Tensor-Core GEMM (`small_bf16.cu`).
 pub(crate) const SMALL_BF16_GEMM_SOURCE: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "linear/gemm/small_bf16_build.py"),
-        uniserve::kernel_file!("small_bf16.cu", "linear/gemm/small_bf16.cu"),
+        evoserve::kernel_file!("build.py", "linear/gemm/small_bf16_build.py"),
+        evoserve::kernel_file!("small_bf16.cu", "linear/gemm/small_bf16.cu"),
     ],
     module: "build",
 };
@@ -330,9 +330,9 @@ pub(crate) fn launch_gemm(
         && w_stride.is_multiple_of(8)
     {
         let (kernel, tile_m, tile_n) = if n <= 1024 {
-            ("uniserve_gemm_bf16_m16n8", 16usize, 8usize)
+            ("evoserve_gemm_bf16_m16n8", 16usize, 8usize)
         } else {
-            ("uniserve_gemm_bf16_m16n16", 16usize, 16usize)
+            ("evoserve_gemm_bf16_m16n16", 16usize, 16usize)
         };
         let program = compute::module(SMALL_BF16_GEMM_SOURCE, &[("KERNEL", Value::Text(kernel))])?;
         return compute::launch(
@@ -357,15 +357,15 @@ pub(crate) fn launch_gemm(
     let w_ty = cublas_type(weight.dtype())?;
     let out_ty = cublas_type(out.dtype())?;
     let constants: [Constant; 6] = [
-        ("UNISERVE_INPUT_TYPE", Value::Text(in_ty)),
-        ("UNISERVE_WEIGHT_TYPE", Value::Text(w_ty)),
+        ("EVOSERVE_INPUT_TYPE", Value::Text(in_ty)),
+        ("EVOSERVE_WEIGHT_TYPE", Value::Text(w_ty)),
         (
-            "UNISERVE_ACCUMULATE_TYPE",
+            "EVOSERVE_ACCUMULATE_TYPE",
             Value::Text("CUBLAS_COMPUTE_32F"),
         ),
-        ("UNISERVE_OUTPUT_TYPE", Value::Text(out_ty)),
-        ("UNISERVE_KXN", Value::Bool(kxn)),
-        ("UNISERVE_BIAS", Value::Bool(bias.is_some())),
+        ("EVOSERVE_OUTPUT_TYPE", Value::Text(out_ty)),
+        ("EVOSERVE_KXN", Value::Bool(kxn)),
+        ("EVOSERVE_BIAS", Value::Bool(bias.is_some())),
     ];
     let program = compute::module(GEMM_SOURCE, &constants)?;
 
@@ -394,7 +394,7 @@ pub(crate) fn launch_gemm(
 
 /// Embedded `scaled_add.py` Triton kernel (`target <- beta * target + alpha * source` in FP32).
 pub(crate) const SCALED_ADD_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "scaled_add.py",
         "element/residual/scaled_add.py"
     )],
@@ -403,7 +403,7 @@ pub(crate) const SCALED_ADD_SOURCE: Source = Source::Triton {
 };
 
 /// Shared rotary-factor Triton source files (`_rotary_factors_kernel` and `_rotary_factors_sectioned_kernel`).
-pub(crate) const ROTARY_FACTORS_FILES: &[File] = &[uniserve::kernel_file!(
+pub(crate) const ROTARY_FACTORS_FILES: &[File] = &[evoserve::kernel_file!(
     "rotary_factors.py",
     "sequence/rope/rotary_factors.py"
 )];

@@ -44,9 +44,9 @@ sys.path = [str(VERIF_DIR)] + [
 import rust_hazards as shared_hazards  # noqa: E402
 
 BUFFER_POOL_HARNESS_RS = r"""
-use uniserve_core::buffer_pool::{BufferPool, Class, Group, Memories};
-use uniserve_core::key::Key;
-use uniserve_core::storage::{
+use evoserve_core::buffer_pool::{BufferPool, Class, Group, Memories};
+use evoserve_core::key::Key;
+use evoserve_core::storage::{
     Cause, Completion, GroupId, Lender, Medium, Open, OwnerId, Region as OpenRegion, Request,
     RequestId, TransportCode, VERSIONS,
 };
@@ -131,7 +131,7 @@ fn open_single_group(
         regions,
         classes,
         trajectory: 0,
-        groups: vec![uniserve_core::storage::Group {
+        groups: vec![evoserve_core::storage::Group {
             id: GroupId(0),
             memory: "m0".to_owned(),
             slots: 1,
@@ -1020,7 +1020,7 @@ fn main() {
             classes: vec![kv_class(None)],
             trajectory: 0,
             groups: vec![
-                uniserve_core::storage::Group {
+                evoserve_core::storage::Group {
                     id: GroupId(0),
                     memory: "ga".to_owned(),
                     slots: 1,
@@ -1028,7 +1028,7 @@ fn main() {
                     receives: Vec::new(),
                     parts: vec![vec![("host".to_owned(), 0)]],
                 },
-                uniserve_core::storage::Group {
+                evoserve_core::storage::Group {
                     id: GroupId(1),
                     memory: "gb".to_owned(),
                     slots: 2,

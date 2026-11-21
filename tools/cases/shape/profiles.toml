@@ -1,4 +1,4 @@
-# Case 2's UniServe points under protocol 2 (artifacts/cases/shape/protocol-2.md), on rank-4 GPUs 0 to 3
+# Case 2's EvoServe points under protocol 2 (artifacts/cases/shape/protocol-2.md), on rank-4 GPUs 0 to 3
 # and rank-0 GPUs 0 and 1. Each server is tools/cases/shape/serve.sh serving one package of
 # packages/ from the export of the tree under test (target/agents/cases-shape/tree, whose copy of
 # this directory the paths name); a change is the next package, applied by running serve.sh serve
@@ -53,14 +53,14 @@ port = 18792
 ready_fd = true
 command = ["/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/serve.sh", "serve", "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/dep6"]
 
-[benchmarks.uniserve-pd]
+[benchmarks.evoserve-pd]
 server = "shape-pd"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
 dataset_path = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/shifting-mix.jsonl"
 
-[benchmarks.uniserve-pd.load]
+[benchmarks.evoserve-pd.load]
 num_prompts = 256
 request_rate = 42.0
 max_concurrency = 512
@@ -69,51 +69,51 @@ seed = 42
 duration_s = 1200.0
 request_timeout_s = 3600.0
 
-[[benchmarks.uniserve-pd.load.mix]]
+[[benchmarks.evoserve-pd.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.uniserve-pd.load.mix]]
+[[benchmarks.evoserve-pd.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[[benchmarks.uniserve-pd.load.mix]]
+[[benchmarks.evoserve-pd.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.uniserve-pd.load.mix]]
+[[benchmarks.evoserve-pd.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[benchmarks.uniserve-pd.sampling]
+[benchmarks.evoserve-pd.sampling]
 temperature = 0.0
 top_p = 1.0
 sampling_seed = 42
 ignore_eos = true
 stream = true
 
-[benchmarks.uniserve-pd.sampling.extra_body]
+[benchmarks.evoserve-pd.sampling.extra_body]
 logprobs = true
 top_logprobs = 5
 return_token_ids = true
 return_tokens_as_token_ids = true
 chat_template_kwargs = { enable_thinking = false }
 
-[benchmarks.uniserve-pd.metrics]
+[benchmarks.evoserve-pd.metrics]
 output_throughput = "higher"
 
-[benchmarks.uniserve-1p5d]
+[benchmarks.evoserve-1p5d]
 server = "shape-1p5d"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
 dataset_path = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/shifting-mix.jsonl"
 
-[benchmarks.uniserve-1p5d.load]
+[benchmarks.evoserve-1p5d.load]
 num_prompts = 256
 request_rate = 42.0
 max_concurrency = 512
@@ -122,51 +122,51 @@ seed = 42
 duration_s = 1200.0
 request_timeout_s = 3600.0
 
-[[benchmarks.uniserve-1p5d.load.mix]]
+[[benchmarks.evoserve-1p5d.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.uniserve-1p5d.load.mix]]
+[[benchmarks.evoserve-1p5d.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[[benchmarks.uniserve-1p5d.load.mix]]
+[[benchmarks.evoserve-1p5d.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.uniserve-1p5d.load.mix]]
+[[benchmarks.evoserve-1p5d.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[benchmarks.uniserve-1p5d.sampling]
+[benchmarks.evoserve-1p5d.sampling]
 temperature = 0.0
 top_p = 1.0
 sampling_seed = 42
 ignore_eos = true
 stream = true
 
-[benchmarks.uniserve-1p5d.sampling.extra_body]
+[benchmarks.evoserve-1p5d.sampling.extra_body]
 logprobs = true
 top_logprobs = 5
 return_token_ids = true
 return_tokens_as_token_ids = true
 chat_template_kwargs = { enable_thinking = false }
 
-[benchmarks.uniserve-1p5d.metrics]
+[benchmarks.evoserve-1p5d.metrics]
 output_throughput = "higher"
 
-[benchmarks.uniserve-2p4d]
+[benchmarks.evoserve-2p4d]
 server = "shape-2p4d"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
 dataset_path = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/shifting-mix.jsonl"
 
-[benchmarks.uniserve-2p4d.load]
+[benchmarks.evoserve-2p4d.load]
 num_prompts = 256
 request_rate = 42.0
 max_concurrency = 512
@@ -175,51 +175,51 @@ seed = 42
 duration_s = 1200.0
 request_timeout_s = 3600.0
 
-[[benchmarks.uniserve-2p4d.load.mix]]
+[[benchmarks.evoserve-2p4d.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.uniserve-2p4d.load.mix]]
+[[benchmarks.evoserve-2p4d.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[[benchmarks.uniserve-2p4d.load.mix]]
+[[benchmarks.evoserve-2p4d.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.uniserve-2p4d.load.mix]]
+[[benchmarks.evoserve-2p4d.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[benchmarks.uniserve-2p4d.sampling]
+[benchmarks.evoserve-2p4d.sampling]
 temperature = 0.0
 top_p = 1.0
 sampling_seed = 42
 ignore_eos = true
 stream = true
 
-[benchmarks.uniserve-2p4d.sampling.extra_body]
+[benchmarks.evoserve-2p4d.sampling.extra_body]
 logprobs = true
 top_logprobs = 5
 return_token_ids = true
 return_tokens_as_token_ids = true
 chat_template_kwargs = { enable_thinking = false }
 
-[benchmarks.uniserve-2p4d.metrics]
+[benchmarks.evoserve-2p4d.metrics]
 output_throughput = "higher"
 
-[benchmarks.uniserve-3p3d]
+[benchmarks.evoserve-3p3d]
 server = "shape-3p3d"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
 dataset_path = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/shifting-mix.jsonl"
 
-[benchmarks.uniserve-3p3d.load]
+[benchmarks.evoserve-3p3d.load]
 num_prompts = 256
 request_rate = 42.0
 max_concurrency = 512
@@ -228,51 +228,51 @@ seed = 42
 duration_s = 1200.0
 request_timeout_s = 3600.0
 
-[[benchmarks.uniserve-3p3d.load.mix]]
+[[benchmarks.evoserve-3p3d.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.uniserve-3p3d.load.mix]]
+[[benchmarks.evoserve-3p3d.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[[benchmarks.uniserve-3p3d.load.mix]]
+[[benchmarks.evoserve-3p3d.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.uniserve-3p3d.load.mix]]
+[[benchmarks.evoserve-3p3d.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[benchmarks.uniserve-3p3d.sampling]
+[benchmarks.evoserve-3p3d.sampling]
 temperature = 0.0
 top_p = 1.0
 sampling_seed = 42
 ignore_eos = true
 stream = true
 
-[benchmarks.uniserve-3p3d.sampling.extra_body]
+[benchmarks.evoserve-3p3d.sampling.extra_body]
 logprobs = true
 top_logprobs = 5
 return_token_ids = true
 return_tokens_as_token_ids = true
 chat_template_kwargs = { enable_thinking = false }
 
-[benchmarks.uniserve-3p3d.metrics]
+[benchmarks.evoserve-3p3d.metrics]
 output_throughput = "higher"
 
-[benchmarks.uniserve-4p2d]
+[benchmarks.evoserve-4p2d]
 server = "shape-4p2d"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
 dataset_path = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/shifting-mix.jsonl"
 
-[benchmarks.uniserve-4p2d.load]
+[benchmarks.evoserve-4p2d.load]
 num_prompts = 256
 request_rate = 42.0
 max_concurrency = 512
@@ -281,51 +281,51 @@ seed = 42
 duration_s = 1200.0
 request_timeout_s = 3600.0
 
-[[benchmarks.uniserve-4p2d.load.mix]]
+[[benchmarks.evoserve-4p2d.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.uniserve-4p2d.load.mix]]
+[[benchmarks.evoserve-4p2d.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[[benchmarks.uniserve-4p2d.load.mix]]
+[[benchmarks.evoserve-4p2d.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.uniserve-4p2d.load.mix]]
+[[benchmarks.evoserve-4p2d.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[benchmarks.uniserve-4p2d.sampling]
+[benchmarks.evoserve-4p2d.sampling]
 temperature = 0.0
 top_p = 1.0
 sampling_seed = 42
 ignore_eos = true
 stream = true
 
-[benchmarks.uniserve-4p2d.sampling.extra_body]
+[benchmarks.evoserve-4p2d.sampling.extra_body]
 logprobs = true
 top_logprobs = 5
 return_token_ids = true
 return_tokens_as_token_ids = true
 chat_template_kwargs = { enable_thinking = false }
 
-[benchmarks.uniserve-4p2d.metrics]
+[benchmarks.evoserve-4p2d.metrics]
 output_throughput = "higher"
 
-[benchmarks.uniserve-5p1d]
+[benchmarks.evoserve-5p1d]
 server = "shape-5p1d"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
 dataset_path = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/shifting-mix.jsonl"
 
-[benchmarks.uniserve-5p1d.load]
+[benchmarks.evoserve-5p1d.load]
 num_prompts = 256
 request_rate = 42.0
 max_concurrency = 512
@@ -334,51 +334,51 @@ seed = 42
 duration_s = 1200.0
 request_timeout_s = 3600.0
 
-[[benchmarks.uniserve-5p1d.load.mix]]
+[[benchmarks.evoserve-5p1d.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.uniserve-5p1d.load.mix]]
+[[benchmarks.evoserve-5p1d.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[[benchmarks.uniserve-5p1d.load.mix]]
+[[benchmarks.evoserve-5p1d.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.uniserve-5p1d.load.mix]]
+[[benchmarks.evoserve-5p1d.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[benchmarks.uniserve-5p1d.sampling]
+[benchmarks.evoserve-5p1d.sampling]
 temperature = 0.0
 top_p = 1.0
 sampling_seed = 42
 ignore_eos = true
 stream = true
 
-[benchmarks.uniserve-5p1d.sampling.extra_body]
+[benchmarks.evoserve-5p1d.sampling.extra_body]
 logprobs = true
 top_logprobs = 5
 return_token_ids = true
 return_tokens_as_token_ids = true
 chat_template_kwargs = { enable_thinking = false }
 
-[benchmarks.uniserve-5p1d.metrics]
+[benchmarks.evoserve-5p1d.metrics]
 output_throughput = "higher"
 
-[benchmarks.uniserve-layout]
+[benchmarks.evoserve-layout]
 server = "shape-pd"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
 dataset_path = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/shifting-mix.jsonl"
 
-[benchmarks.uniserve-layout.load]
+[benchmarks.evoserve-layout.load]
 num_prompts = 256
 request_rate = 42.0
 max_concurrency = 512
@@ -388,74 +388,74 @@ duration_s = 1200.0
 request_timeout_s = 3600.0
 settle_s = 300.0
 
-[[benchmarks.uniserve-layout.load.mix]]
+[[benchmarks.evoserve-layout.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.uniserve-layout.load.mix]]
+[[benchmarks.evoserve-layout.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[[benchmarks.uniserve-layout.load.mix]]
+[[benchmarks.evoserve-layout.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.uniserve-layout.load.mix]]
+[[benchmarks.evoserve-layout.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[benchmarks.uniserve-layout.sampling]
+[benchmarks.evoserve-layout.sampling]
 temperature = 0.0
 top_p = 1.0
 sampling_seed = 42
 ignore_eos = true
 stream = true
 
-[benchmarks.uniserve-layout.sampling.extra_body]
+[benchmarks.evoserve-layout.sampling.extra_body]
 logprobs = true
 top_logprobs = 5
 return_token_ids = true
 return_tokens_as_token_ids = true
 chat_template_kwargs = { enable_thinking = false }
 
-[benchmarks.uniserve-layout.metrics]
+[benchmarks.evoserve-layout.metrics]
 output_throughput = "higher"
 
-[[benchmarks.uniserve-layout.changes]]
+[[benchmarks.evoserve-layout.changes]]
 name = "tp2dp3"
 at_s = 300.0
 package = "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/tp2dp3"
 
-[[benchmarks.uniserve-layout.changes]]
+[[benchmarks.evoserve-layout.changes]]
 name = "tep4-tp2"
 after = "tp2dp3"
 delay_s = 300.0
 package = "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/tep4-tp2"
 
-[[benchmarks.uniserve-layout.changes]]
+[[benchmarks.evoserve-layout.changes]]
 name = "dep6"
 after = "tep4-tp2"
 delay_s = 300.0
 package = "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/dep6"
 
-[[benchmarks.uniserve-layout.changes]]
+[[benchmarks.evoserve-layout.changes]]
 name = "tp1dp6"
 after = "dep6"
 delay_s = 300.0
 package = "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/tp1dp6"
 
-[benchmarks.uniserve-devices]
+[benchmarks.evoserve-devices]
 server = "shape-pd"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
 dataset_path = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/shifting-mix.jsonl"
 
-[benchmarks.uniserve-devices.load]
+[benchmarks.evoserve-devices.load]
 num_prompts = 256
 request_rate = 42.0
 max_concurrency = 512
@@ -465,61 +465,61 @@ duration_s = 1200.0
 request_timeout_s = 3600.0
 settle_s = 300.0
 
-[[benchmarks.uniserve-devices.load.mix]]
+[[benchmarks.evoserve-devices.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.uniserve-devices.load.mix]]
+[[benchmarks.evoserve-devices.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[[benchmarks.uniserve-devices.load.mix]]
+[[benchmarks.evoserve-devices.load.mix]]
 name = "prompts"
 duration_s = 300.0
 request_rate = 42.0
 
-[[benchmarks.uniserve-devices.load.mix]]
+[[benchmarks.evoserve-devices.load.mix]]
 name = "generations"
 duration_s = 300.0
 request_rate = 6.0
 
-[benchmarks.uniserve-devices.sampling]
+[benchmarks.evoserve-devices.sampling]
 temperature = 0.0
 top_p = 1.0
 sampling_seed = 42
 ignore_eos = true
 stream = true
 
-[benchmarks.uniserve-devices.sampling.extra_body]
+[benchmarks.evoserve-devices.sampling.extra_body]
 logprobs = true
 top_logprobs = 5
 return_token_ids = true
 return_tokens_as_token_ids = true
 chat_template_kwargs = { enable_thinking = false }
 
-[benchmarks.uniserve-devices.metrics]
+[benchmarks.evoserve-devices.metrics]
 output_throughput = "higher"
 
-[[benchmarks.uniserve-devices.changes]]
+[[benchmarks.evoserve-devices.changes]]
 name = "gpu-removed"
 at_s = 300.0
 package = "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/gpu-removed"
 
-[[benchmarks.uniserve-devices.changes]]
+[[benchmarks.evoserve-devices.changes]]
 name = "gpu-added"
 after = "gpu-removed"
 delay_s = 300.0
 package = "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/tp1dp6"
 
-[[benchmarks.uniserve-devices.changes]]
+[[benchmarks.evoserve-devices.changes]]
 name = "host-removed"
 after = "gpu-added"
 delay_s = 300.0
 package = "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/host-removed"
 
-[[benchmarks.uniserve-devices.changes]]
+[[benchmarks.evoserve-devices.changes]]
 name = "host-added"
 after = "host-removed"
 delay_s = 300.0

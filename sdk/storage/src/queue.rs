@@ -225,7 +225,7 @@ impl QueuePair {
         // SAFETY: the name is a NUL-terminated literal; the call creates a new
         // descriptor this process owns.
         let descriptor =
-            unsafe { libc::memfd_create(c"uniserve-queue-pair".as_ptr(), libc::MFD_CLOEXEC) };
+            unsafe { libc::memfd_create(c"evoserve-queue-pair".as_ptr(), libc::MFD_CLOEXEC) };
         if descriptor < 0 {
             return Err(std::io::Error::last_os_error().into());
         }

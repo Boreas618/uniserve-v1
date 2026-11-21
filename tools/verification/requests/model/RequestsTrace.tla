@@ -1,6 +1,6 @@
 ---------------------------- MODULE RequestsTrace ----------------------------
 (***************************************************************************)
-(* A run of `uniserve-core`'s `Requests` machine checked as one behaviour  *)
+(* A run of `evoserve-core`'s `Requests` machine checked as one behaviour  *)
 (* of `Requests` (`model/Requests.tla`) from its initial state.            *)
 (*                                                                         *)
 (* Every accepted `Requests::take` maps 1:1 to its `Requests.tla` action   *)

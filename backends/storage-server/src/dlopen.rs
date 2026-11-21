@@ -749,13 +749,13 @@ mod tests {
         assert!(loaded.path().is_some());
 
         let missing_symbol = LibrarySpec {
-            required_symbols: &["strlen", "uniserve_definitely_missing_symbol_xyz"],
+            required_symbols: &["strlen", "evoserve_definitely_missing_symbol_xyz"],
             ..good
         };
         // SAFETY: libc.so.6 is already loaded in every Linux Rust process.
         let err = unsafe { open_validated(&missing_symbol) }.err().unwrap();
         assert!(
-            err.contains("uniserve_definitely_missing_symbol_xyz"),
+            err.contains("evoserve_definitely_missing_symbol_xyz"),
             "unexpected error: {err}"
         );
     }

@@ -102,7 +102,7 @@ __device__ __forceinline__ void copy_row_bytes(
 // The indices come from the device (a verification's accepted token), so the bounds are what
 // keeps a wrong index from reading or writing past the views.
 // Grid: (count, blocks_per_row, 1), Block: 256 threads (8 warps).
-extern "C" __global__ void __launch_bounds__(256) uniserve_copy_rows_bytes(
+extern "C" __global__ void __launch_bounds__(256) evoserve_copy_rows_bytes(
     const uint8_t* __restrict__ source,
     uint8_t* __restrict__ destination,
     const int32_t* __restrict__ src_indices,
@@ -150,7 +150,7 @@ extern "C" __global__ void __launch_bounds__(256) uniserve_copy_rows_bytes(
 // (src_idx[r] >= src_rows, dst_idx[r] >= dst_rows: the fewest rows of the launch's source and
 // destination views), or (dsts[v] == srcs[v] && dst_idx[r] == src_idx[r]).
 // Grid: (count, blocks_per_row, num_views), Block: 256 threads (8 warps).
-extern "C" __global__ void __launch_bounds__(256) uniserve_copy_rows_batch32_bytes(
+extern "C" __global__ void __launch_bounds__(256) evoserve_copy_rows_batch32_bytes(
     uint8_t* d0, uint8_t* d1, uint8_t* d2, uint8_t* d3,
     uint8_t* d4, uint8_t* d5, uint8_t* d6, uint8_t* d7,
     uint8_t* d8, uint8_t* d9, uint8_t* d10, uint8_t* d11,

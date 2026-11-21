@@ -883,7 +883,7 @@ fn media(batch: &Batch, index: usize) -> CallOutput {
         "denoise" => output.step_index = row.step + 1,
         "latent_prepare" => output.step_index = row.step,
         "mux" if row.rounds == 0 => {
-            let payload = format!("uniserve-fake-video request={}", row.request.0);
+            let payload = format!("evoserve-fake-video request={}", row.request.0);
             match publish(payload.as_bytes()) {
                 Ok(media) => output.media_output = Some(media),
                 Err(_) => return failed(ErrorCode::ResourceError, None),

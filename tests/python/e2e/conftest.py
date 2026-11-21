@@ -2,7 +2,7 @@
 
 The GPU recipe runs the end-to-end cases in parallel (``pytest -n`` with
 ``--dist loadgroup``). Each case serves on the GPUs it leases for its
-duration (:mod:`uniserve_testing.devices`), so independent cases share the
+duration (:mod:`evoserve_testing.devices`), so independent cases share the
 host while no two of them share a GPU:
 
 - a case leases one GPU unless it is marked ``gpus(count)``; ``gpus(0)``
@@ -17,7 +17,7 @@ host while no two of them share a GPU:
 A case that needs more GPUs than the run may lease (``--e2e-devices``, else
 every GPU of the host) is skipped, naming both counts. The lease is the
 ``lease`` fixture's value, and the deployments a case starts
-(``deployments``, :class:`uniserve_testing.deployments.Deployments`) serve on
+(``deployments``, :class:`evoserve_testing.deployments.Deployments`) serve on
 it with the run's cache directory, where the base builds their modules and
 compiles their kernels once for the run.
 """  # noqa: D205
@@ -29,8 +29,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from uniserve_testing.deployments import Deployments, Settings
-from uniserve_testing.devices import Lease, lease_gpus
+from evoserve_testing.deployments import Deployments, Settings
+from evoserve_testing.devices import Lease, lease_gpus
 
 
 def _module_gpus(module: object) -> int | None:
@@ -118,21 +118,21 @@ def cache(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 @pytest.fixture
 def deployments(
-    uniserve: Path,
+    evoserve: Path,
     cache: Path,
     e2e_settings: Settings,
     lease: Lease | None,
     tmp_path: Path,
 ) -> Iterator[Deployments]:
     """The case's deployments, on its lease with the run's cache."""
-    deployments = Deployments(uniserve, cache, e2e_settings, lease, tmp_path)
+    deployments = Deployments(evoserve, cache, e2e_settings, lease, tmp_path)
     yield deployments
     deployments.close()
 
 
 @pytest.fixture(scope="module")
 def module_deployments(
-    uniserve: Path,
+    evoserve: Path,
     cache: Path,
     e2e_settings: Settings,
     module_lease: Lease | None,
@@ -142,7 +142,7 @@ def module_deployments(
     cases, on the module's lease.
     """  # noqa: D205
     deployments = Deployments(
-        uniserve,
+        evoserve,
         cache,
         e2e_settings,
         module_lease,

@@ -21,7 +21,7 @@
 //! | [`Column::QueryOffsets`] | U32 `[R + 1]` | where each row's span of tokens begins | the batch's token count |
 //! | [`Column::Queries`] | U32 `[R]` | the queries each row holds, the first tokens of its span | `0` |
 //! | [`Column::LogitsRows`] | U32 `[R]` | the hidden row each row's logits are computed from | `0` |
-//! | [`Column::NextIds`] | U32 `[R]` | the input after each row's tokens where its request holds it, which a context that reads ahead of its positions embeds at the row's last one (`uniserve::model::Batch::next`); [`NO_SLOT`] where the row's own choice comes next | [`NO_SLOT`] |
+//! | [`Column::NextIds`] | U32 `[R]` | the input after each row's tokens where its request holds it, which a context that reads ahead of its positions embeds at the row's last one (`evoserve::model::Batch::next`); [`NO_SLOT`] where the row's own choice comes next | [`NO_SLOT`] |
 //! | [`Column::Slots`] | U32 `[R]` | each row's request slot, as the sampler and the recurrent state read it | [`NO_SLOT`] |
 //! | [`Column::TableRows`] | U32 `[R]` | each row's row of the page tables the forward gathers | the padding row |
 //! | [`Column::SlotRows`] | U32 `[R]` | each row's row of the slots' next input tokens | the padding row |
@@ -149,8 +149,8 @@ use crate::batch::philox::DrawAddress;
 use crate::batch::{Columns, Row, Rows};
 use nn::NO_SLOT;
 use tensor::{DType, Tensor};
-use uniserve::sampling::commit::{COMMIT_FIELDS, column, mode};
-use uniserve::sampling::parameters::PARAMETER_COLUMNS;
+use evoserve::sampling::commit::{COMMIT_FIELDS, column, mode};
+use evoserve::sampling::parameters::PARAMETER_COLUMNS;
 
 use crate::batch::columns;
 use crate::error::{Error, Result};
@@ -462,7 +462,7 @@ const fn index(value: i32, none: u32) -> u32 {
     if value < 0 { none } else { value as u32 }
 }
 
-/// The fields of a row of [`Column::Progress`], as `uniserve::progress::PrepareArgs::rows`
+/// The fields of a row of [`Column::Progress`], as `evoserve::progress::PrepareArgs::rows`
 /// states them.
 pub(crate) const PROGRESS_FIELDS: usize = 8;
 
@@ -1625,7 +1625,7 @@ pub(crate) fn scratch_column(
 const NO_PARAMETERS: [f32; PARAMETER_COLUMNS as usize] = [0.0; PARAMETER_COLUMNS as usize];
 
 /// The rate [`Column::AcceptRates`] holds at every offset under the standard method: a negative
-/// first rate selects token-equality acceptance (`uniserve::ops::Accept`).
+/// first rate selects token-equality acceptance (`evoserve::ops::Accept`).
 const STANDARD_RATE: f32 = -1.0;
 
 /// Whether `columns` verify: the batch's `shape` is a progress step (verification or decode,

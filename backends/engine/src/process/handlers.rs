@@ -1,14 +1,14 @@
-//! Engine-hosted WebAssembly protocol [`Handler`](uniserve::handler::Handler) runtime.
+//! Engine-hosted WebAssembly protocol [`Handler`](evoserve::handler::Handler) runtime.
 //!
 //! The daemon never executes package code (`wasmtime` is absent from `daemon`). Instead, the
 //! daemon accepts OS sockets, buffers raw bytes in its `Connections` machine, and forwards each
-//! handler call's unread bytes to the engine's [`HandlerHost`], which runs `uniserve-builtins`
+//! handler call's unread bytes to the engine's [`HandlerHost`], which runs `evoserve-builtins`
 //! (`packages/http-api`, `packages/openai`, `packages/sql-query`, `packages/telemetry`,
 //! `packages/dynamo`) layered under any deployment-supplied protocol package through the single
 //! wasm32 [`registry::Registry`].
 //!
 //! When a deployment's handler traps or faults after commit, [`HandlerHost`] calls
-//! `Registry::unregister("Handler", key)` so `uniserve-builtins` takes over immediately without
+//! `Registry::unregister("Handler", key)` so `evoserve-builtins` takes over immediately without
 //! dropping the open connection or losing buffered bytes.
 
 use std::sync::Arc;
@@ -16,16 +16,16 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use proto::request::wire;
 use registry::{Access, Budget, Error as RegistryError, Module, Objects, Registry};
-use uniserve::handler::{Output, Response};
-use uniserve::objects::{HandlerHostObject, MediaObject, ObservationObject};
-use uniserve::request::{Action, Request};
+use evoserve::handler::{Output, Response};
+use evoserve::objects::{HandlerHostObject, MediaObject, ObservationObject};
+use evoserve::request::{Action, Request};
 
 use crate::package::media::HostMedia;
 
 /// Interface name of byte-stream protocol handlers.
 const INTERFACE: &str = "Handler";
 
-/// Method indices of `#[interface] pub trait Handler` (`uniserve::handler`).
+/// Method indices of `#[interface] pub trait Handler` (`evoserve::handler`).
 const ACCEPT: u32 = 0;
 const RESPOND: u32 = 1;
 
@@ -61,7 +61,7 @@ impl HandlerHostObject for SharedContext {
 }
 
 impl ObservationObject for SharedContext {
-    fn stats_snapshot(&self, names: &[String]) -> uniserve::Result<Vec<u8>> {
+    fn stats_snapshot(&self, names: &[String]) -> evoserve::Result<Vec<u8>> {
         let ctx = self.context.load();
         if ctx.stats_json.is_empty() {
             return Ok(b"[]".to_vec());
@@ -77,7 +77,7 @@ impl ObservationObject for SharedContext {
         kinds: &[String],
         after_id: u64,
         limit: u32,
-    ) -> uniserve::Result<Vec<u8>> {
+    ) -> evoserve::Result<Vec<u8>> {
         let ctx = self.context.load();
         if ctx.events_json.is_empty() {
             return Ok(b"[]".to_vec());
@@ -134,7 +134,7 @@ pub(crate) fn close_respond_span_async(span: RespondSpan) {
 
 fn build_respond_closed(span: RespondSpan) -> registry::Closed {
     let mut closed = registry::Closed::new(
-        uniserve::probe::Function::new("Handler::respond", false),
+        evoserve::probe::Function::new("Handler::respond", false),
         span.end_ns,
         span.end_ns,
         0,
@@ -502,7 +502,7 @@ fn reason_phrase(status: u16) -> &'static str {
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
-        _ => uniserve::handler::http::reason_phrase(status),
+        _ => evoserve::handler::http::reason_phrase(status),
     }
 }
 
@@ -594,7 +594,7 @@ impl HandlerHost {
     }
 
     /// Number of times a faulting deployment handler was unregistered back to
-    /// `uniserve-builtins`.
+    /// `evoserve-builtins`.
     pub fn unregistered_count(&self) -> usize {
         self.unregistered
     }
@@ -788,7 +788,7 @@ impl HandlerHost {
             }
         }
 
-        let (consumed, req) = match uniserve::handler::http::parse_request(bytes) {
+        let (consumed, req) = match evoserve::handler::http::parse_request(bytes) {
             Ok(Some(pair)) => pair,
             Ok(None) => return Ok(AcceptedFrame::NeedMore),
             Err(error) => {
@@ -1004,7 +1004,7 @@ mod tests {
         )
         .expect("instantiate HandlerHost");
 
-        // Paths covered directly in `uniserve-builtins` resolve to their exact path key.
+        // Paths covered directly in `evoserve-builtins` resolve to their exact path key.
         for path in [
             "/v1/chat/completions",
             "/v1/models",
@@ -1065,17 +1065,17 @@ mod tests {
     #[test]
     fn observation_snapshot_filters_stats_by_name_and_events_by_kind_id_limit() {
         let stats = br#"[
-            {"time":1,"name":"uniserve_requests_admitted_total","labels":{},"value":1.0,"revision":1},
-            {"time":2,"name":"uniserve_requests_running","labels":{},"value":0.0,"revision":1},
-            {"time":3,"name":"uniserve_requests_admitted_total","labels":{},"value":2.0,"revision":2}
+            {"time":1,"name":"evoserve_requests_admitted_total","labels":{},"value":1.0,"revision":1},
+            {"time":2,"name":"evoserve_requests_running","labels":{},"value":0.0,"revision":1},
+            {"time":3,"name":"evoserve_requests_admitted_total","labels":{},"value":2.0,"revision":2}
         ]"#;
-        let filtered_stats = filter_stats_json(stats, &["uniserve_requests_admitted_total".into()]);
+        let filtered_stats = filter_stats_json(stats, &["evoserve_requests_admitted_total".into()]);
         let parsed: Vec<serde_json::Value> = serde_json::from_slice(&filtered_stats).unwrap();
         assert_eq!(parsed.len(), 2);
         assert!(
             parsed
                 .iter()
-                .all(|r| r["name"] == "uniserve_requests_admitted_total")
+                .all(|r| r["name"] == "evoserve_requests_admitted_total")
         );
 
         let events = br#"[

@@ -24,7 +24,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 /// The environment variable that names the descriptor of a process's exit reason file.
-pub const VARIABLE: &str = "UNISERVE_EXIT_REASON_FD";
+pub const VARIABLE: &str = "EVOSERVE_EXIT_REASON_FD";
 
 /// The most bytes of an exit reason: what a process states, and what its supervisor reads.
 pub const LIMIT: usize = 4096;
@@ -45,7 +45,7 @@ pub fn create() -> io::Result<OwnedFd> {
     // SAFETY: the name is a NUL-terminated literal; a successful call returns a descriptor this
     // function owns.
     let descriptor =
-        unsafe { libc::memfd_create(c"uniserve-exit-reason".as_ptr(), libc::MFD_CLOEXEC) };
+        unsafe { libc::memfd_create(c"evoserve-exit-reason".as_ptr(), libc::MFD_CLOEXEC) };
     if descriptor < 0 {
         return Err(io::Error::last_os_error());
     }

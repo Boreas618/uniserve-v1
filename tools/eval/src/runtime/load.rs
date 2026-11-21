@@ -961,7 +961,7 @@ fn send_signal(pid: u32, signal: i32) -> Result<()> {
 }
 
 /// Signals the one process on the change's host that its pattern matches,
-/// through this program on that host (`uniserve-eval signal-process`) over ssh in
+/// through this program on that host (`evoserve-eval signal-process`) over ssh in
 /// batch mode, which never prompts. The pattern travels on its standard input, so
 /// no command line on that host carries it.
 async fn signal_on_host(change: &Change, host: &str, timeout_s: f64) -> Result<Map<String, Value>> {
@@ -972,7 +972,7 @@ async fn signal_on_host(change: &Change, host: &str, timeout_s: f64) -> Result<M
             "BatchMode=yes",
             host,
             "--",
-            "uniserve-eval",
+            "evoserve-eval",
             "signal-process",
         ])
         .stdin(std::process::Stdio::piped())
@@ -1008,7 +1008,7 @@ async fn signal_on_host(change: &Change, host: &str, timeout_s: f64) -> Result<M
     Ok(response)
 }
 
-/// `uniserve-eval signal-process`: reads `{"process": PATTERN, "signal": NAME}`
+/// `evoserve-eval signal-process`: reads `{"process": PATTERN, "signal": NAME}`
 /// on standard input, signals the one process of this user, other than itself
 /// and its parent, whose command line (its arguments joined by spaces) the
 /// pattern matches, and prints every match as JSON.

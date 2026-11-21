@@ -20,7 +20,7 @@ impl Model {
     }
 }
 
-/// What a step lends the `sample` operator's kernel of its rows (`uniserve::sampling::Sampling`,
+/// What a step lends the `sample` operator's kernel of its rows (`evoserve::sampling::Sampling`,
 /// in whose field order the host lends them): every row's sampling parameters and the state of
 /// the slot it continues, the draws of a sampled step, the tokens each row counts besides its
 /// slot's, and the validity a sampled step writes.
@@ -50,7 +50,7 @@ pub struct Sampling {
     pub drafts: Option<[Tensor; 3]>,
 }
 
-/// The scores of a step's chosen tokens (`uniserve::sampling::Sampling`): `[rows]` F32
+/// The scores of a step's chosen tokens (`evoserve::sampling::Sampling`): `[rows]` F32
 /// log-probabilities and `[rows]` I32 ranks, and for a step that reports candidates each row's
 /// most likely `[rows, candidates]` F32 log-probabilities and U32 tokens, all written.
 pub struct Scores {

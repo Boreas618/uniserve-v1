@@ -20,7 +20,7 @@ use super::values;
 use super::worker_group::{WorkerGroupConfig, WorkerGroupRole};
 use crate::request::wire::Predecessor;
 use crate::request::{PrefixCacheDtype, StandbyStorage};
-use uniserve::options::Quantization;
+use evoserve::options::Quantization;
 
 /// Declarative scheduling options (`scheduler_config`) stated in a package's configuration.
 ///
@@ -467,9 +467,9 @@ pub struct EngineConfig {
     #[serde(default)]
     #[reload(generation)]
     pub package: Option<Package>,
-    /// The built-in packages (`uniserve-builtins`: the model families, layers, kernels,
+    /// The built-in packages (`evoserve-builtins`: the model families, layers, kernels,
     /// protocols, schedules, runner and probes every deployment is served with), as the engines
-    /// build them from the UniServe source tree the executable was built from. Its digest covers
+    /// build them from the EvoServe source tree the executable was built from. Its digest covers
     /// every path package it depends on, so an edit of a built-in kernel or model is a change of
     /// a module, which a kernel generation takes like a change of the deployment's package. A
     /// record an executable that compiled its built-in packages in wrote names none (the empty
@@ -787,7 +787,7 @@ impl Layout {
     }
 }
 
-/// Everything one engine process starts with (`uniserve engine --launch <path>`): the epoch's
+/// Everything one engine process starts with (`evoserve engine --launch <path>`): the epoch's
 /// engine configuration, which every engine process of the epoch shares; the epoch's number and
 /// what the process takes over from the one it succeeds; where this process sits in the epoch; and the
 /// interfaces it reaches.

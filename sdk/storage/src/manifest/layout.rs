@@ -53,7 +53,7 @@ impl Segment {
 }
 
 /// A local tensor's part of a logical tensor, as the model library declares
-/// it (`uniserve.distributed.logical.Logical`).
+/// it (`evoserve.distributed.logical.Logical`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Logical {
     /// The logical tensor's shape.
@@ -658,7 +658,7 @@ impl StorageLayout {
         window: &Range<u64>,
         fingerprint: &dyn Fn(&str) -> Option<[u8; 32]>,
     ) -> Result<crate::Key> {
-        let mut digest = crate::key::Digest::new(b"uniserve-weight-chunk");
+        let mut digest = crate::key::Digest::new(b"evoserve-weight-chunk");
         digest.number(window.end - window.start);
         for piece in self.pieces(window) {
             let index = match &piece {

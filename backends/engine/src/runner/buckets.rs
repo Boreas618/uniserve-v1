@@ -49,7 +49,7 @@ pub struct Bucket {
     /// exchanges, not for the largest prefill any rank could send.
     pub capacity: u32,
     /// The parts a step of this bucket is cut into and run interleaved
-    /// (`uniserve::schedule::Bucket::microbatches`), `1` for a step run whole. A bucket of more
+    /// (`evoserve::schedule::Bucket::microbatches`), `1` for a step run whole. A bucket of more
     /// is a progress bucket whose rows each part takes a consecutive run of
     /// (`crate::runner::step::parts`), or an expert join, whose forward runs once a part.
     pub microbatches: u32,
@@ -177,8 +177,8 @@ impl fmt::Display for Bucket {
 /// part of a shape whose rows do not continue from device progress (a prefill packs its rows'
 /// tokens at offsets only the device knows, so no part boundary falls on a fixed token), or more
 /// parts than rows.
-fn check_microbatches(shape: &uniserve::schedule::Bucket) -> Result<()> {
-    use uniserve::schedule::Bucket as Planned;
+fn check_microbatches(shape: &evoserve::schedule::Bucket) -> Result<()> {
+    use evoserve::schedule::Bucket as Planned;
 
     let progress = shape.flags & Planned::PROGRESS != 0;
     let fits = match shape.microbatches {
@@ -217,10 +217,10 @@ impl Buckets {
     /// Expands shapes planned by `Runner::buckets` into engine execution buckets (with the
     /// required `StepMode` variants per shape, preserving expert capacity classes).
     pub(crate) fn from_planned(
-        shapes: &[uniserve::schedule::Bucket],
+        shapes: &[evoserve::schedule::Bucket],
         sampled: bool,
     ) -> Result<Self> {
-        use uniserve::schedule::Bucket as Planned;
+        use evoserve::schedule::Bucket as Planned;
 
         let mut buckets = Vec::new();
         for shape in shapes {
@@ -434,15 +434,15 @@ mod tests {
         function: &'static str,
         requests: u32,
         tokens: u32,
-    ) -> uniserve::schedule::Bucket {
-        use uniserve::schedule::Bucket as Planned;
+    ) -> evoserve::schedule::Bucket {
+        use evoserve::schedule::Bucket as Planned;
         let flags = match function {
             "decode" => Planned::PROGRESS,
             "verify" => Planned::PROGRESS | Planned::VERIFY,
             "expert_join" => Planned::JOIN,
             _ => 0,
         };
-        uniserve::schedule::Bucket {
+        evoserve::schedule::Bucket {
             function: function.into(),
             tokens,
             requests,
@@ -631,7 +631,7 @@ mod tests {
             (builtins, None),
             &["decode", "prefill"],
             (256, 1_000_000),
-            &uniserve::runner::RunnerOptions::default(),
+            &evoserve::runner::RunnerOptions::default(),
             true,
         )
         .expect("the built-in runner plans default sizes");

@@ -362,7 +362,7 @@ impl Deployment {
                     failure_rate: Some(0.25),
                     ..Default::default()
                 };
-                let opts = uniserve::options::Options {
+                let opts = evoserve::options::Options {
                     model: "model".to_owned(),
                     max_model_len: 1024,
                     max_num_batched_tokens: 1024,
@@ -535,10 +535,10 @@ fn daemon_of(record: &Value) -> Option<Value> {
 }
 
 /// Enumerates `configuration` breadth first through the shared core verification harness
-/// (`uniserve_core::harness::enumerate`), handing every transition to `write`; returns the states
+/// (`evoserve_core::harness::enumerate`), handing every transition to `write`; returns the states
 /// and transitions reached.
 fn enumerate(configuration: &Configuration, write: &mut dyn FnMut(&Value)) -> (usize, usize) {
-    use uniserve_core::{Machine, harness};
+    use evoserve_core::{Machine, harness};
 
     struct EnumMachine<'a> {
         configuration: &'a Configuration,

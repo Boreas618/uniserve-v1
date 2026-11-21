@@ -67,7 +67,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use ::storage::Client;
 use ::storage::protocol::{FabricExport, LinkEnd, Region, Registration, TaskFailure};
 use ::storage::settings::Transports;
-use uniserve::kv::Transport;
+use evoserve::kv::Transport;
 
 use super::contexts::Hold;
 use super::mooncake;

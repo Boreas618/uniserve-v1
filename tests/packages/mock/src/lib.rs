@@ -10,28 +10,28 @@
 //! register all four via [`register`] or mix real and mock registrations key by key.
 
 use layers::ops::{Sample, SampleArgs};
-use uniserve::checkpoint::{Load, LoadArgs};
-use uniserve::compute::{self, Arg, Constant, Grid, Source, Value};
-use uniserve::kernel::Kernel;
-use uniserve::progress::{Accept, AcceptArgs};
-use uniserve::tensor::{DType, Tensor};
-use uniserve::tier::{Key, Tier};
-use uniserve::{Error, Result, register};
+use evoserve::checkpoint::{Load, LoadArgs};
+use evoserve::compute::{self, Arg, Constant, Grid, Source, Value};
+use evoserve::kernel::Kernel;
+use evoserve::progress::{Accept, AcceptArgs};
+use evoserve::tensor::{DType, Tensor};
+use evoserve::tier::{Key, Tier};
+use evoserve::{Error, Result, register};
 
 const FILL_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!("fill.py", "fill.py")],
+    files: &[evoserve::kernel_file!("fill.py", "fill.py")],
     module: "fill",
     kernel: "fill",
 };
 
 const CONSTANT_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!("constant.py", "constant.py")],
+    files: &[evoserve::kernel_file!("constant.py", "constant.py")],
     module: "constant",
     kernel: "constant",
 };
 
 const PREFIX_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!("prefix.py", "prefix.py")],
+    files: &[evoserve::kernel_file!("prefix.py", "prefix.py")],
     module: "prefix",
     kernel: "prefix",
 };

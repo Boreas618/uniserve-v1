@@ -1,9 +1,9 @@
 """Build module for distributed local-top-1 argmax sm_100a CUDA kernels."""
 
-from uniserve_compile import cuda
+from evoserve_compile import cuda
 
 KERNELS = {
-    "uniserve_local_argmax_bf16": (
+    "evoserve_local_argmax_bf16": (
         32,
         {
             "local_logits": "*bf16",
@@ -13,7 +13,7 @@ KERNELS = {
             "rank_base": "i64",
         },
     ),
-    "uniserve_local_argmax_fp16": (
+    "evoserve_local_argmax_fp16": (
         32,
         {
             "local_logits": "*fp16",
@@ -23,7 +23,7 @@ KERNELS = {
             "rank_base": "i64",
         },
     ),
-    "uniserve_local_argmax_fp32": (
+    "evoserve_local_argmax_fp32": (
         32,
         {
             "local_logits": "*fp32",
@@ -33,7 +33,7 @@ KERNELS = {
             "rank_base": "i64",
         },
     ),
-    "uniserve_reduce_argmax": (
+    "evoserve_reduce_argmax": (
         1,
         {
             "all_best": "*i32",

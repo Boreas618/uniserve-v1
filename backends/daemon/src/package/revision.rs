@@ -12,7 +12,7 @@
 //!
 //! `source/` holds the root package's own files (its `Cargo.toml` and `Cargo.lock` among them);
 //! `revision.toml` records where it was read from (its address, the commit, the digest of what
-//! its module is built from), the checkpoint's revision, the version of `uniserve`, who
+//! its module is built from), the checkpoint's revision, the version of `evoserve`, who
 //! submitted it, which options changed and how each took effect, and how the change ended.
 //!
 //! `module_keys` records the key of every compiled module the revision's engines loaded
@@ -101,7 +101,7 @@ pub struct Record {
     /// When the change began, in RFC 3339.
     pub time: String,
     /// Who submitted it: `start` for the package a node started with, `operator` for a run of
-    /// `uniserve serve` while the deployment serves, or the name of the controller whose
+    /// `evoserve serve` while the deployment serves, or the name of the controller whose
     /// returned options it is.
     pub submitter: String,
     /// Where the package was read from: its address, the directory, the commit and the digest
@@ -116,8 +116,8 @@ pub struct Record {
     /// its built-in packages in recorded, which differs from every built-in package read since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtins: Option<proto::config::Package>,
-    /// The version of `uniserve` that converged it, with the digest of its executable.
-    pub uniserve: String,
+    /// The version of `evoserve` that converged it, with the digest of its executable.
+    pub evoserve: String,
     /// The heaviest effect of the change; absent for a change of nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effect: Option<Effect>,
@@ -142,7 +142,7 @@ pub struct Revisions {
     trace: OnceLock<Arc<super::trace::Trace>>,
 }
 
-/// The persistent state directory of `deployment` on this node: `uniserve/deployments/<name>`
+/// The persistent state directory of `deployment` on this node: `evoserve/deployments/<name>`
 /// in `$XDG_STATE_HOME`, else in `~/.local/state`.
 ///
 /// # Errors
@@ -156,7 +156,7 @@ pub fn directory(deployment: &str) -> anyhow::Result<PathBuf> {
             .map(|home| PathBuf::from(home).join(".local/state"))
             .context("neither XDG_STATE_HOME nor HOME names the user's state directory")?,
     };
-    Ok(base.join("uniserve/deployments").join(deployment))
+    Ok(base.join("evoserve/deployments").join(deployment))
 }
 
 impl Revisions {
@@ -362,7 +362,7 @@ impl Revisions {
     /// Writes the next revision, `package` as `submitter` submitted it, with the `changes` it makes of
     /// `previous` (the current revision's package, `None` for a deployment that starts from
     /// nothing), synced, and returns its number. `image` states that the change runs another
-    /// `uniserve` executable, which the daemon's exec takes whatever options change. Its change
+    /// `evoserve` executable, which the daemon's exec takes whatever options change. Its change
     /// is converging until [`Self::converged`] or [`Self::ended`] decides it.
     ///
     /// # Errors
@@ -397,7 +397,7 @@ impl Revisions {
                 .as_deref()
                 .and_then(super::checkpoint_revision),
             builtins: package.config.builtins.clone(),
-            uniserve: super::uniserve_version(),
+            evoserve: super::evoserve_version(),
             effect: if image {
                 Some(Effect::Daemon)
             } else {
@@ -550,7 +550,7 @@ impl Revisions {
     pub fn converged(&self, number: u64, seconds: f64, kept: usize) -> anyhow::Result<()> {
         let mut record = self.record(number)?;
         // The image that converged it, which an exec the change took replaced since its begin.
-        record.uniserve = super::uniserve_version();
+        record.evoserve = super::evoserve_version();
         record.result = Status::Converged;
         record.seconds = Some(seconds);
         self.write_record(&record)?;
@@ -775,7 +775,7 @@ mod tests {
         let revisions = Revisions::open(state.path().join("qwen3")).unwrap();
         let mut first = package("model = \"m\"\n");
         let recorded = proto::config::Package {
-            directory: "/srv/uniserve/packages/builtins".to_owned(),
+            directory: "/srv/evoserve/packages/builtins".to_owned(),
             digest: "1111111111111111".to_owned(),
             kernels: proto::config::Kernels::new(),
         };
@@ -788,7 +788,7 @@ mod tests {
         assert_eq!(record.builtins.as_ref(), Some(&recorded));
     }
 
-    /// A change that runs another `uniserve` executable records the daemon's exec as its effect
+    /// A change that runs another `evoserve` executable records the daemon's exec as its effect
     /// though no option changes, and a converged revision names the image that converged it.
     #[test]
     fn a_change_of_the_executable_records_the_daemon_s_exec() {
@@ -805,7 +805,7 @@ mod tests {
         let record = revisions.record(two).unwrap();
         assert_eq!(record.effect, Some(Effect::Daemon));
         assert!(record.changes.is_empty());
-        assert_eq!(record.uniserve, super::super::uniserve_version());
+        assert_eq!(record.evoserve, super::super::evoserve_version());
     }
 
     /// Reclassifying a program promotes the changes of both modules, the deployment's package
@@ -831,7 +831,7 @@ mod tests {
             kernels: proto::config::Kernels::new(),
         });
         second.config.builtins = Some(proto::config::Package {
-            directory: "/srv/uniserve/packages/builtins".to_owned(),
+            directory: "/srv/evoserve/packages/builtins".to_owned(),
             digest: "3333333333333333".to_owned(),
             kernels: proto::config::Kernels::new(),
         });

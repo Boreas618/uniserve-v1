@@ -1,10 +1,10 @@
 //! The deployment's package: a Rust crate, the root package of the deployment (the architecture documentation
 //! §3.1, §3.2).
 //!
-//! `uniserve serve <address>` names one package, a local directory or a git address. Its
+//! `evoserve serve <address>` names one package, a local directory or a git address. Its
 //! `Cargo.toml` states the package's name, which is the deployment's, the packages the
 //! deployment is composed of as ordinary `[dependencies]`, and the option values in
-//! `[package.metadata.uniserve]`, the table Cargo leaves to external tools: the options of
+//! `[package.metadata.evoserve]`, the table Cargo leaves to external tools: the options of
 //! vLLM's and SGLang's command lines under the same names. Only the root package's options are
 //! read; an option the table does not state takes its default. Its `main` composes the packages
 //! by calling each one's `register`.
@@ -14,7 +14,7 @@
 //! the root package's own files, which a revision stores ([`revision`]). What the deployment's
 //! module is built from is identified by a digest ([`Source::digest`]): the files of every path
 //! package the root package depends on, transitively, and the `Cargo.lock` that pins every
-//! other dependency. A package that depends on the interface crate `uniserve` has a module: the
+//! other dependency. A package that depends on the interface crate `evoserve` has a module: the
 //! engines build it from the package's directory and serve what its `main` registers
 //! (`proto::config::Package`).
 
@@ -40,11 +40,11 @@ pub const MANIFEST: &str = "Cargo.toml";
 pub const LOCKFILE: &str = "Cargo.lock";
 
 /// The key of the manifest's `[package.metadata]` that holds the deployment's options.
-pub const METADATA: &str = "uniserve";
+pub const METADATA: &str = "evoserve";
 
 /// The interface crate: a package that depends on it registers implementations of interfaces,
 /// so it has a module the engines build and load.
-const INTERFACE: &str = "uniserve";
+const INTERFACE: &str = "evoserve";
 
 /// Where a package was read from and what its module is built from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,7 +76,7 @@ pub struct Package {
     pub name: String,
     /// Where it was read from.
     pub source: Source,
-    /// The configuration its `[package.metadata.uniserve]` states, every unstated option at its
+    /// The configuration its `[package.metadata.evoserve]` states, every unstated option at its
     /// default, with the module the engines build (`Config::package`) set by the base.
     pub config: Config,
     /// The option paths the table states.
@@ -99,7 +99,7 @@ impl Package {
     pub fn read(address: &str) -> anyhow::Result<Self> {
         let cache = service::cache_directory()
             .context("finding the user's cache directory")?
-            .join("uniserve/sources");
+            .join("evoserve/sources");
         Self::read_in(&cache, address)
     }
 
@@ -112,7 +112,7 @@ impl Package {
     pub fn read_and_keep(address: &str) -> anyhow::Result<Self> {
         let cache = service::cache_directory()
             .context("finding the user's cache directory")?
-            .join("uniserve/sources");
+            .join("evoserve/sources");
         let (package, source_files) = Self::read_in_with_source(&cache, address)?;
         copy::keep_source(&package, source_files)
             .context("keeping the source of the package's module")?;
@@ -309,8 +309,8 @@ pub fn with_config(package: &Package, config: Config) -> anyhow::Result<Package>
     Ok(updated)
 }
 
-/// The built-in packages the engines serve (`uniserve-builtins`): `packages/builtins` of the
-/// UniServe source tree this executable was built from, and the digest of what its module is
+/// The built-in packages the engines serve (`evoserve-builtins`): `packages/builtins` of the
+/// EvoServe source tree this executable was built from, and the digest of what its module is
 /// built from, every path package it depends on, as a deployment's root package's digest covers
 /// its own.
 ///
@@ -364,7 +364,7 @@ pub fn same(left: &Package, right: &Package) -> bool {
 }
 
 /// `package`'s options as TOML: its configuration's non-default options, the table its
-/// manifest's `[package.metadata.uniserve]` holds.
+/// manifest's `[package.metadata.evoserve]` holds.
 ///
 /// # Errors
 ///
@@ -571,7 +571,7 @@ pub fn image_digest(path: &Path) -> anyhow::Result<String> {
 }
 
 /// The descriptor of the GNU build ID note in `image`'s bytes: a note whose name is `GNU` and
-/// whose type is `NT_GNU_BUILD_ID` (3), in the little-endian layout of the hosts UniServe runs on.
+/// whose type is `NT_GNU_BUILD_ID` (3), in the little-endian layout of the hosts EvoServe runs on.
 fn build_id(image: &[u8]) -> Option<&[u8]> {
     const NAME: &[u8; 4] = b"GNU\0";
     const TYPE: u32 = 3;
@@ -604,8 +604,8 @@ pub fn own_image() -> &'static str {
     })
 }
 
-/// The version of `uniserve` a revision records: the release and the digest of the executable.
-pub(crate) fn uniserve_version() -> String {
+/// The version of `evoserve` a revision records: the release and the digest of the executable.
+pub(crate) fn evoserve_version() -> String {
     let digest = own_image();
     format!(
         "{} ({})",
@@ -677,10 +677,10 @@ fn metadata(directory: &Path, lockfile: &Path) -> anyhow::Result<Vec<u8>> {
 
 /// Cached result of `cargo metadata --offline` for a root package directory: its workspace root,
 /// sorted transitive path-package directories, and the content hashes of `Cargo.lock` and every
-/// resolved path package's `Cargo.toml` (root manifest hashed without `[package.metadata.uniserve]`).
+/// resolved path package's `Cargo.toml` (root manifest hashed without `[package.metadata.evoserve]`).
 ///
 /// While every recorded manifest and `Cargo.lock` keep the same hashes — which holds across all
-/// option edits under `[package.metadata.uniserve]` and all `src/*.rs` edits — the resolved path
+/// option edits under `[package.metadata.evoserve]` and all `src/*.rs` edits — the resolved path
 /// dependency graph is unchanged and `cargo metadata --offline` does not need to spawn again.
 struct CachedMetadataGraph {
     workspace_root: PathBuf,
@@ -706,11 +706,11 @@ fn file_hash_or_empty(path: &Path) -> [u8; 32] {
 /// Resolves the workspace root and sorted transitive path-package directories for `directory`,
 /// returning `(workspace_root, directories)`.
 ///
-/// Packages that do not depend on the `uniserve` interface crate build no wasm module and skip
-/// `cargo metadata` completely. Packages that depend on `uniserve` validate and reuse the cached
+/// Packages that do not depend on the `evoserve` interface crate build no wasm module and skip
+/// `cargo metadata` completely. Packages that depend on `evoserve` validate and reuse the cached
 /// path-dependency graph when `Cargo.lock` and every resolved `Cargo.toml` (ignoring
-/// `[package.metadata.uniserve]` on the root) are unchanged, and are resolved offline otherwise,
-/// their lockfile seeded with the versions the UniServe tree's build holds ([`seed_lock`]).
+/// `[package.metadata.evoserve]` on the root) are unchanged, and are resolved offline otherwise,
+/// their lockfile seeded with the versions the EvoServe tree's build holds ([`seed_lock`]).
 fn resolve_path_graph(directory: &Path, base: &Path) -> anyhow::Result<(PathBuf, Vec<PathBuf>)> {
     #[derive(Deserialize)]
     struct Metadata {
@@ -852,7 +852,7 @@ fn workspace_root(base: &Path) -> PathBuf {
         .unwrap_or_else(|| base.to_path_buf())
 }
 
-/// Seeds the lockfile of the workspace rooted at `root` with the registry packages the UniServe
+/// Seeds the lockfile of the workspace rooted at `root` with the registry packages the EvoServe
 /// tree's own lockfile holds (`proto::WORKSPACE`), before cargo resolves the package offline.
 ///
 /// A dependency a base crate gains (the interface crate's, say) is new to the lockfile of every
@@ -1193,7 +1193,7 @@ fn workspace_manifest(directory: &Path) -> Option<PathBuf> {
 }
 
 /// A package's manifest `manifest` as its module is built from it: without the deployment's
-/// options (`[package.metadata.uniserve]`), which cargo neither reads nor hands to a build, so a
+/// options (`[package.metadata.evoserve]`), which cargo neither reads nor hands to a build, so a
 /// change of options alone is no change of the module and takes the effect its options state.
 /// The rest is the manifest's table as TOML, in its keys' order.
 fn without_options(manifest: &[u8]) -> anyhow::Result<Vec<u8>> {
@@ -1235,7 +1235,7 @@ fn collect(
             let skipped = entry
                 .file_name()
                 .to_str()
-                .is_some_and(|name| uniserve::compute::UNSOURCED.contains(&name));
+                .is_some_and(|name| evoserve::compute::UNSOURCED.contains(&name));
             if !skipped {
                 collect(root, &path, files)?;
             }
@@ -1263,7 +1263,7 @@ mod tests {
             directory.join(MANIFEST),
             format!(
                 "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
-                 [package.metadata.uniserve]\n{options}\n\n[workspace]\n"
+                 [package.metadata.evoserve]\n{options}\n\n[workspace]\n"
             ),
         )
         .unwrap();
@@ -1391,7 +1391,7 @@ mod tests {
     fn reading_a_package_runs_no_program_the_package_names() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let interface = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/uniserve");
+        let interface = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/evoserve");
         let package = |extra: &[(&str, &str)]| {
             let directory = tempfile::tempdir().unwrap();
             let ran = directory.path().join("ran");
@@ -1416,7 +1416,7 @@ mod tests {
                 directory.path(),
                 "d",
                 &format!(
-                    "model = \"m\"\n[dependencies]\nuniserve = {{ path = \"{}\" }}\n",
+                    "model = \"m\"\n[dependencies]\nevoserve = {{ path = \"{}\" }}\n",
                     interface.display()
                 ),
                 &files,
@@ -1461,15 +1461,15 @@ mod tests {
     #[test]
     fn a_change_of_options_alone_keeps_the_module() {
         let directory = tempfile::tempdir().unwrap();
-        let interface = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/uniserve");
+        let interface = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/evoserve");
         let write = |chunk: u32, extra: &str| {
             write_package(
                 directory.path(),
                 "d",
                 &format!(
                     "model = \"m\"\n\
-                     [package.metadata.uniserve.scheduler_config]\nchunked_prefill_size = {chunk}\n\
-                     [dependencies]\nuniserve = {{ path = \"{}\" }}\n{extra}",
+                     [package.metadata.evoserve.scheduler_config]\nchunked_prefill_size = {chunk}\n\
+                     [dependencies]\nevoserve = {{ path = \"{}\" }}\n{extra}",
                     interface.display()
                 ),
                 &[],
@@ -1509,12 +1509,12 @@ mod tests {
     #[test]
     fn a_package_resolves_to_the_versions_the_tree_holds() {
         let directory = tempfile::tempdir().unwrap();
-        let interface = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/uniserve");
+        let interface = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/evoserve");
         write_package(
             directory.path(),
             "d",
             &format!(
-                "model = \"m\"\n[dependencies]\nuniserve = {{ path = \"{}\" }}\nhalf = \"2\"\n",
+                "model = \"m\"\n[dependencies]\nevoserve = {{ path = \"{}\" }}\nhalf = \"2\"\n",
                 interface.display()
             ),
             &[],
@@ -1547,13 +1547,13 @@ mod tests {
         );
     }
 
-    /// Removing `[package.metadata.uniserve]` also removes an empty `[package.metadata]` table so
+    /// Removing `[package.metadata.evoserve]` also removes an empty `[package.metadata]` table so
     /// manifests with and without metadata canonicalize identically, and `peek_local_name` reads
     /// `[package].name` for local directories while deferring git addresses.
     #[test]
     fn without_options_prunes_empty_metadata_and_peek_reads_local_name() {
         let with_meta = b"[package]\nname = \"d\"\nversion = \"0.1.0\"\n\
-                          [package.metadata.uniserve]\nmodel = \"m\"\n";
+                          [package.metadata.evoserve]\nmodel = \"m\"\n";
         let without_meta = b"[package]\nname = \"d\"\nversion = \"0.1.0\"\n";
         assert_eq!(
             without_options(with_meta).unwrap(),

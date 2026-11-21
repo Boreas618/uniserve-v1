@@ -69,7 +69,7 @@ __device__ __forceinline__ void warp_and_block_reduce(
 
 }  // namespace
 
-extern "C" __global__ void uniserve_local_argmax_bf16(
+extern "C" __global__ void evoserve_local_argmax_bf16(
     const __nv_bfloat16* __restrict__ local_logits,
     int32_t* __restrict__ out_best,
     int64_t shard_stride,
@@ -123,7 +123,7 @@ extern "C" __global__ void uniserve_local_argmax_bf16(
   warp_and_block_reduce(best_v, best_i, out_best, row);
 }
 
-extern "C" __global__ void uniserve_local_argmax_fp16(
+extern "C" __global__ void evoserve_local_argmax_fp16(
     const __half* __restrict__ local_logits,
     int32_t* __restrict__ out_best,
     int64_t shard_stride,
@@ -177,7 +177,7 @@ extern "C" __global__ void uniserve_local_argmax_fp16(
   warp_and_block_reduce(best_v, best_i, out_best, row);
 }
 
-extern "C" __global__ void uniserve_local_argmax_fp32(
+extern "C" __global__ void evoserve_local_argmax_fp32(
     const float* __restrict__ local_logits,
     int32_t* __restrict__ out_best,
     int64_t shard_stride,
@@ -223,7 +223,7 @@ extern "C" __global__ void uniserve_local_argmax_fp32(
 
 // Grid: (ceil(rows / 32), 1, 1), Block: (32, 1, 1).
 // Reduces rank-major `all_best` `[ranks, rows, 2]` I32 -> `out_tok` `[rows]` U32.
-extern "C" __global__ void uniserve_reduce_argmax(
+extern "C" __global__ void evoserve_reduce_argmax(
     const int32_t* __restrict__ all_best,
     uint32_t* __restrict__ out_tok,
     int64_t rows,

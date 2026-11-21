@@ -1,8 +1,8 @@
 //! Functional operators: projections, activations, normalizations, attention, rotary embeddings,
 //! convolutions, noise, and diffusion solver steps.
 
-use uniserve::kernel::{Arg, Op, listed};
-use uniserve::tensor::Tensor;
+use evoserve::kernel::{Arg, Op, listed};
+use evoserve::tensor::Tensor;
 
 operator! {
     /// `out = x · weightᵀ + bias`.
@@ -109,7 +109,7 @@ impl Op for RotaryFactors {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<RotaryFactorsArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<RotaryFactorsArgs<'a>> {
         let [positions, inv_freq, sections, interleaved, cos, sin] =
             listed(Self::NAME, arguments)?;
         Ok(RotaryFactorsArgs {
@@ -371,7 +371,7 @@ impl Op for StitchTiles {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<StitchTilesArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<StitchTilesArgs<'a>> {
         let [rasters, rows, columns, out] = listed(Self::NAME, arguments)?;
         Ok(StitchTilesArgs {
             rasters: rasters.read()?,
@@ -413,7 +413,7 @@ impl Op for Conv1d {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<Conv1dArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<Conv1dArgs<'a>> {
         let [x, weight, bias, stride, padding, dilation, groups, out] =
             listed(Self::NAME, arguments)?;
         let bias = bias.bound()?;
@@ -461,7 +461,7 @@ impl Op for ConvTranspose1d {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<ConvTranspose1dArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<ConvTranspose1dArgs<'a>> {
         let [x, weight, bias, stride, padding, dilation, groups, out] =
             listed(Self::NAME, arguments)?;
         let bias = bias.bound()?;
@@ -557,7 +557,7 @@ impl Op for Conv3d {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<Conv3dArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<Conv3dArgs<'a>> {
         let [x, weight, bias, config, groups, precision, out] = listed(Self::NAME, arguments)?;
         let bias = bias.bound()?;
         Ok(Conv3dArgs {
@@ -597,7 +597,7 @@ impl Op for CausalPad {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<CausalPadArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<CausalPadArgs<'a>> {
         let [x, spatial, front, padding, out] = listed(Self::NAME, arguments)?;
         Ok(CausalPadArgs {
             x: x.read()?,
@@ -642,7 +642,7 @@ impl Op for FrameNormPad {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<FrameNormPadArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<FrameNormPadArgs<'a>> {
         let [x, weight, bias, groups, eps, spatial, front, padding, out] =
             listed(Self::NAME, arguments)?;
         Ok(FrameNormPadArgs {

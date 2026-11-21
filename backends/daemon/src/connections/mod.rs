@@ -1,4 +1,4 @@
-//! OS connection backend over [`uniserve_core::connections::Connections`].
+//! OS connection backend over [`evoserve_core::connections::Connections`].
 //!
 //! The daemon owns TCP/Unix listening sockets and accepted connection file descriptors, and
 //! carries out the outputs of the verified [`Connections`] machine, which holds every
@@ -37,8 +37,8 @@ use tokio::task::JoinHandle;
 use tokio_util::either::Either;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
-use uniserve_core::Machine as _;
-use uniserve_core::connections::{
+use evoserve_core::Machine as _;
+use evoserve_core::connections::{
     ConnId, ConnectionFault, Connections, Delivered, EngineGen, Grant, HandoffSnapshot, Handover,
     Input, ListenerId, Output, Write,
 };
@@ -1553,7 +1553,7 @@ mod tests {
     }
 
     /// Loopback end-to-end test: raw HTTP/1.1 bytes arrive on a real TCP socket, cross the
-    /// daemon's `ConnectionManager` and the `uniserve_core::Connections` machine, and receive a
+    /// daemon's `ConnectionManager` and the `evoserve_core::Connections` machine, and receive a
     /// byte-stream response without Axum or in-daemon HTTP parsing.
     #[tokio::test]
     async fn tcp_loopback_roundtrips_through_the_connections_machine() {

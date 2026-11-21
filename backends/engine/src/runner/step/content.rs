@@ -18,7 +18,7 @@ use nn::ContentBatch;
 use ops::allocator::ALIGNMENT;
 use platform::Stream;
 use tensor::{DType, Device, Tensor};
-use uniserve::objects::MediaObject as _;
+use evoserve::objects::MediaObject as _;
 
 use crate::batch::{Batch, BatchOutput, Rows, TimingCounters, VisionRows};
 use crate::error::{Error, Result};

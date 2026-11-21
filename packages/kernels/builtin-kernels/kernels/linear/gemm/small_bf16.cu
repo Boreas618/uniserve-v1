@@ -322,7 +322,7 @@ __device__ __forceinline__ void gemm_small_bf16_impl(
 
 }  // namespace
 
-extern "C" __global__ void __launch_bounds__(128, 4) uniserve_gemm_bf16_m16n8(
+extern "C" __global__ void __launch_bounds__(128, 4) evoserve_gemm_bf16_m16n8(
     const __nv_bfloat16* __restrict__ input,
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ out,
@@ -336,7 +336,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) uniserve_gemm_bf16_m16n8(
     gemm_small_bf16_impl<16, 8>(input, weight, out, m, n, k, in_stride, w_stride, out_stride, alpha);
 }
 
-extern "C" __global__ void __launch_bounds__(128, 4) uniserve_gemm_bf16_m16n16(
+extern "C" __global__ void __launch_bounds__(128, 4) evoserve_gemm_bf16_m16n16(
     const __nv_bfloat16* __restrict__ input,
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ out,

@@ -1,5 +1,5 @@
 //! `copy_rows_batch`: the copies of rows between blocks of an overwritten context's fields, many
-//! fields in one call (`uniserve::context::CopyRowsBatch`, whose kernel a package registers).
+//! fields in one call (`evoserve::context::CopyRowsBatch`, whose kernel a package registers).
 //!
 //! ```text
 //! views[v][dst_indices[j]] = sources[v][src_indices[j]]     both indices non-negative

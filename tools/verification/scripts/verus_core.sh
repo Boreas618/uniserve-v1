@@ -1,5 +1,5 @@
 #!/bin/bash
-# Single-command in-place Verus verification of the entire shipped `uniserve-core` crate
+# Single-command in-place Verus verification of the entire shipped `evoserve-core` crate
 # (`core/src/lib.rs`) plus zero-escape, zero-copy, and default-off-serde audits.
 #
 # Usage:
@@ -19,7 +19,7 @@ if [[ -z "${VERUS:-}" ]]; then
             x86_64|amd64)  VERUS_ARCH=x86 ;;
             *)             VERUS_ARCH="$ARCH" ;;
         esac
-        TOOLS_BASE="${UNISERVE_TOOLS_DIR:-$(dirname "$ROOT")/tools}"
+        TOOLS_BASE="${EVOSERVE_TOOLS_DIR:-$(dirname "$ROOT")/tools}"
         CANDIDATE="$TOOLS_BASE/verus/verus-${VERUS_ARCH}-linux/verus"
         if [[ -x "$CANDIDATE" ]]; then
             VERUS="$CANDIDATE"
@@ -59,11 +59,11 @@ if grep -rnP '((?<!fn )(?<![.\w])(admit|assume)\s*\(|\b(assume_specification|ext
     exit 1
 fi
 
-# Audit 3: default build of `uniserve-core` must have zero `serde` dependency.
+# Audit 3: default build of `evoserve-core` must have zero `serde` dependency.
 if command -v cargo >/dev/null 2>&1; then
-    if cargo tree -p uniserve-core --no-default-features --offline --manifest-path "$ROOT/Cargo.toml" \
+    if cargo tree -p evoserve-core --no-default-features --offline --manifest-path "$ROOT/Cargo.toml" \
         | grep -qw serde; then
-        echo "FAIL: default uniserve-core dependency tree unexpectedly contains serde" >&2
+        echo "FAIL: default evoserve-core dependency tree unexpectedly contains serde" >&2
         exit 1
     fi
 fi

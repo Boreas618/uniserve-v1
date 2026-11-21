@@ -6,7 +6,7 @@
 //!   lending of the step's tensors (live rows, expert load, sampling record, token history).
 //! - [`ShapeHost`] (`device = "meta"`): wraps strided [`MetaTensor`] views, makes `Module::launch`
 //!   and `Graph::replay` no-ops, and discovers model context/vocab/expert structure by running
-//!   `uniserve-builtins` wasm kernels directly with zero hardcoded operator switches in `crates/`.
+//!   `evoserve-builtins` wasm kernels directly with zero hardcoded operator switches in `crates/`.
 
 mod files;
 mod launch;
@@ -19,8 +19,8 @@ use nn::family::ExpertOrder;
 use nn::{ExpertExchange, TokenBatch, WeightLoader};
 use registry::{Access, Argument, Handle, Handles, ObjectEntry, Objects};
 use tensor::{DType, Shape, Tensor};
-use uniserve::abi;
-use uniserve::mesh::{Axis, DeviceMesh, Split};
+use evoserve::abi;
+use evoserve::mesh::{Axis, DeviceMesh, Split};
 
 use crate::memory::context::StateField;
 use crate::memory::pool::Blocks;
@@ -98,14 +98,14 @@ pub(super) fn take_slot(
 /// A serving model instance that an update's prepared model runs its compared reference kernels
 /// in.
 pub(crate) trait Replaced: Send + Sync {
-    /// Whether the replaced model's registry (its deployment module or `uniserve-builtins`)
+    /// Whether the replaced model's registry (its deployment module or `evoserve-builtins`)
     /// registers a kernel covering `key`.
     fn has_reference(&self, key: &str) -> bool;
 
     /// Runs the kernel `key` resolved by the replaced model's registry over `arguments`, lending
     /// tensor slots from `tensors` and advancing `launched`; returns `Ok(Some("module"))` when
     /// served by the replaced deployment module, `Ok(Some("base"))` when served by
-    /// `uniserve-builtins`, or `Ok(None)` when no covering kernel is registered.
+    /// `evoserve-builtins`, or `Ok(None)` when no covering kernel is registered.
     ///
     /// The kernel reads what the caller's forward lent for its step (`step`: the batch, the
     /// pages, the expert exchange and the overwritten contexts) through the replaced model's own
@@ -137,18 +137,18 @@ pub(crate) struct LentStep {
 }
 
 /// The tensor library's element type of a package's element type.
-pub(crate) fn element(dtype: uniserve::tensor::DType) -> DType {
+pub(crate) fn element(dtype: evoserve::tensor::DType) -> DType {
     match dtype {
-        uniserve::tensor::DType::Bf16 => DType::BF16,
-        uniserve::tensor::DType::F16 => DType::F16,
-        uniserve::tensor::DType::F32 => DType::F32,
-        uniserve::tensor::DType::Fp8 => DType::F8E4M3,
-        uniserve::tensor::DType::I32 => DType::I32,
-        uniserve::tensor::DType::I64 => DType::I64,
-        uniserve::tensor::DType::U32 => DType::U32,
-        uniserve::tensor::DType::U8 => DType::U8,
-        uniserve::tensor::DType::I16 => DType::I16,
-        uniserve::tensor::DType::F64 => DType::F64,
+        evoserve::tensor::DType::Bf16 => DType::BF16,
+        evoserve::tensor::DType::F16 => DType::F16,
+        evoserve::tensor::DType::F32 => DType::F32,
+        evoserve::tensor::DType::Fp8 => DType::F8E4M3,
+        evoserve::tensor::DType::I32 => DType::I32,
+        evoserve::tensor::DType::I64 => DType::I64,
+        evoserve::tensor::DType::U32 => DType::U32,
+        evoserve::tensor::DType::U8 => DType::U8,
+        evoserve::tensor::DType::I16 => DType::I16,
+        evoserve::tensor::DType::F64 => DType::F64,
     }
 }
 
@@ -160,7 +160,7 @@ pub(crate) fn dtype(code: u32) -> Result<DType, String> {
 }
 
 /// The fields each layer of `context` keeps, as the model declared them.
-pub(crate) fn declared_fields(context: &uniserve::context::Context) -> Vec<StateField> {
+pub(crate) fn declared_fields(context: &evoserve::context::Context) -> Vec<StateField> {
     context
         .fields()
         .iter()
@@ -175,16 +175,16 @@ pub(crate) fn declared_fields(context: &uniserve::context::Context) -> Vec<State
 /// The boundary code of an element type.
 pub(crate) fn code(dtype: DType) -> Result<u32, String> {
     let named = match dtype {
-        DType::BF16 => uniserve::tensor::DType::Bf16,
-        DType::F16 => uniserve::tensor::DType::F16,
-        DType::F32 => uniserve::tensor::DType::F32,
-        DType::F8E4M3 => uniserve::tensor::DType::Fp8,
-        DType::I32 => uniserve::tensor::DType::I32,
-        DType::I64 => uniserve::tensor::DType::I64,
-        DType::U32 => uniserve::tensor::DType::U32,
-        DType::U8 => uniserve::tensor::DType::U8,
-        DType::I16 => uniserve::tensor::DType::I16,
-        DType::F64 => uniserve::tensor::DType::F64,
+        DType::BF16 => evoserve::tensor::DType::Bf16,
+        DType::F16 => evoserve::tensor::DType::F16,
+        DType::F32 => evoserve::tensor::DType::F32,
+        DType::F8E4M3 => evoserve::tensor::DType::Fp8,
+        DType::I32 => evoserve::tensor::DType::I32,
+        DType::I64 => evoserve::tensor::DType::I64,
+        DType::U32 => evoserve::tensor::DType::U32,
+        DType::U8 => evoserve::tensor::DType::U8,
+        DType::I16 => evoserve::tensor::DType::I16,
+        DType::F64 => evoserve::tensor::DType::F64,
         other => {
             return Err(format!(
                 "{other:?} has no element type at the module boundary"
@@ -211,7 +211,7 @@ pub(super) enum StoredRead {
     /// The part `split` of axis `axis` of a tensor.
     Shard(String, u32, Split),
     /// The selected entries of tensors, concatenated along their first axis.
-    Select(Vec<uniserve::base::Part>),
+    Select(Vec<evoserve::base::Part>),
 }
 
 impl StoredRead {
@@ -230,13 +230,13 @@ impl StoredRead {
     pub(super) fn key(
         &self,
         pinned: Option<DType>,
-        layout: uniserve::checkpoint::Layout,
+        layout: evoserve::checkpoint::Layout,
     ) -> String {
         let mut key = self.name();
         if let Some(dtype) = pinned {
             key = format!("{key} as {dtype:?}");
         }
-        if layout != uniserve::checkpoint::Layout::ROW_MAJOR {
+        if layout != evoserve::checkpoint::Layout::ROW_MAJOR {
             key = format!("{key} in {layout:?}");
         }
         key
@@ -293,7 +293,7 @@ pub(super) fn opened_key(name: &str, axis: u32, split: Split) -> String {
 }
 
 /// The name `open` keeps a read of parts of the checkpoint's tensors under.
-pub(super) fn selected_key(parts: &[uniserve::base::Part]) -> String {
+pub(super) fn selected_key(parts: &[evoserve::base::Part]) -> String {
     format!("{parts:?}")
 }
 
@@ -303,11 +303,11 @@ pub(super) struct Read {
     pub(super) tensors: HashMap<String, Tensor>,
     pub(super) holds: HashMap<String, bool>,
     pub(super) extents: HashMap<String, (Vec<usize>, DType)>,
-    pub(super) quantization: uniserve::options::Quantization,
+    pub(super) quantization: evoserve::options::Quantization,
     pub(super) drafts: u32,
 }
 
-/// A context lending's tensors in the order `uniserve::context` reads them, each read-only or
+/// A context lending's tensors in the order `evoserve::context` reads them, each read-only or
 /// writable: what both hosts lend a kernel, the rank its bound tensors and the meta host tensors
 /// of their shapes, so the two cannot disagree on what a kernel may write.
 pub(crate) struct Lending<const N: usize> {
@@ -330,7 +330,7 @@ impl<const N: usize> Lending<N> {
     }
 }
 
-/// `uniserve::context::Pages`: the field's entries, its block scales and written flags
+/// `evoserve::context::Pages`: the field's entries, its block scales and written flags
 /// (writable), the rows' tables, lengths, span offsets and query counts and the tokens' slots
 /// (read-only), the kernel workspace (writable), and the writable bits of the rows' tables
 /// (read-only), by which a kernel that places a token itself writes only a block the step
@@ -357,7 +357,7 @@ pub(crate) const PAGES: Lending<10> = Lending {
     ],
 };
 
-/// `uniserve::context::Field`: the requests' span offsets, lengths, blocks, checkpoints and
+/// `evoserve::context::Field`: the requests' span offsets, lengths, blocks, checkpoints and
 /// checkpoint blocks (read-only), the field's frames (writable), the block after each token and
 /// the requests' query counts (read-only).
 ///
@@ -436,7 +436,7 @@ pub(crate) struct TensorHost {
     files: Files,
     loader: Option<*const WeightLoader<'static>>,
     opened: HashMap<String, Tensor>,
-    quantization: uniserve::options::Quantization,
+    quantization: evoserve::options::Quantization,
     drafts: u32,
     holds: HashMap<String, bool>,
     extents: HashMap<String, (Vec<usize>, DType)>,
@@ -484,7 +484,7 @@ impl TensorHost {
             files,
             loader: None,
             opened: HashMap::new(),
-            quantization: uniserve::options::Quantization::default(),
+            quantization: evoserve::options::Quantization::default(),
             drafts: 0,
             holds: HashMap::new(),
             extents: HashMap::new(),
@@ -536,7 +536,7 @@ impl TensorHost {
     /// Binds the deployment quantization policy exposed through `Checkpoint::quantization`.
     pub(crate) fn with_quantization(
         mut self,
-        quantization: uniserve::options::Quantization,
+        quantization: evoserve::options::Quantization,
     ) -> Self {
         self.quantization = quantization;
         self
@@ -837,7 +837,7 @@ impl TensorHost {
         Ok((batch, field_view(views, layer, (index, field))?))
     }
 
-    /// Lends the step's sampling record (`uniserve::sampling::Sampling`), each field read-only but
+    /// Lends the step's sampling record (`evoserve::sampling::Sampling`), each field read-only but
     /// the validity a sampled step writes, handle 0 for a field the step lends none of; `None`
     /// outside a step that lends one.
     pub(super) fn sampling(&mut self, handles: &mut Handles<ObjectEntry>) -> Option<Vec<u32>> {
@@ -918,7 +918,7 @@ impl TensorHost {
         &mut self,
         read: &StoredRead,
         (shape, dtype): (Option<&[usize]>, DType),
-        layout: uniserve::checkpoint::Layout,
+        layout: evoserve::checkpoint::Layout,
     ) -> Result<Tensor, String> {
         let (dims, stored) = self.read_extents(read)?;
         let floating = |dtype: DType| matches!(dtype, DType::BF16 | DType::F16 | DType::F32);
@@ -1136,7 +1136,7 @@ impl TensorHost {
         backings: &[crate::memory::context::ContextLayout],
         payload: &Tensor,
         fields: &[(String, Tensor)],
-    ) -> (Vec<(String, u32, u32)>, [uniserve::request::Request; 1]) {
+    ) -> (Vec<(String, u32, u32)>, [evoserve::request::Request; 1]) {
         self.launched = 0;
         let contexts = backings
             .iter()
@@ -1165,8 +1165,8 @@ impl TensorHost {
         self.requests = vec![Record::default()];
         (
             contexts,
-            [uniserve::request::Request::new(
-                uniserve::request::RequestId(0),
+            [evoserve::request::Request::new(
+                evoserve::request::RequestId(0),
                 None,
             )],
         )
@@ -1238,11 +1238,11 @@ mod tests {
 
     use registry::Handles;
     use tensor::{DType, Device, Tensor};
-    use uniserve::mesh::Split;
+    use evoserve::mesh::Split;
 
     use super::{Files, Read, TensorHost, code};
 
-    const ROW_MAJOR: uniserve::checkpoint::Layout = uniserve::checkpoint::Layout::ROW_MAJOR;
+    const ROW_MAJOR: evoserve::checkpoint::Layout = evoserve::checkpoint::Layout::ROW_MAJOR;
 
     /// A model opened again after a trap reads its weights from what its first `open` read: the
     /// new instance's host has no loader, and a weight stored as it is read binds the tensor the
@@ -1433,10 +1433,10 @@ mod tests {
         method: u32,
         input: &impl serde::Serialize,
     ) -> Result<Result<T, String>, registry::Fault> {
-        let input = uniserve::abi::encode(input).unwrap();
+        let input = evoserve::abi::encode(input).unwrap();
         let reply = objects.dispatch_object(handle, interface, method, &input)?;
         Ok(reply
-            .map(|bytes| uniserve::abi::decode::<T>(&bytes[1..]).unwrap())
+            .map(|bytes| evoserve::abi::decode::<T>(&bytes[1..]).unwrap())
             .map_err(|error| error.to_string()))
     }
 

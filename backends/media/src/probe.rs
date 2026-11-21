@@ -78,7 +78,7 @@ pub struct ImageFacts {
 /// decoding its pixels.
 ///
 /// The header is a client's bytes, so without the `ffmpeg` feature (every
-/// serving binary) it is parsed in the supervised `uniserve-media` child,
+/// serving binary) it is parsed in the supervised `evoserve-media` child,
 /// where a parser's fault ends only the child.
 ///
 /// # Errors

@@ -5,7 +5,7 @@ Generates genuine TLC `-simulate` behaviours across all 8 `KvCore.tla` configs
 (`MC_Core`, `MC_Copies`, `MC_Handoff`, `MC_Trial`, `MC_Tiers`, `MC_Resize`,
 `MC_Loss`, `MC_Cross`), compiles a Rust driver directly against the shipped
 Verus-verified `core/src/buffer_pool/` (WITHOUT `serde`), feeds every
-TLC action step-by-step into `uniserve_core::buffer_pool::BufferPool`, and at
+TLC action step-by-step into `evoserve_core::buffer_pool::BufferPool`, and at
 every settled step/burst asserts:
 
   1. Item-for-item identical outputs: every `Completion` (`next_completion()`),
@@ -525,17 +525,17 @@ def simulate_config(cfg: str, num: int, depth: int, seed: int) -> list[list[dict
 
 
 # ---------------------------------------------------------------------------
-# Rust replay driver (`uniserve_core::buffer_pool::BufferPool`)
+# Rust replay driver (`evoserve_core::buffer_pool::BufferPool`)
 # ---------------------------------------------------------------------------
 
 BUFFER_POOL_DRIVER_RS = (
     shared_drive.RUST_JSON_PARSER
     + r"""
 use std::collections::{BTreeMap, BTreeSet};
-use uniserve_core::buffer_pool::model::SessionNames;
-use uniserve_core::buffer_pool::{BufferPool, ClientId, Group, Memories, QueueId};
-use uniserve_core::key::Key;
-use uniserve_core::storage::{
+use evoserve_core::buffer_pool::model::SessionNames;
+use evoserve_core::buffer_pool::{BufferPool, ClientId, Group, Memories, QueueId};
+use evoserve_core::key::Key;
+use evoserve_core::storage::{
     BlockState, Cause, Class, Completion, GroupId, Lender, Medium, OwnerId, Request, RequestId,
     Run, Stamps, TransportCode,
 };
@@ -3693,7 +3693,7 @@ def compile_driver(
     deps_tuple: tuple[Path, Path, Path, Path],
     tmp_path: Path,
 ) -> Path:
-    """Compile minimal `uniserve_core` (`--cfg feature="verification"`, NO `serde`) + driver binary."""
+    """Compile minimal `evoserve_core` (`--cfg feature="verification"`, NO `serde`) + driver binary."""
     deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
     rustc = _tool_paths.find_rustc()
     src_dir = tmp_path / "src"
@@ -3705,7 +3705,7 @@ def compile_driver(
         hazards=(),
     )
     shared_hazards.copy_core_subset(dummy_model, src_dir)
-    core_rlib = tmp_path / "libuniserve_core.rlib"
+    core_rlib = tmp_path / "libevoserve_core.rlib"
     res_lib = subprocess.run(
         [
             rustc,
@@ -3715,7 +3715,7 @@ def compile_driver(
             "--cfg",
             'feature="verification"',
             "--crate-type=rlib",
-            "--crate-name=uniserve_core",
+            "--crate-name=evoserve_core",
             "-Awarnings",
             "-L",
             f"dependency={deps}",
@@ -3733,7 +3733,7 @@ def compile_driver(
         text=True,
     )
     if res_lib.returncode != 0:
-        raise RuntimeError(f"failed to compile uniserve_core for buffer-pool:\n{res_lib.stderr}")
+        raise RuntimeError(f"failed to compile evoserve_core for buffer-pool:\n{res_lib.stderr}")
 
     drv_rs = tmp_path / "driver.rs"
     drv_rs.write_text(BUFFER_POOL_DRIVER_RS)
@@ -3751,7 +3751,7 @@ def compile_driver(
             "-L",
             f"dependency={tmp_path}",
             "--extern",
-            f"uniserve_core={core_rlib}",
+            f"evoserve_core={core_rlib}",
             str(drv_rs),
             "-o",
             str(drv_bin),

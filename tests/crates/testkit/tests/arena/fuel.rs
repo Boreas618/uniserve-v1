@@ -2,9 +2,9 @@
 //! scheduler hosts it with: every call of a workload's replay crosses the module boundary and
 //! runs within the instructions a schedule's call may execute.
 
-use uniserve::abi;
-use uniserve::allocator::{Allocator, Arena, Demand, Medium, Move, Page};
-use uniserve::objects::AllocatorHostObject;
+use evoserve::abi;
+use evoserve::allocator::{Allocator, Arena, Demand, Medium, Move, Page};
+use evoserve::objects::AllocatorHostObject;
 
 use crate::replay::{Model, replay};
 use crate::trace::{self, SEEDS};

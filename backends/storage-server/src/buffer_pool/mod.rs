@@ -1,16 +1,16 @@
-//! Storage-server adapter over [`uniserve_core::buffer_pool`].
+//! Storage-server adapter over [`evoserve_core::buffer_pool`].
 //!
-//! The pure `BufferPool` state machine lives in `uniserve-core`. This
+//! The pure `BufferPool` state machine lives in `evoserve-core`. This
 //! module re-exports it, supplies [`limits`] from [`storage::ServerSettings`], records traces to
 //! disk ([`trace`]), and adapts the verification CLI ([`replay`], [`plane`], [`enumeration`]) onto
-//! the shared [`uniserve_core::harness`].
+//! the shared [`evoserve_core::harness`].
 
 pub(crate) mod serde_image {
     use serde::de::Error as _;
     use serde::ser::Error as _;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use uniserve_core::buffer_pool::BufferPool;
-    use uniserve_core::buffer_pool::image::PoolImage;
+    use evoserve_core::buffer_pool::BufferPool;
+    use evoserve_core::buffer_pool::image::PoolImage;
 
     /// Borrowed wrapper serializing a [`BufferPool`] via its [`PoolImage`].
     pub(crate) struct PoolRef<'a>(pub(crate) &'a BufferPool);
@@ -60,7 +60,7 @@ use std::time::Duration;
 
 use storage::ServerSettings;
 
-pub use uniserve_core::buffer_pool::{
+pub use evoserve_core::buffer_pool::{
     BufferPool, Class, ClientId, FORMATS, Group, ImportWork, Input, LentBlocks, Memories,
     NamedRun, Output, QueueId, SpanEvent, Validity,
 };

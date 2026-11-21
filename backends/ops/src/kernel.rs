@@ -64,7 +64,7 @@ pub trait NativeCall: crate::abi::Fields {
 
 /// The call of a native module's load entry ([`crate::LOAD_ENTRY`]): the directory of the module's
 /// files, for a module that reads files published beside its library (the cubins a trtllm-gen
-/// module launches). Declared to the packages as `uniserve_load_call` (`uniserve_load.h`,
+/// module launches). Declared to the packages as `evoserve_load_call` (`evoserve_load.h`,
 /// generated with its layout asserted: [`crate::abi`]).
 #[repr(C)]
 #[derive(crate::abi::Layout)]
@@ -752,7 +752,7 @@ pub(crate) type PackedNativeCall = (Vec<u8>, Option<(usize, usize)>);
 /// structure through the exact same `launch` call a cubin uses.
 #[derive(Clone, PartialEq, Eq, Debug, serde::Deserialize)]
 pub struct NativeMetadata {
-    /// The C entry symbol name (typically `"uniserve_launch"`).
+    /// The C entry symbol name (typically `"evoserve_launch"`).
     pub name: String,
     /// Fields of the C call structure in declaration order.
     #[serde(deserialize_with = "ordered_parameters")]
@@ -781,9 +781,9 @@ impl NativeMetadata {
     /// cannot be represented by positional scalar arguments alone:
     /// - `"char[N]"` reserves `N` zero-initialized bytes inline (alignment 1) and records the
     ///   error buffer span when the field is named `"error"` (for structures with fields trailing
-    ///   `error`, such as `uniserve_moe_sort_call`).
+    ///   `error`, such as `evoserve_moe_sort_call`).
     /// - `"<type>=<literal>"` writes a fixed scalar value of `<type>` (for signed sentinel fields
-    ///   such as `window_left: i64=-1` in `uniserve_dense_attention_call`).
+    ///   such as `window_left: i64=-1` in `evoserve_dense_attention_call`).
     pub(crate) fn pack_positional(
         &self,
         arguments: &[crate::compute::Arg<'_>],
@@ -905,7 +905,7 @@ impl NativeMetadata {
                 // forge arbitrary device addresses.
                 (Reads::Address { .. }, Value::Integer(0)) => Some(0),
                 // WASM launches pass `f32` scalars; widening `f32` into `double` (`fp64`) fields
-                // such as `uniserve_dense_attention_call::scale` is lossless.
+                // such as `evoserve_dense_attention_call::scale` is lossless.
                 (Reads::F64, Value::F32(v)) => Some(f64::from(v).to_bits()),
                 _ => reads.encode(value),
             };
@@ -1729,12 +1729,12 @@ mod kernel_tests {
         );
         let missing = kernel
             .load_directory(
-                "uniserve_no_such_load_entry",
+                "evoserve_no_such_load_entry",
                 std::path::Path::new("/module"),
             )
             .unwrap_err();
         assert!(
-            missing.to_string().contains("uniserve_no_such_load_entry"),
+            missing.to_string().contains("evoserve_no_such_load_entry"),
             "{missing}"
         );
     }
@@ -2165,7 +2165,7 @@ pub trait Args: Clone {
 ///
 /// A call's arguments are listed in the order its operator's arguments declare them
 /// ([`Args::list`]), the order the package's declaration of the operator reads them in
-/// (`uniserve::kernel::Op::from_arguments`).
+/// (`evoserve::kernel::Op::from_arguments`).
 #[derive(Clone, Debug)]
 pub enum Argument<'a> {
     /// A tensor the call reads.
@@ -2274,7 +2274,7 @@ macro_rules! listed_arrays {
 
 listed_arrays!(u32, u64, f32, f64);
 
-/// A set of axes crosses as one word, bit `k` set for axis `k` (`uniserve::primitives`).
+/// A set of axes crosses as one word, bit `k` set for axis `k` (`evoserve::primitives`).
 impl Listed for &[usize] {
     fn list<'a>(&'a self, _: bool, into: &mut Vec<Argument<'a>>) {
         let word = self
@@ -2389,7 +2389,7 @@ mod native_positional_tests {
     #[test]
     fn native_so_launches_via_unified_positional_arguments() {
         let dir = std::env::temp_dir().join(format!(
-            "uniserve_native_positional_test_{}",
+            "evoserve_native_positional_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2407,7 +2407,7 @@ typedef struct {
     char error[128];
 } TestCall;
 
-int32_t uniserve_launch(TestCall* call, void* stream) {
+int32_t evoserve_launch(TestCall* call, void* stream) {
     (void)stream;
     if (call->fail != 0) {
         strncpy(call->error, "intentional native failure", sizeof(call->error) - 1);
@@ -2440,7 +2440,7 @@ int32_t uniserve_launch(TestCall* call, void* stream) {
 
         let metadata: NativeMetadata = serde_json::from_str(
             r#"{
-                "name": "uniserve_launch",
+                "name": "evoserve_launch",
                 "signature": {
                     "out": "*fp32",
                     "count": "u32",
@@ -2453,7 +2453,7 @@ int32_t uniserve_launch(TestCall* call, void* stream) {
         .expect("parse metadata");
 
         let library = platform::NativeLibrary::open(&so_path).expect("open native so");
-        let image = Image::load_native_with_metadata(library, "uniserve_launch", Some(metadata))
+        let image = Image::load_native_with_metadata(library, "evoserve_launch", Some(metadata))
             .expect("load native so");
         let mut output = [0.0f32; 4];
 
@@ -2488,7 +2488,7 @@ int32_t uniserve_launch(TestCall* call, void* stream) {
         // 3. Missing metadata must return an explicit Metadata error rather than blindly casting
         // raw 8-byte words into a C struct (UB).
         let library_no_meta = platform::NativeLibrary::open(&so_path).expect("reopen native so");
-        let image_no_meta = Image::load_native(library_no_meta, "uniserve_launch")
+        let image_no_meta = Image::load_native(library_no_meta, "evoserve_launch")
             .expect("load native without meta");
         let no_meta_err = image_no_meta
             .native_positional(&args, None)
@@ -2501,13 +2501,13 @@ int32_t uniserve_launch(TestCall* call, void* stream) {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Verifies inline `"char[512]"` error buffers (such as `uniserve_moe_sort_call`), fixed
-    /// signed fields (`"i64=-1"`), and lossless `f32 -> f64` widening (`uniserve_dense_attention_call`).
+    /// Verifies inline `"char[512]"` error buffers (such as `evoserve_moe_sort_call`), fixed
+    /// signed fields (`"i64=-1"`), and lossless `f32 -> f64` widening (`evoserve_dense_attention_call`).
     #[test]
     fn native_metadata_packs_inline_error_fixed_fields_and_f32_to_f64() {
         let moe_sort_meta: NativeMetadata = serde_json::from_str(
             r#"{
-                "name": "uniserve_launch",
+                "name": "evoserve_launch",
                 "signature": {
                     "ids": "*i32",
                     "scales": "*u8",
@@ -2565,7 +2565,7 @@ int32_t uniserve_launch(TestCall* call, void* stream) {
 
         let dense_meta: NativeMetadata = serde_json::from_str(
             r#"{
-                "name": "uniserve_launch",
+                "name": "evoserve_launch",
                 "signature": {
                     "out": "*u8",
                     "scale": "fp64",

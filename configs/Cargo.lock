@@ -168,7 +168,7 @@ dependencies = [
 name = "chunk"
 version = "2.0.0"
 dependencies = [
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -558,7 +558,7 @@ version = "2.0.0"
 dependencies = [
  "serde",
  "serde_json",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -631,7 +631,7 @@ dependencies = [
  "qwen3-vl",
  "serde",
  "serde_json",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -639,7 +639,7 @@ name = "minimax-h3-fasth3-dp8-text-tp4x2"
 version = "0.1.0"
 dependencies = [
  "minimax-h3",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -647,7 +647,7 @@ name = "minimax-h3-fasth3-dp8-text-tp8"
 version = "0.1.0"
 dependencies = [
  "minimax-h3",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -655,7 +655,7 @@ name = "minimax-h3-fasth3-dp8-text-tp8-host-weights"
 version = "0.1.0"
 dependencies = [
  "minimax-h3",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -663,7 +663,7 @@ name = "minimax-h3-fasth3-ulysses4x2"
 version = "0.1.0"
 dependencies = [
  "minimax-h3",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -671,7 +671,7 @@ name = "minimax-h3-fasth3-ulysses4x2-two-host"
 version = "0.1.0"
 dependencies = [
  "minimax-h3",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -679,7 +679,7 @@ name = "minimax-h3-gather8"
 version = "0.1.0"
 dependencies = [
  "minimax-h3",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -687,7 +687,7 @@ name = "minimax-h3-ulysses4"
 version = "0.1.0"
 dependencies = [
  "minimax-h3",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -695,7 +695,7 @@ name = "minimax-h3-ulysses4-reference"
 version = "0.1.0"
 dependencies = [
  "minimax-h3",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -703,7 +703,7 @@ name = "minimax-h3-ulysses8"
 version = "0.1.0"
 dependencies = [
  "minimax-h3",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -711,7 +711,7 @@ name = "minimax-h3-ulysses8-reference"
 version = "0.1.0"
 dependencies = [
  "minimax-h3",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -719,7 +719,7 @@ name = "minimax-h3-ulysses8-reference-two-host"
 version = "0.1.0"
 dependencies = [
  "minimax-h3",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -727,7 +727,7 @@ name = "minimax-h3-ulysses8-two-host"
 version = "0.1.0"
 dependencies = [
  "minimax-h3",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -904,7 +904,7 @@ dependencies = [
  "serde_with",
  "thiserror",
  "thiserror-ext",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -944,7 +944,7 @@ name = "qwen3-moe-tp4"
 version = "0.1.0"
 dependencies = [
  "chunk",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -953,7 +953,7 @@ version = "2.0.0"
 dependencies = [
  "layers",
  "serde_json",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -1345,7 +1345,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
 
 [[package]]
-name = "uniserve"
+name = "evoserve"
 version = "2.0.0"
 dependencies = [
  "float8",
@@ -1353,12 +1353,12 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
- "uniserve-core",
- "uniserve-macros",
+ "evoserve-core",
+ "evoserve-macros",
 ]
 
 [[package]]
-name = "uniserve-core"
+name = "evoserve-core"
 version = "2.0.0"
 dependencies = [
  "verus_builtin",
@@ -1367,7 +1367,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "uniserve-macros"
+name = "evoserve-macros"
 version = "2.0.0"
 dependencies = [
  "proc-macro2",

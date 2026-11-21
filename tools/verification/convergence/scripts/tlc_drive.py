@@ -13,7 +13,7 @@ Generates genuine TLC `-simulate` behaviours from:
 Compiles ONLY `collections`, `machine`, and `updater` from the shipped
 `core/src/` via `rustc --edition=2024 -C panic=abort` against cached
 `vstd`/`verus_builtin`/`verus_builtin_macros` rlibs, drives the real shipped
-`uniserve_core::updater::Updater` machine at every `Apply`, `Decide`, `Wake`,
+`evoserve_core::updater::Updater` machine at every `Apply`, `Decide`, `Wake`,
 and `RelaunchPrevious` step, and asserts:
   1. Item-for-item identical outputs:
      - Exact `Convergence.tla` `Deliver(env0, out)` agreement on `cmds`, `eng`,
@@ -284,8 +284,8 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use uniserve_core::machine::Machine;
-use uniserve_core::updater::{
+use evoserve_core::machine::Machine;
+use evoserve_core::updater::{
     ActiveModel, EffectReply, EngineCommand, EngineEvent, EngineReport, EpochPlan, EpochRecord,
     EpochStatus, Failure, FailureKind, Input, KeepPrevious, Node, Output, Scope, Stage,
     TargetLaunch, UpdateForm, UpdateSpec, Updater,

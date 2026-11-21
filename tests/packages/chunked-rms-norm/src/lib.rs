@@ -7,14 +7,14 @@
 //! deployment that registers it replaces every `add_rms_norm` call of its model.
 
 use layers::ops::{AddRmsNorm, AddRmsNormArgs};
-use uniserve::compute::{self, Arg, Constant, Grid, Source, Value};
-use uniserve::kernel::Kernel;
-use uniserve::tensor::DType;
-use uniserve::{Error, Result, register};
+use evoserve::compute::{self, Arg, Constant, Grid, Source, Value};
+use evoserve::kernel::Kernel;
+use evoserve::tensor::DType;
+use evoserve::{Error, Result, register};
 
 /// The kernel's source: the Triton function `add_rms_norm` of the module `add_rms_norm`.
 const SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!("add_rms_norm.py", "add_rms_norm.py")],
+    files: &[evoserve::kernel_file!("add_rms_norm.py", "add_rms_norm.py")],
     module: "add_rms_norm",
     kernel: "add_rms_norm",
 };

@@ -8,8 +8,8 @@
 //! and writes a video's bytes; these handlers name the operations and write OpenAI's documents.
 
 use serde_json::{Map, Value, json};
-use uniserve::handler::{Handler, Job, Output, capabilities, http, models};
-use uniserve::request::{Action, Request};
+use evoserve::handler::{Handler, Job, Output, capabilities, http, models};
+use evoserve::request::{Action, Request};
 
 use crate::error::{failure, refusal};
 
@@ -169,7 +169,7 @@ impl Videos {
 }
 
 impl Handler for Videos {
-    fn accept(&self, bytes: &[u8]) -> uniserve::Result<Option<(usize, Request)>> {
+    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
         let Some((consumed, http)) = http::parse_request(bytes)? else {
             return Ok(None);
         };
@@ -180,11 +180,11 @@ impl Handler for Videos {
         Ok(Some((consumed, request)))
     }
 
-    fn respond(&self, request: &Request, outputs: &[Output]) -> uniserve::handler::Response {
+    fn respond(&self, request: &Request, outputs: &[Output]) -> evoserve::handler::Response {
         if let Some(Action::Reply(bytes)) = request.action() {
-            return uniserve::handler::Response::finished(bytes.clone());
+            return evoserve::handler::Response::finished(bytes.clone());
         }
-        uniserve::handler::Response::finished(self.respond_http(request, outputs).to_http1_bytes())
+        evoserve::handler::Response::finished(self.respond_http(request, outputs).to_http1_bytes())
     }
 }
 
@@ -215,7 +215,7 @@ impl Capabilities {
 }
 
 impl Handler for Capabilities {
-    fn accept(&self, bytes: &[u8]) -> uniserve::Result<Option<(usize, Request)>> {
+    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
         let Some((consumed, http)) = http::parse_request(bytes)? else {
             return Ok(None);
         };
@@ -225,17 +225,17 @@ impl Handler for Capabilities {
         )))
     }
 
-    fn respond(&self, request: &Request, _outputs: &[Output]) -> uniserve::handler::Response {
+    fn respond(&self, request: &Request, _outputs: &[Output]) -> evoserve::handler::Response {
         match request.action() {
-            Some(Action::Reply(bytes)) => uniserve::handler::Response::finished(bytes.clone()),
-            _ => uniserve::handler::Response::finished(Vec::new()),
+            Some(Action::Reply(bytes)) => evoserve::handler::Response::finished(bytes.clone()),
+            _ => evoserve::handler::Response::finished(Vec::new()),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use uniserve::handler::JobStatus;
+    use evoserve::handler::JobStatus;
 
     use super::*;
 

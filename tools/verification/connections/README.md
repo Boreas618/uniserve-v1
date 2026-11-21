@@ -6,7 +6,7 @@ The formal model of `specs/core.md` §3.6 and §6.2 (`Connections`, in the state
 
 | Folder | What it holds |
 | --- | --- |
-| `model/` | `Connections.tla`: daemon durable state (`listeners`, `cstate`, `rxBuf`, `rxOff`, `txBuf`, `txOff`, `execing`, `execCount`) beside volatile engine state (`engineAlive`, `engineGen`, `lossCount`, `acceptFlight`) and observable byte streams (`delivered`, `written`). Eleven hazards switched on by name in `Hazards`: `SkipReadByte`, `DuplicateConsume`, `StaleAcceptCommit`, `SkipWriteByte`, `DuplicateWrite`, `SilentWriteDrop`, `DropConnOnExec`, `DropBufOnExec`, `ResetTxOffOnExec`, `DropBufOnLoss`, `ResetRxOffOnLoss`. `ConnectionsTrace.tla`: trace-alignment harness checking JSONL runs of `uniserve-core::Connections` as behaviours of `Connections` |
+| `model/` | `Connections.tla`: daemon durable state (`listeners`, `cstate`, `rxBuf`, `rxOff`, `txBuf`, `txOff`, `execing`, `execCount`) beside volatile engine state (`engineAlive`, `engineGen`, `lossCount`, `acceptFlight`) and observable byte streams (`delivered`, `written`). Eleven hazards switched on by name in `Hazards`: `SkipReadByte`, `DuplicateConsume`, `StaleAcceptCommit`, `SkipWriteByte`, `DuplicateWrite`, `SilentWriteDrop`, `DropConnOnExec`, `DropBufOnExec`, `ResetTxOffOnExec`, `DropBufOnLoss`, `ResetRxOffOnLoss`. `ConnectionsTrace.tla`: trace-alignment harness checking JSONL runs of `evoserve-core::Connections` as behaviours of `Connections` |
 | `properties/` | `ConnectionsSafety.tla`: C1 (`C1_InboundOrder`), C2 (`C2_OutboundOrder`), and C3 (`C3_ListenersKept`, `C3_Survival`); `ConnectionsLiveness.tla`: `C1_Delivered`, `C2_WrittenOrClosed`, `C3_ExecFinishes`, `C3_EngineRecovers` under `FairSpec`; `ConnectionsWitness.tla`: 13 reachability witnesses; `properties.toml` |
 | `proof/` | `ConnectionsInductive.tla` (`IndInv`, `Design`, `Sizes`), `ConnectionsProof.tla` (sequence concatenation/prefix lemmas, initiation, safety implication), `ConnectionsStep.tla` (inductive step for every action, `Spec => []Safety`, `Spec => C3_Survival`) |
 | `configs/` | `MC_Stream`, `MC_Recovery`, `MC_MultiRecovery` (safety with symmetry) and `MC_LivenessStream` (no symmetry, `FairSpec`), each checking `IndInv`, C1–C3, and `ASSUME Sizes` |
@@ -33,7 +33,7 @@ The formal model of `specs/core.md` §3.6 and §6.2 (`Connections`, in the state
 tools/verification/connections/scripts/verus.sh                     # in-place Verus proof of core/src/connections.rs
 tools/verification/connections/scripts/suite.sh                     # design, hazards, witnesses, liveness, verus, trace, bidirectional, rust-hazards
 tools/verification/connections/scripts/prove.sh                     # TLAPS proof (339 obligations)
-tools/verification/connections/scripts/trace.py                     # export & TLC-check uniserve-core traces (pos + neg)
+tools/verification/connections/scripts/trace.py                     # export & TLC-check evoserve-core traces (pos + neg)
 tools/verification/connections/scripts/tlc_drive.py                 # TLC -> Rust bidirectional replay
 tools/verification/connections/scripts/rust_hazards.py              # 11/11 Rust-side hazards on shipped connections.rs
 tools/verification/connections/scripts/tlc.sh MC_Recovery           # one configuration
@@ -41,7 +41,7 @@ HAZARDS=DropConnOnExec tools/verification/connections/scripts/tlc.sh MC_Recovery
 LIVE=1 tools/verification/connections/scripts/tlc.sh MC_Recovery    # FairSpec, no symmetry
 ```
 
-TLC uses `tla2tools.jar` under JDK 21, TLAPS uses `tlapm` with `z3-capped.sh` from `TLA_TOOLS` (resolved via `$TLA_TOOLS` or `${UNISERVE_TOOLS_DIR:-../tools}/tla`), and Verus uses `$VERUS` (or `verus` on `PATH`) (`0.2026.11.22`). Working states and logs live under `artifacts/verification/connections/` and working state directories are removed on completion.
+TLC uses `tla2tools.jar` under JDK 21, TLAPS uses `tlapm` with `z3-capped.sh` from `TLA_TOOLS` (resolved via `$TLA_TOOLS` or `${EVOSERVE_TOOLS_DIR:-../tools}/tla`), and Verus uses `$VERUS` (or `verus` on `PATH`) (`0.2026.11.22`). Working states and logs live under `artifacts/verification/connections/` and working state directories are removed on completion.
 
 ## What is established
 
@@ -53,5 +53,5 @@ TLC uses `tla2tools.jar` under JDK 21, TLAPS uses `tlapm` with `z3-capped.sh` fr
 - **Not vacuous:** all 13 reachability witnesses are violated, including post-recovery delivery (`NoDeliveredAfterRecovery`) and post-recovery socket writes (`NoWrittenAfterRecovery`).
 - **Bidirectional implementation cross-check (`suite.sh trace bidirectional`):**
   - **Rust → TLC (`core/tests/trace_alignment.rs` + `model/ConnectionsTrace.tla` + `scripts/trace.py`):** 3/3 positive traces (83 events, 114 model actions) accepted by TLC and 4/4 tampered negative traces rejected at the exact violated action (`log.md` entry 3).
-  - **TLC → Rust (`scripts/tlc_drive.py`):** genuine TLC `-simulate` behaviours across `MC_Stream` (25 traces, 621 steps, 14 actions), `MC_Recovery` (30 traces, 784 steps, 19 actions), and `MC_MultiRecovery` (30 traces, 860 steps, 19 actions) drive the shipped `uniserve_core::Connections` with **0 output or state mismatches** across 2,265 steps (`log.md` entry 5).
+  - **TLC → Rust (`scripts/tlc_drive.py`):** genuine TLC `-simulate` behaviours across `MC_Stream` (25 traces, 621 steps, 14 actions), `MC_Recovery` (30 traces, 784 steps, 19 actions), and `MC_MultiRecovery` (30 traces, 860 steps, 19 actions) drive the shipped `evoserve_core::Connections` with **0 output or state mismatches** across 2,265 steps (`log.md` entry 5).
 - **Scope:** safety (`C1`–`C3`) is proved unbounded in both TLAPS and in-place Verus directly on `core/src/connections.rs`, liveness is checked by TLC without symmetry, and both directions of TLA+ ↔ Rust cross-checking plus dual-side hazards run in `suite.sh`.

@@ -21,7 +21,7 @@
 //! from what the server probed fails the request instead of misaligning its
 //! rows.
 //!
-//! Images are decoded by the `image` crate, in the supervised `uniserve-media`
+//! Images are decoded by the `image` crate, in the supervised `evoserve-media`
 //! child when the crate is built without the `ffmpeg` feature (every serving
 //! binary): an image is a client's bytes, and a decoder's fault there ends only
 //! the child. Its lossless PNG decoder
@@ -400,7 +400,7 @@ pub fn read_audio(source: &[u8], transform: &AudioTransform, out: &mut [f32]) ->
 }
 
 /// Decodes a reference video's kept frames through the FFmpeg runtime (linked
-/// directly under `ffmpeg`, or via the supervised `uniserve-media` subprocess
+/// directly under `ffmpeg`, or via the supervised `evoserve-media` subprocess
 /// otherwise).
 ///
 /// The video's first stream that is not cover art is decoded, put upright by

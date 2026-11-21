@@ -1,5 +1,5 @@
 //! Meta device backend (`device = "meta"` / [`ShapeHost`]): runs model `open`, `state`, `next`,
-//! `forward`, and `draft` over strided/offset [`MetaTensor`] views using `uniserve-builtins`
+//! `forward`, and `draft` over strided/offset [`MetaTensor`] views using `evoserve-builtins`
 //! wasm kernels directly with zero hardcoded operator switches.
 
 use std::collections::{BTreeMap, HashMap};
@@ -13,9 +13,9 @@ use registry::{
 };
 use service::lock;
 use tensor::DType;
-use uniserve::interface::Interface;
-use uniserve::mesh::{DeviceMesh, Split};
-use uniserve::objects::{
+use evoserve::interface::Interface;
+use evoserve::mesh::{DeviceMesh, Split};
+use evoserve::objects::{
     CheckpointObject, DeviceObject, GraphObject, ModuleObject, RequestStoreObject, TensorObject,
 };
 
@@ -267,12 +267,12 @@ pub(crate) struct ShapeSummary {
 }
 
 /// The `"meta"` device backend (`device = "meta"`): executes model `open` and `forward` via
-/// `uniserve-builtins` wasm kernels over [`MetaTensor`] views, with no-op `Module::launch` and
+/// `evoserve-builtins` wasm kernels over [`MetaTensor`] views, with no-op `Module::launch` and
 /// `Graph::replay`.
 pub(crate) struct ShapeHost {
     checkpoint: Arc<nn::Checkpoint>,
     load_format: String,
-    quantization: uniserve::options::Quantization,
+    quantization: evoserve::options::Quantization,
     drafts: u32,
     /// Each appended context whose fields a kernel borrowed (`context_pages`).
     paged: Paged,
@@ -298,7 +298,7 @@ impl ShapeHost {
         Self {
             checkpoint,
             load_format: "safetensors".to_owned(),
-            quantization: uniserve::options::Quantization::default(),
+            quantization: evoserve::options::Quantization::default(),
             drafts: 0,
             paged: Paged::new(),
             rows: BTreeMap::new(),
@@ -325,7 +325,7 @@ impl ShapeHost {
     /// Sets the deployment quantization policy (`model_config.quantization`).
     pub(crate) fn with_quantization(
         mut self,
-        quantization: uniserve::options::Quantization,
+        quantization: evoserve::options::Quantization,
     ) -> Self {
         self.quantization = quantization;
         self
@@ -387,7 +387,7 @@ impl ShapeHost {
     pub(crate) fn prepare_pass(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
-        contexts: &[(String, uniserve::context::Context)],
+        contexts: &[(String, evoserve::context::Context)],
     ) -> ([u32; 8], Vec<(String, u32, u32)>) {
         self.opening = false;
         let inputs = [
@@ -649,7 +649,7 @@ impl ShapeHost {
         name: &str,
         (axis, split): (u32, Split),
         dtype: DType,
-        layout: uniserve::checkpoint::Layout,
+        layout: evoserve::checkpoint::Layout,
     ) -> Result<u32, String> {
         if self.load_format == "dummy" {
             return Err(format!(
@@ -675,9 +675,9 @@ impl ShapeHost {
     fn checkpoint_select(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
-        parts: &[uniserve::base::Part],
+        parts: &[evoserve::base::Part],
         (shape, dtype): (&[usize], DType),
-        layout: uniserve::checkpoint::Layout,
+        layout: evoserve::checkpoint::Layout,
     ) -> Result<u32, String> {
         if self.load_format == "dummy" {
             return Err("load_format = \"dummy\" does not read checkpoint shards".to_owned());
@@ -836,7 +836,7 @@ impl InterfaceBackend for ShapeCheckpointBackend {
         _handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> uniserve::Result<Vec<u8>> {
+    ) -> evoserve::Result<Vec<u8>> {
         let mut host = lock(&self.0);
         match method {
             0 => {
@@ -853,7 +853,7 @@ impl InterfaceBackend for ShapeCheckpointBackend {
                     u32,
                     Split,
                     u32,
-                    uniserve::checkpoint::Layout,
+                    evoserve::checkpoint::Layout,
                 ) = decode_borrowed(input)?;
                 reply(dtype(element).and_then(|dtype| {
                     host.checkpoint_tensor(handles, name, (axis, split), dtype, layout)
@@ -861,11 +861,11 @@ impl InterfaceBackend for ShapeCheckpointBackend {
             }
             3 => {
                 let (parts, shape, element, layout): (
-                    Vec<uniserve::base::Part>,
+                    Vec<evoserve::base::Part>,
                     Vec<u64>,
                     u32,
-                    uniserve::checkpoint::Layout,
-                ) = uniserve::abi::decode(input)?;
+                    evoserve::checkpoint::Layout,
+                ) = evoserve::abi::decode(input)?;
                 let shape: Vec<usize> = shape.into_iter().map(|extent| extent as usize).collect();
                 reply(dtype(element).and_then(|dtype| {
                     host.checkpoint_select(handles, &parts, (&shape, dtype), layout)
@@ -878,7 +878,7 @@ impl InterfaceBackend for ShapeCheckpointBackend {
             5 => ok_reply(&host.load_format),
             6 => ok_reply(&host.quantization),
             7 => ok_reply(&host.drafts),
-            other => Err(uniserve::interface::unknown(self.interface(), other)),
+            other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
 }
@@ -912,7 +912,7 @@ impl InterfaceBackend for ShapeTensorBackend {
         handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> std::result::Result<uniserve::Result<Vec<u8>>, Fault> {
+    ) -> std::result::Result<evoserve::Result<Vec<u8>>, Fault> {
         match method {
             5 => {
                 let (from,): (u32,) =
@@ -952,7 +952,7 @@ impl InterfaceBackend for ShapeTensorBackend {
         handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> uniserve::Result<Vec<u8>> {
+    ) -> evoserve::Result<Vec<u8>> {
         let mut host = lock(&self.0);
         match method {
             0 => reply(meta_ref(handles, handle).map(|m| {
@@ -963,11 +963,11 @@ impl InterfaceBackend for ShapeTensorBackend {
             })),
             1 => reply(meta_ref(handles, handle).and_then(|m| code(m.dtype))),
             2 => {
-                let (shape,): (Vec<u64>,) = uniserve::abi::decode(input)?;
+                let (shape,): (Vec<u64>,) = evoserve::abi::decode(input)?;
                 reply(host.tensor_reshape(handles, handle, &shape))
             }
             3 => {
-                let (axis, start, len): (u32, u64, u64) = uniserve::abi::decode(input)?;
+                let (axis, start, len): (u32, u64, u64) = evoserve::abi::decode(input)?;
                 reply(host.tensor_narrow(handles, handle, axis, start, len))
             }
             4 => {
@@ -975,16 +975,16 @@ impl InterfaceBackend for ShapeTensorBackend {
                 ok_reply(&())
             }
             5 => {
-                let (from,): (u32,) = uniserve::abi::decode(input)?;
+                let (from,): (u32,) = evoserve::abi::decode(input)?;
                 reply(host.copy(handles, handle, from))
             }
             6 => reply(meta_ref(handles, handle).map(drop)),
             7 | 8 => {
-                let (_axis, send): (u32, u32) = uniserve::abi::decode(input)?;
+                let (_axis, send): (u32, u32) = evoserve::abi::decode(input)?;
                 reply(meta_ref(handles, send).and_then(|_| meta_ref(handles, handle).map(drop)))
             }
             9 => {
-                let (_axis, send): (u32, u32) = uniserve::abi::decode(input)?;
+                let (_axis, send): (u32, u32) = evoserve::abi::decode(input)?;
                 reply(meta_ref(handles, send).and_then(|_| meta_ref(handles, handle).map(|_| 0u32)))
             }
             10 => reply(meta_ref(handles, handle).map(|_| 0u32)),
@@ -1003,19 +1003,19 @@ impl InterfaceBackend for ShapeTensorBackend {
             ),
             14 => reply(meta_ref(handles, handle).map(|m| m.offset as u64)),
             15 => {
-                let (first, second): (u32, u32) = uniserve::abi::decode(input)?;
+                let (first, second): (u32, u32) = evoserve::abi::decode(input)?;
                 reply(host.tensor_transpose(handles, handle, first, second))
             }
             16 => {
-                let (dims,): (Vec<u32>,) = uniserve::abi::decode(input)?;
+                let (dims,): (Vec<u32>,) = evoserve::abi::decode(input)?;
                 reply(host.tensor_permute(handles, handle, &dims))
             }
             17 => {
-                let (shape,): (Vec<u64>,) = uniserve::abi::decode(input)?;
+                let (shape,): (Vec<u64>,) = evoserve::abi::decode(input)?;
                 reply(host.tensor_broadcast_as(handles, handle, &shape))
             }
             18 => {
-                let (element,): (u32,) = uniserve::abi::decode(input)?;
+                let (element,): (u32,) = evoserve::abi::decode(input)?;
                 reply(host.tensor_view_as(handles, handle, element))
             }
             19 => reply(meta_ref(handles, handle).map(|m| {
@@ -1029,15 +1029,15 @@ impl InterfaceBackend for ShapeTensorBackend {
                 reply(host.context_pages(handles, handle, name))
             }
             21 => {
-                let (_axis, ids, _weights): (u32, u32, u32) = uniserve::abi::decode(input)?;
+                let (_axis, ids, _weights): (u32, u32, u32) = evoserve::abi::decode(input)?;
                 reply(dispatched(handles, handle, ids))
             }
             22 => {
-                let (_axis, sums): (u32, u32) = uniserve::abi::decode(input)?;
+                let (_axis, sums): (u32, u32) = evoserve::abi::decode(input)?;
                 reply(meta_ref(handles, sums).and_then(|_| meta_ref(handles, handle).map(drop)))
             }
             23 => ok_reply(&Vec::<(String, u32)>::new()),
-            other => Err(uniserve::interface::unknown(self.interface(), other)),
+            other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
 }
@@ -1091,11 +1091,11 @@ impl InterfaceBackend for ShapeDeviceBackend {
         _handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> uniserve::Result<Vec<u8>> {
+    ) -> evoserve::Result<Vec<u8>> {
         let mut host = lock(&self.0);
         match method {
             0 | 1 => {
-                let (shape, element): (Vec<u64>, u32) = uniserve::abi::decode(input)?;
+                let (shape, element): (Vec<u64>, u32) = evoserve::abi::decode(input)?;
                 let shape = shape.iter().map(|&extent| extent as usize).collect();
                 reply(dtype(element).map(|dt| {
                     let handle =
@@ -1110,7 +1110,7 @@ impl InterfaceBackend for ShapeDeviceBackend {
             }
             2 => {
                 let (shape, element, bytes): (Vec<u64>, u32, Vec<u8>) =
-                    uniserve::abi::decode(input)?;
+                    evoserve::abi::decode(input)?;
                 let shape = shape.iter().map(|&extent| extent as usize).collect();
                 reply(dtype(element).map(|dt| {
                     let handle =
@@ -1146,7 +1146,7 @@ impl InterfaceBackend for ShapeDeviceBackend {
             // A forward over extents alone is lent no sampling record.
             10 => ok_reply(&Option::<Vec<u32>>::None),
             11 => {
-                let (width, fill): (u32, u32) = uniserve::abi::decode(input)?;
+                let (width, fill): (u32, u32) = evoserve::abi::decode(input)?;
                 ok_reply(&host.token_history(handles, width, fill))
             }
             12 => ok_reply(&lend_meta(
@@ -1154,7 +1154,7 @@ impl InterfaceBackend for ShapeDeviceBackend {
                 MetaTensor::contiguous(vec![host.drafts.max(1) as usize], DType::F32),
                 Access::Read,
             )),
-            other => Err(uniserve::interface::unknown(self.interface(), other)),
+            other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
 }
@@ -1188,17 +1188,17 @@ impl InterfaceBackend for ShapeModuleBackend {
         handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> std::result::Result<uniserve::Result<Vec<u8>>, Fault> {
+    ) -> std::result::Result<evoserve::Result<Vec<u8>>, Fault> {
         // A meta forward launches nothing, a collective launch (1) as little as another.
         let arguments: Vec<Argument> = match method {
             0 => {
                 let (_grid, arguments): ([u64; 3], Vec<Argument>) =
-                    uniserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                    evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
                 arguments
             }
             1 => {
                 let (_axis, _grid, arguments): (u32, [u64; 3], Vec<Argument>) =
-                    uniserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                    evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
                 arguments
             }
             _ => return Ok(self.call(handles, handle, method, input)),
@@ -1213,10 +1213,10 @@ impl InterfaceBackend for ShapeModuleBackend {
         _handle: Handle,
         method: u32,
         _input: &[u8],
-    ) -> uniserve::Result<Vec<u8>> {
+    ) -> evoserve::Result<Vec<u8>> {
         match method {
             0 | 1 => ok_reply(&()),
-            other => Err(uniserve::interface::unknown(self.interface(), other)),
+            other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
 }
@@ -1241,10 +1241,10 @@ impl InterfaceBackend for ShapeGraphBackend {
         _handle: Handle,
         method: u32,
         _input: &[u8],
-    ) -> uniserve::Result<Vec<u8>> {
+    ) -> evoserve::Result<Vec<u8>> {
         match method {
             0 => ok_reply(&()),
-            other => Err(uniserve::interface::unknown(self.interface(), other)),
+            other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
 }

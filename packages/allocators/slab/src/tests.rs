@@ -1,9 +1,9 @@
 //! The slab allocator through its interface, over a test base that states the arena, the pages
 //! it holds and the request records.
 
-use uniserve::allocator::{Allocator, Arena, Demand, Location, Medium, Page};
-use uniserve::request::{Request, RequestId};
-use uniserve_testing::{Base, Record};
+use evoserve::allocator::{Allocator, Arena, Demand, Location, Medium, Page};
+use evoserve::request::{Request, RequestId};
+use evoserve_testing::{Base, Record};
 
 use super::{SLAB, Slabs};
 

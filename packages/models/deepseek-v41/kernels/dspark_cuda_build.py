@@ -1,6 +1,6 @@
 """Build module for DeepSeek-V4.1 sm_100a CUDA DSpark argmax kernels."""
 
-from uniserve_compile import cuda
+from evoserve_compile import cuda
 
 KERNELS = {
     "dsv41_dspark_local_argmax": (

@@ -1,4 +1,4 @@
-//! Core transformer and causal-LM built-in kernels compiled into `uniserve-builtins`.
+//! Core transformer and causal-LM built-in kernels compiled into `evoserve-builtins`.
 
 use layers::ops::{
     ActAndMul, ActAndMulArgs, Add, AddArgs, AddRmsNorm, AddRmsNormArgs, AllReduce, AllReduceArgs,
@@ -9,11 +9,11 @@ use layers::ops::{
     ReduceArgmaxArgs, RmsNorm, RmsNormArgs, Rotary, RotaryArgs, SiluAndMul, SiluAndMulArgs,
     VocabUnpad, VocabUnpadArgs,
 };
-use uniserve::compute::{Arg, Constant, File, Grid, Source, Value, collective};
-use uniserve::kernel::Kernel;
-use uniserve::mesh::Axis;
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result, base, compute, register};
+use evoserve::compute::{Arg, Constant, File, Grid, Source, Value, collective};
+use evoserve::kernel::Kernel;
+use evoserve::mesh::Axis;
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, base, compute, register};
 
 use crate::triton::{
     F32_ARG, I32_ARG, I64_ARG, ROTARY_FACTORS_SOURCE, U32_ARG, U64_ARG, activation_name, cols,
@@ -22,7 +22,7 @@ use crate::triton::{
 };
 
 const EMBEDDING_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "embedding.py",
         "linear/embedding/embedding.py"
     )],
@@ -31,7 +31,7 @@ const EMBEDDING_SOURCE: Source = Source::Triton {
 };
 
 const RMS_NORM_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "rms_norm.py",
         "element/norm/rms_norm.py"
     )],
@@ -40,7 +40,7 @@ const RMS_NORM_SOURCE: Source = Source::Triton {
 };
 
 const ADD_RMS_NORM_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "add_rms_norm_inplace.py",
         "add_rms_norm_inplace.py"
     )],
@@ -49,7 +49,7 @@ const ADD_RMS_NORM_SOURCE: Source = Source::Triton {
 };
 
 const ACT_AND_MUL_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "act_and_mul.py",
         "element/activation/act_and_mul.py"
     )],
@@ -58,7 +58,7 @@ const ACT_AND_MUL_SOURCE: Source = Source::Triton {
 };
 
 const GATED_RMS_NORM_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "gated_rms_norm.py",
         "element/norm/gated_rms_norm.py"
     )],
@@ -66,7 +66,7 @@ const GATED_RMS_NORM_SOURCE: Source = Source::Triton {
     kernel: "_gated_rms_norm_kernel",
 };
 
-const QK_NORM_ROPE_FILES: &[File] = &[uniserve::kernel_file!(
+const QK_NORM_ROPE_FILES: &[File] = &[evoserve::kernel_file!(
     "qk_norm_rope.py",
     "sequence/rope/qk_norm_rope.py"
 )];
@@ -84,7 +84,7 @@ const QK_NORM_ROPE_NARROWED_SOURCE: Source = Source::Triton {
 };
 
 const LOGITS_GATHER_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "logits_gather.py",
         "linear/logits/logits_gather.py"
     )],
@@ -93,7 +93,7 @@ const LOGITS_GATHER_SOURCE: Source = Source::Triton {
 };
 
 const VOCAB_UNPAD_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "vocab_unpad.py",
         "linear/logits/vocab_unpad.py"
     )],
@@ -103,55 +103,55 @@ const VOCAB_UNPAD_SOURCE: Source = Source::Triton {
 
 const LOCAL_ARGMAX_CUDA_SOURCE: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("local_argmax_cuda.cu", "local_argmax_cuda.cu"),
-        uniserve::kernel_file!("local_argmax_build.py", "local_argmax_build.py"),
+        evoserve::kernel_file!("local_argmax_cuda.cu", "local_argmax_cuda.cu"),
+        evoserve::kernel_file!("local_argmax_build.py", "local_argmax_build.py"),
     ],
     module: "local_argmax_build",
 };
 
 const CAT_CUDA_SOURCE: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("cat_cuda.cu", "cat_cuda.cu"),
-        uniserve::kernel_file!("cat_build.py", "cat_build.py"),
+        evoserve::kernel_file!("cat_cuda.cu", "cat_cuda.cu"),
+        evoserve::kernel_file!("cat_build.py", "cat_build.py"),
     ],
     module: "cat_build",
 };
 
 const MXFP8_GEMM_SOURCE: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "linear/mxfp8/build.py"),
-        uniserve::kernel_file!("mxfp8_gemm.cu", "linear/mxfp8/mxfp8_gemm.cu"),
-        uniserve::kernel_file!("mxfp8_gemm.h", "linear/mxfp8/mxfp8_gemm.h"),
+        evoserve::kernel_file!("build.py", "linear/mxfp8/build.py"),
+        evoserve::kernel_file!("mxfp8_gemm.cu", "linear/mxfp8/mxfp8_gemm.cu"),
+        evoserve::kernel_file!("mxfp8_gemm.h", "linear/mxfp8/mxfp8_gemm.h"),
     ],
     module: "build",
 };
 
 const ALL_REDUCE_SOURCE: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "collective/all_reduce_build.py"),
-        uniserve::kernel_file!("all_reduce.cu", "collective/all_reduce.cu"),
-        uniserve::kernel_file!("all_reduce.h", "collective/all_reduce.h"),
+        evoserve::kernel_file!("build.py", "collective/all_reduce_build.py"),
+        evoserve::kernel_file!("all_reduce.cu", "collective/all_reduce.cu"),
+        evoserve::kernel_file!("all_reduce.h", "collective/all_reduce.h"),
     ],
     module: "build",
 };
 
 const ALL_REDUCE_ARGMAX_SOURCE: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "collective/all_reduce_argmax_build.py"),
-        uniserve::kernel_file!("all_reduce_argmax.cu", "collective/all_reduce_argmax.cu"),
-        uniserve::kernel_file!("all_reduce_argmax.h", "collective/all_reduce_argmax.h"),
+        evoserve::kernel_file!("build.py", "collective/all_reduce_argmax_build.py"),
+        evoserve::kernel_file!("all_reduce_argmax.cu", "collective/all_reduce_argmax.cu"),
+        evoserve::kernel_file!("all_reduce_argmax.h", "collective/all_reduce_argmax.h"),
     ],
     module: "build",
 };
 
 const ALL_REDUCE_ADD_RMS_NORM_SOURCE: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "norm/all_reduce_add_rms_norm_build.py"),
-        uniserve::kernel_file!(
+        evoserve::kernel_file!("build.py", "norm/all_reduce_add_rms_norm_build.py"),
+        evoserve::kernel_file!(
             "all_reduce_add_rms_norm.cu",
             "norm/all_reduce_add_rms_norm.cu"
         ),
-        uniserve::kernel_file!(
+        evoserve::kernel_file!(
             "all_reduce_add_rms_norm.h",
             "norm/all_reduce_add_rms_norm.h"
         ),
@@ -278,7 +278,7 @@ impl Kernel<Cat> for BuiltinCat {
             let tiles_per_row = total_vecs.div_ceil(256).max(1);
             let program = compute::module(
                 CAT_CUDA_SOURCE,
-                &[("KERNEL", Value::Text("uniserve_cat2_last_axis_u128"))],
+                &[("KERNEL", Value::Text("evoserve_cat2_last_axis_u128"))],
             )?;
             return compute::launch(
                 &program,
@@ -410,8 +410,8 @@ impl Kernel<Mxfp8Gemm> for BuiltinMxfp8Gemm {
         };
 
         let constants: [Constant; 2] = [
-            ("UNISERVE_OUTPUT_TYPE", Value::Text(out_type)),
-            ("UNISERVE_OUTPUT_BYTES", Value::Integer(out_bytes)),
+            ("EVOSERVE_OUTPUT_TYPE", Value::Text(out_type)),
+            ("EVOSERVE_OUTPUT_BYTES", Value::Integer(out_bytes)),
         ];
         let a_row_stride = row_stride(a.codes);
         let a_scale_stride = row_stride(a.a_scale);
@@ -566,8 +566,8 @@ impl Kernel<AllReduce> for BuiltinAllReduce {
             return Ok(());
         }
         let dtype_code = match a.x.dtype() {
-            DType::Bf16 if count.is_multiple_of(8) => Some(4_usize), // UNISERVE_DTYPE_BF16
-            DType::F32 if count.is_multiple_of(4) => Some(5_usize),  // UNISERVE_DTYPE_F32
+            DType::Bf16 if count.is_multiple_of(8) => Some(4_usize), // EVOSERVE_DTYPE_BF16
+            DType::F32 if count.is_multiple_of(4) => Some(5_usize),  // EVOSERVE_DTYPE_F32
             _ => None,
         };
         let sm_ok = compute::properties()
@@ -950,9 +950,9 @@ impl Kernel<LocalArgmax> for BuiltinLocalArgmax {
             return Ok(());
         }
         let kernel = match a.local_logits.dtype() {
-            DType::Bf16 => "uniserve_local_argmax_bf16",
-            DType::F16 => "uniserve_local_argmax_fp16",
-            DType::F32 => "uniserve_local_argmax_fp32",
+            DType::Bf16 => "evoserve_local_argmax_bf16",
+            DType::F16 => "evoserve_local_argmax_fp16",
+            DType::F32 => "evoserve_local_argmax_fp32",
             other => {
                 return Err(Error::new(format!(
                     "local_argmax supports bf16/f16/f32 logits, got {}",
@@ -986,7 +986,7 @@ impl Kernel<ReduceArgmax> for BuiltinReduceArgmax {
         }
         let program = compute::module(
             LOCAL_ARGMAX_CUDA_SOURCE,
-            &[("KERNEL", Value::Text("uniserve_reduce_argmax"))],
+            &[("KERNEL", Value::Text("evoserve_reduce_argmax"))],
         )?;
         compute::launch(
             &program,
@@ -1013,9 +1013,9 @@ impl Kernel<AllReduceArgmax> for BuiltinAllReduceArgmax {
         let axis = Axis::of(a.axis as u32)
             .ok_or_else(|| Error::new(format!("all_reduce_argmax: unknown axis {}", a.axis)))?;
         let dtype_code = match a.local_logits.dtype() {
-            DType::Bf16 => Some(4_usize), // UNISERVE_DTYPE_BF16
-            DType::F16 => Some(3_usize),  // UNISERVE_DTYPE_F16
-            DType::F32 => Some(5_usize),  // UNISERVE_DTYPE_F32
+            DType::Bf16 => Some(4_usize), // EVOSERVE_DTYPE_BF16
+            DType::F16 => Some(3_usize),  // EVOSERVE_DTYPE_F16
+            DType::F32 => Some(5_usize),  // EVOSERVE_DTYPE_F32
             _ => None,
         };
         let sm_ok = compute::properties()

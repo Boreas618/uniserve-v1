@@ -7,7 +7,7 @@
 // library's generated kernel table for the call's configuration, and
 // `fmhaKernels.cuh` loads the chosen cubin through `getCubin`, which the kernel
 // library's shared cubin loader defines over the directory `ops` hands the
-// module's load entry (`uniserve_trtllm/cubins.h`, `uniserve_load`).
+// module's load entry (`evoserve_trtllm/cubins.h`, `evoserve_load`).
 //
 // What this unit owns is the operator's side of the trade: the tier's
 // configuration (paged KV, causal or dense mask, persistent scheduler for the
@@ -29,14 +29,14 @@
 
 #include "flashinfer/trtllm/fmha/fmhaRunner.cuh"
 
-#include <uniserve_trtllm/cubins.h>
+#include <evoserve_trtllm/cubins.h>
 
 #include "paged_attention.h"
 
 namespace {
 
 // The message an entry writes before it returns a nonzero status.
-int32_t refuse(uniserve_paged_attention_call* call, const std::string& message) {
+int32_t refuse(evoserve_paged_attention_call* call, const std::string& message) {
   std::snprintf(call->error, sizeof(call->error), "%s", message.c_str());
   return 1;
 }
@@ -44,13 +44,13 @@ int32_t refuse(uniserve_paged_attention_call* call, const std::string& message) 
 // The operator's element type as trtllm-gen names it.
 bool dtype_of(int64_t code, Data_type& dtype) {
   switch (code) {
-    case UNISERVE_DTYPE_F16:
+    case EVOSERVE_DTYPE_F16:
       dtype = DATA_TYPE_FP16;
       return true;
-    case UNISERVE_DTYPE_BF16:
+    case EVOSERVE_DTYPE_BF16:
       dtype = DATA_TYPE_BF16;
       return true;
-    case UNISERVE_DTYPE_F8E4M3:
+    case EVOSERVE_DTYPE_F8E4M3:
       dtype = DATA_TYPE_E4M3;
       return true;
     default:
@@ -128,12 +128,12 @@ int64_t counter_bytes(int64_t batch, int64_t q_heads, int64_t sm_count) {
 
 }  // namespace
 
-extern "C" int32_t uniserve_launch(const uniserve_paged_attention_call* call, void* stream) {
+extern "C" int32_t evoserve_launch(const evoserve_paged_attention_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }
   auto refuse_call = [&](const std::string& message) {
-    return refuse(const_cast<uniserve_paged_attention_call*>(call), message);
+    return refuse(const_cast<evoserve_paged_attention_call*>(call), message);
   };
 
   Data_type query_type{};
@@ -175,7 +175,7 @@ extern "C" int32_t uniserve_launch(const uniserve_paged_attention_call* call, vo
   if (!(call->scale > 0.0)) {
     return refuse_call("paged_attention needs a positive softmax scale");
   }
-  if (call->phase != UNISERVE_PHASE_PREFILL && call->phase != UNISERVE_PHASE_DECODE) {
+  if (call->phase != EVOSERVE_PHASE_PREFILL && call->phase != EVOSERVE_PHASE_DECODE) {
     return refuse_call("paged_attention takes the prefill or the decode phase");
   }
 
@@ -187,7 +187,7 @@ extern "C" int32_t uniserve_launch(const uniserve_paged_attention_call* call, vo
   // The workspace is the program's arena: the decode's multi-CTA counter first,
   // then the split-KV scratch. The prefill needs the scratch alone.
   auto* arena = static_cast<char*>(call->workspace);
-  const bool decode = call->phase == UNISERVE_PHASE_DECODE;
+  const bool decode = call->phase == EVOSERVE_PHASE_DECODE;
   int64_t counter = 0;
   if (decode) {
     // Size the multi-CTA arrival counter for `tokens * q_heads` (always >= `batch * q_heads`),

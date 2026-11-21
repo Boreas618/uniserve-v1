@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The call structure of `frame_moments`'s module entry (`uniserve_launch`, `moments.cu`).
+// The call structure of `frame_moments`'s module entry (`evoserve_launch`, `moments.cu`).
 //
 // The package launches the module positionally (`functional.rs`): the compile base packs the
 // launch's arguments into this structure by the signature the module's `metadata.json` states
@@ -11,10 +11,10 @@
 
 #include <cstddef>
 #include <cstdint>
-#include "uniserve_abi.h"
+#include "evoserve_abi.h"
 
 /// The call structure of `frame_moments`' module entry.
-struct uniserve_frame_moments_call {
+struct evoserve_frame_moments_call {
   /// The values' address.
   uint64_t values;
   /// Elements between batches.
@@ -42,20 +42,20 @@ struct uniserve_frame_moments_call {
   /// The reciprocal standard deviation buffer's address, the same shape.
   uint64_t rstd;
   /// The entry's NUL-terminated error message.
-  char error[UNISERVE_MESSAGE];
+  char error[EVOSERVE_MESSAGE];
 };
 
-static_assert(sizeof(uniserve_frame_moments_call) == 608, "the launch's packing of uniserve_frame_moments_call");
-static_assert(offsetof(uniserve_frame_moments_call, values) == 0, "the launch's packing of uniserve_frame_moments_call");
-static_assert(offsetof(uniserve_frame_moments_call, values_batch) == 8, "the launch's packing of uniserve_frame_moments_call");
-static_assert(offsetof(uniserve_frame_moments_call, values_channel) == 16, "the launch's packing of uniserve_frame_moments_call");
-static_assert(offsetof(uniserve_frame_moments_call, values_frame) == 24, "the launch's packing of uniserve_frame_moments_call");
-static_assert(offsetof(uniserve_frame_moments_call, values_pixel) == 32, "the launch's packing of uniserve_frame_moments_call");
-static_assert(offsetof(uniserve_frame_moments_call, frames) == 40, "the launch's packing of uniserve_frame_moments_call");
-static_assert(offsetof(uniserve_frame_moments_call, pixels) == 48, "the launch's packing of uniserve_frame_moments_call");
-static_assert(offsetof(uniserve_frame_moments_call, channels_per_group) == 56, "the launch's packing of uniserve_frame_moments_call");
-static_assert(offsetof(uniserve_frame_moments_call, groups) == 64, "the launch's packing of uniserve_frame_moments_call");
-static_assert(offsetof(uniserve_frame_moments_call, epsilon) == 72, "the launch's packing of uniserve_frame_moments_call");
-static_assert(offsetof(uniserve_frame_moments_call, mean) == 80, "the launch's packing of uniserve_frame_moments_call");
-static_assert(offsetof(uniserve_frame_moments_call, rstd) == 88, "the launch's packing of uniserve_frame_moments_call");
-static_assert(offsetof(uniserve_frame_moments_call, error) == 96, "the launch's packing of uniserve_frame_moments_call");
+static_assert(sizeof(evoserve_frame_moments_call) == 608, "the launch's packing of evoserve_frame_moments_call");
+static_assert(offsetof(evoserve_frame_moments_call, values) == 0, "the launch's packing of evoserve_frame_moments_call");
+static_assert(offsetof(evoserve_frame_moments_call, values_batch) == 8, "the launch's packing of evoserve_frame_moments_call");
+static_assert(offsetof(evoserve_frame_moments_call, values_channel) == 16, "the launch's packing of evoserve_frame_moments_call");
+static_assert(offsetof(evoserve_frame_moments_call, values_frame) == 24, "the launch's packing of evoserve_frame_moments_call");
+static_assert(offsetof(evoserve_frame_moments_call, values_pixel) == 32, "the launch's packing of evoserve_frame_moments_call");
+static_assert(offsetof(evoserve_frame_moments_call, frames) == 40, "the launch's packing of evoserve_frame_moments_call");
+static_assert(offsetof(evoserve_frame_moments_call, pixels) == 48, "the launch's packing of evoserve_frame_moments_call");
+static_assert(offsetof(evoserve_frame_moments_call, channels_per_group) == 56, "the launch's packing of evoserve_frame_moments_call");
+static_assert(offsetof(evoserve_frame_moments_call, groups) == 64, "the launch's packing of evoserve_frame_moments_call");
+static_assert(offsetof(evoserve_frame_moments_call, epsilon) == 72, "the launch's packing of evoserve_frame_moments_call");
+static_assert(offsetof(evoserve_frame_moments_call, mean) == 80, "the launch's packing of evoserve_frame_moments_call");
+static_assert(offsetof(evoserve_frame_moments_call, rstd) == 88, "the launch's packing of evoserve_frame_moments_call");
+static_assert(offsetof(evoserve_frame_moments_call, error) == 96, "the launch's packing of evoserve_frame_moments_call");

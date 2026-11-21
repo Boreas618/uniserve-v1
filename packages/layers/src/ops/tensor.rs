@@ -1,20 +1,20 @@
-//! The tensor operations of the layer library over [`uniserve::tensor::Tensor`] ([`TensorExt`]).
+//! The tensor operations of the layer library over [`evoserve::tensor::Tensor`] ([`TensorExt`]).
 //!
 //! Zero-copy view operations (`reshape`, `narrow`, `transpose`, `permute`, `broadcast_as`,
 //! `view_as`, `flatten_from`) live directly on [`Tensor`] via the device backend's strided view
 //! interface. Every operation that computes is one call of a tensor primitive
-//! (`uniserve::primitives`) into a tensor it allocates: an elementwise function reads its operands
+//! (`evoserve::primitives`) into a tensor it allocates: an elementwise function reads its operands
 //! as broadcast views (NumPy's rule), a reduction folds an axis, a gather or scatter indexes one,
 //! and a copy moves elements. A product is the one operator of its own ([`Matmul`]).
 
-use uniserve::kernel::call;
-use uniserve::primitives::{
+use evoserve::kernel::call;
+use evoserve::primitives::{
     Binary, Cast, CastArgs, CopyStrided, CopyStridedArgs, ElementwiseBinary, ElementwiseBinaryArgs,
     ElementwiseUnary, ElementwiseUnaryArgs, ElementwiseWhere, ElementwiseWhereArgs, Fill, FillArgs,
     Index, IndexArgs, Indexing, Reduce, ReduceArgs, Reduction, Unary,
 };
-use uniserve::tensor::{DType, Element, Tensor};
-use uniserve::{Error, Result, base};
+use evoserve::tensor::{DType, Element, Tensor};
+use evoserve::{Error, Result, base};
 
 use super::functional::{Affine, AffineArgs};
 

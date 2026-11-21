@@ -3,7 +3,7 @@
 //! Pure configuration-to-launch helpers shared by the leader's start, handoff adoption, and
 //! update paths, independent of live replicas. The daemon itself links no Hugging Face Hub
 //! client, HTTP client, tokenizer, or model processor: checkpoint resolution
-//! and downloads run in the `uniserve-download` subprocess over a typed [`service::Connection`]
+//! and downloads run in the `evoserve-download` subprocess over a typed [`service::Connection`]
 //! socketpair, and model request/output processing runs in engine-hosted packages
 //! (`packages/processors`).
 //!
@@ -33,17 +33,17 @@ use crate::observation::record::{self, Recorder};
 use crate::updates::UpdateError;
 use crate::updates::observe::Observer;
 
-/// Command-line option naming `uniserve-download`'s inherited Unix socketpair descriptor.
+/// Command-line option naming `evoserve-download`'s inherited Unix socketpair descriptor.
 const DOWNLOAD_CHANNEL_OPTION: &str = "--channel";
 
 /// Upper bound on one download control frame (paths and file lists only).
 const DOWNLOAD_MESSAGE_BYTES: usize = 16 << 20;
 
-/// The longest the daemon waits without any frame from `uniserve-download`, which reports every
+/// The longest the daemon waits without any frame from `evoserve-download`, which reports every
 /// second while it resolves (`download::protocol::HEARTBEAT`): a child this silent is wedged.
 const DOWNLOAD_SILENCE: Duration = Duration::from_secs(60);
 
-/// Typed request sent to `uniserve-download` over [`service::Connection`] (`service::msgpack`),
+/// Typed request sent to `evoserve-download` over [`service::Connection`] (`service::msgpack`),
 /// matching `download::protocol::Request` without linking `download` (`hf-hub`) into `daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum DownloadRequest {
@@ -58,7 +58,7 @@ enum DownloadRequest {
     },
 }
 
-/// Typed response received from `uniserve-download`, matching `download::protocol::Response`.
+/// Typed response received from `evoserve-download`, matching `download::protocol::Response`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum DownloadResponse {
     Pong,
@@ -111,7 +111,7 @@ enum Lookup {
     Pinned,
 }
 
-/// Supervised handle to a `uniserve-download` child process over a Unix socketpair, lifeline pipe,
+/// Supervised handle to a `evoserve-download` child process over a Unix socketpair, lifeline pipe,
 /// and `service::exit_reason` memory file.
 struct DownloadClient {
     child: Child,
@@ -128,11 +128,11 @@ impl DownloadClient {
     }
 
     fn spawn_at(executable: &Path, silence: Duration) -> anyhow::Result<Self> {
-        let (ours, theirs) = UnixStream::pair().context("creating uniserve-download socketpair")?;
+        let (ours, theirs) = UnixStream::pair().context("creating evoserve-download socketpair")?;
         let (lifeline_read, lifeline_write) =
-            create_lifeline().context("creating uniserve-download lifeline pipe")?;
+            create_lifeline().context("creating evoserve-download lifeline pipe")?;
         let reason = service::exit_reason::create()
-            .context("creating uniserve-download exit reason file")?;
+            .context("creating evoserve-download exit reason file")?;
 
         let channel_fd = theirs.as_raw_fd();
         let lifeline_fd = lifeline_read.as_raw_fd();
@@ -177,7 +177,7 @@ impl DownloadClient {
                 // The child never gets a channel: end it and reap it rather than leave a zombie.
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(error).context("initializing uniserve-download connection");
+                return Err(error).context("initializing evoserve-download connection");
             }
         };
         Ok(Self {
@@ -221,7 +221,7 @@ impl DownloadClient {
             if remaining.is_zero() {
                 self.end();
                 bail!(
-                    "uniserve-download sent nothing about `{locator}` for {:?}; it was ended",
+                    "evoserve-download sent nothing about `{locator}` for {:?}; it was ended",
                     self.silence
                 );
             }
@@ -241,7 +241,7 @@ impl DownloadClient {
             DownloadResponse::Error { message } => {
                 bail!("resolving checkpoint `{locator}` failed: {message}");
             }
-            other => bail!("unexpected uniserve-download reply `{other:?}` for `{locator}`"),
+            other => bail!("unexpected evoserve-download reply `{other:?}` for `{locator}`"),
         }
     }
 
@@ -255,7 +255,7 @@ impl DownloadClient {
     fn transport_error(&mut self, locator: &str, action: &str, error: io::Error) -> anyhow::Error {
         let status = self.child.try_wait().ok().flatten();
         let reason = service::exit_reason::read(&self.reason);
-        let mut detail = format!("{action} to uniserve-download for `{locator}`: {error}");
+        let mut detail = format!("{action} to evoserve-download for `{locator}`: {error}");
         if let Some(status) = status {
             detail.push_str(&format!(" (child exited with {status})"));
         }
@@ -290,12 +290,12 @@ fn create_lifeline() -> io::Result<(OwnedFd, OwnedFd)> {
 fn download_executable() -> PathBuf {
     std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("uniserve-download")))
+        .and_then(|exe| exe.parent().map(|dir| dir.join("evoserve-download")))
         .filter(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from("uniserve-download"))
+        .unwrap_or_else(|| PathBuf::from("evoserve-download"))
 }
 
-/// Returns whether `locator` names a checkpoint source handled by `uniserve-download` (an explicit
+/// Returns whether `locator` names a checkpoint source handled by `evoserve-download` (an explicit
 /// URI such as `hf://...`, `s3://...`, `oss://...`, `file://...`, or a repository identifier
 /// containing `/` that is not a bare local filesystem path).
 fn is_checkpoint_locator(locator: &str) -> bool {
@@ -375,7 +375,7 @@ fn is_pipeline_dir(dir: &Path) -> bool {
 }
 
 /// Resolves a checkpoint from local disk or, for remote locators, via a cache-only lookup against
-/// `uniserve-download`'s checkpoint sources (never performing network I/O).
+/// `evoserve-download`'s checkpoint sources (never performing network I/O).
 fn resolve_cached_checkpoint_dir(repo: Option<&str>, dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = dir {
         return Some(dir.to_path_buf());
@@ -469,7 +469,7 @@ struct Checkpoints {
     base: Option<PathBuf>,
 }
 
-/// Resolves every checkpoint `config` names through one `uniserve-download` child, fetching what
+/// Resolves every checkpoint `config` names through one `evoserve-download` child, fetching what
 /// the cache lacks; `cancel` ends the resolution early.
 fn resolve_checkpoints(
     config: &Config,
@@ -516,7 +516,7 @@ pub(crate) async fn fetch_checkpoints(config: &Config) -> anyhow::Result<()> {
 
 /// Resolves the deployment's `EngineConfig` from `config` and `stated`, refusing options
 /// belonging to the wrong model kind, delegating remote/cached checkpoint resolution to
-/// `uniserve-download`, and populating local `config.json` defaults.
+/// `evoserve-download`, and populating local `config.json` defaults.
 pub(crate) fn prepare_engine(
     config: &Config,
     stated: &Stated,
@@ -768,12 +768,12 @@ mod tests {
         assert_eq!(detect_model_kind(&chat_cfg), ModelKind::Chat);
     }
 
-    /// A stand-in for `uniserve-download` that takes its channel and never answers, recording
+    /// A stand-in for `evoserve-download` that takes its channel and never answers, recording
     /// its pid.
     fn silent_child(directory: &Path) -> (PathBuf, PathBuf) {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let script = directory.join("uniserve-download");
+        let script = directory.join("evoserve-download");
         let pid = directory.join("pid");
         std::fs::write(
             &script,

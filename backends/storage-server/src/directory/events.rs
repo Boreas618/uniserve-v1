@@ -10,12 +10,12 @@
 //! the legacy layout), `object_key` and `medium` (the replica's medium, such as `cpu`). Every
 //! other entry is skipped.
 //!
-//! The Mooncake connector names a page's object `uniserve_{hex(page key)}_{hex(pool
+//! The Mooncake connector names a page's object `evoserve_{hex(page key)}_{hex(pool
 //! layout)}_{kv head offset}-{kv head count}` (`crate::mooncake`), one object per page, rank part
 //! and representation. The directory parses and retains the full `(page key, layout, kv head
 //! offset, kv head count, medium)` identity so different layouts, dtypes, or tensor-parallel
 //! head slices never collide into false cache hits. Malformed keys or objects that are not
-//! UniServe's are skipped.
+//! EvoServe's are skipped.
 //!
 //! The subscription runs on a managed joinable thread ([`Subscription`]) with bounded TCP connect,
 //! handshake, read, and write timeouts and an explicit shutdown signal woken on drop.
@@ -46,7 +46,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_POLL_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// The prefix of the object keys the Mooncake connector writes pages under.
-const PREFIX: &str = "uniserve_";
+const PREFIX: &str = "evoserve_";
 
 /// The representation and rank head slice encoded in a Mooncake object key's suffix
 /// (`_{hex(layout)}_{kv_head_offset}-{kv_head_count}`).
@@ -57,14 +57,14 @@ pub(crate) struct ObjectShape {
     pub(crate) kv_head_count: u32,
 }
 
-/// Full structured identity of one UniServe page object in Mooncake Store.
+/// Full structured identity of one EvoServe page object in Mooncake Store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ObjectKey {
     pub(crate) page: Key,
     pub(crate) shape: ObjectShape,
 }
 
-/// One object event of the master's, of a page of UniServe's.
+/// One object event of the master's, of a page of EvoServe's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ObjectEvent {
     /// Whether the object was stored; removed otherwise.
@@ -138,7 +138,7 @@ impl Store {
             .is_some_and(|shapes| shapes.contains_key(shape))
     }
 
-    /// The leading keys of `chain` for which the store holds any UniServe object (used when the
+    /// The leading keys of `chain` for which the store holds any EvoServe object (used when the
     /// directory leader has no local host-region shape metadata for a deployment).
     pub(crate) fn leading(&self, chain: &[Key]) -> u32 {
         let held = chain
@@ -180,8 +180,8 @@ struct Wire {
     medium: Option<String>,
 }
 
-/// The events of UniServe's pages the batch `payload` states: `[timestamp, events, dp_rank]`,
-/// each event a map. An event of another kind, or of an object that does not match UniServe's
+/// The events of EvoServe's pages the batch `payload` states: `[timestamp, events, dp_rank]`,
+/// each event a map. An event of another kind, or of an object that does not match EvoServe's
 /// full key format, is skipped.
 ///
 /// # Errors
@@ -223,7 +223,7 @@ fn parse_hex_key(digits: &str) -> Option<Key> {
 }
 
 /// Parses a full Mooncake connector object key:
-/// `uniserve_{64-hex page}_{64-hex layout}_{kv_head_offset}-{kv_head_count}`.
+/// `evoserve_{64-hex page}_{64-hex layout}_{kv_head_offset}-{kv_head_count}`.
 /// Rejects truncated, malformed, or zero-head-count keys instead of dropping the suffix.
 fn parse_object_key(object: &str) -> Option<ObjectKey> {
     let rest = object.strip_prefix(PREFIX)?;
@@ -277,7 +277,7 @@ impl Subscription {
         let thread_flag = Arc::clone(&shutdown_flag);
         let thread_wait = Arc::clone(&shutdown_wait);
         let thread = std::thread::Builder::new()
-            .name("uniserve-mooncake-events".into())
+            .name("evoserve-mooncake-events".into())
             .spawn(move || subscribe(&endpoint, &sender, &writer, &thread_flag, &thread_wait))?;
         Ok(Self {
             batches,

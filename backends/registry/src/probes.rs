@@ -1,16 +1,16 @@
 //! The core's fifth thing to every call: probes.
 //!
-//! Probes live in `uniserve-builtins` (`step-probes`, `request-probes`) and optionally in the
+//! Probes live in `evoserve-builtins` (`step-probes`, `request-probes`) and optionally in the
 //! deployment's module, running through the single wasm path in [`Registry`]. Their base objects
 //! (`SpanStore`, `RequestStore`, `Stats`, `Series`) are registered natively in [`Objects`].
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use uniserve::interface::Interface;
-use uniserve::objects::{RequestStoreObject, SeriesObject, SpanStoreObject, StatsObject};
-use uniserve::probe::{Function, Span};
-use uniserve_core::{Access, Handle, Handles};
+use evoserve::interface::Interface;
+use evoserve::objects::{RequestStoreObject, SeriesObject, SpanStoreObject, StatsObject};
+use evoserve::probe::{Function, Span};
+use evoserve_core::{Access, Handle, Handles};
 
 use crate::Result;
 use crate::objects::{InterfaceBackend, ObjectEntry, Objects, decode_borrowed, ok_reply};
@@ -152,7 +152,7 @@ impl Probes {
 }
 
 /// What the base knows of a request when a span closes: every field a probe reads through
-/// `uniserve::request::Request`. Instants are nanoseconds since the UNIX epoch.
+/// `evoserve::request::Request`. Instants are nanoseconds since the UNIX epoch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Record {
     pub id: u64,
@@ -166,7 +166,7 @@ pub struct Record {
 }
 
 impl Record {
-    /// The value of the field `field` (`uniserve::base::RequestField`'s order).
+    /// The value of the field `field` (`evoserve::base::RequestField`'s order).
     fn field(&self, field: u32) -> u64 {
         match field {
             0 => self.priority as i64 as u64,
@@ -189,8 +189,8 @@ pub struct Closed {
     pub end: u64,
     pub step: u64,
     pub request: Option<u64>,
-    pub queue: Option<uniserve::schedule::Queue>,
-    pub batch: Option<uniserve::schedule::Batch>,
+    pub queue: Option<evoserve::schedule::Queue>,
+    pub batch: Option<evoserve::schedule::Batch>,
     pub records: Vec<Record>,
     pub tokens: Vec<u32>,
     pub candidates: Vec<Vec<u32>>,
@@ -219,7 +219,7 @@ impl Closed {
 }
 
 fn span_of(closed: &Closed, id: u64) -> Span {
-    use uniserve::time::Instant;
+    use evoserve::time::Instant;
 
     Span::new(
         id,
@@ -233,20 +233,20 @@ fn span_of(closed: &Closed, id: u64) -> Span {
 /// serving `SpanStore`, `RequestStore`, `Stats`, and `Series` through `Objects` without native
 /// package execution.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn close_probe(probe: &mut dyn uniserve::probe::Probe, closed: Closed) -> Vec<Sample> {
+pub fn close_probe(probe: &mut dyn evoserve::probe::Probe, closed: Closed) -> Vec<Sample> {
     struct ObjectsDispatcher(Objects);
 
-    impl uniserve::base::test_objects::Dispatcher for ObjectsDispatcher {
+    impl evoserve::base::test_objects::Dispatcher for ObjectsDispatcher {
         fn call(
             &mut self,
             handle: u32,
             interface: &str,
             method: u32,
             input: &[u8],
-        ) -> uniserve::Result<Vec<u8>> {
+        ) -> evoserve::Result<Vec<u8>> {
             self.0
                 .dispatch_object(handle, interface, method, input)
-                .map_err(|fault| uniserve::Error::new(fault.to_string()))?
+                .map_err(|fault| evoserve::Error::new(fault.to_string()))?
         }
     }
 
@@ -255,7 +255,7 @@ pub fn close_probe(probe: &mut dyn uniserve::probe::Probe, closed: Closed) -> Ve
     observer.register_on(&mut objects);
     let span = span_of(&closed, 1);
     observer.begin_close(Arc::new(closed));
-    let _ = uniserve::base::test_objects::scope(Box::new(ObjectsDispatcher(objects)), || {
+    let _ = evoserve::base::test_objects::scope(Box::new(ObjectsDispatcher(objects)), || {
         probe.on_close(&span);
     });
     observer.end_close();
@@ -447,7 +447,7 @@ impl InterfaceBackend for ObserverStats {
         _handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> uniserve::Result<Vec<u8>> {
+    ) -> evoserve::Result<Vec<u8>> {
         match method {
             // series(&mut self, name: &str) -> u32
             0 => {
@@ -468,7 +468,7 @@ impl InterfaceBackend for ObserverStats {
                     _ => Kind::Histogram,
                 };
                 if let Ok((name, labels)) =
-                    uniserve::abi::decode::<(String, Vec<(String, String)>)>(message)
+                    evoserve::abi::decode::<(String, Vec<(String, String)>)>(message)
                 {
                     self.0.lock().samples.push(Sample {
                         kind,
@@ -479,7 +479,7 @@ impl InterfaceBackend for ObserverStats {
                 }
                 ok_reply(&())
             }
-            other => Err(uniserve::interface::unknown(self.interface(), other)),
+            other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
 }
@@ -504,7 +504,7 @@ impl InterfaceBackend for ObserverSeries {
         handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> uniserve::Result<Vec<u8>> {
+    ) -> evoserve::Result<Vec<u8>> {
         let name = handles
             .check(handle, self.interface(), Access::Read)
             .ok()
@@ -513,7 +513,7 @@ impl InterfaceBackend for ObserverSeries {
         let guard = self.0.lock();
         match method {
             0 => {
-                let (window_ns, quantile): (u64, f64) = uniserve::abi::decode(input)?;
+                let (window_ns, quantile): (u64, f64) = evoserve::abi::decode(input)?;
                 let window = std::time::Duration::from_nanos(window_ns);
                 let value = name.map_or(f64::NAN, |name| {
                     guard.series.quantile(&name, window, quantile)
@@ -521,30 +521,30 @@ impl InterfaceBackend for ObserverSeries {
                 ok_reply(&value)
             }
             1 => {
-                let (window_ns,): (u64,) = uniserve::abi::decode(input)?;
+                let (window_ns,): (u64,) = evoserve::abi::decode(input)?;
                 let window = std::time::Duration::from_nanos(window_ns);
                 let value = name.map_or(f64::NAN, |name| guard.series.rate(&name, window));
                 ok_reply(&value)
             }
             2 => {
-                let (window_ns,): (u64,) = uniserve::abi::decode(input)?;
+                let (window_ns,): (u64,) = evoserve::abi::decode(input)?;
                 let window = std::time::Duration::from_nanos(window_ns);
                 let value = name.map_or(0.0, |name| guard.series.sum(&name, window));
                 ok_reply(&value)
             }
             3 => {
-                let (window_ns,): (u64,) = uniserve::abi::decode(input)?;
+                let (window_ns,): (u64,) = evoserve::abi::decode(input)?;
                 let window = std::time::Duration::from_nanos(window_ns);
                 let value = name.map_or(f64::NAN, |name| guard.series.max(&name, window));
                 ok_reply(&value)
             }
             4 => {
-                let (window_ns,): (u64,) = uniserve::abi::decode(input)?;
+                let (window_ns,): (u64,) = evoserve::abi::decode(input)?;
                 let window = std::time::Duration::from_nanos(window_ns);
                 let value = name.map_or(0, |name| guard.series.count(&name, window));
                 ok_reply(&value)
             }
-            other => Err(uniserve::interface::unknown(self.interface(), other)),
+            other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
 }
@@ -556,12 +556,12 @@ mod erased {
 
     impl<T: serde::Serialize> Message for T {
         fn encode(&self) -> Vec<u8> {
-            uniserve::abi::encode(self).unwrap_or_default()
+            evoserve::abi::encode(self).unwrap_or_default()
         }
     }
 }
 
-/// The probes of one process: `uniserve-builtins` and the deployment module, attached to the
+/// The probes of one process: `evoserve-builtins` and the deployment module, attached to the
 /// functions the process calls.
 pub struct Runtime {
     registry: Registry,

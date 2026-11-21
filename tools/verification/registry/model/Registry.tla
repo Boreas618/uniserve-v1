@@ -1,6 +1,6 @@
 ------------------------------ MODULE Registry ------------------------------
 (***************************************************************************)
-(* The design model of UniServe's Registry machine (specs/core.md §3.1,    *)
+(* The design model of EvoServe's Registry machine (specs/core.md §3.1,    *)
 (* §4.3, §6.2; specs/design.md §4.1, §8.2).                                *)
 (*                                                                         *)
 (* Models three coupled responsibilities under an arbitrary environment:   *)

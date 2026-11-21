@@ -30,9 +30,9 @@ from typing import Any
 
 import httpx
 import pytest
-from uniserve_testing import admin, chat
-from uniserve_testing.assets import CHECKPOINTS
-from uniserve_testing.deployments import Deployments
+from evoserve_testing import admin, chat
+from evoserve_testing.assets import CHECKPOINTS
+from evoserve_testing.deployments import Deployments
 
 pytestmark = [
     pytest.mark.e2e,
@@ -132,7 +132,7 @@ def test_a_trapped_package_is_loaded_again_and_its_requests_go_on(
     deployments: Deployments, repository: Path
 ) -> None:
     dependencies = {
-        "uniserve": {"path": str(repository / "sdk" / "uniserve")},
+        "evoserve": {"path": str(repository / "sdk" / "evoserve")},
         "qwen3": {"path": str(repository / "packages" / "models" / "qwen3")},
     }
     trapping = repository / "tests" / "deployments" / "qwen3-trap" / "src"

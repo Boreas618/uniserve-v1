@@ -25,7 +25,7 @@ null pointer.
 
 import triton
 import triton.language as tl
-from uniserve_kernels import dependent_launch
+from evoserve_kernels import dependent_launch
 
 
 @triton.jit

@@ -9,16 +9,16 @@
 //! checkpoints fall at chunk ends, so it divides the context's block of positions.
 
 use layers::ops::{GatedDeltaRule, GatedDeltaRuleArgs, MATRICES, TensorExt, axes};
-use uniserve::compute::{self, Arg, Constant, Grid, Source, Value};
-use uniserve::context;
-use uniserve::kernel::Kernel;
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result, register};
+use evoserve::compute::{self, Arg, Constant, Grid, Source, Value};
+use evoserve::context;
+use evoserve::kernel::Kernel;
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, register};
 
 /// The kernel's source: the Triton function `_chunked_gated_delta_kernel` of the module
 /// `chunked_gated_delta`.
 const SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!("chunked_gated_delta.py", "chunked_gated_delta.py")],
+    files: &[evoserve::kernel_file!("chunked_gated_delta.py", "chunked_gated_delta.py")],
     module: "chunked_gated_delta",
     kernel: "_chunked_gated_delta_kernel",
 };

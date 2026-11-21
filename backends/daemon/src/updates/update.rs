@@ -1,8 +1,8 @@
 //! Backend adapter between the daemon's protobuf/epoch types and the pure updater state machine
-//! in [`uniserve_core::updater`].
+//! in [`evoserve_core::updater`].
 //!
 //! Every transition, acknowledgement, claim sequence, rollback, and trial decision executes in
-//! [`uniserve_core::updater::Updater`]. This module only constructs [`core::UpdateSpec`] values
+//! [`evoserve_core::updater::Updater`]. This module only constructs [`core::UpdateSpec`] values
 //! from daemon plans, translates protobuf engine events/commands to and from core types, projects
 //! [`core::UpdateSnapshot`] into [`UpdateReport`], and formats [`core::ActiveModel`] for the
 //! convergence trace (`tools/verification/convergence`, `Updater.tla`).
@@ -17,7 +17,7 @@ use proto::admin::{
 };
 use proto::process::{self, Report, command, report};
 use serde_json::{Value, json};
-use uniserve_core::updater as core;
+use evoserve_core::updater as core;
 
 use crate::epoch::{Epoch, EpochId, EpochRecord, Epochs};
 use crate::package::trace::{config_name, name_of, scopes as trace_scopes};

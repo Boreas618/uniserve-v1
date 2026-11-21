@@ -12,7 +12,7 @@ pub struct OtlpConfig {
     pub address: String,
     /// HTTP `Host` header value.
     pub host: String,
-    /// Deployment name attached to `uniserve.deployment`.
+    /// Deployment name attached to `evoserve.deployment`.
     pub deployment: String,
     /// Export interval in nanoseconds.
     pub period_ns: u64,
@@ -61,7 +61,7 @@ impl OtlpConfig {
     /// Reads OTLP configuration from deployment options (`telemetry.otlp.endpoint`,
     /// `telemetry.otlp.deployment`, `telemetry.otlp.period_ms`). Returns `None` when no collector
     /// endpoint is configured.
-    pub fn from_options(options: &uniserve::options::Options) -> Option<Self> {
+    pub fn from_options(options: &evoserve::options::Options) -> Option<Self> {
         let endpoint = options.extra("telemetry.otlp.endpoint")?;
         let deployment = options
             .extra("telemetry.otlp.deployment")
@@ -177,19 +177,19 @@ pub fn encode_logs_request(deployment: &str, events: &[EventRecord]) -> Vec<u8> 
 
 fn encode_resource(deployment: &str) -> Vec<u8> {
     let mut out = Vec::new();
-    write_msg(&mut out, 1, &encode_kv_str("service.name", "uniserve"));
+    write_msg(&mut out, 1, &encode_kv_str("service.name", "evoserve"));
     write_msg(
         &mut out,
         1,
         &encode_kv_str("service.version", env!("CARGO_PKG_VERSION")),
     );
-    write_msg(&mut out, 1, &encode_kv_str("uniserve.deployment", deployment));
+    write_msg(&mut out, 1, &encode_kv_str("evoserve.deployment", deployment));
     out
 }
 
 fn encode_scope() -> Vec<u8> {
     let mut out = Vec::new();
-    write_str(&mut out, 1, "uniserve");
+    write_str(&mut out, 1, "evoserve");
     write_str(&mut out, 2, env!("CARGO_PKG_VERSION"));
     out
 }

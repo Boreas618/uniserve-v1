@@ -232,7 +232,7 @@ enum Handling {
         allocations: Vec<Allocation>,
         regions: Vec<(usize, u64)>,
         fabric: Vec<Option<(::storage::protocol::FabricHandle, u64)>>,
-        transport: uniserve::kv::Transport,
+        transport: evoserve::kv::Transport,
     },
     /// A response whose descriptors travel with it and are not the
     /// server's to keep: the queue pairs of a session.
@@ -1448,7 +1448,7 @@ impl Server {
         };
         let total = u64::from(limit) * bytes;
         self.admit_host(total)?;
-        let descriptor = memory::shared_memory("uniserve-host-region", total, numa_node, false)
+        let descriptor = memory::shared_memory("evoserve-host-region", total, numa_node, false)
             .map_err(resource)?;
         let storage = self.next_storage;
         self.next_storage += 1;

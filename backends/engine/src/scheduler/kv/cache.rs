@@ -17,8 +17,8 @@ use std::time::Instant;
 use proto::config::SchedulerConfig;
 use storage::Key;
 use storage::runtime::{self, Cause, Completion, GroupId, Groups, Medium};
-use uniserve::schedule::{Block, BlockId};
-use uniserve::time::Instant as Moment;
+use evoserve::schedule::{Block, BlockId};
+use evoserve::time::Instant as Moment;
 
 use super::super::{Request, WorkerGroup, monotonic_nanos};
 use super::{DEVICE, HOST, Kv, REMOTE};
@@ -1613,7 +1613,7 @@ mod tests {
         fn victims_with(
             &mut self,
             pending: u32,
-            mut order: impl FnMut(&mut [uniserve::schedule::Block]) -> Vec<u64>,
+            mut order: impl FnMut(&mut [evoserve::schedule::Block]) -> Vec<u64>,
         ) -> (Vec<runtime::Request>, bool) {
             let taking = vec![0; self.kv.region_count()];
             let (config, groups) = (&self.config, &self.groups);

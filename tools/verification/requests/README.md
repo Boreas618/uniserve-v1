@@ -6,7 +6,7 @@ The formal model of `specs/core.md` §2.2 and §6.2 (`Requests`, in the state-ho
 
 | Folder | What it holds |
 | --- | --- |
-| `model/` | `Requests.tla`: daemon-held durable request records (`rstate`, `prompt`, `seed`, `stopOf`, `recTokens`, `recPos`, `durablePos`, `tokenOrigin`) beside volatile engine state (`engineAlive`, `engineGen`, `mounted`, `ctxCommitted`, `step`). Eleven hazards switched on by name in `Hazards`: `PartialRankCommit`, `UnlaunchedToken`, `WrongRequestToken`, `OverwriteToken`, `RecordBeforeContext`, `DropSeedOnLoss`, `DropBlocksOnLoss`, `KeepStepOnLoss`, `TruncateTokensOnLoss`, `IgnoreStop` (a token that meets a stop fact ends nothing), `ForgetRunning` (a running record is forgotten). `RequestsTrace.tla`: trace-alignment harness checking JSONL runs of `uniserve-core::Requests` as behaviours of `Requests` |
+| `model/` | `Requests.tla`: daemon-held durable request records (`rstate`, `prompt`, `seed`, `stopOf`, `recTokens`, `recPos`, `durablePos`, `tokenOrigin`) beside volatile engine state (`engineAlive`, `engineGen`, `mounted`, `ctxCommitted`, `step`). Eleven hazards switched on by name in `Hazards`: `PartialRankCommit`, `UnlaunchedToken`, `WrongRequestToken`, `OverwriteToken`, `RecordBeforeContext`, `DropSeedOnLoss`, `DropBlocksOnLoss`, `KeepStepOnLoss`, `TruncateTokensOnLoss`, `IgnoreStop` (a token that meets a stop fact ends nothing), `ForgetRunning` (a running record is forgotten). `RequestsTrace.tla`: trace-alignment harness checking JSONL runs of `evoserve-core::Requests` as behaviours of `Requests` |
 | `properties/` | `RequestsSafety.tla`: Q1 (`Q1_TokenFromCompletedStep`), Q2 (`Q2_TokensAppendOnly`), Q3 (`Q3_PositionCommitted`), Q4 (`Q4_ResumableAfterLoss`) and Q5 (`Q5_RunningMeetsNoStop`, `Q5_EndsOnce`); `RequestsLiveness.tla`: `RequestsFinish` and `EngineRecovers` under `FairSpec`; `RequestsWitness.tla`: 17 reachability witnesses; `properties.toml` |
 | `proof/` | `RequestsInductive.tla` (`IndInv`, `Design`, `Sizes`), `RequestsProof.tla` (initiation, sequence lemmas, safety implication), `RequestsStep.tla` (inductive step for every action, `Spec => []Safety`, `Spec => Q2_TokensAppendOnly`, `Spec => Q5_EndsOnce`) |
 | `configs/` | `MC_Decode`, `MC_Loss`, and `MC_MultiReq` (`.tla` and `.cfg`), each checking `IndInv`, Q1–Q5, and `ASSUME Sizes`, with three stop-fact choices symmetric in the tokens |
@@ -38,7 +38,7 @@ HAZARDS=IgnoreStop tools/verification/requests/scripts/tlc.sh MC_Decode
 LIVE=1 tools/verification/requests/scripts/tlc.sh MC_MultiReq    # FairSpec, no symmetry
 ```
 
-TLC uses `tla2tools.jar` under JDK 21, TLAPS uses `tlapm` with `z3-capped.sh` from `TLA_TOOLS` (resolved via `$TLA_TOOLS` or `${UNISERVE_TOOLS_DIR:-../tools}/tla`), and Verus uses `$VERUS` (or `verus` on `PATH`) (`0.2026.11.22`). Working states and logs are written under `artifacts/verification/requests/` and working state directories are removed on completion.
+TLC uses `tla2tools.jar` under JDK 21, TLAPS uses `tlapm` with `z3-capped.sh` from `TLA_TOOLS` (resolved via `$TLA_TOOLS` or `${EVOSERVE_TOOLS_DIR:-../tools}/tla`), and Verus uses `$VERUS` (or `verus` on `PATH`) (`0.2026.11.22`). Working states and logs are written under `artifacts/verification/requests/` and working state directories are removed on completion.
 
 ## What is established
 

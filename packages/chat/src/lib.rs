@@ -1,6 +1,6 @@
 //! The chat formats model packages' processors are written with.
 //!
-//! A chat model's [`Processor`](uniserve::processor::Processor) is the model's prompt format and
+//! A chat model's [`Processor`](evoserve::processor::Processor) is the model's prompt format and
 //! the formats its completions are written in. What its checkpoints share with every Hugging
 //! Face chat model is here once, for the model packages to compose:
 //!
@@ -28,8 +28,8 @@ use std::collections::BTreeSet;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use uniserve::checkpoint::Checkpoint;
-use uniserve::processor::{Completion, Input, Messages, Prompt, Refusal};
+use evoserve::checkpoint::Checkpoint;
+use evoserve::processor::{Completion, Input, Messages, Prompt, Refusal};
 
 use conversation::{Conversation, Tool};
 use output::{Event, Options, Parser};
@@ -91,7 +91,7 @@ impl Chat {
     /// # Errors
     ///
     /// A `tokenizer_config.json` that is not one.
-    pub fn open(checkpoint: &Checkpoint, formats: Formats) -> uniserve::Result<Self> {
+    pub fn open(checkpoint: &Checkpoint, formats: Formats) -> evoserve::Result<Self> {
         let template = checkpoint
             .file(TEMPLATE_FILE)
             .ok()
@@ -111,7 +111,7 @@ impl Chat {
         formats: Formats,
         template: Option<String>,
         tokenizer_config: Option<&[u8]>,
-    ) -> uniserve::Result<Self> {
+    ) -> evoserve::Result<Self> {
         // A checkpoint without the file states no special token.
         let (config, declared): (TokenizerConfig, DeclaredTokens) = match tokenizer_config {
             Some(bytes) => (serde_json::from_slice(bytes)?, serde_json::from_slice(bytes)?),
@@ -194,7 +194,7 @@ impl Chat {
     ///
     /// Tools that are not a JSON array of function tools, and text that breaks the model's
     /// tool-call format.
-    pub fn parse(&self, completion: &Completion) -> uniserve::Result<Vec<u8>> {
+    pub fn parse(&self, completion: &Completion) -> evoserve::Result<Vec<u8>> {
         parse(&self.formats, completion)
     }
 
@@ -228,12 +228,12 @@ impl Chat {
 /// # Errors
 ///
 /// As [`Chat::parse`].
-pub fn parse(formats: &Formats, completion: &Completion) -> uniserve::Result<Vec<u8>> {
+pub fn parse(formats: &Formats, completion: &Completion) -> evoserve::Result<Vec<u8>> {
     let tools = completion
         .tools()
         .map(conversation::read_tools)
         .transpose()
-        .map_err(|refusal| uniserve::Error::new(refusal.message))?
+        .map_err(|refusal| evoserve::Error::new(refusal.message))?
         .filter(|tools: &Vec<Tool>| !tools.is_empty() && formats.tool_calls.is_some());
 
     let events = if formats.reasoning.is_none() && tools.is_none() {
@@ -243,7 +243,7 @@ pub fn parse(formats: &Formats, completion: &Completion) -> uniserve::Result<Vec
             reasoning: formats.reasoning.is_some(),
             tools,
         };
-        let failed = |error: output::Error| uniserve::Error::new(error.report());
+        let failed = |error: output::Error| evoserve::Error::new(error.report());
         let mut parser = Parser::new(
             options,
             formats.reasoning,

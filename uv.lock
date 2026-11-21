@@ -9,9 +9,9 @@ resolution-markers = [
 
 [manifest]
 members = [
-    "uniserve",
-    "uniserve-kernels",
-    "uniserve-testing",
+    "evoserve",
+    "evoserve-kernels",
+    "evoserve-testing",
 ]
 overrides = [
     { name = "nvidia-cuda-cupti", marker = "sys_platform == 'linux'", specifier = "==13.4.92" },
@@ -894,7 +894,7 @@ wheels = [
 ]
 
 [[package]]
-name = "uniserve"
+name = "evoserve"
 version = "2.0.0"
 source = { editable = "." }
 
@@ -916,8 +916,8 @@ test = [
     { name = "safetensors" },
     { name = "torch" },
     { name = "transformers" },
-    { name = "uniserve-kernels" },
-    { name = "uniserve-testing" },
+    { name = "evoserve-kernels" },
+    { name = "evoserve-testing" },
 ]
 
 [package.metadata]
@@ -934,18 +934,18 @@ requires-dist = [
     { name = "safetensors", marker = "extra == 'test'" },
     { name = "torch", marker = "extra == 'test'", specifier = ">=2.13,<2.14" },
     { name = "transformers", marker = "extra == 'test'", specifier = ">=4.57.1" },
-    { name = "uniserve-kernels", marker = "extra == 'test'", editable = "backends/compile/python/kernels" },
-    { name = "uniserve-testing", marker = "extra == 'test'", editable = "tests/support" },
+    { name = "evoserve-kernels", marker = "extra == 'test'", editable = "backends/compile/python/kernels" },
+    { name = "evoserve-testing", marker = "extra == 'test'", editable = "tests/support" },
 ]
 provides-extras = ["test", "dev", "gpu"]
 
 [[package]]
-name = "uniserve-kernels"
+name = "evoserve-kernels"
 version = "2.0.0"
 source = { editable = "backends/compile/python/kernels" }
 
 [[package]]
-name = "uniserve-testing"
+name = "evoserve-testing"
 version = "2.0.0"
 source = { editable = "tests/support" }
 dependencies = [

@@ -1,5 +1,5 @@
 // The `gemm` operator's cuBLASLt kernel: a native module whose entry
-// `uniserve_launch` runs one dense product through cuBLASLt.
+// `evoserve_launch` runs one dense product through cuBLASLt.
 //
 // The module is compiled once per set of constants: the element types, the
 // weight order and whether a bias is added are macros the kernel's launch
@@ -47,12 +47,12 @@
 
 // The module's compile-time choices, which the kernel's constants define: the
 // cuBLASLt data types of the input, the weight and the output, the compute type
-// of the accumulation, whether the weight is stored `[k, n]` (`UNISERVE_KXN` 1)
+// of the accumulation, whether the weight is stored `[k, n]` (`EVOSERVE_KXN` 1)
 // or `[n, k]`, the checkpoint's own layout (0), and whether the epilogue adds a
-// bias (`UNISERVE_BIAS` 1 or 0).
-#if !defined(UNISERVE_INPUT_TYPE) || !defined(UNISERVE_WEIGHT_TYPE) ||       \
-    !defined(UNISERVE_ACCUMULATE_TYPE) || !defined(UNISERVE_OUTPUT_TYPE) || \
-    !defined(UNISERVE_KXN) || !defined(UNISERVE_BIAS)
+// bias (`EVOSERVE_BIAS` 1 or 0).
+#if !defined(EVOSERVE_INPUT_TYPE) || !defined(EVOSERVE_WEIGHT_TYPE) ||       \
+    !defined(EVOSERVE_ACCUMULATE_TYPE) || !defined(EVOSERVE_OUTPUT_TYPE) || \
+    !defined(EVOSERVE_KXN) || !defined(EVOSERVE_BIAS)
 #error "the kernel's constants define the module's compile-time choices"
 #endif
 
@@ -66,7 +66,7 @@ constexpr size_t kWorkspaceCap = 32u * 1024u * 1024u;
 
 /// Writes this entry's message into the call structure and returns the
 /// failure code the operator reports.
-int fail(UniserveGemmCall* call, const char* format, ...) {
+int fail(EvoserveGemmCall* call, const char* format, ...) {
   va_list arguments;
   va_start(arguments, format);
   std::vsnprintf(call->error, sizeof(call->error), format, arguments);
@@ -239,14 +239,14 @@ class MatmulCache {
   /// algorithm with the workspace it asks for.
   static bool build(const MatmulKey& key, cublasLtHandle_t handle, Matmul* matmul,
                     std::string* error) {
-    const bool kxn = UNISERVE_KXN;
+    const bool kxn = EVOSERVE_KXN;
     // cuBLASLt's view: A is [n, k] (kxn, transposed by the layout) or [k, n]
     // (nxk, transposed by the operation), B is [k, m] and C, D are [n, m].
     const uint64_t a_rows = kxn ? static_cast<uint64_t>(key.n) : static_cast<uint64_t>(key.k);
     const uint64_t a_columns = kxn ? static_cast<uint64_t>(key.k) : static_cast<uint64_t>(key.n);
     const cublasOperation_t operation_a = kxn ? CUBLAS_OP_N : CUBLAS_OP_T;
 
-    cublasStatus_t status = cublasLtMatmulDescCreate(&matmul->operation, UNISERVE_ACCUMULATE_TYPE,
+    cublasStatus_t status = cublasLtMatmulDescCreate(&matmul->operation, EVOSERVE_ACCUMULATE_TYPE,
                                                      CUDA_R_32F);
     if (status != CUBLAS_STATUS_SUCCESS) {
       *error = std::string("creating the matmul description: ") + cublas_status(status);
@@ -263,9 +263,9 @@ class MatmulCache {
       *error = std::string("describing the transpose: ") + cublas_status(status);
       return false;
     }
-    if (UNISERVE_BIAS) {
+    if (EVOSERVE_BIAS) {
       const cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
-      const cudaDataType_t bias_type = UNISERVE_OUTPUT_TYPE;
+      const cudaDataType_t bias_type = EVOSERVE_OUTPUT_TYPE;
       status = cublasLtMatmulDescSetAttribute(matmul->operation, CUBLASLT_MATMUL_DESC_EPILOGUE,
                                               &epilogue, sizeof(epilogue));
       if (status == CUBLAS_STATUS_SUCCESS) {
@@ -279,20 +279,20 @@ class MatmulCache {
       }
     }
 
-    status = cublasLtMatrixLayoutCreate(&matmul->a, UNISERVE_WEIGHT_TYPE, a_rows, a_columns,
+    status = cublasLtMatrixLayoutCreate(&matmul->a, EVOSERVE_WEIGHT_TYPE, a_rows, a_columns,
                                         key.weight_row_stride);
     if (status == CUBLAS_STATUS_SUCCESS) {
-      status = cublasLtMatrixLayoutCreate(&matmul->b, UNISERVE_INPUT_TYPE,
+      status = cublasLtMatrixLayoutCreate(&matmul->b, EVOSERVE_INPUT_TYPE,
                                           static_cast<uint64_t>(key.k),
                                           static_cast<uint64_t>(key.m), key.input_row_stride);
     }
     if (status == CUBLAS_STATUS_SUCCESS) {
-      status = cublasLtMatrixLayoutCreate(&matmul->c, UNISERVE_OUTPUT_TYPE,
+      status = cublasLtMatrixLayoutCreate(&matmul->c, EVOSERVE_OUTPUT_TYPE,
                                           static_cast<uint64_t>(key.n),
                                           static_cast<uint64_t>(key.m), key.out_row_stride);
     }
     if (status == CUBLAS_STATUS_SUCCESS) {
-      status = cublasLtMatrixLayoutCreate(&matmul->d, UNISERVE_OUTPUT_TYPE,
+      status = cublasLtMatrixLayoutCreate(&matmul->d, EVOSERVE_OUTPUT_TYPE,
                                           static_cast<uint64_t>(key.n),
                                           static_cast<uint64_t>(key.m), key.out_row_stride);
     }
@@ -345,7 +345,7 @@ MatmulCache& matmuls() {
 /// One dense product. Returns 0 when the product ran, 1 with this entry's
 /// message in `call->error` otherwise: a module reports through the call
 /// structure it was given.
-extern "C" int uniserve_launch(UniserveGemmCall* call, void* stream) {
+extern "C" int evoserve_launch(EvoserveGemmCall* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }
@@ -384,7 +384,7 @@ extern "C" int uniserve_launch(UniserveGemmCall* call, void* stream) {
     return fail(call, "%s", error.c_str());
   }
   cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
-  if (UNISERVE_BIAS) {
+  if (EVOSERVE_BIAS) {
     status = cublasLtMatmulDescSetAttribute(matmul->operation, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
                                             &call->bias, sizeof(call->bias));
     if (status != CUBLAS_STATUS_SUCCESS) {
@@ -418,10 +418,10 @@ extern "C" int uniserve_launch(UniserveGemmCall* call, void* stream) {
                 static_cast<long long>(call->m), static_cast<long long>(call->n),
                 static_cast<long long>(call->k), static_cast<long long>(call->m),
                 static_cast<long long>(call->k),
-                UNISERVE_KXN
+                EVOSERVE_KXN
                     ? static_cast<long long>(call->k)
                     : static_cast<long long>(call->n),
-                UNISERVE_KXN
+                EVOSERVE_KXN
                     ? static_cast<long long>(call->n)
                     : static_cast<long long>(call->k),
                 cublas_status(status));

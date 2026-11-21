@@ -24,7 +24,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PACKAGES = HERE / "packages"
 ROOT = "../../../../.."
-MODELS_DIR = Path(os.environ.get("UNISERVE_MODELS_DIR", "/workspace/models"))
+MODELS_DIR = Path(os.environ.get("EVOSERVE_MODELS_DIR", "/workspace/models"))
 
 CONFIGURATIONS = {
     "qwen-tp1": {"ranks": "cuda:0", "tp": 1, "draft": 0, "experts": False},
@@ -58,7 +58,7 @@ def dependencies(packages: list[str]) -> list[str]:
     if not packages:
         return []
     lines = [f'{p} = {{ path = "{ROOT}/packages/{p}" }}' for p in packages]
-    return lines + [f'uniserve = {{ path = "{ROOT}/sdk/uniserve" }}']
+    return lines + [f'evoserve = {{ path = "{ROOT}/sdk/evoserve" }}']
 
 
 def cargo_toml(name: str, c: dict, packages: list[str] | None = None) -> str:
@@ -75,39 +75,39 @@ def cargo_toml(name: str, c: dict, packages: list[str] | None = None) -> str:
         "[dependencies]",
         *dependencies(packages or []),
         "",
-        "[package.metadata.uniserve]",
+        "[package.metadata.evoserve]",
         f'model_dir = "{MODELS_DIR / "Qwen3.6-35B-A3B"}"',
         'served_model_name = "Qwen3.6-35B-A3B"',
         "max_model_len = 16384",
         "mem_fraction_static = 0.85",
         "",
-        "[package.metadata.uniserve.admin_config]",
+        "[package.metadata.evoserve.admin_config]",
         'host = "127.0.0.1"',
         "port = 18795",
         "",
-        "[package.metadata.uniserve.storage_config]",
+        "[package.metadata.evoserve.storage_config]",
         'buffer_pool_trace = "/var/tmp/cases-bespoke/trace"',
     ]
     if c["draft"]:
         lines += [
             "",
-            "[package.metadata.uniserve.speculative_config]",
+            "[package.metadata.evoserve.speculative_config]",
             f"num_draft_tokens = {c['draft']}",
         ]
     if c["experts"]:
         lines += [
             "",
-            "[package.metadata.uniserve.moe_config]",
+            "[package.metadata.evoserve.moe_config]",
             "expert_parallel = true",
         ]
     lines += [
         "",
-        "[[package.metadata.uniserve.worker_groups]]",
+        "[[package.metadata.evoserve.worker_groups]]",
         'id = "model"',
         f'ranks = ["{c["ranks"]}"]',
         "queue_depth = 2",
     ]
-    lines += ["", "[package.metadata.uniserve.worker_groups.blocks.model]"]
+    lines += ["", "[package.metadata.evoserve.worker_groups.blocks.model]"]
     if c["tp"] > 1:
         lines.append(f"tensor_parallel_size = {c['tp']}")
     lines += ["", "[workspace]", ""]
@@ -132,7 +132,7 @@ def dsv41() -> None:
     source = HERE.parents[2] / "tests" / "deployments" / "deepseek-v41"
     toml = (source / "Cargo.toml").read_text()
     options = with_trace_storage(
-        toml[toml.index("[package.metadata.uniserve]") :]
+        toml[toml.index("[package.metadata.evoserve]") :]
     )
     src_main = (source / "src" / "main.rs").read_text()
 
@@ -147,7 +147,7 @@ def dsv41() -> None:
         (directory / "src").mkdir(parents=True)
         deps = [
             f'deepseek-v41 = {{ path = "{ROOT}/packages/deepseek-v41" }}',
-            f'uniserve = {{ path = "{ROOT}/sdk/uniserve" }}',
+            f'evoserve = {{ path = "{ROOT}/sdk/evoserve" }}',
         ]
         if with_probes:
             deps.insert(1, f'latency = {{ path = "{ROOT}/packages/latency" }}')
@@ -203,7 +203,7 @@ def video() -> None:
     source = HERE.parents[2] / "configs" / "minimax_h3" / "ulysses4"
     toml = (source / "Cargo.toml").read_text()
     groups = toml[
-        toml.index("[[package.metadata.uniserve.worker_groups]]") : toml.index(
+        toml.index("[[package.metadata.evoserve.worker_groups]]") : toml.index(
             "# A deployment is a repository"
         )
     ]
@@ -226,9 +226,9 @@ def video() -> None:
                 "",
                 "[dependencies]",
                 f'minimax-h3 = {{ path = "{ROOT}/packages/minimax-h3" }}',
-                f'uniserve = {{ path = "{ROOT}/sdk/uniserve" }}',
+                f'evoserve = {{ path = "{ROOT}/sdk/evoserve" }}',
                 "",
-                "[package.metadata.uniserve]",
+                "[package.metadata.evoserve]",
                 f'model_dir = "{c["model"]}"',
                 f'served_model_name = "{c["served"]}"',
                 "max_running_requests = 1",
@@ -236,7 +236,7 @@ def video() -> None:
                 "mem_fraction_static = 0.9",
                 c["video"],
                 "",
-                "[package.metadata.uniserve.admin_config]",
+                "[package.metadata.evoserve.admin_config]",
                 'host = "127.0.0.1"',
                 "port = 18795",
                 "",

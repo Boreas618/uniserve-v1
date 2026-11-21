@@ -1,6 +1,6 @@
-//! Engine-hosted WebAssembly [`Controller`](uniserve::controller::Controller) runtime.
+//! Engine-hosted WebAssembly [`Controller`](evoserve::controller::Controller) runtime.
 //!
-//! Runs `uniserve-builtins` (including the built-in `trial` controller) layered under any
+//! Runs `evoserve-builtins` (including the built-in `trial` controller) layered under any
 //! deployment-supplied package through the single wasm32 [`registry::Registry`]. The daemon
 //! drives controllers over [`proto::request::wire::TuneControllers`], and the engine also
 //! invokes `ControllerHost` directly after paired forwards during preparation so both phases of
@@ -11,16 +11,16 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use registry::{Access, Budget, Handle, Handles, InterfaceBackend, Module, ObjectEntry, Objects, Registry};
-use uniserve::controller::Trial;
-use uniserve::interface::Interface;
-use uniserve::objects::{ClockObject, ControllerHostObject, LogObject, SeriesObject, StatsObject};
-use uniserve::options::Options;
-use uniserve::time::Duration;
+use evoserve::controller::Trial;
+use evoserve::interface::Interface;
+use evoserve::objects::{ClockObject, ControllerHostObject, LogObject, SeriesObject, StatsObject};
+use evoserve::options::Options;
+use evoserve::time::Duration;
 
 /// Interface name of deployment controllers.
 const INTERFACE: &str = "Controller";
 
-/// Method indices of `#[interface] pub trait Controller` (`uniserve::controller`).
+/// Method indices of `#[interface] pub trait Controller` (`evoserve::controller`).
 const PERIOD: u32 = 0;
 const TUNE: u32 = 1;
 
@@ -103,10 +103,10 @@ impl ClockObject for SharedState {
 impl LogObject for SharedState {
     fn log(&mut self, level: u32, message: &str) {
         match level {
-            0 => tracing::error!(target: "uniserve::controller", "{message}"),
-            1 => tracing::warn!(target: "uniserve::controller", "{message}"),
-            2 => tracing::info!(target: "uniserve::controller", "{message}"),
-            _ => tracing::debug!(target: "uniserve::controller", "{message}"),
+            0 => tracing::error!(target: "evoserve::controller", "{message}"),
+            1 => tracing::warn!(target: "evoserve::controller", "{message}"),
+            2 => tracing::info!(target: "evoserve::controller", "{message}"),
+            _ => tracing::debug!(target: "evoserve::controller", "{message}"),
         }
     }
 }
@@ -131,10 +131,10 @@ impl InterfaceBackend for ControllerStats {
         _handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> uniserve::Result<Vec<u8>> {
+    ) -> evoserve::Result<Vec<u8>> {
         match method {
             0 => {
-                let (name,): (String,) = uniserve::abi::decode(input)?;
+                let (name,): (String,) = evoserve::abi::decode(input)?;
                 let handle = handles.adopt(
                     <dyn SeriesObject as Interface>::NAME,
                     ObjectEntry::Payload(Box::new(name)),
@@ -143,10 +143,10 @@ impl InterfaceBackend for ControllerStats {
                 registry::ok_reply(&handle)
             }
             1 => {
-                let (_kind, _message, _value): (u32, Vec<u8>, f64) = uniserve::abi::decode(input)?;
+                let (_kind, _message, _value): (u32, Vec<u8>, f64) = evoserve::abi::decode(input)?;
                 registry::ok_reply(&())
             }
-            other => Err(uniserve::interface::unknown(self.interface(), other)),
+            other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
 }
@@ -171,7 +171,7 @@ impl InterfaceBackend for ControllerSeries {
         handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> uniserve::Result<Vec<u8>> {
+    ) -> evoserve::Result<Vec<u8>> {
         let name = handles
             .check(handle, self.interface(), Access::Read)
             .ok()
@@ -181,36 +181,36 @@ impl InterfaceBackend for ControllerSeries {
         let entry = name.as_deref().and_then(|n| snap.series.get(n));
         match method {
             0 => {
-                let (_window_ns, quantile): (u64, f64) = uniserve::abi::decode(input)?;
+                let (_window_ns, quantile): (u64, f64) = evoserve::abi::decode(input)?;
                 let value = entry.map_or(f64::NAN, |s| if quantile >= 0.9 { s.p99 } else { s.p50 });
                 registry::ok_reply(&value)
             }
             1 => {
-                let (_window_ns,): (u64,) = uniserve::abi::decode(input)?;
+                let (_window_ns,): (u64,) = evoserve::abi::decode(input)?;
                 let value = entry.map_or(f64::NAN, |s| s.rate);
                 registry::ok_reply(&value)
             }
             2 => {
-                let (_window_ns,): (u64,) = uniserve::abi::decode(input)?;
+                let (_window_ns,): (u64,) = evoserve::abi::decode(input)?;
                 let value = entry.map_or(0.0, |s| s.sum);
                 registry::ok_reply(&value)
             }
             3 => {
-                let (_window_ns,): (u64,) = uniserve::abi::decode(input)?;
+                let (_window_ns,): (u64,) = evoserve::abi::decode(input)?;
                 let value = entry.map_or(f64::NAN, |s| s.max);
                 registry::ok_reply(&value)
             }
             4 => {
-                let (_window_ns,): (u64,) = uniserve::abi::decode(input)?;
+                let (_window_ns,): (u64,) = evoserve::abi::decode(input)?;
                 let value = entry.map_or(0, |s| s.count);
                 registry::ok_reply(&value)
             }
-            other => Err(uniserve::interface::unknown(self.interface(), other)),
+            other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
 }
 
-/// Engine-hosted wasm [`Controller`](uniserve::controller::Controller) runtime.
+/// Engine-hosted wasm [`Controller`](evoserve::controller::Controller) runtime.
 pub(crate) struct ControllerHost {
     registry: Registry,
     shared: SharedState,
@@ -298,8 +298,8 @@ pub(crate) fn engine_options(
 
 #[cfg(test)]
 mod tests {
-    use uniserve::controller::{Trial, TrialPhase};
-    use uniserve::time::Instant;
+    use evoserve::controller::{Trial, TrialPhase};
+    use evoserve::time::Instant;
 
     use super::*;
 

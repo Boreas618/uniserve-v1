@@ -44,7 +44,7 @@ pub use serving::{
     SpeculativeConfig, switched_off,
 };
 /// The precision policy a deployment states (`quantization`), which a model package reads too.
-pub use uniserve::options::{PrecisionMode, Quantization, WeightFormat};
+pub use evoserve::options::{PrecisionMode, Quantization, WeightFormat};
 pub use worker_group::{
     DEFAULT_BLOCK, WorkerGroupConfig, WorkerGroupId, WorkerGroupRole, WorkerRank,
 };

@@ -6,7 +6,7 @@
 //! The engine numbers its generations; the workers hold
 //! each device's generation of kernels (`ops::Generation`): the one that serves and, during an
 //! update, the one prepared beside it or kept through the trial, with the graphs of each. The
-//! schedulers hold the schedule (`uniserve::schedule::Schedule`, through a registry of the built-in
+//! schedulers hold the schedule (`evoserve::schedule::Schedule`, through a registry of the built-in
 //! package and the deployment's module), and the one a switch replaced until the commit.
 //!
 //! - **Prepare**: [`kernels`]

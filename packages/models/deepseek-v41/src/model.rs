@@ -8,7 +8,7 @@ use layers::ops::{
     VALUES, VocabUnpad, VocabUnpadArgs,
 };
 use layers::prelude::*;
-use uniserve::compute::{self, collective};
+use evoserve::compute::{self, collective};
 
 use crate::attention::{Attention, Layout, Lent, PLANES, Rope};
 use crate::config::Config;
@@ -521,7 +521,7 @@ impl DeepseekV41 {
             })?;
 
             let (_, present) = rows.split();
-            let lent = uniserve::context::pages(present, layer, INDEX_KEYS)?;
+            let lent = evoserve::context::pages(present, layer, INDEX_KEYS)?;
             if layer == 0 {
                 tables = lent.tables;
                 slots = lent.slots;

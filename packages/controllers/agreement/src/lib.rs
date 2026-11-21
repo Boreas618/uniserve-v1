@@ -16,7 +16,7 @@
 //!
 //! Register this standalone probe package in a deployment's `main` via [`register`].
 
-use uniserve::prelude::*;
+use evoserve::prelude::*;
 
 /// The most likely tokens of the other side a differing choice must be among to be a near tie.
 const NEAR: usize = 5;
@@ -69,7 +69,7 @@ pub fn register() {
 #[cfg(test)]
 mod tests {
     use registry::{Closed, Kind, Sample, close_probe};
-    use uniserve::probe::{Function, Probe};
+    use evoserve::probe::{Function, Probe};
 
     use super::Agreement;
 

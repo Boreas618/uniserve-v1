@@ -7,22 +7,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use uniserve_core::connections::{
+use evoserve_core::connections::{
     Connections, Input as ConnInput, Output as ConnOutput, recorded,
 };
-use uniserve_core::contexts::{ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput};
-use uniserve_core::device_storage::{
+use evoserve_core::contexts::{ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput};
+use evoserve_core::device_storage::{
     DeviceStorage, GetMode, Input as DsInput, Output as DsOutput, ProcIdentity, Refusal,
     TensorAccess,
 };
-use uniserve_core::handles::{Access, Handles};
-use uniserve_core::registry::{Binding, Registry};
-use uniserve_core::requests::{Input as ReqInput, Requests, Stop};
-use uniserve_core::scheduler::{
+use evoserve_core::handles::{Access, Handles};
+use evoserve_core::registry::{Binding, Registry};
+use evoserve_core::requests::{Input as ReqInput, Requests, Stop};
+use evoserve_core::scheduler::{
     Batch, Budget, Executor, ExecutorInput, ExecutorOutput, Input as SchedInput,
     Output as SchedOutput, Pick, Scheduler, Work,
 };
-use uniserve_core::{Fault, Machine};
+use evoserve_core::{Fault, Machine};
 
 /// The question the scheduler put last; the clock at `now` puts it when none is open.
 fn question(sched: &mut Scheduler, now: u64) -> Pick {

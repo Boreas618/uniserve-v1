@@ -55,7 +55,7 @@ pub(crate) fn unsupervised(engine: u64) -> EngineProcess {
         engine,
         processes: ProcessSocket::new(
             service::Endpoint::unix(std::path::Path::new(
-                "/nonexistent/uniserve-test/processes.sock",
+                "/nonexistent/evoserve-test/processes.sock",
             )),
             "test".to_owned(),
         ),

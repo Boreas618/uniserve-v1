@@ -1,21 +1,21 @@
 //! Standalone deployable speculative-acceptance kernel package (`accept.py`).
 //!
-//! Implements [`uniserve::progress::Accept`] as a single Triton program (`accept.py`): the
+//! Implements [`evoserve::progress::Accept`] as a single Triton program (`accept.py`): the
 //! standard rule (a draft stands when the target's own sample at its parent equals it) or
 //! vLLM 0.34.0's synthetic rule (it stands when its parent's acceptance draw is below its
 //! depth's conditional rate), as `rates[0]` states. Works for both chains and trees via
 //! `parents` and `offsets`, outputting per-token `commit` flags and `committed` tokens.
 
-use uniserve::compute::{self, Arg, Constant, Grid, Source, Value};
-use uniserve::kernel::Kernel;
-use uniserve::progress::{Accept, AcceptArgs};
-use uniserve::tensor::DType;
-use uniserve::{Error, Result, register};
+use evoserve::compute::{self, Arg, Constant, Grid, Source, Value};
+use evoserve::kernel::Kernel;
+use evoserve::progress::{Accept, AcceptArgs};
+use evoserve::tensor::DType;
+use evoserve::{Error, Result, register};
 
 /// The kernel's source descriptor: the Triton function `accept` of the module `accept`, the
 /// package's kernel source `accept.py`.
 pub const SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!("accept.py", "accept.py")],
+    files: &[evoserve::kernel_file!("accept.py", "accept.py")],
     module: "accept",
     kernel: "accept",
 };
@@ -141,11 +141,11 @@ impl Kernel<Accept> for TritonAccept {
 mod tests {
     use std::collections::BTreeMap;
 
-    use uniserve::abi::{self, Argument};
-    use uniserve::base::test_objects::{self, Dispatcher};
-    use uniserve::interface::{Interface, output};
-    use uniserve::objects::{DeviceObject, ModuleObject, TensorObject};
-    use uniserve::tensor::Tensor;
+    use evoserve::abi::{self, Argument};
+    use evoserve::base::test_objects::{self, Dispatcher};
+    use evoserve::interface::{Interface, output};
+    use evoserve::objects::{DeviceObject, ModuleObject, TensorObject};
+    use evoserve::tensor::Tensor;
 
     use super::*;
 

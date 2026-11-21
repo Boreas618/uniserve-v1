@@ -24,9 +24,9 @@
 //! The layouts the weights are read in are the checkpoint read's (`checkpoint::Layout`), stated
 //! by each operator's constants and arranged once by the base at load.
 
-use uniserve::checkpoint::{Layout, Rows, Tiles};
-use uniserve::kernel::{Arg, Op, listed};
-use uniserve::tensor::Tensor;
+use evoserve::checkpoint::{Layout, Rows, Tiles};
+use evoserve::kernel::{Arg, Op, listed};
+use evoserve::tensor::Tensor;
 
 /// Elements one NVFP4 block scale covers.
 pub const NVFP4_BLOCK: usize = 16;
@@ -259,7 +259,7 @@ impl Op for Nvfp4FusedMoe {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<Nvfp4FusedMoeArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<Nvfp4FusedMoeArgs<'a>> {
         let [
             hidden,
             hidden_scale,
@@ -363,7 +363,7 @@ impl Op for DequantFusedMoe {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<DequantFusedMoeArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<DequantFusedMoeArgs<'a>> {
         let [
             hidden,
             up_gate,

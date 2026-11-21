@@ -48,29 +48,29 @@
 //! A backend that writes bytes the machine did not hand it does not compile:
 //!
 //! ```compile_fail,E0451
-//! use uniserve_core::connections::Write;
+//! use evoserve_core::connections::Write;
 //! let forged = Write { connection: 1, offset: 0, bytes: b"forged".to_vec() };
 //! ```
 //!
 //! Nor does one that reports a write it was not handed:
 //!
 //! ```compile_fail,E0451
-//! use uniserve_core::connections::{Input, Written};
+//! use evoserve_core::connections::{Input, Written};
 //! let reported = Input::Written(Written { connection: 1, offset: 0, count: 6 });
 //! ```
 //!
 //! Nor one that acts on request bytes the machine did not commit:
 //!
 //! ```compile_fail,E0451
-//! use uniserve_core::connections::Delivered;
+//! use evoserve_core::connections::Delivered;
 //! let committed = Delivered { connection: 1, offset: 0, bytes: Vec::new() };
 //! ```
 //!
 //! Nor one that writes a handed write twice:
 //!
 //! ```compile_fail,E0382
-//! use uniserve_core::Machine;
-//! use uniserve_core::connections::{Connections, Input, Output, Write};
+//! use evoserve_core::Machine;
+//! use evoserve_core::connections::{Connections, Input, Output, Write};
 //!
 //! fn send(_: Write) {}
 //!
@@ -90,8 +90,8 @@
 //!
 //! ```
 //! use std::collections::VecDeque;
-//! use uniserve_core::connections::{ConnState, Connections, Input, Output};
-//! use uniserve_core::machine::{Backend, run};
+//! use evoserve_core::connections::{ConnState, Connections, Input, Output};
+//! use evoserve_core::machine::{Backend, run};
 //!
 //! /// A backend over one client: it takes the client's connection, reads its request, answers
 //! /// the handler's call by consuming the whole request, responds, and reports each write.

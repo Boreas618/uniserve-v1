@@ -10,7 +10,7 @@ description = "The Qwen3 model (`Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`) as a 
 chat.workspace = true
 layers.workspace = true
 serde.workspace = true
-uniserve.workspace = true
+evoserve.workspace = true
 
 [lints]
 workspace = true

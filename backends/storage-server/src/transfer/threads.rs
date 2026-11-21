@@ -68,7 +68,7 @@ use ::storage::protocol::{
 use platform::{
     DeviceId, Event, EventFlags, Pitched, PitchedBatch, SourceOrder, Stream, memcpy_async,
 };
-use uniserve::kv::Transport;
+use evoserve::kv::Transport;
 
 use super::calibration::{Calibration, Cost, RemotePath, Sizing};
 use super::contexts::{Contexts, Hold};
@@ -885,7 +885,7 @@ impl CopyThreads {
         let network = Arc::clone(&self.network);
         let contexts = Arc::clone(&self.contexts);
         let spawned = std::thread::Builder::new()
-            .name("uniserve-transfer-thread".into())
+            .name("evoserve-transfer-thread".into())
             .spawn(move || {
                 let cost = match shared.cost(&thread) {
                     Ok(cost) => cost,

@@ -6,7 +6,7 @@ by the compile constants stated in `kernels.rs`. UE8M0 expert scales are packed
 once into persistent writable model tables inside `align_and_pack_sm100`.
 """
 
-from uniserve_compile import cuda
+from evoserve_compile import cuda
 
 
 def _smem_bytes(
@@ -47,9 +47,9 @@ def compile(request):
             source=source,
             standard="c++17",
             definitions={
-                "UNISERVE_KERNEL_ALIGN": 1,
-                "UNISERVE_TOP": top,
-                "UNISERVE_BLOCK_M": block_m,
+                "EVOSERVE_KERNEL_ALIGN": 1,
+                "EVOSERVE_TOP": top,
+                "EVOSERVE_BLOCK_M": block_m,
             },
         )
         signature = {
@@ -71,9 +71,9 @@ def compile(request):
             source=source,
             standard="c++17",
             definitions={
-                "UNISERVE_KERNEL_ALIGN_AND_PACK": 1,
-                "UNISERVE_TOP": top,
-                "UNISERVE_BLOCK_M": block_m,
+                "EVOSERVE_KERNEL_ALIGN_AND_PACK": 1,
+                "EVOSERVE_TOP": top,
+                "EVOSERVE_BLOCK_M": block_m,
             },
         )
         signature = {
@@ -104,9 +104,9 @@ def compile(request):
             source=source,
             standard="c++17",
             definitions={
-                "UNISERVE_KERNEL_GATHER_A": 1,
-                "UNISERVE_TOP": top,
-                "UNISERVE_BLOCK_M": block_m,
+                "EVOSERVE_KERNEL_GATHER_A": 1,
+                "EVOSERVE_TOP": top,
+                "EVOSERVE_BLOCK_M": block_m,
             },
         )
         signature = {
@@ -131,11 +131,11 @@ def compile(request):
             source=source,
             standard="c++17",
             definitions={
-                "UNISERVE_KERNEL_EXPERT_UP": 1,
-                "UNISERVE_TOP": top,
-                "UNISERVE_BLOCK_M": block_m,
-                "UNISERVE_STAGES": stages,
-                "UNISERVE_MIN_CTAS": min_ctas,
+                "EVOSERVE_KERNEL_EXPERT_UP": 1,
+                "EVOSERVE_TOP": top,
+                "EVOSERVE_BLOCK_M": block_m,
+                "EVOSERVE_STAGES": stages,
+                "EVOSERVE_MIN_CTAS": min_ctas,
             },
         )
         signature = {
@@ -170,11 +170,11 @@ def compile(request):
             source=source,
             standard="c++17",
             definitions={
-                "UNISERVE_KERNEL_EXPERT_UP_DIRECT": 1,
-                "UNISERVE_TOP": top,
-                "UNISERVE_BLOCK_M": block_m,
-                "UNISERVE_STAGES": stages,
-                "UNISERVE_MIN_CTAS": min_ctas,
+                "EVOSERVE_KERNEL_EXPERT_UP_DIRECT": 1,
+                "EVOSERVE_TOP": top,
+                "EVOSERVE_BLOCK_M": block_m,
+                "EVOSERVE_STAGES": stages,
+                "EVOSERVE_MIN_CTAS": min_ctas,
             },
         )
         signature = {
@@ -210,12 +210,12 @@ def compile(request):
             source=source,
             standard="c++17",
             definitions={
-                "UNISERVE_KERNEL_EXPERT_UP_DIRECT_SK": 1,
-                "UNISERVE_TOP": top,
-                "UNISERVE_BLOCK_M": block_m,
-                "UNISERVE_STAGES": stages,
-                "UNISERVE_MIN_CTAS": min_ctas,
-                "UNISERVE_SPLIT_K": split_k,
+                "EVOSERVE_KERNEL_EXPERT_UP_DIRECT_SK": 1,
+                "EVOSERVE_TOP": top,
+                "EVOSERVE_BLOCK_M": block_m,
+                "EVOSERVE_STAGES": stages,
+                "EVOSERVE_MIN_CTAS": min_ctas,
+                "EVOSERVE_SPLIT_K": split_k,
             },
         )
         signature = {
@@ -246,10 +246,10 @@ def compile(request):
             source=source,
             standard="c++17",
             definitions={
-                "UNISERVE_KERNEL_EXPERT_UP_SK_REDUCE": 1,
-                "UNISERVE_TOP": top,
-                "UNISERVE_BLOCK_M": block_m,
-                "UNISERVE_SPLIT_K": split_k,
+                "EVOSERVE_KERNEL_EXPERT_UP_SK_REDUCE": 1,
+                "EVOSERVE_TOP": top,
+                "EVOSERVE_BLOCK_M": block_m,
+                "EVOSERVE_SPLIT_K": split_k,
             },
         )
         signature = {
@@ -274,10 +274,10 @@ def compile(request):
             source=source,
             standard="c++17",
             definitions={
-                "UNISERVE_KERNEL_EXPERT_DN": 1,
-                "UNISERVE_BLOCK_M": block_m,
-                "UNISERVE_STAGES": stages,
-                "UNISERVE_MIN_CTAS": min_ctas,
+                "EVOSERVE_KERNEL_EXPERT_DN": 1,
+                "EVOSERVE_BLOCK_M": block_m,
+                "EVOSERVE_STAGES": stages,
+                "EVOSERVE_MIN_CTAS": min_ctas,
             },
         )
         signature = {
@@ -307,9 +307,9 @@ def compile(request):
             source=source,
             standard="c++17",
             definitions={
-                "UNISERVE_KERNEL_SHARED_UP": 1,
-                "UNISERVE_BM": bm,
-                "UNISERVE_STAGES": stages,
+                "EVOSERVE_KERNEL_SHARED_UP": 1,
+                "EVOSERVE_BM": bm,
+                "EVOSERVE_STAGES": stages,
             },
         )
         signature = {
@@ -338,9 +338,9 @@ def compile(request):
             source=source,
             standard="c++17",
             definitions={
-                "UNISERVE_KERNEL_SHARED_UP_SK": 1,
-                "UNISERVE_BM": bm,
-                "UNISERVE_STAGES": stages,
+                "EVOSERVE_KERNEL_SHARED_UP_SK": 1,
+                "EVOSERVE_BM": bm,
+                "EVOSERVE_STAGES": stages,
             },
         )
         signature = {
@@ -366,7 +366,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++17",
-            definitions={"UNISERVE_KERNEL_SHARED_SWIGLU_REDUCE": 1},
+            definitions={"EVOSERVE_KERNEL_SHARED_SWIGLU_REDUCE": 1},
         )
         signature = {
             "part_ptr": "*fp32",
@@ -388,10 +388,10 @@ def compile(request):
             source=source,
             standard="c++17",
             definitions={
-                "UNISERVE_KERNEL_SHARED_DOWN_COMBINE": 1,
-                "UNISERVE_BM": bm,
-                "UNISERVE_STAGES": stages,
-                "UNISERVE_TOP": top,
+                "EVOSERVE_KERNEL_SHARED_DOWN_COMBINE": 1,
+                "EVOSERVE_BM": bm,
+                "EVOSERVE_STAGES": stages,
+                "EVOSERVE_TOP": top,
             },
         )
         signature = {

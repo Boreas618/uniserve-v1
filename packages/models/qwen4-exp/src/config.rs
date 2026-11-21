@@ -4,8 +4,8 @@ use layers::quantization::Quantization;
 use layers::nn::{GatedDeltaConfig, NgramConfig, PleConfig, Rotary};
 use layers::ops::{INDEX_KEYS, KEYS, RING_KEYS, RING_POSITIONS, VALUES, WINDOW, axes};
 use serde::Deserialize;
-use uniserve::context::Context;
-use uniserve::prelude::{DType, Error, Result};
+use evoserve::context::Context;
+use evoserve::prelude::{DType, Error, Result};
 
 /// A Qwen3.8 Flash Next checkpoint's configuration (`Qwen4ExpConfig`), whose language model's
 /// fields are under `text_config`.

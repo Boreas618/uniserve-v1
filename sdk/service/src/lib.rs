@@ -1,4 +1,4 @@
-//! What every UniServe process shares: its runtime files, the endpoints it binds and the
+//! What every EvoServe process shares: its runtime files, the endpoints it binds and the
 //! readiness record that reports them, a deployment's servers on a node, the one connection every
 //! process interface runs on, logging and the stop signals.
 //!

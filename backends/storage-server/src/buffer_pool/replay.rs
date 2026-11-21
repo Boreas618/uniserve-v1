@@ -21,7 +21,7 @@ use super::trace::{
     IMAGE, Input, LOST, OPEN, PUBLISH, RELEASE_BORROWS, RELEASE_HOLDS, REQUEST, ROLL_BACK, START,
     TICK, Task, WITHDRAW,
 };
-pub(crate) use uniserve_core::buffer_pool::model::{SessionNames, joined, stated_request};
+pub(crate) use evoserve_core::buffer_pool::model::{SessionNames, joined, stated_request};
 use super::{BufferPool, ClientId, QueueId};
 
 /// Acts on an input as the buffer pool's thread does: the replay's pool and

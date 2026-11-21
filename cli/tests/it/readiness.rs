@@ -27,7 +27,7 @@ fn pipe() -> (OwnedFd, OwnedFd) {
 }
 
 /// A package in `directory` named `model` whose options are `text` (TOML, as a package states
-/// them under `[package.metadata.uniserve]`); returns its directory.
+/// them under `[package.metadata.evoserve]`); returns its directory.
 fn package(directory: &Path, text: &str) -> std::path::PathBuf {
     let package = directory.join("model");
     std::fs::create_dir_all(package.join("src")).unwrap();
@@ -37,28 +37,28 @@ fn package(directory: &Path, text: &str) -> std::path::PathBuf {
 }
 
 /// The `Cargo.toml` of a package named `model` whose options are `text`: its tables become
-/// tables of `[package.metadata.uniserve]`.
+/// tables of `[package.metadata.evoserve]`.
 pub(crate) fn manifest(text: &str) -> String {
     let options: String = text
         .lines()
         .map(|line| match line.strip_prefix('[') {
-            Some(table) => format!("[package.metadata.uniserve.{table}\n"),
+            Some(table) => format!("[package.metadata.evoserve.{table}\n"),
             None => format!("{line}\n"),
         })
         .collect();
     format!(
         "[package]\nname = \"model\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n\
-         [package.metadata.uniserve]\n{options}\n[workspace]\n"
+         [package.metadata.evoserve]\n{options}\n[workspace]\n"
     )
 }
 
-/// `uniserve ARGUMENTS --ready-fd 3`, the readiness pipe's write end at descriptor 3, under the
+/// `evoserve ARGUMENTS --ready-fd 3`, the readiness pipe's write end at descriptor 3, under the
 /// runtime and state directory `runtime`, with no device visible and its output to `stdout`;
 /// returns the child and the pipe's read end.
 fn spawn_ready(runtime: &Path, arguments: &[&str], stdout: Stdio) -> (Child, ReadyReader) {
     let (reader, writer) = pipe();
     let write_end = writer.as_raw_fd();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_uniserve"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_evoserve"));
     command
         .args(arguments)
         .args(["--ready-fd", &READY_FD.to_string()])
@@ -107,7 +107,7 @@ fn a_daemon_reports_the_listeners_it_bound_on_port_0() {
     let instance = listening.instance.clone().expect("an instance directory");
     assert_eq!(
         instance.parent(),
-        Some(runtime.path().join("uniserve").as_path())
+        Some(runtime.path().join("evoserve").as_path())
     );
     assert_ne!(bound_port(listening.endpoints.client.as_ref()), 0);
     let admin = listening.endpoints.admin.clone().expect("an admin socket");
@@ -137,7 +137,7 @@ fn a_daemon_reports_the_listeners_it_bound_on_port_0() {
 fn a_package_without_a_model_is_refused() {
     let directory = tempfile::tempdir().unwrap();
     let package = package(directory.path(), "[admin_config]\nport = 0\n");
-    let refused = Command::new(env!("CARGO_BIN_EXE_uniserve"))
+    let refused = Command::new(env!("CARGO_BIN_EXE_evoserve"))
         .arg("serve")
         .arg(&package)
         .env("XDG_STATE_HOME", directory.path())

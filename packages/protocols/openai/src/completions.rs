@@ -28,10 +28,10 @@ use std::collections::BTreeMap;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
-use uniserve::handler::{
+use evoserve::handler::{
     Echo, Failure, Handler, Logprob, Output, Response, Stop, Usage, generation_config, http, models,
 };
-use uniserve::request::Request;
+use evoserve::request::Request;
 
 use crate::error::{document, failure, refusal};
 use crate::response::{
@@ -595,7 +595,7 @@ impl Completions {
 }
 
 impl Handler for Completions {
-    fn accept(&self, bytes: &[u8]) -> uniserve::Result<Option<(usize, Request)>> {
+    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
         let Some((consumed, http)) = http::parse_request(bytes)? else {
             return Ok(None);
         };
@@ -607,7 +607,7 @@ impl Handler for Completions {
     }
 
     fn respond(&self, request: &Request, outputs: &[Output]) -> Response {
-        if let Some(uniserve::request::Action::Reply(bytes)) = request.action() {
+        if let Some(evoserve::request::Action::Reply(bytes)) = request.action() {
             return Response::finished(bytes.clone());
         }
         let fields = Fields::read(request);

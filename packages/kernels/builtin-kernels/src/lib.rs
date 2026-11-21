@@ -1,5 +1,5 @@
 //! Built-in numerical kernels, safetensors weight loader (`load/safetensors`), and host storage
-//! tier (`Tier: host`) compiled into `uniserve-builtins`.
+//! tier (`Tier: host`) compiled into `evoserve-builtins`.
 
 mod attention;
 mod core;
@@ -232,7 +232,7 @@ mod tests {
     /// Scans every `.rs` file in `packages/builtin-kernels/src/` to verify:
     /// 1. Every `Source::Triton` references an existing `.py` file containing `def <kernel>(`.
     /// 2. Every `Source::Cuda` and `Source::CuteDsl` references existing files and its `build.py`
-    ///    either compiles a cubin (`cuda.cubin(`) or writes valid `metadata.json` (`uniserve_launch`)
+    ///    either compiles a cubin (`cuda.cubin(`) or writes valid `metadata.json` (`evoserve_launch`)
     ///    whose struct size matches the generated C ABI header.
     /// 3. No `*_SOURCE` constant is dead/unused.
     #[test]
@@ -415,8 +415,8 @@ mod tests {
                             } else {
                                 assert!(
                                     build_py.contains("metadata.json")
-                                        && build_py.contains("\"name\": \"uniserve_launch\""),
-                                    "native build {} must write metadata.json with entry `uniserve_launch`",
+                                        && build_py.contains("\"name\": \"evoserve_launch\""),
+                                    "native build {} must write metadata.json with entry `evoserve_launch`",
                                     build_py_path.display()
                                 );
                                 let (fields, size, error_len) =
@@ -434,7 +434,7 @@ mod tests {
                                 assert_eq!(
                                     error_len,
                                     Some(512),
-                                    "native metadata in {} must reserve UNISERVE_MESSAGE (512) error bytes",
+                                    "native metadata in {} must reserve EVOSERVE_MESSAGE (512) error bytes",
                                     build_py_path.display()
                                 );
                             }
@@ -616,13 +616,13 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         use layers::ops::AddRmsNormArgs;
-        use uniserve::abi::{self, Argument};
-        use uniserve::base::test_objects::{self, Dispatcher};
-        use uniserve::interface::{Interface, output};
-        use uniserve::kernel::Kernel;
-        use uniserve::objects::{DeviceObject, ModuleObject, TensorObject};
-        use uniserve::tensor::{DType, Tensor};
-        use uniserve::{Error, Result};
+        use evoserve::abi::{self, Argument};
+        use evoserve::base::test_objects::{self, Dispatcher};
+        use evoserve::interface::{Interface, output};
+        use evoserve::kernel::Kernel;
+        use evoserve::objects::{DeviceObject, ModuleObject, TensorObject};
+        use evoserve::tensor::{DType, Tensor};
+        use evoserve::{Error, Result};
 
         #[derive(Default)]
         struct Log {

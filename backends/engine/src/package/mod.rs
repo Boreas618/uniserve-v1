@@ -1,6 +1,6 @@
 //! A model package served on a rank: the `Model` registered for the checkpoint's architecture,
 //! opened in a unified wasm [`registry::Registry`] layering the deployment's module over
-//! `uniserve-builtins`, as the causal runner's model (the architecture documentation, §4.2;
+//! `evoserve-builtins`, as the causal runner's model (the architecture documentation, §4.2;
 //! the architecture documentation).
 //!
 //! A registered model is opened twice:
@@ -22,7 +22,7 @@
 //! client's container into a frame and the model's function `encode` resizes, normalizes and
 //! patches it on the device and computes the rows ([`PackageModel::encode_content`]). A prefill
 //! lends the context as the rows its image tokens take and their marks, with each token's rotary
-//! coordinates as its positions (`uniserve::context`).
+//! coordinates as its positions (`evoserve::context`).
 
 mod compute;
 pub(crate) mod dispatch;
@@ -41,10 +41,10 @@ use nn::{ExpertExchange, TokenBatch, WeightLoader};
 use registry::{Access, Argument, Budget, Handle, Handles, Module, ObjectEntry, Objects, Registry};
 use service::lock;
 use tensor::{DType, Tensor};
-use uniserve::context::Context;
-use uniserve::mesh::{DeviceMesh, Split};
-use uniserve::model::Outputs;
-use uniserve::request::Request;
+use evoserve::context::Context;
+use evoserve::mesh::{DeviceMesh, Split};
+use evoserve::model::Outputs;
+use evoserve::request::Request;
 
 use crate::memory::context::{self, AttentionPlanes, ContextLayout, IndexKeys, StateField};
 use crate::memory::pool::Blocks;
@@ -54,7 +54,7 @@ use host::{Files, Overwritten, Paged, Replaced, ShapeHost, TensorHost};
 /// The interface a model is registered under.
 const MODEL: &str = "Model";
 
-/// The methods of the interface `Model` in their declaration order (`uniserve::register`).
+/// The methods of the interface `Model` in their declaration order (`evoserve::register`).
 const OPEN: u32 = 0;
 
 /// The checkpoint a model opens from: the ambient `Checkpoint` of the rank's store (handle 0),
@@ -75,7 +75,7 @@ const ENCODE: &str = "encode";
 /// A rank that holds every part of every tensor.
 const WHOLE: DeviceMesh = DeviceMesh::WHOLE;
 
-/// The live state inside [`Loaded`]: one unified [`Registry`] (`uniserve-builtins` + optional
+/// The live state inside [`Loaded`]: one unified [`Registry`] (`evoserve-builtins` + optional
 /// deployment module), its shared [`TensorHost`], and the opened model handle.
 struct LoadedState {
     registry: Registry,
@@ -145,7 +145,7 @@ impl Replaced for Loaded {
 
 /// A model as the scheduler's thread asks it what each request computes next (`Model::next`,
 /// the architecture documentation step 2): the model registered for the checkpoint's architecture in
-/// `uniserve-builtins` or the deployment's module, opened over the checkpoint's extents alone, so
+/// `evoserve-builtins` or the deployment's module, opened over the checkpoint's extents alone, so
 /// the thread holds no weight.
 pub(crate) struct Next {
     registry: Registry,
@@ -212,8 +212,8 @@ impl Next {
             .call::<_, u64>(MODEL, &architecture, OPEN, &(CHECKPOINT, WHOLE))
             .map_err(refused)?;
         registry.downgrade_owned(Objects::TENSOR_INTERFACE);
-        let view = Request::new(uniserve::request::RequestId(0), None);
-        let next_input = uniserve::abi::encode(&(model, view)).map_err(refused)?;
+        let view = Request::new(evoserve::request::RequestId(0), None);
+        let next_input = evoserve::abi::encode(&(model, view)).map_err(refused)?;
         Ok(Some(Self {
             registry,
             host,
@@ -227,7 +227,7 @@ impl Next {
     pub(crate) fn next(
         &mut self,
         waiting: Waiting,
-    ) -> nn::Result<Option<uniserve::model::Forward>> {
+    ) -> nn::Result<Option<evoserve::model::Forward>> {
         lock(&self.host).begin_next(
             waiting.prompt,
             waiting.generated,
@@ -239,7 +239,7 @@ impl Next {
             .invoke(MODEL, &self.architecture, NEXT, &self.next_input);
         lock(&self.host).end_next(self.registry.objects_mut().handles_mut());
         let output = raw.map_err(refused)?;
-        uniserve::abi::decode(&output).map_err(refused)
+        evoserve::abi::decode(&output).map_err(refused)
     }
 }
 
@@ -584,10 +584,10 @@ pub(crate) fn mesh(text_split: &TextSplit, union: bool) -> DeviceMesh {
 }
 
 /// The interface's statement of how a sequence split's members reach their heads.
-pub(crate) fn projection(projection: nn::family::Projection) -> uniserve::mesh::Projection {
+pub(crate) fn projection(projection: nn::family::Projection) -> evoserve::mesh::Projection {
     match projection {
-        nn::family::Projection::Gather => uniserve::mesh::Projection::Gather,
-        nn::family::Projection::Exchange => uniserve::mesh::Projection::Exchange,
+        nn::family::Projection::Gather => evoserve::mesh::Projection::Gather,
+        nn::family::Projection::Exchange => evoserve::mesh::Projection::Exchange,
     }
 }
 
@@ -621,7 +621,7 @@ fn forward_one_token(
         Ok(outputs) => {
             // The hidden state is read before `compute_logits` takes it: the model's call
             // releases the handle it is lent.
-            let hidden = outputs.last_hidden().map(uniserve::tensor::Tensor::handle);
+            let hidden = outputs.last_hidden().map(evoserve::tensor::Tensor::handle);
             lock(host).record_outputs(registry.objects().handles(), hidden, None);
             let logits = hidden.and_then(|hidden_h| {
                 registry
@@ -643,7 +643,7 @@ fn forward_one_token(
 /// What the base lays out for the contexts a model declares, in the order it declares them,
 /// from each declaration and from which of the model's functions borrowed an appended context's
 /// fields in a forward of one token and a draft of one token: `paged` names each appended
-/// context a kernel borrowed fields of (`uniserve::context::pages`) with the functions that did,
+/// context a kernel borrowed fields of (`evoserve::context::pages`) with the functions that did,
 /// and `rows` the hidden rows the forward copied into a context, each by the context's name.
 ///
 /// - An appended context whose fields the forward's kernels borrow is kept in the pool's pages,
@@ -907,7 +907,7 @@ impl PackageModel {
     }
 
     /// `attempt` in the serving registry; when a deployment model traps, unregisters it so a
-    /// covered `uniserve-builtins` model takes over (or reloads a fresh deployment registry over
+    /// covered `evoserve-builtins` model takes over (or reloads a fresh deployment registry over
     /// the cached device tensors when nothing was covered beneath), and retries when no kernel
     /// had launched yet.
     fn guarded<T>(
@@ -1233,7 +1233,7 @@ impl PackageModel {
         let outputs = computed.map_err(refused).and_then(|outputs| {
             let mut host = lock(&loaded.host);
             let handles = loaded.registry.objects_mut().handles_mut();
-            let returned = outputs.last_hidden().map(uniserve::tensor::Tensor::handle);
+            let returned = outputs.last_hidden().map(evoserve::tensor::Tensor::handle);
             if let Some(copied) = host.kept_rows()
                 && Some(copied) != returned
             {
@@ -1244,7 +1244,7 @@ impl PackageModel {
 
             let take = |host: &mut TensorHost,
                         handles: &mut Handles<ObjectEntry>,
-                        tensor: Option<&uniserve::tensor::Tensor>,
+                        tensor: Option<&evoserve::tensor::Tensor>,
                         what| {
                 tensor
                     .ok_or_else(|| refused(format!("its {function} stated no {what}")))
@@ -1390,7 +1390,7 @@ impl PackageModel {
 mod tests {
     use super::*;
 
-    use uniserve::tensor::DType as Element;
+    use evoserve::tensor::DType as Element;
 
     /// The keys and values of `layers` attention layers of `kv_heads` heads of 128 BF16 elements,
     /// as a model declares their appended context.
@@ -1424,8 +1424,8 @@ mod tests {
         Context::overwrite(
             layers,
             &[
-                ("conv", uniserve::tensor::DType::Bf16, &[3, 64]),
-                ("recurrent", uniserve::tensor::DType::F32, &[4, 16, 16]),
+                ("conv", evoserve::tensor::DType::Bf16, &[3, 64]),
+                ("recurrent", evoserve::tensor::DType::F32, &[4, 16, 16]),
             ],
         )
     }

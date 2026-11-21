@@ -7,11 +7,11 @@ publish = false
 description = "A controller: the parallel layout (tensor and data parallel sizes) chosen by the running requests and the throughput each layout measured at them."
 
 [dependencies]
-uniserve.workspace = true
+evoserve.workspace = true
 
 [dev-dependencies]
 # The base the unit tests serve the controller's reads of time series from.
-uniserve-testing.workspace = true
+evoserve-testing.workspace = true
 
 [lints]
 workspace = true

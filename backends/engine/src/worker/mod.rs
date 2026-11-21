@@ -544,20 +544,20 @@ impl Job {
     /// ([`profiling::ranges`]): one per kind of job.
     fn range(&self) -> &'static CStr {
         match self {
-            Self::Execute { .. } => c"uniserve.worker.execute",
-            Self::Resume { .. } => c"uniserve.worker.resume",
-            Self::Pass { .. } => c"uniserve.worker.pass",
-            Self::Shadow { .. } => c"uniserve.worker.shadow",
-            Self::Map { .. } => c"uniserve.worker.map",
-            Self::Stamp(_) => c"uniserve.worker.stamp",
-            Self::Capture => c"uniserve.worker.capture",
-            Self::Prepare(..) => c"uniserve.worker.prepare",
-            Self::Captured { .. } => c"uniserve.worker.captured",
-            Self::SwitchBuckets(..) => c"uniserve.worker.switch_buckets",
-            Self::Switch(_) => c"uniserve.worker.switch",
-            Self::Commit(_) => c"uniserve.worker.commit",
-            Self::Rollback(_) => c"uniserve.worker.rollback",
-            Self::Control { .. } => c"uniserve.worker.control",
+            Self::Execute { .. } => c"evoserve.worker.execute",
+            Self::Resume { .. } => c"evoserve.worker.resume",
+            Self::Pass { .. } => c"evoserve.worker.pass",
+            Self::Shadow { .. } => c"evoserve.worker.shadow",
+            Self::Map { .. } => c"evoserve.worker.map",
+            Self::Stamp(_) => c"evoserve.worker.stamp",
+            Self::Capture => c"evoserve.worker.capture",
+            Self::Prepare(..) => c"evoserve.worker.prepare",
+            Self::Captured { .. } => c"evoserve.worker.captured",
+            Self::SwitchBuckets(..) => c"evoserve.worker.switch_buckets",
+            Self::Switch(_) => c"evoserve.worker.switch",
+            Self::Commit(_) => c"evoserve.worker.commit",
+            Self::Rollback(_) => c"evoserve.worker.rollback",
+            Self::Control { .. } => c"evoserve.worker.control",
         }
     }
 }

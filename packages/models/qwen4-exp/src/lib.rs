@@ -31,7 +31,7 @@ pub use config::{Config, LayerType, TextConfig};
 pub use model::{DecoderLayer, Qwen4Exp, Qwen4ExpState};
 pub use processor::Qwen4ExpProcessor;
 
-use uniserve::register;
+use evoserve::register;
 
 /// The architecture the checkpoint's `config.json` names.
 pub const ARCHITECTURE: &str = "Qwen4ExpForConditionalGeneration";

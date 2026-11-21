@@ -1,5 +1,5 @@
 //! Read-only SQL query engine over the daemon's two observation tables (`stats` and `events`),
-//! registered as a byte-stream [`Handler`](uniserve::handler::Handler) at `/admin/query`.
+//! registered as a byte-stream [`Handler`](evoserve::handler::Handler) at `/admin/query`.
 //!
 //! Compiles to `wasm32-unknown-unknown` with zero DataFusion or Arrow dependency.
 
@@ -9,8 +9,8 @@ pub mod parser;
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
-use uniserve::handler::{Handler, Output, http};
-use uniserve::request::{Action, Request};
+use evoserve::handler::{Handler, Output, http};
+use evoserve::request::{Action, Request};
 
 pub use engine::{
     EventRow, HistogramBucket, HistogramValue, Snapshot, StatRow, execute, execute_at,
@@ -23,7 +23,7 @@ pub struct SqlQuery;
 
 /// Registers the `/admin/query` SQL handler.
 pub fn register() {
-    uniserve::register::handler("/admin/query", SqlQuery);
+    evoserve::register::handler("/admin/query", SqlQuery);
 }
 
 fn error_response(status: u16, code: &str, message: impl Into<String>) -> http::Response {
@@ -329,7 +329,7 @@ fn load_snapshot_for(stmt: &Statement) -> Result<Snapshot, String> {
             .stats_names
             .map(|set| set.into_iter().collect())
             .unwrap_or_default();
-        let bytes = uniserve::base::observation_stats(&names)
+        let bytes = evoserve::base::observation_stats(&names)
             .map_err(|err| format!("failed to read stats snapshot: {err}"))?;
         serde_json::from_slice::<Vec<StatRow>>(&bytes)
             .map_err(|err| format!("failed to decode stats snapshot: {err}"))?
@@ -341,7 +341,7 @@ fn load_snapshot_for(stmt: &Statement) -> Result<Snapshot, String> {
             .event_kinds
             .map(|set| set.into_iter().collect())
             .unwrap_or_default();
-        let bytes = uniserve::base::observation_events(&kinds, 0, 65_536)
+        let bytes = evoserve::base::observation_events(&kinds, 0, 65_536)
             .map_err(|err| format!("failed to read events snapshot: {err}"))?;
         serde_json::from_slice::<Vec<EventRow>>(&bytes)
             .map_err(|err| format!("failed to decode events snapshot: {err}"))?
@@ -352,7 +352,7 @@ fn load_snapshot_for(stmt: &Statement) -> Result<Snapshot, String> {
 }
 
 impl Handler for SqlQuery {
-    fn accept(&self, bytes: &[u8]) -> uniserve::Result<Option<(usize, Request)>> {
+    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
         let Some((consumed, req)) = http::parse_request(bytes)? else {
             return Ok(None);
         };
@@ -372,10 +372,10 @@ impl Handler for SqlQuery {
         Ok(Some((consumed, Request::reply(response.to_http1_bytes()))))
     }
 
-    fn respond(&self, request: &Request, _outputs: &[Output]) -> uniserve::handler::Response {
+    fn respond(&self, request: &Request, _outputs: &[Output]) -> evoserve::handler::Response {
         match request.action() {
-            Some(Action::Reply(bytes)) => uniserve::handler::Response::finished(bytes.clone()),
-            _ => uniserve::handler::Response::finished(Vec::new()),
+            Some(Action::Reply(bytes)) => evoserve::handler::Response::finished(bytes.clone()),
+            _ => evoserve::handler::Response::finished(Vec::new()),
         }
     }
 }
@@ -391,7 +391,7 @@ mod tests {
             stats: vec![
                 StatRow {
                     time: 1_000_000_000,
-                    name: "uniserve_requests_total".to_owned(),
+                    name: "evoserve_requests_total".to_owned(),
                     labels: BTreeMap::from([("replica".to_owned(), "0".to_owned())]),
                     value: 3.0,
                     histogram: None,
@@ -399,7 +399,7 @@ mod tests {
                 },
                 StatRow {
                     time: 2_000_000_000,
-                    name: "uniserve_requests_total".to_owned(),
+                    name: "evoserve_requests_total".to_owned(),
                     labels: BTreeMap::from([("replica".to_owned(), "1".to_owned())]),
                     value: 5.0,
                     histogram: None,
@@ -407,7 +407,7 @@ mod tests {
                 },
                 StatRow {
                     time: 2_000_000_000,
-                    name: "uniserve_kv_cache_usage_ratio".to_owned(),
+                    name: "evoserve_kv_cache_usage_ratio".to_owned(),
                     labels: BTreeMap::from([
                         ("replica".to_owned(), "0".to_owned()),
                         ("scheduler".to_owned(), "0".to_owned()),
@@ -444,7 +444,7 @@ mod tests {
         let rows = execute(
             "SELECT labels['replica'] AS replica, SUM(value) AS total \
              FROM stats \
-             WHERE name = 'uniserve_requests_total' \
+             WHERE name = 'evoserve_requests_total' \
              GROUP BY labels['replica'] \
              ORDER BY total DESC \
              LIMIT 1",
@@ -570,7 +570,7 @@ mod tests {
                 // Earlier whole second (sec 8)
                 StatRow {
                     time: sec(8),
-                    name: "uniserve_requests_held".to_owned(),
+                    name: "evoserve_requests_held".to_owned(),
                     labels: BTreeMap::from([("replica".to_owned(), "0".to_owned())]),
                     value: 1.0,
                     histogram: None,
@@ -579,7 +579,7 @@ mod tests {
                 // Latest whole second (sec 9), two revisions out of order to test ORDER BY revision
                 StatRow {
                     time: sec(9),
-                    name: "uniserve_requests_held".to_owned(),
+                    name: "evoserve_requests_held".to_owned(),
                     labels: BTreeMap::from([("replica".to_owned(), "0".to_owned())]),
                     value: 4.0,
                     histogram: None,
@@ -587,7 +587,7 @@ mod tests {
                 },
                 StatRow {
                     time: sec(9),
-                    name: "uniserve_requests_held".to_owned(),
+                    name: "evoserve_requests_held".to_owned(),
                     labels: BTreeMap::from([("replica".to_owned(), "0".to_owned())]),
                     value: 2.0,
                     histogram: None,
@@ -596,7 +596,7 @@ mod tests {
                 // Current incomplete second (sec 10) must be excluded by `time < date_trunc('second', now())`
                 StatRow {
                     time: sec(10),
-                    name: "uniserve_requests_held".to_owned(),
+                    name: "evoserve_requests_held".to_owned(),
                     labels: BTreeMap::from([("replica".to_owned(), "0".to_owned())]),
                     value: 99.0,
                     histogram: None,
@@ -606,7 +606,7 @@ mod tests {
             events: Vec::new(),
         };
 
-        let window = "name = 'uniserve_requests_held' \
+        let window = "name = 'evoserve_requests_held' \
                       AND CAST(time AS BIGINT) > CAST(now() AS BIGINT) - 3000000000 \
                       AND time < date_trunc('second', now())";
         let stated = execute_at(
@@ -642,7 +642,7 @@ mod tests {
     fn admin_py_counter_query_returns_single_null_row_when_empty() {
         let snap = sample_snapshot();
         let matched = execute(
-            "SELECT sum(value) AS total FROM stats WHERE name = 'uniserve_requests_total' AND TRUE",
+            "SELECT sum(value) AS total FROM stats WHERE name = 'evoserve_requests_total' AND TRUE",
             &snap,
         )
         .unwrap();
@@ -650,7 +650,7 @@ mod tests {
 
         let empty = execute(
             "SELECT sum(value) AS total FROM stats \
-             WHERE name = 'uniserve_requests_total' AND labels['mode'] = 'eager'",
+             WHERE name = 'evoserve_requests_total' AND labels['mode'] = 'eager'",
             &snap,
         )
         .unwrap();
@@ -720,13 +720,13 @@ mod tests {
 
         let gauge = demand(
             "SELECT labels, value FROM stats \
-             WHERE name = 'uniserve_requests_admitted_total' \
-             AND time = (SELECT MAX(time) FROM stats WHERE name = 'uniserve_requests_admitted_total')",
+             WHERE name = 'evoserve_requests_admitted_total' \
+             AND time = (SELECT MAX(time) FROM stats WHERE name = 'evoserve_requests_admitted_total')",
         );
         assert!(gauge.stats && !gauge.events);
         assert_eq!(
             gauge.stats_names,
-            Some(BTreeSet::from(["uniserve_requests_admitted_total".to_owned()]))
+            Some(BTreeSet::from(["evoserve_requests_admitted_total".to_owned()]))
         );
 
         let ev = demand(
@@ -745,13 +745,13 @@ mod tests {
         // Subquery appearing before the outer `name` equality still pushes down cleanly.
         let subquery_first = demand(
             "SELECT value FROM stats \
-             WHERE time = (SELECT max(time) FROM stats WHERE name = 'uniserve_requests_held') \
-             AND name = 'uniserve_requests_held'",
+             WHERE time = (SELECT max(time) FROM stats WHERE name = 'evoserve_requests_held') \
+             AND name = 'evoserve_requests_held'",
         );
         assert!(subquery_first.stats && !subquery_first.events);
         assert_eq!(
             subquery_first.stats_names,
-            Some(BTreeSet::from(["uniserve_requests_held".to_owned()]))
+            Some(BTreeSet::from(["evoserve_requests_held".to_owned()]))
         );
     }
 
@@ -761,9 +761,9 @@ mod tests {
         let mut stats = Vec::with_capacity(2_000);
         for i in 0..2_000i64 {
             let name = if i % 2 == 0 {
-                "uniserve_requests_held"
+                "evoserve_requests_held"
             } else {
-                "uniserve_requests_in_flight"
+                "evoserve_requests_in_flight"
             };
             stats.push(StatRow {
                 time: base_ns + (i / 4) * 1_000_000_000,
@@ -782,10 +782,10 @@ mod tests {
         let start = std::time::Instant::now();
         let rows = execute(
             "SELECT CAST(time AS BIGINT) AS time, value, \
-                    (SELECT max(time) FROM stats WHERE name = 'uniserve_requests_held') AS latest \
+                    (SELECT max(time) FROM stats WHERE name = 'evoserve_requests_held') AS latest \
              FROM stats \
-             WHERE name = 'uniserve_requests_held' \
-               AND time = (SELECT max(time) FROM stats WHERE name = 'uniserve_requests_held') \
+             WHERE name = 'evoserve_requests_held' \
+               AND time = (SELECT max(time) FROM stats WHERE name = 'evoserve_requests_held') \
              ORDER BY value ASC",
             &snap,
         )
@@ -808,11 +808,11 @@ mod tests {
         // Nested scalar subquery (second-latest timestamp) also resolves cleanly in linear time.
         let nested = execute(
             "SELECT value FROM stats \
-             WHERE name = 'uniserve_requests_held' \
+             WHERE name = 'evoserve_requests_held' \
                AND time = (SELECT max(time) FROM stats \
-                           WHERE name = 'uniserve_requests_held' \
+                           WHERE name = 'evoserve_requests_held' \
                              AND time < (SELECT max(time) FROM stats \
-                                         WHERE name = 'uniserve_requests_held')) \
+                                         WHERE name = 'evoserve_requests_held')) \
              ORDER BY value ASC",
             &snap,
         )

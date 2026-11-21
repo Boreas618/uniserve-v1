@@ -10,9 +10,9 @@
 //! handed one, so a rejected request that reached `pick` would trap the instance. A waiting
 //! request of priority [`TWICE`] makes `reject` name it twice, an answer the interface refuses.
 
-use uniserve::register;
-use uniserve::request::{Request, RequestId};
-use uniserve::schedule::{Batch, Budget, Queue, Schedule, Shortage, Victim};
+use evoserve::register;
+use evoserve::request::{Request, RequestId};
+use evoserve::schedule::{Batch, Budget, Queue, Schedule, Shortage, Victim};
 
 /// The priority of a request whose presence makes `pick` panic.
 const TRAP: i32 = -1;

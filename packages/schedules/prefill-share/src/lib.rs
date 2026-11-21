@@ -18,9 +18,9 @@
 
 use std::cmp::Reverse;
 
-use uniserve::register;
-use uniserve::request::{Request, RequestId};
-use uniserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
+use evoserve::register;
+use evoserve::request::{Request, RequestId};
+use evoserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
 
 /// Decodes first; prefill bounded to `share` of the step's tokens.
 pub struct PrefillShare {
@@ -142,9 +142,9 @@ pub fn register(share: f64) {
 
 #[cfg(test)]
 mod tests {
-    use uniserve::schedule::BlockId;
-    use uniserve::time::Instant;
-    use uniserve_testing::{Base, Record, budget, victims, work};
+    use evoserve::schedule::BlockId;
+    use evoserve::time::Instant;
+    use evoserve_testing::{Base, Record, budget, victims, work};
 
     use super::*;
 

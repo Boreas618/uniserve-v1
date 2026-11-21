@@ -61,13 +61,13 @@ pub struct Snapshot {
 
 /// Returns the current Unix epoch timestamp in nanoseconds as exact `i64`.
 ///
-/// Inside `wasm32`, reads the base's `Clock` service (`uniserve::time::Instant::now`).
+/// Inside `wasm32`, reads the base's `Clock` service (`evoserve::time::Instant::now`).
 /// On native targets (such as unit tests outside wasm32), reads `SystemTime::now()`,
 /// matching `registry::objects::SystemClock`.
 fn now_nanos() -> i64 {
     #[cfg(target_arch = "wasm32")]
     {
-        i64::try_from(uniserve::time::Instant::now().as_nanos()).unwrap_or(i64::MAX)
+        i64::try_from(evoserve::time::Instant::now().as_nanos()).unwrap_or(i64::MAX)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

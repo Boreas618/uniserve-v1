@@ -35,7 +35,7 @@ struct Helper {
 #[derive(Debug, clap::Subcommand)]
 enum HelperRole {
     /// The `storage-server` command, under the name a server runs its children by
-    /// (`storage_server::command::program`), as `uniserve storage-server` does.
+    /// (`storage_server::command::program`), as `evoserve storage-server` does.
     #[command(name = "storage-server")]
     Server {
         #[command(subcommand)]

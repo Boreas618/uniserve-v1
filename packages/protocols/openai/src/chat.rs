@@ -18,10 +18,10 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use uniserve::handler::{
+use evoserve::handler::{
     Failure, Handler, Logprob, Output, Response, Stop, Usage, generation_config, http, models,
 };
-use uniserve::request::Request;
+use evoserve::request::Request;
 
 use crate::error::{document, failure, refusal};
 use crate::response::{
@@ -526,7 +526,7 @@ impl ChatCompletions {
 }
 
 impl Handler for ChatCompletions {
-    fn accept(&self, bytes: &[u8]) -> uniserve::Result<Option<(usize, Request)>> {
+    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
         let Some((consumed, http)) = http::parse_request(bytes)? else {
             return Ok(None);
         };
@@ -538,7 +538,7 @@ impl Handler for ChatCompletions {
     }
 
     fn respond(&self, request: &Request, outputs: &[Output]) -> Response {
-        if let Some(uniserve::request::Action::Reply(bytes)) = request.action() {
+        if let Some(evoserve::request::Action::Reply(bytes)) = request.action() {
             return Response::finished(bytes.clone());
         }
         let fields = Fields::read(request);
@@ -1112,7 +1112,7 @@ struct TopLogprob {
 
 #[cfg(test)]
 mod tests {
-    use uniserve::handler::Usage;
+    use evoserve::handler::Usage;
 
     use super::*;
 
@@ -1413,7 +1413,7 @@ mod tests {
                     1_700_000_000_000_000_000,
                 )
                 .expect("accept");
-            let Some(uniserve::request::Action::Chat(payload)) = request.action() else {
+            let Some(evoserve::request::Action::Chat(payload)) = request.action() else {
                 panic!("a chat request");
             };
             serde_json::from_slice::<Value>(payload).expect("a JSON body")

@@ -885,7 +885,7 @@ mod tests {
                 owner: OwnerId(1),
             },
             push: false,
-            transport: storage::runtime::transport_code(uniserve::kv::Transport::Nixl),
+            transport: storage::runtime::transport_code(evoserve::kv::Transport::Nixl),
             trace: 0,
         };
         let imported = bench.ask(B, 1, import(2));
@@ -912,7 +912,7 @@ mod tests {
                 owner: OwnerId(1),
             },
             push: true,
-            transport: storage::runtime::transport_code(uniserve::kv::Transport::Nixl),
+            transport: storage::runtime::transport_code(evoserve::kv::Transport::Nixl),
             trace: 0,
         };
         assert_eq!(bench.ask(B, 4, remote), Completion::Failed);

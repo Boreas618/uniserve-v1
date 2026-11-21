@@ -37,8 +37,8 @@ use crate::batch::{
     Batch, Extent, MediaRow, NewSlot, Row, Shape, StateCopy, StepMode, VisionRows,
 };
 use proto::request::{GenerationRequest, RequestId, SamplingParams};
-use uniserve::sampling::commit::{self, COMMIT_FIELDS};
-use uniserve::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
+use evoserve::sampling::commit::{self, COMMIT_FIELDS};
+use evoserve::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
 
 use super::kv::{kept_for, kept_from, restored};
 use super::{Capacity, Request, Scheduler};
@@ -498,7 +498,7 @@ impl Scheduler {
             if temp != 0.0 {
                 return false;
             }
-            // Offsets 4, 5, 6: repetition, frequency, presence penalties (`uniserve::sampling::parameters`).
+            // Offsets 4, 5, 6: repetition, frequency, presence penalties (`evoserve::sampling::parameters`).
             let rep = columns.parameters.get(base + 4).copied().unwrap_or(1.0);
             let freq = columns.parameters.get(base + 5).copied().unwrap_or(0.0);
             let pres = columns.parameters.get(base + 6).copied().unwrap_or(0.0);
@@ -812,7 +812,7 @@ fn ends_with_image(input: &GenerationRequest) -> bool {
 
 /// The sampler's parameter columns of one row, in the sampler's order: temperature, top-k,
 /// top-p, min-p, the repetition, frequency and presence penalties, and the log-probabilities it
-/// reports (`uniserve::sampling::parameters::LOGPROBS`).
+/// reports (`evoserve::sampling::parameters::LOGPROBS`).
 fn parameters(sampling: &SamplingParams) -> [f32; PARAMETERS] {
     let logprobs = match sampling.generated_logprobs_requested() {
         true => sampling.n_logprobs as f32 + 1.0,

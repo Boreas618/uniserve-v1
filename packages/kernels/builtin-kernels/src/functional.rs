@@ -20,11 +20,11 @@ use layers::ops::{
     VsaScoresArgs, VsaSelectTiles, VsaSelectTilesArgs, VsaZeroPadding, VsaZeroPaddingArgs, padding,
     precision,
 };
-use uniserve::compute::{Arg, Constant, File, Grid, Source, Value};
-use uniserve::kernel::Kernel;
-use uniserve::primitives::{self, Conv, ConvArgs, ProductPrecision};
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result, base, compute, register};
+use evoserve::compute::{Arg, Constant, File, Grid, Source, Value};
+use evoserve::kernel::Kernel;
+use evoserve::primitives::{self, Conv, ConvArgs, ProductPrecision};
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, base, compute, register};
 
 use crate::triton::{
     F32_ARG, F32_PTR, F32_PTR_UNALIGNED, I32_ARG, I32_PTR, I32_PTR_UNALIGNED, I64_ARG,
@@ -35,7 +35,7 @@ use crate::triton::{
 };
 
 const RMS_NORM_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "rms_norm.py",
         "element/norm/rms_norm.py"
     )],
@@ -44,7 +44,7 @@ const RMS_NORM_SOURCE: Source = Source::Triton {
 };
 
 const LAYER_NORM_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "layer_norm.py",
         "element/norm/layer_norm.py"
     )],
@@ -53,7 +53,7 @@ const LAYER_NORM_SOURCE: Source = Source::Triton {
 };
 
 const MODULATED_RMS_NORM_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "modulated_rms_norm.py",
         "element/modulation/modulated_rms_norm.py"
     )],
@@ -62,7 +62,7 @@ const MODULATED_RMS_NORM_SOURCE: Source = Source::Triton {
 };
 
 const SCALED_RESIDUAL_RMS_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "scaled_residual_rms_norm.py",
         "element/residual/scaled_residual_rms_norm.py"
     )],
@@ -71,7 +71,7 @@ const SCALED_RESIDUAL_RMS_SOURCE: Source = Source::Triton {
 };
 
 const SCALED_RESIDUAL_LN_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "scaled_residual_layer_norm.py",
         "element/residual/scaled_residual_layer_norm.py"
     )],
@@ -80,7 +80,7 @@ const SCALED_RESIDUAL_LN_SOURCE: Source = Source::Triton {
 };
 
 const VALUE_FIRST_SWIGLU_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "value_first_swiglu.py",
         "element/activation/value_first_swiglu.py"
     )],
@@ -88,7 +88,7 @@ const VALUE_FIRST_SWIGLU_SOURCE: Source = Source::Triton {
     kernel: "_value_first_swiglu_kernel",
 };
 
-const ROPE_APPLY_FILES: &[File] = &[uniserve::kernel_file!(
+const ROPE_APPLY_FILES: &[File] = &[evoserve::kernel_file!(
     "rope_apply.py",
     "sequence/rope/rope_apply.py"
 )];
@@ -105,7 +105,7 @@ const ROPE_APPLY_NARROWED_SOURCE: Source = Source::Triton {
     kernel: "_rope_apply_narrowed_kernel",
 };
 
-const QK_NORM_ROPE_UNWEIGHTED_FILES: &[File] = &[uniserve::kernel_file!(
+const QK_NORM_ROPE_UNWEIGHTED_FILES: &[File] = &[evoserve::kernel_file!(
     "qk_norm_rope.py",
     "sequence/rope/qk_norm_rope.py"
 )];
@@ -124,30 +124,30 @@ const QK_NORM_ROPE_UNWEIGHTED_NARROWED_SOURCE: Source = Source::Triton {
 
 const DENSE_ATTENTION_F32_SOURCE: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "attention/f32/build.py"),
-        uniserve::kernel_file!("dense.cu", "attention/f32/dense.cu"),
-        uniserve::kernel_file!("dense_attention.h", "attention/dense_attention.h"),
+        evoserve::kernel_file!("build.py", "attention/f32/build.py"),
+        evoserve::kernel_file!("dense.cu", "attention/f32/dense.cu"),
+        evoserve::kernel_file!("dense_attention.h", "attention/dense_attention.h"),
     ],
     module: "build",
 };
 
 const DENSE_ATTENTION_FA4_SOURCE: Source = Source::CuteDsl {
     files: &[
-        uniserve::kernel_file!("build.py", "attention/fa4/build.py"),
-        uniserve::kernel_file!("fa4.py", "attention/fa4/fa4.py"),
-        uniserve::kernel_file!("entry.cpp", "attention/fa4/entry.cpp"),
-        uniserve::kernel_file!("forward.toml", "attention/fa4/forward.toml"),
-        uniserve::kernel_file!("dense_attention.h", "attention/dense_attention.h"),
+        evoserve::kernel_file!("build.py", "attention/fa4/build.py"),
+        evoserve::kernel_file!("fa4.py", "attention/fa4/fa4.py"),
+        evoserve::kernel_file!("entry.cpp", "attention/fa4/entry.cpp"),
+        evoserve::kernel_file!("forward.toml", "attention/fa4/forward.toml"),
+        evoserve::kernel_file!("dense_attention.h", "attention/dense_attention.h"),
     ],
     module: "build",
 };
 
 const SPARSE_ATTENTION_SOURCE: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "attention/tcgen05/build.py"),
-        uniserve::kernel_file!("attention.cu", "attention/tcgen05/attention.cu"),
-        uniserve::kernel_file!("sparse_attention.h", "attention/tcgen05/sparse_attention.h"),
-        uniserve::kernel_file!(
+        evoserve::kernel_file!("build.py", "attention/tcgen05/build.py"),
+        evoserve::kernel_file!("attention.cu", "attention/tcgen05/attention.cu"),
+        evoserve::kernel_file!("sparse_attention.h", "attention/tcgen05/sparse_attention.h"),
+        evoserve::kernel_file!(
             "unpaired-tile.patch",
             "attention/tcgen05/unpaired-tile.patch"
         ),
@@ -157,45 +157,45 @@ const SPARSE_ATTENTION_SOURCE: Source = Source::Cuda {
 
 const CONV_SOURCE: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "conv/build.py"),
-        uniserve::kernel_file!("conv.cu", "conv/conv.cu"),
-        uniserve::kernel_file!("conv.h", "conv/conv.h"),
+        evoserve::kernel_file!("build.py", "conv/build.py"),
+        evoserve::kernel_file!("conv.cu", "conv/conv.cu"),
+        evoserve::kernel_file!("conv.h", "conv/conv.h"),
     ],
     module: "build",
 };
 
 const FRAME_PAD_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!("frame_pad.py", "frame/frame_pad.py")],
+    files: &[evoserve::kernel_file!("frame_pad.py", "frame/frame_pad.py")],
     module: "frame_pad",
     kernel: "_frame_pad_kernel",
 };
 
 const FRAME_MOMENTS_SOURCE: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "frame/moments/build.py"),
-        uniserve::kernel_file!("moments.cu", "frame/moments/moments.cu"),
-        uniserve::kernel_file!("moments.h", "frame/moments/moments.h"),
+        evoserve::kernel_file!("build.py", "frame/moments/build.py"),
+        evoserve::kernel_file!("moments.cu", "frame/moments/moments.cu"),
+        evoserve::kernel_file!("moments.h", "frame/moments/moments.h"),
     ],
     module: "build",
 };
 
 const FRAME_NORM_PAD_SOURCE: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "frame/norm_pad/build.py"),
-        uniserve::kernel_file!("norm_pad.cu", "frame/norm_pad/norm_pad.cu"),
-        uniserve::kernel_file!("norm_pad.h", "frame/norm_pad/norm_pad.h"),
+        evoserve::kernel_file!("build.py", "frame/norm_pad/build.py"),
+        evoserve::kernel_file!("norm_pad.cu", "frame/norm_pad/norm_pad.cu"),
+        evoserve::kernel_file!("norm_pad.h", "frame/norm_pad/norm_pad.h"),
     ],
     module: "build",
 };
 
 const SNAKE_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!("snake.py", "element/snake/snake.py")],
+    files: &[evoserve::kernel_file!("snake.py", "element/snake/snake.py")],
     module: "snake",
     kernel: "_snake_kernel",
 };
 
 const ACTIVATION1D_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "activation1d.py",
         "element/activation1d/activation1d.py"
     )],
@@ -204,7 +204,7 @@ const ACTIVATION1D_SOURCE: Source = Source::Triton {
 };
 
 const ADAPTIVE_POOL_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "adaptive_pool.py",
         "media/adaptive_pool/adaptive_pool.py"
     )],
@@ -213,7 +213,7 @@ const ADAPTIVE_POOL_SOURCE: Source = Source::Triton {
 };
 
 const CROSS_FADE_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "cross_fade.py",
         "media/cross_fade/cross_fade.py"
     )],
@@ -222,7 +222,7 @@ const CROSS_FADE_SOURCE: Source = Source::Triton {
 };
 
 const TILE_STITCH_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "tile_stitch.py",
         "media/tile_stitch/tile_stitch.py"
     )],
@@ -231,7 +231,7 @@ const TILE_STITCH_SOURCE: Source = Source::Triton {
 };
 
 const PHILOX_NOISE_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "philox_noise.py",
         "media/noise/philox_noise.py"
     )],
@@ -240,7 +240,7 @@ const PHILOX_NOISE_SOURCE: Source = Source::Triton {
 };
 
 const VSA_PREPARE_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "vsa_prepare_tiles.py",
         "sequence/vsa/vsa_prepare_tiles.py"
     )],
@@ -249,7 +249,7 @@ const VSA_PREPARE_SOURCE: Source = Source::Triton {
 };
 
 const VSA_SCORES_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "vsa_scores.py",
         "sequence/vsa/vsa_scores.py"
     )],
@@ -258,7 +258,7 @@ const VSA_SCORES_SOURCE: Source = Source::Triton {
 };
 
 const VSA_SELECT_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "vsa_select_tiles.py",
         "sequence/vsa/vsa_select_tiles.py"
     )],
@@ -267,7 +267,7 @@ const VSA_SELECT_SOURCE: Source = Source::Triton {
 };
 
 const VSA_ZERO_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "vsa_zero_padding.py",
         "sequence/vsa/vsa_zero_padding.py"
     )],
@@ -276,7 +276,7 @@ const VSA_ZERO_SOURCE: Source = Source::Triton {
 };
 
 const VSA_COMPRESS_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "vsa_compress_pooled.py",
         "sequence/vsa/vsa_compress_pooled.py"
     )],
@@ -285,7 +285,7 @@ const VSA_COMPRESS_SOURCE: Source = Source::Triton {
 };
 
 const VSA_ADD_GATED_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "vsa_add_gated_tiles.py",
         "sequence/vsa/vsa_add_gated_tiles.py"
     )],
@@ -294,7 +294,7 @@ const VSA_ADD_GATED_SOURCE: Source = Source::Triton {
 };
 
 const VSA_COMPOSE_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "vsa_compose_gated_rows.py",
         "sequence/vsa/vsa_compose_gated_rows.py"
     )],
@@ -310,7 +310,7 @@ const VSA_BLOCK_ROWS: usize = 16;
 fn mapped(x: &Tensor, function: primitives::Unary, (a, b): (f32, f32)) -> Result<Tensor> {
     let mut out = Tensor::temporary(&x.shape(), x.dtype());
     if !x.shape().contains(&0) {
-        uniserve::kernel::call::<primitives::ElementwiseUnary>(primitives::ElementwiseUnaryArgs {
+        evoserve::kernel::call::<primitives::ElementwiseUnary>(primitives::ElementwiseUnaryArgs {
             x,
             out: &mut out,
             function,
@@ -543,7 +543,7 @@ fn launch_dense_attention(
     )
 }
 
-/// Launches cuDNN convolution (`uniserve_conv_call`, 35 positional fields) for 1D or 3D ops.
+/// Launches cuDNN convolution (`evoserve_conv_call`, 35 positional fields) for 1D or 3D ops.
 #[allow(clippy::too_many_arguments)]
 fn launch_conv(
     input: &Tensor,
@@ -580,15 +580,15 @@ fn launch_conv(
     let channels_last = is_channels_last(&in_shape, &input.strides());
     let constants: [Constant; 3] = [
         (
-            "UNISERVE_CONV_INPUT",
+            "EVOSERVE_CONV_INPUT",
             Value::Text(cudnn_data_type(input.dtype())?),
         ),
         (
-            "UNISERVE_CONV_WEIGHT",
+            "EVOSERVE_CONV_WEIGHT",
             Value::Text(cudnn_data_type(weight.dtype())?),
         ),
         (
-            "UNISERVE_CONV_OUTPUT",
+            "EVOSERVE_CONV_OUTPUT",
             Value::Text(cudnn_data_type(out.dtype())?),
         ),
     ];
@@ -1942,7 +1942,7 @@ impl Kernel<StitchTiles> for BuiltinStitchTiles {
     }
 }
 
-/// The tensor library's convolution (`uniserve::primitives::Conv`) on its cuDNN module, into the
+/// The tensor library's convolution (`evoserve::primitives::Conv`) on its cuDNN module, into the
 /// output the caller allocated.
 struct BuiltinConv;
 impl Kernel<Conv> for BuiltinConv {

@@ -1,15 +1,15 @@
 """The build module of `frame_norm_pad`'s native kernel.
 
 ``norm_pad.cu`` is compiled into ``module.so``, whose entry
-``uniserve_launch`` runs one call. Host code is compiled without contraction,
+``evoserve_launch`` runs one call. Host code is compiled without contraction,
 so its expressions round as PyTorch's do. The module states no constant: the
 storage order, the normalization branch and every extent travel in the call.
 """
 
 import json
 
-from uniserve_compile import cuda
-from uniserve_compile.request import Request
+from evoserve_compile import cuda
+from evoserve_compile.request import Request
 
 #: The module's one translation unit.
 SOURCE = "norm_pad.cu"
@@ -24,7 +24,7 @@ def compile(request: Request) -> None:
     )
     cuda.native(request, [unit])
     metadata = {
-        "name": "uniserve_launch",
+        "name": "evoserve_launch",
         "signature": {
             "values": "*fp32",
             "values_batch": "i64",

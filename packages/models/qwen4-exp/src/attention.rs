@@ -38,7 +38,7 @@ use layers::ops::{
     KvWriteArgs, QkNormRope, QkNormRopeArgs, RING_KEYS, RING_POSITIONS, TopK, TopKArgs, activation,
 };
 use layers::prelude::*;
-use uniserve::context;
+use evoserve::context;
 
 use crate::config::TextConfig;
 use crate::step::{Columns, int};
@@ -253,7 +253,7 @@ impl Attention {
         ring: &mut Context,
         layer: usize,
     ) -> Result<Tensor> {
-        use uniserve::primitives::Binary::{
+        use evoserve::primitives::Binary::{
             Add, Div, Eq, Ge, Lt, Maximum, Minimum, Mul, Remainder, Sub,
         };
 

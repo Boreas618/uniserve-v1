@@ -158,7 +158,7 @@ pub(crate) mod encoders {
 
     /// The digest of the byte layout of the region's units: the unit encoding and the unit's bytes.
     pub(crate) fn layout() -> [u8; 32] {
-        let mut digest = ::storage::key::Digest::new(b"uniserve-encoder-page-layout");
+        let mut digest = ::storage::key::Digest::new(b"evoserve-encoder-page-layout");
         digest.text(PAGE_ENCODING);
         digest.number(PAGE_BYTES);
         digest.finish()

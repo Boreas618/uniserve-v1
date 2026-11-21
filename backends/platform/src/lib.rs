@@ -1,4 +1,4 @@
-//! The CUDA boundary of UniServe: driver, virtual memory, device memory and
+//! The CUDA boundary of EvoServe: driver, virtual memory, device memory and
 //! allocator, streams, events, graphs, kernel launch, tensor maps, NVML, NCCL
 //! and CUPTI bindings. No other crate calls CUDA.
 //!

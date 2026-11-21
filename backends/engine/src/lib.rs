@@ -11,7 +11,7 @@
 //! thread over two given connections and a [`Start`], the function that
 //! builds the started epoch ([`Engine`]): the process's loads
 //! ranks, a test's builds fakes. The process itself is the `engine` command of
-//! the `uniserve` executable ([`command`]), which a node's daemon starts from its
+//! the `evoserve` executable ([`command`]), which a node's daemon starts from its
 //! own image.
 //!
 //! ## The modules, by the thread that runs them

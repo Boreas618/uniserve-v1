@@ -1,5 +1,5 @@
 //! Released checkpoints by Hugging Face repository identifier, resolved from a local models
-//! directory (`UNISERVE_MODELS_DIR`) or through the standard Hugging Face cache.
+//! directory (`EVOSERVE_MODELS_DIR`) or through the standard Hugging Face cache.
 //!
 //! The cache is the one every Hugging Face client shares, configured by the standard
 //! environment: `HF_HUB_CACHE`, or `HF_HOME/hub`, or `~/.cache/huggingface/hub`; `HF_ENDPOINT`
@@ -35,7 +35,7 @@ impl Release {
         Self { repository }
     }
 
-    /// Resolves the release directory from `UNISERVE_MODELS_DIR` (if present locally) or from the
+    /// Resolves the release directory from `EVOSERVE_MODELS_DIR` (if present locally) or from the
     /// standard Hugging Face cache, fetching missing files when online.
     ///
     /// # Panics
@@ -121,7 +121,7 @@ impl Release {
     }
 
     fn local_directory(&self) -> Option<PathBuf> {
-        let root = std::env::var_os("UNISERVE_MODELS_DIR")?;
+        let root = std::env::var_os("EVOSERVE_MODELS_DIR")?;
         let name = self
             .repository
             .split_once('/')

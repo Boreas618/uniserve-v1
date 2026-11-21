@@ -1,7 +1,7 @@
 //! Observability of an engine's devices: NVTX ranges, CUPTI's always-on counters, and the probe
 //! points on the device (`docs/profiling.md`).
 //!
-//! - [`ranges`]: the `uniserve.worker` NVTX ranges of the worker's host phases, switched at run
+//! - [`ranges`]: the `evoserve.worker` NVTX ranges of the worker's host phases, switched at run
 //!   time.
 //! - [`counters`]: the process's CUPTI subscription, and the watch of its threads' waits for the
 //!   device and the record of its streams' device time.

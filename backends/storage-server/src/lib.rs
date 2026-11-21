@@ -18,7 +18,7 @@
 //! reaches through the queue pairs of its session.
 //!
 //! [`Storage`] runs the server on its thread of the state-holding process, and passes it across
-//! the process's `exec`. [`command`] is the `uniserve storage-server` command, the operator's
+//! the process's `exec`. [`command`] is the `evoserve storage-server` command, the operator's
 //! commands against a running server: [`list`] is its listing.
 
 pub mod buffer_pool;

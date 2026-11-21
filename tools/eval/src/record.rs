@@ -1107,7 +1107,7 @@ impl Record {
 }
 
 /// A logprob entry's token as its id when it names one: `token_id:<id>` is the
-/// placeholder vLLM and UniServe render for `return_tokens_as_token_ids`; any
+/// placeholder vLLM and EvoServe render for `return_tokens_as_token_ids`; any
 /// other token keeps its text.
 fn token_identity(token: Option<&Value>) -> Value {
     let text = match token {

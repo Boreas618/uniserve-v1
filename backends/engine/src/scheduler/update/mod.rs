@@ -104,7 +104,7 @@ impl Scheduler {
     pub(super) fn update(&mut self, batch: Batch, output: Result<BatchOutput, Error>) {
         // A timeline lines the events a batch's output produces up with the batch.
         let _range =
-            crate::profiling::ranges::range(c"uniserve.scheduler.update", Some(batch.id.0));
+            crate::profiling::ranges::range(c"evoserve.scheduler.update", Some(batch.id.0));
         // Two events a call at most in the common case: a token and the request's end.
         self.outbox = Some(Vec::with_capacity(2 * batch.requests.len()));
         self.batch_stamps = true;

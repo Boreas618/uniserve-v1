@@ -8,11 +8,11 @@
 
 use std::ops::Range;
 
-use uniserve::checkpoint::{Layout, Selection, Weights};
-use uniserve::kernel::call;
-use uniserve::mesh::Parallel;
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result};
+use evoserve::checkpoint::{Layout, Selection, Weights};
+use evoserve::kernel::call;
+use evoserve::mesh::Parallel;
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result};
 
 use crate::ops::{
     DequantGemm, DequantGemmArgs, DynamicScale, DynamicScaleArgs, FP8_RANGE, Fp8Gemm, Fp8GemmArgs,

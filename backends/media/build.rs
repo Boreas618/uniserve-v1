@@ -3,13 +3,13 @@
 //!
 //! Without the `ffmpeg` feature (the default for library consumers such as `engine` and `eval`),
 //! this build script performs no pkg-config probing, compiles no C code, and links no FFmpeg
-//! libraries; FFmpeg-requiring operations delegate to the standalone `uniserve-media` helper
+//! libraries; FFmpeg-requiring operations delegate to the standalone `evoserve-media` helper
 //! binary built with `--features ffmpeg`.
 //!
 //! With the `ffmpeg` feature enabled, the shim is compiled for FFmpeg 8.1 ([`LIBRARIES`]), found
 //! through pkg-config or built from pinned release sources with the `vendored` feature (which
 //! implies `ffmpeg`). The library directories are recorded directly in the run path of this
-//! package's targets (`uniserve-media` and FFmpeg tests), so no downstream crate needs a run-path
+//! package's targets (`evoserve-media` and FFmpeg tests), so no downstream crate needs a run-path
 //! build script.
 
 /// A build step's failure, which Cargo reports as the build script's error.
@@ -91,7 +91,7 @@ mod native {
             .file("src/ffi/shim.c")
             .includes(&installation.include_paths)
             .warnings(true)
-            .compile("uniserve_media_shim");
+            .compile("evoserve_media_shim");
 
         for path in &installation.link_paths {
             println!("cargo::rustc-link-search=native={}", path.display());
@@ -100,7 +100,7 @@ mod native {
             println!("cargo::rustc-link-lib=dylib={library}");
         }
 
-        // Embed the FFmpeg library directories into the run path of `uniserve-media` and this
+        // Embed the FFmpeg library directories into the run path of `evoserve-media` and this
         // crate's own FFmpeg tests so they run without external `LD_LIBRARY_PATH`.
         for path in &installation.link_paths {
             println!("cargo::rustc-link-arg=-Wl,-rpath,{}", path.display());

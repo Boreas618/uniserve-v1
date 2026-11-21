@@ -1,4 +1,4 @@
-//! UniServe's interfaces across builds.
+//! EvoServe's interfaces across builds.
 //!
 //! A deployment's daemons outlive its engines: an epoch change replaces the
 //! engine with one of another build while the daemons serve on. The
@@ -47,13 +47,13 @@ pub use media::{MappedMedia, MediaReceiver};
 /// (`common.proto`).
 #[allow(clippy::all, reason = "code generated from the schema")]
 pub mod common {
-    include!(concat!(env!("OUT_DIR"), "/uniserve.common.rs"));
+    include!(concat!(env!("OUT_DIR"), "/evoserve.common.rs"));
 }
 
 /// The messages of the process interface (`process.proto`).
 #[allow(clippy::all, reason = "code generated from the schema")]
 pub mod process {
-    include!(concat!(env!("OUT_DIR"), "/uniserve.process.rs"));
+    include!(concat!(env!("OUT_DIR"), "/evoserve.process.rs"));
     pub use crate::common::{GraphOptions, VersionRefusal};
 }
 
@@ -61,7 +61,7 @@ pub mod process {
 /// (`handoff.proto`).
 #[allow(clippy::all, reason = "code generated from the schema")]
 pub mod handoff {
-    include!(concat!(env!("OUT_DIR"), "/uniserve.handoff.rs"));
+    include!(concat!(env!("OUT_DIR"), "/evoserve.handoff.rs"));
     pub use crate::common::{PositionLogprobs, TokenLogprob};
 }
 
@@ -342,7 +342,7 @@ pub const ENGINE_RUNTIME_ENV: [(&str, &str); 3] = [
     ("NCCL_GRAPH_REGISTER", "0"),
 ];
 
-/// The command of the `uniserve` executable that serves an engine process: a node's daemon starts
+/// The command of the `evoserve` executable that serves an engine process: a node's daemon starts
 /// every engine as this command of its own image, followed by the engine's launch
 /// ([`LAUNCH_OPTION`]) and its lifeline ([`LIFELINE_OPTION`]).
 pub const ENGINE_COMMAND: &str = "engine";
@@ -364,7 +364,7 @@ pub const LAUNCH_OPTION: &str = "--launch";
 pub const BUILD: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "+",
-    env!("UNISERVE_SOURCE_DIGEST")
+    env!("EVOSERVE_SOURCE_DIGEST")
 );
 
 /// The build of the engine processes this crate's executable starts: the package version, then
@@ -376,11 +376,11 @@ pub const BUILD: &str = concat!(
 pub const ENGINE_BUILD: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "+",
-    env!("UNISERVE_ENGINE_DIGEST")
+    env!("EVOSERVE_ENGINE_DIGEST")
 );
 
 /// The workspace this crate is compiled in, as Cargo locates it: the root the
 /// build's digest covers. Tests that read files another package of the
 /// workspace owns, such as the deployment files under `configs/`, join their
 /// paths to it.
-pub const WORKSPACE: &str = env!("UNISERVE_WORKSPACE");
+pub const WORKSPACE: &str = env!("EVOSERVE_WORKSPACE");

@@ -15,8 +15,8 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use uniserve::allocator::{Allocator, Demand, Location, Move, Page};
-use uniserve::request::{Request, RequestId};
+use evoserve::allocator::{Allocator, Demand, Location, Move, Page};
+use evoserve::request::{Request, RequestId};
 
 use crate::arena::{Arena, Ended, Private, Retired};
 

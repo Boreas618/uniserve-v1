@@ -10,7 +10,7 @@
 use engine::batch::cache::ContextPolicy;
 use proto::request::{Event, GenerationRequest, Lend, MigrationCause, RequestId};
 use storage::runtime::{Completion, Request};
-use uniserve::kv::{Path, Medium, Transport};
+use evoserve::kv::{Path, Medium, Transport};
 
 use crate::harness::{BLOCK, Deployment, Harness, token};
 

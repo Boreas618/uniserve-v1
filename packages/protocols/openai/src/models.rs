@@ -1,9 +1,9 @@
 //! `GET /v1/models`: the names a request may name the served model by.
 
 use serde_json::json;
-use uniserve::handler::{Handler, Output, http, models};
-use uniserve::request::Request;
-use uniserve::time::Instant;
+use evoserve::handler::{Handler, Output, http, models};
+use evoserve::request::Request;
+use evoserve::time::Instant;
 
 use crate::error::{failure, refusal};
 
@@ -33,7 +33,7 @@ impl Models {
                     "id": id,
                     "object": "model",
                     "created": created,
-                    "owned_by": "uniserve",
+                    "owned_by": "evoserve",
                 })
             })
             .collect();
@@ -46,7 +46,7 @@ impl Models {
 }
 
 impl Handler for Models {
-    fn accept(&self, bytes: &[u8]) -> uniserve::Result<Option<(usize, Request)>> {
+    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
         let Some((consumed, http)) = http::parse_request(bytes)? else {
             return Ok(None);
         };
@@ -56,12 +56,12 @@ impl Handler for Models {
         )))
     }
 
-    fn respond(&self, request: &Request, _outputs: &[Output]) -> uniserve::handler::Response {
+    fn respond(&self, request: &Request, _outputs: &[Output]) -> evoserve::handler::Response {
         match request.action() {
-            Some(uniserve::request::Action::Reply(bytes)) => {
-                uniserve::handler::Response::finished(bytes.clone())
+            Some(evoserve::request::Action::Reply(bytes)) => {
+                evoserve::handler::Response::finished(bytes.clone())
             }
-            _ => uniserve::handler::Response::finished(Vec::new()),
+            _ => evoserve::handler::Response::finished(Vec::new()),
         }
     }
 }

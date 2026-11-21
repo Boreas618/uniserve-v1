@@ -1580,7 +1580,7 @@ impl Replica {
 
     /// What an exec hands the next image of this replica's engine. When the replica has no
     /// serving engine (e.g. closed after repeated crashes), hands over `client: None` (`engine: 0`)
-    /// so `uniserve serve` can still exec to a fixed binary and recover the deployment in place.
+    /// so `evoserve serve` can still exec to a fixed binary and recover the deployment in place.
     pub(crate) fn engine_handoff(&self) -> anyhow::Result<EngineHandoff> {
         let client = self.hold.client();
         let engine = match &client {

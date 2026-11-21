@@ -1228,7 +1228,7 @@ extern "C" __global__ void __launch_bounds__(1024, 2) dsv41_select_topk_candidat
   radix_topk_row<DSV41_TOPK, true, true>(row, out_row, cand_row, kCandCap, visible);
 }
 
-#ifdef UNISERVE_KERNEL_BLKMAX
+#ifdef EVOSERVE_KERNEL_BLKMAX
 // ============================================================================
 // Mathematically Exact Block-Max Superset Top-K — 512 threads/CTA:
 //   - `dsv41_select_topk_full_blkmax`: 1-pass sample+filter over pre-emitted
@@ -1487,7 +1487,7 @@ __device__ __forceinline__ uint32_t sample_thresh_bm_512(
 
 }  // namespace blkmax
 
-#if defined(UNISERVE_KERNEL_SELECT_TOPK_FULL_BLKMAX)
+#if defined(EVOSERVE_KERNEL_SELECT_TOPK_FULL_BLKMAX)
 extern "C" __global__ void __launch_bounds__(512, 3) dsv41_select_topk_full_blkmax(
     const uint32_t* __restrict__ scores,
     const uint32_t* __restrict__ blk_max,
@@ -1745,7 +1745,7 @@ extern "C" __global__ void __launch_bounds__(512, 3) dsv41_select_topk_full_blkm
 }
 #endif
 
-#if defined(UNISERVE_KERNEL_SELECT_CANDIDATE_BLOCKS_BLKMAX)
+#if defined(EVOSERVE_KERNEL_SELECT_CANDIDATE_BLOCKS_BLKMAX)
 extern "C" __global__ void __launch_bounds__(512, 4) dsv41_select_candidate_blocks_blkmax(
     const uint32_t* __restrict__ blk_max,
     const int32_t* __restrict__ slots,

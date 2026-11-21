@@ -1,4 +1,4 @@
-//! The core of UniServe: the state the base holds and the checks that guard it.
+//! The core of EvoServe: the state the base holds and the checks that guard it.
 //!
 //! A line of code belongs here when it is a transition of a machine that holds state
 //! (connections, request records, memory) or joins the layers (the scheduler, the registry, the

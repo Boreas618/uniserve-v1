@@ -18,9 +18,9 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use uniserve::checkpoint::Checkpoint;
-use uniserve::processor::{Input, Refusal};
-use uniserve::{Error, Result as SdkResult};
+use evoserve::checkpoint::Checkpoint;
+use evoserve::processor::{Input, Refusal};
+use evoserve::{Error, Result as SdkResult};
 
 /// The context block an image occupies: its merged rows, one context position each, and the
 /// rotary positions the text after it skips past its start ([`position_span`]).
@@ -378,7 +378,7 @@ impl ImageRules {
     }
 
     /// Sizes each image input by its displayed dimensions, which the base's media backend
-    /// probes from the client's bytes (`uniserve::media::probe`): the rows its block takes
+    /// probes from the client's bytes (`evoserve::media::probe`): the rows its block takes
     /// ([`Input::tokens`]) and the positions the text after it skips ([`Input::positions`]).
     /// The bytes stay the client's; the model's `encode` resizes and patches the frame the base
     /// decodes from them.
@@ -390,7 +390,7 @@ impl ImageRules {
     pub fn size(&self, inputs: &mut [Input]) -> Result<(), Refusal> {
         for input in inputs {
             let refused = |message: String| Refusal::of("messages", message);
-            let probed = uniserve::media::probe("image", &input.bytes)
+            let probed = evoserve::media::probe("image", &input.bytes)
                 .map_err(|error| refused(format!("an image cannot be read: {error}")))?;
             let (width, height) = probed_size(&probed).map_err(refused)?;
             let block = self
@@ -442,8 +442,8 @@ fn probed_size(probed: &[u8]) -> Result<(u32, u32), String> {
 pub fn render(
     chat: &chat::Chat,
     images: Option<&ImageRules>,
-    messages: &uniserve::processor::Messages,
-) -> Result<uniserve::processor::Prompt, Refusal> {
+    messages: &evoserve::processor::Messages,
+) -> Result<evoserve::processor::Prompt, Refusal> {
     let mut prompt = chat.render(messages)?;
     if !prompt.inputs.is_empty() {
         let images = images
@@ -737,7 +737,7 @@ mod tests {
     /// it states the size of the image whose bytes are `width:height`, and refuses any other.
     struct Probe;
 
-    impl uniserve::objects::MediaObject for Probe {
+    impl evoserve::objects::MediaObject for Probe {
         fn decode_image(&self, _bytes: &[u8]) -> SdkResult<(u32, u32, Vec<u8>)> {
             Err(Error::new("a processor probes images, it decodes none"))
         }
@@ -820,7 +820,7 @@ mod tests {
     /// Serves the base's `Media` object to a package's call on the test thread.
     struct Media;
 
-    impl uniserve::base::test_objects::Dispatcher for Media {
+    impl evoserve::base::test_objects::Dispatcher for Media {
         fn call(
             &mut self,
             _handle: u32,
@@ -828,10 +828,10 @@ mod tests {
             method: u32,
             input: &[u8],
         ) -> SdkResult<Vec<u8>> {
-            use uniserve::interface::Interface;
+            use evoserve::interface::Interface;
             assert_eq!(interface, "Media");
-            let mut probe: Box<dyn uniserve::objects::MediaObject> = Box::new(Probe);
-            <dyn uniserve::objects::MediaObject as Interface>::dispatch(&mut *probe, method, input)
+            let mut probe: Box<dyn evoserve::objects::MediaObject> = Box::new(Probe);
+            <dyn evoserve::objects::MediaObject as Interface>::dispatch(&mut *probe, method, input)
         }
     }
 
@@ -858,7 +858,7 @@ mod tests {
     }
 
     /// A user message of `parts`, each an image of the base64 `bytes` or a text.
-    fn conversation(parts: &[(&str, &str)]) -> uniserve::processor::Messages {
+    fn conversation(parts: &[(&str, &str)]) -> evoserve::processor::Messages {
         let content: Vec<serde_json::Value> = parts
             .iter()
             .map(|(kind, value)| match *kind {
@@ -868,16 +868,16 @@ mod tests {
             })
             .collect();
         let messages = serde_json::json!({"messages": [{"role": "user", "content": content}]});
-        uniserve::processor::Messages::new(messages.to_string().into_bytes())
+        evoserve::processor::Messages::new(messages.to_string().into_bytes())
     }
 
     /// `messages` rendered with the base's media object on the test thread.
     fn rendered(
         images: Option<&ImageRules>,
-        messages: &uniserve::processor::Messages,
-    ) -> Result<uniserve::processor::Prompt, Refusal> {
+        messages: &evoserve::processor::Messages,
+    ) -> Result<evoserve::processor::Prompt, Refusal> {
         let chat = chat();
-        let (_, prompt) = uniserve::base::test_objects::scope(Box::new(Media), || {
+        let (_, prompt) = evoserve::base::test_objects::scope(Box::new(Media), || {
             render(&chat, images, messages)
         });
         prompt

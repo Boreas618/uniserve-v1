@@ -1,6 +1,6 @@
 ---------------------------- MODULE Connections -----------------------------
 (***************************************************************************)
-(* The design model of UniServe's Connections machine                      *)
+(* The design model of EvoServe's Connections machine                      *)
 (* (specs/core.md §3.6, §6.2, §6.4 O1; specs/design.md §8.3, §8.4, §11).   *)
 (*                                                                         *)
 (* Connections lives in the state-holding daemon: it owns listener and     *)

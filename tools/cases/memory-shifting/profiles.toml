@@ -1,4 +1,4 @@
-# The memory-shifting throughput comparison's points for `uniserve-eval`
+# The memory-shifting throughput comparison's points for `evoserve-eval`
 # (protocol: tools/cases/memory-shifting/protocol.md). Every point serves the
 # rows make_prompts.py writes from one trace, all at once in file order after
 # one warm-up request of the first row, greedy with the output held to each
@@ -32,8 +32,8 @@ command = [
 # nvidia-smi numbers GPUs by PCI bus; CUDA does so too with this order.
 CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-2}"
-UNISERVE_CASES_ENV = "tools/cases/memory-shifting/env.sh"
-UNISERVE_CASES_WORK = "${UNISERVE_CASES_WORK:-/workspace/dev/uniserve-v1/target/agents/cases}"
+EVOSERVE_CASES_ENV = "tools/cases/memory-shifting/env.sh"
+EVOSERVE_CASES_WORK = "${EVOSERVE_CASES_WORK:-/workspace/dev/uniserve-v1/target/agents/cases}"
 MAX_MODEL_LEN = "32768"
 SGLANG_LOG_LAZY_COMPACTION_STATS = "1"
 

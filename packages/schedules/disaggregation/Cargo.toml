@@ -7,11 +7,11 @@ publish = false
 description = "Prefill and decode disaggregation as a schedule package: prompts on the first groups, decodes on the others, the ratio from the demand the queue shows."
 
 [dependencies]
-uniserve.workspace = true
+evoserve.workspace = true
 
 [dev-dependencies]
 # The base the unit tests serve the schedule's calls from.
-uniserve-testing.workspace = true
+evoserve-testing.workspace = true
 
 [lints]
 workspace = true

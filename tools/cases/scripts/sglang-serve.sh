@@ -4,7 +4,7 @@
 # MODEL and SERVED name another checkpoint (default Qwen3.6-35B-A3B); MODEL_ARGS replaces the
 # Qwen3.6 options (its tool-call and reasoning parsers).
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-source "${UNISERVE_CASES_ENV:-$SCRIPT_DIR/env.sh}"
+source "${EVOSERVE_CASES_ENV:-$SCRIPT_DIR/env.sh}"
 port=$1; shift
 export PATH=$SGLANG/bin:$PATH
 default_args=(--tool-call-parser qwen3_coder --reasoning-parser qwen3)

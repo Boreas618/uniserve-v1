@@ -4,7 +4,7 @@ One kernel of the unit per module: `KERNEL` names it and `SHARED` its dynamic
 shared memory in bytes (`0` for the static-smem tensor-core kernel).
 """
 
-from uniserve_compile import cuda
+from evoserve_compile import cuda
 
 ADD_SIGNATURE = {
     "gate": "*bf16",
@@ -39,13 +39,13 @@ COMBINE_SIGNATURE = {
 }
 
 KERNELS = {
-    "uniserve_shared_expert_small_bf16": (8, ADD_SIGNATURE),
-    "uniserve_shared_expert_narrow_bf16": (4, ADD_SIGNATURE),
-    "uniserve_shared_expert_med_bf16": (4, ADD_SIGNATURE),
-    "uniserve_shared_expert_large_bf16": (4, ADD_SIGNATURE),
-    "uniserve_combine_shared_expert_narrow_bf16": (4, COMBINE_SIGNATURE),
-    "uniserve_combine_shared_expert_med_bf16": (4, COMBINE_SIGNATURE),
-    "uniserve_combine_shared_expert_large_bf16": (4, COMBINE_SIGNATURE),
+    "evoserve_shared_expert_small_bf16": (8, ADD_SIGNATURE),
+    "evoserve_shared_expert_narrow_bf16": (4, ADD_SIGNATURE),
+    "evoserve_shared_expert_med_bf16": (4, ADD_SIGNATURE),
+    "evoserve_shared_expert_large_bf16": (4, ADD_SIGNATURE),
+    "evoserve_combine_shared_expert_narrow_bf16": (4, COMBINE_SIGNATURE),
+    "evoserve_combine_shared_expert_med_bf16": (4, COMBINE_SIGNATURE),
+    "evoserve_combine_shared_expert_large_bf16": (4, COMBINE_SIGNATURE),
 }
 
 

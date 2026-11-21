@@ -1,6 +1,6 @@
 """Build module for fused BF16 MoE `topk_softmax` + `sort_routing` kernel."""
 
-from uniserve_compile import cuda
+from evoserve_compile import cuda
 
 
 def compile(request):
@@ -31,7 +31,7 @@ def compile(request):
         request,
         unit,
         cuda.Kernel(
-            name="uniserve_topk_sort_bf16",
+            name="evoserve_topk_sort_bf16",
             warps=32,
             signature=signature,
             pdl=True,

@@ -15,15 +15,15 @@
 
 #include <cstddef>
 #include <cstdint>
-#include "uniserve_abi.h"
+#include "evoserve_abi.h"
 
 /// The call structure a module's entry receives, declared to it as
-/// `uniserve_sparse_attention_call` (`uniserve_sparse_attention.h`, generated with its layout
+/// `evoserve_sparse_attention_call` (`evoserve_sparse_attention.h`, generated with its layout
 /// asserted: `crate::headers`).
 ///
 /// One block-sparse attention launch over selected key blocks: rows are whole tiles of the
 /// module's block, so a call whose rows do not divide it is refused.
-struct uniserve_sparse_attention_call {
+struct evoserve_sparse_attention_call {
   /// `[query_rows, heads, head_dim]` queries.
   const void *query;
   /// `[key_rows, heads, head_dim]` keys.
@@ -73,32 +73,32 @@ struct uniserve_sparse_attention_call {
   /// The softmax scale.
   float scale;
   /// The entry's message on a nonzero return.
-  char error[UNISERVE_MESSAGE];
+  char error[EVOSERVE_MESSAGE];
 };
 
-static_assert(sizeof(uniserve_sparse_attention_call) == 704, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, query) == 0, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, key) == 8, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, value) == 16, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, out) == 24, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, lse) == 32, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, indices) == 40, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, counts) == 48, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, valid) == 56, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, heads) == 64, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, query_rows) == 72, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, key_rows) == 80, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, q_row_stride) == 88, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, q_head_stride) == 96, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, o_row_stride) == 104, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, o_head_stride) == 112, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, k_row_stride) == 120, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, k_head_stride) == 128, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, v_row_stride) == 136, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, v_head_stride) == 144, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, selected) == 152, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, head_dim) == 160, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, dtype) == 168, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, output_dtype) == 176, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, scale) == 184, "the operator crate's layout of uniserve_sparse_attention_call");
-static_assert(offsetof(uniserve_sparse_attention_call, error) == 188, "the operator crate's layout of uniserve_sparse_attention_call");
+static_assert(sizeof(evoserve_sparse_attention_call) == 704, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, query) == 0, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, key) == 8, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, value) == 16, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, out) == 24, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, lse) == 32, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, indices) == 40, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, counts) == 48, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, valid) == 56, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, heads) == 64, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, query_rows) == 72, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, key_rows) == 80, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, q_row_stride) == 88, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, q_head_stride) == 96, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, o_row_stride) == 104, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, o_head_stride) == 112, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, k_row_stride) == 120, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, k_head_stride) == 128, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, v_row_stride) == 136, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, v_head_stride) == 144, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, selected) == 152, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, head_dim) == 160, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, dtype) == 168, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, output_dtype) == 176, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, scale) == 184, "the operator crate's layout of evoserve_sparse_attention_call");
+static_assert(offsetof(evoserve_sparse_attention_call, error) == 188, "the operator crate's layout of evoserve_sparse_attention_call");

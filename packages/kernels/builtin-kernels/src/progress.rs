@@ -1,11 +1,11 @@
-//! The kernel of the operator every step begins with (`uniserve::progress::PrepareInputs`): a
+//! The kernel of the operator every step begins with (`evoserve::progress::PrepareInputs`): a
 //! step's inputs from the requests' progress on the device, one Triton program a row.
 
-use uniserve::compute::{self, Arg, Grid, Source, Value};
-use uniserve::kernel::Kernel;
-use uniserve::progress::{PrepareArgs, PrepareInputs};
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result, kernel_file, register};
+use evoserve::compute::{self, Arg, Grid, Source, Value};
+use evoserve::kernel::Kernel;
+use evoserve::progress::{PrepareArgs, PrepareInputs};
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, kernel_file, register};
 
 const PREPARE_INPUTS: Source = Source::Triton {
     files: &[kernel_file!(

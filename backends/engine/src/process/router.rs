@@ -2,7 +2,7 @@
 //!
 //! The leader daemon never links `wasmtime`. Instead, when a compute request is lowered on an
 //! engine process during `HandleBytes`, this module runs the deployment's `Schedule::pick`
-//! (defaulting to `uniserve-builtins`'s `arrival`, or overridden by `disaggregation`,
+//! (defaulting to `evoserve-builtins`'s `arrival`, or overridden by `disaggregation`,
 //! `cache-aware`, etc.) over the serving `(replica, scheduler)` slots passed by the daemon:
 //!
 //! 1. As a waiting request with its prompt pending: the group of the batch it appears in is the
@@ -23,10 +23,10 @@ use proto::request::{GenerationRequest, wire};
 use registry::{Budget as Fuel, Module, Registry};
 use service::lock;
 use tracing::warn;
-use uniserve::options::Options;
-use uniserve::request::{Request as View, RequestId as ViewId};
-use uniserve::schedule::{Batch, Budget, Group, Queue};
-use uniserve::time::Instant as Moment;
+use evoserve::options::Options;
+use evoserve::request::{Request as View, RequestId as ViewId};
+use evoserve::schedule::{Batch, Budget, Group, Queue};
+use evoserve::time::Instant as Moment;
 
 /// The interface and key the schedule is registered under, and `pick`'s method index.
 const INTERFACE: &str = "Schedule";
@@ -81,7 +81,7 @@ impl Host {
     }
 }
 
-impl uniserve::objects::RequestStoreObject for Host {
+impl evoserve::objects::RequestStoreObject for Host {
     fn field(&self, request: u64, field: u32) -> u64 {
         let inputs = lock(&self.inputs);
         let Some(fields) = inputs.fields.get(&request) else {
@@ -105,7 +105,7 @@ impl uniserve::objects::RequestStoreObject for Host {
     }
 }
 
-impl uniserve::objects::QueueObject for Host {
+impl evoserve::objects::QueueObject for Host {
     fn options(&self) -> Vec<u8> {
         lock(&self.inputs).options.clone()
     }
@@ -123,11 +123,11 @@ struct RouteStats;
 
 impl registry::InterfaceBackend for RouteStats {
     fn interface(&self) -> &'static str {
-        <dyn uniserve::objects::StatsObject as uniserve::interface::Interface>::NAME
+        <dyn evoserve::objects::StatsObject as evoserve::interface::Interface>::NAME
     }
 
     fn access(&self, method: u32) -> registry::Access {
-        <dyn uniserve::objects::StatsObject as uniserve::interface::Interface>::ACCESS
+        <dyn evoserve::objects::StatsObject as evoserve::interface::Interface>::ACCESS
             .get(method as usize)
             .copied()
             .unwrap_or(registry::Access::Write)
@@ -139,22 +139,22 @@ impl registry::InterfaceBackend for RouteStats {
         _handle: registry::Handle,
         method: u32,
         input: &[u8],
-    ) -> uniserve::Result<Vec<u8>> {
+    ) -> evoserve::Result<Vec<u8>> {
         match method {
             0 => {
-                let (name,): (String,) = uniserve::abi::decode(input)?;
+                let (name,): (String,) = evoserve::abi::decode(input)?;
                 let handle = handles.adopt(
-                    <dyn uniserve::objects::SeriesObject as uniserve::interface::Interface>::NAME,
+                    <dyn evoserve::objects::SeriesObject as evoserve::interface::Interface>::NAME,
                     registry::ObjectEntry::Payload(Box::new(name)),
                     registry::Access::Read,
                 );
                 registry::ok_reply(&handle)
             }
             1 => {
-                let (_kind, _message, _value): (u32, Vec<u8>, f64) = uniserve::abi::decode(input)?;
+                let (_kind, _message, _value): (u32, Vec<u8>, f64) = evoserve::abi::decode(input)?;
                 registry::ok_reply(&())
             }
-            other => Err(uniserve::interface::unknown(self.interface(), other)),
+            other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
 }
@@ -163,11 +163,11 @@ struct RouteSeries;
 
 impl registry::InterfaceBackend for RouteSeries {
     fn interface(&self) -> &'static str {
-        <dyn uniserve::objects::SeriesObject as uniserve::interface::Interface>::NAME
+        <dyn evoserve::objects::SeriesObject as evoserve::interface::Interface>::NAME
     }
 
     fn access(&self, method: u32) -> registry::Access {
-        <dyn uniserve::objects::SeriesObject as uniserve::interface::Interface>::ACCESS
+        <dyn evoserve::objects::SeriesObject as evoserve::interface::Interface>::ACCESS
             .get(method as usize)
             .copied()
             .unwrap_or(registry::Access::Read)
@@ -179,29 +179,29 @@ impl registry::InterfaceBackend for RouteSeries {
         _handle: registry::Handle,
         method: u32,
         input: &[u8],
-    ) -> uniserve::Result<Vec<u8>> {
+    ) -> evoserve::Result<Vec<u8>> {
         match method {
             0 => {
-                let (_window_ns, _quantile): (u64, f64) = uniserve::abi::decode(input)?;
+                let (_window_ns, _quantile): (u64, f64) = evoserve::abi::decode(input)?;
                 registry::ok_reply(&f64::NAN)
             }
             1 => {
-                let (_window_ns,): (u64,) = uniserve::abi::decode(input)?;
+                let (_window_ns,): (u64,) = evoserve::abi::decode(input)?;
                 registry::ok_reply(&f64::NAN)
             }
             2 => {
-                let (_window_ns,): (u64,) = uniserve::abi::decode(input)?;
+                let (_window_ns,): (u64,) = evoserve::abi::decode(input)?;
                 registry::ok_reply(&0.0_f64)
             }
             3 => {
-                let (_window_ns,): (u64,) = uniserve::abi::decode(input)?;
+                let (_window_ns,): (u64,) = evoserve::abi::decode(input)?;
                 registry::ok_reply(&f64::NAN)
             }
             4 => {
-                let (_window_ns,): (u64,) = uniserve::abi::decode(input)?;
+                let (_window_ns,): (u64,) = evoserve::abi::decode(input)?;
                 registry::ok_reply(&0_u64)
             }
-            other => Err(uniserve::interface::unknown(self.interface(), other)),
+            other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
 }
@@ -246,11 +246,11 @@ impl Router {
             };
             let host = self.host.clone();
             let mut objects = registry::Objects::new();
-            objects.register_service::<dyn uniserve::objects::QueueObject>(
+            objects.register_service::<dyn evoserve::objects::QueueObject>(
                 Box::new(host.clone()),
                 registry::Access::Read,
             );
-            objects.register_service::<dyn uniserve::objects::RequestStoreObject>(
+            objects.register_service::<dyn evoserve::objects::RequestStoreObject>(
                 Box::new(host),
                 registry::Access::Read,
             );
@@ -352,7 +352,7 @@ impl Router {
         held: Option<usize>,
     ) -> Result<Option<usize>, String> {
         let mut inputs = Inputs {
-            options: uniserve::abi::encode(&options(config))
+            options: evoserve::abi::encode(&options(config))
                 .map_err(|error| format!("encoding schedule options: {error}"))?,
             hits: hits.to_vec(),
             request: id,

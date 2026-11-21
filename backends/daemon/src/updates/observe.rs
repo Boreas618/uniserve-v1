@@ -249,13 +249,13 @@ pub(crate) struct TrialSample {
     pub(crate) series: Vec<SeriesSnapshot>,
 }
 
-/// Builds the deployment [`uniserve::options::Options`] passed to controllers, encoding
+/// Builds the deployment [`evoserve::options::Options`] passed to controllers, encoding
 /// `rollback` threshold parameters into `Options::extra`.
 pub(crate) fn controller_options(
     config: &crate::config::Config,
     rollback: &RollbackConfig,
     side: Option<&str>,
-) -> uniserve::options::Options {
+) -> evoserve::options::Options {
     let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
     let mut extra = BTreeMap::new();
     extra.insert(
@@ -289,7 +289,7 @@ pub(crate) fn controller_options(
     if let Some(side) = side {
         extra.insert("trial.side".to_owned(), side.to_owned());
     }
-    uniserve::options::Options {
+    evoserve::options::Options {
         model: config.model.clone().unwrap_or_default(),
         max_model_len: config.max_model_len.map_or(0, std::num::NonZeroU32::get),
         max_num_batched_tokens: config.max_num_batched_tokens.map_or(0, |t| count(t.get())),
@@ -312,8 +312,8 @@ pub(crate) struct Trial {
     stats: Option<Stats>,
     began: Instant,
     counts: (u64, u64),
-    target_options: uniserve::options::Options,
-    kept_options: uniserve::options::Options,
+    target_options: evoserve::options::Options,
+    kept_options: evoserve::options::Options,
     reading: Option<Reading>,
 }
 
@@ -323,8 +323,8 @@ impl Trial {
         thresholds: RollbackConfig,
         baselines: Vec<Baseline>,
         counts: (u64, u64),
-        target_options: uniserve::options::Options,
-        kept_options: uniserve::options::Options,
+        target_options: evoserve::options::Options,
+        kept_options: evoserve::options::Options,
     ) -> Self {
         Self {
             thresholds,
@@ -418,14 +418,14 @@ impl Trial {
 
         self.reading = Some(Reading { requests, rates });
 
-        let options = uniserve::abi::encode(&self.target_options).ok()?;
-        let kept = uniserve::abi::encode(&self.kept_options).ok()?;
-        let trial_state = uniserve::controller::Trial {
+        let options = evoserve::abi::encode(&self.target_options).ok()?;
+        let kept = evoserve::abi::encode(&self.kept_options).ok()?;
+        let trial_state = evoserve::controller::Trial {
             kept: self.kept_options.clone(),
-            since: uniserve::time::Instant::from_nanos(0),
-            phase: uniserve::controller::TrialPhase::Trial,
+            since: evoserve::time::Instant::from_nanos(0),
+            phase: evoserve::controller::TrialPhase::Trial,
         };
-        let trial = uniserve::abi::encode(&trial_state).ok()?;
+        let trial = evoserve::abi::encode(&trial_state).ok()?;
         Some(TrialSample {
             options,
             trial,

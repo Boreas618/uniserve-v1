@@ -1,4 +1,4 @@
-//! A package's options (`[package.metadata.uniserve]`) as a [`Config`]: parsing them, the option
+//! A package's options (`[package.metadata.evoserve]`) as a [`Config`]: parsing them, the option
 //! paths they state, and printing a configuration back as that table.
 //!
 //! The table is deserialized once, so every option is checked by its own type and an error names

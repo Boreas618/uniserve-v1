@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check `uniserve-core` Registry traces against `Registry.tla`.
+"""Check `evoserve-core` Registry traces against `Registry.tla`.
 
 Verifies JSONL runs via `model/RegistryTrace.tla` and TLC.
 
@@ -7,7 +7,7 @@ Usage:
     trace.py [TRACE_OR_DIR] [--work DIR] [--tlc TLC_SH] [--export]
 
 When invoked with `--export` (or with no positional argument), exports fresh
-traces from `cargo test -p uniserve-core --test trace_alignment` into
+traces from `cargo test -p evoserve-core --test trace_alignment` into
 `artifacts/verification/registry/trace-alignment/exported/` and checks every
 positive and negative trace. Exits 0 iff every positive trace is accepted by
 TLC and every negative trace is rejected.
@@ -418,12 +418,12 @@ def export_traces(repo_root, trace_root):
     env["CARGO_TARGET_DIR"] = env.get(
         "CARGO_TARGET_DIR", str(repo_root / "target" / "trace-align")
     )
-    env["UNISERVE_TRACE_OUT"] = str(trace_root)
+    env["EVOSERVE_TRACE_OUT"] = str(trace_root)
     cmd = [
         "cargo",
         "test",
         "-p",
-        "uniserve-core",
+        "evoserve-core",
         "--test",
         "trace_alignment",
         "export_registry_traces",
@@ -463,7 +463,7 @@ def main():
     parser.add_argument(
         "--export",
         action="store_true",
-        help="Export fresh traces from uniserve-core first",
+        help="Export fresh traces from evoserve-core first",
     )
     args = parser.parse_args()
 

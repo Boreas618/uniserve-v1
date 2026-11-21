@@ -1,6 +1,6 @@
 //! Content-addressed block and storage keys.
 //!
-//! Key computation is a pure function in `uniserve-core` with zero external dependencies. Every
+//! Key computation is a pure function in `evoserve-core` with zero external dependencies. Every
 //! part is length-prefixed under a domain tag so keys of distinct kinds never collide, and keys
 //! produced by different writing code (such as `load/dummy` vs `load/safetensors`, or a replaced
 //! kernel whose outputs are keyed by its digest) include the writing code's digest.
@@ -437,31 +437,31 @@ impl Digest {
 
 /// Exact preimage hashed by [`page_seed`].
 pub open spec fn spec_page_seed_input(identity: Seq<u8>) -> Seq<u8> {
-    spec_len_prefixed(b"uniserve-page-seed"@) + spec_len_prefixed(identity)
+    spec_len_prefixed(b"evoserve-page-seed"@) + spec_len_prefixed(identity)
 }
 
 /// Exact preimage hashed by [`page_seed_with_writer`].
 pub open spec fn spec_page_seed_with_writer_input(identity: Seq<u8>, writer_digest: Seq<u8>) -> Seq<u8> {
-    spec_len_prefixed(b"uniserve-page-seed-writer"@)
+    spec_len_prefixed(b"evoserve-page-seed-writer"@)
         + spec_len_prefixed(identity)
         + spec_len_prefixed(writer_digest)
 }
 
 /// Exact preimage hashed by [`weight`].
 pub open spec fn spec_weight_input(canonical: Seq<u8>) -> Seq<u8> {
-    spec_len_prefixed(b"uniserve-retained-weight"@) + spec_len_prefixed(canonical)
+    spec_len_prefixed(b"evoserve-retained-weight"@) + spec_len_prefixed(canonical)
 }
 
 /// Exact preimage hashed by [`weight_with_writer`].
 pub open spec fn spec_weight_with_writer_input(canonical: Seq<u8>, writer_digest: Seq<u8>) -> Seq<u8> {
-    spec_len_prefixed(b"uniserve-retained-weight-writer"@)
+    spec_len_prefixed(b"evoserve-retained-weight-writer"@)
         + spec_len_prefixed(canonical)
         + spec_len_prefixed(writer_digest)
 }
 
 /// Exact preimage hashed by [`keyed_by_writer`].
 pub open spec fn spec_keyed_by_writer_input(content: Seq<u8>, writer_digest: Seq<u8>) -> Seq<u8> {
-    spec_len_prefixed(b"uniserve-writer-key"@)
+    spec_len_prefixed(b"evoserve-writer-key"@)
         + spec_len_prefixed(content)
         + spec_len_prefixed(writer_digest)
 }
@@ -498,7 +498,7 @@ pub proof fn lemma_page_seed_with_writer_injective(
         id1 =~= id2,
         w1 =~= w2,
 {
-    let tag = b"uniserve-page-seed-writer"@;
+    let tag = b"evoserve-page-seed-writer"@;
     let r1 = spec_len_prefixed(id1) + spec_len_prefixed(w1);
     let r2 = spec_len_prefixed(id2) + spec_len_prefixed(w2);
     assert(spec_len_prefixed(tag) + r1 =~= spec_page_seed_with_writer_input(id1, w1));
@@ -518,8 +518,8 @@ pub proof fn lemma_page_seed_domains_disjoint(id1: Seq<u8>, id2: Seq<u8>, writer
         !(spec_page_seed_input(id1) =~= spec_page_seed_with_writer_input(id2, writer_digest)),
 {
     if spec_page_seed_input(id1) =~= spec_page_seed_with_writer_input(id2, writer_digest) {
-        let t1 = b"uniserve-page-seed"@;
-        let t2 = b"uniserve-page-seed-writer"@;
+        let t1 = b"evoserve-page-seed"@;
+        let t2 = b"evoserve-page-seed-writer"@;
         let r1 = spec_len_prefixed(id1);
         let r2 = spec_len_prefixed(id2) + spec_len_prefixed(writer_digest);
         assert(spec_len_prefixed(t1) + r1 =~= spec_page_seed_input(id1));
@@ -547,7 +547,7 @@ pub proof fn lemma_weight_with_writer_injective(
         c1 =~= c2,
         w1 =~= w2,
 {
-    let tag = b"uniserve-retained-weight-writer"@;
+    let tag = b"evoserve-retained-weight-writer"@;
     let r1 = spec_len_prefixed(c1) + spec_len_prefixed(w1);
     let r2 = spec_len_prefixed(c2) + spec_len_prefixed(w2);
     assert(spec_len_prefixed(tag) + r1 =~= spec_weight_with_writer_input(c1, w1));
@@ -562,7 +562,7 @@ pub fn page_seed(identity: &Key) -> (res: Key)
     ensures
         res.0@ == spec_sha256(spec_page_seed_input(identity.0@)),
 {
-    let mut digest = Digest::new(b"uniserve-page-seed");
+    let mut digest = Digest::new(b"evoserve-page-seed");
     digest.bytes(&identity.0);
     digest.key()
 }
@@ -574,7 +574,7 @@ pub fn page_seed_with_writer(identity: &Key, writer_digest: &[u8]) -> (res: Key)
     ensures
         res.0@ == spec_sha256(spec_page_seed_with_writer_input(identity.0@, writer_digest@)),
 {
-    let mut digest = Digest::new(b"uniserve-page-seed-writer");
+    let mut digest = Digest::new(b"evoserve-page-seed-writer");
     digest.bytes(&identity.0);
     digest.bytes(writer_digest);
     digest.key()
@@ -585,7 +585,7 @@ pub fn page_seed_with_writer(identity: &Key, writer_digest: &[u8]) -> (res: Key)
 pub fn page_root(seed: &Key, isolation: Option<u64>) -> (res: Key)
     ensures
         res.0@ == spec_sha256(
-            spec_len_prefixed(b"uniserve-page-root"@)
+            spec_len_prefixed(b"evoserve-page-root"@)
                 + spec_len_prefixed(seed.0@)
                 + match isolation {
                     Some(k) => spec_u64_to_le_bytes(1u64) + spec_u64_to_le_bytes(k),
@@ -593,7 +593,7 @@ pub fn page_root(seed: &Key, isolation: Option<u64>) -> (res: Key)
                 },
         ),
 {
-    let mut digest = Digest::new(b"uniserve-page-root");
+    let mut digest = Digest::new(b"evoserve-page-root");
     digest.bytes(&seed.0);
     match isolation {
         Some(key) => {
@@ -603,7 +603,7 @@ pub fn page_root(seed: &Key, isolation: Option<u64>) -> (res: Key)
         None => digest.number(0),
     }
     proof {
-        let base = spec_len_prefixed(b"uniserve-page-root"@) + spec_len_prefixed(seed.0@);
+        let base = spec_len_prefixed(b"evoserve-page-root"@) + spec_len_prefixed(seed.0@);
         match isolation {
             Some(k) => {
                 assert((base + spec_u64_to_le_bytes(1u64)) + spec_u64_to_le_bytes(k)
@@ -640,7 +640,7 @@ pub fn isolation(salt: Option<&str>, adapter: Option<&str>) -> (res: Option<u64>
     if salt.is_none() && adapter.is_none() {
         return None;
     }
-    let mut digest = Digest::new(b"uniserve-isolation");
+    let mut digest = Digest::new(b"evoserve-isolation");
     match salt {
         Some(text) => {
             digest.number(1);
@@ -728,7 +728,7 @@ pub fn keyed_by_writer(content: &Key, writer_digest: &[u8]) -> (res: Key)
     ensures
         res.0@ == spec_sha256(spec_keyed_by_writer_input(content.0@, writer_digest@)),
 {
-    let mut digest = Digest::new(b"uniserve-writer-key");
+    let mut digest = Digest::new(b"evoserve-writer-key");
     digest.bytes(&content.0);
     digest.bytes(writer_digest);
     digest.key()
@@ -739,7 +739,7 @@ pub fn weight(canonical: &str) -> (res: Key)
     ensures
         res.0@ == spec_sha256(spec_weight_input(canonical.spec_bytes())),
 {
-    let mut digest = Digest::new(b"uniserve-retained-weight");
+    let mut digest = Digest::new(b"evoserve-retained-weight");
     digest.text(canonical);
     digest.key()
 }
@@ -750,7 +750,7 @@ pub fn weight_with_writer(canonical: &str, writer_digest: &[u8]) -> (res: Key)
     ensures
         res.0@ == spec_sha256(spec_weight_with_writer_input(canonical.spec_bytes(), writer_digest@)),
 {
-    let mut digest = Digest::new(b"uniserve-retained-weight-writer");
+    let mut digest = Digest::new(b"evoserve-retained-weight-writer");
     digest.text(canonical);
     digest.bytes(writer_digest);
     digest.key()
@@ -760,12 +760,12 @@ pub fn weight_with_writer(canonical: &str, writer_digest: &[u8]) -> (res: Key)
 pub fn device_weight(weight: &Key, device_id: &[u8; 16]) -> (res: Key)
     ensures
         res.0@ == spec_sha256(
-            spec_len_prefixed(b"uniserve-device-weight"@)
+            spec_len_prefixed(b"evoserve-device-weight"@)
                 + spec_len_prefixed(weight.0@)
                 + spec_len_prefixed(device_id@),
         ),
 {
-    let mut digest = Digest::new(b"uniserve-device-weight");
+    let mut digest = Digest::new(b"evoserve-device-weight");
     digest.bytes(&weight.0);
     digest.bytes(device_id);
     digest.key()
@@ -783,7 +783,7 @@ pub fn exclusive(
 ) -> (res: Key)
     ensures
         res.0@ == spec_sha256(
-            spec_len_prefixed(b"uniserve-exclusive-storage"@)
+            spec_len_prefixed(b"evoserve-exclusive-storage"@)
                 + spec_len_prefixed(deployment.spec_bytes())
                 + spec_len_prefixed(group.spec_bytes())
                 + spec_len_prefixed(name.spec_bytes())
@@ -793,7 +793,7 @@ pub fn exclusive(
                 + spec_len_prefixed(device_id@),
         ),
 {
-    let mut digest = Digest::new(b"uniserve-exclusive-storage");
+    let mut digest = Digest::new(b"evoserve-exclusive-storage");
     digest.text(deployment);
     digest.text(group);
     digest.text(name);
@@ -844,7 +844,7 @@ fn latent_seed_sorted(distinct: &[&str]) -> (res: Option<u64>)
     if distinct.is_empty() {
         return None;
     }
-    let mut digest = Digest::new(b"uniserve-latent-seed");
+    let mut digest = Digest::new(b"evoserve-latent-seed");
     let mut i: usize = 0;
     while i < distinct.len()
         invariant
@@ -863,13 +863,13 @@ fn latent_seed_sorted(distinct: &[&str]) -> (res: Option<u64>)
 pub fn latent_content(seed: u64, trajectory: u64, steps: u32) -> (res: [u8; 32])
     ensures
         res@ == spec_sha256(
-            spec_len_prefixed(b"uniserve-latent-content"@)
+            spec_len_prefixed(b"evoserve-latent-content"@)
                 + spec_u64_to_le_bytes(seed)
                 + spec_u64_to_le_bytes(trajectory)
                 + spec_u64_to_le_bytes(steps as u64),
         ),
 {
-    let mut digest = Digest::new(b"uniserve-latent-content");
+    let mut digest = Digest::new(b"evoserve-latent-content");
     digest.number(seed);
     digest.number(trajectory);
     digest.number(steps as u64);

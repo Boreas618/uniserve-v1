@@ -9,14 +9,14 @@
 
 namespace {
 
-namespace routed = uniserve::trtllm::routed;
+namespace routed = evoserve::trtllm::routed;
 
 using ActivationType = tensorrt_llm::kernels::trtllmgen_moe::MoE::ActivationType;
 
 struct FirstMatrixBf16 {
   using Runner = tensorrt_llm::kernels::trtllmgen_moe::PermuteGemm1::Runner;
-  using Call = uniserve_gather_gemm_bf16_call;
-  static constexpr int64_t kOutput = UNISERVE_DTYPE_BF16;
+  using Call = evoserve_gather_gemm_bf16_call;
+  static constexpr int64_t kOutput = EVOSERVE_DTYPE_BF16;
 
   static Runner& runner() {
     static Runner one(
@@ -60,6 +60,6 @@ struct FirstMatrixBf16 {
 
 }  // namespace
 
-extern "C" int uniserve_launch(uniserve_gather_gemm_bf16_call* call, void* stream) {
+extern "C" int evoserve_launch(evoserve_gather_gemm_bf16_call* call, void* stream) {
   return routed::entry<FirstMatrixBf16>(call, stream);
 }

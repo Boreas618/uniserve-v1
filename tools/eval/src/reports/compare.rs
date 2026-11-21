@@ -112,7 +112,7 @@ impl Bundle {
     }
 
     /// The checkpoint the daemon's command served: the `model` (or `model_dir`) of the
-    /// configuration `uniserve serve` names, read from the `config.toml` of the policy package it
+    /// configuration `evoserve serve` names, read from the `config.toml` of the policy package it
     /// names, or from the configuration file it names (`--config FILE`, as a tree that predates
     /// policy packages serves, such as a quality comparison's reference); `None` when the command
     /// names neither or the file no longer reads.

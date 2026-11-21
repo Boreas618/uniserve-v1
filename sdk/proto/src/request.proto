@@ -25,7 +25,7 @@
 
 syntax = "proto3";
 
-package uniserve.request;
+package evoserve.request;
 
 import "common.proto";
 
@@ -65,7 +65,7 @@ message Welcome {
 message Refusal {
   oneof reason {
     // The engine speaks no version of the engine interface the daemon speaks.
-    uniserve.common.VersionRefusal version = 1;
+    evoserve.common.VersionRefusal version = 1;
     // The engine states another engine number than the one the link was made
     // for.
     EngineMismatch engine = 2;
@@ -468,12 +468,12 @@ message ApplyProgram {
   string digest = 3;
   // The kernel sources of the deployment's package's path packages
   // (`proto::config::Package::kernels`).
-  repeated uniserve.common.KernelSource kernels = 5;
+  repeated evoserve.common.KernelSource kernels = 5;
   // The built-in packages: their root crate's directory, the digest of their source and the
   // kernel sources of their path packages (`proto::config::EngineConfig::builtins`).
   string builtins = 6;
   string builtins_digest = 7;
-  repeated uniserve.common.KernelSource builtins_kernels = 8;
+  repeated evoserve.common.KernelSource builtins_kernels = 8;
   // The modules another replica built, the built-in packages' and the deployment's, which this
   // engine installs instead of building them; absent for a module this engine builds.
   optional BuiltModule built_builtins = 9;
@@ -684,9 +684,9 @@ message Operated {
 // active update trial context, and time-series snapshot.
 message TuneControllers {
   uint64 id = 1;
-  // Postcard-encoded `uniserve::options::Options`.
+  // Postcard-encoded `evoserve::options::Options`.
   bytes options = 2;
-  // Optional postcard-encoded `uniserve::controller::Trial`.
+  // Optional postcard-encoded `evoserve::controller::Trial`.
   optional bytes trial = 3;
   // Monotonic base instant (nanoseconds) matching `trial.since`.
   uint64 now_ns = 4;
@@ -709,7 +709,7 @@ message SeriesSnapshot {
 message ControllerDecision {
   // Key of the controller that proposed options; empty if none proposed a change.
   string controller = 1;
-  // Postcard-encoded `uniserve::options::Options` proposed by the controller.
+  // Postcard-encoded `evoserve::options::Options` proposed by the controller.
   optional bytes proposed = 2;
 }
 
@@ -725,7 +725,7 @@ message MeasureRoom {
   // The options the generation's graphs are captured for; the serving
   // generation's when absent. Other options capture every bucket of the
   // shapes they give the runners, beside the storage those take.
-  optional uniserve.common.GraphOptions graphs = 4;
+  optional evoserve.common.GraphOptions graphs = 4;
 }
 
 // What a generation update takes on each rank's device, the scheduler
@@ -1269,11 +1269,11 @@ message TextToken {
 
 message TokenLogprobs {
   uint32 id = 1;
-  repeated uniserve.common.TokenLogprob candidates = 2;
+  repeated evoserve.common.TokenLogprob candidates = 2;
 }
 
 message PromptLogprobs {
-  repeated uniserve.common.PositionLogprobs positions = 1;
+  repeated evoserve.common.PositionLogprobs positions = 1;
 }
 
 message MediaProgress {

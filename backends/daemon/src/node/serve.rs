@@ -73,7 +73,7 @@ pub(crate) type Resume = Arc<dyn Fn(&Arc<ActiveStreams>, StreamHandoff) + Send +
 /// One in-flight compute response: its connection, whether it streams (its head left with its
 /// request's commit), where an exec's pause reaches it, and its task.
 struct ActiveStream {
-    conn_id: uniserve_core::connections::ConnId,
+    conn_id: evoserve_core::connections::ConnId,
     streamed: bool,
     pause: PauseTx,
     task: tokio::task::JoinHandle<()>,
@@ -135,7 +135,7 @@ impl ActiveStreams {
     /// nothing, once [`Self::pause_all`] froze the registry for an exec.
     fn spawn<F, Fut>(
         self: &Arc<Self>,
-        conn_id: uniserve_core::connections::ConnId,
+        conn_id: evoserve_core::connections::ConnId,
         streamed: bool,
         task: F,
     ) -> bool
@@ -260,7 +260,7 @@ impl ActiveStreams {
 /// head left, ends with its connection's close.
 fn end_unfinished(
     conns: &ConnectionManager,
-    conn_id: uniserve_core::connections::ConnId,
+    conn_id: evoserve_core::connections::ConnId,
     streamed: bool,
 ) {
     if !streamed {
@@ -2195,7 +2195,7 @@ async fn send_format(
     leader: &Arc<Leader>,
     recorder: &Recorder,
     conns: &Arc<ConnectionManager>,
-    conn_id: uniserve_core::connections::ConnId,
+    conn_id: evoserve_core::connections::ConnId,
     session: Vec<u8>,
     events: Vec<proto::request::wire::TimedEvent>,
 ) -> Option<FormatResult> {
@@ -2234,8 +2234,8 @@ async fn send_format(
                     match conns.respond(conn_id, generation, response) {
                         Ok(()) => true,
                         Err(
-                            uniserve_core::connections::ConnectionFault::StaleGeneration { .. }
-                            | uniserve_core::connections::ConnectionFault::EngineNotAlive,
+                            evoserve_core::connections::ConnectionFault::StaleGeneration { .. }
+                            | evoserve_core::connections::ConnectionFault::EngineNotAlive,
                         ) if attempt < 8 => {
                             attempt += 1;
                             continue;
@@ -2523,7 +2523,7 @@ type ChoiceRoute = (Option<(u32, u32)>, Option<(u32, u32)>);
     reason = "carries connection, leader, recorder, streams registry, task, routes, concurrency permit, and timeout"
 )]
 async fn drive_compute_request(
-    conn_id: uniserve_core::connections::ConnId,
+    conn_id: evoserve_core::connections::ConnId,
     leader: Arc<Leader>,
     recorder: Recorder,
     conns: Arc<ConnectionManager>,
@@ -2746,7 +2746,7 @@ async fn resume_compute_request(
     reason = "drives both fresh and resumed compute event loops with exec-pause handoff support"
 )]
 async fn run_compute_loop(
-    conn_id: uniserve_core::connections::ConnId,
+    conn_id: evoserve_core::connections::ConnId,
     leader: Arc<Leader>,
     recorder: Recorder,
     conns: Arc<ConnectionManager>,
@@ -3008,7 +3008,7 @@ mod tests {
     use super::*;
 
     /// The handoff of a response on `conn_id`.
-    fn handoff(conn_id: uniserve_core::connections::ConnId) -> StreamHandoff {
+    fn handoff(conn_id: evoserve_core::connections::ConnId) -> StreamHandoff {
         StreamHandoff {
             conn_id,
             replica: 0,
@@ -3025,7 +3025,7 @@ mod tests {
 
     /// A response that answers an exec's pause with its handoff.
     async fn handing_over(
-        conn_id: uniserve_core::connections::ConnId,
+        conn_id: evoserve_core::connections::ConnId,
         pause: PauseRx,
         _guard: ActiveStreamGuard,
     ) {
@@ -3038,7 +3038,7 @@ mod tests {
     fn connection(
         conns: &Arc<ConnectionManager>,
         shutdown: &CancellationToken,
-    ) -> (uniserve_core::connections::ConnId, UnixStream) {
+    ) -> (evoserve_core::connections::ConnId, UnixStream) {
         let (server, client) = UnixStream::pair().unwrap();
         let id = conns
             .accept_stream(Either::Right(server), shutdown.clone())

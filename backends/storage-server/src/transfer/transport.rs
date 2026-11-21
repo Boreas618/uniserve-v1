@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use ::storage::protocol::{LinkEnd, Registration};
 use ::storage::settings::Transports;
-use uniserve::kv::Transport;
+use evoserve::kv::Transport;
 
 use crate::Error;
 

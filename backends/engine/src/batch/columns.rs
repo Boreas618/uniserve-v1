@@ -7,9 +7,9 @@
 //! `packages/accept`), never a hardcoded engine sampler.
 
 use nn::NO_SLOT;
-use uniserve::sampling::ban_words;
-use uniserve::sampling::commit::{COMMIT_FIELDS, column};
-use uniserve::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE, TOP_K};
+use evoserve::sampling::ban_words;
+use evoserve::sampling::commit::{COMMIT_FIELDS, column};
+use evoserve::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE, TOP_K};
 
 use crate::error::{Error, Result};
 

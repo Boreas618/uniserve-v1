@@ -47,24 +47,24 @@
 //! A backend that launches a batch the scheduler did not accept does not compile:
 //!
 //! ```compile_fail,E0451
-//! use uniserve_core::scheduler::{Batch, Launch};
+//! use evoserve_core::scheduler::{Batch, Launch};
 //! let forged = Launch { step: 0, batch: Batch { group: 0, work: Vec::new() } };
 //! ```
 //!
 //! Nor does one that chooses a step's work itself, in place of the package's answer:
 //!
 //! ```compile_fail,E0451
-//! use uniserve_core::scheduler::{Input, Picked};
+//! use evoserve_core::scheduler::{Input, Picked};
 //! let chosen = Input::Picked(Picked { step: 0, batches: Vec::new() });
 //! ```
 //!
 //! Nor does one that launches an accepted batch twice:
 //!
 //! ```compile_fail,E0382
-//! use uniserve_core::Machine;
-//! use uniserve_core::scheduler::{Batch, Budget, Input, Output, Scheduler, Work};
+//! use evoserve_core::Machine;
+//! use evoserve_core::scheduler::{Batch, Budget, Input, Output, Scheduler, Work};
 //!
-//! fn submit(_: uniserve_core::scheduler::Launch) {}
+//! fn submit(_: evoserve_core::scheduler::Launch) {}
 //!
 //! let budget = Budget { tokens: 1, requests: 1, queue_depth: 1, call_window: 1 };
 //! let mut scheduler = Scheduler::new(1, budget, 2);
@@ -83,8 +83,8 @@
 //!
 //! ```
 //! use std::collections::VecDeque;
-//! use uniserve_core::machine::{Backend, run};
-//! use uniserve_core::scheduler::{Batch, Budget, Input, Output, Scheduler, Work};
+//! use evoserve_core::machine::{Backend, run};
+//! use evoserve_core::scheduler::{Batch, Budget, Input, Output, Scheduler, Work};
 //!
 //! /// A backend over one group: it asks the package in effect, launches what it is handed, and
 //! /// reports each launched batch as ended.

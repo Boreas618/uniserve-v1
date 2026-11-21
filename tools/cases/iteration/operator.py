@@ -11,7 +11,7 @@ The protocol is artifacts/cases/iteration/protocol.md:
 
 Acquires `$WORK/update.lock` so the operator edit never races an in-flight
 harness update, saves the exact original file bytes, applies the variant, runs
-the deployment's `uniserve serve` command directly, records the outcome in
+the deployment's `evoserve serve` command directly, records the outcome in
 `$WORK/run/operator/<name>.{json,log}`, and restores the exact original bytes
 in a `finally` block so the wrong edit never remains in the checkout.
 
@@ -32,12 +32,12 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-REPO = Path(os.environ.get("UNISERVE_ROOT", HERE.parents[2]))
+REPO = Path(os.environ.get("EVOSERVE_ROOT", HERE.parents[2]))
 CASES_WORK = Path(
-    os.environ.get("UNISERVE_CASES_WORK", REPO / "target/agents/cases")
+    os.environ.get("EVOSERVE_CASES_WORK", REPO / "target/agents/cases")
 )
 TOOLS_BIN = os.environ.get(
-    "UNISERVE_TOOLS_BIN", "/root/.cargo/bin:/workspace/tools/uv"
+    "EVOSERVE_TOOLS_BIN", "/root/.cargo/bin:/workspace/tools/uv"
 )
 WORK = CASES_WORK / "iteration"
 
@@ -50,7 +50,7 @@ TARGETS: dict[str, list[tuple[str, str]]] = {
     "wrong-c-verify": [("qwen36-mtp/src/mtp.rs", "wrong-c-verify/mtp.rs")],
 }
 
-CONVERGED_RE = re.compile(r"^uniserve: revision \d+ converged", re.MULTILINE)
+CONVERGED_RE = re.compile(r"^evoserve: revision \d+ converged", re.MULTILINE)
 
 
 def wait_healthy(
@@ -110,7 +110,7 @@ def main() -> int:
 
     # Read the real binary and environment from the wrapper created by serve.sh,
     # running without nested flock because this process holds update.lock.
-    wrapper = WORK / "bin" / "uniserve"
+    wrapper = WORK / "bin" / "evoserve"
     env = os.environ.copy()
     env.update(
         {
@@ -124,7 +124,7 @@ def main() -> int:
         }
     )
 
-    # Extract the underlying binary path from `$WORK/bin/uniserve` so we can
+    # Extract the underlying binary path from `$WORK/bin/evoserve` so we can
     # invoke it while already holding `update.lock`.
     bin_path = None
     if wrapper.is_file():
@@ -134,12 +134,12 @@ def main() -> int:
         if m:
             bin_path = m.group(1)
     if not bin_path:
-        tree = os.environ.get("UNISERVE_TREE")
+        tree = os.environ.get("EVOSERVE_TREE")
         if not tree:
             raise SystemExit(
-                "cannot locate uniserve binary (no wrapper or UNISERVE_TREE)"
+                "cannot locate evoserve binary (no wrapper or EVOSERVE_TREE)"
             )
-        bin_path = str(Path(tree) / "target" / "release" / "uniserve")
+        bin_path = str(Path(tree) / "target" / "release" / "evoserve")
 
     with lock_path.open("w") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)

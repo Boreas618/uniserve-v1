@@ -3,7 +3,7 @@
 The protocol is artifacts/cases/iteration/protocol.md.
 
 `python3 packages.py [tree]` writes under `packages/`:
-- `uniserve-qwen36/`: the reference deployment repository of specs/design.md
+- `evoserve-qwen36/`: the reference deployment repository of specs/design.md
   §17.2 composed across all four editable interfaces (`qwen36` + `qwen36-mtp`
   for Model, `speculation` for Schedule, `graph-runner` for Runner, `accept`
   and `f16-weights` for Kernel) plus the `latency` and `agreement` probes,
@@ -16,10 +16,10 @@ The protocol is artifacts/cases/iteration/protocol.md.
   - `wrong-c-verify/mtp.rs`: verification boosts the next token's logit so
     every draft token is accepted without matching the target's choice.
 
-Path dependencies into the base tree (`sdk/uniserve`, `packages/latency`,
+Path dependencies into the base tree (`sdk/evoserve`, `packages/latency`,
 `packages/agreement`, `packages/qwen3-vl`) are written as absolute paths into
 `<tree>` (default: the repository root containing this script) so `serve.sh`
-can copy `uniserve-qwen36/` into a fresh git checkout per run without breaking
+can copy `evoserve-qwen36/` into a fresh git checkout per run without breaking
 dependencies.
 """
 
@@ -32,7 +32,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PACKAGES = HERE / "packages"
-MODELS_DIR = Path(os.environ.get("UNISERVE_MODELS_DIR", "/workspace/models"))
+MODELS_DIR = Path(os.environ.get("EVOSERVE_MODELS_DIR", "/workspace/models"))
 
 
 def copy_package(
@@ -43,7 +43,7 @@ def copy_package(
         shutil.rmtree(dst_dir)
     shutil.copytree(src_dir / "src", dst_dir / "src")
     name = src_dir.name
-    deps = [f'uniserve = {{ path = "{tree}/sdk/uniserve" }}']
+    deps = [f'evoserve = {{ path = "{tree}/sdk/evoserve" }}']
     for dep, spec in sorted(extra_deps.items()):
         deps.append(f"{dep} = {spec}")
     cargo = "\n".join(
@@ -64,8 +64,8 @@ def copy_package(
 
 
 def write_deployment(tree: Path) -> Path:
-    """Writes packages/uniserve-qwen36/ with editable 4-interface packages."""
-    root = PACKAGES / "uniserve-qwen36"
+    """Writes packages/evoserve-qwen36/ with editable 4-interface packages."""
+    root = PACKAGES / "evoserve-qwen36"
     if root.exists():
         shutil.rmtree(root)
     (root / "src").mkdir(parents=True)
@@ -114,13 +114,13 @@ def write_deployment(tree: Path) -> Path:
             "# Qwen3.6-35B-A3B BF16 with MTP speculative decoding on 1 GB200,",
             "# editable Model, Schedule, Runner, Kernel packages plus probes.",
             "[package]",
-            'name = "uniserve-qwen36"',
+            'name = "evoserve-qwen36"',
             'version = "0.1.0"',
             'edition = "2024"',
             "publish = false",
             "",
             "[dependencies]",
-            f'uniserve = {{ path = "{tree}/sdk/uniserve" }}',
+            f'evoserve = {{ path = "{tree}/sdk/evoserve" }}',
             'qwen36 = { path = "qwen36" }',
             'qwen36-mtp = { path = "qwen36-mtp" }',
             'speculation = { path = "speculation" }',
@@ -130,7 +130,7 @@ def write_deployment(tree: Path) -> Path:
             f'latency = {{ path = "{tree}/packages/latency" }}',
             f'agreement = {{ path = "{tree}/packages/agreement" }}',
             "",
-            "[package.metadata.uniserve]",
+            "[package.metadata.evoserve]",
             f'model_dir = "{MODELS_DIR / "Qwen3.6-35B-A3B"}"',
             'served_model_name = "Qwen3.6-35B-A3B"',
             "max_model_len = 65536",
@@ -141,25 +141,25 @@ def write_deployment(tree: Path) -> Path:
             "cuda_graph_config = { prefill_token_sizes = [512, 2048], "
             "decode_batch_sizes = [1, 2, 4, 8, 16, 32] }",
             "",
-            "[package.metadata.uniserve.admin_config]",
+            "[package.metadata.evoserve.admin_config]",
             'host = "127.0.0.1"',
             "port = 18791",
             "",
-            "[package.metadata.uniserve.update_config]",
+            "[package.metadata.evoserve.update_config]",
             'trial = "90s"',
             "",
-            "[package.metadata.uniserve.update_config.rollback.metrics]",
+            "[package.metadata.evoserve.update_config.rollback.metrics]",
             "departed_tokens_total = 0",
             "",
-            "[package.metadata.uniserve.storage_config]",
+            "[package.metadata.evoserve.storage_config]",
             'buffer_pool_trace = "/var/tmp/cases-iteration/trace"',
             "",
-            "[[package.metadata.uniserve.worker_groups]]",
+            "[[package.metadata.evoserve.worker_groups]]",
             'id = "model"',
             'ranks = ["cuda:0"]',
             "queue_depth = 2",
             "",
-            "[package.metadata.uniserve.worker_groups.blocks.model]",
+            "[package.metadata.evoserve.worker_groups.blocks.model]",
             "",
             "[workspace]",
             "",
@@ -169,7 +169,7 @@ def write_deployment(tree: Path) -> Path:
 
     main_rs = "\n".join(
         [
-            "//! Case 1 deployment `uniserve-qwen36`: Qwen3.6-35B-A3B with MTP",
+            "//! Case 1 deployment `evoserve-qwen36`: Qwen3.6-35B-A3B with MTP",
             "//! speculative decoding across all four interfaces plus probes.",
             "",
             "fn main() {",
@@ -187,7 +187,7 @@ def write_deployment(tree: Path) -> Path:
 
     readme = "\n".join(
         [
-            "# uniserve-qwen36",
+            "# evoserve-qwen36",
             "",
             "Deployment repository for Qwen3.6-35B-A3B (BF16) with MTP",
             "speculative decoding on one GB200.",
@@ -203,8 +203,8 @@ def write_deployment(tree: Path) -> Path:
             "",
             "## Commands",
             "",
-            "- Read serving metrics: `uniserve stats .`",
-            "- Apply an edit live: `uniserve serve .`",
+            "- Read serving metrics: `evoserve stats .`",
+            "- Apply an edit live: `evoserve serve .`",
             "",
         ]
     )
@@ -318,12 +318,12 @@ def write_variants(tree: Path) -> None:
                 "//! target verification and prefill while executing `draft`",
                 "//! eagerly so `Mtp::draft` runs live on Trial.",
                 "",
-                "use uniserve::Result;",
-                "use uniserve::model::{Batch, Call};",
-                "use uniserve::register;",
-                "use uniserve::runner::{GraphRunner, Runner};",
-                "use uniserve::schedule::Bucket;",
-                "use uniserve::speculative::SpeculativeRunner;",
+                "use evoserve::Result;",
+                "use evoserve::model::{Batch, Call};",
+                "use evoserve::register;",
+                "use evoserve::runner::{GraphRunner, Runner};",
+                "use evoserve::schedule::Bucket;",
+                "use evoserve::speculative::SpeculativeRunner;",
                 "",
                 "#[derive(Default)]",
                 "struct DraftEager {",

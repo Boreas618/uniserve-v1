@@ -8,7 +8,7 @@ one object serves every sort.
 
 import json
 
-from uniserve_compile import cuda
+from evoserve_compile import cuda
 
 
 def compile(request):
@@ -18,7 +18,7 @@ def compile(request):
     ]
     cuda.native(request, units)
     metadata = {
-        "name": "uniserve_launch",
+        "name": "evoserve_launch",
         "signature": {
             "ids": "*i32",
             "scales": "*u8",

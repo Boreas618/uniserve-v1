@@ -28,10 +28,10 @@ import rust_hazards as shared_rust_hazards  # noqa: E402
 
 CONNECTIONS_HARNESS_RS = r"""
 use std::collections::{BTreeMap, BTreeSet};
-use uniserve_core::connections::{
+use evoserve_core::connections::{
     ConnId, ConnState, ConnectionFault, Connections, Input, ListenerId, Output, recorded,
 };
-use uniserve_core::machine::{Machine, drain};
+use evoserve_core::machine::{Machine, drain};
 
 fn fail(prop: &str, msg: &str) -> ! {
     println!("VIOLATED:{prop}: {msg}");
@@ -753,7 +753,7 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Run Rust-side hazard checks for uniserve_core::connections."
+        description="Run Rust-side hazard checks for evoserve_core::connections."
     )
     ap.add_argument("--deps-dir", type=Path, default=None)
     ap.add_argument("--workers", type=int, default=8)

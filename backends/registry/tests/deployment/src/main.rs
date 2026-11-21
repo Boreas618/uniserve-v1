@@ -14,9 +14,9 @@
 
 use layers::ops::{Add, AddArgs, Cat, CatArgs};
 use layers::prelude::*;
-use uniserve::compute::Arg;
-use uniserve::request::RequestId;
-use uniserve::schedule::{Batch as Work, Budget, Queue, Schedule, Shortage, Victim};
+use evoserve::compute::Arg;
+use evoserve::request::RequestId;
+use evoserve::schedule::{Batch as Work, Budget, Queue, Schedule, Shortage, Victim};
 
 /// `out = 2 x`, by one of two kernels.
 struct Double;
@@ -44,7 +44,7 @@ impl Op for Double {
 
     /// `fast` is read by the key alone, which the base resolved before.
     fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<DoubleArgs<'a>> {
-        let [x, out] = uniserve::kernel::listed(Self::NAME, arguments)?;
+        let [x, out] = evoserve::kernel::listed(Self::NAME, arguments)?;
         Ok(DoubleArgs {
             x: x.read()?,
             out: out.write()?,
@@ -130,15 +130,15 @@ impl Model for Toy {
             },
             "write_weight" => {
                 // Attempt to write a read-only weight handle via `all_reduce`.
-                uniserve::base::all_reduce(
-                    uniserve::mesh::Axis::Tensor,
+                evoserve::base::all_reduce(
+                    evoserve::mesh::Axis::Tensor,
                     self.weight.handle(),
                 )?;
                 unreachable!("writing a weight must fault at the handle boundary");
             }
             "write_past" => {
                 let (past, _) = batch.contexts.kv.split();
-                uniserve::base::copy(past.handle(), batch.ids.handle())?;
+                evoserve::base::copy(past.handle(), batch.ids.handle())?;
                 unreachable!("writing past must fault at the handle boundary");
             }
             "register_late" => {
@@ -172,10 +172,10 @@ struct Fifo;
 /// The batch of every waiting request of `queue`, one token each, into `group`: a function of
 /// its own, which a probe attaches to by its name.
 #[inline(never)]
-fn waiting_first(queue: &Queue, group: &uniserve::schedule::Group) -> Work {
+fn waiting_first(queue: &Queue, group: &evoserve::schedule::Group) -> Work {
     let mut batch = Work::new(group);
     for request in queue.waiting() {
-        batch.work.push(uniserve::schedule::Work {
+        batch.work.push(evoserve::schedule::Work {
             request: request.id(),
             tokens: 1,
         });
@@ -187,7 +187,7 @@ impl Schedule for Fifo {
     fn pick(&mut self, queue: &Queue, _budget: &Budget) -> Vec<Work> {
         // Trigger a forbidden kernel launch inside `Schedule::pick` when request 999 is queued.
         if queue.waiting().any(|request| request.id().0 == 999) {
-            let _ = uniserve::base::launch(1, [1, 1, 1], &[]);
+            let _ = evoserve::base::launch(1, [1, 1, 1], &[]);
             return Vec::new();
         }
         let Some(group) = queue.groups().first() else {

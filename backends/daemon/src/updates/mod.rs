@@ -1,6 +1,6 @@
 //! The deployment's updates: moving it to another set of modules as a trial.
 //!
-//! All state transitions execute in [`uniserve_core::updater::Updater`]. This module is the thin
+//! All state transitions execute in [`evoserve_core::updater::Updater`]. This module is the thin
 //! daemon backend over that machine: it owns the engine supervision client ([`Processes`]), the
 //! monotonic clock, the tokio notification channels (`transitions`, `rooms`, `watch`), the active
 //! trial threshold evaluator ([`trial::Trial`]), and the convergence trace ([`trace`]).
@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use proto::admin::{Failure, Phase, StepTime, Unavailable, UpdateReport};
 use proto::process::{self, Spawn, report};
 use serde_json::{Value, json};
-use uniserve_core::Machine as _;
-use uniserve_core::updater as core;
+use evoserve_core::Machine as _;
+use evoserve_core::updater as core;
 
 use crate::epoch::{Epoch, Epochs};
 use crate::package::trace;
@@ -125,7 +125,7 @@ pub(crate) fn spawn_advancer(
     awake: std::sync::mpsc::Receiver<()>,
 ) -> anyhow::Result<()> {
     std::thread::Builder::new()
-        .name("uniserve-updater".into())
+        .name("evoserve-updater".into())
         .spawn(move || {
             while awake.recv().is_ok() {
                 while awake.try_recv().is_ok() {}
@@ -135,7 +135,7 @@ pub(crate) fn spawn_advancer(
     Ok(())
 }
 
-/// The daemon's updater: thin backend driving [`uniserve_core::updater::Updater`].
+/// The daemon's updater: thin backend driving [`evoserve_core::updater::Updater`].
 pub(crate) struct Updater {
     epochs: Arc<Epochs>,
     deployment: String,
@@ -254,7 +254,7 @@ impl Updater {
         }
     }
 
-    /// Feeds `input` into [`uniserve_core::updater::Updater`] and executes every emitted output in
+    /// Feeds `input` into [`evoserve_core::updater::Updater`] and executes every emitted output in
     /// order, feeding synchronous RPC replies back until the machine quiesces.
     fn drive(&self, state: &mut State, input: core::Input, now_ns: u64) -> Driven {
         let mut driven = Driven {

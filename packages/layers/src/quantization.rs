@@ -25,8 +25,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
-use uniserve::checkpoint::Weights;
-use uniserve::{Error, Result};
+use evoserve::checkpoint::Weights;
+use evoserve::{Error, Result};
 
 /// How one projection's weight is stored, and so which product computes with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,7 +226,7 @@ impl Quantization {
 
     /// Rejects a non-empty deployment quantization policy for models that serve only their
     /// checkpoint's own representation.
-    pub fn check_own(checkpoint: &uniserve::checkpoint::Checkpoint, model: &str) -> Result<()> {
+    pub fn check_own(checkpoint: &evoserve::checkpoint::Checkpoint, model: &str) -> Result<()> {
         let policy = checkpoint.quantization();
         if !policy.is_empty() {
             return Err(Error::new(format!(

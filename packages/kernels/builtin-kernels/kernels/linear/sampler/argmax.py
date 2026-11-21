@@ -11,7 +11,7 @@ value is strictly greater, which is what keeps the lowest index among equals.
 
 import triton
 import triton.language as tl
-from uniserve_kernels import dependent_launch
+from evoserve_kernels import dependent_launch
 
 
 @triton.jit(do_not_specialize=["rows"])

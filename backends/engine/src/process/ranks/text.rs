@@ -172,7 +172,7 @@ pub(crate) fn encoder_class(layout: &CacheLayout) -> Result<u8> {
 /// Digest of the content-keyed context fields declared by `model`, used as the storage class
 /// tensor descriptor (`storage::runtime::Class::tensors`).
 pub(crate) fn feature_tensors(model: &crate::package::PackageModel) -> [u8; 32] {
-    let mut tensors = storage::key::Digest::new(b"uniserve.content-fields");
+    let mut tensors = storage::key::Digest::new(b"evoserve.content-fields");
     if let Some(ctx) = model.content_context() {
         tensors.text(&ctx.name);
         tensors.number(ctx.decl.bytes_per_position);

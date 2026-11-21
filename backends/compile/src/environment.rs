@@ -1,10 +1,10 @@
 //! The compile environment: the locked Python project that holds the toolchains a kernel source
 //! compiles with, and its description.
 //!
-//! The environment is the locked project `crates/compile/python` of a UniServe source tree. uv
+//! The environment is the locked project `crates/compile/python` of an EvoServe source tree. uv
 //! creates it, or brings it to the tree's lock, the first time a compile job needs it
 //! ([`Environment::sync`]), and the cache runs the environment's program,
-//! `uniserve-compile toolchain --json`, once and keeps the description ([`Toolchain`]): the
+//! `evoserve-compile toolchain --json`, once and keeps the description ([`Toolchain`]): the
 //! versions of Triton, the CuTe DSL, the CUDA toolkit, cuDNN and the host C++ compiler, the
 //! environment's distributions, its interpreter and the digest of its compile driver and of the
 //! kernel sources' shared library. Every compile job runs through that interpreter with the
@@ -32,7 +32,7 @@ use crate::{Error, Result};
 pub const PROJECT: &str = "backends/compile/python";
 
 /// The program of the compile environment.
-pub(crate) const PROGRAM: &str = "uniserve-compile";
+pub(crate) const PROGRAM: &str = "evoserve-compile";
 
 /// uv, which creates the environment from its project's lock.
 pub(crate) const UV: &str = "uv";
@@ -42,7 +42,7 @@ const DIRECTORY: &str = ".venv";
 
 /// The file in the environment's directory that records the lock the environment was last
 /// brought to: the SHA-256 of the project's `uv.lock`, in hexadecimal.
-const SYNCED_LOCK: &str = "uniserve-synced-lock";
+const SYNCED_LOCK: &str = "evoserve-synced-lock";
 
 /// The file in the project that a process holds an exclusive lock of while it decides whether to
 /// sync the environment and syncs it. It lies beside the environment's directory rather than in
@@ -202,7 +202,7 @@ impl Environment {
     pub fn compile(&self, workspace: &Path, timeout: Duration, memory: u64) -> Child {
         Child::new(&self.interpreter, timeout, memory)
             .current_dir(workspace)
-            .args(["-m", "uniserve_compile", "compile"])
+            .args(["-m", "evoserve_compile", "compile"])
     }
 }
 
@@ -261,7 +261,7 @@ pub struct Cudnn {
     pub lib: PathBuf,
 }
 
-/// The kernel sources' shared library (`uniserve_kernels`, `crates/kernels/python`) as the
+/// The kernel sources' shared library (`evoserve_kernels`, `crates/kernels/python`) as the
 /// environment installs it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -274,8 +274,8 @@ pub struct Kernels {
     pub include: PathBuf,
 }
 
-/// The toolchain description `uniserve-compile toolchain --json` prints
-/// (`uniserve_compile.toolchain.Toolchain`), which a compile job is passed back in its request.
+/// The toolchain description `evoserve-compile toolchain --json` prints
+/// (`evoserve_compile.toolchain.Toolchain`), which a compile job is passed back in its request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Toolchain {
@@ -294,7 +294,7 @@ pub struct Toolchain {
     pub host_compiler: Entry<PathBuf>,
     /// The SHA-256 of what the environment installs beyond the distributions' names and
     /// versions: every distribution's record of its files and every `.pth` file of its site
-    /// directories (`uniserve_compile.toolchain.installed`).
+    /// directories (`evoserve_compile.toolchain.installed`).
     #[serde(default)]
     pub installed: String,
     /// The digest of everything above, which every key carries ([`Toolchain::identity`]);

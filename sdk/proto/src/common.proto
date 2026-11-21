@@ -5,7 +5,7 @@
 
 syntax = "proto3";
 
-package uniserve.common;
+package evoserve.common;
 
 // The windows of a refusal for the engine interface's version: the peer's and the daemon's,
 // which share no version.

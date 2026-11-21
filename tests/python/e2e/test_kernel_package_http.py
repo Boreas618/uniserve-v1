@@ -53,10 +53,10 @@ from typing import Any
 
 import httpx
 import pytest
-from uniserve_testing import admin, chat, packages
-from uniserve_testing.assets import CHECKPOINTS
-from uniserve_testing.deployments import Deployments
-from uniserve_testing.servers import Server
+from evoserve_testing import admin, chat, packages
+from evoserve_testing.assets import CHECKPOINTS
+from evoserve_testing.deployments import Deployments
+from evoserve_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,
@@ -133,8 +133,8 @@ def chunked(chunk: int) -> str:
 #: near two.
 DEFECTIVE = """use chunked_rms_norm::ChunkedAddRmsNorm;
 use layers::ops::{AddRmsNorm, AddRmsNormArgs};
-use uniserve::Result;
-use uniserve::kernel::Kernel;
+use evoserve::Result;
+use evoserve::kernel::Kernel;
 
 struct InvertedWeight;
 
@@ -149,7 +149,7 @@ impl Kernel<AddRmsNorm> for InvertedWeight {
 
 fn main() {
     qwen3::register();
-    uniserve::register::kernel::<AddRmsNorm>("", InvertedWeight);
+    evoserve::register::kernel::<AddRmsNorm>("", InvertedWeight);
 }
 """
 
@@ -159,7 +159,7 @@ def dependencies(repository: Path, *names: str) -> dict[str, Any]:
     packages `names` of the tree's ``packages`` directory.
     """  # noqa: D205
     stated: dict[str, Any] = {
-        "uniserve": {"path": str(repository / "sdk" / "uniserve")},
+        "evoserve": {"path": str(repository / "sdk" / "evoserve")},
         "layers": {"path": str(repository / "packages" / "layers")},
     }
     for name in names:

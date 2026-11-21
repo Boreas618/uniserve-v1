@@ -11,8 +11,8 @@
 mod support;
 
 use support::{KV, Pool, context_state, key, step};
-use uniserve_core::contexts::{ContextDecl, Contexts, Input as ContextInput, Kind, Output};
-use uniserve_core::storage::{Cause, Completion, Medium, OwnerId, Request};
+use evoserve_core::contexts::{ContextDecl, Contexts, Input as ContextInput, Kind, Output};
+use evoserve_core::storage::{Cause, Completion, Medium, OwnerId, Request};
 
 /// B5: a resumable request grows past its maximum length, taking positions beyond its table.
 /// The context machine reserves a request's positions only within its length: a step past it

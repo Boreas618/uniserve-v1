@@ -6,13 +6,13 @@ license.workspace = true
 publish = false
 description = "Mock Qwen3 deployment: real model and kernels over dummy weights, mock tier, constant sampler, and fixed acceptance (`specs/core.md` §5.2)."
 
-[package.metadata.uniserve]
+[package.metadata.evoserve]
 load_format = "dummy"
 
 [dependencies]
 mock.workspace = true
 qwen3.workspace = true
-uniserve.workspace = true
+evoserve.workspace = true
 
 [lints]
 workspace = true

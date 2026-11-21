@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The call structure of `frame_norm_pad`'s module entry (`uniserve_launch`, `norm_pad.cu`), and
+// The call structure of `frame_norm_pad`'s module entry (`evoserve_launch`, `norm_pad.cu`), and
 // the normalizations it numbers.
 //
 // The package launches the module positionally (`functional.rs`): the compile base packs the
@@ -12,23 +12,23 @@
 
 #include <cstddef>
 #include <cstdint>
-#include "uniserve_abi.h"
+#include "evoserve_abi.h"
 
 /// The normalization a frame's values take in `frame_norm_pad`: the branch PyTorch's
 /// `GroupNormKernelImplInternal` takes for the parameters and the frame's size. The call carries
-/// its number (`uniserve_normalization`).
-enum uniserve_normalization : int32_t {
+/// its number (`evoserve_normalization`).
+enum evoserve_normalization : int32_t {
   /// `ComputeFusedParamsCUDAKernel`'s `a = rstd · gamma` and `b = −a · mean + beta`, then the
   /// apply's `a · x + b`.
-  UNISERVE_NORMALIZATION_FUSED = 0,
+  EVOSERVE_NORMALIZATION_FUSED = 0,
   /// No affine parameters: `(x − mean) · rstd`.
-  UNISERVE_NORMALIZATION_CENTERED = 1,
+  EVOSERVE_NORMALIZATION_CENTERED = 1,
   /// One-pixel frames (`GroupNorm1dForward`).
-  UNISERVE_NORMALIZATION_SINGLEPIXEL = 2,
+  EVOSERVE_NORMALIZATION_SINGLEPIXEL = 2,
 };
 
 /// The call structure of `frame_norm_pad`'s module entry.
-struct uniserve_frame_norm_pad_call {
+struct evoserve_frame_norm_pad_call {
   /// The values' address.
   uint64_t values;
   /// Elements between batches.
@@ -86,36 +86,36 @@ struct uniserve_frame_norm_pad_call {
   /// The [`Normalization`] the kernel takes, by its number.
   int32_t normalization;
   /// The entry's NUL-terminated error message.
-  char error[UNISERVE_MESSAGE];
+  char error[EVOSERVE_MESSAGE];
 };
 
-static_assert(sizeof(uniserve_frame_norm_pad_call) == 728, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, values) == 0, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, values_batch) == 8, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, values_channel) == 16, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, values_frame) == 24, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, mean) == 32, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, rstd) == 40, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, weight) == 48, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, bias) == 56, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, out) == 64, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, out_batch) == 72, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, out_channel) == 80, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, out_frame) == 88, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, out_height) == 96, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, out_width) == 104, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, channels) == 112, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, frames) == 120, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, height) == 128, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, width) == 136, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, out_frames) == 144, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, out_rows) == 152, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, out_columns) == 160, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, channels_per_group) == 168, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, groups) == 176, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, top) == 184, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, left) == 192, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, front) == 200, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, reflect) == 208, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, normalization) == 212, "the launch's packing of uniserve_frame_norm_pad_call");
-static_assert(offsetof(uniserve_frame_norm_pad_call, error) == 216, "the launch's packing of uniserve_frame_norm_pad_call");
+static_assert(sizeof(evoserve_frame_norm_pad_call) == 728, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, values) == 0, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, values_batch) == 8, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, values_channel) == 16, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, values_frame) == 24, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, mean) == 32, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, rstd) == 40, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, weight) == 48, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, bias) == 56, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, out) == 64, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, out_batch) == 72, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, out_channel) == 80, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, out_frame) == 88, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, out_height) == 96, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, out_width) == 104, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, channels) == 112, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, frames) == 120, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, height) == 128, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, width) == 136, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, out_frames) == 144, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, out_rows) == 152, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, out_columns) == 160, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, channels_per_group) == 168, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, groups) == 176, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, top) == 184, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, left) == 192, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, front) == 200, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, reflect) == 208, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, normalization) == 212, "the launch's packing of evoserve_frame_norm_pad_call");
+static_assert(offsetof(evoserve_frame_norm_pad_call, error) == 216, "the launch's packing of evoserve_frame_norm_pad_call");

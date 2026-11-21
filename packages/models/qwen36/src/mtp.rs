@@ -11,9 +11,9 @@
 use layers::nn::{Linear, Partial, RmsNorm, attention_context};
 use layers::ops::{Cat, CatArgs, DEFAULT_SPAN, IndexSelect, IndexSelectArgs, KEYS};
 use layers::prelude::*;
-use uniserve::compute::{self, Arg, Grid, Source, Value};
-use uniserve::context;
-use uniserve::model::Proposal;
+use evoserve::compute::{self, Arg, Grid, Source, Value};
+use evoserve::context;
+use evoserve::model::Proposal;
 
 use crate::attention::AttentionCoords;
 use crate::config::{Config, LayerType};
@@ -21,16 +21,16 @@ use crate::model::{DecoderLayer, Qwen36};
 
 const MTP_STEP_CUDA: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "mtp_step_build.py"),
-        uniserve::kernel_file!("mtp_step.cu", "mtp_step.cu"),
+        evoserve::kernel_file!("build.py", "mtp_step_build.py"),
+        evoserve::kernel_file!("mtp_step.cu", "mtp_step.cu"),
     ],
     module: "build",
 };
 
 const DUAL_NORM_CAT: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "dual_norm_cat_build.py"),
-        uniserve::kernel_file!("dual_norm_cat.cu", "dual_norm_cat.cu"),
+        evoserve::kernel_file!("build.py", "dual_norm_cat_build.py"),
+        evoserve::kernel_file!("dual_norm_cat.cu", "dual_norm_cat.cu"),
     ],
     module: "build",
 };
@@ -139,7 +139,7 @@ impl Mtp {
             if tokens > 0 {
                 let program = compute::module(
                     DUAL_NORM_CAT,
-                    &[("KERNEL", Value::Text("uniserve_embed_dual_rms_norm_cat_bf16"))],
+                    &[("KERNEL", Value::Text("evoserve_embed_dual_rms_norm_cat_bf16"))],
                 )?;
                 compute::launch(
                     &program,
@@ -171,7 +171,7 @@ impl Mtp {
                 if tokens > 0 {
                     let program = compute::module(
                         DUAL_NORM_CAT,
-                        &[("KERNEL", Value::Text("uniserve_dual_rms_norm_cat_bf16"))],
+                        &[("KERNEL", Value::Text("evoserve_dual_rms_norm_cat_bf16"))],
                     )?;
                     compute::launch(
                         &program,
@@ -279,7 +279,7 @@ impl Mtp {
         let commit_arg = commit.unwrap_or(ids);
         let prep_module = compute::module(
             MTP_STEP_CUDA,
-            &[("KERNEL", Value::Text("uniserve_mtp_prepare"))],
+            &[("KERNEL", Value::Text("evoserve_mtp_prepare"))],
         )?;
         compute::launch(
             &prep_module,
@@ -397,7 +397,7 @@ impl Mtp {
         let mut prop_parents = Tensor::temporary(&[rows, self.drafts], DType::I32);
         let pack_module = compute::module(
             MTP_STEP_CUDA,
-            &[("KERNEL", Value::Text("uniserve_mtp_pack_proposal"))],
+            &[("KERNEL", Value::Text("evoserve_mtp_pack_proposal"))],
         )?;
         let pack_grid = Grid::linear(rows.div_ceil(64).max(1));
         for step_base in (0..self.drafts).step_by(4) {

@@ -20,7 +20,7 @@ pub(crate) fn agent_name() -> std::io::Result<String> {
         rustix::rand::getrandom(buffer, rustix::rand::GetRandomFlags::empty())
     })?;
     let hex: String = identity.iter().map(|byte| format!("{byte:02x}")).collect();
-    Ok(format!("uniserve-transfer-{hex}"))
+    Ok(format!("evoserve-transfer-{hex}"))
 }
 
 /// Fills all of `target` from `read`, retrying `EINTR` and short reads.

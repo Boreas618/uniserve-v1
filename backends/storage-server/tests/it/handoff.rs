@@ -22,7 +22,7 @@ mod device {
     };
     use crate::transfer::device::{device_bytes, device_storage, gpus, record};
     use crate::transfer::{Paths, calibration, read, transfer_pid};
-    use uniserve::kv::Transport;
+    use evoserve::kv::Transport;
 
     /// A server whose Transfer Server copies on every GPU the driver shows and crosses to other
     /// servers' storage over each of `crossing`, at the rates the calibration step timed for it;
@@ -308,7 +308,7 @@ mod device {
     /// The environment variable that names the second host of the cases across two hosts: an
     /// ssh destination that mounts this repository at the same path, has the GPUs, RDMA ports,
     /// NIXL and Mooncake packages of this host, and reaches it by its host name.
-    const PEER_HOST: &str = "UNISERVE_PEER_HOST";
+    const PEER_HOST: &str = "EVOSERVE_PEER_HOST";
 
     /// The second host's half of the handoff cases across two hosts ([`across_hosts`]), which
     /// they run there as this case of this test executable: a server other hosts reach, whose
@@ -459,25 +459,25 @@ mod device {
     }
 
     #[test]
-    #[ignore = "requires a second host (UNISERVE_PEER_HOST), two CUDA devices on each, NIXL and RDMA ports"]
+    #[ignore = "requires a second host (EVOSERVE_PEER_HOST), two CUDA devices on each, NIXL and RDMA ports"]
     fn an_import_reads_a_lend_on_another_host_through_nixl() {
         across_hosts(false, Transport::Nixl);
     }
 
     #[test]
-    #[ignore = "requires a second host (UNISERVE_PEER_HOST), two CUDA devices on each, NIXL and RDMA ports"]
+    #[ignore = "requires a second host (EVOSERVE_PEER_HOST), two CUDA devices on each, NIXL and RDMA ports"]
     fn an_import_pushed_from_another_host_is_written_through_nixl() {
         across_hosts(true, Transport::Nixl);
     }
 
     #[test]
-    #[ignore = "requires a second host (UNISERVE_PEER_HOST), two CUDA devices on each, Mooncake Transfer Engine and RDMA ports"]
+    #[ignore = "requires a second host (EVOSERVE_PEER_HOST), two CUDA devices on each, Mooncake Transfer Engine and RDMA ports"]
     fn an_import_reads_a_lend_on_another_host_through_the_transfer_engine() {
         across_hosts(false, Transport::Mooncake);
     }
 
     #[test]
-    #[ignore = "requires a second host (UNISERVE_PEER_HOST), two CUDA devices on each, Mooncake Transfer Engine and RDMA ports"]
+    #[ignore = "requires a second host (EVOSERVE_PEER_HOST), two CUDA devices on each, Mooncake Transfer Engine and RDMA ports"]
     fn an_import_pushed_from_another_host_is_written_through_the_transfer_engine() {
         across_hosts(true, Transport::Mooncake);
     }

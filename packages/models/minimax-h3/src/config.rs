@@ -2,7 +2,7 @@
 //! schedulers and a student's contract state, and the pipeline's fixed rules.
 
 use serde_json::Value;
-use uniserve::prelude::*;
+use evoserve::prelude::*;
 
 /// Frames per second of every generated video.
 pub(crate) const FPS: u32 = 24;

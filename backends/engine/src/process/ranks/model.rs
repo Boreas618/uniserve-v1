@@ -136,7 +136,7 @@ pub(crate) fn graph_buckets_with_modules(
             (&owned.0, owned.1.as_ref())
         }
     };
-    let options = uniserve::runner::RunnerOptions {
+    let options = evoserve::runner::RunnerOptions {
         decode_batch_sizes: rows,
         prefill_token_sizes: tokens,
         drafts,

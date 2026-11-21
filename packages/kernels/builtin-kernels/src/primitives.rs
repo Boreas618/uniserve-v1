@@ -1,4 +1,4 @@
-//! The tensor primitives' kernels (`uniserve::primitives`): the operators a tensor library's
+//! The tensor primitives' kernels (`evoserve::primitives`): the operators a tensor library's
 //! device backend computes with, which the base calls for every device operation of its tensors
 //! and a model calls as any other operator.
 //!
@@ -8,19 +8,19 @@
 //! far as the address arithmetic goes, and an axis of one element is none at all ([`merge`]); the
 //! axes left are the rank a program is compiled for, so a call over contiguous operands of any
 //! shape is rank 1. A program takes [`SLOTS`] strides per strided operand (`s0` to `s5`) and
-//! `SLOTS − 1` extents (`d1` to `d5`), right-aligned, each an `i64` word (`uniserve_kernels.strided`,
+//! `SLOTS − 1` extents (`d1` to `d5`), right-aligned, each an `i64` word (`evoserve_kernels.strided`,
 //! the address arithmetic the programs share).
 
-use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
-use uniserve::kernel::Kernel;
-use uniserve::primitives::{
+use evoserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
+use evoserve::kernel::Kernel;
+use evoserve::primitives::{
     Binary, Cast, CastArgs, CopyStrided, CopyStridedArgs, Difference, DifferenceArgs,
     ElementwiseBinary, ElementwiseBinaryArgs, ElementwiseUnary, ElementwiseUnaryArgs,
     ElementwiseWhere, ElementwiseWhereArgs, Fill, FillArgs, Index, IndexArgs, Indexing, Reduce,
     ReduceArgs, Reduction,
 };
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result, kernel_file, register};
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, kernel_file, register};
 
 /// The axes a program addresses: the stride words it takes per strided operand.
 const SLOTS: usize = 6;
@@ -422,7 +422,7 @@ fn pointer(dtype: DType) -> Value {
     }
 }
 
-/// The type a program computes `dtype` elements in (`uniserve_kernels.strided`'s `COMPUTE`).
+/// The type a program computes `dtype` elements in (`evoserve_kernels.strided`'s `COMPUTE`).
 fn computes(dtype: DType) -> &'static str {
     match dtype {
         DType::F64 => "fp64",

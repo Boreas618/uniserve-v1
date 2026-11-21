@@ -40,7 +40,7 @@ use platform::{
     DeviceAllocation, Event, EventFlags, HostRegistration, Nvml, PeerMapping, PrimaryContext,
     ShareableHandle, Stream, memcpy_async,
 };
-use uniserve::kv::Transport;
+use evoserve::kv::Transport;
 
 use super::{Calibration, Cost, LinkCost, Method, RemoteCost, RemotePath};
 use crate::Error;
@@ -536,7 +536,7 @@ fn source_gpu_index(numa_nodes: &[Option<u32>], destination_index: usize) -> usi
 /// A memfd of `bytes`, its pages preferring `numa_node`.
 fn host_buffer(numa_node: Option<u32>, bytes: usize) -> Result<OwnedFd, Error> {
     let descriptor = rustix::fs::memfd_create(
-        c"uniserve-transfer-calibration",
+        c"evoserve-transfer-calibration",
         rustix::fs::MemfdFlags::CLOEXEC,
     )
     .map_err(std::io::Error::from)?;

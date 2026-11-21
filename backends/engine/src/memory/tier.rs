@@ -1,6 +1,6 @@
 //! Storage tier backend registrations.
 //!
-//! Blocks outside device memory live in registered `Tier` implementations (`uniserve::tier::Tier`):
+//! Blocks outside device memory live in registered `Tier` implementations (`evoserve::tier::Tier`):
 //! host memory is a native backend registration (`"host"`), and packages (such as `packages/mock`
 //! registering `"mock"`) supply additional tiers over the exact same interface (`holds`, `get`,
 //! `put`).
@@ -12,11 +12,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use uniserve_core::Key;
+use evoserve_core::Key;
 
 use crate::error::{Error, Result};
 
-/// One native or package-backed storage tier outside device memory (`uniserve::tier::Tier`).
+/// One native or package-backed storage tier outside device memory (`evoserve::tier::Tier`).
 pub trait TierBackend: Send + Sync {
     /// Registration key of this tier (e.g., `"host"`, `"mock"`, `"remote/mooncake"`).
     fn name(&self) -> &str;

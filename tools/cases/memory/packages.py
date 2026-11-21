@@ -33,11 +33,11 @@ PACKAGES = HERE / "packages"
 # The repository's root, as the packages' path dependencies name it from
 # packages/<name>/.
 ROOT = "../../../../.."
-MODELS_DIR = Path(os.environ.get("UNISERVE_MODELS_DIR", "/workspace/models"))
+MODELS_DIR = Path(os.environ.get("EVOSERVE_MODELS_DIR", "/workspace/models"))
 
 _hosts = [
     h.strip()
-    for h in os.environ.get("UNISERVE_HOSTS", "").split(",")
+    for h in os.environ.get("EVOSERVE_HOSTS", "").split(",")
     if h.strip()
 ]
 PRIMARY_HOST = os.environ.get("RANK4", _hosts[0] if _hosts else "rank-4")
@@ -46,7 +46,7 @@ LEADER_HOST = os.environ.get(
 )
 PRIMARY_ADDR = os.environ.get("RANK4_ADDR", "10.244.19.78")
 MOONCAKE_ADDR = os.environ.get(
-    "UNISERVE_MOONCAKE_MASTER_ADDR", f"{PRIMARY_ADDR}:50281"
+    "EVOSERVE_MOONCAKE_MASTER_ADDR", f"{PRIMARY_ADDR}:50281"
 )
 
 TARGETS = (
@@ -103,7 +103,7 @@ def cargo_toml(
         "publish = false",
         "",
         "[dependencies]",
-        f'uniserve = {{ path = "{ROOT}/sdk/uniserve" }}',
+        f'evoserve = {{ path = "{ROOT}/sdk/evoserve" }}',
     ]
     if inner == RECLAIM:
         lines.append(f'reclaim = {{ path = "{ROOT}/packages/reclaim" }}')
@@ -115,7 +115,7 @@ def cargo_toml(
         lines.append('wrong = { path = "../../wrong" }')
     lines += [
         "",
-        "[package.metadata.uniserve]",
+        "[package.metadata.evoserve]",
         f'model_dir = "{MODELS_DIR / "Qwen3.6-35B-A3B"}"',
         'served_model_name = "Qwen3.6-35B-A3B"',
         "max_model_len = 16384",
@@ -125,24 +125,24 @@ def cargo_toml(
         else f'hosts = ["{LEADER_HOST}"]',
         f"data_parallel_size = {len(groups)}",
         "",
-        "[package.metadata.uniserve.admin_config]",
+        "[package.metadata.evoserve.admin_config]",
         'host = "127.0.0.1"',
         "port = 18794",
         "join = 29713",
         "",
         *(
             [
-                "[package.metadata.uniserve.update_config]",
+                "[package.metadata.evoserve.update_config]",
                 f"baseline = {baseline}",
                 "",
             ]
             if baseline
             else []
         ),
-        "[package.metadata.uniserve.kv_cache_config]",
+        "[package.metadata.evoserve.kv_cache_config]",
         f"mooncake = {MOONCAKE}",
         "",
-        "[package.metadata.uniserve.storage_config]",
+        "[package.metadata.evoserve.storage_config]",
         "# Each host's own transfer calibration, measured there by serve.sh.",
         "transfer_calibration = "
         '"/var/tmp/cases-memory/transfer-calibration.json"',
@@ -154,12 +154,12 @@ def cargo_toml(
     for i, ranks in enumerate(groups):
         lines += [
             "",
-            "[[package.metadata.uniserve.worker_groups]]",
+            "[[package.metadata.evoserve.worker_groups]]",
             f'id = "model-{i}"',
             f'ranks = ["{ranks}"]',
             "queue_depth = 2",
             "",
-            "[package.metadata.uniserve.worker_groups.blocks.model]",
+            "[package.metadata.evoserve.worker_groups.blocks.model]",
         ]
     lines += ["", "[workspace]", ""]
     return "\n".join(lines)
@@ -177,7 +177,7 @@ def main_rs(name: str, inner: str, kinds: list[str]) -> str:
     return (
         f"//! Case 5's deployment, point package {name}.\n\n"
         "fn main() {\n"
-        f"    uniserve::register::schedule({schedule});\n"
+        f"    evoserve::register::schedule({schedule});\n"
         "}\n"
     )
 

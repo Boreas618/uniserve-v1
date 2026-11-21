@@ -8,7 +8,7 @@ use std::time::Instant;
 use proto::request::RequestId;
 use storage::Key;
 use storage::runtime::{self, Cause, Completion, GroupId, Medium, OwnerId};
-use uniserve::schedule::{BlockId, Victim};
+use evoserve::schedule::{BlockId, Victim};
 
 use crate::batch::Batch;
 

@@ -38,7 +38,7 @@ use super::Package;
 
 /// Prefix of staging files written beside their destination when adding missing paths to an
 /// existing copy; skipped by [`read_at`].
-const STAGING_PREFIX: &str = ".uniserve-tmp-";
+const STAGING_PREFIX: &str = ".evoserve-tmp-";
 
 /// Keeps the leader's copy of the source `package`'s module is built from, using `files` already
 /// collected by [`super::Package::read_and_keep`] so the package tree and `cargo metadata` are

@@ -14,11 +14,11 @@ use layers::ops::{
     CausalConv1d, CausalConv1dArgs, GatedDelta, GatedDeltaArgs, GatedDeltaRule, GatedDeltaRuleArgs,
     GatedRmsNorm, GatedRmsNormArgs, MATRICES, WINDOW, axes::VALUE_KEY,
 };
-use uniserve::compute::{self, Arg, File, Grid, Source, Value};
-use uniserve::context::{self, Field};
-use uniserve::kernel::{Kernel, call};
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result, register};
+use evoserve::compute::{self, Arg, File, Grid, Source, Value};
+use evoserve::context::{self, Field};
+use evoserve::kernel::{Kernel, call};
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, register};
 
 use crate::triton::{F32_ARG, I32_ARG, I32_PTR_UNALIGNED, I64_ARG, ptr, ptr_unaligned};
 
@@ -42,7 +42,7 @@ const CONV_TOKENS: usize = 16;
 /// 512 MiB at the bound).
 const CHUNK_STATE_SLOTS: usize = 16_384;
 
-const RULE_FILES: &[File] = &[uniserve::kernel_file!(
+const RULE_FILES: &[File] = &[evoserve::kernel_file!(
     "gated_delta_rule.py",
     "recurrent/gated_delta_rule.py"
 )];
@@ -58,14 +58,14 @@ const fn rule_program(kernel: &'static str) -> Source {
 /// The recurrent rule on sm_100a: one CTA a tile of value columns of one head of one request.
 const RULE_CUDA: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "recurrent/gdn_cuda_build.py"),
-        uniserve::kernel_file!("gdn_cuda.cu", "recurrent/gdn_cuda.cu"),
+        evoserve::kernel_file!("build.py", "recurrent/gdn_cuda_build.py"),
+        evoserve::kernel_file!("gdn_cuda.cu", "recurrent/gdn_cuda.cu"),
     ],
     module: "build",
 };
 
 const CONV_PROGRAM: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "causal_conv1d.py",
         "recurrent/causal_conv1d.py"
     )],
@@ -76,8 +76,8 @@ const CONV_PROGRAM: Source = Source::Triton {
 /// The convolution on sm_100a: a register ring over the history, and a token-parallel prefill.
 const CONV_CUDA: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "recurrent/causal_conv1d_build.py"),
-        uniserve::kernel_file!("causal_conv1d_cuda.cu", "recurrent/causal_conv1d_cuda.cu"),
+        evoserve::kernel_file!("build.py", "recurrent/causal_conv1d_build.py"),
+        evoserve::kernel_file!("causal_conv1d_cuda.cu", "recurrent/causal_conv1d_cuda.cu"),
     ],
     module: "build",
 };

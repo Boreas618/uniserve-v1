@@ -849,7 +849,7 @@ fn a_threshold_reads_the_trial_from_the_switchs_end_and_the_status_keeps_its_inp
         if let Some(s) = side {
             extra.insert("trial.side".to_owned(), s.to_owned());
         }
-        uniserve::options::Options {
+        evoserve::options::Options {
             model: "model".to_owned(),
             max_model_len: 1024,
             max_num_batched_tokens: 1024,

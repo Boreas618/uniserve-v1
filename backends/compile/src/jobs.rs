@@ -279,7 +279,7 @@ impl Request {
 }
 
 /// The compile request a job reads on its standard input
-/// (`uniserve_compile.request.Request`).
+/// (`evoserve_compile.request.Request`).
 #[derive(Serialize)]
 struct Job<'a> {
     kind: &'static str,

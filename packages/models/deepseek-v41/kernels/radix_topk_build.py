@@ -1,6 +1,6 @@
 """Build module for DeepSeek-V4.1 sm_100a CUDA 128K radix top-k kernels."""
 
-from uniserve_compile import cuda
+from evoserve_compile import cuda
 
 SIGNATURES = {
     "dsv41_select_topk_full": {
@@ -93,11 +93,11 @@ def compile(request):
         "DSV41_TOPK_BLOCKS": int(request.fields.get("TOPK_BLOCKS", 2048)),
     }
     if name == "dsv41_select_topk_full_blkmax":
-        definitions["UNISERVE_KERNEL_BLKMAX"] = 1
-        definitions["UNISERVE_KERNEL_SELECT_TOPK_FULL_BLKMAX"] = 1
+        definitions["EVOSERVE_KERNEL_BLKMAX"] = 1
+        definitions["EVOSERVE_KERNEL_SELECT_TOPK_FULL_BLKMAX"] = 1
     elif name == "dsv41_select_candidate_blocks_blkmax":
-        definitions["UNISERVE_KERNEL_BLKMAX"] = 1
-        definitions["UNISERVE_KERNEL_SELECT_CANDIDATE_BLOCKS_BLKMAX"] = 1
+        definitions["EVOSERVE_KERNEL_BLKMAX"] = 1
+        definitions["EVOSERVE_KERNEL_SELECT_CANDIDATE_BLOCKS_BLKMAX"] = 1
     shared = 77824 if name == "dsv41_select_topk_and_blocks" else 0
     unit = cuda.Unit(
         source=request.package / "radix_topk.cu",

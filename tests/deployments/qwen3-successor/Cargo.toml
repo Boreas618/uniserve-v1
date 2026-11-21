@@ -8,7 +8,7 @@ description = "The deployment an update replaces `deployment-qwen3` with: the de
 
 [dependencies]
 qwen3 = { path = "../../../packages/models/qwen3" }
-uniserve.workspace = true
+evoserve.workspace = true
 
 [lints]
 workspace = true

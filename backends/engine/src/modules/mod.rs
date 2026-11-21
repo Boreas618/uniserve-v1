@@ -30,7 +30,7 @@ fn cache_io(path: impl Into<PathBuf>, source: io::Error) -> nn::Error {
 }
 
 /// The cached `.wasm` artifact of the package of `digest`, keyed by the digest and the SDK's ABI
-/// identity (`uniserve::abi::IDENTITY`), when `digest` is a non-empty hex digest: no process
+/// identity (`evoserve::abi::IDENTITY`), when `digest` is a non-empty hex digest: no process
 /// reads a module another SDK's build left.
 ///
 /// The artifact is named by the digest of the source it was built from, which its bytes cannot
@@ -42,7 +42,7 @@ fn cached_wasm_path(cache: &Path, digest: &str) -> Option<PathBuf> {
         Some(
             cache
                 .join("wasm")
-                .join(format!("{digest}-{}.wasm", uniserve::abi::IDENTITY)),
+                .join(format!("{digest}-{}.wasm", evoserve::abi::IDENTITY)),
         )
     } else {
         None
@@ -108,16 +108,16 @@ fn keep(wasm: &Path, module: &Module) {
     let _ = compile::seal::write_file(wasm, module.bytes(), &wasm_context(wasm));
 }
 
-/// Synchronizes a multi-node source copy (`src_root` = `$XDG_CACHE_HOME/uniserve/sources/<digest>`)
-/// into a single stable staging root (`stage_root` = `$XDG_CACHE_HOME/uniserve/packages/staging`),
+/// Synchronizes a multi-node source copy (`src_root` = `$XDG_CACHE_HOME/evoserve/sources/<digest>`)
+/// into a single stable staging root (`stage_root` = `$XDG_CACHE_HOME/evoserve/packages/staging`),
 /// writing only files whose contents actually changed.
 ///
-/// Keeping unchanged path dependencies (such as `sdk/uniserve` and schedule crates) at fixed paths
+/// Keeping unchanged path dependencies (such as `sdk/evoserve` and schedule crates) at fixed paths
 /// with untouched mtimes preserves Cargo's incremental `rlib` cache across hot-update edits,
 /// turning a 1-line `src/main.rs` change from a ~18s full rebuild into an ~85ms incremental build.
 /// Stale files removed from `src_root` — across both the root package and any path dependency —
 /// are pruned so `stage_root` remains an exact mirror of `src_root` (preventing deleted files in
-/// dependencies like `sdk/uniserve/src` from skewing `build.rs` ABI hashes).
+/// dependencies like `sdk/evoserve/src` from skewing `build.rs` ABI hashes).
 fn sync_staging(src_root: &Path, stage_root: &Path, rel_pkg: &Path) -> io::Result<PathBuf> {
     let mut stack = vec![src_root.to_path_buf()];
     let mut src_files = BTreeSet::new();
@@ -375,7 +375,7 @@ fn record_slice(package: &proto::config::Package, digest: &str) {
 /// builds and loads again. A generation's built-in packages' module and its deployment's module
 /// are both built here from its configuration, so a registry layers the two of one generation.
 ///
-/// Compiled `.wasm` binaries are cached by source digest under `$XDG_CACHE_HOME/uniserve/packages/wasm/`,
+/// Compiled `.wasm` binaries are cached by source digest under `$XDG_CACHE_HOME/evoserve/packages/wasm/`,
 /// and their machine code beside them (`registry::Module::cached`), so a new process neither
 /// builds nor compiles a module an earlier one loaded. The device slice (`registry::Module::slice`)
 /// is read from disk when cached and built on demand in [`slice`] only when an update compares
@@ -658,8 +658,8 @@ mod tests {
         .unwrap();
         let module_of = |name: &str| {
             wat::parse_str(format!(
-                r#"(module (@custom "uniserve_abi" "{}") (func (export "{name}")))"#,
-                uniserve::abi::IDENTITY
+                r#"(module (@custom "evoserve_abi" "{}") (func (export "{name}")))"#,
+                evoserve::abi::IDENTITY
             ))
             .unwrap()
         };
@@ -698,26 +698,26 @@ mod tests {
         let rel_pkg = Path::new("work/pkg");
 
         fs::create_dir_all(snap1.join("work/pkg/src")).unwrap();
-        fs::create_dir_all(snap1.join("sdk/uniserve/src")).unwrap();
+        fs::create_dir_all(snap1.join("sdk/evoserve/src")).unwrap();
         fs::write(snap1.join("work/pkg/Cargo.toml"), b"[package]\nname='p'\n").unwrap();
         fs::write(snap1.join("work/pkg/src/main.rs"), b"fn main() { a(); }\n").unwrap();
         fs::write(snap1.join("work/pkg/src/old.rs"), b"pub fn old() {}\n").unwrap();
-        fs::write(snap1.join("sdk/uniserve/src/lib.rs"), b"pub fn a() {}\n").unwrap();
-        fs::write(snap1.join("sdk/uniserve/src/removed.rs"), b"pub fn gone() {}\n").unwrap();
+        fs::write(snap1.join("sdk/evoserve/src/lib.rs"), b"pub fn a() {}\n").unwrap();
+        fs::write(snap1.join("sdk/evoserve/src/removed.rs"), b"pub fn gone() {}\n").unwrap();
 
         let pkg_dir = sync_staging(&snap1, &stage, rel_pkg).unwrap();
         assert_eq!(pkg_dir, stage.join(rel_pkg));
-        let dep_path = stage.join("sdk/uniserve/src/lib.rs");
+        let dep_path = stage.join("sdk/evoserve/src/lib.rs");
         let mtime_before = fs::metadata(&dep_path).unwrap().modified().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
 
-        // Second snapshot edits only `src/main.rs`, removes `src/old.rs` and `sdk/uniserve/src/removed.rs`,
-        // and keeps `sdk/uniserve/src/lib.rs` identical.
+        // Second snapshot edits only `src/main.rs`, removes `src/old.rs` and `sdk/evoserve/src/removed.rs`,
+        // and keeps `sdk/evoserve/src/lib.rs` identical.
         fs::create_dir_all(snap2.join("work/pkg/src")).unwrap();
-        fs::create_dir_all(snap2.join("sdk/uniserve/src")).unwrap();
+        fs::create_dir_all(snap2.join("sdk/evoserve/src")).unwrap();
         fs::write(snap2.join("work/pkg/Cargo.toml"), b"[package]\nname='p'\n").unwrap();
         fs::write(snap2.join("work/pkg/src/main.rs"), b"fn main() { b(); }\n").unwrap();
-        fs::write(snap2.join("sdk/uniserve/src/lib.rs"), b"pub fn a() {}\n").unwrap();
+        fs::write(snap2.join("sdk/evoserve/src/lib.rs"), b"pub fn a() {}\n").unwrap();
 
         sync_staging(&snap2, &stage, rel_pkg).unwrap();
         let mtime_after = fs::metadata(&dep_path).unwrap().modified().unwrap();
@@ -734,7 +734,7 @@ mod tests {
             "removed root package files must be pruned from staging"
         );
         assert!(
-            !stage.join("sdk/uniserve/src/removed.rs").exists(),
+            !stage.join("sdk/evoserve/src/removed.rs").exists(),
             "removed dependency files must be pruned from staging"
         );
     }

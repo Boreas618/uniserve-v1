@@ -28,7 +28,7 @@ the scratch eight times, and never the row.
 
 import triton
 import triton.language as tl
-from uniserve_kernels import dependent_launch
+from evoserve_kernels import dependent_launch
 
 #: The bits of a key one ordering pass fixes.
 RADIX = tl.constexpr(4)

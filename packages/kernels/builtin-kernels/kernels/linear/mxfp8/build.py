@@ -2,7 +2,7 @@
 
 import json
 
-from uniserve_compile import cuda
+from evoserve_compile import cuda
 
 
 def compile(request):
@@ -14,7 +14,7 @@ def compile(request):
     )
     cuda.native(request, [unit], libraries=["cublasLt"])
     metadata = {
-        "name": "uniserve_launch",
+        "name": "evoserve_launch",
         "signature": {
             "out": "*u8",
             "codes": "*u8",

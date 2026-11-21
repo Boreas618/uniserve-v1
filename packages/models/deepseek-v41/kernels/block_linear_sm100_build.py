@@ -1,6 +1,6 @@
 """Build module for Blackwell sm_100a tcgen05 MXFP8 dense/grouped cubins."""
 
-from uniserve_compile import cuda
+from evoserve_compile import cuda
 
 
 def compile(request):
@@ -21,10 +21,10 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "UNISERVE_KERNEL_BLOCK_LINEAR_TCGEN05": 1,
-                "UNISERVE_BM": bm,
-                "UNISERVE_STAGES": stages,
-                "UNISERVE_SPLIT_K": split_k,
+                "EVOSERVE_KERNEL_BLOCK_LINEAR_TCGEN05": 1,
+                "EVOSERVE_BM": bm,
+                "EVOSERVE_STAGES": stages,
+                "EVOSERVE_SPLIT_K": split_k,
             },
         )
         signature = {
@@ -55,7 +55,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"UNISERVE_KERNEL_LINEAR_SUM": 1},
+            definitions={"EVOSERVE_KERNEL_LINEAR_SUM": 1},
         )
         signature = {
             "part_ptr": "*fp32",
@@ -70,7 +70,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"UNISERVE_KERNEL_LINEAR_SUM_QUANT": 1},
+            definitions={"EVOSERVE_KERNEL_LINEAR_SUM_QUANT": 1},
         )
         signature = {
             "part_ptr": "*fp32",

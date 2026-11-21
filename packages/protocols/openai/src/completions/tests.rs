@@ -566,7 +566,7 @@ fn stop_strings_across_steps_end_each_choice_before_them() {
 fn an_unstated_max_tokens_is_openais_default() {
     let max_tokens = |body: &Value| {
         let request = accept(body);
-        let Some(uniserve::request::Action::Completion(payload)) = request.action() else {
+        let Some(evoserve::request::Action::Completion(payload)) = request.action() else {
             panic!("a completion request");
         };
         serde_json::from_slice::<Value>(payload).expect("a JSON body")["max_tokens"].clone()

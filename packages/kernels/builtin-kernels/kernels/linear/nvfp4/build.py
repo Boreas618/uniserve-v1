@@ -19,7 +19,7 @@ import importlib.util
 import json
 
 import cutlass
-from uniserve_compile import cute_dsl as driver
+from evoserve_compile import cute_dsl as driver
 
 #: The name the export gives the launcher and its header
 #: (``nvfp4_product.h``), which the entry unit includes.
@@ -40,10 +40,10 @@ MMA_INST_SHAPE_K = 64
 ALIGN = 16
 WORD = 4
 
-#: The positional launch the compile base packs into `UniserveNvfp4GemmCall`
+#: The positional launch the compile base packs into `EvoserveNvfp4GemmCall`
 #: (`nvfp4_gemm.h`).
 METADATA = {
-    "name": "uniserve_launch",
+    "name": "evoserve_launch",
     "signature": {
         "x_values": "*u8",
         "x_scales": "*u8",
@@ -64,7 +64,7 @@ METADATA = {
 def kernels(request):
     """Loads this package's CuTe DSL NVFP4 GEMM kernel module."""
     source = request.package / "nvfp4_gemm.py"
-    spec = importlib.util.spec_from_file_location("uniserve_nvfp4_gemm", source)
+    spec = importlib.util.spec_from_file_location("evoserve_nvfp4_gemm", source)
     if spec is None or spec.loader is None:
         raise SystemExit(f"{request.key}: cannot load {source}")
     module = importlib.util.module_from_spec(spec)
@@ -124,8 +124,8 @@ def spec(request):
         # The module states the problem it was compiled for, so a call of
         # other extents is refused instead of run against the compiled tiles.
         "definitions": {
-            "UNISERVE_NVFP4_N": n,
-            "UNISERVE_NVFP4_K": k,
-            "UNISERVE_NVFP4_BIAS": bool(request.field("bias")),
+            "EVOSERVE_NVFP4_N": n,
+            "EVOSERVE_NVFP4_K": k,
+            "EVOSERVE_NVFP4_BIAS": bool(request.field("bias")),
         },
     }

@@ -53,7 +53,7 @@
 //! A pick used after its decision ended (the scope's result would name `'s`):
 //!
 //! ```compile_fail,E0521
-//! use uniserve_core::decision::Brand;
+//! use evoserve_core::decision::Brand;
 //!
 //! let mut kept = Vec::new();
 //! Brand::new(|brand| {
@@ -65,7 +65,7 @@
 //! A pick of one decision given back to another:
 //!
 //! ```compile_fail,E0521
-//! use uniserve_core::decision::Brand;
+//! use evoserve_core::decision::Brand;
 //!
 //! Brand::new(|outer| {
 //!     let (pick, _) = outer.lend(vec![7_u64]).split().remove(0);
@@ -79,7 +79,7 @@
 //! Candidates made outside the core, without a brand:
 //!
 //! ```compile_fail,E0451
-//! use uniserve_core::decision::Candidates;
+//! use evoserve_core::decision::Candidates;
 //!
 //! let made = Candidates { views: vec![(0, 7_u64)], brand: todo!() };
 //! ```
@@ -88,7 +88,7 @@
 //!
 //! ```compile_fail,E0451
 //! use std::marker::PhantomData;
-//! use uniserve_core::decision::Pick;
+//! use evoserve_core::decision::Pick;
 //!
 //! let made: Pick<'static, u64> = Pick { index: 0, brand: todo!(), of: PhantomData };
 //! ```
@@ -96,7 +96,7 @@
 //! A pick copied:
 //!
 //! ```compile_fail,E0599
-//! use uniserve_core::decision::Brand;
+//! use evoserve_core::decision::Brand;
 //!
 //! Brand::new(|brand| {
 //!     let (pick, _) = brand.lend(vec![7_u64]).split().remove(0);
@@ -107,7 +107,7 @@
 //! One candidate picked twice in one answer:
 //!
 //! ```compile_fail,E0382
-//! use uniserve_core::decision::Brand;
+//! use evoserve_core::decision::Brand;
 //!
 //! Brand::new(|brand| {
 //!     let (pick, _) = brand.lend(vec![7_u64]).split().remove(0);
@@ -118,7 +118,7 @@
 //! A pick obtained twice from the same candidates (splitting consumes them):
 //!
 //! ```compile_fail,E0382
-//! use uniserve_core::decision::Brand;
+//! use evoserve_core::decision::Brand;
 //!
 //! Brand::new(|brand| {
 //!     let candidates = brand.lend(vec![7_u64]);
@@ -142,7 +142,7 @@
 //!
 //! ```
 //! use std::num::NonZeroU32;
-//! use uniserve_core::decision::{Brand, Candidates, Pick};
+//! use evoserve_core::decision::{Brand, Candidates, Pick};
 //!
 //! /// Chooses as a package does: it names `'s` but can make nothing of it.
 //! fn choose<'s>(

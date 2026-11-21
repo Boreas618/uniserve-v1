@@ -19,10 +19,10 @@
 
 use std::cmp::Reverse;
 
-use uniserve::register;
-use uniserve::request::{Request, RequestId};
-use uniserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
-use uniserve::time::Instant;
+use evoserve::register;
+use evoserve::request::{Request, RequestId};
+use evoserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
+use evoserve::time::Instant;
 
 /// Priority, then least service, then arrival.
 pub struct Priority;
@@ -135,8 +135,8 @@ pub fn register() {
 
 #[cfg(test)]
 mod tests {
-    use uniserve::schedule::BlockId;
-    use uniserve_testing::{Base, Record, budget, victims, work};
+    use evoserve::schedule::BlockId;
+    use evoserve_testing::{Base, Record, budget, victims, work};
 
     use super::*;
 

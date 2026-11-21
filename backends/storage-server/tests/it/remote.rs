@@ -485,7 +485,7 @@ mod device {
             .expose(
                 "model".into(),
                 vec![tensor_region(1), tensor_region(3)],
-                uniserve::kv::Transport::Nixl,
+                evoserve::kv::Transport::Nixl,
             )
             .unwrap();
         let exported = |handle, offset| FabricExport {
@@ -712,7 +712,7 @@ mod device {
     #[ignore = "requires two CUDA devices, a usable RDMA port and Mooncake Transfer Engine"]
     fn spans_over_the_transfer_engine_read_and_write_another_host_s_device_storage() {
         use crate::transfer::remote_region_over;
-        use uniserve::kv::Transport;
+        use evoserve::kv::Transport;
 
         const BYTES: usize = 64 << 20;
         const ROWS: usize = 64;

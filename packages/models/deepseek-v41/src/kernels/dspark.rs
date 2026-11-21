@@ -1,16 +1,16 @@
 //! DSpark 3-layer speculative drafter and distributed local-top-1 argmax kernels.
 
-use uniserve::compute::{self, Arg, Grid, Source, Value};
-use uniserve::kernel::Kernel;
-use uniserve::{Result, register};
+use evoserve::compute::{self, Arg, Grid, Source, Value};
+use evoserve::kernel::Kernel;
+use evoserve::{Result, register};
 
 use super::{ATTEND_SM100, Param, launch, warps};
 
 /// Blackwell `sm_100a` CUDA C++ DSpark distributed local-top-1 argmax kernels (`Source::Cuda`).
 const DSPARK_CUDA: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("dspark_cuda.cu", "dspark_cuda.cu"),
-        uniserve::kernel_file!("dspark_cuda_build.py", "dspark_cuda_build.py"),
+        evoserve::kernel_file!("dspark_cuda.cu", "dspark_cuda.cu"),
+        evoserve::kernel_file!("dspark_cuda_build.py", "dspark_cuda_build.py"),
     ],
     module: "dspark_cuda_build",
 };

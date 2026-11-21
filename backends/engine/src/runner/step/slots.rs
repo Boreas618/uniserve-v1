@@ -13,7 +13,7 @@
 //! | `predicates` | U8 `[slots]` | whether the slot's request continues |
 //! | `logical`, `sampling`, `verified` | I32 `[slots + 1]` | the slot's logical and sampling positions and its verified cache length |
 //! | `bans` | U32 `[rows, ceil(vocabulary / 32)]` | the ban masks of the step being issued |
-//! | `context` | U32 `[slots + 1, width]` | the `width` token ids before the slot's next row, the oldest first (`uniserve::base::token_history`) |
+//! | `context` | U32 `[slots + 1, width]` | the `width` token ids before the slot's next row, the oldest first (`evoserve::base::token_history`) |
 //!
 //! The last is held only where a forward reads it: for a model whose layers read token ids
 //! (`crate::runner::model::TextModel::token_history`).
@@ -58,13 +58,13 @@ use ops::allocator::ALIGNMENT;
 use platform::{Event, EventFlags, PinnedBuffer, Stream};
 use strum::{EnumCount, EnumIter, IntoEnumIterator as _};
 use tensor::{DType, Shape, Tensor};
-use uniserve::sampling::ban_words;
+use evoserve::sampling::ban_words;
 
 use super::columns::slot_row;
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 
-/// A future column that holds no proposal (`uniserve::progress`): no step verifies it, and
+/// A future column that holds no proposal (`evoserve::progress`): no step verifies it, and
 /// `prepare_inputs` embeds id 0 for it.
 pub(crate) const NO_PROPOSAL: u32 = u32::MAX;
 

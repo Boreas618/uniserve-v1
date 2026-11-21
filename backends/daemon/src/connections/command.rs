@@ -1,11 +1,11 @@
-//! The command's socket: how a run of `uniserve serve <address>` reaches the daemon that serves
+//! The command's socket: how a run of `evoserve serve <address>` reaches the daemon that serves
 //! the package's name on this node.
 //!
 //! Every daemon binds `daemon.sock` in its deployment's runtime directory
-//! (`$XDG_RUNTIME_DIR/uniserve/deployments/<name>/`) once its listeners are bound. A command
+//! (`$XDG_RUNTIME_DIR/evoserve/deployments/<name>/`) once its listeners are bound. A command
 //! that finds the socket of its package's name accepting is the deployment's next package: it
 //! sends one [`Submit`] line and reads [`Report`] lines until the change ended. A command that
-//! reads the deployment's time series (`uniserve stats`) sends a [`Submit::Stats`] line and
+//! reads the deployment's time series (`evoserve stats`) sends a [`Submit::Stats`] line and
 //! reads one [`Report::Series`].
 
 use std::os::fd::{AsFd as _, OwnedFd};
@@ -36,7 +36,7 @@ pub enum Submit {
     /// The next package: its address, which the daemon reads itself, and the executable the
     /// command runs, which is the slow path when it is not the daemon's own.
     Package { address: String, image: PathBuf },
-    /// The deployment's time series (`uniserve stats`): the metrics `names`, every metric the
+    /// The deployment's time series (`evoserve stats`): the metrics `names`, every metric the
     /// probes wrote when it is empty, over the last `last_s` seconds in intervals of `every_s`.
     Stats {
         #[serde(default)]

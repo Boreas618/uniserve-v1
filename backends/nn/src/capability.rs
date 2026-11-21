@@ -2,7 +2,7 @@
 //! ([`TokenBatch`]), and the plain values of a video pipeline's rules and media formats.
 //!
 //! Execution dispatches by model interface, never by concrete model: a causal language model is a
-//! model package (`uniserve::model::Model`), which the base serves over the contexts it declares,
+//! model package (`evoserve::model::Model`), which the base serves over the contexts it declares,
 //! with the index columns of [`TokenBatch`], and a video pipeline is called by its functions'
 //! names (`crate::family::VideoModel::forward`). Every call takes and returns tensors and small
 //! plain values: no request identity, no sampling state, no pool slot, no context and no stream

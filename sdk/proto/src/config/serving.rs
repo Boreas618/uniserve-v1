@@ -452,7 +452,7 @@ impl Default for LoggingConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProfilingConfig {
-    /// Whether the engine's NVTX ranges (the `uniserve.worker` domain and the scheduler's and
+    /// Whether the engine's NVTX ranges (the `evoserve.worker` domain and the scheduler's and
     /// control thread's ranges) are emitted, for a profiler that records them, such as Nsight
     /// Systems. They are host ranges no graph captures: every main process switches them with
     /// its engine's next step values ([`Tuning`]).

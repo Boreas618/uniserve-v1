@@ -1,4 +1,4 @@
-//! End-to-end subprocess integration tests for `uniserve-download` over `service::Connection`
+//! End-to-end subprocess integration tests for `evoserve-download` over `service::Connection`
 //! (`socketpair` + MessagePack + lifeline + `service::exit_reason`).
 
 #![cfg(test)]
@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 use download::{Client, HubSettings, Request, Response};
 
 fn download_bin() -> &'static Path {
-    Path::new(env!("CARGO_BIN_EXE_uniserve-download"))
+    Path::new(env!("CARGO_BIN_EXE_evoserve-download"))
 }
 
 #[test]
 fn subprocess_reuses_single_child_across_local_and_cached_hub_requests() {
-    let mut client = Client::spawn(download_bin()).expect("spawn uniserve-download");
+    let mut client = Client::spawn(download_bin()).expect("spawn evoserve-download");
     let pid = client.pid();
     client.ping().expect("ping");
 
@@ -102,7 +102,7 @@ fn subprocess_accepts_daemon_minimal_msgpack_request_shape() {
             Ok(())
         });
     }
-    let mut child = command.spawn().expect("spawn uniserve-download");
+    let mut child = command.spawn().expect("spawn evoserve-download");
     drop(theirs);
 
     let mut conn = service::Connection::new(ours).unwrap();
@@ -136,7 +136,7 @@ fn subprocess_records_exit_reason_on_bad_startup_arguments() {
         .stderr(Stdio::null());
     service::exit_reason::inherit(&mut command, &reason);
 
-    let status = command.status().expect("run uniserve-download");
+    let status = command.status().expect("run evoserve-download");
     assert!(!status.success());
     let recorded = service::exit_reason::read(&reason);
     assert!(
@@ -197,7 +197,7 @@ fn subprocess_exits_when_lifeline_write_end_closes() {
         }
         assert!(
             Instant::now() < deadline,
-            "uniserve-download did not exit after lifeline closed"
+            "evoserve-download did not exit after lifeline closed"
         );
         std::thread::sleep(Duration::from_millis(10));
     }

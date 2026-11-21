@@ -1,4 +1,4 @@
-//! `uniserve-eval`: measures a serving system through its public HTTP
+//! `evoserve-eval`: measures a serving system through its public HTTP
 //! interface.
 //!
 //! `run` measures the points a profile (`--config`, which the caller composes at
@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 #[derive(Parser)]
 #[command(
-    name = "uniserve-eval",
+    name = "evoserve-eval",
     about = "Measures a serving system through its public HTTP interface"
 )]
 struct Cli {
@@ -175,14 +175,14 @@ fn main() -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("uniserve-eval: {error}");
+            eprintln!("evoserve-eval: {error}");
             return ExitCode::from(1);
         }
     };
     match runtime.block_on(dispatch(cli.command)) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("uniserve-eval: {error:#}");
+            eprintln!("evoserve-eval: {error:#}");
             ExitCode::from(1)
         }
     }
@@ -283,7 +283,7 @@ async fn dispatch(command: Command) -> Result<ExitCode> {
                 })
             }
             Err(error) => {
-                eprintln!("uniserve-eval compare: {error:#}");
+                eprintln!("evoserve-eval compare: {error:#}");
                 Ok(ExitCode::from(1))
             }
         },
@@ -347,7 +347,7 @@ async fn dispatch(command: Command) -> Result<ExitCode> {
             let mut report = match case::case_report(&run, &options) {
                 Ok(report) => report,
                 Err(error) => {
-                    eprintln!("uniserve-eval check-case: {error:#}");
+                    eprintln!("evoserve-eval check-case: {error:#}");
                     return Ok(ExitCode::from(1));
                 }
             };
@@ -421,7 +421,7 @@ fn report(
     let report = match computed {
         Ok(report) => report,
         Err(error) => {
-            eprintln!("uniserve-eval {name}: {error:#}");
+            eprintln!("evoserve-eval {name}: {error:#}");
             return Ok(ExitCode::from(1));
         }
     };
@@ -440,7 +440,7 @@ fn report(
 /// time: an advisory lock on a file in the system's temporary directory, which
 /// excludes only other harness processes.
 fn host_lock() -> Result<std::fs::File> {
-    let path = std::env::temp_dir().join("uniserve-eval.lock");
+    let path = std::env::temp_dir().join("evoserve-eval.lock");
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -454,7 +454,7 @@ fn host_lock() -> Result<std::fs::File> {
     };
     anyhow::ensure!(
         status == 0,
-        "another uniserve-eval process holds the host lock"
+        "another evoserve-eval process holds the host lock"
     );
     Ok(file)
 }

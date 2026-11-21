@@ -9,7 +9,7 @@ every template argument of the kernels, so this compiles them here, and a
 serving host compiles nothing.
 
 DeepEP's kernels and the NCCL they are built against are pinned sources (the
-`deepep` and `nccl` pins of `uniserve_compile.fetch`, NCCL's being the device
+`deepep` and `nccl` pins of `evoserve_compile.fetch`, NCCL's being the device
 communicator of the `nvidia-nccl-cu13` 2.30.4 wheel). The pins state what a
 compilation against them is given: their include roots, NCCL's library and how
 DeepEP compiles its kernels. The one unit is compiled with them and linked
@@ -17,7 +17,7 @@ against the pinned NCCL and the CUDA runtime. The group is one NVLink domain,
 whose ranks may be threads of one process.
 """
 
-from uniserve_compile import cuda, fetch
+from evoserve_compile import cuda, fetch
 
 #: The translation unit of the module: every entry, and the kernels' launches.
 UNIT = "exchange.cu"
@@ -51,18 +51,18 @@ def definitions(request):
     element type is BF16 alone, so neither reaches a definition.
     """
     return {
-        "UNISERVE_HIDDEN": request.field("hidden"),
-        "UNISERVE_TOP": request.field("top"),
-        "UNISERVE_EXPERTS": request.field("experts"),
-        "UNISERVE_MAX_TOKENS": request.field("max_tokens"),
-        "UNISERVE_RANKS": request.field("ranks"),
-        "UNISERVE_ATTENTION_RANKS": request.field("attention"),
-        "UNISERVE_MULTIPROCESSORS": request.field("multiprocessors"),
-        "UNISERVE_SHARED_MEMORY": request.target.shared_memory,
-        "UNISERVE_EXCHANGE_MULTIPROCESSORS": request.field(
+        "EVOSERVE_HIDDEN": request.field("hidden"),
+        "EVOSERVE_TOP": request.field("top"),
+        "EVOSERVE_EXPERTS": request.field("experts"),
+        "EVOSERVE_MAX_TOKENS": request.field("max_tokens"),
+        "EVOSERVE_RANKS": request.field("ranks"),
+        "EVOSERVE_ATTENTION_RANKS": request.field("attention"),
+        "EVOSERVE_MULTIPROCESSORS": request.field("multiprocessors"),
+        "EVOSERVE_SHARED_MEMORY": request.target.shared_memory,
+        "EVOSERVE_EXCHANGE_MULTIPROCESSORS": request.field(
             "exchange_multiprocessors"
         ),
-        "UNISERVE_QUEUE_PAIRS": request.field("queue_pairs"),
+        "EVOSERVE_QUEUE_PAIRS": request.field("queue_pairs"),
     }
 
 

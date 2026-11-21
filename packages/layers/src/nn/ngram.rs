@@ -9,13 +9,13 @@
 
 use std::ops::Range;
 
-use uniserve::checkpoint::{Selection, Weights};
-use uniserve::context::Context;
-use uniserve::kernel::call;
-use uniserve::mesh::{Axis, Parallel, Split};
-use uniserve::primitives::Unary;
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result, base};
+use evoserve::checkpoint::{Selection, Weights};
+use evoserve::context::Context;
+use evoserve::kernel::call;
+use evoserve::mesh::{Axis, Parallel, Split};
+use evoserve::primitives::Unary;
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, base};
 
 use super::hyper::centred_rms_norm;
 use super::layers::Linear;
@@ -234,7 +234,7 @@ impl NgramEmbedding {
 
     /// Table row indices `[tokens, heads]` I64 for `context` (`[tokens, ngram_size]` U32).
     pub fn ids(&self, context: &Tensor) -> Result<Tensor> {
-        use uniserve::primitives::Binary::{Add, BitwiseXor, Eq, Lt, Mul, Remainder};
+        use evoserve::primitives::Binary::{Add, BitwiseXor, Eq, Lt, Mul, Remainder};
 
         let (tokens, order) = (context.len(), context.width());
         let wide = context.to_dtype(DType::I64)?;
@@ -272,7 +272,7 @@ impl NgramEmbedding {
     /// Decoded and scaled n-gram embedding `[tokens, heads · head_dim]`, summed over the tensor
     /// group when sharded.
     pub fn forward(&self, context: &Tensor) -> Result<Tensor> {
-        use uniserve::primitives::Binary::{Ge, Lt, Maximum, Minimum, Mul, Sub};
+        use evoserve::primitives::Binary::{Ge, Lt, Maximum, Minimum, Mul, Sub};
 
         let ids = self.ids(context)?;
         let (tokens, heads) = (ids.len(), ids.width());
@@ -391,7 +391,7 @@ impl PleLayer {
         windows: &mut Context,
         layer: usize,
     ) -> Result<Tensor> {
-        use uniserve::primitives::Binary::{Add, Div, Maximum, Mul};
+        use evoserve::primitives::Binary::{Add, Div, Maximum, Mul};
 
         let tokens = streams.len();
         let (count, hidden) = (self.streams, self.hidden);

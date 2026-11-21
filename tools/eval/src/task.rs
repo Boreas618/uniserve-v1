@@ -581,7 +581,7 @@ impl<'a> Task<'a> {
     }
 
     /// Each MP4 against its own request's stated shape and the point's stated
-    /// soundtrack; a UniServe output also against the shape the server reported
+    /// soundtrack; an EvoServe output also against the shape the server reported
     /// generating. Both streams are measured against the stated length rather
     /// than each other: the video may miss one frame and the audio one frame
     /// period, so a one-frame-short video with full-length audio is valid, and a
@@ -648,7 +648,7 @@ impl<'a> Task<'a> {
                 all(&|decoded, _| decoded.audio_rms.is_finite() && decoded.audio_rms > 0.0),
             ),
         ]);
-        if video.backend == VideoBackend::Uniserve {
+        if video.backend == VideoBackend::Evoserve {
             validation.add_check(
                 "served_shape",
                 present && inputs.iter().all(|(_, _, served_matches)| *served_matches),

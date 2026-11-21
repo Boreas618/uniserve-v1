@@ -2,14 +2,14 @@
 //! in the core architecture: `Registry` (with `Binding` and `Handles`), `Connections`,
 //! `Requests`, and `Contexts`.
 //!
-//! Each machine's scenarios drive the real `uniserve-core` state machines across every
+//! Each machine's scenarios drive the real `evoserve-core` state machines across every
 //! model action, boundary refusal, fault/recovery/rollback/unregister/exec/engine-loss/
 //! multi-group-move/window/snapshot path, verify Rust-side invariants and deterministic
 //! replay, and export both positive traces and tampered negative traces when
-//! `UNISERVE_TRACE_OUT` is set for step-by-step TLC checking against `Registry.tla`,
+//! `EVOSERVE_TRACE_OUT` is set for step-by-step TLC checking against `Registry.tla`,
 //! `Connections.tla`, `Requests.tla`, and `Contexts.tla`.
 
-// This test is the machines' harness, not a machine: it reads `UNISERVE_TRACE_OUT` and writes the
+// This test is the machines' harness, not a machine: it reads `EVOSERVE_TRACE_OUT` and writes the
 // traces it exports to files, which the core's own code may not do (`core/clippy.toml`).
 #![allow(
     clippy::disallowed_methods,
@@ -21,24 +21,24 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use uniserve_core::connections::{
+use evoserve_core::connections::{
     ConnId, ConnState, Connections, Input as ConnInput, ListenerId, Output as ConnOutput, recorded,
 };
-use uniserve_core::contexts::{
+use evoserve_core::contexts::{
     BlockKey, BlockState, ContextDecl, Contexts, Input as CtxInput, KeyForm, Kind as CtxKind,
     Output as CtxOutput, RequestState,
 };
-use uniserve_core::fault::Fault;
-use uniserve_core::handles::{Access, Handle, Handles};
-use uniserve_core::harness::{self, Mutation};
-use uniserve_core::machine::{Machine, drain};
-use uniserve_core::registry::{Binding, Registry};
-use uniserve_core::requests::{
+use evoserve_core::fault::Fault;
+use evoserve_core::handles::{Access, Handle, Handles};
+use evoserve_core::harness::{self, Mutation};
+use evoserve_core::machine::{Machine, drain};
+use evoserve_core::registry::{Binding, Registry};
+use evoserve_core::requests::{
     Input as ReqInput, Output as ReqOutput, RankId, RecordState, Requests, Stop,
 };
 
 // ---------------------------------------------------------------------------
-// Dependency-free JSON encoder (uniserve-core has zero external dependencies).
+// Dependency-free JSON encoder (evoserve-core has zero external dependencies).
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
@@ -146,7 +146,7 @@ impl Json {
 }
 
 fn write_jsonl(machine: &str, scenario: &str, lines: &[Json]) {
-    let Ok(root) = env::var("UNISERVE_TRACE_OUT") else {
+    let Ok(root) = env::var("EVOSERVE_TRACE_OUT") else {
         return;
     };
     let dir = PathBuf::from(root).join(machine);
@@ -180,7 +180,7 @@ fn mark_negative(mut lines: Vec<Json>, scenario: &str, reason: &str) -> Vec<Json
 }
 
 fn assert_dir_exists_if_exported(machine: &str) {
-    if let Ok(root) = env::var("UNISERVE_TRACE_OUT") {
+    if let Ok(root) = env::var("EVOSERVE_TRACE_OUT") {
         let dir = Path::new(&root).join(machine);
         assert!(dir.is_dir(), "expected trace directory {}", dir.display());
     }
@@ -317,7 +317,7 @@ fn registry_stacks(reg: &Registry<String>, paths: &[&str]) -> BTreeMap<String, V
     stacks
 }
 
-/// Coordinates real `uniserve_core::{Registry, Binding, Handles}` instances and emits
+/// Coordinates real `evoserve_core::{Registry, Binding, Handles}` instances and emits
 /// step-by-step JSONL trace records matching `RegistryTrace.tla`.
 struct RegistryDriver {
     cfg: RegConfig,
@@ -1294,7 +1294,7 @@ fn export_registry_traces() {
 }
 
 // ===========================================================================
-// 2. CONNECTIONS (uniserve_core::Connections)
+// 2. CONNECTIONS (evoserve_core::Connections)
 // ===========================================================================
 
 struct ConnectionsDriver {
@@ -2059,7 +2059,7 @@ fn export_connections_traces() {
 }
 
 // ===========================================================================
-// 3. REQUESTS (uniserve_core::Requests)
+// 3. REQUESTS (evoserve_core::Requests)
 // ===========================================================================
 
 struct RequestsDriver {
@@ -2938,7 +2938,7 @@ fn export_requests_traces() {
 }
 
 // ===========================================================================
-// 4. CONTEXTS (uniserve_core::Contexts)
+// 4. CONTEXTS (evoserve_core::Contexts)
 // ===========================================================================
 
 /// Deterministic token sampler matching `TNextToken(s)` in `context-layer/scripts/trace.py`:

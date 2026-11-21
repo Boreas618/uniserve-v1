@@ -63,11 +63,11 @@ from typing import Any
 
 import httpx
 import pytest
-from uniserve_testing import admin, chat, packages
-from uniserve_testing.assets import CHECKPOINTS
-from uniserve_testing.deployments import Deployments
-from uniserve_testing.packages import merged
-from uniserve_testing.servers import Server
+from evoserve_testing import admin, chat, packages
+from evoserve_testing.assets import CHECKPOINTS
+from evoserve_testing.deployments import Deployments
+from evoserve_testing.packages import merged
+from evoserve_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,
@@ -93,7 +93,7 @@ def crate(repository: Path, name: str) -> dict[str, Any]:
     main = repository / "tests" / "deployments" / name / "src" / "main.rs"
     return {
         "dependencies": {
-            "uniserve": {"path": str(repository / "sdk" / "uniserve")},
+            "evoserve": {"path": str(repository / "sdk" / "evoserve")},
             name: {"path": str(packages.package_dir(repository, name))},
         },
         "main": main.read_text(),
@@ -391,7 +391,7 @@ def test_deadline_rejects_a_waiting_request_past_its_deadline(
 
 def decoded_during_prefill(server: Server, records: int) -> dict[str, Any]:
     """How many tokens a decoding request generated while a prompt of
-    `records` records (:func:`uniserve_testing.chat.long_prompt`) waited for
+    `records` records (:func:`evoserve_testing.chat.long_prompt`) waited for
     its first token, and the prompt's length in tokens.
     """  # noqa: D205
     decoding = Stream(
@@ -509,7 +509,7 @@ def two_replicas() -> dict[str, Any]:
     }
 
 
-ADMITTED = "uniserve_scheduler_admitted_requests_total"
+ADMITTED = "evoserve_scheduler_admitted_requests_total"
 
 
 @pytest.mark.gpus(2)
@@ -549,7 +549,7 @@ def test_cache_aware_routes_a_repeated_prompt_to_the_replica_that_holds_it(
     assert all(tokens > 0 for tokens in cached), cached
 
 
-IMPORTS = "uniserve_request_imports_total"
+IMPORTS = "evoserve_request_imports_total"
 
 
 @pytest.mark.gpus(2)
@@ -596,8 +596,8 @@ def test_speculation_grants_drafts_by_their_measured_acceptance(
         checkpoint="qwen3.6",
         speculative_config={"num_draft_tokens": drafts},
     )
-    rows = "uniserve_spec_verify_rows_total"
-    carried = "uniserve_spec_verify_draft_tokens_total"
+    rows = "evoserve_spec_verify_rows_total"
+    carried = "evoserve_spec_verify_draft_tokens_total"
     with deployments.serve(
         config, name="speculation", **crate(repository, "speculation")
     ) as server:
@@ -627,7 +627,7 @@ def test_speculation_grants_drafts_by_their_measured_acceptance(
     assert 1.0 < per_row <= drafts, per_row
 
 
-PREEMPTED = "uniserve_scheduler_preempted_requests_total"
+PREEMPTED = "evoserve_scheduler_preempted_requests_total"
 
 
 #: The tokens each request of the reclaim case generates.
@@ -732,9 +732,9 @@ def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
 #: asks one token more than pending of a request of priority -2: a value the
 #: interface refuses.
 EXCESS_MAIN = """
-use uniserve::register;
-use uniserve::request::RequestId;
-use uniserve::schedule::{Batch, Budget, Queue, Schedule, Shortage, Victim};
+use evoserve::register;
+use evoserve::request::RequestId;
+use evoserve::schedule::{Batch, Budget, Queue, Schedule, Shortage, Victim};
 
 struct Excess;
 
@@ -786,7 +786,7 @@ def test_a_value_the_interface_refuses_rolls_the_schedules_trial_back(
     # The deployment starts on the built-in schedule, registered by its
     # module, which the update replaces.
     dependencies = {
-        "uniserve": {"path": str(repository / "sdk" / "uniserve")},
+        "evoserve": {"path": str(repository / "sdk" / "evoserve")},
         "arrival": {
             "path": str(repository / "packages" / "schedules" / "arrival")
         },
@@ -850,9 +850,9 @@ def test_a_value_the_interface_refuses_rolls_the_schedules_trial_back(
 #: count of steps starts over.
 TRAP_MAIN = """
 use arrival::Arrival;
-use uniserve::register;
-use uniserve::request::RequestId;
-use uniserve::schedule::{Batch, Budget, Queue, Schedule, Shortage, Victim};
+use evoserve::register;
+use evoserve::request::RequestId;
+use evoserve::schedule::{Batch, Budget, Queue, Schedule, Shortage, Victim};
 
 #[derive(Default)]
 struct Trapping {
@@ -899,8 +899,8 @@ TRAP_OUTPUT_TOKENS = 48
 
 #: The counters of a request's contexts computed again: the positions a
 #: resumed request reached and the positions it computed again.
-RESUMED = "uniserve_request_resumed_tokens_total"
-RECOMPUTED = "uniserve_request_recomputed_tokens_total"
+RESUMED = "evoserve_request_resumed_tokens_total"
+RECOMPUTED = "evoserve_request_recomputed_tokens_total"
 
 
 def test_a_schedule_that_traps_is_served_again_and_its_requests_go_on(
@@ -910,7 +910,7 @@ def test_a_schedule_that_traps_is_served_again_and_its_requests_go_on(
     in a fresh instance; the requests go on without computing again.
     """  # noqa: D205
     dependencies = {
-        "uniserve": {"path": str(repository / "sdk" / "uniserve")},
+        "evoserve": {"path": str(repository / "sdk" / "evoserve")},
         "arrival": {
             "path": str(repository / "packages" / "schedules" / "arrival")
         },

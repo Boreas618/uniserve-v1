@@ -8,7 +8,7 @@ description = "A deployment whose schedule is the package `reclaim`, which the e
 
 [dependencies]
 reclaim = { path = "../../../packages/schedules/reclaim" }
-uniserve.workspace = true
+evoserve.workspace = true
 
 [lints]
 workspace = true

@@ -1,12 +1,12 @@
-//! The copies of a context's rows between blocks (`uniserve::context::CopyRowsBatch`): one CUDA
+//! The copies of a context's rows between blocks (`evoserve::context::CopyRowsBatch`): one CUDA
 //! launch moves the rows of up to [`VIEWS`] fields at once, each block a row's bytes in
 //! vectorized 16-byte words.
 
-use uniserve::compute::{self, Arg, Grid, Source, Value};
-use uniserve::context::{CopyRowsBatch, CopyRowsBatchArgs};
-use uniserve::kernel::Kernel;
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result, kernel_file, register};
+use evoserve::compute::{self, Arg, Grid, Source, Value};
+use evoserve::context::{CopyRowsBatch, CopyRowsBatchArgs};
+use evoserve::kernel::Kernel;
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, kernel_file, register};
 
 const COPY_ROWS: Source = Source::Cuda {
     files: &[
@@ -101,7 +101,7 @@ impl Kernel<CopyRowsBatch> for CopyRowsCuda {
         let blocks = width.div_ceil(BLOCK_BYTES).clamp(1, 16);
         let module = compute::module(
             COPY_ROWS,
-            &[("KERNEL", Value::Text("uniserve_copy_rows_batch32_bytes"))],
+            &[("KERNEL", Value::Text("evoserve_copy_rows_batch32_bytes"))],
         )?;
 
         // A destination copies within itself when the call passes no sources.

@@ -1,13 +1,13 @@
-//! Defects of the UniServe audit (`specs/core-audit.md` §4) whose act reaches a ledger of the
+//! Defects of the EvoServe audit (`specs/core-audit.md` §4) whose act reaches a ledger of the
 //! core as an input, each written as the code that commits it: the ledger refuses the act and
 //! nothing else changes. Test names start with the defect's number in the audit.
 
 mod support;
 
 use support::{context_state, contexts, landed, step};
-use uniserve_core::Fault;
-use uniserve_core::contexts::{Input, Output};
-use uniserve_core::handles::{Access, Handles};
+use evoserve_core::Fault;
+use evoserve_core::contexts::{Input, Output};
+use evoserve_core::handles::{Access, Handles};
 
 /// Audit finding 3: a model's code derives, from a tensor lent to it for reading, a view it then
 /// writes, keeps after the call returns, or hands to another module instance. A view has no more

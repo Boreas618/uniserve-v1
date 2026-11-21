@@ -1,6 +1,6 @@
 //! Dynamo protocol package: replaces `crates/daemon/src/sidecar/`.
 //!
-//! Splits Dynamo's three roles into standard UniServe package interfaces that compile to
+//! Splits Dynamo's three roles into standard EvoServe package interfaces that compile to
 //! `wasm32-unknown-unknown` with zero `reqwest`, `zeromq`, or `tokio` dependency:
 //! - [`DynamoHandler`] (`Handler`): TCP request-plane framing, acknowledgements, bootstrap rooms,
 //!   and response-stream encoding;
@@ -17,12 +17,12 @@ pub mod wire;
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
-use uniserve::controller::Controller;
-use uniserve::handler::{Handler, Output};
-use uniserve::options::Options;
-use uniserve::probe::{Function, Probe, Span};
-use uniserve::request::{Action, Request};
-use uniserve::time::Duration;
+use evoserve::controller::Controller;
+use evoserve::handler::{Handler, Output};
+use evoserve::options::Options;
+use evoserve::probe::{Function, Probe, Span};
+use evoserve::request::{Action, Request};
+use evoserve::time::Duration;
 
 pub use plane::{Incoming, decode_request_frame, encode_ack, encode_two_part, parse_two_part};
 pub use roles::{Role, assign};
@@ -38,7 +38,7 @@ const CONTROL_EXTRA: &str = "dynamo.control";
 pub struct DynamoHandler;
 
 impl Handler for DynamoHandler {
-    fn accept(&self, bytes: &[u8]) -> uniserve::Result<Option<(usize, Request)>> {
+    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
         let Some((consumed, frame)) = plane::decode_request_frame(bytes)? else {
             return Ok(None);
         };
@@ -122,13 +122,13 @@ impl Handler for DynamoHandler {
         Ok(Some((consumed, req)))
     }
 
-    fn respond(&self, request: &Request, outputs: &[Output]) -> uniserve::handler::Response {
+    fn respond(&self, request: &Request, outputs: &[Output]) -> evoserve::handler::Response {
         if let Some(Action::Reply(bytes)) = request.action() {
-            return uniserve::handler::Response::finished(bytes.clone());
+            return evoserve::handler::Response::finished(bytes.clone());
         }
         // First response on the request-plane socket acknowledges receipt (`0u32`).
         if outputs.is_empty() {
-            return uniserve::handler::Response::more(plane::encode_ack(None));
+            return evoserve::handler::Response::more(plane::encode_ack(None));
         }
         let mut wire_bytes = Vec::new();
         let mut finished = false;
@@ -175,9 +175,9 @@ impl Handler for DynamoHandler {
             }
         }
         if finished {
-            uniserve::handler::Response::finished(wire_bytes)
+            evoserve::handler::Response::finished(wire_bytes)
         } else {
-            uniserve::handler::Response::more(wire_bytes)
+            evoserve::handler::Response::more(wire_bytes)
         }
     }
 }
@@ -321,7 +321,7 @@ impl Probe for DynamoProbe {
             && val.get("op").and_then(Value::as_str) == Some("flush")
         {
             let _ = self.next_event_id();
-            uniserve::counter!("dynamo_kv_events_flushed_total").increment(1);
+            evoserve::counter!("dynamo_kv_events_flushed_total").increment(1);
         }
     }
 }
@@ -333,9 +333,9 @@ pub fn file_checksum(bytes: &[u8]) -> String {
 
 /// Registers the Dynamo `Handler`, `Controller`, and `Probe`.
 pub fn register() {
-    uniserve::register::handler("/dynamo", DynamoHandler);
-    uniserve::register::controller("dynamo.planner", DynamoController::new(5));
-    uniserve::register::probe("dynamo.events", DynamoProbe::new(0, 1));
+    evoserve::register::handler("/dynamo", DynamoHandler);
+    evoserve::register::controller("dynamo.planner", DynamoController::new(5));
+    evoserve::register::probe("dynamo.events", DynamoProbe::new(0, 1));
 }
 
 #[cfg(test)]
@@ -400,13 +400,13 @@ mod tests {
                     reason: "stop".to_owned(),
                     stop: None,
                     tool_calls: 0,
-                    usage: uniserve::handler::Usage {
+                    usage: evoserve::handler::Usage {
                         prompt_tokens: 3,
                         completion_tokens: 1,
                         cached_tokens: 0,
                     },
                 },
-                Output::Done(uniserve::handler::Usage {
+                Output::Done(evoserve::handler::Usage {
                     prompt_tokens: 3,
                     completion_tokens: 1,
                     cached_tokens: 0,

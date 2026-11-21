@@ -43,9 +43,9 @@ from typing import Any
 
 import httpx
 import pytest
-from uniserve_testing import admin, chat
-from uniserve_testing.assets import CHECKPOINTS
-from uniserve_testing.deployments import Deployments
+from evoserve_testing import admin, chat
+from evoserve_testing.assets import CHECKPOINTS
+from evoserve_testing.deployments import Deployments
 
 pytestmark = [
     pytest.mark.e2e,
@@ -123,7 +123,7 @@ def dependencies(repository: Path) -> dict[str, Any]:
     Qwen3 package.
     """  # noqa: D205
     return {
-        "uniserve": {"path": str(repository / "sdk" / "uniserve")},
+        "evoserve": {"path": str(repository / "sdk" / "evoserve")},
         "qwen3": {"path": str(repository / "packages" / "models" / "qwen3")},
     }
 

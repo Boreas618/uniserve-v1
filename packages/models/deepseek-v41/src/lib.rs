@@ -16,7 +16,7 @@ pub mod processor;
 pub use config::Config;
 pub use model::{DeepseekV41, DeepseekV41State};
 
-use uniserve::register;
+use evoserve::register;
 
 /// The architecture the checkpoint's `config.json` names.
 pub const ARCHITECTURE: &str = "DeepseekV41ForCausalLM";

@@ -2,7 +2,7 @@
 
 The kernel decides which drafts of each verification stand, by the rejection
 sampling method its ``rates`` operand states
-(``uniserve::speculative::AcceptArgs``): the standard rule accepts a draft
+(``evoserve::speculative::AcceptArgs``): the standard rule accepts a draft
 the target's own choice equals; the synthetic rule, vLLM 0.34.0's
 ``"synthetic"`` method, accepts the draft at offset ``j`` when its token's
 acceptance draw is below ``rates[j]``, while every earlier draft stood.

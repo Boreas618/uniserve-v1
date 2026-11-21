@@ -9,8 +9,8 @@
 # Exits 0 iff at least one trace is found and every trace replays `ok`.
 set -uo pipefail
 
-REPO=${UNISERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
-CASES_WORK=${UNISERVE_CASES_WORK:-$REPO/target/agents/cases}
+REPO=${EVOSERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
+CASES_WORK=${EVOSERVE_CASES_WORK:-$REPO/target/agents/cases}
 REPLAY=$REPO/tools/verification/buffer-pool/scripts/replay.sh
 WORK=$CASES_WORK/memory/replay
 export TMPDIR=$CASES_WORK/tmp/replay-$(hostname)

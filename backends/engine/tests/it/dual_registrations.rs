@@ -4,13 +4,13 @@
 //! requiring GPU hardware:
 //!
 //! 1. Device backend: `cuda` (`ops::cuda`, `TensorHost`) and `meta` (`ops::meta`, `ShapeHost`).
-//! 2. `load`: `load/safetensors` (`uniserve-builtins`) and `load/dummy` (`packages/mock`).
-//! 3. `Tier`: `"host"` (native `HostMemoryTier` + `uniserve-builtins`) and `"mock"` (`MockTier` +
+//! 2. `load`: `load/safetensors` (`evoserve-builtins`) and `load/dummy` (`packages/mock`).
+//! 3. `Tier`: `"host"` (native `HostMemoryTier` + `evoserve-builtins`) and `"mock"` (`MockTier` +
 //!    `packages/mock`).
-//! 4. `sample` and `accept`: built-in (`ArgmaxSample`/`ExactAccept` + `uniserve-builtins`) and
+//! 4. `sample` and `accept`: built-in (`ArgmaxSample`/`ExactAccept` + `evoserve-builtins`) and
 //!    `mock` (`FixedSample`/`ScriptedAccept` + `packages/mock`).
 //! 5. OS / platform-free core: Linux OS connection primitives alongside platform-independent
-//!    `uniserve-core` state machines (which also compile for `aarch64-apple-darwin` and
+//!    `evoserve-core` state machines (which also compile for `aarch64-apple-darwin` and
 //!    `wasm32-unknown-unknown`).
 
 use std::collections::BTreeSet;
@@ -53,14 +53,14 @@ impl TierBackend for TestOverlayTier {
 }
 use registry::{Budget as WasmBudget, Objects, Registry as WasmRegistry};
 use tensor::{DType, Tensor};
-use uniserve_core::Key;
-use uniserve_core::Machine as _;
-use uniserve_core::connections::{Connections, Input as ConnInput, recorded};
-use uniserve_core::contexts::{ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput};
-use uniserve_core::device_storage::{DeviceStorage, Input as DsInput};
-use uniserve_core::registry::Registry as CoreRegistry;
-use uniserve_core::requests::{Input as ReqInput, Requests, Stop};
-use uniserve_core::scheduler::{
+use evoserve_core::Key;
+use evoserve_core::Machine as _;
+use evoserve_core::connections::{Connections, Input as ConnInput, recorded};
+use evoserve_core::contexts::{ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput};
+use evoserve_core::device_storage::{DeviceStorage, Input as DsInput};
+use evoserve_core::registry::Registry as CoreRegistry;
+use evoserve_core::requests::{Input as ReqInput, Requests, Stop};
+use evoserve_core::scheduler::{
     Batch, Budget, Executor, ExecutorInput, Input as SchedInput, Output as SchedOutput, Scheduler,
     Work,
 };
@@ -86,13 +86,13 @@ fn device_interface_exposes_both_cuda_and_meta_backends() {
     assert_eq!(format!("{:?}", weight.device()), format!("{meta:?}"));
 }
 
-/// Row 2 & Row 4 of §5.4 (wasm side): `uniserve-builtins` registers real `load/safetensors`,
+/// Row 2 & Row 4 of §5.4 (wasm side): `evoserve-builtins` registers real `load/safetensors`,
 /// `Tier: host`, `sample`, and `accept` on the unified wasm32 path.
 #[test]
 fn builtins_wasm_module_resolves_load_tier_sample_and_accept() {
     let builtins = registry::tree_builtins().expect("the built-in packages build");
     let reg = WasmRegistry::with_builtins(builtins, None, Objects::empty(), WasmBudget::MODEL)
-        .expect("uniserve-builtins must load through the single wasm32 path");
+        .expect("evoserve-builtins must load through the single wasm32 path");
 
     assert!(
         reg.resolves("Kernel", "load/safetensors"),
@@ -191,7 +191,7 @@ fn tier_interface_runs_both_host_and_mock_registrations() {
     assert!(!tiers.holds(&unseen));
 }
 
-/// Multi-in-flight `uniserve-core` machines (`Contexts`, `Requests`, `Scheduler`) compose cleanly
+/// Multi-in-flight `evoserve-core` machines (`Contexts`, `Requests`, `Scheduler`) compose cleanly
 /// for multi-token speculative verification without any side step loop.
 #[test]
 fn core_machines_compose_for_multi_in_flight_speculative_verification() {
@@ -360,7 +360,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
     assert!(sched.check_invariants().is_ok());
 }
 
-/// Row 5 of §5.4: Platform-free `uniserve-core` machines operate with zero OS dependencies
+/// Row 5 of §5.4: Platform-free `evoserve-core` machines operate with zero OS dependencies
 /// (matching the `aarch64-apple-darwin` and `wasm32-unknown-unknown` cross-compile checks).
 #[test]
 fn os_independent_core_machines_compose_without_platform_handles() {
