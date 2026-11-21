@@ -992,6 +992,62 @@ impl PackageModel {
         Ok(())
     }
 
+    /// Creates an independent `PackageModel` owning a fresh Wasm instance opened over this
+    /// model's already-cached device weights (zero checkpoint I/O), enabling parallel CUDA graph
+    /// capture across threads on the same device without contending on a single Wasm store mutex.
+    pub fn clone_instance(&self) -> nn::Result<Arc<Self>> {
+        let (objects, host, checkpoint) = {
+            let loaded = lock(&self.instance.0);
+            let host = lock(&loaded.host);
+            host.cloned_from(
+                self.files.clone(),
+                self.bracketed.clone(),
+                self.mesh,
+                self.order.clone(),
+            )
+            .into_objects()
+        };
+        let mut registry =
+            Registry::with_builtins(&self.builtins, self.module.as_ref(), objects, Budget::MODEL)
+                .map_err(refused)?;
+        let open_ctx = ops::Context::meta(None);
+        open_ctx.set_kernels(Arc::new(crate::modules::kernels::generation(0)));
+        let open_guard = open_ctx.enter();
+        let entered = ops::packages::enter(self.packages());
+        let model = registry
+            .call::<_, u64>(MODEL, &self.architecture, OPEN, &(checkpoint, self.mesh))
+            .map_err(refused);
+        drop(entered);
+        drop(open_guard);
+        lock(&host).end_lending(registry.objects_mut().handles_mut());
+        registry.downgrade_owned(Objects::TENSOR_INTERFACE);
+        let model = model?;
+        Ok(Arc::new(Self {
+            instance: Arc::new(Loaded(Mutex::new(LoadedState {
+                registry,
+                host,
+                model,
+            }))),
+            kernels: Arc::clone(&self.kernels),
+            builtins: self.builtins.clone(),
+            module: self.module.clone(),
+            deployment: self.deployment.clone(),
+            bracketed: self.bracketed.clone(),
+            files: self.files.clone(),
+            architecture: self.architecture.clone(),
+            mesh: self.mesh,
+            order: self.order.clone(),
+            routed: self.routed,
+            routed_blocks: self.routed_blocks.clone(),
+            hidden: self.hidden,
+            vocabulary: self.vocabulary,
+            dtype: self.dtype,
+            history: self.history,
+            backings: self.backings.clone(),
+            open_keys: self.open_keys.clone(),
+        }))
+    }
+
     /// One call of `function` in the registry `loaded`.
     fn attempt(
         &self,

@@ -1029,6 +1029,17 @@ impl Thread {
             );
         }
 
+        const WARMUP_EXTRA_CAPTURERS: usize = 3;
+        let mut extra_capturers = BTreeMap::new();
+        if self.device.is_some() && buckets.len() >= 8 {
+            for (index, runner) in self.runners.iter().enumerate() {
+                let extras = runner.parallel_capturers(WARMUP_EXTRA_CAPTURERS)?;
+                if !extras.is_empty() {
+                    extra_capturers.insert(index, extras);
+                }
+            }
+        }
+
         self.queue.note(format!(
             "warming up: {} buckets passed to the capture thread",
             buckets.len()
@@ -1037,8 +1048,13 @@ impl Thread {
             .into_iter()
             .map(|(key, held)| (key, held, true))
             .collect();
-        self.hand(kernels, None, buckets, (capture::Instances::new(), false))
-            .inspect_err(|error| self.readiness.fail(number, error.to_string()))
+        self.hand_with_extra(
+            kernels,
+            None,
+            buckets,
+            (capture::Instances::new(), extra_capturers, false),
+        )
+        .inspect_err(|error| self.readiness.fail(number, error.to_string()))
     }
 
     /// Begins the preparation of `next` on every runner and hands its buckets to the capture
@@ -1346,6 +1362,25 @@ impl Thread {
         buckets: Vec<capture::Handed>,
         (instances, recapture): (capture::Instances, bool),
     ) -> Result<()> {
+        self.hand_with_extra(
+            kernels,
+            serving,
+            buckets,
+            (instances, BTreeMap::new(), recapture),
+        )
+    }
+
+    fn hand_with_extra(
+        &mut self,
+        kernels: Arc<Generation>,
+        serving: Option<Arc<Generation>>,
+        buckets: Vec<capture::Handed>,
+        (instances, extra_capturers, recapture): (
+            capture::Instances,
+            BTreeMap<usize, Vec<Box<dyn crate::runner::Forward>>>,
+            bool,
+        ),
+    ) -> Result<()> {
         let number = kernels.number();
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.cancelled.insert(number, Arc::clone(&cancelled));
@@ -1365,6 +1400,7 @@ impl Thread {
             serving,
             buckets,
             instances,
+            extra_capturers,
             recapture,
             cancelled,
         })

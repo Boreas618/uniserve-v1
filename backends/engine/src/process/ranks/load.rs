@@ -12,7 +12,9 @@ use platform::{DeviceId, Stream};
 use proto::config::EngineArgs;
 
 use super::memory::{Peaks, fewest_units, replaces};
-use super::model::{Collective, Mapping, ModelRunner, graph_buckets, placed_ranks};
+use super::model::{
+    Collective, Mapping, ModelRunner, graph_buckets_with_modules, placed_ranks,
+};
 use super::text::{Keys, encoder_class, keys, profile};
 use crate::batch::Batch;
 use crate::memory::buffers::{BufferMemory, UNIT_BYTES};
@@ -76,8 +78,12 @@ impl crate::process::binding::ModelLoad for RankModel {
 }
 
 impl ModelRunner {
-    /// The epoch `launch` builds, with this node's arguments resolved against it.
-    pub(crate) fn of(launch: &EngineArgs) -> Result<Self> {
+    /// The epoch `launch` builds, with this node's arguments resolved against it, reusing
+    /// preloaded `(builtins, package)` Wasm modules when provided.
+    pub(crate) fn of(
+        launch: &EngineArgs,
+        modules: Option<(&registry::Module, Option<&registry::Module>)>,
+    ) -> Result<Self> {
         let build = &launch.engine_config;
         let mapping = Mapping::of(launch, build)?;
         if launch.devices.is_empty() {
@@ -95,12 +101,13 @@ impl ModelRunner {
             devices.push(DeviceId(ordinal));
         }
         let opts = build.graph_options();
-        let buckets = graph_buckets(
+        let buckets = graph_buckets_with_modules(
             build,
             &build.cuda_graph,
             build.speculative.num_draft_tokens,
             &opts.builtins,
             opts.package.as_ref(),
+            modules,
         )?;
         let rows_bound = u32::try_from(build.max_running_requests.get())
             .context("more request slots than the protocol addresses")?;

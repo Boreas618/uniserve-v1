@@ -648,6 +648,7 @@ impl Server {
         }
 
         let mut storages: Vec<StorageId> = Vec::new();
+        let mut storage_indices: HashMap<StorageId, u32> = HashMap::new();
         let mut tensors = Vec::new();
         let found: BTreeSet<Key> = ids.iter().map(|(key, _)| *key).collect();
         let missing = keys
@@ -673,17 +674,12 @@ impl Server {
                 }
             }
             tensor.retainers.insert(holder.retainer());
-            let index = match storages
-                .iter()
-                .position(|storage| *storage == tensor.storage)
-            {
-                Some(index) => index,
-                None => {
-                    storages.push(tensor.storage);
-                    storages.len() - 1
-                }
-            };
-            tensors.push(record(*key, tensor, index as u32));
+            let index = *storage_indices.entry(tensor.storage).or_insert_with(|| {
+                let idx = storages.len() as u32;
+                storages.push(tensor.storage);
+                idx
+            });
+            tensors.push(record(*key, tensor, index));
         }
         let records = storages
             .iter()

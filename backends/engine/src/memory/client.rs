@@ -1374,11 +1374,13 @@ impl ExclusiveStorage for StorageClient {
         }
 
         // Phase 1: fetch descriptors for all planes from the Storage Server under the client lock.
+        let t_fetch = std::time::Instant::now();
         struct Fetched {
             keys: Vec<Key>,
             found: BTreeMap<Key, OwnedFd>,
         }
         let mut fetched = Vec::with_capacity(configs.len());
+        let mut total_found = 0usize;
         {
             let mut state = lock(&self.state);
             let state = &mut *state;
@@ -1420,11 +1422,14 @@ impl ExclusiveStorage for StorageClient {
                     }
                     found.insert(tensor.key, descriptor);
                 }
+                total_found += found.len();
                 fetched.push(Fetched { keys, found });
             }
         }
+        let fetch_ms = t_fetch.elapsed().as_millis() as u64;
 
         // Phase 2: reserve VA ranges and import existing VMM segments in parallel across planes.
+        let t_import = std::time::Instant::now();
         let imported: Vec<(Arc<Storage>, Vec<bool>)> = if configs.len() == 1 {
             let config = &configs[0];
             let item = fetched.pop().ok_or_else(|| {
@@ -1464,8 +1469,11 @@ impl ExclusiveStorage for StorageClient {
             results
         };
 
+        let import_ms = t_import.elapsed().as_millis() as u64;
+
         // Phase 3: allocate, map, and publish all missing parts across all planes in one atomic
         // `put`, then record mapped keys.
+        let t_create = std::time::Instant::now();
         let mut state = lock(&self.state);
         let state = &mut *state;
         let mut created_flags: Vec<Vec<bool>> = Vec::with_capacity(configs.len());
@@ -1483,12 +1491,26 @@ impl ExclusiveStorage for StorageClient {
             }
             created_flags.push(flags);
         }
+        let missing_count = missing.len();
         let plane_refs: Vec<(&SegmentedConfig<'_>, &Storage)> = configs
             .iter()
             .zip(&imported)
             .map(|(config, (storage, _))| (config, storage.as_ref()))
             .collect();
         Self::create_and_publish_segments(state, &plane_refs, &missing)?;
+        let create_ms = t_create.elapsed().as_millis() as u64;
+        if total_found + missing_count >= 64 {
+            tracing::info!(
+                device = configs[0].device.0,
+                planes = configs.len(),
+                imported = total_found,
+                created = missing_count,
+                fetch_ms,
+                import_ms,
+                create_ms,
+                "mapped segmented storage planes"
+            );
+        }
 
         let mut out = Vec::with_capacity(configs.len());
         for ((item, (storage, _)), created) in fetched.into_iter().zip(imported).zip(created_flags) {

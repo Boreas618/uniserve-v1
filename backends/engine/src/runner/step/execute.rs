@@ -44,16 +44,15 @@ impl StepRunner {
 
     /// Whether the step of `batch` may land after the runner launched the next one
     /// ([`Runner::start`]): a batch with rows, on a runner whose graphs hold a device, that is
-    /// no member of an expert union (whose members agree one step at a time) and was lent no
-    /// feature buffer (whose image rows each batch places for its own step). A verification
-    /// overlaps as any decode does: the drafter's graph behind it reads what it kept, and its
-    /// readback is issued behind the drafter, before any later step. Every other batch is served
-    /// by [`Runner::execute`] alone.
+    /// no member of an expert union (whose members agree one step at a time) and carries no
+    /// staged vision content rows. A verification overlaps as any decode does, including on
+    /// multimodal models whose content buffer is unused by text/progress steps. Every other batch
+    /// is served by [`Runner::execute`] alone.
     fn overlaps(&self, batch: &Batch) -> bool {
         batch.media.is_empty()
             && self.readback.is_some()
             && self.union.is_none()
-            && self.content.is_none()
+            && (self.content.is_none() || batch.columns.vision.is_empty())
             && !batch.shape.is_expert_join()
             && !(batch.requests.is_empty() && batch.columns.calls() == 0)
     }
@@ -107,7 +106,9 @@ impl StepRunner {
         if !masks.is_empty() {
             self.slots.ban(&masks)?;
         }
-        self.place_content(batch, &images)?;
+        if !batch.shape.mode.progress {
+            self.place_content(batch, &images)?;
+        }
 
         if let Some(hook) = self.page_work.as_mut() {
             hook(PageWork::BeforeReplay(batch, tables))?;
@@ -782,6 +783,25 @@ impl Runner for StepRunner {
         Ok(Box::new(self.instance(shape)))
     }
 
+    fn parallel_capturers(&self, count: usize) -> Result<Vec<Box<dyn Forward>>> {
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let model = self.model.clone_instance()?;
+            let shape = Form {
+                model,
+                config: self.config.clone(),
+                graphs: self.graphs.beside()?,
+                layout: self.layout.clone(),
+                slots: self.slots.shared(),
+                buckets: self.buckets.clone(),
+                policy: Arc::clone(&self.policy),
+                content: self.content.clone(),
+            };
+            out.push(Box::new(self.instance(shape)) as Box<dyn Forward>);
+        }
+        Ok(out)
+    }
+
     /// The forward of a shape of `options` over graphs that hold no device, for the profile run
     /// that measures it before anything of it is allocated: its peak, its input values and its
     /// kernels. Every shape of options the runner serves is measured so (module documentation,
@@ -1086,7 +1106,9 @@ impl Runner for StepRunner {
         let images = self.content_copies(batch, tables)?;
 
         self.fill(batch, &bucket, tables, &mapping, None)?;
-        self.place_content(batch, &images)?;
+        if !batch.shape.mode.progress {
+            self.place_content(batch, &images)?;
+        }
         Ok(bucket)
     }
 

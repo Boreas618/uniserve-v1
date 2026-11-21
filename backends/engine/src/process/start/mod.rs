@@ -554,8 +554,41 @@ pub(crate) fn start(
     // kernel sources the launch records.
     crate::modules::kernels::serve(launch)?;
 
-    let model_runner = ModelRunner::of(launch)?;
     let meta = launch.engine_config.device.device == DeviceKind::Meta;
+    // Pre-retain each GPU's CUDA primary context in parallel with Wasm module loading so the ~4s
+    // driver context initialization overlaps with `engine-schedule-load` instead of running
+    // serially after bucket planning.
+    let ctx_preload: Vec<_> = if meta {
+        Vec::new()
+    } else {
+        launch
+            .devices
+            .iter()
+            .filter_map(|&ordinal| i32::try_from(ordinal).ok())
+            .map(|ordinal| {
+                std::thread::Builder::new()
+                    .name(format!("cuda-ctx-preload-{ordinal}"))
+                    .spawn(move || platform::PrimaryContext::retain(DeviceId(ordinal)))
+            })
+            .collect::<std::io::Result<Vec<_>>>()
+            .context("spawning CUDA primary context preload threads")?
+    };
+
+    let schedule = schedule
+        .join()
+        .map_err(|_| anyhow::anyhow!("loading the schedule module panicked"))??;
+    let model_runner = ModelRunner::of(launch, Some((&schedule.0, schedule.1.as_ref())))?;
+
+    // Join preloaded contexts and keep them retained through `load_ranks` so each rank's
+    // communicator setup finds its device context already warm.
+    let mut _preloaded_contexts = Vec::with_capacity(ctx_preload.len());
+    for handle in ctx_preload {
+        let ctx = handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("CUDA primary context preload panicked"))?
+            .context("preloading CUDA primary context")?;
+        _preloaded_contexts.push(ctx);
+    }
 
     // The built-in kernels as the base every generation resolves its calls in, keyed for the
     // start's devices, and the compile jobs of what their profile runs name.
@@ -740,9 +773,6 @@ pub(crate) fn start(
     // and the Storage Server closes its session once the process has exited.
     // A lend of this host's schedulers names this host's Storage Server, at which an importing
     // replica of another host borrows it.
-    let schedule = schedule
-        .join()
-        .map_err(|_| anyhow::anyhow!("loading the schedule module panicked"))??;
     let mut lending = launch.clone();
     lending.engine_config.scheduler.storage = storage.tcp.clone();
     let mut engine = Engine::new(

@@ -230,6 +230,15 @@ pub trait Runner: Forward {
     /// What allocating the instance's own tensors fails with.
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>>;
 
+    /// Additional independent capture instances for concurrent warm-up CUDA graph capture on the
+    /// same device, each owning its own Wasm model instance and capture stream over the runner's
+    /// shared weights and graph pool region. Returns empty by default for runners that capture
+    /// serially.
+    fn parallel_capturers(&self, count: usize) -> Result<Vec<Box<dyn Forward>>> {
+        let _ = count;
+        Ok(Vec::new())
+    }
+
     /// The forward of the runner's shape under `options` over graphs that hold no device, and
     /// the device bytes the shape allocates beside its region: what a kernel generation of those
     /// options measures by a profile run of the forward ([`Graphs::profile_run`]) before anything

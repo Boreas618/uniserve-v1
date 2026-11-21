@@ -770,10 +770,64 @@ impl SegmentedMapping {
         let _guard = context.enter()?;
         let driver = driver()?;
         let protection = self.protection;
+
+        // Import shareable descriptors in parallel when mapping large segmented pools so driver
+        // handle import scales across host CPUs before mapping into the reserved VA range.
+        let imported: Vec<Result<u64>> = if placed.len() >= 128 {
+            let workers = placed.len().min(4);
+            let chunk = placed.len().div_ceil(workers);
+            let device = self.device;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = placed
+                    .chunks(chunk)
+                    .map(|slice| {
+                        scope.spawn(move || -> Vec<Result<u64>> {
+                            let ctx = match PrimaryContext::retain(device) {
+                                Ok(ctx) => ctx,
+                                Err(err) => {
+                                    return (0..slice.len())
+                                        .map(|_| Err(Error::invalid(err.to_string())))
+                                        .collect();
+                                }
+                            };
+                            let _entered = match ctx.enter() {
+                                Ok(guard) => guard,
+                                Err(err) => {
+                                    return (0..slice.len())
+                                        .map(|_| Err(Error::invalid(err.to_string())))
+                                        .collect();
+                                }
+                            };
+                            slice
+                                .iter()
+                                .map(|&(_, _, _, descriptor)| import_descriptor(descriptor.as_fd()))
+                                .collect()
+                        })
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(placed.len());
+                for handle in handles {
+                    match handle.join() {
+                        Ok(part) => out.extend(part),
+                        Err(_) => out.push(Err(Error::invalid(
+                            "a VMM descriptor import thread panicked",
+                        ))),
+                    }
+                }
+                out
+            })
+        } else {
+            placed
+                .iter()
+                .map(|&(_, _, _, descriptor)| import_descriptor(descriptor.as_fd()))
+                .collect()
+        };
+
         let mut mapped: Vec<(usize, usize)> = Vec::with_capacity(placed.len());
         let mut result = Ok(());
-        for &(index, offset, bytes, descriptor) in &placed {
-            let handle = match import_descriptor(descriptor.as_fd()) {
+        let mut iter = placed.iter().zip(imported.into_iter());
+        while let Some((&(index, offset, bytes, _), handle)) = iter.next() {
+            let handle = match handle {
                 Ok(raw) => raw,
                 Err(error) => {
                     result = Err(error);
@@ -796,6 +850,13 @@ impl SegmentedMapping {
             self.segments[index].2 = Some(Arc::new(handle));
             self.segments[index].3 = protection;
             mapped.push((offset, bytes));
+        }
+        // Release any handles that were already imported in parallel past a failing segment.
+        for (_, leftover) in iter {
+            if let Ok(raw) = leftover {
+                // SAFETY: this handle was imported above and never stored in any segment.
+                unsafe { (driver.mem_release)(raw) };
+            }
         }
 
         // One grant per run of mapped segments that lie back to back.

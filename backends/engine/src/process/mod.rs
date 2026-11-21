@@ -302,7 +302,14 @@ pub fn run(launch: EngineArgs) -> Result<()> {
         unsafe { libc::_exit(1) };
     }
     tracing::warn!("the main process ends: a shutdown was commanded");
-    Ok(())
+    // `MainProcess::end` already closed every scheduler and worker, destroyed NCCL communicators,
+    // closed the Storage Server session, reset every CUDA primary context, and announced
+    // `Stopped`. Exit directly after flushing logs to skip multi-second C++/CUDA `atexit`
+    // teardown while the daemon waits to retire the epoch.
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    // SAFETY: `_exit(0)` terminates cleanly after all engine resources have already been released.
+    unsafe { libc::_exit(0) };
 }
 
 /// How the control thread ended when its epoch failed: why, and the started epoch as the failure

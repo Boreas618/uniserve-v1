@@ -569,6 +569,16 @@ impl TensorHost {
         }
     }
 
+    pub(super) fn clone_opened(&self) -> Read {
+        Read {
+            tensors: self.opened.clone(),
+            holds: self.holds.clone(),
+            extents: self.extents.clone(),
+            quantization: self.quantization.clone(),
+            drafts: self.drafts,
+        }
+    }
+
     pub(super) fn opened(
         &mut self,
         key: String,
@@ -1047,6 +1057,24 @@ impl TensorHost {
     ) -> Self {
         let replaced = self.replaced.clone();
         let opened = self.take_opened();
+        let mut host = Self::reopened(files, opened)
+            .bracketing(bracketed)
+            .placed(mesh, order);
+        host.replaced = replaced;
+        host
+    }
+
+    /// Creates an independent host view sharing this host's cached device tensors without
+    /// consuming them, for concurrent graph capture instances on the same device.
+    pub(crate) fn cloned_from(
+        &self,
+        files: Files,
+        bracketed: Vec<String>,
+        mesh: DeviceMesh,
+        order: ExpertOrder,
+    ) -> Self {
+        let replaced = self.replaced.clone();
+        let opened = self.clone_opened();
         let mut host = Self::reopened(files, opened)
             .bracketing(bracketed)
             .placed(mesh, order);

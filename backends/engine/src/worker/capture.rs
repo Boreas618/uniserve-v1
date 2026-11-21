@@ -34,7 +34,7 @@
 //! and runs nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -79,6 +79,9 @@ pub(crate) struct Work {
     /// The forward instances of the shapes the generation prepared, which capture their
     /// runners' buckets in place of the thread's own for this work.
     pub(crate) instances: Instances,
+    /// Additional independent capture instances per runner used during warm-up to record
+    /// CUDA graphs concurrently across threads once all first-use rehearsals have completed.
+    pub(crate) extra_capturers: BTreeMap<usize, Vec<Box<dyn Forward>>>,
     /// Whether every bucket is captured again, whatever its examination finds: CUPTI samples
     /// the generation's graphs otherwise than the serving ones.
     pub(crate) recapture: bool,
@@ -139,7 +142,7 @@ impl Capturer {
                 for job in jobs {
                     match job {
                         CaptureJob::Work(work) => {
-                            capture(device, &instances, &queue, &work, &mut used);
+                            capture(device, &instances, &queue, work, &mut used);
                         }
                         CaptureJob::Renew(runner, pair, done) => {
                             let previous = instances.insert(runner, pair);
@@ -202,42 +205,208 @@ impl Drop for Capturer {
 /// Examines, rehearses and captures each bucket of `work` in order, and hands each result to
 /// the worker. The first failure is passed too, and ends the work: no later bucket of the
 /// generation is examined.
+///
+/// During warm-up (`work.serving.is_none()`) when `work.extra_capturers` provides additional
+/// independent capture instances, any bucket that triggers a native kernel's first-use rehearsal
+/// is rehearsed and captured sequentially first, and all remaining buckets (which execute nothing
+/// on the GPU and only record CUDA graphs under `CaptureMode::Relaxed`) are captured concurrently
+/// across the primary and extra capture instances.
 fn capture(
     device: Option<DeviceId>,
     instances: &Instances,
     queue: &Queue,
-    work: &Work,
+    mut work: Work,
     used: &mut FirstUses,
 ) {
     let generation = work.kernels.number();
+    let parallel_warmup = work.serving.is_none() && !work.extra_capturers.is_empty();
 
-    for ((runner, bucket), held, examined) in &work.buckets {
-        if work.cancelled.load(Ordering::Acquire) {
-            break;
+    if !parallel_warmup {
+        for ((runner, bucket), held, examined) in &work.buckets {
+            if work.cancelled.load(Ordering::Acquire) {
+                break;
+            }
+
+            let result = match work.instances.get(runner).or_else(|| instances.get(runner)) {
+                Some((capture, rehearsal)) => capture_bucket(
+                    device,
+                    (&**capture, &**rehearsal),
+                    (*runner, bucket),
+                    (held.as_ref(), *examined),
+                    (&work, used),
+                ),
+                None => Err(Error::Invariant(format!(
+                    "generation {generation} names runner {runner}, and the worker holds {}",
+                    instances.len()
+                ))),
+            };
+            let failed = result.is_err();
+
+            let job = Job::Captured {
+                generation,
+                key: (*runner, bucket.clone()),
+                result,
+            };
+            if queue.submit(job).is_err() || failed {
+                break;
+            }
+        }
+    } else {
+        // Phase 1: run every bucket that needs a first-use rehearsal sequentially on this thread
+        // so all native kernels complete their one-time GPU init before parallel recording starts.
+        let mut deferred: BTreeMap<usize, Vec<Bucket>> = BTreeMap::new();
+        let mut stopped = false;
+        for ((runner, bucket), held, examined) in &work.buckets {
+            if work.cancelled.load(Ordering::Acquire) {
+                stopped = true;
+                break;
+            }
+            let Some((primary, rehearsal)) =
+                work.instances.get(runner).or_else(|| instances.get(runner))
+            else {
+                let err = Err(Error::Invariant(format!(
+                    "generation {generation} names runner {runner}, and the worker holds {}",
+                    instances.len()
+                )));
+                let _ = queue.submit(Job::Captured {
+                    generation,
+                    key: (*runner, bucket.clone()),
+                    result: err,
+                });
+                stopped = true;
+                break;
+            };
+            let needs_rehearsal = match primary
+                .graphs()
+                .first_uses(bucket, None, &work.kernels, used)
+            {
+                Ok(first) => !first.is_empty(),
+                Err(error) => {
+                    let _ = queue.submit(Job::Captured {
+                        generation,
+                        key: (*runner, bucket.clone()),
+                        result: Err(error),
+                    });
+                    stopped = true;
+                    break;
+                }
+            };
+            if !*examined || held.is_some() || needs_rehearsal {
+                let result = capture_bucket(
+                    device,
+                    (&**primary, &**rehearsal),
+                    (*runner, bucket),
+                    (held.as_ref(), *examined),
+                    (&work, used),
+                );
+                let failed = result.is_err();
+                let job = Job::Captured {
+                    generation,
+                    key: (*runner, bucket.clone()),
+                    result,
+                };
+                if queue.submit(job).is_err() || failed {
+                    stopped = true;
+                    break;
+                }
+            } else {
+                deferred.entry(*runner).or_default().push(bucket.clone());
+            }
         }
 
-        let result = match work.instances.get(runner).or_else(|| instances.get(runner)) {
-            Some((capture, rehearsal)) => capture_bucket(
-                device,
-                (&**capture, &**rehearsal),
-                (*runner, bucket),
-                (held.as_ref(), *examined),
-                (work, used),
-            ),
-            None => Err(Error::Invariant(format!(
-                "generation {generation} names runner {runner}, and the worker holds {}",
-                instances.len()
-            ))),
-        };
-        let failed = result.is_err();
+        // Phase 2: record all remaining buckets concurrently across independent capture instances.
+        if !stopped {
+            for (runner, buckets) in deferred {
+                if work.cancelled.load(Ordering::Acquire) || buckets.is_empty() {
+                    break;
+                }
+                let Some((primary, _)) =
+                    work.instances.get(&runner).or_else(|| instances.get(&runner))
+                else {
+                    break;
+                };
+                let extras = work.extra_capturers.remove(&runner).unwrap_or_default();
+                let next = AtomicUsize::new(0);
+                let failed = AtomicBool::new(false);
+                let kernels = &work.kernels;
+                let cancelled = &work.cancelled;
 
-        let job = Job::Captured {
-            generation,
-            key: (*runner, bucket.clone()),
-            result,
-        };
-        if queue.submit(job).is_err() || failed {
-            break;
+                let run_worker = |capturer: &dyn Forward| {
+                    while !cancelled.load(Ordering::Acquire) && !failed.load(Ordering::Acquire) {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(bucket) = buckets.get(idx) else {
+                            break;
+                        };
+                        let result = capture_bucket_recorded(
+                            device,
+                            capturer,
+                            (runner, bucket),
+                            kernels,
+                        );
+                        let is_err = result.is_err();
+                        let job = Job::Captured {
+                            generation,
+                            key: (runner, bucket.clone()),
+                            result,
+                        };
+                        if queue.submit(job).is_err() || is_err {
+                            failed.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                };
+
+                std::thread::scope(|scope| {
+                    for (slot, extra) in extras.into_iter().enumerate() {
+                        let next_ref = &next;
+                        let failed_ref = &failed;
+                        let buckets_ref = &buckets;
+                        let name = match device {
+                            Some(d) => format!("capture-{}-w{}", d.0, slot + 1),
+                            None => format!("capture-host-w{}", slot + 1),
+                        };
+                        let _ = std::thread::Builder::new().name(name).spawn_scoped(
+                            scope,
+                            move || {
+                                let ctx = device.map(platform::PrimaryContext::retain);
+                                let _entered = match &ctx {
+                                    Some(Ok(c)) => c.enter().ok(),
+                                    _ => None,
+                                };
+                                while !cancelled.load(Ordering::Acquire)
+                                    && !failed_ref.load(Ordering::Acquire)
+                                {
+                                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                    let Some(bucket) = buckets_ref.get(idx) else {
+                                        break;
+                                    };
+                                    let result = capture_bucket_recorded(
+                                        device,
+                                        &*extra,
+                                        (runner, bucket),
+                                        kernels,
+                                    );
+                                    let is_err = result.is_err();
+                                    let job = Job::Captured {
+                                        generation,
+                                        key: (runner, bucket.clone()),
+                                        result,
+                                    };
+                                    if queue.submit(job).is_err() || is_err {
+                                        failed_ref.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                }
+                            },
+                        );
+                    }
+                    run_worker(&**primary);
+                });
+
+                if failed.load(Ordering::Acquire) {
+                    break;
+                }
+            }
         }
     }
 
@@ -245,6 +414,36 @@ fn capture(
     for (_, rehearsal) in instances.values().chain(work.instances.values()) {
         rehearsal.graphs().release_rehearsal();
     }
+}
+
+/// Records `bucket`'s CUDA graph on `capture` when the bucket is already examined and all native
+/// kernels it launches have completed their first-use rehearsal.
+fn capture_bucket_recorded(
+    device: Option<DeviceId>,
+    capture: &dyn Forward,
+    (runner, bucket): (usize, &Bucket),
+    kernels: &Arc<Generation>,
+) -> Result<Option<Graph>> {
+    let generation = kernels.number();
+    registry::take_crossings();
+    let graph = capture.graphs().capture(capture, bucket, kernels)?;
+    let crossings = registry::take_crossings();
+    let costs = graph.costs();
+    tracing::info!(
+        device = ?device,
+        runner,
+        %bucket,
+        generation,
+        examine_ms = 0.0_f64,
+        rehearse_ms = 0.0_f64,
+        first_uses = 0_usize,
+        capture_ms = costs.capture.as_secs_f64() * 1e3,
+        segments = costs.segments,
+        kernel_nodes = costs.kernel_nodes,
+        crossings,
+        "a bucket was captured beside the serving graphs"
+    );
+    Ok(Some(graph))
 }
 
 /// The result of one bucket: its graph under `work`'s generation, or `None` when it keeps the
