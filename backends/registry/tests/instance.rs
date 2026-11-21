@@ -111,7 +111,9 @@ struct EncodedFile {
     #[expect(dead_code)]
     path: String,
     #[expect(dead_code)]
-    text: String,
+    package: String,
+    #[expect(dead_code)]
+    file: String,
 }
 
 #[derive(Deserialize)]
@@ -455,6 +457,12 @@ impl InterfaceBackend for TestDevice {
                 capability: (10, 0),
                 multiprocessors: 148,
             }),
+            // live_rows / expert_load / token_history
+            8 | 9 | 12 => ok_reply(&0u32),
+            // multicast
+            10 => ok_reply(&Option::<(Vec<u32>, u64, u64)>::None),
+            // sampling
+            11 => ok_reply(&Option::<Vec<u32>>::None),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }
@@ -615,7 +623,13 @@ fn forward(
     );
     launched.lock().expect("the log").clear();
 
-    type Output = (Option<u32>, Option<u32>, Option<u32>, Vec<(String, u32)>);
+    type Output = (
+        Option<u32>,
+        Option<u32>,
+        Option<(u32, u32)>,
+        Option<u32>,
+        Vec<(String, u32)>,
+    );
     let result: Result<Output, Error> = registry.call(
         "Model",
         "ToyForCausalLM",
@@ -631,7 +645,7 @@ fn forward(
     );
     registry.objects_mut().end_call();
 
-    let (tokens, _, _, named) = result?;
+    let (tokens, _, _, _, named) = result?;
     assert!(tokens.is_some(), "the forward chose tokens");
     assert_eq!(named.len(), 1);
     assert_eq!(named[0].0, "doubled");
@@ -914,12 +928,16 @@ fn a_call_past_its_fuel_faults_with_out_of_fuel() {
 #[test]
 fn w1_infinite_loop_traps_within_epoch_deadline_and_wasi_import_is_rejected() {
     // 1. WASI import rejection (W1)
-    let wasi_wat = r#"
+    let wasi_wat = format!(
+        r#"
         (module
+            (@custom "uniserve_abi" "{}")
             (import "wasi_snapshot_preview1" "fd_write" (func (param i32 i32 i32 i32) (result i32)))
         )
-    "#;
-    let wasi_bytes = wat::parse_str(wasi_wat).expect("valid wat");
+    "#,
+        uniserve::abi::IDENTITY
+    );
+    let wasi_bytes = wat::parse_str(&wasi_wat).expect("valid wat");
     let load_err = Module::new(&wasi_bytes).expect_err("WASI import must be rejected");
     assert!(
         matches!(load_err, Error::Load(ref msg) if msg.contains("wasi_snapshot_preview1")),

@@ -33,6 +33,10 @@ def _top_logprobs_kernel(
     CANDIDATES: tl.constexpr,
     TILE: tl.constexpr,
     INDIRECT: tl.constexpr,
+    requested_ptr,
+    SELECTED: tl.constexpr,  # noqa: N803
+    REQUESTED_STRIDE: tl.constexpr,  # noqa: N803
+    LEAST: tl.constexpr,  # noqa: N803
     PDL: tl.constexpr,  # noqa: N803
 ):
     """Keep the ``CANDIDATES`` largest entries of one chunk of one row.
@@ -46,6 +50,13 @@ def _top_logprobs_kernel(
     dependent_launch.prologue(PDL)
 
     row = tl.program_id(0).to(tl.int64)
+
+    # A row whose request asks for less than this kernel computes stores nothing: its outputs
+    # are read for no request.
+    if SELECTED:
+        asked = tl.load(requested_ptr + row * REQUESTED_STRIDE)
+        if asked < LEAST:
+            return
     tile = tl.program_id(1).to(tl.int64)
     lanes = tl.arange(0, TILE)
     columns = tile * TILE + lanes

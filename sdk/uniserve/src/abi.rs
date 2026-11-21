@@ -176,6 +176,30 @@ pub struct ArgEntry {
     pub value: [u64; 2],
 }
 
+/// The ABI identity of this SDK: the SHA-256 of its sources and its macros' (`build.rs`), as 64
+/// lowercase hexadecimal digits. Every module carries the identity of the SDK it was built
+/// against in its [`IDENTITY_SECTION`], and a base instantiates only modules of its own identity,
+/// so a module of another SDK's encodings is refused by name instead of misread.
+pub const IDENTITY: &str = env!("UNISERVE_ABI");
+
+/// The custom section of a module that holds the [`IDENTITY`] of the SDK it was built against.
+pub const IDENTITY_SECTION: &str = "uniserve_abi";
+
+/// The identity's bytes, which the module's [`IDENTITY_SECTION`] holds.
+#[cfg(target_arch = "wasm32")]
+#[used]
+#[unsafe(link_section = "uniserve_abi")]
+static IDENTITY_BYTES: [u8; 64] = {
+    let identity = IDENTITY.as_bytes();
+    let mut bytes = [0; 64];
+    let mut at = 0;
+    while at < 64 {
+        bytes[at] = identity[at];
+        at += 1;
+    }
+    bytes
+};
+
 /// The bytes of one [`ArgEntry`].
 pub const ARG_ENTRY: usize = 24;
 

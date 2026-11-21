@@ -572,9 +572,16 @@ fn logprob_score(
     logits: &Tensor,
     tokens: &Tensor,
     (logprobs, ranks): (&mut Tensor, &mut Tensor),
+    requested: Option<(&Tensor, usize)>,
 ) -> Result<()> {
     let (rows, columns) = matrix(logits)?;
     let step = lanes(columns);
+    let (selected, stride) = match requested {
+        Some((_, stride)) => (true, stride),
+        None => (false, 0),
+    };
+    // An unselected call never dereferences `requested_ptr`; reuse an already-initialized input.
+    let requested_tensor = requested.map_or(logits, |(tensor, _)| tensor);
     let module = compute::module(
         LOGPROB_SCORE,
         &[
@@ -585,6 +592,10 @@ fn logprob_score(
             ("rows", I64),
             ("columns", I32),
             ("STEP", Value::from(step)),
+            ("requested_ptr", FP32),
+            ("SELECTED", Value::Bool(selected)),
+            ("REQUESTED_STRIDE", Value::from(stride)),
+            ("LEAST", Value::from(1usize)),
             ("PDL", Value::Bool(false)),
             ("num_warps", Value::Integer(warps(step))),
         ],
@@ -599,14 +610,21 @@ fn logprob_score(
             Arg::Write(ranks),
             Arg::from(rows),
             Arg::from(columns),
+            Arg::Read(requested_tensor),
         ],
     )
 }
 
 /// Every row's log-probabilities, `[rows, columns]` F32.
-fn log_softmax(logits: &Tensor) -> Result<Tensor> {
+fn log_softmax(logits: &Tensor, requested: Option<(&Tensor, usize)>) -> Result<Tensor> {
     let (rows, columns) = matrix(logits)?;
     let step = lanes(columns);
+    let (selected, stride) = match requested {
+        Some((_, stride)) => (true, stride),
+        None => (false, 0),
+    };
+    // An unselected call never dereferences `requested_ptr`; reuse an already-initialized input.
+    let requested_tensor = requested.map_or(logits, |(tensor, _)| tensor);
     let module = compute::module(
         LOG_SOFTMAX,
         &[
@@ -614,6 +632,10 @@ fn log_softmax(logits: &Tensor) -> Result<Tensor> {
             ("out_ptr", FP32),
             ("columns", I32),
             ("STEP", Value::from(step)),
+            ("requested_ptr", FP32),
+            ("SELECTED", Value::Bool(selected)),
+            ("REQUESTED_STRIDE", Value::from(stride)),
+            ("LEAST", Value::from(1usize)),
             ("PDL", Value::Bool(false)),
             ("num_warps", Value::Integer(warps(step))),
         ],
@@ -622,7 +644,12 @@ fn log_softmax(logits: &Tensor) -> Result<Tensor> {
     compute::launch(
         &module,
         Grid::linear(rows),
-        &mut [Arg::Read(logits), Arg::Write(&mut out), Arg::from(columns)],
+        &mut [
+            Arg::Read(logits),
+            Arg::Write(&mut out),
+            Arg::from(columns),
+            Arg::Read(requested_tensor),
+        ],
     )?;
     Ok(out)
 }
@@ -632,9 +659,15 @@ fn logprob_gather(
     logprobabilities: &Tensor,
     tokens: &Tensor,
     (logprobs, ranks): (&mut Tensor, &mut Tensor),
+    requested: Option<(&Tensor, usize)>,
 ) -> Result<()> {
     let (rows, columns) = matrix(logprobabilities)?;
     let step = lanes(columns);
+    let (selected, stride) = match requested {
+        Some((_, stride)) => (true, stride),
+        None => (false, 0),
+    };
+    let requested_tensor = requested.map_or(logprobabilities, |(tensor, _)| tensor);
     let module = compute::module(
         LOGPROB_GATHER,
         &[
@@ -645,6 +678,10 @@ fn logprob_gather(
             ("rows", I64),
             ("columns", I32),
             ("STEP", Value::from(step)),
+            ("requested_ptr", FP32),
+            ("SELECTED", Value::Bool(selected)),
+            ("REQUESTED_STRIDE", Value::from(stride)),
+            ("LEAST", Value::from(1usize)),
             ("PDL", Value::Bool(false)),
             ("num_warps", Value::Integer(warps(step))),
         ],
@@ -659,6 +696,7 @@ fn logprob_gather(
             Arg::Write(ranks),
             Arg::from(rows),
             Arg::from(columns),
+            Arg::Read(requested_tensor),
         ],
     )
 }
@@ -671,6 +709,7 @@ fn select_top(
     ids: Option<&Tensor>,
     candidates: usize,
     (kept, kept_ids): (&mut Tensor, &mut Tensor),
+    requested: Option<(&Tensor, usize)>,
 ) -> Result<()> {
     let (rows, width) = matrix(values)?;
     let tile = match ids {
@@ -683,6 +722,11 @@ fn select_top(
         )));
     }
     let chunks = width.div_ceil(tile);
+    let (selected, stride) = match requested {
+        Some((_, stride)) => (true, stride),
+        None => (false, 0),
+    };
+    let requested_tensor = requested.map_or(values, |(tensor, _)| tensor);
     let module = compute::module(
         TOP_LOGPROBS,
         &[
@@ -695,6 +739,10 @@ fn select_top(
             ("CANDIDATES", Value::from(candidates)),
             ("TILE", Value::from(tile)),
             ("INDIRECT", Value::Bool(ids.is_some())),
+            ("requested_ptr", FP32),
+            ("SELECTED", Value::Bool(selected)),
+            ("REQUESTED_STRIDE", Value::from(stride)),
+            ("LEAST", Value::from(2usize)),
             ("PDL", Value::Bool(false)),
             ("num_warps", Value::Integer(warps(tile))),
         ],
@@ -710,6 +758,7 @@ fn select_top(
             Arg::Write(kept_ids),
             Arg::from(width),
             Arg::from(chunks),
+            Arg::Read(requested_tensor),
         ],
     )
 }
@@ -719,6 +768,7 @@ fn select_top(
 fn top_logprobs(
     logprobabilities: &Tensor,
     (values, ids): (&mut Tensor, &mut Tensor),
+    requested: Option<(&Tensor, usize)>,
 ) -> Result<()> {
     let (rows, width) = matrix(logprobabilities)?;
     let candidates = values.shape().get(1).copied().unwrap_or(0);
@@ -736,8 +786,15 @@ fn top_logprobs(
         None,
         candidates,
         (&mut chunk_values, &mut chunk_ids),
+        requested,
     )?;
-    select_top(&chunk_values, Some(&chunk_ids), candidates, (values, ids))
+    select_top(
+        &chunk_values,
+        Some(&chunk_ids),
+        candidates,
+        (values, ids),
+        requested,
+    )
 }
 
 /// The scores of `tokens` under every row's raw `logits` into `logprobs` and `ranks`, and the most
@@ -749,24 +806,25 @@ fn score(
     (logprobs, ranks): (&mut Tensor, &mut Tensor),
     candidates: Option<(&mut Tensor, &mut Tensor)>,
     others: Option<(&Tensor, &mut Tensor, &mut Tensor)>,
+    requested: Option<(&Tensor, usize)>,
 ) -> Result<()> {
     match candidates {
         // Scores alone take one online pass over each row per scored token set.
         None => {
-            logprob_score(logits, tokens, (logprobs, ranks))?;
+            logprob_score(logits, tokens, (logprobs, ranks), requested)?;
             if let Some((others, logprobs, ranks)) = others {
-                logprob_score(logits, others, (logprobs, ranks))?;
+                logprob_score(logits, others, (logprobs, ranks), requested)?;
             }
             Ok(())
         }
         // Candidates need the rows' log-probabilities, which every scored set reads.
         Some((values, ids)) => {
-            let logprobabilities = log_softmax(logits)?;
-            logprob_gather(&logprobabilities, tokens, (logprobs, ranks))?;
+            let logprobabilities = log_softmax(logits, requested)?;
+            logprob_gather(&logprobabilities, tokens, (logprobs, ranks), requested)?;
             if let Some((others, logprobs, ranks)) = others {
-                logprob_gather(&logprobabilities, others, (logprobs, ranks))?;
+                logprob_gather(&logprobabilities, others, (logprobs, ranks), requested)?;
             }
-            top_logprobs(&logprobabilities, (values, ids))
+            top_logprobs(&logprobabilities, (values, ids), requested)
         }
     }
 }
@@ -803,6 +861,10 @@ impl Kernel<Sample> for SampleKernel {
         }
 
         if record.logprobs.is_bound() {
+            let requested = record
+                .parameters
+                .narrow(1, sampling::parameters::LOGPROBS as usize, 1)?;
+            let stride = requested.strides()[0];
             let Sampling {
                 logprobs,
                 ranks,
@@ -823,6 +885,7 @@ impl Kernel<Sample> for SampleKernel {
                 (logprobs, ranks),
                 candidates,
                 others,
+                Some((&requested, stride)),
             )?;
         }
         Ok(())
@@ -846,6 +909,7 @@ impl Kernel<Logprobs> for LogprobsKernel {
             args.tokens,
             (args.logprobs, args.ranks),
             candidates,
+            None,
             None,
         )
     }
