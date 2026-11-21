@@ -97,10 +97,9 @@ pub(crate) struct Options {
     pub(crate) recapture: bool,
     /// The functions a generation that reshapes the runners with other modules changes, by the
     /// paths their kernels are registered at (every path a changed module registers: a shape's
-    /// launches pair with no serving graph's), and the update's tolerance
-    /// ([`crate::worker::Reshape`]). A generation of other modules that keeps the shapes finds
-    /// the functions it changes by profiling them ([`Profiled::paths`]) and compares those.
-    pub(crate) compared: (Vec<String>, f32),
+    /// launches pair with no serving graph's). A generation of other modules that keeps the shapes
+    /// finds the functions it changes by profiling them ([`Profiled::paths`]) and compares those.
+    pub(crate) compared: Vec<String>,
     /// The graph options the serving generation was prepared with: whether the generation's
     /// modules are the serving ones byte for byte decides whether it computes the serving model
     /// with other kernel sources ([`Plan::Sources`]).
@@ -344,13 +343,13 @@ pub(crate) fn kernels(
                 .into_iter()
                 .map(|reshape| reshape.map_or(Change::Kernels, Change::Shapes))
                 .collect();
-            (changes, options.compared.0.clone())
+            (changes, options.compared.clone())
         }
-        (Plan::Sources(replaced), Some(options)) => {
+        (Plan::Sources(replaced), Some(_options)) => {
             let changed = replaced_paths(&serving_entries, &replaced);
             let sources = Arc::new(crate::worker::Sources {
                 replaced: (*replaced).clone(),
-                compared: (changed.clone(), options.compared.1),
+                compared: changed.clone(),
             });
             let changes = workers
                 .iter()
@@ -375,7 +374,7 @@ pub(crate) fn kernels(
                         model,
                         runners,
                         recapture: options.recapture,
-                        compared: (changed.clone(), options.compared.1),
+                        compared: changed.clone(),
                     })),
                     None => Change::Kernels,
                 })
@@ -1123,11 +1122,12 @@ pub(crate) fn schedule(
 /// or a peer's failure to respond.
 pub(crate) fn compare(
     shadows: &[Arc<Mutex<Shadow>>],
-    (route, workers): (Option<&Route>, &[Arc<Worker>]),
+    workers: &[Arc<Worker>],
     binding: &WeightBinding,
     generation: u64,
     changed: &[String],
     bound: Duration,
+    judge: Option<&dyn Fn(&[f64]) -> Result<()>>,
 ) -> Result<Vec<String>> {
     // No shadow batch of the generation reaches a peer's ranks before they hold it.
     let mut changed: BTreeSet<String> = changed.iter().cloned().collect();
@@ -1137,7 +1137,16 @@ pub(crate) fn compare(
     }
 
     let changed: Vec<String> = changed.into_iter().collect();
-    shadow(shadows, (route, workers), generation, &changed, bound)?;
+    shadow(shadows, workers, generation, &changed, bound)?;
+    if let Some(judge) = judge {
+        let diffs: Vec<f64> = workers
+            .iter()
+            .flat_map(|worker| worker.comparison_diffs())
+            .collect();
+        if !diffs.is_empty() {
+            judge(&diffs)?;
+        }
+    }
     let mut uncompared = self::uncompared(workers);
     for entry in binding.uncompared_by_peers()? {
         if !uncompared.contains(&entry) {
@@ -1164,46 +1173,22 @@ pub(crate) fn uncompared(workers: &[Arc<Worker>]) -> Vec<String> {
 /// Compares each changed function of generation `generation`, which every rank has prepared, with
 /// the serving one on the batches the schedulers serve: a pass of every scheduler's [`Shadow`]
 /// runs each batch of a group and shape it has not shadowed as a shadow batch of the generation,
-/// whose paired forward computes every call of a changed function by both sides and compares
-/// them within the update's tolerance. What a rank could not compare its worker states once the
-/// pass ended ([`uncompared`]).
+/// whose paired forward computes every call of a changed function by both sides and records its
+/// largest relative difference for the `trial` controller. What a rank could not compare its
+/// worker states once the pass ended ([`uncompared`]).
 ///
-/// A pass responds once its shadow batches ended. Until this process's `workers` paired a batch
-/// (`Worker::paired`: a shape the runner cannot pair is reported uncompared and compares
-/// nothing), a further pass is opened over the next batches, so a changed function is compared
-/// on the first shape of live traffic that pairs.
-///
-/// A scheduler that hands its pass no batch within [`IDLE`] of the pass opening has no running
-/// request to serve, and one whose batches paired nothing presents none that pairs: for each,
-/// the engine computes the steps of its own (`runner::step::synthetic`) on every rank of the
-/// scheduler's groups through `route` ([`drive`]). Those steps cover every kind of step the
-/// generation's paired forwards compare, so the comparison then covers what traffic of every
-/// kind would; a call beyond the tolerance or a step that failed refuses the update as a
-/// served batch's shadow does. They read and write the ranks' scratch memory alone, so the
-/// requests that arrive meanwhile are served as if no update were prepared.
-///
-/// A comparison of nothing is no comparison: an engine whose own steps pair nothing either
-/// (a runner that pairs no step of its own) refuses the update at once, and one that forms no
-/// step of its own (a process whose ranks of the scheduler's groups are all its peers') keeps
-/// waiting for a running request's step, refusing the update once `bound`
-/// (`worker_config.compare_timeout`) passed. Either names the functions that changed
-/// (`changed`) and why nothing paired, so the update is abandoned rather than passed without
-/// the comparison.
-///
-/// # Errors
-///
-/// A call beyond the tolerance, a shadow batch or a step of the engine's own that failed or
-/// could not be formed, or nothing paired; every pass is ended then.
+/// Paired forwards follow served batches alone (when no client traffic is active, the controller /
+/// daemon submits a normal probe request through the ordinary request path). A pass responds once
+/// its shadow batches ended. Until this process's `workers` paired a batch (`Worker::paired`), a
+/// further pass is opened over the next batches until `bound` elapses.
 pub(crate) fn shadow(
     shadows: &[Arc<Mutex<Shadow>>],
-    (route, workers): (Option<&Route>, &[Arc<Worker>]),
+    workers: &[Arc<Worker>],
     generation: u64,
     changed: &[String],
     bound: Duration,
 ) -> Result<()> {
-    let opened = Instant::now();
-    let deadline = opened + bound;
-    let idle = opened + IDLE.min(bound);
+    let deadline = Instant::now() + bound;
     let paired = || workers.iter().map(|worker| worker.paired()).sum::<u64>();
     let end = || {
         for shadow in shadows {
@@ -1223,92 +1208,25 @@ pub(crate) fn shadow(
         )
     };
 
-    // The schedulers whose groups ran the engine's own steps: their passes are ended, and the
-    // comparison of their ranks is those steps'.
-    let mut driven = vec![false; shadows.len()];
     loop {
         let mut replies = Vec::with_capacity(shadows.len());
-        for (shadow, driven) in shadows.iter().zip(&driven) {
+        for shadow in shadows {
             let (reply, replied) = crossbeam_channel::bounded(1);
-            if !driven {
-                lock(shadow).open(generation, reply);
-            }
+            lock(shadow).open(generation, reply);
             replies.push(replied);
         }
 
         for (index, replied) in replies.iter().enumerate() {
-            if driven[index] {
-                continue;
-            }
-            let shadow = &shadows[index];
-            let failed = loop {
-                // A pass that shadowed a batch waits for its shadow batches up to the bound; one
-                // that shadowed none by `IDLE` is the engine's to drive.
-                let until = match lock(shadow).started() {
-                    true => deadline,
-                    false => idle.min(deadline),
-                };
-                match replied.recv_deadline(until) {
-                    Ok(Ok(())) => break None,
-                    Ok(Err(error)) => break Some(anyhow!("scheduler {index}: {error}")),
-                    Err(RecvTimeoutError::Disconnected) => {
-                        break Some(anyhow!(
-                            "the shadow pass of scheduler {index} was ended without a response"
-                        ));
-                    }
-                    Err(RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
-                        break Some(nothing(format!(
-                            "waited {}s: no running request ran a step on scheduler {index} that \
-                             pairs",
-                            bound.as_secs()
-                        )));
-                    }
-                    Err(RecvTimeoutError::Timeout) => {
-                        // The scheduler serves no running request: its pass gives way to the
-                        // engine's own steps, unless this process forms none for its groups.
-                        // The pass ends under the same lock that saw it shadow nothing and
-                        // respond nothing (a pass responds under it), so no shadow batch's
-                        // result is dropped unanswered.
-                        let groups = {
-                            let mut pass = lock(shadow);
-                            if let Ok(response) = replied.try_recv() {
-                                break response
-                                    .err()
-                                    .map(|error| anyhow!("scheduler {index}: {error}"));
-                            }
-                            if pass.started() {
-                                continue;
-                            }
-                            pass.end();
-                            pass.groups().to_vec()
-                        };
-                        match drive(route, workers, &groups, generation, deadline) {
-                            Ok(true) => {
-                                driven[index] = true;
-                                break None;
-                            }
-                            Ok(false) => {
-                                let (reply, again) = crossbeam_channel::bounded(1);
-                                lock(shadow).open(generation, reply);
-                                match again.recv_deadline(deadline) {
-                                    Ok(Ok(())) => break None,
-                                    Ok(Err(error)) => {
-                                        break Some(anyhow!("scheduler {index}: {error}"));
-                                    }
-                                    Err(_) => {
-                                        break Some(nothing(format!(
-                                            "waited {}s: no running request ran a step on \
-                                             scheduler {index} that pairs, and this process \
-                                             forms no step of its own on its groups",
-                                            bound.as_secs()
-                                        )));
-                                    }
-                                }
-                            }
-                            Err(error) => break Some(error.context(format!("scheduler {index}"))),
-                        }
-                    }
-                }
+            let failed = match replied.recv_deadline(deadline) {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(anyhow!("scheduler {index}: {error}")),
+                Err(RecvTimeoutError::Disconnected) => Some(anyhow!(
+                    "the shadow pass of scheduler {index} was ended without a response"
+                )),
+                Err(RecvTimeoutError::Timeout) => Some(nothing(format!(
+                    "waited {}s: no running request ran a step on scheduler {index} that pairs",
+                    bound.as_secs()
+                ))),
             };
             if let Some(failure) = failed {
                 end();
@@ -1320,114 +1238,14 @@ pub(crate) fn shadow(
         if workers.is_empty() || paired() > 0 {
             return Ok(());
         }
-
-        // The batches every pass shadowed paired nothing: the engine's own steps compare what
-        // no running request's step could, on every scheduler not driven yet.
-        let mut formed = false;
-        for (index, shadow) in shadows.iter().enumerate() {
-            if driven[index] {
-                continue;
-            }
-            let groups = lock(shadow).groups().to_vec();
-            match drive(route, workers, &groups, generation, deadline) {
-                Ok(ran) => {
-                    driven[index] = ran;
-                    formed |= ran;
-                }
-                Err(error) => {
-                    end();
-                    return Err(error.context(format!("scheduler {index}")));
-                }
-            }
-        }
-        if paired() > 0 {
-            return Ok(());
-        }
-        if formed || driven.iter().all(|driven| *driven) {
+        if Instant::now() >= deadline {
             end();
-            return Err(nothing(
-                "paired nothing on the steps of running requests nor on the engine's own".into(),
-            ));
+            return Err(nothing(format!(
+                "waited {}s: the served batches paired nothing",
+                bound.as_secs()
+            )));
         }
     }
-}
-
-/// How long a shadow pass waits for its scheduler's first batch before the engine computes its
-/// own steps ([`shadow`]): a scheduler that serves running requests hands its executor a batch
-/// every step, so a pass that has shadowed no batch for a second belongs to a scheduler with no
-/// request to serve, or to one whose step in flight outlasts it. The engine's own steps compare
-/// the changed functions in either case, at the cost of their paired forwards alone, which run
-/// between two of the scheduler's batches as a shadow batch does.
-pub(crate) const IDLE: Duration = Duration::from_secs(1);
-
-/// Computes the steps the engine forms of its own for generation `generation`'s paired forwards
-/// (`Worker::synthetic`) on every rank of each of `groups` through `route`, each sequence's
-/// batches one after the other in the group's order (`Route::shadow_run`), and waits until every
-/// rank ran them, at most until `deadline`. The steps are formed by this process's first worker
-/// of the group; a group this process holds no worker of forms none. Returns whether any step
-/// ran.
-///
-/// A synthetic batch is a shadow batch whose rows name no request slot: its paired forwards
-/// read and write the scratch page set of each rank's runner alone and produce no output, so a
-/// request's step served between two of them is served as without them. Every rank of a group,
-/// this process's and its peers', takes the same batches between the same two jobs of the
-/// group, so their collectives pair.
-///
-/// # Errors
-///
-/// A kind of step a runner cannot form, a batch the route or a rank refused, a paired forward
-/// that failed or compared a call beyond the tolerance, or a rank that did not run its batches
-/// by `deadline`.
-fn drive(
-    route: Option<&Route>,
-    workers: &[Arc<Worker>],
-    groups: &[storage::runtime::GroupId],
-    generation: u64,
-    deadline: Instant,
-) -> Result<bool> {
-    let Some(route) = route else {
-        return Ok(false);
-    };
-
-    let mut submitted = Vec::new();
-    for group in groups {
-        let Some(worker) = workers.iter().find(|worker| worker.group() == *group) else {
-            continue;
-        };
-        for sequence in worker.synthetic(generation)? {
-            let labels: Vec<String> = sequence
-                .iter()
-                .map(|batch| format!("batch {} ({})", batch.id.0, batch.shape))
-                .collect();
-            let submissions = route
-                .shadow_run(sequence)
-                .context("handing the engine's own steps to the ranks")?;
-            submitted.extend(labels.into_iter().zip(submissions));
-        }
-    }
-    if submitted.is_empty() {
-        return Ok(false);
-    }
-    tracing::info!(
-        generation,
-        steps = submitted.len(),
-        "no running request presents a step that pairs: the engine computes its own"
-    );
-
-    let mut failure = None;
-    for (label, submission) in submitted {
-        let waited = deadline.saturating_duration_since(Instant::now());
-        let failed = match submission.wait_timeout(waited) {
-            Some(Status::Success(_)) => continue,
-            Some(Status::Failed(fault)) => anyhow!("the engine's own step {label} failed: {fault}"),
-            Some(Status::Cancelled) => {
-                anyhow!("the engine's own step {label}: a rank closed before it ran")
-            }
-            None => anyhow!("the engine's own step {label} did not end by the comparison's bound"),
-        };
-        failure.get_or_insert(failed);
-    }
-    failure.map_or(Ok(true), Err)
 }
 
 /// What a generation update that captures `recaptured` again on each of this process's workers

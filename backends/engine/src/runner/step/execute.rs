@@ -1153,8 +1153,7 @@ impl Runner for StepRunner {
             ));
         }
         let bucket = self.choose(batch)?;
-        let served = batch.columns.slots.iter().any(|slot| *slot >= 0);
-        if bucket.is_verify() && served {
+        if bucket.is_verify() {
             return self.prepare_paired_verification(batch, bucket, tables);
         }
         if self.scratch.is_empty() {
@@ -1189,9 +1188,6 @@ impl Runner for StepRunner {
             &spans,
             self.config.page_size,
         )?;
-        if bucket.is_verify() {
-            return self.prepare_scratch_verification(batch, bucket, tables, (&mapping, &spans));
-        }
 
         // The state columns join the batch's own before the input block is written, so the
         // forward reads the scratch blocks they name and no live block or checkpoint.
@@ -1217,32 +1213,6 @@ impl Runner for StepRunner {
         }
         self.paired.set(true);
         Ok(bucket)
-    }
-
-    /// The synthetic sequences of the generation being prepared (`synthetic`): one for each kind
-    /// of step among the buckets it examines, or among every captured bucket when it examines
-    /// none of these graphs' (a generation that reshapes the runner, whose paired forwards
-    /// compare over the serving shape). None for a runner that computes no paired forward of its
-    /// own: a member of an expert union, or one lent no scratch page set.
-    fn synthetic(&self) -> Result<Vec<Vec<Batch>>> {
-        if self.union.is_some() || self.scratch.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let examined = self.graphs.examined();
-        let compared = match examined.is_empty() {
-            true => self.graphs.buckets(),
-            false => examined,
-        };
-        let runner = synthetic::Runner {
-            served: &self.buckets,
-            page_size: self.config.page_size,
-            max_kv_len: self.config.max_kv_len,
-            drafts: self.config.drafts,
-            slots: self.config.slots,
-            vocabulary: self.model.vocabulary(),
-        };
-        synthetic::sequences(&runner, &compared)
     }
 
     /// Launches the step of `batch` without waiting for it, when the batch overlaps

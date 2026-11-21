@@ -42,6 +42,21 @@ impl Window {
     pub fn rate(&self) -> f64 {
         base::series_rate(self.series.id, self.span.as_nanos() as u64)
     }
+
+    /// The sum of values recorded in the span (`0.0` when empty).
+    pub fn sum(&self) -> f64 {
+        base::series_sum(self.series.id, self.span.as_nanos() as u64)
+    }
+
+    /// The maximum value recorded in the span (`NaN` when empty).
+    pub fn max(&self) -> f64 {
+        base::series_max(self.series.id, self.span.as_nanos() as u64)
+    }
+
+    /// The number of observations recorded in the span.
+    pub fn count(&self) -> u64 {
+        base::series_count(self.series.id, self.span.as_nanos() as u64)
+    }
 }
 
 /// The time series named `name`.

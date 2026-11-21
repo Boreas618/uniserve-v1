@@ -8,9 +8,10 @@
 use std::collections::BTreeMap;
 
 use uniserve::base::test_objects::{Dispatcher, scope};
+use uniserve::controller::Trial;
 use uniserve::interface::Interface;
 use uniserve::objects::{
-    ClockObject, QueueObject, RequestStoreObject, SeriesObject, StatsObject,
+    ClockObject, ControllerHostObject, QueueObject, RequestStoreObject, SeriesObject, StatsObject,
 };
 use uniserve::options::Options;
 use uniserve::request::{Request, RequestId};
@@ -49,6 +50,7 @@ pub struct Base {
     /// index plus one: the handle `0` names no series).
     series: Vec<(String, f64)>,
     now: u64,
+    trial: Option<Trial>,
 }
 
 impl Default for Base {
@@ -62,6 +64,7 @@ impl Default for Base {
             chunked_prefill_size: 8192,
             tensor_parallel_size: 1,
             data_parallel_size: 1,
+            extra: BTreeMap::new(),
         })
     }
 }
@@ -75,7 +78,13 @@ impl Base {
             options,
             series: Vec::new(),
             now: 0,
+            trial: None,
         }
+    }
+
+    /// Sets the active update trial observed by `controller::trial()`.
+    pub fn set_trial(&mut self, trial: Option<Trial>) {
+        self.trial = trial;
     }
 
     /// The options the base serves with.
@@ -120,12 +129,12 @@ impl Base {
         }
     }
 
-    /// The value the series of handle `handle` reads.
-    fn read(&self, handle: u32) -> f64 {
+    /// The value the series of handle `handle` reads, if recorded.
+    fn read_opt(&self, handle: u32) -> Option<f64> {
         handle
             .checked_sub(1)
             .and_then(|index| self.series.get(index as usize))
-            .map_or(0.0, |(_, value)| *value)
+            .map(|(_, value)| *value)
     }
 
     /// Sets the instant of the next step, in nanoseconds.
@@ -200,10 +209,13 @@ impl Dispatcher for SharedBase {
             }
             "Stats" => <dyn StatsObject as Interface>::dispatch(&mut *base, method, input),
             "Series" => {
-                let mut reader = SeriesReader(base.read(handle));
+                let mut reader = SeriesReader(base.read_opt(handle));
                 <dyn SeriesObject as Interface>::dispatch(&mut reader, method, input)
             }
             "Clock" => <dyn ClockObject as Interface>::dispatch(&mut *base, method, input),
+            "ControllerHost" => {
+                <dyn ControllerHostObject as Interface>::dispatch(&mut *base, method, input)
+            }
             other => Err(Error::new(format!(
                 "test base holds no handle for `{other}`"
             ))),
@@ -211,15 +223,33 @@ impl Dispatcher for SharedBase {
     }
 }
 
-struct SeriesReader(f64);
+struct SeriesReader(Option<f64>);
 
 impl SeriesObject for SeriesReader {
     fn quantile(&self, _window_ns: u64, _quantile: f64) -> f64 {
-        self.0
+        self.0.unwrap_or(0.0)
     }
 
     fn rate(&self, _window_ns: u64) -> f64 {
-        self.0
+        self.0.unwrap_or(0.0)
+    }
+
+    fn sum(&self, _window_ns: u64) -> f64 {
+        self.0.unwrap_or(0.0)
+    }
+
+    fn max(&self, _window_ns: u64) -> f64 {
+        self.0.unwrap_or(f64::NAN)
+    }
+
+    fn count(&self, _window_ns: u64) -> u64 {
+        u64::from(self.0.is_some())
+    }
+}
+
+impl ControllerHostObject for Base {
+    fn trial(&self) -> Option<Trial> {
+        self.trial.clone()
     }
 }
 

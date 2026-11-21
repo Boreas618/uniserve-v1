@@ -725,7 +725,7 @@ fn an_unpaired_batch_is_reported_uncompared_and_not_compared() {
     let changed = ["elementwise_binary".to_owned()];
     let compared = runner
         .graphs
-        .compare((&runner, packages()), &bucket, (&changed, 1.6e-2))
+        .compare((&runner, packages()), &bucket, &changed)
         .unwrap();
 
     assert_eq!(compared, None);

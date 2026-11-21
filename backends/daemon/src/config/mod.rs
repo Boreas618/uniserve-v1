@@ -814,11 +814,6 @@ pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
             devices.len()
         );
     }
-    anyhow::ensure!(
-        !(config.moe_config.expert_parallel && config.speculative_config.num_draft_tokens > 0),
-        "`moe_config.expert_parallel` cannot be combined with `speculative_config.num_draft_tokens > 0`: \
-         expert-parallel transport buffers do not yet support speculative verification and drafting"
-    );
     config
         .speculative_config
         .check()

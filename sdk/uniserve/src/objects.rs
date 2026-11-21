@@ -183,6 +183,15 @@ pub trait StatsObject: Send {
 pub trait SeriesObject: Send {
     fn quantile(&self, window_ns: u64, quantile: f64) -> f64;
     fn rate(&self, window_ns: u64) -> f64;
+    fn sum(&self, window_ns: u64) -> f64;
+    fn max(&self, window_ns: u64) -> f64;
+    fn count(&self, window_ns: u64) -> u64;
+}
+
+/// Active update trial context read by controllers (`controller::trial()`).
+#[interface(name = "ControllerHost")]
+pub trait ControllerHostObject: Send {
+    fn trial(&self) -> Option<crate::controller::Trial>;
 }
 
 /// The span currently closing during `Probe::on_close`.

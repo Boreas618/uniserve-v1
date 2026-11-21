@@ -870,6 +870,7 @@ impl Scheduler {
             chunked_prefill_size: self.budget.chunk,
             tensor_parallel_size: 1,
             data_parallel_size: 1,
+            extra: std::collections::BTreeMap::new(),
         }
     }
 

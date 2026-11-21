@@ -5370,6 +5370,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "trial"
+version = "2.0.0"
+dependencies = [
+ "uniserve",
+ "uniserve-testing",
+]
+
+[[package]]
 name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5476,6 +5484,7 @@ dependencies = [
  "sql-query",
  "step-probes",
  "telemetry",
+ "trial",
  "uniserve",
 ]
 

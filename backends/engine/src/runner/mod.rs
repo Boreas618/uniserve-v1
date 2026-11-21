@@ -492,21 +492,6 @@ pub trait Runner: Forward {
         ))
     }
 
-    /// The shadow batches the engine computes for the paired forwards of the generation being
-    /// prepared when no running request presents a step to shadow (`step::synthetic`): sequences
-    /// of batches whose rows name no request slot, each of which runs in its order with nothing
-    /// between, for every kind of step the generation's paired forwards compare. Their paired
-    /// forwards ([`Runner::prepare_shadow_inputs`]) read and write the runner's scratch memory
-    /// alone. A batch's number, group and kernel stamp are the caller's to state.
-    ///
-    /// # Errors
-    ///
-    /// A kind of step the runner cannot form a batch of. The default forms none: a runner that
-    /// computes no paired forward of its own steps.
-    fn synthetic(&self) -> Result<Vec<Vec<Batch>>> {
-        Ok(Vec::new())
-    }
-
     /// One step: prepare the inputs from `batch` and `tables`, run the bucket's graph, read the
     /// outputs. It returns once the device has completed the step.
     ///

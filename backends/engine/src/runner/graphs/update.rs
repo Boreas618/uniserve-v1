@@ -544,17 +544,6 @@ impl Graphs {
         Ok(())
     }
 
-    /// The buckets the generation being prepared examines, in ascending order: those whose
-    /// launches it changes, or every captured bucket for a generation of other kernels alone
-    /// ([`Graphs::prepare`]). Empty when no generation is being prepared, or when one is for
-    /// paired forwards alone ([`Graphs::pair`]), which examines none of these graphs' buckets.
-    pub(crate) fn examined(&self) -> Vec<Bucket> {
-        match &self.state.borrow().update {
-            Update::Preparing { examined, .. } => examined.iter().cloned().collect(),
-            Update::Trial { .. } | Update::Steady => Vec::new(),
-        }
-    }
-
     /// The buckets of the generation being prepared, or on trial, whose result is not installed
     /// yet, in ascending order; empty when every one is, or no generation is in flight.
     pub(crate) fn pending(&self) -> Vec<Bucket> {

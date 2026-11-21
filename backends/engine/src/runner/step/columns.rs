@@ -1271,53 +1271,6 @@ pub(crate) fn scratch_state(
     layout.put(block, Column::AdvancedFrames, &flat(&advanced))
 }
 
-/// Writes into `block` the state columns of a paired forward of the verification `columns`
-/// whose rows name no request slot (an engine-formed verification, `synthetic`), over those
-/// [`fill_state`] wrote: verification `i` advances its state in place in `blocks[i]`, a block
-/// of the scratch page set holding the state the prompt before it left there
-/// ([`Column::StateBlocks`]). Nothing is copied into it, no checkpoint is kept and no state is
-/// kept after each token, as a paired verification keeps none ([`paired_state`]), so no block
-/// outside the set is read or written.
-///
-/// # Errors
-///
-/// A batch of more verifications than `blocks` names.
-pub(crate) fn scratch_verification_state(
-    layout: &Layout,
-    frames: usize,
-    columns: &Columns,
-    (bucket, blocks): (&Bucket, &[u32]),
-    block: &mut [u8],
-) -> Result<()> {
-    let (bucket_rows, bucket_tokens) = (bucket.rows as usize, bucket.tokens as usize);
-    let calls = columns.rows.calls.len();
-    if calls > blocks.len() || calls > bucket_rows {
-        return Err(Error::Invalid(format!(
-            "a paired forward of {calls} verifications in bucket {bucket} over a scratch set of \
-             {} state blocks",
-            blocks.len()
-        )));
-    }
-
-    let mut state = vec![NO_SLOT; bucket_rows];
-    state[..calls].copy_from_slice(&blocks[..calls]);
-
-    layout.put(block, Column::StateBlocks, &state)?;
-    for column in [
-        Column::StateFrames,
-        Column::LiveFrames,
-        Column::AdvancedFrames,
-    ] {
-        layout.put(block, column, &vec![NO_SLOT; bucket_rows * frames])?;
-    }
-    layout.put(block, Column::TokenBlocks, &vec![NO_SLOT; bucket_tokens])?;
-    layout.put(
-        block,
-        Column::TokenFrames,
-        &vec![NO_SLOT; bucket_tokens * frames],
-    )
-}
-
 /// Writes into `block` the state columns of an idle step of `bucket` (a capture's, a
 /// rehearsal's or a warm-up's forward): every state row and every token names no block
 /// ([`NO_SLOT`]), so the recurrent kernels read and write no request's state, and the step
@@ -2236,34 +2189,6 @@ mod tests {
                 read(&layout, &mut block, column, 2 * FRAMES),
                 [NO_SLOT; 2 * FRAMES],
                 "{column:?}"
-            );
-        }
-    }
-
-    /// A verification of rows on no request slot advances verification `i`'s state in block
-    /// `i` of the scratch set in place and keeps no state after each token.
-    #[test]
-    fn a_verification_on_no_request_slot_advances_its_scratch_blocks_in_place() {
-        let bucket = Bucket::verify(2, 3, true);
-        let layout = Layout::of([&bucket], 3, (0, FRAMES as u32)).unwrap();
-        let mut block = vec![0xff; layout.bytes() as usize];
-        let columns = on_no_slot(1);
-
-        scratch_verification_state(&layout, FRAMES, &columns, (&bucket, &[40, 46]), &mut block)
-            .unwrap();
-
-        assert_eq!(
-            read(&layout, &mut block, Column::StateBlocks, 2),
-            [40, NO_SLOT]
-        );
-        assert_eq!(
-            read(&layout, &mut block, Column::TokenBlocks, 8),
-            [NO_SLOT; 8]
-        );
-        for column in [Column::LiveFrames, Column::AdvancedFrames] {
-            assert_eq!(
-                read(&layout, &mut block, column, 2 * FRAMES),
-                [NO_SLOT; 2 * FRAMES]
             );
         }
     }

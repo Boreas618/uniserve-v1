@@ -39,8 +39,9 @@ use crate::epoch::{Change, Epoch};
 use crate::updates::UpdateError;
 use crate::updates::change::{Convergence, Serving, Sides};
 use crate::updates::interference::{Throttle, Throttling, control as throttle_control};
-use crate::updates::observe::{Observer, next_record, span as observe_span};
-use crate::updates::trial::{Baseline, Trial};
+use crate::updates::observe::{
+    Baseline, Observer, Trial, controller_options, next_record, span as observe_span,
+};
 use crate::updates::update::{EpochSwitch, Node, RoomWanted, Update};
 
 /// Whether `path` is a step-effect option the daemon applies itself, rather than one the
@@ -1024,6 +1025,7 @@ impl Replica {
         number: u64,
         phases: &mut watch::Receiver<Option<(u64, Phase)>>,
         trial: &mut [watch::Receiver<u64>],
+        controller_client: Option<&Arc<EngineClient>>,
     ) -> Option<Phase> {
         let ends = updater.ends(number);
         let expiry = async {
@@ -1041,13 +1043,45 @@ impl Replica {
             }
             () = expiry => updater.conclude(number),
             () = reading => {
-                if let Some(failure) = updater.read_trial(number, request_counts()) {
-                    warn!(
-                        number,
-                        kind = %failure.kind,
-                        reason = %failure.reason,
-                        "the update on trial passed a rollback threshold; it rolls back"
-                    );
+                if let (Some(sample), Some(client)) =
+                    (updater.sample_trial(number, request_counts()), controller_client)
+                {
+                    match client
+                        .operate(EngineOp::TuneControllers {
+                            options: sample.options,
+                            trial: Some(sample.trial),
+                            now_ns: sample.now_ns,
+                            series: sample.series,
+                        })
+                        .await
+                    {
+                        Ok(EngineReply::ControllerDecision {
+                            controller,
+                            proposed: Some(proposed),
+                        }) if proposed == sample.kept => {
+                            if let Some(failure) = updater.controller_rollback(
+                                number,
+                                &controller,
+                                "trial threshold breached".to_owned(),
+                            ) {
+                                warn!(
+                                    number,
+                                    controller,
+                                    kind = %failure.kind,
+                                    reason = %failure.reason,
+                                    "the trial controller selected the kept options; rolling back"
+                                );
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::debug!(
+                                number,
+                                %error,
+                                "trial controller evaluation skipped"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1066,10 +1100,64 @@ impl Replica {
         let mut phases = updater.watch();
         let mut trial = Vec::new();
         let mut phase = updater.phase_of(number);
+        let kept_config = self.config();
+        let mut idle_probed = false;
         loop {
             match phase {
+                Some(Phase::Preparing) if !idle_probed => {
+                    // When no client traffic is serving during preparation, submit one normal
+                    // 1-token probe request through the ordinary request path after 1s so paired
+                    // forwards execute on a real served batch without synthetic runner code.
+                    let mut records = self.observer.records();
+                    let wait = tokio::time::sleep(Duration::from_secs(1));
+                    tokio::select! {
+                        changed = phases.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            phases.borrow_and_update();
+                            phase = updater.phase_of(number);
+                            continue;
+                        }
+                        _ = records.changed() => {
+                            idle_probed = true;
+                        }
+                        () = wait => {
+                            idle_probed = true;
+                            if let Some(client) = self.hold.client() {
+                                let probe = proto::request::Request::Generation(Box::new(
+                                    proto::request::GenerationRequest {
+                                        request_id: proto::request::RequestId(0),
+                                        trace: 0,
+                                        prompt_token_ids: vec![0, 0],
+                                        multimodal_inputs: Default::default(),
+                                        sampling: proto::request::SamplingParams {
+                                            temperature: 0.0,
+                                            ..Default::default()
+                                        },
+                                        max_und_tokens: 2,
+                                        priority: i32::MAX,
+                                        cache: Default::default(),
+                                        generated_token_ids: Vec::new(),
+                                        adapter: 0,
+                                        transfer: false,
+                                        lend: None,
+                                    },
+                                ));
+                                if let Ok((mut stream, _)) = client.submit(probe, None).await {
+                                    tokio::spawn(async move {
+                                        while stream.recv().await.is_some() {}
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
                 Some(Phase::Trial) if trial.is_empty() => {
                     let epoch = self.hold.client().map(|client| client.epoch());
+                    let target_opts = controller_options(&config, &options.rollback, None);
+                    let kept_opts =
+                        controller_options(&kept_config, &options.rollback, Some("kept"));
                     let began = updater.begin_trial(|switch| {
                         Trial::begin(
                             options.rollback.clone(),
@@ -1086,6 +1174,8 @@ impl Replica {
                                 .into_iter()
                                 .collect(),
                             request_counts(),
+                            target_opts,
+                            kept_opts,
                         )
                         .over(self.recorder.store().stats())
                     });
@@ -1107,7 +1197,9 @@ impl Replica {
                 Some(Phase::RolledBack | Phase::Abandoned) | None => return,
                 Some(Phase::Preparing | Phase::Switching | Phase::Trial) => {}
             }
-            phase = Self::next_phase(updater, number, &mut phases, &mut trial).await;
+            let client = self.hold.client();
+            phase = Self::next_phase(updater, number, &mut phases, &mut trial, client.as_ref())
+                .await;
         }
     }
 
@@ -1309,7 +1401,7 @@ impl Replicas {
                         return;
                     }
                 }
-                next = Replica::next_phase(updater, number, &mut phases, &mut []) => {
+                next = Replica::next_phase(updater, number, &mut phases, &mut [], None) => {
                     phase = next;
                 }
             }
@@ -1381,6 +1473,9 @@ impl Replicas {
         while phase.is_some_and(|phase| !phase.ended()) {
             if phase == Some(Phase::Trial) && trial.is_empty() {
                 let judged = || routed.iter().take(previous.len());
+                let target_opts = controller_options(&config, &options.rollback, None);
+                let kept_opts =
+                    controller_options(&config_before, &options.rollback, Some("kept"));
                 let began = updater.begin_trial(|switch| {
                     let baselines = judged()
                         .map(|replica| {
@@ -1393,8 +1488,14 @@ impl Replicas {
                             )
                         })
                         .collect();
-                    Trial::begin(options.rollback.clone(), baselines, request_counts())
-                        .over(recorder.store().stats())
+                    Trial::begin(
+                        options.rollback.clone(),
+                        baselines,
+                        request_counts(),
+                        target_opts,
+                        kept_opts,
+                    )
+                    .over(recorder.store().stats())
                 });
                 if began {
                     trial = judged()
@@ -1459,7 +1560,13 @@ impl Replicas {
                         break;
                     }
                 }
-                next = Replica::next_phase(updater, number, &mut phases, &mut trial) => phase = next,
+                next = Replica::next_phase(
+                    updater,
+                    number,
+                    &mut phases,
+                    &mut trial,
+                    clients.first(),
+                ) => phase = next,
             }
         }
 

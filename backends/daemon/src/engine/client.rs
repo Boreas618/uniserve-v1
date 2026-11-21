@@ -104,6 +104,14 @@ pub enum EngineOp {
     /// module's device slice or the device probes differ (`swapped = false`), a generation's
     /// change.
     ApplyProgram(Program),
+    /// Evaluates registered wasm `Controller` packages with current options, optional active
+    /// update trial context, and time-series snapshot.
+    TuneControllers {
+        options: Vec<u8>,
+        trial: Option<Vec<u8>>,
+        now_ns: u64,
+        series: Vec<wire::SeriesSnapshot>,
+    },
 }
 
 /// A generation's packages as a program replaces them ([`EngineOp::ApplyProgram`]): the
@@ -175,6 +183,10 @@ pub enum EngineReply {
     ProgramApplied {
         swapped: bool,
         built: Built,
+    },
+    ControllerDecision {
+        controller: String,
+        proposed: Option<Vec<u8>>,
     },
 }
 
@@ -976,6 +988,15 @@ impl EngineClient {
             }
             EngineOp::FormatEvents { session, events } => self.format_events(session, events).await,
             EngineOp::ApplyProgram(program) => self.apply_program(program).await,
+            EngineOp::TuneControllers {
+                options,
+                trial,
+                now_ns,
+                series,
+            } => {
+                self.tune_controllers_op(options, trial, now_ns, series)
+                    .await
+            }
         }
     }
 
@@ -1157,6 +1178,35 @@ impl EngineClient {
                 })
             }
             other => Err(unexpected("apply_program", other)),
+        }
+    }
+
+    async fn tune_controllers_op(
+        &self,
+        options: Vec<u8>,
+        trial: Option<Vec<u8>>,
+        now_ns: u64,
+        series: Vec<wire::SeriesSnapshot>,
+    ) -> Result<EngineReply, String> {
+        match self
+            .ask(move |id| {
+                wire::engine_command::Kind::TuneControllers(wire::TuneControllers {
+                    id,
+                    options,
+                    trial,
+                    now_ns,
+                    series,
+                })
+            })
+            .await?
+        {
+            Some(wire::operated::Reports::ControllerDecision(decision)) => {
+                Ok(EngineReply::ControllerDecision {
+                    controller: decision.controller,
+                    proposed: decision.proposed,
+                })
+            }
+            other => Err(unexpected("tune_controllers", other)),
         }
     }
 

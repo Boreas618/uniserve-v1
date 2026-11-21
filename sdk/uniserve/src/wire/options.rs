@@ -16,6 +16,17 @@ pub struct Options {
     pub chunked_prefill_size: u32,
     pub tensor_parallel_size: u32,
     pub data_parallel_size: u32,
+    /// Additional named deployment options exposed to controllers (such as update trial
+    /// thresholds and comparison tolerances).
+    #[serde(default)]
+    pub extra: BTreeMap<String, String>,
+}
+
+impl Options {
+    /// Returns the extra option named `key`, if present.
+    pub fn extra(&self, key: &str) -> Option<&str> {
+        self.extra.get(key).map(String::as_str)
+    }
 }
 
 /// The precision policy (`quantization`): a mode, and representations selected by module that

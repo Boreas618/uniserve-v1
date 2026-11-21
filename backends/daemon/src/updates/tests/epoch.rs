@@ -844,6 +844,22 @@ fn a_threshold_reads_the_trial_from_the_switchs_end_and_the_status_keeps_its_inp
         window: Some(window),
         ..Default::default()
     };
+    let test_opts = |side: Option<&str>| {
+        let mut extra = std::collections::BTreeMap::new();
+        if let Some(s) = side {
+            extra.insert("trial.side".to_owned(), s.to_owned());
+        }
+        uniserve::options::Options {
+            model: "model".to_owned(),
+            max_model_len: 1024,
+            max_num_batched_tokens: 1024,
+            max_running_requests: 16,
+            chunked_prefill_size: 1024,
+            tensor_parallel_size: 1,
+            data_parallel_size: 1,
+            extra,
+        }
+    };
     let observer = Arc::new(Observer::new(Duration::from_secs(60)));
     let trial = |observer: &Arc<Observer>, switch: Instant| {
         let replica = Baseline::new(
@@ -853,10 +869,16 @@ fn a_threshold_reads_the_trial_from_the_switchs_end_and_the_status_keeps_its_inp
             thresholds.window,
             switch,
         );
-        Trial::begin(thresholds.clone(), vec![replica], (0, 0))
+        Trial::begin(
+            thresholds.clone(),
+            vec![replica],
+            (0, 0),
+            test_opts(None),
+            test_opts(Some("kept")),
+        )
     };
     let mut deployment = Deployment::new(Refusals::default());
-    assert_eq!(deployment.updater.read_trial(1, (0, 0)), None, "no update");
+    assert!(deployment.updater.sample_trial(1, (0, 0)).is_none(), "no update");
 
     observer.record(SERVING, 0, &steps(10_666, 400));
     let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
@@ -877,7 +899,7 @@ fn a_threshold_reads_the_trial_from_the_switchs_end_and_the_status_keeps_its_inp
             .begin_trial(|switch| trial(&observer, switch)),
         "the switch has not ended"
     );
-    assert_eq!(deployment.updater.read_trial(1, (0, 0)), None);
+    assert!(deployment.updater.sample_trial(1, (0, 0)).is_none());
 
     deployment.release(SPAWNED);
     assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Trial)));
@@ -889,41 +911,37 @@ fn a_threshold_reads_the_trial_from_the_switchs_end_and_the_status_keeps_its_inp
     );
     std::thread::sleep(window);
     observer.record(TARGET, 0, &steps(9_829, 400));
-    assert_eq!(deployment.updater.read_trial(1, (0, 0)), None);
+    let sample = deployment
+        .updater
+        .sample_trial(1, (0, 0))
+        .expect("trial sample available");
+    assert!(sample.series.iter().any(|s| s.name == "trial.step_us" && (s.quantile_p50 - 9_829.0).abs() < 1.0));
     let replica = &deployment.status()["trial"]["replicas"][0];
     assert_eq!(replica["rates"]["step_us"], 9_829.0);
     assert_eq!(replica["baseline"]["step_us"], 10_666.0);
 
-    // Steps of 15,000 us bring the window's average past 5% over the
-    // baseline, whether or not it still holds the steps of 9829 us.
+    // Steps of 15,000 us bring the window's average past 5% over the baseline; when the trial
+    // controller selects the kept options, the daemon rolls back and preserves the reading.
     observer.record(TARGET, 0, &steps(15_000, 400));
-    let failure = deployment
-        .updater
-        .read_trial(1, (0, 0))
-        .expect("a regression past 5%");
-    assert_eq!(
-        failure.kind,
-        FailureKind::Threshold(Threshold::StepTimeRegression)
-    );
+    let _ = deployment.updater.sample_trial(1, (0, 0));
     let decided = deployment.status()["trial"]["replicas"][0]["rates"]["step_us"]
         .as_f64()
         .expect("the reading's step time");
     assert!(decided > 10_666.0 * 1.05, "{decided}");
-    assert!(
-        failure
-            .reason
-            .contains(&format!("{decided:.0} us against 10666 us")),
-        "{failure:?}"
-    );
+    let failure = deployment
+        .updater
+        .controller_rollback(1, "trial", "step_time_regression breached".to_owned())
+        .expect("controller rollback rolls back active trial");
+    assert_eq!(failure.kind, FailureKind::Decision);
+    assert!(failure.reason.contains("trial"), "{failure:?}");
 
-    // The target drains beside the previous epoch, faster: what decided
-    // stays what the status states.
+    // The target drains beside the previous epoch, faster: what decided stays what the status states.
     deployment.run();
     observer.record(TARGET, 0, &steps(5_000, 4_000));
-    assert_eq!(deployment.updater.read_trial(1, (0, 0)), None);
+    assert!(deployment.updater.sample_trial(1, (0, 0)).is_none());
     let status = deployment.status();
     assert_eq!(status["phase"], "rolled_back");
-    assert_eq!(status["failure"]["kind"], "step_time_regression");
+    assert_eq!(status["failure"]["kind"], "decision");
     let replica = &status["trial"]["replicas"][0];
     assert_eq!(replica["rates"]["step_us"], decided);
     assert_eq!(replica["baseline"]["step_us"], 10_666.0);

@@ -545,6 +545,7 @@ impl QueueObject for TestQueue {
             chunked_prefill_size: 8192,
             tensor_parallel_size: 1,
             data_parallel_size: 1,
+            extra: std::collections::BTreeMap::new(),
         })
         .expect("options encode")
     }

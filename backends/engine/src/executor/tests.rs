@@ -47,11 +47,10 @@ struct Stub {
 }
 
 /// What a rank's [`Stub`] does beside serving: the rows of the batches whose paired forward it
-/// refuses, and the synthetic sequences it forms for a generation's paired forwards.
+/// refuses.
 #[derive(Clone, Default)]
 pub(crate) struct Behaviour {
     pub(crate) refused_rows: Option<u32>,
-    pub(crate) synthetic: Vec<Vec<Batch>>,
 }
 
 impl Forward for Stub {
@@ -100,10 +99,6 @@ impl Runner for Stub {
         }
         lock(&self.shadowed).push(batch.id.0);
         self.prepare_inputs(batch, tables)
-    }
-
-    fn synthetic(&self) -> crate::worker::Result<Vec<Vec<Batch>>> {
-        Ok(self.behaviour.synthetic.clone())
     }
 
     fn execute(&mut self, batch: &Batch, _: &BlockTables) -> crate::worker::Result<BatchOutput> {

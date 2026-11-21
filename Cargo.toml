@@ -74,6 +74,7 @@ members = [
     "packages/controllers/agreement",
     "packages/controllers/chunk",
     "packages/controllers/layout",
+    "packages/controllers/trial",
     "packages/probes/latency",
     "packages/probes/request-probes",
     "packages/probes/step-probes",
@@ -146,6 +147,7 @@ arrival = { path = "packages/schedules/arrival" }
 graph-runner = { path = "packages/runners/graph-runner" }
 request-probes = { path = "packages/probes/request-probes" }
 step-probes = { path = "packages/probes/step-probes" }
+trial = { path = "packages/controllers/trial" }
 
 # ---- Test support & test packages ----
 testkit = { path = "tests/crates/testkit" }
