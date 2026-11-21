@@ -485,14 +485,20 @@ impl ChatEngine {
                 "cannot specify both `max_tokens` and `max_completion_tokens`",
             ));
         }
-        let user_max_tokens = parsed.max_completion_tokens.or(parsed.max_tokens);
-        if user_max_tokens == Some(0) {
+        let bound = match (parsed.max_completion_tokens, parsed.max_tokens) {
+            (Some(tokens), _) => TokenBound::Stated {
+                tokens,
+                param: "max_completion_tokens",
+            },
+            (None, Some(tokens)) => TokenBound::Stated {
+                tokens,
+                param: "max_tokens",
+            },
+            (None, None) => TokenBound::Default(parsed.max_new_tokens.filter(|&tokens| tokens > 0)),
+        };
+        if let TokenBound::Stated { tokens: 0, param } = bound {
             return Err(invalid_request(
-                Some(if parsed.max_completion_tokens.is_some() {
-                    "max_completion_tokens"
-                } else {
-                    "max_tokens"
-                }),
+                Some(param),
                 "max_tokens must be at least 1",
             ));
         }
@@ -527,12 +533,8 @@ impl ChatEngine {
         let prompt_len = u32::try_from(prompt_token_ids.len())
             .unwrap_or(u32::MAX)
             .saturating_add(image_tokens);
-        let max_und_tokens = resolve_max_tokens(
-            user_max_tokens,
-            self.max_model_len,
-            prompt_len,
-            "messages",
-        )? as usize;
+        let max_und_tokens =
+            resolve_max_tokens(bound, self.max_model_len, prompt_len, "messages")? as usize;
 
         self.lower(
             Lowering {
@@ -556,9 +558,10 @@ impl ChatEngine {
     /// Parses an OpenAI `/v1/completions` JSON payload into a validated [`LoweredChatRequest`],
     /// as vLLM's completion endpoint reads it: a prompt of text, which the checkpoint's tokenizer
     /// encodes without a chat template, or of token identifiers, which the request computes as
-    /// they are; the sampling fields a chat request takes; `max_tokens` (16 when the request
-    /// leaves it out, the room the context leaves when it states `null`); `logprobs` as the count of candidates listed beside each sampled token; and
-    /// `echo`, which prepends the prompt to the response.
+    /// they are; the sampling fields a chat request takes; `max_tokens` (refused past the room
+    /// the context leaves, that room when the request leaves it out or states `null`);
+    /// `logprobs` as the count of candidates listed beside each sampled token; and `echo`, which
+    /// prepends the prompt to the response.
     ///
     /// A request of `P` prompts (a list of texts or of token lists) and `n` samples lowers into
     /// its `P · n` choices, in index order, `prompt * n + sample`.
@@ -579,9 +582,10 @@ impl ChatEngine {
         let echo = parsed.echo.unwrap_or(false);
         parsed.refuse_unserved(stream)?;
 
-        // `max_tokens` is 16 when the request leaves it out and unbounded (the room the
-        // context leaves) when it states `null`, as vLLM's `CompletionRequest` reads it; 0 only
-        // for an echo of the prompt alone, which computes one token and responds with none of it.
+        // A stated `max_tokens` must fit the context with the prompt; left out or `null`, the
+        // completion takes the room the context leaves (the protocol's own default, OpenAI's 16,
+        // is the handler's to state). 0 only for an echo of the prompt alone, which computes one
+        // token and responds with none of it.
         let max_tokens = match parsed.max_tokens {
             None => None,
             Some(count) if count < 0 => {
@@ -634,12 +638,15 @@ impl ChatEngine {
         for prompt in prompts {
             let (prompt_token_ids, echo) = self.completion_prompt(prompt, &parsed, echo)?;
             let prompt_len = u32::try_from(prompt_token_ids.len()).unwrap_or(u32::MAX);
-            let max_und_tokens = resolve_max_tokens(
-                max_tokens.map(|count| count.max(1)),
-                self.max_model_len,
-                prompt_len,
-                "prompt",
-            )? as usize;
+            let bound = match max_tokens {
+                Some(tokens) => TokenBound::Stated {
+                    tokens: tokens.max(1),
+                    param: "max_tokens",
+                },
+                None => TokenBound::Default(None),
+            };
+            let max_und_tokens =
+                resolve_max_tokens(bound, self.max_model_len, prompt_len, "prompt")? as usize;
 
             for sample in 0..samples {
                 // A stated seed seeds sample `j` with `seed + j`, as vLLM seeds the samples of
@@ -2190,11 +2197,24 @@ fn parse_logprob_count(
     })
 }
 
-/// The tokens a request may generate: what it asks (`user_max_tokens`), at most the room
-/// `max_model_len` leaves after the prompt. A prompt that leaves no room is refused, naming the
-/// request's prompt field `prompt_param`.
+/// How many tokens a request asks to generate at most.
+#[derive(Clone, Copy, Debug)]
+enum TokenBound<'a> {
+    /// The client stated `tokens` in the field `param`: the prompt and they must fit the
+    /// context, as OpenAI and vLLM refuse a request whose completion cannot.
+    Stated { tokens: u32, param: &'a str },
+    /// The client stated none, and the protocol's default bound is `tokens` (the checkpoint's
+    /// `max_new_tokens`), or none: the completion takes the room the context leaves, at most
+    /// the default.
+    Default(Option<u32>),
+}
+
+/// The tokens a request may generate under `bound`, given the room `max_model_len` leaves
+/// after its `prompt_len` prompt tokens. A prompt that leaves no room is refused naming its
+/// prompt field `prompt_param`, and a stated bound past the room is refused naming its field:
+/// nothing is cut short without the client asking.
 fn resolve_max_tokens(
-    user_max_tokens: Option<u32>,
+    bound: TokenBound<'_>,
     max_model_len: u32,
     prompt_len: u32,
     prompt_param: &str,
@@ -2210,7 +2230,19 @@ fn resolve_max_tokens(
                 ),
             )
         })?;
-    Ok(user_max_tokens.map_or(room, |requested| requested.min(room)))
+
+    match bound {
+        TokenBound::Stated { tokens, param } if tokens > room => Err(invalid_request(
+            Some(param),
+            format!(
+                "'{param}' is too large: {tokens}. This model's maximum context length is \
+                 {max_model_len} tokens and your request has {prompt_len} input tokens \
+                 ({tokens} > {max_model_len} - {prompt_len})."
+            ),
+        )),
+        TokenBound::Stated { tokens, .. } => Ok(tokens),
+        TokenBound::Default(tokens) => Ok(tokens.map_or(room, |tokens| tokens.min(room))),
+    }
 }
 
 /// The tools the model of the chat request `parsed` may call, as the JSON array the request
@@ -2477,6 +2509,10 @@ struct ChatBody {
     messages: Option<Vec<Value>>,
     max_tokens: Option<u32>,
     max_completion_tokens: Option<u32>,
+    /// The bound the protocol handler states for a request whose client states neither
+    /// `max_tokens` nor `max_completion_tokens`: the checkpoint's `generation_config.json`
+    /// `max_new_tokens`, which caps the room the context leaves rather than ask for it.
+    max_new_tokens: Option<u32>,
     #[serde(default)]
     logprobs: bool,
     top_logprobs: Option<i32>,
@@ -2496,21 +2532,13 @@ struct ChatBody {
 // OpenAI `/v1/completions` JSON wire schema
 // ---------------------------------------------------------------------------
 
-/// The `max_tokens` of a completion request that states none, as OpenAI's and vLLM's completion
-/// endpoints default it.
-const DEFAULT_COMPLETION_MAX_TOKENS: i64 = 16;
-
-fn default_completion_max_tokens() -> Option<i64> {
-    Some(DEFAULT_COMPLETION_MAX_TOKENS)
-}
-
 /// A completion request's fields, as vLLM's `CompletionRequest` names them.
 #[derive(Debug, Deserialize)]
 struct CompletionBody {
     prompt: Option<RawPrompt>,
     echo: Option<bool>,
-    /// 16 when the request leaves the field out; `None` when it states `null`.
-    #[serde(default = "default_completion_max_tokens")]
+    /// `None` when the request leaves the field out or states `null`: the protocol's default
+    /// (OpenAI's 16) is stated by the handler that accepted the request.
     max_tokens: Option<i64>,
     n: Option<i64>,
     logprobs: Option<i32>,
@@ -2973,6 +3001,53 @@ mod tests {
             "data:image/png;base64,{}",
             base64::engine::general_purpose::STANDARD.encode(&bytes)
         )
+    }
+
+    /// A chat request's stated bound must fit the context with its prompt, as OpenAI and vLLM
+    /// refuse one that cannot; with none stated, the completion takes the room the context
+    /// leaves, at most the checkpoint's `max_new_tokens` that the protocol handler states.
+    #[test]
+    fn chat_token_bounds_fit_the_context_or_are_refused() {
+        let dir = fixture_checkpoint(false, None);
+        let engine = engine(dir.path(), 0);
+        let lower = |field: Option<(&str, usize)>| {
+            let mut body = json!({"messages": [{"role": "user", "content": "hi"}]});
+            if let Some((name, tokens)) = field {
+                body[name] = json!(tokens);
+            }
+            engine.lower_request(
+                &modules(),
+                body.to_string().as_bytes(),
+                RequestId(1),
+                None,
+                20,
+            )
+        };
+
+        // The fixture's context is 1024 positions.
+        let unbounded = lower(None).unwrap();
+        let room = 1024 - unbounded.generation.prompt_token_ids.len();
+        assert_eq!(unbounded.generation.max_und_tokens, room);
+
+        for name in ["max_tokens", "max_completion_tokens"] {
+            let whole = lower(Some((name, room))).unwrap();
+            assert_eq!(whole.generation.max_und_tokens, room);
+
+            let refused = lower(Some((name, room + 1)))
+                .err()
+                .expect("a bound past the room is refused");
+            assert_eq!(refused.status, 400);
+            assert_eq!(refused.param.as_deref(), Some(name), "{refused:?}");
+        }
+
+        let capped = |tokens| {
+            lower(Some(("max_new_tokens", tokens)))
+                .unwrap()
+                .generation
+                .max_und_tokens
+        };
+        assert_eq!(capped(8), 8);
+        assert_eq!(capped(room + 100), room);
     }
 
     #[test]
@@ -3786,9 +3861,9 @@ mod tests {
     }
 
     /// A text prompt is tokenized with no chat template and a prompt of token identifiers is
-    /// computed as it is, each alone or as the single prompt of a list; `max_tokens` is 16 when
-    /// the request leaves it out, the room `max_model_len` leaves when it states `null`, and at
-    /// most that room.
+    /// computed as it is, each alone or as the single prompt of a list; `max_tokens` is the room
+    /// `max_model_len` leaves when the request leaves it out or states `null`, and a stated one
+    /// must fit that room.
     #[test]
     fn completion_prompts_lower_without_a_chat_template() {
         let dir = fixture_checkpoint(false, None);
@@ -3797,11 +3872,9 @@ mod tests {
 
         let text = lower_completion(&engine, &json!({"prompt": "hello world"})).unwrap();
         assert_eq!(text.len(), 1);
-        assert_eq!(
-            text[0].generation.prompt_token_ids,
-            tok.encode("hello world", true).unwrap()
-        );
-        assert_eq!(text[0].generation.max_und_tokens, 16);
+        let prompt = tok.encode("hello world", true).unwrap();
+        assert_eq!(text[0].generation.prompt_token_ids, prompt);
+        assert_eq!(text[0].generation.max_und_tokens, 1024 - prompt.len());
         assert!(!text[0].message);
 
         let ids = lower_completion(
@@ -3822,13 +3895,25 @@ mod tests {
             text[0].generation.prompt_token_ids
         );
 
-        // The fixture's context is 1024 positions: a 1020-token prompt leaves room for 4.
-        let long = lower_completion(
+        // The fixture's context is 1024 positions: a 1020-token prompt leaves room for 4, which a
+        // stated bound may take whole and not pass.
+        let long =
+            lower_completion(&engine, &json!({"prompt": vec![5; 1020], "max_tokens": 4})).unwrap();
+        assert_eq!(long[0].generation.max_und_tokens, 4);
+        let past = lower_completion(
             &engine,
             &json!({"prompt": vec![5; 1020], "max_tokens": 100}),
         )
-        .unwrap();
-        assert_eq!(long[0].generation.max_und_tokens, 4);
+        .err()
+        .expect("a bound past the room is refused");
+        assert_eq!(past.status, 400);
+        assert_eq!(past.param.as_deref(), Some("max_tokens"));
+        assert!(
+            past.message
+                .contains("maximum context length is 1024 tokens"),
+            "{}",
+            past.message
+        );
 
         // A stated `null` bounds the completion by the room the context leaves.
         let unbounded = lower_completion(
