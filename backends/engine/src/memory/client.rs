@@ -558,7 +558,7 @@ impl StorageClient {
     /// storage retained there from now on fits it or is refused, and the cache's segments are
     /// given back against it. What this rank holds already stays.
     pub(crate) fn state_quota(&self, device: DeviceId, fraction: f64) -> Result<()> {
-        let total = device.memory_info()?.total;
+        let total = device.total_memory()?;
 
         self.reserve(device, total, quota_limit(total, fraction), Vec::new())
             .map(drop)

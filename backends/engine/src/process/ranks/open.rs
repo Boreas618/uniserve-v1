@@ -861,7 +861,79 @@ pub(crate) fn bind(
         Loaded::Video(_) => true,
         Loaded::Text(text) => text.vision.is_some(),
     });
-    for (index, rank) in ranks.iter_mut().enumerate() {
+    // Register each rank's host KV parts in parallel across GPUs (each rank calls
+    // `cuMemHostRegister_v2` on its own device context, avoiding N× serial host-pinning latency).
+    let mut host_tasks = Vec::with_capacity(ranks.len());
+    for rank in ranks.iter() {
+        let task = (|| -> Result<Option<_>> {
+            let Some(client) = rank.client.clone() else {
+                return Ok(None);
+            };
+            let Loaded::Text(text) = &rank.loaded else {
+                return Ok(None);
+            };
+            let Some((_, _, host_regions)) = stated_regions(rank, layout)? else {
+                return Ok(None);
+            };
+            if !host_regions.iter().any(Option::is_some) {
+                return Ok(None);
+            }
+            let host = rank_host(rank)?;
+            let part = rank.model_runner.part();
+            let names: Vec<Option<String>> = host_regions
+                .iter()
+                .map(|region| region.map(|index| layout.regions[usize::from(index)].name.clone()))
+                .collect();
+            let device = rank.device()?;
+            Ok(Some((
+                client,
+                Arc::clone(&text.cache),
+                device,
+                host,
+                part,
+                names,
+            )))
+        })()?;
+        host_tasks.push(task);
+    }
+    let host_registrations: Vec<Result<Vec<Place>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = host_tasks
+            .into_iter()
+            .map(|task| {
+                scope.spawn(move || -> Result<Vec<Place>> {
+                    let Some((client, cache, device, host, part, names)) = task else {
+                        return Ok(Vec::new());
+                    };
+                    let name_refs: Vec<Option<&str>> = names.iter().map(Option::as_deref).collect();
+                    let stream = Stream::new(device).with_context(|| {
+                        format!("creating device {}'s copy stream", device.0)
+                    })?;
+                    service::lock(&cache)
+                        .map_host_parts(&client, (&name_refs, part), stream)
+                        .context("mapping the rank's parts of the host KV regions")?;
+                    let mut mapped = Vec::new();
+                    for name in names.into_iter().flatten() {
+                        mapped.push((name, host.clone(), part, Vec::new(), None));
+                    }
+                    Ok(mapped)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("host KV registration thread panicked"))?
+            })
+            .collect()
+    });
+    let mut host_places: Vec<Vec<Place>> = Vec::with_capacity(host_registrations.len());
+    for mapped in host_registrations {
+        host_places.push(mapped?);
+    }
+
+    for ((index, rank), mapped_host) in ranks.iter_mut().enumerate().zip(host_places) {
         let Some(client) = rank.client.clone() else {
             if let Loaded::Text(_) = &rank.loaded
                 && let Some((_, devices, host)) = stated_regions(rank, layout)?
@@ -902,7 +974,6 @@ pub(crate) fn bind(
         let Some((group, kv, host_regions)) = stated_regions(rank, layout)? else {
             continue;
         };
-        let host_named = &host_regions;
 
         // The rank's part of its scheduler's KV units in its group's memory.
         let part = rank.model_runner.part();
@@ -916,27 +987,8 @@ pub(crate) fn bind(
         };
         stated((region, group.memory.clone(), part, runs, Some(unit)))?;
 
-        // The stores and loads the buffer pool asks of this rank copy between its units and its
-        // part of each group's host region, unit `u` of the region being page `u`.
-        if host_named.iter().any(Option::is_some) {
-            let named = |regions: &[Option<u8>]| -> Vec<Option<&str>> {
-                regions
-                    .iter()
-                    .map(|region| {
-                        region.map(|index| layout.regions[usize::from(index)].name.as_str())
-                    })
-                    .collect()
-            };
-            let names = named(host_named);
-            let device = rank.device()?;
-            let stream = Stream::new(device)
-                .with_context(|| format!("creating device {}'s copy stream", device.0))?;
-            service::lock(&text.cache)
-                .map_host_parts(&client, (&names, part), stream)
-                .context("mapping the rank's parts of the host KV regions")?;
-            for name in names.into_iter().flatten() {
-                stated((name.to_owned(), host.clone(), part, Vec::new(), None))?;
-            }
+        for entry in mapped_host {
+            stated(entry)?;
         }
         set_regions(rank, (kv, host_regions), opened)?;
     }

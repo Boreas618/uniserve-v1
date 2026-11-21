@@ -771,9 +771,12 @@ fn load_rank(
     );
 
     // Steps 4-8: the meta load, the cache's layout, the meta owners and the profiled runner.
+    // Record the planned weight loads in the same pass so step 10 reuses them instead of loading
+    // the model a second time from checkpoint headers.
     let experts = model_runner.experts();
+    let planned = MetaWeights::new();
     let meta = model_runner
-        .load_text(&nn::MetaWeights::new(), &experts)
+        .load_text(&planned, &experts)
         .context("loading the epoch's model from its checkpoint's headers")?;
     let layout = Arc::new(model_runner.cache_layout(meta.as_ref())?);
     let least = fewest_units(&layout);
@@ -953,10 +956,6 @@ fn load_rank(
     // own room and is published again.
     let store =
         Arc::new(WeightStore::new(Arc::clone(&client), device)?.with_room(Arc::clone(room)));
-    let planned = MetaWeights::new();
-    model_runner
-        .load_text(&planned, &experts)
-        .context("stating the weights the epoch's model loads")?;
     let available = {
         let (quota, _) = client.usage(device)?;
         let room = binding::Room::of(&quota, device.memory_info()?.free, client.epoch());
@@ -1575,6 +1574,18 @@ fn communicator_over(
         platform::Communicator::init(device, size, member, &id)
     }
     .context("joining a communicator")?;
+    let timing = communicator.init_timing();
+    tracing::info!(
+        device = device.0,
+        rank = member,
+        size,
+        all_local,
+        multicast = communicator.multicast().is_some(),
+        primary_ctx_ms = timing.primary_ctx_ms,
+        nccl_init_ms = timing.nccl_init_ms,
+        multicast_ms = timing.multicast_ms,
+        "communicator initialized"
+    );
     Ok(Some(communicator))
 }
 

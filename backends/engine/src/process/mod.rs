@@ -1501,23 +1501,6 @@ impl MainProcess {
             Ok(generation) => generation,
             Err(report) => return self.report(report),
         };
-        // The device functions the probes of the generation's packages attach to, whose stamps
-        // every capture of it carries: a bucket whose serving graph holds other stamps is
-        // captured again.
-        if let Some(markers) = crate::profiling::markers::Markers::installed() {
-            let (builtins, package) = prepare
-                .graphs
-                .clone()
-                .and_then(|graphs| proto::config::GraphOptions::try_from(graphs).ok())
-                .map_or_else(
-                    || (self.options.builtins.clone(), self.options.package.clone()),
-                    |graphs| (graphs.builtins, graphs.package),
-                );
-            markers.place(
-                generation,
-                crate::probes::device(&builtins, package.as_ref()),
-            );
-        }
         let shaped = match self.shaped(prepare.graphs.clone()) {
             Ok(shaped) => shaped,
             Err(reason) => {
@@ -1543,6 +1526,8 @@ impl MainProcess {
             .as_ref()
             .map_or(&self.options, |(_, shaped)| &shaped.options);
         let (builtins, package) = (stated.builtins.clone(), stated.package.clone());
+        let serving_options = self.options.clone();
+        let engine_config = self.launch.engine_config.clone();
 
         let shadows = engine.shadows();
         let workers = engine.workers.clone();
@@ -1575,7 +1560,7 @@ impl MainProcess {
         let parts = self.segment_parts().ok();
         let yielded = Arc::clone(&self.update_yielded);
         let room_workers = workers.clone();
-        let options = shaped.as_ref().and_then(|(options, _)| options.clone());
+        let mut options = shaped.as_ref().and_then(|(options, _)| options.clone());
         let stated = options.as_ref().map(|options| options.stated.clone());
         let room = move |recaptured: &[crate::worker::Recaptured],
                          shapes: &generation::Shapes|
@@ -1604,6 +1589,37 @@ impl MainProcess {
         };
         let shaped = shaped.map(|(_, shaped)| shaped);
         self.work(Box::new(move || {
+            // Resolve package probes and compared paths on the preparation worker thread rather
+            // than the control loop so building wasm modules never stalls HTTP intake or `/v1/models`.
+            let next_probes = crate::probes::device(&builtins, package.as_ref());
+            if let Some(markers) = crate::profiling::markers::Markers::installed() {
+                markers.place(generation, next_probes.clone());
+            }
+            let resolved: Result<()> = (|| {
+                if let Some(options) = options.as_mut() {
+                    let serving_probes = crate::probes::device(
+                        &serving_options.builtins,
+                        serving_options.package.as_ref(),
+                    );
+                    options.recapture = next_probes != serving_probes;
+                    if options.reshapes {
+                        options.compared =
+                            compared(&serving_options, &options.stated, &engine_config)
+                                .map_err(anyhow::Error::msg)?;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = resolved {
+                if let Some(peer_modules) = peer_modules.as_ref() {
+                    peer_modules.finish_early(generation, Err(format!("{error:#}")));
+                }
+                return Completed::Prepared {
+                    generation,
+                    result: Box::new(Err(error)),
+                };
+            }
+
             let prepared = generation::kernels(
                 &workers,
                 (generation, options.as_ref()),
@@ -1707,24 +1723,16 @@ impl MainProcess {
         let runners = shapes::runner_options(config, &stated)
             .map_err(|error| format!("the generation's graph options: {error:#}"))?;
         let bounds = engine.bounds().under(config, &runners, stated.max_logprobs);
-        // A generation whose packages' probes attach to other device functions captures every
-        // graph again, with the stamps moved.
-        let recapture = crate::probes::device(&stated.builtins, stated.package.as_ref())
-            != crate::probes::device(&self.options.builtins, self.options.package.as_ref());
-        // A generation that reshapes the runners compares every path a changed module registers;
-        // one that keeps the shapes compares the functions its profile finds changed.
+        // `recapture` and `compared` require building/opening wasm modules, so `prepare` populates
+        // them on the preparation worker thread instead of stalling the engine's control loop.
         let tolerance = self.launch.engine_config.worker.compare_tolerance;
-        let compared = match reshapes {
-            true => compared(&self.options, &stated, &self.launch.engine_config)?,
-            false => (Vec::new(), tolerance),
-        };
         Ok(Some((
             Some(generation::Options {
                 stated: stated.clone(),
                 runners,
                 reshapes,
-                recapture,
-                compared,
+                recapture: false,
+                compared: (Vec::new(), tolerance),
                 serving: self.options.clone(),
             }),
             Shaped {

@@ -196,6 +196,20 @@ impl DeviceId {
         Ok(accessible != 0)
     }
 
+    /// Total device memory in bytes via `cuDeviceTotalMem_v2` without retaining or creating a
+    /// primary CUDA context.
+    pub fn total_memory(self) -> Result<u64> {
+        let driver = driver()?;
+        let handle = self.handle()?;
+        let mut total = 0usize;
+        driver.check(
+            // SAFETY: `handle` is a valid CUdevice and `total` receives one `size_t`.
+            unsafe { (driver.device_total_mem)(&mut total, handle) },
+            "cuDeviceTotalMem_v2",
+        )?;
+        Ok(total as u64)
+    }
+
     /// Free and total device storage, queried in the device's primary context.
     pub fn memory_info(self) -> Result<MemoryInfo> {
         struct Retained {

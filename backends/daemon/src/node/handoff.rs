@@ -110,6 +110,26 @@ pub(crate) struct StreamHandoff {
     pub(crate) choices: Vec<super::choices::ChoiceHandoff>,
 }
 
+/// Environment variable carrying the monotonic nanosecond timestamp right before `fexecve`, so
+/// the next image logs the exact kernel `fexecve` + startup latency (`exec_to_resume_ms`) without
+/// altering the serialized [`Handoff`] format.
+const EXEC_MONO_NS_ENV: &str = "UNISERVE_EXEC_MONO_NS";
+
+fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid out-pointer to `libc::timespec`.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
+        (ts.tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec as u64)
+    } else {
+        0
+    }
+}
+
 /// Plain snapshot of the live node state passed into [`exec`].
 pub(crate) struct ExecContext {
     pub(crate) address: AdminConfig,
@@ -121,6 +141,7 @@ pub(crate) struct ExecContext {
     pub(crate) leader: Arc<Leader>,
     pub(crate) daemon: Arc<Mutex<Option<Daemon>>>,
     pub(crate) stated: Stated,
+    pub(crate) status_stop: CancellationToken,
 }
 
 /// Everything the next image restored from a handoff file, ready for the node loop to serve.
@@ -301,8 +322,12 @@ pub(crate) async fn exec(
         leader,
         daemon,
         stated,
+        status_stop,
     } = ctx;
 
+    // Stop the background status sampler OS thread before `fexecve` so it does not initiate new
+    // process-socket probes or delay kernel `de_thread`.
+    status_stop.cancel();
     let _quiet = leader.quiesce().await;
     leader.end_standbys().await;
     // Pause in-flight compute streams at clean event boundaries while engines and sockets are
@@ -493,18 +518,17 @@ fn exec_with(
         .map(Into::into),
     );
     let arguments = c_strings(arguments.iter().map(std::ffi::OsString::as_os_str))?;
-    let environment = c_strings(
-        std::env::vars_os()
-            .map(|(name, value)| {
-                let mut pair = name;
-                pair.push("=");
-                pair.push(value);
-                pair
-            })
-            .collect::<Vec<_>>()
-            .iter()
-            .map(std::ffi::OsString::as_os_str),
-    )?;
+    let mut env_pairs: Vec<std::ffi::OsString> = std::env::vars_os()
+        .filter(|(name, _)| name != EXEC_MONO_NS_ENV)
+        .map(|(name, value)| {
+            let mut pair = name;
+            pair.push("=");
+            pair.push(value);
+            pair
+        })
+        .collect();
+    env_pairs.push(format!("{EXEC_MONO_NS_ENV}={}", monotonic_ns()).into());
+    let environment = c_strings(env_pairs.iter().map(std::ffi::OsString::as_os_str))?;
     let pointers = |strings: &[std::ffi::CString]| {
         strings
             .iter()
@@ -554,7 +578,15 @@ pub(crate) async fn resume_handoff(
 ) -> anyhow::Result<Resumed> {
     // The resumption's phases are logged with the time since this image began reading.
     let began = std::time::Instant::now();
-    info!("this image reads the handoff the previous one wrote");
+    let exec_to_resume_ms = std::env::var(EXEC_MONO_NS_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&sent| sent > 0)
+        .map(|sent| monotonic_ns().saturating_sub(sent) / 1_000_000);
+    info!(
+        exec_to_resume_ms,
+        "this image reads the handoff the previous one wrote"
+    );
     // SAFETY: the previous image placed the handoff's file at this descriptor exclusively.
     let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(descriptor) });
     let mut encoded = Vec::new();
@@ -801,25 +833,40 @@ async fn restore(
     let daemon_options = config.clone();
     let reporting = recorder.clone();
     let adopted = tokio::task::spawn_blocking(move || {
-        replicas
-            .into_iter()
-            .enumerate()
-            .map(|(index, (replica, connection))| {
-                let options = replica_options(&replica.config, &daemon_options)?;
-                let served = replica.served.clone();
-                let observer = Arc::new(Observer::new(observe_span(&options.update_config)));
-                let sink = stats_sink(Arc::clone(&observer), reporting.clone(), index);
-                let client = adopting.adopt(
-                    replica.engine,
-                    replica.next_engine,
-                    served.epoch,
-                    connection,
-                    sink,
-                    None,
-                )?;
-                Ok((replica, options, served, observer, client))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = replicas
+                .into_iter()
+                .enumerate()
+                .map(|(index, (replica, connection))| {
+                    let adopting = &adopting;
+                    let daemon_options = &daemon_options;
+                    let reporting = &reporting;
+                    scope.spawn(move || -> anyhow::Result<_> {
+                        let options = replica_options(&replica.config, daemon_options)?;
+                        let served = replica.served.clone();
+                        let observer = Arc::new(Observer::new(observe_span(&options.update_config)));
+                        let sink = stats_sink(Arc::clone(&observer), reporting.clone(), index);
+                        let client = adopting.adopt(
+                            replica.engine,
+                            replica.next_engine,
+                            served.epoch,
+                            connection,
+                            sink,
+                            None,
+                        )?;
+                        Ok((replica, options, served, observer, client))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("replica adopt thread panicked"))?
+                })
+                .collect::<anyhow::Result<Vec<_>>>()
+        })
     })
     .await
     .context("the engines' adoption did not complete")??;

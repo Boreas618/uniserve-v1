@@ -103,12 +103,21 @@ pub enum ReduceOp {
 /// communicator that was neither destroyed nor aborted leaks it deliberately:
 /// an implicit destroy could wait forever for peers that never arrive, and an
 /// abort could free resources that captured graphs still use.
+/// Phase timings captured during [`Communicator::init`] / [`Communicator::init_local`], in ms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InitTiming {
+    pub primary_ctx_ms: u64,
+    pub nccl_init_ms: u64,
+    pub multicast_ms: u64,
+}
+
 pub struct Communicator {
     raw: Handle,
     context: PrimaryContext,
     rank: i32,
     size: i32,
     multicast: Option<multicast::MulticastRank>,
+    init_timing: InitTiming,
 }
 
 // SAFETY: a communicator may be used from any one thread at a time; NCCL
@@ -135,16 +144,20 @@ impl Communicator {
                 "rank {rank} is outside a communicator of {size} ranks"
             )));
         }
+        let began = std::time::Instant::now();
         let api = api()?;
         let context = PrimaryContext::retain(device)?;
+        let primary_ctx_ms = began.elapsed().as_millis() as u64;
         let _guard = context.enter()?;
 
+        let nccl_began = std::time::Instant::now();
         let mut raw = std::ptr::null_mut();
         let mut config = sys::ncclConfig_t::initializer();
         config.graphUsageMode = GRAPH_USAGE_ONE_GRAPH;
         // SAFETY: NCCL reads the config, which outlives the call, and writes one handle.
         let status =
             unsafe { (api.comm_init_rank_config)(&mut raw, size, id.raw(), rank, &mut config) };
+        let nccl_init_ms = nccl_began.elapsed().as_millis() as u64;
         if let Err(error) = api.check(status, "ncclCommInitRankConfig") {
             if !raw.is_null() {
                 // SAFETY: a partially initialized communicator is owned here.
@@ -152,13 +165,17 @@ impl Communicator {
             }
             return Err(error);
         }
-
         Ok(Self {
             raw,
             context,
             rank,
             size,
             multicast: None,
+            init_timing: InitTiming {
+                primary_ctx_ms,
+                nccl_init_ms,
+                multicast_ms: 0,
+            },
         })
     }
 
@@ -172,9 +189,16 @@ impl Communicator {
     pub fn init_local(device: DeviceId, size: i32, rank: i32, id: &UniqueId) -> Result<Self> {
         let mut comm = Self::init(device, size, rank, id)?;
         if size >= 2 {
+            let began = std::time::Instant::now();
             comm.multicast = multicast::MulticastRank::rendezvous(device, size, rank, id);
+            comm.init_timing.multicast_ms = began.elapsed().as_millis() as u64;
         }
         Ok(comm)
+    }
+
+    /// Initialization phase timings recorded when this communicator was created.
+    pub fn init_timing(&self) -> InitTiming {
+        self.init_timing
     }
 
     pub fn device(&self) -> DeviceId {
@@ -504,6 +528,7 @@ impl Communicator {
             })? as i32,
             size: ranks.len() as i32,
             multicast: None,
+            init_timing: InitTiming::default(),
         }))
     }
 
