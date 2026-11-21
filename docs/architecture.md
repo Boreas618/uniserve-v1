@@ -309,7 +309,7 @@ packages/
   layers/               reusable neural layers (declaring weight shapes and dtypes) linked by model packages and compiled into WebAssembly modules
   models/               model packages (`deepseek-v41`, `minimax-h3`, `qwen3`, `qwen3-vl`, `qwen36`, `qwen36-mtp`, `qwen4-exp`)
   protocols/            protocol & telemetry packages (`dynamo`, `http-api`, `kv-events`, `openai`, `processors`, `sql-query`, `telemetry`)
-  schedules/            schedule packages (`arrival`, `cache-aware`, `chunked-prefill`, `disaggregation`, `pd-schedule`, `prefill-share`, `priority`, `reclaim`, `shortest-first`, `speculation`)
+  schedules/            schedule packages (`arrival`, `cache-aware`, `chunked-prefill`, `deadline`, `disaggregation`, `pd-schedule`, `prefill-share`, `priority`, `reclaim`, `shortest-first`, `speculation`)
   runners/              runner policy packages (`graph-runner`)
   probes/               built-in and reference probe packages (`latency`, `request-probes`, `step-probes`)
   controllers/          controller and agreement packages (`agreement`, `chunk`, `layout`)

@@ -1,0 +1,19 @@
+[package]
+name = "deadline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Deadlines by priority: a waiting request is rejected once its wait and its estimated prefill pass the deadline its priority states; otherwise the built-in schedule."
+
+[dependencies]
+# The built-in schedule, which picks and preempts for this one.
+arrival.workspace = true
+uniserve.workspace = true
+
+[dev-dependencies]
+# The base the unit tests answer the schedule's calls from.
+uniserve-testing.workspace = true
+
+[lints]
+workspace = true

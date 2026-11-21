@@ -58,6 +58,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "arrival"
+version = "2.0.0"
+dependencies = [
+ "uniserve",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -170,7 +177,6 @@ version = "2.0.0"
 dependencies = [
  "actson",
  "base64",
- "getrandom",
  "indexmap 2.14.0",
  "jsonschema",
  "minijinja",
@@ -306,6 +312,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
+name = "deadline"
+version = "2.0.0"
+dependencies = [
+ "arrival",
+ "uniserve",
+]
+
+[[package]]
 name = "deepseek-v41"
 version = "2.0.0"
 dependencies = [
@@ -337,6 +351,14 @@ name = "deployment-chunked-prefill"
 version = "2.0.0"
 dependencies = [
  "chunked-prefill",
+ "uniserve",
+]
+
+[[package]]
+name = "deployment-deadline"
+version = "2.0.0"
+dependencies = [
+ "deadline",
  "uniserve",
 ]
 
@@ -1634,6 +1656,7 @@ name = "uniserve"
 version = "2.0.0"
 dependencies = [
  "float8",
+ "getrandom",
  "half",
  "postcard",
  "serde",
