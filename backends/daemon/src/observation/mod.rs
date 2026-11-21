@@ -187,6 +187,56 @@ impl Store {
             .read_events(|table| table.after(after).take(limit).cloned().collect())
     }
 
+    /// Serializes a compact Prometheus snapshot of `stats` with one pre-folded row per
+    /// `(name, labels)` series in O(series) time, avoiding scanning historical time buckets
+    /// on `/metrics` scrapes while matching `packages/telemetry`'s JSON schema identically.
+    pub fn prometheus_snapshot_json(&self) -> Vec<u8> {
+        let now = nanos(self.now());
+        let mut rows = Vec::new();
+        self.core.read_stats(now, |table| {
+            table.prometheus_rows(|name, inst, labels, revision, bucket| {
+                let instrument = match inst {
+                    Instrument::Counter => "counter",
+                    Instrument::Gauge => "gauge",
+                    Instrument::Histogram => "histogram",
+                };
+                let histogram = bucket.value.histogram().map(|h| {
+                    let exp = h.exponential();
+                    let buckets: Vec<serde_json::Value> = h
+                        .buckets()
+                        .map(|(lower, upper, count)| {
+                            serde_json::json!({ "lower": lower, "upper": upper, "count": count })
+                        })
+                        .collect();
+                    serde_json::json!({
+                        "count": h.count(),
+                        "sum": h.sum(),
+                        "min": h.min(),
+                        "max": h.max(),
+                        "scale": proto::histogram::EXPONENTIAL_SCALE,
+                        "zero_count": exp.zero_count,
+                        "positive_offset": exp.positive.0,
+                        "positive_counts": exp.positive.1,
+                        "negative_offset": exp.negative.0,
+                        "negative_counts": exp.negative.1,
+                        "buckets": buckets,
+                    })
+                });
+                rows.push(serde_json::json!({
+                    "time": bucket.start,
+                    "end_ns": bucket.start.saturating_add(1_000_000_000),
+                    "name": name,
+                    "instrument": instrument,
+                    "labels": labels,
+                    "value": bucket.value.number(),
+                    "histogram": histogram,
+                    "revision": revision,
+                }));
+            });
+        });
+        serde_json::to_vec(&rows).unwrap_or_else(|_| b"[]".to_vec())
+    }
+
     /// Serializes a JSON array snapshot of `stats` rows (optionally filtered by metric `names`)
     /// matching the schema consumed by `packages/sql-query` and `packages/telemetry`.
     pub fn stats_snapshot_json(&self, names: &[String]) -> Vec<u8> {

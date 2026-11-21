@@ -460,27 +460,53 @@ message Tune {
   optional uint32 state_interval = 27;
   // Relative tolerance for generation shadow comparison (`worker_config.compare_tolerance`).
   optional float compare_tolerance = 28;
+  // The conditional acceptance rate of each draft offset under synthetic rejection sampling
+  // (`speculative_config.rejection_sample_method = "synthetic"` and its
+  // `synthetic_acceptance_length`); none under the standard method, as from a sender that
+  // states no field.
+  repeated float synthetic_conditional_rates = 29;
 }
 
-// Replace host-only package programs at the next step boundary (`Effect::Program`).
+// Replace the serving generation's packages, the built-in packages and the deployment's, with
+// packages whose modules differ in host code alone, at the next step boundary
+// (`Effect::Program`): every layer's module has the device slice of the serving one
+// (`registry::Module::slice`) and the probes attach to the same device functions. The kernel
+// sources stay the serving ones.
 message ApplyProgram {
   uint64 id = 1;
-  // Absent when reverting to built-in packages alone.
+  // The deployment's package; absent for a deployment the built-in packages serve alone.
   optional string directory = 2;
-  // Digest of the target package's module source; empty when `directory` is absent.
+  // Digest of the deployment's package's source; empty when `directory` is absent.
   string digest = 3;
-  // Optional precompiled `.wasm` bytes already built by another replica so sibling
-  // replicas and peers skip invoking `cargo build`.
-  bytes wasm = 4;
+  // The kernel sources of the deployment's package's path packages
+  // (`proto::config::Package::kernels`).
+  repeated uniserve.common.KernelSource kernels = 5;
+  // The built-in packages: their root crate's directory, the digest of their source and the
+  // kernel sources of their path packages (`proto::config::EngineConfig::builtins`).
+  string builtins = 6;
+  string builtins_digest = 7;
+  repeated uniserve.common.KernelSource builtins_kernels = 8;
+  // The modules another replica built, the built-in packages' and the deployment's, which this
+  // engine installs instead of building them; absent for a module this engine builds.
+  optional BuiltModule built_builtins = 9;
+  optional BuiltModule built = 10;
 }
 
-// Outcome of `ApplyProgram`: either swapped immediately at the step boundary
-// (`swapped = true`) or requiring a full `Effect::Generation` (`swapped = false`)
-// because device code (`Model`, `Kernel`, `Runner`, `Tier`) or device probes changed.
+// A module a replica built: its `.wasm` bytes and the digest of its device slice
+// (`registry::Module::slice`), absent when its build recorded none.
+message BuiltModule {
+  bytes wasm = 1;
+  optional string slice = 2;
+}
+
+// Outcome of `ApplyProgram`: swapped at the step boundary (`swapped = true`), or a generation's
+// to take (`swapped = false`) because a module's device slice or the device probes differ.
 message ProgramApplied {
   bool swapped = 1;
-  // Compiled `.wasm` bytecode of the target package (empty when reverting to built-ins).
-  bytes wasm = 2;
+  // The modules the engine holds, the built-in packages' and the deployment's (absent for a
+  // deployment the built-in packages serve alone), which a sibling replica installs.
+  BuiltModule builtins = 3;
+  optional BuiltModule package = 4;
 }
 
 message CommitExperts {
@@ -555,16 +581,30 @@ message ReplicaSlot {
 // submits it through `Leader::submit` / `Migrator` (preserving multi-replica
 // routing, prefill/decode handoff, and mid-stream epoch migration).
 message ComputeTask {
-  // Prost-encoded `wire::Request` bytes (kept boxed on the heap to avoid inflating `Operated`).
+  // Prost-encoded `wire::Request` bytes of the response's first choice (kept boxed on the heap
+  // to avoid inflating `Operated`).
   bytes request = 1;
   // Opaque engine-serialized formatting session passed back in `FormatEvents`.
   bytes session = 2;
   bool streamed = 3;
   bool has_stop_strings = 4;
   bool return_logprobs = 5;
-  // Indices into `HandleBytes.slots` chosen by the deployment's `Schedule::pick`.
+  // Indices into `HandleBytes.slots` chosen by the deployment's `Schedule::pick` for the first
+  // choice.
   optional uint32 prefill_slot = 6;
   optional uint32 decode_slot = 7;
+  // The response's further choices, after the first, in index order, each one engine request:
+  // a completion of several prompts or samples. Sent on a connection whose agreed version is
+  // `proto::CHOICES` or later.
+  repeated ComputeChoice choices = 8;
+}
+
+// One further choice of a compute response: its engine request and its route.
+message ComputeChoice {
+  // Prost-encoded `wire::Request` bytes.
+  bytes request = 1;
+  optional uint32 prefill_slot = 2;
+  optional uint32 decode_slot = 3;
 }
 
 // Raw client connection bytes handed from the daemon's shared-memory buffer to
@@ -593,10 +633,12 @@ message HandledBytes {
   optional ComputeTask compute = 5;
 }
 
-// One scheduler event timestamped when the daemon received it.
+// One scheduler event timestamped when the daemon received it, of the response's choice
+// `choice` (0 for the first, `ComputeTask.choices[choice - 1]` for a further one).
 message TimedEvent {
   uint64 at_ns = 1;
   Event event = 2;
+  uint32 choice = 3;
 }
 
 // One probe metric observation produced while closing `Handler::respond` spans.
@@ -870,6 +912,10 @@ message SchedulerStats {
   // The values the deployment's schedule returned in the interval that the
   // interface refused.
   uint64 schedule_refusals = 35;
+  // The batches the scheduler's worker groups hold in flight (a gauge), and the
+  // most they held at once in the interval.
+  uint64 batches_in_flight = 36;
+  uint64 peak_batches_in_flight = 37;
 }
 
 // One value a probe wrote: a counter's increase, a gauge's reading or a

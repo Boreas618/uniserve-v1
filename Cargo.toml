@@ -265,6 +265,8 @@ undocumented_unsafe_blocks = "deny"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "deny"
+# A module's device slice is built with `--cfg uniserve_slice="device"` (`registry::Module::build`).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(uniserve_slice, values("device"))'] }
 
 [profile.dev]
 panic = "abort"

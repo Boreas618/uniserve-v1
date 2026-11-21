@@ -3,6 +3,7 @@
 //! memory, and epoch deadlines, checks every handle call in `uniserve_core::Handles`, and seals
 //! the registration table when `main` returns.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant as Clock;
 
@@ -20,6 +21,10 @@ use crate::{EPOCH_TICK_MS, Error, Result};
 
 /// The name of the base's function a rewritten function calls at its entry and exit.
 pub const PROBE: &str = "probe";
+
+/// The directory of a package cache that holds the compiled code of its modules
+/// ([`Module::cached`]).
+const COMPILED: &str = "compiled";
 
 /// One registration of a wasm module: which module instance owns it, its implementation pointer
 /// in that instance's linear memory, and its dispatch function table index.
@@ -45,9 +50,19 @@ pub struct Module {
     module: wasmtime::Module,
     /// The bytes it compiled from, which a probed copy is rewritten from ([`Module::probed`]).
     pub(crate) bytes: Arc<[u8]>,
+    /// The package cache whose compiled code the module's code was read from or written to
+    /// ([`Module::cached`]), which a probed copy of it is compiled through too; `None` for a
+    /// module compiled in memory alone ([`Module::new`]).
+    pub(crate) compiled: Option<Arc<Path>>,
     /// Cached sealed registration table declared by `main`, shared across all clones so metadata
     /// probes (`serves`, `kernels`) instantiate a module at most once per process.
     registrations: Arc<OnceLock<Result<CoreRegistry<()>>>>,
+    /// The `kernels` directories of the path packages a build made the module from, each by its
+    /// package's name ([`Module::kernel_directories`]); none for a module compiled from bytes.
+    pub(crate) kernels: Arc<[(String, PathBuf)]>,
+    /// The digest of the module's device slice ([`Module::slice`]): known for a module built from
+    /// its source and for one whose build recorded it ([`Module::with_slice`]).
+    slice: Option<Arc<str>>,
 }
 
 impl std::fmt::Debug for Module {
@@ -66,6 +81,64 @@ impl Module {
         let module = wasmtime::Module::new(crate::engine()?, bytes)
             .map_err(|error| Error::Load(format!("the bytes do not compile: {error}")))?;
 
+        Self::checked(module, bytes, None)
+    }
+
+    /// The module `bytes` as [`Module::new`] compiles it, its machine code kept in the directory
+    /// of compiled code of `cache`, the base's package cache (the target directory its builds of
+    /// root crates share, [`Module::build`]): a process that compiles the same bytes under the
+    /// same engine configuration reads the code another compiled
+    /// ([`wasmtime::Module::deserialize_file`]) instead of compiling it again, which is what a new
+    /// epoch's start otherwise spends compiling its built-in packages' and its deployment's
+    /// modules. The code is named by the digest of the bytes and the engine's compatibility hash,
+    /// and written whole under another name before it is renamed into place, so a reader never
+    /// maps a partial file; a file wasmtime refuses to read (another wasmtime's, a damaged one) is
+    /// compiled again and replaced. A directory that cannot be written leaves the module compiled
+    /// in memory, as `new` compiles it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Module::new`].
+    pub fn cached(bytes: &[u8], cache: &Path) -> Result<Self> {
+        let engine = crate::engine()?;
+        let directory = cache.join(COMPILED);
+        let directory = directory.as_path();
+        let path = directory.join(compiled_name(engine, bytes));
+
+        let read = match path.exists() {
+            // SAFETY: the file is code this engine configuration compiled and serialized
+            // (`Module::serialize`), written whole and renamed into the user's cache directory,
+            // which also holds the deployment's native modules the process loads as code; wasmtime
+            // checks its header and compatibility before it maps it, and it is never written in
+            // place, so its pages do not change while mapped.
+            true => unsafe { wasmtime::Module::deserialize_file(engine, &path) }.ok(),
+            false => None,
+        };
+        let module = match read {
+            Some(module) => module,
+            None => {
+                let module = wasmtime::Module::new(engine, bytes)
+                    .map_err(|error| Error::Load(format!("the bytes do not compile: {error}")))?;
+                if let Err(error) = write_compiled(&module, directory, &path) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        %error,
+                        "a module's compiled code was not kept; the next process compiles it again"
+                    );
+                }
+                module
+            }
+        };
+
+        Self::checked(module, bytes, Some(Arc::from(cache)))
+    }
+
+    /// The module `module` compiled from `bytes`, once it imports only from `"uniserve"` (W1).
+    fn checked(
+        module: wasmtime::Module,
+        bytes: &[u8],
+        compiled: Option<Arc<Path>>,
+    ) -> Result<Self> {
         // W1: a package module may reach the host ONLY through `uniserve` imports (never WASI).
         for import in module.imports() {
             if import.module() != abi::IMPORTS {
@@ -81,8 +154,95 @@ impl Module {
         Ok(Self {
             module,
             bytes: bytes.into(),
+            compiled,
             registrations: Arc::new(OnceLock::new()),
+            kernels: Arc::from(Vec::new()),
+            slice: None,
         })
+    }
+
+    /// The digest of the module's device slice: the module built with only its device-side
+    /// registrations (every interface but the host-side `Schedule`, `Handler`, `Processor`,
+    /// `Controller`, `KvPolicy` and `Probe`), whose code is all the code that can run while a
+    /// device computes or a graph is captured. Two modules of the same slice compute alike on the
+    /// devices whatever their host code does; the empty digest is the slice of a module that
+    /// registers nothing device-side, and of no module. `None` for a module compiled from bytes
+    /// whose build recorded no slice.
+    pub fn slice(&self) -> Option<&str> {
+        self.slice.as_deref()
+    }
+
+    /// This module, its device slice of digest `slice` ([`Module::slice`]), as the build of its
+    /// bytes recorded it.
+    #[must_use]
+    pub fn with_slice(mut self, slice: &str) -> Self {
+        self.slice = Some(Arc::from(slice));
+        self
+    }
+
+    /// The `kernels` directories of the path packages the module was built from, each by its
+    /// package's name: where the kernel sources its kernels name lie, which a process that
+    /// computes with the module outside a deployment (a test, a tool) reads. A deployment's
+    /// engines read the kernel sources its revision records instead. None for a module compiled
+    /// from bytes ([`Module::new`]).
+    pub fn kernel_directories(&self) -> &[(String, PathBuf)] {
+        &self.kernels
+    }
+
+    /// The kernel sources of the path packages the module was built from
+    /// ([`Module::kernel_directories`]): each file of their `kernels` directories as
+    /// `(package, path in its kernels directory, bytes)`, in the directories' order.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Load`] when a directory or a file cannot be read.
+    pub fn kernel_files(&self) -> Result<Vec<(String, String, Vec<u8>)>> {
+        fn walk(
+            root: &Path,
+            directory: &Path,
+            files: &mut Vec<(String, Vec<u8>)>,
+        ) -> std::io::Result<()> {
+            for entry in std::fs::read_dir(directory)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    let unsourced = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| uniserve::compute::UNSOURCED.contains(&name));
+                    if !unsourced {
+                        walk(root, &path, files)?;
+                    }
+                } else if let Ok(relative) = path.strip_prefix(root) {
+                    files.push((relative.to_string_lossy().into_owned(), std::fs::read(&path)?));
+                }
+            }
+            Ok(())
+        }
+
+        let mut read = Vec::new();
+        for (package, directory) in self.kernels.iter() {
+            let mut files = Vec::new();
+            walk(directory, directory, &mut files).map_err(|error| {
+                Error::Load(format!("reading {}: {error}", directory.display()))
+            })?;
+            files.sort();
+            read.extend(files.into_iter().map(|(file, bytes)| (package.clone(), file, bytes)));
+        }
+        Ok(read)
+    }
+
+    /// The bytes the module was compiled from: two modules of the same bytes compute the same.
+    pub fn same_bytes(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+
+    /// A module of `bytes` compiled as this one is: through its package cache's compiled code
+    /// when it has one ([`Module::cached`]), in memory otherwise.
+    pub(crate) fn alike(&self, bytes: &[u8]) -> Result<Self> {
+        match &self.compiled {
+            Some(cache) => Self::cached(bytes, cache),
+            None => Self::new(bytes),
+        }
     }
 
     /// Returns the sealed `(interface, key)` registration table declared by this module's `main`,
@@ -781,6 +941,15 @@ fn fault_trap(caller: &mut Caller<'_, StoreState>, fault: Fault) -> wasmtime::Er
     wasmtime::Error::msg(message)
 }
 
+/// The kind and the 128-bit value of one [`ARG_ENTRY`]-byte entry (`uniserve::abi::ArgEntry`).
+fn entry_of(entry: &[u8; ARG_ENTRY]) -> (u32, u128) {
+    let mut kind = [0; 4];
+    kind.copy_from_slice(&entry[..4]);
+    let mut value = [0; 16];
+    value.copy_from_slice(&entry[8..]);
+    (u32::from_le_bytes(kind), u128::from_le_bytes(value))
+}
+
 /// Validates raw [`ARG_ENTRY`] argument kinds and checks every referenced tensor handle in
 /// `uniserve_core::Handles` directly from linear memory without allocating `Vec<Argument>`.
 fn check_raw_operator_arguments(
@@ -801,10 +970,7 @@ fn check_raw_operator_arguments(
     let mut overflow: Option<Vec<(Handle, Access)>> = None;
 
     for entry in bytes.as_chunks::<ARG_ENTRY>().0 {
-        let kind = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
-        let mut word = [0; 8];
-        word.copy_from_slice(&entry[8..]);
-        let value = u64::from_le_bytes(word);
+        let (kind, value) = entry_of(entry);
 
         let borrow = match ArgKind::of(kind) {
             Some(ArgKind::Read) => (value as u32, Access::Read),
@@ -850,22 +1016,19 @@ fn decode_arguments(
     let mut outputs = Vec::new();
 
     for entry in bytes.as_chunks::<ARG_ENTRY>().0 {
-        let kind = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
-        let mut word = [0; 8];
-        word.copy_from_slice(&entry[8..]);
-        let value = u64::from_le_bytes(word);
+        let (kind, value) = entry_of(entry);
 
         arguments.push(match ArgKind::of(kind) {
             Some(ArgKind::Read) => Argument::Read(value as u32),
             Some(ArgKind::Write) => Argument::Write(value as u32),
-            Some(ArgKind::Float) => Argument::Float(f32::from_bits(value as u32)),
-            Some(ArgKind::Integer) => Argument::Integer(value),
+            Some(ArgKind::Float) => Argument::Float(f64::from_bits(value as u64)),
+            Some(ArgKind::Integer) => Argument::Integer(value as i128),
             Some(ArgKind::Output) => {
                 outputs.push(value as u32);
                 Argument::Output
             }
             Some(ArgKind::Text) => {
-                let (text_ptr, text_len) = abi::unpack(value);
+                let (text_ptr, text_len) = abi::unpack(value as u64);
                 let slice = memory_slice(data, text_ptr, text_len)?;
                 Argument::Text(std::str::from_utf8(slice)?.to_owned())
             }
@@ -999,44 +1162,82 @@ fn compared_module(
         })
         .collect();
 
-    {
+    let lent = {
         let (handles, operators) = caller.data_mut().objects.handles_and_operators();
-        if let Some(operators) = operators
-            && let Err(error) = operators.lend(handles, &written)
-        {
-            return Ok(Err(error));
+        match operators {
+            Some(operators) => operators.lend(handles, &written),
+            None => return Ok(Err("this host does not compare updates".to_owned())),
         }
-    }
-
-    let start = caller.data().observer.is_some().then(Clock::now);
-    let candidate = if same_instance {
-        launch_same_instance(caller, entry, typed)?
-    } else {
-        launch_cross_instance(caller, caller_mem, entry, arguments, outputs, key)?
     };
-    if let Some(start) = start {
-        observe(
-            caller.data_mut(),
-            &Span {
-                interface: "Kernel".to_owned(),
-                key: key.to_owned(),
-                method: 0,
-                module: true,
-                start,
-                end: Clock::now(),
-            },
-        );
-    }
+
+    // The candidate runs only over the shadow outputs it was lent. A candidate that fails (its
+    // lend, its launch) refuses the update without abandoning the forward: the reference still
+    // runs over the real tensors, so every rank goes on to the same next launch, collectives
+    // included, and the step the paired forward shadows is never left behind a collective that
+    // one rank skipped.
+    let candidate = match lent {
+        Ok(()) => {
+            let start = caller.data().observer.is_some().then(Clock::now);
+            let launched = if same_instance {
+                launch_same_instance(caller, entry, typed)?
+            } else {
+                launch_cross_instance(caller, caller_mem, entry, arguments, outputs, key)?
+            };
+            if let Some(start) = start {
+                observe(
+                    caller.data_mut(),
+                    &Span {
+                        interface: "Kernel".to_owned(),
+                        key: key.to_owned(),
+                        method: 0,
+                        module: true,
+                        start,
+                        end: Clock::now(),
+                    },
+                );
+            }
+            launched
+        }
+        Err(error) => Err(error),
+    };
 
     let (handles, operators) = caller.data_mut().objects.handles_and_operators();
     let Some(operators) = operators else {
         return Ok(Err("this host does not compare updates".to_owned()));
     };
-    let restored = operators.restore(handles, &written);
-    if let Err(error) = candidate.and(restored) {
+    // The real tensors are bound again whatever the candidate did; a restore that fails leaves
+    // the call's tensors unknown, which no reference can go on from.
+    if let Err(error) = operators.restore(handles, &written) {
         return Ok(Err(error));
     }
-    Ok(operators.compare(handles, key, arguments, &written))
+    if !operators.reruns(key) {
+        return Ok(match candidate {
+            Ok(()) => operators.compare(handles, key, arguments, &written),
+            Err(reason) => operators.refuse(handles, key, arguments, &reason),
+        });
+    }
+
+    // A generation that keeps the model computes the call's reference by the call's own kernel
+    // launched again over the real tensors, under the kept generation, whose modules the
+    // compared generation replaces.
+    if let Err(error) = operators.keep(true) {
+        return Ok(Err(error));
+    }
+    let reference = if same_instance {
+        launch_same_instance(caller, entry, typed)
+    } else {
+        launch_cross_instance(caller, caller_mem, entry, arguments, outputs, key)
+    };
+    let (handles, operators) = caller.data_mut().objects.handles_and_operators();
+    let Some(operators) = operators else {
+        return Ok(Err("this host does not compare updates".to_owned()));
+    };
+    let left = operators.keep(false);
+    let reference = reference?;
+    if let Err(error) = left {
+        return Ok(Err(error));
+    }
+    Ok(operators.rerun(handles, key, &written, (candidate, reference)))
 }
 
 /// Inline stack buffer size for zero-allocation kernel key reads on the hot `uniserve::call` path.
@@ -1273,9 +1474,79 @@ pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
     Ok(())
 }
 
+/// The file name of the compiled code of `bytes` under `engine`: the digest of the bytes and the
+/// engine's compatibility hash, which changes with wasmtime's version and its configuration.
+fn compiled_name(engine: &wasmtime::Engine, bytes: &[u8]) -> String {
+    use std::hash::{Hash as _, Hasher as _};
+
+    let mut digest = uniserve_core::sha256::Sha256::new();
+    digest.update(bytes);
+    let digest: String = digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut compatibility = std::hash::DefaultHasher::new();
+    engine
+        .precompile_compatibility_hash()
+        .hash(&mut compatibility);
+    format!("{digest}-{:016x}.cwasm", compatibility.finish())
+}
+
+/// Writes `module`'s compiled code to `path` in `directory`: whole under a name of this process
+/// beside it, then renamed over `path`.
+fn write_compiled(
+    module: &wasmtime::Module,
+    directory: &Path,
+    path: &Path,
+) -> std::result::Result<(), String> {
+    let code = module
+        .serialize()
+        .map_err(|error| format!("serializing the code: {error}"))?;
+    std::fs::create_dir_all(directory)
+        .map_err(|error| format!("creating {}: {error}", directory.display()))?;
+    let staged = path.with_extension(format!("{}.part", std::process::id()));
+    std::fs::write(&staged, &code)
+        .map_err(|error| format!("writing {}: {error}", staged.display()))?;
+    std::fs::rename(&staged, path).map_err(|error| {
+        let _ = std::fs::remove_file(&staged);
+        format!("renaming {} into place: {error}", staged.display())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A module whose code a package cache keeps is read back from it, and a kept file wasmtime
+    /// refuses (damaged, or another engine's) is compiled again and replaced, so a cache never
+    /// fails a load.
+    #[test]
+    fn a_cached_module_keeps_its_code_and_replaces_a_file_it_cannot_read() {
+        let cache = tempfile::tempdir().unwrap();
+        let bytes = wat::parse_str(r#"(module (func (export "f")))"#).unwrap();
+        let kept = |module: &Module| module.module.get_export("f").is_some();
+
+        let first = Module::cached(&bytes, cache.path()).unwrap();
+        let files: Vec<_> = std::fs::read_dir(cache.path().join(COMPILED))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(kept(&first));
+
+        let read = Module::cached(&bytes, cache.path()).unwrap();
+        assert!(kept(&read));
+
+        // The damaged file replaces the kept one as every writer of the cache does, by a rename:
+        // the modules read before still map the code they read.
+        let damaged = cache.path().join("damaged");
+        std::fs::write(&damaged, b"not compiled code").unwrap();
+        std::fs::rename(&damaged, &files[0]).unwrap();
+        let compiled = Module::cached(&bytes, cache.path()).unwrap();
+        assert!(kept(&compiled));
+        assert_ne!(std::fs::read(&files[0]).unwrap(), b"not compiled code");
+    }
 
     #[test]
     fn encode_inline_object_reply_handles_unit_short_and_heap_boundaries() {
@@ -1305,7 +1576,7 @@ mod tests {
 
     #[test]
     fn builtins_exposes_fast_path_exports_and_caches_registrations() {
-        let builtins = crate::builtins().expect("builtins compile");
+        let builtins = crate::tree_builtins().expect("builtins compile");
         let first = builtins
             .registrations(Budget::MODEL)
             .expect("first registration inspect");

@@ -23,7 +23,7 @@ use crate::leader::prepare::stats_sink;
 use crate::leader::{Adapter, Leader};
 use crate::observation::record::Recorder;
 use crate::package::revision::Revisions;
-use crate::supervision::{Daemon, ServiceHandoff};
+use crate::supervision::{self, Daemon, ServiceHandoff};
 use crate::updates::observe::{Observer, span as observe_span};
 use crate::updates::{Updater, spawn_advancer};
 
@@ -38,6 +38,26 @@ pub const OPTION: &str = "exec";
 pub(crate) struct Change {
     pub(crate) revision: u64,
     pub(crate) force: bool,
+}
+
+/// A submission whose executable is another image, which the next image reads, validates and
+/// applies: the package's address, which this image did not read. A package is its executable's
+/// to interpret, since an option the next image adds is one this image's configuration refuses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Submitted {
+    pub(crate) address: String,
+    pub(crate) force: bool,
+}
+
+/// What the next image does once it goes on with the deployment an exec handed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// It serves the deployment as it was handed over.
+    Serve,
+    /// It converges a revision this image began ([`Change`]).
+    Converge(Change),
+    /// It reads and applies a package this image did not read ([`Submitted`]).
+    Apply(Submitted),
 }
 
 /// Stop-string acknowledgement progress preserved across daemon `exec`.
@@ -84,6 +104,10 @@ pub(crate) struct StreamHandoff {
     /// non-streaming responses accumulating events or a lookahead event from logprob pairing).
     #[serde(default)]
     pub(crate) buffered_events: Vec<Vec<u8>>,
+    /// Every choice of a response of several, in index order, each with its own engine stream;
+    /// empty for a response of one, whose stream the fields above state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) choices: Vec<super::choices::ChoiceHandoff>,
 }
 
 /// Plain snapshot of the live node state passed into [`exec`].
@@ -115,10 +139,36 @@ pub(crate) struct Resumed {
     pub(crate) listener: Listener,
     pub(crate) admin: Listener,
     pub(crate) command: crate::connections::command::Listener,
-    pub(crate) change: Option<Change>,
+    pub(crate) next: Next,
     pub(crate) refused: Option<String>,
     pub(crate) commanded: Option<OwnedFd>,
-    pub(crate) previous: Option<OwnedFd>,
+    pub(crate) previous: Option<Previous>,
+}
+
+/// The image that executed this one for a change, which this daemon executes again with every
+/// connection should the change not converge. While it is held the daemon greets every
+/// connection within the versions that image speaks too ([`supervision::Within`]), so the image
+/// takes each connection back; dropping it, once the change converged, widens the window again.
+#[derive(Debug)]
+pub(crate) struct Previous {
+    image: OwnedFd,
+    within: supervision::Within,
+}
+
+impl Previous {
+    /// The image `image`, which speaks the engine interface's `versions`.
+    pub(crate) fn new(image: OwnedFd, versions: service::Versions) -> Self {
+        Self {
+            image,
+            within: supervision::Within::window(versions),
+        }
+    }
+
+    /// The image's descriptor and the narrowed window, which the caller keeps until the exec of
+    /// the image either replaced this process or failed.
+    pub(crate) fn into_parts(self) -> (OwnedFd, supervision::Within) {
+        (self.image, self.within)
+    }
 }
 
 /// What an exec hands the next image: the daemon's state, beside the descriptors it names by
@@ -157,6 +207,10 @@ struct Handoff {
     #[serde(default)]
     streams: Vec<StreamHandoff>,
     then: Option<Change>,
+    /// The submission the next image reads and applies ([`Next::Apply`]); an image that writes
+    /// none hands over a revision it began, in `then`, or nothing to converge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    submitted: Option<Submitted>,
     admissions_paused: bool,
     previous: Option<usize>,
     descriptors: Vec<RawFd>,
@@ -227,11 +281,16 @@ fn read_config(printed: &str) -> anyhow::Result<Config> {
 pub(crate) async fn exec(
     ctx: ExecContext,
     config: Option<Config>,
-    then: Option<Change>,
+    next: Next,
     image: OwnedFd,
     previous: Option<OwnedFd>,
     commanded: Option<OwnedFd>,
 ) -> anyhow::Result<std::convert::Infallible> {
+    let (then, submitted) = match next {
+        Next::Serve => (None, None),
+        Next::Converge(change) => (Some(change), None),
+        Next::Apply(submitted) => (None, Some(submitted)),
+    };
     let ExecContext {
         address,
         deployment,
@@ -249,6 +308,8 @@ pub(crate) async fn exec(
     // Pause in-flight compute streams at clean event boundaries while engines and sockets are
     // still live, then flush any outbound socket writes before freezing `Connections`.
     let streams = active_streams.pause_all().await;
+    // From here on a client that connects waits in a listener's backlog for the next image.
+    let _accepting = connections.stop_accepting().await;
     connections.flush_outbound().await;
     let engines = leader.engine_handoff()?;
     let serving = engines[0].config.clone();
@@ -377,6 +438,7 @@ pub(crate) async fn exec(
         connection_fds,
         streams,
         then,
+        submitted,
         admissions_paused: leader.paused(),
         previous,
         descriptors: Vec::new(),
@@ -490,6 +552,9 @@ pub(crate) async fn resume_handoff(
     descriptor: RawFd,
     shutdown: &CancellationToken,
 ) -> anyhow::Result<Resumed> {
+    // The resumption's phases are logged with the time since this image began reading.
+    let began = std::time::Instant::now();
+    info!("this image reads the handoff the previous one wrote");
     // SAFETY: the previous image placed the handoff's file at this descriptor exclusively.
     let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(descriptor) });
     let mut encoded = Vec::new();
@@ -510,7 +575,7 @@ pub(crate) async fn resume_handoff(
         .collect();
     if let Some(reason) = handoff.refused.clone() {
         warn!(%reason, "the next image refused the handoff; this image goes on as it was");
-        return Box::pin(restore(handoff, taken, shutdown, Some(reason))).await;
+        return Box::pin(restore(handoff, taken, shutdown, Some(reason), began)).await;
     }
     if let Err(reason) = accepts(&handoff) {
         warn!("this image refuses the handoff: {reason:#}");
@@ -529,7 +594,11 @@ pub(crate) async fn resume_handoff(
         let descriptors = Descriptors(taken.into_iter().flatten().collect());
         return Err(execute(handoff, descriptors, &previous));
     }
-    Box::pin(restore(handoff, taken, shutdown, None)).await
+    info!(
+        elapsed_ms = began.elapsed().as_millis() as u64,
+        "this image accepts the handoff"
+    );
+    Box::pin(restore(handoff, taken, shutdown, None, began)).await
 }
 
 fn accepts(handoff: &Handoff) -> anyhow::Result<()> {
@@ -586,7 +655,9 @@ async fn restore(
     mut taken: Vec<Option<OwnedFd>>,
     shutdown: &CancellationToken,
     refused: Option<String>,
+    began: std::time::Instant,
 ) -> anyhow::Result<Resumed> {
+    let elapsed_ms = || began.elapsed().as_millis() as u64;
     let Handoff {
         config,
         serving,
@@ -609,15 +680,27 @@ async fn restore(
         connection_fds,
         streams,
         then,
+        submitted,
         admissions_paused,
         previous,
+        versions,
         ..
     } = handoff;
+    let next = match (then, submitted) {
+        (_, Some(submitted)) => Next::Apply(submitted),
+        (Some(change), None) => Next::Converge(change),
+        (None, None) => Next::Serve,
+    };
     let mut config = read_config(if refused.is_some() { &serving } else { &config })?;
     config.server_config.api_key = api_key;
     let stated = Stated::from_paths(stated);
+    // The image that executed this one is held while a change it was executed for may still
+    // roll back to it; an image executed to serve, or one that refused this image, is not.
     let previous = match previous {
-        Some(at) if refused.is_none() => Some(take(&mut taken, at)?),
+        Some(at) if refused.is_none() => {
+            let image = take(&mut taken, at)?;
+            (next != Next::Serve).then(|| Previous::new(image, versions))
+        }
         _ => None,
     };
 
@@ -683,6 +766,10 @@ async fn restore(
             Some((replica.engine, pid))
         })
         .collect();
+    info!(
+        elapsed_ms = elapsed_ms(),
+        "this image goes on with the listeners and the engines' links"
+    );
     let daemon = Daemon::resume(
         crate::config::leader_host(&config),
         Some(processes.clone()),
@@ -690,6 +777,10 @@ async fn restore(
         service_fds,
     )
     .context("resuming the node's daemon service")?;
+    info!(
+        elapsed_ms = elapsed_ms(),
+        "this image goes on with the node's daemon service"
+    );
     let revisions = Arc::new(Revisions::open(crate::package::revision::directory(
         &deployment,
     )?)?);
@@ -772,7 +863,7 @@ async fn restore(
         first_handoff.asleep,
         first_handoff.sleep_paused,
         first_handoff.unavailable,
-        then.is_none() || refused.is_some(),
+        next == Next::Serve || refused.is_some(),
     );
     for (index, (handoff, options, served, observer, client)) in adopted.enumerate() {
         let interface = client.interface();
@@ -828,6 +919,7 @@ async fn restore(
         build = proto::BUILD,
         connections = conn_count,
         streams = streams.len(),
+        elapsed_ms = elapsed_ms(),
         "this image goes on with the deployment the exec handed over"
     );
 
@@ -846,7 +938,7 @@ async fn restore(
         listener: listener_resumed,
         admin,
         command,
-        change: then,
+        next,
         refused,
         commanded,
         previous,
@@ -975,6 +1067,10 @@ mod tests {
         let payload = vec![b'A'; 16 * 1024];
         client_sock.write_all(&payload).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        // An exec's first transition stops the listeners' intake.
+
+        let _stopped = manager.stop_accepting().await;
 
         let (connections_handoff, fds) = manager.hand_over().unwrap();
         shutdown.cancel();

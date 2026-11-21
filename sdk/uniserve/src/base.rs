@@ -6,6 +6,7 @@
 //! `uniserve_core::Handles` before forwarding to the native backend.
 
 use crate::abi::{Argument, DType, Level};
+use crate::checkpoint::Layout;
 pub use crate::abi::Part;
 use crate::interface::Proxy;
 use crate::mesh::{Axis, DeviceMesh, Split};
@@ -274,9 +275,21 @@ pub fn checkpoint_file(checkpoint: u32, name: &str) -> Result<Vec<u8>> {
     Proxy::<dyn CheckpointObject>::new(checkpoint).file(name)
 }
 
-/// The parts of the checkpoint's tensors that `parts` names, concatenated along their first axis.
-pub fn checkpoint_select(checkpoint: u32, parts: &[Part]) -> Result<u32> {
-    Proxy::<dyn CheckpointObject>::new(checkpoint).select(parts)
+/// The parts of the checkpoint's tensors that `parts` names, concatenated along their first axis
+/// and viewed with the extents `shape`, in element type `dtype` and laid out as `layout` states.
+pub fn checkpoint_select(
+    checkpoint: u32,
+    parts: &[Part],
+    (shape, dtype): (&[usize], DType),
+    layout: Layout,
+) -> Result<u32> {
+    let shape = extents(shape);
+    Proxy::<dyn CheckpointObject>::new(checkpoint).select(
+        parts,
+        &shape,
+        crate::abi::dtype_code(dtype),
+        layout,
+    )
 }
 
 /// Whether the checkpoint stores a tensor named `name`.
@@ -289,9 +302,22 @@ pub fn checkpoint_mesh(checkpoint: u32, component: &str) -> Result<DeviceMesh> {
     Proxy::<dyn CheckpointObject>::new(checkpoint).mesh(component)
 }
 
-/// The tensor `name` of the checkpoint, whole or sharded along `axis` by `split`.
-pub fn checkpoint_tensor(checkpoint: u32, name: &str, (axis, split): (u32, Split)) -> Result<u32> {
-    Proxy::<dyn CheckpointObject>::new(checkpoint).tensor(name, axis, split)
+/// The tensor `name` of the checkpoint, whole or sharded along `axis` by `split`, in element type
+/// `dtype` and laid out as `layout` states.
+pub fn checkpoint_tensor(
+    checkpoint: u32,
+    name: &str,
+    (axis, split): (u32, Split),
+    dtype: DType,
+    layout: Layout,
+) -> Result<u32> {
+    Proxy::<dyn CheckpointObject>::new(checkpoint).tensor(
+        name,
+        axis,
+        split,
+        crate::abi::dtype_code(dtype),
+        layout,
+    )
 }
 
 /// The deployment's weight load format (`load_format`, such as `"safetensors"` or `"dummy"`).
@@ -304,20 +330,67 @@ pub fn device_step_tensors(kind: &str, args: &[u64]) -> Result<Vec<u32>> {
     Proxy::<dyn DeviceObject>::new(0).step_tensors(kind, args)
 }
 
-/// The device backend kind (`"cuda"` or `"meta"`).
-pub fn device_kind() -> String {
-    Proxy::<dyn DeviceObject>::new(0).device_kind()
+/// The properties of the rank's GPU (`compute::properties`).
+pub fn properties() -> Result<crate::compute::Properties> {
+    Proxy::<dyn DeviceObject>::new(0).properties()
 }
 
-/// The handles of what a kernel of `operator` reads and writes of layer `layer` of the
-/// overwritten context whose present half is `present`.
-pub fn context_field(present: u32, layer: usize, operator: &str) -> Result<Vec<u32>> {
-    Proxy::<dyn TensorObject>::new(present).context_field(layer as u64, operator)
+/// The handles of field `name` of layer `layer` of the overwritten context whose present half
+/// is `present` (`context::Field`), and its page and span.
+pub fn context_field(present: u32, layer: usize, name: &str) -> Result<(Vec<u32>, Vec<u64>)> {
+    Proxy::<dyn TensorObject>::new(present).context_field(layer as u64, name)
 }
 
-/// The experts the slots of routed block `block` hold, in slot order.
-pub fn expert_order(block: &str) -> Result<Vec<u32>> {
-    Ok(Proxy::<dyn DeviceObject>::new(0).expert_order(block))
+/// The handles of field `name` of layer `layer` of the appended context whose present half is
+/// `present` (`context::Pages`), and its page and span.
+pub fn context_pages(present: u32, layer: usize, name: &str) -> Result<(Vec<u32>, Vec<u64>)> {
+    Proxy::<dyn TensorObject>::new(present).context_pages(layer as u64, name)
+}
+
+/// Declares routed block `block` and returns the experts its slots hold, in slot order
+/// ([`DeviceObject::routed`]).
+pub fn routed(block: &str, experts: usize, top: usize, intermediate: usize) -> Result<Vec<u32>> {
+    let count = |value: usize| {
+        u32::try_from(value).map_err(|_| Error::new(format!("{block}: {value} is no 32-bit count")))
+    };
+    Proxy::<dyn DeviceObject>::new(0).routed(
+        block,
+        count(experts)?,
+        count(top)?,
+        count(intermediate)?,
+    )
+}
+
+/// The handle of the step's `[1]` u32 live row count, 0 where every row holds a token.
+pub fn live_rows() -> Result<u32> {
+    Proxy::<dyn DeviceObject>::new(0).live_rows()
+}
+
+/// The handle of routed block `block`'s expert load counters the step lends, 0 for none.
+pub fn expert_load(block: &str) -> Result<u32> {
+    Proxy::<dyn DeviceObject>::new(0).expert_load(block)
+}
+
+/// The handles of `axis`'s multicast memory (unicast, multicast, local) and this rank's place,
+/// `None` when the axis has none.
+pub fn multicast(axis: Axis) -> Result<Option<(Vec<u32>, u64, u64)>> {
+    Proxy::<dyn DeviceObject>::new(0).multicast(axis.code())
+}
+
+/// The handles of the step's sampling record, in its field order, `None` where the step lends
+/// none (`sampling::lent`).
+pub fn sampling() -> Result<Option<Vec<u32>>> {
+    Proxy::<dyn DeviceObject>::new(0).sampling()
+}
+
+/// Declares the history of `width` token ids before each row, `fill` before a sequence's start,
+/// and returns the handle of the step's ([`DeviceObject::token_history`]).
+pub fn token_history(width: usize, fill: usize) -> Result<u32> {
+    let count = |value: usize| {
+        u32::try_from(value)
+            .map_err(|_| Error::new(format!("token history: {value} is no 32-bit count")))
+    };
+    Proxy::<dyn DeviceObject>::new(0).token_history(count(width)?, count(fill)?)
 }
 
 /// Starts [`all_to_all`] beside the forward, returning a work handle for [`wait`].
@@ -338,6 +411,17 @@ pub fn start_gather_rows(
         first as u64,
         count as u64,
     )
+}
+
+/// Dispatches `hidden`'s rows and their routes along `axis`, returning the handles of the rows
+/// received: rows, ids, weights, live count and sums ([`TensorObject::dispatch`]).
+pub fn dispatch(axis: Axis, hidden: u32, ids: u32, weights: u32) -> Result<Vec<u32>> {
+    Proxy::<dyn TensorObject>::new(hidden).dispatch(axis.code(), ids, weights)
+}
+
+/// Combines into `out` the sums the ranks of `axis` wrote into `sums`.
+pub fn combine(axis: Axis, sums: u32, out: u32) -> Result<()> {
+    Proxy::<dyn TensorObject>::new(out).combine_into(axis.code(), sums)
 }
 
 /// Orders the forward after the work `work` started along `axis`.
@@ -478,6 +562,11 @@ pub fn launch(module: u32, grid: [u64; 3], arguments: &[Argument]) -> Result<()>
     Proxy::<dyn ModuleObject>::new(module).launch(grid, arguments)
 }
 
+/// Launches `module` over `grid` with `arguments` as a collective of the ranks of `axis`.
+pub fn launch_along(axis: Axis, module: u32, grid: [u64; 3], arguments: &[Argument]) -> Result<()> {
+    Proxy::<dyn ModuleObject>::new(module).launch_along(axis.code(), grid, arguments)
+}
+
 /// Copies `from` into `to`.
 pub fn copy(to: u32, from: u32) -> Result<()> {
     Proxy::<dyn TensorObject>::new(to).copy_from(from)
@@ -530,6 +619,8 @@ pub(crate) enum RequestField {
     Pending = 4,
     Prompt = 5,
     AdmittedAt = 6,
+    Computed = 7,
+    InFlight = 8,
 }
 
 /// The field `field` of the request record of `request`.

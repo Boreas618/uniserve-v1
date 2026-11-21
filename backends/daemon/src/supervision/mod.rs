@@ -113,6 +113,46 @@ pub fn daemon_options(
 /// after the file it was loaded from is replaced or removed.
 pub(crate) const RUNNING_IMAGE: &str = "/proc/self/exe";
 
+/// The window of the previous image while this daemon may execute it again ([`Within`]).
+static PREVIOUS_WINDOW: std::sync::Mutex<Option<::service::Versions>> = std::sync::Mutex::new(None);
+
+/// The window of the engine interface this daemon speaks on every connection it greets or is
+/// greeted on: its image's (`proto::ENGINE_INTERFACE`), narrowed to the window of the image it
+/// may hand its connections back to while it holds one ([`Within`]).
+///
+/// A daemon executed for a change holds the image that executed it until the change converged,
+/// and executes it again with every connection should the change not converge. That image goes
+/// on only with connections that speak versions it speaks, so a connection greeted in the
+/// meantime agrees on a version both images speak, and the connections agreed earlier speak one
+/// already. Once the change converged the daemon speaks its image's whole window again; what a
+/// connection agreed on stays its version until it closes.
+pub(crate) fn engine_window() -> ::service::Versions {
+    let previous = *::service::lock(&PREVIOUS_WINDOW);
+    previous
+        .and_then(|previous| proto::ENGINE_INTERFACE.intersect(previous))
+        .unwrap_or(proto::ENGINE_INTERFACE)
+}
+
+/// This daemon speaking the engine interface within the window of an image it may hand its
+/// connections back to ([`engine_window`]), from [`Within::window`] until it is dropped.
+#[derive(Debug)]
+pub(crate) struct Within(());
+
+impl Within {
+    /// Narrows what this daemon speaks to the versions `previous` holds too. A handoff is taken
+    /// only when the two windows share a version, so the narrowed window holds one.
+    pub(crate) fn window(previous: ::service::Versions) -> Self {
+        *::service::lock(&PREVIOUS_WINDOW) = Some(previous);
+        Self(())
+    }
+}
+
+impl Drop for Within {
+    fn drop(&mut self) {
+        *::service::lock(&PREVIOUS_WINDOW) = None;
+    }
+}
+
 use std::net::IpAddr;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
@@ -852,9 +892,10 @@ fn join_leader(
         .local_addr()
         .context("a member reaches the leader over TCP")?
         .ip();
+    let window = engine_window();
     connection.deliver(&Hello {
-        oldest: proto::ENGINE_INTERFACE.oldest(),
-        newest: proto::ENGINE_INTERFACE.newest(),
+        oldest: window.oldest(),
+        newest: window.newest(),
         build: proto::BUILD.to_owned(),
         peer: Some(hello::Peer::Join(Join {
             node_rank: options.node_rank,
@@ -884,8 +925,7 @@ fn join_leader(
     if let Some(refusal) = welcome.refusal {
         return Err(anyhow::Error::new(refusal).context("the leader refused this node"));
     }
-    let version =
-        proto::agreed(proto::ENGINE_INTERFACE, welcome.version).map_err(anyhow::Error::msg)?;
+    let version = proto::agreed(window, welcome.version).map_err(anyhow::Error::msg)?;
     tracing::info!(leader = %address, node_rank = options.node_rank, version, "joined the leader");
     Ok(Some((connection, version)))
 }

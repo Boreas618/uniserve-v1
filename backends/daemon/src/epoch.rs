@@ -150,11 +150,17 @@ impl Epochs {
         });
     }
 
-    /// Updates the package recorded on serving epoch `epoch` after an in-place
-    /// [`proto::reload::Effect::Program`] swap so subsequent changes compare against the newly
-    /// served module digest.
-    pub fn set_package(&self, epoch: EpochId, package: Option<proto::config::Package>) {
+    /// Records on serving epoch `epoch` the packages it serves after an in-place
+    /// [`proto::reload::Effect::Program`] swap, the built-in packages `builtins` and the
+    /// deployment's `package`, so later changes compare against the modules it serves.
+    pub fn set_packages(
+        &self,
+        epoch: EpochId,
+        builtins: proto::config::Package,
+        package: Option<proto::config::Package>,
+    ) {
         self.change_record(epoch, |record| {
+            record.config.builtins = builtins;
             record.config.package = package;
         });
     }
@@ -352,7 +358,7 @@ mod tests {
     #[test]
     fn engines_of_another_build_than_the_daemons_are_an_epoch_change() {
         let next = Epoch::of(Config::default()).expect("the configuration resolves");
-        assert_eq!(next.engine.executable, proto::BUILD);
+        assert_eq!(next.engine.executable, proto::ENGINE_BUILD);
         assert_eq!(change(&next, &next), Change::None);
 
         let mut serving = next.clone();

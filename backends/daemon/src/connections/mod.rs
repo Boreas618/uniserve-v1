@@ -138,6 +138,43 @@ pub(crate) struct ConnectionManager {
     state: Mutex<ManagerState>,
     consumer: Mutex<Option<Consumer>>,
     max_buffer_bytes: AtomicUsize,
+    /// The listeners' intake as the machine states it after its last step, `(open, taking)`
+    /// (`Connections::intake_open`, `Connections::taking`): what wakes the accept loops when an
+    /// exec stops or resumes the intake, and an exec's stop once every granted take settled.
+    intake: watch::Sender<(bool, u64)>,
+}
+
+/// A take of one connection from a listener's backlog that the machine granted
+/// ([`Input::Take`]): the accept loop takes a connection only while it holds one, and settles it
+/// with the connection's registration ([`ConnectionManager::register`]) or, dropped unused,
+/// with [`Input::Untake`].
+pub(crate) struct Take {
+    manager: Arc<ConnectionManager>,
+    listener: ListenerId,
+    settled: bool,
+}
+
+impl Drop for Take {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.manager.step_intake(Input::Untake {
+                listener: self.listener,
+            });
+        }
+    }
+}
+
+/// The intake of a [`ConnectionManager`]'s listeners stopped for a daemon `exec`
+/// ([`ConnectionManager::stop_accepting`]); dropped before the exec's handover, as when the exec
+/// does not happen, it resumes the intake ([`Input::ResumeIntake`]).
+pub(crate) struct AcceptStop {
+    manager: Arc<ConnectionManager>,
+}
+
+impl Drop for AcceptStop {
+    fn drop(&mut self) {
+        self.manager.step_intake(Input::ResumeIntake);
+    }
 }
 
 struct ManagerState {
@@ -174,6 +211,7 @@ impl ConnectionManager {
             }),
             consumer: Mutex::new(None),
             max_buffer_bytes: AtomicUsize::new(max_buffer_bytes),
+            intake: watch::Sender::new((true, 0)),
         })
     }
 
@@ -232,6 +270,7 @@ impl ConnectionManager {
 
         let mut machine = Connections::restore(handoff.machine);
         let outputs = step(&mut machine, Input::DaemonExecFinish);
+        let intake = (machine.intake_open(), machine.taking());
         let default_limit = proto::config::REQUEST_BODY_BYTES
             .saturating_add(proto::config::REQUEST_HEAD_BYTES);
         let manager = Arc::new(Self {
@@ -242,6 +281,7 @@ impl ConnectionManager {
             }),
             consumer: Mutex::new(consumer.map(Consumer::Sync)),
             max_buffer_bytes: AtomicUsize::new(default_limit),
+            intake: watch::Sender::new(intake),
         });
 
         for (record, socket_fd, rx, tx, stream) in prepared {
@@ -342,32 +382,71 @@ impl ConnectionManager {
     }
 
     /// Runs the accept loop on `listener`, registering accepted sockets under `listener_id`, until
-    /// `accepting` is cancelled.
+    /// `accepting` is cancelled. The loop drives the machine's intake (C4): it takes a connection
+    /// from the listener's backlog only under a take the machine granted ([`Input::Take`]), and
+    /// while an exec stops the intake it takes none, so a client that connects meanwhile waits in
+    /// the backlog for the next image, which inherits the listener and accepts it.
     pub(crate) async fn serve_on(
         self: Arc<Self>,
         listener_id: ListenerId,
         listener: Listener,
         accepting: CancellationToken,
     ) -> io::Result<()> {
+        let mut intake = self.intake.subscribe();
         loop {
+            let Some(take) = self.take(listener_id) else {
+                tokio::select! {
+                    () = accepting.cancelled() => return Ok(()),
+                    opened = intake.wait_for(|(open, _)| *open) => if opened.is_err() {
+                        return Ok(());
+                    },
+                }
+                continue;
+            };
+            // `accept` is cancellation-safe: a stop that ends the wait leaves the connection it
+            // would have taken in the backlog, and the take, dropped, is settled as unused.
             let stream = tokio::select! {
                 () = accepting.cancelled() => return Ok(()),
+                _ = intake.wait_for(|(open, _)| !*open) => continue,
                 accepted = listener.accept() => accepted,
             };
             match stream {
                 Ok(stream) => {
-                    if let Err(error) =
-                        self.accept_stream_on(listener_id, stream, accepting.clone())
-                    {
+                    if let Err(error) = self.register(take, stream, accepting.clone()) {
                         warn!(listener = listener_id, %error, "registering accepted connection failed");
                     }
                 }
                 Err(error) => {
+                    drop(take);
                     warn!(listener = listener_id, %error, "accepting on listener failed");
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
             }
         }
+    }
+
+    /// A take of one connection from `listener`'s backlog, when the machine grants it
+    /// ([`Input::Take`]); `None` while an exec stops the intake.
+    pub(crate) fn take(self: &Arc<Self>, listener: ListenerId) -> Option<Take> {
+        let granted = self.step_intake(Input::Take { listener });
+        granted.then(|| Take {
+            manager: Arc::clone(self),
+            listener,
+            settled: false,
+        })
+    }
+
+    /// Steps the machine's intake with `input` and publishes the intake it then states; whether
+    /// the machine took the input (no fault).
+    fn step_intake(&self, input: Input) -> bool {
+        let mut state = service::lock(&self.state);
+        let outputs = step(&mut state.machine, input);
+        let intake = (state.machine.intake_open(), state.machine.taking());
+        drop(state);
+        self.intake.send_replace(intake);
+        !outputs
+            .iter()
+            .any(|output| matches!(output, Output::Fault(_)))
     }
 
     /// Registers one already-accepted TCP or Unix stream under [`CLIENT_LISTENER`] in
@@ -384,14 +463,30 @@ impl ConnectionManager {
         self.accept_stream_on(CLIENT_LISTENER, stream, shutdown)
     }
 
-    /// Registers one already-accepted TCP or Unix stream under `listener_id` in [`Connections`]
-    /// with shared-memory rx/tx buffers and spawns its reader/writer tasks.
+    /// Registers one already-connected TCP or Unix stream under `listener_id` in [`Connections`]
+    /// with shared-memory rx/tx buffers and spawns its reader/writer tasks, under a take the
+    /// machine grants it first; refused while an exec stops the intake.
     pub(crate) fn accept_stream_on(
         self: &Arc<Self>,
         listener_id: ListenerId,
         stream: Either<TcpStream, UnixStream>,
         shutdown: CancellationToken,
     ) -> io::Result<ConnId> {
+        let take = self.take(listener_id).ok_or_else(|| {
+            io::Error::other("the listeners' intake is stopped for a daemon exec")
+        })?;
+        self.register(take, stream, shutdown)
+    }
+
+    /// Registers `stream`, the connection taken under `take`, in [`Connections`] with shared-memory
+    /// rx/tx buffers and spawns its reader/writer tasks: its `Accept` settles the take.
+    pub(crate) fn register(
+        self: &Arc<Self>,
+        mut take: Take,
+        stream: Either<TcpStream, UnixStream>,
+        shutdown: CancellationToken,
+    ) -> io::Result<ConnId> {
+        let listener_id = take.listener;
         let (unix, fd) = match &stream {
             Either::Left(tcp) => (false, tcp.as_fd().try_clone_to_owned()?),
             Either::Right(uds) => (true, uds.as_fd().try_clone_to_owned()?),
@@ -409,6 +504,9 @@ impl ConnectionManager {
                     connection: id,
                 },
             );
+            take.settled = true;
+            let intake = (state.machine.intake_open(), state.machine.taking());
+            self.intake.send_replace(intake);
             (id, outputs)
         };
         for output in &outputs {
@@ -524,6 +622,22 @@ impl ConnectionManager {
         .await;
     }
 
+    /// Stops the listeners' intake for an in-place daemon `exec` (the machine's
+    /// [`Input::StopIntake`], the exec's first transition) and waits until every take the machine
+    /// granted before it settled, so the handover ([`ConnectionManager::hand_over`]) holds every
+    /// connection the kernel gave this image and the next image accepts every later one from the
+    /// inherited listeners. Dropping the returned stop before the handover resumes the intake:
+    /// an exec that does not happen gives the listeners back to this image.
+    pub(crate) async fn stop_accepting(self: &Arc<Self>) -> AcceptStop {
+        let mut intake = self.intake.subscribe();
+        self.step_intake(Input::StopIntake);
+        let stop = AcceptStop {
+            manager: Arc::clone(self),
+        };
+        let _ = intake.wait_for(|(_, taking)| *taking == 0).await;
+        stop
+    }
+
     /// Freezes connection state for an in-place daemon `exec` (`DaemonExecStart`), returning the
     /// serializable handoff snapshot and the inherited `(socket_fd, rx_memfd, tx_memfd)` triples.
     ///
@@ -532,7 +646,15 @@ impl ConnectionManager {
     /// carries zero duplicate connection payload bytes.
     pub(crate) fn hand_over(&self) -> io::Result<(ConnectionsHandoff, HandoffFds)> {
         let mut state = service::lock(&self.state);
-        let _ = step(&mut state.machine, Input::DaemonExecStart);
+        let started = step(&mut state.machine, Input::DaemonExecStart);
+        if let Some(Output::Fault(fault)) = started
+            .iter()
+            .find(|output| matches!(output, Output::Fault(_)))
+        {
+            return Err(io::Error::other(format!(
+                "the connections cannot be handed over: {fault}"
+            )));
+        }
         let mut snapshot = state.machine.snapshot();
         let next_id = state.next_id;
         let mut records = Vec::with_capacity(state.live.len());
@@ -1190,6 +1312,8 @@ mod tests {
         assert_eq!(manager.open_count(), 1);
 
         // Hand over across simulated exec.
+        // An exec's first transition stops the listeners' intake.
+        let _stopped = manager.stop_accepting().await;
         let (handoff, fds) = manager.hand_over().unwrap();
         shutdown.cancel();
         assert_eq!(handoff.connections.len(), 1);
@@ -1225,6 +1349,57 @@ mod tests {
             String::from_utf8_lossy(&resp)
         );
         next_shutdown.cancel();
+    }
+
+    /// A client that connects while an exec's handover holds the accept loops waits in the
+    /// listener's backlog, neither refused nor reset, and is served once the listener accepts
+    /// again (here this image's, as when an exec does not happen; across an exec the next
+    /// image's, which inherits the listener).
+    #[tokio::test]
+    async fn a_client_connecting_while_accepting_is_stopped_waits_and_is_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("client.sock");
+        let listener = Listener::bind_over(&sock_path, 0o600).unwrap();
+
+        let manager = ConnectionManager::new(64 * 1024);
+        manager.set_consumer(Some(Arc::new(|_id, _generation, bytes| {
+            let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+                return ByteDecision::NeedMore;
+            };
+            ByteDecision::Commit {
+                consumed: end + 4,
+                response:
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\nserved"
+                        .to_vec(),
+                close_after: true,
+            }
+        })));
+        let shutdown = CancellationToken::new();
+        let server = tokio::spawn(Arc::clone(&manager).serve(listener, shutdown.clone()));
+
+        let stopped = manager.stop_accepting().await;
+        let mut client = UnixStream::connect(&sock_path).await.unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut first = [0_u8; 1];
+        let early = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            client.read(&mut first),
+        );
+        assert!(
+            early.await.is_err(),
+            "a client was answered while accepting was stopped"
+        );
+
+        drop(stopped);
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&response).ends_with("served"),
+            "unexpected response: {}",
+            String::from_utf8_lossy(&response)
+        );
+        shutdown.cancel();
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -1343,6 +1518,10 @@ mod tests {
         }
         assert_eq!(manager.open_count(), 0);
 
+        // An exec's first transition stops the listeners' intake.
+
+        let _stopped = manager.stop_accepting().await;
+
         let (handoff, fds) = manager.hand_over().unwrap();
         shutdown.cancel();
         assert!(handoff.connections.is_empty());
@@ -1393,6 +1572,10 @@ mod tests {
         let payload = b"GET /health HTTP/1.1\r\nhost: local\r\n\r\n";
         client_sock.write_all(payload).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        // An exec's first transition stops the listeners' intake.
+
+        let _stopped = manager.stop_accepting().await;
 
         let (handoff, fds) = manager.hand_over().unwrap();
         shutdown.cancel();

@@ -124,7 +124,10 @@ impl HttpApi {
             return true;
         }
         req.header("authorization")
-            .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+            .and_then(|v| {
+                v.strip_prefix("Bearer ")
+                    .or_else(|| v.strip_prefix("bearer "))
+            })
             .is_some_and(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()))
     }
 
@@ -181,10 +184,11 @@ impl HttpApi {
                 Err(resp) => Ok(Request::reply(resp.to_http1_bytes())),
             },
             "/v1/models" => Ok(Request::reply(Models.accept_http(req).to_http1_bytes())),
-            "/v1/capabilities" => {
-                Ok(Request::reply(Capabilities.accept_http(req).to_http1_bytes()))
-            }
-            p if p == "/v1/videos" || p.starts_with("/v1/videos/") => match Videos.accept_http(req) {
+            "/v1/capabilities" => Ok(Request::reply(
+                Capabilities.accept_http(req).to_http1_bytes(),
+            )),
+            p if p == "/v1/videos" || p.starts_with("/v1/videos/") => match Videos.accept_http(req)
+            {
                 Ok(request) => Ok(request.with_extra(ROUTE_EXTRA, "videos")),
                 Err(resp) => Ok(Request::reply(resp.to_http1_bytes())),
             },
@@ -272,6 +276,7 @@ mod tests {
     fn http_api_over_connections_survives_fragmentation_exec_and_engine_loss() {
         let handler = HttpApi::with_api_key("secret");
         let mut conns = Connections::new([1]);
+        conns.take(Input::Take { listener: 1 });
         conns.take(Input::Accept {
             listener: 1,
             connection: 1,
@@ -357,9 +362,11 @@ mod tests {
             consumed: consumed2,
         });
         let resp2 = handler.respond(&req2, &[]);
-        assert!(std::str::from_utf8(&resp2)
-            .unwrap()
-            .starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+        assert!(
+            std::str::from_utf8(&resp2)
+                .unwrap()
+                .starts_with("HTTP/1.1 401 Unauthorized\r\n")
+        );
         assert!(conns.unread(1).is_empty());
         assert!(conns.invariants_hold());
     }
@@ -406,6 +413,11 @@ mod tests {
                         cached_tokens: 0,
                     },
                 },
+                Output::Done(Usage {
+                    prompt_tokens: 2,
+                    completion_tokens: 1,
+                    cached_tokens: 0,
+                }),
             ],
         );
         let chunk_str = std::str::from_utf8(&chunk).unwrap();

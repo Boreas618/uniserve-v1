@@ -6,10 +6,13 @@
 //!   rest;
 //! - an epoch (engines of another build, build configuration, checkpoint) or replaced Storage
 //!   Server: an update in its epoch form, target engines started beside the serving ones;
-//! - the root package's host-only programs (`Schedule`, `Handler`, `Controller`, `Processor`,
-//!   `KvPolicy`, host-only `Probe`s): swapped in place at the next step boundary (`Effect::Program`);
-//! - the root package's device/graph code (`Model`, `Kernel`, `Runner`, `Tier`, device `Probe`s)
-//!   or graph options: an update in its generation form, inside the serving engines;
+//! - an edit of host code alone in the modules (the root package's or the built-in packages': a
+//!   `Schedule`, `Handler`, `Controller`, `Processor`, `KvPolicy` or `Probe`, in whichever crate
+//!   it lies), which leaves every module's device slice and the device probes as they were:
+//!   swapped in place at the next step boundary (`Effect::Program`);
+//! - any other change of the modules (code a `Model`, `Kernel`, `Runner` or `Tier` reaches, a
+//!   kernel source, a probe of another device function) or of graph options: an update in its
+//!   generation form, inside the serving engines;
 //! - step options: in place, at the engines' next step or immediately in the daemon.
 
 use std::collections::BTreeMap;
@@ -30,7 +33,7 @@ use super::prepare::{
 };
 use super::replica::{ControlThrottle, EpochTarget, Replica, Replicas};
 use crate::config::{Config, Stated};
-use crate::engine::client::{EngineClient, EngineOp, EngineReply, Room};
+use crate::engine::client::{EngineClient, EngineOp, EngineReply, Program, Room};
 use crate::engine::control::{EngineControl, LaunchNumbers};
 use crate::epoch::{Change, Epoch};
 use crate::updates::UpdateError;
@@ -69,15 +72,43 @@ fn graphs_move(serving: &EngineConfig, target: &EngineConfig) -> bool {
     serving.graph_options() != target.graph_options()
 }
 
-/// Whether `target`'s non-package graph options (buckets, logprobs, draft count) differ from
-/// `serving`'s. Package changes alone may qualify for an in-place [`Effect::Program`] swap when
-/// the module touches no device or graph interfaces.
-fn non_package_graphs_move(serving: &EngineConfig, target: &EngineConfig) -> bool {
-    let mut a = serving.graph_options();
-    let mut b = target.graph_options();
-    a.package = None;
-    b.package = None;
-    a != b
+/// The option paths of a generation's modules: the deployment's package and the built-in
+/// packages.
+const MODULES: [&str; 2] = ["package", "builtins"];
+
+/// Whether moving from `serving` to `target` may be a program ([`Effect::Program`]): the
+/// generation-effect options `changes` names are the modules alone ([`MODULES`]), some module
+/// differs, the graph options other than the modules (buckets, logprobs, draft count) stay, and
+/// so does every kernel source, since another kernel source is another kernel. Whether it is one
+/// the engines tell from the modules' device slices (`Leader::try_program_swap`).
+fn modules_alone(
+    changes: &[proto::reload::Change],
+    serving: &EngineConfig,
+    target: &EngineConfig,
+) -> bool {
+    let modules = |config: &EngineConfig| (config.builtins.clone(), config.package.clone());
+    let kernels = |config: &EngineConfig| {
+        (
+            config.builtins.kernels.clone(),
+            config
+                .package
+                .as_ref()
+                .map(|package| package.kernels.clone()),
+        )
+    };
+    let graphs = |config: &EngineConfig| {
+        let mut options = config.graph_options();
+        options.package = None;
+        options.builtins = proto::config::Package::default();
+        options
+    };
+    changes
+        .iter()
+        .filter(|change| change.effect == Effect::Generation)
+        .all(|change| MODULES.contains(&change.path.as_str()))
+        && modules(serving) != modules(target)
+        && kernels(serving) == kernels(target)
+        && graphs(serving) == graphs(target)
 }
 
 /// Whether `changes` move a step value the schedulers read from their next step's snapshot.
@@ -244,13 +275,7 @@ impl Leader {
             {
                 return Ok(applied);
             }
-            let package_only = !non_package_graphs_move(&record.config, &next.engine)
-                && changes
-                    .iter()
-                    .filter(|change| change.effect == Effect::Generation)
-                    .all(|change| change.path == "package")
-                && record.config.package != next.engine.package;
-            if package_only
+            if modules_alone(&changes, &record.config, &next.engine)
                 && self
                     .try_program_swap(&target, &next, serving, revision)
                     .await?
@@ -262,15 +287,14 @@ impl Leader {
         }
     }
 
-    /// Attempts to swap a package update in place as [`Effect::Program`] when the package only
-    /// changes host programs (`Schedule`, `Handler`, `Controller`, `Processor`, `KvPolicy`, or
-    /// host-only `Probe`s).
+    /// Swaps the modules of `next` in place as [`Effect::Program`] when they differ from the
+    /// serving ones in host code alone, as the engines tell from their device slices; `Ok(false)`
+    /// when they compute otherwise on the devices, a generation's change.
     ///
-    /// Replica 0 compiles and inspects the module once; if the engines confirm no device or graph
-    /// interface is affected, the precompiled `.wasm` bytes are fanned out to sibling replicas
-    /// and parked standbys in parallel so neither sibling replicas nor peers run `cargo build`.
-    /// Returns `Ok(false)` when the module affects device code or captured graphs and must run a
-    /// full generation update instead (with the `.wasm` already cached on disk).
+    /// Replica 0's engine builds the modules and tells; on a swap the modules it built are
+    /// installed on every sibling replica and parked standby at once, so no other engine runs
+    /// `cargo`. A sibling that fails restores every replica to the serving packages, so replicas
+    /// never serve different programs.
     async fn try_program_swap(
         &self,
         target: &Config,
@@ -284,100 +308,83 @@ impl Leader {
             let client = replica.client().ok_or(UpdateError::NoEngine)?;
             clients.push((replica, client));
         }
-        let Some((_, first_client)) = clients.first() else {
+        let Some((first, first_client)) = clients.first() else {
             return Err(UpdateError::NoEngine);
         };
-        let package = next.engine.package.clone();
-        let previous = clients[0]
-            .0
+        let program = Program::of(&next.engine);
+        let previous = first
             .served()
-            .and_then(|served| served.engine_config.package);
+            .map(|served| Program::of(&served.engine_config))
+            .ok_or_else(|| UpdateError::Refused("replica 0 serves no launch".to_owned()))?;
 
         let reply = first_client
-            .operate(EngineOp::ApplyProgram {
-                package: package.clone(),
-                wasm: Vec::new(),
-            })
+            .operate(EngineOp::ApplyProgram(program.clone()))
             .await
             .map_err(|error| {
-                UpdateError::Failed(anyhow::anyhow!(
-                    "applying the package's host programs: {error}"
-                ))
+                UpdateError::Failed(anyhow::anyhow!("applying the program: {error}"))
             })?;
-        let (swapped, wasm) = match reply {
-            EngineReply::ProgramApplied { swapped, wasm } => (swapped, wasm),
+        let built = match reply {
+            EngineReply::ProgramApplied {
+                swapped: true,
+                built,
+            } => built,
+            EngineReply::ProgramApplied { swapped: false, .. } => return Ok(false),
             _ => {
                 return Err(UpdateError::Failed(anyhow::anyhow!(
-                    "unexpected reply applying the package's host programs"
+                    "unexpected reply applying the program"
                 )));
             }
         };
-        if !swapped {
-            return Ok(false);
-        }
+        let program = program.built(built);
 
-        if clients.len() > 1 {
-            let siblings = futures::future::try_join_all(clients[1..].iter().map(|(_, client)| {
-                let package = package.clone();
-                let wasm = wasm.clone();
-                async move {
-                    let reply = client
-                        .operate(EngineOp::ApplyProgram { package, wasm })
-                        .await
-                        .map_err(|error| {
-                            UpdateError::Failed(anyhow::anyhow!(
-                                "applying the package's host programs on a replica: {error}"
-                            ))
-                        })?;
-                    match reply {
-                        EngineReply::ProgramApplied { swapped: true, .. } => Ok(()),
-                        EngineReply::ProgramApplied { swapped: false, .. } => {
-                            Err(UpdateError::Failed(anyhow::anyhow!(
-                                "a replica required a kernel generation after replica 0 \
-                                     swapped host programs"
-                            )))
-                        }
-                        _ => Err(UpdateError::Failed(anyhow::anyhow!(
-                            "unexpected reply applying the package's host programs on a replica"
-                        ))),
+        let siblings = futures::future::try_join_all(clients[1..].iter().map(|(_, client)| {
+            let program = program.clone();
+            async move {
+                match client.operate(EngineOp::ApplyProgram(program)).await {
+                    Ok(EngineReply::ProgramApplied { swapped: true, .. }) => Ok(()),
+                    Ok(EngineReply::ProgramApplied { swapped: false, .. }) => {
+                        Err(UpdateError::Failed(anyhow::anyhow!(
+                            "a replica found the program's modules computing otherwise after \
+                             replica 0 swapped them"
+                        )))
                     }
+                    Ok(_) => Err(UpdateError::Failed(anyhow::anyhow!(
+                        "unexpected reply applying the program on a replica"
+                    ))),
+                    Err(error) => Err(UpdateError::Failed(anyhow::anyhow!(
+                        "applying the program on a replica: {error}"
+                    ))),
+                }
+            }
+        }))
+        .await;
+        if let Err(error) = siblings {
+            let _ = futures::future::join_all(clients.iter().map(|(_, client)| {
+                let previous = previous.clone();
+                async move {
+                    let _ = client.operate(EngineOp::ApplyProgram(previous)).await;
                 }
             }))
             .await;
-            if let Err(error) = siblings {
-                // Roll back every replica to the previous package so replicas never diverge.
-                let _ = futures::future::join_all(clients.iter().map(|(_, client)| {
-                    let previous = previous.clone();
-                    async move {
-                        let _ = client
-                            .operate(EngineOp::ApplyProgram {
-                                package: previous,
-                                wasm: Vec::new(),
-                            })
-                            .await;
-                    }
-                }))
-                .await;
-                return Err(error);
-            }
+            return Err(error);
         }
 
         for (replica, _) in &clients {
             replica.set_config(target.clone());
             if let Some(mut served) = replica.served() {
-                served.engine_config.package.clone_from(&package);
+                served.engine_config.builtins.clone_from(&program.builtins);
+                served.engine_config.package.clone_from(&program.package);
                 served.revision = revision;
                 replica.set_served(served);
             }
-            replica
-                .sync_standby_program(package.clone(), wasm.clone())
-                .await;
+            replica.sync_standby_program(program.clone()).await;
         }
-        self.epochs.set_package(serving, package);
+        self.epochs
+            .set_packages(serving, program.builtins.clone(), program.package.clone());
         info!(
             revision,
             replicas = clients.len(),
-            "the deployment swapped its host programs at the next step"
+            "the deployment swapped its program at the next step"
         );
         Ok(true)
     }
@@ -386,7 +393,7 @@ impl Leader {
     pub(crate) fn runs_other_build(&self) -> bool {
         self.epochs
             .serving()
-            .is_some_and(|(_, record)| record.config.executable != proto::BUILD)
+            .is_some_and(|(_, record)| record.config.executable != proto::ENGINE_BUILD)
     }
 
     /// The per-replica path of a change that starts no update.
@@ -1483,6 +1490,93 @@ impl Replicas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A package of source digest `digest` whose path package `kernels` holds one kernel source
+    /// of digest `kernel`.
+    fn package(digest: &str, kernel: &str) -> proto::config::Package {
+        proto::config::Package {
+            directory: "/srv/packages/builtins".to_owned(),
+            digest: digest.to_owned(),
+            kernels: [(
+                "builtin-kernels".to_owned(),
+                [("gdn.cu".to_owned(), kernel.to_owned())].into(),
+            )]
+            .into(),
+        }
+    }
+
+    /// The engine configuration of the default deployment with `builtins` and `package`.
+    fn served(
+        builtins: proto::config::Package,
+        package: Option<proto::config::Package>,
+    ) -> EngineConfig {
+        let mut config = crate::config::engine_config(&Config::default()).unwrap();
+        config.builtins = builtins;
+        config.package = package;
+        config
+    }
+
+    fn generation(paths: &[&str]) -> Vec<proto::reload::Change> {
+        paths
+            .iter()
+            .map(|path| proto::reload::Change::new((*path).to_owned(), Effect::Generation))
+            .collect()
+    }
+
+    /// A change of either module, or of both, with every kernel source and graph option kept, is
+    /// the engines' to tell as a program from the modules' slices.
+    #[test]
+    fn a_change_of_modules_alone_may_be_a_program() {
+        let serving = served(package("a", "k"), Some(package("p", "k")));
+
+        let builtins = served(package("b", "k"), Some(package("p", "k")));
+        assert!(modules_alone(
+            &generation(&["builtins"]),
+            &serving,
+            &builtins
+        ));
+
+        let root = served(package("a", "k"), Some(package("q", "k")));
+        assert!(modules_alone(&generation(&["package"]), &serving, &root));
+
+        let both = served(package("b", "k"), Some(package("q", "k")));
+        assert!(modules_alone(
+            &generation(&["package", "builtins"]),
+            &serving,
+            &both
+        ));
+    }
+
+    /// Another kernel source, another generation option, a graph option or no change of a module
+    /// takes a generation without asking the engines.
+    #[test]
+    fn a_change_beyond_host_code_takes_a_generation() {
+        let serving = served(package("a", "k"), None);
+
+        let kernel = served(package("b", "l"), None);
+        assert!(!modules_alone(
+            &generation(&["builtins"]),
+            &serving,
+            &kernel
+        ));
+
+        let option = served(package("b", "k"), None);
+        assert!(!modules_alone(
+            &generation(&["builtins", "max_logprobs"]),
+            &serving,
+            &option
+        ));
+
+        let mut graphs = served(package("b", "k"), None);
+        graphs.max_logprobs = graphs.max_logprobs.saturating_add(1);
+        assert!(!modules_alone(
+            &generation(&["builtins"]),
+            &serving,
+            &graphs
+        ));
+
+        assert!(!modules_alone(&[], &serving, &serving));
+    }
 
     #[tokio::test]
     async fn an_epoch_change_sides_a_serving_replica_without_holding_its_lock() {

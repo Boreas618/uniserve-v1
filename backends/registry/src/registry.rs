@@ -35,18 +35,19 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// Creates a registry with the embedded `uniserve-builtins` module and an optional
-    /// deployment `module`, backed by `objects` and bounded by `budget`.
+    /// Creates a registry of the built-in packages' module `builtins` (`uniserve-builtins`, built
+    /// from its source like a deployment's) and an optional `deployment` module, backed by
+    /// `objects` and bounded by `budget`.
     ///
     /// # Errors
     ///
-    /// [`Error::Load`] if loading `uniserve-builtins` or `module`, linking, or `main` fails.
+    /// [`Error::Load`] if instantiating either module, linking, or either `main` fails.
     pub fn with_builtins(
+        builtins: &Module,
         deployment: Option<&Module>,
         objects: Objects,
         budget: Budget,
     ) -> Result<Self> {
-        let builtins = crate::builtins()?;
         Self::new(Some(builtins), deployment, objects, budget)
     }
 

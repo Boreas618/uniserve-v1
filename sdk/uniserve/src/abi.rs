@@ -52,9 +52,7 @@ pub const OK: i32 = 0;
 pub const FAILED: i32 = -1;
 
 /// Severity of a log record emitted by a package through [`crate::base::log`].
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
     Error = 1,
@@ -86,8 +84,10 @@ pub enum Argument {
     Read(u32),
     /// A tensor the kernel writes (`Access::Write`).
     Write(u32),
-    Float(f32),
-    Integer(u64),
+    /// A floating value, which a launch converts to its parameter's floating type.
+    Float(f64),
+    /// An integer, which a launch passes to a parameter whose range holds it.
+    Integer(i128),
     /// A tensor the kernel makes: the kernel returns its handle, in output order.
     Output,
     Text(String),
@@ -136,9 +136,9 @@ pub enum ArgKind {
     Read = 0,
     /// A tensor the kernel writes: the value is its handle.
     Write = 1,
-    /// An `f32`: the value holds its bits.
+    /// An `f64`: the value holds its bits.
     Float = 2,
-    /// An unsigned integer.
+    /// An integer: the value holds its 128-bit two's complement.
     Integer = 3,
     /// A tensor the kernel makes: the value is the address of the `u32` in the module's memory
     /// the base writes the new tensor's handle to.
@@ -162,7 +162,7 @@ impl ArgKind {
     }
 }
 
-/// One argument of an operator call as the import `call` lists it: 16 bytes, little-endian.
+/// One argument of an operator call as the import `call` lists it: 24 bytes, little-endian.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct ArgEntry {
@@ -170,12 +170,14 @@ pub struct ArgEntry {
     pub kind: u32,
     /// Zero.
     pub reserved: u32,
-    /// The argument, as its kind states.
-    pub value: u64,
+    /// The argument, as its kind states, as the low and the high word of a 128-bit value: an
+    /// integer's two's complement, so any `u64` and any `i64` travels whole, and the low word
+    /// alone for every other kind.
+    pub value: [u64; 2],
 }
 
 /// The bytes of one [`ArgEntry`].
-pub const ARG_ENTRY: usize = 16;
+pub const ARG_ENTRY: usize = 24;
 
 /// One part of a read of a checkpoint's tensors ([`crate::base::checkpoint_select`]): the
 /// tensor's name, and along each axis the selection lists, its runs `(start, length)` in their
@@ -193,6 +195,8 @@ pub enum DType {
     I64,
     U32,
     U8,
+    I16,
+    F64,
 }
 
 impl DType {
@@ -200,9 +204,9 @@ impl DType {
     pub fn size(self) -> usize {
         match self {
             Self::Fp8 | Self::U8 => 1,
-            Self::Bf16 | Self::F16 => 2,
+            Self::Bf16 | Self::F16 | Self::I16 => 2,
             Self::F32 | Self::I32 | Self::U32 => 4,
-            Self::I64 => 8,
+            Self::I64 | Self::F64 => 8,
         }
     }
 
@@ -217,6 +221,27 @@ impl DType {
             Self::I64 => "i64",
             Self::U32 => "u32",
             Self::U8 => "u8",
+            Self::I16 => "i16",
+            Self::F64 => "f64",
+        }
+    }
+
+    /// The bit pattern, in the low bytes, of the element of this type nearest `value`: a
+    /// floating type's encoding rounded to nearest, ties to even (FP8 as E4M3FN), an integer's
+    /// two's complement at the element's width of `value` truncated toward zero and saturated.
+    /// What the `fill` primitive stores.
+    pub fn bits(self, value: f64) -> u64 {
+        match self {
+            Self::F64 => value.to_bits(),
+            Self::F32 => u64::from((value as f32).to_bits()),
+            Self::Bf16 => u64::from(half::bf16::from_f64(value).to_bits()),
+            Self::F16 => u64::from(half::f16::from_f64(value).to_bits()),
+            Self::Fp8 => u64::from(float8::F8E4M3::from_f64(value).to_bits()),
+            Self::U8 => u64::from(value as u8),
+            Self::U32 => u64::from(value as u32),
+            Self::I16 => u64::from(value as i16 as u16),
+            Self::I32 => u64::from(value as i32 as u32),
+            Self::I64 => value as i64 as u64,
         }
     }
 }
@@ -232,6 +257,8 @@ pub fn dtype_code(dtype: DType) -> u32 {
         DType::U32 => 5,
         DType::U8 => 6,
         DType::I64 => 7,
+        DType::I16 => 8,
+        DType::F64 => 9,
     }
 }
 
@@ -246,6 +273,8 @@ pub fn dtype_of(code: u32) -> Option<DType> {
         5 => DType::U32,
         6 => DType::U8,
         7 => DType::I64,
+        8 => DType::I16,
+        9 => DType::F64,
         _ => return None,
     })
 }

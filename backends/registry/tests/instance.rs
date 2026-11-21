@@ -24,7 +24,7 @@ use uniserve::abi::{dtype_code, dtype_of};
 use uniserve::context::Context;
 use uniserve::interface::Interface;
 use uniserve::mesh::{DeviceMesh, Split};
-use uniserve::model::Call;
+use uniserve::model::Forward;
 use uniserve::objects::{
     CheckpointObject, DeviceObject, ModuleObject, QueueObject, RequestStoreObject, SpanStoreObject,
     StatsObject, TensorObject,
@@ -68,9 +68,8 @@ fn build_package_wasm(manifest_path: Option<&str>, package: &str, bin_name: &str
 /// The test deployment's module, built once for wasm32 with the cargo that runs the test.
 fn module() -> Module {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-    let bytes = BYTES.get_or_init(|| {
-        build_package_wasm(None, "registry-deployment", "registry-deployment")
-    });
+    let bytes = BYTES
+        .get_or_init(|| build_package_wasm(None, "registry-deployment", "registry-deployment"));
     Module::new(bytes).expect("the module compiles")
 }
 
@@ -278,7 +277,9 @@ impl InterfaceBackend for TestTensor {
                 let (axis, start, len): (u32, u64, u64) = uniserve::abi::decode(input)?;
                 let mut t = get(handles, handle)?;
                 let axis = axis as usize;
-                t.offset = t.offset.saturating_add(start.saturating_mul(t.strides[axis]));
+                t.offset = t
+                    .offset
+                    .saturating_add(start.saturating_mul(t.strides[axis]));
                 t.shape[axis] = len;
                 let derived = handles
                     .derive(handle, ObjectEntry::Payload(Box::new(t)))
@@ -300,7 +301,10 @@ impl InterfaceBackend for TestTensor {
                     .and_then(ObjectEntry::downcast_mut::<Shaped>)
                     .ok_or_else(|| uniserve::Error::new("no dst tensor"))?;
                 dst.bytes = src_bytes;
-                self.launched.lock().expect("log").push("copy_from".to_owned());
+                self.launched
+                    .lock()
+                    .expect("log")
+                    .push("copy_from".to_owned());
                 ok_reply(&())
             }
             // all_reduce
@@ -378,17 +382,9 @@ impl InterfaceBackend for TestTensor {
     }
 }
 
-struct TestDevice {
-    kind: String,
-}
-
-impl Default for TestDevice {
-    fn default() -> Self {
-        Self {
-            kind: "meta".to_owned(),
-        }
-    }
-}
+/// A device of the test's packages, which states the properties of a data-center Blackwell GPU.
+#[derive(Default)]
+struct TestDevice;
 
 impl InterfaceBackend for TestDevice {
     fn interface(&self) -> &'static str {
@@ -454,8 +450,11 @@ impl InterfaceBackend for TestDevice {
             5 => ok_reply(&()),
             // step_tensors
             6 => ok_reply(&Vec::<u32>::new()),
-            // device_kind
-            7 => ok_reply(&self.kind),
+            // properties
+            7 => ok_reply(&uniserve::compute::Properties {
+                capability: (10, 0),
+                multiprocessors: 148,
+            }),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }
@@ -563,11 +562,8 @@ fn model_objects_with(
     objects.register_backend_service(TestDevice::default(), Access::Write);
     objects.register_backend(TestModule { launched });
     objects.register_service::<dyn RequestStoreObject>(Box::new(TestRequests), Access::Read);
-    let checkpoint = objects.adopt_payload(
-        <dyn CheckpointObject as Interface>::NAME,
-        (),
-        Access::Read,
-    );
+    let checkpoint =
+        objects.adopt_payload(<dyn CheckpointObject as Interface>::NAME, (), Access::Read);
     (objects, checkpoint)
 }
 
@@ -669,8 +665,13 @@ fn main_registers_every_implementation_at_its_key() {
 #[test]
 fn a_model_opens_declares_its_contexts_and_says_what_runs_next() {
     let (objects, checkpoint) = model_objects(Arc::default());
-    let mut registry =
-        Registry::with_builtins(Some(&module()), objects, BUDGET).expect("instantiates");
+    let mut registry = Registry::with_builtins(
+        registry::tree_builtins().expect("the built-in packages build"),
+        Some(&module()),
+        objects,
+        BUDGET,
+    )
+    .expect("instantiates");
     let model = open(&mut registry, checkpoint);
 
     let contexts: Vec<(String, Context)> = registry
@@ -681,7 +682,7 @@ fn a_model_opens_declares_its_contexts_and_says_what_runs_next() {
     assert!(contexts[0].1.appends());
     assert_eq!(contexts[0].1.bytes(), 8 * 4);
 
-    let next: Option<Call> = registry
+    let next: Option<Forward> = registry
         .call(
             "Model",
             "ToyForCausalLM",
@@ -689,15 +690,20 @@ fn a_model_opens_declares_its_contexts_and_says_what_runs_next() {
             &(model, Request::new(RequestId(7), None)),
         )
         .expect("the model responds next");
-    assert_eq!(next, Some(Call::new("forward", 3)));
+    assert_eq!(next, Some(Forward::new("forward", 3)));
 }
 
 #[test]
 fn an_operator_call_resolves_its_kernel_by_the_longest_prefix_without_host_operator_dispatch() {
     let launched = Arc::default();
     let (objects, checkpoint) = model_objects(Arc::clone(&launched));
-    let mut registry =
-        Registry::with_builtins(Some(&module()), objects, BUDGET).expect("instantiates");
+    let mut registry = Registry::with_builtins(
+        registry::tree_builtins().expect("the built-in packages build"),
+        Some(&module()),
+        objects,
+        BUDGET,
+    )
+    .expect("instantiates");
     let model = open(&mut registry, checkpoint);
 
     // `Double` is defined strictly inside `registry-deployment` (zero lines in `crates/`),
@@ -726,8 +732,13 @@ fn an_operator_call_resolves_its_kernel_by_the_longest_prefix_without_host_opera
 fn a_kernel_computes_a_call_from_its_argument_list() {
     let launched = Arc::default();
     let (objects, _) = model_objects(Arc::clone(&launched));
-    let mut registry =
-        Registry::with_builtins(Some(&module()), objects, BUDGET).expect("instantiates");
+    let mut registry = Registry::with_builtins(
+        registry::tree_builtins().expect("the built-in packages build"),
+        Some(&module()),
+        objects,
+        BUDGET,
+    )
+    .expect("instantiates");
     let f32 = dtype_code(DType::F32);
 
     for (key, expected) in [
@@ -738,10 +749,7 @@ fn a_kernel_computes_a_call_from_its_argument_list() {
                 "scaled_add:_scaled_add_kernel",
             ][..],
         ),
-        (
-            "double/fast",
-            &["copy_from", "copy_from"][..],
-        ),
+        ("double/fast", &["copy_from", "copy_from"][..]),
     ] {
         launched.lock().expect("the log").clear();
         let x = registry.objects_mut().lend_payload(
@@ -775,8 +783,13 @@ fn writing_a_weight_or_past_produces_fault_read_only() {
     for fn_name in ["write_weight", "write_past"] {
         let launched = Arc::default();
         let (objects, checkpoint) = model_objects(Arc::clone(&launched));
-        let mut registry =
-            Registry::with_builtins(Some(&module()), objects, BUDGET).expect("instantiates");
+        let mut registry = Registry::with_builtins(
+            registry::tree_builtins().expect("the built-in packages build"),
+            Some(&module()),
+            objects,
+            BUDGET,
+        )
+        .expect("instantiates");
         let model = open(&mut registry, checkpoint);
 
         let err = forward(&mut registry, &launched, model, fn_name)
@@ -792,8 +805,13 @@ fn writing_a_weight_or_past_produces_fault_read_only() {
 fn registering_after_main_produces_fault_sealed() {
     let launched = Arc::default();
     let (objects, checkpoint) = model_objects(Arc::clone(&launched));
-    let mut registry =
-        Registry::with_builtins(Some(&module()), objects, BUDGET).expect("instantiates");
+    let mut registry = Registry::with_builtins(
+        registry::tree_builtins().expect("the built-in packages build"),
+        Some(&module()),
+        objects,
+        BUDGET,
+    )
+    .expect("instantiates");
     let model = open(&mut registry, checkpoint);
 
     let err = forward(&mut registry, &launched, model, "register_late")
@@ -806,8 +824,13 @@ fn registering_after_main_produces_fault_sealed() {
 
 #[test]
 fn launch_inside_schedule_pick_faults_with_wrong_interface_or_no_handle() {
-    let mut registry =
-        Registry::with_builtins(Some(&module()), schedule_objects(), BUDGET).expect("registers");
+    let mut registry = Registry::with_builtins(
+        registry::tree_builtins().expect("the built-in packages build"),
+        Some(&module()),
+        schedule_objects(),
+        BUDGET,
+    )
+    .expect("registers");
     let queue = Queue::new(
         Vec::new(),
         vec![Request::new(RequestId(999), None)],
@@ -851,8 +874,13 @@ fn launch_inside_schedule_pick_faults_with_wrong_interface_or_no_handle() {
 fn a_trap_ends_the_instance_with_the_packages_panic() {
     let launched = Arc::default();
     let (objects, checkpoint) = model_objects(Arc::clone(&launched));
-    let mut registry =
-        Registry::with_builtins(Some(&module()), objects, BUDGET).expect("instantiates");
+    let mut registry = Registry::with_builtins(
+        registry::tree_builtins().expect("the built-in packages build"),
+        Some(&module()),
+        objects,
+        BUDGET,
+    )
+    .expect("instantiates");
     let model = open(&mut registry, checkpoint);
 
     let error = forward(&mut registry, &launched, model, "trap").expect_err("the forward traps");
@@ -870,8 +898,13 @@ fn a_trap_ends_the_instance_with_the_packages_panic() {
 fn a_call_past_its_fuel_faults_with_out_of_fuel() {
     let launched = Arc::default();
     let (objects, checkpoint) = model_objects(Arc::clone(&launched));
-    let mut registry =
-        Registry::with_builtins(Some(&module()), objects, BUDGET).expect("instantiates");
+    let mut registry = Registry::with_builtins(
+        registry::tree_builtins().expect("the built-in packages build"),
+        Some(&module()),
+        objects,
+        BUDGET,
+    )
+    .expect("instantiates");
     let model = open(&mut registry, checkpoint);
 
     let error = forward(&mut registry, &launched, model, "spin").expect_err("spins past fuel");
@@ -901,8 +934,13 @@ fn w1_infinite_loop_traps_within_epoch_deadline_and_wasi_import_is_rejected() {
         memory: 128 << 20,
         deadline_ms: 80,
     };
-    let mut registry =
-        Registry::with_builtins(Some(&module()), objects, epoch_budget).expect("instantiates");
+    let mut registry = Registry::with_builtins(
+        registry::tree_builtins().expect("the built-in packages build"),
+        Some(&module()),
+        objects,
+        epoch_budget,
+    )
+    .expect("instantiates");
     let model = open(&mut registry, checkpoint);
     let started = std::time::Instant::now();
     let error = forward(&mut registry, &launched, model, "spin").expect_err("epoch timeout");
@@ -936,8 +974,13 @@ fn deployment_covers_uniserve_builtins_and_unregister_restores_arrival() {
     };
 
     // Builtins alone serve `arrival` (reads pending = 3 from RequestStore).
-    let mut builtins_only =
-        Registry::with_builtins(None, schedule_objects(), BUDGET).expect("builtins");
+    let mut builtins_only = Registry::with_builtins(
+        registry::tree_builtins().expect("the built-in packages build"),
+        None,
+        schedule_objects(),
+        BUDGET,
+    )
+    .expect("builtins");
     let batches: Vec<Batch> = builtins_only
         .call("Schedule", "schedule", 0, &two_waiting())
         .expect("built-in arrival picks");
@@ -949,8 +992,13 @@ fn deployment_covers_uniserve_builtins_and_unregister_restores_arrival() {
     assert_eq!(work, [(1, 3), (2, 3)]);
 
     // Deployment covers `arrival` with `Fifo` (1 token each).
-    let mut combined =
-        Registry::with_builtins(Some(&module()), schedule_objects(), BUDGET).expect("combined");
+    let mut combined = Registry::with_builtins(
+        registry::tree_builtins().expect("the built-in packages build"),
+        Some(&module()),
+        schedule_objects(),
+        BUDGET,
+    )
+    .expect("combined");
     let batches: Vec<Batch> = combined
         .call("Schedule", "schedule", 0, &two_waiting())
         .expect("deployment schedule picks");
@@ -978,8 +1026,13 @@ fn deployment_covers_uniserve_builtins_and_unregister_restores_arrival() {
 fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
     let launched = Arc::default();
     let (objects, _checkpoint) = model_objects(Arc::clone(&launched));
-    let mut registry =
-        Registry::with_builtins(Some(&mock_module()), objects, BUDGET).expect("mock+builtins");
+    let mut registry = Registry::with_builtins(
+        registry::tree_builtins().expect("the built-in packages build"),
+        Some(&mock_module()),
+        objects,
+        BUDGET,
+    )
+    .expect("mock+builtins");
 
     // 1. Tier dual registration: built-in `host` vs `mock`
     let key = Key([0xAB; 32]);
@@ -1111,6 +1164,16 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
         Shaped::contiguous(vec![2], dtype_code(DType::U32)),
         Access::Read,
     );
+    let rates = registry.objects_mut().lend_payload(
+        Objects::TENSOR_INTERFACE,
+        Shaped::contiguous(vec![3], dtype_code(DType::F32)),
+        Access::Read,
+    );
+    let draws = registry.objects_mut().lend_payload(
+        Objects::TENSOR_INTERFACE,
+        Shaped::contiguous(vec![8], dtype_code(DType::F32)),
+        Access::Read,
+    );
     let agreed = registry.objects_mut().lend_payload(
         Objects::TENSOR_INTERFACE,
         Shaped::contiguous(vec![2], dtype_code(DType::U32)),
@@ -1126,6 +1189,8 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
         Argument::Read(drafts),
         Argument::Read(windows),
         Argument::Read(firsts),
+        Argument::Read(rates),
+        Argument::Read(draws),
         Argument::Write(agreed),
         Argument::Write(last),
     ];
@@ -1163,8 +1228,13 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
 fn every_call_through_the_core_closes_a_span() {
     let launched = Arc::default();
     let (objects, checkpoint) = model_objects(Arc::clone(&launched));
-    let mut registry =
-        Registry::with_builtins(Some(&module()), objects, BUDGET).expect("instantiates");
+    let mut registry = Registry::with_builtins(
+        registry::tree_builtins().expect("the built-in packages build"),
+        Some(&module()),
+        objects,
+        BUDGET,
+    )
+    .expect("instantiates");
     let spans: Arc<Mutex<Vec<Span>>> = Arc::default();
     let observed = Arc::clone(&spans);
     registry.observe(move |span| observed.lock().expect("spans").push(span.clone()));

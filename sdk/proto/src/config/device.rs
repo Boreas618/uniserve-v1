@@ -360,10 +360,11 @@ impl Default for PeakMemory {
 /// The options a kernel generation captures the engines' CUDA graphs for: the buckets
 /// (`cuda_graph_config`), the candidates every sampling graph computes for a scored row
 /// (`max_logprobs`), the drafts a verification holds at most
-/// (`speculative_config.num_draft_tokens`), and the deployment's package, whose model and
-/// probes the graphs launch. A generation whose options differ from the serving one's captures
-/// every graph again, for the shapes they give the engines' runners
-/// ([`EngineConfig::graph_options`]).
+/// (`speculative_config.num_draft_tokens`), and the deployment's and built-in packages, whose
+/// model, kernels and probes the graphs launch ([`EngineConfig::graph_options`]). A generation
+/// whose buckets, candidates or drafts differ from the serving one's captures every graph again,
+/// for the shapes they give the engines' runners ([`GraphOptions::reshapes`]); one whose packages
+/// alone differ keeps the shapes and captures again the graphs whose launches its model changes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GraphOptions {
     pub cuda_graph: CudaGraphConfig,
@@ -374,6 +375,19 @@ pub struct GraphOptions {
     /// may attach to other kernels, so every graph is captured again.
     #[serde(default)]
     pub package: Option<Package>,
+    /// The built-in packages the model computes with ([`EngineConfig::builtins`]).
+    #[serde(default)]
+    pub builtins: Package,
+}
+
+impl GraphOptions {
+    /// Whether these options shape a runner otherwise than `serving`: other buckets, candidates
+    /// or drafts. Options that differ in their packages alone keep every runner's shape.
+    pub fn reshapes(&self, serving: &Self) -> bool {
+        self.cuda_graph != serving.cuda_graph
+            || self.max_logprobs != serving.max_logprobs
+            || self.num_draft_tokens != serving.num_draft_tokens
+    }
 }
 
 /// The sizes of wire buckets: `sizes` when `stated`, every one nonzero, and the worker's own
@@ -423,9 +437,19 @@ impl From<&GraphOptions> for crate::common::GraphOptions {
                 .as_ref()
                 .map(|package| package.digest.clone())
                 .unwrap_or_default(),
+            builtins: options.builtins.directory.clone(),
+            builtins_digest: options.builtins.digest.clone(),
+            package_kernels: options
+                .package
+                .as_ref()
+                .map(Package::wire_kernels)
+                .unwrap_or_default(),
+            builtins_kernels: options.builtins.wire_kernels(),
         }
     }
 }
+
+
 
 impl TryFrom<crate::common::GraphOptions> for GraphOptions {
     type Error = String;
@@ -450,7 +474,13 @@ impl TryFrom<crate::common::GraphOptions> for GraphOptions {
             package: wire.package.map(|directory| Package {
                 directory,
                 digest: wire.package_digest,
+                kernels: Package::kernels_of(wire.package_kernels),
             }),
+            builtins: Package {
+                directory: wire.builtins,
+                digest: wire.builtins_digest,
+                kernels: Package::kernels_of(wire.builtins_kernels),
+            },
         })
     }
 }
@@ -604,12 +634,61 @@ pub const DEFAULT_COMPARE_TIMEOUT: Duration = Duration::from_secs(300);
 /// anything) and below what an operator waits before replacing a start by hand.
 pub const DEFAULT_JOIN_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// The deployment's root package as the engines build it: its directory, and the digest of what
-/// its module is built from (its lockfile and every path package it depends on), which a module
-/// built from it is kept under, so an edit of the source in the same directory builds again.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// The deployment's root package as the engines build it: its directory, the digest of what its
+/// module is built from (its lockfile and every file of every path package it depends on but the
+/// files of their `kernels` directories), which a module built from it is kept under, so an edit of
+/// the module's source in the same directory builds again, and its kernel sources.
+///
+/// A package's kernel sources are the files of its `kernels` directory: data the base reads and
+/// compiles, which the module names by path and never holds. Each is recorded by its digest, of
+/// every path package of the closure, so an edit of a kernel source changes `kernels` alone and is
+/// a generation of the same module with other kernel sources.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Package {
     pub directory: String,
     pub digest: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kernels: Kernels,
+}
+
+/// The kernel sources of the path packages a module is built from: by package name, each file of
+/// the package's `kernels` directory by its path there, to the lowercase hexadecimal SHA-256 of its
+/// bytes.
+pub type Kernels = BTreeMap<String, BTreeMap<String, String>>;
+
+impl Package {
+    /// The module this package builds, as the engines keep it: the directory and the digest of
+    /// what it is built from, without the kernel sources, which no build reads.
+    pub fn module(&self) -> (&str, &str) {
+        (&self.directory, &self.digest)
+    }
+
+    /// The wire form of this package's kernel sources: one entry per file.
+    pub fn wire_kernels(&self) -> Vec<crate::common::KernelSource> {
+        self.kernels
+            .iter()
+            .flat_map(|(name, files)| {
+                files
+                    .iter()
+                    .map(move |(file, digest)| crate::common::KernelSource {
+                        package: name.clone(),
+                        file: file.clone(),
+                        digest: digest.clone(),
+                    })
+            })
+            .collect()
+    }
+
+    /// The kernel sources of their wire form `sources`, by package and file.
+    pub fn kernels_of(sources: Vec<crate::common::KernelSource>) -> Kernels {
+        let mut kernels = Kernels::new();
+        for source in sources {
+            kernels
+                .entry(source.package)
+                .or_default()
+                .insert(source.file, source.digest);
+        }
+        kernels
+    }
 }

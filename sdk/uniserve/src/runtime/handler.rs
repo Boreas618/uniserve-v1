@@ -419,13 +419,26 @@ pub trait Handler {
 
 /// What a request produced, in the order it produced it: the outputs of each step, as the base
 /// processed them from the step's tokens (detokenized, and parsed by the model's [`Processor`]).
+///
+/// A request computes one sequence per choice of its response: one, or for a completion of
+/// several prompts or samples (`n`) one per prompt and sample, choice `prompt * n + sample`.
+/// Each choice's outputs run from its `Prompt` to its `Finished`; a request of several choices
+/// states the choice the outputs after a [`Output::Choice`] belong to, and its choices' outputs
+/// interleave as their steps come. Every request that does not fail ends with [`Output::Done`],
+/// after its last choice finished.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Output {
-    /// The request began computing: its prompt's tokens, and when the request asked for them the
-    /// log probabilities of each prompt position after the first, which nothing precedes.
+    /// The outputs after it, up to the next `Choice`, belong to the request's choice `index`;
+    /// outputs before any `Choice` belong to choice 0.
+    Choice(u32),
+    /// The request began computing: its prompt's tokens, when the request asked for them the
+    /// log probabilities of each prompt position after the first, which nothing precedes (each
+    /// position's candidates, the prompt's token first), and what a request that echoes its
+    /// prompt prepends to its text.
     Prompt {
         token_ids: Vec<u32>,
         logprobs: Option<Vec<Vec<Logprob>>>,
+        echo: Option<Echo>,
     },
     /// Visible text the message gained.
     Text(String),
@@ -442,14 +455,19 @@ pub enum Output {
     Arguments { index: u32, text: String },
     /// The tokens of one step, after the outputs their text made: their identifiers, their
     /// log probabilities when the request asked for them (each position's candidates, the
-    /// sampled token first), and whether they belong to the message's reasoning, in a reasoning
-    /// block or opening or closing one.
+    /// sampled token first), whether they belong to the message's reasoning, in a reasoning
+    /// block or opening or closing one, and `offset`, the characters (Unicode scalar values) of
+    /// the tokens the request listed log probabilities for before this step, each token's text
+    /// counted as its [`Logprob::token`] names it (the echoed prompt's tokens first): where the
+    /// text of the step's first token begins among the listed tokens' texts (a completion's
+    /// `text_offset`); zero when the request lists no log probabilities.
     Tokens {
         ids: Vec<u32>,
         logprobs: Option<Vec<Vec<Logprob>>>,
         reasoning: bool,
+        offset: u32,
     },
-    /// The request finished.
+    /// The choice finished.
     Finished {
         /// Why, in vLLM's words: `stop`, `length`, `abort`, `repetition`, `cache_capacity`.
         reason: String,
@@ -457,9 +475,13 @@ pub enum Output {
         stop: Option<Stop>,
         /// The tool calls the message made.
         tool_calls: u32,
-        /// What the request consumed and produced.
+        /// What the choice consumed and produced.
         usage: Usage,
     },
+    /// Every choice of the request finished: what the request consumed and produced over its
+    /// choices, each prompt's tokens counted once however many samples it was computed for.
+    /// Nothing follows.
+    Done(Usage),
     /// The request failed or was refused; nothing follows.
     Failed(Failure),
     /// The record of a request the base keeps (a background request): when it is created,
@@ -516,9 +538,23 @@ pub enum JobStatus {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Logprob {
     pub token_id: u32,
-    /// The token decoded alone.
+    /// The token decoded alone, or `token_id:<id>` when the request names tokens by their
+    /// identifiers (`return_tokens_as_token_ids`).
     pub token: String,
     pub logprob: f32,
+    /// The token's rank among the position's candidates, 1 for the most likely.
+    pub rank: u32,
+}
+
+/// What a request that echoes its prompt (a completion's `echo`) prepends to its output.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Echo {
+    /// The prompt's text: the text the request stated, or its token identifiers decoded.
+    pub text: String,
+    /// Each prompt token as a [`Logprob::token`] names it, when the request lists log
+    /// probabilities: the tokens the echoed positions list, the first of which no log
+    /// probability scores; empty otherwise.
+    pub tokens: Vec<String>,
 }
 
 /// The stop condition that ended a request.

@@ -7,6 +7,9 @@ publish = false
 description = "The interface crate of UniServe packages: the one mechanism of interfaces, the standard interfaces, the calls a package makes to the base, and the layer library models are written with."
 
 [dependencies]
+# The encodings of the floating element types a scalar is stored as (`DType::bits`).
+float8.workspace = true
+half.workspace = true
 # What crosses the module boundary between the base and a package: the values of the
 # standard interfaces' calls, encoded in buffers of the instance's linear memory.
 postcard.workspace = true

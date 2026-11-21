@@ -1,5 +1,5 @@
-//! The two macros of the interface crate: `#[interface]` on a trait and `#[derive(State)]` on the
-//! struct of a model's contexts.
+//! The two macros of the interface crate: `#[interface]` on a trait and `#[derive(Contexts)]` on
+//! the struct of a model's contexts.
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
@@ -240,20 +240,20 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
     .into()
 }
 
-/// Derives [`State`](../uniserve/model/trait.State.html) for a struct whose fields are the
+/// Derives [`Contexts`](../uniserve/model/trait.Contexts.html) for a struct whose fields are the
 /// contexts of one request, so the base reads each declaration by its field's name.
-#[proc_macro_derive(State)]
-pub fn state(item: TokenStream) -> TokenStream {
+#[proc_macro_derive(Contexts)]
+pub fn contexts(item: TokenStream) -> TokenStream {
     let item = parse_macro_input!(item as DeriveInput);
     let name = &item.ident;
 
     let Data::Struct(data) = &item.data else {
-        return syn::Error::new_spanned(name, "a state is a struct of contexts")
+        return syn::Error::new_spanned(name, "a request's contexts are a struct of them")
             .to_compile_error()
             .into();
     };
     let Fields::Named(fields) = &data.fields else {
-        return syn::Error::new_spanned(name, "a state names each of its contexts")
+        return syn::Error::new_spanned(name, "a request's contexts are each named")
             .to_compile_error()
             .into();
     };
@@ -262,8 +262,8 @@ pub fn state(item: TokenStream) -> TokenStream {
     let names = fields.clone().map(|field| field.to_string());
 
     quote! {
-        impl ::uniserve::model::State for #name {
-            fn contexts(&mut self) -> Vec<(&'static str, &mut ::uniserve::context::Context)> {
+        impl ::uniserve::model::Contexts for #name {
+            fn named(&mut self) -> Vec<(&'static str, &mut ::uniserve::context::Context)> {
                 vec![#((#names, &mut self.#fields)),*]
             }
         }

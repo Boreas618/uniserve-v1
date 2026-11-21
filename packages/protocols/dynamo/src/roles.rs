@@ -12,11 +12,7 @@ pub enum Role {
 
 /// Assigns `prefill` and `decode` worker counts (`-1` keeps current count) over `current`
 /// replicas with minimal role transitions.
-pub fn assign(
-    current: &BTreeMap<u32, Role>,
-    prefill: i64,
-    decode: i64,
-) -> BTreeMap<u32, Role> {
+pub fn assign(current: &BTreeMap<u32, Role>, prefill: i64, decode: i64) -> BTreeMap<u32, Role> {
     let count = |role| current.values().filter(|&&have| have == role).count();
     let wanted = |stated: i64, role| usize::try_from(stated).unwrap_or_else(|_| count(role));
     let (prefill, decode) = counts(

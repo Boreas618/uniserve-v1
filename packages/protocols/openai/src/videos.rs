@@ -290,7 +290,12 @@ mod tests {
         assert_eq!(list.action(), Some(&Action::List));
 
         let get = Videos
-            .accept_http(&http::Request::new("GET", "/v1/videos/vid_1", vec![], vec![]))
+            .accept_http(&http::Request::new(
+                "GET",
+                "/v1/videos/vid_1",
+                vec![],
+                vec![],
+            ))
             .unwrap();
         assert_eq!(get.action(), Some(&Action::Retrieve("vid_1".to_owned())));
 
@@ -365,10 +370,22 @@ mod tests {
         );
         let sync_head = String::from_utf8(sync_wire).unwrap();
         assert!(sync_head.starts_with("HTTP/1.1 200 OK\r\n"), "{sync_head}");
-        assert!(sync_head.contains("content-type: video/mp4\r\n"), "{sync_head}");
-        assert!(sync_head.contains("content-length: 123456\r\n"), "{sync_head}");
-        assert!(sync_head.contains("x-video-size: 1344x768\r\n"), "{sync_head}");
-        assert!(sync_head.contains("x-video-num-frames: 124\r\n"), "{sync_head}");
+        assert!(
+            sync_head.contains("content-type: video/mp4\r\n"),
+            "{sync_head}"
+        );
+        assert!(
+            sync_head.contains("content-length: 123456\r\n"),
+            "{sync_head}"
+        );
+        assert!(
+            sync_head.contains("x-video-size: 1344x768\r\n"),
+            "{sync_head}"
+        );
+        assert!(
+            sync_head.contains("x-video-num-frames: 124\r\n"),
+            "{sync_head}"
+        );
         assert!(sync_head.contains("x-video-fps: 24\r\n"), "{sync_head}");
         assert!(sync_head.ends_with("\r\n\r\n"), "{sync_head}");
 
@@ -381,9 +398,18 @@ mod tests {
             }],
         );
         let content_head = String::from_utf8(content_wire).unwrap();
-        assert!(content_head.starts_with("HTTP/1.1 200 OK\r\n"), "{content_head}");
-        assert!(content_head.contains("content-type: video/mp4\r\n"), "{content_head}");
-        assert!(content_head.contains("content-length: 65536\r\n"), "{content_head}");
+        assert!(
+            content_head.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{content_head}"
+        );
+        assert!(
+            content_head.contains("content-type: video/mp4\r\n"),
+            "{content_head}"
+        );
+        assert!(
+            content_head.contains("content-length: 65536\r\n"),
+            "{content_head}"
+        );
         assert!(content_head.ends_with("\r\n\r\n"), "{content_head}");
 
         let cancel_req = Request::cancel("vid_42");

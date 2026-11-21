@@ -571,9 +571,10 @@ impl EngineControl {
     fn connect(&self) -> anyhow::Result<(Connection, Vec<process::Node>)> {
         let mut control = Connection::connect(&self.processes)
             .with_context(|| format!("connecting to the daemon at {}", self.processes))?;
+        let window = crate::supervision::engine_window();
         control.deliver(&process::Hello {
-            oldest: proto::ENGINE_INTERFACE.oldest(),
-            newest: proto::ENGINE_INTERFACE.newest(),
+            oldest: window.oldest(),
+            newest: window.newest(),
             build: proto::BUILD.to_owned(),
             peer: Some(hello::Peer::Engine(process::Engine {
                 deployment: self.deployment.clone(),
@@ -867,26 +868,25 @@ impl EngineControl {
             "a remote engine needs the deployment's network control address"
         );
 
-        // The engine builds the deployment's module from its node's copy of the source.
-        if let Some(package) = &launch.engine_config.package {
-            control.deliver(&process::Upstream {
-                kind: Some(upstream::Kind::Request(process::Request {
-                    id: 2,
-                    kind: Some(request::Kind::CopySource(process::CopySource {
-                        host: host.to_owned(),
-                        digest: package.digest.clone(),
-                        files: std::collections::HashMap::new(),
-                    })),
-                })),
-            })?;
-            let reply =
-                await_reply(&mut control, 2).context("awaiting the copy of the module's source")?;
-            anyhow::ensure!(
-                reply.error.is_empty(),
-                "copying the source of the deployment's module to {host}: {}",
-                reply.error
-            );
-        }
+        // The engine builds the deployment's module from its node's copy of the source, and
+        // compiles the kernel sources its node keeps by their digests.
+        control.deliver(&process::Upstream {
+            kind: Some(upstream::Kind::Request(process::Request {
+                id: 2,
+                kind: Some(request::Kind::CopySource(crate::package::copy::request(
+                    host,
+                    launch.engine_config.package.as_ref(),
+                    &launch.engine_config.builtins,
+                ))),
+            })),
+        })?;
+        let reply =
+            await_reply(&mut control, 2).context("awaiting the copy of the module's source")?;
+        anyhow::ensure!(
+            reply.error.is_empty(),
+            "copying the source of the deployment's module to {host}: {}",
+            reply.error
+        );
 
         // The engine finds the modules the deployment's revision records by their keys: a
         // relaunch, a standby and a restarted node compile none of them.
@@ -1077,9 +1077,9 @@ impl Drop for Awaiting<'_> {
 /// welcome, written on `writer`, the link's write half: the daemon's half of the request
 /// interface's handshake, wherever the link was made (this control's request socket, or a pair a
 /// test made). The engine is served in the newest version of the engine interface both windows
-/// hold ([`proto::ENGINE_INTERFACE`]), which the welcome states; an engine whose window shares
-/// none with this daemon's, or one that states another number, is refused in the welcome with the
-/// typed refusal. Returns the version agreed on.
+/// hold (this daemon's, [`crate::supervision::engine_window`]), which the welcome states; an
+/// engine whose window shares none with this daemon's, or one that states another number, is
+/// refused in the welcome with the typed refusal. Returns the version agreed on.
 ///
 /// # Errors
 ///
@@ -1089,20 +1089,24 @@ pub(crate) fn welcome(
     hello: &wire::Hello,
     engine: u64,
 ) -> anyhow::Result<u32> {
-    let agreed = proto::agree(hello.oldest, hello.newest, proto::ENGINE_INTERFACE)
-        .map_err(wire::Refusal::of_versions)
-        .and_then(|version| {
-            if hello.engine == engine {
-                Ok(version)
-            } else {
-                Err(wire::Refusal {
-                    reason: Some(wire::refusal::Reason::Engine(wire::EngineMismatch {
-                        stated: hello.engine,
-                        expected: engine,
-                    })),
-                })
-            }
-        });
+    let agreed = proto::agree(
+        hello.oldest,
+        hello.newest,
+        crate::supervision::engine_window(),
+    )
+    .map_err(wire::Refusal::of_versions)
+    .and_then(|version| {
+        if hello.engine == engine {
+            Ok(version)
+        } else {
+            Err(wire::Refusal {
+                reason: Some(wire::refusal::Reason::Engine(wire::EngineMismatch {
+                    stated: hello.engine,
+                    expected: engine,
+                })),
+            })
+        }
+    });
     writer.deliver(&wire::Welcome {
         build: proto::BUILD.to_owned(),
         refusal: agreed.as_ref().err().cloned(),

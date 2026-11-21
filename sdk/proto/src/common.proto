@@ -42,6 +42,24 @@ message GraphOptions {
   optional string package = 8;
   // The digest of what that module is built from (`proto::config::Package`).
   string package_digest = 9;
+  // The directory of the built-in packages the engines build their built-in
+  // module from (`proto::config::EngineConfig::builtins`), and the digest of
+  // what it is built from.
+  string builtins = 10;
+  string builtins_digest = 11;
+  // The kernel sources of the packages each of the two modules is built from:
+  // every file of a package's `kernels` directory, by its digest
+  // (`proto::config::Package::kernels`).
+  repeated KernelSource package_kernels = 12;
+  repeated KernelSource builtins_kernels = 13;
+}
+
+// One file of a package's kernel sources: the package's name, the file's path in
+// its `kernels` directory, and the lowercase hexadecimal SHA-256 of its bytes.
+message KernelSource {
+  string package = 1;
+  string file = 2;
+  string digest = 3;
 }
 
 // One candidate token and its log probability.

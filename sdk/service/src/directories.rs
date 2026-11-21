@@ -34,6 +34,56 @@ pub fn cache_directory() -> io::Result<PathBuf> {
 /// deployments' modules are built from, one per digest.
 const SOURCES: &str = "sources";
 
+/// The directory inside UniServe's cache that holds this host's kernel sources, one file per
+/// digest.
+const KERNELS: &str = "kernels";
+
+/// The name of a kernel source of digest `digest` on this host: the file
+/// `$XDG_CACHE_HOME/uniserve/kernels/<digest>`, which holds the bytes of the file of a package's
+/// `kernels` directory whose lowercase hexadecimal SHA-256 is `digest`. The daemon that read a
+/// package keeps each of its kernel sources there as it digests it (and a node of a deployment of
+/// several nodes as the leader sends it), so every engine of the host compiles the bytes a
+/// revision records, whatever the package's directory holds when the engine reads them.
+///
+/// # Errors
+///
+/// Fails when the cache directory is not stated ([`cache_directory`]).
+pub fn kernel_source(digest: &str) -> io::Result<PathBuf> {
+    let named = !digest.is_empty() && digest.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !named {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a kernel source is named by the hexadecimal digest of its bytes",
+        ));
+    }
+    Ok(cache_directory()?.join(KERNELS).join(digest))
+}
+
+/// Keeps `bytes`, the kernel source of digest `digest`, on this host ([`kernel_source`]): written
+/// whole into a file of this process's own beside its place and renamed into place, so a reader
+/// never finds part of it; a kernel source of the digest already kept is left as it is. The
+/// caller states the digest of the bytes.
+///
+/// # Errors
+///
+/// Fails when the cache directory is not stated, or the file cannot be written.
+pub fn keep_kernel_source(digest: &str, bytes: &[u8]) -> io::Result<()> {
+    let kept = kernel_source(digest)?;
+    if kept.is_file() {
+        return Ok(());
+    }
+    let parent = kept
+        .parent()
+        .ok_or_else(|| io::Error::other("a kernel source lies in a directory"))?;
+    std::fs::create_dir_all(parent)?;
+    // A name of this writer's own, so writers of one digest in one process do not share a file.
+    static WRITERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let writer = WRITERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staged = parent.join(format!(".{digest}.{}.{writer}", std::process::id()));
+    std::fs::write(&staged, bytes)?;
+    std::fs::rename(&staged, &kept)
+}
+
 /// This host's copy of the source of digest `digest` that a deployment's module is built from:
 /// `$XDG_CACHE_HOME/uniserve/sources/<digest>`, under which every file
 /// lies at its absolute path on the deployment's leader, so the root package and the path

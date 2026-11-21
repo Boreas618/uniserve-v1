@@ -189,6 +189,11 @@ pub struct SchedulerStats {
     /// request's prompt and the uncomputed rest of a running request's, which a routing program
     /// reads as the replica's prefill queue.
     pub queued_tokens: u64,
+    /// The batches the scheduler's worker groups hold in flight, submitted and not yet applied
+    /// (gauge), summed over the groups: what their queue depth lets them overlap.
+    pub batches_in_flight: u64,
+    /// The most batches the scheduler's groups held in flight at once in the interval.
+    pub peak_batches_in_flight: u64,
     /// The KV cache's pages on the device (gauge): in use, and the capacity of its regions.
     pub device_pages: Pages,
     /// The KV cache's pages on the host tier (gauge); zero without a host tier.

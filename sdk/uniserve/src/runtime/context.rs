@@ -31,8 +31,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::kernel::Op;
-use crate::tensor::Tensor;
+use crate::tensor::{DType, Tensor};
 use crate::{Result, base};
 
 /// One context of a request, as a model declares it in [`Model::state`](crate::model::Model::state)
@@ -44,6 +43,15 @@ pub struct Context {
     appends: bool,
     window: Option<usize>,
     content: bool,
+    /// The layers the context keeps, each the same fields.
+    layers: usize,
+    /// What each layer keeps, in layout order: a field's name, its element type, and the extents
+    /// of one entry of it, a position's for an appended context and a request's state for an
+    /// overwritten one. The base lays the context out from them alone.
+    fields: Vec<(String, DType, Vec<usize>)>,
+    /// The positions one entry of each field stands for, in the fields' order: one for a field
+    /// kept at every position ([`Context::every`]).
+    strides: Vec<usize>,
     /// What earlier steps wrote: read-only in a forward.
     #[serde(skip, default = "Tensor::unbound")]
     past: Tensor,
@@ -53,15 +61,72 @@ pub struct Context {
 }
 
 impl Context {
-    /// A context that every step appends to: `bytes` for each position, which no later step
-    /// changes.
-    pub fn append(bytes: usize) -> Self {
-        Self::new(bytes, true)
+    /// A context that every step appends to and no later step changes: `layers` layers, each
+    /// keeping `fields` at every position, given as a field's name, its element type and the
+    /// extents of one position's entry of it (an attention layer's keys and values `[kv_heads,
+    /// head_dim]` each, a row of hidden states `[width]`). A kernel reads and writes a field by
+    /// its name ([`pages`]).
+    pub fn append(layers: usize, fields: &[(&str, DType, &[usize])]) -> Self {
+        let mut context = Self::new(0, true);
+        context.layers = layers;
+        context.fields = fields
+            .iter()
+            .map(|(name, dtype, dims)| ((*name).to_owned(), *dtype, dims.to_vec()))
+            .collect();
+        context.strides = vec![1; fields.len()];
+        context.bytes = context.position_bytes();
+        context
     }
 
-    /// A context of `bytes` that every step overwrites in place.
-    pub fn overwrite(bytes: usize) -> Self {
-        Self::new(bytes, false)
+    /// States that the appended context keeps one entry of field `name` for every `positions`
+    /// consecutive positions of a page, such as an indexer's key of each group of positions,
+    /// rather than one at each position. A field the context does not declare, or zero
+    /// positions, leaves the declaration as it is.
+    pub fn every(mut self, name: &str, positions: usize) -> Self {
+        if let Some(index) = self.fields.iter().position(|(field, ..)| field == name)
+            && positions > 0
+        {
+            self.strides[index] = positions;
+            self.bytes = self.position_bytes();
+        }
+        self
+    }
+
+    /// The bytes of one position of an appended context over every layer: each field's entry
+    /// shared among the positions it stands for.
+    fn position_bytes(&self) -> usize {
+        let layer: usize = self
+            .fields
+            .iter()
+            .zip(&self.strides)
+            .map(|((_, dtype, dims), stride)| {
+                dims.iter().product::<usize>() * dtype.size() / stride
+            })
+            .sum();
+        self.layers * layer
+    }
+
+    /// A context that every step overwrites in place: `layers` layers, each keeping `fields` of
+    /// one request, given as a field's name, its element type and the extents of one request's
+    /// state of it (a convolution's window `[history, channels]`, a delta rule's matrices
+    /// `[heads, key_dim, value_dim]`). A kernel reads and writes a field by its name
+    /// ([`field`]).
+    pub fn overwrite(layers: usize, fields: &[(&str, DType, &[usize])]) -> Self {
+        let fields: Vec<(String, DType, Vec<usize>)> = fields
+            .iter()
+            .map(|(name, dtype, dims)| ((*name).to_owned(), *dtype, dims.to_vec()))
+            .collect();
+        let layer: usize = fields
+            .iter()
+            .map(|(_, dtype, dims)| dims.iter().product::<usize>() * dtype.size())
+            .sum();
+
+        Self {
+            layers,
+            strides: vec![1; fields.len()],
+            fields,
+            ..Self::new(layers * layer, false)
+        }
     }
 
     /// Keeps the last `positions` positions only: the context window of a layer that attends
@@ -90,6 +155,9 @@ impl Context {
             appends,
             window: None,
             content: false,
+            layers: 0,
+            fields: Vec::new(),
+            strides: Vec::new(),
             past: Tensor::unbound(),
             present: Tensor::unbound(),
         }
@@ -100,6 +168,9 @@ impl Context {
         Self {
             window: self.window,
             content: self.content,
+            layers: self.layers,
+            fields: self.fields.clone(),
+            strides: self.strides.clone(),
             ..Self::new(self.bytes, self.appends)
         }
     }
@@ -129,24 +200,46 @@ impl Context {
     pub fn keyed_by_content(&self) -> bool {
         self.content
     }
+
+    /// The layers the context keeps.
+    pub fn layers(&self) -> usize {
+        self.layers
+    }
+
+    /// The fields each layer of the context keeps, in layout order: name, element type, and the
+    /// extents of one entry, a position's of an appended context and one request's state of an
+    /// overwritten one.
+    pub fn fields(&self) -> &[(String, DType, Vec<usize>)] {
+        &self.fields
+    }
+
+    /// The positions one entry of each field stands for, in the fields' order ([`Self::every`]).
+    pub fn strides(&self) -> &[usize] {
+        &self.strides
+    }
 }
 
 /// What a kernel of an operator over an overwritten context reads and writes of one layer in a
 /// step: the batch's requests, and the field of the layer the operator keeps.
 ///
 /// A request's state is a block of the field's view of the pool: block `b`'s state starts at
-/// element `b · frame_elements` of `frames`. A request's new tokens are
-/// `offsets[r] .. offsets[r + 1]` of the step, at the positions `lengths[r] − count ..
-/// lengths[r]`; one that starts at position zero begins from a zero state, any other from its
+/// element `b · frame_elements` of `frames`. A request's new tokens are the first `queries[r]`
+/// of its span `offsets[r] .. offsets[r + 1]` of the step, at the positions `lengths[r] −
+/// queries[r] .. lengths[r]`; one that starts at position zero begins from a zero state, any
+/// other from its
 /// block's, which keeps the state after its last token. When `checkpoints[r]` names a position
 /// past the start and up to the end, the state after the token before it also goes into block
 /// `checkpoint_blocks[r]`. A request whose block is `u32::MAX` is padding.
 #[derive(Debug)]
 pub struct Field {
-    /// `[requests + 1]` u32: where each request's tokens begin in the step, the total last.
+    /// `[requests + 1]` u32: where each request's span of tokens begins in the step, the total
+    /// last.
     pub offsets: Tensor,
     /// `[requests]` u32: the tokens each request has seen, this step's included.
     pub lengths: Tensor,
+    /// `[requests]` u32: the tokens each request advances by in this step, the first of its
+    /// span; zero for a request of no tokens.
+    pub queries: Tensor,
     /// `[requests]` u32: each request's block.
     pub blocks: Tensor,
     /// `[requests]` u32: the position each request keeps a checkpoint at, zero for none.
@@ -156,19 +249,40 @@ pub struct Field {
     /// `[frames, frame_elements]`: the field's view of the pool, which the kernel writes in
     /// place.
     pub frames: Tensor,
+    /// `[tokens]` u32, bound only in a step that keeps a state after each token (a speculative
+    /// verification): the block that receives the state after token `t`, so the base can keep
+    /// the state after the last accepted token whatever the acceptance. A kernel that reads the
+    /// field once per request cannot serve such a step and refuses it.
+    pub token_blocks: Tensor,
+    /// The positions one page of the context holds: every checkpoint lies at a multiple of it,
+    /// so a kernel that advances in chunks of `c` positions keeps checkpoints at chunk ends only
+    /// when `c` divides it.
+    pub page: usize,
+    /// The tokens of every request's span in a step of one stride (a decode, a verification of
+    /// drafts), as [`Pages::span`] states it; zero for a packed step, whose requests may each
+    /// advance by any number of tokens. A kernel chooses the algorithms it launches from it and
+    /// each request's own count then picks its algorithm, so a request's numbers do not depend
+    /// on what else the step holds.
+    pub span: usize,
 }
 
-/// The field the operator `O` keeps of layer `layer` of the overwritten context whose present
-/// half is `present`, lent for the step in progress: what a kernel of `O` a package registers
-/// reads and writes in place of the base's kernel.
+/// The field `name` of layer `layer` of the overwritten context whose present half is
+/// `present`, lent for the step in progress. The field is the one the model declared under
+/// `name` for the context; the base selects it by that name alone, so every kernel, built-in or
+/// another package's, reads and writes the state through this one call.
 ///
 /// # Errors
 ///
-/// A tensor that is the present half of no overwritten context of the step, an operator that
-/// keeps no field of it, or a step that keeps a state after each token (a verification), which
-/// a kernel reading the field once per request cannot serve.
-pub fn field<O: Op>(present: &Tensor, layer: usize) -> Result<Field> {
-    let handles = base::context_field(present.handle(), layer, O::NAME)?;
+/// A tensor that is the present half of no overwritten context of the step, or a context that
+/// declares no field `name`.
+pub fn field(present: &Tensor, layer: usize, name: &str) -> Result<Field> {
+    let (handles, facts) = base::context_field(present.handle(), layer, name)?;
+    let [page, span] = facts[..] else {
+        return Err(crate::Error::new(format!(
+            "a context's field states its page and span, and the base stated {} facts",
+            facts.len()
+        )));
+    };
     let [
         offsets,
         lengths,
@@ -176,9 +290,11 @@ pub fn field<O: Op>(present: &Tensor, layer: usize) -> Result<Field> {
         checkpoints,
         checkpoint_blocks,
         frames,
+        token_blocks,
+        queries,
     ] = handles.try_into().map_err(|handles: Vec<u32>| {
         crate::Error::new(format!(
-            "a context's field is six tensors, and the base lent {}",
+            "a context's field is eight tensors, and the base lent {}",
             handles.len()
         ))
     })?;
@@ -186,20 +302,186 @@ pub fn field<O: Op>(present: &Tensor, layer: usize) -> Result<Field> {
     Ok(Field {
         offsets: Tensor::from_handle(offsets),
         lengths: Tensor::from_handle(lengths),
+        queries: Tensor::from_handle(queries),
         blocks: Tensor::from_handle(blocks),
         checkpoints: Tensor::from_handle(checkpoints),
         checkpoint_blocks: Tensor::from_handle(checkpoint_blocks),
         frames: Tensor::from_handle(frames),
+        // Handle zero is the unbound tensor: the step keeps no state after each token.
+        token_blocks: if token_blocks == 0 {
+            Tensor::unbound()
+        } else {
+            Tensor::from_handle(token_blocks)
+        },
+        page: page as usize,
+        span: span as usize,
     })
 }
 
-/// Returns the lent runtime tensors backing layer `layer` of `present` for `operator`
-/// (used by built-in kernels such as `paged_attention`, `kv_write`, `index_keys`, and `ring`).
-pub fn handles(present: &Tensor, layer: usize, operator: &str) -> Result<Vec<Tensor>> {
-    base::context_field(present.handle(), layer, operator).map(|handles| {
-        handles
-            .into_iter()
-            .map(Tensor::from_handle)
-            .collect()
+/// What a kernel of an operator over an appended context reads and writes of one field of one
+/// layer in a step: the field's entries over the pool's blocks, the blocks each row of the step
+/// holds, and where the step's tokens go.
+///
+/// Row `r` of the step holds `lengths[r]` positions once the step has written its own, the last
+/// `queries[r]` of them this step's: its queries are tokens `offsets[r] .. offsets[r] +
+/// queries[r]` of the step, at positions `lengths[r] − queries[r] .. lengths[r]`, and a query
+/// sees the positions up to its own. Position `p` of row `r` is in block `tables[r, p / page]`,
+/// entry `(p mod page) / every` of it for a field of one entry every `every` positions
+/// ([`Context::every`]). Token `t` writes its entry at slot `slots[t]`, the block times the
+/// page plus the position's place in it, `u32::MAX` for a token that writes none.
+///
+/// A row's span is `offsets[r] .. offsets[r + 1]`. A packed step (a prefill) holds no tokens
+/// between its rows' queries; a step of one stride (a decode, a verification of drafts) begins
+/// row `r`'s span at `r · span`, its tokens past `queries[r]` being no row's.
+#[derive(Debug)]
+pub struct Pages {
+    /// `[blocks, page / every, ..extents]`: the layer's entries of the field over the pool's
+    /// blocks, in the element type the base stores the field in, which the kernel writes in
+    /// place.
+    pub blocks: Tensor,
+    /// `[blocks]` F32, bound when the base stores the field in E4M3: each block's scale, which
+    /// its entries were divided by.
+    pub scales: Tensor,
+    /// `[blocks]` U8, bound for a field the base publishes by block: whether a block of the
+    /// field was written. A writer raises the flag of every block it writes into.
+    pub written: Tensor,
+    /// `[rows, width]` U32: the blocks each row holds, in position order.
+    pub tables: Tensor,
+    /// `[rows]` U32: the positions each row holds once the step's are written.
+    pub lengths: Tensor,
+    /// `[rows + 1]` U32: where each row's span of tokens begins, the step's tokens last.
+    pub offsets: Tensor,
+    /// `[rows]` U32: the queries each row holds in this step, the first of its span.
+    pub queries: Tensor,
+    /// `[tokens]` U32: the slot each token writes, `u32::MAX` for none.
+    pub slots: Tensor,
+    /// `[bytes]` U8: the kernel's transient memory, which the base reserves for the step and
+    /// zeroes before its first use.
+    pub workspace: Tensor,
+    /// The positions one block holds.
+    pub page: usize,
+    /// The tokens of every row's span in a step of one stride; zero for a packed step.
+    pub span: usize,
+}
+
+/// Field `name` of layer `layer` of the appended context whose present half is `present`, lent
+/// for the step in progress. The field is the one the model declared under `name`
+/// ([`Context::append`]); the base selects it by that name alone, so every kernel, built-in or
+/// another package's, reads and writes the context through this one call.
+///
+/// # Errors
+///
+/// A tensor that is the present half of no appended context of the step, or a context that
+/// declares no field `name`.
+pub fn pages(present: &Tensor, layer: usize, name: &str) -> Result<Pages> {
+    let (handles, numbers) = base::context_pages(present.handle(), layer, name)?;
+    let [
+        blocks,
+        scales,
+        written,
+        tables,
+        lengths,
+        offsets,
+        queries,
+        slots,
+        workspace,
+    ] = handles.try_into().map_err(|handles: Vec<u32>| {
+        crate::Error::new(format!(
+            "an appended context's field is nine tensors, and the base lent {}",
+            handles.len()
+        ))
+    })?;
+    let [page, span] = numbers.try_into().map_err(|numbers: Vec<u64>| {
+        crate::Error::new(format!(
+            "an appended context's field states its page and span, and the base lent {} numbers",
+            numbers.len()
+        ))
+    })?;
+
+    // Handle zero is the unbound tensor: a field the base keeps no scales or flags of.
+    let lent = |handle: u32| match handle {
+        0 => Tensor::unbound(),
+        handle => Tensor::from_handle(handle),
+    };
+    Ok(Pages {
+        blocks: Tensor::from_handle(blocks),
+        scales: lent(scales),
+        written: lent(written),
+        tables: Tensor::from_handle(tables),
+        lengths: Tensor::from_handle(lengths),
+        offsets: Tensor::from_handle(offsets),
+        queries: Tensor::from_handle(queries),
+        slots: Tensor::from_handle(slots),
+        workspace: Tensor::from_handle(workspace),
+        page: page as usize,
+        span: span as usize,
     })
+}
+
+/// Copies rows of an overwritten context's fields between blocks, one launch for many fields:
+/// `destinations[v][into[j]] = sources[v][from[j]]` for every view `v` and every `j` whose two
+/// indices are non-negative. With no sources each destination copies within itself, skipping a
+/// row copied onto itself.
+///
+/// The base restores the state a verification left after the last token each request accepted
+/// into the request's live block this way, every field of every layer in one call. Every view
+/// is `[rows, columns]`, row-major, of one row width in bytes; the indices are `[count]` I32.
+pub struct CopyRowsBatch;
+
+/// The arguments of [`CopyRowsBatch`].
+pub struct CopyRowsBatchArgs<'a> {
+    /// The views written, in place.
+    pub destinations: Vec<&'a mut Tensor>,
+    /// The views read, one for each destination, or none to read each destination itself.
+    pub sources: Vec<&'a Tensor>,
+    /// The destination row of each copy.
+    pub into: &'a Tensor,
+    /// The source row of each copy.
+    pub from: &'a Tensor,
+}
+
+impl crate::kernel::Op for CopyRowsBatch {
+    const NAME: &'static str = "copy_rows_batch";
+    type Args<'a> = CopyRowsBatchArgs<'a>;
+
+    /// The base lists a list of tensors as its length and then each tensor
+    /// (`ops::Listed for [Operand]`): the destinations, the sources, then the two index columns.
+    fn arguments<'a>(arguments: &'a mut CopyRowsBatchArgs<'_>) -> Vec<crate::kernel::Arg<'a>> {
+        use crate::kernel::Arg;
+
+        let mut listed = vec![Arg::from(arguments.destinations.len())];
+        listed.extend(arguments.destinations.iter_mut().map(|view| Arg::Write(view)));
+        listed.push(Arg::from(arguments.sources.len()));
+        listed.extend(arguments.sources.iter().map(|view| Arg::Read(view)));
+        listed.push(Arg::Read(arguments.into));
+        listed.push(Arg::Read(arguments.from));
+        listed
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::kernel::Arg<'a>>,
+    ) -> Result<CopyRowsBatchArgs<'a>> {
+        let malformed =
+            || crate::Error::new("`copy_rows_batch` takes [n, destinations…, m, sources…, into, from]");
+        let mut listed = arguments.into_iter();
+        let destinations = listed.next().ok_or_else(malformed)?.integer::<usize>()?;
+        let destinations = (0..destinations)
+            .map(|_| listed.next().ok_or_else(malformed)?.write())
+            .collect::<Result<Vec<_>>>()?;
+        let sources = listed.next().ok_or_else(malformed)?.integer::<usize>()?;
+        let sources = (0..sources)
+            .map(|_| listed.next().ok_or_else(malformed)?.read())
+            .collect::<Result<Vec<_>>>()?;
+        let into = listed.next().ok_or_else(malformed)?.read()?;
+        let from = listed.next().ok_or_else(malformed)?.read()?;
+        if listed.next().is_some() {
+            return Err(malformed());
+        }
+        Ok(CopyRowsBatchArgs {
+            destinations,
+            sources,
+            into,
+            from,
+        })
+    }
 }

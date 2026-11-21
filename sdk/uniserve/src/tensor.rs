@@ -158,6 +158,12 @@ impl Tensor {
         Self::with_metadata(0, None, None)
     }
 
+    /// Whether the tensor names storage: false for an [`unbound`](Self::unbound) one, such as a
+    /// field the base lends none of.
+    pub fn is_bound(&self) -> bool {
+        self.id != 0
+    }
+
     /// The extents of the tensor's axes.
     pub fn shape(&self) -> Vec<usize> {
         if self.id == 0 {

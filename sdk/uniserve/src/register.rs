@@ -14,7 +14,7 @@ use crate::interface::{self, Interface, output, unknown};
 use crate::kernel::{Kernel, Op};
 use crate::kv::KvPolicy;
 use crate::mesh::DeviceMesh;
-use crate::model::{Batch, Call, Model, Outputs, State};
+use crate::model::{Batch, Contexts, Forward, Model, Outputs};
 use crate::probe::Probe;
 use crate::request::Request;
 use crate::runner::Runner;
@@ -28,11 +28,11 @@ pub trait Architecture {
     /// Opens the model on this rank.
     fn open(&self, checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Box<dyn Any>>;
 
-    /// `Model::state` of the opened model: every context of a request with its name.
-    fn state(&self, model: &dyn Any) -> Result<Vec<(&'static str, Context)>>;
+    /// `Model::contexts` of the opened model: every context of a request with its name.
+    fn contexts(&self, model: &dyn Any) -> Result<Vec<(&'static str, Context)>>;
 
     /// `Model::next` of the opened model.
-    fn next(&self, model: &dyn Any, request: &Request) -> Option<Call>;
+    fn next(&self, model: &dyn Any, request: &Request) -> Option<Forward>;
 
     /// `Model::forward` of the opened model, on a batch whose contexts the base lent:
     /// `contexts` holds each context's two halves by its name.
@@ -69,10 +69,10 @@ impl Interface for dyn Architecture {
                 output(&(Box::into_raw(Box::new(model)) as usize as u64))
             }
 
-            // state(model) -> the declaration of each context.
+            // contexts(model) -> the declaration of each context.
             1 => {
                 let model: u64 = abi::decode(input)?;
-                let contexts = architecture.state(opened(model))?;
+                let contexts = architecture.contexts(opened(model))?;
 
                 output(&contexts)
             }
@@ -117,8 +117,15 @@ impl Interface for dyn Architecture {
                         logits: &logits,
                         sampling: &sampling,
                         requests: &requests,
-                        state: &mut (),
+                        contexts: &mut (),
                         function: &function,
+                        // Non-token forwards (vision encoding, video stages) lend an unbound `ids`
+                        // handle (0); querying its shape would fault across the boundary.
+                        tokens: if ids.is_bound() {
+                            u32::try_from(ids.len()).unwrap_or(u32::MAX)
+                        } else {
+                            0
+                        },
                         id,
                     },
                     contexts,
@@ -168,17 +175,17 @@ impl<M: Model> Architecture for Typed<M> {
         Ok(Box::new(M::open(checkpoint, mesh)?))
     }
 
-    fn state(&self, model: &dyn Any) -> Result<Vec<(&'static str, Context)>> {
-        let mut state = Self::model(model)?.state();
+    fn contexts(&self, model: &dyn Any) -> Result<Vec<(&'static str, Context)>> {
+        let mut contexts = Self::model(model)?.contexts();
 
-        Ok(state
-            .contexts()
+        Ok(contexts
+            .named()
             .into_iter()
             .map(|(name, context)| (name, context.declaration()))
             .collect())
     }
 
-    fn next(&self, model: &dyn Any, request: &Request) -> Option<Call> {
+    fn next(&self, model: &dyn Any, request: &Request) -> Option<Forward> {
         Self::model(model).ok()?.next(request)
     }
 
@@ -192,8 +199,8 @@ impl<M: Model> Architecture for Typed<M> {
 
         // The declaration names the contexts; each is bound to the halves the base lent under
         // its name.
-        let mut state = model.state();
-        for (name, context) in state.contexts() {
+        let mut declared = model.contexts();
+        for (name, context) in declared.named() {
             let lent = contexts
                 .iter()
                 .position(|(lent, ..)| lent == name)
@@ -210,8 +217,9 @@ impl<M: Model> Architecture for Typed<M> {
             logits: batch.logits,
             sampling: batch.sampling,
             requests: batch.requests,
-            state: &mut state,
+            contexts: &mut declared,
             function: batch.function,
+            tokens: batch.tokens,
             id: batch.id,
         })
     }
@@ -245,7 +253,9 @@ pub fn kernel<O: Op>(path: &str, kernel: impl Kernel<O>) {
 
 /// Registers the deployment's schedule.
 pub fn schedule(schedule: impl Schedule + 'static) {
-    interface::register::<dyn Schedule>("schedule", Box::new(schedule));
+    host(schedule, |schedule| {
+        interface::register::<dyn Schedule>("schedule", Box::new(schedule));
+    });
 }
 
 /// Registers the deployment's runner.
@@ -256,25 +266,111 @@ pub fn runner(runner: impl Runner + 'static) {
 /// Registers a probe under `name`. Probes do not replace one another: every registered probe
 /// is attached.
 pub fn probe(name: &str, probe: impl Probe + 'static) {
-    interface::register::<dyn Probe>(name, Box::new(probe));
+    host(probe, |probe| {
+        interface::register::<dyn Probe>(name, Box::new(probe));
+    });
 }
 
 /// Registers a controller under `name`. Every registered controller is called at its period.
 pub fn controller(name: &str, controller: impl Controller + 'static) {
-    interface::register::<dyn Controller>(name, Box::new(controller));
+    host(controller, |controller| {
+        interface::register::<dyn Controller>(name, Box::new(controller));
+    });
 }
 
 /// Registers the handler of the API path `path`.
 pub fn handler(path: &str, handler: impl Handler + 'static) {
-    interface::register::<dyn Handler>(path, Box::new(handler));
+    host(handler, |handler| {
+        interface::register::<dyn Handler>(path, Box::new(handler));
+    });
 }
 
 /// Registers the processor of the models whose `config.json` states `architecture`.
 pub fn processor(architecture: &str, processor: impl Processor + 'static) {
-    interface::register::<dyn Processor>(architecture, Box::new(processor));
+    host(processor, |processor| {
+        interface::register::<dyn Processor>(architecture, Box::new(processor));
+    });
 }
 
 /// Registers the deployment's KV movement policy.
 pub fn kv(policy: impl KvPolicy + 'static) {
-    interface::register::<dyn KvPolicy>("kv", Box::new(policy));
+    host(policy, |policy| {
+        interface::register::<dyn KvPolicy>("kv", Box::new(policy));
+    });
+}
+
+/// Registers `implementation`, a host-side implementation (a [`Schedule`], [`Handler`],
+/// [`Processor`], [`Controller`], [`KvPolicy`] or [`Probe`]: code the base calls on the host, never
+/// while a device computes), through `register`.
+///
+/// A module's device slice is the module built with `--cfg uniserve_slice="device"`: the program
+/// slice of the module whose criterion is its device-side registrations (`Model`, `Kernel`,
+/// `Runner`, `Tier`, and every interface a package declares itself). There the implementation is
+/// constructed as in the module, and so are its effects, but kept without being registered or
+/// dropped, as the module keeps a registration for its instance's lifetime: no code of it is
+/// reachable, and the linker leaves it out. Two modules whose device slices are equal compute
+/// alike on the devices, which is how the base tells an edit of host code alone
+/// (`proto::reload::Effect::Program`) from one a generation takes.
+fn host<T>(implementation: T, register: impl FnOnce(T)) {
+    if cfg!(uniserve_slice = "device") {
+        let _kept = std::mem::ManuallyDrop::new(implementation);
+    } else {
+        register(implementation);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    struct DummyModel;
+
+    impl Model for DummyModel {
+        type Contexts = ();
+
+        fn open(_checkpoint: &Checkpoint, _mesh: &DeviceMesh) -> Result<Self> {
+            Ok(Self)
+        }
+
+        fn contexts(&self) -> Self::Contexts {}
+
+        fn next(&self, _request: &Request) -> Option<Forward> {
+            None
+        }
+
+        fn forward(&self, batch: &mut Batch<Self::Contexts>) -> Result<Outputs> {
+            assert_eq!(batch.function(), "encode");
+            assert_eq!(batch.tokens(), 0);
+            assert!(!batch.ids.is_bound());
+            Ok(Outputs::default())
+        }
+    }
+
+    #[test]
+    fn forward_with_unbound_ids_does_not_query_handle_zero() {
+        let mut arch = Typed::<DummyModel>(PhantomData);
+        let open_input = abi::encode(&(0u32, DeviceMesh::WHOLE)).unwrap();
+        let open_reply =
+            <dyn Architecture as Interface>::dispatch(&mut arch, 0, &open_input).unwrap();
+        let model: u64 = abi::decode(&open_reply[1..]).unwrap();
+
+        // Dispatch `forward` with `[0u32; 5]` (as `encode` and non-token stages pass) with no
+        // test object dispatcher installed: any call to handle 0 would fail immediately.
+        let forward_input = abi::encode(&(
+            model,
+            "encode".to_owned(),
+            0u32,
+            [0u32; 5],
+            Vec::<(String, u32, u32)>::new(),
+            Vec::<Request>::new(),
+        ))
+        .unwrap();
+        let forward_reply =
+            <dyn Architecture as Interface>::dispatch(&mut arch, 3, &forward_input)
+                .expect("non-token forward with unbound ids must succeed without querying handle 0");
+        let _outputs: Outputs = abi::decode(&forward_reply[1..]).unwrap();
+
+        // Reclaim the leaked model handle created by `open`.
+        let _ = unsafe { Box::from_raw(model as usize as *mut Box<dyn Any>) };
+    }
 }

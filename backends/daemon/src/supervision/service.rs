@@ -253,12 +253,7 @@ impl Local {
             // A request for the leader's own node carries no files: its copy is the one it keeps
             // as it reads the package. Another node writes the copy the leader sends.
             Some(request::Kind::CopySource(copy)) => {
-                let files = copy.files.clone().into_iter().collect();
-                let copied = if copy.files.is_empty() {
-                    Ok(())
-                } else {
-                    crate::package::copy::write(&copy.digest, &files)
-                };
+                let copied = crate::package::copy::keep_copy(copy);
                 match copied {
                     Ok(()) => reply.kind = Some(reply::Kind::SourceCopied(SourceCopied {})),
                     Err(error) => reply.error = format!("{error:#}"),
@@ -1211,9 +1206,8 @@ impl LeaderService {
             // carries to it.
             Some(request::Kind::CopySource(copy)) if copy.host != self.host => {
                 let mut copy = copy.clone();
-                match crate::package::copy::read(&copy.digest) {
-                    Ok(files) => copy.files = files.into_iter().collect(),
-                    Err(error) => return Some(failed(request, format!("{error:#}"))),
+                if let Err(error) = crate::package::copy::fill(&mut copy) {
+                    return Some(failed(request, format!("{error:#}")));
                 }
                 stated = Request {
                     id: request.id,
@@ -1690,13 +1684,13 @@ pub(crate) fn resume(
 }
 
 /// The version of the engine interface this daemon serves the hello `hello` in, the newest both
-/// windows hold ([`proto::ENGINE_INTERFACE`]), or why it is refused: the windows share no
-/// version, or the peer is of the wrong kind for the socket it reached.
+/// windows hold (this daemon's, [`super::engine_window`]), or why it is refused: the windows
+/// share no version, or the peer is of the wrong kind for the socket it reached.
 pub(crate) fn agreement(
     hello: &Hello,
     accepts: impl Fn(&hello::Peer) -> bool,
 ) -> Result<u32, Refusal> {
-    let version = proto::agree(hello.oldest, hello.newest, proto::ENGINE_INTERFACE)
+    let version = proto::agree(hello.oldest, hello.newest, super::engine_window())
         .map_err(Refusal::of_versions)?;
     match &hello.peer {
         Some(peer) if accepts(peer) => Ok(version),

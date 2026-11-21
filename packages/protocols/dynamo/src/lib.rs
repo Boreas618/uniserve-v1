@@ -86,16 +86,25 @@ impl Handler for DynamoHandler {
             }
         };
 
-        // Translate Dynamo token request into a standard UniServe chat request (`prompt_token_ids`
-        // matches `ChatEngine`), preserving the control block so `respond` can frame the Dynamo
-        // response stream.
-        let chat_body = json!({
-            "prompt_token_ids": req_doc.token_ids,
-            "max_tokens": req_doc.stop_conditions.max_tokens,
-            "temperature": req_doc.sampling_options.temperature,
-            "top_p": req_doc.sampling_options.top_p,
-            "top_k": req_doc.sampling_options.top_k,
-            "seed": req_doc.sampling_options.seed,
+        // A Dynamo token request is a completion of its token identifiers, with its stop
+        // conditions and sampling options as a completion names them; the control block stays
+        // with it so `respond` can frame the Dynamo response stream.
+        let stops = &req_doc.stop_conditions;
+        let sampling = &req_doc.sampling_options;
+        let completion = json!({
+            "prompt": req_doc.token_ids,
+            "max_tokens": stops.max_tokens,
+            "min_tokens": stops.min_tokens,
+            "stop_token_ids": stops.stop_token_ids,
+            "ignore_eos": stops.ignore_eos.unwrap_or(false),
+            "temperature": sampling.temperature,
+            "top_p": sampling.top_p,
+            "top_k": sampling.top_k,
+            "min_p": sampling.min_p,
+            "seed": sampling.seed,
+            "presence_penalty": sampling.presence_penalty,
+            "frequency_penalty": sampling.frequency_penalty,
+            "repetition_penalty": sampling.repetition_penalty,
             "stream": true,
         });
         let meta = json!({
@@ -107,7 +116,7 @@ impl Handler for DynamoHandler {
                 "info": control.connection_info.info,
             }
         });
-        let req = Request::chat(chat_body.to_string().into_bytes())
+        let req = Request::completion(completion.to_string().into_bytes())
             .streamed()
             .with_extra(CONTROL_EXTRA, meta.to_string());
         Ok(Some((consumed, req)))
@@ -144,8 +153,9 @@ impl Handler for DynamoHandler {
                     if let Ok(encoded) = serde_json::to_vec(&frame) {
                         wire_bytes.extend_from_slice(&plane::encode_two_part(&[], &encoded));
                     }
-                    finished = true;
                 }
+                // The request ended: every choice finished.
+                Output::Done(_) => finished = true,
                 Output::Failed(failure) => {
                     let frame = wire::error(&failure.message);
                     if let Ok(encoded) = serde_json::to_vec(&frame) {
@@ -349,17 +359,22 @@ mod tests {
         let wire = plane::encode_request_frame("1/dynamo/backend/generate", b"{}", &two_part);
 
         // Partial frame returns Ok(None).
-        assert!(DynamoHandler.accept(&wire[..wire.len() - 3]).unwrap().is_none());
+        assert!(
+            DynamoHandler
+                .accept(&wire[..wire.len() - 3])
+                .unwrap()
+                .is_none()
+        );
 
-        // Complete frame returns consumed length and Request carrying `prompt_token_ids`.
+        // Complete frame returns consumed length and a completion of its token identifiers.
         let (consumed, req) = DynamoHandler.accept(&wire).unwrap().unwrap();
         assert_eq!(consumed, wire.len());
         assert!(req.is_streamed());
-        let Some(Action::Chat(chat_body)) = req.action() else {
-            panic!("expected Action::Chat");
+        let Some(Action::Completion(body)) = req.action() else {
+            panic!("expected Action::Completion");
         };
-        let lowered: Value = serde_json::from_slice(chat_body).unwrap();
-        assert_eq!(lowered["prompt_token_ids"], json!([1, 2, 3]));
+        let lowered: Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(lowered["prompt"], json!([1, 2, 3]));
         assert_eq!(lowered["max_tokens"], json!(8));
 
         // Initial respond emits 4-byte zero ACK.
@@ -373,6 +388,7 @@ mod tests {
                     ids: vec![42],
                     logprobs: None,
                     reasoning: false,
+                    offset: 0,
                 },
                 Output::Finished {
                     reason: "stop".to_owned(),
@@ -384,6 +400,11 @@ mod tests {
                         cached_tokens: 0,
                     },
                 },
+                Output::Done(uniserve::handler::Usage {
+                    prompt_tokens: 3,
+                    completion_tokens: 1,
+                    cached_tokens: 0,
+                }),
             ],
         );
         assert!(out.windows(b"sentinel".len()).any(|w| w == b"sentinel"));

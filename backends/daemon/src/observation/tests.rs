@@ -77,7 +77,11 @@ fn snapshots_and_retention_expose_exact_stats_and_events() {
         .sum();
     assert_eq!(total, 5.0);
     assert_eq!(store.fine_width(), 1_000_000_000);
-    assert!(!store.points(86_400 * 1_000_000_000, 86_404 * 1_000_000_000).is_empty());
+    assert!(
+        !store
+            .points(86_400 * 1_000_000_000, 86_404 * 1_000_000_000)
+            .is_empty()
+    );
 
     // Aging past coarse retention folds into a single retired summary; forgetting drops it.
     at(&clock, 60.0);
@@ -98,7 +102,9 @@ fn snapshots_and_retention_expose_exact_stats_and_events() {
         serde_json::from_slice(&store.events_snapshot_json(&["log".to_owned()], 0, 16)).unwrap();
     let retained_rows = retained.as_array().unwrap();
     assert!(
-        retained_rows.iter().all(|row| row["time"].as_i64().is_some()),
+        retained_rows
+            .iter()
+            .all(|row| row["time"].as_i64().is_some()),
         "event time must serialize as i64 nanoseconds since Unix epoch: {retained}"
     );
     let ids: Vec<i64> = retained_rows

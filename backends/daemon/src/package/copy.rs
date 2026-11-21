@@ -23,6 +23,7 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, ensure};
+use sha2::Digest as _;
 
 use super::Package;
 
@@ -44,7 +45,7 @@ pub(super) fn keep_source(
     let Some(module) = &package.config.package else {
         return Ok(());
     };
-    if package.config.hosts.len() < 2 || held(&module.digest, &package.source.directory)? {
+    if held(&module.digest, &package.source.directory)? {
         return Ok(());
     }
     let files = files
@@ -65,15 +66,16 @@ pub fn keep(package: &Package) -> anyhow::Result<()> {
     let Some(module) = &package.config.package else {
         return Ok(());
     };
-    if package.config.hosts.len() < 2 || held(&module.digest, &package.source.directory)? {
+    if held(&module.digest, &package.source.directory)? {
         return Ok(());
     }
-    let (digest, files) = super::source(&package.source.directory).with_context(|| {
-        format!(
-            "reading the package in {}",
-            package.source.directory.display()
-        )
-    })?;
+    let super::Read { digest, files, .. } =
+        super::source(&package.source.directory).with_context(|| {
+            format!(
+                "reading the package in {}",
+                package.source.directory.display()
+            )
+        })?;
     ensure!(
         digest == module.digest,
         "the package in {} changed since it was read: its source is of digest {digest}, and the \
@@ -82,6 +84,79 @@ pub fn keep(package: &Package) -> anyhow::Result<()> {
         module.digest
     );
     keep_source(package, files)
+}
+
+/// The request that has node `host` hold the copy of the source `package`'s module is built
+/// from (none for a deployment of no module) and every kernel source of `package` and
+/// `builtins`, the packages an epoch's engines build their modules from: the copy by `package`'s
+/// digest, each kernel source by its own, both with no bytes, which the leader fills from its
+/// own ([`fill`]).
+pub(crate) fn request(
+    host: &str,
+    package: Option<&proto::config::Package>,
+    builtins: &proto::config::Package,
+) -> proto::process::CopySource {
+    let kernels = package
+        .into_iter()
+        .chain([builtins])
+        .flat_map(|package| package.kernels.values())
+        .flat_map(|files| files.values())
+        .map(|digest| (digest.clone(), Vec::new()))
+        .collect();
+    proto::process::CopySource {
+        host: host.to_owned(),
+        digest: package
+            .map(|package| package.digest.clone())
+            .unwrap_or_default(),
+        files: std::collections::HashMap::new(),
+        kernels,
+    }
+}
+
+/// `copy`, a request the leader carries to another node, with the bytes the leader keeps: the
+/// files of its copy of the source, and each kernel source the request names.
+///
+/// # Errors
+///
+/// The leader holds no copy of the source, or no kernel source of a digest the request names.
+pub(crate) fn fill(copy: &mut proto::process::CopySource) -> anyhow::Result<()> {
+    if !copy.digest.is_empty() {
+        copy.files = read(&copy.digest)?.into_iter().collect();
+    }
+    for (digest, bytes) in &mut copy.kernels {
+        let kept = service::kernel_source(digest).context("naming a kernel source")?;
+        *bytes = std::fs::read(&kept).with_context(|| format!("reading {}", kept.display()))?;
+    }
+    Ok(())
+}
+
+/// Keeps what `copy`, a request the leader filled ([`fill`]), carries to this node: the copy of
+/// the source, and every kernel source by its digest.
+///
+/// # Errors
+///
+/// A copy or a kernel source that cannot be written, or bytes of another digest than they are
+/// named by.
+pub(crate) fn keep_copy(copy: &proto::process::CopySource) -> anyhow::Result<()> {
+    if !copy.files.is_empty() {
+        let files = copy.files.clone().into_iter().collect();
+        write(&copy.digest, &files)?;
+    }
+    for (digest, bytes) in &copy.kernels {
+        // The leader's own node, which the request reaches with no bytes, holds every kernel
+        // source it read.
+        let kept = service::kernel_source(digest).context("naming a kernel source")?;
+        if kept.is_file() {
+            continue;
+        }
+        let read = super::hex(&sha2::Sha256::digest(bytes));
+        ensure!(
+            read == *digest,
+            "a kernel source named {digest} holds bytes of digest {read}"
+        );
+        super::keep_kernel(digest, bytes)?;
+    }
+    Ok(())
 }
 
 /// Whether this node holds the copy of the source of digest `digest` placed at `directory`.
@@ -111,6 +186,14 @@ pub(crate) fn write(digest: &str, files: &BTreeMap<String, Vec<u8>>) -> anyhow::
     write_at(&copy, files)
 }
 
+/// A name of this write among every write of the host's processes: the process's identifier and
+/// the write's number in the process, so two threads writing one copy at once stage apart.
+fn writer() -> String {
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let write = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}.{write}", std::process::id())
+}
+
 /// Writes the copy `copy` of `files`, creating it atomically if absent and adding any missing
 /// files without overwriting existing ones if `copy` already exists.
 fn write_at(copy: &Path, files: &BTreeMap<String, Vec<u8>>) -> anyhow::Result<()> {
@@ -125,11 +208,7 @@ fn write_at(copy: &Path, files: &BTreeMap<String, Vec<u8>>) -> anyhow::Result<()
             .with_context(|| format!("creating {}", parent.display()))?;
         // The files go to a directory of this process's own, which becomes the copy once complete.
         let name = copy.file_name().context("the copy has no name")?;
-        let writing = parent.join(format!(
-            ".{}.{}",
-            name.to_string_lossy(),
-            std::process::id()
-        ));
+        let writing = parent.join(format!(".{}.{}", name.to_string_lossy(), writer()));
         let _ = std::fs::remove_dir_all(&writing);
         let written = entries.iter().try_for_each(|(rel, contents)| {
             let file = writing.join(rel);
@@ -155,7 +234,7 @@ fn write_at(copy: &Path, files: &BTreeMap<String, Vec<u8>>) -> anyhow::Result<()
     }
 
     // Add missing files atomically without overwriting existing content under this digest.
-    let pid = std::process::id();
+    let writer = writer();
     for (index, (rel, contents)) in entries.iter().enumerate() {
         let file = copy.join(rel);
         if file.is_file() {
@@ -164,7 +243,7 @@ fn write_at(copy: &Path, files: &BTreeMap<String, Vec<u8>>) -> anyhow::Result<()
         let parent = file.parent().context("the copied file has no directory")?;
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
-        let staged = parent.join(format!("{STAGING_PREFIX}{pid}-{index}"));
+        let staged = parent.join(format!("{STAGING_PREFIX}{writer}-{index}"));
         std::fs::write(&staged, contents)
             .with_context(|| format!("writing {}", staged.display()))?;
         let linked = std::fs::hard_link(&staged, &file);

@@ -17,6 +17,10 @@ pub type GroupId = usize;
 pub enum Action {
     /// A chat completion request in OpenAI's schema.
     Chat(Vec<u8>),
+    /// A text completion request in OpenAI's schema (`/v1/completions`): a prompt of text or of
+    /// token identifiers, which the base computes as it computes a chat request's rendered
+    /// prompt.
+    Completion(Vec<u8>),
     /// A video request, of its media type.
     Video { content_type: String, body: Vec<u8> },
     /// The record of a background request.
@@ -32,47 +36,41 @@ pub enum Action {
     Reply(Vec<u8>),
 }
 
-/// What a request computes next: a function of the model and the tokens that wait for it. How
-/// many of them a step computes is the schedule's decision.
+/// What a request runs next (`Model::next`): a function of the model and the most positions it
+/// may commit. How many of them a step computes is the schedule's decision; the base reserves
+/// cache for the bound before it issues the step and gives back what the step did not commit
+/// when its results arrive.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Call {
+pub struct Forward {
     function: Cow<'static, str>,
-    tokens: u32,
+    positions: u32,
 }
 
-impl Call {
-    /// `tokens` tokens waiting for the model's function `function`.
-    pub fn new(function: &'static str, tokens: u32) -> Self {
+impl Forward {
+    /// At most `positions` positions of the model's function `function`.
+    pub fn new(function: &'static str, positions: u32) -> Self {
         Self {
             function: Cow::Borrowed(function),
-            tokens,
+            positions,
         }
     }
 
-    /// `tokens` tokens waiting for the function named `function`, a name the base read.
-    pub fn named(function: String, tokens: u32) -> Self {
+    /// At most `positions` positions of the function named `function`, a name the base read.
+    pub fn named(function: String, positions: u32) -> Self {
         Self {
             function: Cow::Owned(function),
-            tokens,
+            positions,
         }
     }
 
-    /// The same tokens for another function of the model.
-    pub fn function(&self, function: &'static str) -> Self {
-        Self {
-            function: Cow::Borrowed(function),
-            tokens: self.tokens,
-        }
-    }
-
-    /// The function the call names.
-    pub fn name(&self) -> &str {
+    /// The function the request runs.
+    pub fn function(&self) -> &str {
         &self.function
     }
 
-    /// The tokens that wait.
-    pub fn tokens(&self) -> u32 {
-        self.tokens
+    /// The most positions it may commit.
+    pub fn positions(&self) -> u32 {
+        self.positions
     }
 }
 
@@ -173,6 +171,14 @@ impl Request {
         Self::asking(Action::Chat(body))
     }
 
+    /// A new text completion, as a handler's `accept` returns it: `body` is a completion request
+    /// in OpenAI's schema (`prompt` as text or token identifiers, `max_tokens`, the sampling
+    /// fields, `logprobs`, `echo`), which the base parses into the request's record without a
+    /// chat template and computes as any chat request.
+    pub fn completion(body: Vec<u8>) -> Self {
+        Self::asking(Action::Completion(body))
+    }
+
     /// A new video generation: `body` is a video request (`model`, `prompt`, `size`, `seconds`,
     /// `input_references`, ...) of the media type `content_type`, JSON or a
     /// `multipart/form-data` form of text parts, which the base parses and computes.
@@ -251,7 +257,9 @@ impl Request {
     /// response, its action's kind and extra fields kept.
     #[must_use]
     pub fn accepted(mut self) -> Self {
-        if let Some(Action::Chat(body) | Action::Video { body, .. }) = &mut self.action {
+        if let Some(Action::Chat(body) | Action::Completion(body) | Action::Video { body, .. }) =
+            &mut self.action
+        {
             body.clear();
         }
         self
@@ -264,9 +272,10 @@ impl Request {
 
     /// The priority the client stated; lower is served first.
     pub fn priority(&self) -> i32 {
-        *self.cached.priority.get_or_init(|| {
-            base::request_field(self.id.0, RequestField::Priority) as i64 as i32
-        })
+        *self
+            .cached
+            .priority
+            .get_or_init(|| base::request_field(self.id.0, RequestField::Priority) as i64 as i32)
     }
 
     /// When the request arrived.
@@ -302,6 +311,20 @@ impl Request {
     /// The tokens waiting to be computed by the function `Model::next` named for the request.
     pub fn pending(&self) -> u32 {
         base::request_field(self.id.0, RequestField::Pending) as u32
+    }
+
+    /// The positions whose results reached the host: what the steps that landed computed of the
+    /// request. A request's progress lives on the device (`crate::progress`), so this lags the
+    /// device by the steps still on it.
+    pub fn computed(&self) -> u32 {
+        base::request_field(self.id.0, RequestField::Computed) as u32
+    }
+
+    /// The positions the request's steps still on the device may commit at most: each call adds
+    /// its positions when it is issued and gives back what it did not commit when its results
+    /// arrive. A decision taken over `computed` and `in_flight` waits for no step.
+    pub fn in_flight(&self) -> u32 {
+        base::request_field(self.id.0, RequestField::InFlight) as u32
     }
 
     /// The group that holds the request's private contexts; `None` for a waiting request.
@@ -356,12 +379,12 @@ mod tests {
             let (_request_id, field): (u64, u32) = abi::decode(input)?;
             self.calls[field as usize].fetch_add(1, Ordering::Relaxed);
             let value: u64 = match field {
-                0 => (-5i64) as u64,                                    // priority
-                1 => 1_234_567,                                          // arrived_at
+                0 => (-5i64) as u64,                                                // priority
+                1 => 1_234_567,                                                     // arrived_at
                 2 => 2_000_000 + u64::from(self.generated.load(Ordering::Relaxed)), // emitted_at
-                3 => u64::from(self.generated.load(Ordering::Relaxed)),  // generated
-                4 => u64::from(self.pending.load(Ordering::Relaxed)),    // pending
-                5 => 512,                                                // prompt
+                3 => u64::from(self.generated.load(Ordering::Relaxed)),             // generated
+                4 => u64::from(self.pending.load(Ordering::Relaxed)),               // pending
+                5 => 512,                                                           // prompt
                 6 => 1_500_000 + u64::from(self.generated.load(Ordering::Relaxed)), // admitted_at
                 _ => 0,
             };

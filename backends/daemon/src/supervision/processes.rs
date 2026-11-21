@@ -401,13 +401,11 @@ impl Processes {
     pub(crate) fn copy_source(
         &mut self,
         host: &str,
-        package: &proto::config::Package,
+        (package, builtins): (Option<&proto::config::Package>, &proto::config::Package),
     ) -> Result<(), String> {
-        let reply = self.request(process::request::Kind::CopySource(process::CopySource {
-            host: host.to_owned(),
-            digest: package.digest.clone(),
-            files: std::collections::HashMap::new(),
-        }))?;
+        let reply = self.request(process::request::Kind::CopySource(
+            crate::package::copy::request(host, package, builtins),
+        ))?;
         if !reply.error.is_empty() {
             return Err(format!(
                 "copying the source of the deployment's module to {host}: {}",
@@ -433,9 +431,8 @@ impl Processes {
         if generation == 0 {
             return Err("a spawn states no launch generation".to_owned());
         }
-        if let Some(package) = &launch.engine_config.package {
-            self.copy_source(&spawn.host, package)?;
-        }
+        let config = &launch.engine_config;
+        self.copy_source(&spawn.host, (config.package.as_ref(), &config.builtins))?;
         let mut launch = launch.clone();
         launch.engine = generation;
         // The engine finds the modules the revision records by their keys.
@@ -832,7 +829,12 @@ mod tests {
         let pid = testkit::process::pid(1);
         let states: Vec<(Option<u64>, &str)> = events
             .iter()
-            .map(|e| (e.fields["pid"].as_u64(), e.fields["state"].as_str().unwrap()))
+            .map(|e| {
+                (
+                    e.fields["pid"].as_u64(),
+                    e.fields["state"].as_str().unwrap(),
+                )
+            })
             .collect();
         assert_eq!(
             states,

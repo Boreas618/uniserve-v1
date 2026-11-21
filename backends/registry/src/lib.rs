@@ -1,10 +1,10 @@
 //! The wasmtime backend of the core's registry.
 //!
-//! Every package — both the built-in packages precompiled into `uniserve-builtins` and a
-//! deployment's own module — runs through one WebAssembly path over `uniserve_core::Registry`
-//! and `uniserve_core::Handles`. Every base object a package calls is registered natively as a
-//! `#[interface]` implementation in [`Objects`]; `trait Host` and native package execution do not
-//! exist.
+//! Every package — the built-in packages (`uniserve-builtins`, which the base builds from its
+//! source as it builds a deployment's root crate) and a deployment's own module — runs through one
+//! WebAssembly path over `uniserve_core::Registry` and `uniserve_core::Handles`. Every base object
+//! a package calls is registered natively as a `#[interface]` implementation in [`Objects`];
+//! `trait Host` and native package execution do not exist.
 
 mod build;
 mod instance;
@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+pub use build::{built_kernel_directories, tree_builtins};
 pub use instance::{Budget, Entry, Instance, Module, Origin, PROBE, Span, take_crossings};
 pub use objects::{
     InterfaceBackend, NativeObject, ObjectEntry, Objects, OperatorBackend, RegisteredObject,
@@ -129,22 +130,4 @@ pub fn engine() -> Result<&'static wasmtime::Engine> {
         Ok(engine)
     });
     engine.as_ref().map_err(|error| Error::Load(error.clone()))
-}
-
-/// The precompiled WebAssembly module of UniServe's built-in packages (`uniserve-builtins`).
-///
-/// Compiled into the binary at build time so a host without a Rust toolchain boots empty-`main`
-/// deployments through the single wasm path.
-///
-/// # Errors
-///
-/// [`Error::Load`] if compiling the embedded bytes fails.
-pub fn builtins() -> Result<&'static Module> {
-    static BUILTINS: OnceLock<std::result::Result<Module, String>> = OnceLock::new();
-    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/uniserve-builtins.wasm"));
-
-    BUILTINS
-        .get_or_init(|| Module::new(BYTES).map_err(|error| error.to_string()))
-        .as_ref()
-        .map_err(|error| Error::Load(error.clone()))
 }

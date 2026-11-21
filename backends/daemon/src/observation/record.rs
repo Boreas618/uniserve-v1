@@ -285,6 +285,18 @@ impl Recorder {
             self.add(name, &labels, revision, delta);
         }
 
+        for (name, batches) in [
+            (
+                "uniserve_scheduler_batches_in_flight",
+                stats.batches_in_flight,
+            ),
+            (
+                "uniserve_scheduler_peak_batches_in_flight",
+                stats.peak_batches_in_flight,
+            ),
+        ] {
+            self.set(name, &labels, revision, batches as f64);
+        }
         for domain in &stats.domain_stats {
             self.domain(&labels, revision, domain);
         }

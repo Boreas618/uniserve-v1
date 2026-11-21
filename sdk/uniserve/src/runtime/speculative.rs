@@ -11,7 +11,7 @@
 use crate::Result;
 use crate::compute::Arg;
 use crate::kernel::Op;
-use crate::model::{Batch, Call};
+use crate::model::Batch;
 use crate::runner::{GraphRunner, Runner};
 use crate::schedule::Bucket;
 use crate::tensor::Tensor;
@@ -22,15 +22,27 @@ use crate::tensor::Tensor;
 /// a changed `accept` is computed by both sides on the step's inputs and compared.
 ///
 /// A verification of `R` requests is `T` tokens: each request's certain token and its drafts,
-/// packed. With `D` the most drafts a request carries:
+/// packed. With `D` the most drafts a request carries, the deployment's rejection sampling
+/// method (`speculative_config.rejection_sample_method`) is stated by `rates`:
 ///
 /// ```text
-/// agrees(t)  = chosen[t] == drafts[t]             the token chosen after t is the draft at t + 1
-/// agreed[r]  = the first j with windows[r, j] naming no token, or !agrees(windows[r, j])
+/// standard   (rates[0] < 0)
+/// stands(t, j) = chosen[t] == drafts[t]           the token chosen after t is the draft at t + 1
+/// synthetic  (rates[0] >= 0)
+/// stands(t, j) = drafts[t] names a token and draws[t] < rates[j]
+///
+/// agreed[r]  = the first j with windows[r, j] naming no token, or !stands(windows[r, j], j)
 /// last[r]    = firsts[r] + agreed[r]               the token whose choice ends the accepted prefix
 /// ```
 ///
-/// A request commits `agreed[r] + 1` tokens: its agreed drafts and the token chosen after them.
+/// The standard rule accepts a draft the target's own sample at its position equals, the
+/// rejection rule of a drafter that proposes its argmax, which keeps the target's distribution.
+/// The synthetic rule is vLLM 0.34.0's `"synthetic"` method: the draft at offset `j` stands with
+/// the conditional probability `rates[j]` once every earlier one stood, whatever the tokens, so a
+/// verification of `D` drafts commits `1 + Σ_j Π_{i ≤ j} rates[i]` tokens on average.
+///
+/// A request commits `agreed[r] + 1` tokens: its agreed drafts and the token chosen after them,
+/// whichever rule accepted them.
 pub struct Accept;
 
 /// The arguments of [`Accept`].
@@ -45,6 +57,16 @@ pub struct AcceptArgs<'a> {
     pub windows: &'a Tensor,
     /// `[R]` U32: each request's first token.
     pub firsts: &'a Tensor,
+    /// `[D]` F32: the conditional rate at which the draft at each offset stands under synthetic
+    /// rejection sampling, the probability it stands once every earlier draft stood, in
+    /// `[0, 1]`; `-1` at every offset under the standard method, which accepts by token equality.
+    pub rates: &'a Tensor,
+    /// `[T]` F32: each token's acceptance draw in `[0, 1)`, which the synthetic rule tests the
+    /// draft after the token with: a uniform of the request's random stream at the draft's
+    /// position, independent of the draw that chooses the token there, so a request's
+    /// acceptances depend on its seed and positions alone. Read only under synthetic rejection
+    /// sampling.
+    pub draws: &'a Tensor,
     /// `[R]` U32: receives each request's agreed drafts.
     pub agreed: &'a mut Tensor,
     /// `[R]` U32: receives the token each request's accepted prefix ends on.
@@ -61,19 +83,23 @@ impl Op for Accept {
             Arg::Read(arguments.drafts),
             Arg::Read(arguments.windows),
             Arg::Read(arguments.firsts),
+            Arg::Read(arguments.rates),
+            Arg::Read(arguments.draws),
             Arg::Write(arguments.agreed),
             Arg::Write(arguments.last),
         ]
     }
 
     fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<AcceptArgs<'a>> {
-        let [chosen, drafts, windows, firsts, agreed, last] =
+        let [chosen, drafts, windows, firsts, rates, draws, agreed, last] =
             crate::kernel::listed(Self::NAME, arguments)?;
         Ok(AcceptArgs {
             chosen: chosen.read()?,
             drafts: drafts.read()?,
             windows: windows.read()?,
             firsts: firsts.read()?,
+            rates: rates.read()?,
+            draws: draws.read()?,
             agreed: agreed.write()?,
             last: last.write()?,
         })
@@ -122,14 +148,18 @@ impl<R: Runner> Runner for SpeculativeRunner<R> {
         self.steps.warm_up(prepared)
     }
 
-    fn run(&mut self, call: &Call, batch: &mut Batch<'_>) -> Result<()> {
+    fn run(&mut self, batch: &mut Batch<'_>) -> Result<()> {
         // The step's own function: a prefill, or the target's verification of each request's
         // certain token and the drafts the schedule granted it.
-        self.steps.run(call, batch)?;
+        self.steps.run(batch)?;
 
         // Drafting: the drafter proposes each request's next tokens for the next step.
         if self.drafts {
-            self.steps.run(&call.function(DRAFT), batch)?;
+            let step = batch.function;
+            batch.function = DRAFT;
+            let drafted = self.steps.run(batch);
+            batch.function = step;
+            drafted?;
         }
         Ok(())
     }

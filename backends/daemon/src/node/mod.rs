@@ -1,6 +1,7 @@
 //! The node runtime: lifecycle of a leader or member daemon process, its admin & command
 //! listeners, policy convergence, status sampling, and in-place exec handoff.
 
+pub(crate) mod choices;
 pub(crate) mod handoff;
 pub(crate) mod serve;
 pub(crate) mod status;

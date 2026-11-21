@@ -274,8 +274,7 @@ mod tests {
             .filter(|row| {
                 let req = row["fields"]["request"].as_str();
                 let batch = row["fields"]["batch"].as_str();
-                req == Some("9")
-                    || (req.is_none() && batch.is_some_and(|b| batches.contains(b)))
+                req == Some("9") || (req.is_none() && batch.is_some_and(|b| batches.contains(b)))
             })
             .collect();
         request.sort_by_key(|row| {

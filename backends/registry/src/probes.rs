@@ -514,12 +514,14 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    /// Attaches the probes of `uniserve-builtins` and `module` to `functions`.
+    /// Attaches the probes of the built-in packages' module `builtins` and of the deployment's
+    /// `module` to `functions`.
     ///
     /// # Errors
     ///
     /// What loading the module or a probe's `enabled` fails with.
     pub fn new(
+        builtins: &crate::Module,
         module: Option<&crate::Module>,
         functions: &[Function],
         series: Box<dyn Series>,
@@ -528,7 +530,7 @@ impl Runtime {
         let observer = Observer::new(series);
         let mut objects = Objects::new();
         observer.register_on(&mut objects);
-        let mut registry = Registry::with_builtins(module, objects, budget)?;
+        let mut registry = Registry::with_builtins(builtins, module, objects, budget)?;
         let probes = Probes::attach(&mut registry, functions)?;
 
         Ok(Self {
