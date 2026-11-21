@@ -14,6 +14,9 @@ publish = false
 anyhow.workspace = true
 bytes.workspace = true
 clap.workspace = true
+# The toolchain child a package's `cargo metadata` runs as (`compile::child`, J1), and the seals
+# of the copies of a deployment's source (`compile::seal`).
+compile.workspace = true
 futures.workspace = true
 humantime.workspace = true
 libc.workspace = true
