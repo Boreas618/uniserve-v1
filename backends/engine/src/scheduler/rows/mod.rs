@@ -35,8 +35,8 @@ use std::sync::Arc;
 use crate::batch::ValidationResult;
 use crate::batch::philox::{DrawAddress, request_sampling_key};
 use crate::batch::{
-    Batch, Columns, DraftWork, Extent, MediaRow, NewSlot, Row, Shape, StateCopy, StepMode,
-    VisionRows, is_token_function,
+    Batch, Columns, Extent, MediaRow, NewSlot, Row, Shape, StateCopy, StepMode, VisionRows,
+    is_token_function,
 };
 use proto::request::{
     DiffusionRequest, GenerationRequest, ImageEncoder, RequestId, SamplingParams,
@@ -121,7 +121,6 @@ impl Scheduler {
             "prefill" => (request.num_computed_tokens, tokens, true),
             "decode" if tokens == 1 => (request.num_computed_tokens, 1, true),
             "verify" => (request.num_computed_tokens, 1, true),
-            "refill" => (request.num_draft_tokens, tokens, false),
             _ => return None,
         };
         let end = start.checked_add(tokens)?;
@@ -149,13 +148,9 @@ impl Scheduler {
             after = after.checked_add(1)?;
         }
 
-        // One call writes an image block whole, and a refill reads none. A decode and a
-        // verification continue from their slot's progress on the device, so only they read a
-        // token in flight.
-        if cut
-            || (function == "refill" && !vision.is_empty())
-            || (!matches!(function, "decode" | "verify") && ids.contains(&-1))
-        {
+        // One call writes an image block whole. A decode and a verification continue from their
+        // slot's progress on the device, so only they read a token in flight.
+        if cut || (!matches!(function, "decode" | "verify") && ids.contains(&-1)) {
             return None;
         }
 
@@ -198,48 +193,10 @@ impl Scheduler {
             targets = ids.iter().skip(1).copied().chain([next]).collect();
         }
 
-        // What the call does for the draft cache, in a deployment whose drafter keeps one.
-        let speculates = self.config.draft_tokens > 0
-            && capacity
-                .cache_groups
-                .iter()
-                .any(|(kind, _)| kind.is_optional());
-        let proposals = if request.num_draft_tokens >= start {
-            u32::try_from(self.config.draft_tokens).ok()?
-        } else {
-            0
-        };
-        let draft = match function {
-            // A chunk short of the prompt's end knows the token after it, unless an image row
-            // follows, which carries none.
-            "prefill" if speculates => DraftWork {
-                proposals: if end == prompt { proposals } else { 0 },
-                lookahead: if end < prompt {
-                    lookahead(request, end, bos)
-                } else {
-                    None
-                },
-                refill: None,
-            },
-            "verify" => DraftWork {
-                proposals,
-                lookahead: None,
-                refill: None,
-            },
-            "refill" => DraftWork {
-                proposals: 0,
-                lookahead: Some(lookahead(request, end, bos)?),
-                refill: Some(start),
-            },
-            _ => DraftWork::default(),
-        };
-
         // The recurrent state: the first row on a slot that continues from a cached prefix
-        // restores the checkpoint the prefix ends at (a handoff's continuation the one its import
-        // brought); a prompt or refill chunk keeps the state at the last block boundary it
-        // reaches, the chunk that ends a prompt that transfers its KV at the prompt's end, a
-        // decode or a verification only at a multiple of the state interval, a verification's
-        // among every position its slot's progress may start it at.
+        // restores the checkpoint the prefix ends at; a prompt chunk keeps the state at the last
+        // block boundary it reaches, the chunk that ends a prompt that transfers its KV at the
+        // prompt's end, a decode or a verification only at a multiple of the state interval.
         let (mut restore, mut keep, mut state_flag, mut state_interval_tokens) =
             (None, None, 0_u8, 0_u32);
         if let (Some(block), Some(interval)) = (
@@ -247,7 +204,7 @@ impl Scheduler {
             super::group::state_interval(capacity),
         ) {
             state_interval_tokens = interval;
-            if matches!(function, "prefill" | "refill") {
+            if function == "prefill" {
                 state_flag |= 1;
             }
             if function == "prefill"
@@ -306,10 +263,9 @@ impl Scheduler {
         cells[commit::column::SLOT] = i64::from(slot);
         cells[commit::column::MODE] = mode;
         cells[commit::column::TASK] = task;
-        // A prefill states its cache extent, and a refill the target's, which it leaves.
+        // A prefill states its cache extent.
         cells[commit::column::CACHE_LENGTH] = match function {
             "prefill" => i64::from(end),
-            "refill" => i64::from(request.num_computed_tokens),
             _ => 0,
         };
         cells[commit::column::LOGICAL] = logical;
@@ -412,12 +368,6 @@ impl Scheduler {
         if let Some(position) = restore {
             columns.state_copies.push(StateCopy { slot, position });
         }
-        put(
-            &mut columns.drafts,
-            calls,
-            vec![draft],
-            DraftWork::default(),
-        );
         columns
             .vision
             .extend(vision.into_iter().map(|rows| VisionRows {
@@ -628,14 +578,10 @@ impl Scheduler {
         let greedy_rows = (0..columns.rows()).all(greedy);
 
         let (function, mode) = match batch.function.as_ref() {
-            "prefill" | "refill" if scores => (Cow::Borrowed("prefill"), StepMode::PREFILL_SCORED),
-            "prefill" | "refill" if sampling.is_empty() => {
-                (Cow::Borrowed("prefill"), StepMode::PREFILL_WRITE)
-            }
-            "prefill" | "refill" if greedy_endings => {
-                (Cow::Borrowed("prefill"), StepMode::PREFILL_GREEDY)
-            }
-            "prefill" | "refill" => (Cow::Borrowed("prefill"), StepMode::PREFILL_OUTPUT),
+            "prefill" if scores => (Cow::Borrowed("prefill"), StepMode::PREFILL_SCORED),
+            "prefill" if sampling.is_empty() => (Cow::Borrowed("prefill"), StepMode::PREFILL_WRITE),
+            "prefill" if greedy_endings => (Cow::Borrowed("prefill"), StepMode::PREFILL_GREEDY),
+            "prefill" => (Cow::Borrowed("prefill"), StepMode::PREFILL_OUTPUT),
             "decode" if greedy_rows => (Cow::Borrowed("decode"), StepMode::DECODE_GREEDY),
             "decode" => (Cow::Borrowed("decode"), StepMode::DECODE_SAMPLED),
             "verify" if greedy_rows => (Cow::Borrowed("verify"), StepMode::VERIFY_GREEDY),
@@ -836,17 +782,6 @@ fn context(
     Some((after, text_end, cut))
 }
 
-/// The token at a token request's cache position `end`, which a refill ending there reads as
-/// the token after its last: a text or output token, not one in flight or an image row.
-fn lookahead(request: &Request, end: u32, bos: u32) -> Option<u32> {
-    let (mut ids, mut images, range) = (Vec::new(), Vec::new(), end..end.checked_add(1)?);
-    let (_, _, cut) = context(request, range, bos, &mut ids, &mut Vec::new(), &mut images)?;
-    if cut || !images.is_empty() {
-        return None;
-    }
-    u32::try_from(*ids.first()?).ok()
-}
-
 /// The row of a token request's image encoding on slot `slot`: the image of its next encoder
 /// block to compute, written to that block's encoder output. Encoder input `i`'s output lies at
 /// position `i` of the request's encoder-output table, where its admission allocated it when no
@@ -922,7 +857,6 @@ fn static_function(function: &str) -> Cow<'static, str> {
         "prefill" => Cow::Borrowed("prefill"),
         "decode" => Cow::Borrowed("decode"),
         "verify" => Cow::Borrowed("verify"),
-        "refill" => Cow::Borrowed("refill"),
         "encode_image" => Cow::Borrowed("encode_image"),
         "encode_latent" => Cow::Borrowed("encode_latent"),
         "text_encoding" => Cow::Borrowed("text_encoding"),

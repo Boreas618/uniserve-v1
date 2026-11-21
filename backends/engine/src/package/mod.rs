@@ -182,6 +182,7 @@ impl Next {
         builtins: &Module,
         module: Option<&Module>,
         checkpoint: Arc<nn::Checkpoint>,
+        drafts: u32,
     ) -> nn::Result<Option<Self>> {
         let architecture = architecture(checkpoint.root())?;
         if !serves_architecture(builtins, module, &architecture)? {
@@ -197,6 +198,7 @@ impl Next {
         };
         let (objects, host, checkpoint_handle) = ShapeHost::new(Arc::clone(&checkpoint))
             .with_format(load_format)
+            .with_drafts(drafts)
             .into_objects();
         let mut registry =
             Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
@@ -342,35 +344,21 @@ pub(crate) fn serves(
     serves_architecture(builtins, module, architecture)
 }
 
-#[cfg(test)]
-pub(crate) fn load(
-    (builtins, module): (&Module, Option<&Module>),
-    architecture: &str,
-    (checkpoint, mesh, order): (&nn::Checkpoint, DeviceMesh, &ExpertOrder),
-    loader: &WeightLoader<'_>,
-    bracketed: &[String],
-) -> nn::Result<Arc<crate::package::PackageModel>> {
-    load_with_format(
-        (builtins, module),
-        architecture,
-        (checkpoint, mesh, order),
-        loader,
-        bracketed,
-        "safetensors",
-        &proto::config::Quantization::default(),
-    )
-}
-
 /// The model the deployment's `module` or the built-in packages' module `builtins` registers
 /// for `architecture`, opened over `checkpoint` at the rank's place `mesh` and read through
 /// `loader` in `load_format`; `bracketed` names the module functions the generation's probes
-/// attach to. Both modules are the ones of one generation's configuration
+/// attach to, and `drafts` states how many speculative draft tokens the deployment proposes per
+/// step (`0` without speculation). Both modules are the ones of one generation's configuration
 /// (`proto::config::EngineConfig::builtins` and `package`).
 ///
 /// # Errors
 ///
 /// No model registered for the architecture, a module whose `main` or the model's `open` fails,
 /// or a forward that lays out no context of every layer's keys and values.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "model loading takes each boundary parameter directly without bundling unrelated state"
+)]
 pub(crate) fn load_with_format(
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
@@ -379,6 +367,7 @@ pub(crate) fn load_with_format(
     bracketed: &[String],
     load_format: &str,
     quantization: &proto::config::Quantization,
+    drafts: u32,
 ) -> nn::Result<Arc<crate::package::PackageModel>> {
     if !serves_architecture(builtins, module, architecture)? {
         return Err(refused(format!(
@@ -393,6 +382,7 @@ pub(crate) fn load_with_format(
     let (shape_objects, shape_host, shape_checkpoint) = ShapeHost::new(Arc::clone(&opened))
         .with_format(load_format)
         .with_quantization(quantization.clone())
+        .with_drafts(drafts)
         .ordered(order.clone())
         .into_objects();
     let mut shapes =
@@ -475,6 +465,7 @@ pub(crate) fn load_with_format(
     let files = Files::of(checkpoint).with_format(load_format);
     let (tensor_objects, tensor_host, tensor_checkpoint) = TensorHost::new(files.clone())
         .with_quantization(quantization.clone())
+        .with_drafts(drafts)
         .bracketing(bracketed.clone())
         .placed(mesh, order.clone())
         .into_objects();
@@ -559,7 +550,6 @@ pub(crate) fn load_with_format(
             "it declares no context of every layer's keys and values",
         ));
     }
-    let drafts = context::draft_pages(&backings).is_some();
 
     Ok(Arc::new(PackageModel {
         instance: Arc::new(Loaded::new(registry, tensor_host, model)),
@@ -581,7 +571,6 @@ pub(crate) fn load_with_format(
         hidden: width as u32,
         vocabulary: vocabulary as u32,
         dtype,
-        drafts,
         history,
         backings,
         images,
@@ -665,8 +654,7 @@ fn images(
 }
 
 /// Opens the model in `instance` at the rank `mesh` places, over extents, and runs its forward
-/// of one token and its draft of one token: the contexts it declares, as the rank holds them. A model whose forward is every function it computes
-/// writes its own cache in the draft as well, and keeps no drafter's.
+/// of one token: the contexts it declares, as the rank holds them.
 fn forward_one_token(
     registry: &mut Registry,
     host: &Arc<Mutex<ShapeHost>>,
@@ -682,39 +670,30 @@ fn forward_one_token(
         .call(MODEL, architecture, STATE, &model)
         .map_err(refused)?;
 
-    for function in ["forward", "draft"] {
-        let (inputs, lent) = lock(host).prepare_pass(
-            registry.objects_mut().handles_mut(),
-            function == "draft",
-            &contexts,
-        );
-        let computed: Result<Outputs, _> = registry.call(
-            MODEL,
-            architecture,
-            FORWARD,
-            &(model, function, 0u32, inputs, lent, NO_REQUESTS),
-        );
-        match (function, computed) {
-            ("forward", Ok(outputs)) => {
-                // The hidden state is read before `compute_logits` takes it: the model's call
-                // releases the handle it is lent.
-                let hidden = outputs.last_hidden().map(uniserve::tensor::Tensor::handle);
-                lock(host).record_outputs(registry.objects().handles(), hidden, None);
-                let logits = hidden.and_then(|hidden_h| {
-                    registry
-                        .call::<_, u32>(MODEL, architecture, COMPUTE_LOGITS, &(model, hidden_h))
-                        .ok()
-                });
-                lock(host).record_outputs(registry.objects().handles(), None, logits);
-                lock(host).finish_pass(registry.objects_mut().handles_mut(), false);
-            }
-            (_, Ok(_)) => lock(host).finish_pass(registry.objects_mut().handles_mut(), false),
-            ("forward", Err(error)) => {
-                lock(host).finish_pass(registry.objects_mut().handles_mut(), false);
-                return Err(refused(error));
-            }
-            // A model that computes no draft function keeps no drafter.
-            (_, Err(_)) => lock(host).finish_pass(registry.objects_mut().handles_mut(), true),
+    let (inputs, lent) = lock(host).prepare_pass(registry.objects_mut().handles_mut(), &contexts);
+    let computed: Result<Outputs, _> = registry.call(
+        MODEL,
+        architecture,
+        FORWARD,
+        &(model, "forward", 0u32, inputs, lent, NO_REQUESTS),
+    );
+    match computed {
+        Ok(outputs) => {
+            // The hidden state is read before `compute_logits` takes it: the model's call
+            // releases the handle it is lent.
+            let hidden = outputs.last_hidden().map(uniserve::tensor::Tensor::handle);
+            lock(host).record_outputs(registry.objects().handles(), hidden, None);
+            let logits = hidden.and_then(|hidden_h| {
+                registry
+                    .call::<_, u32>(MODEL, architecture, COMPUTE_LOGITS, &(model, hidden_h))
+                    .ok()
+            });
+            lock(host).record_outputs(registry.objects().handles(), None, logits);
+            lock(host).finish_pass(registry.objects_mut().handles_mut());
+        }
+        Err(error) => {
+            lock(host).finish_pass(registry.objects_mut().handles_mut());
+            return Err(refused(error));
         }
     }
 
@@ -767,15 +746,12 @@ fn layout(
             ContextLayout::content(name.clone(), bytes as u64)
         } else if !context.appends() {
             ContextLayout::overwritten(name.clone(), bytes as u64, overwritten(name, context)?)
-        } else if let Some(lenders) = paged.get(name) {
-            // The forward's own cache, or the drafter's when only the draft borrows it.
-            let writer = (!lenders.forward).then(|| "draft".to_owned());
+        } else if paged.contains(name) {
             ContextLayout::appended_planes(
                 name.clone(),
                 (window, bytes as u64),
                 pages(name, context)?,
                 host::declared_fields(context),
-                writer,
             )
         } else if let Some((shape, dtype)) = rows.get(name) {
             let width = shape.last().copied().unwrap_or(0);
@@ -889,8 +865,19 @@ fn field_elements(layers: &[Vec<StateField>]) -> Vec<usize> {
         .unwrap_or_default()
 }
 
-/// A model package's model on a rank, as the causal runner computes with it, and its drafter
-/// when it computes a draft function.
+/// Outputs of one `PackageModel::step` invocation.
+pub struct StepOutput {
+    /// Selected (or committed during verification) token ids.
+    pub tokens: Tensor,
+    /// Per-token commit flags (`[tokens]` U32, `1` = standing, `0` = rejected) on verification steps.
+    pub commit: Option<Tensor>,
+    /// Next-step speculative proposal `(tokens [rows, drafts] U32, parents [rows, drafts] I32)`.
+    pub propose: Option<(Tensor, Tensor)>,
+    /// Final normalized hidden states `[tokens, hidden]`.
+    pub hidden: Tensor,
+}
+
+/// A model package's model on a rank, as the causal runner computes with it.
 ///
 /// The model's instance is soft state: a trap ends it, and the base
 /// loads the same package again in a new instance and opens the model there over the tensors
@@ -928,9 +915,6 @@ pub struct PackageModel {
     hidden: u32,
     vocabulary: u32,
     dtype: DType,
-    /// Whether the model computes a draft function, over a context of its own
-    /// ([`Backing::DraftPages`]).
-    drafts: bool,
     /// The ids before each entry the model's forward reads, which every step lends it.
     history: Option<TokenHistory>,
     /// What backs each context the model declares, by name, in its order.
@@ -944,16 +928,14 @@ pub struct PackageModel {
 }
 
 /// What one call of the model's function computes over: the batch, its token ids, the rows
-/// whose logits it computes and its sampling parameters, the appended context its attention
-/// layers read with the expert group's exchange of a model whose experts it exchanges, the
-/// buffers of the overwritten contexts of a model that declares any, and the rows a draft
-/// continues from.
+/// whose logits it computes and its sampling parameters, the appended contexts its attention
+/// layers read with the expert group's exchange of a model whose experts it exchanges, and the
+/// buffers of the overwritten contexts of a model that declares any.
 type Over<'a> = (
     &'a TokenBatch,
     (&'a Tensor, &'a Tensor, &'a Tensor),
-    (&'a Blocks, Option<&'a ExpertExchange>),
+    (&'a [Blocks], Option<&'a ExpertExchange>),
     Option<&'a StateViews>,
-    Option<&'a Tensor>,
 );
 
 impl PackageModel {
@@ -967,7 +949,7 @@ impl PackageModel {
         function: &str,
         over: Over<'_>,
         sampling: Option<&Sampling>,
-    ) -> nn::Result<(Tensor, Tensor)> {
+    ) -> nn::Result<StepOutput> {
         self.guarded(|model, loaded| model.attempt(loaded, function, over, sampling))
     }
 
@@ -1016,7 +998,7 @@ impl PackageModel {
                 MODEL,
                 &model.architecture,
                 FORWARD,
-                &(handle, ENCODE, 0u32, [0u32; 5], contexts, &requests[..]),
+                &(handle, ENCODE, 0u32, [0u32; 7], contexts, &requests[..]),
             );
             let ended = computed.map_err(refused).and_then(|outputs| {
                 let mut host = lock(&loaded.host);
@@ -1074,26 +1056,37 @@ impl PackageModel {
         &self,
         loaded: &mut LoadedState,
         function: &str,
-        (batch, (ids, logits, parameters), (pages, exchange), state, rows): Over<'_>,
+        (batch, (ids, logits, parameters), (pages, exchange), state): Over<'_>,
         record: Option<&Sampling>,
-    ) -> nn::Result<(Tensor, Tensor)> {
+    ) -> nn::Result<StepOutput> {
         let model = loaded.model;
         let (inputs, contexts) = {
             let mut host = lock(&loaded.host);
             let handles = loaded.registry.objects_mut().handles_mut();
             let positions = batch.rope_positions.as_ref().unwrap_or(&batch.positions);
+            let parents = match &batch.parents {
+                Some(parents) => host.lend(handles, parents.clone(), Access::Read),
+                None => 0,
+            };
+            let draws = match &batch.draws {
+                Some(draws) => host.lend(handles, draws.clone(), Access::Read),
+                None => 0,
+            };
             let inputs = [
                 host.lend(handles, ids.clone(), Access::Read),
+                parents,
                 host.lend(handles, positions.clone(), Access::Read),
                 host.lend(handles, batch.query_offsets.clone(), Access::Read),
                 host.lend(handles, logits.clone(), Access::Read),
+                draws,
                 host.lend(handles, parameters.clone(), Access::Read),
             ];
 
             let mut first = 0;
+            let mut page_index = 0usize;
             let mut overwritten = Vec::new();
             let mut kept = None;
-            let mut appended = None;
+            let mut appended = Vec::new();
             let mut contexts: Vec<(String, u32, u32)> = Vec::with_capacity(self.backings.len());
             for ctx in &self.backings {
                 let name = &ctx.name;
@@ -1109,20 +1102,19 @@ impl PackageModel {
                     contexts.push((name.clone(), lent.0, lent.1));
                     continue;
                 } else if ctx.planes.is_some() {
-                    if !ctx.written_by(function) {
-                        inert()
-                    } else {
-                        let past = host.lend(handles, batch.seq_lens.clone(), Access::Read);
-                        let present = host.lend(handles, batch.slot_mapping.clone(), Access::Write);
-                        appended = Some((present, field_names(&ctx.fields)));
-                        contexts.push((name.clone(), past, present));
-                        continue;
-                    }
-                } else if ctx.ephemeral {
-                    match rows {
-                        Some(rows) => (rows.clone(), rows.clone()),
-                        None => inert(),
-                    }
+                    let blocks = pages.get(page_index).ok_or_else(|| {
+                        refused(format!(
+                            "its appended context `{name}` needs cache group {page_index}, and \
+                             the runner lent {}",
+                            pages.len()
+                        ))
+                    })?;
+                    page_index += 1;
+                    let past = host.lend(handles, batch.seq_lens.clone(), Access::Read);
+                    let present = host.lend(handles, batch.slot_mapping.clone(), Access::Write);
+                    appended.push((present, blocks, field_names(&ctx.fields)));
+                    contexts.push((name.clone(), past, present));
+                    continue;
                 } else if ctx.is_overwrite() {
                     let layers = &ctx.fields;
                     let layer = first;
@@ -1166,17 +1158,17 @@ impl PackageModel {
                 ));
             }
 
-            let (present, fields) = appended.ok_or_else(|| {
-                refused(format!(
+            if appended.is_empty() {
+                return Err(refused(format!(
                     "it declares no context of the keys and values its {function} writes"
-                ))
-            })?;
-            // SAFETY: the batch, the context, the buffers and the sampling record outlive the call
+                )));
+            }
+            // SAFETY: the batch, the contexts, the buffers and the sampling record outlive the call
             // below, after which the lending ends.
             unsafe {
                 host.lend_step(
                     batch,
-                    ((present, pages, fields), exchange),
+                    (appended, exchange),
                     (state, overwritten),
                     record,
                 );
@@ -1211,12 +1203,33 @@ impl PackageModel {
                     .ok_or_else(|| refused(format!("its {function} stated no {what}")))
                     .and_then(|tensor| host.take(handles, tensor.handle()).map_err(refused))
             };
-            let chosen = take(&mut host, handles, outputs.chosen(), "tokens")?;
+            let tokens = take(&mut host, handles, outputs.chosen(), "tokens")?;
             let hidden = take(&mut host, handles, outputs.last_hidden(), "hidden states")?;
+            let commit = outputs
+                .committed()
+                .map(|tensor| host.take(handles, tensor.handle()).map_err(refused))
+                .transpose()?;
+            let propose = outputs
+                .proposal()
+                .map(|proposal| {
+                    let prop_tokens = host
+                        .take(handles, proposal.tokens.handle())
+                        .map_err(refused)?;
+                    let prop_parents = host
+                        .take(handles, proposal.parents.handle())
+                        .map_err(refused)?;
+                    Ok::<_, nn::Error>((prop_tokens, prop_parents))
+                })
+                .transpose()?;
             for (_, tensor) in outputs.outputs() {
                 host.take(handles, tensor.handle()).map_err(refused)?;
             }
-            Ok((hidden, chosen))
+            Ok(StepOutput {
+                tokens,
+                commit,
+                propose,
+                hidden,
+            })
         });
         lock(&loaded.host).end_lending(loaded.registry.objects_mut().handles_mut());
 
@@ -1244,93 +1257,19 @@ impl PackageModel {
         })
     }
 
-    /// Runs one step of the model's `forward` over `batch`, its contexts and the sampling record
-    /// its `sample` operator's kernel chooses the rows' tokens under (`None` where the step takes
-    /// each row's largest logit by the model's own selection).
+    /// Runs one step of the model's `function` (`"forward"` or `"verify"`) over `batch`, its
+    /// appended contexts `pages`, optional overwritten state and expert exchange, and the sampling
+    /// record its `sample` operator's kernel chooses the rows' tokens under (`None` where the step
+    /// takes each row's largest logit by the model's own selection).
     pub fn step(
         &self,
+        function: &str,
         batch: &TokenBatch,
         inputs: (&Tensor, &Tensor, &Tensor),
-        (pages, state, exchange): (&Blocks, Option<&StateViews>, Option<&ExpertExchange>),
+        (pages, state, exchange): (&[Blocks], Option<&StateViews>, Option<&ExpertExchange>),
         sampling: Option<&Sampling>,
-    ) -> nn::Result<(Tensor, Tensor)> {
-        self.call(
-            "forward",
-            (batch, inputs, (pages, exchange), state, None),
-            sampling,
-        )
-    }
-
-    /// Runs one drafter step (`"draft"`) over `batch`, `ids`, `hidden`, `logits`, and `pages`.
-    pub fn draft_step(
-        &self,
-        batch: &TokenBatch,
-        (ids, hidden, logits): (&Tensor, &Tensor, &Tensor),
-        pages: &Blocks,
-    ) -> nn::Result<(Tensor, Tensor)> {
-        // A draft takes each row's largest logit: it is lent no sampling record.
-        let over = (batch, (ids, logits, ids), (pages, None), None, Some(hidden));
-        self.call("draft", over, None)
-    }
-
-    /// Runs verification draft acceptance strictly through the registered `"accept"` kernel
-    /// (`packages/kernels/accept`, which `uniserve-builtins` registers, or a deployment's own,
-    /// such as `packages/mock::Agreed`), over the operands of `uniserve::speculative::AcceptArgs`:
-    /// the chosen tokens, the drafts, the windows and the first tokens, then each draft offset's
-    /// rate and each token's acceptance draw.
-    pub fn accept(
-        &self,
-        chosen: &Tensor,
-        drafts: &Tensor,
-        windows: &Tensor,
-        firsts: &Tensor,
-        rates: &Tensor,
-        draws: &Tensor,
-    ) -> nn::Result<(Tensor, Tensor)> {
-        self.accept_in_module([chosen, drafts, windows, firsts, rates, draws])
-    }
-
-    /// Dispatches `"accept"` strictly through the unified package `Registry` (`Kernel<Accept>`).
-    fn accept_in_module(&self, read: [&Tensor; 6]) -> nn::Result<(Tensor, Tensor)> {
-        self.guarded(|_, loaded| {
-            let registered = loaded.registry.covering("Kernel", ACCEPT);
-
-            // `AcceptArgs`' order: the chosen tokens first, the first tokens fourth.
-            let (chosen, firsts) = (read[0], read[3]);
-            let rows = firsts.dims1()?;
-            let agreed = Tensor::zeros(rows, DType::U32, chosen.device())?;
-            let last = Tensor::zeros(rows, DType::U32, chosen.device())?;
-            let (read, written) = {
-                let mut host = lock(&loaded.host);
-                let handles = loaded.registry.objects_mut().handles_mut();
-                let read = read.map(|tensor| host.lend(handles, tensor.clone(), Access::Read));
-                let written = [
-                    host.lend(handles, agreed, Access::Write),
-                    host.lend(handles, last, Access::Write),
-                ];
-                (read, written)
-            };
-            let arguments: Vec<registry::Argument> = read
-                .iter()
-                .map(|handle| registry::Argument::Read(*handle))
-                .chain(
-                    written
-                        .iter()
-                        .map(|handle| registry::Argument::Write(*handle)),
-                )
-                .collect();
-
-            let computed = kernel_call(loaded, registered.as_deref(), &arguments, &written);
-            let outputs = {
-                let host = lock(&loaded.host);
-                let handles = loaded.registry.objects().handles();
-                written.map(|handle| host.tensor(handles, handle).cloned())
-            };
-            lock(&loaded.host).end_lending(loaded.registry.objects_mut().handles_mut());
-            computed.map_err(refused)?;
-            let [agreed, last] = outputs;
-            Ok((agreed.map_err(refused)?, last.map_err(refused)?))
-        })
+    ) -> nn::Result<StepOutput> {
+        self.call(function, (batch, inputs, (pages, exchange), state), sampling)
     }
 
     pub fn hidden(&self) -> u32 {
@@ -1359,10 +1298,6 @@ impl PackageModel {
 
     pub fn expert_layers(&self) -> BTreeMap<String, u32> {
         self.routed_blocks.clone()
-    }
-
-    pub fn has_drafter(&self) -> bool {
-        self.drafts
     }
 
     pub fn token_history(&self) -> Option<TokenHistory> {
@@ -1413,24 +1348,6 @@ impl PackageModel {
     }
 }
 
-/// The operator a verification's acceptance is (`uniserve::speculative::Accept`).
-const ACCEPT: &str = "accept";
-
-/// Computes the `accept` kernel over `arguments`, whose tensors `written` it writes, as a call of
-/// the base's: the launch table records it under the path it resolved to.
-fn kernel_call(
-    loaded: &mut LoadedState,
-    registered: Option<&str>,
-    arguments: &[registry::Argument],
-    written: &[u32],
-) -> Result<(), String> {
-    let path = registered.unwrap_or(ACCEPT);
-    ops::begin_call(ACCEPT).map_err(|error| error.to_string())?;
-    let launched = dispatch::compute(loaded, ACCEPT, arguments, written);
-    let ended = ops::end_call(path, ops::PACKAGE).map_err(|error| error.to_string());
-    launched.and(ended)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1455,17 +1372,9 @@ mod tests {
         Context::append(1, &[("features", Element::Bf16, &[width])])
     }
 
-    /// The contexts whose fields a probe's forward (`true`) or draft borrowed, by name.
-    fn paged(lent: &[(&str, bool)]) -> Paged {
-        lent.iter()
-            .map(|&(name, forward)| {
-                let lenders = host::Lenders {
-                    forward,
-                    draft: !forward,
-                };
-                (name.to_owned(), lenders)
-            })
-            .collect()
+    /// The contexts whose fields a probe's forward borrowed, by name.
+    fn paged(lent: &[&str]) -> Paged {
+        lent.iter().map(|&name| name.to_owned()).collect()
     }
 
     /// The width of a row of the model: 2048 BF16 elements.
@@ -1500,7 +1409,7 @@ mod tests {
     #[test]
     fn an_overwritten_context_is_laid_out_as_its_declared_fields() {
         let contexts = named(vec![("kv", attention(4, 8)), ("gdn", gated_delta(3))]);
-        let backings = layout(&paged(&[("kv", true)]), &BTreeMap::new(), (&contexts, ROW)).unwrap();
+        let backings = layout(&paged(&["kv"]), &BTreeMap::new(), (&contexts, ROW)).unwrap();
 
         let [kv, gdn] = &backings[..] else {
             panic!("{backings:?}");
@@ -1535,34 +1444,29 @@ mod tests {
             ("kv", attention(4, 8)),
             ("gdn", Context::overwrite(3, &[])),
         ]);
-        let refusal = layout(&paged(&[("kv", true)]), &BTreeMap::new(), (&contexts, ROW))
+        let refusal = layout(&paged(&["kv"]), &BTreeMap::new(), (&contexts, ROW))
             .err()
             .map(|error| error.to_string())
             .unwrap_or_default();
         assert!(refusal.contains("`gdn`"), "{refusal}");
     }
 
-    /// A model with a drafter declares the drafter's keys and values, which only its draft
-    /// writes, and the rows its forward keeps for the draft: they are the drafter's cache and
-    /// the rows the runner keeps, beside the model's cache.
+    /// A model with an embedded drafter declares a secondary appended KV context beside its main
+    /// KV context and overwritten state; both appended contexts are laid out uniformly as paged
+    /// planes.
     #[test]
-    fn a_drafter_s_contexts_are_its_cache_and_the_kept_rows() {
+    fn a_secondary_appended_context_is_laid_out_beside_the_main_cache() {
         let contexts = named(vec![
             ("kv", attention(4, 8)),
             ("gdn", gated_delta(3)),
-            ("hidden", rows_of(WIDTH)),
-            ("draft", attention(1, 8)),
+            ("mtp", attention(1, 8)),
         ]);
-        let rows = BTreeMap::from([("hidden".to_owned(), (vec![1, WIDTH], DType::BF16))]);
-        let lent = paged(&[("kv", true), ("draft", false)]);
-        let backings = layout(&lent, &rows, (&contexts, ROW)).unwrap();
+        let lent = paged(&["kv", "mtp"]);
+        let backings = layout(&lent, &BTreeMap::new(), (&contexts, ROW)).unwrap();
 
         assert_eq!(backings[0].planes.unwrap().layers, 4);
-        assert!(backings[0].writer.is_none());
         assert!(backings[1].is_overwrite());
-        assert!(backings[2].ephemeral);
-        assert_eq!(backings[3].planes.unwrap().layers, 1);
-        assert_eq!(backings[3].writer.as_deref(), Some("draft"));
+        assert_eq!(backings[2].planes.unwrap().layers, 1);
     }
 
     /// A model that takes images declares its encoder's output, appended rows of its width keyed
@@ -1573,7 +1477,7 @@ mod tests {
             ("kv", attention(4, 8)),
             ("image", rows_of(WIDTH).content()),
         ]);
-        let backings = layout(&paged(&[("kv", true)]), &BTreeMap::new(), (&contexts, ROW)).unwrap();
+        let backings = layout(&paged(&["kv"]), &BTreeMap::new(), (&contexts, ROW)).unwrap();
 
         assert!(backings[0].planes.is_some());
         assert_eq!(backings[1].name, "image");
@@ -1587,7 +1491,7 @@ mod tests {
     #[test]
     fn pages_are_laid_out_from_the_declared_fields_and_refuse_what_the_pool_cannot_keep() {
         let refused = |contexts: Vec<(&str, Context)>| match layout(
-            &paged(&[("kv", true)]),
+            &paged(&["kv"]),
             &BTreeMap::new(),
             (&named(contexts), ROW),
         ) {
@@ -1624,7 +1528,7 @@ mod tests {
         )
         .every("index_keys", 4);
         let backings = layout(
-            &paged(&[("kv", true)]),
+            &paged(&["kv"]),
             &BTreeMap::new(),
             (&named(vec![("kv", indexed)]), ROW),
         )
@@ -1644,7 +1548,7 @@ mod tests {
 
         // Sliding window, several appended contexts and several content contexts.
         let multi = layout(
-            &paged(&[("a", true), ("b", true)]),
+            &paged(&["a", "b"]),
             &BTreeMap::new(),
             (
                 &named(vec![

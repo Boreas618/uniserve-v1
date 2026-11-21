@@ -15,12 +15,11 @@ use std::borrow::Cow;
 
 use engine::batch::cache::ContextPolicy;
 use engine::batch::philox::request_sampling_key;
-use engine::batch::{Batch, DraftWork, NewSlot, Row, StateCopy, StepMode, VisionRows};
+use engine::batch::{Batch, NewSlot, Row, StateCopy, StepMode, VisionRows};
 use uniserve::sampling::commit::{COMMIT_FIELDS, column, mode};
 use proto::request::{GenerationRequest, SamplingParams};
 use storage::runtime::{Completion, Request};
 
-use super::speculation::with_a_gap;
 use crate::harness::{BLOCK, Deployment, Harness, chat_image, prompt, token};
 
 /// The draws a request has made after its prompt's token: its sampling position after it.
@@ -190,7 +189,6 @@ fn a_prefill_row_states_its_prompt_positions_lengths_sampling_and_commit() {
     assert!(columns.banned.is_empty() && columns.biased.is_empty());
     assert!(columns.targets.is_empty() && columns.vision.is_empty());
     assert!(columns.checkpoints.is_empty() && columns.state_copies.is_empty());
-    assert!(columns.drafts.is_empty());
     harness.settle(100);
 }
 
@@ -339,14 +337,6 @@ fn a_verification_row_carries_its_token_and_drafts_and_asks_for_proposals() {
     assert_eq!(rows.query_offsets, [0, 3]);
     assert_eq!(rows.logits_rows, [0]);
     assert_eq!(columns.draws[0].position, (start + 3) as u64);
-    assert_eq!(
-        columns.drafts,
-        [DraftWork {
-            proposals: 2,
-            lookahead: None,
-            refill: None
-        }]
-    );
     let start = i64::from(start);
     assert_eq!(
         cells(batch, 0),
@@ -354,55 +344,6 @@ fn a_verification_row_carries_its_token_and_drafts_and_asks_for_proposals() {
     );
     assert_eq!(batch.shape.mode, StepMode::VERIFY_GREEDY);
     assert_eq!(batch.shape.tokens, 3);
-}
-
-/// A refill is one row over tokens its request's cache already holds, from its draft cache's
-/// valid end: it writes no cache entry and samples nothing, names its first position and the
-/// token after its last for the drafter, and leaves its slot's cache length where the target's
-/// is (SD §3.4 `push_token_rows`; `DraftWork::refill`).
-#[test]
-fn a_refill_row_reads_what_its_draft_cache_lacks_and_writes_no_cache() {
-    // A request whose hit pins no draft block lacks its hit in its draft cache, which a refill
-    // reads; a prefill fills the draft cache of the tokens it computes.
-    let mut harness = Deployment::tokens().speculative(2).build();
-    let id = with_a_gap(&mut harness);
-    harness.settle(200);
-
-    let refills = harness.batches_of_function(id, "refill");
-    let Some(batch) = refills.first() else {
-        panic!("no refill ran: {:?}", harness.batches_of(id));
-    };
-    let columns = &batch.columns;
-    let rows = &columns.rows;
-    let DraftWork {
-        proposals,
-        lookahead,
-        refill: Some(start),
-    } = columns.drafts[0]
-    else {
-        panic!("{:?}", columns.drafts);
-    };
-    let tokens = columns.input_ids.len() as u32;
-    let end = start + tokens;
-    let context: Vec<u32> = prompt(1, 13)
-        .into_iter()
-        .chain(prompt(2, 7))
-        .chain(harness.tokens(id))
-        .collect();
-    let read: Vec<i32> = context[start as usize..end as usize]
-        .iter()
-        .map(|token| *token as i32)
-        .collect();
-    assert_eq!(columns.input_ids, read);
-    assert_eq!(proposals, 0);
-    assert_eq!(lookahead, Some(context[end as usize]));
-    assert_eq!(rows.calls[0].function, "refill");
-    assert!(rows.cache_positions.iter().all(|position| *position == -1));
-    assert_eq!(rows.logits_rows, [-1]);
-    assert_eq!(cell(batch, column::MODE, 0), mode::CACHE);
-    assert_eq!(cell(batch, column::TASK, 0), -1);
-    assert_eq!(cell(batch, column::CACHE_LENGTH, 0), i64::from(end));
-    assert_eq!(batch.shape.mode, StepMode::PREFILL_WRITE);
 }
 
 /// An image block in a prefill row is named in the batch's vision rows: the token of the batch

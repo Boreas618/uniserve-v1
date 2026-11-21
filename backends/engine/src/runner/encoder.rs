@@ -625,6 +625,9 @@ impl Forward for EncoderRunner {
             checkpoints: None,
             checkpoint_blocks: None,
             token_blocks: None,
+            parents: None,
+            draws: None,
+            accept_rates: None,
         };
 
         let ids = self.column(IDS, tokens, DType::U32)?;

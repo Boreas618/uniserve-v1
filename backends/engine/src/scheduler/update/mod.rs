@@ -48,7 +48,6 @@ use proto::request::{
 use storage::runtime::{self, Cause, Completion, GroupId, OwnerId};
 use uniserve::video::Phase;
 
-use super::kv;
 use super::types::{Error, Output, migratable};
 use super::{Request, RequestStatus, Scheduler, WorkerGroup};
 
@@ -238,7 +237,7 @@ impl Scheduler {
             request.last_progress = Instant::now();
 
             match batch.function.as_ref() {
-                "prefill" | "refill" => self.update_prefill(id, &batch, row, call),
+                "prefill" => self.update_prefill(id, &batch, row, call),
                 "decode" | "verify" => self.update_decode(id, &batch, row, call),
                 _ => self.update_media(id, &batch, row, call),
             }
@@ -249,21 +248,12 @@ impl Scheduler {
         }
     }
 
-    /// A prefill or refill chunk's output. A refill wrote the draft cache alone. A prefill chunk's
-    /// complete blocks are committed and the blocks no later call reads are given up (SD §4.4);
-    /// its prompt scores go to a request that asked for them; the chunk that ends the prompt
-    /// samples the first token, and a request that transfers then lends its KV once nothing of it
-    /// is in flight (`super::handoff`).
+    /// A prefill chunk's output. Its complete blocks are committed and the blocks no later call
+    /// reads are given up (SD §4.4); its prompt scores go to a request that asked for them; the
+    /// chunk that ends the prompt samples the first token, and a request that transfers then lends
+    /// its KV once nothing of it is in flight (`super::handoff`).
     fn update_prefill(&mut self, id: RequestId, batch: &Batch, row: usize, call: CallOutput) {
         let start = stated_start(batch, row);
-        if batch.function.as_ref() == "refill" {
-            self.record_refill(id, batch, row);
-            self.commit_filled(id, (batch, row, start));
-            return;
-        }
-
-        let sampled = !call.tokens.is_empty();
-        self.record_drafts(id, (batch, row, start), call.tokens.len(), sampled);
         // The chunk that samples the prompt's first token asked the drafter for proposals after
         // it, which the first verification carries (SD §7.2 "Speculation").
         if !call.tokens.is_empty()
@@ -329,7 +319,6 @@ impl Scheduler {
         request.num_computed_tokens = request.num_computed_tokens.saturating_sub(rejected);
         request.spec_token_ids.clone_from(&call.draft_token_ids);
         self.count_speculation(batch, row, &call);
-        self.record_drafts(id, (batch, row, start), tokens.len(), true);
 
         self.append_tokens(id, &tokens, &call, &eos);
         if self.runs(id) {
@@ -537,85 +526,6 @@ impl Scheduler {
         self.send(id, Event::PromptLogprobs { positions });
         true
     }
-
-    /// Advances a speculating request's draft cache over the entries call `row` of `batch`, which
-    /// started at cache position `start`, wrote (`S/speculation.rs:282-315`). An entry is the drafter's evaluation of the target's hidden
-    /// state at a position with the token after it, so a call writes those of its positions whose
-    /// next token it knows: a prefill chunk without image rows its tokens, but its last when it
-    /// neither samples nor knows the token after it; a decode or a verification one per token it
-    /// committed. The draft cache counts entries from its start, so a write past a gap, or past
-    /// the draft blocks the request holds, counts nothing.
-    fn record_drafts(
-        &mut self,
-        id: RequestId,
-        (batch, row, start): (&Batch, usize, u32),
-        committed: usize,
-        sampled: bool,
-    ) {
-        if !self.speculates() {
-            return;
-        }
-        let span = token_span(batch, row);
-        let tokens = len32(span.len());
-        let written = match batch.function.as_ref() {
-            "prefill" => {
-                let images = batch
-                    .columns
-                    .vision
-                    .iter()
-                    .any(|block| span.contains(&(block.token as usize)));
-                let known = sampled
-                    || batch
-                        .columns
-                        .drafts
-                        .get(row)
-                        .is_some_and(|draft| draft.lookahead.is_some());
-                if images {
-                    0
-                } else {
-                    tokens - u32::from(!known && tokens > 0)
-                }
-            }
-            "decode" | "verify" => len32(committed).max(1),
-            _ => 0,
-        };
-        self.extend_drafts(id, start, start.saturating_add(written));
-    }
-
-    /// Advances a request's draft cache over the entries a refill chunk wrote: its tokens from the
-    /// position it started at (`DraftWork::refill`).
-    fn record_refill(&mut self, id: RequestId, batch: &Batch, row: usize) {
-        let Some(request) = self.requests.get(&id) else {
-            return;
-        };
-        let start = batch
-            .columns
-            .drafts
-            .get(row)
-            .and_then(|draft| draft.refill)
-            .unwrap_or(request.num_draft_tokens);
-        self.extend_drafts(id, start, start.saturating_add(tokens_of(batch, row)));
-    }
-
-    /// The draft cache's entries `[start, end)` are valid: it reaches `end` when it reached
-    /// `start`, and the request holds draft blocks up to `end`.
-    fn extend_drafts(&mut self, id: RequestId, start: u32, end: u32) {
-        let Some(request) = self.requests.get(&id) else {
-            return;
-        };
-        let held = kv::draft_class(request, &self.groups).is_none_or(|(class, tokens)| {
-            request
-                .blocks
-                .get(class)
-                .is_some_and(|blocks| blocks.end.saturating_mul(tokens) >= end)
-        });
-        if let Some(request) = self.requests.get_mut(&id)
-            && held
-            && request.num_draft_tokens >= start
-        {
-            request.num_draft_tokens = request.num_draft_tokens.max(end);
-        }
-    }
 }
 
 /// The buffer pool's completions (SD §3.5 `responded`, §4.1).
@@ -772,27 +682,6 @@ impl Scheduler {
         completion: &Completion,
         follow: Vec<runtime::Request>,
     ) {
-        // Draft blocks are outside admission and take only the units the regions have free (SD
-        // §3.6): a `Full` to them leaves the draft cache short, which a refill fills later.
-        if let (runtime::Request::Allocate { class, .. }, Completion::Full { .. }) =
-            (request, completion)
-        {
-            let drafts = self
-                .requests
-                .get(&id)
-                .and_then(|row| kv::draft_class(row, &self.groups))
-                .is_some_and(|(draft, _)| draft == usize::from(*class));
-            if drafts {
-                if let Some(blocks) = self
-                    .requests
-                    .get_mut(&id)
-                    .and_then(|row| row.blocks.get_mut(usize::from(*class)))
-                {
-                    blocks.asked = blocks.end;
-                }
-                return self.response_arrived(id);
-            }
-        }
         if let Completion::Full { region } = completion {
             // An owner whose `Attach` found no room was never created, and takes no `Detach`.
             if let runtime::Request::Attach { .. } = request {
@@ -913,11 +802,6 @@ impl Scheduler {
         self.requests
             .get(&id)
             .is_some_and(|request| request.status == RequestStatus::Running)
-    }
-
-    /// Whether the deployment speculates: a group verifies drafts.
-    fn speculates(&self) -> bool {
-        self.groups.iter().any(|group| group.serves("verify"))
     }
 
     /// The end-of-sequence tokens the workers of `group` state.
@@ -1141,18 +1025,16 @@ fn token_span(batch: &Batch, row: usize) -> Range<usize> {
         .unwrap_or(0..0)
 }
 
-/// The cache position call `row` of `batch` was stated to start at: its first token's, or a
-/// refill's start in the draft cache (`DraftWork::refill`), whose tokens write no target entry.
+/// The cache position call `row` of `batch` was stated to start at: its first token's.
 fn stated_start(batch: &Batch, row: usize) -> u32 {
-    let refill = batch.columns.drafts.get(row).and_then(|draft| draft.refill);
     let first = token_span(batch, row).start;
-    let stated = batch
+    batch
         .columns
         .rows
         .cache_positions
         .get(first)
-        .and_then(|position| u32::try_from(*position).ok());
-    refill.or(stated).unwrap_or(0)
+        .and_then(|position| u32::try_from(*position).ok())
+        .unwrap_or(0)
 }
 
 /// The tokens call `row` of `batch` took from its step.

@@ -467,6 +467,16 @@ impl TensorHost {
         Ok(lend_slot(handles, Slot::Bound(history), Access::Read))
     }
 
+    /// The step's conditional acceptance rates, lent read-only (`-1` for standard rejection).
+    fn accept_rates(&mut self, handles: &mut Handles<ObjectEntry>) -> Result<u32, String> {
+        let rates = self
+            .step()?
+            .accept_rates
+            .clone()
+            .ok_or_else(|| "the step lends no acceptance rates".to_owned())?;
+        Ok(lend_slot(handles, Slot::Bound(rates), Access::Read))
+    }
+
     /// The expert load counters of routed block `block` the forward's context lends, writable;
     /// 0 where it counts none.
     fn expert_load(&mut self, handles: &mut Handles<ObjectEntry>, block: &str) -> u32 {
@@ -866,9 +876,8 @@ impl TensorHost {
         layer: u64,
         name: &str,
     ) -> Result<(Vec<u32>, Vec<u64>), String> {
-        let (batch, pages) = self.pages(present)?;
-        let field = self
-            .page_fields
+        let (batch, pages, page_fields) = self.pages(present)?;
+        let field = page_fields
             .iter()
             .position(|field| field == name)
             .and_then(context::PageField::of)
@@ -903,7 +912,7 @@ impl TensorHost {
         };
         let scales = lent.1.map(blocks_of).transpose()?;
         let written = lent.2.map(blocks_of).transpose()?;
-        let numbers = vec![u64::from(batch.page_size), batch.span() as u64];
+        let numbers = vec![u64::from(pages.block_size), batch.span() as u64];
         let columns = [
             pages.tables.clone(),
             batch.seq_lens.clone(),
@@ -1600,6 +1609,7 @@ impl InterfaceBackend for CheckpointBackend {
             }
             5 => ok_reply(&host.checkpoint_format()),
             6 => ok_reply(&host.quantization),
+            7 => ok_reply(&host.drafts),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }
@@ -1855,6 +1865,7 @@ impl InterfaceBackend for DeviceBackend {
             }
             10 => ok_reply(&host.sampling(handles)),
             11 => reply(host.token_history(handles)),
+            12 => reply(host.accept_rates(handles)),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }

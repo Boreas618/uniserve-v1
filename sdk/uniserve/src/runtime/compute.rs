@@ -264,6 +264,17 @@ pub fn expert_load(block: &str) -> Result<Tensor> {
     })
 }
 
+/// The step's `[drafts]` F32 conditional acceptance rates (`rates[0] < 0` selects standard exact
+/// equality; `rates[0] >= 0` selects synthetic acceptance with `Batch::draws`), lent read-only.
+/// Unbound when no rates are lent for this step.
+pub fn accept_rates() -> Result<Tensor> {
+    let handle = base::accept_rates()?;
+    Ok(match handle {
+        0 => Tensor::unbound(),
+        handle => Tensor::from_handle(handle),
+    })
+}
+
 /// A function of a model captured at one shape, on the devices that record graphs.
 #[derive(Debug)]
 pub struct Graph {

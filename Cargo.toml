@@ -53,7 +53,6 @@ members = [
     "packages/models/qwen3",
     "packages/models/qwen3-vl",
     "packages/models/qwen36",
-    "packages/models/qwen36-mtp",
     "packages/models/qwen4-exp",
     "packages/protocols/dynamo",
     "packages/protocols/http-api",
@@ -135,7 +134,7 @@ layers = { path = "packages/layers" }
 chat = { path = "packages/chat" }
 builtin-kernels = { path = "packages/kernels/builtin-kernels" }
 qwen3 = { path = "packages/models/qwen3" }
-qwen36-mtp = { path = "packages/models/qwen36-mtp" }
+qwen36 = { path = "packages/models/qwen36" }
 qwen4-exp = { path = "packages/models/qwen4-exp" }
 dynamo = { path = "packages/protocols/dynamo" }
 http-api = { path = "packages/protocols/http-api" }

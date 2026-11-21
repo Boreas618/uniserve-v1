@@ -21,7 +21,8 @@ use layers::nn::{Embedding, RmsNorm};
 use layers::ops::{INDEX_KEYS, IndexSelect, IndexSelectArgs, KvWrite, KvWriteArgs};
 use layers::prelude::*;
 use uniserve::checkpoint::Selection;
-use uniserve::compute::collective;
+use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value, collective};
+use uniserve::model::Proposal;
 
 use crate::attention::{Rope, WIN_STRIDE_BF16};
 use crate::config::Config;
@@ -29,14 +30,43 @@ use crate::hyper::{Connection, NormQuant, Spread, Streams};
 use crate::kernels::{
     DsparkAttend, DsparkAttendArgs, DsparkAttendInvQuant, DsparkAttendInvQuantArgs,
     DsparkBuildBlock, DsparkBuildBlockArgs, DsparkLocalArgmax, DsparkLocalArgmaxArgs,
-    DsparkPackDrafts, DsparkPackDraftsArgs, DsparkPopDraft, DsparkPopDraftArgs, DsparkReduceArgmax,
-    DsparkReduceArgmaxArgs, DsparkWriteContext, DsparkWriteContextArgs, RopeHeads, RopeHeadsArgs,
-    RopeHeadsInvQuant, RopeHeadsInvQuantArgs, SplitQKvNorm, SplitQKvNormArgs, StreamMeanCat,
-    StreamMeanCatArgs,
+    DsparkReduceArgmax, DsparkReduceArgmaxArgs, DsparkWriteContext, DsparkWriteContextArgs,
+    RopeHeads, RopeHeadsArgs, RopeHeadsInvQuant, RopeHeadsInvQuantArgs, SplitQKvNorm,
+    SplitQKvNormArgs, StreamMeanCat, StreamMeanCatArgs,
 };
 use crate::linear::{BlockScaled, quantize};
 use crate::model::{Head, MARK};
 use crate::moe::Experts;
+
+const DSPARK_PROPOSE_FILES: &[File] =
+    &[uniserve::kernel_file!("dspark_propose.py", "dspark_propose.py")];
+
+const PREPARE_ENTRIES: Source = Source::Triton {
+    files: DSPARK_PROPOSE_FILES,
+    module: "dspark_propose",
+    kernel: "dspark_prepare_entries",
+};
+
+const PACK_PROPOSAL: Source = Source::Triton {
+    files: DSPARK_PROPOSE_FILES,
+    module: "dspark_propose",
+    kernel: "dspark_pack_proposal",
+};
+
+const U32_PTR: Value = Value::Type {
+    name: "*u32",
+    aligned: false,
+};
+
+const I32_PTR: Value = Value::Type {
+    name: "*i32",
+    aligned: false,
+};
+
+const I64_ARG: Value = Value::Type {
+    name: "i64",
+    aligned: false,
+};
 
 /// Number of speculative draft tokens produced per verification step (`nextn = 3`).
 pub const DRAFT_TOKENS: usize = 3;
@@ -440,24 +470,69 @@ impl Dspark {
         self.main_norm.forward(&projected)
     }
 
-    /// Runs DSpark Step 0: writes context KV for all 3 stages, evaluates all 3 DSpark layers
-    /// once on `[anchor, noise, noise]`, runs the 3-step Markov chain, returns `d0` and packs
-    /// `(d1, d2)` into `carry` at `last[r]` for Steps 1 & 2.
+    /// Runs DSpark inside `DeepseekV41::forward`: prepares next token ids and last-standing
+    /// indices, writes context KV for all 3 stages, evaluates all 3 DSpark layers once on
+    /// `[anchor, noise, noise]`, runs the 3-step Markov chain, and returns `Proposal`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draft_step0(
+    pub(crate) fn propose(
         &self,
         ids: &Tensor,
         positions: &Tensor,
-        last: &Tensor,
+        offsets: &Tensor,
+        chosen_or_committed: &Tensor,
+        commit: Option<&Tensor>,
         main_x: &Tensor,
         drafter: &mut Context,
         target_embed: &Embedding,
         target_head: &Head,
         streams: &Streams,
         rope: &Rope,
-    ) -> Result<Outputs> {
+    ) -> Result<Proposal> {
         let tokens = ids.len();
-        let rows = last.len();
+        let rows = offsets.len().saturating_sub(1);
+        let vocab = target_head.vocabulary();
+        let vocab_cap = vocab.saturating_sub(1);
+
+        let mut next_ids = Tensor::temporary(&[tokens], DType::U32);
+        let mut last = Tensor::temporary(&[rows], DType::U32);
+        let is_verify = commit.is_some();
+        let entry_block = if is_verify {
+            (tokens / rows.max(1))
+                .max(DRAFT_TOKENS + 1)
+                .next_power_of_two()
+                .max(4)
+        } else {
+            128
+        };
+        let prep_constants: [Constant; 11] = [
+            ("ids_ptr", U32_PTR),
+            ("offsets_ptr", U32_PTR),
+            ("chosen_ptr", U32_PTR),
+            ("commit_ptr", U32_PTR),
+            ("next_ids_ptr", U32_PTR),
+            ("last_idx_ptr", U32_PTR),
+            ("rows", I64_ARG),
+            ("tokens", I64_ARG),
+            ("vocab_cap", I64_ARG),
+            ("IS_VERIFY", Value::Bool(is_verify)),
+            ("BLOCK", Value::from(entry_block)),
+        ];
+        let prep_module = compute::module(PREPARE_ENTRIES, &prep_constants)?;
+        compute::launch(
+            &prep_module,
+            Grid::linear(rows.max(1)),
+            &mut [
+                Arg::Read(ids),
+                Arg::Read(offsets),
+                Arg::Read(chosen_or_committed),
+                Arg::Read(commit.unwrap_or(ids)),
+                Arg::Write(&mut next_ids),
+                Arg::Write(&mut last),
+                Arg::from(rows),
+                Arg::from(tokens),
+                Arg::from(vocab_cap),
+            ],
+        )?;
 
         // 1. Bind the single-plane draft cache (`layer = 0`, `MARK = 16`, `width = 1216`).
         let key = main_x
@@ -498,9 +573,9 @@ impl Dspark {
         let mut block_ids = Tensor::temporary(&[rows * DRAFT_TOKENS], DType::U32);
         let mut block_pos = Tensor::temporary(&[rows * DRAFT_TOKENS], DType::I32);
         call::<DsparkBuildBlock>(DsparkBuildBlockArgs {
-            ids,
+            ids: &next_ids,
             positions,
-            last,
+            last: &last,
             anchor_ids: &mut anchor_ids,
             anchor_pos: &mut anchor_pos,
             block_ids: &mut block_ids,
@@ -508,6 +583,7 @@ impl Dspark {
             noise_id: self.noise_token_id,
             drafts: DRAFT_TOKENS,
         })?;
+        drop((next_ids, last));
 
         let embedded = target_embed.forward(&block_ids)?;
         drop(block_ids);
@@ -553,7 +629,6 @@ impl Dspark {
         let local_base = target_head.local_project(&normalized)?;
         drop(normalized);
 
-        let vocab = target_head.vocabulary();
         let ranks = target_head.ranks();
         let rank = target_head.rank();
         let shard_step = vocab.div_ceil(ranks);
@@ -612,29 +687,40 @@ impl Dspark {
         }
         drop((local_base, anchor_ids));
 
-        // 6. Pack `(d1, d2)` into row `last[r]` of `carry` (`[tokens, hidden_size]` BF16) so the
-        //    runner's `carry.index_select(&last, 0)` passes `[rows, hidden_size]` to Steps 1 & 2.
-        let mut carry = Tensor::temporary(&[tokens, self.hidden_size], DType::Bf16);
-        call::<DsparkPackDrafts>(DsparkPackDraftsArgs {
-            d1: &drafts[1],
-            d2: &drafts[2],
-            last,
-            carry: &mut carry,
-        })?;
+        // 6. Pack `[d0, d1, d2]` into `Proposal { tokens: [rows, 3] U32, parents: [rows, 3] I32 }`.
+        let mut prop_tokens = Tensor::temporary(&[rows, DRAFT_TOKENS], DType::U32);
+        let mut prop_parents = Tensor::temporary(&[rows, DRAFT_TOKENS], DType::I32);
+        let pack_block = 64usize;
+        let pack_constants: [Constant; 9] = [
+            ("draft_ptr", U32_PTR),
+            ("tokens_out_ptr", U32_PTR),
+            ("parents_out_ptr", I32_PTR),
+            ("rows", I64_ARG),
+            ("step", I64_ARG),
+            ("vocab_cap", I64_ARG),
+            ("DRAFTS", Value::from(DRAFT_TOKENS)),
+            ("BLOCK", Value::from(pack_block)),
+            ("num_warps", Value::Integer(1)),
+        ];
+        let pack_module = compute::module(PACK_PROPOSAL, &pack_constants)?;
+        for (step, draft) in drafts.iter().enumerate() {
+            compute::launch(
+                &pack_module,
+                Grid::linear(rows.div_ceil(pack_block).max(1)),
+                &mut [
+                    Arg::Read(draft),
+                    Arg::Write(&mut prop_tokens),
+                    Arg::Write(&mut prop_parents),
+                    Arg::from(rows),
+                    Arg::from(step),
+                    Arg::from(vocab_cap),
+                ],
+            )?;
+        }
 
-        Ok(Outputs::tokens(drafts.swap_remove(0)).hidden(carry))
-    }
-
-    /// Runs DSpark Step 1 or Step 2: pops the next packed draft from `current` in ~1 µs.
-    pub fn draft_pop(&self, current: &Tensor) -> Result<Outputs> {
-        let rows = current.len();
-        let mut token = Tensor::temporary(&[rows], DType::U32);
-        let mut next_carry = Tensor::temporary(&[rows, self.hidden_size], DType::Bf16);
-        call::<DsparkPopDraft>(DsparkPopDraftArgs {
-            carry_in: current,
-            out_token: &mut token,
-            carry_out: &mut next_carry,
-        })?;
-        Ok(Outputs::tokens(token).hidden(next_carry))
+        Ok(Proposal {
+            tokens: prop_tokens,
+            parents: prop_parents,
+        })
     }
 }

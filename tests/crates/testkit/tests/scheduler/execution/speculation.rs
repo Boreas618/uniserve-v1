@@ -10,17 +10,15 @@
 //! at a logical position is the fake's draw there, so a request generates the same tokens
 //! whatever it speculates: speculation changes how many calls it takes, never what it sends.
 
-use std::ops::Range;
 use std::sync::Arc;
 
 use engine::batch::philox::DrawAddress;
 use engine::batch::Batch;
 use proto::request::{Event, RequestId};
-use storage::runtime::Request;
 use testkit::executor::output_of;
 use testkit::text::scored;
 
-use crate::harness::{Deployment, Harness, prompt, row_span, token};
+use crate::harness::{Deployment, Harness, row_span, token};
 
 /// The drafts a verification carries in these cases' deployments.
 const DRAFTS: u32 = 2;
@@ -117,20 +115,6 @@ fn verifications(harness: &Harness, id: RequestId) -> Vec<(i32, Vec<u32>)> {
         .collect()
 }
 
-/// Request `id`'s refills in order: the positions of its draft cache each one evaluates.
-fn refills(harness: &Harness, id: RequestId) -> Vec<Range<u32>> {
-    let refills = harness.batches_of_function(id, "refill");
-    refills
-        .iter()
-        .map(|batch| {
-            let row = batch.requests.iter().position(|of| *of == id).unwrap();
-            let start = batch.columns.drafts[row].refill.unwrap();
-            let tokens = row_span(batch, id).unwrap().len() as u32;
-            start..start + tokens
-        })
-        .collect()
-}
-
 /// Checks that every verification of `verifications` but the last is followed by one that starts
 /// after the drafts it accepted, `right` of those it carried at most, and the token after them:
 /// what it rejected was not computed, and the next call writes those positions again.
@@ -140,41 +124,6 @@ fn rolled_back(verifications: &[(i32, Vec<u32>)], right: usize) {
         let accepted = drafts.len().min(right) as i32;
         assert_eq!(*next, start + accepted + 1, "{verifications:?}");
     }
-}
-
-/// The deployment of the refill cases: chunks and steps of eight tokens, so that a draft cache's
-/// gap longer than that is refilled in chunks.
-fn refilling() -> Deployment {
-    Deployment::tokens()
-        .batch(8, 8)
-        .chunk(8)
-        .speculative(DRAFTS)
-}
-
-/// A request with a gap in its draft cache: request 1, of a prompt of 13 tokens, commits its
-/// three full blocks and ends; whatever draft blocks it committed are evicted by another epoch,
-/// so that request 2, whose 20-token prompt continues request 1's, pins the three target blocks
-/// and no draft block. Its draft cache then lacks every position, those its prefill writes after
-/// the hit included, which do not continue the draft cache's valid prefix (SD §7.2
-/// "Speculation": drafts only while the draft cache covers the visible tokens).
-pub(crate) fn with_a_gap(harness: &mut Harness) -> RequestId {
-    harness.submit(token(1, 13, 1));
-    harness.settle(100);
-    let drafts: Vec<storage::Key> = harness
-        .taken()
-        .into_iter()
-        .filter_map(|request| match request {
-            Request::Commit { class: 1, key, .. } => Some(key),
-            _ => None,
-        })
-        .collect();
-    if !drafts.is_empty() {
-        harness.elsewhere(&[Request::Evict { keys: drafts }]);
-    }
-
-    let mut continuing = token(2, 20, 8);
-    continuing.prompt_token_ids = prompt(1, 13).into_iter().chain(prompt(2, 7)).collect();
-    harness.submit(continuing)
 }
 
 /// A verification commits the drafts its own samples confirm and the sample after them, and its
@@ -278,55 +227,10 @@ fn the_first_verification_after_a_prompt_carries_the_drafts_its_prefill_proposed
     harness.settle(200);
 
     let key = stream(&harness, id);
-    assert!(
-        refills(&harness, id).is_empty(),
-        "{:?}",
-        refills(&harness, id)
-    );
     let verifications = verifications(&harness, id);
     assert_eq!(
         verifications.first(),
         Some(&(6, vec![sample(key, 7), sample(key, 8)]))
     );
     assert_eq!(harness.tokens(id), model(key, 6, 12));
-}
-
-/// A draft cache with a gap is refilled when the policy names the refill: from its valid end, in
-/// chunks of the step's tokens that continue each other, up to the tokens its request computed;
-/// no verification carries drafts before the refill reaches them, and later ones do (SD §3.3
-/// `Refill`; §3.4: the policy's `refill`; §7.1 "A refill chunk"; §7.2 "Speculation").
-#[test]
-fn a_draft_cache_with_a_gap_is_refilled_from_its_valid_end_when_the_policy_names_it() {
-    let mut harness = refilling().build();
-    let id = with_a_gap(&mut harness);
-    harness.settle(300);
-
-    let prefill = harness.batches_of(id).remove(0);
-    assert_eq!(prefill.function, "prefill");
-    assert_eq!(
-        prefill.columns.rows.cache_positions[0], 12,
-        "it runs from its hit"
-    );
-    assert_eq!(refills(&harness, id), [0..8, 8..16, 16..20]);
-
-    let calls = harness.batches_of(id);
-    let last_refill = calls
-        .iter()
-        .rposition(|batch| batch.function == "refill")
-        .unwrap();
-    for (at, batch) in calls.iter().enumerate() {
-        if batch.function == "verify" && at < last_refill {
-            assert_eq!(
-                batch.columns.input_ids.len(),
-                1,
-                "no drafts before the refill"
-            );
-        }
-    }
-    let after = verifications(&harness, id);
-    assert!(
-        after.iter().any(|(_, drafts)| drafts.len() == 2),
-        "{after:?}"
-    );
-    assert_eq!(harness.tokens(id).len(), 8);
 }

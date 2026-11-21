@@ -564,10 +564,6 @@ impl Scheduler {
         if need == 0 {
             return self.wait_for_available(id, region);
         }
-        let need = self.give_up_drafts(region, need);
-        if need == 0 {
-            return self.wait_for_available(id, region);
-        }
         let need = self.return_admissions(region, need);
         if need == 0 {
             return self.wait_for_available(id, region);
@@ -709,24 +705,6 @@ impl Scheduler {
         let units = self.units_short(id, region);
         let awaited = self.given_back(region);
         self.short.insert(id, (region, units, awaited));
-    }
-
-    /// Gives up draft tables until their units in `region` cover `need`, and returns what is left
-    /// of it (SD §3.6, §7.2 "Draft release"; `S/speculation.rs:474-525`). Draft blocks are outside
-    /// admission: the idle running requests with the fewest tokens left to generate go first
-    /// (`draft_order`), each giving up its whole draft table by one `Release` through the
-    /// executor and starting its draft cache again from nothing (`give_up_draft`).
-    pub(super) fn give_up_drafts(&mut self, region: usize, need: u32) -> u32 {
-        let mut need = need;
-        let running = self.running.iter().filter_map(|id| self.requests.get(id));
-        for id in kv::draft_order(running, region, &self.groups) {
-            if need == 0 {
-                break;
-            }
-            let freed = self.give_up_draft(id);
-            need = need.saturating_sub(freed.get(region).copied().unwrap_or(0));
-        }
-        need
     }
 
     /// Returns admissions under way to the waiting queue until the units their tables hold in

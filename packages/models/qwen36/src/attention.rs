@@ -14,10 +14,20 @@ use std::ops::Range;
 
 use layers::nn::{Heads, Linear, Partial, RmsNorm, RowLinear};
 use layers::ops::{
-    ActAndMul, ActAndMulArgs, PagedAttention, PagedAttentionArgs, QkNormRope, QkNormRopeArgs,
-    activation,
+    ActAndMul, ActAndMulArgs, DEFAULT_SPAN, PagedAttention, PagedAttentionArgs, QkNormRope,
+    QkNormRopeArgs, activation,
 };
 use layers::prelude::*;
+
+/// Optional per-call attention coordinate overrides passed through to [`PagedAttentionArgs`].
+#[derive(Clone, Copy)]
+pub struct AttentionCoords<'a> {
+    pub lengths: &'a Tensor,
+    pub offsets: &'a Tensor,
+    pub queries: &'a Tensor,
+    pub slots: &'a Tensor,
+    pub span: usize,
+}
 
 /// Causal self-attention over the request's appended keys and values, its heads gated.
 pub struct GatedAttention {
@@ -119,6 +129,31 @@ impl GatedAttention {
         context: &mut Context,
         layer: usize,
     ) -> Result<Partial> {
+        let unbound = Tensor::unbound();
+        self.forward_over(
+            x,
+            rope,
+            context,
+            layer,
+            AttentionCoords {
+                lengths: &unbound,
+                offsets: &unbound,
+                queries: &unbound,
+                slots: &unbound,
+                span: DEFAULT_SPAN,
+            },
+        )
+    }
+
+    /// Attends `x` over `context` using explicit per-call [`AttentionCoords`] overrides.
+    pub fn forward_over(
+        &self,
+        x: &Tensor,
+        rope: (&Tensor, &Tensor),
+        context: &mut Context,
+        layer: usize,
+        coords: AttentionCoords<'_>,
+    ) -> Result<Partial> {
         let tokens = x.len();
         let Heads {
             heads,
@@ -161,6 +196,11 @@ impl GatedAttention {
             scale: self.scale,
             max_kv_len,
             out: &mut attended,
+            lengths: coords.lengths,
+            offsets: coords.offsets,
+            queries: coords.queries,
+            slots: coords.slots,
+            span: coords.span,
         })?;
         drop((query, key, value, heads_view));
 

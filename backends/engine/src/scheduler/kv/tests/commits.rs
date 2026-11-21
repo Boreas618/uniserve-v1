@@ -2,7 +2,6 @@ use super::*;
 use storage::key::{Digest, encoder_output};
 
 use crate::scheduler::kv::Step;
-use crate::scheduler::kv::commits::draft_order;
 use crate::scheduler::kv::tables::{commit, fit_chunk, kept_for, restored, run, state_position};
 use crate::scheduler::types::span;
 
@@ -692,42 +691,6 @@ fn a_verification_commits_its_checkpoint_once_its_accepted_tokens_reach_the_boun
             asked: 2
         }
     );
-}
-
-#[test]
-fn drafts_are_given_up_from_the_request_with_the_fewest_tokens_left() {
-    let draft = (ContextPolicy::optional_lookahead(), 4);
-    let mut session = serving(&[full(4), draft], KvCacheConfig::default());
-    for (id, generated) in [(1, 2), (2, 10), (3, 0)] {
-        let id = session.request(id, (1..=8).collect());
-        let request = session.row_mut(id);
-        request.status = RequestStatus::Running;
-        request.token_ids.extend(std::iter::repeat_n(5, generated));
-        request.num_draft_tokens = 8;
-        request.blocks[1] = Blocks {
-            first: 0,
-            shared: 1,
-            end: 3,
-            asked: 3,
-        };
-        session.scheduler.running.push(id);
-    }
-    // Request 3 has a draft block outstanding.
-    session.row_mut(RequestId(3)).blocks[1].asked = 4;
-
-    assert_eq!(
-        draft_order(
-            session.scheduler.running.iter().map(|id| session.row(*id)),
-            0,
-            &session.scheduler.groups
-        ),
-        [RequestId(2), RequestId(1)]
-    );
-    let freed = session.scheduler.give_up_draft(RequestId(2));
-    assert_eq!(freed[0], 3);
-    assert_eq!(session.stamped(), [release(2, 1, 0, 3)]);
-    assert_eq!(session.row(RequestId(2)).blocks[1], Blocks::default());
-    assert_eq!(session.row(RequestId(2)).num_draft_tokens, 0);
 }
 
 #[test]

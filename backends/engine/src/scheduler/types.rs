@@ -21,7 +21,7 @@ use crate::batch::{Batch, BatchId, BatchOutput, Capacity};
 pub(super) const STEPS: &str = "engine::scheduler::steps";
 
 /// The function names of a token sequence whose workers must state a longest sequence.
-pub(super) const SEQUENCE_FUNCTIONS: [&str; 4] = ["prefill", "decode", "verify", "refill"];
+pub(super) const SEQUENCE_FUNCTIONS: [&str; 3] = ["prefill", "decode", "verify"];
 
 /// The executor of a scheduler's worker groups, as the scheduler drives it (BP §9 and §17, A1
 /// to A4).

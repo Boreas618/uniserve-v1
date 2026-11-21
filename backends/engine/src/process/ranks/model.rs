@@ -463,35 +463,8 @@ impl ModelRunner {
             &crate::probes::module_functions(builtins, package),
             load_format,
             &self.engine_config().model.quantization,
+            drafts,
         )?)
-    }
-
-    /// The context of the drafter this rank's checkpoint carries, as a placement that loads it
-    /// holds it ([`crate::memory::context::draft_pages`]), `(layers, kv_heads, head_dim,
-    /// index_keys)`: what the rank's cache lays out whether or not the deployment speculates, so
-    /// a kernel generation of other drafts verifies over it in place.
-    /// `None` for a checkpoint that carries no drafter, and for one whose drafter this rank's
-    /// placement does not load, which no generation speculates with either.
-    pub(crate) fn drafter_cache(&self) -> Result<Option<crate::memory::context::KeyValues>> {
-        if self.is_video() {
-            bail!(
-                "{} is a media model, which keeps no draft cache",
-                self.checkpoint().display()
-            );
-        }
-        // The placement of one draft states the drafter's layers as any count of drafts does; a
-        // model that computes no draft function states none.
-        let drafts = self.engine_config().speculative.num_draft_tokens.max(1);
-        match self.load_drafting(&nn::MetaWeights::new(), &self.experts(), drafts) {
-            Ok(model) => Ok(crate::memory::context::draft_pages(&model.contexts())),
-            Err(why) => {
-                tracing::info!(
-                    why = format!("{why:#}"),
-                    "the rank's placement loads no drafter: its cache lays out no draft cache"
-                );
-                Ok(None)
-            }
-        }
     }
 
     /// The routed expert layers of this rank's checkpoint, by module path, each with the experts

@@ -4,11 +4,11 @@ use std::cell::RefCell;
 
 use layers::nn::{Embedding, HyperStreams, RmsNorm, SinkhornConfig, sample};
 use layers::ops::{
-    INDEX_KEYS, IndexSelect, IndexSelectArgs, KEYS, KvWrite, KvWriteArgs, VALUES, VocabUnpad,
-    VocabUnpadArgs,
+    Accept, AcceptArgs, INDEX_KEYS, IndexSelect, IndexSelectArgs, KEYS, KvWrite, KvWriteArgs,
+    VALUES, VocabUnpad, VocabUnpadArgs,
 };
 use layers::prelude::*;
-use uniserve::compute::collective;
+use uniserve::compute::{self, collective};
 
 use crate::attention::{Attention, Layout, Lent, PLANES, Rope};
 use crate::config::Config;
@@ -23,13 +23,20 @@ use crate::moe::Experts;
 
 /// What one request keeps on the device:
 /// - `rows`: 16-plane compact MXFP8/NVFP4 target KV + index key context (`39,936 B/pos`).
-/// - `hidden`: DSpark conditioning `main_x` (`[tokens, 5120]` BF16 = `10,240 B/pos`).
-/// - `drafter`: 1-plane DSpark 3-stage MXFP8 context (`2,496 B/pos`, sharing `span = 16`).
-#[derive(Contexts)]
+/// - `drafter`: optional 1-plane DSpark 3-stage MXFP8 context (`2,496 B/pos`, sharing `span = 16`).
 pub struct DeepseekV41State {
     pub rows: Context,
-    pub hidden: Context,
-    pub drafter: Context,
+    pub drafter: Option<Context>,
+}
+
+impl Contexts for DeepseekV41State {
+    fn named(&mut self) -> Vec<(&'static str, &mut Context)> {
+        let mut contexts = vec![("rows", &mut self.rows)];
+        if let Some(drafter) = &mut self.drafter {
+            contexts.push(("drafter", drafter));
+        }
+        contexts
+    }
 }
 
 /// The channels of a position's key and value head in each plane (`MARK = 16` BF16).
@@ -236,7 +243,6 @@ pub struct DeepseekV41 {
     layout: Layout,
     rope: Rope,
     dspark: Option<Dspark>,
-    hidden_size: usize,
 }
 
 impl Model for DeepseekV41 {
@@ -299,7 +305,7 @@ impl Model for DeepseekV41 {
             }
         };
 
-        let dspark = match config.has_dspark() {
+        let dspark = match checkpoint.drafts() > 0 && config.has_dspark() {
             true => Some(Dspark::open(&config, &weights, mesh)?),
             false => None,
         };
@@ -319,7 +325,6 @@ impl Model for DeepseekV41 {
             layout,
             rope,
             dspark,
-            hidden_size: config.hidden_size,
         })
     }
 
@@ -338,8 +343,7 @@ impl Model for DeepseekV41 {
         };
         DeepseekV41State {
             rows: planes(self.layout.planes),
-            hidden: Context::append(1, &[("hidden", DType::Bf16, &[self.hidden_size])]),
-            drafter: planes(1),
+            drafter: self.dspark.as_ref().map(|_| planes(1)),
         }
     }
 
@@ -348,7 +352,7 @@ impl Model for DeepseekV41 {
         if tokens == 0 {
             return None;
         }
-        let function = match self.dspark.is_some() {
+        let function = match self.dspark.is_some() && request.generated() > 0 {
             true => "verify",
             false => "forward",
         };
@@ -356,35 +360,6 @@ impl Model for DeepseekV41 {
     }
 
     fn forward(&self, batch: &mut Batch<DeepseekV41State>) -> Result<Outputs> {
-        if batch.function() == "draft" {
-            let Some(dspark) = &self.dspark else {
-                return Err(Error::new("checkpoint carries no DSpark drafter"));
-            };
-            // Stateless Step-0 detection: Step 0 carries `tokens > rows` (`4*R`, `512`, or `4096`)
-            // during serving/capture, and `F32` dummy sampling during `ShapeHost` discovery;
-            // chained Steps 1..DRAFT_TOKENS always pass `ids.len() == logits.len() == rows` with
-            // `U32` sampling. Keeping this stateless avoids cross-thread races between concurrent
-            // paired comparisons on the worker thread and graph capture on the capture thread.
-            let is_step0 =
-                batch.ids.len() != batch.logits.len() || batch.sampling.dtype() != DType::U32;
-            let (past_hidden, _) = batch.contexts.hidden.split();
-            return if is_step0 {
-                dspark.draft_step0(
-                    batch.ids,
-                    batch.positions,
-                    batch.logits,
-                    past_hidden,
-                    &mut batch.contexts.drafter,
-                    &self.embed,
-                    &self.head,
-                    &self.streams,
-                    &self.rope,
-                )
-            } else {
-                dspark.draft_pop(past_hidden)
-            };
-        }
-
         let (ids, logits_rows, sampling) = (batch.ids, batch.logits, batch.sampling);
         let (positions, offsets) = (batch.positions, batch.offsets);
         let embedded = self.embed.forward(ids)?;
@@ -436,7 +411,7 @@ impl Model for DeepseekV41 {
         drop((h, pre));
         let normalized = self.norm.forward(&x)?;
         drop(x);
-        let tokens = if sampling.shape().len() == 2 && sampling.width() == 0 {
+        let chosen = if sampling.shape().len() == 2 && sampling.width() == 0 {
             self.head.greedy_argmax(&normalized, logits_rows)?
         } else {
             let logits = self.head.forward(&normalized, logits_rows)?;
@@ -445,18 +420,72 @@ impl Model for DeepseekV41 {
             tokens
         };
 
-        if let Some(dspark) = &self.dspark {
-            drop(normalized);
-            let main_x = dspark.combine_hidden(&captured[0], &captured[1], &captured[2])?;
-            drop(captured);
-            let (_, kept) = batch.contexts.hidden.split();
-            compute::copy(kept, &main_x)?;
-            return Ok(Outputs::tokens(tokens).hidden(main_x));
+        let Some(dspark) = &self.dspark else {
+            return Ok(Outputs::tokens(chosen).hidden(normalized));
+        };
+        let is_verify = batch.function() == "verify";
+        let parents = batch.parents;
+        let draws = batch.draws;
+        let drafter_ctx = batch
+            .contexts
+            .drafter
+            .as_mut()
+            .ok_or_else(|| Error::new("DSpark drafter enabled without lent `drafter` context"))?;
+        let main_x = dspark.combine_hidden(&captured[0], &captured[1], &captured[2])?;
+        drop(captured);
+
+        if is_verify {
+            let tokens = ids.len();
+            let rates = compute::accept_rates()?;
+            let mut commit = Tensor::temporary(&[tokens], DType::U32);
+            let mut committed = Tensor::temporary(&[tokens], DType::U32);
+            call::<Accept>(AcceptArgs {
+                chosen: &chosen,
+                ids,
+                parents,
+                offsets,
+                rates: &rates,
+                draws,
+                commit: &mut commit,
+                committed: &mut committed,
+            })?;
+            drop((chosen, rates));
+
+            let proposal = dspark.propose(
+                ids,
+                positions,
+                offsets,
+                &committed,
+                Some(&commit),
+                &main_x,
+                drafter_ctx,
+                &self.embed,
+                &self.head,
+                &self.streams,
+                &self.rope,
+            )?;
+            drop(main_x);
+            return Ok(Outputs::tokens(committed)
+                .commit(commit)
+                .propose(proposal)
+                .hidden(normalized));
         }
 
-        let (_, kept) = batch.contexts.hidden.split();
-        compute::copy(kept, &normalized)?;
-        Ok(Outputs::tokens(tokens).hidden(normalized))
+        let proposal = dspark.propose(
+            ids,
+            positions,
+            offsets,
+            &chosen,
+            None,
+            &main_x,
+            drafter_ctx,
+            &self.embed,
+            &self.head,
+            &self.streams,
+            &self.rope,
+        )?;
+        drop(main_x);
+        Ok(Outputs::tokens(chosen).propose(proposal).hidden(normalized))
     }
 
     fn compute_logits(&self, hidden: &Tensor) -> Result<Tensor> {

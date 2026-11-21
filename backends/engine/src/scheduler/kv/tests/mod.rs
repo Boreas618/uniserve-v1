@@ -23,8 +23,7 @@ const WINDOW: std::num::NonZeroU32 = std::num::NonZeroU32::new(64).unwrap();
 
 use super::super::tests::capacity;
 use super::super::{Blocks, Executor, Output, Request, RequestStatus, Scheduler};
-use super::cache::LOW_WATERMARK;
-use super::commits::{draft_tokens, settled};
+use super::commits::settled;
 use super::tables::{ahead, count_asked, holds_blocks_for};
 use super::{DEVICE, HOST, REMOTE};
 
@@ -380,66 +379,6 @@ fn keys_chain_the_prompt_under_the_seed_and_the_isolation_key() {
             "2fa8b480f6a0e7db59c2d7d139b2eb3ed0e146ea90f851648a545756422560d5"
         ]
     );
-
-    // A draft block's key covers the token after it: seven tokens complete one block.
-    let mut session = serving(
-        &[full(4), (ContextPolicy::optional_lookahead(), 4)],
-        KvCacheConfig::default(),
-    );
-    let id = session.request(1, (1..=8).collect());
-    assert_eq!(session.row(id).keys[1].len(), 1);
-
-    // A hit of 4 tokens whose draft block is on the device starts the draft cache there.
-    let keys = session.row(id).keys.clone();
-    session.list(&[(keys[0][0], 0, DEVICE), (keys[1][0], 1, DEVICE)]);
-    let asks = session.scheduler.admission_requests(id);
-    assert_eq!(
-        asks[..2],
-        [pin(1, 0, 0, &keys[0][..1]), pin(1, 1, 0, &keys[1][..1])]
-    );
-    session.respond(&asks, &[pinned(1), pinned(1), allocated(3)]);
-    assert!(settled(
-        session.row(id),
-        &session.scheduler.groups,
-        &session.scheduler.budget
-    ));
-    assert_eq!(draft_tokens(session.row(id), &session.scheduler.groups), 4);
-}
-
-#[test]
-fn a_draft_cache_hit_allocates_its_first_chunk_before_admission_ends() {
-    let mut session = serving(
-        &[full(4), (ContextPolicy::optional_lookahead(), 4)],
-        KvCacheConfig::default(),
-    );
-    session.scheduler.config.draft_tokens = 3;
-    let id = session.request(1, (1..=8).collect());
-    session.row_mut(id).status = RequestStatus::WaitingForRemoteKvs;
-
-    // Round 1 pins the hit's full and draft blocks and allocates the full class's first chunk,
-    // holding back the draft allocation until its pin confirms block 0 is on device.
-    let keys = session.row(id).keys.clone();
-    session.list(&[(keys[0][0], 0, DEVICE), (keys[1][0], 1, DEVICE)]);
-    let asks = session.scheduler.admission_requests(id);
-    assert_eq!(
-        asks,
-        [
-            pin(1, 0, 0, &keys[0][..1]),
-            pin(1, 1, 0, &keys[1][..1]),
-            allocate(1, 0, 1, 2),
-        ]
-    );
-
-    // Once the draft pin lands, follow allocates the draft blocks covering the remaining
-    // prompt chunk and low watermark so the first prefill writes them before verifying.
-    let count = 2 + LOW_WATERMARK - 1;
-    let follow = session.respond(&asks, &[pinned(1), pinned(1), allocated(2)]);
-    assert_eq!(follow, [allocate(1, 1, 1, count)]);
-    let follow_next = session.respond(&follow, &[allocated(count)]);
-    assert!(follow_next.is_empty());
-    assert_eq!(session.row(id).blocks[1].shared, 1);
-    assert_eq!(session.row(id).blocks[1].end, 2 + LOW_WATERMARK);
-    assert_eq!(draft_tokens(session.row(id), &session.scheduler.groups), 4);
 }
 
 #[test]

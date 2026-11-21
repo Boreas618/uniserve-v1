@@ -405,6 +405,11 @@ impl Planes {
         self.device.as_ref().map(|device| device.device)
     }
 
+    /// Units of the pool, including the padding unit.
+    pub(crate) fn units(&self) -> u32 {
+        self.units
+    }
+
     /// Where the Storage Server retains every unit's bytes, run by run; empty for planes local
     /// to the process and for planes that hold no device.
     pub(crate) fn runs(&self) -> &[crate::memory::pool::info::CachePlaneRun] {
@@ -513,48 +518,28 @@ impl Planes {
         Ok(Some(scales))
     }
 
-    /// The attention group `group` as a forward is lent it ([`Blocks`]): each layer's column of
-    /// every unit, `[layers, units, block_size, kv_heads, head_dim]` keys and values, the flags
-    /// and scales of the same cells as `[layers, units, 1, 1, 1]`, and the index keys of a
-    /// group that keeps them as `[layers, units, block_size / ratio, width]`, with `tables` and
-    /// `workspace` as the caller lends them. A block of the group is a unit.
+    /// The attention group `group` as a forward is lent it ([`Blocks`]): each layer over `span`
+    /// columns of every unit, `[layers, span · units, block_size / span, kv_heads, head_dim]`
+    /// keys and values, the flags and scales of the same cells as `[layers, span · units, 1, 1,
+    /// 1]`, and the index keys of a group that keeps them as `[layers, span · units, (block_size /
+    /// span) / ratio, width]`, with `tables` and `workspace` as the caller lends them.
     pub(crate) fn blocks(
         &self,
         group: &GroupLayout,
         tables: Tensor,
         workspace: Tensor,
     ) -> Result<Blocks> {
-        if group.layers.len() > self.layout.columns as usize {
-            return Err(Error::Invalid(format!(
-                "a cache group of {} layers over units of {} columns",
-                group.layers.len(),
-                self.layout.columns
-            )));
-        }
-
-        // The group's page is one unit, so its layers are the cache's first columns.
-        self.column_blocks(group, 1, group.block_size, (tables, workspace))
-    }
-
-    /// The draft group `group`, each layer lying over `span` columns, as a drafter's forward is
-    /// lent it: blocks of `block_size / span` positions, `[layers, span · units, block_size /
-    /// span, kv_heads, head_dim]`, block `c · units + u` of a layer holding the `c`-th run of the
-    /// draft page in unit `u`, with the flags, scales and index keys of the same cells.
-    pub(crate) fn draft_blocks(
-        &self,
-        group: &GroupLayout,
-        span: u32,
-        tables: Tensor,
-        workspace: Tensor,
-    ) -> Result<Blocks> {
+        let span = self.layout.group_span(group);
+        let tokens = group.block_size / span;
         if group.layers.len() as u32 * span > self.layout.columns {
             return Err(Error::Invalid(format!(
-                "a draft group of {} layers over {span} columns each in units of {} columns",
+                "a cache group of {} layers over {span} columns each in units of {} columns",
                 group.layers.len(),
                 self.layout.columns
             )));
         }
-        self.column_blocks(group, span, group.block_size / span, (tables, workspace))
+
+        self.column_blocks(group, span, tokens, (tables, workspace))
     }
 
     /// The state group's fields as a forward is lent them: per recurrent layer, per field of
@@ -1629,23 +1614,18 @@ mod tests {
 
         let layout = CacheLayout::dense(16, 4, 1, 8, PrefixCacheDtype::BFloat16)
             .with_index_keys(keys)?
-            .with_draft(1, 1, 8)?;
-        let draft = layout.group(1).unwrap().clone();
-        let span = layout.draft_span().expect("the layout holds a draft group");
-        assert_eq!(span, 4);
+            .with_appended("mtp", 1, 1, 8)?;
+        let spanned = layout.group(1).unwrap().clone();
+        assert_eq!(layout.group_span(&spanned), 4);
         let planes = Planes::meta(Arc::new(layout), 8)?;
 
-        let blocks = planes.draft_blocks(
-            &draft,
-            span,
-            none(&[1, 1], DType::U32),
-            none(&[64], DType::U8),
-        )?;
+        let blocks =
+            planes.blocks(&spanned, none(&[1, 1], DType::U32), none(&[64], DType::U8))?;
         assert_eq!(blocks.planes(0)?.0.dims(), [32, 16, 1, 8]);
         assert_eq!(
             blocks
                 .index_keys(0)?
-                .expect("the drafter keeps index keys")
+                .expect("the spanned group keeps index keys")
                 .dims(),
             [32, 4, 6]
         );

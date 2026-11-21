@@ -178,15 +178,14 @@ fn token_functions(
     functions: &[String],
     rows: u32,
 ) -> BTreeMap<String, u32> {
-    const TOKENS: [&str; 4] = ["prefill", "decode", "verify", "refill"];
-    let refills = served.contains_key("refill");
+    const TOKENS: [&str; 3] = ["prefill", "decode", "verify"];
 
     let mut stated = served.clone();
     for token in TOKENS {
         stated.remove(token);
     }
     for function in functions {
-        if TOKENS.contains(&function.as_str()) && (function != "refill" || refills) {
+        if TOKENS.contains(&function.as_str()) {
             stated.insert(function.clone(), rows);
         }
     }
@@ -199,10 +198,9 @@ fn token_shape(shape: &Shape) -> bool {
     matches!(shape.function.as_ref(), "prefill" | "decode" | "verify")
 }
 
-/// Whether a batch is formed against `bucket`: a drafter's bucket and an expert join serve no
-/// scheduled function, and no batch states them.
+/// Whether a batch is formed against `bucket`: an expert join serves no scheduled function.
 fn batched(bucket: &crate::runner::buckets::Bucket) -> bool {
-    !matches!(bucket.function.as_ref(), "draft" | "expert_join")
+    bucket.function.as_ref() != "expert_join"
 }
 
 /// The tokens one scheduling step holds (`SchedulerConfig::max_num_batched_tokens`, SD §7.1): the

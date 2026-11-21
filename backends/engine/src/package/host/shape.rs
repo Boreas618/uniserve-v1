@@ -275,10 +275,9 @@ pub(crate) struct ShapeHost {
     checkpoint: Arc<nn::Checkpoint>,
     load_format: String,
     quantization: uniserve::options::Quantization,
-    /// Each appended context whose fields a kernel borrowed (`context_pages`), with the functions
-    /// that did.
+    drafts: u32,
+    /// Each appended context whose fields a kernel borrowed (`context_pages`).
     paged: Paged,
-    drafting: bool,
     rows: BTreeMap<String, (Vec<usize>, DType)>,
     hidden: Option<(usize, DType)>,
     vocabulary: Option<usize>,
@@ -302,8 +301,8 @@ impl ShapeHost {
             checkpoint,
             load_format: "safetensors".to_owned(),
             quantization: uniserve::options::Quantization::default(),
+            drafts: 0,
             paged: Paged::new(),
-            drafting: false,
             rows: BTreeMap::new(),
             hidden: None,
             vocabulary: None,
@@ -331,6 +330,12 @@ impl ShapeHost {
         quantization: uniserve::options::Quantization,
     ) -> Self {
         self.quantization = quantization;
+        self
+    }
+
+    /// Sets the speculative draft count exposed through `Checkpoint::drafts`.
+    pub(crate) fn with_drafts(mut self, drafts: u32) -> Self {
+        self.drafts = drafts;
         self
     }
 
@@ -383,15 +388,18 @@ impl ShapeHost {
     pub(crate) fn prepare_pass(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
-        drafting: bool,
         contexts: &[(String, uniserve::context::Context)],
-    ) -> ([u32; 5], Vec<(String, u32, u32)>) {
+    ) -> ([u32; 7], Vec<(String, u32, u32)>) {
         self.opening = false;
-        self.drafting = drafting;
         let inputs = [
             lend_meta(
                 handles,
                 MetaTensor::contiguous(vec![1], DType::U32),
+                Access::Read,
+            ),
+            lend_meta(
+                handles,
+                MetaTensor::contiguous(vec![1], DType::I32),
                 Access::Read,
             ),
             lend_meta(
@@ -407,6 +415,11 @@ impl ShapeHost {
             lend_meta(
                 handles,
                 MetaTensor::contiguous(vec![1], DType::U32),
+                Access::Read,
+            ),
+            lend_meta(
+                handles,
+                MetaTensor::contiguous(vec![2, 1], DType::F32),
                 Access::Read,
             ),
             lend_meta(
@@ -429,17 +442,8 @@ impl ShapeHost {
         (inputs, lent)
     }
 
-    pub(crate) fn finish_pass(&mut self, handles: &mut Handles<ObjectEntry>, clear_draft: bool) {
+    pub(crate) fn finish_pass(&mut self, handles: &mut Handles<ObjectEntry>) {
         self.end_call(handles);
-        self.drafting = false;
-        // A model that computes no draft function keeps no drafter: what only its failed draft
-        // borrowed is no context of pages.
-        if clear_draft {
-            for lenders in self.paged.values_mut() {
-                lenders.draft = false;
-            }
-            self.paged.retain(|_, lenders| lenders.forward);
-        }
     }
 
     /// Records what the outputs of the model's forward over extents state: the width and
@@ -588,11 +592,7 @@ impl ShapeHost {
         let (context, entry) = (context.clone(), [&[1, 1], field.dims.as_slice()].concat());
         let dtype = field.dtype;
 
-        let lenders = self.paged.entry(context).or_default();
-        match self.drafting {
-            true => lenders.draft = true,
-            false => lenders.forward = true,
-        }
+        self.paged.insert(context);
 
         let meta = |shape: Vec<usize>, dtype| Some(MetaTensor::contiguous(shape, dtype));
         let tensors = [
@@ -864,6 +864,7 @@ impl InterfaceBackend for ShapeCheckpointBackend {
             }
             5 => ok_reply(&host.load_format),
             6 => ok_reply(&host.quantization),
+            7 => ok_reply(&host.drafts),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }
@@ -1134,6 +1135,11 @@ impl InterfaceBackend for ShapeDeviceBackend {
                 let (width, fill): (u32, u32) = uniserve::abi::decode(input)?;
                 ok_reply(&host.token_history(handles, width, fill))
             }
+            12 => ok_reply(&lend_meta(
+                handles,
+                MetaTensor::contiguous(vec![host.drafts.max(1) as usize], DType::F32),
+                Access::Read,
+            )),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }

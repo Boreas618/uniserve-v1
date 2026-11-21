@@ -90,19 +90,21 @@ impl Interface for dyn Architecture {
                 output(&architecture.next(model, &request))
             }
 
-            // forward(model, function, batch, [ids, positions, offsets, logits, sampling],
-            // contexts, requests) -> the outputs, whose tensors the base holds from here on.
+            // forward(model, function, batch, [ids, parents, positions, offsets, logits, draws,
+            // sampling], contexts, requests) -> the outputs, whose tensors the base holds from
+            // here on.
             3 => {
                 type Lent = (
                     u64,
                     String,
                     u32,
-                    [u32; 5],
+                    [u32; 7],
                     Vec<(String, u32, u32)>,
                     Vec<Request>,
                 );
                 let (model, function, id, inputs, contexts, requests): Lent = abi::decode(input)?;
-                let [ids, positions, offsets, logits, sampling] = inputs.map(Tensor::from_handle);
+                let [ids, parents, positions, offsets, logits, draws, sampling] =
+                    inputs.map(Tensor::from_handle);
                 let contexts = contexts
                     .into_iter()
                     .map(|(name, past, present)| {
@@ -118,9 +120,11 @@ impl Interface for dyn Architecture {
                     model,
                     Batch {
                         ids: &ids,
+                        parents: &parents,
                         positions: &positions,
                         offsets: &offsets,
                         logits: &logits,
+                        draws: &draws,
                         sampling: &sampling,
                         requests: &requests,
                         contexts: &mut (),
@@ -230,9 +234,11 @@ impl<M: Model> Architecture for Typed<M> {
 
         model.forward(&mut Batch {
             ids: batch.ids,
+            parents: batch.parents,
             positions: batch.positions,
             offsets: batch.offsets,
             logits: batch.logits,
+            draws: batch.draws,
             sampling: batch.sampling,
             requests: batch.requests,
             contexts: &mut declared,
@@ -403,13 +409,13 @@ mod tests {
             <dyn Architecture as Interface>::dispatch(&mut arch, 0, &open_input).unwrap();
         let model: u64 = abi::decode(&open_reply[1..]).unwrap();
 
-        // Dispatch `forward` with `[0u32; 5]` (as `encode` and non-token stages pass) with no
+        // Dispatch `forward` with `[0u32; 7]` (as `encode` and non-token stages pass) with no
         // test object dispatcher installed: any call to handle 0 would fail immediately.
         let forward_input = abi::encode(&(
             model,
             "encode".to_owned(),
             0u32,
-            [0u32; 5],
+            [0u32; 7],
             Vec::<(String, u32, u32)>::new(),
             Vec::<Request>::new(),
         ))

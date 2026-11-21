@@ -12,7 +12,7 @@ use storage::runtime::{self, GroupId};
 
 use super::super::tests::bench;
 use super::super::{Capacity, WorkerGroup};
-use super::{Blocks, Request, RequestStatus};
+use super::{Request, RequestStatus};
 
 /// The event window a test's consumer states in its welcome.
 const WINDOW: std::num::NonZeroU32 = std::num::NonZeroU32::new(64).unwrap();
@@ -110,7 +110,6 @@ fn running(request: GenerationRequest) -> Request {
         "prefill",
         "decode",
         "verify",
-        "refill",
         "encode_image",
         "encode_latent",
     ] {
@@ -320,7 +319,7 @@ fn a_decode_pipelines_within_the_call_window() {
 fn a_request_that_transfers_decodes_nothing() {
     for functions in [
         &["prefill", "decode"][..],
-        &["prefill", "decode", "verify", "refill"],
+        &["prefill", "decode", "verify"],
     ] {
         let groups = [group(0, functions, 2, 64)];
         let mut input = tokens(&[1, 2, 3], 8);
@@ -344,34 +343,30 @@ fn a_request_that_transfers_decodes_nothing() {
 }
 
 /// A speculating deployment verifies instead of decoding, behind the verifications in flight up
-/// to the request's window, and refills a draft cache that does not cover the computed tokens; a
-/// refill is never the request's named function.
+/// to the request's window.
 #[test]
-fn a_speculating_request_pipelines_its_verifications_and_refills_its_drafts() {
-    let functions = ["prefill", "decode", "verify", "refill"];
+fn a_speculating_request_pipelines_its_verifications() {
+    let functions = ["prefill", "decode", "verify"];
     let groups = [group(0, &functions, 2, 64)];
     let mut request = running(tokens(&[1, 2, 3], 8));
     generate(&mut request, &[]);
 
     assert!(!request.ready("decode", &groups));
     assert!(request.ready("verify", &groups));
-    assert!(request.ready("refill", &groups), "no draft entries yet");
     assert_eq!(
         request.ready_functions(&groups).collect::<Vec<_>>(),
         ["verify"]
     );
 
-    request.num_draft_tokens = 3;
-    assert!(!request.ready("refill", &groups));
     schedule(&mut request, "verify", 1, 2);
     assert!(request.ready("verify", &groups), "one in flight of a window of 2");
     schedule(&mut request, "verify", 1, 2);
     assert!(!request.ready("verify", &groups), "the window is full");
 }
 
-/// A verification computes the deployment's drafts while the draft cache covers the landed
-/// tokens, held to one fewer than the tokens left after the steps in flight at their bound and
-/// to the positions the `min_tokens` floor bans alike; a request that bans words verifies none.
+/// A verification computes the deployment's drafts held to one fewer than the tokens left after
+/// the steps in flight at their bound and to the positions the `min_tokens` floor bans alike; a
+/// request that bans words verifies none.
 #[test]
 fn drafts_are_bounded_by_the_tokens_left_and_the_floor() {
     let mut input = tokens(&[1], 8);
@@ -379,14 +374,10 @@ fn drafts_are_bounded_by_the_tokens_left_and_the_floor() {
     let mut request = running(input);
     generate(&mut request, &[4]);
 
-    request.num_draft_tokens = 0;
-    assert_eq!(request.drafts(), 0, "the draft cache is behind");
-    request.num_draft_tokens = request.num_computed_tokens;
     // One generated of a floor of 4: positions 2 and 3 are banned alike, 4 is not.
     assert_eq!(request.drafts(), 2);
 
     generate(&mut request, &[4, 4, 4]);
-    request.num_draft_tokens = request.num_computed_tokens;
     assert_eq!(
         request.drafts(),
         request.draft_limit.min(3),
@@ -402,7 +393,6 @@ fn drafts_are_bounded_by_the_tokens_left_and_the_floor() {
     input.sampling.bad_words_ids = vec![vec![6, 9]];
     let mut request = running(input);
     generate(&mut request, &[4]);
-    request.num_draft_tokens = request.num_computed_tokens;
     assert_eq!(
         request.drafts(),
         0,
@@ -432,32 +422,6 @@ fn bans_wait_for_a_verification_that_may_cross_the_floor() {
     generate(&mut request, &[4]);
     schedule(&mut request, "verify", 1, 4);
     assert!(!request.bans_await_landing(), "the floor is reached");
-}
-
-/// A refill starts where the draft cache ends when the state checkpoint there is kept, from
-/// 0 otherwise, and a chunk that stops short ends on a checkpoint boundary.
-#[test]
-fn a_refill_continues_from_a_kept_checkpoint_in_whole_blocks() {
-    let mut request = running(tokens(&[1; 300], 8));
-    request.num_computed_tokens = 300;
-    request.num_draft_tokens = 128;
-    request.blocks = vec![Blocks {
-        first: 1,
-        shared: 2,
-        end: 2,
-        asked: 2,
-    }];
-    let state = Some((0, 64));
-
-    assert_eq!(request.refill_start(state), 128);
-    assert_eq!(request.refill_chunk(100, state), 64);
-    assert_eq!(request.refill_chunk(1000, state), 172);
-    assert_eq!(request.refill_chunk(50, state), 0);
-    assert_eq!(request.refill_chunk(100, None), 100);
-
-    request.blocks[0].first = 2;
-    assert_eq!(request.refill_start(state), 0);
-    assert_eq!(request.refill_chunk(100, state), 64);
 }
 
 /// A chunk takes a vision block whole when the limit holds it or the block starts it, and

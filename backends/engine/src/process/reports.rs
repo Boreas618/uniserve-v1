@@ -58,8 +58,7 @@ impl MainProcess {
     pub(super) fn engine_info(&self) -> Option<wire::EngineInfo> {
         let engine = self.engine.as_ref()?;
 
-        // The seeds of the cache groups every rank computes; a draft cache's pages are its own
-        // and reach no other epoch.
+        // The seeds of every cache group the rank computes.
         let prefix_seeds = engine
             .capacities
             .iter()
@@ -69,9 +68,7 @@ impl MainProcess {
                 capacity
                     .seeds
                     .iter()
-                    .zip(&capacity.cache_groups)
-                    .filter(|(_, (policy, _))| !policy.is_optional())
-                    .map(|(seed, _)| seed.0.to_vec())
+                    .map(|seed| seed.0.to_vec())
                     .collect()
             })
             .unwrap_or_default();

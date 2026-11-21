@@ -126,11 +126,10 @@ mod serde_keys {
 
 /// Maps a scheduled function name to the bucket function name that serves it.
 ///
-/// A `"refill"` chunk runs in a `"prefill"` bucket and an `"encode_latent"` image call shares
-/// `"encode_image"` buckets; every other function name maps to itself.
+/// An `"encode_latent"` image call shares `"encode_image"` buckets; every other function name maps
+/// to itself.
 pub fn bucket_function(function: &str) -> &str {
     match function {
-        "refill" => "prefill",
         "encode_latent" => "encode_image",
         other => other,
     }

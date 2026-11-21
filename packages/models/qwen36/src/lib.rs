@@ -24,10 +24,12 @@ pub mod attention;
 pub mod config;
 mod model;
 pub mod moe;
+pub mod mtp;
 mod processor;
 
 pub use config::{Config, LayerType, TextConfig};
 pub use model::{DecoderLayer, Qwen36, Qwen36State};
+pub use mtp::Mtp;
 pub use processor::Qwen36Processor;
 
 use uniserve::register;

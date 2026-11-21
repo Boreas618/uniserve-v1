@@ -50,7 +50,6 @@ use storage::runtime::Segments;
 use tensor::DType;
 
 use super::model::ModelRunner;
-use crate::runner::step::speculation::DraftPool;
 
 /// What a profile run states of a rank's runner, which the division sizes the rank's pools by.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -169,29 +168,16 @@ impl ModelRunner {
             None => layout,
         };
 
-        // The drafter's context lies in the same pool. It is laid out for every drafter the
-        // deployment may speculate with, whether or not it speculates now: the session's classes
-        // are fixed when it opens, and a kernel generation of other drafts verifies over it in
-        // place, its blocks taken only while the deployment speculates.
-        // A drafter the deployment does not load now whose context the pool cannot hold is one
-        // no generation speculates with: the pool lays out none for it.
-        let layout = match context::draft_pages(&contexts) {
-            Some((layers, kv_heads, head_dim, _)) => layout
-                .with_draft(layers, kv_heads, head_dim)
-                .context("describing the drafter's draft cache")?,
-            None => match self.drafter_cache()? {
-                Some((layers, kv_heads, head_dim, _)) => {
-                    match layout.clone().with_draft(layers, kv_heads, head_dim) {
-                        Ok(drafting) => drafting,
-                        Err(why) => {
-                            tracing::info!(%why, "the KV cache lays out no draft cache");
-                            layout
-                        }
-                    }
-                }
-                None => layout,
-            },
-        };
+        // Secondary appended contexts (such as embedded MTP/DSpark KV layers) share the same
+        // unit pool as spanned attention groups with their own pooled page tables.
+        let mut layout = layout;
+        for (name, (layers, kv_heads, head_dim, _)) in
+            context::all_pages(&contexts).into_iter().skip(1)
+        {
+            layout = layout
+                .with_appended(name, layers, kv_heads, head_dim)
+                .with_context(|| format!("describing the model's appended context `{name}`"))?;
+        }
 
         layout.validated().context("checking the KV cache's layout")
     }
@@ -280,8 +266,7 @@ impl ModelRunner {
         let least = fewest_units(layout);
         let config = runner.causal_config(model, layout, least)?;
 
-        let state =
-            StepRunner::slot_bytes(&config, model)? + StepRunner::kept_bytes(&config, model)?;
+        let state = StepRunner::slot_bytes(&config, model)?;
         let tables = runner
             .cache_config(Arc::clone(layout), least, None)
             .fixed_bytes();
@@ -916,13 +901,9 @@ impl ModelRunner {
         &self,
         model: &crate::package::PackageModel,
         layout: &CacheLayout,
-        units: u32,
+        _units: u32,
     ) -> Result<StepConfig> {
         let drafts = self.engine_config().speculative.num_draft_tokens;
-        let draft_pool = match (drafts, layout.draft_group()) {
-            (0, None) => None,
-            _ => Some(DraftPool::of(layout, units)?),
-        };
         // A state field's frames are the cells its bytes fill (`CacheLayout::state`).
         let state_class = layout
             .state_group()
@@ -942,7 +923,6 @@ impl ModelRunner {
             candidates: self.engine_config().max_logprobs,
             scratch_pages,
             drafts,
-            draft_pool,
             state_class,
             state_frames,
             state_units,

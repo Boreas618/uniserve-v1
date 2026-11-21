@@ -765,6 +765,7 @@ impl Attention {
         let (past, present) = context.split();
         let mut attended = query.like();
 
+        let unbound = Tensor::unbound();
         call::<PagedAttention>(PagedAttentionArgs {
             query: &query,
             key: &key,
@@ -775,6 +776,11 @@ impl Attention {
             scale: self.scale,
             max_kv_len,
             out: &mut attended,
+            lengths: &unbound,
+            offsets: &unbound,
+            queries: &unbound,
+            slots: &unbound,
+            span: crate::ops::DEFAULT_SPAN,
         })?;
         drop((query, key, value));
 

@@ -130,8 +130,8 @@ fn buckets_above_the_longest_sequence_are_refused() {
     assert!(refused.contains("max_model_len"), "{refused}");
 }
 
-/// Drafts where none were make a group's decodes verifications, whose draft caches it refills,
-/// and none again make them decodes: the bounds state the functions the group serves under them.
+/// Drafts where none were make a group's decodes verifications, and none again make them decodes:
+/// the bounds state the functions the group serves under them.
 #[test]
 fn drafts_from_or_to_none_change_the_token_phases_a_group_serves() {
     let config = config();
@@ -145,7 +145,6 @@ fn drafts_from_or_to_none_change_the_token_phases_a_group_serves() {
     assert!(capacity.serves("verify"));
     assert!(!capacity.serves("decode"));
     assert!(capacity.serves("prefill"));
-    assert!(capacity.serves("refill"));
     assert_eq!(
         under.scheduling.functions,
         vec![(GroupId(0), capacity.functions.clone())]

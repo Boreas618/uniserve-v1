@@ -309,13 +309,7 @@ impl Scheduler {
         let Some(function) = request.ready_functions(&self.groups).next() else {
             return;
         };
-        let refills = request.ready("refill", &self.groups)
-            && refill_writable(request, &self.groups, budget.0);
-        if refills {
-            self.schedule_call(id, "refill", 0, budget, batches, scheduled_in_step);
-        } else {
-            self.schedule_call(id, function, asked, budget, batches, scheduled_in_step);
-        }
+        self.schedule_call(id, function, asked, budget, batches, scheduled_in_step);
     }
 
     /// Why the schedule may not name waiting request `id` first in `group` (by its id): the
@@ -556,20 +550,6 @@ impl Scheduler {
                 );
                 request.clip_to_images(tokens).max(1)
             }
-            "refill" => {
-                let state =
-                    kv::state_shape(request, &self.groups).map(|(class, block, _)| (class, block));
-                // The rows of a refill start where the draft cache ends; a gap that restarts the
-                // draft cache from a checkpoint it no longer holds is not one chunk.
-                if request.refill_start(state) != request.num_draft_tokens {
-                    return None;
-                }
-                let chunk = request.refill_chunk(budget.0, state);
-                match kv::fit_chunk(request, function, chunk, &self.groups) {
-                    0 => return None,
-                    tokens => tokens,
-                }
-            }
             "decode" => 1,
             // The token and the drafts the schedule asked to verify, at most the bound its slot's
             // proposals may reach.
@@ -597,7 +577,6 @@ impl Scheduler {
             "prefill" => Cow::Borrowed("prefill"),
             "decode" => Cow::Borrowed("decode"),
             "verify" => Cow::Borrowed("verify"),
-            "refill" => Cow::Borrowed("refill"),
             "encode_image" => Cow::Borrowed("encode_image"),
             "encode_latent" => Cow::Borrowed("encode_latent"),
             "text_encoding" => Cow::Borrowed("text_encoding"),
@@ -613,7 +592,7 @@ impl Scheduler {
             _ => return None,
         };
         let shape = match function {
-            "prefill" | "refill" => Shape::prefill(0, 0, StepMode::PREFILL_WRITE),
+            "prefill" => Shape::prefill(0, 0, StepMode::PREFILL_WRITE),
             "decode" => Shape::decode(0, true),
             "verify" => Shape::verify(0, 0, true),
             "encode_image" | "encode_latent" => Shape::encode_image(0, 0),
@@ -932,7 +911,6 @@ impl Scheduler {
             request = id.0,
             idle_ms = now.saturating_duration_since(request.last_progress).as_millis() as u64,
             computed = request.num_computed_tokens,
-            drafts = request.num_draft_tokens,
             ?call,
             ?holds,
             ahead = ?kv::ahead(request, &step),
@@ -1311,9 +1289,6 @@ impl Scheduler {
         let speculates = serves("verify");
         let mut functions = vec!["prefill"];
         functions.push(if speculates { "verify" } else { "decode" });
-        if speculates && serves("refill") {
-            functions.push("refill");
-        }
         for function in ["encode_image", "encode_latent"] {
             if request.needed(function) > 0 {
                 functions.push(function);
@@ -1351,40 +1326,6 @@ impl Scheduler {
     }
 }
 
-/// Whether the scheduler can form `request`'s refill now (SD §3.4, §3.6, §7.1): the refill
-/// starts at the draft cache's end, and its draft table holds every block of its next chunk,
-/// which a step of `tokens` tokens sizes as `Scheduler::charge` and `allocate_ahead` do. A refill
-/// before its blocks arrive could not be formed, nor one under a shortage, since draft blocks
-/// take only the units the regions have free: the request computes its own call meanwhile. A
-/// drafter that keeps no cache of its own writes no draft block.
-fn refill_writable(request: &Request, groups: &[WorkerGroup], tokens: u32) -> bool {
-    let placed = request.placement.get("refill").copied();
-    let Some(group) = groups.iter().find(|group| Some(group.id()) == placed) else {
-        return false;
-    };
-    let shapes = &group.capacity.cache_groups;
-    let state = shapes
-        .iter()
-        .position(|(kind, _)| kind.is_overwrite())
-        .map(|class| (class, shapes[class].1));
-
-    // `charge` forms a chunk that continues the draft cache, of at least one token.
-    let start = request.num_draft_tokens;
-    let end = start.saturating_add(request.refill_chunk(tokens, state));
-    if request.refill_start(state) != start || end == start {
-        return false;
-    }
-    let Some(draft) = shapes.iter().position(|(kind, _)| kind.is_optional()) else {
-        return true;
-    };
-    // Positions are logical block indices: the table holds the tokens before `end` blocks.
-    let block = shapes[draft].1;
-    request
-        .blocks
-        .get(draft)
-        .is_some_and(|table| table.end.saturating_mul(block) >= end)
-}
-
 /// The groups `request` is placed on, each once.
 fn placed_groups(request: &Request) -> Vec<GroupId> {
     let mut groups = Vec::new();
@@ -1398,7 +1339,7 @@ fn placed_groups(request: &Request) -> Vec<GroupId> {
 
 /// Whether `function` is a token function, whose calls write the request's cache.
 fn is_token(function: &str) -> bool {
-    matches!(function, "prefill" | "decode" | "verify" | "refill")
+    matches!(function, "prefill" | "decode" | "verify")
 }
 
 /// The tokens of a prompt chunk that starts at `start` and asks `chunk` of the `left` tokens of

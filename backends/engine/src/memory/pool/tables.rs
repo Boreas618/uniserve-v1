@@ -13,9 +13,10 @@
 //! - the last row, row `slots`, names only the padding unit: a bucket's padding rows gather it.
 //!
 //! The pooled tables are on the host always and mirrored on the device of a cache that holds
-//! one. The state group's and the draft group's blocks are addressed through the device block
-//! table itself, by the copies that name a checkpoint's position and by the tables a
-//! speculative step builds, so neither has a pooled table.
+//! one. A secondary appended group whose layers each span `span > 1` columns expands logical page
+//! `p` across `span` consecutive entries `p · span + run` mapping to `run · units + unit` (or `0`
+//! on release). The state group's writable checkpoint positions (`< width`) are mirrored in a
+//! dedicated `[slots + 1, width]` table initialized to [`nn::NO_SLOT`].
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -259,11 +260,17 @@ impl PageTables {
             let Some(group) = self.attention_index(change.class) else {
                 continue;
             };
+            let group_layout = self
+                .layout
+                .group(group)
+                .expect("attention group index within layout");
+            let span = self.layout.group_span(group_layout);
 
             let row = self
                 .row(change.slot)
                 .map_err(|error| refusal(error.to_string()))?;
-            if change.position >= self.width {
+            let base = change.position.saturating_mul(span);
+            if base >= self.width {
                 return Err(refusal(format!("a row holds {} pages", self.width)));
             }
             let unit = match change.run {
@@ -277,7 +284,17 @@ impl PageTables {
                     )));
                 }
             };
-            entries.push((group, row as usize, change.position as usize, unit));
+            for run in 0..span {
+                let entry = base + run;
+                if entry < self.width {
+                    let mapped = if unit == 0 {
+                        0
+                    } else {
+                        run * self.units + unit
+                    };
+                    entries.push((group, row as usize, entry as usize, mapped));
+                }
+            }
         }
 
         let width = self.width as usize;
@@ -457,6 +474,30 @@ mod tests {
         assert!(refused(change(2, 0, 0, Some((3, 2)))).contains("2 units"));
 
         assert!(pooled.host_table(0)?.iter().all(|unit| *unit == 0));
+        Ok(())
+    }
+
+    /// A spanned secondary attention group expands each logical page `p` across `span`
+    /// consecutive sub-page entries `p * span + run -> run * units + unit` (or `0` on release),
+    /// clamping trailing sub-pages past the table width.
+    #[test]
+    fn a_spanned_attention_group_expands_each_unit_across_its_columns() -> Result<()> {
+        let layout = CacheLayout::dense(4, 2, 1, 4, PrefixCacheDtype::BFloat16)
+            .with_appended("mtp", 1, 1, 4)?;
+        let mut pooled = PageTables::meta(Arc::new(layout), 2, 5, 16)?;
+
+        pooled.apply(
+            &[
+                change(1, 1, 0, Some((3, 1))),
+                change(1, 1, 1, Some((7, 1))),
+                change(1, 1, 2, Some((9, 1))),
+            ],
+            None,
+        )?;
+        assert_eq!(pooled.host_table(1)?[..5], [3, 19, 7, 23, 9]);
+
+        pooled.apply(&[change(1, 1, 1, None)], None)?;
+        assert_eq!(pooled.host_table(1)?[..5], [3, 19, 0, 0, 9]);
         Ok(())
     }
 }

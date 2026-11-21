@@ -30,8 +30,8 @@
 //! package's Triton programs, which widen each element to FP32 as they read it.
 
 use layers::ops::{
-    INDEX_KEYS, IndexScores, IndexScoresArgs, IndexedAttention, IndexedAttentionArgs, KEYS,
-    KvWrite, KvWriteArgs, PagedAttention, PagedAttentionArgs, VALUES,
+    DEFAULT_SPAN, INDEX_KEYS, IndexScores, IndexScoresArgs, IndexedAttention,
+    IndexedAttentionArgs, KEYS, KvWrite, KvWriteArgs, PagedAttention, PagedAttentionArgs, VALUES,
 };
 use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
 use uniserve::context::{self, Pages};
@@ -261,9 +261,25 @@ fn column(operator: &str, name: &str, tensor: &Tensor, length: usize) -> Result<
     Ok(())
 }
 
+/// Effective per-step attention coordinates, either borrowed from the lent [`Pages`] or
+/// overridden per call by [`PagedAttentionArgs`].
+#[derive(Clone, Copy)]
+struct Coords<'a> {
+    lengths: &'a Tensor,
+    offsets: &'a Tensor,
+    queries: &'a Tensor,
+    slots: &'a Tensor,
+    span: usize,
+}
+
 /// The rows of a lent field and the width of their block tables, its columns checked against
 /// each other and against the step's `tokens`.
-fn rows_of(operator: &str, pages: &Pages, tokens: usize) -> Result<(usize, usize)> {
+fn rows_of(
+    operator: &str,
+    pages: &Pages,
+    coords: Coords<'_>,
+    tokens: usize,
+) -> Result<(usize, usize)> {
     let [rows, max_pages] = pages.tables.shape()[..] else {
         return Err(Error::new(format!(
             "{operator}: the block tables are {:?}, [rows, width] expected",
@@ -277,10 +293,10 @@ fn rows_of(operator: &str, pages: &Pages, tokens: usize) -> Result<(usize, usize
             pages.tables.strides()
         )));
     }
-    column(operator, "lengths", &pages.lengths, rows)?;
-    column(operator, "offsets", &pages.offsets, rows + 1)?;
-    column(operator, "queries", &pages.queries, rows)?;
-    column(operator, "slots", &pages.slots, tokens)?;
+    column(operator, "lengths", coords.lengths, rows)?;
+    column(operator, "offsets", coords.offsets, rows + 1)?;
+    column(operator, "queries", coords.queries, rows)?;
+    column(operator, "slots", coords.slots, tokens)?;
     if rows == 0 || max_pages == 0 || pages.page == 0 {
         return Err(Error::new(format!(
             "{operator}: {rows} rows of {max_pages} blocks of {} positions hold no keys",
@@ -289,10 +305,10 @@ fn rows_of(operator: &str, pages: &Pages, tokens: usize) -> Result<(usize, usize
     }
     // A step of one stride lays every row over `span` tokens; a packed step's rows are its
     // offsets'.
-    if pages.span > 0 && tokens != rows * pages.span {
+    if coords.span > 0 && tokens != rows * coords.span {
         return Err(Error::new(format!(
             "{operator}: {tokens} tokens of {rows} rows do not lay each row over a span of {}",
-            pages.span
+            coords.span
         )));
     }
     Ok((rows, max_pages))
@@ -425,6 +441,7 @@ fn write(
     (key, value): (&Tensor, &Tensor),
     keys: &mut Pages,
     values: &mut Pages,
+    slots: &Tensor,
 ) -> Result<()> {
     let (tokens, heads, head_dim) = heads_of(operator, "keys", key)?;
     if value.shape() != key.shape() || value.dtype() != key.dtype() {
@@ -438,7 +455,7 @@ fn write(
         )));
     }
     heads_of(operator, "values", value)?;
-    column(operator, "slots", &keys.slots, tokens)?;
+    column(operator, "slots", slots, tokens)?;
     let (page, kv_heads, kv_dim) = plane_of(operator, "keys", keys)?;
     if plane_of(operator, "values", values)? != (page, kv_heads, kv_dim)
         || (kv_heads, kv_dim) != (heads, head_dim)
@@ -459,8 +476,8 @@ fn write(
     let dtype = key.dtype();
     match (keys.blocks.dtype(), values.blocks.dtype()) {
         (DType::Fp8, DType::Fp8) => {
-            write_scaled(operator, key, keys)?;
-            write_scaled(operator, value, values)
+            write_scaled(operator, key, keys, slots)?;
+            write_scaled(operator, value, values, slots)
         }
         (cache, other) if cache == other && dense(cache) && dense(dtype) => {
             let tile = write_tile(head_dim);
@@ -493,7 +510,7 @@ fn write(
                     Arg::Read(value),
                     Arg::Write(&mut keys.blocks),
                     Arg::Write(&mut values.blocks),
-                    Arg::Read(&keys.slots),
+                    Arg::Read(slots),
                     Arg::Write(&mut keys.written),
                     Arg::Write(&mut values.written),
                     Arg::from(tokens),
@@ -514,7 +531,12 @@ fn write(
 
 /// The quantizing write of `source`, `[tokens, heads, head_dim]` of BF16 or F32, into one plane
 /// of E4M3 pages and their scales ([`write`]).
-fn write_scaled(operator: &str, source: &Tensor, plane: &mut Pages) -> Result<()> {
+fn write_scaled(
+    operator: &str,
+    source: &Tensor,
+    plane: &mut Pages,
+    slots: &Tensor,
+) -> Result<()> {
     let dtype = source.dtype();
     if !matches!(dtype, DType::Bf16 | DType::F32) {
         return Err(Error::new(format!(
@@ -556,7 +578,6 @@ fn write_scaled(operator: &str, source: &Tensor, plane: &mut Pages) -> Result<()
         blocks,
         scales,
         written,
-        slots,
         ..
     } = plane;
     compute::launch(
@@ -564,7 +585,7 @@ fn write_scaled(operator: &str, source: &Tensor, plane: &mut Pages) -> Result<()
         Grid::linear(tokens.max(1)),
         &mut [
             Arg::Read(source),
-            Arg::Read(&*slots),
+            Arg::Read(slots),
             Arg::Write(scales),
             Arg::Write(blocks),
             Arg::Write(written),
@@ -588,6 +609,7 @@ fn extents(
     query: &Tensor,
     out: &Tensor,
     (keys, values): (&Pages, &Pages),
+    coords: Coords<'_>,
     max_kv_len: usize,
 ) -> Result<Extents> {
     let (tokens, q_heads, head_dim) = heads_of(operator, "queries", query)?;
@@ -632,7 +654,7 @@ fn extents(
     ] {
         vector_strides(operator, name, tensor)?;
     }
-    let (rows, max_pages) = rows_of(operator, keys, tokens)?;
+    let (rows, max_pages) = rows_of(operator, keys, coords, tokens)?;
     if keys.workspace.dtype() != DType::U8 || keys.workspace.shape().iter().product::<usize>() == 0
     {
         return Err(Error::new(format!(
@@ -650,7 +672,7 @@ fn extents(
         page,
         rows,
         max_pages,
-        span: keys.span,
+        span: coords.span,
     })
 }
 
@@ -681,11 +703,12 @@ fn attend(
     operator: &str,
     query: &Tensor,
     (keys, values): (&mut Pages, &Pages),
+    coords: Coords<'_>,
     scale: f32,
     max_kv_len: usize,
     out: &mut Tensor,
 ) -> Result<()> {
-    let extents = extents(operator, query, out, (keys, values), max_kv_len)?;
+    let extents = extents(operator, query, out, (keys, values), coords, max_kv_len)?;
     // The planes' element type decides whether they are read through scales, so a mismatch in
     // either direction is refused before any tactic reads them.
     scale_of(operator, "keys", keys)?;
@@ -701,19 +724,19 @@ fn attend(
                 let width = extents.q_heads * extents.head_dim;
                 let shape = [extents.tokens, extents.q_heads, extents.head_dim];
                 let mut staged = Tensor::temporary(&shape, query.dtype());
-                stage(query, &mut staged, &keys.queries, (span, width), true)?;
+                stage(query, &mut staged, coords.queries, (span, width), true)?;
                 let mut attended = Tensor::temporary(&shape, query.dtype());
-                launch_trtllm(&staged, (keys, values), extents, scale, &mut attended)?;
-                stage(&attended, out, &keys.queries, (span, width), false)
+                launch_trtllm(&staged, (keys, values), coords, extents, scale, &mut attended)?;
+                stage(&attended, out, coords.queries, (span, width), false)
             }
-            _ => launch_trtllm(query, (keys, values), extents, scale, out),
+            _ => launch_trtllm(query, (keys, values), coords, extents, scale, out),
         };
     }
     let scales = (
         scale_of(operator, "keys", keys)?,
         scale_of(operator, "values", values)?,
     );
-    launch_triton(query, (keys, values), scales, extents, scale, out)
+    launch_triton(query, (keys, values), coords, scales, extents, scale, out)
 }
 
 /// Moves the rows of `source` into `target`, both `[rows · span, heads, head_dim]` with each
@@ -768,6 +791,7 @@ fn stage(
 fn launch_trtllm(
     query: &Tensor,
     (keys, values): (&mut Pages, &Pages),
+    coords: Coords<'_>,
     extents: Extents,
     scale: f32,
     out: &mut Tensor,
@@ -794,7 +818,7 @@ fn launch_trtllm(
     // longest row is known only from its offsets on the device, which the packed token count
     // bounds.
     let (offsets, max_q_len) = match phase {
-        Phase::Prefill => (Arg::Read(&keys.offsets), extents.tokens),
+        Phase::Prefill => (Arg::Read(coords.offsets), extents.tokens),
         Phase::Decode => (Arg::from(0), extents.span),
     };
     let (query_strides, out_strides) = (query.strides(), out.strides());
@@ -815,7 +839,7 @@ fn launch_trtllm(
             Arg::from(0),
             Arg::Write(&mut keys.workspace),
             Arg::Read(&keys.tables),
-            Arg::Read(&keys.lengths),
+            Arg::Read(coords.lengths),
             offsets,
             Arg::from(extents.rows),
             Arg::from(extents.tokens),
@@ -868,6 +892,7 @@ fn prefill_tiles(q_heads: usize, kv_heads: usize, head_dim: usize) -> (usize, us
 fn launch_triton<'p>(
     query: &'p Tensor,
     (keys, values): (&'p Pages, &'p Pages),
+    coords: Coords<'p>,
     (key_scale, value_scale): (Option<&'p Tensor>, Option<&'p Tensor>),
     extents: Extents,
     scale: f32,
@@ -1036,10 +1061,10 @@ fn launch_triton<'p>(
         scale_pointer(key_scale),
         scale_pointer(value_scale),
         Arg::Read(&keys.tables),
-        Arg::Read(&keys.lengths),
+        Arg::Read(coords.lengths),
     ];
     if !decode {
-        arguments.extend([Arg::Read(&keys.offsets), Arg::Read(&keys.queries)]);
+        arguments.extend([Arg::Read(coords.offsets), Arg::Read(coords.queries)]);
     }
     arguments.extend(strides.into_iter().map(Arg::from));
     arguments.extend([
@@ -1102,7 +1127,8 @@ impl Kernel<KvWrite> for BuiltinKvWrite {
 
         let mut keys = context::pages(a.present, a.layer, KEYS)?;
         let mut values = context::pages(a.present, a.layer, VALUES)?;
-        write(NAME, (a.key, a.value), &mut keys, &mut values)
+        let slots = keys.slots.narrow(0, 0, keys.slots.len())?;
+        write(NAME, (a.key, a.value), &mut keys, &mut values, &slots)
     }
 }
 
@@ -1116,11 +1142,40 @@ impl Kernel<PagedAttention> for BuiltinPagedAttention {
 
         let mut keys = context::pages(a.present, a.layer, KEYS)?;
         let mut values = context::pages(a.present, a.layer, VALUES)?;
-        write(NAME, (a.key, a.value), &mut keys, &mut values)?;
+        let slots = if a.slots.is_bound() {
+            a.slots.narrow(0, 0, a.slots.len())?
+        } else {
+            keys.slots.narrow(0, 0, keys.slots.len())?
+        };
+        write(NAME, (a.key, a.value), &mut keys, &mut values, &slots)?;
+        let coords = Coords {
+            lengths: if a.lengths.is_bound() {
+                a.lengths
+            } else {
+                &values.lengths
+            },
+            offsets: if a.offsets.is_bound() {
+                a.offsets
+            } else {
+                &values.offsets
+            },
+            queries: if a.queries.is_bound() {
+                a.queries
+            } else {
+                &values.queries
+            },
+            slots: &slots,
+            span: if a.span == DEFAULT_SPAN {
+                keys.span
+            } else {
+                a.span
+            },
+        };
         attend(
             NAME,
             a.query,
             (&mut keys, &values),
+            coords,
             a.scale,
             a.max_kv_len,
             a.out,

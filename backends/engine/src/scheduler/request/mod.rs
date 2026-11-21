@@ -103,8 +103,6 @@ pub(crate) struct Request {
     pub keys: Vec<Vec<Key>>,
     /// The drafts the next verification carries.
     pub spec_token_ids: Vec<u32>,
-    /// Tokens the draft group has computed.
-    pub num_draft_tokens: u32,
     /// The blocks of the state group the request's owner holds from `crate::batch::cache::LIVE`
     /// on, its live block first and then a verification's, for a model that keeps a recurrent
     /// state; and how many of them it asked for, held or not.
@@ -146,7 +144,7 @@ pub(crate) struct Request {
 
 /// Whether a call of `function` is a token call, which writes the request's cache.
 pub(super) fn writes_tokens(function: &str) -> bool {
-    matches!(function, "prefill" | "decode" | "verify" | "refill")
+    matches!(function, "prefill" | "decode" | "verify")
 }
 
 /// Where a request is (vLLM's `RequestStatus`).
@@ -265,7 +263,6 @@ impl Request {
             listing: 0,
             keys: Vec::new(),
             spec_token_ids: Vec::new(),
-            num_draft_tokens: 0,
             live: 0,
             live_asked: 0,
             num_encoded_inputs: 0,
@@ -357,7 +354,7 @@ impl Request {
     /// How many calls of `function` the request makes in all.
     pub(crate) fn needed(&self, function: &str) -> u32 {
         match function {
-            "prefill" | "decode" | "verify" | "refill" => u32::MAX,
+            "prefill" | "decode" | "verify" => u32::MAX,
             "encode_image" => self.encodings_of(ImageEncoder::Vision),
             "encode_latent" => self.encodings_of(ImageEncoder::Latent),
             _ => 0,
@@ -414,13 +411,6 @@ impl Request {
             "encode_latent" => self.idle() && self.encodes_next(ImageEncoder::Latent, groups),
             "decode" => acknowledged && generates && !speculates && self.pipelines(request, window),
             "verify" => acknowledged && generates && speculates && self.pipelines(request, window),
-            "refill" => {
-                acknowledged
-                    && computed
-                    && speculates
-                    && self.idle()
-                    && self.num_draft_tokens < self.refill_end()
-            }
             _ => false,
         }
     }
@@ -513,9 +503,7 @@ impl Request {
         let Some(request) = self.generation() else {
             return 0;
         };
-        if self.num_draft_tokens < self.landed_tokens()
-            || !request.sampling.bad_words_ids.is_empty()
-        {
+        if !request.sampling.bad_words_ids.is_empty() {
             return 0;
         }
 
@@ -550,50 +538,6 @@ impl Request {
 
         !sampling.bad_words_ids.is_empty()
             || (landed < sampling.min_tokens && reached >= sampling.min_tokens)
-    }
-
-    /// The first token a refill of the request's draft cache evaluates.
-    pub(crate) fn refill_start(&self, state: Option<(usize, u32)>) -> u32 {
-        let start = self.num_draft_tokens;
-        let resumes = match state {
-            None => true,
-            Some(_) if start == 0 => true,
-            Some((class, block)) => {
-                block > 0
-                    && start.is_multiple_of(block)
-                    && self.blocks.get(class).is_some_and(|table| {
-                        let position = start / block - 1;
-                        table.first <= position && position < table.end
-                    })
-            }
-        };
-        if resumes { start } else { 0 }
-    }
-
-    /// Where a refill of the request's draft cache ends.
-    pub(crate) fn refill_end(&self) -> u32 {
-        let image = self
-            .image_spans()
-            .filter(|&(_, rows, ..)| rows > 0)
-            .find(|&(block, rows, ..)| block.saturating_add(rows) > self.num_draft_tokens);
-        match image {
-            Some((block, ..)) => block.saturating_sub(1).min(self.num_computed_tokens),
-            None => self.num_computed_tokens,
-        }
-    }
-
-    /// The tokens the next chunk of the request's refill takes within `budget` tokens.
-    pub(crate) fn refill_chunk(&self, budget: u32, state: Option<(usize, u32)>) -> u32 {
-        let start = self.refill_start(state);
-        let target = self.refill_end();
-        let mut end = start.saturating_add(budget).min(target);
-        if end < target
-            && let Some((_, block)) = state
-            && block > 0
-        {
-            end = end / block * block;
-        }
-        end.saturating_sub(start)
     }
 
     /// The cache positions a prefill chunk of at most `tokens` takes from `num_computed_tokens`.
@@ -879,7 +823,7 @@ fn rows(input: &ImageEncoderInput) -> u32 {
 /// The most events one call of `function` adds to its request's stream.
 fn output_bound(function: &str, drafts: u32) -> u32 {
     match function {
-        "prefill" | "refill" | "decode" => 4,
+        "prefill" | "decode" => 4,
         "verify" => 4u32.saturating_add(drafts),
         "denoise" => 3,
         _ => 2,

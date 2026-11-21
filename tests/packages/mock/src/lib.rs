@@ -13,7 +13,7 @@ use layers::ops::{Sample, SampleArgs};
 use uniserve::checkpoint::{Load, LoadArgs};
 use uniserve::compute::{self, Arg, Constant, Grid, Source, Value};
 use uniserve::kernel::Kernel;
-use uniserve::speculative::{Accept, AcceptArgs};
+use uniserve::progress::{Accept, AcceptArgs};
 use uniserve::tensor::{DType, Tensor};
 use uniserve::tier::{Key, Tier};
 use uniserve::{Error, Result, register};
@@ -178,31 +178,47 @@ pub struct Agreed {
     accept: usize,
 }
 
+const I32_PTR: Value = Value::Type {
+    name: "*i32",
+    aligned: true,
+};
+
 impl Kernel<Accept> for Agreed {
     fn launch(&self, a: AcceptArgs<'_>) -> Result<()> {
-        let rows = a.firsts.len();
-        let width = a.windows.width();
-        if a.windows.len() != rows || a.agreed.len() != rows || a.last.len() != rows {
+        let tokens = a.chosen.len();
+        let rows = a.offsets.len().saturating_sub(1);
+        if a.ids.len() != tokens
+            || a.parents.len() != tokens
+            || a.commit.len() != tokens
+            || a.committed.len() != tokens
+            || a.offsets.len() < 1
+        {
             return Err(Error::new(format!(
-                "mock accept expects [R, W] windows and [R] firsts/agreed/last, got {:?}, {:?}, {:?}, {:?}",
-                a.windows.shape(),
-                a.firsts.shape(),
-                a.agreed.shape(),
-                a.last.shape()
+                "mock accept expects [T] chosen/ids/parents/commit/committed and [R+1] offsets, \
+                 got {:?}, {:?}, {:?}, {:?}, {:?}, {:?}",
+                a.chosen.shape(),
+                a.ids.shape(),
+                a.parents.shape(),
+                a.offsets.shape(),
+                a.commit.shape(),
+                a.committed.shape()
             )));
         }
-        if rows == 0 {
+        if rows == 0 || tokens == 0 {
             return Ok(());
         }
 
-        let block = width.next_power_of_two().max(2);
-        let constants: [Constant; 9] = [
-            ("windows_ptr", U32_PTR),
-            ("firsts_ptr", U32_PTR),
-            ("agreed_ptr", U32_PTR),
-            ("last_ptr", U32_PTR),
+        let per_row = (tokens / rows).max(a.rates.len() + 1);
+        let block = per_row.next_power_of_two().max(2);
+        let constants: [Constant; 11] = [
+            ("chosen_ptr", U32_PTR),
+            ("ids_ptr", U32_PTR),
+            ("parents_ptr", I32_PTR),
+            ("offsets_ptr", U32_PTR),
+            ("commit_ptr", U32_PTR),
+            ("committed_ptr", U32_PTR),
             ("rows", I64_ARG),
-            ("WIDTH", Value::from(width)),
+            ("tokens", I64_ARG),
             ("BLOCK", Value::from(block)),
             ("ACCEPT", Value::from(self.accept)),
             ("num_warps", Value::Integer(1)),
@@ -213,11 +229,14 @@ impl Kernel<Accept> for Agreed {
             &program,
             Grid::linear(rows),
             &mut [
-                Arg::Read(a.windows),
-                Arg::Read(a.firsts),
-                Arg::Write(a.agreed),
-                Arg::Write(a.last),
+                Arg::Read(a.chosen),
+                Arg::Read(a.ids),
+                Arg::Read(a.parents),
+                Arg::Read(a.offsets),
+                Arg::Write(a.commit),
+                Arg::Write(a.committed),
                 Arg::from(rows),
+                Arg::from(tokens),
             ],
         )
     }

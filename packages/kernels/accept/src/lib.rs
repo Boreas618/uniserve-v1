@@ -1,22 +1,14 @@
 //! Standalone deployable speculative-acceptance kernel package (`accept.py`).
 //!
-//! Implements [`uniserve::speculative::Accept`] as a single Triton program (`accept.py`): the
-//! standard rule (a draft stands when the target's own sample at its position equals it) or
-//! vLLM 0.34.0's synthetic rule (it stands when its acceptance draw is below its offset's
-//! conditional rate), as the `rates` operand states the deployment's
-//! `speculative_config.rejection_sample_method`. A deployment can call [`register`] directly to
-//! override or hot-swap the base's acceptance kernel; `builtin-kernels` also reuses [`register`]
-//! and [`SOURCE`] so built-in deployments and standalone overrides share one authoritative
-//! implementation. The program is a kernel source of the package (`kernels/accept.py`), which the
-//! base reads and compiles: an edit of it is a generation of the same module.
-//!
-//! When an update swaps this kernel, the base compares the candidate against the serving kernel
-//! on live verification inputs during preparation and refuses any kernel that accepts different
-//! draft tokens.
+//! Implements [`uniserve::progress::Accept`] as a single Triton program (`accept.py`): the
+//! standard rule (a draft stands when the target's own sample at its parent equals it) or
+//! vLLM 0.34.0's synthetic rule (it stands when its parent's acceptance draw is below its
+//! depth's conditional rate), as `rates[0]` states. Works for both chains and trees via
+//! `parents` and `offsets`, outputting per-token `commit` flags and `committed` tokens.
 
 use uniserve::compute::{self, Arg, Constant, Grid, Source, Value};
 use uniserve::kernel::Kernel;
-use uniserve::speculative::{Accept, AcceptArgs};
+use uniserve::progress::{Accept, AcceptArgs};
 use uniserve::tensor::DType;
 use uniserve::{Error, Result, register};
 
@@ -36,88 +28,92 @@ pub fn register() {
     register::kernel::<Accept>("", TritonAccept);
 }
 
-/// A pointer to U32 elements: the token operands of the acceptance, columns the base allocated.
 const U32: Value = Value::Type {
     name: "*u32",
     aligned: true,
 };
 
-/// A pointer to F32 elements: the rates and the draws, columns the base allocated.
+const I32: Value = Value::Type {
+    name: "*i32",
+    aligned: true,
+};
+
 const F32: Value = Value::Type {
     name: "*fp32",
     aligned: true,
+};
+
+const I64_ARG: Value = Value::Type {
+    name: "i64",
+    aligned: false,
 };
 
 impl Kernel<Accept> for TritonAccept {
     fn launch(&self, arguments: AcceptArgs<'_>) -> Result<()> {
         let AcceptArgs {
             chosen,
-            drafts,
-            windows,
-            firsts,
+            ids,
+            parents,
+            offsets,
             rates,
             draws,
-            agreed,
-            last,
+            commit,
+            committed,
         } = arguments;
 
-        let rows = firsts.len();
-        let width = windows.width();
-        let tokens = [
-            chosen.dtype(),
-            drafts.dtype(),
-            windows.dtype(),
-            firsts.dtype(),
-            agreed.dtype(),
-            last.dtype(),
-        ];
-        // The rates hold one entry per draft offset, `D = width − 1`, and the draws one per token.
-        if tokens.iter().any(|dtype| *dtype != DType::U32)
+        let tokens = chosen.len();
+        let rows = offsets.len().saturating_sub(1);
+        let rates_len = rates.len();
+        if chosen.dtype() != DType::U32
+            || ids.dtype() != DType::U32
+            || parents.dtype() != DType::I32
+            || offsets.dtype() != DType::U32
             || rates.dtype() != DType::F32
             || draws.dtype() != DType::F32
-            || windows.len() != rows
-            || agreed.len() != rows
-            || last.len() != rows
-            || drafts.len() != chosen.len()
-            || draws.len() != chosen.len()
-            || rates.len() + 1 != width
+            || commit.dtype() != DType::U32
+            || committed.dtype() != DType::U32
+            || ids.len() != tokens
+            || parents.len() != tokens
+            || commit.len() != tokens
+            || committed.len() != tokens
+            || offsets.len() < 1
+            || rates_len == 0
+            || draws.shape() != [2, tokens]
         {
             return Err(Error::new(format!(
-                "accept takes U32 columns of [T] chosen and drafts, [R, D + 1] windows and [R] \
-                 firsts, agreed and last, and F32 columns of [D] rates and [T] draws, not {:?}, \
-                 {:?}, {:?}, {:?}, {:?}, {:?}, {:?} and {:?}",
+                "accept expects U32 [T] chosen/ids/commit/committed, I32 [T] parents, U32 [R+1] \
+                 offsets, F32 [D] rates and F32 [2, T] draws, got {:?}, {:?}, {:?}, {:?}, {:?}, \
+                 {:?}, {:?} and {:?}",
                 chosen.shape(),
-                drafts.shape(),
-                windows.shape(),
-                firsts.shape(),
+                ids.shape(),
+                parents.shape(),
+                offsets.shape(),
                 rates.shape(),
                 draws.shape(),
-                agreed.shape(),
-                last.shape()
+                commit.shape(),
+                committed.shape()
             )));
         }
-        if rows == 0 {
+        if rows == 0 || tokens == 0 {
             return Ok(());
         }
 
-        let constants: [Constant; 12] = [
+        let per_row = (tokens / rows).max(rates_len + 1);
+        let block = per_row.next_power_of_two().max(2);
+
+        let constants: [Constant; 13] = [
             ("chosen_ptr", U32),
-            ("drafts_ptr", U32),
-            ("windows_ptr", U32),
-            ("firsts_ptr", U32),
+            ("ids_ptr", U32),
+            ("parents_ptr", I32),
+            ("offsets_ptr", U32),
             ("rates_ptr", F32),
             ("draws_ptr", F32),
-            ("agreed_ptr", U32),
-            ("last_ptr", U32),
-            (
-                "rows",
-                Value::Type {
-                    name: "i64",
-                    aligned: false,
-                },
-            ),
-            ("WIDTH", Value::from(width)),
-            ("BLOCK", Value::from(width.next_power_of_two().max(2))),
+            ("commit_ptr", U32),
+            ("committed_ptr", U32),
+            ("rows", I64_ARG),
+            ("tokens", I64_ARG),
+            ("RATES_LEN", Value::from(rates_len)),
+            ("BLOCK", Value::from(block)),
             ("num_warps", Value::Integer(1)),
         ];
         let module = compute::module(SOURCE, &constants)?;
@@ -127,14 +123,15 @@ impl Kernel<Accept> for TritonAccept {
             Grid::linear(rows),
             &mut [
                 Arg::Read(chosen),
-                Arg::Read(drafts),
-                Arg::Read(windows),
-                Arg::Read(firsts),
+                Arg::Read(ids),
+                Arg::Read(parents),
+                Arg::Read(offsets),
                 Arg::Read(rates),
                 Arg::Read(draws),
-                Arg::Write(agreed),
-                Arg::Write(last),
+                Arg::Write(commit),
+                Arg::Write(committed),
                 Arg::from(rows),
+                Arg::from(tokens),
             ],
         )
     }
@@ -220,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_validates_operand_shapes_and_emits_non_aliasing_launch() {
+    fn launch_validates_operand_shapes_and_emits_launch() {
         let dispatcher = MockCompute {
             next_handle: 1,
             shapes: BTreeMap::new(),
@@ -228,28 +225,28 @@ mod tests {
         };
         let (_, result) = test_objects::scope(Box::new(dispatcher), || {
             let chosen = Tensor::new(&[8], DType::U32);
-            let drafts = Tensor::new(&[8], DType::U32);
-            let windows = Tensor::new(&[2, 4], DType::U32);
-            let firsts = Tensor::new(&[2], DType::U32);
+            let ids = Tensor::new(&[8], DType::U32);
+            let parents = Tensor::new(&[8], DType::I32);
+            let offsets = Tensor::new(&[3], DType::U32);
             let rates = Tensor::new(&[3], DType::F32);
-            let draws = Tensor::new(&[8], DType::F32);
-            let mut agreed = Tensor::new(&[2], DType::U32);
-            let mut last = Tensor::new(&[2], DType::U32);
-            let bad_firsts = Tensor::new(&[3], DType::U32);
-            let bad_rates = Tensor::new(&[4], DType::F32);
+            let draws = Tensor::new(&[2, 8], DType::F32);
+            let mut commit = Tensor::new(&[8], DType::U32);
+            let mut committed = Tensor::new(&[8], DType::U32);
+            let bad_draws = Tensor::new(&[8], DType::F32);
+            let bad_parents = Tensor::new(&[7], DType::I32);
 
-            for (firsts, rates) in [(&bad_firsts, &rates), (&firsts, &bad_rates)] {
+            for (parents_t, draws_t) in [(&bad_parents, &draws), (&parents, &bad_draws)] {
                 assert!(
                     TritonAccept
                         .launch(AcceptArgs {
                             chosen: &chosen,
-                            drafts: &drafts,
-                            windows: &windows,
-                            firsts,
-                            rates,
-                            draws: &draws,
-                            agreed: &mut agreed,
-                            last: &mut last,
+                            ids: &ids,
+                            parents: parents_t,
+                            offsets: &offsets,
+                            rates: &rates,
+                            draws: draws_t,
+                            commit: &mut commit,
+                            committed: &mut committed,
                         })
                         .is_err()
                 );
@@ -257,13 +254,13 @@ mod tests {
 
             TritonAccept.launch(AcceptArgs {
                 chosen: &chosen,
-                drafts: &drafts,
-                windows: &windows,
-                firsts: &firsts,
+                ids: &ids,
+                parents: &parents,
+                offsets: &offsets,
                 rates: &rates,
                 draws: &draws,
-                agreed: &mut agreed,
-                last: &mut last,
+                commit: &mut commit,
+                committed: &mut committed,
             })
         });
         result.unwrap();

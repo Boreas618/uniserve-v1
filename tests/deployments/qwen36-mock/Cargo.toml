@@ -11,7 +11,7 @@ load_format = "dummy"
 
 [dependencies]
 mock.workspace = true
-qwen36-mtp.workspace = true
+qwen36.workspace = true
 uniserve.workspace = true
 
 [lints]

@@ -1,19 +1,21 @@
 //! The model: open, declare, next, forward.
 
-use layers::quantization::Quantization;
 use layers::nn::{
     Embedding, GatedDeltaConfig, GatedDeltaNet, Head, Heads, Partial, Pipeline, RmsNorm, Rotary,
     SparseMoe, attention_context, sample,
 };
+use layers::ops::{Accept, AcceptArgs, DEFAULT_SPAN};
 use layers::prelude::*;
+use layers::quantization::Quantization;
 use qwen3_vl::{VisionConfig, VisionTower};
+use uniserve::compute;
 
-use crate::attention::GatedAttention;
+use crate::attention::{AttentionCoords, GatedAttention};
 use crate::config::{Config, LayerType, TextConfig};
 use crate::moe::sparse_moe;
+use crate::mtp::Mtp;
 
 /// What one request keeps on the device.
-#[derive(Contexts)]
 pub struct Qwen36State {
     /// The attention layers' keys and values: one position a token, never changed once written.
     pub kv: Context,
@@ -23,6 +25,23 @@ pub struct Qwen36State {
     /// Each image's rows as the vision tower encodes them: one row of the model's width a
     /// position, a function of the image alone.
     pub image: Context,
+    /// The multi-token-prediction drafter's keys and values, declared only when speculative
+    /// drafting is enabled (`checkpoint.drafts() > 0`).
+    pub mtp: Option<Context>,
+}
+
+impl Contexts for Qwen36State {
+    fn named(&mut self) -> Vec<(&'static str, &mut Context)> {
+        let mut contexts = vec![
+            ("kv", &mut self.kv),
+            ("gdn", &mut self.gdn),
+            ("image", &mut self.image),
+        ];
+        if let Some(mtp) = &mut self.mtp {
+            contexts.push(("mtp", mtp));
+        }
+        contexts
+    }
 }
 
 /// What a decoder layer mixes its tokens with.
@@ -115,6 +134,32 @@ impl DecoderLayer {
         rope: (&Tensor, &Tensor),
         context: &mut Context,
     ) -> Result<Partial> {
+        let unbound = Tensor::unbound();
+        self.forward_over(
+            hidden,
+            residual,
+            rope,
+            context,
+            AttentionCoords {
+                lengths: &unbound,
+                offsets: &unbound,
+                queries: &unbound,
+                slots: &unbound,
+                span: DEFAULT_SPAN,
+            },
+        )
+    }
+
+    /// Runs this decoder layer with explicit per-call [`AttentionCoords`] overrides for attention
+    /// layers (used by the embedded MTP drafter).
+    pub fn forward_over(
+        &self,
+        hidden: Partial,
+        residual: &mut Option<Tensor>,
+        rope: (&Tensor, &Tensor),
+        context: &mut Context,
+        coords: AttentionCoords<'_>,
+    ) -> Result<Partial> {
         let normalized = match residual.as_mut() {
             None => {
                 let hidden = hidden.reduce()?;
@@ -130,7 +175,7 @@ impl DecoderLayer {
 
         let mixed = match &self.mixer {
             Mixer::Attention(attention) => {
-                attention.forward(&normalized, rope, context, self.ordinal)?
+                attention.forward_over(&normalized, rope, context, self.ordinal, coords)?
             }
             Mixer::Linear(network) => network.forward(&normalized, context, self.ordinal)?,
         };
@@ -141,7 +186,7 @@ impl DecoderLayer {
     }
 }
 
-/// Qwen3.6 on one rank: its language model and its vision tower.
+/// Qwen3.6 on one rank: its language model, vision tower, and optional embedded MTP drafter.
 pub struct Qwen36 {
     embed_tokens: Embedding,
     /// The decoder layers of this rank's pipeline stage, in order.
@@ -155,6 +200,8 @@ pub struct Qwen36 {
     /// The rotation of a step that places image rows, each token at its own coordinates.
     mrope: Rotary,
     visual: VisionTower,
+    /// Optional 1-layer multi-token-prediction drafter, loaded when `checkpoint.drafts() > 0`.
+    mtp: Option<Mtp>,
     /// The attention layers this rank holds, the key/value heads it keeps of each and their
     /// width, of which `state` declares the appended context.
     kv: (usize, usize, usize),
@@ -280,6 +327,12 @@ impl Model for Qwen36 {
             &config.quantization,
         )?;
         let (rotary, mrope) = text.rotaries()?;
+        let drafts = checkpoint.drafts();
+        let mtp = if drafts > 0 {
+            Some(Mtp::open(&config, checkpoint, mesh, drafts)?)
+        } else {
+            None
+        };
 
         Ok(Self {
             lm_head: Head::vocab_parallel(
@@ -293,6 +346,7 @@ impl Model for Qwen36 {
             rotary,
             mrope,
             visual,
+            mtp,
             kv: text.attention_heads(held.clone(), mesh),
             gated_delta: (text.gated_delta_layers(held, mesh), embed_tokens.dtype()),
             image_width,
@@ -317,19 +371,27 @@ impl Model for Qwen36 {
                 &[("features", self.embed_tokens.dtype(), &[self.image_width])],
             )
             .content(),
+            mtp: self.mtp.as_ref().map(Mtp::context),
         }
     }
 
     fn next(&self, request: &Request) -> Option<Forward> {
-        // The tokens not yet computed: the rest of the prompt, or the token just sampled.
+        // The tokens not yet computed: the rest of the prompt, or the token(s) to verify/decode.
         match request.pending() {
             0 => None,
-            tokens => Some(Forward::new("forward", tokens)),
+            tokens => {
+                let function = if self.mtp.is_some() && request.generated() > 0 {
+                    "verify"
+                } else {
+                    "forward"
+                };
+                Some(Forward::new(function, tokens))
+            }
         }
     }
 
-    /// A step of the language model, or the `encode` of an image's rows into the context keyed
-    /// by content, which the base calls for each image before the prefill that places it.
+    /// A step of the language model (prefill, decode, or speculative verification with embedded
+    /// MTP drafting), or the `encode` of an image's rows into the context keyed by content.
     fn forward(&self, batch: &mut Batch<Qwen36State>) -> Result<Outputs> {
         if batch.function() == qwen3_vl::ENCODE {
             self.visual.encode(batch.requests, &mut batch.contexts.image)?;
@@ -346,14 +408,72 @@ impl Model for Qwen36 {
         let normalized = self.decode(hidden, (&cos, &sin), batch.contexts)?;
         drop((cos, sin));
 
-        let tokens = if batch.sampling.width() == 0 {
+        let chosen = if batch.sampling.shape().len() == 2 && batch.sampling.width() == 0 {
             self.lm_head.greedy_argmax(&normalized, batch.logits)?
         } else {
             let logits = self.lm_head.forward(&normalized, batch.logits)?;
             sample(&logits, batch.sampling)?
         };
 
-        Ok(Outputs::tokens(tokens).hidden(normalized))
+        let Some(mtp) = &self.mtp else {
+            return Ok(Outputs::tokens(chosen).hidden(normalized));
+        };
+        let is_verify = batch.function() == "verify";
+        let ids = batch.ids;
+        let parents = batch.parents;
+        let positions = batch.positions;
+        let offsets = batch.offsets;
+        let draws = batch.draws;
+        let mtp_ctx = batch
+            .contexts
+            .mtp
+            .as_mut()
+            .ok_or_else(|| Error::new("MTP drafter enabled without lent `mtp` context"))?;
+
+        if is_verify {
+            let tokens = ids.len();
+            let rates = compute::accept_rates()?;
+            let mut commit = Tensor::temporary(&[tokens], DType::U32);
+            let mut committed = Tensor::temporary(&[tokens], DType::U32);
+            call::<Accept>(AcceptArgs {
+                chosen: &chosen,
+                ids,
+                parents,
+                offsets,
+                rates: &rates,
+                draws,
+                commit: &mut commit,
+                committed: &mut committed,
+            })?;
+            drop((chosen, rates));
+
+            let proposal = mtp.propose(
+                self,
+                ids,
+                positions,
+                offsets,
+                &normalized,
+                &committed,
+                Some(&commit),
+                mtp_ctx,
+            )?;
+            return Ok(Outputs::tokens(committed)
+                .commit(commit)
+                .propose(proposal)
+                .hidden(normalized));
+        }
+
+        let proposal = mtp.propose(
+            self,
+            ids,
+            positions,
+            offsets,
+            &normalized,
+            &chosen,
+            None,
+            mtp_ctx,
+        )?;
+        Ok(Outputs::tokens(chosen).propose(proposal).hidden(normalized))
     }
 
     /// The head's logits of normalized hidden rows, as the forward projects its chosen rows.

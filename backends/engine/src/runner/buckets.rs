@@ -109,35 +109,6 @@ impl Bucket {
         }
     }
 
-    /// The drafter's bucket behind a forward of `rows` rows holding `tokens` tokens: its
-    /// entries over those tokens, then the drafts each row proposes.
-    pub(crate) const fn draft(rows: u32, tokens: u32) -> Self {
-        Self {
-            function: Cow::Borrowed("draft"),
-            mode: StepMode::DEFAULT,
-            rows,
-            tokens,
-            extent: Extent::None,
-            serves: None,
-            capacity: 0,
-        }
-    }
-
-    /// The drafter's bucket behind a verification bucket of `rows` rows holding
-    /// `tokens = rows * (drafts + 1)` tokens, where every row has uniform query length
-    /// `drafts + 1` so drafter step 0 uses grouped-Q generation FMHA (`decode: true`).
-    pub(crate) const fn draft_verify(rows: u32, tokens: u32) -> Self {
-        Self {
-            function: Cow::Borrowed("draft"),
-            mode: StepMode::VERIFY_GREEDY,
-            rows,
-            tokens,
-            extent: Extent::None,
-            serves: None,
-            capacity: 0,
-        }
-    }
-
     /// A prefill bucket of `rows` rows holding `tokens` tokens with `mode`.
     pub(crate) const fn prefill(rows: u32, tokens: u32, mode: StepMode) -> Self {
         Self {
@@ -256,16 +227,6 @@ impl Bucket {
     /// Whether this bucket is a prefill bucket.
     pub fn is_prefill(&self) -> bool {
         self.function == "prefill"
-    }
-
-    /// Whether this bucket is a drafter bucket.
-    pub fn is_draft(&self) -> bool {
-        self.function == "draft"
-    }
-
-    /// Whether this bucket is a verification drafter bucket (uniform `q_len = drafts + 1` per row).
-    pub fn is_verify_draft(&self) -> bool {
-        self.is_draft() && self.mode == StepMode::VERIFY_GREEDY
     }
 
     /// Whether this bucket is an expert-union join bucket.
@@ -464,19 +425,16 @@ impl Buckets {
 
     /// The scheduled function names a runner over these buckets serves.
     ///
-    /// A `"prefill"` bucket serves `"prefill"` and `"refill"`; `"draft"` and `"expert_join"`
-    /// are auxiliary buckets issued behind or beside a batch and serve no scheduled function.
+    /// `"expert_join"` is an auxiliary bucket issued beside a batch and serves no scheduled
+    /// function.
     pub(crate) fn functions(&self) -> Vec<String> {
         let mut served = BTreeSet::new();
         for bucket in self.iter() {
             let name = bucket.function.as_ref();
-            if matches!(name, "draft" | "expert_join") {
+            if name == "expert_join" {
                 continue;
             }
             served.insert(name.to_owned());
-            if name == "prefill" {
-                served.insert("refill".to_owned());
-            }
         }
         served.into_iter().collect()
     }
@@ -533,36 +491,23 @@ impl Buckets {
         Ok(Self::causal_lm(&decode, &prefill, sampled))
     }
 
-    /// The set of a deployment that speculates with its model's drafter, verifying at most
-    /// `drafts` drafts a row: each decode bucket becomes the verification bucket of its rows
-    /// ([`Bucket::verify`]), and every prefill and verification size gains the drafter's bucket
-    /// ([`Bucket::draft`]).
+    /// The set of a deployment that speculates with its model package's embedded drafter,
+    /// verifying at most `drafts` drafts a row: each decode bucket becomes the verification
+    /// bucket of its rows ([`Bucket::verify`]).
     #[must_use]
     pub fn with_drafts(&self, drafts: u32) -> Self {
         if drafts == 0 {
             return self.clone();
         }
 
-        let mut buckets = Vec::with_capacity(2 * self.ascending.len());
+        let mut buckets = Vec::with_capacity(self.ascending.len());
         for bucket in &self.ascending {
             let target = if bucket.is_decode() {
                 Bucket::verify(bucket.rows, drafts, bucket.mode.greedy)
             } else {
                 bucket.clone()
             };
-            let drafted =
-                target.extent == Extent::None && !target.is_media() && !target.is_expert_join();
-            let is_verify = target.is_verify();
-            let (rows, tokens) = (target.rows, target.tokens);
             buckets.push(target);
-
-            if drafted {
-                if is_verify {
-                    buckets.push(Bucket::draft_verify(rows, tokens));
-                } else {
-                    buckets.push(Bucket::draft(rows, tokens));
-                }
-            }
         }
         Self::new(buckets)
     }
@@ -620,18 +565,14 @@ mod tests {
     fn a_model_runner_serves_the_functions_its_buckets_are_planned_as() {
         let buckets = Buckets::causal_lm(&[8], &[64], true);
 
-        assert_eq!(
-            buckets.functions(),
-            vec!["decode", "prefill", "refill"],
-            "a prefill and a decode batch route to the rank, and a refill chunk runs as a prefill"
-        );
+        assert_eq!(buckets.functions(), vec!["decode", "prefill"]);
     }
 
     #[test]
-    fn a_speculating_rank_verifies_and_its_drafter_serves_no_function() {
+    fn a_speculating_rank_verifies_without_auxiliary_drafter_buckets() {
         let buckets = Buckets::causal_lm(&[8], &[64], true).with_drafts(3);
 
-        assert_eq!(buckets.functions(), vec!["prefill", "refill", "verify"]);
+        assert_eq!(buckets.functions(), vec!["prefill", "verify"]);
     }
 
     #[test]

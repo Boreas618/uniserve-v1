@@ -67,6 +67,11 @@ impl Checkpoint {
         base::checkpoint_quantization(self.id)
     }
 
+    /// Maximum speculative draft tokens configured for the deployment (`0` when disabled).
+    pub fn drafts(&self) -> usize {
+        base::checkpoint_drafts(self.id) as usize
+    }
+
     /// The checkpoint's weights in the model's default compute element type `dtype`.
     pub fn weights(&self, dtype: DType) -> Weights<'_> {
         Weights {

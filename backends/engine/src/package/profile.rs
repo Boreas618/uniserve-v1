@@ -151,7 +151,7 @@ fn step(
     model: &crate::package::PackageModel,
     batch: &nn::TokenBatch,
     axes: &[Split],
-    forward: impl FnOnce(&nn::TokenBatch, &Tensor, &Blocks, Option<&StateViews>) -> nn::Result<()>,
+    forward: impl FnOnce(&nn::TokenBatch, &Tensor, &[Blocks], Option<&StateViews>) -> nn::Result<()>,
 ) -> Vec<Launch> {
     recorded_step(model, batch, axes, forward).launches
 }
@@ -162,17 +162,21 @@ fn recorded_step(
     model: &crate::package::PackageModel,
     batch: &nn::TokenBatch,
     axes: &[Split],
-    forward: impl FnOnce(&nn::TokenBatch, &Tensor, &Blocks, Option<&StateViews>) -> nn::Result<()>,
+    forward: impl FnOnce(&nn::TokenBatch, &Tensor, &[Blocks], Option<&StateViews>) -> nn::Result<()>,
 ) -> nn_testing::Recording {
     let (rows, tokens) = (batch.rows(), batch.tokens());
     let row_pages = (batch.max_kv_len / PAGE_TOKENS) as usize;
     let contexts = model.contexts();
 
     let (stepped, recording) = record(axes, || {
-        let pages = context::pages(&contexts).ok_or_else(|| {
+        let all_pages = context::all_pages(&contexts);
+        let (_, pages) = all_pages.first().copied().ok_or_else(|| {
             nn::Error::Unsupported("the model declares no context of keys and values".into())
         })?;
-        let blocks = meta_blocks(pages, model.dtype(), rows * row_pages, (rows, row_pages));
+        let blocks: Vec<Blocks> = all_pages
+            .iter()
+            .map(|&(_, kv)| meta_blocks(kv, model.dtype(), rows * row_pages, (rows, row_pages)))
+            .collect();
 
         // The overwritten contexts' views as a cache of [`SLOTS`] state blocks lends them, each
         // field from its own cells on, and the batch's state rows, which are its rows.
@@ -266,7 +270,7 @@ fn loaded(
     let architecture =
         super::architecture(checkpoint.root()).expect("the checkpoint's architecture");
     let loader = super::loader(&checkpoint, &store).expect("the checkpoint's declaration");
-    super::load(
+    super::load_with_format(
         (
             registry::tree_builtins().expect("the built-in packages build"),
             module.as_ref(),
@@ -283,6 +287,9 @@ fn loaded(
         ),
         &loader,
         &[],
+        "safetensors",
+        &proto::config::Quantization::default(),
+        placement.draft_tokens,
     )
 }
 
@@ -353,6 +360,7 @@ fn assert_rank_profiles(
                     let sampling = meta((rows, 4), DType::F32);
                     model
                         .step(
+                            "forward",
                             stated,
                             (ids, &stated.logits_rows, &sampling),
                             (pages, state, lent.as_ref()),
@@ -768,6 +776,7 @@ fn the_qwen36_package_prefills_image_rows() {
                 let sampling = meta((rows, 4), DType::F32);
                 package
                     .step(
+                        "forward",
                         stated,
                         (ids, &stated.logits_rows, &sampling),
                         (pages, state, None),
@@ -783,33 +792,8 @@ fn the_qwen36_package_prefills_image_rows() {
 /// The drafts a speculating deployment of the drafter test verifies a step.
 const DRAFTS: u32 = 3;
 
-/// One draft step over `batch`, recorded: its context is meta blocks of the drafter's appended
-/// context `pages` in `dtype`, and `draft` computes the step over the batch's ids and the rows it
-/// continues from.
-fn draft_step(
-    (pages, dtype): (context::KeyValues, DType),
-    hidden: usize,
-    batch: &nn::TokenBatch,
-    draft: impl FnOnce(&Tensor, &Tensor, &Blocks) -> nn::Result<()>,
-) -> Vec<Launch> {
-    let (rows, tokens) = (batch.rows(), batch.tokens());
-    let row_pages = (batch.max_kv_len / PAGE_TOKENS) as usize;
-
-    let (drafted, recording) = record(&[], || {
-        let cache = meta_blocks(pages, dtype, rows * row_pages, (rows, row_pages));
-        draft(
-            &meta(tokens, DType::U32),
-            &meta((tokens, hidden), dtype),
-            &cache,
-        )
-    });
-    drafted.unwrap_or_else(|error| panic!("a draft of {tokens} entries: {error}"));
-    recording.launches
-}
-
-/// The drafter package's draft function profiles over the rows it continues from, with the
-/// model's embedding and head; its contexts hold the drafter's own keys and values and no
-/// recurrent state.
+/// The Qwen3.6 package with MTP drafts profiles its embedded MTP drafter inside the unified
+/// forward step over both its main attention context and its secondary `mtp` context.
 #[test]
 #[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
 fn the_qwen36_mtp_package_drafts() {
@@ -818,28 +802,9 @@ fn the_qwen36_mtp_package_drafts() {
         draft_tokens: DRAFTS,
         ..TextPlacement::WHOLE
     };
-    let package = model(QWEN3_6_35B_A3B, Some("qwen36-mtp"), &placement);
-    assert!(package.has_drafter(), "the package's drafter");
-
-    let hidden = package.hidden() as usize;
-    let pages = context::draft_pages(&package.contexts()).expect("the drafter's context");
-    let shape = (pages, package.dtype());
-    for (rows, tokens) in [(8_usize, 8_usize), (2, 512)] {
-        let row_pages = (tokens / rows).div_ceil(PAGE_TOKENS as usize);
-        let batch = batch(false, rows, tokens, row_pages);
-
-        profiled(
-            &format!("a draft of {rows} rows of {tokens} entries"),
-            || {
-                let launches = draft_step(shape, hidden, &batch, |ids, rows_from, cache| {
-                    package
-                        .draft_step(&batch, (ids, rows_from, &batch.logits_rows), cache)
-                        .map(drop)
-                });
-                model_launches("the package's drafter", launches)
-            },
-        );
-    }
+    let package = model(QWEN3_6_35B_A3B, Some("qwen36"), &placement);
+    assert_eq!(context::all_pages(&package.contexts()).len(), 2);
+    assert_rank_profiles("Qwen3.6-35B-A3B MTP", &package, &[], None);
 }
 
 /// A kernel package's calls name the modules they reach, as the built-in package's do: every
@@ -857,6 +822,7 @@ fn a_kernel_package_s_calls_name_the_modules_they_reach() {
         let sampling = meta((rows, 4), DType::F32);
         package
             .step(
+                "forward",
                 stated,
                 (ids, &stated.logits_rows, &sampling),
                 (pages, state, None),

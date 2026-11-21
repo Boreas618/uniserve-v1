@@ -1405,23 +1405,6 @@ impl Scheduler {
         }
     }
 
-    /// Gives up request `id`'s whole draft table ([`Kv::give_up_draft`]) and returns, per region,
-    /// the units the release frees once the buffer pool reclaims them.
-    pub(super) fn give_up_draft(&mut self, id: RequestId) -> Vec<u32> {
-        let none = vec![0; self.kv.region_count()];
-        let Some(request) = self.requests.get_mut(&id) else {
-            return none;
-        };
-        let Some((releases, freed, blocks)) = self.kv.give_up_draft(request, &self.groups) else {
-            return none;
-        };
-        self.count_given_up_drafts(blocks);
-        for release in releases {
-            self.submit(release);
-        }
-        freed
-    }
-
     /// Request `id` gave up the read-only blocks of `keys` ([`Kv::unpin`]).
     pub(super) fn unpin(&mut self, id: RequestId, keys: &[Key]) {
         let request = self.requests.get_mut(&id);

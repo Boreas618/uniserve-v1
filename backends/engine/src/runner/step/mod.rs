@@ -183,28 +183,24 @@
 mod columns;
 mod execute;
 
-use self::execute::{
-    at_capacity, check_cache, check_draft_cache, check_state, instance_speculation,
-    refuse_drawn_rows, stated,
-};
+use self::execute::{at_capacity, check_cache, check_state, refuse_drawn_rows, stated};
 pub(crate) mod experts;
 mod features;
 mod output;
 mod readback;
 mod slots;
-pub mod speculation;
 mod synthetic;
 pub(crate) mod vision;
 pub(crate) mod wiring;
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use crate::batch::{Batch, BatchOutput, Shape as BatchShape, StepMode, TimingCounters};
+use crate::batch::{Batch, BatchOutput, Shape as BatchShape, TimingCounters};
 use nn::TokenBatch;
 use platform::Stream;
 use service::span::{self, Stage};
@@ -217,7 +213,6 @@ use self::experts::{Member, Regions};
 use self::features::Features;
 use self::readback::{Pending, Readback};
 use self::slots::Slots;
-use self::speculation::{DraftPool, Entry, Kept, Speculation};
 use crate::error::Waker;
 use crate::error::{Error, Result};
 use crate::memory::buffers::BufferMemory;
@@ -263,12 +258,8 @@ pub struct StepConfig {
     /// row of the largest bucket beside the pages of its contexts.
     pub scratch_pages: u32,
     /// The drafts a verification holds at most (`speculative_config.num_draft_tokens`), and
-    /// zero for a runner that speculates nothing. A runner that states some serves its decode
-    /// steps as verifications and runs its model's drafter behind every step.
+    /// zero for a runner that speculates nothing.
     pub drafts: u32,
-    /// How the draft cache lies in the cache's unit pool ([`DraftPool::of`]): stated exactly
-    /// when `drafts` is above zero.
-    pub draft_pool: Option<DraftPool>,
     /// The class of the cache's state group, in which a request's table names its state blocks,
     /// and the most frames one state of a field spans (`crate::memory::pool::StateCells`):
     /// `None` and zero for a model that keeps no recurrent state.
@@ -362,23 +353,12 @@ pub struct StepRunner {
     /// Whether the runner decided to execute the step [`StepRunner::choose`] chose last
     /// rather than replay its graph.
     eager: Cell<bool>,
-    /// What the runner decided for the drafter's forward behind the step
-    /// [`StepRunner::choose`] chose last, for a runner that speculates; `None` for a member
-    /// of an expert union, whose drafter replays the graph behind the class the members agree.
-    drafting: RefCell<Option<Decision>>,
     /// This rank's member of the expert union, for a model whose experts are split across
     /// ranks.
     union: Option<Member>,
     /// What the member of the union lends the runner's forwards: the transport's regions, with
     /// which every forward instance of the runner shapes its exchange.
     regions: Option<Regions>,
-    /// What a runner that speculates holds beside its sampler: the draft cache it is lent,
-    /// the selection of its verifications and what its forwards keep.
-    speculation: Option<Speculation>,
-    /// The draft cache as the rank's cache lends it, for a cache that lays one out
-    /// ([`StepRunner::set_draft_cache`]): what a shape that verifies drafts computes its
-    /// drafter's forwards over, whether or not the serving shape speculates.
-    draft_cache: Option<Blocks>,
     /// The stream the graphs replay on; `None` for graphs that hold no device.
     stream: Option<Stream>,
     /// The feature buffer of prefills with image rows, for a runner lent one.
@@ -428,7 +408,6 @@ struct Form {
     slots: Slots,
     buckets: Buckets,
     policy: Arc<Mutex<Policy>>,
-    speculation: Option<Speculation>,
     features: Option<Features>,
 }
 
@@ -438,13 +417,12 @@ struct Flight {
     bucket: Bucket,
     /// The calls refused before the step was issued, by their index among the batch's calls.
     refused: Vec<Refusal>,
-    /// The step's outputs, and behind them the drafter's proposals, on their way to the host.
+    /// The step's outputs, with an optional trailing `[rows, drafts]` proposal tensor.
     pending: Pending,
-    /// How many of the read tensors are the drafter's proposals, the last ones.
+    /// Whether the last tensor of `pending` is the `[rows, drafts]` proposal tensor (0 or 1).
     proposals: usize,
-    /// Whether the shape that launched the step speculates, so its calls carry the drafter's
-    /// proposals: a switch between its launch and its landing does not change it.
-    speculates: bool,
+    /// The number of speculative drafts proposed per row in the shape that launched the step.
+    drafts: usize,
     /// The candidates each scored row of the step reports: the shape's that launched it, which a
     /// switch between its launch and its landing does not change.
     candidates: u32,
@@ -538,7 +516,7 @@ fn land(readback: &mut Readback, batch: &Batch, flight: Flight) -> Result<BatchO
         refused,
         pending,
         proposals,
-        speculates,
+        drafts,
         candidates,
         vocabulary,
         started,
@@ -560,12 +538,9 @@ fn land(readback: &mut Readback, batch: &Batch, flight: Flight) -> Result<BatchO
         } else {
             output::calls_output_slices(&batch.columns, &bucket, vocabulary, candidates, outputs)?
         };
-        if speculates {
-            let mut steps = Vec::with_capacity(proposal_slices.len());
-            for step in proposal_slices {
-                steps.push(step.as_slice::<u32>(DType::U32)?);
-            }
-            speculation::propose_slices(batch, vocabulary, &steps, &mut calls)?;
+        if let Some(proposal_slice) = proposal_slices.first() {
+            let proposals = proposal_slice.as_slice::<u32>(DType::U32)?;
+            output::attach_proposals(&batch.columns, vocabulary, drafts, proposals, &mut calls)?;
         }
         Ok(calls)
     })?;
@@ -641,20 +616,12 @@ impl StepRunner {
         Ok(stated(config, model)?.1.bytes())
     }
 
-    /// The function names a runner of `model` over `buckets`, the buckets with their drafts
-    /// (`Buckets::with_drafts`), serves: those its buckets are launched as (`Buckets::functions`),
-    /// with no refill for a model whose layers or drafter keep a recurrent state.
+    /// The function names a runner of `model` over `buckets` serves (`Buckets::functions`).
     pub(crate) fn served_functions(
         buckets: &Buckets,
-        model: &crate::package::PackageModel,
+        _model: &crate::package::PackageModel,
     ) -> Vec<String> {
-        let stateless = state_layers(&model.contexts()).is_empty();
-
-        buckets
-            .functions()
-            .into_iter()
-            .filter(|function| function != "refill" || stateless)
-            .collect()
+        buckets.functions()
     }
 
     /// The pages of the scratch page set paired forwards of a runner of `buckets` compute over,
@@ -727,33 +694,6 @@ impl StepRunner {
     /// and a speculating runner's kept outputs included, is the profiled call's own.
     pub(crate) fn cache_writes(config: &StepConfig, layout: &CacheLayout) -> u64 {
         scratch::in_place(layout, config.scratch_pages)
-    }
-
-    /// The bytes of device memory a runner of `model` that speculates under `config` keeps its
-    /// target forwards' outputs in: each bucket's chosen tokens and scores and the rows the
-    /// largest one's forward returns, `TextModel::stream_width` wide in the model's element
-    /// type, which the drafter's forward reads. Zero for a config that states no drafts.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Invalid`] for a config with no bucket, or one that states drafts and no draft
-    /// pool.
-    pub(crate) fn kept_bytes(
-        config: &StepConfig,
-        model: &crate::package::PackageModel,
-    ) -> Result<u64> {
-        if config.drafts == 0 {
-            return Ok(0);
-        }
-        let layout = stated(config, model)?.1;
-
-        Kept::bytes(
-            layout.rows(),
-            layout.tokens(),
-            config.candidates,
-            model.stream_width(),
-            model.dtype(),
-        )
     }
 
     /// The bytes of device memory the request slots' state takes for a runner of `model` under
@@ -852,35 +792,6 @@ impl StepRunner {
             )));
         }
 
-        let speculation = match config.draft_pool {
-            Some(pool) if config.drafts > 0 => {
-                if !model.has_drafter() {
-                    return Err(Error::Invalid(
-                        "the deployment speculates and its model loaded no drafter".into(),
-                    ));
-                }
-
-                // The drafter reads the rows the model's forward returns, which are its
-                // streams for a model that carries several.
-                let kept = Kept::new(
-                    stream.as_ref(),
-                    layout.rows(),
-                    layout.tokens(),
-                    config.candidates,
-                    model.stream_width(),
-                    model.dtype(),
-                )?;
-
-                Some(Speculation {
-                    drafts: config.drafts,
-                    pool,
-                    kept,
-                    draft: None,
-                })
-            }
-            _ => None,
-        };
-
         let readback = stream
             .as_ref()
             .map(|stream| Arc::new(Mutex::new(Readback::new(stream.device()))));
@@ -889,9 +800,6 @@ impl StepRunner {
             buckets,
             policy: Arc::new(Mutex::new(policy)),
             eager: Cell::new(false),
-            drafting: RefCell::new(None),
-            speculation,
-            draft_cache: None,
             model,
             config,
             graphs,
@@ -948,7 +856,7 @@ impl StepRunner {
             )));
         }
         let dummy_buckets = Buckets::for_batch(Some(&[1]), Some(&[1]), 1, 1, false)?;
-        let layout = Layout::of(dummy_buckets.iter(), 0, (0, 0, 0))?;
+        let layout = Layout::of(dummy_buckets.iter(), 0, (0, 0))?;
         let slots = Slots::new(None, 1, model.vocabulary().max(1), 1, 1, None)?;
         let config = StepConfig {
             functions: vec!["encode_image".to_owned()],
@@ -959,7 +867,6 @@ impl StepRunner {
             candidates: 0,
             scratch_pages: 0,
             drafts: 0,
-            draft_pool: None,
             state_class: None,
             state_frames: 0,
             state_units: 0,
@@ -982,11 +889,8 @@ impl StepRunner {
             buckets: dummy_buckets,
             policy: Arc::new(Mutex::new(policy)),
             eager: Cell::new(false),
-            drafting: RefCell::new(None),
             union: None,
             regions: None,
-            speculation: None,
-            draft_cache: None,
             stream,
             features: None,
             vision: Some(vision),
@@ -999,44 +903,6 @@ impl StepRunner {
             next_model: None,
             kept_model: None,
         })
-    }
-
-    /// Lends the runner the draft cache its drafter's forwards compute over. A runner whose
-    /// config states no drafts keeps it for the shape of a kernel generation that verifies
-    /// drafts ([`Runner::reshape`]).
-    ///
-    /// `draft` is the draft group as the rank's cache lends it: the drafter's planes, pages of the
-    /// draft pool's page size, and the workspace. Its `block_tables` is not read: a forward
-    /// states each row's pages as an input column. The caller keeps its memory as it keeps the
-    /// cache's.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Invalid`] for a runner whose config states no draft pool, or a draft cache that
-    /// is not over the draft pool's pages or not the drafter's layers.
-    pub fn set_draft_cache(&mut self, draft: Blocks) -> Result<()> {
-        let Some(pool) = self.config.draft_pool else {
-            return Err(Error::Invalid(
-                "a draft cache lent to a runner whose config states no draft pool".into(),
-            ));
-        };
-        if draft.block_size != pool.page {
-            return Err(Error::Invalid(format!(
-                "a draft cache over pages of {} tokens, and the draft pool's are of {}",
-                draft.block_size, pool.page
-            )));
-        }
-        if self.speculation.is_none() {
-            self.draft_cache = Some(draft);
-            return Ok(());
-        }
-
-        check_draft_cache(&self.model, &draft)?;
-        if let Some(speculation) = self.speculation.as_mut() {
-            speculation.draft = Some(draft.clone());
-        }
-        self.draft_cache = Some(draft);
-        Ok(())
     }
 
     /// Sets what issues a batch's page work on the runner's stream.
@@ -1131,7 +997,7 @@ impl StepRunner {
     /// smaller than the runner's largest bucket, or a runner that holds captured graphs;
     /// [`Error::Unsupported`] for a runner that speculates.
     pub(crate) fn join_union(&mut self, member: Member) -> Result<()> {
-        if self.speculation.is_some() {
+        if self.config.drafts > 0 {
             return Err(Error::Unsupported(
                 "speculative decoding of a model whose experts are split across ranks".into(),
             ));
@@ -1265,11 +1131,6 @@ impl StepRunner {
         for bucket in config.buckets.iter() {
             bucket.causal_lm()?;
         }
-        if config.drafts > 0 && config.draft_pool.is_none() {
-            return Err(Error::Invalid(
-                "a shape that verifies drafts over a cache that lays no draft cache out".into(),
-            ));
-        }
         config.functions =
             Self::served_functions(&config.buckets.with_drafts(config.drafts), model);
         let (mut buckets, layout) = stated(&config, model)?;
@@ -1300,42 +1161,6 @@ impl StepRunner {
                 model.vocabulary()
             )));
         }
-        // A shape that verifies drafts keeps its own outputs for its drafter and lends its
-        // drafter the draft cache the runner keeps.
-        let speculation = if config.drafts == 0 {
-            None
-        } else {
-            let pool = config.draft_pool.ok_or_else(|| {
-                Error::Invalid(
-                    "a shape that verifies drafts over a cache that lays no draft cache out".into(),
-                )
-            })?;
-            let draft = match &self.speculation {
-                Some(serving) => serving.draft.clone(),
-                None => self.draft_cache.clone(),
-            };
-            if !model.has_drafter() {
-                return Err(Error::Invalid(
-                    "a shape that verifies drafts with a model that loaded no drafter".into(),
-                ));
-            }
-            if let Some(draft) = &draft {
-                check_draft_cache(model, draft)?;
-            }
-            Some(Speculation {
-                drafts: config.drafts,
-                pool,
-                kept: Kept::new(
-                    stream,
-                    layout.rows(),
-                    layout.tokens(),
-                    config.candidates,
-                    model.stream_width(),
-                    model.dtype(),
-                )?,
-                draft,
-            })
-        };
         let features = self
             .features
             .as_ref()
@@ -1360,14 +1185,12 @@ impl StepRunner {
             slots,
             buckets,
             policy: Arc::new(Mutex::new(policy)),
-            speculation,
             features,
         })
     }
 
     /// The device bytes `shape` allocates beside its graphs' region: its ban masks when they
-    /// are not the serving shape's, a speculating runner's kept outputs, and a feature buffer
-    /// larger than the serving one.
+    /// are not the serving shape's, and a feature buffer larger than the serving one.
     fn shape_bytes(&self, shape: &Form) -> Result<u64> {
         let vocabulary = self.model.vocabulary();
         let rows = shape.layout.rows() as u32;
@@ -1376,7 +1199,6 @@ impl StepRunner {
         } else {
             Slots::ban_bytes(vocabulary, rows)
         };
-        let kept = Self::kept_bytes(&shape.config, &shape.model)?;
         let features = match &self.features {
             Some(_) if shape.layout.tokens() > self.layout.tokens() => {
                 Features::bytes(&shape.model, shape.layout.tokens())?
@@ -1384,22 +1206,17 @@ impl StepRunner {
             _ => 0,
         };
 
-        Ok(bans + kept + features)
+        Ok(bans + features)
     }
 
     /// A runner of the serving shape that computes with `model` over `graphs`: one side of an
     /// update's paired forward, over the inputs the serving shape prepared for a batch it
     /// computed (`Runner::compared`, `Runner::reference`).
-    ///
-    /// # Errors
-    ///
-    /// What allocating the instance's own tensors fails with.
     fn paired(
         &self,
         model: Arc<crate::package::PackageModel>,
         graphs: Graphs,
     ) -> Result<Box<dyn Forward>> {
-        let speculation = instance_speculation(self.speculation.as_ref(), &graphs)?;
         let shape = Form {
             model,
             config: self.config.clone(),
@@ -1408,7 +1225,6 @@ impl StepRunner {
             slots: self.slots.shared(),
             buckets: self.buckets.clone(),
             policy: Arc::clone(&self.policy),
-            speculation,
             features: self.features.clone(),
         };
 
@@ -1419,10 +1235,7 @@ impl StepRunner {
         Ok(Box::new(instance))
     }
 
-    /// A forward instance of the runner computing with `shape` (`Runner::capturer`): the model,
-    /// the slot state, the cache and the state buffers, the scratch page set and the union's
-    /// regions are the runner's own, and it holds nothing that serves (no stream, page work,
-    /// union member, readback or lander).
+    /// A forward instance of the runner computing with `shape` (`Runner::capturer`).
     fn instance(&self, shape: Form) -> Self {
         let Form {
             model,
@@ -1432,7 +1245,6 @@ impl StepRunner {
             slots,
             buckets,
             policy,
-            speculation,
             features,
         } = shape;
 
@@ -1453,11 +1265,8 @@ impl StepRunner {
             buckets,
             policy,
             eager: Cell::new(false),
-            drafting: RefCell::new(None),
             union: None,
             regions: self.regions.clone(),
-            speculation,
-            draft_cache: self.draft_cache.clone(),
             stream: None,
             features,
             vision: self.vision.clone(),
@@ -1482,7 +1291,6 @@ impl StepRunner {
         std::mem::swap(&mut self.slots, &mut shape.slots);
         std::mem::swap(&mut self.buckets, &mut shape.buckets);
         std::mem::swap(&mut self.policy, &mut shape.policy);
-        std::mem::swap(&mut self.speculation, &mut shape.speculation);
         std::mem::swap(&mut self.features, &mut shape.features);
     }
 
@@ -1608,35 +1416,21 @@ impl StepRunner {
             )));
         }
 
-        let verify = match &self.speculation {
-            Some(speculation) => {
-                // A refill evaluates positions behind its slot's own, and leaves the request's
-                // state as it was.
-                let refills = columns.drafts.iter().any(|work| work.refill.is_some());
-                if refills && self.state.is_some() {
-                    return Err(Error::Unsupported(format!(
-                        "batch {} refills the draft cache of a model whose layers keep a \
-                         recurrent state, which needs a scratch state for each refill row",
-                        batch.id.0
-                    )));
-                }
-                speculation::verifies(columns, speculation.drafts)?
+        let verify = if self.config.drafts > 0 {
+            columns::verifies(columns, self.config.drafts)?
+        } else {
+            let verifies = columns
+                .rows
+                .calls
+                .iter()
+                .any(|call| call.function == "verify");
+            if verifies {
+                return Err(Error::Unsupported(format!(
+                    "batch {} verifies tokens, and this runner's config states no drafts",
+                    batch.id.0
+                )));
             }
-            None => {
-                let verifies = columns
-                    .rows
-                    .calls
-                    .iter()
-                    .any(|call| call.function == "verify");
-                if verifies || !columns.drafts.is_empty() {
-                    return Err(Error::Unsupported(format!(
-                        "batch {} verifies or drafts tokens, and this runner's config states no \
-                         drafts",
-                        batch.id.0
-                    )));
-                }
-                false
-            }
+            false
         };
 
         refuse_drawn_rows(shape, &columns.parameters, &columns.rows.logits_rows)?;
@@ -1676,20 +1470,12 @@ impl StepRunner {
         // now at the smallest prepared shape that holds it. A member of an expert union replays
         // the capacity class its members agree, which is the base's.
         self.eager.set(false);
-        self.drafting.replace(None);
         if self.union.is_none()
             && let Some(function) = policy::function(&shape.function)
         {
             let tokens = columns.tokens() as u32;
             let id = batch.id.0 as u32;
             let decisions = lock(&self.policy).run(function, tokens, &batch.requests, id)?;
-
-            // A speculating step computes the drafter's forward after its own, which the runner
-            // decides as it decides the step's.
-            if self.speculation.is_some() {
-                self.drafting
-                    .replace(Some(decisions.of(policy::DRAFT, id)?));
-            }
 
             return match decisions.of(function, id)? {
                 Decision::Replay(graph) => {
@@ -1812,9 +1598,9 @@ impl StepRunner {
 
         let masks = if verify {
             // Each verification call occupies a uniform `drafts + 1` token slice.
-            let rows = speculation::token_rows(&batch.columns, self.layout.drafts());
+            let rows = columns::token_rows(&batch.columns, self.layout.drafts());
 
-            speculation::fill_verification(
+            columns::fill_verification(
                 &self.layout,
                 self.config.slots,
                 vocabulary,
@@ -1846,18 +1632,6 @@ impl StepRunner {
                 (class, self.config.state_frames as usize),
                 &batch.columns,
                 verify,
-                bucket,
-                block,
-            )?;
-        }
-
-        if let Some(speculation) = &self.speculation {
-            speculation::fill_drafter_fast(
-                &self.layout,
-                &speculation.pool,
-                vocabulary,
-                &batch.columns,
-                tables,
                 bucket,
                 block,
             )?;
@@ -1951,7 +1725,6 @@ impl StepRunner {
         model: &Arc<crate::package::PackageModel>,
         graphs: Graphs,
     ) -> Result<Box<StepRunner>> {
-        let speculation = instance_speculation(self.speculation.as_ref(), &graphs)?;
         // A vision runner's encoder buckets are the base's: its policy is the built-in one over
         // none, as the runner's own was made (`StepRunner::for_vision`).
         let policy = match self.vision {
@@ -1969,7 +1742,6 @@ impl StepRunner {
             slots: self.slots.shared(),
             buckets: self.buckets.clone(),
             policy: Arc::new(Mutex::new(policy)),
-            speculation,
             features: self.features.clone(),
         };
 
@@ -2021,10 +1793,9 @@ impl StepRunner {
         })
     }
 
-    /// The appended context of a forward: its group's page-table rows gathered by
-    /// `table_rows`, from the pooled table of the serving cache or, in a paired forward, from
-    /// the scratch set's table.
-    fn gathered_pages(&self, table_rows: &Tensor) -> Result<Blocks> {
+    /// The appended contexts of a forward: every attention group's page-table rows gathered by
+    /// `table_rows`, from the serving cache or, in a paired forward, from the scratch page set.
+    fn gathered_pages(&self, table_rows: &Tensor) -> Result<Vec<Blocks>> {
         let groups = if self.paired.get() {
             &self.scratch
         } else {
@@ -2033,12 +1804,9 @@ impl StepRunner {
         self.pages_of(groups, table_rows)
     }
 
-    /// The appended context of a verification: its group's page-table rows gathered by
-    /// `table_rows` from the serving cache, which a paired verification of serving requests
-    /// computes over too (`speculation`, paired verifications), or, in a paired verification of
-    /// rows that name no request slot, from the scratch set's table
-    /// ([`StepRunner::prepare_scratch_verification`]).
-    pub(super) fn verified_pages(&self, table_rows: &Tensor) -> Result<Blocks> {
+    /// The appended contexts of a verification: every attention group's page-table rows gathered
+    /// by `table_rows` from the serving cache (or from the scratch set for a scratch verification).
+    pub(super) fn verified_pages(&self, table_rows: &Tensor) -> Result<Vec<Blocks>> {
         let groups = match self.scratch_verification() {
             true => &self.scratch,
             false => &self.cache,
@@ -2046,26 +1814,150 @@ impl StepRunner {
         self.pages_of(groups, table_rows)
     }
 
-    /// Whether the prepared inputs are a paired verification of rows that name no request slot,
-    /// which computes over the scratch set's pages and state blocks
-    /// ([`StepRunner::prepare_scratch_verification`]).
+    /// Whether the prepared inputs are a paired verification of rows that name no request slot.
     pub(super) fn scratch_verification(&self) -> bool {
         self.verification.get() && self.paired.get()
     }
 
-    /// The appended context of a forward over `groups`, the serving cache's or the scratch
-    /// set's: its group's page-table rows gathered by `table_rows`.
-    fn pages_of(&self, groups: &[Blocks], table_rows: &Tensor) -> Result<Blocks> {
-        // The model declares one appended context of its attention layers' keys and values
-        // (`crate::package::layout`), which the cache lays out as one attention group.
-        let [group] = groups else {
-            return Err(Error::Invariant(format!(
-                "a causal forward over {} attention groups, and the model's keys and values are \
-                 one context",
-                groups.len()
-            )));
+    /// Gathers every attention group's page-table rows by `table_rows`.
+    fn pages_of(&self, groups: &[Blocks], table_rows: &Tensor) -> Result<Vec<Blocks>> {
+        if groups.is_empty() {
+            return Err(Error::Invariant(
+                "a causal forward over no attention group".into(),
+            ));
+        }
+        groups
+            .iter()
+            .map(|group| Ok(group.gathered(table_rows)?))
+            .collect()
+    }
+
+    /// Prepares the inputs of a paired forward of a served verification batch over its requests'
+    /// own blocks, with an inert commit table and live recurrent state copied into the last token's
+    /// block before computation.
+    pub(super) fn prepare_paired_verification(
+        &mut self,
+        batch: &Batch,
+        bucket: Bucket,
+        tables: &BlockTables,
+    ) -> Result<Bucket> {
+        let (mapping, refused) = self.slot_mapping(batch, tables)?;
+        if let Some((_, reason)) = refused.first() {
+            self.paired.set(false);
+            self.graphs
+                .unpaired(&bucket, format!("batch {}: {reason}", batch.id.0));
+            return Ok(bucket);
+        }
+        self.fill_inputs(batch, &bucket, tables, &mapping, None)?;
+
+        let calls = batch.columns.rows.calls.len();
+        let inert = crate::batch::columns::commit_table(
+            &crate::batch::columns::inert_commit(calls),
+            calls,
+            self.layout.rows(),
+        )?;
+        self.layout.put(&mut self.inputs, Column::Commit, &inert)?;
+
+        if let Some(class) = self.config.state_class {
+            columns::paired_state(
+                &self.layout,
+                tables,
+                (class, self.config.state_frames as usize),
+                &batch.columns,
+                &bucket,
+                &mut self.inputs,
+            )?;
+        }
+        self.write_inputs(&bucket)?;
+        self.verification.set(true);
+        Ok(bucket)
+    }
+
+    /// Prepares the inputs of a paired verification of rows that name no request slot, computing
+    /// over the scratch page set alone.
+    pub(super) fn prepare_scratch_verification(
+        &mut self,
+        batch: &Batch,
+        bucket: Bucket,
+        tables: &BlockTables,
+        (mapping, spans): (&[u32], &[Range<u32>]),
+    ) -> Result<Bucket> {
+        self.fill_inputs(batch, &bucket, tables, mapping, Some(spans))?;
+
+        let calls = batch.columns.rows.calls.len();
+        let inert = crate::batch::columns::commit_table(
+            &crate::batch::columns::inert_commit(calls),
+            calls,
+            self.layout.rows(),
+        )?;
+        self.layout.put(&mut self.inputs, Column::Commit, &inert)?;
+
+        if self.config.state_class.is_some() {
+            let blocks = self.scratch_blocks(bucket.rows);
+            columns::scratch_verification_state(
+                &self.layout,
+                self.config.state_frames as usize,
+                &batch.columns,
+                (&bucket, &blocks),
+                &mut self.inputs,
+            )?;
+        }
+        self.write_inputs(&bucket)?;
+
+        self.paired.set(true);
+        self.verification.set(true);
+        Ok(bucket)
+    }
+
+    /// Copies the recurrent state of each state row's live block into the block a paired forward
+    /// advances in its place.
+    pub(super) fn copy_paired_state(
+        &self,
+        (from, into): (&StateViews, &StateViews),
+        rows: usize,
+    ) -> Result<()> {
+        let frames = self.config.state_frames as usize;
+        let live = self.column(Column::LiveFrames, (rows, frames))?;
+        let advanced = self.column(Column::AdvancedFrames, (rows, frames))?;
+
+        let fields = crate::memory::context::state_layers(&self.model.contexts());
+        let mut indices: std::collections::BTreeMap<usize, (Tensor, Tensor)> =
+            std::collections::BTreeMap::new();
+        let views = from.iter().flatten().zip(into.iter().flatten());
+        let mut groups: std::collections::BTreeMap<(usize, usize), (Vec<&Tensor>, Vec<&Tensor>)> =
+            std::collections::BTreeMap::new();
+        for ((source, target), field) in views.zip(fields.iter().flatten()) {
+            let held = columns::field_frames(source, field);
+            let row_bytes = target.dims()[1] * target.dtype().size_in_bytes().unwrap_or(0);
+            let entry = groups.entry((held, row_bytes)).or_default();
+            entry.0.push(target);
+            entry.1.push(source);
+        }
+        let get_indices = |indices: &mut std::collections::BTreeMap<usize, (Tensor, Tensor)>,
+                           held: usize|
+         -> Result<(Tensor, Tensor)> {
+            match indices.entry(held) {
+                std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.get().clone()),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let read = live
+                        .narrow(1, 0, held)?
+                        .contiguous()?
+                        .flatten_all()?
+                        .view(DType::I32)?;
+                    let written = advanced
+                        .narrow(1, 0, held)?
+                        .contiguous()?
+                        .flatten_all()?
+                        .view(DType::I32)?;
+                    Ok(entry.insert((read, written)).clone())
+                }
+            }
         };
-        Ok(group.gathered(table_rows)?)
+        for ((held, _), (dst_views, src_views)) in groups {
+            let (read, written) = get_indices(&mut indices, held)?;
+            columns::copy_rows(&dst_views, &src_views, &written, &read)?;
+        }
+        Ok(())
     }
 }
 
@@ -2201,36 +2093,45 @@ impl StepRunner {
         })
     }
 
-    /// Installs `proposals`, one `[rows]` U32 tensor a chained step, as the future
-    /// tokens of each row's slot after the token its commit installed (`slots` module
-    /// documentation): the progress the slot's next verification reads on the device, without
-    /// waiting for the host to read the proposals back.
-    ///
-    /// Every row of the drafter's bucket writes its slot's future row, whose column 0 it gathers
-    /// and writes back as it found it: rows on no slot write the padding row, whose column 0, the
-    /// one a row on no slot gathers, stays as the state started it.
-    pub(super) fn propose(&self, proposals: &[Tensor], rows: usize) -> Result<()> {
-        // A paired forward writes nothing a serving request reads.
-        if self.paired.get() {
+    /// Installs `proposal = (tokens, parents)` (`[rows, drafts]` U32 and `[rows, drafts]` I32)
+    /// into columns `1..drafts + 1` of each row's slot `future` and `future_parents` rows,
+    /// preserving column 0 (the newly committed root token and its `-1` parent).
+    pub(super) fn propose(&self, (tokens, parents): (&Tensor, &Tensor), rows: usize) -> Result<()> {
+        // A paired or shadow forward writes nothing a serving request reads.
+        if self.paired.get() || self.verification.get() {
             return Ok(());
         }
         let future = self.slots.future();
+        let future_parents = self.slots.parents();
         let width = future.dim(1)?;
-        if proposals.len() + 1 != width {
+        let drafts = tokens.dim(1)?;
+        if drafts + 1 != width || tokens.dim(0)? != rows || parents.dims() != [rows, drafts] {
             return Err(Error::Invariant(format!(
-                "{} proposals for future rows of {width} tokens",
-                proposals.len()
+                "proposal {:?}/{:?} does not match {rows} rows of {} drafts",
+                tokens.dims(),
+                parents.dims(),
+                width.saturating_sub(1)
             )));
         }
 
         let slots = self.column(Column::CallSlots, rows)?;
-        let mut columns = vec![future.narrow(1, 0, 1)?.index_select(&slots, 0)?];
-        for proposal in proposals {
-            columns.push(proposal.reshape((rows, 1))?);
-        }
-        let row = Tensor::cat(&columns.iter().collect::<Vec<_>>(), 1)?;
+        let root_id = future
+            .narrow(1, 0, 1)?
+            .contiguous()?
+            .index_select(&slots, 0)?;
+        let future_row = Tensor::cat(&[&root_id, tokens], 1)?;
+        write_rows(future, &slots, &future_row)?;
 
-        write_rows(future, &slots, &row)
+        // Proposal parents address proposal positions (`-1` = root, `0` = first draft, ...);
+        // shift by `+1` so they index `[root, d_0, d_1, ...]` in `future_parents`.
+        let root_parent = future_parents
+            .narrow(1, 0, 1)?
+            .contiguous()?
+            .index_select(&slots, 0)?;
+        let ones = Tensor::ones(parents.shape(), DType::I32, parents.device())?;
+        let shifted = parents.add(&ones)?;
+        let parent_row = Tensor::cat(&[&root_parent, &shifted], 1)?;
+        write_rows(future_parents, &slots, &parent_row)
     }
 }
 

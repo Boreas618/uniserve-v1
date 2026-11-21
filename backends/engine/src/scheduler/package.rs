@@ -150,6 +150,8 @@ pub(crate) struct Schedule {
     /// The checkpoint whose model each registry opens to ask `next` of; `None` for a scheduler
     /// that asks no model.
     checkpoint: Option<Arc<nn::Checkpoint>>,
+    /// The deployment's speculative draft count, passed to `Model::open` when opening `Next`.
+    drafts: u32,
     /// Whether the serving registry was made by [`Schedule::recover`] and has not completed a
     /// `pick` since: a fault of it then ends the scheduler.
     recovering: bool,
@@ -170,13 +172,14 @@ impl Schedule {
     /// The module's `main` fails or registers what does not link.
     pub(crate) fn new(builtins: Module, module: Option<Module>, fuel: u64) -> Result<Self, Fault> {
         let records = Records::default();
-        let served = served((builtins, module), &records, fuel, None)?;
+        let served = served((builtins, module), &records, fuel, None, 0)?;
 
         Ok(Self {
             binding: Binding::new(served),
             records,
             fuel,
             checkpoint: None,
+            drafts: 0,
             recovering: false,
             restored: false,
             calls: 0,
@@ -195,6 +198,7 @@ impl Schedule {
             &self.records,
             self.fuel,
             self.checkpoint.as_ref(),
+            self.drafts,
         )?;
         self.binding.prepare(next);
         self.binding.switch();
@@ -270,8 +274,13 @@ impl Schedule {
                     );
                 } else {
                     let modules = (serving.builtins.clone(), serving.module.clone());
-                    let fresh =
-                        served(modules, &self.records, self.fuel, self.checkpoint.as_ref())?;
+                    let fresh = served(
+                        modules,
+                        &self.records,
+                        self.fuel,
+                        self.checkpoint.as_ref(),
+                        self.drafts,
+                    )?;
                     *serving = fresh;
                 }
             }
@@ -281,18 +290,48 @@ impl Schedule {
     }
 
     /// Asks every registry from here on what a request computes next of the model `checkpoint`
-    /// is opened as: the serving one now, and each a switch or a
+    /// is opened as under `drafts` speculative drafts: the serving one now, and each a switch or
     /// recovery makes.
-    ///
-    /// # Errors
-    ///
-    /// The model does not open; the serving registry then asks none.
-    pub(crate) fn ask_model(&mut self, checkpoint: Arc<nn::Checkpoint>) -> Result<(), Fault> {
+    pub(crate) fn ask_model(
+        &mut self,
+        checkpoint: Arc<nn::Checkpoint>,
+        drafts: u32,
+    ) -> Result<(), Fault> {
         let serving = self.binding.serving();
-        let model = opened(&serving.builtins, serving.module.as_ref(), &checkpoint)?;
+        let model = opened(
+            &serving.builtins,
+            serving.module.as_ref(),
+            &checkpoint,
+            drafts,
+        )?;
         self.binding.serving_mut().model = model;
         self.checkpoint = Some(checkpoint);
+        self.drafts = drafts;
         Ok(())
+    }
+
+    /// Updates the speculative draft count seen by the scheduler's `Next` model when a generation
+    /// switch changes `num_draft_tokens`.
+    pub(crate) fn set_drafts(&mut self, drafts: u32) {
+        if self.drafts == drafts {
+            return;
+        }
+        self.drafts = drafts;
+        let Some(checkpoint) = self.checkpoint.clone() else {
+            return;
+        };
+        let serving = self.binding.serving();
+        match opened(
+            &serving.builtins,
+            serving.module.as_ref(),
+            &checkpoint,
+            drafts,
+        ) {
+            Ok(model) => self.binding.serving_mut().model = model,
+            Err(error) => {
+                tracing::error!(%error, drafts, "reopening scheduler model after draft count change failed");
+            }
+        }
     }
 
     /// What the serving module's model says a request computes next (`Model::next`); `None`
@@ -357,8 +396,9 @@ fn opened(
     builtins: &Module,
     module: Option<&Module>,
     checkpoint: &Arc<nn::Checkpoint>,
+    drafts: u32,
 ) -> Result<Option<Next>, Fault> {
-    Next::open(builtins, module, Arc::clone(checkpoint))
+    Next::open(builtins, module, Arc::clone(checkpoint), drafts)
         .map_err(|error| Fault::Model(error.to_string()))
 }
 
@@ -370,6 +410,7 @@ fn served(
     records: &Records,
     fuel: u64,
     checkpoint: Option<&Arc<nn::Checkpoint>>,
+    drafts: u32,
 ) -> Result<Served, Fault> {
     let budget = registry::Budget {
         fuel,
@@ -382,7 +423,7 @@ fn served(
     let registry = Registry::with_builtins(&builtins, module.as_ref(), objects, budget)
         .map_err(Fault::Package)?;
     let model = match checkpoint {
-        Some(checkpoint) => opened(&builtins, module.as_ref(), checkpoint)?,
+        Some(checkpoint) => opened(&builtins, module.as_ref(), checkpoint, drafts)?,
         None => None,
     };
 
@@ -786,8 +827,9 @@ impl Scheduler {
     ///
     /// The model does not open on the scheduler's thread.
     pub fn serve_model(&mut self, checkpoint: Arc<nn::Checkpoint>) -> Result<(), super::Error> {
+        let drafts = u32::try_from(self.config.draft_tokens).unwrap_or(u32::MAX);
         self.schedule
-            .ask_model(checkpoint)
+            .ask_model(checkpoint, drafts)
             .map_err(super::Error::Schedule)
     }
 

@@ -12,7 +12,7 @@ mod files;
 mod launch;
 mod shape;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
 
 use nn::family::ExpertOrder;
@@ -32,7 +32,7 @@ pub(crate) use shape::ShapeHost;
 
 /// The inputs, lent context handles, and request records prepared for one video pipeline call.
 pub(crate) type VideoCallInputs = (
-    [u32; 5],
+    [u32; 7],
     Vec<(String, u32, u32)>,
     Vec<uniserve::request::Request>,
 );
@@ -136,8 +136,7 @@ pub(crate) trait Replaced: Send + Sync {
 #[derive(Clone, Default)]
 pub(crate) struct LentStep {
     batch: Option<*const TokenBatch>,
-    pages: Option<(u32, *const Blocks)>,
-    page_fields: Vec<String>,
+    pages: Vec<(u32, *const Blocks, Vec<String>)>,
     exchange: Option<*const ExpertExchange>,
     state: Option<*const StateViews>,
     overwritten: Vec<Overwritten>,
@@ -312,6 +311,7 @@ pub(super) struct Read {
     pub(super) holds: HashMap<String, bool>,
     pub(super) extents: HashMap<String, (Vec<usize>, DType)>,
     pub(super) quantization: uniserve::options::Quantization,
+    pub(super) drafts: u32,
 }
 
 /// A context lending's tensors in the order `uniserve::context` reads them, each read-only or
@@ -370,17 +370,8 @@ pub(crate) const FIELD: Lending<8> = Lending {
     ],
 };
 
-/// Which of a model's functions borrowed fields of an appended context in the profile run
-/// (`uniserve::context::pages`): the forward, whose cache the context then is, or the draft
-/// alone, whose drafter's cache it is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Lenders {
-    pub(crate) forward: bool,
-    pub(crate) draft: bool,
-}
-
 /// Each appended context whose fields a kernel borrowed in the profile run, by name.
-pub(crate) type Paged = BTreeMap<String, Lenders>;
+pub(crate) type Paged = BTreeSet<String>;
 
 /// Where one overwritten context lies in the buffers lent to a forward.
 #[derive(Clone, Debug)]
@@ -439,6 +430,7 @@ pub(crate) struct TensorHost {
     loader: Option<*const WeightLoader<'static>>,
     opened: HashMap<String, Tensor>,
     quantization: uniserve::options::Quantization,
+    drafts: u32,
     holds: HashMap<String, bool>,
     extents: HashMap<String, (Vec<usize>, DType)>,
     opening: bool,
@@ -446,10 +438,9 @@ pub(crate) struct TensorHost {
     open_tensor_handles: HashMap<u32, String>,
     launched: u64,
     batch: Option<*const TokenBatch>,
-    pages: Option<(u32, *const Blocks)>,
-    /// The names of the fields of the appended context `pages` lends, in the order the model
-    /// declared them, which places each in the pool (`memory::context::PageField`).
-    page_fields: Vec<String>,
+    /// Each appended context lent to the step in progress: its present handle, its lent cache
+    /// blocks, and the field names declared by the model in declaration order.
+    pages: Vec<(u32, *const Blocks, Vec<String>)>,
     /// The sampling record the step in progress lends the `sample` operator's kernel.
     sampling: Option<*const Sampling>,
     requests: Vec<Record>,
@@ -483,6 +474,7 @@ impl TensorHost {
             loader: None,
             opened: HashMap::new(),
             quantization: uniserve::options::Quantization::default(),
+            drafts: 0,
             holds: HashMap::new(),
             extents: HashMap::new(),
             opening: false,
@@ -490,8 +482,7 @@ impl TensorHost {
             open_tensor_handles: HashMap::new(),
             launched: 0,
             batch: None,
-            pages: None,
-            page_fields: Vec::new(),
+            pages: Vec::new(),
             sampling: None,
             requests: Vec::new(),
             state: None,
@@ -539,6 +530,12 @@ impl TensorHost {
         self
     }
 
+    /// Binds the speculative draft count exposed through `Checkpoint::drafts`.
+    pub(crate) fn with_drafts(mut self, drafts: u32) -> Self {
+        self.drafts = drafts;
+        self
+    }
+
     /// Lends `loader` for `Model::open`.
     ///
     /// # Safety
@@ -558,6 +555,7 @@ impl TensorHost {
         Self {
             opened: read.tensors,
             quantization: read.quantization,
+            drafts: read.drafts,
             holds: read.holds,
             extents: read.extents,
             opening: true,
@@ -571,6 +569,7 @@ impl TensorHost {
             holds: std::mem::take(&mut self.holds),
             extents: std::mem::take(&mut self.extents),
             quantization: self.quantization.clone(),
+            drafts: self.drafts,
         }
     }
 
@@ -617,7 +616,7 @@ impl TensorHost {
             })
     }
 
-    /// Lends step runtime buffers for one `Model::forward` or `Model::draft` call.
+    /// Lends step runtime buffers for one `Model::forward` call.
     ///
     /// # Safety
     ///
@@ -625,17 +624,16 @@ impl TensorHost {
     pub(crate) unsafe fn lend_step(
         &mut self,
         batch: &TokenBatch,
-        ((present, pages, fields), exchange): (
-            (u32, &Blocks, Vec<String>),
-            Option<&ExpertExchange>,
-        ),
+        (pages, exchange): (Vec<(u32, &Blocks, Vec<String>)>, Option<&ExpertExchange>),
         (state, overwritten): (Option<&StateViews>, Vec<Overwritten>),
         sampling: Option<&Sampling>,
     ) {
         self.launched = 0;
         self.batch = Some(std::ptr::from_ref(batch));
-        self.pages = Some((present, std::ptr::from_ref(pages)));
-        self.page_fields = fields;
+        self.pages = pages
+            .into_iter()
+            .map(|(present, blocks, fields)| (present, std::ptr::from_ref(blocks), fields))
+            .collect();
         self.exchange = exchange.map(std::ptr::from_ref);
         self.state = state.map(std::ptr::from_ref);
         self.overwritten = overwritten;
@@ -647,8 +645,7 @@ impl TensorHost {
     pub(crate) fn lent_step(&self) -> LentStep {
         LentStep {
             batch: self.batch,
-            pages: self.pages,
-            page_fields: self.page_fields.clone(),
+            pages: self.pages.clone(),
             exchange: self.exchange,
             state: self.state,
             overwritten: self.overwritten.clone(),
@@ -667,8 +664,11 @@ impl TensorHost {
                 .map_or(handle, |(_, callee, _)| *callee)
         };
         self.batch = step.batch;
-        self.pages = step.pages.map(|(present, pages)| (rename(present), pages));
-        self.page_fields.clone_from(&step.page_fields);
+        self.pages = step
+            .pages
+            .iter()
+            .map(|(present, pages, fields)| (rename(*present), *pages, fields.clone()))
+            .collect();
         self.exchange = step.exchange;
         self.state = step.state;
         self.sampling = step.sampling;
@@ -686,8 +686,7 @@ impl TensorHost {
     /// Ends what [`Self::lend_reference`] lent.
     pub(crate) fn end_reference(&mut self) {
         self.batch = None;
-        self.pages = None;
-        self.page_fields.clear();
+        self.pages.clear();
         self.exchange = None;
         self.state = None;
         self.overwritten.clear();
@@ -707,8 +706,7 @@ impl TensorHost {
         self.loader = None;
         self.opening = false;
         self.batch = None;
-        self.pages = None;
-        self.page_fields.clear();
+        self.pages.clear();
         self.exchange = None;
         self.sampling = None;
         self.requests.clear();
@@ -735,15 +733,17 @@ impl TensorHost {
         }
     }
 
-    pub(super) fn pages(&self, present: u32) -> Result<(&TokenBatch, &Blocks), String> {
+    pub(super) fn pages(&self, present: u32) -> Result<(&TokenBatch, &Blocks, &[String]), String> {
         let batch = self.step()?;
-        match self.pages {
+        match self.pages.iter().find(|(lent, ..)| *lent == present) {
             // SAFETY: set by `lend_step` for the duration of the forward in progress.
-            Some((lent, pages)) if lent == present => Ok((batch, unsafe { &*pages })),
-            Some(_) => Err(format!(
+            Some((_, pages, fields)) => Ok((batch, unsafe { &**pages }, fields.as_slice())),
+            None if self.pages.is_empty() => {
+                Err("a forward lent no appended context of keys and values".to_owned())
+            }
+            None => Err(format!(
                 "tensor {present} is the present half of no appended context the forward is lent"
             )),
-            None => Err("a forward lent no appended context of keys and values".to_owned()),
         }
     }
 
@@ -1024,9 +1024,10 @@ impl TensorHost {
     ) -> VideoCallInputs {
         self.launched = 0;
         self.axes = Some(axes.to_vec());
-        let inputs = lend.inputs.map(|tensor| {
+        let [ids, positions, offsets, logits, sampling] = lend.inputs.map(|tensor| {
             tensor.map_or(0, |tensor| self.lend(handles, tensor.clone(), Access::Read))
         });
+        let inputs = [ids, 0, positions, offsets, logits, 0, sampling];
         let contexts = [lend.text, lend.conditioning, lend.video, lend.audio];
         let lent = context_names
             .iter()
