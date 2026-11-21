@@ -46,7 +46,21 @@ pub fn prefill_row_buckets(rows: u32) -> Vec<u32> {
 }
 
 /// Plans buckets for `functions` within `limits` using `opts`.
+///
+/// When `functions` is empty, defaults to the standard causal-LM functions (`["verify", "prefill"]`
+/// when speculating with `opts.drafts > 0`, otherwise `["decode", "prefill"]`).
 pub fn plan_buckets(functions: &[&str], limits: &Budget, opts: &RunnerOptions) -> Vec<Bucket> {
+    let defaults: &[&str] = if opts.drafts > 0 {
+        &["verify", "prefill"]
+    } else {
+        &["decode", "prefill"]
+    };
+    let functions = if functions.is_empty() {
+        defaults
+    } else {
+        functions
+    };
+
     let mut decode_rows = opts
         .decode_batch_sizes
         .clone()
@@ -71,6 +85,7 @@ pub fn plan_buckets(functions: &[&str], limits: &Budget, opts: &RunnerOptions) -
                         requests: rows,
                         micros: 0,
                         capacity: 0,
+                        flags: Bucket::PROGRESS,
                     });
                 }
             }
@@ -83,6 +98,7 @@ pub fn plan_buckets(functions: &[&str], limits: &Budget, opts: &RunnerOptions) -
                         requests: rows,
                         micros: 0,
                         capacity: 0,
+                        flags: Bucket::PROGRESS | Bucket::VERIFY,
                     });
                 }
             }
@@ -95,6 +111,7 @@ pub fn plan_buckets(functions: &[&str], limits: &Budget, opts: &RunnerOptions) -
                             requests: rows,
                             micros: 0,
                             capacity: 0,
+                            flags: 0,
                         });
                     }
                 }
@@ -107,6 +124,7 @@ pub fn plan_buckets(functions: &[&str], limits: &Budget, opts: &RunnerOptions) -
                         requests: limits.requests,
                         micros: 0,
                         capacity: 0,
+                        flags: 0,
                     });
                 }
             }
@@ -137,6 +155,7 @@ pub fn expand_expert_classes(buckets: &[Bucket], capacity: u32, beside: u32) -> 
         requests: 1,
         micros: 0,
         capacity: 0,
+        flags: Bucket::JOIN,
     };
 
     let mut expanded = Vec::new();

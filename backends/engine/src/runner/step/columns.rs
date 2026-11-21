@@ -139,7 +139,6 @@
 //! the tokens write their rows' scratch pages ([`scratch_column`]), each row gathers the row of
 //! the set's page table that begins at its first page, and the commit table is inert.
 
-use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::batch::philox::DrawAddress;
@@ -1315,7 +1314,7 @@ pub(crate) fn idle(bucket: &Bucket, page_size: u32, max_kv_len: u32) -> Columns 
         (0..bucket.rows)
             .map(|row| Row {
                 slot: 0,
-                function: Cow::Borrowed("decode"),
+                function: bucket.function.clone(),
                 cache_group: 0,
                 rows: row..row + 1,
             })
@@ -1323,7 +1322,7 @@ pub(crate) fn idle(bucket: &Bucket, page_size: u32, max_kv_len: u32) -> Columns 
     } else {
         vec![Row {
             slot: 0,
-            function: Cow::Borrowed("prefill"),
+            function: bucket.function.clone(),
             cache_group: 0,
             rows: 0..bucket.rows,
         }]
@@ -1538,28 +1537,24 @@ const NO_PARAMETERS: [f32; PARAMETER_COLUMNS as usize] = [0.0; PARAMETER_COLUMNS
 /// first rate selects token-equality acceptance (`uniserve::ops::Accept`).
 const STANDARD_RATE: f32 = -1.0;
 
-/// Whether `call` is a verification: a verification, or a decode, which a speculating runner
-/// serves as a verification of no draft.
-fn verifying(call: &Row) -> bool {
-    matches!(call.function.as_ref(), "verify" | "decode")
-}
-
-/// Whether `columns` verify: their calls are verifications ([`verifying`]).
+/// Whether `columns` verify: the batch's `shape` is a progress step (verification or decode,
+/// which a speculating runner serves as a verification of no draft).
 ///
 /// # Errors
 ///
-/// [`Error::Invalid`] for a batch that mixes prompt rows with verifications, a verification
-/// that is not one row, that samples nothing, or that holds more than `drafts` drafts.
-pub(crate) fn verifies(columns: &Columns, drafts: u32) -> Result<bool> {
-    let rows = &columns.rows;
-    let count = rows.calls.iter().filter(|call| verifying(call)).count();
-    if count == 0 {
+/// [`Error::Invalid`] for a verification that is not one row, that samples nothing, or that holds
+/// more than `drafts` drafts.
+pub(crate) fn verifies(
+    columns: &Columns,
+    shape: &crate::batch::Shape,
+    drafts: u32,
+) -> Result<bool> {
+    if !shape.mode.progress {
         return Ok(false);
     }
-    if count != rows.calls.len() {
-        return Err(Error::Invalid(
-            "a batch mixes prompt rows with verifications".into(),
-        ));
+    let rows = &columns.rows;
+    if rows.calls.is_empty() {
+        return Ok(false);
     }
 
     for (index, call) in rows.calls.iter().enumerate() {
@@ -1703,7 +1698,7 @@ pub(crate) fn idle_verification(
     let calls: Vec<Row> = (0..bucket.rows)
         .map(|row| Row {
             slot: 0,
-            function: Cow::Borrowed("verify"),
+            function: bucket.function.clone(),
             cache_group: 0,
             rows: row..row + 1,
         })
@@ -1812,7 +1807,16 @@ pub(crate) fn fill_verification(
         &aligned_buf
     };
 
-    let rows_of_tokens = Bucket::prefill(bucket.tokens, bucket.tokens, bucket.mode);
+    let rows_of_tokens = Bucket::step(
+        bucket.function.clone(),
+        crate::batch::StepMode {
+            progress: false,
+            verifies: false,
+            ..bucket.mode
+        },
+        bucket.tokens,
+        bucket.tokens,
+    );
     let masks = fill(
         layout,
         slots,
@@ -2123,6 +2127,7 @@ pub(crate) fn copy_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::borrow::Cow;
     use storage::runtime::GroupId;
 
     /// The frames each state field spans in these tests.

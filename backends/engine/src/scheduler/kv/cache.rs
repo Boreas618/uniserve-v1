@@ -305,10 +305,23 @@ impl Kv {
                     self.change_row(key, fresh, groups, |row| row.tiers |= HOST);
                 }
             }
-            (R::Evict { .. }, Completion::Evicted { keys }, None) => {
+            (R::Evict { keys: asked }, Completion::Evicted { keys }, None) => {
                 count += keys.len();
                 for key in keys {
                     self.invalidate(key, Groups::MAX, groups);
+                }
+                // Any unpinned key the buffer pool did not evict is either already absent from
+                // the device or pinned outside this scheduler; drop it from our device view so
+                // preemption does not livelock re-submitting the same `Evict`.
+                for key in asked {
+                    if !keys.contains(key)
+                        && self
+                            .cache
+                            .get(&Cached::id(key))
+                            .is_some_and(|row| row.pins == 0)
+                    {
+                        self.invalidate(key, Groups::MAX, groups);
+                    }
                 }
             }
             // A key `cache` believed held that the buffer pool does not hold, or a host copy

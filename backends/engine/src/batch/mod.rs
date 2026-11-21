@@ -584,6 +584,15 @@ pub struct StepMode {
     pub host: bool,
     /// Host batch executed in every process holding ranks of its group.
     pub dealt: bool,
+    /// Advances a request's generated sequence (single-token decode or speculative verification).
+    #[serde(default)]
+    pub progress: bool,
+    /// Speculatively verifies drafted tokens alongside the committed token.
+    #[serde(default)]
+    pub verifies: bool,
+    /// Auxiliary expert-parallel union join step.
+    #[serde(default)]
+    pub join: bool,
 }
 
 impl StepMode {
@@ -593,6 +602,20 @@ impl StepMode {
         outputs: false,
         host: false,
         dealt: false,
+        progress: false,
+        verifies: false,
+        join: false,
+    };
+
+    pub const EXPERT_JOIN: Self = Self {
+        greedy: false,
+        scores: false,
+        outputs: false,
+        host: false,
+        dealt: false,
+        progress: false,
+        verifies: false,
+        join: true,
     };
 
     pub const DECODE_GREEDY: Self = Self {
@@ -601,6 +624,9 @@ impl StepMode {
         outputs: true,
         host: false,
         dealt: false,
+        progress: true,
+        verifies: false,
+        join: false,
     };
 
     pub const DECODE_SAMPLED: Self = Self {
@@ -609,10 +635,32 @@ impl StepMode {
         outputs: true,
         host: false,
         dealt: false,
+        progress: true,
+        verifies: false,
+        join: false,
     };
 
-    pub const VERIFY_GREEDY: Self = Self::DECODE_GREEDY;
-    pub const VERIFY_SAMPLED: Self = Self::DECODE_SAMPLED;
+    pub const VERIFY_GREEDY: Self = Self {
+        greedy: true,
+        scores: false,
+        outputs: true,
+        host: false,
+        dealt: false,
+        progress: true,
+        verifies: true,
+        join: false,
+    };
+
+    pub const VERIFY_SAMPLED: Self = Self {
+        greedy: false,
+        scores: false,
+        outputs: true,
+        host: false,
+        dealt: false,
+        progress: true,
+        verifies: true,
+        join: false,
+    };
 
     pub const PREFILL_WRITE: Self = Self {
         greedy: true,
@@ -620,6 +668,9 @@ impl StepMode {
         outputs: false,
         host: false,
         dealt: false,
+        progress: false,
+        verifies: false,
+        join: false,
     };
 
     pub const PREFILL_GREEDY: Self = Self {
@@ -628,6 +679,9 @@ impl StepMode {
         outputs: true,
         host: false,
         dealt: false,
+        progress: false,
+        verifies: false,
+        join: false,
     };
 
     pub const PREFILL_OUTPUT: Self = Self {
@@ -636,6 +690,9 @@ impl StepMode {
         outputs: true,
         host: false,
         dealt: false,
+        progress: false,
+        verifies: false,
+        join: false,
     };
 
     pub const PREFILL_SCORED: Self = Self {
@@ -644,6 +701,9 @@ impl StepMode {
         outputs: true,
         host: false,
         dealt: false,
+        progress: false,
+        verifies: false,
+        join: false,
     };
 
     pub const HOST: Self = Self {
@@ -652,6 +712,9 @@ impl StepMode {
         outputs: false,
         host: true,
         dealt: false,
+        progress: false,
+        verifies: false,
+        join: false,
     };
 
     pub const HOST_DEALT: Self = Self {
@@ -660,38 +723,32 @@ impl StepMode {
         outputs: false,
         host: true,
         dealt: true,
+        progress: false,
+        verifies: false,
+        join: false,
     };
 
     /// Human-readable step label combining `function` and this mode for logs and error messages.
     pub fn label<'a>(&self, function: &'a str) -> Cow<'a, str> {
-        match function {
-            "decode" => Cow::Borrowed(if self.greedy {
-                "decode_greedy"
-            } else {
-                "decode_sampled"
-            }),
-            "verify" => Cow::Borrowed(if self.greedy {
-                "verify_greedy"
-            } else {
-                "verify_sampled"
-            }),
-            "prefill" => Cow::Borrowed(if self.scores {
-                "prefill_scored"
-            } else if !self.outputs {
-                "prefill_write"
-            } else if self.greedy {
-                "prefill_greedy"
-            } else {
-                "prefill_output"
-            }),
-            other => Cow::Borrowed(other),
+        if *self == Self::DEFAULT || self.host || self.join {
+            return Cow::Borrowed(function);
+        }
+        if self.progress {
+            return Cow::Owned(format!(
+                "{function}_{}",
+                if self.greedy { "greedy" } else { "sampled" }
+            ));
+        }
+        if self.scores {
+            Cow::Owned(format!("{function}_scored"))
+        } else if !self.outputs {
+            Cow::Owned(format!("{function}_write"))
+        } else if self.greedy {
+            Cow::Owned(format!("{function}_greedy"))
+        } else {
+            Cow::Owned(format!("{function}_output"))
         }
     }
-}
-
-/// Whether `function` is one of the causal token-step functions rather than a media function.
-pub fn is_token_function(function: &str) -> bool {
-    matches!(function, "prefill" | "decode" | "verify" | "expert_join")
 }
 
 /// One forward's size: what it asks a captured graph to hold.
@@ -710,6 +767,92 @@ pub struct Shape {
     pub extent: Extent,
 }
 
+impl Shape {
+    /// A token step shape of `function` with `mode` over `rows` rows and `tokens` tokens.
+    pub fn step(
+        function: impl Into<Cow<'static, str>>,
+        mode: StepMode,
+        rows: u32,
+        tokens: u32,
+    ) -> Self {
+        Self {
+            function: function.into(),
+            mode,
+            rows,
+            tokens,
+            extent: Extent::None,
+        }
+    }
+
+    /// An expert-union join step shape carrying opaque `function`.
+    pub fn expert_join_as(function: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            function: function.into(),
+            mode: StepMode::EXPERT_JOIN,
+            rows: 1,
+            tokens: 1,
+            extent: Extent::None,
+        }
+    }
+
+    /// A host call shape of `function` over `rows` rows.
+    pub fn host(function: impl Into<Cow<'static, str>>, rows: u32, dealt: bool) -> Self {
+        Self {
+            function: function.into(),
+            mode: if dealt {
+                StepMode::HOST_DEALT
+            } else {
+                StepMode::HOST
+            },
+            rows,
+            tokens: 0,
+            extent: Extent::None,
+        }
+    }
+
+    /// A host call shape of `function` over `rows` rows and `tokens` tokens.
+    pub fn host_tokens(function: impl Into<Cow<'static, str>>, rows: u32, tokens: u32) -> Self {
+        Self {
+            function: function.into(),
+            mode: StepMode::HOST,
+            rows,
+            tokens,
+            extent: Extent::None,
+        }
+    }
+
+    /// Whether this shape is a non-speculative progress (decode) forward.
+    pub fn is_decode(&self) -> bool {
+        self.mode.progress && !self.mode.verifies
+    }
+
+    /// Whether this shape is an ingest (prefill) forward.
+    pub fn is_prefill(&self) -> bool {
+        !self.mode.host && !self.mode.progress && !self.mode.join
+    }
+
+    /// Whether this shape is a speculative verification forward.
+    pub fn is_verify(&self) -> bool {
+        self.mode.verifies
+    }
+
+    /// Whether this shape is an expert-union join.
+    pub fn is_expert_join(&self) -> bool {
+        self.mode.join
+    }
+
+    /// Whether this shape is a host/media computation rather than a device token step.
+    pub fn is_media(&self) -> bool {
+        self.mode.host
+    }
+
+    /// Display label combining function name and mode.
+    pub fn label(&self) -> Cow<'_, str> {
+        self.mode.label(&self.function)
+    }
+}
+
+#[cfg(test)]
 impl Shape {
     /// A decode forward of `rows` rows.
     pub const fn decode(rows: u32, greedy: bool) -> Self {
@@ -756,24 +899,9 @@ impl Shape {
     pub const fn expert_join() -> Self {
         Self {
             function: Cow::Borrowed("expert_join"),
-            mode: StepMode::DEFAULT,
+            mode: StepMode::EXPERT_JOIN,
             rows: 1,
             tokens: 1,
-            extent: Extent::None,
-        }
-    }
-
-    /// A host call shape of `function` over `rows` rows.
-    pub fn host(function: impl Into<Cow<'static, str>>, rows: u32, dealt: bool) -> Self {
-        Self {
-            function: function.into(),
-            mode: if dealt {
-                StepMode::HOST_DEALT
-            } else {
-                StepMode::HOST
-            },
-            rows,
-            tokens: 0,
             extent: Extent::None,
         }
     }
@@ -787,36 +915,6 @@ impl Shape {
             tokens,
             extent: Extent::None,
         }
-    }
-
-    /// Whether this shape is a decode forward.
-    pub fn is_decode(&self) -> bool {
-        self.function == "decode"
-    }
-
-    /// Whether this shape is a prefill forward.
-    pub fn is_prefill(&self) -> bool {
-        self.function == "prefill"
-    }
-
-    /// Whether this shape is a verification forward.
-    pub fn is_verify(&self) -> bool {
-        self.function == "verify"
-    }
-
-    /// Whether this shape is an expert-union join.
-    pub fn is_expert_join(&self) -> bool {
-        self.function == "expert_join"
-    }
-
-    /// Whether this shape is a media computation rather than a causal-LM forward.
-    pub fn is_media(&self) -> bool {
-        !is_token_function(&self.function)
-    }
-
-    /// Display label combining function name and mode.
-    pub fn label(&self) -> Cow<'_, str> {
-        self.mode.label(&self.function)
     }
 }
 
@@ -1034,16 +1132,8 @@ impl Batch {
             self.shape.rows
         );
 
-        // An encode is sized by rows and tokens, and a host call by the request's own products; a
-        // device computation is captured for one resolution, so a batch that states none cannot
-        // say which graph serves it.
         ensure_valid!(
-            self.shape.extent != Extent::None
-                || self.shape.mode.host
-                || matches!(
-                    self.shape.function.as_ref(),
-                    "encode" | "text_encoding" | "condition_encoding"
-                ),
+            self.shape.extent != Extent::None || self.shape.mode.host,
             "a {label} batch states no extent: its kernels are captured for one resolution, \
              and a batch cannot say which"
         );

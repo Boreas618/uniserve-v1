@@ -261,7 +261,13 @@ impl Forward for StepRunner {
         };
         let joins =
             bucket.is_expert_join() || self.regions.as_ref().is_some_and(Regions::experts_only);
-        let joined = Bucket::decode(1, true);
+        let joined_fn = self
+            .buckets
+            .iter()
+            .find(|b| b.mode.progress)
+            .or_else(|| self.buckets.iter().find(|b| b.is_prefill()))
+            .map_or_else(|| bucket.function.clone(), |b| b.function.clone());
+        let joined = Bucket::step(joined_fn, crate::batch::StepMode::DECODE_GREEDY, 1, 1);
         let bucket = match joins {
             true => &joined,
             false => bucket,
@@ -432,7 +438,7 @@ impl Forward for StepRunner {
             None => parameters.narrow(1, 0, 0)?,
             Some(_) => parameters.clone(),
         };
-        let function = if verify { "verify" } else { "forward" };
+        let function = bucket.function.as_ref();
         let step_out = self.model.step(
             function,
             &batch,

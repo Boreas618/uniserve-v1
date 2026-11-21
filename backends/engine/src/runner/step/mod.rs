@@ -577,7 +577,7 @@ impl StepRunner {
     /// The inputs of a join (`forward`): the idle columns of a decode of one row, whose row
     /// holds no token, so its routed layers dispatch no route.
     fn join_inputs(&self, columns: &mut [u8]) -> Result<()> {
-        let joined = Bucket::decode(1, true);
+        let joined = Bucket::step("", crate::batch::StepMode::DECODE_GREEDY, 1, 1);
         let idle = columns::idle(&joined, self.config.page_size, self.config.max_kv_len);
         columns::fill(
             &self.layout,
@@ -888,8 +888,9 @@ impl StepRunner {
             class,
         )?;
 
-        if !self.config.functions.iter().any(|f| f == "encode_image") {
-            self.config.functions.push("encode_image".to_owned());
+        let function = content.function().to_owned();
+        if !self.config.functions.iter().any(|f| f == &function) {
+            self.config.functions.push(function);
         }
         self.content = Some(content);
         Ok(())
@@ -1071,8 +1072,11 @@ impl StepRunner {
             bucket.causal_lm()?;
         }
         config.functions = Self::served_functions(&config.buckets, model);
-        if self.content.is_some() && !config.functions.iter().any(|f| f == "encode_image") {
-            config.functions.push("encode_image".to_owned());
+        if let Some(content) = &self.content {
+            let function = content.function();
+            if !config.functions.iter().any(|f| f == function) {
+                config.functions.push(function.to_owned());
+            }
         }
         let (mut buckets, layout) = stated(&config, model)?;
 
@@ -1362,14 +1366,9 @@ impl StepRunner {
         }
 
         let verify = if self.config.drafts > 0 {
-            columns::verifies(columns, self.config.drafts)?
+            columns::verifies(columns, shape, self.config.drafts)?
         } else {
-            let verifies = columns
-                .rows
-                .calls
-                .iter()
-                .any(|call| call.function == "verify");
-            if verifies {
+            if shape.mode.verifies {
                 return Err(Error::Unsupported(format!(
                     "batch {} verifies tokens, and this runner's config states no drafts",
                     batch.id.0
@@ -1394,7 +1393,7 @@ impl StepRunner {
         // A verification is served from the verification bucket of its selection, whether its
         // batch states a decode's shape or a verification's.
         let shape = if verify {
-            let stated = shape.is_decode() || shape.is_verify();
+            let stated = shape.mode.progress;
             if !stated {
                 return Err(Error::Invalid(format!(
                     "batch {} verifies drafts and states the shape {shape}",
@@ -1402,11 +1401,17 @@ impl StepRunner {
                 )));
             }
 
-            BatchShape::verify(
-                columns.calls() as u32,
-                columns.tokens() as u32,
-                shape.mode.greedy,
-            )
+            let function = self
+                .buckets
+                .iter()
+                .find(|bucket| bucket.is_verify())
+                .map_or_else(|| shape.function.clone(), |bucket| bucket.function.clone());
+            let mode = if shape.mode.greedy {
+                crate::batch::StepMode::VERIFY_GREEDY
+            } else {
+                crate::batch::StepMode::VERIFY_SAMPLED
+            };
+            BatchShape::step(function, mode, columns.calls() as u32, columns.tokens() as u32)
         } else {
             shape.clone()
         };
@@ -1707,7 +1712,18 @@ impl StepRunner {
             return Ok(BatchOutput::default());
         };
 
-        let bucket = at_capacity(&self.graphs, &Bucket::expert_join(), capacity)?;
+        let join_bucket = self
+            .buckets
+            .iter()
+            .find(|bucket| bucket.is_expert_join())
+            .cloned()
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "batch {} asks a runner without a join bucket to join a step",
+                    batch.id.0
+                ))
+            })?;
+        let bucket = at_capacity(&self.graphs, &join_bucket, capacity)?;
         if let Some(stream) = &self.stream {
             member.write(capacity, stream)?;
         }

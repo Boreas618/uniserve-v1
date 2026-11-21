@@ -116,8 +116,12 @@ impl Bounds {
             .map(|(group, capacity)| {
                 let mut capacity = capacity.clone();
                 if capacity.buckets.iter().any(token_shape) {
-                    capacity.functions =
-                        token_functions(&capacity.functions, &functions, capacity.slots.max(1));
+                    capacity.functions = token_functions(
+                        &capacity.functions,
+                        &capacity.buckets,
+                        &functions,
+                        capacity.slots.max(1),
+                    );
                     let mut buckets = shapes.clone();
                     buckets.extend(
                         capacity
@@ -175,38 +179,34 @@ impl Bounds {
 }
 
 /// The functions a group that served `served` serves once its token functions are replaced by
-/// `functions` (`Buckets::functions`): drafts make its decodes verifications and none make them
-/// decodes again, a group whose runners refill serves refills under any drafts, and one whose
-/// model keeps a recurrent state serves none (`StepRunner::served_functions`), while every other
-/// function stays.
+/// `functions` (`Buckets::functions`): previous token-step functions are removed and replaced by
+/// `functions`, while every host/encoder function stays.
 fn token_functions(
     served: &BTreeMap<String, u32>,
+    previous_buckets: &[Shape],
     functions: &[String],
     rows: u32,
 ) -> BTreeMap<String, u32> {
-    const TOKENS: [&str; 3] = ["prefill", "decode", "verify"];
-
     let mut stated = served.clone();
-    for token in TOKENS {
-        stated.remove(token);
+    for shape in previous_buckets {
+        if token_shape(shape) {
+            stated.remove(shape.function.as_ref());
+        }
     }
     for function in functions {
-        if TOKENS.contains(&function.as_str()) {
-            stated.insert(function.clone(), rows);
-        }
+        stated.insert(function.clone(), rows);
     }
     stated
 }
 
-/// Whether a batch of a token function is formed against `shape`: a prefill's, a decode's or a
-/// verification's.
+/// Whether a batch of a device token function is formed against `shape`.
 fn token_shape(shape: &Shape) -> bool {
-    matches!(shape.function.as_ref(), "prefill" | "decode" | "verify")
+    !shape.mode.host && !shape.mode.join
 }
 
 /// Whether a batch is formed against `bucket`: an expert join serves no scheduled function.
 fn batched(bucket: &crate::runner::buckets::Bucket) -> bool {
-    bucket.function.as_ref() != "expert_join"
+    !bucket.mode.join
 }
 
 /// The tokens one scheduling step holds (`SchedulerConfig::max_num_batched_tokens`, SD §7.1): the
@@ -245,11 +245,11 @@ pub(crate) fn lowered(
     let mut limits = configured;
     let tokens = ceilings.tokens;
 
-    let held = |function: &str, grid: u32, bytes: u64| -> (u32, u64) {
+    let held = |kind: proto::request::ImageEncoder, grid: u32, bytes: u64| -> (u32, u64) {
         let rows = capacities
             .iter()
             .map(|(_, capacity)| capacity)
-            .filter(|capacity| capacity.serves(function))
+            .filter(|capacity| capacity.encoder_function(kind).is_some())
             .map(|capacity| u64::from(capacity.feature_bytes))
             .max();
         match rows {
@@ -261,19 +261,19 @@ pub(crate) fn lowered(
         }
     };
     (limits.max_vit_grid_tokens, limits.max_vision_feature_bytes) = held(
-        "encode_image",
+        proto::request::ImageEncoder::Vision,
         limits.max_vit_grid_tokens,
         limits.max_vision_feature_bytes,
     );
     (limits.max_vae_grid_tokens, limits.max_latent_feature_bytes) = held(
-        "encode_latent",
+        proto::request::ImageEncoder::Latent,
         limits.max_vae_grid_tokens,
         limits.max_latent_feature_bytes,
     );
 
     let encodes = capacities
         .iter()
-        .any(|(_, capacity)| capacity.serves("encode_image") || capacity.serves("encode_latent"));
+        .any(|(_, capacity)| capacity.serves_encoder());
     if !encodes {
         limits.encoder_cache_entries = 0;
     }

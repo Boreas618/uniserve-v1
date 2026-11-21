@@ -68,7 +68,7 @@ impl Kv {
                 let first = keys.first()?;
                 chain.iter().position(|key| key == first).map(count)
             });
-            if let (Some(owner), Some(at)) = (kv_owner(request), at)
+            if let (Some(owner), Some(at)) = (kv_owner(request, groups), at)
                 && (at + 1).saturating_mul(block) <= request.num_cached_tokens
             {
                 let found = keys.get(..*found as usize).unwrap_or(keys);
@@ -254,7 +254,8 @@ impl Kv {
         if request.generation().is_none() {
             return asks;
         }
-        let (Some(owner), Some(group)) = (kv_owner(request), kv_group(request, groups)) else {
+        let (Some(owner), Some(group)) = (kv_owner(request, groups), kv_group(request, groups))
+        else {
             return asks;
         };
         let shapes = shapes(request, groups).to_vec();
@@ -390,7 +391,7 @@ pub(crate) fn settled(request: &Request, groups: &[WorkerGroup], budget: &Budget
         let tail = hit.is_multiple_of(block)
             || (blocks.shared == hit / block && blocks.end > hit / block);
         let private = if kind.is_overwrite() {
-            kept_for(request, "prefill", (hit, end), block, interval)
+            kept_for(request, true, (hit, end), block, interval)
                 .is_none_or(|at| checkpoints(blocks).contains(&Some(state_position(at, block))))
         } else {
             blocks.end >= reach(end, block, longest(request, groups))
@@ -426,7 +427,7 @@ fn finalize(
             let [base, ahead] = checkpoints(table);
             let start = hit.checked_div(block).and_then(|end| end.checked_sub(1));
             let keep = base.filter(|base| Some(*base) == start && table.shared > *base);
-            let wanted = kept_for(request, "prefill", (hit, end), block, interval)
+            let wanted = kept_for(request, true, (hit, end), block, interval)
                 .map(|at| state_position(at, block));
             // The first chunk keeps its checkpoint into a private block: a held one at that
             // position serves only when private, and a read-only one there (a checkpoint the
@@ -671,7 +672,7 @@ impl Kv {
         commits: Vec<(u8, u32, Key, u16)>,
         groups: &[WorkerGroup],
     ) -> Vec<runtime::Request> {
-        let Some(owner) = kv_owner(request) else {
+        let Some(owner) = kv_owner(request, groups) else {
             return Vec::new();
         };
         if self.events.publishing() {
@@ -765,7 +766,7 @@ impl Kv {
         call: (&Batch, usize, u32),
         (groups, _config): (&[WorkerGroup], &SchedulerConfig),
     ) -> Vec<runtime::Request> {
-        let Some(owner) = kv_owner(request) else {
+        let Some(owner) = kv_owner(request, groups) else {
             return Vec::new();
         };
         let visible = request.landed_tokens();

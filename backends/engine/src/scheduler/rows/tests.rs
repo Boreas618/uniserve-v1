@@ -14,7 +14,7 @@ use storage::Key;
 use storage::runtime::{GroupId, OwnerId};
 use uniserve::sampling::commit::{self, COMMIT_FIELDS};
 
-use super::super::tests::bench;
+use super::super::tests::{bench, serve_functions};
 use super::super::{Request, RequestStatus, Scheduler};
 use super::banned_tokens;
 
@@ -30,6 +30,10 @@ fn scheduler(groups: &[(ContextPolicy, u32)]) -> Scheduler {
     let mut scheduler = bench(1024).scheduler;
     for group in &mut scheduler.groups {
         let capacity = &mut group.capacity;
+        serve_functions(
+            capacity,
+            &["prefill", "decode", "verify", "encode_image", "encode_latent"],
+        );
         // A group that holds a cache states its deployment's cache configuration, the
         // default's here.
         capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
@@ -168,6 +172,13 @@ fn image(position: u32, encoder: ImageEncoder, rows: u32) -> ImageInput {
 
 /// An empty batch of `function` on group A.
 fn batch(function: &'static str) -> Batch {
+    let shape = match function {
+        "prefill" => Shape::prefill(0, 0, StepMode::PREFILL_OUTPUT),
+        "verify" => Shape::verify(0, 0, true),
+        "encode_image" => Shape::encode_image(0, 0),
+        "encode_latent" => Shape::host_tokens("encode_latent", 0, 0),
+        _ => Shape::decode(0, true),
+    };
     Batch {
         id: BatchId(1),
         group: A,
@@ -176,7 +187,7 @@ fn batch(function: &'static str) -> Batch {
         schedule: 0,
         revision: 0,
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-        shape: Shape::decode(0, true),
+        shape,
         requests: Vec::new(),
         columns: Columns::default(),
         media: Vec::new(),

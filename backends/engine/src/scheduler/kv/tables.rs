@@ -107,31 +107,27 @@ fn usable(tiers: &[u8], range: Range<u32>, host: bool) -> Option<(u32, u32)> {
     (device + loaded == slice.len()).then_some((count(device), count(loaded)))
 }
 
-/// The block boundary a call of `function` over tokens `start..end` keeps the recurrent state at,
-/// in blocks of `block` tokens (SD §3.4, §7.4): a prompt or refill chunk the last it reaches, a
-/// decode or a verification only a multiple of the state interval. The checkpoint of boundary
-/// `b` lies at position `b / block - 1` of the state table, which the row's `checkpoints` and
-/// `state_copies` name (`rows.rs`).
-pub(crate) fn kept(function: &str, start: u32, end: u32, block: u32, interval: u32) -> Option<u32> {
+/// The block boundary a call over tokens `start..end` keeps the recurrent state at,
+/// in blocks of `block` tokens (SD §3.4, §7.4): an ingest chunk (`ingest = true`) keeps the last
+/// boundary it reaches, a decode or verification only a multiple of the state interval.
+pub(crate) fn kept(ingest: bool, start: u32, end: u32, block: u32, interval: u32) -> Option<u32> {
     let boundary = end / block * block;
-    let keeps = function == "prefill" || boundary.is_multiple_of(interval);
+    let keeps = ingest || boundary.is_multiple_of(interval);
     (boundary > start && keeps).then_some(boundary)
 }
 
 /// The token a call of `request` over `start..end` keeps its recurrent state at: [`kept`]'s
 /// block boundary, or, for the chunk that ends the prompt of a request that transfers its KV, the
-/// prompt's end. A decode replica continues the handoff from that state at the lend's tokens
-/// and computes none of the prompt again (`handoff.rs`); [`fit_chunk`] ends such a prompt's
-/// earlier chunk at its last block boundary, so that the prefix cache keeps that boundary too.
+/// prompt's end.
 pub(crate) fn kept_for(
     request: &Request,
-    function: &str,
+    ingest: bool,
     (start, end): (u32, u32),
     block: u32,
     interval: u32,
 ) -> Option<u32> {
-    kept(function, start, end, block, interval).or_else(|| {
-        let tail = function == "prefill"
+    kept(ingest, start, end, block, interval).or_else(|| {
+        let tail = ingest
             && start < end
             && end == request.num_prompt_tokens
             && transfers(request);
@@ -139,16 +135,14 @@ pub(crate) fn kept_for(
     })
 }
 
-/// The earliest position the call of `function` the host states at `start` computes from on the
-/// device: a verification behind steps in flight starts where its slot's progress stands when
-/// it is issued, which lies between the tokens that landed and `start`, the bound of the steps
-/// before it. Every other call starts at `start`. A verification states the checkpoint boundary
-/// any of those starts reaches, and keeps it from the start it computes from when its tokens
-/// reach it; the commit counts it only within the tokens that land (`commits::kept_by`).
-pub(crate) fn kept_from(request: &Request, function: &str, start: u32) -> u32 {
-    match function {
-        "verify" => request.landed_tokens().min(start),
-        _ => start,
+/// The earliest position the call the host states at `start` computes from on the device: a
+/// verification behind steps in flight (`verifies = true`) starts where its slot's progress
+/// stands when it is issued; every other call starts at `start`.
+pub(crate) fn kept_from(request: &Request, verifies: bool, start: u32) -> u32 {
+    if verifies {
+        request.landed_tokens().min(start)
+    } else {
+        start
     }
 }
 
@@ -310,23 +304,35 @@ pub(crate) fn commit(
 /// Where a request's cache lies (SD §4.2).
 ///
 /// The owner of a token request's cache classes: its owner on the group that computes its
-/// prompt, which decodes it too.
-pub(crate) fn kv_owner(request: &Request) -> Option<OwnerId> {
-    request.owner_on("prefill")
+/// prompt (ingest function), falling back to any attached group holding a cache.
+pub(crate) fn kv_owner(request: &Request, groups: &[WorkerGroup]) -> Option<OwnerId> {
+    request
+        .ingest_function(groups)
+        .and_then(|function| request.owner_on(function))
+        .or_else(|| {
+            request
+                .attachments
+                .iter()
+                .find(|(group_id, ..)| {
+                    group(groups, *group_id)
+                        .is_some_and(|entry| !entry.capacity.cache_groups.is_empty())
+                })
+                .map(|&(_, owner, _, _)| owner)
+        })
 }
 
 /// The group whose memory holds a token request's cache: its cache owner's; before it is
-/// attached, the group placed for its prefill, or the first of `groups` that prefills with a
-/// cache.
+/// attached, the group placed for its ingest function, or the first of `groups` that serves an
+/// ingest function with a cache.
 pub(crate) fn kv_group(request: &Request, groups: &[WorkerGroup]) -> Option<GroupId> {
-    let attached = kv_owner(request).and_then(|owner| request.attachment(owner));
+    let attached = kv_owner(request, groups).and_then(|owner| request.attachment(owner));
     attached
         .map(|(group, _)| group)
-        .or_else(|| request.placement.get("prefill").copied())
+        .or_else(|| request.ingest_group(groups).map(WorkerGroup::id))
         .or_else(|| {
-            let serving = groups
-                .iter()
-                .find(|group| group.serves("prefill") && !group.capacity.cache_groups.is_empty());
+            let serving = groups.iter().find(|group| {
+                group.capacity.ingest_function().is_some() && !group.capacity.cache_groups.is_empty()
+            });
             serving.map(WorkerGroup::id)
         })
 }
@@ -636,16 +642,21 @@ pub(crate) fn holds_blocks_for(
 ) -> bool {
     let computed = request.num_computed_tokens;
     let longest = longest(request, groups);
-    let (start, end) = match function {
-        "prefill" | "decode" => (computed, computed.saturating_add(tokens)),
-        "verify" => {
-            let end = computed.saturating_add(tokens);
-            (
-                computed,
-                end.saturating_add(proposals(config)).min(longest),
-            )
-        }
-        _ => return true,
+    let is_ingest = groups.iter().any(|group| group.capacity.is_ingest(function));
+    let is_verify = groups.iter().any(|group| group.capacity.is_verify(function));
+    let is_progress = groups
+        .iter()
+        .any(|group| group.capacity.is_progress(function));
+    let (start, end) = if is_verify {
+        let end = computed.saturating_add(tokens);
+        (
+            computed,
+            end.saturating_add(proposals(config)).min(longest),
+        )
+    } else if is_ingest || is_progress {
+        (computed, computed.saturating_add(tokens))
+    } else {
+        return true;
     };
     if end > allocated(request, groups) {
         return false;
@@ -657,17 +668,14 @@ pub(crate) fn holds_blocks_for(
         .all(|(&(_, block), blocks)| start / block >= blocks.shared);
     // Every call reads and writes the live block; a verification also writes a block of the
     // state after each token it evaluates.
-    let working = match function {
-        "verify" => 1 + tokens,
-        _ => 1,
-    };
-    writable && holds_state(request, (function, working), (start, end), groups)
+    let working = if is_verify { 1 + tokens } else { 1 };
+    writable && holds_state(request, (function, working, is_ingest, is_verify), (start, end), groups)
 }
 
 /// The recurrent-state part of [`holds_blocks_for`].
 fn holds_state(
     request: &Request,
-    (function, working): (&str, u32),
+    (function, working, is_ingest, is_verify): (&str, u32, bool, bool),
     (start, end): (u32, u32),
     groups: &[WorkerGroup],
 ) -> bool {
@@ -694,14 +702,14 @@ fn holds_state(
     {
         return false;
     }
-    let from = kept_from(request, function, start);
-    kept_for(request, function, (from, end), block, interval).is_none_or(|at| {
+    let from = kept_from(request, is_verify, start);
+    kept_for(request, is_ingest, (from, end), block, interval).is_none_or(|at| {
         let position = state_position(at, block);
         held.contains(&Some(position)) && position >= blocks.shared
     })
 }
 
-/// The tokens of a prefill or refill chunk of at most `tokens` tokens that a model with a
+/// The tokens of an ingest chunk of at most `tokens` tokens that a model with a
 /// recurrent state can run with the checkpoints the request holds: the chunk ends where it keeps
 /// the checkpoint the request holds writable, or short of the next block boundary when it holds
 /// none ahead. `tokens` for every other call and model. The step applies it with the image rule
@@ -712,10 +720,10 @@ pub(crate) fn fit_chunk(
     tokens: u32,
     groups: &[WorkerGroup],
 ) -> u32 {
-    let start = match function {
-        "prefill" => request.num_computed_tokens,
-        _ => return tokens,
-    };
+    if !groups.iter().any(|group| group.capacity.is_ingest(function)) {
+        return tokens;
+    }
+    let start = request.num_computed_tokens;
     let Some((class, block, _)) = state_shape(request, groups) else {
         return tokens;
     };
@@ -740,8 +748,7 @@ pub(crate) fn fit_chunk(
     // A prompt that transfers keeps its last block boundary and its end in two chunks: a chunk
     // that would reach the end past that boundary stops there ([`kept_for`]).
     let last = request.num_prompt_tokens / block * block;
-    let tail = function == "prefill"
-        && transfers(request)
+    let tail = transfers(request)
         && start.saturating_add(fitted) >= request.num_prompt_tokens
         && last < request.num_prompt_tokens
         && start < last;
@@ -759,24 +766,38 @@ pub(super) fn first_chunk(request: &Request, from: u32, budget: &Budget) -> u32 
         .max(1)
 }
 
-/// Where a running token request's next call starts and ends (SD §4.4): its next prefill chunk,
+/// Where a running token request's next call starts and ends (SD §4.4): its next ingest chunk,
 /// else a verification of its drafts and proposals in a deployment that speculates, else one
 /// decoded token. `None` once the prompt is scheduled and its calls in flight may sample the
 /// last token its limit allows: it may make no further call (`Request::reaches_limit`).
-pub(crate) fn next_call(request: &Request, step: &Step) -> Option<(&'static str, u32, u32)> {
+pub(crate) fn next_call<'a>(
+    request: &'a Request,
+    step: &'a Step<'a>,
+) -> Option<(&'a str, u32, u32)> {
     let start = request.num_computed_tokens;
-    if start < request.num_prompt_tokens && !request.resumes_in_decode(step.groups) {
+    if start < request.num_prompt_tokens {
+        let function = request
+            .ingest_function(step.groups)
+            .or_else(|| step.groups.iter().find_map(|g| g.capacity.ingest_function()))?;
         let end = start.saturating_add(first_chunk(request, start, step.budget));
-        return Some(("prefill", start, end));
+        return Some((function, start, end));
     }
-    if request.reaches_limit() {
+    if request.reaches_limit(step.groups) {
         return None;
     }
-    if step.config.draft_tokens == 0 {
-        return Some(("decode", start, start.saturating_add(1)));
+    let function = request
+        .progress_function(step.groups)
+        .or_else(|| step.groups.iter().find_map(|g| g.capacity.progress_function()))?;
+    if step.config.draft_tokens == 0
+        || !step
+            .groups
+            .iter()
+            .any(|group| group.capacity.is_verify(function))
+    {
+        return Some((function, start, start.saturating_add(1)));
     }
     let verified = 1 + request.drafts() + proposals(step.config);
-    Some(("verify", start, start.saturating_add(verified)))
+    Some((function, start, start.saturating_add(verified)))
 }
 
 /// The `Allocate`s a running token request needs so that the blocks asked for cover its next
@@ -839,22 +860,22 @@ fn checkpoint_ahead(
         return None;
     }
 
-    let boundary = match function {
-        "prefill" => kept_for(request, function, (start, end), block, interval)?,
-        _ => {
-            // The kept boundaries of decodes are the multiples of both sizes.
-            let (mut a, mut b) = (block, interval.max(1));
-            while b != 0 {
-                (a, b) = (b, a % b);
-            }
-            let multiple = block / a.max(1) * interval.max(1);
-            let next = (start / multiple + 1) * multiple;
-            (next <= end.saturating_add(LOW_WATERMARK * block)).then_some(next)?
+    let ingest = groups.iter().any(|group| group.capacity.is_ingest(function));
+    let boundary = if ingest {
+        kept_for(request, true, (start, end), block, interval)?
+    } else {
+        // The kept boundaries of decodes are the multiples of both sizes.
+        let (mut a, mut b) = (block, interval.max(1));
+        while b != 0 {
+            (a, b) = (b, a % b);
         }
+        let multiple = block / a.max(1) * interval.max(1);
+        let next = (start / multiple + 1) * multiple;
+        (next <= end.saturating_add(LOW_WATERMARK * block)).then_some(next)?
     };
     let position = state_position(boundary, block);
     let beyond = blocks.first == blocks.end || position >= blocks.end;
-    let keeps = kept_for(request, function, (start, end), block, interval) == Some(boundary);
+    let keeps = kept_for(request, ingest, (start, end), block, interval) == Some(boundary);
     beyond.then_some((position, keeps))
 }
 
@@ -1165,11 +1186,15 @@ impl Kv {
 
         if let Some(class) = self.encoder_class(request, groups) {
             for (index, (_, rows, _, input)) in request.image_spans().enumerate() {
-                let function = match input.encoder {
-                    ImageEncoder::Vision => "encode_image",
-                    ImageEncoder::Latent => "encode_latent",
-                };
-                let encoder = request.placement.get(function).copied().unwrap_or(group);
+                let encoder = request
+                    .placement
+                    .iter()
+                    .find_map(|(function, &group_id)| {
+                        self::group(groups, group_id)
+                            .is_some_and(|g| g.capacity.encoder_kind(function) == Some(input.encoder))
+                            .then_some(group_id)
+                    })
+                    .unwrap_or(group);
                 let size = self.encoding_units((encoder, class), rows, groups);
                 if alone {
                     self.charge_units(&mut units, (encoder, class), (1, size), groups);
@@ -1453,7 +1478,7 @@ impl Kv {
         // A new owner holds no block of the state group yet.
         (request.live, request.live_asked) = (0, 0);
 
-        if let (Some(owner), Some(group)) = (kv_owner(request), kv_group(request, groups)) {
+        if let (Some(owner), Some(group)) = (kv_owner(request, groups), kv_group(request, groups)) {
             let outlooks;
             (hit, outlooks) = self.lookup(request, (group, true), groups, step.budget);
             let cloned = outlooks.iter().any(|outlook| outlook.end > outlook.shared);
@@ -1572,14 +1597,12 @@ impl Kv {
             if start < from {
                 continue;
             }
-            let function = match input.encoder {
-                ImageEncoder::Vision => "encode_image",
-                ImageEncoder::Latent => "encode_latent",
-            };
-            let (Some(owner), Some(group)) = (
-                request.owner_on(function),
-                request.placement.get(function).copied(),
-            ) else {
+            let Some((owner, group)) = request.placement.iter().find_map(|(function, &group_id)| {
+                group(groups, group_id)
+                    .is_some_and(|g| g.capacity.encoder_kind(function) == Some(input.encoder))
+                    .then(|| request.owner_on(function).map(|owner| (owner, group_id)))
+                    .flatten()
+            }) else {
                 continue;
             };
             let units = self.encoding_units((group, class), rows, groups);
@@ -1655,7 +1678,7 @@ impl Kv {
                 continue;
             };
             let (at, count) = if kind.is_overwrite() {
-                let Some(at) = kept_for(request, "prefill", (hit, end), block, interval) else {
+                let Some(at) = kept_for(request, true, (hit, end), block, interval) else {
                     continue;
                 };
                 (state_position(at, block), 1)

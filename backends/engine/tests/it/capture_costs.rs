@@ -145,7 +145,7 @@ impl Forward for LayeredRunner {
     fn buckets(&self) -> Vec<Bucket> {
         BUCKETS
             .iter()
-            .map(|rows| Bucket::decode(*rows, true))
+            .map(|rows| Bucket::step("decode", engine::batch::StepMode::DECODE_GREEDY, *rows, *rows))
             .collect()
     }
 
@@ -209,7 +209,7 @@ fn step_batch(rows: u32) -> Batch {
         schedule: 1,
         revision: 0,
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-        shape: BatchShape::decode(rows, true),
+        shape: BatchShape::step("decode", engine::batch::StepMode::DECODE_GREEDY, rows, rows),
         requests: Vec::new(),
         columns: Columns {
             input_ids: (0..rows as i32)

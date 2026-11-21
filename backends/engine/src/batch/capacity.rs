@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use proto::config::KvCacheConfig;
+use proto::request::ImageEncoder;
 use serde::{Deserialize, Serialize};
 
 use super::cache::ContextPolicy;
@@ -29,17 +30,6 @@ mod serde_keys {
     ) -> Result<Vec<storage::Key>, D::Error> {
         let raw = Vec::<[u8; 32]>::deserialize(deserializer)?;
         Ok(raw.into_iter().map(storage::Key).collect())
-    }
-}
-
-/// Maps a scheduled function name to the bucket function name that serves it.
-///
-/// An `"encode_latent"` image call shares `"encode_image"` buckets; every other function name maps
-/// to itself.
-pub fn bucket_function(function: &str) -> &str {
-    match function {
-        "encode_latent" => "encode_image",
-        other => other,
     }
 }
 
@@ -87,6 +77,9 @@ pub struct Capacity {
     /// pipelined decodes, `min(queue_depth * calls, max(queue_depth, 2))` for batches of up to
     /// `calls` calls (`crate::memory::division::call_window`).
     pub call_window: u32,
+    /// Encoder functions served by this group, keyed by [`ImageEncoder`] kind.
+    #[serde(default)]
+    pub encoders: BTreeMap<ImageEncoder, String>,
 }
 
 impl Capacity {
@@ -100,6 +93,90 @@ impl Capacity {
         self.functions.get(function).copied().unwrap_or(0)
     }
 
+    /// The ingest (prefill) function name served by this group, if any.
+    pub fn ingest_function(&self) -> Option<&str> {
+        self.buckets
+            .iter()
+            .find(|shape| shape.is_prefill() && self.serves(shape.function.as_ref()))
+            .map(|shape| shape.function.as_ref())
+    }
+
+    /// The progress (decode or speculative verify) function name served by this group, if any.
+    pub fn progress_function(&self) -> Option<&str> {
+        self.buckets
+            .iter()
+            .find(|shape| shape.mode.progress && self.serves(shape.function.as_ref()))
+            .map(|shape| shape.function.as_ref())
+    }
+
+    /// The speculative verification function name served by this group, if any.
+    pub fn verify_function(&self) -> Option<&str> {
+        self.buckets
+            .iter()
+            .find(|shape| shape.mode.verifies && self.serves(shape.function.as_ref()))
+            .map(|shape| shape.function.as_ref())
+    }
+
+    /// The encoder function name serving `kind`, if this group serves it.
+    pub fn encoder_function(&self, kind: ImageEncoder) -> Option<&str> {
+        self.encoders
+            .get(&kind)
+            .filter(|name| self.serves(name))
+            .map(String::as_str)
+    }
+
+    /// Whether this group serves any encoder function.
+    pub fn serves_encoder(&self) -> bool {
+        self.encoders.values().any(|name| self.serves(name))
+    }
+
+    /// Whether `function` is an ingest function on this group.
+    pub fn is_ingest(&self, function: &str) -> bool {
+        self.buckets
+            .iter()
+            .any(|shape| shape.function == function && shape.is_prefill())
+    }
+
+    /// Whether `function` is a progress (decode or verify) function on this group.
+    pub fn is_progress(&self, function: &str) -> bool {
+        self.buckets
+            .iter()
+            .any(|shape| shape.function == function && shape.mode.progress)
+    }
+
+    /// Whether `function` is a speculative verification function on this group.
+    pub fn is_verify(&self, function: &str) -> bool {
+        self.buckets
+            .iter()
+            .any(|shape| shape.function == function && shape.mode.verifies)
+    }
+
+    /// Whether `function` is an encoder function on this group.
+    pub fn is_encoder(&self, function: &str) -> bool {
+        self.encoders.values().any(|name| name == function)
+            || self
+                .buckets
+                .iter()
+                .any(|shape| shape.function == function && shape.mode.host)
+    }
+
+    /// The [`ImageEncoder`] kind served by `function`, if any.
+    pub fn encoder_kind(&self, function: &str) -> Option<ImageEncoder> {
+        self.encoders
+            .iter()
+            .find_map(|(kind, name)| (name == function).then_some(*kind))
+    }
+
+    /// Whether `function` is a device token-step function (ingest or progress) on this group.
+    pub fn is_token_function(&self, function: &str) -> bool {
+        self.is_ingest(function) || self.is_progress(function)
+    }
+
+    /// Whether this group serves at least one token-step function.
+    pub fn serves_tokens(&self) -> bool {
+        self.ingest_function().is_some() || self.progress_function().is_some()
+    }
+
     /// Whether `batch`, a batch of `function` being formed, still fits a bucket the workers
     /// captured with one more call (SD §7.1, "Rows of a batch"): its rows stay within
     /// `max(1, min(largest rows, slots))`, the largest rows over the buckets of the function. A
@@ -107,11 +184,13 @@ impl Capacity {
     /// since the stage serves however many calls arrive one after another. The batch's tokens
     /// are bounded by the step's token budget, which is within the widest bucket.
     pub fn holds(&self, batch: &Batch, function: &str) -> bool {
-        let target = bucket_function(function);
+        if self.is_encoder(function) {
+            return true;
+        }
         let serving = || {
             self.buckets
                 .iter()
-                .filter(move |shape| shape.function == target)
+                .filter(move |shape| shape.function == function)
         };
         if serving().any(|shape| shape.mode.host) {
             return true;

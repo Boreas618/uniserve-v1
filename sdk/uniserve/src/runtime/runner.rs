@@ -137,13 +137,24 @@ fn same_shape(one: &Bucket, other: &Bucket) -> bool {
         && one.capacity == other.capacity
 }
 
+/// Default capability flags inferred by a runner package from its own function names.
+fn function_flags(function: &str) -> u8 {
+    match function {
+        "decode" => Bucket::PROGRESS,
+        "verify" => Bucket::PROGRESS | Bucket::VERIFY,
+        "expert_join" => Bucket::JOIN,
+        _ => 0,
+    }
+}
+
 impl Runner for GraphRunner {
     fn buckets(&self, functions: &[&str], limits: &Budget) -> Vec<Bucket> {
         if let Some(only) = &self.only {
             return only
                 .iter()
                 .filter(|bucket| {
-                    functions.iter().any(|name| *name == bucket.function.as_ref())
+                    (functions.is_empty()
+                        || functions.iter().any(|name| *name == bucket.function.as_ref()))
                         && bucket.requests > 0
                         && bucket.requests <= limits.requests
                         && bucket.tokens <= limits.tokens
@@ -151,8 +162,15 @@ impl Runner for GraphRunner {
                 .cloned()
                 .collect();
         }
+        let defaults = ["decode", "prefill"];
+        let names = if functions.is_empty() {
+            &defaults[..]
+        } else {
+            functions
+        };
         let mut planned = Vec::new();
-        for &function in functions {
+        for &function in names {
+            let flags = function_flags(function);
             let mut requests = 1;
             while requests <= limits.requests {
                 planned.push(Bucket {
@@ -161,6 +179,7 @@ impl Runner for GraphRunner {
                     requests,
                     micros: 0,
                     capacity: 0,
+                    flags,
                 });
                 match requests.checked_mul(2) {
                     Some(next) if next <= limits.requests => requests = next,
@@ -225,10 +244,20 @@ pub struct EagerRunner;
 impl Runner for EagerRunner {
     fn buckets(&self, functions: &[&str], limits: &Budget) -> Vec<Bucket> {
         let opts = options();
+        let defaults: &[&str] = if opts.drafts > 0 {
+            &["verify", "prefill"]
+        } else {
+            &["decode", "prefill"]
+        };
+        let names = if functions.is_empty() {
+            defaults
+        } else {
+            functions
+        };
         let rows = limits.requests.max(1);
         let tokens = limits.tokens.max(1);
         let capacity = opts.expert_capacity;
-        functions
+        names
             .iter()
             .map(|&function| Bucket {
                 function: function.to_owned().into(),
@@ -242,6 +271,7 @@ impl Runner for EagerRunner {
                 requests: rows,
                 micros: 0,
                 capacity,
+                flags: function_flags(function),
             })
             .collect()
     }

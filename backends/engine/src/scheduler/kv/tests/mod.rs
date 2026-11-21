@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::batch::cache::ContextPolicy;
-use crate::batch::{Batch, BatchId, Columns, Shape};
+use crate::batch::{Batch, BatchId, Columns, Shape, StepMode};
 use proto::config::{KvCacheConfig, SchedulerConfig, WorkerGroupConfig};
 use proto::request::{Event, FinishReason, GenerationLimits, GenerationRequest, RequestId};
 use storage::runtime::{self, Class, Completion, GroupId, Medium, OwnerId, Region};
@@ -21,7 +21,7 @@ use storage::{Key, QueuePair};
 /// The event window a test's consumer states in its welcome.
 const WINDOW: std::num::NonZeroU32 = std::num::NonZeroU32::new(64).unwrap();
 
-use super::super::tests::capacity;
+use super::super::tests::{capacity, serve_functions};
 use super::super::{Blocks, Executor, Output, Request, RequestStatus, Scheduler};
 use super::commits::settled;
 use super::tables::{ahead, count_asked, holds_blocks_for};
@@ -123,9 +123,7 @@ fn layout(shapes: &[(ContextPolicy, u32)], kv: KvCacheConfig, sized: usize) -> S
         BTreeMap::new(),
     );
     let mut stated = capacity();
-    for function in ["prefill", "decode", "encode_image"] {
-        stated.functions.insert(function.to_owned(), stated.slots);
-    }
+    serve_functions(&mut stated, &["prefill", "decode", "encode_image"]);
     stated.feature_bytes = 1 << 16;
     stated.kv_cache = Some(kv);
     stated.cache_groups = shapes.to_vec();
@@ -321,6 +319,12 @@ fn allocated(count: u32) -> Completion {
 
 /// A batch of `function` whose one row kept the recurrent state at `checkpoint` (0: none).
 fn batch(function: &'static str, checkpoint: i32) -> Batch {
+    let shape = match function {
+        "prefill" => Shape::prefill(1, 1, StepMode::PREFILL_OUTPUT),
+        "verify" => Shape::verify(1, 1, true),
+        "encode_image" => Shape::encode_image(1, 0),
+        _ => Shape::decode(1, true),
+    };
     Batch {
         id: BatchId(1),
         group: A,
@@ -329,7 +333,7 @@ fn batch(function: &'static str, checkpoint: i32) -> Batch {
         schedule: 0,
         revision: 0,
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-        shape: Shape::decode(1, true),
+        shape,
         requests: Vec::new(),
         columns: Columns {
             checkpoints: vec![checkpoint],

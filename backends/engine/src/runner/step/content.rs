@@ -33,6 +33,7 @@ const ENTRIES: u64 = 8;
 /// Generic content-keyed context state attached to [`super::StepRunner`].
 #[derive(Clone)]
 pub(crate) struct ContentState {
+    function: String,
     memory: Arc<BufferMemory>,
     class: u8,
     fields: Vec<StateField>,
@@ -91,6 +92,18 @@ fn declared_fields(model: &PackageModel) -> Option<&[StateField]> {
 }
 
 impl ContentState {
+    /// Function name derived from the model's declared content-keyed context, if any.
+    pub(crate) fn function_name(model: &PackageModel) -> Option<String> {
+        model
+            .content_context()
+            .map(|ctx| format!("encode_{}", ctx.name))
+    }
+
+    /// The content-encoding function name served by this state.
+    pub(crate) fn function(&self) -> &str {
+        &self.function
+    }
+
     /// Bytes per row of the model's content-keyed context (`0` when the model declares none).
     pub(crate) fn row_bytes(model: &PackageModel) -> u32 {
         model
@@ -179,6 +192,8 @@ impl ContentState {
         memory: Arc<BufferMemory>,
         class: u8,
     ) -> Result<Self> {
+        let function = Self::function_name(model)
+            .ok_or_else(|| Error::Invalid("model declares no content-keyed context".into()))?;
         let fields = declared_fields(model)
             .ok_or_else(|| Error::Invalid("model declares no content-keyed context".into()))?
             .to_vec();
@@ -216,6 +231,7 @@ impl ContentState {
         let marks = make_tensor(marks_offset, &[tokens, 1], DType::U8)?;
 
         Ok(Self {
+            function,
             memory,
             class,
             fields,

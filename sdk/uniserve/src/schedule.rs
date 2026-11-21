@@ -107,9 +107,23 @@ pub struct Bucket {
     /// Step token capacity class for an expert-parallel union (`0` outside an expert union).
     #[serde(default)]
     pub capacity: u32,
+    /// Capability flags describing the function's execution role without naming it:
+    /// [`Self::PROGRESS`], [`Self::VERIFY`], [`Self::JOIN`], [`Self::HOST`]. `0` denotes an
+    /// ingest step.
+    #[serde(default)]
+    pub flags: u8,
 }
 
 impl Bucket {
+    /// Token-generating step (single-token decode or speculative verification).
+    pub const PROGRESS: u8 = 1 << 0;
+    /// Speculative verification step (verifies committed token plus drafts).
+    pub const VERIFY: u8 = 1 << 1;
+    /// Auxiliary expert-parallel union join bucket.
+    pub const JOIN: u8 = 1 << 2;
+    /// Host-side execution bucket outside device graph sizing.
+    pub const HOST: u8 = 1 << 3;
+
     /// The forward that fills the bucket.
     pub fn forward(&self) -> Forward {
         match &self.function {
@@ -349,6 +363,7 @@ mod tests {
             requests,
             micros: 0,
             capacity: 0,
+            flags: 0,
         }
     }
 

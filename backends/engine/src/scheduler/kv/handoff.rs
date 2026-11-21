@@ -126,7 +126,7 @@ impl Kv {
         let (Some(lend), Some(path), Some(owner), Some(lender)) = (
             request.generation().and_then(|input| input.lend.clone()),
             request.path,
-            kv_owner(request),
+            kv_owner(request, step.groups),
             lender,
         ) else {
             return self.admission_requests(request, step);

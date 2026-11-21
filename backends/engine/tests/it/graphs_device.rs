@@ -246,7 +246,10 @@ impl TinyRunner {
 
 impl Forward for TinyRunner {
     fn buckets(&self) -> Vec<Bucket> {
-        vec![Bucket::decode(ROWS as u32, true), Bucket::decode(2, true)]
+        vec![
+            Bucket::step("decode", engine::batch::StepMode::DECODE_GREEDY, ROWS as u32, ROWS as u32),
+            Bucket::step("decode", engine::batch::StepMode::DECODE_GREEDY, 2, 2),
+        ]
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
@@ -328,7 +331,12 @@ fn batch(ids: &[u32], bound: u32) -> Batch {
         schedule: 1,
         revision: 0,
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-        shape: BatchShape::decode(ids.len() as u32, true),
+        shape: BatchShape::step(
+            "decode",
+            engine::batch::StepMode::DECODE_GREEDY,
+            ids.len() as u32,
+            ids.len() as u32,
+        ),
         requests: Vec::new(),
         columns: Columns {
             input_ids: ids.iter().map(|id| *id as i32).collect(),
@@ -503,7 +511,7 @@ struct Copies {
 
 impl Forward for Copies {
     fn buckets(&self) -> Vec<Bucket> {
-        vec![Bucket::decode(ROWS as u32, true)]
+        vec![Bucket::step("decode", engine::batch::StepMode::DECODE_GREEDY, ROWS as u32, ROWS as u32)]
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
@@ -540,7 +548,7 @@ impl Runner for Copies {
     }
 
     fn prepare_inputs(&mut self, batch: &Batch, _tables: &BlockTables) -> Result<Bucket> {
-        let bucket = Bucket::decode(ROWS as u32, true);
+        let bucket = Bucket::step("decode", engine::batch::StepMode::DECODE_GREEDY, ROWS as u32, ROWS as u32);
 
         self.value.set(batch.columns.max_kv_len as f32);
         self.graphs.prepare_inputs(&*self, &bucket, |columns| {
@@ -717,7 +725,7 @@ fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolle
 
     // One bucket switches ahead of the other: a step stamped with the new generation replays
     // its new graph, and computes what the kept one computed.
-    let large = Bucket::decode(ROWS as u32, true);
+    let large = Bucket::step("decode", engine::batch::StepMode::DECODE_GREEDY, ROWS as u32, ROWS as u32);
     bench.runner.graphs.switch_buckets(2, &[large])?;
     bench.runner.graphs.stamp(2);
     assert_eq!(bench.step(&ids, 24)?, served);
@@ -765,7 +773,7 @@ fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolle
 fn a_generation_captures_a_bucket_it_adds_without_a_rehearsal() -> TestResult {
     let mut bench = Bench::open()?;
     let next = Arc::new(bench.serving.next(2));
-    let added = Bucket::decode(3, true);
+    let added = Bucket::step("decode", engine::batch::StepMode::DECODE_GREEDY, 3, 3);
 
     let (capture, rehearsal) = instances(&bench.runner)?;
     let examination = examined(
@@ -780,7 +788,7 @@ fn a_generation_captures_a_bucket_it_adds_without_a_rehearsal() -> TestResult {
     assert!(graph.is_some());
 
     // A bucket the serving generation captured, of unchanged launches and kernels, is kept.
-    let kept = Bucket::decode(ROWS as u32, true);
+    let kept = Bucket::step("decode", engine::batch::StepMode::DECODE_GREEDY, ROWS as u32, ROWS as u32);
     let held = bench.runner.graphs.served_launches(&kept);
     let examination = examined(
         &*capture,

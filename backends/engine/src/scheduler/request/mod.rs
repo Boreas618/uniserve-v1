@@ -23,16 +23,6 @@ use super::group::WorkerGroup;
 /// The events a request's window keeps free for its terminal events (SD §7.1).
 const TERMINAL_RESERVE: u32 = 2;
 
-/// Ordered functions a token request may be ready to run (`ready_functions`, excluding `"refill"`
-/// which is chosen when the draft cache lags).
-const READY_FUNCTIONS: [&str; 5] = [
-    "encode_image",
-    "encode_latent",
-    "prefill",
-    "decode",
-    "verify",
-];
-
 /// A request of the scheduler.
 ///
 /// Invariants: `completed[f] <= scheduled[f]` and `num_computed_tokens <= token_ids.len()`; no
@@ -124,9 +114,11 @@ pub(crate) struct Request {
     pub path: Option<uniserve::kv::Path>,
 }
 
-/// Whether a call of `function` is a token call, which writes the request's cache.
-pub(super) fn writes_tokens(function: &str) -> bool {
-    matches!(function, "prefill" | "decode" | "verify")
+/// Whether a call of `function` is a device token call on any worker group in `groups`.
+pub(super) fn is_token_call(function: &str, groups: &[WorkerGroup]) -> bool {
+    groups
+        .iter()
+        .any(|group| group.capacity.is_token_function(function))
 }
 
 /// Where a request is (vLLM's `RequestStatus`).
@@ -322,32 +314,50 @@ impl Request {
             })
     }
 
-    /// How many calls of `function` the request makes in all.
-    pub(crate) fn needed(&self, function: &str) -> u32 {
-        match function {
-            "prefill" | "decode" | "verify" => u32::MAX,
-            "encode_image" => self.encodings_of(ImageEncoder::Vision),
-            "encode_latent" => self.encodings_of(ImageEncoder::Latent),
-            _ => 0,
-        }
+    /// The placed ingest function name for this request, if any.
+    pub(crate) fn ingest_function<'a>(&'a self, groups: &[WorkerGroup]) -> Option<&'a str> {
+        self.placement.iter().find_map(|(function, &group_id)| {
+            groups
+                .iter()
+                .any(|group| group.id() == group_id && group.capacity.is_ingest(function))
+                .then_some(function.as_str())
+        })
     }
 
-    /// Whether this resumed request already holds every context position before its last
-    /// generated token (`num_computed_tokens + 1 == num_prompt_tokens`) and can continue directly
-    /// with a single-token `"decode"` step (seeding the slot's commit state via
-    /// `Slots::start_decode`) rather than running that single continuation token through a
-    /// `"prefill"` graph.
-    pub(crate) fn resumes_in_decode(&self, groups: &[WorkerGroup]) -> bool {
-        let Some(request) = self.generation() else {
-            return false;
+    /// The placed progress (decode or verify) function name for this request, if any.
+    pub(crate) fn progress_function<'a>(&'a self, groups: &[WorkerGroup]) -> Option<&'a str> {
+        self.placement.iter().find_map(|(function, &group_id)| {
+            groups
+                .iter()
+                .any(|group| group.id() == group_id && group.capacity.is_progress(function))
+                .then_some(function.as_str())
+        })
+    }
+
+    /// The group placed for this request's ingest function, if any.
+    pub(crate) fn ingest_group<'a>(&self, groups: &'a [WorkerGroup]) -> Option<&'a WorkerGroup> {
+        self.placement.iter().find_map(|(function, &group_id)| {
+            groups
+                .iter()
+                .find(|group| group.id() == group_id && group.capacity.is_ingest(function))
+        })
+    }
+
+    /// How many calls of `function` the request makes in all.
+    pub(crate) fn needed(&self, function: &str, groups: &[WorkerGroup]) -> u32 {
+        let Some(group) = self
+            .placed(function, groups)
+            .or_else(|| groups.iter().find(|group| group.serves(function)))
+        else {
+            return 0;
         };
-        let speculates = groups.iter().any(|group| group.serves("verify"));
-        self.resumes()
-            && !request.transfer
-            && !speculates
-            && self.num_computed_tokens.saturating_add(1) == self.num_prompt_tokens
-            && self.num_prompt_tokens > 0
-            && !self.awaits_encoding()
+        if group.capacity.is_token_function(function) {
+            u32::MAX
+        } else if let Some(kind) = group.capacity.encoder_kind(function) {
+            self.encodings_of(kind, function)
+        } else {
+            0
+        }
     }
 
     /// Whether the request may be given one more call of `function` now.
@@ -359,23 +369,28 @@ impl Request {
             return false;
         };
         let scheduled = self.scheduled.get(function).copied().unwrap_or(0);
-        let left = scheduled < self.needed(function);
+        let left = scheduled < self.needed(function, groups);
         let Some(group) = self.placed(function, groups).filter(|_| left) else {
             return false;
         };
 
-        let resumes_decode = self.resumes_in_decode(groups);
         let computed = self.num_computed_tokens >= self.num_prompt_tokens;
-        let speculates = groups.iter().any(|group| group.serves("verify"));
+        let speculates = groups
+            .iter()
+            .any(|group| group.capacity.verify_function().is_some());
         let window = group.capacity.call_window.max(1);
-        let generates = (computed || resumes_decode) && !request.transfer;
-        match function {
-            "prefill" => !computed && !resumes_decode && self.idle() && !self.awaits_encoding(),
-            "encode_image" => self.idle() && self.encodes_next(ImageEncoder::Vision, groups),
-            "encode_latent" => self.idle() && self.encodes_next(ImageEncoder::Latent, groups),
-            "decode" => generates && !speculates && self.pipelines(request, window),
-            "verify" => generates && speculates && self.pipelines(request, window),
-            _ => false,
+        let generates = computed && !request.transfer;
+
+        if group.capacity.is_ingest(function) {
+            !computed && self.idle() && !self.awaits_encoding()
+        } else if let Some(kind) = group.capacity.encoder_kind(function) {
+            self.idle() && self.encodes_next(kind, groups)
+        } else if group.capacity.is_verify(function) {
+            generates && speculates && self.pipelines(request, window, groups)
+        } else if group.capacity.is_progress(function) {
+            generates && !speculates && self.pipelines(request, window, groups)
+        } else {
+            false
         }
     }
 
@@ -383,10 +398,32 @@ impl Request {
     pub(crate) fn ready_functions<'a>(
         &'a self,
         groups: &'a [WorkerGroup],
-    ) -> impl Iterator<Item = &'static str> + 'a {
-        READY_FUNCTIONS
-            .into_iter()
-            .filter(move |&function| self.ready(function, groups))
+    ) -> impl Iterator<Item = &'a str> + 'a {
+        let priority = |function: &str| -> u8 {
+            let Some(group) = self.placed(function, groups) else {
+                return 9;
+            };
+            match group.capacity.encoder_kind(function) {
+                Some(ImageEncoder::Vision) => 0,
+                Some(ImageEncoder::Latent) => 1,
+                None if group.capacity.is_ingest(function) => 2,
+                None if group.capacity.is_progress(function)
+                    && !group.capacity.is_verify(function) =>
+                {
+                    3
+                }
+                None if group.capacity.is_verify(function) => 4,
+                None => 5,
+            }
+        };
+        let mut ready: Vec<&'a str> = self
+            .placement
+            .keys()
+            .map(String::as_str)
+            .filter(|function| self.ready(function, groups))
+            .collect();
+        ready.sort_by_key(|function| priority(function));
+        ready.into_iter()
     }
 
     /// The end the latest token of a token request gives it, if any.
@@ -422,8 +459,8 @@ impl Request {
     }
 
     /// Whether the consumer's window holds the events one more call of `function` may add.
-    pub(crate) fn has_event_room(&self, function: &str) -> bool {
-        let bound = |name: &str| output_bound(name, self.draft_limit);
+    pub(crate) fn has_event_room(&self, function: &str, groups: &[WorkerGroup]) -> bool {
+        let bound = |name: &str| output_bound(name, self.draft_limit, groups);
         let in_flight = self
             .scheduled
             .keys()
@@ -470,11 +507,17 @@ impl Request {
     /// reached, or with words it bans, which tokens still on the device may complete. The host
     /// states a row's bans, so such a row waits until the steps land (`uniserve::progress`: a row
     /// whose inputs the host computes is issued once they are known).
-    pub(crate) fn bans_await_landing(&self) -> bool {
+    pub(crate) fn bans_await_landing(&self, groups: &[WorkerGroup]) -> bool {
         let Some(request) = self.generation() else {
             return false;
         };
-        if self.num_tokens_in_flight == 0 || self.in_flight("verify") == 0 {
+        let verifying = self.scheduled.keys().any(|function| {
+            groups
+                .iter()
+                .any(|group| group.capacity.is_verify(function))
+                && self.in_flight(function) > 0
+        });
+        if self.num_tokens_in_flight == 0 || !verifying {
             return false;
         }
         let sampling = &request.sampling;
@@ -540,7 +583,7 @@ impl Request {
 
     /// The encodings of `kind` a token request makes: those applied, and one per encoder input
     /// of that kind whose output it lacks.
-    fn encodings_of(&self, kind: ImageEncoder) -> u32 {
+    fn encodings_of(&self, kind: ImageEncoder, function: &str) -> u32 {
         let lacking = self
             .image_spans()
             .enumerate()
@@ -548,10 +591,6 @@ impl Request {
                 input.encoder == kind && !self.holds_encoding(*index)
             })
             .count();
-        let function = match kind {
-            ImageEncoder::Vision => "encode_image",
-            ImageEncoder::Latent => "encode_latent",
-        };
         let completed = self.completed.get(function).copied().unwrap_or(0);
         completed.saturating_add(len32(lacking))
     }
@@ -571,9 +610,7 @@ impl Request {
     fn encodes_next(&self, kind: ImageEncoder, groups: &[WorkerGroup]) -> bool {
         let computed = self.num_computed_tokens;
         let text = self.text_before(computed);
-        let reach = self
-            .placed("prefill", groups)
-            .map_or(u32::MAX, widest_prefill);
+        let reach = self.ingest_group(groups).map_or(u32::MAX, widest_prefill);
 
         for (index, (start, _, image, input)) in self.image_spans().enumerate() {
             if start < computed {
@@ -610,9 +647,16 @@ impl Request {
     /// flight may reach its limit, or its bans depend on what they commit
     /// ([`Request::bans_await_landing`]; a word of more than one token is completed by tokens
     /// still on the device).
-    fn pipelines(&self, request: &GenerationRequest, window: u32) -> bool {
-        let ahead = ["prefill", "decode", "verify"]
-            .into_iter()
+    fn pipelines(
+        &self,
+        request: &GenerationRequest,
+        window: u32,
+        groups: &[WorkerGroup],
+    ) -> bool {
+        let ahead = self
+            .scheduled
+            .keys()
+            .filter(|function| is_token_call(function, groups))
             .map(|function| self.in_flight(function))
             .fold(0, u32::saturating_add);
         if ahead == 0 {
@@ -622,7 +666,7 @@ impl Request {
         let others = self
             .scheduled
             .keys()
-            .filter(|function| !matches!(function.as_str(), "prefill" | "decode" | "verify"))
+            .filter(|function| !is_token_call(function, groups))
             .any(|function| self.in_flight(function) > 0);
         let single = request
             .sampling
@@ -632,17 +676,19 @@ impl Request {
         !others
             && single
             && ahead < window
-            && !self.reaches_limit()
-            && !self.bans_await_landing()
+            && !self.reaches_limit(groups)
+            && !self.bans_await_landing(groups)
     }
 
     /// Whether the token calls of the request in flight may sample the last token its limit allows.
-    pub(crate) fn reaches_limit(&self) -> bool {
+    pub(crate) fn reaches_limit(&self, groups: &[WorkerGroup]) -> bool {
         let Some(request) = self.generation() else {
             return false;
         };
-        let ahead = ["prefill", "decode", "verify"]
-            .into_iter()
+        let ahead = self
+            .scheduled
+            .keys()
+            .filter(|function| is_token_call(function, groups))
             .map(|function| u64::from(self.in_flight(function)))
             .sum::<u64>();
         let limit = u64::try_from(request.max_und_tokens).unwrap_or(u64::MAX);
@@ -695,15 +741,26 @@ impl Request {
 
 /// The generation features the groups serve.
 pub(super) fn served_features(groups: &[WorkerGroup]) -> GenerationFeatures {
-    let serves = |function: &str| groups.iter().any(|group| group.serves(function));
     let mut features = GenerationFeatures::empty();
-    if serves("prefill") && (serves("decode") || serves("verify")) {
+    if groups
+        .iter()
+        .any(|group| group.capacity.ingest_function().is_some())
+        && groups
+            .iter()
+            .any(|group| group.capacity.progress_function().is_some())
+    {
         features |= GenerationFeatures::UNDERSTANDING;
     }
-    if serves("encode_image") {
+    if groups
+        .iter()
+        .any(|group| group.capacity.encoder_function(ImageEncoder::Vision).is_some())
+    {
         features |= GenerationFeatures::VISION_ENCODE;
     }
-    if serves("encode_latent") {
+    if groups
+        .iter()
+        .any(|group| group.capacity.encoder_function(ImageEncoder::Latent).is_some())
+    {
         features |= GenerationFeatures::LATENT_ENCODE;
     }
     features
@@ -741,12 +798,13 @@ fn rows(input: &ImageEncoderInput) -> u32 {
 }
 
 /// The most events one call of `function` adds to its request's stream.
-fn output_bound(function: &str, drafts: u32) -> u32 {
-    match function {
-        "prefill" | "decode" => 4,
-        "verify" => 4u32.saturating_add(drafts),
-        "denoise" => 3,
-        _ => 2,
+fn output_bound(function: &str, drafts: u32, groups: &[WorkerGroup]) -> u32 {
+    if groups.iter().any(|group| group.capacity.is_verify(function)) {
+        4u32.saturating_add(drafts)
+    } else if is_token_call(function, groups) {
+        4
+    } else {
+        2
     }
 }
 

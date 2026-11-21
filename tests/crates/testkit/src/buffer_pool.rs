@@ -704,7 +704,7 @@ mod tests {
             schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-            shape: Shape::prefill(1, tokens as u32, StepMode::PREFILL_OUTPUT),
+            shape: Shape::step("prefill", StepMode::PREFILL_OUTPUT, 1, tokens as u32),
             requests: vec![proto::request::RequestId(1)],
             columns: Columns {
                 rows: Rows {

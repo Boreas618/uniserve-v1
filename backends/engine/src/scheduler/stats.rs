@@ -61,7 +61,7 @@ impl Scheduler {
             .peak_batches_in_flight
             .max(self.batches_in_flight());
 
-        let domain = &mut self.stats.domain_stats[domain_of(&batch.function)];
+        let domain = &mut self.stats.domain_stats[domain_of(&batch.shape)];
         add(&mut domain.launched_calls, calls);
         add(&mut domain.active_credits, calls);
         domain.peak_credits = domain.peak_credits.max(domain.active_credits);
@@ -88,7 +88,7 @@ impl Scheduler {
             .filter(|call| call.error_code == Some(ErrorCode::NumericalFault))
             .count() as u64;
 
-        let domain = &mut self.stats.domain_stats[domain_of(&batch.function)];
+        let domain = &mut self.stats.domain_stats[domain_of(&batch.shape)];
         add(&mut domain.completed_calls, calls);
         add(&mut domain.error_calls, failed);
         add(&mut domain.reclaimed_credits, calls);
@@ -102,9 +102,10 @@ impl Scheduler {
         );
 
         // The batch's query tokens are those of its token calls; a media call computes none.
-        let tokens = match batch.function.as_ref() {
-            "prefill" | "decode" | "verify" => batch.columns.tokens() as u64,
-            _ => 0,
+        let tokens = if !batch.shape.is_media() && !batch.shape.is_expert_join() {
+            batch.columns.tokens() as u64
+        } else {
+            0
         };
         let roundtrip = [timing.device_us, timing.copy_us, timing.host_us]
             .into_iter()
@@ -368,13 +369,15 @@ impl Scheduler {
     }
 }
 
-/// The index in [`DOMAINS`], and in a report's `domain_stats`, of the domain a function's calls
-/// are counted in.
-fn domain_of(function: &str) -> usize {
-    match function {
-        "prefill" | "encode" | "encode_image" | "encode_latent" => 0,
-        "decode" | "verify" => 1,
-        _ => 2,
+/// The index in [`DOMAINS`], and in a report's `domain_stats`, of the domain a batch's calls
+/// are counted in, derived purely from its step mode flags.
+fn domain_of(shape: &crate::batch::Shape) -> usize {
+    if shape.mode.progress {
+        1
+    } else if !shape.mode.join {
+        0
+    } else {
+        2
     }
 }
 
@@ -456,7 +459,11 @@ mod tests {
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
             shape: Shape {
                 function: Cow::Borrowed(function),
-                mode: crate::batch::StepMode::DECODE_GREEDY,
+                mode: match function {
+                    "prefill" => crate::batch::StepMode::PREFILL_GREEDY,
+                    "verify" => crate::batch::StepMode::VERIFY_GREEDY,
+                    _ => crate::batch::StepMode::DECODE_GREEDY,
+                },
                 rows: calls.len() as u32,
                 tokens: columns.input_ids.len() as u32,
                 extent: crate::batch::Extent::None,

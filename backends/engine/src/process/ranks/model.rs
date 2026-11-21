@@ -115,11 +115,6 @@ pub(crate) fn graph_buckets(
     }
 
     let (builtins_mod, package_mod) = runner_modules(builtins, package)?;
-    let functions: &[&str] = if drafts > 0 {
-        &["verify", "prefill"]
-    } else {
-        &["decode", "prefill"]
-    };
     let options = uniserve::runner::RunnerOptions {
         decode_batch_sizes: rows,
         prefill_token_sizes: tokens,
@@ -129,7 +124,7 @@ pub(crate) fn graph_buckets(
     };
     let buckets = crate::runner::policy::Policy::plan_buckets(
         (&builtins_mod, package_mod.as_ref()),
-        functions,
+        &[],
         (rows_bound, tokens_bound),
         &options,
         true,

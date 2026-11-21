@@ -649,27 +649,30 @@ impl Scheduler {
         let _ = speculated;
     }
 
-    /// Places every request whose decode steps ran on a group that now serves them as the other
-    /// phase on that phase of the same group, which holds its slot and its cache.
+    /// Places every request whose progress steps ran on a group that now serves them under a
+    /// different progress function on that function of the same group, which holds its slot and
+    /// its cache.
     fn replace_steps(&mut self) {
         let groups = &self.groups;
-        let serves = |id: GroupId, function: &str| {
-            groups
-                .iter()
-                .any(|group| group.id() == id && group.serves(function))
-        };
-
         for request in self.requests.values_mut() {
-            let placement = &mut request.placement;
-            for (from, to) in [("decode", "verify"), ("verify", "decode")] {
-                let Some(&group) = placement.get(from) else {
-                    continue;
-                };
-                if serves(group, from) || !serves(group, to) {
-                    continue;
-                }
-                placement.remove(from);
-                placement.insert(to.to_owned(), group);
+            let stale: Vec<(String, GroupId, String)> = request
+                .placement
+                .iter()
+                .filter_map(|(from, &group_id)| {
+                    let group = groups.iter().find(|group| group.id() == group_id)?;
+                    if group.serves(from) {
+                        return None;
+                    }
+                    let to = group.capacity.progress_function()?;
+                    if request.placement.contains_key(to) {
+                        return None;
+                    }
+                    Some((from.clone(), group_id, to.to_owned()))
+                })
+                .collect();
+            for (from, group_id, to) in stale {
+                request.placement.remove(&from);
+                request.placement.insert(to, group_id);
             }
         }
     }
@@ -853,18 +856,23 @@ impl Scheduler {
             let (holds, room) = call.map_or((true, true), |(function, start, end)| {
                 // The tokens the step charges the call (`charge`): a verification's are its token
                 // and its drafts, beyond which its proposals write (`holds_blocks_for`).
-                let tokens = match function {
-                    "verify" => 1 + request.drafts(),
-                    _ => end.saturating_sub(start),
+                let tokens = if self
+                    .groups
+                    .iter()
+                    .any(|group| group.capacity.is_verify(function))
+                {
+                    1 + request.drafts()
+                } else {
+                    end.saturating_sub(start)
                 };
                 let call = (function, tokens);
                 let holds = kv::holds_blocks_for(request, call, &self.groups, &self.config);
-                (holds, request.has_event_room(function))
+                (holds, request.has_event_room(function, &self.groups))
             });
             // A token call the request is ready for, left out for want of its blocks: the policy
             // is not told it (`view::view`).
             let ready = request.ready_functions(&self.groups).next();
-            if !holds && ready.is_some_and(request::writes_tokens) {
+            if !holds && ready.is_some_and(|f| request::is_token_call(f, &self.groups)) {
                 without_blocks += 1;
             }
             let callable = holds && room;
@@ -898,8 +906,8 @@ impl Scheduler {
             let room = group.is_some_and(|group| {
                 schedule::queue_open(group) && request.group_has_room(function, group)
             });
-            room && request.has_event_room(function)
-                && (!request::writes_tokens(function) || request.callable)
+            room && request.has_event_room(function, &self.groups)
+                && (!request::is_token_call(function, &self.groups) || request.callable)
         };
         self.running
             .iter()

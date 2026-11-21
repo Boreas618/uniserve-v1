@@ -9,7 +9,7 @@
 //! request is the engine's, under an id the scheduler gives it: it is served and counted like any
 //! other request, and its events are dropped.
 
-use engine::batch::{Batch, is_token_function};
+use engine::batch::Batch;
 use proto::report::SchedulerStats;
 use proto::request::{CachePolicy, FinishReason, GenerationRequest, RequestId, SamplingParams};
 
@@ -105,7 +105,7 @@ fn each_report_counts_its_second_and_states_the_gauges_as_they_are() {
     let tokens: u64 = reports.iter().map(|report| report.batch_tokens).sum();
     let computed: u64 = batches
         .iter()
-        .filter(|batch| is_token_function(&batch.function))
+        .filter(|batch| !batch.shape.is_media() && !batch.shape.is_expert_join())
         .map(|batch| batch.columns.tokens() as u64)
         .sum();
     assert_eq!(counted, batches.len() as u64);

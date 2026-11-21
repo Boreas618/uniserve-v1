@@ -221,6 +221,46 @@ fn built(
     })
 }
 
+pub(super) fn buckets_for(functions: &[&str], rows: u32) -> Vec<Shape> {
+    let mut buckets = Vec::new();
+    for &function in functions {
+        match function {
+            "prefill" => buckets.push(Shape::prefill(rows, 8192, StepMode::PREFILL_OUTPUT)),
+            "decode" => buckets.push(Shape::decode(rows, false)),
+            "verify" => buckets.push(Shape::verify(rows, rows * 4, false)),
+            "encode_image" => buckets.push(Shape::encode_image(rows, 0)),
+            "encode_latent" => buckets.push(Shape::host_tokens("encode_latent", rows, 0)),
+            _ => {}
+        }
+    }
+    buckets
+}
+
+pub(super) fn serve_functions(capacity: &mut Capacity, functions: &[&str]) {
+    let rows = capacity.slots.max(1);
+    capacity.functions = functions
+        .iter()
+        .map(|name| ((*name).to_owned(), capacity.slots))
+        .collect();
+    capacity.buckets = buckets_for(functions, rows);
+    capacity.encoders.clear();
+    for &function in functions {
+        match function {
+            "encode_image" => {
+                capacity
+                    .encoders
+                    .insert(proto::request::ImageEncoder::Vision, function.to_owned());
+            }
+            "encode_latent" => {
+                capacity
+                    .encoders
+                    .insert(proto::request::ImageEncoder::Latent, function.to_owned());
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(crate) fn capacity() -> Capacity {
     Capacity {
         functions: BTreeMap::new(),
@@ -926,9 +966,29 @@ fn the_startup_checks_refuse_a_deployment_its_workers_cannot_serve() {
         Err(other) => panic!("refused for another cause: {other}"),
         Ok(_) => panic!("the deployment passed the startup checks"),
     };
-    let serving = |function: &str| Capacity {
-        functions: BTreeMap::from([(function.to_owned(), 16)]),
-        ..capacity()
+    let serving = |function: &str| {
+        let mut buckets = Vec::new();
+        let mut encoders = BTreeMap::new();
+        match function {
+            "prefill" => buckets.push(Shape::prefill(16, 512, StepMode::PREFILL_OUTPUT)),
+            "decode" => buckets.push(Shape::decode(16, false)),
+            "verify" => buckets.push(Shape::verify(16, 64, false)),
+            "encode_image" => {
+                encoders.insert(proto::request::ImageEncoder::Vision, function.to_owned());
+                buckets.push(Shape::encode_image(16, 0));
+            }
+            "encode_latent" => {
+                encoders.insert(proto::request::ImageEncoder::Latent, function.to_owned());
+                buckets.push(Shape::host_tokens(function.to_owned(), 16, 0));
+            }
+            _ => {}
+        }
+        Capacity {
+            functions: BTreeMap::from([(function.to_owned(), 16)]),
+            buckets,
+            encoders,
+            ..capacity()
+        }
     };
     let [a, b] = <[WorkerGroupConfig; 2]>::try_from(configs()).unwrap();
 

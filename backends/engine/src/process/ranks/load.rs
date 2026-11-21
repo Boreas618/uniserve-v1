@@ -382,17 +382,11 @@ impl LoadedRank {
         }))
     }
 
-    /// Whether the rank computes encoder outputs: it serves an image or text encoding whose
+    /// Whether the rank computes encoder outputs: it serves an image or content encoding whose
     /// outputs the encoder identity of its group keys (`Capacity::encoder_identity`).
     pub(crate) fn encodes(&self) -> bool {
         let Loaded::Text(text) = &self.loaded;
-        let serves = |function: &str| {
-            let images = function == "encode_image" && text.has_content;
-            images || text.config.functions.iter().any(|f| f == function)
-        };
-        ["encode", "encode_image", "encode_latent"]
-            .into_iter()
-            .any(serves)
+        text.has_content || text.config.buckets.iter().any(|bucket| bucket.mode.host)
     }
 
     /// The rank's one device.
