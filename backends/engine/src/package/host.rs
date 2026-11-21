@@ -1207,7 +1207,7 @@ mod tests {
     use tensor::{DType, Device, Tensor};
     use uniserve::mesh::Split;
 
-    use super::{Files, Read, TensorHost};
+    use super::{Files, Read, TensorHost, code};
 
     const ROW_MAJOR: uniserve::checkpoint::Layout = uniserve::checkpoint::Layout::ROW_MAJOR;
 
@@ -1381,5 +1381,80 @@ mod tests {
             reopened.tensor(&reopen_handles, keep).unwrap().dtype(),
             DType::F32
         );
+    }
+
+    /// The base objects of a rank's host over no checkpoint, which a package reaches through
+    /// `Objects::dispatch_object` as its calls do.
+    fn rank_objects() -> (
+        registry::Objects,
+        std::sync::Arc<std::sync::Mutex<TensorHost>>,
+    ) {
+        TensorHost::new(Files::at(PathBuf::from("/nonexistent"))).into_objects()
+    }
+
+    /// Calls `method` of `interface` on `handle` as a package does: a boundary fault, or the
+    /// method's reply (its value, or its refusal's text).
+    fn call<T: serde::de::DeserializeOwned>(
+        objects: &mut registry::Objects,
+        (handle, interface): (registry::Handle, &str),
+        method: u32,
+        input: &impl serde::Serialize,
+    ) -> Result<Result<T, String>, registry::Fault> {
+        let input = uniserve::abi::encode(input).unwrap();
+        let reply = objects.dispatch_object(handle, interface, method, &input)?;
+        Ok(reply
+            .map(|bytes| uniserve::abi::decode::<T>(&bytes[1..]).unwrap())
+            .map_err(|error| error.to_string()))
+    }
+
+    const TENSOR: &str = registry::Objects::TENSOR_INTERFACE;
+
+    /// A view of a tensor as another element type is a view of its source's storage: from a
+    /// four-byte buffer broadcast to three rows, a view as `u32` keeps the broadcast stride, so
+    /// it reaches the source's four bytes and no byte past them, and it is no more writable and
+    /// lives no longer than its source. A layout that groups into no whole wider element is
+    /// refused.
+    #[test]
+    fn a_view_as_another_element_type_reaches_only_the_bytes_of_its_source() {
+        let (mut objects, _host) = rank_objects();
+        let buffer = ops::retained(0x4000, 4usize, DType::U8, &ops::meta()).unwrap();
+        let lent = objects.handles_mut().lend(
+            TENSOR,
+            registry::ObjectEntry::Payload(Box::new(super::Slot::Bound(buffer))),
+            registry::Access::Write,
+        );
+
+        let rows: u32 = call(&mut objects, (lent, TENSOR), 17, &(vec![3u64, 4],))
+            .unwrap()
+            .unwrap();
+        let words: u32 = call(
+            &mut objects,
+            (rows, TENSOR),
+            18,
+            &(code(DType::U32).unwrap(),),
+        )
+        .unwrap()
+        .unwrap();
+        let shape: Vec<u64> = call(&mut objects, (words, TENSOR), 0, &())
+            .unwrap()
+            .unwrap();
+        let strides: Vec<u64> = call(&mut objects, (words, TENSOR), 13, &())
+            .unwrap()
+            .unwrap();
+        assert_eq!((shape, strides), (vec![3, 1], vec![0, 1]));
+
+        let wide: Result<u32, String> = call(
+            &mut objects,
+            (rows, TENSOR),
+            18,
+            &(code(DType::I64).unwrap(),),
+        )
+        .unwrap();
+        assert!(wide.is_err(), "{wide:?}");
+
+        objects.end_call();
+        let ended: Result<Result<Vec<u64>, String>, _> =
+            call(&mut objects, (words, TENSOR), 0, &());
+        assert_eq!(ended.unwrap_err(), registry::Fault::NoHandle(words));
     }
 }

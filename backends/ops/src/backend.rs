@@ -343,23 +343,23 @@ impl CudaStorage {
         self.dtype
     }
 
-    /// A storage over the same bytes whose elements are read as `dtype`, an element type of the
-    /// same size: no kernel is launched and nothing is copied, so what is written through
-    /// either storage is read through the other. A meta storage gives a meta storage.
+    /// A storage over the same bytes whose elements are read as `dtype`, an element type of
+    /// whole bytes: no kernel is launched and nothing is copied, so what is written through
+    /// either storage is read through the other. The result shares the allocation's block, so
+    /// the bytes stay allocated while either storage lives; the bytes past its last whole
+    /// element are none of its elements. A meta storage gives a meta storage.
     ///
     /// # Errors
     ///
-    /// [`Error::ElementType`] when `dtype` has another size than the storage's element type,
-    /// or either is narrower than a byte: the bytes would hold another number of elements. The
-    /// packed bytes of an NVFP4 tensor are stated as a `U8` tensor by whoever owns them
-    /// ([`retained`], [`external`]).
+    /// [`Error::ElementType`] when `dtype` or the storage's element type is narrower than a
+    /// byte: its bytes hold no whole number of elements. The packed bytes of an NVFP4 tensor are
+    /// stated as a `U8` tensor by whoever owns them ([`retained`], [`external`]).
     pub(crate) fn reinterpreted(&self, dtype: DType) -> Result<Self> {
-        let size = self.dtype.size_in_bytes();
-        if size.is_none() || size != dtype.size_in_bytes() {
+        if self.dtype.size_in_bytes().is_none() || dtype.size_in_bytes().is_none() {
             return Err(Error::ElementType {
                 operation: "a view of a tensor as another element type",
                 dtype,
-                reason: "the two element types differ in size, or one is narrower than a byte",
+                reason: "one of the two element types is narrower than a byte",
             });
         }
 
@@ -1244,6 +1244,10 @@ impl BackendStorage for CudaStorage {
 
     fn device(&self) -> Arc<dyn BackendDevice> {
         Self::device(self)
+    }
+
+    fn elements(&self) -> usize {
+        Self::elements(self)
     }
 
     fn try_clone(&self, _layout: &Layout) -> tensor::Result<Box<dyn BackendStorage>> {

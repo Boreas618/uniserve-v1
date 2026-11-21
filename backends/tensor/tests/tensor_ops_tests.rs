@@ -865,10 +865,37 @@ fn view(device: &Device) -> Result<()> {
         grid.to_vec2::<u32>()?
     );
 
-    // An element type of another size holds another number of elements.
-    for dtype in [DType::I64, DType::U8, DType::BF16, DType::F4] {
-        assert!(grid.view(dtype).is_err(), "{dtype:?}");
-    }
+    // An element type of another size reads the last axis as more or fewer elements of the
+    // same bytes, and restates the other strides and the start in them.
+    let bytes = grid.view(DType::U8)?;
+    assert_eq!(bytes.dims(), [3, 16]);
+    assert_eq!(bytes.stride(), [16, 1]);
+    assert_eq!(
+        bytes.narrow(0, 1, 1)?.flatten_all()?.to_vec1::<u8>()?[..4],
+        [4, 0, 0, 0]
+    );
+    let pairs = grid.narrow(1, 2, 2)?.view(DType::I64)?;
+    assert_eq!(pairs.dims(), [3, 1]);
+    assert_eq!(pairs.stride(), [2, 1]);
+    assert_eq!(pairs.layout().start_offset(), 1);
+    assert_eq!(
+        pairs.flatten_all()?.to_vec1::<i64>()?,
+        [2 | 3 << 32, 6 | 7 << 32, 10 | 11 << 32]
+    );
+
+    // A broadcast view stays one: read as wider elements it reaches the bytes of its source.
+    let row = Tensor::new(&[1u8, 0, 0, 0], device)?.broadcast_as((3, 4))?;
+    let words = row.view(DType::U32)?;
+    assert_eq!(words.dims(), [3, 1]);
+    assert_eq!(words.stride(), [0, 1]);
+    assert_eq!(words.to_vec2::<u32>()?, [[1], [1], [1]]);
+
+    // A last axis that is not contiguous, or extents that group into no whole wider element,
+    // cannot be read as another size; nor can an element type narrower than a byte.
+    assert!(grid.t()?.view(DType::U8).is_err());
+    assert!(grid.narrow(1, 0, 3)?.view(DType::I64).is_err());
+    assert!(grid.narrow(1, 1, 2)?.view(DType::I64).is_err());
+    assert!(grid.view(DType::F4).is_err());
     Ok(())
 }
 

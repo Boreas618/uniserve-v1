@@ -187,34 +187,32 @@ impl MetaTensor {
         })
     }
 
-    /// Reinterprets the last axis's bytes as elements of `target`.
+    /// The bytes this view addresses read as elements of `target`, as the CUDA host's
+    /// `Tensor::view` reads them, so a profile run refuses what a serving run refuses: the
+    /// strides and the start restated in the new element size (`tensor::Layout::reinterpreted`),
+    /// a broadcast axis staying one.
     pub(crate) fn view_as(&self, target: DType) -> Result<Self, String> {
         if self.dtype == target {
             return Ok(self.clone());
         }
-        let from_bytes = self
+        let from = self
             .dtype
             .size_in_bytes()
             .ok_or_else(|| format!("{:?} has no whole-byte size", self.dtype))?;
-        let to_bytes = target
+        let to = target
             .size_in_bytes()
             .ok_or_else(|| format!("{target:?} has no whole-byte size"))?;
-        let mut shape = self.shape.clone();
-        let last = shape
-            .last_mut()
-            .ok_or_else(|| "view_as requires at least one axis".to_owned())?;
-        if !(*last * from_bytes).is_multiple_of(to_bytes) {
-            return Err(format!(
-                "last axis {} of {:?} does not divide {target:?}",
-                *last, self.dtype
-            ));
-        }
-        *last = (*last * from_bytes) / to_bytes;
-        let offset = (self.offset * from_bytes) / to_bytes;
+        let layout = tensor::Layout::new(
+            tensor::Shape::from(self.shape.clone()),
+            self.strides.clone(),
+            self.offset,
+        )
+        .reinterpreted(from, to)
+        .map_err(|error| format!("viewing {:?} as {target:?}: {error}", self.dtype))?;
         Ok(Self {
-            strides: contiguous_strides(&shape),
-            shape,
-            offset,
+            shape: layout.dims().to_vec(),
+            strides: layout.stride().to_vec(),
+            offset: layout.start_offset(),
             dtype: target,
             host_bytes: self.host_bytes.clone(),
         })

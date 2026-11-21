@@ -528,6 +528,23 @@ impl CpuStorage {
         }
     }
 
+    /// The whole elements the storage holds: two packed F4 elements share each byte.
+    pub fn elements(&self) -> usize {
+        match self {
+            Self::U8(values) => values.len(),
+            Self::U32(values) => values.len(),
+            Self::I16(values) => values.len(),
+            Self::I32(values) => values.len(),
+            Self::I64(values) => values.len(),
+            Self::BF16(values) => values.len(),
+            Self::F16(values) => values.len(),
+            Self::F32(values) => values.len(),
+            Self::F64(values) => values.len(),
+            Self::F8E4M3(values) => values.len(),
+            Self::F4(values) => values.len() * 2,
+        }
+    }
+
     pub fn to_dtype(&self, layout: &Layout, dtype: DType) -> Result<Self> {
         // TODO: find a way around the quadratic number of cases below.
         match (self, dtype) {
@@ -1208,8 +1225,9 @@ impl CpuStorage {
         }
     }
 
-    /// The elements of the storage read as `dtype`, an element type of the same size in bytes:
-    /// a storage that holds the same bytes at the same positions.
+    /// The bytes of the storage read as elements of `dtype`, an element type of whole bytes: a
+    /// storage that holds the same bytes at the same positions, the bytes past its last whole
+    /// element left out.
     ///
     /// The storage is a vector of one element type, so the result is a vector of its own and
     /// does not share memory with `self`.
@@ -1246,11 +1264,9 @@ impl CpuStorage {
         }
 
         let from = self.dtype();
-        let size = from.size_in_bytes();
-        if size.is_none() || size != dtype.size_in_bytes() {
+        if from.size_in_bytes().is_none() || dtype.size_in_bytes().is_none() {
             crate::bail!(
-                "cannot view {from:?} elements as {dtype:?}: the two element types differ in \
-                 size, or one of them is narrower than a byte"
+                "cannot view {from:?} elements as {dtype:?}: one of them is narrower than a byte"
             )
         }
 

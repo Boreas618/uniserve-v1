@@ -1250,18 +1250,24 @@ impl Tensor {
         }
     }
 
-    /// The elements of the tensor read as `dtype`, an element type of the same size in bytes:
-    /// PyTorch's `Tensor.view(dtype)`. No element is converted: the result has the shape and
-    /// the strides of `self` and each element holds the bits of the element at its position,
-    /// so `U8` and `F8E4M3`, `U32`, `I32` and `F32`, `I16`, `F16` and `BF16`, and `I64` and
-    /// `F64` are read as one another.
+    /// The bytes of the tensor read as elements of `dtype`: PyTorch's `Tensor.view(dtype)`. No
+    /// element is converted, and the result addresses exactly the bytes `self` addresses.
+    ///
+    /// For an element type of the same size the result has the shape and the strides of
+    /// `self`, each element holding the bits of the element at its position, so `U8` and
+    /// `F8E4M3`, `U32`, `I32` and `F32`, `I16`, `F16` and `BF16`, and `I64` and `F64` are read as
+    /// one another. For one of another size the last axis, which must be contiguous, is read
+    /// as that many more or fewer elements and every other stride and the start are restated in
+    /// them ([`Layout::reinterpreted`]): a broadcast axis stays one, so a view never reaches a
+    /// byte its source does not.
     ///
     /// On a backend device the result shares the memory of `self`, as it does in PyTorch: what
-    /// is written through one tensor is read through the other. The CPU backend holds a
-    /// storage as a vector of one element type, so on the CPU the result is a storage of its
-    /// own with the same bytes.
+    /// is written through one tensor is read through the other, and the memory stays allocated
+    /// while either lives. The CPU backend holds a storage as a vector of one element type, so
+    /// on the CPU the result is a storage of its own with the same bytes.
     ///
-    /// An element type of another size is an error, as is one narrower than a byte.
+    /// An element type narrower than a byte is an error, as is a layout whose last axis is not
+    /// contiguous or whose extents and strides do not group into whole wider elements.
     ///
     /// ```rust
     /// use tensor::{Tensor, DType, Device};
@@ -1275,13 +1281,39 @@ impl Tensor {
             return Ok(self.clone());
         }
 
+        // The storage refuses an element type narrower than a byte, on either side, before the
+        // layout is restated in its size.
         let storage = self.storage().view(dtype)?;
+        let (from, to) = match (self.dtype.size_in_bytes(), dtype.size_in_bytes()) {
+            (Some(from), Some(to)) => (from, to),
+            _ => bail!("cannot view {:?} elements as {dtype:?}", self.dtype),
+        };
+        let layout = self.layout.reinterpreted(from, to)?;
+
+        // The restated layout addresses the bytes `self` addresses, which lie in the storage;
+        // a view past the storage's last whole element would read bytes no element holds.
+        let reach = layout.start_offset()
+            + layout
+                .dims()
+                .iter()
+                .zip(layout.stride())
+                .map(|(&extent, &stride)| extent.saturating_sub(1) * stride)
+                .sum::<usize>()
+            + usize::from(layout.shape().elem_count() > 0);
+        if layout.shape().elem_count() > 0 && reach > storage.elements() {
+            bail!(
+                "a view of {:?} {:?} as {dtype:?} reaches element {reach} of a storage of {}",
+                self.dims(),
+                self.dtype,
+                storage.elements()
+            )
+        }
+
         let tensor_ = Tensor_ {
             id: TensorId::new(),
             device: storage.device(),
             storage: Arc::new(RwLock::new(storage)),
-            // The reinterpreted storage keeps every element at its position.
-            layout: self.layout.clone(),
+            layout,
             dtype,
         };
         Ok(Tensor(Arc::new(tensor_)))
