@@ -3,8 +3,9 @@
 #
 # One entry per property: its identifier, the module that states it, its kind, its statement, the
 # formulas that state it, what it rests on, the hazards that violate it, and its status: proved
-# (TLAPS, under the assumptions `assumes` names, `proof/SchedProof.tla` for S1 to S5 and
-# `proof/ExecProof.tla` for X1 to X4, `log.md` entry 15) or checked (model checking on stated
+# (TLAPS, under the assumptions `assumes` names, `proof/SchedProof.tla` for S1 to S5,
+# `proof/ExecProof.tla` for X1 to X4, `log.md` entry 15, and `proof/CoreProof.tla` for the core
+# scheduler's C1 to C4, R1 to R3 and S2, `log.md` entry 17) or checked (model checking on stated
 # configurations, and for the step properties the step traces of the implementation).
 
 [[property]]
@@ -173,3 +174,125 @@ status = "proved"
 assumes = ["Design", "Sizes"]
 proof = "proof/ExecProof.tla"
 configurations = ["MC_Executor"]
+
+[[property]]
+id = "C1"
+file = "SchedulerCore.tla"
+name = "A group's queue holds at most its depth"
+kind = "safety"
+statement = """Whatever a schedule answers, a group of the core scheduler has at most `QueueDepth` \
+batches in flight."""
+formulas = ["Depth"]
+assumptions = []
+violated_by = ["NoDepth"]
+status = "proved"
+assumes = ["CoreDesign", "CoreSizes"]
+proof = "proof/CoreProof.tla"
+configurations = ["MC_Core", "MC_Window"]
+
+[[property]]
+id = "C2"
+file = "SchedulerCore.tla"
+name = "A request's window holds at most its steps in flight"
+kind = "safety"
+statement = """Whatever a schedule answers, a request has at most `CallWindow` steps in flight."""
+formulas = ["Window"]
+assumptions = []
+violated_by = ["NoWindow"]
+status = "proved"
+assumes = ["CoreDesign", "CoreSizes"]
+proof = "proof/CoreProof.tla"
+configurations = ["MC_Core", "MC_Window"]
+
+[[property]]
+id = "C3"
+file = "SchedulerCore.tla"
+name = "A request's steps run on one group"
+kind = "safety"
+statement = """A request's steps in flight all run on one group, whose queue names it in exactly that \
+many batches, and it has a group exactly while it has a step in flight; a request the scheduler \
+does not hold has nothing in flight and no statement of the positions of its next step."""
+formulas = ["Isolation"]
+assumptions = []
+violated_by = []
+status = "proved"
+assumes = ["CoreDesign", "CoreSizes"]
+proof = "proof/CoreProof.tla"
+configurations = ["MC_Core", "MC_Window"]
+
+[[property]]
+id = "C4"
+file = "SchedulerCore.tla"
+name = "Steps ascend"
+kind = "safety"
+statement = """A group's batches in flight ascend by the step that launched them and lie below the \
+next question's step; an open question is the one asked last, above every batch in flight."""
+formulas = ["Order"]
+assumptions = []
+violated_by = []
+status = "proved"
+assumes = ["CoreDesign", "CoreSizes"]
+proof = "proof/CoreProof.tla"
+configurations = ["MC_Core", "MC_Window"]
+
+[[property]]
+id = "R1"
+file = "SchedulerCore.tla"
+name = "An answer is accepted only to the open question"
+kind = "safety"
+statement = """No accepted schedule answer answers a step other than the open question's; an answer \
+to any other step, and an answer given again once its question closed, changes nothing but the \
+count of refusals."""
+formulas = ["AnsweredAsked"]
+assumptions = []
+violated_by = ["AnyStep"]
+status = "proved"
+assumes = ["CoreDesign", "CoreSizes"]
+proof = "proof/CoreProof.tla"
+configurations = ["MC_Core", "MC_Window"]
+
+[[property]]
+id = "R2"
+file = "SchedulerCore.tla"
+name = "An end is accepted only of the batch it names"
+kind = "safety"
+statement = """No accepted report of an end ends a batch other than its group's oldest in flight, \
+launched by the step the report names; any other report changes nothing but the count of \
+refusals."""
+formulas = ["InOrder"]
+assumptions = []
+violated_by = ["AnyFinish"]
+status = "proved"
+assumes = ["CoreDesign", "CoreSizes"]
+proof = "proof/CoreProof.tla"
+configurations = ["MC_Core", "MC_Window"]
+
+[[property]]
+id = "R3"
+file = "SchedulerCore.tla"
+name = "A launch consumes a statement"
+kind = "safety"
+statement = """Every launched step used positions the model stated for the request since its last \
+launch; a request waits for the model's next statement before its next step."""
+formulas = ["Stated"]
+assumptions = []
+violated_by = ["KeepPending"]
+status = "proved"
+assumes = ["CoreDesign", "CoreSizes"]
+proof = "proof/CoreProof.tla"
+configurations = ["MC_Core", "MC_Window"]
+
+[[property]]
+id = "S2"
+file = "SchedulerCore.tla"
+name = "The watchdog of the core scheduler"
+kind = "safety"
+statement = """A ready request that schedule answers passed over more than `Stall` steps in a row \
+faulted the schedule (`Stalled`)."""
+formulas = ["Watchdog"]
+assumptions = []
+violated_by = ["NoWatchdog"]
+status = "proved"
+assumes = ["CoreDesign", "CoreSizes"]
+proof = "proof/CoreProof.tla"
+configurations = ["MC_Core", "MC_Window"]

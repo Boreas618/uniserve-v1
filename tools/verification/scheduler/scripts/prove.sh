@@ -4,9 +4,10 @@
 # The default is every module, in the order the proof builds on: ExecProof
 # (`KvExecutor` X1 to X4 and `Rising`), SeqOpsProof, then `KvScheduler`
 # (SchedBase, the five inductive step modules, and SchedProof covering S1 to
-# S5). Each runs in proof/, which keeps the fingerprints of proved obligations
-# (.tlacache), with the modules of model/ and properties/ on its include path,
-# and its log is proof/<module>.log.
+# S5), then CoreProof (the core scheduler of `model/Scheduler.tla`: C1 to C4,
+# R1 to R3 and S2). Each runs in proof/, which keeps the fingerprints of proved
+# obligations (.tlacache), with the modules of model/ and properties/ on its
+# include path, and its log is proof/<module>.log.
 # TLAPS_THREADS sets the threads of each (default 8). Each obligation's z3
 # runs through z3-capped.sh (default 8 GB and 30 s per obligation here; override
 # via Z3_MEMORY_MB / Z3_SECONDS), and any solver left when tlapm ends is
@@ -19,7 +20,7 @@ export PATH=$T/tlaps/bin:$T/jdk-21.0.13+9/bin:$PATH
 export Z3_MEMORY_MB=${Z3_MEMORY_MB:-8000}
 export Z3_SECONDS=${Z3_SECONDS:-30}
 here=$(cd "$(dirname "$0")/.." && pwd)
-modules=${*:-"ExecProof SeqOpsProof SchedBase SchedStepEnv SchedStepPool SchedStepApply SchedStepChoose SchedStepInstall SchedProof"}
+modules=${*:-"ExecProof SeqOpsProof SchedBase SchedStepEnv SchedStepPool SchedStepApply SchedStepChoose SchedStepInstall SchedProof CoreProof"}
 cd "$here/proof"
 status=0
 for module in $modules; do
