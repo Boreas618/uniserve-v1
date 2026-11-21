@@ -1457,4 +1457,53 @@ mod tests {
             call(&mut objects, (words, TENSOR), 0, &());
         assert_eq!(ended.unwrap_err(), registry::Fault::NoHandle(words));
     }
+
+    /// Copying into a declared tensor copies into storage of its own, of its declared shape:
+    /// a read-only source stays the only handle of its storage, and a source of another shape is
+    /// refused.
+    #[test]
+    fn a_copy_into_a_declared_tensor_writes_storage_of_its_own_of_the_declared_shape() {
+        let context = ops::Context::meta(None);
+        context.set_kernels(std::sync::Arc::new(crate::modules::kernels::generation(0)));
+        let _context = context.enter();
+        let _packages = ops::packages::enter(crate::runner::graphs::tests::packages());
+
+        let (mut objects, host) = rank_objects();
+        let source = ops::retained(0x5000, 4usize, DType::U8, &ops::meta()).unwrap();
+        let source = objects.handles_mut().lend(
+            TENSOR,
+            registry::ObjectEntry::Payload(Box::new(super::Slot::Bound(source))),
+            registry::Access::Read,
+        );
+        let u8 = code(DType::U8).unwrap();
+        let declared: u32 = call(&mut objects, (0, "Device"), 0, &(vec![4u64], u8))
+            .unwrap()
+            .unwrap();
+
+        let copied: Result<(), String> =
+            call(&mut objects, (declared, TENSOR), 5, &(source,)).unwrap();
+        copied.unwrap();
+        let address = |handle| {
+            let host = service::lock(&host);
+            let tensor = host.tensor(objects.handles(), handle).unwrap().clone();
+            ops::operand(&tensor).unwrap().ptr.address()
+        };
+        assert_ne!(address(declared), address(source));
+        let shape: Vec<u64> = call(&mut objects, (declared, TENSOR), 0, &())
+            .unwrap()
+            .unwrap();
+        assert_eq!(shape, [4]);
+
+        // The source is still read-only, through its handle and through none other.
+        let refused: Result<Result<(), String>, _> =
+            call(&mut objects, (source, TENSOR), 5, &(declared,));
+        assert_eq!(refused.unwrap_err(), registry::Fault::ReadOnly(source));
+
+        let short: u32 = call(&mut objects, (0, "Device"), 0, &(vec![2u64], u8))
+            .unwrap()
+            .unwrap();
+        let mismatched: Result<(), String> =
+            call(&mut objects, (short, TENSOR), 5, &(source,)).unwrap();
+        assert!(mismatched.unwrap_err().contains("copy_from"));
+    }
 }
