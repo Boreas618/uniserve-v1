@@ -21,7 +21,9 @@ use evoserve::prelude::*;
 /// The most likely tokens of the other side a differing choice must be among to be a near tie.
 const NEAR: usize = 5;
 
-struct Agreement;
+/// The judge, attached to the model's `forward`: the positions both sides computed, those chosen
+/// otherwise, and those past a near tie.
+pub struct Agreement;
 
 impl Probe for Agreement {
     fn enabled(&self, function: &Function) -> bool {
@@ -64,73 +66,4 @@ impl Probe for Agreement {
 /// Attaches the judge.
 pub fn register() {
     register::probe("agreement", Agreement);
-}
-
-#[cfg(test)]
-mod tests {
-    use registry::{Closed, Kind, Sample, close_probe};
-    use evoserve::probe::{Function, Probe};
-
-    use super::Agreement;
-
-    fn forward(tokens: Vec<u32>, candidates: Vec<Vec<u32>>) -> Closed {
-        let mut closed = Closed::new(Function::new("Model::forward", false), 0, 1, 4);
-        closed.tokens = tokens;
-        closed.candidates = candidates;
-        closed
-    }
-
-    fn counter(name: &str, value: f64) -> Sample {
-        Sample {
-            kind: Kind::Counter,
-            name: name.to_owned(),
-            labels: Vec::new(),
-            value,
-        }
-    }
-
-    #[test]
-    fn a_paired_call_counts_its_positions_the_ones_chosen_otherwise_and_those_past_a_near_tie() {
-        assert!(Agreement.enabled(&Function::new("Model::forward", false)));
-
-        // At position 2 the candidate chose 7 where the reference chose 9, each among the
-        // other's most likely tokens: a near tie. At position 3 it chose 8 where the reference
-        // chose 4, which is not among the candidate's: it departs.
-        let mut candidate = forward(
-            vec![5, 6, 7, 8],
-            vec![vec![5], vec![6], vec![7, 9], vec![8, 1, 2, 3, 0, 4]],
-        );
-        candidate.reference = Some(Box::new(forward(
-            vec![5, 6, 9, 4],
-            vec![vec![5], vec![6], vec![9, 7], vec![4, 8]],
-        )));
-        let mut samples = close_probe(&mut Agreement, candidate);
-        // A call no other side computed is not judged.
-        samples.extend(close_probe(&mut Agreement, forward(vec![1, 2], Vec::new())));
-
-        assert_eq!(
-            samples,
-            [
-                counter("compared_tokens_total", 4.0),
-                counter("differing_tokens_total", 2.0),
-                counter("departed_tokens_total", 1.0),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_differing_choice_of_no_stated_candidates_departs() {
-        let mut candidate = forward(vec![3], Vec::new());
-        candidate.reference = Some(Box::new(forward(vec![4], Vec::new())));
-        let samples = close_probe(&mut Agreement, candidate);
-
-        assert_eq!(
-            samples,
-            [
-                counter("compared_tokens_total", 1.0),
-                counter("differing_tokens_total", 1.0),
-                counter("departed_tokens_total", 1.0),
-            ]
-        );
-    }
 }

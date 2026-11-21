@@ -9,9 +9,5 @@ description = "An update's judge: how often the code on trial chooses another to
 [dependencies]
 evoserve.workspace = true
 
-[dev-dependencies]
-# The base's side of the probes, which the unit tests close spans through.
-registry.workspace = true
-
 [lints]
 workspace = true

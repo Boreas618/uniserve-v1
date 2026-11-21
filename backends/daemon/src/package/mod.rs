@@ -19,6 +19,7 @@
 //! (`proto::config::Package`).
 
 pub mod copy;
+mod files;
 pub mod revision;
 pub(crate) mod trace;
 
@@ -160,8 +161,7 @@ impl Package {
             kernels,
         } = source(&directory)
             .with_context(|| format!("resolving the package in {}", directory.display()))?;
-        let mut files = BTreeMap::new();
-        collect(&directory, &directory, &mut files)?;
+        let files = files::package_files(&directory)?;
         let commit = commit.or_else(|| head_commit(&directory));
         let source = Source {
             address,
@@ -1013,12 +1013,18 @@ pub(crate) struct Read {
 /// What the module of the package in `directory` is built from, its digest and the kernel sources
 /// of its path packages: the lowercase hexadecimal SHA-256 over its workspace's lockfile, then, for
 /// every path package the root package depends on transitively (itself included), each file of its
-/// directory by its path, in order, but the files of its `kernels` directory, then the manifest of
+/// source by its path, in order, but the files of its `kernels` directory, then the manifest of
 /// each workspace those packages belong to that is no package of them, and the toolchain and cargo
 /// configuration files cargo and rustup read in the root package's directory and its parents. The
 /// files are returned by their absolute paths, the root package's under `directory`: a node of the
 /// deployment writes them at those paths under its copy of the source (`service::source_copy`) and
 /// builds the module there.
+///
+/// A package's source is what cargo packages of it ([`files::package_files`]): no build product, no
+/// package nested in its directory and nothing its repository ignores (a Python environment beside
+/// its sources) is part of the module's source or digest. The packages are those cargo loads to
+/// build the module, each development dependency of a package among them: cargo resolves those of
+/// every member of the module's workspace.
 ///
 /// A file of a package's `kernels` directory is a kernel source: it is digested apart, recorded
 /// under the package's name and its path there, and kept by its digest on this host
@@ -1047,8 +1053,7 @@ fn source(directory: &Path) -> anyhow::Result<Read> {
         source.insert(placed(&lockfile), lock);
     }
     for root in &directories {
-        let mut files = BTreeMap::new();
-        collect(root, root, &mut files)?;
+        let files = files::package_files(root)?;
         let named = root.strip_prefix(&base).unwrap_or(root);
         let mut held = BTreeMap::new();
         for (path, contents) in files {
@@ -1216,41 +1221,6 @@ fn without_options(manifest: &[u8]) -> anyhow::Result<Vec<u8>> {
         .into_bytes())
 }
 
-/// Collects every file under `directory` into `files`, by its path relative to `root`, build
-/// products and repositories' databases left out.
-fn collect(
-    root: &Path,
-    directory: &Path,
-    files: &mut BTreeMap<PathBuf, Vec<u8>>,
-) -> anyhow::Result<()> {
-    let entries = std::fs::read_dir(directory)
-        .with_context(|| format!("reading the package's {}", directory.display()))?;
-    for entry in entries {
-        let entry = entry.with_context(|| format!("reading {}", directory.display()))?;
-        let path = entry.path();
-        let kind = entry
-            .file_type()
-            .with_context(|| format!("reading {}", path.display()))?;
-        if kind.is_dir() {
-            let skipped = entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| evoserve::compute::UNSOURCED.contains(&name));
-            if !skipped {
-                collect(root, &path, files)?;
-            }
-        } else if kind.is_file() {
-            let contents =
-                std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-            let relative = path
-                .strip_prefix(root)
-                .with_context(|| format!("{} lies outside the package", path.display()))?;
-            files.insert(relative.to_owned(), contents);
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1317,6 +1287,92 @@ mod tests {
             Package::read(&address).unwrap().source.digest,
             first.source.digest
         );
+    }
+
+    /// A package's source is what cargo packages of it: an environment its repository's ignore
+    /// files leave out, a package nested in its directory and build products are no part of the
+    /// module's source, and its digest does not change with them; a file beside them is source.
+    #[test]
+    fn ignored_environments_nested_packages_and_build_products_are_no_source() {
+        let repository = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repository.path().join(".git")).unwrap();
+        std::fs::write(repository.path().join(".gitignore"), ".venv*\n").unwrap();
+        let directory = repository.path().join("deployment");
+        write_package(
+            &directory,
+            "d",
+            "model = \"m\"",
+            &[("python/build.py", "import torch\n")],
+        );
+        let address = directory.to_string_lossy().into_owned();
+        let first = Package::read(&address).unwrap();
+        let first_source = source(&directory).unwrap();
+        assert!(
+            first_source
+                .files
+                .contains_key(&directory.join("python/build.py"))
+        );
+
+        for (path, contents) in [
+            ("python/.venv/bin/python", "#!/bin/sh\n"),
+            (
+                "python/.venv/lib/python3.12/site-packages/torch/__init__.py",
+                "import torch\n",
+            ),
+            ("python/__pycache__/build.cpython-312.pyc", "\0"),
+            (
+                "tool/Cargo.toml",
+                "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("tool/src/main.rs", "fn main() {}\n"),
+            ("target/debug/d", "\0"),
+        ] {
+            let path = directory.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        let read = Package::read(&address).unwrap();
+        let read_source = source(&directory).unwrap();
+        assert_eq!(read.source.digest, first.source.digest);
+        assert_eq!(read_source.digest, first_source.digest);
+        assert_eq!(
+            read_source.files.keys().collect::<Vec<_>>(),
+            first_source.files.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            read.files.keys().collect::<Vec<_>>(),
+            first.files.keys().collect::<Vec<_>>()
+        );
+
+        std::fs::write(directory.join("python/build.py"), "import triton\n").unwrap();
+        assert_ne!(source(&directory).unwrap().digest, first_source.digest);
+    }
+
+    /// A manifest's `package.include` names its package's source, its manifest always among it,
+    /// and `package.exclude` leaves files out of it, as cargo packages them.
+    #[test]
+    fn a_manifests_include_and_exclude_name_its_source() {
+        let manifest = |field: &str| {
+            format!(
+                "[package]\nname = \"d\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{field}\n\n\
+                 [package.metadata.evoserve]\nmodel = \"m\"\n\n[workspace]\n"
+            )
+        };
+        for (field, source) in [
+            ("include = [\"src/**\"]", ["Cargo.toml", "src/main.rs"]),
+            ("exclude = [\"notes/\"]", ["Cargo.toml", "src/main.rs"]),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            write_package(directory.path(), "d", "", &[("notes/plan.md", "plan\n")]);
+            std::fs::write(directory.path().join(MANIFEST), manifest(field)).unwrap();
+
+            let package = Package::read(&directory.path().to_string_lossy()).unwrap();
+            assert_eq!(
+                package.files.keys().collect::<Vec<_>>(),
+                source.map(Path::new).iter().collect::<Vec<_>>(),
+                "{field}"
+            );
+        }
     }
 
     /// The copy of the built-in packages' source, which every engine builds their module from,

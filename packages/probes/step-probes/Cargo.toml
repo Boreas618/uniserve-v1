@@ -9,9 +9,5 @@ description = "The base's step probes, always attached: the running and waiting 
 [dependencies]
 evoserve.workspace = true
 
-[dev-dependencies]
-# The base's side of the probes, which the unit tests close spans through.
-registry.workspace = true
-
 [lints]
 workspace = true
