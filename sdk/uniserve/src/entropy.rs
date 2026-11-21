@@ -1,12 +1,14 @@
-//! The randomness of a module that links this library: none it can draw on.
+//! The randomness of a module: none it can draw on.
 //!
-//! A module reaches nothing but its host functions, and the interface gives it no entropy. The
-//! JSON Schema validator a tag tool call's values are typed with seeds its hash maps through
-//! `getrandom`, which a `wasm32-unknown-unknown` build reaches through its `custom` backend (the
-//! workspace's `.cargo/config.toml` selects it for this target). The maps hold one request's own
-//! schemas, so their seed guards against nothing a request does not already control: the
-//! backend fills every draw from one deterministic SplitMix64 sequence, and no import of the
-//! JavaScript runtime the default wasm backend would need is linked.
+//! A module reaches nothing but its host functions, and the interface gives it no entropy. A
+//! library a package links may still seed its hash maps through `getrandom` (the JSON Schema
+//! validator a tag tool call's values are typed with does), which a `wasm32-unknown-unknown`
+//! build reaches through its `custom` backend (the workspace's `.cargo/config.toml` selects it for
+//! this target). Such maps hold one request's own values, so their seed guards against nothing a
+//! request does not already control: the backend fills every draw from one deterministic
+//! SplitMix64 sequence, and no import of the JavaScript runtime the default wasm backend would
+//! need is linked. It lives in this crate, the module's boundary with the base, so that no
+//! package carries `unsafe` code.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

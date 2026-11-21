@@ -27,9 +27,6 @@ thiserror.workspace = true
 thiserror-ext.workspace = true
 uniserve.workspace = true
 
-# The hash seeds of the schema validator's maps (`src/entropy.rs`).
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

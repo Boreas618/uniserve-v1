@@ -17,8 +17,6 @@
 //! `Processor` over a `Chat`.
 
 pub mod conversation;
-#[cfg(target_arch = "wasm32")]
-mod entropy;
 pub mod output;
 pub mod template;
 #[cfg(test)]
