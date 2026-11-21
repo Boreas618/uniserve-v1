@@ -386,8 +386,8 @@ baseline_evidence = "The buffer pool allocates at any position of an owner (core
 now = "pending"
 waits_for = "The context machine's length bound on the serving path (II.6 item 2)."
 expected = "ledger-refusal (Contexts bounds a request's positions by `max_len`)"
-now_evidence = "The engine refuses a token bound the context cannot hold (9a8d5b090), natively; the buffer pool still allocates at any position."
-tests = []
+now_evidence = "The engine refuses a token bound the context cannot hold (9a8d5b090), natively; the buffer pool still allocates at any position. The context machine refuses a step past the length: test b05."
+tests = ["test:kvguard::b05_positions_past_a_request_s_length_are_refused"]
 
 [[defect]]
 id = "B6"
