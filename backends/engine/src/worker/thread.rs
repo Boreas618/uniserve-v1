@@ -973,12 +973,18 @@ impl Thread {
             return Ok(());
         }
 
-        // A generation of another model compares the functions it changes, every one in one
-        // paired forward of the prepared model over the serving shape's inputs.
+        // A generation of another model compares the functions it changes through its prepared
+        // model; one that keeps the serving model (such as a kernel-source-only update) compares
+        // them through the serving model itself, launching each changed call under the prepared
+        // generation and then again under the kept generation (`ops::comparison::keep`).
         let runner = &self.runners[index];
         let graphs = runner.graphs();
-        let Some(forward) = runner.compared(graphs.beside()?)? else {
-            return Ok(());
+        let forward = match runner.compared(graphs.beside()?)? {
+            Some(forward) => forward,
+            None => match runner.reference(graphs.beside()?)? {
+                Some(forward) => forward,
+                None => return Ok(()),
+            },
         };
         // Each call was logged as it was compared; the forward's summary is its count and its
         // largest difference.
