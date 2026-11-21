@@ -48,6 +48,11 @@ pub struct Bucket {
     /// rows hold them: the expert work of a decode step is then shaped for the rows a decode step
     /// exchanges, not for the largest prefill any rank could send.
     pub capacity: u32,
+    /// The parts a step of this bucket is cut into and run interleaved
+    /// (`uniserve::schedule::Bucket::microbatches`), `1` for a step run whole. A bucket of more
+    /// is a progress bucket whose rows each part takes a consecutive run of
+    /// (`crate::runner::step::parts`), or an expert join, whose forward runs once a part.
+    pub microbatches: u32,
 }
 
 impl Bucket {
@@ -66,6 +71,7 @@ impl Bucket {
             extent: Extent::None,
             serves: None,
             capacity: 0,
+            microbatches: 1,
         }
     }
 
@@ -148,11 +154,40 @@ impl fmt::Display for Bucket {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.extent {
             Extent::None if self.capacity > 0 => {
-                write!(formatter, "{}/{} expert rows", self.shape(), self.capacity)
+                write!(formatter, "{}/{} expert rows", self.shape(), self.capacity)?;
             }
-            Extent::None => self.shape().fmt(formatter),
+            Extent::None => self.shape().fmt(formatter)?,
         }
+        if self.microbatches > 1 {
+            write!(formatter, " in {} microbatches", self.microbatches)?;
+        }
+        Ok(())
     }
+}
+
+/// Refuses a planned shape cut into parts the base cannot cut it into: none, or more than one
+/// part of a shape whose rows do not continue from device progress (a prefill packs its rows'
+/// tokens at offsets only the device knows, so no part boundary falls on a fixed token), or more
+/// parts than rows.
+fn check_microbatches(shape: &uniserve::schedule::Bucket) -> Result<()> {
+    use uniserve::schedule::Bucket as Planned;
+
+    let progress = shape.flags & Planned::PROGRESS != 0;
+    let fits = match shape.microbatches {
+        0 => false,
+        1 => true,
+        parts => progress && parts <= shape.requests,
+    };
+    if fits {
+        return Ok(());
+    }
+
+    Err(Error::Invalid(format!(
+        "runner planned `{}` at {} tokens and {} requests in {} microbatches: the base cuts a \
+         decode or verification step into parts of at least one row each, and runs every other \
+         step whole",
+        shape.function, shape.tokens, shape.requests, shape.microbatches
+    )))
 }
 
 /// The buckets one runner captures, in the order it captures them.
@@ -187,6 +222,8 @@ impl Buckets {
                     shape.function
                 )));
             }
+            check_microbatches(shape)?;
+            let first = buckets.len();
             let function = shape.function.clone();
             if shape.flags & Planned::JOIN != 0 {
                 buckets.push(
@@ -241,6 +278,11 @@ impl Buckets {
                             .at_capacity(shape.capacity),
                     );
                 }
+            }
+
+            // Every mode of the shape is cut into the parts the runner gave it.
+            for bucket in &mut buckets[first..] {
+                bucket.microbatches = shape.microbatches;
             }
         }
         if buckets.is_empty() {
@@ -321,6 +363,7 @@ impl Bucket {
             extent: Extent::None,
             serves: None,
             capacity: 0,
+            microbatches: 1,
         }
     }
 
@@ -338,6 +381,7 @@ impl Bucket {
             extent: Extent::None,
             serves: None,
             capacity: 0,
+            microbatches: 1,
         }
     }
 
@@ -355,6 +399,7 @@ impl Bucket {
             extent: Extent::None,
             serves: None,
             capacity: 0,
+            microbatches: 1,
         }
     }
 
@@ -368,6 +413,7 @@ impl Bucket {
             extent: Extent::None,
             serves: None,
             capacity: 0,
+            microbatches: 1,
         }
     }
 }
@@ -395,6 +441,7 @@ mod tests {
             micros: 0,
             capacity: 0,
             flags,
+            microbatches: 1,
         }
     }
 
@@ -437,6 +484,7 @@ mod tests {
             extent: Extent::None,
             serves: None,
             capacity: 0,
+            microbatches: 1,
         };
         let buckets = Buckets::new([
             host("encode_image", false),
@@ -467,6 +515,7 @@ mod tests {
             extent: Extent::None,
             serves: None,
             capacity: 0,
+            microbatches: 1,
         };
         let refusal = custom
             .causal_lm()

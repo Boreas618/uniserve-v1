@@ -216,11 +216,6 @@ pub struct MoeConfig {
     /// experts ([`EngineConfig::expert_union`]).
     #[reload(epoch)]
     pub expert_parallel: bool,
-    /// Microbatches overlapping attention with dedicated expert workers. The microbatches shape
-    /// the graphs an expert union captures, so a change is a kernel generation: the serving
-    /// engines capture the buckets it changes in the background and switch bucket by bucket.
-    #[reload(generation)]
-    pub microbatches: NonZeroU32,
     /// The rows per rank of the middle capture class of an expert union's steps: a step in which
     /// another member prefills a few prompts while this one decodes, which neither the decode
     /// class nor the class of the union's whole capacity fits well. Not captured when the decode
@@ -242,7 +237,6 @@ impl Default for MoeConfig {
     fn default() -> Self {
         Self {
             expert_parallel: false,
-            microbatches: NonZeroU32::MIN,
             beside_rows: DEFAULT_BESIDE_ROWS,
             expert_order: BTreeMap::new(),
         }

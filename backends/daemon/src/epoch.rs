@@ -513,9 +513,6 @@ mod tests {
                     NonZeroU32::new(4).unwrap(),
                 ])
             }),
-            ("moe_config.microbatches", |config: &mut Config| {
-                config.moe_config.microbatches = NonZeroU32::new(2).unwrap()
-            }),
         ];
 
         // The step values: in place, at the schedulers' next step or daemon's next request.

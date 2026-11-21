@@ -73,7 +73,6 @@ model = "Qwen/Qwen3-30B-A3B"
 
 [moe_config]
 expert_parallel = true
-microbatches = 2
 
 [[worker_groups]]
 id = "attention"
@@ -90,5 +89,3 @@ queue_depth = 2
 ```
 
 Attention ranks hold no routed-expert weights; expert ranks hold every routed expert, partitioned among themselves, and own no request state. Dedicated expert workers run over `deepep`. The package `configs/afd/qwen3_moe` places a tensor-parallel attention group on its first host and two expert workers on its second; its `hosts` name the hosts it serves on.
-
-`moe_config.microbatches` splits each attention batch into microbatches that run on separate streams and host threads and take turns at every expert dispatch, so one microbatch's attention overlaps another's expert computation on the expert ranks. Expert ranks follow the same turns.

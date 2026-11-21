@@ -86,6 +86,7 @@ pub fn plan_buckets(functions: &[&str], limits: &Budget, opts: &RunnerOptions) -
                         micros: 0,
                         capacity: 0,
                         flags: Bucket::PROGRESS,
+                        microbatches: 1,
                     });
                 }
             }
@@ -99,6 +100,7 @@ pub fn plan_buckets(functions: &[&str], limits: &Budget, opts: &RunnerOptions) -
                         micros: 0,
                         capacity: 0,
                         flags: Bucket::PROGRESS | Bucket::VERIFY,
+                        microbatches: 1,
                     });
                 }
             }
@@ -112,6 +114,7 @@ pub fn plan_buckets(functions: &[&str], limits: &Budget, opts: &RunnerOptions) -
                             micros: 0,
                             capacity: 0,
                             flags: 0,
+                            microbatches: 1,
                         });
                     }
                 }
@@ -125,6 +128,7 @@ pub fn plan_buckets(functions: &[&str], limits: &Budget, opts: &RunnerOptions) -
                         micros: 0,
                         capacity: 0,
                         flags: 0,
+                        microbatches: 1,
                     });
                 }
             }
@@ -156,6 +160,7 @@ pub fn expand_expert_classes(buckets: &[Bucket], capacity: u32, beside: u32) -> 
         micros: 0,
         capacity: 0,
         flags: Bucket::JOIN,
+        microbatches: 1,
     };
 
     let mut expanded = Vec::new();
