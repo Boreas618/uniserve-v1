@@ -60,6 +60,9 @@ pub fn batch(
         checkpoints: None,
         checkpoint_blocks: None,
         token_blocks: None,
+        parents: None,
+        draws: None,
+        accept_rates: None,
     }
 }
 

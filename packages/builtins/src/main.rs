@@ -10,7 +10,7 @@ fn main() {
     arrival::register();
     graph_runner::register();
     qwen3::register();
-    qwen36_mtp::register();
+    qwen36::register();
     qwen4_exp::register();
     http_api::register();
     openai::register();

@@ -40,7 +40,6 @@ uniserve = { path = "../../sdk/uniserve" }
 layers = { path = "../../packages/layers" }
 qwen3 = { path = "../../packages/models/qwen3" }
 qwen36 = { path = "../../packages/models/qwen36" }
-qwen36-mtp = { path = "../../packages/models/qwen36-mtp" }
 mock = { path = "../packages/mock" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.145", features = ["preserve_order"] }

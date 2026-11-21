@@ -25,6 +25,36 @@ use super::planes::{Planes, UNIT_SCALE};
 use crate::error::{Error, Result};
 use crate::memory::lend;
 
+/// Total columns a scratch page set allocates across all attention groups so distinct appended
+/// contexts (such as main attention and MTP) occupy disjoint scratch columns, at least the
+/// cache layout's own `columns` (for recurrent state views).
+fn scratch_columns(layout: &CacheLayout) -> u32 {
+    let attention: u32 = (0..layout.group_count())
+        .filter_map(|index| layout.group(index))
+        .filter(|group| group.attention())
+        .map(|group| group.layers.len() as u32)
+        .sum();
+    attention.max(layout.columns).max(1)
+}
+
+/// Leading column offset of attention group `group` within the scratch page set.
+fn group_column_offset(layout: &CacheLayout, group: &GroupLayout) -> u32 {
+    let mut offset = 0u32;
+    for index in 0..layout.group_count() {
+        let Some(candidate) = layout.group(index) else {
+            continue;
+        };
+        if !candidate.attention() {
+            continue;
+        }
+        if candidate == group {
+            return offset;
+        }
+        offset += candidate.layers.len() as u32;
+    }
+    0
+}
+
 /// The bytes of the scratch pool a set of `pages` pages takes for a cache of `layout` whose
 /// pooled tables are `width` pages wide: both value planes, the flags of each field, the scales
 /// of each for an FP8 cache and the index keys of a cache that keeps them, over every column,
@@ -34,7 +64,7 @@ pub(crate) fn bytes(layout: &CacheLayout, pages: u32, width: u32, granularity: u
     if pages == 0 {
         return 0;
     }
-    let cells = u64::from(pages) * u64::from(layout.columns.max(1));
+    let cells = u64::from(pages) * u64::from(scratch_columns(layout));
     let taken = |bytes: u64| bytes.next_multiple_of(granularity.max(1));
 
     let mut total = 2 * taken(cells * layout.plane_bytes) + 2 * taken(cells);
@@ -141,7 +171,7 @@ impl ScratchPages {
         stream: &Stream,
     ) -> Result<Self> {
         let mut set = Self::meta(layout, pages, width)?;
-        let cells = pages as usize * set.layout.columns as usize;
+        let cells = pages as usize * scratch_columns(&set.layout) as usize;
         let plane_bytes = cells * set.layout.plane_bytes as usize;
         let index_bytes = cells * set.layout.index_bytes() as usize;
 
@@ -239,36 +269,51 @@ impl ScratchPages {
         workspace: Tensor,
     ) -> Result<Blocks> {
         let layers = group.layers.len();
-        if layers > self.layout.columns as usize {
+        let span = self.layout.group_span(group);
+        let tokens = group.block_size / span;
+        let col_offset = group_column_offset(&self.layout, group) as u64;
+        if col_offset + layers as u64 > u64::from(scratch_columns(&self.layout)) {
             return Err(Error::Invalid(format!(
-                "a cache group of {layers} layers over a set of {} columns",
-                self.layout.columns
+                "a cache group of {layers} layers at column {col_offset} over a set of {} columns",
+                scratch_columns(&self.layout)
             )));
         }
-        if u64::from(group.block_size) * group.row_bytes() != self.layout.plane_bytes {
+        if u64::from(tokens) * group.row_bytes() != self.layout.plane_bytes {
             return Err(Error::Invariant(format!(
-                "a page of {} tokens of {} bytes does not fill a plane of {} bytes",
-                group.block_size,
+                "a page of {tokens} tokens of {} bytes does not fill a plane of {} bytes",
                 group.row_bytes(),
                 self.layout.plane_bytes
             )));
         }
 
-        // Layer `l`'s column holds the set's pages in order, from cell `l · pages`.
+        // Layer `l`'s column holds the set's pages in order, from cell `(col_offset + l) · pages`.
         let pages = self.pages as usize;
+        let cell_offset = col_offset * u64::from(self.pages);
         let values = [
             layers,
             pages,
-            group.block_size as usize,
+            tokens as usize,
             group.num_kv_heads as usize,
             group.head_dim as usize,
         ];
         let cells = [layers, pages, 1, 1, 1];
 
-        let value =
-            |field: usize| self.tensor(|buffers| &buffers.values[field], 0, &values, group.dtype);
-        let flags =
-            |field: usize| self.tensor(|buffers| &buffers.initialized[field], 0, &cells, DType::U8);
+        let value = |field: usize| {
+            self.tensor(
+                |buffers| &buffers.values[field],
+                cell_offset * self.layout.plane_bytes,
+                &values,
+                group.dtype,
+            )
+        };
+        let flags = |field: usize| {
+            self.tensor(
+                |buffers| &buffers.initialized[field],
+                cell_offset,
+                &cells,
+                DType::U8,
+            )
+        };
         let scales = match self.layout.quantized {
             false => None,
             true => {
@@ -281,7 +326,7 @@ impl ScratchPages {
                             // SAFETY: as in `Self::tensor`.
                             unsafe {
                                 lend(
-                                    scales[field].address(),
+                                    scales[field].address() + cell_offset * 4,
                                     &cells,
                                     DType::F32,
                                     Some(buffers.device),
@@ -297,7 +342,7 @@ impl ScratchPages {
         };
 
         // The layers' index keys are the same cells of the index-key buffer.
-        let index_keys = match self.layout.index_shape(group, pages, group.block_size)? {
+        let index_keys = match self.layout.index_shape(group, pages, tokens)? {
             None => None,
             Some([pages, groups, width]) => {
                 let shape = [layers, pages, groups, width];
@@ -311,10 +356,10 @@ impl ScratchPages {
                             )
                         })?;
                         // SAFETY: as in `Self::tensor`; the layers' keys are the buffer's cells
-                        // from the first.
+                        // from `cell_offset`.
                         unsafe {
                             lend(
-                                index_keys.address(),
+                                index_keys.address() + cell_offset * self.layout.index_bytes(),
                                 &shape,
                                 group.compute_dtype,
                                 Some(buffers.device),
@@ -330,7 +375,7 @@ impl ScratchPages {
 
         Ok(Blocks {
             tables,
-            block_size: group.block_size,
+            block_size: tokens,
             planes: [value(0)?, value(1)?],
             flags: [flags(0)?, flags(1)?],
             scales,
@@ -411,33 +456,39 @@ impl ScratchPages {
 
         let plane_bytes = self.layout.plane_bytes;
         let index_bytes = self.layout.index_bytes();
+        let span = self.layout.group_span(group);
+        let col_offset = u64::from(group_column_offset(&self.layout, group));
+        let pool_units = planes.units();
         let mut batch = CopyBatch::new(SourceOrder::Stream);
 
         for (first, units) in rows {
-            for (page, unit) in units.iter().enumerate() {
-                if *unit == 0 {
+            for (page, &entry) in units.iter().enumerate() {
+                if entry == 0 {
                     continue;
                 }
+                let run = entry / pool_units;
+                let unit = entry % pool_units;
                 let target = u64::from(*first) + page as u64;
 
                 for layer in 0..group.layers.len() as u32 {
-                    let cell = u64::from(layer) * u64::from(self.pages) + target;
+                    let src_col = layer * span + run;
+                    let cell = (col_offset + u64::from(layer)) * u64::from(self.pages) + target;
 
                     for field in 0..2 {
                         batch.push(
                             buffers.values[field].address() + cell * plane_bytes,
-                            planes.plane_address(field, layer, *unit)?,
+                            planes.plane_address(field, src_col, unit)?,
                             plane_bytes as usize,
                         );
                         batch.push(
                             buffers.initialized[field].address() + cell,
-                            planes.flag_address(field, layer, *unit)?,
+                            planes.flag_address(field, src_col, unit)?,
                             1,
                         );
                         if let Some(scales) = &buffers.scales {
                             batch.push(
                                 scales[field].address() + cell * 4,
-                                planes.scale_address(field, layer, *unit)?,
+                                planes.scale_address(field, src_col, unit)?,
                                 4,
                             );
                         }
@@ -446,7 +497,7 @@ impl ScratchPages {
                     if let Some(index_keys) = &buffers.index_keys {
                         batch.push(
                             index_keys.address() + cell * index_bytes,
-                            planes.index_address(layer, *unit)?,
+                            planes.index_address(src_col, unit)?,
                             index_bytes as usize,
                         );
                     }

@@ -527,6 +527,9 @@ impl Op for QkNormRope {
     }
 }
 
+/// Sentinel [`PagedAttentionArgs::span`] requesting the lent context's own step span.
+pub const DEFAULT_SPAN: usize = i32::MAX as usize;
+
 /// Writes a step's `key` and `value` into the [`KEYS`](crate::ops::KEYS) and
 /// [`VALUES`](crate::ops::VALUES) of layer `layer` of the appended context whose present half is
 /// `present`, then attends each of the step's `query` tokens causally over the positions its row
@@ -544,6 +547,21 @@ pub struct PagedAttentionArgs<'a> {
     pub scale: f32,
     pub max_kv_len: usize,
     pub out: &'a mut Tensor,
+    /// Optional override for each row's visible KV length (`[rows]` U32); unbound uses the lent
+    /// context's default.
+    pub lengths: &'a Tensor,
+    /// Optional override for packed row query offsets (`[rows + 1]` U32); unbound uses the lent
+    /// context's default.
+    pub offsets: &'a Tensor,
+    /// Optional override for each row's query count (`[rows]` U32); unbound uses the lent
+    /// context's default.
+    pub queries: &'a Tensor,
+    /// Optional override for each token's cache write slot (`[tokens]` U32); unbound uses the
+    /// lent context's default.
+    pub slots: &'a Tensor,
+    /// Step span override (`0` packed/prefill, `>= 1` strided decode/verify, [`DEFAULT_SPAN`]
+    /// for the lent context's default).
+    pub span: usize,
 }
 
 impl Op for PagedAttention {
@@ -561,6 +579,11 @@ impl Op for PagedAttention {
             Arg::from(arguments.scale),
             Arg::from(arguments.max_kv_len),
             Arg::Write(arguments.out),
+            Arg::read_bound(arguments.lengths),
+            Arg::read_bound(arguments.offsets),
+            Arg::read_bound(arguments.queries),
+            Arg::read_bound(arguments.slots),
+            Arg::from(arguments.span),
         ]
     }
 
@@ -575,6 +598,11 @@ impl Op for PagedAttention {
             scale,
             max_kv_len,
             out,
+            lengths,
+            offsets,
+            queries,
+            slots,
+            span,
         ] = listed(Self::NAME, arguments)?;
         Ok(PagedAttentionArgs {
             query: query.read()?,
@@ -586,6 +614,11 @@ impl Op for PagedAttention {
             scale: scale.float()?,
             max_kv_len: max_kv_len.integer()?,
             out: out.write()?,
+            lengths: lengths.bound()?,
+            offsets: offsets.bound()?,
+            queries: queries.bound()?,
+            slots: slots.bound()?,
+            span: span.integer()?,
         })
     }
 }

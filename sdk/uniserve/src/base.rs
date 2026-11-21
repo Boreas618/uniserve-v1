@@ -340,6 +340,11 @@ pub fn checkpoint_quantization(checkpoint: u32) -> crate::options::Quantization 
     Proxy::<dyn CheckpointObject>::new(checkpoint).quantization()
 }
 
+/// The deployment's configured speculative draft token count (`0` when disabled).
+pub fn checkpoint_drafts(checkpoint: u32) -> u32 {
+    Proxy::<dyn CheckpointObject>::new(checkpoint).drafts()
+}
+
 /// The properties of the rank's GPU (`compute::properties`).
 pub fn properties() -> Result<crate::compute::Properties> {
     Proxy::<dyn DeviceObject>::new(0).properties()
@@ -401,6 +406,11 @@ pub fn token_history(width: usize, fill: usize) -> Result<u32> {
             .map_err(|_| Error::new(format!("token history: {value} is no 32-bit count")))
     };
     Proxy::<dyn DeviceObject>::new(0).token_history(count(width)?, count(fill)?)
+}
+
+/// The handle of the step's `[drafts]` F32 acceptance rates tensor, 0 when none is lent.
+pub fn accept_rates() -> Result<u32> {
+    Proxy::<dyn DeviceObject>::new(0).accept_rates()
 }
 
 /// Starts [`all_to_all`] beside the forward, returning a work handle for [`wait`].

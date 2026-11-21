@@ -75,10 +75,9 @@ PROMPTS = (
     chat.long_prompt(40),
 )
 
-# The `main` of a deployment that serves the package, and of one that serves
-# it with its drafter.
+# The `main` of a deployment that serves the package.
 MAIN = "fn main() {\n    qwen36::register();\n}\n"
-MTP_MAIN = "fn main() {\n    qwen36_mtp::register();\n}\n"
+MTP_MAIN = MAIN
 #: The ``main`` of the divided deployment: the package and the schedule
 #: ``disaggregation``, which computes prompts on replica 0 and tokens on
 #: replica 1.
@@ -257,7 +256,7 @@ def test_the_hybrid_package_drafts_as_the_built_in_package(
     with deployments.serve(
         options,
         name="package-mtp",
-        dependencies=_dependencies(repository, "qwen36-mtp"),
+        dependencies=_dependencies(repository, "qwen36"),
         main=MTP_MAIN,
     ) as server:
         responses = _ranked(server.base_url, prompts)

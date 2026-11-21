@@ -151,17 +151,22 @@ def prepare_inputs(
         is_staged = held != NONE
 
         # A row on the device: its slot's future tokens in order, the first
-        # with no parent; a column that holds no proposal embeds id 0.
-        device_id = tl.load(
-            future + future_row + t, mask=held_on_device, other=0
+        # with no parent; a column that holds no proposal embeds id 0 and clears
+        # its parent to -1 so acceptance never treats an absent slot as a draft.
+        raw_device_id = tl.load(
+            future + future_row + t, mask=held_on_device, other=NONE
         )
-        device_id = tl.where(device_id == NONE, 0, device_id)
+        device_id = tl.where(raw_device_id == NONE, 0, raw_device_id)
         device_parent = tl.load(
             future_parents + future_row + t,
             mask=held_on_device & (t > 0),
             other=-1,
         )
-        device_parent = tl.where(t < width, device_parent, t - 1)
+        device_parent = tl.where(
+            t < width,
+            tl.where((t > 0) & (raw_device_id == NONE), -1, device_parent),
+            t - 1,
+        )
         # The depth of a token along its parents: a chain's token `t` lies `t`
         # below the first, a tree's as deep as its path, and a token past the
         # future columns continues the chain.

@@ -103,7 +103,7 @@ impl Scheduler {
 
         // The batch's query tokens are those of its token calls; a media call computes none.
         let tokens = match batch.function.as_ref() {
-            "prefill" | "refill" | "decode" | "verify" => batch.columns.tokens() as u64,
+            "prefill" | "decode" | "verify" => batch.columns.tokens() as u64,
             _ => 0,
         };
         let roundtrip = [timing.device_us, timing.copy_us, timing.host_us]
@@ -213,12 +213,6 @@ impl Scheduler {
     /// Counts `blocks` cached blocks evicted from a region of this scheduler's.
     pub(super) fn count_evicted(&mut self, blocks: usize) {
         add(&mut self.stats.evicted_blocks, blocks as u64);
-    }
-
-    /// Counts `blocks` draft-cache blocks a running request gave up for room (SD §3.6 "Draft
-    /// release").
-    pub(super) fn count_given_up_drafts(&mut self, blocks: u32) {
-        add(&mut self.stats.given_up_draft_blocks, u64::from(blocks));
     }
 
     /// Counts the response to a handoff's `Import` of pages (`super::handoff`): `Imported` is one
@@ -378,7 +372,7 @@ impl Scheduler {
 /// are counted in.
 fn domain_of(function: &str) -> usize {
     match function {
-        "prefill" | "refill" | "encode" | "encode_image" | "encode_latent" => 0,
+        "prefill" | "encode" | "encode_image" | "encode_latent" => 0,
         "decode" | "verify" => 1,
         _ => 2,
     }

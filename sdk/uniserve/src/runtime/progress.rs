@@ -199,3 +199,66 @@ impl Op for PrepareInputs {
         })
     }
 }
+
+/// Judges which proposed tokens of a verification step stand, for chains and trees under either
+/// exact-equality (`rates[0] < 0`) or synthetic (`rates[0] >= 0`) acceptance.
+pub struct Accept;
+
+/// The arguments of [`Accept`].
+pub struct AcceptArgs<'a> {
+    /// `[tokens]` U32: the target's chosen token at each position of the step.
+    pub chosen: &'a Tensor,
+    /// `[tokens]` U32: the step's input token ids (`Batch::ids`).
+    pub ids: &'a Tensor,
+    /// `[tokens]` I32: each token's parent among its row's tokens (`Batch::parents`), `-1` for
+    /// the root and for columns carrying no proposal.
+    pub parents: &'a Tensor,
+    /// `[rows + 1]` U32: where each row's tokens begin in `ids`/`chosen`/`parents`, with the
+    /// total after the last (`Batch::offsets`).
+    pub offsets: &'a Tensor,
+    /// `[drafts]` F32: conditional acceptance rates per draft depth (`0..drafts`); `rates[0] < 0`
+    /// selects standard exact-equality acceptance, `rates[0] >= 0` selects synthetic acceptance.
+    pub rates: &'a Tensor,
+    /// `[2, tokens]` F32: the step's Philox uniform draws (`Batch::draws`), row 1 used for
+    /// synthetic acceptance.
+    pub draws: &'a Tensor,
+    /// `[tokens]` U32: receives `1` for every standing (committed) position and `0` for every
+    /// rejected or padding position.
+    pub commit: &'a mut Tensor,
+    /// `[tokens]` U32: receives each position's committed token (`ids[start + c]` when position
+    /// `k` has standing child `c`, else `chosen[start + k]`).
+    pub committed: &'a mut Tensor,
+}
+
+impl Op for Accept {
+    const NAME: &'static str = "accept";
+    type Args<'a> = AcceptArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut AcceptArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.chosen),
+            Arg::Read(arguments.ids),
+            Arg::Read(arguments.parents),
+            Arg::Read(arguments.offsets),
+            Arg::Read(arguments.rates),
+            Arg::Read(arguments.draws),
+            Arg::Write(arguments.commit),
+            Arg::Write(arguments.committed),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<AcceptArgs<'a>> {
+        let [chosen, ids, parents, offsets, rates, draws, commit, committed] =
+            listed(Self::NAME, arguments)?;
+        Ok(AcceptArgs {
+            chosen: chosen.read()?,
+            ids: ids.read()?,
+            parents: parents.read()?,
+            offsets: offsets.read()?,
+            rates: rates.read()?,
+            draws: draws.read()?,
+            commit: commit.write()?,
+            committed: committed.write()?,
+        })
+    }
+}

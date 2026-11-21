@@ -455,7 +455,7 @@ name = "deployment-qwen36-mock"
 version = "2.0.0"
 dependencies = [
  "mock",
- "qwen36-mtp",
+ "qwen36",
  "uniserve",
 ]
 
@@ -463,7 +463,7 @@ dependencies = [
 name = "deployment-qwen36-mtp"
 version = "2.0.0"
 dependencies = [
- "qwen36-mtp",
+ "qwen36",
  "uniserve",
 ]
 
@@ -1189,15 +1189,6 @@ dependencies = [
  "layers",
  "qwen3-vl",
  "serde",
- "uniserve",
-]
-
-[[package]]
-name = "qwen36-mtp"
-version = "2.0.0"
-dependencies = [
- "layers",
- "qwen36",
  "uniserve",
 ]
 

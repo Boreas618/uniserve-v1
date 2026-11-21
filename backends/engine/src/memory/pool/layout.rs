@@ -105,13 +105,7 @@ impl GroupLayout {
         self.policy.is_overwrite()
     }
 
-    /// Whether the group holds the draft cache.
-    pub fn draft(&self) -> bool {
-        self.policy.is_optional()
-    }
-
-    /// Whether the group holds the keys and values every request needs, which the model's
-    /// attention layers index: neither the state group nor the draft cache.
+    /// Whether the group holds appended keys and values that the model's attention layers index.
     pub fn attention(&self) -> bool {
         self.policy.required_rows()
     }
@@ -179,7 +173,7 @@ impl CacheLayout {
                 total_kv_heads: group.total_kv_heads,
                 head_bytes: (u64::from(group.head_dim) * element_bytes(group.dtype)) as u32,
                 quantized: self.quantized,
-                index_bytes: group.index_bytes(group.block_size),
+                index_bytes: group.index_bytes(group.block_size / self.group_span(group)),
             })
             .collect();
         ::storage::protocol::UnitLayout {
@@ -385,24 +379,32 @@ impl CacheLayout {
             ));
         }
 
-        // A draft group's layers lie over the columns of one unit instead of one cell each
-        // ([`Self::with_draft`]), and the state group's fields over the cells the planes hold
-        // anyway, so neither bounds the column count.
+        // Secondary appended groups with fewer layers than `columns` span `span > 1` columns per
+        // layer inside one unit (`with_appended`), and the state group's fields pack into the
+        // cells the planes hold anyway, so neither bounds the pool's column count.
+        let base_block = self.groups[0].block_size;
         let columns = self
             .groups
             .iter()
-            .filter(|group| group.attention())
+            .filter(|group| group.attention() && group.block_size <= base_block)
             .fold(0, |columns, group| gcd(columns, group.layers.len() as u32));
-        if let Some(draft) = self.groups.iter().find(|group| group.draft())
-            && (draft.layers.len() as u32 > self.columns || draft.units_per_page != 1)
+        for group in self
+            .groups
+            .iter()
+            .filter(|group| group.attention() && group.block_size > base_block)
         {
-            return Err(Error::Invalid(format!(
-                "the draft group's {} layers lie over the {} columns of one unit per page, not \
-                 {}",
-                draft.layers.len(),
-                self.columns,
-                draft.units_per_page
-            )));
+            let layers = group.layers.len() as u32;
+            let span = span_of(self.columns, layers);
+            if layers > self.columns
+                || group.units_per_page != 1
+                || group.block_size != base_block * span
+            {
+                return Err(Error::Invalid(format!(
+                    "spanned appended group {:?} of {layers} layers (block {}, {} units/page) \
+                     disagrees with {} columns and base block {base_block}",
+                    group.layers, group.block_size, group.units_per_page, self.columns
+                )));
+            }
         }
         if self.columns != columns {
             return Err(Error::Invalid(format!(
@@ -433,12 +435,8 @@ impl CacheLayout {
             ));
         }
 
-        // A draft layer's page lies over its span of columns, another layer's over one.
-        let tokens = if group.draft() {
-            group.block_size / span_of(self.columns, group.layers.len() as u32)
-        } else {
-            group.block_size
-        };
+        // A spanned appended layer's page lies over its span of columns, an unspanned layer's over one.
+        let tokens = group.block_size / self.group_span(group);
         if keys.width == 0 || keys.ratio == 0 || !tokens.is_multiple_of(keys.ratio) {
             return Err(Error::Invalid(format!(
                 "cache group {:?} keeps index keys of {} elements per {} tokens, and a cell \
@@ -620,37 +618,35 @@ impl CacheLayout {
         layout.validated()
     }
 
-    /// The layout with the draft cache added: the keys and values of a drafter's `layers`
-    /// attention layers, which store `kv_heads` heads of `head_dim` as the first group does.
+    /// Adds a secondary appended attention-plane context (such as an embedded MTP or DSpark KV
+    /// context) to the pool before the state group.
     ///
-    /// The draft's layers keep the index keys the first group's keep, in the same cells.
-    ///
-    /// A drafter has fewer layers than a unit has columns, so a draft page does not take a cell
-    /// per layer. It takes **one unit**, and each of its layers lies over
-    /// [`Self::draft_span`] of the unit's columns: column `c` of the layer's run holds the
-    /// page's `c`-th run of `block_size / span` tokens. A draft page therefore holds `span`
-    /// times the tokens of an attention page in one unit. The group sits before the state
-    /// group, which stays last.
-    ///
-    /// # Errors
-    ///
-    /// A drafter of more layers than the cache has columns, heads the cache's planes do not
-    /// hold, or a layout the draft group makes invalid.
-    pub fn with_draft(mut self, layers: u32, kv_heads: u32, head_dim: u32) -> Result<Self> {
+    /// When `layers < self.columns`, each layer spans `span = span_of(self.columns, layers)`
+    /// columns of a unit so a single unit stores `first.block_size * span` logical positions
+    /// without wasting columns; its pooled page table expands each logical page into `span`
+    /// consecutive sub-page entries of `first.block_size` tokens.
+    pub fn with_appended(
+        mut self,
+        name: &str,
+        layers: u32,
+        kv_heads: u32,
+        head_dim: u32,
+    ) -> Result<Self> {
         let first = self
             .groups
             .first()
             .cloned()
-            .ok_or_else(|| Error::Invalid("a draft cache beside no attention group".into()))?;
+            .ok_or_else(|| Error::Invalid("an appended group beside no primary group".into()))?;
         if layers == 0 || layers > self.columns {
             return Err(Error::Invalid(format!(
-                "a drafter of {layers} layers over a cache of {} columns",
+                "appended context `{name}` has {layers} layers over a cache of {} columns",
                 self.columns
             )));
         }
         if kv_heads != first.num_kv_heads || head_dim != first.head_dim {
             return Err(Error::Invalid(format!(
-                "a drafter of {kv_heads} heads of {head_dim} over planes of {} heads of {}",
+                "appended context `{name}` has {kv_heads} heads of {head_dim} over planes of {} \
+                 heads of {}",
                 first.num_kv_heads, first.head_dim
             )));
         }
@@ -662,11 +658,11 @@ impl CacheLayout {
             .flat_map(|group| group.layer_ids.iter().copied())
             .max()
             .map_or(0, |id| id + 1);
-        let draft = GroupLayout {
-            policy: ContextPolicy::optional_lookahead(),
+        let added = GroupLayout {
+            policy: ContextPolicy::append(),
             block_size: first.block_size * span,
             units_per_page: 1,
-            layers: (0..layers).map(|layer| format!("draft.{layer}")).collect(),
+            layers: (0..layers).map(|layer| format!("{name}.{layer}")).collect(),
             layer_ids: (ids..ids + layers).collect(),
             axis_offset: 0,
             axis_layers: layers,
@@ -678,19 +674,21 @@ impl CacheLayout {
             .iter()
             .position(GroupLayout::state)
             .unwrap_or(self.groups.len());
-        self.groups.insert(at, draft);
+        self.groups.insert(at, added);
         self.validated()
     }
 
-    /// The columns of a unit each layer of the draft group lies over; `None` without one.
-    pub fn draft_span(&self) -> Option<u32> {
-        let draft = self.groups.iter().find(|group| group.draft())?;
-        Some(span_of(self.columns, draft.layers.len() as u32))
-    }
-
-    /// The draft group's index, when the layout holds one.
-    pub fn draft_group(&self) -> Option<usize> {
-        self.groups.iter().position(GroupLayout::draft)
+    /// Columns of one unit that each layer of `group` spans (`1` for primary/unspanned groups,
+    /// `group.block_size / first.block_size` for spanned secondary appended groups).
+    pub fn group_span(&self, group: &GroupLayout) -> u32 {
+        let Some(first) = self.groups.first() else {
+            return 1;
+        };
+        if !group.attention() || group.block_size <= first.block_size {
+            1
+        } else {
+            group.block_size / first.block_size
+        }
     }
 
     /// The state group's index, when the layout holds one.
@@ -699,7 +697,7 @@ impl CacheLayout {
     }
 
     /// How many attention groups the layout holds, which the model's attention layers index:
-    /// they come first. The draft cache and the state group are none of them.
+    /// they come first, before the optional state group.
     pub fn attention_groups(&self) -> usize {
         self.groups.iter().filter(|group| group.attention()).count()
     }
@@ -722,9 +720,9 @@ impl CacheLayout {
             .collect()
     }
 
-    /// How many groups may be stored in the host tier (every non-draft group).
+    /// How many groups may be stored in the host tier.
     pub(crate) fn stored_groups(&self) -> usize {
-        self.groups.iter().filter(|group| !group.draft()).count()
+        self.groups.len()
     }
 
     /// The fewest units a cache of this layout serves with: the padding unit and one page of every
@@ -747,7 +745,8 @@ impl CacheLayout {
             .unwrap_or(0)
     }
 
-    /// Checks that every attention group lays one page over one unit that fills one plane.
+    /// Checks that every attention group lays one page over one unit whose per-column sub-page
+    /// fills one plane.
     pub(crate) fn check_attention_pages(&self) -> Result<()> {
         for (index, group) in self.groups.iter().enumerate() {
             if !group.attention() {
@@ -760,11 +759,11 @@ impl CacheLayout {
                     group.units_per_page
                 )));
             }
-            if u64::from(group.block_size) * group.row_bytes() != self.plane_bytes {
+            let sub_page = group.block_size / self.group_span(group);
+            if u64::from(sub_page) * group.row_bytes() != self.plane_bytes {
                 return Err(Error::Invalid(format!(
-                    "attention group {index}'s page of {} tokens of {} bytes does not fill a \
-                     plane of {} bytes",
-                    group.block_size,
+                    "attention group {index}'s sub-page of {sub_page} tokens of {} bytes does \
+                     not fill a plane of {} bytes",
                     group.row_bytes(),
                     self.plane_bytes
                 )));
@@ -779,14 +778,6 @@ impl CacheLayout {
             .get(group)
             .filter(|layout| layout.attention())
             .ok_or_else(|| Error::Invalid(format!("the cache has no attention group {group}")))
-    }
-
-    /// The draft group's layout and the columns each of its layers lies over.
-    pub(crate) fn draft_group_layout(&self) -> Result<(&GroupLayout, u32)> {
-        self.draft_group()
-            .map(|group| &self.groups[group])
-            .zip(self.draft_span())
-            .ok_or_else(|| Error::Invalid("the cache keeps no draft group".into()))
     }
 
     /// Appends the state group's block shape and field cell locations to `digest`.
@@ -993,30 +984,31 @@ mod tests {
         Ok(())
     }
 
-    /// A drafter of one layer lies over eight of a unit's ten columns: its pages hold 512
-    /// tokens in one unit, before the state group, and leave the cache's columns and units as
-    /// they were.
+    /// A secondary appended context of one layer lies over eight of a unit's ten columns: its
+    /// pages hold 512 tokens in one unit, before the state group, and leave the cache's columns
+    /// and units as they were.
     #[test]
-    fn a_draft_group_lies_over_the_columns_of_one_unit() -> Result<()> {
+    fn a_spanned_appended_group_lies_over_the_columns_of_one_unit() -> Result<()> {
         let hybrid = || CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &state());
         let unit_bytes = hybrid()?.unit_bytes;
 
-        let drafting = hybrid()?.with_draft(1, 2, 256)?;
-        assert_eq!(drafting.columns, 10);
-        assert_eq!(drafting.unit_bytes, unit_bytes);
-        assert_eq!(drafting.draft_group(), Some(1));
-        assert_eq!(drafting.state_group(), Some(2));
-        assert_eq!(drafting.draft_span(), Some(8));
+        let added = hybrid()?.with_appended("mtp", 1, 2, 256)?;
+        assert_eq!(added.columns, 10);
+        assert_eq!(added.unit_bytes, unit_bytes);
+        assert_eq!(added.attention_groups(), 2);
+        assert_eq!(added.state_group(), Some(2));
+        assert_eq!(added.group_span(&added.groups[1]), 8);
 
-        let draft = &drafting.groups[1];
-        assert_eq!((draft.block_size, draft.units_per_page), (512, 1));
-        assert_eq!(draft.layer_ids, vec![40]);
+        let mtp = &added.groups[1];
+        assert_eq!((mtp.block_size, mtp.units_per_page), (512, 1));
+        assert_eq!(mtp.layer_ids, vec![40]);
 
         // Two layers lie over four columns each; more layers than columns lie over none.
-        assert_eq!(hybrid()?.with_draft(2, 2, 256)?.draft_span(), Some(4));
-        assert!(hybrid()?.with_draft(11, 2, 256).is_err());
-        // A drafter stores the heads the cache's planes hold.
-        assert!(hybrid()?.with_draft(1, 4, 256).is_err());
+        let two = hybrid()?.with_appended("mtp", 2, 2, 256)?;
+        assert_eq!(two.group_span(&two.groups[1]), 4);
+        assert!(hybrid()?.with_appended("mtp", 11, 2, 256).is_err());
+        // Secondary appended contexts store the heads the cache's planes hold.
+        assert!(hybrid()?.with_appended("mtp", 1, 4, 256).is_err());
         Ok(())
     }
 
@@ -1094,19 +1086,23 @@ mod tests {
         Ok(())
     }
 
-    /// A drafter's layers keep the index keys of the cache's cells, whichever of the draft
-    /// cache and the index keys the layout gains first.
+    /// A spanned appended group keeps the index keys of the cache's cells, whichever of the
+    /// appended group and the index keys the layout gains first.
     #[test]
-    fn a_draft_group_keeps_the_index_keys_of_its_cells() -> Result<()> {
+    fn a_spanned_appended_group_keeps_the_index_keys_of_its_cells() -> Result<()> {
         let hybrid = || CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &state());
 
-        let keyed_first = hybrid()?.with_index_keys(KEYS)?.with_draft(1, 2, 256)?;
-        let draft_first = hybrid()?.with_draft(1, 2, 256)?.with_index_keys(KEYS)?;
-        assert_eq!(keyed_first, draft_first);
+        let keyed_first = hybrid()?
+            .with_index_keys(KEYS)?
+            .with_appended("mtp", 1, 2, 256)?;
+        let appended_first = hybrid()?
+            .with_appended("mtp", 1, 2, 256)?
+            .with_index_keys(KEYS)?;
+        assert_eq!(keyed_first, appended_first);
 
-        let draft = &keyed_first.groups[1];
-        assert!(draft.draft());
-        assert_eq!(draft.index_keys, Some(KEYS));
+        let mtp = &keyed_first.groups[1];
+        assert!(mtp.attention());
+        assert_eq!(mtp.index_keys, Some(KEYS));
         assert_eq!(
             keyed_first.unit_bytes,
             hybrid()?.with_index_keys(KEYS)?.unit_bytes
@@ -1160,16 +1156,16 @@ mod tests {
         assert!(none.validated().is_err());
     }
 
-    /// A token capacity takes whole pages of every attention group, and nothing of the state
-    /// region or of the draft cache.
+    /// A token capacity takes whole pages of every attention group (including spanned appended
+    /// contexts), and nothing of the state region.
     #[test]
     fn a_token_capacity_counts_the_attention_pages_alone() -> Result<()> {
         let layout = CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &state())?
-            .with_draft(1, 2, 256)?;
+            .with_appended("mtp", 1, 2, 256)?;
 
-        // 640 tokens are ten attention pages of one unit; a partial page takes none.
-        assert_eq!(layout.token_units(640), 10);
-        assert_eq!(layout.token_units(700), 10);
+        // 640 tokens are 10 primary pages (64 tokens each) plus 1 spanned mtp page (512 tokens).
+        assert_eq!(layout.token_units(640), 11);
+        assert_eq!(layout.token_units(700), 11);
         Ok(())
     }
 

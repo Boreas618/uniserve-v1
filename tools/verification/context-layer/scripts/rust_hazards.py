@@ -87,15 +87,15 @@ shared_hazards = _load_module("_ctx_haz_shared", VERIF_DIR / "rust_hazards.py")
 CORE_MODULES = ("collections", "machine")
 VERUS_BIN = _tool_paths.find_verus()
 
-# Verbatim engine-runner guard in `backends/engine/src/runner/step/speculation.rs`
+# Verbatim engine-runner guard in `backends/engine/src/runner/step/execute.rs`
 # corresponding to `KeepLive` (copying recurrent state frames of `last` into live).
 ENGINE_SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
     (
         "KeepLive_settle_live_state",
-        "backends/engine/src/runner/step/speculation.rs",
-        """            let read = self
-                .column(Column::TokenFrames, (tokens, frames))?
-                .index_select(&last, 0)?;""",
+        "backends/engine/src/runner/step/execute.rs",
+        """                let read = self
+                    .column(Column::TokenFrames, (tokens, frames))?
+                    .index_select(&last, 0)?;""",
     ),
 )
 

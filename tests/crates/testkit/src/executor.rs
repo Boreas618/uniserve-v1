@@ -115,8 +115,6 @@ struct State {
     groups: BTreeMap<GroupId, Tables>,
     /// The classes a prefill, decode or verification row writes, each with its block's tokens.
     cache: Vec<(u8, u32)>,
-    /// The class a refill row writes, with its block's tokens.
-    draft: Option<(u8, u32)>,
     /// The class of recurrent-state blocks, with its block's tokens.
     checkpoints: Option<(u8, u32)>,
 
@@ -156,7 +154,6 @@ impl FakeExecutor {
                 .map(|group| (*group, Tables::default()))
                 .collect(),
             cache,
-            draft: None,
             checkpoints: None,
             end: None,
             token: None,
@@ -179,13 +176,6 @@ impl FakeExecutor {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         lock(&self.0)
-    }
-
-    /// A refill row writes `class`, whose blocks hold `tokens` tokens.
-    #[must_use]
-    pub fn with_draft(self, class: u8, tokens: u32) -> Self {
-        self.lock().draft = Some((class, tokens));
-        self
     }
 
     /// A row's recurrent state lies in blocks of `class`, whose blocks hold `tokens` tokens: its
@@ -489,11 +479,7 @@ impl State {
                 .get(&(slot, class, position))
                 .is_some_and(|entry| entry.writable)
         };
-        let classes = if batch.function == "refill" {
-            self.draft.as_slice()
-        } else {
-            self.cache.as_slice()
-        };
+        let classes = self.cache.as_slice();
 
         let mut breaches = Vec::new();
         let rows = &batch.columns.rows;
@@ -518,7 +504,7 @@ impl State {
                 }
             }
         }
-        if let Some((class, tokens)) = self.checkpoints.filter(|_| batch.function != "refill") {
+        if let Some((class, tokens)) = self.checkpoints {
             for copy in &batch.columns.state_copies {
                 let held = tables
                     .entries
@@ -840,10 +826,7 @@ impl Executor for FakeExecutor {
 /// worker's media host holds one. A case's own [`OutputFn`] starts from this to change some calls
 /// and keep the rest.
 pub fn output_of(batch: &Batch, end: Option<EndOfText>) -> BatchOutput {
-    let token = matches!(
-        batch.function.as_ref(),
-        "prefill" | "decode" | "verify" | "refill"
-    );
+    let token = matches!(batch.function.as_ref(), "prefill" | "decode" | "verify");
     let calls = (0..batch.requests.len()).map(|index| {
         if token {
             sampled(batch, index, end)
@@ -1510,32 +1493,15 @@ mod tests {
     }
 
     #[test]
-    fn a_refill_writes_the_draft_class_and_a_kept_checkpoint_the_state_class() {
-        const DRAFT: u8 = 1;
+    fn a_kept_checkpoint_requires_writable_live_and_state_blocks() {
         const STATE: u8 = 2;
         let (fake, _messages) = fake();
-        let fake = fake.with_draft(DRAFT, 4).with_checkpoints(STATE, 4);
+        let fake = fake.with_checkpoints(STATE, 4);
         let attach = Request::Attach {
             owner: OWNER,
             group: A,
         };
         mapped(&fake, 1, attach, Completion::Attached { slot: SLOT });
-        let allocate = Request::Allocate {
-            owner: OWNER,
-            class: DRAFT,
-            at: 0,
-            count: 1,
-            units: 0,
-        };
-        let allocated = Completion::Allocated {
-            runs: vec![(0, 5, 1)],
-            evicted: Vec::new(),
-        };
-        mapped(&fake, 2, allocate, allocated);
-
-        // The refill writes the draft block it holds, and no class of the target.
-        fake.submit(batch(1, "refill", &[(1, SLOT, (0..4).collect(), 4)]));
-        assert!(fake.violations().is_empty(), "{:?}", fake.violations());
 
         // A decode of a slot that holds no live block, which keeps a checkpoint at a state
         // position the slot does not hold.

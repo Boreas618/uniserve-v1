@@ -127,6 +127,15 @@ pub struct TokenBatch {
     /// token, from which the base takes the state after the last token it accepts; absent in
     /// every other batch.
     pub token_blocks: Option<Tensor>,
+    /// `[tokens]` I32: each token's parent among its row's tokens (`-1` for a root token),
+    /// produced by `prepare_inputs` and lent to `Model::forward` as `Batch::parents`.
+    pub parents: Option<Tensor>,
+    /// `[2, tokens]` F32: per-token sampling and acceptance Philox draws, produced by
+    /// `prepare_inputs` and lent to `Model::forward` as `Batch::draws`.
+    pub draws: Option<Tensor>,
+    /// `[drafts]` F32: per-offset conditional acceptance rates (`< 0` for standard token-equality
+    /// acceptance), lent to models through `compute::accept_rates()`.
+    pub accept_rates: Option<Tensor>,
 }
 
 /// The image rows of a prefill ([`TokenBatch::image_rows`]): the features each image row takes
@@ -630,6 +639,9 @@ mod tests {
             checkpoints: None,
             checkpoint_blocks: None,
             token_blocks: None,
+            parents: None,
+            draws: None,
+            accept_rates: None,
         }
     }
 

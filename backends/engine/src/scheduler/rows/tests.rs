@@ -5,8 +5,7 @@ use std::time::Instant;
 use crate::batch::cache::ContextPolicy;
 use crate::batch::philox::{DrawAddress, request_sampling_key};
 use crate::batch::{
-    Batch, BatchId, Columns, DraftWork, Extent, NewSlot, Row, Shape, StateCopy, StepMode,
-    VisionRows,
+    Batch, BatchId, Columns, Extent, NewSlot, Row, Shape, StateCopy, StepMode, VisionRows,
 };
 use proto::request::{
     GenerationRequest, ImageEncoder, ImageEncoderInput, ImageInput, RequestId, SamplingParams,
@@ -112,7 +111,6 @@ fn row(
             ("prefill".to_owned(), A),
             ("decode".to_owned(), A),
             ("verify".to_owned(), A),
-            ("refill".to_owned(), A),
             ("encode_image".to_owned(), A),
             ("encode_latent".to_owned(), A),
         ]),
@@ -133,7 +131,6 @@ fn row(
         listing: 0,
         keys: Vec::new(),
         spec_token_ids: Vec::new(),
-        num_draft_tokens: 0,
         live: 0,
         live_asked: 0,
         num_encoded_inputs: 0,
@@ -373,12 +370,11 @@ fn a_pipelined_decode_reads_the_token_its_slot_sampled_last() {
 
 #[test]
 fn a_verification_is_one_row_of_its_committed_token_and_its_drafts() {
-    let mut scheduler = scheduler(&[(ContextPolicy::optional_lookahead(), BLOCK)]);
+    let mut scheduler = scheduler(&[(ContextPolicy::append(), BLOCK)]);
     scheduler.config.draft_tokens = 2;
     let mut verifying = request(1, (1..=8).collect(), 1, 8);
     verifying.token_ids.push(50);
     verifying.spec_token_ids = vec![61, 62, 63];
-    verifying.num_draft_tokens = 8;
     let mut batch = one(&mut scheduler, verifying, "verify", 3);
 
     let rows = &batch.columns.rows;
@@ -407,14 +403,6 @@ fn a_verification_is_one_row_of_its_committed_token_and_its_drafts() {
     );
     assert_eq!(cell(&batch, commit::column::CACHE_LENGTH, 0), 0);
     assert_eq!(cell(&batch, commit::column::TASK, 0), 0);
-    assert_eq!(
-        batch.columns.drafts,
-        vec![DraftWork {
-            proposals: 2,
-            lookahead: None,
-            refill: None,
-        }]
-    );
     assert_eq!(batch.columns.draws[0].position, 11);
 
     scheduler.seal(&mut batch).unwrap();
@@ -432,11 +420,10 @@ fn a_verification_is_one_row_of_its_committed_token_and_its_drafts() {
 /// token is still on the device, and its positions are the bound the step before it may reach.
 #[test]
 fn a_verification_behind_one_in_flight_is_stated_at_the_bound() {
-    let mut scheduler = scheduler(&[(ContextPolicy::optional_lookahead(), BLOCK)]);
+    let mut scheduler = scheduler(&[(ContextPolicy::append(), BLOCK)]);
     scheduler.config.draft_tokens = 2;
     let mut verifying = request(1, (1..=8).collect(), 1, 8);
     verifying.token_ids.push(50);
-    verifying.num_draft_tokens = 9;
     let first = one(&mut scheduler, verifying, "verify", 3);
     assert_eq!(first.columns.input_ids, vec![50, -1, -1]);
 
@@ -767,7 +754,7 @@ fn a_row_states_its_sampling_parameters_in_the_samplers_order() {
 #[test]
 fn a_batch_is_served_greedily_only_when_no_row_draws() {
     let mode = |function: &'static str, temperatures: &[f32]| {
-        let mut scheduler = scheduler(&[(ContextPolicy::optional_lookahead(), BLOCK)]);
+        let mut scheduler = scheduler(&[(ContextPolicy::append(), BLOCK)]);
         scheduler.config.draft_tokens = 2;
         let mut batch = batch(function);
         for (id, temperature) in (1..).zip(temperatures) {
@@ -818,43 +805,6 @@ fn a_batch_is_served_greedily_only_when_no_row_draws() {
     assert!(scheduler.push_token_rows(&mut batch, RequestId(2), "prefill", 4));
     scheduler.seal(&mut batch).unwrap();
     assert_eq!(batch.shape.mode, StepMode::PREFILL_GREEDY);
-}
-
-/// A refill evaluates tokens the cache holds from the end of the draft cache: it writes no
-/// cache position and samples nothing, and its draft work names where it starts and the token
-/// after its last.
-#[test]
-fn a_refill_writes_no_cache_and_samples_nothing() {
-    let mut scheduler = scheduler(&[(ContextPolicy::optional_lookahead(), BLOCK)]);
-    scheduler.config.draft_tokens = 2;
-    let mut refilling = request(1, (1..=8).collect(), 1, 10);
-    refilling.token_ids.extend([50, 51, 52]);
-    refilling.num_draft_tokens = 4;
-    let mut batch = one(&mut scheduler, refilling, "refill", 4);
-
-    assert_eq!(batch.columns.rows.calls[0].function, "refill");
-    assert_eq!(batch.columns.input_ids, vec![5, 6, 7, 8]);
-    assert_eq!(batch.columns.rows.positions, vec![4, 5, 6, 7]);
-    assert_eq!(batch.columns.rows.cache_positions, vec![-1; 4]);
-    assert_eq!(batch.columns.rows.seq_lens, vec![8]);
-    assert_eq!(batch.columns.rows.logits_rows, vec![-1]);
-    assert_eq!(cell(&batch, commit::column::MODE, 0), commit::mode::CACHE);
-    assert_eq!(
-        cell(&batch, commit::column::CACHE_LENGTH, 0),
-        10,
-        "the target's cache is left as it is"
-    );
-    assert_eq!(cell(&batch, commit::column::TASK, 0), -1);
-    assert_eq!(
-        batch.columns.drafts,
-        vec![DraftWork {
-            proposals: 0,
-            lookahead: Some(50),
-            refill: Some(4),
-        }]
-    );
-    scheduler.seal(&mut batch).unwrap();
-    assert_eq!(batch.shape.mode, StepMode::PREFILL_WRITE);
 }
 
 /// The first row on a slot that continues from a cached prefix restores the checkpoint its

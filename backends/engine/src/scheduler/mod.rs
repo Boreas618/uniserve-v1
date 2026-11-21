@@ -654,31 +654,13 @@ impl Scheduler {
         for request in self.requests.values_mut() {
             request.draft_limit = request.draft_limit.min(drafts);
         }
+        self.schedule.set_drafts(drafts);
         self.replace_steps();
-
-        // The boundary holds no call in flight, so a draft table no step reads any more is
-        // released whole; a later generation of drafts refills the cache from its first block.
-        if speculated && drafts == 0 {
-            let drafting: Vec<RequestId> = self
-                .requests
-                .values()
-                .filter(|request| {
-                    kv::draft_class(request, &self.groups)
-                        .and_then(|(class, _)| request.blocks.get(class))
-                        .is_some_and(|table| table.first < table.end)
-                })
-                .map(|request| request.id)
-                .collect();
-            for id in drafting {
-                self.give_up_draft(id);
-            }
-        }
+        let _ = speculated;
     }
 
     /// Places every request whose decode steps ran on a group that now serves them as the other
-    /// phase on that phase of the same group, which holds its slot and its cache: a group whose
-    /// decodes became verifications runs its requests' next steps as verifications and the
-    /// refills of their draft caches, and one whose verifications became decodes runs decodes.
+    /// phase on that phase of the same group, which holds its slot and its cache.
     fn replace_steps(&mut self) {
         let groups = &self.groups;
         let serves = |id: GroupId, function: &str| {
@@ -698,9 +680,6 @@ impl Scheduler {
                 }
                 placement.remove(from);
                 placement.insert(to.to_owned(), group);
-                if to == "verify" && !placement.contains_key("refill") && serves(group, "refill") {
-                    placement.insert("refill".to_owned(), group);
-                }
             }
         }
     }
@@ -1608,15 +1587,10 @@ impl Scheduler {
     /// §4.4); its queue wait and hit are counted (§7.5).
     pub(super) fn admitted(&mut self, id: RequestId) {
         let now = Instant::now();
-        let drafted = self
-            .requests
-            .get(&id)
-            .map_or(0, |request| kv::draft_tokens(request, &self.groups));
         let Some(request) = self.requests.get_mut(&id) else {
             return;
         };
         request.num_computed_tokens = request.num_cached_tokens;
-        request.num_draft_tokens = drafted;
         request.status = RequestStatus::Running;
         request.queued = false;
         request.last_progress = now;

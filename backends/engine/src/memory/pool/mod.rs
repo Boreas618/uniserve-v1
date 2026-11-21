@@ -287,11 +287,6 @@ impl KvCacheMemory {
         self.config.layout.attention_group(group)
     }
 
-    /// The draft group's layout and the columns each of its layers lies over.
-    fn draft(&self) -> Result<(&GroupLayout, u32)> {
-        self.config.layout.draft_group_layout()
-    }
-
     /// The pooled page table of attention group `group`, `[slots + 1, width]` U32: row `s - 1`
     /// of request slot `s` names the unit of each of its logical pages, and the last row, the
     /// padding row, and every page a slot does not hold name unit 0. A forward gathers its
@@ -345,21 +340,6 @@ impl KvCacheMemory {
     pub fn lend(&self, group: usize, tables: Tensor) -> Result<Blocks> {
         let layout = self.attention(group)?;
         self.planes.blocks(layout, tables, self.workspace()?)
-    }
-
-    /// The draft group as a drafter's forward is lent it: `tables` names, per row, the
-    /// drafter's blocks, which a speculative step states from the draft group's entries of the
-    /// rank's device block table. Its blocks hold `block_size / span` positions, `[span · units,
-    /// …]` of each layer, block `c · units + u` holding the `c`-th run of the draft page in unit
-    /// `u`.
-    ///
-    /// # Errors
-    ///
-    /// A cache that keeps no draft group.
-    pub(crate) fn lend_draft(&self, tables: Tensor) -> Result<Blocks> {
-        let (layout, span) = self.draft()?;
-        self.planes
-            .draft_blocks(layout, span, tables, self.workspace()?)
     }
 
     /// The cache as the rank reports it to the engine: its layout, units, plane runs and
@@ -975,12 +955,13 @@ impl KvCacheMemory {
 
         let table = self.tables.host_table(group)?;
         let width = self.tables.width() as usize;
+        let sub_page = layout.block_size / self.config.layout.group_span(layout);
         let mut history = Vec::with_capacity(slots.len());
         for ((slot, length), first) in slots.iter().zip(lengths).zip(first) {
             if *slot == nn::NO_SLOT || *length == 0 {
                 continue;
             }
-            let held = length.div_ceil(layout.block_size) as usize;
+            let held = length.div_ceil(sub_page) as usize;
             if held > width {
                 return Err(Error::Invalid(format!(
                     "a row of {length} keys needs {held} pages of a table of {width}"
@@ -1097,8 +1078,8 @@ mod tests {
             2
         ];
         let layout = CacheLayout::hybrid(4, 2, 1, 4, PrefixCacheDtype::Float8E4m3Fn, &state)
-            .and_then(|layout| layout.with_draft(1, 1, 4))
-            .expect("a hybrid layout with a draft group");
+            .and_then(|layout| layout.with_appended("mtp", 1, 1, 4))
+            .expect("a hybrid layout with a secondary appended group");
 
         KvCacheConfig {
             layout: Arc::new(layout),
@@ -1183,12 +1164,12 @@ mod tests {
             );
         }
 
-        // The draft group: one layer over the two columns of a unit, blocks of an attention
-        // block's positions.
-        let draft = cache.lend_draft(cache.page_table(0)?)?;
-        assert_eq!((draft.block_size, draft.layers()), (4, 1));
-        assert_eq!(draft.planes(0)?.0.dims(), [2 * 16, 4, 1, 4]);
-        assert_eq!(draft.flags(0)?.0.dims(), [2 * 16, 1, 1, 1]);
+        // The secondary appended group: one layer over the two columns of a unit, blocks of an
+        // attention block's positions, backed by its own pooled page table.
+        let spanned = cache.lend(1, cache.page_table(1)?)?;
+        assert_eq!((spanned.block_size, spanned.layers()), (4, 1));
+        assert_eq!(spanned.planes(0)?.0.dims(), [2 * 16, 4, 1, 4]);
+        assert_eq!(spanned.flags(0)?.0.dims(), [2 * 16, 1, 1, 1]);
 
         // The pooled table and the workspace.
         let table = cache.page_table(0)?;
@@ -1199,8 +1180,8 @@ mod tests {
             (&[1 << 10][..], DType::U8)
         );
 
-        // The draft and state groups have no pooled table and no attention planes.
-        assert!(cache.page_table(1).is_err());
+        // The state group (group 2) has no pooled attention table and no attention planes.
+        assert!(cache.page_table(2).is_err());
         assert!(cache.lend(2, cache.page_table(0)?).is_err());
         Ok(())
     }
@@ -1257,7 +1238,6 @@ mod tests {
             assert_eq!(cache.lend(group, cache.page_table(group)?)?.layers(), 2);
             assert_eq!(cache.page_table(group)?.dims(), [3, 4]);
         }
-        assert!(cache.lend_draft(cache.page_table(0)?).is_err());
 
         // The groups' rows are apart: slot 1 holds other units in each.
         let changes = [allocated(1, 0, &[3, 4]), allocated(1, 1, &[9])].concat();

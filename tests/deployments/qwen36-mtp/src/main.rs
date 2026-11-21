@@ -2,5 +2,5 @@
 //! checkpoints of `Qwen3_5MoeForConditionalGeneration`.
 
 fn main() {
-    qwen36_mtp::register();
+    qwen36::register();
 }

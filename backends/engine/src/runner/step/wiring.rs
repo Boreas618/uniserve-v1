@@ -23,7 +23,6 @@ use nn::NO_SLOT;
 use platform::{Event, Stream};
 use storage::runtime::Run;
 
-use super::speculation::DraftPool;
 use super::{PageWork, PageWorkHook, StepConfig, StepRunner};
 use crate::error::{Error, Result};
 use crate::memory::pool::KvCacheMemory;
@@ -77,11 +76,6 @@ impl StepRunner {
         if cache.scratch_capacity() > 0 && runner.config.scratch_pages > 0 {
             runner.lend_scratch(cache)?;
         }
-        // A runner over a cache that lays the draft cache out keeps it, whether or not it
-        // speculates now: a kernel generation of other drafts verifies over it.
-        if runner.config.drafts > 0 || cache.layout().draft_group().is_some() {
-            runner.lend_draft(cache)?;
-        }
         Ok(runner)
     }
 
@@ -100,31 +94,6 @@ impl StepRunner {
         };
         runner.page_work = Some(page_work(Arc::clone(cache), stream));
         Ok(runner)
-    }
-
-    /// Lends the runner the draft cache of `cache` ([`StepRunner::set_draft_cache`]).
-    ///
-    /// # Errors
-    ///
-    /// A cache that keeps no draft group or lies otherwise in the unit pool than the runner's
-    /// config states, or what [`StepRunner::set_draft_cache`] refuses.
-    pub(crate) fn lend_draft(&mut self, cache: &KvCacheMemory) -> Result<()> {
-        let pool = DraftPool::of(cache.layout(), cache.units())?;
-        if self.config.draft_pool != Some(pool) {
-            return Err(Error::Invalid(format!(
-                "the runner's config states the draft pool {:?} and the cache lays it out as \
-                 {pool:?}",
-                self.config.draft_pool
-            )));
-        }
-
-        // The drafter's forwards state their rows' pages themselves: the table lent here is
-        // not read.
-        let unread = attention_groups(cache)
-            .next()
-            .ok_or_else(|| Error::Invalid("a draft cache beside no attention group".into()))?;
-        let draft = cache.lend_draft(cache.page_table(unread)?)?;
-        self.set_draft_cache(draft)
     }
 
     /// Lends the runner the scratch page set `cache` opened, for its paired forwards: each

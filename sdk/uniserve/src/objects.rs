@@ -36,6 +36,8 @@ pub trait CheckpointObject: Send {
     fn format(&self) -> String;
     /// The deployment's quantization policy (`model_config.quantization`).
     fn quantization(&self) -> crate::options::Quantization;
+    /// Maximum speculative draft tokens configured for the deployment (`0` when disabled).
+    fn drafts(&self) -> u32;
 }
 
 /// A tensor handle in the instance's handle table.
@@ -125,6 +127,9 @@ pub trait DeviceObject: Send {
     /// width]` U32, the oldest id first, lent read-only. The base keeps each request's ids for
     /// the history the model's forward over extents declares (`Model::state`'s trace).
     fn token_history(&mut self, width: u32, fill: u32) -> Result<u32>;
+    /// The step's `[drafts]` F32 conditional acceptance rates (`rates[0] < 0` for standard exact
+    /// equality, `>= 0` for synthetic acceptance), lent read-only; handle 0 when unavailable.
+    fn accept_rates(&mut self) -> Result<u32>;
 }
 
 /// A compiled kernel module (`compute::module`), launched over tensor handles.

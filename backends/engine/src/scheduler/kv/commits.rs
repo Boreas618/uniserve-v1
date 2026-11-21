@@ -5,7 +5,6 @@ use std::ops::Range;
 use std::time::Instant;
 
 use proto::config::SchedulerConfig;
-use proto::request::RequestId;
 use storage::Key;
 use storage::runtime::{self, Completion, GroupId, Medium, OwnerId};
 
@@ -14,7 +13,6 @@ use crate::batch::cache::LIVE;
 use crate::scheduler::types::{monotonic_nanos, span};
 use crate::scheduler::{Blocks, Budget, Request, RequestStatus, WorkerGroup};
 
-use super::cache::LOW_WATERMARK;
 use super::tables::*;
 use super::{DEVICE, Kv, REMOTE, Step};
 
@@ -154,26 +152,7 @@ impl Kv {
         let loaded = matches!(completion, Completion::Loaded | Completion::Duplicate);
         let tokens = block(class).saturating_mul(held);
         let state = state_shape(request, groups).map(|(state, _, _)| state);
-        let draft =
-            draft_class(request, groups).is_some_and(|(draft, _)| draft == usize::from(class));
         let read = count(keys.len());
-        let expected = request.num_cached_tokens;
-        let allocated_first_chunk = request.status == RequestStatus::WaitingForRemoteKvs
-            && request.queued
-            && (request.live_asked > 0
-                || shapes(request, groups).iter().zip(&request.blocks).any(
-                    |(&(kind, block), table)| {
-                        !kind.is_optional()
-                            && !kind.is_overwrite()
-                            && table.asked > expected.div_ceil(block)
-                    },
-                ));
-        let draft_block = block(class);
-        let draft_wanted =
-            (draft && step.config.draft_tokens > 0 && allocated_first_chunk).then(|| {
-                let end = expected.saturating_add(first_chunk(request, expected, step.budget));
-                end.div_ceil(draft_block) + LOW_WATERMARK
-            });
         let Some(blocks) = request.blocks.get_mut(usize::from(class)) else {
             return follow;
         };
@@ -193,26 +172,6 @@ impl Kv {
             }
             if loaded && first_required == Some(usize::from(class)) {
                 request.num_host_tokens = request.num_host_tokens.saturating_add(tokens);
-            }
-            // A draft cache whose read fell short grows from what it holds: its blocks are
-            // outside admission, which settles without them, so no later round asks for the
-            // positions the read lost, and a block allocated past them would leave a gap.
-            if draft && held < read && blocks.asked == at.saturating_add(read) {
-                blocks.asked = blocks.end;
-            }
-            // Once a draft cache's pin covers the expected hit during an admission whose first
-            // chunk was already asked, allocate its private blocks for that chunk before the
-            // request runs: a model with a recurrent state cannot refill a draft cache that fell
-            // behind on its first prefill.
-            if let Some(wanted) = draft_wanted
-                && held == read
-                && blocks.asked == blocks.end
-                && blocks.end == expected / draft_block
-                && wanted > blocks.asked
-            {
-                let count = wanted - blocks.asked;
-                follow.push(allocate(owner, class, blocks.asked, count, 0));
-                blocks.asked = wanted;
             }
         } else if held > 0 {
             follow.push(release(owner, class, at, held));
@@ -255,7 +214,7 @@ impl Kv {
         ) else {
             return Vec::new();
         };
-        if !admitting || keys.is_empty() || kind.is_overwrite() || kind.is_optional() {
+        if !admitting || keys.is_empty() || kind.is_overwrite() {
             return Vec::new();
         }
 
@@ -322,7 +281,7 @@ impl Kv {
         let allocated = shapes
             .iter()
             .zip(&blocks)
-            .find(|((kind, _), _)| !kind.is_optional())
+            .next()
             .is_some_and(|(&(_, block), table)| table.asked > expected.div_ceil(block));
         let cloned = !expected.is_multiple_of(block_step);
 
@@ -389,7 +348,7 @@ impl Kv {
                 let clone = !tail
                     || boundary.is_multiple_of(block)
                     || (table.shared == boundary / block && table.end > boundary / block);
-                kind.is_optional() || (read && clone)
+                read && clone
             });
             read && self.holds_alone(request, boundary, groups, budget)
         };
@@ -427,41 +386,29 @@ pub(crate) fn settled(request: &Request, groups: &[WorkerGroup], budget: &Budget
     if request.blocks.len() < group_shapes.len() {
         return false;
     }
-    let shapes = group_shapes.iter().zip(&request.blocks);
-    shapes
-        .filter(|((kind, _), _)| !kind.is_optional())
-        .all(|(&(kind, block), blocks)| {
-            let range = needed(kind, block, hit);
-            let read = if kind.is_overwrite()
-                && whole_lend(request) == Some(hit)
-                && (!hit.is_multiple_of(block) || !keyed(request))
-            {
-                // A handoff's continuation reads the checkpoint its import brought, of the state
-                // after the lend's tokens: committed under its key only for keyed prompts at a
-                // block boundary, and the request's own otherwise.
-                (blocks.first..blocks.end).contains(&state_position(hit, block))
-            } else {
-                range.is_empty() || (blocks.first <= range.start && range.end <= blocks.shared)
-            };
-            let tail = hit.is_multiple_of(block)
-                || (blocks.shared == hit / block && blocks.end > hit / block);
-            let private = if kind.is_overwrite() {
-                kept_for(request, "prefill", (hit, end), block, interval)
-                    .is_none_or(|at| checkpoints(blocks).contains(&Some(state_position(at, block))))
-            } else {
-                blocks.end >= reach(end, block, longest(request, groups))
-            };
-            read && tail && private
-        })
-}
-
-/// The tokens of a settled admission's draft cache: the leading draft blocks its hit pinned,
-/// within the hit (SD §4.4, the draft cache as full attention over the draft tokens), from which
-/// its `num_draft_tokens` starts.
-pub(crate) fn draft_tokens(request: &Request, groups: &[WorkerGroup]) -> u32 {
-    draft_class(request, groups).map_or(0, |(class, block)| {
-        let shared = request.blocks.get(class).map_or(0, |table| table.shared);
-        shared.saturating_mul(block).min(request.num_cached_tokens)
+    let mut shapes = group_shapes.iter().zip(&request.blocks);
+    shapes.all(|(&(kind, block), blocks)| {
+        let range = needed(kind, block, hit);
+        let read = if kind.is_overwrite()
+            && whole_lend(request) == Some(hit)
+            && (!hit.is_multiple_of(block) || !keyed(request))
+        {
+            // A handoff's continuation reads the checkpoint its import brought, of the state
+            // after the lend's tokens: committed under its key only for keyed prompts at a
+            // block boundary, and the request's own otherwise.
+            (blocks.first..blocks.end).contains(&state_position(hit, block))
+        } else {
+            range.is_empty() || (blocks.first <= range.start && range.end <= blocks.shared)
+        };
+        let tail = hit.is_multiple_of(block)
+            || (blocks.shared == hit / block && blocks.end > hit / block);
+        let private = if kind.is_overwrite() {
+            kept_for(request, "prefill", (hit, end), block, interval)
+                .is_none_or(|at| checkpoints(blocks).contains(&Some(state_position(at, block))))
+        } else {
+            blocks.end >= reach(end, block, longest(request, groups))
+        };
+        read && tail && private
     })
 }
 
@@ -520,35 +467,15 @@ fn finalize(
             continue;
         }
 
-        // The read-only entries the hit reads, and those outside it given up; the draft cache
-        // gives up its private entries too, and holds the first chunk again from the end of its
-        // read-only ones.
-        let keep = if kind.is_optional() {
-            0..table.shared.min(hit / block)
-        } else {
-            needed(kind, block, hit)
-        };
+        // The read-only entries the hit reads, and those outside it given up.
+        let keep = needed(kind, block, hit);
         let read = table.first..table.shared;
-        let held = if kind.is_optional() {
-            table.end.max(read.end)
-        } else {
-            read.end
-        };
         let (before, beyond) = (
             read.start..keep.start.min(read.end),
-            keep.end.max(read.start)..held,
+            keep.end.max(read.start)..read.end,
         );
         give_up(request, (owner, index, before, read.end), asks, unpinned);
         give_up(request, (owner, index, beyond, read.end), asks, unpinned);
-        if kind.is_optional() {
-            *table = run(0, keep.end, keep.end);
-            let reach = end.div_ceil(block) + LOW_WATERMARK;
-            if step.config.draft_tokens > 0 && reach > keep.end {
-                asks.push(allocate(owner, class, keep.end, reach - keep.end, 0));
-                table.asked = reach;
-            }
-            continue;
-        }
 
         // The private entries held from the expected hit on.
         let clone = expected / block;
@@ -676,7 +603,7 @@ impl Kv {
         &mut self,
         request: &mut Request,
         groups: &[WorkerGroup],
-        config: &SchedulerConfig,
+        _config: &SchedulerConfig,
     ) -> Vec<runtime::Request> {
         self.extend_keys(request, groups);
         if !keyed(request) {
@@ -685,10 +612,7 @@ impl Kv {
         let base = state_shape(request, groups).and_then(|(class, block, _)| {
             let [base, _] = checkpoints(request.blocks.get(class)?);
             let boundary = (base? + 1) * block;
-            let lagging =
-                config.draft_tokens > 0 && request.num_draft_tokens < request.landed_tokens();
-            let refilled = !lagging || boundary <= request.num_draft_tokens;
-            (boundary <= request.num_computed_tokens && refilled).then_some(base?)
+            (boundary <= request.num_computed_tokens).then_some(base?)
         });
         let commits = self.commits(request, base, true, groups);
         self.hand_commits(request, commits, groups)
@@ -727,9 +651,7 @@ impl Kv {
             // before its last (SD §4.4 "The hit": a partial last block ends at most at
             // `prompt_len - 1`); a decode in flight as it left wrote that last token's entry,
             // which no lookup reaches. Its blocks are committed as it looks them up.
-            let written = if kind.is_optional() {
-                request.num_draft_tokens
-            } else if tails {
+            let written = if tails {
                 visible.min(count(request.token_ids.len()).saturating_sub(1))
             } else {
                 visible
@@ -859,15 +781,13 @@ impl Kv {
         &mut self,
         request: &mut Request,
         call: (&Batch, usize, u32),
-        (groups, config): (&[WorkerGroup], &SchedulerConfig),
+        (groups, _config): (&[WorkerGroup], &SchedulerConfig),
     ) -> Vec<runtime::Request> {
         let Some(owner) = kv_owner(request) else {
             return Vec::new();
         };
-        let batch = call.0;
         let visible = request.landed_tokens();
         let written = kept_by(request, call, groups);
-        let lagging = config.draft_tokens > 0 && request.num_draft_tokens < request.landed_tokens();
 
         let (mut asks, mut unpinned) = (Vec::new(), Vec::new());
         let mut tables = request.blocks.clone();
@@ -892,21 +812,10 @@ impl Kv {
                 if written != Some(ahead) {
                     continue;
                 }
-                let continues = batch.function.as_ref() != "refill"
-                    && lagging
-                    && request.num_draft_tokens == (base + 1) * block;
-                if continues {
-                    let given = (owner, index, ahead..ahead + 1, table.shared);
-                    give_up(request, given, &mut asks, &mut unpinned);
-                    table.end = base + 1;
-                    table.asked = table.end;
-                    table.shared = table.shared.min(table.end);
-                } else {
-                    let given = (owner, index, base..base + 1, table.shared);
-                    give_up(request, given, &mut asks, &mut unpinned);
-                    table.first = ahead;
-                    table.shared = table.shared.max(ahead);
-                }
+                let given = (owner, index, base..base + 1, table.shared);
+                give_up(request, given, &mut asks, &mut unpinned);
+                table.first = ahead;
+                table.shared = table.shared.max(ahead);
             }
         }
 
@@ -988,67 +897,4 @@ impl Kv {
             _ => None,
         }
     }
-
-    /// The `Release` of `request`'s whole draft table: its draft cache is empty from now on, and
-    /// its table starts again at the first block its next call needs (SD §4.2). Returns the
-    /// release, per region the units it frees once the buffer pool reclaims them, and the blocks
-    /// given up; `None` for a request with no draft table.
-    pub(crate) fn give_up_draft(
-        &mut self,
-        request: &mut Request,
-        groups: &[WorkerGroup],
-    ) -> Option<(Vec<runtime::Request>, Vec<u32>, u32)> {
-        let (owner, group) = (kv_owner(request)?, kv_group(request, groups)?);
-        let (index, _) = draft_class(request, groups)?;
-        let table = *request.blocks.get(index)?;
-        let mut freed = vec![0; self.regions.len()];
-        let (mut asks, mut unpinned) = (Vec::new(), Vec::new());
-        let held = table.first..table.end;
-        give_up(
-            request,
-            (owner, index, held, table.shared),
-            &mut asks,
-            &mut unpinned,
-        );
-        if let Ok(class) = u8::try_from(index) {
-            let blocks = table.end - table.first;
-            self.charge_units(&mut freed, (group, class), (blocks, 0), groups);
-        }
-
-        request.blocks[index] = Blocks::default();
-        request.num_draft_tokens = 0;
-        self.unpin(Some(request), &unpinned, groups);
-        Some((asks, freed, table.end.saturating_sub(table.first)))
-    }
-}
-
-/// The `running` requests whose draft blocks a shortage of `region` (an index) gives up first,
-/// in the order it gives them up (SD §4.4 "Drafts first", `S/speculation.rs:474-525`): those
-/// running with no call in flight whose draft table holds blocks in the region and asks for none
-/// it does not hold, the fewest tokens left to generate first.
-pub(crate) fn draft_order<'a>(
-    running: impl IntoIterator<Item = &'a Request>,
-    region: usize,
-    groups: &[WorkerGroup],
-) -> Vec<RequestId> {
-    let mut order: Vec<(u64, RequestId)> = running
-        .into_iter()
-        .filter(|request| request.status == RequestStatus::Running && request.idle())
-        .filter_map(|request| {
-            let (class, _) = draft_class(request, groups)?;
-            let group = kv_worker(request, groups)?;
-            let class_regions = group.regions(u8::try_from(class).ok()?);
-            if !class_regions.iter().any(|&r| usize::from(r) == region) {
-                return None;
-            }
-            let table = request.blocks.get(class)?;
-            let input = request.generation()?;
-            let left = u64::try_from(input.max_und_tokens)
-                .unwrap_or(u64::MAX)
-                .saturating_sub(u64::from(request.generated()));
-            (table.first < table.end && table.asked == table.end).then_some((left, request.id))
-        })
-        .collect();
-    order.sort_unstable();
-    order.into_iter().map(|(_, id)| id).collect()
 }

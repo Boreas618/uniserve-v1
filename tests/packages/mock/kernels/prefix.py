@@ -4,33 +4,61 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows", "tokens"])
 def prefix(
-    windows_ptr,
-    firsts_ptr,
-    agreed_ptr,
-    last_ptr,
+    chosen_ptr,
+    ids_ptr,
+    parents_ptr,
+    offsets_ptr,
+    commit_ptr,
+    committed_ptr,
     rows,
-    WIDTH: tl.constexpr,
+    tokens,
     BLOCK: tl.constexpr,
     ACCEPT: tl.constexpr,
 ):
-    request = tl.program_id(0)
-    if request >= rows:
+    row = tl.program_id(0)
+    if row >= rows:
         return
 
-    cols = tl.arange(0, BLOCK)
-    row_base = windows_ptr + request * WIDTH
-    cur = tl.load(row_base + cols, mask=cols < WIDTH, other=0xFFFFFFFF)
-    nxt = tl.load(row_base + cols + 1, mask=(cols + 1) < WIDTH, other=0xFFFFFFFF)
+    start = tl.load(offsets_ptr + row).to(tl.int64)
+    end = tl.load(offsets_ptr + row + 1).to(tl.int64)
+    count = (end - start).to(tl.int32)
+    j = tl.arange(0, BLOCK)
 
-    # A valid draft slot exists between adjacent distinct non-padding entries of `windows[request]`.
-    valid_draft = (
-        ((cols + 1) < WIDTH) & (cur != 0xFFFFFFFF) & (nxt != 0xFFFFFFFF) & (nxt != cur)
-    )
-    max_drafts = tl.sum(valid_draft.to(tl.uint32), axis=0)
-    kept = tl.minimum(tl.full((), ACCEPT, tl.uint32), max_drafts)
+    if count > 0:
+        in_row = j < count
+        pos = start + j
+        parents = tl.load(parents_ptr + pos, mask=in_row, other=-1)
+        chosen = tl.load(chosen_ptr + pos, mask=in_row, other=0)
 
-    first = tl.load(firsts_ptr + request)
-    tl.store(agreed_ptr + request, kept)
-    tl.store(last_ptr + request, first + kept)
+        valid_draft = (j > 0) & in_row & (parents >= 0) & (parents < count)
+        max_drafts = tl.sum(valid_draft.to(tl.uint32), axis=0)
+        kept = tl.minimum(tl.full((), ACCEPT, tl.uint32), max_drafts).to(tl.int32)
+
+        standing = in_row & ((j == 0) | (valid_draft & (j <= kept)))
+        has_next = in_row & ((j + 1) < count) & ((j + 1) <= kept)
+        next_id = tl.load(ids_ptr + pos + 1, mask=has_next, other=0)
+        committed = tl.where(has_next, next_id, chosen)
+
+        tl.store(
+            commit_ptr + pos,
+            tl.where(standing, 1, 0).to(tl.uint32),
+            mask=in_row,
+        )
+        tl.store(committed_ptr + pos, committed, mask=in_row)
+
+    if row == rows - 1:
+        for off in range(end.to(tl.int32), tokens.to(tl.int32), BLOCK):
+            idx = off + j
+            tail_mask = idx < tokens
+            tl.store(
+                commit_ptr + idx,
+                tl.zeros([BLOCK], dtype=tl.uint32),
+                mask=tail_mask,
+            )
+            tl.store(
+                committed_ptr + idx,
+                tl.zeros([BLOCK], dtype=tl.uint32),
+                mask=tail_mask,
+            )

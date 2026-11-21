@@ -492,10 +492,6 @@ pub struct Columns {
     /// checkpoint of a request's state table into the request's live block
     /// (`crate::batch::cache::LIVE`), from which its row continues.
     pub state_copies: Vec<StateCopy>,
-    /// One per call, in call order: what the call does for its request's draft cache, which a
-    /// runner that speculates with its model's drafter reads; empty for a batch whose calls draft
-    /// nothing.
-    pub drafts: Vec<DraftWork>,
     /// The image blocks the batch's prefill rows write, in token order: each block's token rows
     /// carry no id the embedding reads, and the runner writes the encoder output's rows there.
     pub vision: Vec<VisionRows>,
@@ -696,10 +692,7 @@ impl StepMode {
 
 /// Whether `function` is one of the causal token-step functions rather than a media function.
 pub fn is_token_function(function: &str) -> bool {
-    matches!(
-        function,
-        "prefill" | "refill" | "decode" | "verify" | "draft" | "expert_join"
-    )
+    matches!(function, "prefill" | "decode" | "verify" | "expert_join")
 }
 
 /// One forward's size: what it asks a captured graph to hold.
@@ -754,17 +747,6 @@ impl Shape {
             } else {
                 StepMode::VERIFY_SAMPLED
             },
-            rows,
-            tokens,
-            extent: Extent::None,
-        }
-    }
-
-    /// A drafter forward of `rows` rows holding `tokens` tokens.
-    pub const fn draft(rows: u32, tokens: u32) -> Self {
-        Self {
-            function: Cow::Borrowed("draft"),
-            mode: StepMode::DEFAULT,
             rows,
             tokens,
             extent: Extent::None,
@@ -948,31 +930,6 @@ pub struct VisionRows {
     /// The encoder output's position in the encoder-output table of the request whose row holds
     /// the block.
     pub feature: u32,
-}
-
-/// What a token call does for its request's draft cache, in a deployment
-/// that speculates with its model's drafter.
-///
-/// The draft cache entry at position `i` is the drafter's evaluation of the
-/// target's hidden state at `i` with the token at `i + 1`. A forward call
-/// writes the entries of its positions whose next token it knows: the
-/// tokens it evaluates, its own sampled token, or `lookahead`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DraftWork {
-    /// Draft tokens the call proposes after its last committed token, which
-    /// the request's next verification may verify; at most the deployment's
-    /// draft limit, and zero for none.
-    pub proposals: u32,
-    /// The token after the call's last input token, which the draft cache
-    /// entry of its last position reads; absent when the call samples that
-    /// token itself or knows none.
-    pub lookahead: Option<u32>,
-    /// The first position of a call that evaluates tokens its request's
-    /// cache already holds, its input tokens from there on, to fill the
-    /// request's draft cache: it starts from the state checkpoint at that
-    /// position (or from the beginning), writes no target K/V and leaves
-    /// its request slot's state as it was. Absent for every other call.
-    pub refill: Option<u32>,
 }
 
 /// One request's row of a media batch: what the scheduler owns of the request and its call.
@@ -1239,7 +1196,6 @@ impl Columns {
             ("targets", self.targets.len(), tokens),
             ("checkpoints", self.checkpoints.len(), rows),
             ("state_flags", self.state_flags.len(), rows),
-            ("drafts", self.drafts.len(), calls),
             ("biased", self.biased.len(), rows),
             ("banned", self.banned.len(), rows),
         ] {
@@ -1420,10 +1376,6 @@ mod tests {
         let mut per_row_commit = verification();
         per_row_commit.columns.commit = vec![0; COMMIT_FIELDS * 3];
         assert!(refusal(&per_row_commit).contains("commit"));
-
-        let mut short_drafts = verification();
-        short_drafts.columns.drafts = vec![DraftWork::default()];
-        assert!(refusal(&short_drafts).contains("drafts"));
     }
 
     /// The counts must fit the shape the bucket is chosen by, and a token batch names one call

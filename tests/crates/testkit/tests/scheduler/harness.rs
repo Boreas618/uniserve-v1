@@ -181,33 +181,20 @@ impl Deployment {
     /// The model's cache groups, each with its kind and block size in tokens: full attention,
     /// a sliding window, a recurrent state.
     pub(crate) fn cache(mut self, groups: &[(ContextPolicy, u32)]) -> Self {
-        let draft = self
-            .cache
-            .iter()
-            .copied()
-            .find(|(kind, _)| kind.is_optional());
         self.cache = groups.to_vec();
-        self.cache.extend(draft);
         self
     }
 
-    /// A deployment that speculates: its token groups verify `drafts` drafts per call and refill
-    /// their draft caches, held in a draft cache group of [`BLOCK`] tokens, the model's last; the
+    /// A deployment that speculates: its token groups verify `drafts` drafts per call; the
     /// drafter proposes `drafts` tokens with every sampled one, and each verification accepts
     /// every draft it carried ([`Harness::sample`] still names what it samples).
     pub(crate) fn speculative(mut self, drafts: u32) -> Self {
         self.drafts = drafts;
         for (_, functions) in &mut self.groups {
-            if functions.iter().any(|f| f == "prefill") {
-                functions.push("refill".to_owned());
-            }
             if functions.iter().any(|f| f == "decode") {
                 functions.push("verify".to_owned());
             }
         }
-        self.cache.retain(|(kind, _)| !kind.is_optional());
-        self.cache
-            .push((ContextPolicy::optional_lookahead(), BLOCK));
         self
     }
 
@@ -349,10 +336,6 @@ impl Deployment {
 
         let (inbox, messages) = unbounded();
         let fake = FakeExecutor::new(&ids, self.written(), inbox);
-        let fake = match self.class_of(|kind| kind.is_optional()) {
-            Some(class) => fake.with_draft(class, BLOCK),
-            None => fake,
-        };
         let fake = match self.class_of(|kind| kind.is_overwrite()) {
             Some(class) => fake.with_checkpoints(class, BLOCK),
             None => fake,
@@ -528,10 +511,10 @@ impl Deployment {
 
     /// The classes a prefill, decode or verification row writes at the block of each of its cache
     /// positions, with their block sizes: every cache group but a recurrent state, whose
-    /// checkpoints rows name, and the draft cache, which refills write.
+    /// checkpoints rows name.
     fn written(&self) -> Vec<(u8, u32)> {
         let classes = (0..).zip(&self.cache);
-        let written = classes.filter(|(_, (kind, _))| !kind.is_overwrite() && !kind.is_optional());
+        let written = classes.filter(|(_, (kind, _))| !kind.is_overwrite());
         written.map(|(class, (_, block))| (class, *block)).collect()
     }
 
@@ -578,20 +561,12 @@ impl Deployment {
     /// ranks state none: a refill would evaluate positions behind its slot's own from a state the
     /// runner has none of.
     fn capacity(&self, index: usize) -> Capacity {
-        let stateful = self.class_of(|kind| kind.is_overwrite()).is_some();
-        let functions: Vec<String> = self.groups[index]
-            .1
-            .iter()
-            .filter(|function| function.as_str() != "refill" || !stateful)
-            .cloned()
-            .collect();
+        let functions: Vec<String> = self.groups[index].1.clone();
         let serves = |name: &str| functions.iter().any(|function| function == name);
-        let tokens = ["prefill", "decode", "verify", "refill"]
-            .into_iter()
-            .any(serves);
+        let tokens = ["prefill", "decode", "verify"].into_iter().any(serves);
 
         let mut buckets = Vec::new();
-        if serves("prefill") || serves("refill") {
+        if serves("prefill") {
             buckets.push(Shape::prefill(
                 self.rows,
                 self.tokens,
@@ -655,12 +630,11 @@ impl Deployment {
         }
     }
 
-    /// The deployment's block size: that of the cache group with the widest token rows, the
-    /// largest of the model's that is not the draft cache's; `None` for a model of no cache.
+    /// The deployment's block size: that of the cache group with the widest token rows; `None` for
+    /// a model of no cache.
     fn block_size(&self) -> Option<NonZeroU32> {
         self.cache
             .iter()
-            .filter(|(kind, _)| !kind.is_optional())
             .map(|(_, block)| *block)
             .max()
             .and_then(NonZeroU32::new)

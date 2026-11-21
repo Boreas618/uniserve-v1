@@ -3845,15 +3845,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "qwen36-mtp"
-version = "2.0.0"
-dependencies = [
- "layers",
- "qwen36",
- "uniserve",
-]
-
-[[package]]
 name = "qwen4-exp"
 version = "2.0.0"
 dependencies = [
@@ -5479,7 +5470,7 @@ dependencies = [
  "kv-events",
  "openai",
  "qwen3",
- "qwen36-mtp",
+ "qwen36",
  "qwen4-exp",
  "request-probes",
  "sql-query",

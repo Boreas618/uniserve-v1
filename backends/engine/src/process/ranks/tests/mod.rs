@@ -181,13 +181,13 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     assert_eq!(*runs, vec![(number, 1, 1)]);
     succeeded(workers.map(GroupId(0), slot, RequestId(3), allocate, allocated));
 
-    // What the group's ranks state of it: prefill, refill and decode on every slot, over its one
+    // What the group's ranks state of it: prefill and decode on every slot, over its one
     // full-attention cache group of 64-token pages.
     let stated_capacities = capacities(&ranks, &open, (&[], Vec::new())).unwrap();
     assert_eq!(stated_capacities.len(), 1);
     let (id, capacity) = &stated_capacities[0];
     assert_eq!(*id, GroupId(0));
-    for function in ["prefill", "decode", "refill"] {
+    for function in ["prefill", "decode"] {
         assert!(capacity.serves(function), "{function}");
         assert_eq!(capacity.rows(function), SLOTS);
     }

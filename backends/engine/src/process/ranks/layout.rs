@@ -305,10 +305,6 @@ pub fn text_layout(
             let Some(group) = cache.group(index) else {
                 continue;
             };
-            // A draft page is given up first under pressure and never stored.
-            if group.draft() {
-                continue;
-            }
             let shape = host::page_shape(cache, index)?;
             let pages = pages_of(shape.page_bytes, group);
             sized.push((index, shape, pages));

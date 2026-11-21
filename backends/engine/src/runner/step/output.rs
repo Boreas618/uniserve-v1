@@ -441,6 +441,47 @@ pub(crate) fn verification_output_slices(
     verification_output_from_slices(columns, bucket, vocabulary, candidates, &slices, agreed)
 }
 
+/// Attaches the `[rows, drafts]` proposal tensor read back from a speculative forward to each
+/// call's [`CallOutput::draft_token_ids`].
+pub(crate) fn attach_proposals(
+    columns: &Columns,
+    vocabulary: u32,
+    drafts: usize,
+    proposals: &[u32],
+    calls: &mut [CallOutput],
+) -> Result<()> {
+    if drafts == 0 {
+        return Ok(());
+    }
+    for (index, (call, output)) in columns.rows.calls.iter().zip(calls).enumerate() {
+        if output.status != CallStatus::Ok || output.tokens.is_empty() {
+            continue;
+        }
+        let row = if call.function == "verify" || call.function == "decode" {
+            index
+        } else {
+            let Some(last) = (call.rows.end as usize).checked_sub(1) else {
+                continue;
+            };
+            last
+        };
+        let base = row * drafts;
+        let slice = proposals.get(base..base + drafts).ok_or_else(|| {
+            Error::Invariant(format!(
+                "proposals hold {} entries and row {row} needs {drafts} drafts",
+                proposals.len()
+            ))
+        })?;
+        for &token in slice {
+            if token >= vocabulary {
+                break;
+            }
+            output.draft_token_ids.push(token);
+        }
+    }
+    Ok(())
+}
+
 /// Fails each call of `refused`, by its index among `calls` with the reason it was refused
 /// (`columns::slot_mapping`): its tokens wrote no cache entry, so it reports no token and no
 /// state, as an invariant violation of the control plane, which scheduled a row outside the

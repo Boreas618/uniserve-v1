@@ -7,7 +7,7 @@ publish = false
 description = "A deployment of the hybrid Qwen3.6 model package with its multi-token-prediction drafter, which the end-to-end cases serve as `package`."
 
 [dependencies]
-qwen36-mtp = { path = "../../../packages/models/qwen36-mtp" }
+qwen36.workspace = true
 uniserve.workspace = true
 
 [lints]

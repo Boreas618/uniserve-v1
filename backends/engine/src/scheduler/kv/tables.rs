@@ -114,7 +114,7 @@ fn usable(tiers: &[u8], range: Range<u32>, host: bool) -> Option<(u32, u32)> {
 /// `state_copies` name (`rows.rs`).
 pub(crate) fn kept(function: &str, start: u32, end: u32, block: u32, interval: u32) -> Option<u32> {
     let boundary = end / block * block;
-    let keeps = matches!(function, "prefill" | "refill") || boundary.is_multiple_of(interval);
+    let keeps = function == "prefill" || boundary.is_multiple_of(interval);
     (boundary > start && keeps).then_some(boundary)
 }
 
@@ -213,10 +213,9 @@ pub(super) fn ask(blocks: &mut Blocks, at: u32, count: u32) {
     blocks.asked = blocks.asked.max(at.saturating_add(count));
 }
 
-/// The largest block size of the classes that bound a hit: all but the draft cache's.
+/// The largest block size of the model's cache classes.
 pub(super) fn step(shapes: &[(ContextPolicy, u32)]) -> u32 {
-    let sizes = shapes.iter().filter(|(kind, _)| !kind.is_optional());
-    sizes.map(|&(_, block)| block).max().unwrap_or(1).max(1)
+    shapes.iter().map(|&(_, block)| block).max().unwrap_or(1).max(1)
 }
 
 /// Whether block `at` of a sliding window of `window` tokens in blocks of `block` lies in the
@@ -456,15 +455,15 @@ impl Kv {
         }
         let tokens = &request.token_ids;
         let shapes = shapes(request, groups).iter().zip(keys.iter_mut());
-        for (class, (&(kind, block), chain)) in (0u32..).zip(shapes) {
-            let (span, block) = (kind.key_tokens(block) as usize, block as usize);
-            let complete = (tokens.len() + block).saturating_sub(span) / block.max(1);
+        for (class, (&(_, block), chain)) in (0u32..).zip(shapes) {
+            let block = block as usize;
+            let complete = tokens.len() / block.max(1);
             let mut parent = match chain.last() {
                 Some(key) => *key,
                 None => self.root(request, class),
             };
             for index in chain.len()..complete {
-                let Some(covered) = tokens.get(index * block..index * block + span) else {
+                let Some(covered) = tokens.get(index * block..(index + 1) * block) else {
                     break;
                 };
                 parent = page_key(&parent, class, 0, covered);
@@ -644,37 +643,13 @@ pub(crate) fn allocated(request: &Request, groups: &[WorkerGroup]) -> u32 {
         .unwrap_or(u32::MAX)
 }
 
-/// The class of a token request's draft cache and the tokens of one of its blocks; `None` for a
-/// model whose drafter keeps no cache of its own.
-pub(crate) fn draft_class(request: &Request, groups: &[WorkerGroup]) -> Option<(usize, u32)> {
-    let shapes = shapes(request, groups);
-    let class = shapes.iter().position(|(kind, _)| kind.is_optional())?;
-    Some((class, shapes[class].1))
+/// The proposals a verification of the request asks its model's embedded drafter for.
+fn proposals(config: &SchedulerConfig) -> u32 {
+    u32::try_from(config.draft_tokens).unwrap_or(u32::MAX)
 }
 
-/// The tokens the request's draft class holds blocks for (SD §2.2).
-pub(crate) fn allocated_draft(request: &Request, groups: &[WorkerGroup]) -> u32 {
-    draft_class(request, groups).map_or(0, |(class, block)| {
-        let held = request.blocks.get(class).map_or(0, |blocks| blocks.end);
-        held.saturating_mul(block)
-    })
-}
-
-/// The proposals a verification of the request asks its drafter for, which it writes beyond its
-/// own tokens: the deployment's draft count while the draft cache covers the request's tokens
-/// (`rows.rs`).
-fn proposals(request: &Request, config: &SchedulerConfig) -> u32 {
-    let complete = request.num_draft_tokens >= request.landed_tokens();
-    let drafts = u32::try_from(config.draft_tokens).unwrap_or(u32::MAX);
-    if complete { drafts } else { 0 }
-}
-
-/// Whether the blocks a call of `phase` of `tokens` tokens writes are ones the request holds and
-/// may write (SD §3.4, §4.4): its end lies within `allocated` (a verification's proposals
-/// included), a refill's within `allocated_draft`; every block it writes lies at or after its
-/// class's `shared`; the first row on a slot that continues a cached prefix finds the checkpoint
-/// it restores; and a call that keeps a recurrent-state checkpoint holds that one writable. A
-/// media call's blocks are held from its admission.
+/// Whether the blocks a call of `function` of `tokens` tokens writes are ones the request holds
+/// and may write.
 pub(crate) fn holds_blocks_for(
     request: &Request,
     (function, tokens): (&str, u32),
@@ -682,37 +657,28 @@ pub(crate) fn holds_blocks_for(
     config: &SchedulerConfig,
 ) -> bool {
     let computed = request.num_computed_tokens;
-    let (start, end, draft) = match function {
-        "prefill" | "decode" => (computed, computed.saturating_add(tokens), false),
+    let longest = longest(request, groups);
+    let (start, end) = match function {
+        "prefill" | "decode" => (computed, computed.saturating_add(tokens)),
         "verify" => {
             let end = computed.saturating_add(tokens);
             (
                 computed,
-                end.saturating_add(proposals(request, config)),
-                false,
+                end.saturating_add(proposals(config)).min(longest),
             )
-        }
-        "refill" => {
-            let start = request.num_draft_tokens;
-            (start, start.saturating_add(tokens), true)
         }
         _ => return true,
     };
-    let limit = if draft {
-        allocated_draft(request, groups)
-    } else {
-        allocated(request, groups)
-    };
-    if end > limit {
+    if end > allocated(request, groups) {
         return false;
     }
 
     let classes = shapes(request, groups).iter().zip(&request.blocks);
     let writable = classes
-        .filter(|((kind, _), _)| !kind.is_overwrite() && kind.is_optional() == draft)
+        .filter(|((kind, _), _)| !kind.is_overwrite())
         .all(|(&(_, block), blocks)| start / block >= blocks.shared);
     // Every call reads and writes the live block; a verification also writes a block of the
-    // state after each token it evaluates (its proposals run on the drafter alone).
+    // state after each token it evaluates.
     let working = match function {
         "verify" => 1 + tokens,
         _ => 1,
@@ -770,7 +736,6 @@ pub(crate) fn fit_chunk(
 ) -> u32 {
     let start = match function {
         "prefill" => request.num_computed_tokens,
-        "refill" => request.num_draft_tokens,
         _ => return tokens,
     };
     let Some((class, block, _)) = state_shape(request, groups) else {
@@ -832,22 +797,12 @@ pub(crate) fn next_call(request: &Request, step: &Step) -> Option<(&'static str,
     if step.config.draft_tokens == 0 {
         return Some(("decode", start, start.saturating_add(1)));
     }
-    let verified = 1 + request.drafts() + proposals(request, step.config);
+    let verified = 1 + request.drafts() + proposals(step.config);
     Some(("verify", start, start.saturating_add(verified)))
 }
 
 /// The `Allocate`s a running token request needs so that the blocks asked for cover its next
-/// call and [`LOW_WATERMARK`] blocks beyond it (SD §3.4 `allocate_ahead`, §4.4), an attention
-/// class's within the blocks of the model's length ([`reach`]), per class: the
-/// class, the position, the count, and how many of those blocks the next call itself writes (the
-/// rest are the low watermark's). A full-attention or sliding-window class is grown from `asked`;
-/// a recurrent-state class asks for the checkpoint its next call or refill keeps, or a later
-/// decode keeps within the low watermark, one ahead at a time; the draft cache is grown over the
-/// target's next call while it covers the request's tokens, or over its next refill chunk (the
-/// one after the refill in flight) when the request is placed for refills, and no call needs it.
-/// A request with no next call asks for nothing. The caller asks only what the regions'
-/// `available` covers, and at most one `Allocate` per class outstanding; the request is short
-/// only when the blocks its next call writes are not covered (SD §3.6).
+/// call and [`LOW_WATERMARK`] blocks beyond it.
 pub(crate) fn ahead(request: &Request, step: &Step) -> Vec<(u8, u32, u32, u32)> {
     let mut asks = Vec::new();
     if request.status != RequestStatus::Running || request.generation().is_none() {
@@ -859,34 +814,6 @@ pub(crate) fn ahead(request: &Request, step: &Step) -> Vec<(u8, u32, u32, u32)> 
     let groups = step.groups;
     let longest = longest(request, groups);
     let drafts = step.config.draft_tokens;
-    let state = state_shape(request, groups).map(|(class, block, _)| (class, block));
-    let budget = step.budget.tokens;
-    // A refill is prepared only for a request placed for one: no group of a model that keeps a
-    // recurrent state serves a refill, and a request split across prefill and decode groups never
-    // refills (SD §3.5 `place`). The checkpoint a refill that never runs keeps would hold the
-    // state table's place ahead, and the checkpoint the decode's next kept boundary needs would
-    // never be asked for.
-    let refills = request.placement.contains_key("refill");
-    let refill =
-        (drafts > 0 && refills && request.num_draft_tokens < request.refill_end()).then(|| {
-            let from = request.refill_start(state);
-            (
-                from,
-                from.saturating_add(request.refill_chunk(budget, state)),
-            )
-        });
-    // A refill's draft blocks are asked for one step before it runs, as a prompt chunk's are:
-    // while a refill is in flight, those of the chunk after it, which starts where the one in
-    // flight ends, within the draft blocks the table holds.
-    let refilled = refill.map(|(_, end)| {
-        if request.in_flight("refill") == 0 {
-            return end;
-        }
-        let held = allocated_draft(request, groups);
-        held.saturating_add(budget)
-            .min(request.refill_end())
-            .max(end)
-    });
 
     for (index, (&(kind, block), blocks)) in shapes(request, groups)
         .iter()
@@ -903,36 +830,17 @@ pub(crate) fn ahead(request: &Request, step: &Step) -> Vec<(u8, u32, u32, u32)> 
                 let count = working - request.live_asked;
                 asks.push((class, LIVE + request.live_asked, count, count));
             }
-            // The checkpoint of the next call is needed when the call keeps it; a refill's is
-            // not, since a refill takes only the units the regions have free.
-            let target = checkpoint_ahead(request, function, (start, end), groups);
-            let refilled = || {
-                let (start, end) = refill?;
-                let (position, _) = checkpoint_ahead(request, "refill", (start, end), groups)?;
-                Some((position, false))
-            };
-            if let Some((position, kept)) = target.or_else(refilled) {
+            if let Some((position, kept)) = checkpoint_ahead(request, function, (start, end), groups)
+            {
                 asks.push((class, position, 1, u32::from(kept)));
             }
             continue;
         }
-        let (end, required) = match (kind.is_optional(), refilled) {
-            (false, _) => (end, true),
-            (true, None) => (end, false),
-            (true, Some(end)) => (end, false),
-        };
+        let end = end.min(longest);
         let written = end.div_ceil(block);
-        let wanted = if kind.is_optional() {
-            written.saturating_add(LOW_WATERMARK)
-        } else {
-            reach(end, block, longest)
-        };
-        if blocks.asked < wanted && (required || drafts > 0) {
-            let needed = if required {
-                written.saturating_sub(blocks.asked)
-            } else {
-                0
-            };
+        let wanted = reach(end, block, longest);
+        if blocks.asked < wanted {
+            let needed = written.saturating_sub(blocks.asked);
             asks.push((class, blocks.asked, wanted - blocks.asked, needed));
         }
     }
@@ -940,10 +848,7 @@ pub(crate) fn ahead(request: &Request, step: &Step) -> Vec<(u8, u32, u32, u32)> 
 }
 
 /// The position of the recurrent-state checkpoint a call of `function` over `start..end` keeps and
-/// that the request does not hold or ask for yet, when it may ask for it now: the table holds at
-/// most its base and asks for nothing, and the position lies beyond it; with whether the call
-/// itself keeps it. A decode asks for the checkpoint of the next kept boundary once it lies
-/// within the low watermark, before a call keeps it.
+/// that the request does not hold or ask for yet, when it may ask for it now.
 fn checkpoint_ahead(
     request: &Request,
     function: &str,
@@ -957,7 +862,7 @@ fn checkpoint_ahead(
     }
 
     let boundary = match function {
-        "prefill" | "refill" => kept_for(request, function, (start, end), block, interval)?,
+        "prefill" => kept_for(request, function, (start, end), block, interval)?,
         _ => {
             // The kept boundaries of decodes are the multiples of both sizes.
             let (mut a, mut b) = (block, interval.max(1));
@@ -1005,14 +910,8 @@ impl Kv {
             let Some(group) = kv_group(request, step.groups) else {
                 continue;
             };
-            let shapes = shapes(request, step.groups);
             for (class, _, count, _) in ahead(request, step) {
-                let drafts = shapes
-                    .get(usize::from(class))
-                    .is_some_and(|(kind, _)| kind.is_optional());
-                if !drafts {
-                    self.charge_units(&mut reserve, (group, class), (count, 0), step.groups);
-                }
+                self.charge_units(&mut reserve, (group, class), (count, 0), step.groups);
             }
         }
         reserve
@@ -1058,9 +957,6 @@ impl Kv {
                 let Ok(class) = u8::try_from(index) else {
                     continue;
                 };
-                if policy.is_optional() {
-                    continue;
-                }
                 let block = block.max(1);
                 let most = if policy.is_overwrite() {
                     2
@@ -1251,9 +1147,6 @@ impl Kv {
             let Ok(class) = u8::try_from(index) else {
                 continue;
             };
-            if policy.is_optional() {
-                continue;
-            }
             let pages = prompt.div_ceil(block);
             let least = if policy.is_overwrite() {
                 pages.min(2)
@@ -1443,12 +1336,9 @@ impl Kv {
         let limit = prompt.saturating_sub(1) / step * step;
         let host = reads_host(request);
         let tiers = self.tiers(request, group, groups);
-        let required: Vec<usize> = (0..shapes.len())
-            .filter(|&class| !shapes[class].0.is_optional())
-            .collect();
 
         let accepts = |boundary: u32| {
-            let read = required.iter().all(|&class| {
+            let read = (0..shapes.len()).all(|class| {
                 let (kind, block) = shapes[class];
                 usable(&tiers[class], needed(kind, block, boundary), host).is_some()
             });
@@ -1462,7 +1352,7 @@ impl Kv {
 
         let top = prompt.saturating_sub(1).min(hit + step - 1);
         for end in (hit + 1..=top).rev().filter(|_| tails) {
-            let held = required.iter().all(|&class| {
+            let held = (0..shapes.len()).all(|class| {
                 let (kind, block) = shapes[class];
                 let rest = end % block;
                 if (kind.is_overwrite() && rest != 0)
@@ -1483,22 +1373,11 @@ impl Kv {
 
         for (class, &(kind, block)) in shapes.iter().enumerate() {
             let tiers = &tiers[class];
-            outlooks[class] = if kind.is_optional() {
-                let range = 0..(hit / block).min(count(tiers.len()));
-                let device = tiers[..range.end as usize]
-                    .iter()
-                    .take_while(|tier| **tier & DEVICE != 0)
-                    .count();
-                run(0, count(device), count(device))
-            } else {
-                let range = needed(kind, block, hit);
-                let (device, loaded) = usable(tiers, range.clone(), host).unwrap_or((0, 0));
-                let shared = range.start + device + loaded;
-                // A hit past the last boundary ends in a partial last block, held on the device
-                // under its tail key, which is cloned after the blocks read.
-                let clone = !hit.is_multiple_of(step) && !hit.is_multiple_of(block);
-                run(range.start, shared, shared + u32::from(clone))
-            };
+            let range = needed(kind, block, hit);
+            let (device, loaded) = usable(tiers, range.clone(), host).unwrap_or((0, 0));
+            let shared = range.start + device + loaded;
+            let clone = !hit.is_multiple_of(step) && !hit.is_multiple_of(block);
+            outlooks[class] = run(range.start, shared, shared + u32::from(clone));
         }
         (hit, outlooks)
     }
@@ -1544,14 +1423,13 @@ impl Kv {
         let present = |boundary: u32| {
             shapes.iter().zip(&tiers).all(|(&(kind, block), tiers)| {
                 let range = needed(kind, block, boundary);
-                kind.is_optional()
-                    || tiers
-                        .get(range.start as usize..range.end as usize)
-                        .is_some_and(|tiers| {
-                            tiers
-                                .iter()
-                                .all(|tier| *tier & (DEVICE | HOST | REMOTE) != 0)
-                        })
+                tiers
+                    .get(range.start as usize..range.end as usize)
+                    .is_some_and(|tiers| {
+                        tiers
+                            .iter()
+                            .all(|tier| *tier & (DEVICE | HOST | REMOTE) != 0)
+                    })
             })
         };
         // A prefetch deepens the hit only to a boundary the admission holds alone, as `lookup`
@@ -1581,7 +1459,7 @@ impl Kv {
             let keys = keys
                 .get(from..(range.end as usize).min(keys.len()))
                 .unwrap_or_default();
-            if kind.is_optional() || keys.is_empty() {
+            if keys.is_empty() {
                 continue;
             }
             asks.push(runtime::Request::Prefetch {
@@ -1841,20 +1719,7 @@ impl Kv {
             let Ok(class) = u8::try_from(index) else {
                 continue;
             };
-            let (at, count) = if kind.is_optional() {
-                // The draft cache over the first chunk, where the deployment drafts: the prefill
-                // writes its entries, which count only in draft blocks the request holds (SD
-                // §4.4). Draft blocks are outside admission: a `Full` to them leaves the draft
-                // cache short (`admission_responded`). A draft cache with a pin in flight
-                // (`table.asked > table.end`) waits for its pin to return (`Kv::filled`), so that
-                // a pin that falls short leaves no gap in its table, which the admission does not
-                // settle on (`settled`).
-                if step.config.draft_tokens == 0 || table.asked > table.end {
-                    continue;
-                }
-                let wanted = end.div_ceil(block) + LOW_WATERMARK;
-                (table.asked, wanted.saturating_sub(table.asked))
-            } else if kind.is_overwrite() {
+            let (at, count) = if kind.is_overwrite() {
                 let Some(at) = kept_for(request, "prefill", (hit, end), block, interval) else {
                     continue;
                 };

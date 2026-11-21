@@ -288,7 +288,6 @@ pub(super) fn attached(attachments: &[(GroupId, OwnerId, u32)]) -> Request {
         listing: 0,
         keys: Vec::new(),
         spec_token_ids: Vec::new(),
-        num_draft_tokens: 0,
         live: 0,
         live_asked: 0,
         num_encoded_inputs: 0,

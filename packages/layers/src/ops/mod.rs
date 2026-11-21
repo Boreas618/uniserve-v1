@@ -19,4 +19,4 @@ pub use tensor::*;
 pub use uniserve::checkpoint::{Load, LoadArgs};
 pub use uniserve::kernel::{Arg, Kernel, Op, call, listed};
 pub use uniserve::probe::{RangeMarker, RangeMarkerArgs};
-pub use uniserve::speculative::{Accept, AcceptArgs};
+pub use uniserve::progress::{Accept, AcceptArgs};

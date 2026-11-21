@@ -63,10 +63,6 @@ pub(crate) enum Decision {
     Execute,
 }
 
-/// The function of the drafter's forward, which a speculating deployment's step computes after
-/// its own.
-pub(crate) const DRAFT: &str = "draft";
-
 /// The function of the steps a bucket serves, as the runner names it; `None` for a bucket that
 /// runs beside a step (an expert join's), which follows the step it runs beside.
 pub(crate) fn function(name: &str) -> Option<&'static str> {
@@ -74,7 +70,6 @@ pub(crate) fn function(name: &str) -> Option<&'static str> {
         "decode" => Some("decode"),
         "verify" => Some("verify"),
         "prefill" => Some("prefill"),
-        "draft" => Some(DRAFT),
         _ => None,
     }
 }
@@ -418,7 +413,7 @@ impl Policy {
                 RUNNER,
                 KEY,
                 RUN,
-                &(Forward::new(function, tokens), batch, [0u32; 5], requests),
+                &(Forward::new(function, tokens), batch, [0u32; 7], requests),
             )
             .map_err(refused);
 
@@ -443,17 +438,13 @@ mod tests {
         registry::tree_builtins().expect("the built-in packages build")
     }
 
-    /// A verification of two rows of eight tokens, its drafter's shape, and a decode of one row.
-    fn buckets() -> [Bucket; 3] {
-        [
-            Bucket::verify(2, 3, true),
-            Bucket::draft(2, 8),
-            Bucket::decode(1, true),
-        ]
+    /// A verification of two rows of eight tokens and a decode of one row.
+    fn buckets() -> [Bucket; 2] {
+        [Bucket::verify(2, 3, true), Bucket::decode(1, true)]
     }
 
     #[test]
-    fn the_built_in_runner_replays_a_speculating_step_and_then_its_drafter_s_shape() {
+    fn the_built_in_runner_replays_a_speculating_step_as_one_verify_graph() {
         let buckets = buckets();
         let mut policy = Policy::new((builtins(), None), buckets.iter()).unwrap();
         assert!(buckets.iter().all(|bucket| policy.captures(bucket)));
@@ -461,24 +452,17 @@ mod tests {
         let requests = [proto::request::RequestId(1), proto::request::RequestId(2)];
         let decisions = policy.run("verify", 8, &requests, 7).unwrap();
 
-        let shape = |function: &'static str| Shape {
-            function: function.into(),
+        let shape = Shape {
+            function: "verify".into(),
             tokens: 8,
             requests: 2,
             micros: 0,
         };
-        assert_eq!(
-            decisions.of("verify", 7).unwrap(),
-            Decision::Replay(shape("verify"))
-        );
-        assert_eq!(
-            decisions.of(DRAFT, 7).unwrap(),
-            Decision::Replay(shape(DRAFT))
-        );
+        assert_eq!(decisions.of("verify", 7).unwrap(), Decision::Replay(shape));
     }
 
     #[test]
-    fn a_deployment_that_prepares_no_drafter_s_shape_computes_each_step_once() {
+    fn a_deployment_computes_each_decode_step_once() {
         let buckets = [Bucket::decode(1, true)];
         let mut policy = Policy::new((builtins(), None), buckets.iter()).unwrap();
 
@@ -487,7 +471,6 @@ mod tests {
             .unwrap();
 
         assert!(matches!(decisions.of("decode", 3), Ok(Decision::Replay(_))));
-        assert!(decisions.of(DRAFT, 3).is_err());
     }
 
     #[test]

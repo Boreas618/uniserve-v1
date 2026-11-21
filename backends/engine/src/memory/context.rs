@@ -112,21 +112,17 @@ pub struct ContextLayout {
     /// The fields each layer keeps, as the model declared them: a position's entries of an
     /// appended context's planes, or a request's state of an overwritten context.
     pub fields: Vec<Vec<StateField>>,
-    /// Function that writes these planes when restricted to a secondary function (e.g. `"draft"`).
-    pub writer: Option<String>,
     /// True when this appended context carries ephemeral step rows rather than pool blocks.
     pub ephemeral: bool,
 }
 
 impl ContextLayout {
-    /// Appended attention-plane context of `fields` at each position of each of its layers
-    /// (optionally restricted to `writer` and/or sliding `window`).
+    /// Appended attention-plane context of `fields` at each position of each of its layers.
     pub fn appended_planes(
         name: impl Into<String>,
         (window, bytes_per_position): (usize, u64),
         planes: AttentionPlanes,
         fields: Vec<StateField>,
-        writer: Option<String>,
     ) -> Self {
         let name = name.into();
         let mut decl = ContextDecl::new(name.clone(), Kind::Append, window, false);
@@ -136,7 +132,6 @@ impl ContextLayout {
             decl,
             fields: vec![fields; planes.layers as usize],
             planes: Some(planes),
-            writer,
             ephemeral: false,
         }
     }
@@ -155,7 +150,6 @@ impl ContextLayout {
             decl,
             planes: None,
             fields,
-            writer: None,
             ephemeral: false,
         }
     }
@@ -170,12 +164,11 @@ impl ContextLayout {
             decl,
             planes: None,
             fields: Vec::new(),
-            writer: None,
             ephemeral: false,
         }
     }
 
-    /// Ephemeral appended context carrying per-step rows (e.g. hidden rows forwarded to a drafter).
+    /// Ephemeral appended context carrying per-step rows rather than pool pages.
     pub fn ephemeral_rows(name: impl Into<String>, bytes_per_position: u64) -> Self {
         let name = name.into();
         let mut decl = ContextDecl::new(name.clone(), Kind::Append, 0, false);
@@ -185,7 +178,6 @@ impl ContextLayout {
             decl,
             planes: None,
             fields: Vec::new(),
-            writer: None,
             ephemeral: true,
         }
     }
@@ -199,17 +191,6 @@ impl ContextLayout {
     pub fn is_overwrite(&self) -> bool {
         self.decl.kind == Kind::Overwrite
     }
-
-    /// Whether `function` writes this context's attention planes.
-    pub fn written_by(&self, function: &str) -> bool {
-        if self.planes.is_none() {
-            return false;
-        }
-        match self.writer.as_deref() {
-            Some(writer) => writer == function,
-            None => function != "draft",
-        }
-    }
 }
 
 /// An appended context of keys and values: `(layers, kv_heads, head_dim, index_keys)`.
@@ -218,23 +199,24 @@ pub type KeyValues = (u32, u32, u32, Option<IndexKeys>);
 /// The primary appended attention-plane context of `contexts`; `None` for a model that declares none.
 pub fn pages(contexts: &[ContextLayout]) -> Option<KeyValues> {
     contexts.iter().find_map(|ctx| {
-        if ctx.writer.is_some() {
-            return None;
-        }
         ctx.planes
             .map(|p| (p.layers, p.kv_heads, p.head_dim, p.index_keys))
     })
 }
 
-/// The secondary (`"draft"`) attention-plane context of `contexts`; `None` when none is declared.
-pub fn draft_pages(contexts: &[ContextLayout]) -> Option<KeyValues> {
-    contexts.iter().find_map(|ctx| {
-        if ctx.writer.as_deref() != Some("draft") {
-            return None;
-        }
-        ctx.planes
-            .map(|p| (p.layers, p.kv_heads, p.head_dim, p.index_keys))
-    })
+/// Every appended attention-plane context of `contexts`, in declaration order.
+pub fn all_pages(contexts: &[ContextLayout]) -> Vec<(&str, KeyValues)> {
+    contexts
+        .iter()
+        .filter_map(|ctx| {
+            ctx.planes.map(|p| {
+                (
+                    ctx.name.as_str(),
+                    (p.layers, p.kv_heads, p.head_dim, p.index_keys),
+                )
+            })
+        })
+        .collect()
 }
 
 /// Every layer of the overwritten contexts of `contexts`, in declaration order.
@@ -283,7 +265,6 @@ mod tests {
                     index_keys: None,
                 },
                 Vec::new(),
-                None,
             ),
             ContextLayout::appended_planes(
                 "kv_window",
@@ -295,7 +276,6 @@ mod tests {
                     index_keys: None,
                 },
                 Vec::new(),
-                None,
             ),
             ContextLayout::overwritten(
                 "video_state",

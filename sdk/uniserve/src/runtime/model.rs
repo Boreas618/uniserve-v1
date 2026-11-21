@@ -80,6 +80,9 @@ pub trait Model: Sized + 'static {
 pub struct Batch<'step, S = ()> {
     /// The token ids of the step, every request's after the previous one's.
     pub ids: &'step Tensor,
+    /// Each token's parent among its row's tokens (`[tokens]` I32): `-1` for the row's root or
+    /// for a column carrying no proposal, `0..` for a proposed token's parent offset in the row.
+    pub parents: &'step Tensor,
     /// The position of each token in its request, `[tokens]`; or, for a step lent the rows of a
     /// context keyed by content whose rows take a position on several rotary axes (an image's
     /// rows: time, row and column), each token's coordinates, `[axes, tokens]`: a token the
@@ -90,6 +93,9 @@ pub struct Batch<'step, S = ()> {
     /// The tokens of the step whose next token is chosen: each request's last, and every
     /// position a verification step checks.
     pub logits: &'step Tensor,
+    /// The step's Philox uniform draws (`[2, tokens]` F32): row 0 for sampling, row 1 for
+    /// verification acceptance.
+    pub draws: &'step Tensor,
     /// Each request's sampling parameters and seed, from its record.
     pub sampling: &'step Tensor,
     /// The batch's requests in its order: what a function reads of their records beyond the
@@ -109,9 +115,11 @@ impl<S> Batch<'_, S> {
     pub fn part<T>(&mut self, part: impl FnOnce(&mut S) -> &mut T) -> Batch<'_, T> {
         Batch {
             ids: self.ids,
+            parents: self.parents,
             positions: self.positions,
             offsets: self.offsets,
             logits: self.logits,
+            draws: self.draws,
             sampling: self.sampling,
             requests: self.requests,
             contexts: part(self.contexts),

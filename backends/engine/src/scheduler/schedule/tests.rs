@@ -178,93 +178,15 @@ fn a_token_request_is_placed_by_the_roles_of_the_groups() {
     assert_eq!(scheduler.groups[0].occupancy.requests(), 1);
 }
 
-/// Under a shortage, the idle requests with the fewest tokens left give up their whole draft
-/// tables first, each by one `Release` the workers of its entries stamp, until the units
-/// cover it; a request with a call in flight keeps its table.
+/// A kernel generation of no drafts runs the requests' next steps as decodes on the group whose
+/// verifications held them; one of drafts runs them as verifications again, on the same group.
 #[test]
-fn draft_tables_are_given_up_fewest_tokens_left_first() {
-    let mut bench = bench(1024);
-    bench.scheduler.groups[0].capacity.cache_groups =
-        vec![(ContextPolicy::optional_lookahead(), 16)];
-    let first = running(&mut bench);
-    let scheduler = &mut bench.scheduler;
-    let table = |end| Blocks {
-        first: 0,
-        shared: 0,
-        end,
-        asked: end,
-    };
-
-    // Request 2 has 2 tokens left to generate, request 1 has 4.
-    let mut second = scheduler.requests[&first].clone();
-    let owner = OwnerId(12);
-    second.id = RequestId(2);
-    second.attachments = vec![(A, owner, 5, false)];
-    if let proto::request::Request::Generation(input) = &mut second.input {
-        input.request_id = RequestId(2);
-        input.max_und_tokens = 2;
-    }
-    second.blocks[usize::from(KV)] = table(2);
-    second.num_draft_tokens = 32;
-    scheduler.owners.insert(owner, second.id);
-    scheduler.requests.insert(second.id, second);
-    scheduler.running.push(RequestId(2));
-    scheduler.requests.get_mut(&first).unwrap().blocks[usize::from(KV)] = table(3);
-
-    assert_eq!(scheduler.give_up_drafts(0, 2), 0);
-    let release = |owner, count| runtime::Request::Release {
-        owner,
-        class: KV,
-        at: 0,
-        count,
-        after: Vec::new(),
-    };
-    let stamps: Vec<_> = bench
-        .stamps()
-        .into_iter()
-        .filter(|(group, _)| *group == A)
-        .collect();
-    assert_eq!(stamps, [(A, release(owner, 2))]);
-    let scheduler = &mut bench.scheduler;
-    assert_eq!(scheduler.requests[&RequestId(2)].num_draft_tokens, 0);
-    assert_eq!(
-        scheduler.requests[&RequestId(2)].blocks[0],
-        Blocks::default()
-    );
-
-    // Request 1 has a call in flight: it keeps its table, and the shortage stays.
-    scheduler
-        .requests
-        .get_mut(&first)
-        .unwrap()
-        .scheduled
-        .insert("decode".to_owned(), 1);
-    assert_eq!(scheduler.give_up_drafts(0, 2), 2);
-    scheduler
-        .requests
-        .get_mut(&first)
-        .unwrap()
-        .completed
-        .insert("decode".to_owned(), 1);
-    assert_eq!(scheduler.give_up_drafts(0, 5), 2);
-    let stamps: Vec<_> = bench
-        .stamps()
-        .into_iter()
-        .filter(|(group, _)| *group == A)
-        .collect();
-    assert_eq!(stamps, [(A, release(OWNER_A, 3))]);
-}
-
-/// A kernel generation of no drafts gives up every request's draft table at its boundary
-/// and runs the requests' next steps as decodes on the group whose verifications held them;
-/// one of drafts runs them as verifications and refills again, on the same group.
-#[test]
-fn a_generation_of_no_drafts_gives_up_the_draft_tables_and_decodes() {
+fn a_generation_of_no_drafts_decodes_on_the_same_group() {
     let functions = |names: &[&str]| -> BTreeMap<String, u32> {
         names.iter().map(|name| ((*name).to_owned(), 16)).collect()
     };
-    let verifying = functions(&["prefill", "verify", "refill"]);
-    let decoding = functions(&["prefill", "decode", "refill"]);
+    let verifying = functions(&["prefill", "verify"]);
+    let decoding = functions(&["prefill", "decode"]);
     let limits = |draft_tokens, functions: &BTreeMap<String, u32>| super::super::GraphLimits {
         config: proto::config::SchedulerConfig {
             draft_tokens,
@@ -276,21 +198,12 @@ fn a_generation_of_no_drafts_gives_up_the_draft_tables_and_decodes() {
     };
 
     let mut bench = bench(1024);
-    bench.scheduler.groups[0].capacity.cache_groups =
-        vec![(ContextPolicy::optional_lookahead(), 16)];
+    bench.scheduler.groups[0].capacity.cache_groups = vec![(ContextPolicy::append(), 16)];
     bench.scheduler.groups[0].capacity.functions = verifying.clone();
     bench.scheduler.config.draft_tokens = 2;
     let id = running(&mut bench);
     let request = bench.scheduler.requests.get_mut(&id).unwrap();
     request.placement.insert("verify".to_owned(), A);
-    request.placement.insert("refill".to_owned(), A);
-    request.blocks[usize::from(KV)] = Blocks {
-        first: 0,
-        shared: 0,
-        end: 3,
-        asked: 3,
-    };
-    request.num_draft_tokens = 32;
 
     bench.scheduler.set_graphs(&limits(0, &decoding));
     let scheduler = &bench.scheduler;
@@ -298,30 +211,14 @@ fn a_generation_of_no_drafts_gives_up_the_draft_tables_and_decodes() {
     assert!(scheduler.groups[0].serves("decode"));
     assert!(!scheduler.groups[0].serves("verify"));
     let request = &scheduler.requests[&id];
-    assert_eq!(request.blocks[usize::from(KV)], Blocks::default());
-    assert_eq!(request.num_draft_tokens, 0);
     assert_eq!(request.placement.get("decode").copied(), Some(A));
     assert_eq!(request.placement.get("verify").copied(), None);
-    let release = runtime::Request::Release {
-        owner: OWNER_A,
-        class: KV,
-        at: 0,
-        count: 3,
-        after: Vec::new(),
-    };
-    let stamps: Vec<_> = bench
-        .stamps()
-        .into_iter()
-        .filter(|(group, _)| *group == A)
-        .collect();
-    assert_eq!(stamps, [(A, release)]);
 
-    // Drafts again: the request verifies and refills on the same group.
+    // Drafts again: the request verifies on the same group.
     bench.scheduler.set_graphs(&limits(2, &verifying));
     let request = &bench.scheduler.requests[&id];
     assert_eq!(request.placement.get("verify").copied(), Some(A));
     assert_eq!(request.placement.get("decode").copied(), None);
-    assert_eq!(request.placement.get("refill").copied(), Some(A));
     assert_eq!(bench.scheduler.config.draft_tokens, 2);
 }
 
