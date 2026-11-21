@@ -148,7 +148,25 @@ fn shape(rank: u32, attention: u32) -> TransportShape {
 /// (a meta dispatch), compiled once and loaded on every device: what the generation of each rank
 /// holds.
 fn generations((jobs, build): &(Jobs, Arc<Build>), shape: &TransportShape) -> Vec<Arc<Generation>> {
-    let base = || Generation::new(1).with_build(Arc::clone(build));
+    let kernels = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/kernels/builtin-kernels/kernels");
+    let read = |rel: &str| std::fs::read_to_string(kernels.join(rel)).unwrap();
+    let files = [
+        ("exchange/alltoall/build.py", read("exchange/alltoall/build.py")),
+        ("exchange/alltoall/exchange.cu", read("exchange/alltoall/exchange.cu")),
+        ("exchange/deepep/build.py", read("exchange/deepep/build.py")),
+        ("exchange/deepep/exchange.cu", read("exchange/deepep/exchange.cu")),
+    ];
+    let sources = Arc::new(ops::compute::Sources::of(
+        files
+            .iter()
+            .map(|(file, text)| ("builtin-kernels", *file, text.as_str())),
+    ));
+    let base = || {
+        Generation::new(1)
+            .with_build(Arc::clone(build))
+            .with_sources(Arc::clone(&sources))
+    };
     let context = Context::meta(None);
     context.set_kernels(Arc::new(base()));
     context.record_launches();

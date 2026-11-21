@@ -7,7 +7,6 @@
 
 use layers::ops::{Gemm, GemmArgs, Mxfp8Gemm, Mxfp8GemmArgs};
 use layers::prelude::*;
-use uniserve::compute::collective;
 
 use crate::kernels::{
     BlockLinear, BlockLinearArgs, BlockLinearQuant, BlockLinearQuantArgs, Quantize, QuantizeArgs,
@@ -185,7 +184,10 @@ impl BlockScaled {
         };
         let mut out = self.local_quantized(codes, a_scale, scale, groups, dtype)?;
         if self.reduces {
-            collective::all_reduce(Axis::Tensor, &mut out)?;
+            call::<layers::ops::AllReduce>(layers::ops::AllReduceArgs {
+                axis: Axis::Tensor.code() as usize,
+                x: &mut out,
+            })?;
         }
         Ok(out)
     }
@@ -238,7 +240,10 @@ impl BlockScaled {
             return self.local(x, groups, dtype);
         }
         let mut out = self.local(x, groups, dtype)?;
-        collective::all_reduce(Axis::Tensor, &mut out)?;
+        call::<layers::ops::AllReduce>(layers::ops::AllReduceArgs {
+            axis: Axis::Tensor.code() as usize,
+            x: &mut out,
+        })?;
         Ok(out)
     }
 

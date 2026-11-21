@@ -10,7 +10,6 @@
 use std::ops::Range;
 
 use uniserve::checkpoint::{Selection, Weights};
-use uniserve::compute::collective;
 use uniserve::context::Context;
 use uniserve::kernel::call;
 use uniserve::mesh::{Axis, Parallel, Split};
@@ -316,7 +315,10 @@ impl NgramEmbedding {
             .where_cond(&scaled, &scaled.zeros_on(&shape, dtype)?)?
             .reshape(&[tokens, heads * self.head_dim])?
             .contiguous()?;
-        collective::all_reduce(Axis::Tensor, &mut held)?;
+        crate::ops::call::<crate::ops::AllReduce>(crate::ops::AllReduceArgs {
+            axis: Axis::Tensor.code() as usize,
+            x: &mut held,
+        })?;
         Ok(held)
     }
 }

@@ -1,84 +1,32 @@
-//! Single-process Blackwell (`sm_100a`) NVSwitch `multimem` All-Reduce fast path
-//! for [`super::Communicator`].
+//! Single-process NVSwitch multicast memory windows for [`super::Communicator`].
 //!
-//! Operates transparently on arbitrary non-multicast user buffers by staging
-//! through compact per-communicator multicast windows (`30 MiB` per GPU) with
-//! single-packet GPU-aggregated NVSwitch barriers and Blackwell Programmatic
-//! Dependent Launch (PDL):
-//!
-//! - `<= 1 MiB`: ping-pong 1-shot (`uniserve_ar_oneshot_{f32,bf16}`) over two
-//!   `2 MiB` windows with ONE GPU-aggregated `multimem.red.release.sys` barrier
-//!   and zero exit barrier or `multimem.st` traffic.
-//! - `1 MiB < bytes <= 24 MiB`: 2-shot (`uniserve_ar_twoshot_{f32,bf16}`) on a
-//!   disjoint `24 MiB` multicast window and 128-byte-separated barrier flag
-//!   (`flag + 128`), partitioning the global vector contiguously across ranks so
-//!   every CTA stays 100% utilized across 2x-unrolled `multimem.ld_reduce` +
-//!   `multimem.st`.
-//!
-//! Arbitrary mixed-size call sequences, eager launches, and CUDA graph capture /
-//! replay are race-free without host synchronization or barrier resets between
-//! calls. Non-eligible calls (other dtypes, non-`Sum` ops, unaligned pointers or
-//! counts, or payloads above `24 MiB`) return `Ok(false)` so the communicator
-//! delegates them to `ncclAllReduce`.
+//! Allocates one shared `cuMulticastCreate` object (`32 MiB` per GPU) plus a
+//! per-rank zeroed local counter buffer (`4 KiB`) and lends them to collective
+//! kernels via [`MulticastWindow`]. Kernel packages own their multicast
+//! protocols and barrier layouts inside the lent region.
 
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::{DataType, ReduceOp, UniqueId};
+use super::UniqueId;
 use crate::driver::{CuResult, Driver, driver, in_context, reserve_addresses};
 use crate::sys::cuda as sys;
 use crate::{
-    Device, DeviceAllocation, DeviceAttribute, DeviceId, DeviceRange, Error, Function,
-    LaunchConfig, Library, PrimaryContext, Result, Stream, lock, memset_d8, reclaim,
+    DeviceAllocation, DeviceAttribute, DeviceId, Error, PrimaryContext, Result, Stream, lock,
+    memset_d8, reclaim,
 };
 
 /// Upper bound a rank waits for peers in [`MulticastRank::rendezvous`] before
-/// aborting the multicast fast path and falling back to NCCL.
+/// falling back to standard NCCL collectives.
 const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Embedded Blackwell `sm_100a` PTX compiled from `multicast_sm100.cu`.
-const MULTICAST_PTX: &[u8] = include_bytes!("multicast_sm100.ptx");
-
-/// Maximum CTA count launched for both 1-shot and 2-shot kernels; clamped per
-/// device to its multiprocessor count so all CTAs are guaranteed co-resident
-/// for the GPU-wide arrival barrier.
-const MAX_CTAS: u32 = 128;
-const BLOCK_THREADS: u32 = 512;
-
-/// Maximum payload routed through the ping-pong 1-shot kernel (1 MiB).
-/// Above 1 MiB, the single-flag global-partition 2-shot kernel is faster.
-const ONESHOT_MAX_BYTES: usize = 1024 * 1024;
-/// Backing size of each 1-shot ping-pong multicast window (2 MiB).
-const ONESHOT_SLOT_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum payload routed through the 2-shot kernel (24 MiB).
-const TWOSHOT_MAX_BYTES: usize = 24 * 1024 * 1024;
-/// Backing size of the shared barrier flag multicast window (2 MiB).
-const FLAG_BYTES: usize = 2 * 1024 * 1024;
-/// Byte offset of the 2-shot barrier flag inside the flag window (one 128 B
-/// cache line past the 1-shot flag at offset 0).
-const TWOSHOT_FLAG_OFFSET_BYTES: u64 = 128;
-/// Per-kernel-family device state size: `[0] = seq`, `[16] = local_arrive`
-/// (256 bytes, placing the two counters on separate 128 B cache lines).
-const STATE_BYTES: usize = 32 * size_of::<u64>();
-
-/// The multicast memory a communicator lends the kernels that meet its ranks through it
-/// ([`MulticastWindow`]): the one-shot and two-shot windows and the flag window of a kernel
-/// family as large as this module's own (2 + 2 + 24 + 2 MiB), rounded up to a power of two. The
-/// kernels divide it as their protocol needs; the base never reads it.
+/// The multicast memory a communicator lends collective kernels
+/// ([`MulticastWindow`]): 32 MiB, 2 MiB-aligned to satisfy NVSwitch multicast
+/// granularity. Kernels own how they divide it; the base never reads it.
 const LENT_BYTES: usize = 32 * 1024 * 1024;
-/// Byte offsets inside the single shared 64 MiB [`MulticastBuffer`] backing one local
-/// communicator. Every region is 2 MiB-aligned to satisfy NVSwitch multicast granularity and keep
-/// unicast/multicast allocations to one object instead of five separate driver round-trips.
-const BUF1A_OFFSET: u64 = 0;
-const BUF1B_OFFSET: u64 = ONESHOT_SLOT_BYTES as u64;
-const BUF2_OFFSET: u64 = BUF1B_OFFSET + ONESHOT_SLOT_BYTES as u64;
-const FLAG_OFFSET: u64 = BUF2_OFFSET + TWOSHOT_MAX_BYTES as u64;
-const LENT_OFFSET: u64 = FLAG_OFFSET + FLAG_BYTES as u64;
-const REGION_BYTES: usize = LENT_OFFSET as usize + LENT_BYTES;
-/// The rank's own zeroed memory lent beside it: the counters a kernel family's barriers keep
-/// across its launches, a 128-byte cache line each.
+/// The rank's own zeroed memory lent beside it: per-kernel barrier counters,
+/// 128-byte cache-line separated.
 const LOCAL_BYTES: usize = 4096;
 
 /// `CU_MULTICAST_GRANULARITY_MINIMUM`.
@@ -455,17 +403,10 @@ impl Drop for MulticastBuffer {
     }
 }
 
-/// Shared NVSwitch multicast backing region for one local communicator: holds the all-reduce
-/// windows (`buf1a`, `buf1b`, `buf2`, `flag`) and the lent kernel window (`LENT_OFFSET`) inside a
-/// single `cuMulticastCreate` object.
+/// Shared NVSwitch multicast backing region for one local communicator: one
+/// `cuMulticastCreate` object lent to collective kernels via [`MulticastWindow`].
 struct MulticastGroup {
     region: MulticastBuffer,
-}
-
-/// Embedded `multicast_sm100.ptx` targets architecture-specific `sm_100a`,
-/// which only JIT-compiles on exact compute capability `(10, 0)`.
-fn is_sm100a(compute_capability: (i32, i32)) -> bool {
-    compute_capability == (10, 0)
 }
 
 impl MulticastGroup {
@@ -473,14 +414,10 @@ impl MulticastGroup {
         if devices.len() < 2 {
             return None;
         }
-        // Multicast requires distinct physical devices on Blackwell `sm_100a`
-        // (exact compute capability 10.0) with NVSwitch multicast support and
-        // full P2P connectivity.
+        // Multicast requires distinct physical devices with NVSwitch multicast
+        // support and full P2P connectivity.
         for (i, &dev) in devices.iter().enumerate() {
             if devices[i + 1..].contains(&dev) {
-                return None;
-            }
-            if !is_sm100a(dev.compute_capability().ok()?) {
                 return None;
             }
             if dev.attribute(DeviceAttribute::MulticastSupported).ok()? == 0 {
@@ -495,24 +432,16 @@ impl MulticastGroup {
 
         let api = MulticastApi::get()?;
         let driver = driver().ok()?;
-        let region = MulticastBuffer::create(api, driver, devices, REGION_BYTES).ok()?;
+        let region = MulticastBuffer::create(api, driver, devices, LENT_BYTES).ok()?;
         Some(Arc::new(Self { region }))
     }
 }
 
-/// Per-rank state for the NVSwitch `multimem` All-Reduce fast path.
+/// Per-rank state for an NVSwitch multicast communicator window.
 pub(super) struct MulticastRank {
     group: Arc<MulticastGroup>,
     rank: usize,
-    nranks: usize,
-    ctas: u32,
-    oneshot_f32: Function,
-    oneshot_bf16: Function,
-    twoshot_f32: Function,
-    twoshot_bf16: Function,
-    state1: DeviceAllocation,
-    state2: DeviceAllocation,
-    /// The rank's own zeroed memory lent with [`MulticastGroup::lent`].
+    /// The rank's own zeroed memory lent beside the multicast window.
     local: DeviceAllocation,
 }
 
@@ -568,178 +497,32 @@ impl MulticastRank {
             rank,
             RENDEZVOUS_TIMEOUT,
             MulticastGroup::try_new,
-            |group| Self::build(device, rank, size, group).ok(),
+            |group| Self::build(device, rank, group).ok(),
         )
     }
 
-    fn build(
-        device: DeviceId,
-        rank: usize,
-        nranks: usize,
-        group: Arc<MulticastGroup>,
-    ) -> Result<Self> {
-        let dev = Device::new(device)?;
-        let ctas = device.multiprocessors()?.min(MAX_CTAS);
-        let library = Library::load(&dev, MULTICAST_PTX)?;
-        let oneshot_f32 = library.kernel("uniserve_ar_oneshot_f32")?;
-        let oneshot_bf16 = library.kernel("uniserve_ar_oneshot_bf16")?;
-        let twoshot_f32 = library.kernel("uniserve_ar_twoshot_f32")?;
-        let twoshot_bf16 = library.kernel("uniserve_ar_twoshot_bf16")?;
-
-        let state1 = DeviceAllocation::linear(device, STATE_BYTES)?;
-        let state2 = DeviceAllocation::linear(device, STATE_BYTES)?;
+    fn build(device: DeviceId, rank: usize, group: Arc<MulticastGroup>) -> Result<Self> {
         let local = DeviceAllocation::linear(device, LOCAL_BYTES)?;
-
         let stream = Stream::new(device)?;
-        // SAFETY: the allocations belong exclusively to this rank and are not yet in use.
+        // SAFETY: the allocation belongs exclusively to this rank and is not yet in use.
         unsafe {
-            memset_d8(state1.address(), 0, STATE_BYTES, &stream)?;
-            memset_d8(state2.address(), 0, STATE_BYTES, &stream)?;
             memset_d8(local.address(), 0, LOCAL_BYTES, &stream)?;
         }
         stream.synchronize()?;
 
-        Ok(Self {
-            group,
-            rank,
-            nranks,
-            ctas,
-            oneshot_f32,
-            oneshot_bf16,
-            twoshot_f32,
-            twoshot_bf16,
-            state1,
-            state2,
-            local,
-        })
+        Ok(Self { group, rank, local })
     }
 
     /// The multicast memory this rank lends ([`MulticastWindow`]).
     pub(super) fn window(&self) -> MulticastWindow {
         let slice = &self.group.region.slices[self.rank];
         MulticastWindow {
-            unicast: slice.uc_addr + LENT_OFFSET,
-            multicast: slice.mc_addr + LENT_OFFSET,
+            unicast: slice.uc_addr,
+            multicast: slice.mc_addr,
             bytes: LENT_BYTES,
             local: self.local.address(),
             local_bytes: LOCAL_BYTES,
         }
-    }
-
-    /// Launches the `multimem` All-Reduce on `stream` if eligible, returning
-    /// `Ok(true)` when handled or `Ok(false)` when the caller should fall back
-    /// to `ncclAllReduce`.
-    pub(super) fn try_all_reduce(
-        &self,
-        stream: &Stream,
-        send: DeviceRange,
-        recv: DeviceRange,
-        count: usize,
-        dtype: DataType,
-        op: ReduceOp,
-    ) -> Result<bool> {
-        if op != ReduceOp::Sum || count == 0 {
-            return Ok(false);
-        }
-        let src = send.ptr().address();
-        let dst = recv.ptr().address();
-        if !src.is_multiple_of(16) || !dst.is_multiple_of(16) {
-            return Ok(false);
-        }
-
-        let (is_bf16, elem_bytes, bytes) = match dtype {
-            DataType::Float32 if count.is_multiple_of(4) => (false, 4usize, count * 4),
-            DataType::Bfloat16 if count.is_multiple_of(8) => (true, 2usize, count * 2),
-            _ => return Ok(false),
-        };
-
-        let mut nranks_arg = self.nranks as i64;
-        let mut config = LaunchConfig::new([self.ctas, 1, 1], [BLOCK_THREADS, 1, 1]);
-        config.pdl = true;
-
-        let slice = &self.group.region.slices[self.rank];
-        if bytes <= ONESHOT_MAX_BYTES {
-            let mut src_arg = src;
-            let mut dst_arg = dst;
-            let mut n_elems_arg = count as i64;
-            let mut uc0 = slice.uc_addr + BUF1A_OFFSET;
-            let mut uc1 = slice.uc_addr + BUF1B_OFFSET;
-            let mut mc0 = slice.mc_addr + BUF1A_OFFSET;
-            let mut mc1 = slice.mc_addr + BUF1B_OFFSET;
-            let mut mc_flag = slice.mc_addr + FLAG_OFFSET;
-            let mut uc_flag = slice.uc_addr + FLAG_OFFSET;
-            let mut state = self.state1.address();
-
-            let mut params: [*mut c_void; 11] = [
-                (&raw mut src_arg).cast(),
-                (&raw mut dst_arg).cast(),
-                (&raw mut uc0).cast(),
-                (&raw mut uc1).cast(),
-                (&raw mut mc0).cast(),
-                (&raw mut mc1).cast(),
-                (&raw mut mc_flag).cast(),
-                (&raw mut uc_flag).cast(),
-                (&raw mut state).cast(),
-                (&raw mut nranks_arg).cast(),
-                (&raw mut n_elems_arg).cast(),
-            ];
-            let kernel = if is_bf16 {
-                &self.oneshot_bf16
-            } else {
-                &self.oneshot_f32
-            };
-            // SAFETY: `params` matches `uniserve_ar_oneshot_{f32,bf16}`'s 11-parameter
-            // signature in `multicast_sm100.cu`, every local outlives this call, and
-            // `send`/`recv` plus this rank's multicast windows outlive execution.
-            unsafe { kernel.launch_ex(stream, &config, &mut params)? };
-        } else {
-            // Payloads above `TWOSHOT_MAX_BYTES` (e.g. 32-64 MiB prefill hidden states) are
-            // chunked across the existing 24 MiB multicast window. Each 2-shot launch advances its
-            // own pair of GPU-aggregated NVSwitch barriers (`seq*2-1` and `seq*2`) and finishes
-            // copying out of its private unicast buffer before returning, so consecutive chunk
-            // launches on `stream` are race-free under both eager execution and CUDA graphs.
-            let chunk_elems = TWOSHOT_MAX_BYTES / elem_bytes;
-            let kernel = if is_bf16 {
-                &self.twoshot_bf16
-            } else {
-                &self.twoshot_f32
-            };
-            let mut offset_elems = 0usize;
-            while offset_elems < count {
-                let this_elems = (count - offset_elems).min(chunk_elems);
-                let byte_offset = (offset_elems * elem_bytes) as u64;
-                let mut src_arg = src + byte_offset;
-                let mut dst_arg = dst + byte_offset;
-                let mut uc = slice.uc_addr + BUF2_OFFSET;
-                let mut mc = slice.mc_addr + BUF2_OFFSET;
-                let mut mc_flag = slice.mc_addr + FLAG_OFFSET + TWOSHOT_FLAG_OFFSET_BYTES;
-                let mut uc_flag = slice.uc_addr + FLAG_OFFSET + TWOSHOT_FLAG_OFFSET_BYTES;
-                let mut state = self.state2.address();
-                let mut rank_arg = self.rank as i64;
-                let mut n_elems_arg = this_elems as i64;
-
-                let mut params: [*mut c_void; 10] = [
-                    (&raw mut src_arg).cast(),
-                    (&raw mut dst_arg).cast(),
-                    (&raw mut uc).cast(),
-                    (&raw mut mc).cast(),
-                    (&raw mut mc_flag).cast(),
-                    (&raw mut uc_flag).cast(),
-                    (&raw mut state).cast(),
-                    (&raw mut rank_arg).cast(),
-                    (&raw mut nranks_arg).cast(),
-                    (&raw mut n_elems_arg).cast(),
-                ];
-                // SAFETY: `params` matches `uniserve_ar_twoshot_{f32,bf16}`'s 10-parameter
-                // signature in `multicast_sm100.cu`, `TWOSHOT_MAX_BYTES` is 16-byte aligned and
-                // divisible by 8 elements, every local outlives this call, and `send`/`recv`
-                // plus this rank's multicast windows outlive execution.
-                unsafe { kernel.launch_ex(stream, &config, &mut params)? };
-                offset_elems += this_elems;
-            }
-        }
-
-        Ok(true)
     }
 }
 
@@ -1018,14 +801,6 @@ mod tests {
             16
         );
         assert_eq!(std::mem::offset_of!(CuMulticastObjectProp, flags), 24);
-    }
-
-    #[test]
-    fn sm100a_check_requires_exact_compute_capability_10_0() {
-        assert!(is_sm100a((10, 0)));
-        assert!(!is_sm100a((9, 0)));
-        assert!(!is_sm100a((10, 3)));
-        assert!(!is_sm100a((12, 0)));
     }
 
     #[test]

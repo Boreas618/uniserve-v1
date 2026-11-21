@@ -16,8 +16,9 @@
 //
 //   region  [0, 2 MiB)        one-shot slot 0       ping-pong by the call's sequence number
 //           [2 MiB, 4 MiB)    one-shot slot 1
-//           [4 MiB, 28 MiB)   two-shot window       whole rows of a chunk
-//           [28 MiB, 30 MiB)  flags                 one-shot flag at 0, two-shot flag at 128
+//           [4 MiB, 6 MiB)    `all_reduce` one-shot ping-pong slots (disjoint)
+//           [6 MiB, 30 MiB)   two-shot window       whole rows of a chunk (shared, exit-barrier synced)
+//           [30 MiB, 32 MiB)  flags                 one-shot flag at 0, two-shot flag at 128
 //   local   [0, 256)          one-shot state        [0] the call sequence, [16] CTA arrivals
 //           [256, 512)        two-shot state
 //
@@ -31,6 +32,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -686,10 +688,10 @@ namespace {
 
 constexpr int64_t kMiB = 1024 * 1024;
 constexpr int64_t kSlotBytes = 2 * kMiB;
-constexpr int64_t kTwoShotOffset = 4 * kMiB;
+constexpr int64_t kTwoShotOffset = 6 * kMiB;
 constexpr int64_t kTwoShotBytes = 24 * kMiB;
-constexpr int64_t kFlagOffset = 28 * kMiB;
-constexpr int64_t kRegionBytes = 30 * kMiB;
+constexpr int64_t kFlagOffset = 30 * kMiB;
+constexpr int64_t kRegionBytes = 32 * kMiB;
 constexpr int64_t kTwoShotFlagOffset = 128;
 constexpr int64_t kStateBytes = 256;
 constexpr int64_t kLocalBytes = 2 * kStateBytes;
@@ -711,20 +713,22 @@ bool aligned(const void* pointer) { return reinterpret_cast<uintptr_t>(pointer) 
 // The CTAs of a launch on the current device: its multiprocessors, at most `kMaxCtas`, so every
 // CTA of the arrival barrier is resident at once. Read once per device.
 int ctas() {
-  static int counts[64] = {};
+  static std::atomic<int> counts[64]{};
   int device = 0;
   if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
     return 0;
   }
-  if (counts[device] == 0) {
+  int cached = counts[device].load(std::memory_order_relaxed);
+  if (cached == 0) {
     int multiprocessors = 0;
     if (cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device) !=
         cudaSuccess) {
       return 0;
     }
-    counts[device] = multiprocessors < kMaxCtas ? multiprocessors : kMaxCtas;
+    cached = multiprocessors < kMaxCtas ? multiprocessors : kMaxCtas;
+    counts[device].store(cached, std::memory_order_relaxed);
   }
-  return counts[device];
+  return cached;
 }
 
 template <typename... Args>

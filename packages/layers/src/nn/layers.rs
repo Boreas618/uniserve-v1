@@ -12,8 +12,8 @@ use uniserve::tensor::{DType, Tensor};
 
 use super::quantized::{Share, Weight};
 use crate::ops::{
-    AddRmsNorm, AddRmsNormArgs, AllReduceAddRmsNorm, AllReduceAddRmsNormArgs,
-    Embedding as EmbeddingOp, EmbeddingArgs, IndexSelect, IndexSelectArgs, InvFreq,
+    AddRmsNorm, AddRmsNormArgs, AllReduce, AllReduceAddRmsNorm, AllReduceAddRmsNormArgs,
+    AllReduceArgs, Embedding as EmbeddingOp, EmbeddingArgs, IndexSelect, IndexSelectArgs, InvFreq,
     InvFreqArgs, KEYS, LocalArgmax, LocalArgmaxArgs, PagedAttention,
     PagedAttentionArgs, QkNormRope, QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs,
     RmsNorm as RmsNormOp, RmsNormArgs, RopeFrequencies, RopeFrequenciesArgs, Rotary as RotaryOp,
@@ -82,7 +82,10 @@ impl Embedding {
         })?;
 
         if self.split {
-            collective::all_reduce(Axis::Tensor, &mut out)?;
+            call::<AllReduce>(AllReduceArgs {
+                axis: Axis::Tensor.code() as usize,
+                x: &mut out,
+            })?;
         }
         Ok(out)
     }
@@ -128,7 +131,10 @@ impl Partial {
     /// The sum, reduced in place over its axis.
     pub fn reduce(mut self) -> Result<Tensor> {
         if let Some(axis) = self.over {
-            collective::all_reduce(axis, &mut self.addend)?;
+            call::<AllReduce>(AllReduceArgs {
+                axis: axis.code() as usize,
+                x: &mut self.addend,
+            })?;
         }
         Ok(self.addend)
     }

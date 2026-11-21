@@ -301,6 +301,31 @@ impl Op for AddRmsNorm {
     }
 }
 
+/// `x = all_reduce(x)` along `axis`.
+pub struct AllReduce;
+
+pub struct AllReduceArgs<'a> {
+    pub axis: usize,
+    pub x: &'a mut Tensor,
+}
+
+impl Op for AllReduce {
+    const NAME: &'static str = "all_reduce";
+    type Args<'a> = AllReduceArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut AllReduceArgs<'_>) -> Vec<Arg<'a>> {
+        vec![Arg::from(arguments.axis), Arg::Write(arguments.x)]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<AllReduceArgs<'a>> {
+        let [axis, x] = listed(Self::NAME, arguments)?;
+        Ok(AllReduceArgs {
+            axis: axis.integer()?,
+            x: x.write()?,
+        })
+    }
+}
+
 /// `x = all_reduce(x)` along `axis`, `residual = x + residual`, then
 /// `out = rms_norm(residual) · weight` (or `· (1 + weight)`).
 pub struct AllReduceAddRmsNorm;

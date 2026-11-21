@@ -56,7 +56,7 @@ use platform::Stream;
 use tensor::DType;
 
 use crate::abi::{self, MESSAGE};
-use crate::compute::{self, Arg, File, Source};
+use crate::compute::{self, Arg};
 use crate::generation::Generation;
 use crate::kernel::{Image, NativeCall};
 use crate::operand::Operand;
@@ -592,35 +592,64 @@ impl Kind {
     }
 }
 
-/// The `alltoall` module: every entry and the kernels in one unit.
-const ALLTOALL: Source = Source::Cuda {
-    files: &[
-        File {
-            path: "build.py",
-            text: include_str!("alltoall/build.py"),
-        },
-        File {
-            path: "exchange.cu",
-            text: include_str!("alltoall/exchange.cu"),
-        },
-    ],
-    module: "build",
-};
-
-/// The DeepEP module: DeepEP's kernels behind the host code of one unit.
-const DEEPEP: Source = Source::Cuda {
-    files: &[
-        File {
-            path: "build.py",
-            text: include_str!("deepep/build.py"),
-        },
-        File {
-            path: "exchange.cu",
-            text: include_str!("deepep/exchange.cu"),
-        },
-    ],
-    module: "build",
-};
+/// The `alltoall` and DeepEP kernel sources live in `packages/kernels/builtin-kernels/kernels/exchange/`.
+fn named_source(args: &ExchangeArgs) -> (crate::dispatch::Named, Vec<(String, compute::Value)>) {
+    match Kind::of(args.attention) {
+        Kind::Alltoall => (
+            crate::dispatch::Named {
+                kind: compile::Kind::Nvcc,
+                module: "build".to_owned(),
+                kernel: None,
+                files: vec![
+                    crate::dispatch::NamedFile {
+                        path: "build.py".to_owned(),
+                        package: "builtin-kernels".to_owned(),
+                        file: "exchange/alltoall/build.py".to_owned(),
+                    },
+                    crate::dispatch::NamedFile {
+                        path: "exchange.cu".to_owned(),
+                        package: "builtin-kernels".to_owned(),
+                        file: "exchange/alltoall/exchange.cu".to_owned(),
+                    },
+                ],
+            },
+            Vec::new(),
+        ),
+        Kind::DeepEp => (
+            crate::dispatch::Named {
+                kind: compile::Kind::Nvcc,
+                module: "build".to_owned(),
+                kernel: None,
+                files: vec![
+                    crate::dispatch::NamedFile {
+                        path: "build.py".to_owned(),
+                        package: "builtin-kernels".to_owned(),
+                        file: "exchange/deepep/build.py".to_owned(),
+                    },
+                    crate::dispatch::NamedFile {
+                        path: "exchange.cu".to_owned(),
+                        package: "builtin-kernels".to_owned(),
+                        file: "exchange/deepep/exchange.cu".to_owned(),
+                    },
+                ],
+            },
+            vec![
+                ("hidden".to_owned(), args.hidden.into()),
+                ("top".to_owned(), args.top.into()),
+                ("experts".to_owned(), args.experts.into()),
+                ("max_tokens".to_owned(), args.max_tokens.into()),
+                ("ranks".to_owned(), args.ranks.into()),
+                ("attention".to_owned(), args.attention.into()),
+                ("multiprocessors".to_owned(), args.multiprocessors.into()),
+                (
+                    "exchange_multiprocessors".to_owned(),
+                    DEEPEP_MULTIPROCESSORS.into(),
+                ),
+                ("queue_pairs".to_owned(), QUEUE_PAIRS.into()),
+            ],
+        ),
+    }
+}
 
 /// The multiprocessors DeepEP's dispatch and combine run on (its `num_sms`), of the device's: the
 /// rest are left to the work beside the exchange. Their copy and reduce epilogues run on every
@@ -637,28 +666,6 @@ const MAX_TOP: u32 = 32;
 
 /// The name the exchange's refusals carry.
 const NAME: &str = "expert_exchange";
-
-/// The source and constants of the module that runs a group's transport: what keys it, so a
-/// dispatch and its combine launch the module whose lifecycle entries created the transport.
-fn source(args: &ExchangeArgs) -> (&'static Source, Vec<(&'static str, compute::Value)>) {
-    match Kind::of(args.attention) {
-        Kind::Alltoall => (&ALLTOALL, Vec::new()),
-        Kind::DeepEp => (
-            &DEEPEP,
-            vec![
-                ("hidden", args.hidden.into()),
-                ("top", args.top.into()),
-                ("experts", args.experts.into()),
-                ("max_tokens", args.max_tokens.into()),
-                ("ranks", args.ranks.into()),
-                ("attention", args.attention.into()),
-                ("multiprocessors", args.multiprocessors.into()),
-                ("exchange_multiprocessors", DEEPEP_MULTIPROCESSORS.into()),
-                ("queue_pairs", QUEUE_PAIRS.into()),
-            ],
-        ),
-    }
-}
 
 /// Refuses arguments no exchange launches: the rules every transport's launch meets.
 fn refused(args: &ExchangeArgs) -> Result<()> {
@@ -764,9 +771,9 @@ pub(crate) fn launch(args: &ExchangeArgs) -> Result<()> {
         dtype: abi::code(args.dtype)?,
         error: [0; MESSAGE],
     };
-    let (source, constants) = source(args);
+    let (source, constants) = named_source(args);
     compute::launch(
-        &compute::module(source, &constants)?,
+        &compute::module_named(&source, &constants)?,
         LaunchGrid::linear(1)?,
         &mut [Arg::Native(&mut call)],
     )
@@ -781,8 +788,8 @@ impl Transport {
     ///
     /// A generation that states no build to key the module with, or did not load it.
     pub fn module(generation: &Generation, shape: &TransportShape) -> Result<Arc<Image>> {
-        let (source, constants) = source(&shape.args(Mode::Dispatch));
-        let key = generation.module_key(source, &constants)?;
+        let (source, constants) = named_source(&shape.args(Mode::Dispatch));
+        let key = generation.named_key(&source, &constants)?;
         generation.module(&key).ok_or_else(|| Error::MissingModule {
             name: NAME.to_owned(),
             key: key.to_string(),

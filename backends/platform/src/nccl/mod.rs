@@ -244,12 +244,6 @@ impl Communicator {
         // what lets any thread issue a collective.
         let _guard = self.context.enter()?;
 
-        if let Some(mc) = &self.multicast
-            && mc.try_all_reduce(stream, send, recv, count, dtype, op)?
-        {
-            return Ok(());
-        }
-
         let api = api()?;
         // SAFETY: the caller's ranges hold `count` elements of `dtype` and stay
         // valid until the stream completes, which the checks above establish.

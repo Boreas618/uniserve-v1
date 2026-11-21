@@ -15,7 +15,6 @@
 
 use layers::nn::{chunked_rows, token_history};
 use layers::prelude::*;
-use uniserve::compute::collective;
 
 use crate::config::Config;
 use crate::kernels::{
@@ -173,7 +172,10 @@ impl Engram {
             out: &mut rows,
         })?;
         if self.reduces {
-            collective::all_reduce(Axis::Tensor, &mut rows)?;
+            call::<layers::ops::AllReduce>(layers::ops::AllReduceArgs {
+                axis: Axis::Tensor.code() as usize,
+                x: &mut rows,
+            })?;
         }
 
         let kv = self.wkv.forward(&rows, DType::Bf16)?;
