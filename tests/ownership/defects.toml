@@ -9,7 +9,7 @@
 # - `rule`: the rule of `specs/ownership.md` §4.2 the defect breaks (Conservation, Shares, Terms) or
 #   Decision (§4.4).
 # - `act`: what the code that commits the defect does, in UniServe's terms.
-# - `baseline`: the outcome of that code on UniServe before the ownership work (commit `caef3cf93`):
+# - `baseline`: the outcome of that code on UniServe before the ownership work (commit `caef3cf93d`):
 #   `silent` (it compiles and its effect happens), `refused` (a check stops it before any effect,
 #   `baseline_by` names the check), or `refused-after-effect` (a check refuses it after the effect
 #   stood). `baseline_evidence` cites the code at that commit.
@@ -30,7 +30,7 @@
 
 [[defect]]
 id = "U01"
-source = "UniServe audit"
+source = "EvoServe audit"
 reference = "specs/core-audit.md §4.1 finding 1"
 class = "a refused step's progress advanced"
 rule = "Conservation"
@@ -46,7 +46,7 @@ tests = []
 
 [[defect]]
 id = "U02"
-source = "UniServe audit"
+source = "EvoServe audit"
 reference = "specs/core-audit.md §4.1 finding 2"
 class = "blocks of a rolled-back kernel stay readable"
 rule = "Shares"
@@ -61,7 +61,7 @@ tests = ["test:audit::u02_a_replaced_version_s_blocks_are_never_mapped_again"]
 
 [[defect]]
 id = "U03"
-source = "UniServe audit"
+source = "EvoServe audit"
 reference = "specs/core-audit.md §4.1 finding 3"
 class = "a view with more access, range or term than its source"
 rule = "Shares"
@@ -75,7 +75,7 @@ tests = ["test:audit::u03_a_view_has_no_more_access_or_term_than_its_source_and_
 
 [[defect]]
 id = "U04"
-source = "UniServe audit"
+source = "EvoServe audit"
 reference = "specs/core-audit.md §4.1 finding 4"
 class = "a timed-out remote copy treated as finished"
 rule = "Terms"
@@ -90,7 +90,7 @@ tests = []
 
 [[defect]]
 id = "U05"
-source = "UniServe audit"
+source = "EvoServe audit"
 reference = "specs/core-audit.md §4.1 finding 5"
 class = "a session opened or closed by a process that does not hold it"
 rule = "Conservation"
@@ -104,7 +104,7 @@ tests = []
 
 [[defect]]
 id = "U06"
-source = "UniServe audit"
+source = "EvoServe audit"
 reference = "specs/core-audit.md §4.1 finding 6"
 class = "compiled plugin code replaced at build time"
 rule = "Conservation"
@@ -118,7 +118,7 @@ tests = []
 
 [[defect]]
 id = "U07"
-source = "UniServe audit"
+source = "EvoServe audit"
 reference = "specs/core-audit.md §4.1 finding 7"
 class = "positions no completed step wrote published"
 rule = "Shares"
@@ -133,7 +133,7 @@ tests = ["test:audit::u07_positions_no_completed_step_wrote_are_never_published"
 
 [[defect]]
 id = "U08"
-source = "UniServe audit"
+source = "EvoServe audit"
 reference = "specs/core-audit.md §4.1 finding 8"
 class = "a snapshot named for content it does not hold"
 rule = "Shares"
@@ -148,7 +148,7 @@ tests = []
 
 [[defect]]
 id = "U09"
-source = "UniServe audit"
+source = "EvoServe audit"
 reference = "specs/core-audit.md §4.2 finding 9"
 class = "connection bytes read and written by two images"
 rule = "Conservation"
@@ -162,7 +162,7 @@ tests = []
 
 [[defect]]
 id = "U10"
-source = "UniServe audit"
+source = "EvoServe audit"
 reference = "specs/core-audit.md §4.2 finding 10"
 class = "a loan that never ends after a failed exec"
 rule = "Terms"
@@ -176,7 +176,7 @@ tests = []
 
 [[defect]]
 id = "U11"
-source = "UniServe audit"
+source = "EvoServe audit"
 reference = "specs/core-audit.md §4.2 finding 11"
 class = "a committed response dropped at an exec"
 rule = "Conservation"
@@ -190,7 +190,7 @@ tests = []
 
 [[defect]]
 id = "U12"
-source = "UniServe audit"
+source = "EvoServe audit"
 reference = "specs/core-audit.md §4.2 finding 12"
 class = "a refused commit carried out"
 rule = "Conservation"
@@ -204,7 +204,7 @@ tests = ["doc:audit::u12"]
 
 [[defect]]
 id = "U13"
-source = "UniServe audit"
+source = "EvoServe audit"
 reference = "specs/core-audit.md §4.2 finding 13"
 class = "a failed restart reported as a restart"
 rule = "Terms"
@@ -219,7 +219,7 @@ tests = []
 
 [[defect]]
 id = "U14"
-source = "UniServe audit"
+source = "EvoServe audit"
 reference = "specs/core-audit.md §4.2 finding 14"
 class = "a program swap outside the update machine"
 rule = "Conservation"
@@ -234,7 +234,7 @@ tests = []
 
 [[defect]]
 id = "U15"
-source = "UniServe audit"
+source = "EvoServe audit"
 reference = "specs/core-audit.md §4.2 finding 15"
 class = "results of update commands never reported"
 rule = "Terms"
@@ -249,7 +249,7 @@ tests = []
 
 [[defect]]
 id = "U16"
-source = "UniServe audit"
+source = "EvoServe audit"
 reference = "specs/core-audit.md §4.2 finding 16"
 class = "a lent block's entry written back to the device table"
 rule = "Shares"
@@ -265,7 +265,7 @@ tests = []
 
 [[defect]]
 id = "U17"
-source = "UniServe audit"
+source = "EvoServe audit"
 reference = "specs/core-audit.md §4.2 finding 17"
 class = "device block table diverges from the ledger"
 rule = "Conservation"
