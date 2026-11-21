@@ -1194,6 +1194,14 @@ impl Server {
                 Ok(Handling::Response(Response::Recorded, Vec::new()))
             }
             (Request::Hits { chains }, Role::Head { deployment, .. }) => {
+                if !self.directory.has_leader() && self.directory.needs_local_refresh() {
+                    match self.sessions.holdings() {
+                        Ok(holdings) => self.directory.record_local(holdings),
+                        Err(error) => {
+                            tracing::warn!(%error, "the buffer pools' holdings are not read");
+                        }
+                    }
+                }
                 let shapes = self.sessions.deployment_shapes(&deployment);
                 let hits = self.directory.hits(&deployment, chains, &shapes);
                 Ok(Handling::Response(Response::Hits { hits }, Vec::new()))
@@ -1772,6 +1780,14 @@ impl Server {
     fn step_directory(&mut self) {
         self.directory.take_events();
         if !self.directory.due() {
+            return;
+        }
+        // On a non-leader node, report holdings upstream to the leader every period. On the
+        // leader / single-node server, only `Request::Hits` consumes the local view, so defer
+        // reading `BufferPool::holdings` until `Request::Hits` arrives to avoid blocking the
+        // buffer-pool thread during decode when no routing hits are queried.
+        if !self.directory.has_leader() {
+            self.directory.mark_local_stale();
             return;
         }
         match self.sessions.holdings() {

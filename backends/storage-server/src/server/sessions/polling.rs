@@ -81,7 +81,11 @@ use crate::timer::monotonic;
 
 /// The bytes of each ring of a queue pair. The largest record a ring takes
 /// is a little less; a scheduler keeps room for everything outstanding.
-const RING_BYTES: usize = 4 << 20;
+///
+/// Sized at 64 MiB (demand-paged `memfd`, so untouched pages consume no physical
+/// RAM) so a warm multi-GPU KV cache `Completion::Listing` (hundreds of thousands
+/// of cached blocks) fits in one completion record across engine hot updates.
+const RING_BYTES: usize = 64 << 20;
 
 /// Work the main loop sends the thread, run with the thread's state.
 pub(super) type Work = Box<dyn FnOnce(&mut Pools) + Send>;

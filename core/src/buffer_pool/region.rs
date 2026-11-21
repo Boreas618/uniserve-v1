@@ -2656,21 +2656,17 @@ impl Region {
         true
     }
 
-    /// Records the earliest position of each key across every queue pair's eviction order
-    /// into a strictly-sorted `(Key, usize)` map.
-    pub(crate) fn record_eviction_order_sorted(&self, place: &mut Vec<(Key, usize)>)
+    /// Appends every queue pair's eviction order as `(Key, idx)` pairs into `raw` in O(N) time
+    /// so the caller can sort and deduplicate in O(N log N) instead of O(N^2) sorted insertions.
+    pub(crate) fn append_eviction_order(&self, raw: &mut Vec<(Key, usize)>)
         requires
             self.wf(self.id),
-            crate::buffer_pool::util::key_pairs_strictly_sorted(old(place)@),
-        ensures
-            crate::buffer_pool::util::key_pairs_strictly_sorted(final(place)@),
     {
         let mut i: usize = 0;
         while i < self.orders.len()
             invariant
                 self.wf(self.id),
                 0 <= i <= self.orders@.len(),
-                crate::buffer_pool::util::key_pairs_strictly_sorted(place@),
             decreases self.orders@.len() - i,
         {
             let order = &self.orders[i].1;
@@ -2678,11 +2674,9 @@ impl Region {
             while idx < order.len()
                 invariant
                     0 <= idx <= order@.len(),
-                    crate::buffer_pool::util::key_pairs_strictly_sorted(place@),
                 decreases order@.len() - idx,
             {
-                let key = order[idx];
-                crate::buffer_pool::util::record_place_sorted(place, key, idx);
+                raw.push((order[idx], idx));
                 idx = idx + 1;
             }
             i = i + 1;

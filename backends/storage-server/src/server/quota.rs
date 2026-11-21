@@ -261,16 +261,16 @@ impl Quotas {
         let mut usage: BTreeMap<(Option<String>, [u8; 16]), BTreeMap<ReservationKey, u64>> =
             BTreeMap::new();
 
-        // Each retained storage once per deployment that retains it.
+        // Each retained storage once per deployment that retains it. Reuse scratch buffers across
+        // the thousands of retained weight tensors instead of allocating fresh `BTreeSet`s and
+        // `BTreeMap`s for every storage on every `Request::Usage` poll.
+        let mut retainers_buf: Vec<&Retainer> = Vec::new();
+        let mut epochs_buf: Vec<u64> = Vec::new();
         for (record, tensors) in retained {
             // A storage's tensors share their access: read-only weights, or exclusive state.
             let Some(access) = tensors.first().map(|tensor| tensor.access) else {
                 continue;
             };
-            let retainers: BTreeSet<&Retainer> = tensors
-                .iter()
-                .flat_map(|tensor| &tensor.retainers)
-                .collect();
             let ::storage::protocol::Location::Device { gpu } = record.location else {
                 continue;
             };
@@ -282,35 +282,69 @@ impl Quotas {
                 (Sharing::Private, Some(_)) => Item::CacheSegment,
                 (Sharing::Private, None) => Item::Exclusive,
             };
-            let mut by_deployment: BTreeMap<&str, Vec<&Retainer>> = BTreeMap::new();
-            for retainer in &retainers {
-                by_deployment
-                    .entry(retainer.scope.deployment.as_str())
-                    .or_default()
-                    .push(retainer);
-            }
-            for (name, retainers) in by_deployment {
-                if !deployment(Some(name)) {
-                    continue;
+            let segment = record.segment.filter(|_| item == Item::CacheSegment);
+
+            // Common fast path: a single-tensor, single-retainer storage (all steady-state weights
+            // and cache segments) needs zero intermediate sorting or set allocations.
+            if tensors.len() == 1 && tensors[0].retainers.len() == 1 {
+                if let Some(retainer) = tensors[0].retainers.iter().next() {
+                    let name = retainer.scope.deployment.as_str();
+                    if deployment(Some(name)) {
+                        let key = (
+                            item,
+                            Some(retainer.scope.clone()),
+                            vec![retainer.epoch],
+                            segment,
+                        );
+                        *usage
+                            .entry((Some(name.to_owned()), gpu))
+                            .or_default()
+                            .entry(key)
+                            .or_default() += record.bytes;
+                    }
                 }
-                let scopes: BTreeSet<&Scope> =
-                    retainers.iter().map(|retainer| &retainer.scope).collect();
-                let scope = match scopes.into_iter().collect::<Vec<_>>().as_slice() {
-                    [scope] => Some((*scope).clone()),
-                    _ => None,
-                };
-                let epochs: Vec<u64> = retainers
-                    .iter()
-                    .map(|retainer| retainer.epoch)
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                let segment = record.segment.filter(|_| item == Item::CacheSegment);
-                *usage
-                    .entry((Some(name.to_owned()), gpu))
-                    .or_default()
-                    .entry((item, scope, epochs, segment))
-                    .or_default() += record.bytes;
+                continue;
+            }
+
+            retainers_buf.clear();
+            for tensor in &tensors {
+                retainers_buf.extend(tensor.retainers.iter());
+            }
+            if retainers_buf.is_empty() {
+                continue;
+            }
+            retainers_buf.sort_unstable_by(|a, b| {
+                a.scope
+                    .deployment
+                    .cmp(&b.scope.deployment)
+                    .then_with(|| a.scope.cmp(&b.scope))
+                    .then_with(|| a.epoch.cmp(&b.epoch))
+            });
+            retainers_buf.dedup();
+
+            let mut start = 0;
+            while start < retainers_buf.len() {
+                let name = retainers_buf[start].scope.deployment.as_str();
+                let mut end = start + 1;
+                while end < retainers_buf.len() && retainers_buf[end].scope.deployment == name {
+                    end += 1;
+                }
+                if deployment(Some(name)) {
+                    let slice = &retainers_buf[start..end];
+                    let first_scope = &slice[0].scope;
+                    let single_scope = slice.iter().all(|retainer| &retainer.scope == first_scope);
+                    let scope = single_scope.then(|| first_scope.clone());
+                    epochs_buf.clear();
+                    epochs_buf.extend(slice.iter().map(|retainer| retainer.epoch));
+                    epochs_buf.sort_unstable();
+                    epochs_buf.dedup();
+                    *usage
+                        .entry((Some(name.to_owned()), gpu))
+                        .or_default()
+                        .entry((item, scope, epochs_buf.clone(), segment))
+                        .or_default() += record.bytes;
+                }
+                start = end;
             }
         }
 

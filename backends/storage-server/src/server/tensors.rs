@@ -353,20 +353,24 @@ impl Server {
         })
     }
 
-    /// The device storages that hold tensors: each storage's record, with its
-    /// tensors.
-    fn retained(&self) -> Vec<(&StorageRecord, Vec<&TensorEntry>)> {
-        let mut retained: HashMap<StorageId, (&StorageRecord, Vec<&TensorEntry>)> = HashMap::new();
+    /// The device storages on `gpus` (every GPU when empty) that hold tensors: each storage's
+    /// record, with its tensors.
+    fn retained(&self, gpus: &[[u8; 16]]) -> Vec<(&StorageRecord, Vec<&TensorEntry>)> {
+        let mut retained: HashMap<StorageId, (&StorageRecord, Vec<&TensorEntry>)> =
+            HashMap::with_capacity(self.storages.len());
         for tensor in self.tensors.values() {
             let Some(storage) = self.storages.get(&tensor.storage) else {
                 continue;
             };
-            if !matches!(storage.record.location, Location::Device { .. }) {
+            let Location::Device { gpu } = storage.record.location else {
+                continue;
+            };
+            if !gpus.is_empty() && !gpus.contains(&gpu) {
                 continue;
             }
             retained
                 .entry(tensor.storage)
-                .or_insert_with(|| (&storage.record, Vec::new()))
+                .or_insert_with(|| (&storage.record, Vec::with_capacity(1)))
                 .1
                 .push(tensor);
         }
@@ -377,7 +381,7 @@ impl Server {
     /// deployment when `None`).
     pub(super) fn quotas_of(&self, gpus: &[[u8; 16]], deployment: Option<&str>) -> Vec<Quota> {
         let mut quotas = self.quotas.quotas(
-            self.retained(),
+            self.retained(gpus),
             &self.transfer_contexts(),
             &|gpu| gpus.is_empty() || gpus.contains(gpu),
             &|name| deployment.is_none_or(|deployment| name == Some(deployment)),
