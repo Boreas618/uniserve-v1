@@ -96,9 +96,10 @@ impl Handler for Echo {
         if done {
             wire.extend_from_slice(http::FINAL_CHUNK);
         }
-        uniserve::handler::Response {
-            bytes: wire,
-            finished: done,
+        if done {
+            uniserve::handler::Response::finished(wire)
+        } else {
+            uniserve::handler::Response::more(wire)
         }
     }
 }

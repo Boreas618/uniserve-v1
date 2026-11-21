@@ -398,7 +398,8 @@ pub mod http {
 }
 
 /// What [`Handler::respond`] produced from a step's outputs: outbound wire bytes written to the
-/// connection, and whether the response is finished.
+/// connection, whether the response is finished, and what the handler keeps of the request until
+/// its next call.
 ///
 /// Returning `finished: true` ends the request: protocol end conditions (stop strings, stop token
 /// identifiers, protocol token limits) belong to the handler, and the base cancels any in-flight
@@ -407,6 +408,12 @@ pub mod http {
 pub struct Response {
     pub bytes: Vec<u8>,
     pub finished: bool,
+    /// The request's protocol state from this call on (a held-back partial stop string, the
+    /// counts and outputs a stop condition reads): the base holds it with the request and hands
+    /// it back as [`Request::state`] at the request's next call, on whichever instance serves
+    /// that call. Empty when the handler keeps nothing, and once the response finished.
+    #[serde(default)]
+    pub state: Vec<u8>,
 }
 
 impl Response {
@@ -415,6 +422,7 @@ impl Response {
         Self {
             bytes,
             finished: false,
+            state: Vec::new(),
         }
     }
 
@@ -423,7 +431,15 @@ impl Response {
         Self {
             bytes,
             finished: true,
+            state: Vec::new(),
         }
+    }
+
+    /// The response, keeping `state` as the request's protocol state for its next call.
+    #[must_use]
+    pub fn keeping(mut self, state: Vec<u8>) -> Self {
+        self.state = state;
+        self
     }
 }
 
@@ -437,14 +453,20 @@ impl Response {
 ///
 /// `respond` formats `outputs` for `request` into raw outbound wire bytes written back to the
 /// connection's shared-memory send buffer, and states whether the response is finished.
+///
+/// A handler keeps nothing between calls: the successive calls of one request may run on
+/// different instances, in another process after an epoch's switch, or in a handler that
+/// replaced this one. What a response needs of the request's earlier calls is the request's
+/// protocol state, which `respond` returns as [`Response::state`] and reads back as
+/// [`Request::state`].
 #[interface]
 pub trait Handler {
     /// Parses a complete request from a prefix of `bytes`, returning bytes consumed and the
     /// request, or `Ok(None)` if more bytes are needed.
     fn accept(&self, bytes: &[u8]) -> crate::Result<Option<(usize, Request)>>;
 
-    /// Formats `outputs` for `request` into raw outbound wire bytes and reports whether the
-    /// response is finished.
+    /// Formats `outputs` for `request` into raw outbound wire bytes, reports whether the
+    /// response is finished, and states the request's protocol state for its next call.
     fn respond(&self, request: &Request, outputs: &[Output]) -> Response;
 }
 

@@ -996,14 +996,17 @@ impl MainProcess {
                              failure: uniserve::handler::Failure|
                              -> Result<wire::HandledBytes> {
                                 let response = if request.is_streamed() {
-                                    let mut wire = host
+                                    let head = host
                                         .respond(key, request, &[])
-                                        .map_err(|err| anyhow::anyhow!("{err}"))?
-                                        .bytes;
+                                        .map_err(|err| anyhow::anyhow!("{err}"))?;
+                                    // The failure continues from what the head's call kept.
+                                    let mut request = request.clone();
+                                    request.keep(head.state);
+                                    let mut wire = head.bytes;
                                     let body = host
                                         .respond(
                                             key,
-                                            request,
+                                            &request,
                                             &[uniserve::handler::Output::Failed(failure)],
                                         )
                                         .map_err(|err| anyhow::anyhow!("{err}"))?
@@ -1084,11 +1087,15 @@ impl MainProcess {
                         // Strip the raw HTTP body immediately after lowering so neither the
                         // initial SSE head nor subsequent `FormatEvents` IPC calls copy or
                         // serialize large prompts through msgpack or wasm linear memory.
-                        let request = request.accepted();
+                        let mut request = request.accepted();
                         let initial = if streamed {
-                            host.respond(&key, &request, &[])
-                                .map_err(|err| anyhow::anyhow!("{err}"))?
-                                .bytes
+                            let head = host
+                                .respond(&key, &request, &[])
+                                .map_err(|err| anyhow::anyhow!("{err}"))?;
+                            // Every choice's session holds what the head's call kept for the
+                            // request's next call.
+                            request.keep(head.state);
+                            head.bytes
                         } else {
                             Vec::new()
                         };
