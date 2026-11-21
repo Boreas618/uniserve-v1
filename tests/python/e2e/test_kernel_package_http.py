@@ -86,6 +86,12 @@ MAX_TOKENS = 256
 #: commits by itself.
 UPDATES = {"update_config": {"trial": "15s"}}
 
+#: The relative difference a changed function may show against the one it
+#: replaces, stated by the deployment (`worker_config.compare_tolerance`) and
+#: judged by the trial controller: the documented default, 1.6e-2, the
+#: tolerance `torch.testing.assert_close` holds BF16 results to.
+TOLERANCE = 1.6e-2
+
 #: The engine's line for one compared call of a changed function, as its log
 #: writes it: the side that computed the reference is the serving module's
 #: kernel (`module`) or the base's (`base`).
@@ -94,7 +100,6 @@ COMPARED = re.compile(
     r'.*function="?(?P<function>[^"\s]+)"?'
     r'.*reference="?(?P<reference>[^"\s]+)"?.*tensors=(?P<tensors>\d+)'
     r".*elements=(?P<elements>\d+).*difference=(?P<difference>\S+)"
-    r".*tolerance=(?P<tolerance>\S+)"
 )
 
 #: The engine's line for the modules one device's start or update loaded,
@@ -174,6 +179,7 @@ def deployment() -> dict[str, Any]:
         "served_model_name": NAME,
         "max_model_len": 4096,
         "max_running_requests": 16,
+        "worker_config": {"compare_tolerance": TOLERANCE},
         **UPDATES,
     }
 
@@ -318,7 +324,7 @@ def committed(
         print(
             f"{pair['function']} against the {pair['reference']}'s kernel: "
             f"{pair['tensors']} tensors, {pair['elements']} elements, relative "
-            f"difference {pair['difference']} (tolerance {pair['tolerance']})"
+            f"difference {pair['difference']} (tolerance {TOLERANCE})"
         )
     assert not traffic.failures, traffic.failures
     assert record["effect"] == "generation", record
@@ -334,7 +340,7 @@ def committed(
     for pair in pairs:
         assert int(pair["tensors"]) == 2, pair
         assert int(pair["elements"]) > 0, pair
-        assert float(pair["difference"]) <= float(pair["tolerance"]), pair
+        assert float(pair["difference"]) <= TOLERANCE, pair
     return pairs, recorded
 
 
@@ -372,13 +378,13 @@ def refused(
         print(
             f"{pair['function']} against the {pair['reference']}'s kernel: "
             f"relative difference {pair['difference']} "
-            f"(tolerance {pair['tolerance']})"
+            f"(tolerance {TOLERANCE})"
         )
     assert response.code != 0, response.output
     assert update["phase"] == "abandoned", update
     assert BEYOND in update["failure"]["reason"], update
     assert pairs, "the defective kernel was refused without a comparison"
-    assert float(pairs[-1]["difference"]) > float(pairs[-1]["tolerance"])
+    assert float(pairs[-1]["difference"]) > TOLERANCE
     assert not traffic.failures, traffic.failures
     return pairs
 
