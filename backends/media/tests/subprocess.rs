@@ -40,7 +40,7 @@ fn long_lived_subprocess_roundtrips_probe_encode_mux_and_decode_over_memfd() {
     // 1. Image probe and resize/crop over SCM_RIGHTS memfd.
     let png = solid_png(4, 4, [24, 96, 180]);
     let facts = client.probe_image(&png).expect("probe_image");
-    assert_eq!(facts.format, "Png");
+    assert_eq!(facts.format, "image/png");
     assert_eq!((facts.width, facts.height), (4, 4));
 
     let cropped = client

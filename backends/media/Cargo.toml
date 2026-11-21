@@ -37,6 +37,12 @@ required-features = ["ffmpeg"]
 name = "codec"
 required-features = ["ffmpeg"]
 
+# The readers decode in-process only in the `ffmpeg` build; without it they hand media to the
+# `uniserve-media` child.
+[[test]]
+name = "read"
+required-features = ["ffmpeg"]
+
 [[test]]
 name = "subprocess"
 required-features = ["ffmpeg"]

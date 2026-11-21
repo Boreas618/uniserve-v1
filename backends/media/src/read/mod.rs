@@ -21,7 +21,10 @@
 //! from what the server probed fails the request instead of misaligning its
 //! rows.
 //!
-//! Images are decoded by the `image` crate. Its lossless PNG decoder
+//! Images are decoded by the `image` crate, in the supervised `uniserve-media`
+//! child when the crate is built without the `ffmpeg` feature (every serving
+//! binary): an image is a client's bytes, and a decoder's fault there ends only
+//! the child. Its lossless PNG decoder
 //! reproduces Pillow's bytes exactly, which the tests assert; JPEG rounds
 //! differently from libjpeg-turbo by a few units per channel, which the
 //! design's numerical tolerance allows and the §10 visual check covers. The
@@ -134,6 +137,7 @@ pub struct ConditionProducts<'a> {
 }
 
 /// An image decoded to RGB24 rows.
+#[cfg(feature = "ffmpeg")]
 struct Rgb24 {
     width: u32,
     height: u32,
@@ -156,6 +160,10 @@ fn clip_bytes(clip: &VideoClip) -> Result<(usize, usize)> {
 
 /// Decodes an image to RGB24 with its EXIF orientation applied, as Pillow's
 /// `ImageOps.exif_transpose` and `convert("RGB")` do.
+///
+/// The size its header states is checked against
+/// [`crate::probe::readable::IMAGE_PIXELS`] before any pixel is decoded.
+#[cfg(feature = "ffmpeg")]
 fn decode_rgb(encoded: &[u8]) -> Result<Rgb24> {
     use image::ImageDecoder as _;
 
@@ -199,7 +207,7 @@ fn decode_rgb(encoded: &[u8]) -> Result<Rgb24> {
 /// another length;
 /// [`crate::Error::Codec`] when decoding fails.
 pub fn read_image(encoded: &[u8], transform: &ImageTransform, out: &mut [u8]) -> Result<()> {
-    let (left, top, width, height) = transform.window;
+    let (_, _, width, height) = transform.window;
     let expected = elements::<u8>(
         "a condition image's window",
         &[width as usize, height as usize, 3],
@@ -210,7 +218,31 @@ pub fn read_image(encoded: &[u8], transform: &ImageTransform, out: &mut [u8]) ->
         ));
     }
 
-    let decoded = decode_rgb(encoded)?;
+    #[cfg(feature = "ffmpeg")]
+    {
+        fit_image(decode_rgb(encoded)?, transform, out)
+    }
+    #[cfg(not(feature = "ffmpeg"))]
+    {
+        use proto::media::ArtifactMedia as _;
+        let mapped = crate::subprocess::shared_client().read_image(encoded, *transform)?;
+        if mapped.bytes().len() != out.len() {
+            return Err(Error::Invalid(format!(
+                "the media child returned {} bytes of a condition image, its window holds {}",
+                mapped.bytes().len(),
+                out.len()
+            )));
+        }
+        out.copy_from_slice(mapped.bytes());
+        Ok(())
+    }
+}
+
+/// Resizes `decoded` to `transform`'s raster and writes its window into `out`, which holds
+/// exactly the window.
+#[cfg(feature = "ffmpeg")]
+fn fit_image(decoded: Rgb24, transform: &ImageTransform, out: &mut [u8]) -> Result<()> {
+    let (left, top, width, height) = transform.window;
     // Pillow's resize to the image's own size is a copy, so an image already
     // at its raster passes through unchanged.
     let image = if (decoded.width, decoded.height) == transform.resized {
