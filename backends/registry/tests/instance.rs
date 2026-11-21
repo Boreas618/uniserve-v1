@@ -608,10 +608,11 @@ fn forward(
     function: &str,
 ) -> Result<Vec<String>, Error> {
     let f32 = dtype_code(DType::F32);
-    // The seven inputs `Model::forward` takes (ids, parents, positions, offsets, logits, draws,
-    // sampling) and the past are lent Read; the present is lent Write.
+    // The eight inputs `Model::forward` takes (ids, parents, positions, offsets, logits, draws,
+    // sampling, and each row's next prompt token) and the past are lent Read; the present is
+    // lent Write.
     let mut lent = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..9 {
         lent.push(registry.objects_mut().lend_payload(
             Objects::TENSOR_INTERFACE,
             Shaped::contiguous(vec![4u64, 8], f32),
@@ -641,9 +642,9 @@ fn forward(
             function,
             0u32,
             [
-                lent[0], lent[1], lent[2], lent[3], lent[4], lent[5], lent[6],
+                lent[0], lent[1], lent[2], lent[3], lent[4], lent[5], lent[6], lent[7],
             ],
-            vec![("kv".to_owned(), lent[7], present)],
+            vec![("kv".to_owned(), lent[8], present)],
             Vec::<uniserve::request::Request>::new(),
         ),
     );
