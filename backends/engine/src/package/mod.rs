@@ -27,13 +27,10 @@
 mod compute;
 pub(crate) mod dispatch;
 mod host;
-pub(crate) mod pipeline;
+pub(crate) mod media;
 pub(crate) mod processor;
 #[cfg(test)]
 mod profile;
-mod rules;
-mod video;
-pub(crate) mod video_api;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;

@@ -58,7 +58,6 @@ pub(crate) use self::host_pages::encoders;
 pub mod exclusive;
 pub mod graph_pool;
 pub(crate) mod host_pages;
-pub(crate) mod latent;
 pub mod pool;
 pub mod reload;
 pub(crate) mod room;

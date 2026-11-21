@@ -12,9 +12,9 @@ use crate::interface::Proxy;
 use crate::mesh::{Axis, DeviceMesh, Split};
 use crate::objects::{
     CheckpointObject, ClockObject, ConnectionObject, ControllerHostObject, DeviceObject,
-    GraphObject, HandlerHostObject, LogObject, ModuleObject, ObservationObject, QueueObject,
-    RequestStoreObject, RunnerHostObject, SeriesObject, SpanStoreObject, StatsObject, TensorObject,
-    VocabularyObject,
+    GraphObject, HandlerHostObject, LogObject, MediaObject, ModuleObject, ObservationObject,
+    QueueObject, RequestStoreObject, RunnerHostObject, SeriesObject, SpanStoreObject, StatsObject,
+    TensorObject, VocabularyObject,
 };
 use crate::{Error, Result};
 
@@ -811,6 +811,83 @@ pub fn observation_stats(names: &[String]) -> Result<Vec<u8>> {
 /// Reads a JSON snapshot of the daemon's `events` observation table.
 pub fn observation_events(kinds: &[String], after_id: u64, limit: u32) -> Result<Vec<u8>> {
     Proxy::<dyn ObservationObject>::new(0).events_snapshot(kinds, after_id, limit)
+}
+
+/// Decodes an image container into `(width, height, rgb24)`.
+pub fn media_decode_image(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    Proxy::<dyn MediaObject>::new(0).decode_image(bytes)
+}
+
+/// Probes an `"image"`, `"video"`, or `"audio"` container into JSON metadata bytes.
+pub fn media_probe(kind: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+    Proxy::<dyn MediaObject>::new(0).probe(kind, bytes)
+}
+
+/// Resizes an RGB24 image with LANCZOS and crops `(left, top, width, height)`.
+pub fn media_resize_image(
+    rgb: &[u8],
+    src: (u32, u32),
+    resized: (u32, u32),
+    crop: (u32, u32, u32, u32),
+) -> Result<Vec<u8>> {
+    Proxy::<dyn MediaObject>::new(0).resize_image(rgb, src, resized, crop)
+}
+
+/// Decodes a video container to RGB24 frames.
+pub fn media_decode_video(
+    bytes: &[u8],
+    fps: u32,
+    width: u32,
+    height: u32,
+    start_frame: u32,
+    frames: u32,
+) -> Result<Vec<u8>> {
+    Proxy::<dyn MediaObject>::new(0).decode_video(bytes, fps, width, height, start_frame, frames)
+}
+
+/// Decodes an audio container to planar F32 stereo at `target_rate` Hz.
+pub fn media_decode_audio(
+    bytes: &[u8],
+    native_rate: u32,
+    target_rate: u32,
+    start_sample: u64,
+    source_samples: u64,
+    samples: u64,
+) -> Result<Vec<u8>> {
+    Proxy::<dyn MediaObject>::new(0).decode_audio(
+        bytes,
+        native_rate,
+        target_rate,
+        start_sample,
+        source_samples,
+        samples,
+    )
+}
+
+/// Encodes RGB24 frames into an H.264 MP4 unit.
+pub fn media_encode_video(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    frames: u32,
+    fps: u32,
+) -> Result<Vec<u8>> {
+    Proxy::<dyn MediaObject>::new(0).encode_video(rgb, width, height, frames, fps)
+}
+
+/// Encodes interleaved stereo S16LE PCM into an AAC MP4 track.
+pub fn media_encode_audio(pcm: &[u8], sample_rate: u32) -> Result<Vec<u8>> {
+    Proxy::<dyn MediaObject>::new(0).encode_audio(pcm, sample_rate)
+}
+
+/// Muxes encoded H.264 video units and an AAC audio track into one MP4 container.
+pub fn media_mux_mp4(
+    units: &[Vec<u8>],
+    audio: &[u8],
+    frame_rate: u32,
+    audio_rate: u32,
+) -> Result<Vec<u8>> {
+    Proxy::<dyn MediaObject>::new(0).mux_mp4(units, audio, frame_rate, audio_rate)
 }
 
 #[cfg(test)]

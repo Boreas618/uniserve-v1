@@ -7,103 +7,11 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::Context as _;
-use proto::config::{DEFAULT_BLOCK, KvCacheConfig, Partition, WorkerGroupConfig};
+use proto::config::KvCacheConfig;
 use serde::{Deserialize, Serialize};
-use uniserve::video::{Phase, Pipeline};
 
 use super::cache::ContextPolicy;
 use super::{Batch, Shape};
-
-/// Host-executed media blocks that a video deployment places alongside its pipeline's model
-/// blocks (`media_reader`, `video_codec`, `muxer`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum HostBlock {
-    /// Reads a request's condition media into its condition products, on one rank.
-    MediaReader,
-    /// Encodes each decoded media unit on the host that decoded it, one unit per rank of a round.
-    VideoCodec,
-    /// Encodes the soundtrack and assembles the encoded units into the artifact, on one rank.
-    Muxer,
-}
-
-impl HostBlock {
-    pub(crate) const ALL: [Self; 3] = [Self::MediaReader, Self::VideoCodec, Self::Muxer];
-
-    pub(crate) const fn name(self) -> &'static str {
-        match self {
-            Self::MediaReader => "media_reader",
-            Self::VideoCodec => "video_codec",
-            Self::Muxer => "muxer",
-        }
-    }
-
-    pub(crate) fn of(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|block| block.name() == name)
-    }
-
-    pub(crate) const fn phases(self) -> &'static [Phase] {
-        match self {
-            Self::MediaReader => &[Phase::MediaRead],
-            Self::VideoCodec => &[Phase::VideoEncode],
-            Self::Muxer => &[Phase::AudioEncode, Phase::Mux],
-        }
-    }
-
-    pub(crate) const fn partition(self) -> Partition {
-        match self {
-            Self::MediaReader | Self::Muxer => Partition::Group,
-            Self::VideoCodec => Partition::Units { carries: false },
-        }
-    }
-}
-
-fn block_role<'a>(pipeline: &'a Pipeline, name: &str) -> anyhow::Result<(&'a [Phase], Partition)> {
-    if name == DEFAULT_BLOCK {
-        return Ok((&pipeline.phases, Partition::Group));
-    }
-    if let Some(host) = HostBlock::of(name) {
-        return Ok((host.phases(), host.partition()));
-    }
-    let block = pipeline.block(name).with_context(|| {
-        let declared: Vec<&str> = pipeline
-            .blocks
-            .iter()
-            .map(|block| block.name.as_str())
-            .chain(HostBlock::ALL.iter().map(|host| host.name()))
-            .collect();
-        format!(
-            "block {name} is no part of the pipeline the model family declares (blocks {})",
-            declared.join(", ")
-        )
-    })?;
-    Ok((&block.phases, block.partition))
-}
-
-/// The phases position `position` of `group` serves in a media deployment.
-pub(crate) fn served_phases(
-    pipeline: &Pipeline,
-    group: &WorkerGroupConfig,
-    position: usize,
-) -> anyhow::Result<Vec<Phase>> {
-    let mut phases: Vec<Phase> = Vec::new();
-    for (name, block) in &group.blocks {
-        let (named, partition) = block_role(pipeline, name)?;
-        let holds = match partition {
-            Partition::First => block.ranks.first() == Some(&position),
-            _ => block.ranks.contains(&position),
-        };
-        if holds {
-            for phase in named {
-                if !phases.contains(phase) {
-                    phases.push(*phase);
-                }
-            }
-        }
-    }
-    phases.sort_by_key(|phase| phase.index());
-    Ok(phases)
-}
 
 mod serde_keys {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -164,9 +72,6 @@ pub struct Capacity {
     pub buckets: Vec<Shape>,
     /// The longest sequence a request may reach on the group, in tokens.
     pub max_model_len: u32,
-    /// The denoising steps of a video request; 0 for a group that denoises nothing.
-    #[serde(default)]
-    pub denoise_steps: u32,
     pub bos_token_id: u32,
     pub eos_token_ids: Vec<u32>,
     /// The token ids before a row's first token the group's model reads
@@ -176,19 +81,8 @@ pub struct Capacity {
     /// The bytes of one token of an encoder output the group computes; 0 when it encodes nothing.
     pub feature_bytes: u32,
     /// The identity of the weights that compute the group's encoder outputs (a chat image's
-    /// features, a video's conditioning): `storage::key::encoder_output`'s `identity`.
+    /// features): `storage::key::encoder_output`'s `identity`.
     pub encoder_identity: String,
-    /// The seed of the keys of the trajectories the group stores (`storage::key::latent_seed`);
-    /// 0 for a group that denoises nothing.
-    #[serde(default)]
-    pub latent_seed: u64,
-    /// Per captured media shape of a group that denoises: the bytes of a slot's trajectory, and
-    /// of each product kind's block in the order of the product classes.
-    #[serde(default)]
-    pub media_bytes: Vec<(Shape, u64, Vec<u64>)>,
-    /// The media pipeline the group's ranks serve a part of; `None` for a text deployment.
-    #[serde(default)]
-    pub pipeline: Option<Pipeline>,
     /// The calls of one request the group holds unresolved at once: the bound on a request's
     /// pipelined decodes, `min(queue_depth * calls, max(queue_depth, 2))` for batches of up to
     /// `calls` calls (`crate::memory::division::call_window`).
@@ -201,19 +95,9 @@ impl Capacity {
         self.functions.contains_key(function)
     }
 
-    /// Whether the workers serve video pipeline `phase` (`phase.name()`).
-    pub fn serves_phase(&self, phase: Phase) -> bool {
-        self.serves(phase.name())
-    }
-
     /// Maximum concurrent requests held by the stage serving `function` (0 if unserved).
     pub fn rows(&self, function: &str) -> u32 {
         self.functions.get(function).copied().unwrap_or(0)
-    }
-
-    /// Maximum concurrent requests held by the stage serving video pipeline `phase`.
-    pub fn phase_rows(&self, phase: Phase) -> u32 {
-        self.rows(phase.name())
     }
 
     /// Whether `batch`, a batch of `function` being formed, still fits a bucket the workers

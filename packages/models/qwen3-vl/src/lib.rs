@@ -28,7 +28,8 @@ pub mod processor;
 
 pub use processor::{
     IMAGE_PAD as PROCESSOR_IMAGE_PAD, ImageRules, ProcessorConfig, SAMPLE_FPS, VIDEO_PAD,
-    VISION_END, VISION_START, VisionError, block_coordinates, position_span, sample_frames,
+    VISION_END, VISION_START, VisionError, VisionGrid, block_coordinates, position_span,
+    sample_frames,
 };
 
 use layers::quantization::Quantization;

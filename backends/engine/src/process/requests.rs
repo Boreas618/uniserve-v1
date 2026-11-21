@@ -177,19 +177,14 @@ impl MainProcess {
         submit: wire::Submit,
         media: Vec<Arc<MappedMedia>>,
     ) {
-        let mut media = media.into_iter();
+        let _ = media;
         for request in submit.requests {
-            let conditions = match &request.kind {
-                Some(wire::request::Kind::Diffusion(diffusion)) => diffusion.conditions.len(),
-                _ => 0,
-            };
-            let taken: Vec<_> = media.by_ref().take(conditions).collect();
             // A request that arrives while others wait at the gate waits behind them, so the
             // gate releases in arrival order.
             if self.paused && self.lifecycle == Lifecycle::Serving {
-                self.held.push_back((front, request, taken));
+                self.held.push_back((front, request, Vec::new()));
             } else {
-                self.admit(front, request, taken);
+                self.admit(front, request, Vec::new());
             }
         }
     }
@@ -235,43 +230,34 @@ impl MainProcess {
                 return self.reject(front, id, RejectionKind::Invalid, error.to_string());
             }
         };
-        match &mut input {
-            proto::request::Request::Diffusion(diffusion)
-                if diffusion.conditions.len() == media.len() =>
-            {
-                diffusion.media = media;
-            }
-            proto::request::Request::Generation(_) if media.is_empty() => {}
-            _ => {
-                let message = format!(
-                    "request {id} came with {} media, one per condition it states",
-                    media.len()
-                );
-                return self.reject(front, id, RejectionKind::Invalid, message);
-            }
+        if !media.is_empty() {
+            let message = format!(
+                "request {id} came with {} unexpected trailing media attachments",
+                media.len()
+            );
+            return self.reject(front, id, RejectionKind::Invalid, message);
         }
 
-        if let proto::request::Request::Generation(generation) = &mut input {
-            // An adapter's tensors load into their slot, and no kernel package of this epoch
-            // computes with an adapter: the base model's text would stand in for another model's.
-            if generation.adapter != 0 {
-                let message = format!(
-                    "the adapter in slot {} is loaded, and no kernel package of this epoch \
-                     computes with an adapter",
-                    generation.adapter
-                );
-                return self.reject(front, id, RejectionKind::Invalid, message);
-            }
-            // From a promotion with `recompute` on, a request carried from another epoch
-            // computes its state again from its tokens: it reads no block under its keys.
-            let carried = generation
-                .cache
-                .resume
-                .as_ref()
-                .is_some_and(|resume| resume.epoch != self.launch.epoch);
-            if self.recompute && carried {
-                generation.cache.read = false;
-            }
+        let proto::request::Request::Generation(generation) = &mut input;
+        // An adapter's tensors load into their slot, and no kernel package of this epoch
+        // computes with an adapter: the base model's text would stand in for another model's.
+        if generation.adapter != 0 {
+            let message = format!(
+                "the adapter in slot {} is loaded, and no kernel package of this epoch \
+                 computes with an adapter",
+                generation.adapter
+            );
+            return self.reject(front, id, RejectionKind::Invalid, message);
+        }
+        // From a promotion with `recompute` on, a request carried from another epoch
+        // computes its state again from its tokens: it reads no block under its keys.
+        let carried = generation
+            .cache
+            .resume
+            .as_ref()
+            .is_some_and(|resume| resume.epoch != self.launch.epoch);
+        if self.recompute && carried {
+            generation.cache.read = false;
         }
 
         let window = self.windows[front];
@@ -289,10 +275,8 @@ impl MainProcess {
         };
         // The engine's identity of the request, which its scheduler and caches know it by.
         let engine = RequestId(self.next_request.fetch_add(1, Ordering::Relaxed));
-        match &mut input {
-            proto::request::Request::Generation(generation) => generation.request_id = engine,
-            proto::request::Request::Diffusion(diffusion) => diffusion.request_id = engine,
-        }
+        let proto::request::Request::Generation(generation) = &mut input;
+        generation.request_id = engine;
         // The request's hand-over to its scheduler, which ends as the scheduler takes it.
         let trace = input.trace();
         if trace != 0 {
@@ -577,49 +561,6 @@ impl MainProcess {
         }))
     }
 
-    /// Lazily binds and caches the checkpoint's [`super::video::VideoEngine`] once the engine has
-    /// started a video model and reported its denoiser description.
-    pub(super) fn video_engine(
-        &mut self,
-    ) -> Option<Result<Arc<super::video::VideoEngine>, String>> {
-        let denoiser = self
-            .engine
-            .as_ref()
-            .map(|engine| engine.video.as_slice())
-            .filter(|bytes| !bytes.is_empty())?;
-        let model = &self.launch.engine_config.model;
-        let max_seconds = self.launch.engine_config.video.max_seconds;
-        let builtins_pkg = &self.options.builtins;
-        let deployment_pkg = self.options.package.as_ref();
-        let loaded = self.video.get_or_insert_with(|| {
-            let bound = (|| -> Result<super::video::VideoEngine, String> {
-                let builtins =
-                    crate::package::module(builtins_pkg).map_err(|err| err.to_string())?;
-                let package = deployment_pkg
-                    .map(crate::package::module)
-                    .transpose()
-                    .map_err(|err| err.to_string())?;
-                super::video::VideoEngine::load(
-                    &builtins,
-                    package.as_ref(),
-                    std::path::Path::new(&model.model),
-                    denoiser,
-                    max_seconds,
-                    model.max_model_len,
-                    &serde_json::Map::new(),
-                )
-            })();
-            match bound {
-                Ok(engine) => Ok(Arc::new(engine)),
-                Err(error) => {
-                    tracing::error!(%error, "binding video request processor failed");
-                    Err(error)
-                }
-            }
-        });
-        Some(loaded.clone())
-    }
-
     /// Ends one request before any scheduler took it, with the refusal that says why: the
     /// daemon learns of it no other way.
     pub(super) fn reject(&mut self, front: usize, id: u64, kind: RejectionKind, message: String) {
@@ -839,7 +780,6 @@ mod tests {
             liveness: None,
             counters: Arc::new(Mutex::new(None)),
             streams: Arc::new(Vec::new()),
-            video: Vec::new(),
             shares_regions: None,
         });
         (main, mailbox)

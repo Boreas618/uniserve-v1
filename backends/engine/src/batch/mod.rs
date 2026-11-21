@@ -29,7 +29,6 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use proto::video::Layout;
 use serde::{Deserialize, Serialize};
 use storage::runtime::GroupId;
 
@@ -833,44 +832,11 @@ impl fmt::Display for Shape {
     }
 }
 
-/// What a media bucket's computation is sized by, where a causal-LM bucket is sized by tokens
-/// alone.
-///
-/// The language model's four variants leave it `None`, so their buckets are `(variant, rows,
-/// tokens)` exactly as before and no causal-LM path reads this field. A media bucket states the
-/// shape its graph is captured for: a denoising step is one latent layout, a decode is one clip.
+/// Extents attached to a bucket shape; unified token/media steps leave this [`Extent::None`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 pub enum Extent {
-    /// No media extent: a causal-LM bucket, sized by its tokens.
+    /// No special extent: sized by rows and tokens.
     None,
-    /// One denoising step's latent layout (`Layout`).
-    Latents(Layout),
-    /// What a request asks for, which the mechanism states to find its bucket: the output frames and
-    /// the resolution. A layout's frame count is the request's own, because the video's extent sets the
-    /// sparse selection budget and the audio timeline, so a longer bucket is not a padded one.
-    Request {
-        /// Output frames after the model's alignment.
-        frames: u32,
-        /// Raster columns of a frame.
-        width: u32,
-        /// Raster rows of a frame.
-        height: u32,
-        /// Prompt rows the layout must hold.
-        text_rows: u32,
-        /// Condition rows the layout must hold, as the denoiser packs them. A layout's condition
-        /// rows are real rows of every step, so a request rides the smallest layout that holds its
-        /// own, and a request without any the layout that holds none.
-        condition_rows: u32,
-    },
-    /// One decoded clip's raster.
-    Clip {
-        /// Frames in the clip.
-        frames: u32,
-        /// Raster rows of a frame.
-        height: u32,
-        /// Raster columns of a frame.
-        width: u32,
-    },
 }
 
 /// A request this group has not served before the batch: its slot's sampling state starts here.
@@ -1291,7 +1257,6 @@ impl CallOutput {
 
 #[cfg(test)]
 mod tests {
-    use proto::video::{LatentShape, Layout};
     use uniserve::sampling::commit::COMMIT_FIELDS;
     use uniserve::sampling::parameters::PARAMETER_COLUMNS;
 
@@ -1395,21 +1360,20 @@ mod tests {
         assert!(refusal(&one_request).contains("2 call rows for 1 requests"));
     }
 
-    /// A media batch has one row per request, and a device computation states the extent its
-    /// graph is captured for while an encode, sized by rows and tokens, need not.
+    /// A media batch has one row per request and requires a host mode or encode function.
     #[test]
-    fn a_media_batch_has_one_row_per_request_and_states_its_extent() {
+    fn a_media_batch_has_one_row_per_request() {
         let row = MediaRow {
             request: RequestId(3),
             slot: 1,
             conditioning: Vec::new(),
             media: Vec::new(),
             step: 0,
-            steps: 8,
+            steps: 0,
             seed: 1,
             width: 64,
             height: 64,
-            frames: 9,
+            frames: 1,
             rounds: 0,
             unit: 0,
             rank: None,
@@ -1417,55 +1381,28 @@ mod tests {
             results: vec![0, 1],
             reads: 1,
         };
-        let layout = Layout {
-            video: LatentShape {
-                channels: 16,
-                frames: 3,
-                height: 8,
-                width: 8,
-            },
-            audio: None,
-            text_rows: 16,
-            condition_rows: 0,
-            condition_elements: 0,
-        };
-        let denoise = Batch {
+        let encode = Batch {
             id: BatchId(5),
             group: GroupId(0),
-            function: Cow::Borrowed("denoise"),
+            function: Cow::Borrowed("encode_image"),
             kernels: 0,
             schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-            shape: Shape {
-                function: Cow::Borrowed("denoise"),
-                mode: StepMode::DEFAULT,
-                rows: 1,
-                tokens: 0,
-                extent: Extent::Latents(layout),
-            },
+            shape: Shape::encode_image(1, 64),
             requests: vec![RequestId(3)],
             columns: Columns::default(),
             media: vec![row.clone()],
             new_slots: Vec::new(),
         };
-        denoise.check().unwrap();
+        encode.check().unwrap();
 
-        let mut two_rows = denoise.clone();
+        let mut two_rows = encode;
         two_rows.media.push(MediaRow {
             request: RequestId(4),
             ..row
         });
         assert!(refusal(&two_rows).contains("1 requests carries 2 media rows"));
-
-        let mut no_extent = denoise.clone();
-        no_extent.shape.extent = Extent::None;
-        assert!(refusal(&no_extent).contains("states no extent"));
-
-        let mut encode = no_extent;
-        encode.function = Cow::Borrowed("encode");
-        encode.shape.function = Cow::Borrowed("encode");
-        encode.check().unwrap();
     }
 
     /// An output responds to its batch by position: one call output per request.

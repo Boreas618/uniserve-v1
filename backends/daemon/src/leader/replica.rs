@@ -734,11 +734,6 @@ impl Replica {
         service::lock(&self.config).server_config.clone()
     }
 
-    /// Snapshot of this replica's video generation configuration.
-    pub(crate) fn video_config(&self) -> proto::config::VideoConfig {
-        service::lock(&self.config).video_config.clone()
-    }
-
     /// Replaces the replica's configuration snapshot.
     pub(crate) fn set_config(&self, config: Config) {
         *service::lock(&self.config) = config;

@@ -140,14 +140,8 @@ impl Migrator {
         scheduler: Option<u32>,
         decode: Option<Next>,
     ) -> Result<(RequestEvents, Option<u32>), SubmitError> {
-        if let Request::Generation(generation) = &mut request {
-            generation.transfer = decode.is_some();
-        }
-        if let Request::Diffusion(diffusion) = &mut request
-            && diffusion.trajectory.id.is_none()
-        {
-            diffusion.trajectory.id = Some(trajectory_identity());
-        }
+        let Request::Generation(generation) = &mut request;
+        generation.transfer = decode.is_some();
         let record = request.clone();
         let (stream, scheduler) = self.hold.submit(request, scheduler).await?;
         let events = RequestEvents {
@@ -167,16 +161,6 @@ impl Migrator {
             open: true,
         };
         Ok((events, scheduler))
-    }
-}
-
-/// A new identity of a video request's stored trajectories: a random one, so
-/// that no two requests of any daemon key their trajectories alike.
-fn trajectory_identity() -> NonZeroU64 {
-    loop {
-        if let Some(identity) = NonZeroU64::new(uuid::Uuid::new_v4().as_u64_pair().0) {
-            return identity;
-        }
     }
 }
 
@@ -236,28 +220,6 @@ fn continuation(
                 generated = request.generated_token_ids.len(),
                 num_computed_tokens,
                 "a request migrated to the engine that serves next"
-            );
-        }
-        Request::Diffusion(request) => {
-            // The stored steps are named in the trajectory, keyed by what the engine that stored
-            // them computes: the next engine reads them when it computes the same, or when an
-            // epoch change keeps the state the request reached (`kept`), whatever its parallel
-            // configuration, from where the layout says the pages lie. A migration that stored
-            // none leaves the trajectory the request named before, which is the same at that
-            // step whenever it is read.
-            if migration.denoised_steps > 0 {
-                let trajectory = &mut request.trajectory;
-                trajectory.denoised_steps = migration.denoised_steps;
-                trajectory.state_seed = kept.and_then(|kept| kept.latent_seed);
-                trajectory
-                    .stored_layout
-                    .clone_from(&migration.stored_layout);
-            }
-            tracing::info!(
-                ?cause,
-                denoised_steps = request.trajectory.denoised_steps,
-                stored = migration.denoised_steps > 0,
-                "a video request migrated to the engine that serves next"
             );
         }
     }
@@ -376,7 +338,7 @@ impl Migrator {
                 .cache
                 .resume
                 .map_or(0, |resume| resume.num_computed_tokens),
-            Some(Request::Diffusion(_)) | None => 0,
+            None => 0,
         };
         RequestEvents {
             stream,
@@ -710,7 +672,7 @@ impl RequestEvents {
     pub fn progress(&self) -> (u64, u64) {
         let tokens = match &self.request {
             Some(Request::Generation(generation)) => generation.generated_token_ids.len() as u64,
-            Some(Request::Diffusion(_)) | None => 0,
+            None => 0,
         };
         (self.stream.consumed(), tokens)
     }
@@ -720,13 +682,12 @@ impl RequestEvents {
         // The record is the request interface's own message, the one the handoff schema names
         // (`uniserve.request.Request`), stating the private pages and the position reached.
         let mut record = self.request.clone()?;
-        if let Request::Generation(request) = &mut record {
-            reach(
-                request,
-                self.stream.cache_resume(),
-                self.num_computed_tokens,
-            );
-        }
+        let Request::Generation(request) = &mut record;
+        reach(
+            request,
+            self.stream.cache_resume(),
+            self.num_computed_tokens,
+        );
         Some(prost::Message::encode_to_vec(&record.to_wire()))
     }
 }
@@ -735,10 +696,7 @@ impl RequestEvents {
 mod tests {
     use std::time::Duration;
 
-    use proto::request::{
-        DiffusionRequest, DiffusionSamplingParams, PositionLogprobs, SamplingParams, TokenLogprob,
-        Trajectory,
-    };
+    use proto::request::{PositionLogprobs, SamplingParams, TokenLogprob};
 
     use super::*;
     use crate::engine::client::EngineClient;
@@ -761,29 +719,6 @@ mod tests {
             adapter: 0,
             transfer: false,
             lend: None,
-        }
-    }
-
-    /// A video request of a two-token prompt, whose trajectory is `trajectory`.
-    fn video(trajectory: Trajectory) -> DiffusionRequest {
-        DiffusionRequest {
-            trace: 0,
-            request_id: Default::default(),
-            prompt_token_ids: vec![1, 2],
-            conditioning: Vec::new(),
-            conditions: Vec::new(),
-            media: Vec::new(),
-            priority: 0,
-            sampling: DiffusionSamplingParams {
-                num_frames: 25,
-                video_units: 1,
-                seed: 3,
-                width: 64,
-                height: 32,
-                condition_rows: 0,
-            },
-            trajectory,
-            encoder_inputs: None,
         }
     }
 
@@ -1180,78 +1115,6 @@ mod tests {
                 other => panic!("expected the {cause:?} to fail the request, got {other:?}"),
             }
         }
-    }
-
-    /// The continuation of a video request the engine of epoch 1 ends with
-    /// `migration`, migrating to an engine that records it, under a hold that
-    /// keeps `kept`.
-    async fn continuation(
-        trajectory: Trajectory,
-        migration: Event,
-        kept: Option<StateSeeds>,
-    ) -> (Trajectory, Trajectory) {
-        let hold = Arc::new(RequestHold::new());
-        let (first, first_engine) = scripted_client(1, move |_| vec![migration.clone()]);
-        hold.set_target(HoldTarget::Engine(Arc::new(first)));
-        if let Some(kept) = kept {
-            hold.keep(kept);
-        }
-        let migrator = Migrator::new(Arc::clone(&hold), 1);
-        let (mut events, _) = migrator
-            .submit(Request::Diffusion(Box::new(video(trajectory))), None, None)
-            .await
-            .unwrap();
-
-        let (next, next_engine) = scripted_client(2, |_| vec![finished(0)]);
-        hold.set_target(HoldTarget::Engine(Arc::new(next)));
-        assert!(matches!(events.recv().await, Some(Event::Finished { .. })));
-        let submitted =
-            |engine: &crate::test_support::ScriptedEngine| match engine.submitted.recv().unwrap() {
-                Request::Diffusion(request) => request.trajectory,
-                Request::Generation(_) => panic!("a video request migrates as one"),
-            };
-        (submitted(&first_engine), submitted(&next_engine))
-    }
-
-    /// A video request leaves its engine naming the trajectory steps the
-    /// engine stored and where they lie: it is submitted again with them and
-    /// its trajectory's identity, reading the stored trajectory under the next
-    /// epoch's own latent seed, or under the drained epoch's when an epoch
-    /// change keeps the state of the requests in flight. A migration that
-    /// stored nothing submits the request naming what it named before.
-    #[tokio::test]
-    async fn a_video_request_migrates_with_the_steps_its_engine_stored() {
-        let drained = migratable(MigrationCause::Drain, 3, b"pages");
-        let (first, next) = continuation(Trajectory::default(), drained.clone(), None).await;
-        assert!(first.id.is_some(), "the migrator names the trajectory");
-        assert_eq!(
-            next,
-            Trajectory {
-                id: first.id,
-                denoised_steps: 3,
-                state_seed: None,
-                stored_layout: b"pages".to_vec(),
-            }
-        );
-
-        let kept = StateSeeds {
-            epoch: 1,
-            prefix_seeds: None,
-            latent_seed: Some(11),
-        };
-        let (_, next) = continuation(Trajectory::default(), drained, Some(kept)).await;
-        assert_eq!(next.state_seed, Some(11));
-
-        let named = Trajectory {
-            id: NonZeroU64::new(7),
-            denoised_steps: 3,
-            state_seed: Some(11),
-            stored_layout: b"pages".to_vec(),
-        };
-        let lost = migratable(MigrationCause::Loss, 0, &[]);
-        let (first, next) = continuation(named.clone(), lost, None).await;
-        assert_eq!(first, named);
-        assert_eq!(next, named);
     }
 
     /// A request this process took over without its record, which the engine that serves it

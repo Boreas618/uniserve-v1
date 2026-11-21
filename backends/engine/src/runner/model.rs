@@ -7,47 +7,19 @@ use tensor::DType;
 
 use crate::package::processor::WasmImageProcessor;
 
-/// A loaded model served by execution: a text model package or a video pipeline package.
+/// A loaded model served by execution (`crate::package::PackageModel`).
 #[derive(Clone)]
-pub struct Model(ModelKind);
-
-#[derive(Clone)]
-enum ModelKind {
-    /// A causal language model package (`crate::package::PackageModel`).
-    Text(Arc<crate::package::PackageModel>),
-    /// A video generation pipeline package (`crate::package::video_api::VideoModel`).
-    Video(Arc<dyn crate::package::video_api::VideoModel>),
-}
+pub struct Model(Arc<crate::package::PackageModel>);
 
 impl Model {
-    /// Wraps a loaded text model package.
+    /// Wraps a loaded model package.
     pub(crate) fn from_text(model: Arc<crate::package::PackageModel>) -> Self {
-        Self(ModelKind::Text(model))
+        Self(model)
     }
 
-    /// Wraps a loaded video generation pipeline package.
-    pub(crate) fn from_video(model: Arc<dyn crate::package::video_api::VideoModel>) -> Self {
-        Self(ModelKind::Video(model))
-    }
-
-    /// The underlying text model package, when this model is a text model.
+    /// The underlying model package.
     pub(crate) fn text(&self) -> Option<&Arc<crate::package::PackageModel>> {
-        match &self.0 {
-            ModelKind::Text(model) => Some(model),
-            ModelKind::Video(_) => None,
-        }
-    }
-
-    /// The underlying video pipeline model, when this model is a video pipeline.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "symmetry accessor for video models")
-    )]
-    pub(crate) fn video(&self) -> Option<&Arc<dyn crate::package::video_api::VideoModel>> {
-        match &self.0 {
-            ModelKind::Video(model) => Some(model),
-            ModelKind::Text(_) => None,
-        }
+        Some(&self.0)
     }
 }
 

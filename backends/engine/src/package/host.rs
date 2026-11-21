@@ -24,18 +24,10 @@ use uniserve::mesh::{Axis, DeviceMesh, Split};
 
 use crate::memory::context::StateField;
 use crate::memory::pool::Blocks;
-use crate::package::video_api::Lend;
 use crate::runner::model::{Sampling, StateViews};
 
 pub(crate) use files::Files;
 pub(crate) use shape::ShapeHost;
-
-/// The inputs, lent context handles, and request records prepared for one video pipeline call.
-pub(crate) type VideoCallInputs = (
-    [u32; 7],
-    Vec<(String, u32, u32)>,
-    Vec<uniserve::request::Request>,
-);
 
 /// Looks up a [`Slot`] payload stored in `handles` under `"Tensor"`.
 pub(super) fn slot_ref(handles: &Handles<ObjectEntry>, handle: Handle) -> Option<&Slot> {
@@ -1011,52 +1003,6 @@ impl TensorHost {
             Slot::Bound(tensor) => Ok(tensor),
             Slot::Declared { .. } => Err(format!("output {handle} was never written")),
         }
-    }
-
-    /// Configures collective axes and lends inputs (read-only), named contexts (`past` read-only,
-    /// `present` writable), and optional request fields for one video pipeline function call.
-    pub(crate) fn prepare_video_call(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        axes: &[Axis],
-        context_names: &[&str; 4],
-        lend: Lend<'_>,
-    ) -> VideoCallInputs {
-        self.launched = 0;
-        self.axes = Some(axes.to_vec());
-        let [ids, positions, offsets, logits, sampling] = lend.inputs.map(|tensor| {
-            tensor.map_or(0, |tensor| self.lend(handles, tensor.clone(), Access::Read))
-        });
-        let inputs = [ids, 0, positions, offsets, logits, 0, sampling];
-        let contexts = [lend.text, lend.conditioning, lend.video, lend.audio];
-        let lent = context_names
-            .iter()
-            .zip(contexts)
-            .map(|(name, (past, present))| {
-                let past =
-                    past.map_or(0, |tensor| self.lend(handles, tensor.clone(), Access::Read));
-                let present = present.map_or(0, |tensor| {
-                    self.lend(handles, tensor.clone(), Access::Write)
-                });
-                ((*name).to_owned(), past, present)
-            })
-            .collect();
-        let requests = match lend.record {
-            Some(fields) => {
-                self.requests = vec![Record {
-                    extra: fields.extra.clone().into_iter().collect(),
-                    generated: u64::from(fields.generated),
-                    pending: u64::from(fields.pending),
-                    ..Record::default()
-                }];
-                vec![uniserve::request::Request::new(
-                    uniserve::request::RequestId(0),
-                    None,
-                )]
-            }
-            None => Vec::new(),
-        };
-        (inputs, lent, requests)
     }
 
     pub(crate) fn replace(&mut self, serving: Option<&Arc<dyn Replaced>>) {

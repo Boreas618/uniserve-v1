@@ -141,11 +141,6 @@ impl Leader {
         self.replicas()[0].server_config()
     }
 
-    /// Snapshot of the serving deployment's video generation configuration.
-    pub(crate) fn video_config(&self) -> proto::config::VideoConfig {
-        self.replicas()[0].video_config()
-    }
-
     /// The engine control bound to the deployment's first replica, if any.
     pub(crate) fn control(&self) -> Option<Arc<EngineControl>> {
         self.replicas()

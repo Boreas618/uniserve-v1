@@ -38,7 +38,12 @@ use tensor::{DType, Tensor};
 
 use crate::error::{Error, Result};
 
-pub use proto::video::{PixelNorm, Step};
+/// Per-channel RGB normalization `(mean, std)`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct PixelNorm {
+    pub mean: [f32; 3],
+    pub std: [f32; 3],
+}
 
 /// The entry of a slot column that addresses no slot: a padding token writes no cache row, and a
 /// padding row reads and writes no recurrent state.

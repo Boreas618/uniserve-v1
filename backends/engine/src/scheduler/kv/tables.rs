@@ -56,7 +56,7 @@ use storage::Key;
 use storage::key::{Digest, encoder_output, page_key, page_root};
 use storage::runtime::{self, GroupId, OwnerId};
 
-use super::super::group::{products, state_interval};
+use super::super::group::state_interval;
 use super::super::types::monotonic_nanos;
 use super::super::{Blocks, Budget, Request, RequestStatus, WorkerGroup};
 use super::cache::{Cached, LOW_WATERMARK};
@@ -415,12 +415,10 @@ pub(super) fn writes(request: &Request, groups: &[WorkerGroup], budget: &Budget)
 /// How a request is keyed (SD §4.3).
 impl Kv {
     /// The class of encoder outputs: the one after the cache groups, when the session states one
-    /// there before the product classes (one per product of the pipeline, none for a text
-    /// deployment).
+    /// before the trajectory class.
     pub(super) fn encoder_class(&self, request: &Request, groups: &[WorkerGroup]) -> Option<u8> {
         let class = shapes(request, groups).len();
-        let products = usize::from(self.trajectory).checked_sub(products(groups).len())?;
-        (class < products)
+        (class < usize::from(self.trajectory))
             .then(|| u8::try_from(class).ok())
             .flatten()
     }
@@ -511,16 +509,7 @@ impl Kv {
     /// the daemon computes from the request's facts); a request that names no digests has none, and
     /// its conditioning is neither found nor stored (`S/encoder_outputs.rs:14-21`).
     pub(crate) fn encodings_of(&self, request: &Request) -> Vec<(Key, Option<u32>)> {
-        let input = match &request.input {
-            proto::request::Request::Generation(input) => input,
-            proto::request::Request::Diffusion(video) => {
-                let text = video.encoder_inputs.as_ref().map(|inputs| inputs.text);
-                let identity = &self.encoder_identity;
-                let name = uniserve::video::Product::Conditioning.name();
-                let key = |text: [u8; 32]| Key(encoder_output(name, identity, &text));
-                return text.into_iter().map(|text| (key(text), None)).collect();
-            }
-        };
+        let proto::request::Request::Generation(input) = &request.input;
         let samples = false;
         let mut draws = 0u64;
         let mut keys = Vec::new();
@@ -598,18 +587,12 @@ impl Kv {
         groups: &[WorkerGroup],
     ) -> Option<u32> {
         let (_, rows) = self.encoding_at(request, class, at, groups)?;
-        if request.is_video() {
-            let results = self.declared_results(request, groups)?;
-            return results.get(at as usize).map(|&(_, _, units)| units);
-        }
         Some(self.encoding_units((group, class), rows, groups))
     }
 
     /// Which of a request's encoder outputs position `at` of `class` holds, as an index into
-    /// `Request::encodings`, and its rows (SD §4.2, §4.3): for a token request, encoder input
-    /// `at`'s output in the encoder-output class, of its block's rows; for a video request, its
-    /// conditioning at its position in the conditioning's product class, of its prompt's rows.
-    /// `None` for any other block.
+    /// `Request::encodings`, and its rows (SD §4.2, §4.3): encoder input `at`'s output in the
+    /// encoder-output class, of its block's rows. `None` for any other block.
     pub(super) fn encoding_at(
         &self,
         request: &Request,
@@ -617,11 +600,6 @@ impl Kv {
         at: u32,
         groups: &[WorkerGroup],
     ) -> Option<(usize, u32)> {
-        if let Some(video) = request.video() {
-            let conditioning = Some(class) == self.conditioning_class(groups)
-                && Some(at) == request.conditioning_position(groups);
-            return conditioning.then(|| (0, count(video.prompt_token_ids.len())));
-        }
         if Some(class) != self.encoder_class(request, groups) {
             return None;
         }
@@ -1111,25 +1089,6 @@ impl Kv {
         budget: &Budget,
     ) -> Vec<u32> {
         let mut units = vec![0; self.regions.len()];
-        if request.is_video() {
-            let results = self.declared_results(request, groups).unwrap_or_default();
-            for (at, (phase, class, size)) in (0u32..).zip(results) {
-                let group = request.placement.get(phase.name()).copied().or_else(|| {
-                    let serving = groups.iter().find(|group| group.serves(phase.name()));
-                    serving.map(WorkerGroup::id)
-                });
-                let Some(group) = group else {
-                    continue;
-                };
-                // Its conditioning is its encoder output, pinned where `cache` holds it.
-                if !alone && Some(at) == request.conditioning_position(groups) {
-                    self.charge_encoding(&mut units, request, (0, group, class, size), groups);
-                } else {
-                    self.charge_units(&mut units, (group, class), (1, size), groups);
-                }
-            }
-            return units;
-        }
         let Some(group) = kv_group(request, groups) else {
             return units;
         };
@@ -1494,31 +1453,7 @@ impl Kv {
         // A new owner holds no block of the state group yet.
         (request.live, request.live_asked) = (0, 0);
 
-        if request.is_video() {
-            let results = self.declared_results(request, groups).unwrap_or_default();
-            // The conditioning is the request's encoder output, held where `cache` holds it.
-            let conditioning = request.conditioning_position(groups);
-            let key = request.encodings.first().map(|&(key, _)| key);
-            for (at, (phase, class, units)) in (0u32..).zip(results) {
-                let (Some(owner), Some(group)) = (
-                    request.owner_on(phase.name()),
-                    request.placement.get(phase.name()).copied(),
-                ) else {
-                    continue;
-                };
-                asks.push(match key.filter(|_| Some(at) == conditioning) {
-                    Some(key) => self.encoder_ask(owner, (class, at), key, Some(group), units),
-                    None => allocate(owner, class, at, 1, units),
-                });
-                if let Some(table) = blocks.get_mut(usize::from(class)) {
-                    ask(table, at, 1);
-                }
-            }
-            let key = request.restore_key(self.latent_seed, groups);
-            if let (Some(owner), Some(key)) = (request.owner_on("denoise"), key) {
-                asks.push(runtime::Request::Restore { owner, key });
-            }
-        } else if let (Some(owner), Some(group)) = (kv_owner(request), kv_group(request, groups)) {
+        if let (Some(owner), Some(group)) = (kv_owner(request), kv_group(request, groups)) {
             let outlooks;
             (hit, outlooks) = self.lookup(request, (group, true), groups, step.budget);
             let cloned = outlooks.iter().any(|outlook| outlook.end > outlook.shared);

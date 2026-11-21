@@ -499,16 +499,15 @@ mod tests {
 
     use super::*;
 
-    /// A `Submit` whose request states `conditions` conditions.
-    fn submit(conditions: usize) -> wire::ToEngine {
+    /// A `Submit` carrying one generation request.
+    fn submit(_conditions: usize) -> wire::ToEngine {
         let request = wire::Request {
             trace: 0,
             id: 7,
             priority: 0,
-            kind: Some(wire::request::Kind::Diffusion(wire::DiffusionRequest {
-                conditions: vec![wire::ConditionExtent::default(); conditions],
-                ..wire::DiffusionRequest::default()
-            })),
+            kind: Some(wire::request::Kind::Generation(
+                wire::GenerationRequest::default(),
+            )),
             scheduler: None,
         };
         wire::ToEngine {

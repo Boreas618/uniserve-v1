@@ -19,13 +19,11 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
-use crate::batch::{Batch, BatchId, Columns, Extent, Shape, StepMode};
+use crate::batch::{Batch, BatchId, Columns, Shape, StepMode};
 use proto::request::{Event, FinishReason, ImageEncoder, RejectionKind, RequestId};
 use service::span::{self, Stage};
 use storage::runtime::{self, GroupId, OwnerId};
-use uniserve::video::Phase;
 
-use super::group::{encodes_on_host, products};
 use super::kv;
 use super::package;
 use super::types::owner_of;
@@ -39,7 +37,7 @@ const OVER_CAPACITY: &str = "request exceeds total KV capacity";
 
 /// The functions an empty batch is formed for, in the order they are preferred: the runner of the
 /// function issues the group's queued copies (`Load`, `Clone`, `Store`, `Save`, `Restore`).
-const COPY_FUNCTIONS: [&str; 4] = ["prefill", "decode", "verify", "denoise"];
+const COPY_FUNCTIONS: [&str; 3] = ["prefill", "decode", "verify"];
 
 /// A step's budgets: the tokens and the calls still to be charged.
 type Budget = (u32, usize);
@@ -175,10 +173,6 @@ impl Scheduler {
     /// Nothing is formed while every group's queue is full, and nothing once the scheduler has
     /// failed (a starved request alone, or a batch the step could not seal).
     pub(crate) fn schedule(&mut self) -> Vec<Batch> {
-        // The crossings whose products their writers' calls wrote are asked whatever the step
-        // forms: no batch waits for them, and the calls that read them wait for their responses.
-        self.cross();
-
         // No group has room in its queue: nothing can be formed, and the policy is not asked.
         if self.groups.iter().all(|group| !queue_open(group)) {
             return Vec::new();
@@ -299,13 +293,6 @@ impl Scheduler {
         let Some(request) = self.requests.get(&id) else {
             return;
         };
-        if request.is_video() {
-            let functions: Vec<&'static str> = request.ready_functions(&self.groups).collect();
-            for function in functions {
-                self.schedule_call(id, function, 0, budget, batches, scheduled_in_step);
-            }
-            return;
-        }
         let Some(function) = request.ready_functions(&self.groups).next() else {
             return;
         };
@@ -579,16 +566,6 @@ impl Scheduler {
             "verify" => Cow::Borrowed("verify"),
             "encode_image" => Cow::Borrowed("encode_image"),
             "encode_latent" => Cow::Borrowed("encode_latent"),
-            "text_encoding" => Cow::Borrowed("text_encoding"),
-            "condition_encoding" => Cow::Borrowed("condition_encoding"),
-            "latent_prepare" => Cow::Borrowed("latent_prepare"),
-            "denoise" => Cow::Borrowed("denoise"),
-            "video_decode" => Cow::Borrowed("video_decode"),
-            "audio_decode" => Cow::Borrowed("audio_decode"),
-            "media_read" => Cow::Borrowed("media_read"),
-            "video_encode" => Cow::Borrowed("video_encode"),
-            "audio_encode" => Cow::Borrowed("audio_encode"),
-            "mux" => Cow::Borrowed("mux"),
             _ => return None,
         };
         let shape = match function {
@@ -596,19 +573,6 @@ impl Scheduler {
             "decode" => Shape::decode(0, true),
             "verify" => Shape::verify(0, 0, true),
             "encode_image" | "encode_latent" => Shape::encode_image(0, 0),
-            "text_encoding" | "latent_prepare" | "denoise" | "video_decode" | "audio_decode" => {
-                Shape {
-                    function: name.clone(),
-                    mode: StepMode::DEFAULT,
-                    rows: 0,
-                    tokens: 0,
-                    extent: Extent::None,
-                }
-            }
-            "condition_encoding" | "media_read" | "audio_encode" | "mux" => {
-                Shape::host(name.clone(), 0, false)
-            }
-            "video_encode" => Shape::host(Cow::Borrowed("video_encode"), 0, true),
             _ => return None,
         };
         Some(Batch {
@@ -1270,21 +1234,6 @@ impl Scheduler {
     /// prefill, then its decode (a verification where the deployment speculates, and the refill of
     /// its draft cache where a group serves it), then the encodings of its images.
     fn route(&self, request: &Request) -> Vec<&'static str> {
-        if request.is_video() {
-            let rank = |phase: Phase| match phase {
-                Phase::Denoise => 0,
-                Phase::VideoDecode | Phase::AudioDecode => 2,
-                Phase::VideoEncode | Phase::AudioEncode | Phase::Mux => 3,
-                _ => 1,
-            };
-            let mut phases: Vec<Phase> = Phase::ALL
-                .into_iter()
-                .filter(|phase| request.video_needed(*phase, &self.groups) > 0)
-                .collect();
-            phases.sort_by_key(|phase| rank(*phase));
-            return phases.into_iter().map(Phase::name).collect();
-        }
-
         let serves = |function: &str| self.groups.iter().any(|group| group.serves(function));
         let speculates = serves("verify");
         let mut functions = vec!["prefill"];
@@ -1376,24 +1325,10 @@ fn refund(budget: &mut Budget, tokens: u32) {
 /// [`WorkerGroup::join`] once per group the request is newly placed on.
 impl Scheduler {
     /// The groups that can run `function` of `request`, in the order they are configured: those
-    /// that serve it ([`WorkerGroup::serves`]), that the request is placed on already or whose
-    /// slot region has a free slot, and that pass products in place with every group the request
-    /// is placed on ([`Scheduler::passes_products`]); when no group does, those that pass them
-    /// with each such group in place or by a crossing. A video encode is offered only the groups
-    /// whose codec encodes on the hosts of the request's decoder ([`encodes_on_host`]).
+    /// that serve it ([`WorkerGroup::serves`]), and that the request is placed on already or whose
+    /// slot region has a free slot.
     pub(super) fn candidates(&self, request: &Request, function: &str) -> Vec<GroupId> {
-        let decoder = (function == "video_encode")
-            .then(|| request.placement.get("video_decode").copied())
-            .flatten()
-            .and_then(|id| self.group(id));
-        let placed: Vec<&WorkerGroup> = request
-            .placement
-            .values()
-            .filter_map(|id| self.group(*id))
-            .collect();
-
-        let serving: Vec<&WorkerGroup> = self
-            .groups
+        self.groups
             .iter()
             .filter(|group| group.serves(function))
             .filter(|group| {
@@ -1403,60 +1338,8 @@ impl Scheduler {
                     .any(|&placed| placed == group.id())
                     || self.free_slots(group) > 0
             })
-            .filter(|group| {
-                decoder.is_none_or(|decoder| {
-                    encodes_on_host(&self.groups, &decoder.config, &group.config)
-                })
-            })
-            .collect();
-        let passing = |crossing: bool| -> Vec<GroupId> {
-            let passes = |group: &WorkerGroup| {
-                placed
-                    .iter()
-                    .all(|other| self.passes_products(group, other, crossing))
-            };
-            serving
-                .iter()
-                .filter(|group| passes(group))
-                .map(|group| group.id())
-                .collect()
-        };
-
-        let in_place = passing(false);
-        if in_place.is_empty() {
-            passing(true)
-        } else {
-            in_place
-        }
-    }
-
-    /// Whether a request's products pass between groups `one` and `other`.
-    fn passes_products(&self, one: &WorkerGroup, other: &WorkerGroup, crossing: bool) -> bool {
-        let last = usize::from(self.kv.trajectory());
-        let Some(first) = last.checked_sub(products(&self.groups).len()) else {
-            return true;
-        };
-        let receives = |group: &WorkerGroup, class: usize| {
-            group
-                .layout
-                .receives
-                .get(class)
-                .is_some_and(|regions| !regions.is_empty())
-        };
-        (first..last).all(|class| {
-            match (
-                one.layout.regions.get(class),
-                other.layout.regions.get(class),
-            ) {
-                (Some(ours), Some(theirs)) => {
-                    ours.is_empty()
-                        || theirs.is_empty()
-                        || ours.iter().any(|region| theirs.contains(region))
-                        || (crossing && (receives(one, class) || receives(other, class)))
-                }
-                _ => true,
-            }
-        })
+            .map(|group| group.id())
+            .collect()
     }
 
     /// The group, among `candidates` (as [`Scheduler::candidates`] lists them), that a function of
@@ -1516,10 +1399,7 @@ impl Scheduler {
     /// - it needs more than the deployment's generation limits allow
     ///   (`GenerationRequest::validate_resources`).
     pub(super) fn validate(&self, input: &proto::request::Request) -> Result<(), String> {
-        let request = match input {
-            proto::request::Request::Generation(request) => request,
-            proto::request::Request::Diffusion(video) => return self.validate_video(video),
-        };
+        let proto::request::Request::Generation(request) = input;
 
         if !self
             .groups

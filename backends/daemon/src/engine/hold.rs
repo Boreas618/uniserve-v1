@@ -346,30 +346,20 @@ mod tests {
     /// leave that epoch.
     #[test]
     fn requests_keep_the_state_of_the_epoch_they_leave_where_the_next_differs() {
-        let engine = |epoch, seed: u8, latent_seed| {
+        let engine = |epoch, seed: u8| {
             let mut info = engine_info();
             info.prefix_seeds = vec![[seed; 32]];
-            info.latent_seed = latent_seed;
             scripted_client_with(epoch, info, |_| Vec::new()).0
         };
-        let first = engine(1, 1, 5);
-        assert_eq!(StateSeeds::between(&first, &engine(2, 1, 5)), None);
-        let kept = StateSeeds::between(&first, &engine(2, 2, 5)).expect("the pages differ");
+        let first = engine(1, 1);
+        assert_eq!(StateSeeds::between(&first, &engine(2, 1)), None);
+        let kept = StateSeeds::between(&first, &engine(2, 2)).expect("the pages differ");
         assert_eq!(
             kept,
             StateSeeds {
                 epoch: 1,
                 prefix_seeds: Some(vec![[1; 32]]),
-                latent_seed: None,
             }
-        );
-        assert_eq!(
-            StateSeeds::between(&first, &engine(2, 1, 6)),
-            Some(StateSeeds {
-                epoch: 1,
-                prefix_seeds: None,
-                latent_seed: Some(5),
-            })
         );
 
         let hold = RequestHold::new();

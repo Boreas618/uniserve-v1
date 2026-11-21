@@ -34,16 +34,12 @@ pub mod buckets;
 pub mod config;
 pub mod histogram;
 pub mod media;
-pub mod module;
-pub mod phase;
 pub mod reload;
 pub mod report;
 pub mod request;
 pub mod shared_memory;
 mod storage_settings;
 pub mod tensor;
-pub mod video;
-mod video_pipeline;
 
 pub use media::{MappedMedia, MediaReceiver};
 

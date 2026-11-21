@@ -25,8 +25,8 @@ use std::num::NonZeroU32;
 
 use qwen3_vl::ProcessorConfig;
 use serde::{Deserialize, Serialize};
-use uniserve::video::Resolution;
 
+use self::video::Resolution;
 use self::video::frames::FrameClips;
 use self::video::resolution::{ResolutionError, ResolutionRule};
 
@@ -46,17 +46,6 @@ pub trait Vocabulary {
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct VocabularyError(pub String);
-
-impl Vocabulary for uniserve::video_processor::Vocabulary {
-    fn token_id(&self, token: &str) -> Option<u32> {
-        uniserve::video_processor::Vocabulary::token_id(self, token)
-    }
-
-    fn encode(&self, text: &str) -> std::result::Result<Vec<u32>, VocabularyError> {
-        uniserve::video_processor::Vocabulary::encode(self, text)
-            .map_err(|err| VocabularyError(err.to_string()))
-    }
-}
 
 /// Frames per second of every generated video: the clock durations and reference videos are
 /// counted on.

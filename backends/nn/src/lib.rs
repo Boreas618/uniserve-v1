@@ -40,17 +40,13 @@ mod load;
 pub use load::{adapter, checkpoint, var_builder, weights};
 
 pub use adapter::{Adapter, Fusion};
-pub use capability::{
-    ExpertExchange, ImageRows, NO_SLOT, PatchFormat, PixelNorm, Step, TokenBatch, spans,
-};
+pub use capability::{ExpertExchange, ImageRows, NO_SLOT, PatchFormat, PixelNorm, TokenBatch, spans};
 pub use checkpoint::{
     Checkpoint, CheckpointFile, FileIdentity, Library, PipelineIndex, RootFile, Snapshot, Source,
     Sources, TensorLocation,
 };
 pub use collective::Split;
 pub use error::{Error, ModelId, Refusal, Result};
-pub use proto::module::Phase;
-pub use proto::video::{ConditionRole, LatentShape, VisionGrid};
 pub use tensor::{D, DType, Device, IndexOp, Module, Shape, Tensor};
 pub use var_builder::VarBuilder;
 pub use weights::{

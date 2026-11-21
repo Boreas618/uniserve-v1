@@ -7,8 +7,7 @@
 //! one video pipeline ([`pipeline`]), and a media launch serves them with the deployment of the
 //! MiniMax-H3 package ([`package`]).
 
-use proto::config::{Partition, WorkerGroupConfig};
-use proto::video::{Block, Extent, Phase, Pipeline, Product, ProductSpec};
+use proto::config::WorkerGroupConfig;
 
 /// The deployment of one package, `packages/minimax-h3`, whose module registers MiniMax-H3's
 /// model and its pipeline's rules (`tests/deployments/minimax-h3`): what a media launch states
@@ -196,93 +195,4 @@ pub fn ulysses8_reference_two_host(engine_host: &str) -> Vec<WorkerGroupConfig> 
         ),
         engine_host,
     )
-}
-
-/// A video pipeline of the blocks the tests' deployments place: a text encoder, two networks a
-/// deployment places one of, a video decoder whose units pass their splice tails on, an audio
-/// decoder on its block's first rank and a condition encoder the latent preparation computes
-/// with, each computing with the checkpoint's component of its name (the decoders and the
-/// condition encoder with the VAEs), over every product a request's phases write and read.
-pub fn pipeline() -> Pipeline {
-    use Extent::{Request, Unit};
-    use Phase::{
-        AudioDecode, AudioEncode, Denoise, LatentPrepare, MediaRead, Mux, TextEncode, VideoDecode,
-        VideoEncode,
-    };
-
-    let product = |product, writer, reader, extent| ProductSpec {
-        product,
-        writer,
-        reader,
-        extent,
-    };
-    let block = |name: &str, phases: &[Phase], partition, components: &[&str]| Block {
-        name: name.to_owned(),
-        phases: phases.to_vec(),
-        partition,
-        components: components.iter().map(|name| (*name).to_owned()).collect(),
-    };
-    Pipeline {
-        phases: vec![
-            MediaRead,
-            TextEncode,
-            LatentPrepare,
-            Denoise,
-            VideoEncode,
-            AudioEncode,
-            VideoDecode,
-            AudioDecode,
-            Mux,
-        ],
-        products: vec![
-            product(Product::ConditionPixels, MediaRead, LatentPrepare, Request),
-            product(Product::ConditionSamples, MediaRead, LatentPrepare, Request),
-            product(Product::VisionPixels, MediaRead, TextEncode, Request),
-            product(Product::Conditioning, TextEncode, LatentPrepare, Request),
-            product(Product::VideoLatents, Denoise, VideoDecode, Request),
-            product(Product::AudioLatents, Denoise, AudioDecode, Request),
-            product(Product::VideoUnits, VideoDecode, VideoEncode, Request),
-            product(Product::VideoTail, VideoDecode, VideoDecode, Unit),
-            product(Product::EncodedUnits, VideoEncode, Mux, Unit),
-            product(Product::AudioSamples, AudioDecode, AudioEncode, Request),
-        ],
-        blocks: vec![
-            block(
-                "text_encoder",
-                &[TextEncode],
-                Partition::Group,
-                &["text_encoder"],
-            ),
-            block(
-                "transformer",
-                &[LatentPrepare, Denoise],
-                Partition::Group,
-                &["transformer"],
-            ),
-            block(
-                "transformer_ref",
-                &[LatentPrepare, Denoise],
-                Partition::Group,
-                &["transformer_ref"],
-            ),
-            block(
-                "video_decoder",
-                &[VideoDecode],
-                Partition::Units { carries: true },
-                &["vae"],
-            ),
-            block(
-                "audio_decoder",
-                &[AudioDecode],
-                Partition::First,
-                &["audio_vae"],
-            ),
-            block(
-                "latent_encoder",
-                &[],
-                Partition::With(LatentPrepare),
-                &["vae", "audio_vae"],
-            ),
-        ],
-    }
 }

@@ -34,7 +34,6 @@ pub(crate) struct ScriptedEngine {
 pub(crate) fn engine_info() -> EngineInfo {
     EngineInfo {
         limits: proto::request::GenerationLimits::default(),
-        video_denoiser: Vec::new(),
         schedulers: 1,
         segments: Vec::new(),
         capacity: wire::BatchCapacity {
@@ -43,7 +42,6 @@ pub(crate) fn engine_info() -> EngineInfo {
             max_running_requests: 1,
         },
         prefix_seeds: Vec::new(),
-        latent_seed: 0,
         stats_period: std::time::Duration::from_secs(1),
     }
 }

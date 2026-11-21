@@ -8,11 +8,6 @@ use std::collections::BTreeMap;
 
 use crate::collective::Split;
 
-pub use proto::video::{
-    ConditionBounds, ConditionMediaKind as ConditionMedia, Description, LayoutCapacity,
-    RequestKind, VisionTokens,
-};
-
 /// The expert slots of each routed layer, by module path: entry `i` is the checkpoint expert
 /// held in slot `i`.
 pub type ExpertOrder = BTreeMap<String, Vec<u32>>;

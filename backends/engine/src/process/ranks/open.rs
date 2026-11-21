@@ -7,19 +7,16 @@ use platform::Stream;
 use proto::config::WorkerGroupConfig;
 use storage::QueuePair;
 use storage::runtime::{Group, GroupId, Open, Opened, Segments};
-use uniserve::video::Phase;
 
-use super::layout::{group_numbers, product_buffer};
+use super::layout::group_numbers;
 use super::load::{Loaded, LoadedRank, encoder_bytes, join_hook, runner_peaks};
 use super::memory::{fewest_units, plane_segments};
 use super::text::{encoder_class, vision_runner};
-use super::video::{Classes, boxed, latent_pages};
 use crate::batch::Capacity;
 use crate::executor::Route;
 use crate::executor::peers::Remote;
-use crate::memory::buffers::{BufferMemory, UNIT_BYTES};
+use crate::memory::buffers::BufferMemory;
 use crate::memory::client::{StorageClient, unit_runs};
-use crate::memory::division;
 use crate::memory::encoders;
 use crate::memory::graph_pool::GraphPool;
 use crate::memory::pool::{CacheRegions, KvCacheMemory};
@@ -27,7 +24,6 @@ use crate::memory::tables::BlockTables;
 use crate::process::binding::{self, Served};
 use crate::runner::graphs::{Graphs, LaunchBarrier};
 use crate::runner::step::{StepRunner, vision};
-use crate::runner::thread_pool::ThreadPool;
 use crate::runner::{Runner, RunnerId};
 use crate::worker::{Sequences, Worker};
 
@@ -69,13 +65,6 @@ pub(crate) fn open_ranks(
     layout: &Open,
     opened: &Opened,
 ) -> Result<Vec<(String, Segments)>> {
-    if ranks
-        .iter()
-        .any(|rank| matches!(rank.loaded, Loaded::Video(_)))
-    {
-        open_video_ranks(ranks, layout, opened)?;
-        return Ok(Vec::new());
-    }
     let tables = &opened.segments;
     // A region's name, its numbering and its table.
     let region_of = |index: u8| -> Result<(String, (u32, &Segments))> {
@@ -176,9 +165,7 @@ fn open_rank(
         loaded,
         ..
     } = rank;
-    let Loaded::Text(rank) = loaded else {
-        bail!("a media rank opens no cache");
-    };
+    let Loaded::Text(rank) = loaded;
     let layout = Arc::clone(service::lock(&rank.cache).layout());
     let units = match region {
         Some((units, _)) => units,
@@ -507,346 +494,6 @@ fn encoder_memory(
     Ok(memory)
 }
 
-/// Opens the ranks of a media deployment over the session `layout` opened and `opened` responded.
-fn open_video_ranks(ranks: &mut [LoadedRank], layout: &Open, opened: &Opened) -> Result<()> {
-    let first = ranks.first().context("this process loaded no rank")?;
-    let pool = Arc::new(first.model_runner.media_pool()?);
-    let media = Arc::new(media::MediaRunner::new());
-    let numbers: Vec<u8> = opened.regions.iter().map(|(number, _)| *number).collect();
-    let holder = first.model_runner.rank();
-
-    let buffers = ranks
-        .iter()
-        .map(|rank| {
-            let index = product_buffer(layout, rank)?;
-            numbers
-                .get(usize::from(index))
-                .copied()
-                .with_context(|| format!("the response numbers no region {index}"))
-        })
-        .collect::<Result<Vec<u8>>>()?;
-    each_rank(ranks, "media-memory", |rank| {
-        open_media_memory(rank, layout, (&numbers, &buffers), holder)
-    })?;
-
-    let mut memories = Vec::with_capacity(ranks.len());
-    for rank in ranks.iter_mut() {
-        let Loaded::Video(video) = &mut rank.loaded else {
-            bail!("a text rank holds no media memory");
-        };
-        memories.push(
-            video
-                .memory
-                .take()
-                .context("a media rank's memory was not opened")?,
-        );
-    }
-    BufferMemory::connect(&mut memories)?;
-
-    let opened: Vec<_> = ranks.iter_mut().zip(memories).collect();
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(opened.len());
-        for (index, (rank, memory)) in opened.into_iter().enumerate() {
-            let (pool, media) = (&pool, &media);
-            let handle = std::thread::Builder::new()
-                .name(format!("rank-runners-{index}"))
-                .spawn_scoped(scope, move || {
-                    let memory = Arc::new(memory);
-                    if let Loaded::Video(video) = &mut rank.loaded {
-                        video.media = Some(Arc::clone(&memory));
-                    }
-                    open_media_runners(rank, memory, (pool, media))
-                })
-                .context("starting a rank's runners")?;
-            handles.push(handle);
-        }
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("a rank's runners panicked"))?
-            })
-            .collect::<Result<Vec<()>>>()
-    })?;
-    Ok(())
-}
-
-/// Runs `open` on every rank of `ranks`, each on a thread of its own.
-fn each_rank(
-    ranks: &mut [LoadedRank],
-    what: &str,
-    open: impl Fn(&mut LoadedRank) -> Result<()> + Sync,
-) -> Result<()> {
-    std::thread::scope(|scope| {
-        let open = &open;
-        let mut handles = Vec::with_capacity(ranks.len());
-        for (index, rank) in ranks.iter_mut().enumerate() {
-            let handle = std::thread::Builder::new()
-                .name(format!("rank-{what}-{index}"))
-                .spawn_scoped(scope, move || open(rank))
-                .with_context(|| format!("starting a rank's {what}"))?;
-            handles.push(handle);
-        }
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("a rank's {what} panicked"))?
-            })
-            .collect::<Result<Vec<()>>>()
-            .map(drop)
-    })
-}
-
-/// Opens a media rank's memory over the session `layout` states.
-fn open_media_memory(
-    rank: &mut LoadedRank,
-    layout: &Open,
-    (numbers, buffers): (&[u8], &[u8]),
-    holder: u32,
-) -> Result<()> {
-    let device = rank.device()?;
-    let group = stated_group(rank, layout)?;
-    let products = product_buffer(layout, rank)?;
-    let LoadedRank {
-        model_runner,
-        client,
-        store,
-        pool,
-        loaded,
-        ..
-    } = rank;
-    let Loaded::Video(video) = loaded else {
-        bail!("a text rank opens no media memory");
-    };
-    let number = |index: u8| -> Result<u8> {
-        numbers
-            .get(usize::from(index))
-            .copied()
-            .with_context(|| format!("the response numbers no region {index}"))
-    };
-
-    let units = layout.regions[usize::from(products)].units;
-    let name = layout.regions[usize::from(products)].name.clone();
-    let slots = model_runner.slots();
-
-    let classes = Classes::new(model_runner.pipeline()?, 0);
-    let conditioning = usize::from(classes.of(uniserve::video::Product::Conditioning)?);
-    let holds_conditioning = group.regions.get(conditioning) == Some(&vec![products]);
-    let encoders = layout.classes[conditioning].host.map(|(region, _)| region);
-    let latents = layout.classes[usize::from(layout.trajectory)]
-        .host
-        .map(|(region, _)| region);
-    let pages = latent_pages(&model_runner.engine_config().video, 0, 0)?;
-
-    let holds_parts = model_runner.rank() == holder;
-    let mut parts: Vec<(u8, u64, u32)> = Vec::new();
-    if let Some(region) = encoders.filter(|_| holds_parts) {
-        let units = layout.regions[usize::from(region)].units;
-        parts.push((region, encoders::PAGE_BYTES, units));
-    }
-    if let Some(region) = latents.filter(|_| holds_parts) {
-        let units = layout.regions[usize::from(region)].units;
-        parts.push((region, pages.page_bytes()?, units));
-    }
-
-    let mut mapped = vec![number(group.slots)?, number(products)?];
-    let copied = [
-        encoders.filter(|_| holds_conditioning),
-        latents.filter(|_| video.row > 0),
-    ];
-    for region in copied.into_iter().flatten() {
-        mapped.push(number(region)?);
-    }
-    let own = number(products)?;
-    let peers = buffers
-        .iter()
-        .copied()
-        .filter(|buffer| *buffer != own)
-        .collect();
-    video.regions = (mapped, peers);
-
-    let rank_index = model_runner.rank();
-    let products = (number(products)?, units);
-    let slot_rows = (number(group.slots)?, slots);
-    let Some(client) = client else {
-        let parts = parts
-            .iter()
-            .map(|(region, bytes, units)| Ok((number(*region)?, *bytes, *units)))
-            .collect::<Result<Vec<_>>>()?;
-        video.memory = Some(BufferMemory::meta(
-            rank_index, products, slot_rows, video.row, &parts,
-        )?);
-        return Ok(());
-    };
-
-    let granularity = super::memory::granularity(device)?;
-    let graphs: Vec<u64> = video.peaks.iter().map(|(_, peaks)| peaks.graph).collect();
-    let shadows: Vec<u64> = video.peaks.iter().map(|(_, peaks)| peaks.shadow).collect();
-    let pools = division::pool_bytes(granularity, &graphs, &shadows);
-    let media = BufferMemory::device_bytes(units, slots, video.row, video.granularity);
-    let tables = store
-        .as_deref()
-        .map_or(0, crate::memory::weights::WeightStore::table_bytes);
-    model_runner.media_division(client, device, pools, media, video.buffers, tables)?;
-    let resident = BufferMemory::device_bytes(0, slots, video.row, video.granularity);
-    let regions: Vec<(RunnerId, u64)> = video
-        .peaks
-        .iter()
-        .map(|(id, peaks)| (*id, peaks.graph))
-        .collect();
-    let (_, fraction) = model_runner.fractions()?;
-    let peers = model_runner.peers(device)?;
-    let mut graph_pool = GraphPool::open(
-        Arc::clone(client),
-        (device, &peers),
-        fraction,
-        &regions,
-        pools.1,
-        resident,
-    )?;
-
-    let parts = video.product_parts(slots);
-    let part_units = products.1 / parts.max(1);
-    let length = (u64::from(part_units) * UNIT_BYTES).next_multiple_of(granularity.max(1));
-    let length =
-        usize::try_from(length).context("a product buffer's part past the address space")?;
-    let retained = client
-        .region_storage(
-            &name,
-            device,
-            (parts, part_units, UNIT_BYTES, length),
-            &peers,
-        )
-        .context("taking the rank's product buffer")?;
-
-    let mut memory = BufferMemory::open(
-        &mut graph_pool,
-        rank_index,
-        (products, Some(retained)),
-        slot_rows,
-        video.row,
-        parts,
-    )
-    .context("opening the rank's media memory")?;
-    if let Some(region) = encoders.filter(|_| holds_parts) {
-        let name = &layout.regions[usize::from(region)].name;
-        memory.map_encoder_part(client, (number(region)?, name))?;
-    }
-    if let Some(region) = latents.filter(|_| holds_parts) {
-        let name = &layout.regions[usize::from(region)].name;
-        memory.map_latent_part(client, (number(region)?, name), &pages)?;
-    }
-
-    tracing::info!(
-        rank = rank_index,
-        group = model_runner.group(),
-        units,
-        "the media rank opened its memory"
-    );
-    *pool = Some(Arc::new(Mutex::new(graph_pool)));
-    video.memory = Some(memory);
-    Ok(())
-}
-
-/// Builds a media rank's serving runners over `memory`.
-fn open_media_runners(
-    rank: &mut LoadedRank,
-    memory: Arc<BufferMemory>,
-    host: (&Arc<ThreadPool>, &Arc<media::MediaRunner>),
-) -> Result<()> {
-    let device = rank.device()?;
-    let LoadedRank {
-        model_runner,
-        pool,
-        streams,
-        kernels,
-        loaded,
-        ..
-    } = rank;
-    let Loaded::Video(video) = loaded else {
-        bail!("a text rank builds no media runner");
-    };
-    let classes = Classes::new(model_runner.pipeline()?, 0);
-    let model = Arc::clone(&video.model);
-    let stream =
-        || Stream::new(device).with_context(|| format!("creating device {}'s stream", device.0));
-
-    let runners = match pool {
-        None => boxed(model_runner.device_runners(
-            &model,
-            &memory,
-            |_, inputs| Ok((Graphs::meta(Arc::clone(kernels), inputs), None)),
-            (None, Default::default(), None),
-            (&video.laid, classes),
-        )?),
-        Some(pool) => {
-            let mut pool = service::lock(pool);
-            let peaks = video.peaks.clone();
-            let peak = |id: RunnerId| {
-                peaks
-                    .iter()
-                    .find(|(held, _)| *held == id)
-                    .map(|(_, peaks)| *peaks)
-                    .with_context(|| format!("runner {} was not profiled", id.0))
-            };
-            let typed = {
-                let pool = &*pool;
-                model_runner.device_runners(
-                    &model,
-                    &memory,
-                    |id, inputs| {
-                        let stream = stream()?;
-                        let graphs = Graphs::new(
-                            stream.clone(),
-                            Arc::clone(kernels),
-                            pool.region(id)?,
-                            inputs,
-                            peak(id)?.inputs,
-                            2,
-                        )?;
-                        streams.push(("device", stream.clone()));
-                        Ok((graphs, Some(stream)))
-                    },
-                    (
-                        video.tensor.clone(),
-                        video.denoiser.clone(),
-                        video.decoder.take(),
-                    ),
-                    (&video.laid, classes),
-                )?
-            };
-            let runners = boxed(typed);
-            for (id, runner) in &runners {
-                let shadow = peak(*id)?.shadow;
-                if shadow > 0 {
-                    runner.graphs().set_shadow(pool.shadow(shadow)?)?;
-                }
-            }
-            runners
-        }
-    };
-
-    let mut serving: Vec<Box<dyn Runner>> = Vec::with_capacity(runners.len() + 1);
-    for (id, runner) in runners {
-        runner
-            .graphs()
-            .profile_run(runner.as_ref())
-            .with_context(|| format!("profiling the rank's runner {}", id.0))?;
-        serving.push(runner);
-    }
-    let copies = pool.as_ref().map(|_| stream()).transpose()?;
-    if let Some(media) =
-        model_runner.media_host(model.as_ref(), (&memory, copies), host, kernels, classes)?
-    {
-        serving.push(Box::new(media));
-    }
-    video.runners = serving;
-    Ok(())
-}
-
 pub(crate) use crate::executor::messages::Place;
 
 /// Binds each rank of `ranks` to the session `layout` opened and `opened` responded.
@@ -857,9 +504,9 @@ pub(crate) fn bind(
     place: bool,
 ) -> Result<Vec<Place>> {
     let mut places = Vec::new();
-    let holder = ranks.iter().position(|rank| match &rank.loaded {
-        Loaded::Video(_) => true,
-        Loaded::Text(text) => text.vision.is_some(),
+    let holder = ranks.iter().position(|rank| {
+        let Loaded::Text(text) = &rank.loaded;
+        text.vision.is_some()
     });
     // Register each rank's host KV parts in parallel across GPUs (each rank calls
     // `cuMemHostRegister_v2` on its own device context, avoiding N× serial host-pinning latency).
@@ -869,9 +516,7 @@ pub(crate) fn bind(
             let Some(client) = rank.client.clone() else {
                 return Ok(None);
             };
-            let Loaded::Text(text) = &rank.loaded else {
-                return Ok(None);
-            };
+            let Loaded::Text(text) = &rank.loaded;
             let Some((_, _, host_regions)) = stated_regions(rank, layout)? else {
                 return Ok(None);
             };
@@ -935,9 +580,7 @@ pub(crate) fn bind(
 
     for ((index, rank), mapped_host) in ranks.iter_mut().enumerate().zip(host_places) {
         let Some(client) = rank.client.clone() else {
-            if let Loaded::Text(_) = &rank.loaded
-                && let Some((_, devices, host)) = stated_regions(rank, layout)?
-            {
+            if let Some((_, devices, host)) = stated_regions(rank, layout)? {
                 set_regions(rank, (devices, host), opened)?;
             }
             continue;
@@ -961,16 +604,7 @@ pub(crate) fn bind(
             }
         }
 
-        let Loaded::Text(text) = &rank.loaded else {
-            let products = product_buffer(layout, rank)?;
-            let region = &layout.regions[usize::from(products)];
-            let memory = rank.video()?.media.as_ref();
-            let runs = memory.map(|memory| memory.placed()).unwrap_or_default();
-            if !runs.is_empty() {
-                stated((region.name.clone(), region.memory.clone(), 0, runs, None))?;
-            }
-            continue;
-        };
+        let Loaded::Text(text) = &rank.loaded;
         let Some((group, kv, host_regions)) = stated_regions(rank, layout)? else {
             continue;
         };
@@ -1037,10 +671,8 @@ fn set_regions(
 ///
 /// A text rank whose cache states no layout.
 fn whole_host_regions(rank: &LoadedRank, layout: &Open) -> Result<Vec<String>> {
-    let first = match &rank.loaded {
-        Loaded::Video(_) => 0,
-        Loaded::Text(text) => service::lock(&text.cache).layout().group_count(),
-    };
+    let Loaded::Text(text) = &rank.loaded;
+    let first = service::lock(&text.cache).layout().group_count();
     let mut names: Vec<String> = Vec::new();
     for class in layout.classes.iter().skip(first) {
         if let Some((region, _)) = class.host {
@@ -1235,34 +867,22 @@ pub(crate) fn spawn(
             Some(group) => host_part_bits(rank, (layout, opened), group)?,
             None => Vec::new(),
         };
-        let (tables, runners) = match &mut rank.loaded {
-            Loaded::Text(text) => {
-                let mapped = text_regions(layout, opened, group);
-                let runner = text.runner.take().context(
-                    "the rank's runner was spawned already, or the rank was never opened",
-                )?;
-                if let Some(barrier) = barriers.get(id) {
-                    crate::runner::Forward::graphs(&runner).set_launch_barrier(Arc::clone(barrier));
-                }
-                // The vision step runner of a rank that encodes images is `RunnerId(1)`.
-                let mut runners: Vec<Box<dyn Runner>> = vec![Box::new(runner)];
-                if let Some(vision) = text.vision_runner.take() {
-                    runners.push(Box::new(vision));
-                }
-                let tables = BlockTables::new(*id, &mapped, &unit_bytes).with_parts(&parts);
-                (tables, runners)
+        let (tables, runners) = {
+            let Loaded::Text(text) = &mut rank.loaded;
+            let mapped = text_regions(layout, opened, group);
+            let runner = text.runner.take().context(
+                "the rank's runner was spawned already, or the rank was never opened",
+            )?;
+            if let Some(barrier) = barriers.get(id) {
+                crate::runner::Forward::graphs(&runner).set_launch_barrier(Arc::clone(barrier));
             }
-            Loaded::Video(video) => {
-                let (mapped, peers) = &video.regions;
-                let tables = BlockTables::new(*id, mapped, &unit_bytes)
-                    .with_peers(peers)
-                    .with_parts(&parts);
-                let runners = std::mem::take(&mut video.runners);
-                if runners.is_empty() && !video.capacity.functions.is_empty() {
-                    bail!("the rank's runners were spawned already, or the rank was never opened");
-                }
-                (tables, runners)
+            // The vision step runner of a rank that encodes images is `RunnerId(1)`.
+            let mut runners: Vec<Box<dyn Runner>> = vec![Box::new(runner)];
+            if let Some(vision) = text.vision_runner.take() {
+                runners.push(Box::new(vision));
             }
+            let tables = BlockTables::new(*id, &mapped, &unit_bytes).with_parts(&parts);
+            (tables, runners)
         };
         let group_sequences = sequences
             .iter()
@@ -1280,9 +900,9 @@ pub(crate) fn spawn(
     }
 
     // The union's members ask each other to join through their workers.
-    let union = ranks.first().and_then(|rank| match &rank.loaded {
-        Loaded::Text(text) => text.union.as_ref(),
-        Loaded::Video(_) => None,
+    let union = ranks.first().and_then(|rank| {
+        let Loaded::Text(text) = &rank.loaded;
+        text.union.as_ref()
     });
     if let Some((_, targets, ..)) = union {
         targets
@@ -1312,10 +932,7 @@ fn host_part_bits(
     group: &Group,
 ) -> Result<Vec<(u8, Option<u32>)>> {
     let host = rank_host(rank)?;
-    let share = match &rank.loaded {
-        Loaded::Text(_) => rank.model_runner.part(),
-        Loaded::Video(_) => 0,
-    };
+    let share = rank.model_runner.part();
 
     let mut bits = Vec::new();
     for (class, stated) in layout.classes.iter().enumerate() {
@@ -1415,30 +1032,22 @@ pub(crate) fn capacities(
     served.extend_from_slice(peers);
 
     let identity = binding::page_identity(&served);
-    let identities: Vec<String> = served
-        .iter()
-        .map(|(_, _, names)| binding::identity_of(names))
-        .collect();
-    let latent = storage::key::latent_seed(identities.iter().map(String::as_str))
-        .ok_or_else(|| anyhow::anyhow!("no rank of the deployment states its weights' identity"))?;
 
     let mut stated: Vec<(GroupId, Capacity)> = Vec::new();
     for rank in ranks {
         let id = session_group(rank, layout)?;
-        let capacity = match &rank.loaded {
-            Loaded::Text(text) => {
-                let cache = service::lock(&text.cache);
-                let seeds = cache
-                    .page_identities(&identity)
-                    .iter()
-                    .map(storage::key::page_seed)
-                    .collect();
-                let model = text.model.as_ref();
-                let images = text.vision.map(|_| rank.model_runner.image_rows(model));
-                rank.model_runner
-                    .capacity(&text.config, model, cache.layout(), seeds, images)?
-            }
-            Loaded::Video(video) => video.capacity.clone(),
+        let Loaded::Text(text) = &rank.loaded;
+        let capacity = {
+            let cache = service::lock(&text.cache);
+            let seeds = cache
+                .page_identities(&identity)
+                .iter()
+                .map(storage::key::page_seed)
+                .collect();
+            let model = text.model.as_ref();
+            let images = text.vision.map(|_| rank.model_runner.image_rows(model));
+            rank.model_runner
+                .capacity(&text.config, model, cache.layout(), seeds, images)?
         };
 
         match stated.iter_mut().find(|(group, _)| *group == id) {
@@ -1472,9 +1081,6 @@ pub(crate) fn capacities(
         if let Some((_, identity)) = encoders.iter().find(|(group, _)| group == id) {
             capacity.encoder_identity.clone_from(identity);
         }
-        if capacity.serves_phase(Phase::Denoise) {
-            capacity.latent_seed = latent;
-        }
     }
     Ok(stated)
 }
@@ -1495,9 +1101,5 @@ fn join(group: &mut Capacity, rank: &Capacity) {
             group.buckets.push(shape.clone());
         }
     }
-    if group.media_bytes.is_empty() {
-        group.media_bytes.clone_from(&rank.media_bytes);
-    }
-    group.denoise_steps = group.denoise_steps.max(rank.denoise_steps);
     group.call_window = group.call_window.max(rank.call_window);
 }

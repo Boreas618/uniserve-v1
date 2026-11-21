@@ -168,10 +168,8 @@ fn detach(owner: OwnerId) -> runtime::Request {
 
 fn input(bench: &mut Bench) -> &mut proto::request::GenerationRequest {
     let request = bench.scheduler.requests.get_mut(&ID).unwrap();
-    match &mut request.input {
-        proto::request::Request::Generation(input) => input,
-        proto::request::Request::Diffusion(_) => unreachable!("request 1 is a token request"),
-    }
+    let proto::request::Request::Generation(input) = &mut request.input;
+    input
 }
 
 /// A decode's token is appended and sent; an end-of-sequence token is not sent, ends the

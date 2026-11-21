@@ -36,11 +36,9 @@ mod network;
 mod packing;
 mod precision;
 pub mod request;
-mod rules;
 mod splice;
 mod text;
 mod vae;
-pub mod video;
 
 use layers::nn::Mt19937;
 use layers::ops::{AddNoise, AddNoiseArgs, EulerStep, EulerStepArgs, ScaleNoise, ScaleNoiseArgs};
@@ -59,13 +57,10 @@ use crate::vae::{VideoDecoder, VideoVaeConfig};
 /// The pipeline class a checkpoint's `model_index.json` names.
 pub const ARCHITECTURE: &str = "MiniMaxH3ModularPipeline";
 
-pub use crate::rules::MinimaxH3Pipeline;
-
-/// Registers the model, its pipeline rules, and its request processor for checkpoints of
-/// [`ARCHITECTURE`].
+/// Registers the model and its request processor for checkpoints of [`ARCHITECTURE`].
 pub fn register() {
-    crate::video::register::<MinimaxH3, MinimaxH3Pipeline>(ARCHITECTURE);
-    uniserve::register::video_processor::<crate::request::H3Processor>(ARCHITECTURE);
+    uniserve::register::model::<MinimaxH3>(ARCHITECTURE);
+    uniserve::register::processor::<crate::request::H3Processor>(ARCHITECTURE);
 }
 
 /// The longest video, in seconds, and the largest resolution, in latent cells: the bound of a

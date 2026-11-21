@@ -8,23 +8,17 @@
 //! run: a batch names its slot and positions, and the workers find its blocks through their
 //! device block tables. Everything else about it is derived from these fields (SD §2.2, §3.3).
 
-use std::collections::{BTreeMap, HashMap};
-use std::iter;
-use std::ops::Range;
+use std::collections::BTreeMap;
 use std::time::Instant;
 
-use crate::batch::Shape;
 use proto::request::{
-    CacheResume, ConditionExtent, DiffusionRequest, Event, FinishReason, GenerationFeatures,
-    GenerationRequest, ImageEncoder, ImageEncoderInput, ImageInput, MigrationCause, RequestId,
-    StopReason,
+    CacheResume, Event, FinishReason, GenerationFeatures, GenerationRequest, ImageEncoder,
+    ImageEncoderInput, ImageInput, RequestId, StopReason,
 };
 use storage::Key;
-use storage::key::latent_content;
 use storage::runtime::{GroupId, OwnerId};
-use uniserve::video::{Extent as VideoBlocks, Phase, Product, ProductSpec};
 
-use super::group::{WorkerGroup, captured, decoder_block, ordered, pipeline, products, total};
+use super::group::WorkerGroup;
 
 /// The events a request's window keeps free for its terminal events (SD §7.1).
 const TERMINAL_RESERVE: u32 = 2;
@@ -66,11 +60,6 @@ pub(crate) struct Request {
     pub scheduled: BTreeMap<String, u32>,
     /// Per function name, the calls whose output was applied, in index order.
     pub completed: BTreeMap<String, u32>,
-    /// A video request's plan: per phase, the calls of the model function the phase computes,
-    /// as the model's `Model::next` names them in turn (`Request::video_needed`); `None` until
-    /// the model is asked, and for a request of a scheduler that asks no model, whose calls are
-    /// the base's own counts.
-    pub plan: Option<[u32; Phase::COUNT]>,
     /// Outputs that returned ahead of an earlier call of the same function: the function name and
     /// the call's index.
     pub early: Vec<(String, u32)>,
@@ -116,11 +105,6 @@ pub(crate) struct Request {
     /// The keys of blocks the request holds that `Cached::pins` does not count it among the
     /// holders of.
     pub unpinned: Vec<Key>,
-    /// The crossings a video request's calls wait for: per declared result that a group of its
-    /// placement reads in a memory its writer does not write it in, the result's position, that
-    /// group, the region (by its number) of the run its writer writes it in, and where the
-    /// crossing is: `None` until asked, `Some(false)` while asked, `Some(true)` once `Replicated`.
-    pub crossings: Vec<(u32, GroupId, u8, Option<bool>)>,
 
     // Output and clocks.
     /// The terminal event, held until the calls in flight return when it is `Migratable`.
@@ -223,19 +207,15 @@ impl Request {
         draft_limit: u32,
     ) -> Self {
         let mut input = input;
-        let token_ids = match &mut input {
-            proto::request::Request::Generation(request) => {
-                if request.cache.resume.is_none() {
-                    request.cache.resume = Some(CacheResume {
-                        epoch,
-                        request_id: request.request_id.0,
-                        num_computed_tokens: 0,
-                    });
-                }
-                context(request)
-            }
-            proto::request::Request::Diffusion(_) => Vec::new(),
-        };
+        let proto::request::Request::Generation(request) = &mut input;
+        if request.cache.resume.is_none() {
+            request.cache.resume = Some(CacheResume {
+                epoch,
+                request_id: request.request_id.0,
+                num_computed_tokens: 0,
+            });
+        }
+        let token_ids = context(request);
         let num_prompt_tokens = len32(token_ids.len());
 
         Self {
@@ -247,7 +227,6 @@ impl Request {
             attachments: Vec::new(),
             scheduled: BTreeMap::new(),
             completed: BTreeMap::new(),
-            plan: None,
             early: Vec::new(),
             blocks: Vec::new(),
             queued: true,
@@ -266,7 +245,6 @@ impl Request {
             num_encoded_inputs: 0,
             encodings: Vec::new(),
             unpinned: Vec::new(),
-            crossings: Vec::new(),
             terminal: None,
             event_credit: window.get(),
             event_window: window.get(),
@@ -279,18 +257,14 @@ impl Request {
 
     /// The token request this request is.
     pub(crate) fn generation(&self) -> Option<&GenerationRequest> {
-        match &self.input {
-            proto::request::Request::Generation(request) => Some(request),
-            proto::request::Request::Diffusion(_) => None,
-        }
+        let proto::request::Request::Generation(request) = &self.input;
+        Some(request)
     }
 
     /// Whether the request continues what an engine began before the daemon resubmitted it.
     pub(crate) fn resumes(&self) -> bool {
-        match &self.input {
-            proto::request::Request::Generation(request) => request.is_migrated(),
-            proto::request::Request::Diffusion(video) => video.trajectory.denoised_steps > 0,
-        }
+        let proto::request::Request::Generation(request) = &self.input;
+        request.is_migrated()
     }
 
     /// The positions a continuation's contexts reached before it came here.
@@ -382,7 +356,7 @@ impl Request {
             return false;
         }
         let Some(request) = self.generation() else {
-            return Phase::named(function).is_some_and(|phase| self.video_ready(phase, groups));
+            return false;
         };
         let scheduled = self.scheduled.get(function).copied().unwrap_or(0);
         let left = scheduled < self.needed(function);
@@ -405,26 +379,13 @@ impl Request {
         }
     }
 
-    /// The functions the request may be given a call of now, in priority order (excluding `"refill"`).
+    /// The functions the request may be given a call of now, in priority order.
     pub(crate) fn ready_functions<'a>(
         &'a self,
         groups: &'a [WorkerGroup],
     ) -> impl Iterator<Item = &'static str> + 'a {
-        let video: &'a [Phase] = if self.is_video() {
-            pipeline(groups).map_or(&[], |pipeline| pipeline.phases.as_slice())
-        } else {
-            &[]
-        };
-        let token: &'static [&'static str] = if self.is_video() {
-            &[]
-        } else {
-            &READY_FUNCTIONS
-        };
-        video
-            .iter()
-            .filter(|&&phase| phase != Phase::Refill)
-            .map(|phase| phase.name())
-            .chain(token.iter().copied())
+        READY_FUNCTIONS
+            .into_iter()
             .filter(move |&function| self.ready(function, groups))
     }
 
@@ -689,15 +650,8 @@ impl Request {
     }
 
     /// Whether this request currently holds the stage of `function` on `group`.
-    pub(crate) fn holding_stage(&self, function: &str, group: &WorkerGroup) -> bool {
-        match group.stage(function) {
-            "denoise" => {
-                self.scheduled.get("latent_prepare").copied().unwrap_or(0) > 0
-                    && self.completed.get("denoise").copied().unwrap_or(0)
-                        < self.denoise_steps(group)
-            }
-            _ => self.in_flight(function) > 0,
-        }
+    pub(crate) fn holding_stage(&self, function: &str, _group: &WorkerGroup) -> bool {
+        self.in_flight(function) > 0
     }
 
     /// Whether `group`'s stage serving `function` can accept the next call of this request.
@@ -713,25 +667,13 @@ impl Request {
     /// Records a scheduled call of `function` on `group` (after `scheduled` already counts it).
     pub(crate) fn occupy_group(&self, function: &str, group: &mut WorkerGroup) {
         let stage = group.stage(function);
-        let takes = match stage {
-            "denoise" => function == "latent_prepare",
-            _ => self.in_flight(function) == 1,
-        };
-        group.occupancy.occupy(stage, takes);
+        group.occupancy.occupy(stage, self.in_flight(function) == 1);
     }
 
     /// Records an applied output of `function` on `group` (after `completed` already counts it).
     pub(crate) fn vacate_group(&self, function: &str, group: &mut WorkerGroup) {
         let stage = group.stage(function);
-        let gives_up = match stage {
-            "denoise" => {
-                function == "denoise"
-                    && self.completed.get("denoise").copied().unwrap_or(0)
-                        == self.denoise_steps(group)
-            }
-            _ => self.in_flight(function) == 0,
-        };
-        group.occupancy.vacate(stage, gives_up);
+        group.occupancy.vacate(stage, self.in_flight(function) == 0);
     }
 
     /// Takes this request off `group`, releasing every stage it still holds there.
@@ -823,462 +765,6 @@ fn widest_prefill(group: &WorkerGroup) -> u32 {
 /// A count as the `u32` the request's counters hold, saturated.
 fn len32(count: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
-}
-
-/// The model function each phase's calls compute, as a video model's `Model::next` names it.
-pub(super) const FUNCTIONS: [(Phase, &str); 5] = [
-    (Phase::TextEncode, "encode"),
-    (Phase::LatentPrepare, "condition"),
-    (Phase::Denoise, "denoise"),
-    (Phase::AudioDecode, "decode_audio"),
-    (Phase::VideoDecode, "decode_video"),
-];
-
-/// The phase whose calls compute the model function `function`; `None` for a function no phase
-/// computes.
-pub(super) fn phase_of(function: &str) -> Option<Phase> {
-    FUNCTIONS
-        .iter()
-        .find(|(_, name)| *name == function)
-        .map(|(phase, _)| *phase)
-}
-
-/// The record a video model's `next` reads of a request whose model functions were given the
-/// calls `given` so far, by phase.
-pub(super) fn plan_fields(
-    given: &[u32; Phase::COUNT],
-    units: u32,
-) -> (u32, HashMap<String, String>) {
-    let computed: Vec<String> = FUNCTIONS
-        .iter()
-        .filter(|(phase, _)| given[phase.index()] > 0)
-        .map(|(phase, name)| format!("{name}:{}", given[phase.index()]))
-        .collect();
-    let extra = HashMap::from([
-        ("computed".to_owned(), computed.join(",")),
-        ("video_units".to_owned(), units.to_string()),
-    ]);
-    (given[Phase::Denoise.index()], extra)
-}
-
-/// A video request's calls, products and trajectory.
-impl Request {
-    /// The video request this request is; `None` for a token request.
-    pub(super) fn video(&self) -> Option<&DiffusionRequest> {
-        match &self.input {
-            proto::request::Request::Diffusion(video) => Some(video),
-            proto::request::Request::Generation(_) => None,
-        }
-    }
-
-    /// Whether this is a video request.
-    pub(super) fn is_video(&self) -> bool {
-        self.video().is_some()
-    }
-
-    /// How many calls of `phase` a video request makes in all; 0 for a token request and for a
-    /// phase a video request does not run.
-    pub(super) fn video_needed(&self, phase: Phase, groups: &[WorkerGroup]) -> u32 {
-        let Some(video) = self.video() else {
-            return 0;
-        };
-        let planned = |phase: Phase, own: u32| self.plan.map_or(own, |plan| plan[phase.index()]);
-        match phase {
-            Phase::MediaRead => u32::from(!video.conditions.is_empty()),
-            Phase::TextEncode if self.found_conditioning() => 0,
-            Phase::TextEncode | Phase::LatentPrepare | Phase::AudioDecode => planned(phase, 1),
-            Phase::AudioEncode => u32::from(self.video_needed(Phase::AudioDecode, groups) > 0),
-            Phase::Denoise => {
-                let steps = self.serving(Phase::Denoise, groups);
-                planned(phase, steps.map_or(0, |group| group.capacity.denoise_steps))
-            }
-            Phase::VideoDecode | Phase::VideoEncode => {
-                let units = planned(Phase::VideoDecode, video.sampling.video_units);
-                units.div_ceil(self.width(groups))
-            }
-            Phase::Mux => self
-                .video_needed(Phase::VideoEncode, groups)
-                .saturating_add(1),
-            _ => 0,
-        }
-    }
-
-    /// The denoising steps the request makes on `group`, the group that denoises it: the model's
-    /// plan's, or the steps the group states for a scheduler that asks no model.
-    pub(super) fn denoise_steps(&self, group: &WorkerGroup) -> u32 {
-        self.plan.map_or(group.capacity.denoise_steps, |plan| {
-            plan[Phase::Denoise.index()]
-        })
-    }
-
-    /// Whether a video request may be given one more call of `phase` now.
-    pub(super) fn video_ready(&self, phase: Phase, groups: &[WorkerGroup]) -> bool {
-        if self.video().is_none() || phase.index() >= Phase::COUNT {
-            return false;
-        }
-        let needed = |phase: Phase| self.video_needed(phase, groups);
-        let scheduled = |phase: Phase| self.scheduled.get(phase.name()).copied().unwrap_or(0);
-        let completed = |phase: Phase| self.completed.get(phase.name()).copied().unwrap_or(0);
-        let in_flight = |phase: Phase| scheduled(phase).saturating_sub(completed(phase));
-        let done = |phase: Phase| completed(phase) >= needed(phase);
-        let passed = |before: Phase| {
-            let group = self.placement.get(before.name()).copied();
-            let along = group.is_some()
-                && group == self.placement.get(phase.name()).copied()
-                && self
-                    .serving(phase, groups)
-                    .is_some_and(|group| ordered(group, before, phase));
-            let count = if along {
-                scheduled(before)
-            } else {
-                completed(before)
-            };
-            count >= needed(before)
-        };
-
-        if scheduled(phase) >= needed(phase) {
-            return false;
-        }
-        if phase != Phase::MediaRead && !done(Phase::MediaRead) {
-            return false;
-        }
-        if !self.crossed(phase, groups) {
-            return false;
-        }
-        match phase {
-            Phase::MediaRead | Phase::TextEncode => true,
-            Phase::LatentPrepare => passed(Phase::TextEncode),
-            Phase::Denoise => {
-                let window = |group: &WorkerGroup| group.capacity.call_window.max(1);
-                passed(Phase::LatentPrepare)
-                    && self
-                        .serving(phase, groups)
-                        .is_some_and(|group| in_flight(Phase::Denoise) < window(group))
-            }
-            Phase::VideoDecode => passed(Phase::Denoise) && in_flight(Phase::VideoDecode) == 0,
-            Phase::AudioDecode => passed(Phase::Denoise),
-            Phase::VideoEncode => completed(Phase::VideoDecode) > scheduled(Phase::VideoEncode),
-            Phase::AudioEncode => done(Phase::AudioDecode),
-            Phase::Mux => {
-                let next = scheduled(Phase::Mux);
-                let passed_on = if next < needed(Phase::VideoEncode) {
-                    completed(Phase::VideoEncode) > next
-                } else {
-                    done(Phase::VideoEncode) && done(Phase::AudioEncode)
-                };
-                in_flight(Phase::Mux) == 0 && passed_on
-            }
-            _ => false,
-        }
-    }
-
-    /// The media units call `call` of `phase` covers.
-    pub(super) fn round_units(
-        &self,
-        phase: Phase,
-        call: u32,
-        groups: &[WorkerGroup],
-    ) -> Range<u32> {
-        let Some(video) = self.video() else {
-            return 0..0;
-        };
-        if !matches!(phase, Phase::VideoDecode | Phase::VideoEncode) {
-            return 0..0;
-        }
-        let (width, units) = (self.width(groups), video.sampling.video_units);
-        let start = call.saturating_mul(width);
-        if start >= units {
-            return 0..0;
-        }
-        start..start.saturating_add(width).min(units)
-    }
-
-    /// The call of a video decode or encode round whose first unit is `unit`.
-    pub(super) fn round_of(&self, unit: u32, groups: &[WorkerGroup]) -> u32 {
-        unit / self.width(groups)
-    }
-
-    /// The declared results call `call` of `phase` reads, then those it writes, as positions in
-    /// the request's product table, and how many it reads.
-    pub(super) fn results(
-        &self,
-        phase: Phase,
-        call: u32,
-        groups: &[WorkerGroup],
-    ) -> (Vec<u32>, u32) {
-        let last = call.saturating_add(1) == self.video_needed(phase, groups);
-        let (mut reads, mut writes) = (Vec::new(), Vec::new());
-        for spec in products(groups) {
-            let product = spec.product;
-            match spec.extent {
-                VideoBlocks::Request => {
-                    let declared = self.result(product, 0, groups);
-                    if spec.reader == phase && spec.writer != phase {
-                        reads.extend(declared);
-                    }
-                    if spec.writer == phase && (phase != Phase::Denoise || last) {
-                        writes.extend(declared);
-                    }
-                }
-                VideoBlocks::Unit => {
-                    let round = self.round_units(spec.writer, call, groups);
-                    let blocks = |units: Range<u32>| -> Vec<u32> {
-                        units
-                            .filter_map(|unit| self.result(product, unit, groups))
-                            .collect()
-                    };
-                    if spec.writer == phase {
-                        if spec.reader == phase {
-                            let before = round.start.checked_sub(1);
-                            reads
-                                .extend(before.and_then(|unit| self.result(product, unit, groups)));
-                        }
-                        writes.extend(blocks(round));
-                    } else if spec.reader == phase && call < self.video_needed(spec.writer, groups)
-                    {
-                        reads.extend(blocks(round));
-                    }
-                }
-            }
-        }
-
-        let count = u32::try_from(reads.len()).unwrap_or(u32::MAX);
-        reads.append(&mut writes);
-        (reads, count)
-    }
-
-    /// The captured media shape the request rides on the group that denoises it.
-    pub(super) fn media_shape<'a>(
-        &self,
-        groups: &'a [WorkerGroup],
-    ) -> Option<&'a (Shape, u64, Vec<u64>)> {
-        let video = self.video()?;
-        captured(self.serving(Phase::Denoise, groups)?, video)
-    }
-
-    /// Whether a video request stores its trajectory before it leaves.
-    pub(super) fn stores_trajectory(&self) -> bool {
-        let Some(video) = self.video() else {
-            return false;
-        };
-        let preempted = matches!(
-            self.terminal,
-            Some(Event::Migratable {
-                cause: MigrationCause::Drain | MigrationCause::Transfer,
-                ..
-            })
-        );
-        let attached = self
-            .placement
-            .get(Phase::Denoise.name())
-            .and_then(|&group| self.slot_on(group))
-            .is_some();
-        preempted
-            && video.trajectory.id.is_some()
-            && self
-                .completed
-                .get(Phase::Denoise.name())
-                .copied()
-                .unwrap_or(0)
-                > 0
-            && attached
-    }
-
-    /// The key a video request's trajectory at its completed step is stored under.
-    pub(super) fn trajectory_key(&self, seed: u64) -> Option<Key> {
-        let video = self.video()?;
-        let steps = self
-            .completed
-            .get(Phase::Denoise.name())
-            .copied()
-            .unwrap_or(0);
-        let trajectory = video.trajectory.id?;
-        Some(Key(latent_content(seed, trajectory.get(), steps)))
-    }
-
-    /// The key a resumed video request's admission restores its trajectory from.
-    pub(super) fn restore_key(&self, seed: u64, groups: &[WorkerGroup]) -> Option<Key> {
-        let trajectory = &self.video()?.trajectory;
-        let steps = trajectory.denoised_steps;
-        if steps == 0 || steps >= self.video_needed(Phase::Denoise, groups) {
-            return None;
-        }
-        let seed = trajectory.state_seed.unwrap_or(seed);
-        Some(Key(latent_content(seed, trajectory.id?.get(), steps)))
-    }
-
-    /// Whether a video request runs to its end instead of being preempted.
-    pub(super) fn runs_to_end(&self, groups: &[WorkerGroup]) -> bool {
-        self.is_video()
-            && self
-                .scheduled
-                .get(Phase::Denoise.name())
-                .copied()
-                .unwrap_or(0)
-                >= self.video_needed(Phase::Denoise, groups)
-    }
-
-    /// The progress a video request reports once a call of `phase` was applied.
-    pub(super) fn progress(&self, phase: Phase, groups: &[WorkerGroup]) -> Option<Event> {
-        self.video()?;
-        let denoised = self
-            .completed
-            .get(Phase::Denoise.name())
-            .copied()
-            .unwrap_or(0);
-        let name = match phase {
-            Phase::MediaRead | Phase::TextEncode => "preparing",
-            Phase::LatentPrepare | Phase::Denoise
-                if denoised >= self.video_needed(Phase::Denoise, groups) =>
-            {
-                "decoding"
-            }
-            Phase::LatentPrepare | Phase::Denoise => "denoising",
-            Phase::VideoDecode | Phase::AudioDecode | Phase::VideoEncode | Phase::AudioEncode => {
-                "decoding"
-            }
-            Phase::Mux => "finalizing",
-            _ => return None,
-        };
-        Some(Event::MediaProgress {
-            phase: name.to_owned(),
-            completed_steps: denoised,
-        })
-    }
-
-    /// The request's declared results, in position order: per result, the phase whose call
-    /// writes it and its product kind, an index into the pipeline's products ([`products`]).
-    pub(super) fn declared(&self, groups: &[WorkerGroup]) -> Vec<(Phase, usize)> {
-        products(groups)
-            .iter()
-            .enumerate()
-            .flat_map(|(kind, spec)| {
-                let count = usize::try_from(self.declares(spec)).unwrap_or(0);
-                iter::repeat_n((spec.writer, kind), count)
-            })
-            .collect()
-    }
-
-    /// The position of a video request's conditioning in its product table.
-    pub(super) fn conditioning_position(&self, groups: &[WorkerGroup]) -> Option<u32> {
-        self.result(Product::Conditioning, 0, groups)
-    }
-
-    /// Whether a video request holds its conditioning without encoding it.
-    fn found_conditioning(&self) -> bool {
-        let held = self.encodings.first().is_some_and(|(_, at)| at.is_some());
-        held && self
-            .completed
-            .get(Phase::TextEncode.name())
-            .copied()
-            .unwrap_or(0)
-            == 0
-    }
-
-    /// The position of the `index`-th declared result of `product`, if the request declares it.
-    pub(super) fn result(
-        &self,
-        product: Product,
-        index: u32,
-        groups: &[WorkerGroup],
-    ) -> Option<u32> {
-        let mut position: u32 = 0;
-        for spec in products(groups) {
-            let count = self.declares(spec);
-            if spec.product == product {
-                return (index < count).then(|| position.saturating_add(index));
-            }
-            position = position.saturating_add(count);
-        }
-        None
-    }
-
-    /// How many results of the product `spec` declares a video request declares.
-    fn declares(&self, spec: &ProductSpec) -> u32 {
-        let Some(video) = self.video() else {
-            return 0;
-        };
-        let has = |extent: fn(&ConditionExtent) -> u64| u32::from(total(video, extent) > 0);
-        match (spec.extent, spec.product) {
-            (VideoBlocks::Unit, _) => video.sampling.video_units,
-            (_, Product::ConditionPixels) => has(|condition| condition.pixel_bytes / 3),
-            (_, Product::ConditionSamples) => has(|condition| condition.audio_samples),
-            (_, Product::VisionPixels) => has(|condition| condition.vision_patches),
-            _ => 1,
-        }
-    }
-
-    /// The group that serves `phase` for the request.
-    pub(super) fn serving<'a>(
-        &self,
-        phase: Phase,
-        groups: &'a [WorkerGroup],
-    ) -> Option<&'a WorkerGroup> {
-        match self.placement.get(phase.name()).copied() {
-            Some(id) => groups.iter().find(|group| group.id() == id),
-            None => groups.iter().find(|group| group.serves(phase.name())),
-        }
-    }
-
-    /// The media units one video decode round covers on the group that decodes the request's video.
-    fn width(&self, groups: &[WorkerGroup]) -> u32 {
-        let Some(block) = self
-            .serving(Phase::VideoDecode, groups)
-            .and_then(|group| decoder_block(groups, &group.config))
-        else {
-            return 1;
-        };
-        let units = block.ranks.len().saturating_mul(block.rank_units());
-        u32::try_from(units).unwrap_or(u32::MAX).max(1)
-    }
-
-    /// Whether every crossing of a product the next call of `phase` reads into the call's group
-    /// was responded to with `Replicated`.
-    fn crossed(&self, phase: Phase, groups: &[WorkerGroup]) -> bool {
-        let group = self.placement.get(phase.name()).copied();
-        if group.is_none() || self.crossings.is_empty() {
-            return true;
-        }
-        let call = self.scheduled.get(phase.name()).copied().unwrap_or(0);
-        let (results, reads) = self.results(phase, call, groups);
-        let read = &results[..(reads as usize).min(results.len())];
-        self.crossings
-            .iter()
-            .filter(|(at, into, ..)| Some(*into) == group && read.contains(at))
-            .all(|(.., state)| *state == Some(true))
-    }
-
-    /// Whether a call reads declared result `at`.
-    pub(super) fn reads_result(&self, at: u32, groups: &[WorkerGroup]) -> bool {
-        self.declared(groups)
-            .get(at as usize)
-            .and_then(|&(_, kind)| products(groups).get(kind))
-            .is_some_and(|spec| self.video_needed(spec.reader, groups) > 0)
-    }
-
-    /// Whether the call that writes declared result `at` was applied.
-    pub(super) fn written(&self, at: u32, groups: &[WorkerGroup]) -> bool {
-        let Some(&(phase, kind)) = self.declared(groups).get(at as usize) else {
-            return false;
-        };
-        if Some(at) == self.conditioning_position(groups) && self.found_conditioning() {
-            return true;
-        }
-        let spec = products(groups).get(kind);
-        let unit = spec
-            .filter(|spec| spec.extent == VideoBlocks::Unit)
-            .and_then(|spec| self.result(spec.product, 0, groups))
-            .map(|first| at.saturating_sub(first));
-        let call = match unit {
-            Some(unit) => self.round_of(unit, groups),
-            None => self.video_needed(phase, groups).saturating_sub(1),
-        };
-        self.completed.get(phase.name()).copied().unwrap_or(0) > call
-            || self
-                .early
-                .iter()
-                .any(|(early, index)| early == phase.name() && *index == call)
-    }
 }
 
 #[cfg(test)]

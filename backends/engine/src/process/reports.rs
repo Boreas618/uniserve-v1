@@ -81,7 +81,6 @@ impl MainProcess {
         };
         Some(wire::EngineInfo {
             limits: Some((&engine.limits).into()),
-            video_denoiser: engine.video.clone(),
             schedulers: u32::try_from(engine.schedulers.len()).unwrap_or(u32::MAX),
             capacity: Some(wire::BatchCapacity {
                 max_batch,
@@ -91,7 +90,6 @@ impl MainProcess {
             }),
             segments: Vec::new(),
             prefix_seeds,
-            latent_seed: 0,
             stats_period_ms: u32::try_from(crate::scheduler::STATS_PERIOD.as_millis())
                 .unwrap_or(u32::MAX),
         })

@@ -19,8 +19,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uniserve::checkpoint::Checkpoint;
 use uniserve::image::{ImageBlock, ImagePatches, ImageProcessor};
-use uniserve::video::VisionGrid;
 use uniserve::{Error, Result as SdkResult};
+
+/// A vision patch grid: `t` temporal patches of `h` by `w` spatial patches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VisionGrid {
+    /// Temporal patches; 1 for an image.
+    pub t: u32,
+    /// Patch rows.
+    pub h: u32,
+    /// Patch columns.
+    pub w: u32,
+}
+
+impl VisionGrid {
+    /// Patches of the grid.
+    pub const fn patches(&self) -> u64 {
+        self.t as u64 * self.h as u64 * self.w as u64
+    }
+}
 
 /// The rate the video processor samples a clip at, in frames per second.
 pub const SAMPLE_FPS: f64 = 2.0;

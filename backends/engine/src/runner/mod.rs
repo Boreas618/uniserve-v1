@@ -90,13 +90,7 @@
 //! that start with its batches through it, on its own stream.
 
 pub mod buckets;
-pub(crate) mod captures;
-pub(crate) mod conditions;
-pub(crate) mod decoder;
-pub(crate) mod denoiser;
-pub(crate) mod encoder;
 pub mod graphs;
-pub(crate) mod media;
 pub mod model;
 pub(crate) mod policy;
 pub mod step;

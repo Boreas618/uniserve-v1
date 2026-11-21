@@ -21,9 +21,8 @@ pub use crate::media::ArtifactMedia;
 pub use convert::WireError;
 pub use dtype::ModelDtype;
 pub use event::{
-    ArtifactEvent, ConditionExtent, DiffusionRequest, DiffusionRequestError, EncoderInputs, Event,
-    FinishReason, Lend, MediaKind, MigrationCause, PositionLogprobs, RejectionKind, StopReason,
-    Trajectory,
+    ArtifactEvent, Event, FinishReason, Lend, MediaKind, MigrationCause, PositionLogprobs,
+    RejectionKind, StopReason,
 };
 pub use generation::{
     CachePolicy, CacheResume, GenerationFeatures, GenerationLimits, GenerationRequest,
@@ -32,24 +31,18 @@ pub use generation::{
 };
 pub use sampling::{SamplingParams, SamplingParamsError};
 pub use spec::{PrefixCacheDtype, StandbyStorage};
-pub use values::{DiffusionSamplingParams, ImageEncoder, RequestId, TokenLogprob};
+pub use values::{ImageEncoder, RequestId, TokenLogprob};
 
-/// Immutable request payload selected before it enters the engine.
-///
-/// The engine serves each kind on the workers whose capabilities cover it and
-/// refuses one they cannot serve.
+/// Immutable request payload admitted into the engine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Request {
-    /// Token generation: autoregressive text. Boxed, as each kind is hundreds of bytes and the
-    /// request moves through channels and queues.
+    /// Model computation request (text, multimodal, or diffusion via `Model::next` / `forward`).
     Generation(Box<GenerationRequest>),
-    /// Video diffusion, boxed as a generation request is.
-    Diffusion(Box<DiffusionRequest>),
 }
 
 impl From<GenerationRequest> for Request {
-    /// Wraps a token generation request in the shared request enum.
+    /// Wraps a generation request in the shared request enum.
     fn from(request: GenerationRequest) -> Self {
         Self::Generation(Box::new(request))
     }
@@ -60,7 +53,6 @@ impl Request {
     pub fn trace(&self) -> u64 {
         match self {
             Self::Generation(request) => request.trace,
-            Self::Diffusion(request) => request.trace,
         }
     }
 
@@ -68,7 +60,6 @@ impl Request {
     pub fn request_id(&self) -> RequestId {
         match self {
             Self::Generation(request) => request.request_id,
-            Self::Diffusion(request) => request.request_id,
         }
     }
 
@@ -76,7 +67,6 @@ impl Request {
     pub fn priority(&self) -> i32 {
         match self {
             Self::Generation(request) => request.priority,
-            Self::Diffusion(request) => request.priority,
         }
     }
 }

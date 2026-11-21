@@ -11,11 +11,7 @@
 use qwen3_vl::ProcessorConfig;
 use serde_json::{Map, Value, json};
 use uniserve::checkpoint::Checkpoint;
-use uniserve::video::{ConditionRole, Resolution};
-use uniserve::video_processor::{
-    AudioMetadata, InputError, Length, MediaMetadata, Reference, ReferenceKind, VideoBinding,
-    VideoInput, VideoProcessor, VideoSpec, Vocabulary as SdkVocabulary,
-};
+use uniserve::processor::{Completion, Messages, Processor, Prompt as SdkPrompt, Refusal};
 use uniserve::{Error as SdkError, Result as SdkResult};
 
 use super::Vocabulary;
@@ -25,9 +21,13 @@ use super::rules::{
     SIZE, Vision, audio_clip, check_media, check_references, frame_count, is_keyframe, reference,
     reference_image_size, soundtrack, start_offset, task, unstated_length, video_reference,
 };
+use super::video::{
+    AudioMetadata, ConditionRole, InputError, Length, MediaMetadata, Reference, ReferenceKind,
+    Resolution, VideoInput, VideoSpec,
+};
 use super::{
-    AUDIO_SAMPLE_RATE, DenoiserInfo, FPS, FRAMES, MAX_SECONDS, MIN_SECONDS, PROCESSOR_FILES,
-    RESOLUTION_RULE, VideoTask,
+    AUDIO_SAMPLE_RATE, ConditionPacking, DenoiserInfo, FPS, FRAMES, MAX_SECONDS, MIN_SECONDS,
+    PROCESSOR_FILES, REFERENCE_LIMITS, RESOLUTION_RULE, VideoTask, named_resolutions,
 };
 
 /// A deployment's MiniMax-H3 processor: what its placed denoiser serves and how it sizes
@@ -498,6 +498,12 @@ impl H3Processor {
 }
 
 impl H3Processor {
+    /// Validates all request options and media-free rules.
+    pub fn check(&self, request: &VideoSpec) -> Result<(), InputError> {
+        self.check_options(request)?;
+        self.check_request(request)
+    }
+
     /// Processes `request` using any [`Vocabulary`] implementation.
     pub fn process_with(
         &self,
@@ -594,10 +600,31 @@ impl H3Processor {
     }
 }
 
-impl VideoProcessor for H3Processor {
-    fn open(checkpoint: &Checkpoint, binding: &VideoBinding) -> SdkResult<Self> {
-        let max_seconds = binding.max_seconds.unwrap_or(MAX_SECONDS);
-        let options = binding.processor_options()?;
+impl Processor for H3Processor {
+    fn open(checkpoint: &Checkpoint) -> SdkResult<Self> {
+        let config = crate::config::DenoiserConfig::read(checkpoint)?;
+        let resolutions = named_resolutions().map_err(|error| SdkError::new(error.to_string()))?;
+        let default_resolution = resolutions
+            .first()
+            .map(|served| served.resolution)
+            .ok_or_else(|| SdkError::new("MiniMax-H3 defines no default resolution"))?;
+        let (video_shift, audio_shift) = (
+            f64::from(config.schedule.shifts.0),
+            f64::from(config.schedule.shifts.1),
+        );
+        let denoiser = DenoiserInfo {
+            tasks: VideoTask::ALL.to_vec(),
+            schedule_points: config.schedule.num_steps() as u32 + 1,
+            video_shift,
+            audio_shift,
+            resolutions,
+            references: REFERENCE_LIMITS,
+            condition_packing: match &config.vsa {
+                Some(vsa) => ConditionPacking::tiled(0, vsa.tile_rows, vsa.tile_shape())
+                    .unwrap_or_else(|| ConditionPacking::dense(0)),
+                None => ConditionPacking::dense(0),
+            },
+        };
         let mut files = Vec::with_capacity(PROCESSOR_FILES.len());
         for (stage, file) in PROCESSOR_FILES {
             let path = format!("{stage}/{file}");
@@ -606,30 +633,46 @@ impl VideoProcessor for H3Processor {
                 .map_err(|err| SdkError::new(format!("{path}: {err}")))?;
             files.push(text);
         }
-        Self::bind_parts(&binding.description, max_seconds, &options, &files)
-            .map_err(SdkError::new)
+        let vision = ProcessorConfig::parse(&files[0], &files[1]).map_err(SdkError::new)?;
+        let sizing = ReferenceSizing::from_options(&Map::new(), &denoiser.references)
+            .map_err(SdkError::new)?;
+        Ok(Self {
+            denoiser,
+            default_resolution,
+            max_seconds: MAX_SECONDS,
+            sizing,
+            vision,
+        })
     }
 
-    fn capabilities(&self) -> SdkResult<Vec<u8>> {
-        serde_json::to_vec(&self.capabilities_value()).map_err(SdkError::from)
+    fn render(&self, messages: &Messages) -> std::result::Result<SdkPrompt, Refusal> {
+        let value: Value = serde_json::from_slice(messages.json())
+            .map_err(|error| Refusal::new(format!("invalid MiniMax-H3 request JSON: {error}")))?;
+        let prompt = value
+            .get("prompt")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                value
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.last())
+                    .and_then(|msg| msg.get("content"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or_default()
+            .trim();
+        if prompt.is_empty() {
+            return Err(Refusal::of("prompt", "prompt must not be empty"));
+        }
+        Ok(SdkPrompt {
+            text: prompt.to_owned(),
+            inputs: Vec::new(),
+            reasoning: false,
+        })
     }
 
-    fn denoise_steps(&self) -> u32 {
-        self.denoiser.denoise_steps()
-    }
-
-    fn check(&self, request: &VideoSpec) -> Result<(), InputError> {
-        self.check_options(request)?;
-        self.check_request(request)
-    }
-
-    fn process(
-        &self,
-        request: &VideoSpec,
-        media: &[MediaMetadata],
-        vocabulary: &SdkVocabulary,
-    ) -> Result<VideoInput, InputError> {
-        self.process_with(request, media, vocabulary)
+    fn parse(&self, completion: &Completion) -> SdkResult<Vec<u8>> {
+        serde_json::to_vec(&json!({ "content": completion.text() })).map_err(SdkError::from)
     }
 }
 
@@ -638,11 +681,11 @@ mod tests {
     use serde_json::Map;
 
     use super::super::prompt::tests::CharacterTokenizer;
+    use super::super::video::{ImageMetadata, Length, Reference, ReferenceKind};
     use super::super::{
         ConditionPacking, DescriptionError, ReferenceLimits, ServedResolution, vectors,
     };
     use super::*;
-    use uniserve::video_processor::{ImageMetadata, Length, Reference, ReferenceKind};
 
     /// A base denoiser serving `tasks` at 768p 16:9 and 9:16, on a 9-point schedule.
     fn description(tasks: &[VideoTask]) -> DenoiserInfo {
