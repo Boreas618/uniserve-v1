@@ -442,7 +442,8 @@ pub(crate) struct TensorHost {
     requests: Vec<Record>,
     state: Option<*const StateViews>,
     overwritten: Vec<Overwritten>,
-    module_handles: HashMap<String, Handle>,
+    /// The handle each module instance (by its holder) holds of each compiled module, by key.
+    module_handles: HashMap<(registry::Holder, String), Handle>,
     lent: Vec<(u32, Tensor)>,
     saved: Vec<(Tensor, Vec<u32>, Tensor)>,
     index_planes: HashMap<u32, (Tensor, usize)>,

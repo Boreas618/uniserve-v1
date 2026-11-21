@@ -48,7 +48,7 @@ impl Kernels {
     ///
     /// A module that does not instantiate.
     pub(crate) fn new(builtins: &Module, module: Option<&Module>) -> nn::Result<Self> {
-        let (objects, host, _) = TensorHost::new(Files::default()).into_objects();
+        let (objects, host) = TensorHost::new(Files::default()).into_objects();
         let registry =
             Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
         // The instance opens no model: its one use is the kernels it registers.
@@ -114,7 +114,8 @@ fn launch(
     let mut written = Vec::new();
     let listed = {
         let mut host = lock(&host);
-        let handles = loaded.registry.objects_mut().handles_mut();
+        // The operands are lent to the module instance whose kernel covers `key`.
+        let handles = loaded.registry.objects_for("Kernel", key).handles_mut();
         let mut lend = |operand: &ops::Operand, access: Access| -> Result<u32, String> {
             // SAFETY: the caller's operand addresses memory that stays valid for the call, which
             // the kernel computes over before the lending ends below.

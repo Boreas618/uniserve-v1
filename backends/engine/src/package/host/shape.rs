@@ -348,12 +348,13 @@ impl ShapeHost {
     /// Registers `Checkpoint`, `Tensor`, `Device` (`"meta"`), `Module` (no-op), `Graph` (no-op),
     /// and `RequestStore` backends into [`Objects`]. Zero `OperatorBackend` is installed: every
     /// operator executes through registered wasm kernels.
-    pub(crate) fn into_objects(self) -> (Objects, Arc<Mutex<Self>>, Handle) {
+    ///
+    /// The checkpoint is an ambient service (handle 0) of every module instance of the store, as
+    /// it is on the rank ([`super::TensorHost::into_objects`]).
+    pub(crate) fn into_objects(self) -> (Objects, Arc<Mutex<Self>>) {
         let host = Arc::new(Mutex::new(self));
         let mut objects = Objects::new();
-        objects.register_backend(ShapeCheckpointBackend(Arc::clone(&host)));
-        let checkpoint =
-            objects.adopt_payload(<dyn CheckpointObject as Interface>::NAME, (), Access::Read);
+        objects.register_backend_service(ShapeCheckpointBackend(Arc::clone(&host)), Access::Read);
         objects.register_backend(ShapeTensorBackend(Arc::clone(&host)));
         objects.register_backend_service(ShapeDeviceBackend(Arc::clone(&host)), Access::Write);
         objects.register_backend(ShapeModuleBackend);
@@ -362,7 +363,7 @@ impl ShapeHost {
             Box::new(ShapeRequestStore(Arc::clone(&host))),
             Access::Read,
         );
-        (objects, host, checkpoint)
+        (objects, host)
     }
 
     pub(crate) fn begin_next(

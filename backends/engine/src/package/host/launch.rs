@@ -300,12 +300,14 @@ fn view_as_dtype(tensor: &Tensor, target: DType) -> Result<Tensor, String> {
 impl TensorHost {
     /// Registers CUDA device object backends (`Checkpoint`, `Tensor`, `Device`, `Module`,
     /// `Graph`, `RequestStore`), profiler/comparison hooks, and probe brackets into [`Objects`].
-    pub(crate) fn into_objects(self) -> (Objects, Arc<Mutex<Self>>, Handle) {
+    ///
+    /// The checkpoint is an ambient service (handle 0) of every module instance of the store, as
+    /// the device is: a model opens from it, and a kernel of the other module that a load
+    /// resolves to reads the same checkpoint.
+    pub(crate) fn into_objects(self) -> (Objects, Arc<Mutex<Self>>) {
         let host = Arc::new(Mutex::new(self));
         let mut objects = Objects::new();
-        objects.register_backend(CheckpointBackend(Arc::clone(&host)));
-        let checkpoint =
-            objects.adopt_payload(<dyn CheckpointObject as Interface>::NAME, (), Access::Read);
+        objects.register_backend_service(CheckpointBackend(Arc::clone(&host)), Access::Read);
         objects.register_backend(TensorBackend(Arc::clone(&host)));
         objects.register_backend_service(DeviceBackend(Arc::clone(&host)), Access::Write);
         objects.register_backend(ModuleBackend(Arc::clone(&host)));
@@ -319,7 +321,7 @@ impl TensorHost {
         objects.set_probe(move |function, exit| {
             lock(&probe_host).bracket(function, exit);
         });
-        (objects, host, checkpoint)
+        (objects, host)
     }
 
     fn bracket(&mut self, function: u32, exit: bool) {
@@ -1176,7 +1178,9 @@ impl TensorHost {
         message: &[u8],
     ) -> Result<u32, String> {
         let module = super::super::compute::module(message)?;
-        let key = module.key().to_string();
+        // Each module instance holds its own handle of a compiled module: the one another
+        // instance holds names nothing for it.
+        let key = (handles.holder(), module.key().to_string());
         if let Some(&handle) = self.module_handles.get(&key) {
             handles
                 .replace_object(handle, ObjectEntry::Payload(Box::new(module)))

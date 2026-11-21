@@ -126,10 +126,13 @@ impl Processors {
             return Ok(());
         };
         let mut objects = Objects::new();
-        objects.register_backend(FileBackend(Files::at(self.checkpoint.clone())));
+        objects.register_backend_service(
+            FileBackend(Files::at(self.checkpoint.clone())),
+            Access::Read,
+        );
         objects.register_service::<dyn MediaObject>(Box::new(HostMedia), Access::Read);
-        let checkpoint: Handle =
-            objects.adopt_payload(<dyn CheckpointObject as Interface>::NAME, (), Access::Read);
+        // The checkpoint is the store's ambient service, which every module instance reads.
+        let checkpoint: Handle = 0;
         let mut registry =
             Registry::with_builtins(&pool.builtins, pool.package.as_ref(), objects, Budget::MODEL)
                 .map_err(|error| error.to_string())?;
@@ -235,10 +238,13 @@ impl Pool {
 
     fn open(&self) -> Result<Instance, String> {
         let mut objects = Objects::new();
-        objects.register_backend(FileBackend(Files::at(self.checkpoint.clone())));
+        objects.register_backend_service(
+            FileBackend(Files::at(self.checkpoint.clone())),
+            Access::Read,
+        );
         objects.register_service::<dyn MediaObject>(Box::new(HostMedia), Access::Read);
-        let checkpoint: Handle =
-            objects.adopt_payload(<dyn CheckpointObject as Interface>::NAME, (), Access::Read);
+        // The checkpoint is the store's ambient service, which every module instance reads.
+        let checkpoint: Handle = 0;
         let mut registry =
             Registry::with_builtins(&self.builtins, self.package.as_ref(), objects, Budget::MODEL)
                 .map_err(|error| error.to_string())?;

@@ -555,6 +555,10 @@ impl QueueObject for TestQueue {
     }
 }
 
+/// The checkpoint a model opens from: the store's ambient `Checkpoint` (handle 0), which every
+/// module instance of the store reads.
+const CHECKPOINT: Handle = 0;
+
 fn model_objects(launched: Arc<Mutex<Vec<String>>>) -> (Objects, Handle) {
     model_objects_with(launched, TestCheckpoint::default())
 }
@@ -564,16 +568,14 @@ fn model_objects_with(
     checkpoint_backend: TestCheckpoint,
 ) -> (Objects, Handle) {
     let mut objects = Objects::new();
-    objects.register_backend(checkpoint_backend);
+    objects.register_backend_service(checkpoint_backend, Access::Read);
     objects.register_backend(TestTensor {
         launched: Arc::clone(&launched),
     });
     objects.register_backend_service(TestDevice::default(), Access::Write);
     objects.register_backend(TestModule { launched });
     objects.register_service::<dyn RequestStoreObject>(Box::new(TestRequests), Access::Read);
-    let checkpoint =
-        objects.adopt_payload(<dyn CheckpointObject as Interface>::NAME, (), Access::Read);
-    (objects, checkpoint)
+    (objects, CHECKPOINT)
 }
 
 fn schedule_objects() -> Objects {
@@ -609,21 +611,27 @@ fn forward(
 ) -> Result<Vec<String>, Error> {
     let f32 = dtype_code(DType::F32);
     // The eight inputs `Model::forward` takes (ids, parents, positions, offsets, logits, draws,
-    // sampling, and each row's next prompt token) and the past are lent Read; the present is
-    // lent Write.
+    // sampling, and each row's next prompt token) and the past are lent Read to the model's
+    // instance; the present is lent Write.
     let mut lent = Vec::new();
     for _ in 0..9 {
-        lent.push(registry.objects_mut().lend_payload(
+        lent.push(
+            registry
+                .objects_for("Model", "ToyForCausalLM")
+                .lend_payload(
+                    Objects::TENSOR_INTERFACE,
+                    Shaped::contiguous(vec![4u64, 8], f32),
+                    Access::Read,
+                ),
+        );
+    }
+    let present = registry
+        .objects_for("Model", "ToyForCausalLM")
+        .lend_payload(
             Objects::TENSOR_INTERFACE,
             Shaped::contiguous(vec![4u64, 8], f32),
-            Access::Read,
-        ));
-    }
-    let present = registry.objects_mut().lend_payload(
-        Objects::TENSOR_INTERFACE,
-        Shaped::contiguous(vec![4u64, 8], f32),
-        Access::Write,
-    );
+            Access::Write,
+        );
     launched.lock().expect("the log").clear();
 
     type Output = (
@@ -771,12 +779,12 @@ fn a_kernel_computes_a_call_from_its_argument_list() {
         ("double/fast", &["copy_from", "copy_from"][..]),
     ] {
         launched.lock().expect("the log").clear();
-        let x = registry.objects_mut().lend_payload(
+        let x = registry.objects_for("Kernel", key).lend_payload(
             Objects::TENSOR_INTERFACE,
             Shaped::contiguous(vec![4u64, 8], f32),
             Access::Read,
         );
-        let out = registry.objects_mut().lend_payload(
+        let out = registry.objects_for("Kernel", key).lend_payload(
             Objects::TENSOR_INTERFACE,
             Shaped::contiguous(vec![4u64, 8], f32),
             Access::Write,
@@ -794,6 +802,80 @@ fn a_kernel_computes_a_call_from_its_argument_list() {
 
         assert!(made.is_empty(), "{key} makes no tensor");
         assert_eq!(*launched.lock().expect("the log"), expected, "{key}");
+    }
+}
+
+/// Each module instance has handles of its own. Lent to the deployment's model, a forward's
+/// tensors compute it, the built-in packages' kernel its `double` calls included, over the
+/// arguments passed to it; lent to the built-in packages' instance instead, the same tensors
+/// name nothing for the model, which faults reaching them.
+#[test]
+fn a_handle_lent_to_another_module_instance_is_no_handle() {
+    let launched = Arc::default();
+    let (objects, checkpoint) = model_objects(Arc::clone(&launched));
+    let mut registry = Registry::with_builtins(
+        registry::tree_builtins().expect("the built-in packages build"),
+        Some(&module()),
+        objects,
+        BUDGET,
+    )
+    .expect("instantiates");
+    let model = open(&mut registry, checkpoint);
+
+    let computed = forward(&mut registry, &launched, model, "forward")
+        .expect("the tensors lent to the model's instance compute its forward");
+    assert!(
+        computed
+            .iter()
+            .any(|kernel| kernel == "scaled_add:_scaled_add_kernel"),
+        "{computed:?}"
+    );
+
+    let f32 = dtype_code(DType::F32);
+    let mut lend = |access| {
+        registry.objects_for("Kernel", "scaled_add").lend_payload(
+            Objects::TENSOR_INTERFACE,
+            Shaped::contiguous(vec![4u64, 8], f32),
+            access,
+        )
+    };
+    let elsewhere: Vec<Handle> = (0..9).map(|_| lend(Access::Read)).collect();
+    let present = lend(Access::Write);
+    type Output = (
+        Option<u32>,
+        Option<u32>,
+        Option<(u32, u32)>,
+        Option<u32>,
+        Vec<(String, u32)>,
+    );
+    let refused: Result<Output, Error> = registry.call(
+        "Model",
+        "ToyForCausalLM",
+        3,
+        &(
+            model,
+            "forward",
+            0u32,
+            [
+                elsewhere[0],
+                elsewhere[1],
+                elsewhere[2],
+                elsewhere[3],
+                elsewhere[4],
+                elsewhere[5],
+                elsewhere[6],
+                elsewhere[7],
+            ],
+            vec![("kv".to_owned(), elsewhere[8], present)],
+            Vec::<uniserve::request::Request>::new(),
+        ),
+    );
+    registry.objects_mut().end_call();
+    match refused {
+        Err(Error::Fault(Fault::NoHandle(handle))) => {
+            assert!(elsewhere.contains(&handle) || handle == present, "{handle}");
+        }
+        other => panic!("expected Fault::NoHandle, got {other:?}"),
     }
 }
 
@@ -1064,7 +1146,7 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
         .expect("Tier::host holds");
     assert!(!holds_host_before);
 
-    let block_in = registry.objects_mut().lend_payload(
+    let block_in = registry.objects_for("Tier", "host").lend_payload(
         Objects::TENSOR_INTERFACE,
         Shaped {
             shape: vec![4],
@@ -1083,7 +1165,7 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
         .expect("Tier::host holds after put");
     assert!(holds_host_after);
 
-    let block_out = registry.objects_mut().lend_payload(
+    let block_out = registry.objects_for("Tier", "host").lend_payload(
         Objects::TENSOR_INTERFACE,
         Shaped::contiguous(vec![4], dtype_code(DType::U8)),
         Access::Write,
@@ -1099,7 +1181,7 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
         .expect("Tier::mock holds");
     assert!(holds_mock);
     launched.lock().expect("log").clear();
-    let mock_block = registry.objects_mut().lend_payload(
+    let mock_block = registry.objects_for("Tier", "mock").lend_payload(
         Objects::TENSOR_INTERFACE,
         Shaped::contiguous(vec![4], dtype_code(DType::F32)),
         Access::Write,
@@ -1116,49 +1198,51 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
     // 2. Sample dual registration: `mock` overrides built-in `sample` -> constant kernel;
     //    unregistering falls back to built-in `argmax`.
     launched.lock().expect("log").clear();
-    let logits = registry.objects_mut().lend_payload(
-        Objects::TENSOR_INTERFACE,
-        Shaped::contiguous(vec![2, 16], dtype_code(DType::F32)),
-        Access::Read,
-    );
-    let params = registry.objects_mut().lend_payload(
-        Objects::TENSOR_INTERFACE,
-        Shaped::contiguous(vec![2, 8], dtype_code(DType::F32)),
-        Access::Read,
-    );
-    let tokens_out = registry.objects_mut().lend_payload(
-        Objects::TENSOR_INTERFACE,
-        Shaped::contiguous(vec![2], dtype_code(DType::U32)),
-        Access::Write,
-    );
+    // The base lends a call's tensors to the module instance whose kernel serves it.
+    let sample_arguments = |registry: &mut Registry| {
+        let objects = registry.objects_for("Kernel", "sample");
+        let logits = objects.lend_payload(
+            Objects::TENSOR_INTERFACE,
+            Shaped::contiguous(vec![2, 16], dtype_code(DType::F32)),
+            Access::Read,
+        );
+        let params = objects.lend_payload(
+            Objects::TENSOR_INTERFACE,
+            Shaped::contiguous(vec![2, 8], dtype_code(DType::F32)),
+            Access::Read,
+        );
+        let tokens_out = objects.lend_payload(
+            Objects::TENSOR_INTERFACE,
+            Shaped::contiguous(vec![2], dtype_code(DType::U32)),
+            Access::Write,
+        );
+        vec![
+            Argument::Read(logits),
+            Argument::Read(params),
+            Argument::Write(tokens_out),
+        ]
+    };
+    let arguments = sample_arguments(&mut registry);
     let made: Vec<u32> = registry
-        .call(
-            "Kernel",
-            "sample",
-            1,
-            &vec![
-                Argument::Read(logits),
-                Argument::Read(params),
-                Argument::Write(tokens_out),
-            ],
-        )
+        .call("Kernel", "sample", 1, &arguments)
         .expect("mock sample runs");
     assert!(made.is_empty());
     assert_eq!(*launched.lock().expect("log"), ["constant:constant"]);
+    registry.objects_mut().end_call();
 
+    // The key resolves to the built-in kernel now: the deployment's instance was lent the
+    // tensors of the call before, which the built-in packages' instance does not reach.
     assert!(registry.unregister("Kernel", "sample"));
     launched.lock().expect("log").clear();
+    let refused = registry.call::<_, Vec<u32>>("Kernel", "sample", 1, &arguments);
+    assert!(
+        matches!(refused, Err(Error::Fault(Fault::NoHandle(_)))),
+        "{refused:?}"
+    );
+    registry.objects_mut().end_call();
+    let arguments = sample_arguments(&mut registry);
     let made: Vec<u32> = registry
-        .call(
-            "Kernel",
-            "sample",
-            1,
-            &vec![
-                Argument::Read(logits),
-                Argument::Read(params),
-                Argument::Write(tokens_out),
-            ],
-        )
+        .call("Kernel", "sample", 1, &arguments)
         .expect("builtin sample runs after unregister");
     registry.objects_mut().end_call();
     assert!(made.is_empty());
@@ -1167,32 +1251,39 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
     // 3. Accept dual registration: `mock` overrides built-in `accept` -> prefix kernel;
     //    unregistering falls back to built-in `accept`.
     launched.lock().expect("log").clear();
-    // A step of two rows of four tokens each: `uniserve::progress::Accept`'s arguments.
-    let lend = |registry: &mut Registry, shape: Vec<u64>, dtype: DType, access: Access| {
-        registry.objects_mut().lend_payload(
-            Objects::TENSOR_INTERFACE,
-            Shaped::contiguous(shape, dtype_code(dtype)),
-            access,
-        )
+    // A step of two rows of four tokens each: `uniserve::progress::Accept`'s arguments, lent to
+    // the module instance whose kernel serves the call.
+    let accept_arguments = |registry: &mut Registry| {
+        let objects = registry.objects_for("Kernel", "accept");
+        let mut lend = |shape: Vec<u64>, dtype: DType, access: Access| {
+            objects.lend_payload(
+                Objects::TENSOR_INTERFACE,
+                Shaped::contiguous(shape, dtype_code(dtype)),
+                access,
+            )
+        };
+        vec![
+            Argument::Read(lend(vec![8], DType::U32, Access::Read)),
+            Argument::Read(lend(vec![8], DType::U32, Access::Read)),
+            Argument::Read(lend(vec![8], DType::I32, Access::Read)),
+            Argument::Read(lend(vec![3], DType::U32, Access::Read)),
+            Argument::Read(lend(vec![3], DType::F32, Access::Read)),
+            Argument::Read(lend(vec![2, 8], DType::F32, Access::Read)),
+            Argument::Write(lend(vec![8], DType::U32, Access::Write)),
+            Argument::Write(lend(vec![8], DType::U32, Access::Write)),
+        ]
     };
-    let accept_args = vec![
-        Argument::Read(lend(&mut registry, vec![8], DType::U32, Access::Read)),
-        Argument::Read(lend(&mut registry, vec![8], DType::U32, Access::Read)),
-        Argument::Read(lend(&mut registry, vec![8], DType::I32, Access::Read)),
-        Argument::Read(lend(&mut registry, vec![3], DType::U32, Access::Read)),
-        Argument::Read(lend(&mut registry, vec![3], DType::F32, Access::Read)),
-        Argument::Read(lend(&mut registry, vec![2, 8], DType::F32, Access::Read)),
-        Argument::Write(lend(&mut registry, vec![8], DType::U32, Access::Write)),
-        Argument::Write(lend(&mut registry, vec![8], DType::U32, Access::Write)),
-    ];
+    let accept_args = accept_arguments(&mut registry);
     let made: Vec<u32> = registry
         .call("Kernel", "accept", 1, &accept_args)
         .expect("mock accept runs");
     assert!(made.is_empty());
     assert_eq!(*launched.lock().expect("log"), ["prefix:prefix"]);
 
+    registry.objects_mut().end_call();
     assert!(registry.unregister("Kernel", "accept"));
     launched.lock().expect("log").clear();
+    let accept_args = accept_arguments(&mut registry);
     let made: Vec<u32> = registry
         .call("Kernel", "accept", 1, &accept_args)
         .expect("builtin accept runs after unregister");

@@ -387,16 +387,31 @@ pub fn check_operator_arguments(
     }
 }
 
+/// An ambient capability of the store: what handle `0` names for its interface, to every module
+/// instance of the store alike (the rank's device, its checkpoint, the scheduler's queue).
+///
+/// A service is no entry of the handle table: no module holds it, so no module can pass it to
+/// another, release it, or name it by a number another module was given.
+enum Service {
+    /// A standalone native `#[interface]` object.
+    Object(Box<dyn NativeObject>),
+    /// The ambient object of the [`InterfaceBackend`] registered for the interface.
+    Backend,
+}
+
 /// The base objects and native interface backends held by one [`crate::Registry`] or
 /// [`crate::Instance`].
 ///
 /// Replaces the monolithic 52-method `Host` trait: each role registers only the base objects it
 /// actually provides, and every call from a package is checked against `uniserve_core::Handles`.
+/// The table holds the handles of every module instance of the store, each reaching only its
+/// own (`Handles::enter` names the instance whose code runs); the ambient services are outside
+/// it, every instance's.
 pub struct Objects {
     handles: Handles<ObjectEntry>,
-    /// Ambient service handles (resolved when a package passes `handle == 0`), stored inline in a
-    /// compact slice because an instance typically registers only 1–6 ambient services.
-    services: Vec<(&'static str, Handle)>,
+    /// Ambient services (what a package names by `handle == 0`) with the access their holder
+    /// has, stored inline in a compact slice because an instance typically registers only 1–6.
+    services: Vec<(&'static str, Access, Service)>,
     /// Handle-backed interface backends, stored in a compact slice so `dispatch_object` can
     /// split-borrow `&mut self.backends` and `&mut self.handles` without removing and reinserting.
     backends: Vec<(&'static str, Box<dyn InterfaceBackend>)>,
@@ -430,16 +445,17 @@ impl Objects {
         }
     }
 
-    /// Inserts or replaces the ambient service handle for `interface`.
-    fn set_service(&mut self, interface: &'static str, handle: Handle) {
-        if let Some((_, existing)) = self
+    /// Inserts or replaces the ambient service for `interface`.
+    fn set_service(&mut self, interface: &'static str, access: Access, service: Service) {
+        if let Some((_, held, existing)) = self
             .services
             .iter_mut()
-            .find(|(name, _)| interface_eq(name, interface))
+            .find(|(name, ..)| interface_eq(name, interface))
         {
-            *existing = handle;
+            *held = access;
+            *existing = service;
         } else {
-            self.services.push((interface, handle));
+            self.services.push((interface, access, service));
         }
     }
 
@@ -457,15 +473,14 @@ impl Objects {
     }
 
     /// Registers a standalone native `#[interface]` object as the ambient capability (handle `0`)
-    /// for `I::NAME`, adopting it into `Handles` with `access`.
+    /// for `I::NAME`, every module instance of the store reaching it with `access`.
     pub fn register_service<I: Interface + ?Sized + Send + 'static>(
         &mut self,
         implementation: Box<I>,
         access: Access,
-    ) -> Handle {
-        let handle = self.adopt_object::<I>(implementation, access);
-        self.set_service(I::NAME, handle);
-        handle
+    ) {
+        let object = Box::new(RegisteredObject::new(implementation));
+        self.set_service(I::NAME, access, Service::Object(object));
     }
 
     /// Registers a handle-backed [`InterfaceBackend`] for `backend.interface()`.
@@ -474,20 +489,12 @@ impl Objects {
         self.set_backend(interface, Box::new(backend));
     }
 
-    /// Registers an ambient service handle (used when a package passes `handle == 0` for
-    /// `interface`) backed by a registered [`InterfaceBackend`].
-    pub fn register_backend_service<B: InterfaceBackend>(
-        &mut self,
-        backend: B,
-        access: Access,
-    ) -> Handle {
+    /// Registers `backend` and its ambient object (what a package names by `handle == 0` for its
+    /// interface), every module instance of the store reaching it with `access`.
+    pub fn register_backend_service<B: InterfaceBackend>(&mut self, backend: B, access: Access) {
         let interface = backend.interface();
         self.set_backend(interface, Box::new(backend));
-        let handle = self
-            .handles
-            .adopt(interface, ObjectEntry::Payload(Box::new(())), access);
-        self.set_service(interface, handle);
-        handle
+        self.set_service(interface, access, Service::Backend);
     }
 
     /// Adopts a standalone native `#[interface]` object into `Handles`, returning its handle.
@@ -623,15 +630,10 @@ impl Objects {
         method: u32,
         input: &[u8],
     ) -> std::result::Result<PackageResult<Vec<u8>>, Fault> {
-        let resolved = if handle == 0 {
-            self.services
-                .iter()
-                .find(|(name, _)| interface_eq(name, interface))
-                .map(|(_, service_handle)| *service_handle)
-                .ok_or(Fault::NoHandle(0))?
-        } else {
-            handle
-        };
+        if handle == 0 {
+            return self.dispatch_service(interface, method, input);
+        }
+        let resolved = handle;
 
         let found_interface = self
             .handles
@@ -676,6 +678,40 @@ impl Objects {
         match entry {
             ObjectEntry::Object(object) => Ok(object.dispatch(method, input)),
             ObjectEntry::Payload(_) => Err(Fault::NoHandle(resolved)),
+        }
+    }
+
+    /// Dispatches `method` on the ambient service of `interface` (handle `0`), after checking
+    /// that the access the service was registered with covers the method's receiver.
+    fn dispatch_service(
+        &mut self,
+        interface: &str,
+        method: u32,
+        input: &[u8],
+    ) -> std::result::Result<PackageResult<Vec<u8>>, Fault> {
+        let (name, held, service) = self
+            .services
+            .iter_mut()
+            .find(|(name, ..)| interface_eq(name, interface))
+            .ok_or(Fault::NoHandle(0))?;
+        let allowed = |required: Access| match (*held, required) {
+            (Access::Read, Access::Write) => Err(Fault::ReadOnly(0)),
+            _ => Ok(()),
+        };
+        match service {
+            Service::Object(object) => {
+                allowed(object.access(method))?;
+                Ok(object.dispatch(method, input))
+            }
+            Service::Backend => {
+                let (_, backend) = self
+                    .backends
+                    .iter_mut()
+                    .find(|(registered, _)| interface_eq(registered, name))
+                    .ok_or(Fault::NoHandle(0))?;
+                allowed(backend.access(method))?;
+                backend.dispatch(&mut self.handles, 0, method, input)
+            }
         }
     }
 
