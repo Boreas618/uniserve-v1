@@ -15,7 +15,7 @@ telemetry = { path = "../telemetry" }
 uniserve.workspace = true
 
 [dev-dependencies]
-uniserve-core.workspace = true
+uniserve-core = { workspace = true, features = ["verification"] }
 
 [lints]
 workspace = true

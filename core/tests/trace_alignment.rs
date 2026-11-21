@@ -22,7 +22,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use uniserve_core::connections::{
-    ConnId, ConnState, Connections, Input as ConnInput, ListenerId, Output as ConnOutput,
+    ConnId, ConnState, Connections, Input as ConnInput, ListenerId, Output as ConnOutput, recorded,
 };
 use uniserve_core::contexts::{
     BlockKey, BlockState, ContextDecl, Contexts, Input as CtxInput, KeyForm, Kind as CtxKind,
@@ -1420,55 +1420,55 @@ impl ConnectionsDriver {
 
     fn apply(&mut self, input: ConnInput) -> Vec<ConnOutput> {
         let pre_flight_len = match &input {
-            ConnInput::AcceptCommit { connection,.. } => {
-                self.machine.accept_flight(*connection).map_or(0, |f| f.len)
-            }
+            ConnInput::AcceptCommit(commit) => self
+                .machine
+                .accept_flight(commit.connection())
+                .map_or(0, |f| f.len),
             _ => 0,
         };
-        let closing_snap = match &input {
-            ConnInput::Close { connection } | ConnInput::WriteError { connection }
-                if self.machine.state(*connection) == ConnState::Open =>
-            {
-                let mut rx_hist = self
-.obs_delivered
-.get(connection)
-.cloned()
-.unwrap_or_default();
-                rx_hist.extend_from_slice(self.machine.unread(*connection));
-                let mut tx_hist = self.obs_written.get(connection).cloned().unwrap_or_default();
-                tx_hist.extend_from_slice(self.machine.pending_write(*connection));
-                Some((
-                    *connection,
-                    rx_hist,
-                    self.machine.rx_off(*connection),
-                    tx_hist,
-                    self.machine.tx_off(*connection),
-                ))
-            }
+        let closing = match &input {
+            ConnInput::Close { connection } => Some(*connection),
+            ConnInput::WriteError(failed) => Some(failed.connection()),
             _ => None,
         };
+        let closing_snap = closing
+            .filter(|connection| self.machine.state(*connection) == ConnState::Open)
+            .map(|connection| {
+                let mut rx_hist = self
+                    .obs_delivered
+                    .get(&connection)
+                    .cloned()
+                    .unwrap_or_default();
+                rx_hist.extend_from_slice(self.machine.unread(connection));
+                let mut tx_hist = self.obs_written.get(&connection).cloned().unwrap_or_default();
+                tx_hist.extend_from_slice(self.machine.pending_write(connection));
+                (
+                    connection,
+                    rx_hist,
+                    self.machine.rx_off(connection),
+                    tx_hist,
+                    self.machine.tx_off(connection),
+                )
+            });
         let (action, args) = match &input {
             ConnInput::Take { listener } => (
                 "Take",
                 Json::obj(vec![("l", Json::Uint(u64::from(*listener)))]),
             ),
-            ConnInput::Untake { listener } => (
+            ConnInput::Untake(untaken) => (
                 "Untake",
-                Json::obj(vec![("l", Json::Uint(u64::from(*listener)))]),
+                Json::obj(vec![("l", Json::Uint(u64::from(untaken.listener())))]),
             ),
             ConnInput::StopIntake => ("StopIntake", Json::obj(vec![])),
             ConnInput::ResumeIntake => ("ResumeIntake", Json::obj(vec![])),
-            ConnInput::Accept {
-                listener,
-                connection,
-            } => (
+            ConnInput::Accept(accepting) => (
                 "Accept",
                 Json::obj(vec![
-                    ("l", Json::Uint(u64::from(*listener))),
-                    ("c", Json::Uint(*connection)),
+                    ("l", Json::Uint(u64::from(accepting.listener()))),
+                    ("c", Json::Uint(accepting.connection())),
                 ]),
             ),
-            ConnInput::Connect { connection,.. } => (
+            ConnInput::Connect { connection, .. } => (
                 "Connect",
                 Json::obj(vec![("c", Json::Uint(*connection))]),
             ),
@@ -1486,26 +1486,19 @@ impl ConnectionsDriver {
                 "AcceptStart",
                 Json::obj(vec![("c", Json::Uint(*connection)), ("n", Json::usize(*len))]),
             ),
-            ConnInput::AcceptNeedMore {
-                connection,
-                generation,
-            } => (
+            ConnInput::AcceptNeedMore(answer) => (
                 "AcceptNeedMore",
                 Json::obj(vec![
-                    ("c", Json::Uint(*connection)),
-                    ("gen", Json::Uint(*generation)),
+                    ("c", Json::Uint(answer.connection())),
+                    ("gen", Json::Uint(answer.generation())),
                 ]),
             ),
-            ConnInput::AcceptCommit {
-                connection,
-                generation,
-                consumed,
-            } => (
+            ConnInput::AcceptCommit(commit) => (
                 "AcceptCommit",
                 Json::obj(vec![
-                    ("c", Json::Uint(*connection)),
-                    ("gen", Json::Uint(*generation)),
-                    ("consumed", Json::usize(*consumed)),
+                    ("c", Json::Uint(commit.connection())),
+                    ("gen", Json::Uint(commit.generation())),
+                    ("consumed", Json::usize(commit.consumed())),
                     ("flight_len", Json::usize(pre_flight_len)),
                 ]),
             ),
@@ -1524,23 +1517,24 @@ impl ConnectionsDriver {
                     ),
                 ]),
             ),
-            ConnInput::Written { connection, count } => (
+            ConnInput::Written(written) => (
                 "Written",
                 Json::obj(vec![
-                    ("c", Json::Uint(*connection)),
-                    ("cnt", Json::usize(*count)),
+                    ("c", Json::Uint(written.connection())),
+                    ("cnt", Json::usize(written.count())),
                 ]),
             ),
-            ConnInput::WriteError { connection } => (
+            ConnInput::WriteError(failed) => (
                 "WriteError",
-                Json::obj(vec![("c", Json::Uint(*connection))]),
+                Json::obj(vec![("c", Json::Uint(failed.connection()))]),
             ),
             ConnInput::Close { connection } => (
                 "Close",
                 Json::obj(vec![("c", Json::Uint(*connection))]),
             ),
             ConnInput::DaemonExecStart => ("DaemonExecStart", Json::obj(vec![])),
-            ConnInput::DaemonExecFinish => ("DaemonExecFinish", Json::obj(vec![])),
+            ConnInput::DaemonExecFinish(_) => ("DaemonExecFinish", Json::obj(vec![])),
+            ConnInput::DaemonExecCancel(_) => ("DaemonExecCancel", Json::obj(vec![])),
             ConnInput::LoseEngine => ("LoseEngine", Json::obj(vec![])),
             ConnInput::RestartEngine => ("RestartEngine", Json::obj(vec![])),
         };
@@ -1551,14 +1545,10 @@ impl ConnectionsDriver {
         let refused = outputs.iter().any(|o| matches!(o, ConnOutput::Fault(_)));
         for out in &outputs {
             match out {
-                ConnOutput::Delivered {
-                    connection,
-                    offset,
-                    bytes,
-                } => {
-                    let entry = self.obs_delivered.entry(*connection).or_default();
-                    assert_eq!(*offset, entry.len());
-                    entry.extend_from_slice(bytes);
+                ConnOutput::Delivered(delivered) => {
+                    let entry = self.obs_delivered.entry(delivered.connection()).or_default();
+                    assert_eq!(delivered.offset(), entry.len());
+                    entry.extend_from_slice(delivered.bytes());
                 }
                 ConnOutput::Flushed {
                     connection,
@@ -1594,12 +1584,26 @@ impl ConnectionsDriver {
     fn exec_with_snapshot_restore(&mut self) {
         let stopped = self.apply(ConnInput::StopIntake);
         assert!(stopped.is_empty());
-        let out = self.apply(ConnInput::DaemonExecStart);
-        assert!(matches!(out.as_slice(), [ConnOutput::ExecStarted {.. }]));
-        let snap = self.machine.snapshot();
-        self.machine = Connections::restore(snap);
-        let out2 = self.apply(ConnInput::DaemonExecFinish);
-        assert!(matches!(out2.first(), Some(ConnOutput::ExecFinished {.. })));
+        let mut out = self.apply(ConnInput::DaemonExecStart);
+        let Some(ConnOutput::Handover(handover)) = out.pop() else {
+            panic!("an exec's start is answered with a handover");
+        };
+        assert!(out.is_empty());
+        let snap = self.machine.snapshot(&handover);
+        let (machine, adopted) = Connections::restore(snap);
+        self.machine = machine;
+        let out2 = self.apply(adopted.finished());
+        assert!(matches!(out2.first(), Some(ConnOutput::ExecFinished { .. })));
+    }
+
+    /// The report of `count` bytes of the write the machine handed at the committed offset.
+    fn written(&self, connection: ConnId, count: usize) -> ConnInput {
+        recorded::written(connection, self.machine.tx_off(connection), count)
+    }
+
+    /// The next image's adoption of the handover in progress.
+    fn finished(&self) -> ConnInput {
+        recorded::exec_finish(self.machine.exec_count())
     }
 }
 
@@ -1610,23 +1614,14 @@ fn export_connections_traces() {
     let stream_trace = {
         let mut drv = ConnectionsDriver::new("pos_stream_framing", vec![1, 2], vec![1, 2]);
         // Refusal: unknown listener.
-        let out = drv.apply(ConnInput::Accept {
-            listener: 9,
-            connection: 1,
-        });
+        let out = drv.apply(recorded::accept(9, 1));
         assert!(matches!(out.as_slice(), [ConnOutput::Fault(_)]));
 
         drv.apply(ConnInput::Take { listener: 1 });
-        drv.apply(ConnInput::Accept {
-            listener: 1,
-            connection: 1,
-        });
+        drv.apply(recorded::accept(1, 1));
         // Refusal: duplicate Accept / Connect on already-used connection.
         assert!(matches!(
-            drv.apply(ConnInput::Accept {
-                listener: 1,
-                connection: 1
-            })
+            drv.apply(recorded::accept(1, 1))
 .as_slice(),
             [ConnOutput::Fault(_)]
         ));
@@ -1670,10 +1665,7 @@ fn export_connections_traces() {
             connection: 1,
             len: 4,
         });
-        drv.apply(ConnInput::AcceptNeedMore {
-            connection: 1,
-            generation: 0,
-        });
+        drv.apply(recorded::need_more(1, 0));
 
         // More bytes arrive -> pipelined partial consumption (consumed=5 < flight.len=7).
         drv.apply(ConnInput::Read {
@@ -1684,30 +1676,22 @@ fn export_connections_traces() {
             connection: 1,
             len: 9,
         });
-        let del = drv.apply(ConnInput::AcceptCommit {
-            connection: 1,
-            generation: 0,
-            consumed: 7,
-        });
+        let del = drv.apply(recorded::commit(1, 0, 7));
         assert!(matches!(
             del.as_slice(),
-            [ConnOutput::Delivered { offset: 0,.. }]
+            [ConnOutput::Delivered(delivered)] if delivered.offset() == 0
         ));
         // Consume remaining 2 bytes via full AcceptCommit.
         drv.apply(ConnInput::AcceptStart {
             connection: 1,
             len: 2,
         });
-        drv.apply(ConnInput::AcceptCommit {
-            connection: 1,
-            generation: 0,
-            consumed: 2,
-        });
+        drv.apply(recorded::commit(1, 0, 2));
 
         // Outbound response on conn 1 + partial & complete Written + Close.
         // Refusal: WriteError when nothing pending.
         assert!(matches!(
-            drv.apply(ConnInput::WriteError { connection: 1 }).as_slice(),
+            drv.apply(recorded::write_error(1)).as_slice(),
             [ConnOutput::Fault(_)]
         ));
         drv.apply(ConnInput::Respond {
@@ -1716,21 +1700,12 @@ fn export_connections_traces() {
             bytes: b"OK\r\n".to_vec(),
         });
         assert!(matches!(
-            drv.apply(ConnInput::Written {
-                connection: 1,
-                count: 10
-            })
+            drv.apply(drv.written(1, 10))
 .as_slice(),
             [ConnOutput::Fault(_)]
         ));
-        drv.apply(ConnInput::Written {
-            connection: 1,
-            count: 2,
-        });
-        drv.apply(ConnInput::Written {
-            connection: 1,
-            count: 2,
-        });
+        drv.apply(drv.written(1, 2));
+        drv.apply(drv.written(1, 2));
         drv.apply(ConnInput::Close { connection: 1 });
         // Refusal: Read & Close on closed connection.
         assert!(matches!(
@@ -1752,12 +1727,9 @@ fn export_connections_traces() {
             generation: 0,
             bytes: b"HELLO".to_vec(),
         });
-        drv.apply(ConnInput::Written {
-            connection: 2,
-            count: 2,
-        });
-        let err_out = drv.apply(ConnInput::WriteError { connection: 2 });
-        assert_eq!(err_out, vec![ConnOutput::Close { connection: 2 }]);
+        drv.apply(drv.written(2, 2));
+        let err_out = drv.apply(recorded::write_error(2));
+        assert_eq!(err_out, vec![recorded::close(2)]);
         drv.lines
     };
     write_jsonl("connections", "pos_stream_framing", &stream_trace);
@@ -1767,15 +1739,9 @@ fn export_connections_traces() {
     let recovery_trace = {
         let mut drv = ConnectionsDriver::new("pos_exec_and_engine_loss", vec![1, 2], vec![1, 2]);
         drv.apply(ConnInput::Take { listener: 1 });
-        drv.apply(ConnInput::Accept {
-            listener: 1,
-            connection: 1,
-        });
+        drv.apply(recorded::accept(1, 1));
         drv.apply(ConnInput::Take { listener: 2 });
-        drv.apply(ConnInput::Accept {
-            listener: 2,
-            connection: 2,
-        });
+        drv.apply(recorded::accept(2, 2));
         drv.apply(ConnInput::Read {
             connection: 1,
             bytes: b"abcde".to_vec(),
@@ -1816,11 +1782,7 @@ fn export_connections_traces() {
             [ConnOutput::Fault(_)]
         ));
         assert!(matches!(
-            drv.apply(ConnInput::AcceptCommit {
-                connection: 1,
-                generation: 0,
-                consumed: 2
-            })
+            drv.apply(recorded::commit(1, 0, 2))
 .as_slice(),
             [ConnOutput::Fault(_)]
         ));
@@ -1833,18 +1795,14 @@ fn export_connections_traces() {
 .as_slice(),
             [ConnOutput::Fault(_)]
         ));
-        drv.apply(ConnInput::DaemonExecFinish);
+        drv.apply(drv.finished());
         assert!(matches!(
-            drv.apply(ConnInput::DaemonExecFinish).as_slice(),
+            drv.apply(drv.finished()).as_slice(),
             [ConnOutput::Fault(_)]
         ));
 
         // Commit first 2 bytes after exec completes.
-        drv.apply(ConnInput::AcceptCommit {
-            connection: 1,
-            generation: 0,
-            consumed: 2,
-        });
+        drv.apply(recorded::commit(1, 0, 2));
 
         // Exec #2 via snapshot() + restore() (when no accept is in flight).
         drv.exec_with_snapshot_restore();
@@ -1869,11 +1827,7 @@ fn export_connections_traces() {
             [ConnOutput::Fault(_)]
         ));
         assert!(matches!(
-            drv.apply(ConnInput::AcceptCommit {
-                connection: 1,
-                generation: 0,
-                consumed: 3
-            })
+            drv.apply(recorded::commit(1, 0, 3))
 .as_slice(),
             [ConnOutput::Fault(_)]
         ));
@@ -1889,19 +1843,12 @@ fn export_connections_traces() {
             len: 3,
         });
         assert!(matches!(
-            drv.apply(ConnInput::AcceptCommit {
-                connection: 1,
-                generation: 0,
-                consumed: 3
-            })
+            drv.apply(recorded::commit(1, 0, 3))
 .as_slice(),
             [ConnOutput::Fault(_)]
         ));
         assert!(matches!(
-            drv.apply(ConnInput::AcceptNeedMore {
-                connection: 1,
-                generation: 0
-            })
+            drv.apply(recorded::need_more(1, 0))
 .as_slice(),
             [ConnOutput::Fault(_)]
         ));
@@ -1916,24 +1863,14 @@ fn export_connections_traces() {
         ));
 
         // Generation 1 commits remaining bytes cleanly and responds.
-        drv.apply(ConnInput::AcceptCommit {
-            connection: 1,
-            generation: 1,
-            consumed: 3,
-        });
+        drv.apply(recorded::commit(1, 1, 3));
         drv.apply(ConnInput::Respond {
             connection: 1,
             generation: 1,
             bytes: b"ok".to_vec(),
         });
-        drv.apply(ConnInput::Written {
-            connection: 1,
-            count: 2,
-        });
-        drv.apply(ConnInput::Written {
-            connection: 2,
-            count: 4,
-        });
+        drv.apply(drv.written(1, 2));
+        drv.apply(drv.written(2, 4));
 
         // Second engine loss + restart (gen 2), then close both connections.
         drv.apply(ConnInput::LoseEngine);
@@ -1948,15 +1885,9 @@ fn export_connections_traces() {
     let multi_trace = {
         let mut drv = ConnectionsDriver::new("pos_multi_conn_interleaved", vec![1, 2], vec![1, 2, 3]);
         drv.apply(ConnInput::Take { listener: 1 });
-        drv.apply(ConnInput::Accept {
-            listener: 1,
-            connection: 1,
-        });
+        drv.apply(recorded::accept(1, 1));
         drv.apply(ConnInput::Take { listener: 2 });
-        drv.apply(ConnInput::Accept {
-            listener: 2,
-            connection: 2,
-        });
+        drv.apply(recorded::accept(2, 2));
         drv.apply(ConnInput::Connect {
             connection: 3,
             address: "10.0.0.1:9000".to_owned(),
@@ -1983,32 +1914,20 @@ fn export_connections_traces() {
         });
         drv.apply(ConnInput::StopIntake);
         drv.apply(ConnInput::DaemonExecStart);
-        drv.apply(ConnInput::DaemonExecFinish);
-        drv.apply(ConnInput::AcceptCommit {
-            connection: 1,
-            generation: 0,
-            consumed: 2,
-        });
+        drv.apply(drv.finished());
+        drv.apply(recorded::commit(1, 0, 2));
         drv.apply(ConnInput::LoseEngine);
         drv.apply(ConnInput::RestartEngine);
         drv.apply(ConnInput::AcceptStart {
             connection: 2,
             len: 2,
         });
-        drv.apply(ConnInput::AcceptCommit {
-            connection: 2,
-            generation: 1,
-            consumed: 2,
-        });
+        drv.apply(recorded::commit(2, 1, 2));
         drv.apply(ConnInput::AcceptStart {
             connection: 3,
             len: 2,
         });
-        drv.apply(ConnInput::AcceptCommit {
-            connection: 3,
-            generation: 1,
-            consumed: 2,
-        });
+        drv.apply(recorded::commit(3, 1, 2));
         drv.apply(ConnInput::Respond {
             connection: 1,
             generation: 1,
@@ -2019,11 +1938,8 @@ fn export_connections_traces() {
             generation: 1,
             bytes: b"22".to_vec(),
         });
-        drv.apply(ConnInput::WriteError { connection: 2 });
-        drv.apply(ConnInput::Written {
-            connection: 1,
-            count: 2,
-        });
+        drv.apply(recorded::write_error(2));
+        drv.apply(drv.written(1, 2));
         drv.apply(ConnInput::Close { connection: 1 });
         drv.apply(ConnInput::Close { connection: 3 });
         drv.lines
@@ -3937,10 +3853,7 @@ fn export_contexts_traces() {
 fn shared_harness_replay_and_mutation_across_core_machines() {
     // Connections: replay_checked + mutation detection (corrupted initial listener set).
     let conn_inputs = vec![
-        ConnInput::Accept {
-            listener: 1,
-            connection: 1,
-        },
+        recorded::accept(1, 1),
         ConnInput::Read {
             connection: 1,
             bytes: b"ping".to_vec(),
@@ -3949,20 +3862,13 @@ fn shared_harness_replay_and_mutation_across_core_machines() {
             connection: 1,
             len: 4,
         },
-        ConnInput::AcceptCommit {
-            connection: 1,
-            generation: 0,
-            consumed: 4,
-        },
+        recorded::commit(1, 0, 4),
         ConnInput::Respond {
             connection: 1,
             generation: 0,
             bytes: b"pong".to_vec(),
         },
-        ConnInput::Written {
-            connection: 1,
-            count: 4,
-        },
+        recorded::written(1, 0, 4),
         ConnInput::Close { connection: 1 },
     ];
     let conn_mut = harness::mutate(

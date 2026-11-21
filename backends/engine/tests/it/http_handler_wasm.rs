@@ -5,7 +5,7 @@
 use engine::handlers::{AcceptedFrame, HandlerContext, HandlerHost};
 use uniserve::handler::{Output, Usage};
 use uniserve_core::Machine as _;
-use uniserve_core::connections::{Connections, Input as ConnInput};
+use uniserve_core::connections::{Connections, Input as ConnInput, recorded};
 
 fn feed(conns: &mut Connections, input: ConnInput) {
     conns.take(input);
@@ -32,13 +32,7 @@ fn http_api_wasm_handler_serves_health_models_chat_metrics_and_sql_over_connecti
 
     // 1. Accept connection & deliver partial HTTP request -> NeedMore (0 bytes consumed).
     feed(&mut conns, ConnInput::Take { listener: 0 });
-    feed(
-        &mut conns,
-        ConnInput::Accept {
-            listener: 0,
-            connection: 1,
-        },
-    );
+    feed(&mut conns, recorded::accept(0, 1));
     feed(
         &mut conns,
         ConnInput::Read {
@@ -71,14 +65,7 @@ fn http_api_wasm_handler_serves_health_models_chat_metrics_and_sql_over_connecti
             let text = String::from_utf8_lossy(&bytes);
             assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
             assert!(text.contains(r#""status":"ok""#), "{text}");
-            feed(
-                &mut conns,
-                ConnInput::AcceptCommit {
-                    connection: 1,
-                    generation: gen_id,
-                    consumed,
-                },
-            );
+            feed(&mut conns, recorded::commit(1, gen_id, consumed));
             feed(
                 &mut conns,
                 ConnInput::Respond {
@@ -87,13 +74,8 @@ fn http_api_wasm_handler_serves_health_models_chat_metrics_and_sql_over_connecti
                     bytes: bytes.clone(),
                 },
             );
-            feed(
-                &mut conns,
-                ConnInput::Written {
-                    connection: 1,
-                    count: bytes.len(),
-                },
-            );
+            let written = recorded::written(1, conns.tx_off(1), bytes.len());
+            feed(&mut conns, written);
         }
         other => panic!("expected direct /health reply, got {other:?}"),
     }

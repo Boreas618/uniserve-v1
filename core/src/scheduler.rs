@@ -3669,6 +3669,7 @@ impl Scheduler {
         }
     }
 
+    #[verifier::rlimit(30)]
     fn handle_picked(&mut self, batches: Vec<Batch>)
         requires
             old(self).inv(),
@@ -5849,6 +5850,7 @@ impl Executor {
         max_s
     }
 
+    #[verifier::rlimit(30)]
     proof fn lemma_stamp_step_preserves_stamps_wf(
         pre: Self,
         post: Self,

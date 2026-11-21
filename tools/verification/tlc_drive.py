@@ -987,6 +987,9 @@ def compile_driver(
             "panic=abort",
             "--crate-type=rlib",
             "--crate-name=uniserve_core",
+            # The verification build: a trace states responses the machine did not hand out.
+            "--cfg",
+            'feature="verification"',
             "-Awarnings",
             "-L",
             f"dependency={deps}",

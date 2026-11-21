@@ -202,6 +202,7 @@ def expand_step(rec, view):
     elif act in (
         "DaemonExecStart",
         "DaemonExecFinish",
+        "DaemonExecCancel",
         "LoseEngine",
         "RestartEngine",
     ):

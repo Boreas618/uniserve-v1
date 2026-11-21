@@ -29,7 +29,7 @@ import rust_hazards as shared_rust_hazards  # noqa: E402
 CONNECTIONS_HARNESS_RS = r"""
 use std::collections::{BTreeMap, BTreeSet};
 use uniserve_core::connections::{
-    ConnId, ConnState, ConnectionFault, Connections, Input, ListenerId, Output,
+    ConnId, ConnState, ConnectionFault, Connections, Input, ListenerId, Output, recorded,
 };
 use uniserve_core::machine::{Machine, drain};
 
@@ -108,13 +108,11 @@ fn step_and_check(
 
     for out in &outs {
         match out {
-            Output::Delivered {
-                connection, bytes, ..
-            } => {
+            Output::Delivered(delivered) => {
                 obs_delivered
-                    .entry(*connection)
+                    .entry(delivered.connection())
                     .or_default()
-                    .extend_from_slice(bytes);
+                    .extend_from_slice(delivered.bytes());
             }
             Output::Flushed {
                 connection, bytes, ..
@@ -226,10 +224,7 @@ fn main() {
     );
     step_and_check(
         &mut m,
-        Input::Accept {
-            listener: 1,
-            connection: 1,
-        },
+        recorded::accept(1, 1),
         &init_listeners,
         &conns,
         &mut obs_read,
@@ -280,10 +275,7 @@ fn main() {
     );
     step_and_check(
         &mut m,
-        Input::AcceptNeedMore {
-            connection: 1,
-            generation: 0,
-        },
+        recorded::need_more(1, 0),
         &init_listeners,
         &conns,
         &mut obs_read,
@@ -306,11 +298,7 @@ fn main() {
     );
     step_and_check(
         &mut m,
-        Input::AcceptCommit {
-            connection: 1,
-            generation: 0,
-            consumed: 3,
-        },
+        recorded::commit(1, 0, 3),
         &init_listeners,
         &conns,
         &mut obs_read,
@@ -336,10 +324,7 @@ fn main() {
     );
     step_and_check(
         &mut m,
-        Input::Written {
-            connection: 1,
-            count: 2,
-        },
+        recorded::written(1, 0, 2),
         &init_listeners,
         &conns,
         &mut obs_read,
@@ -372,7 +357,7 @@ fn main() {
     );
     step_and_check(
         &mut m,
-        Input::DaemonExecFinish,
+        recorded::exec_finish(1),
         &init_listeners,
         &conns,
         &mut obs_read,
@@ -435,11 +420,7 @@ fn main() {
     let rx_off_before_stale = m.rx_off(1);
     let stale_outs = step_and_check(
         &mut m,
-        Input::AcceptCommit {
-            connection: 1,
-            generation: 0,
-            consumed: 3,
-        },
+        recorded::commit(1, 0, 3),
         &init_listeners,
         &conns,
         &mut obs_read,
@@ -465,11 +446,7 @@ fn main() {
     // Current engine (gen 1) commits remaining "def" cleanly.
     step_and_check(
         &mut m,
-        Input::AcceptCommit {
-            connection: 1,
-            generation: 1,
-            consumed: 3,
-        },
+        recorded::commit(1, 1, 3),
         &init_listeners,
         &conns,
         &mut obs_read,
@@ -496,7 +473,7 @@ fn main() {
     );
     let we_outs = step_and_check(
         &mut m,
-        Input::WriteError { connection: 2 },
+        recorded::write_error(2),
         &init_listeners,
         &conns,
         &mut obs_read,
@@ -504,7 +481,7 @@ fn main() {
         &mut obs_responded,
         &mut obs_written,
     );
-    if we_outs != vec![Output::Close { connection: 2 }] || m.state(2) != ConnState::Closed {
+    if we_outs != vec![recorded::close(2)] || m.state(2) != ConnState::Closed {
         fail(
             "C2_OutboundOrder",
             "WriteError failed to close connection with pending outbound bytes",
@@ -514,10 +491,7 @@ fn main() {
     // Flush remaining outbound bytes on conn 1 and close cleanly.
     step_and_check(
         &mut m,
-        Input::Written {
-            connection: 1,
-            count: 3,
-        },
+        recorded::written(1, 2, 3),
         &init_listeners,
         &conns,
         &mut obs_read,
@@ -550,11 +524,11 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             mutations=(
                 shared_rust_hazards.Mutation(
                     rel_path="core/src/connections.rs",
-                    old="""        self.outputs.push_back(Output::Delivered {
+                    old="""        self.outputs.push_back(Output::Delivered(Delivered {
             connection,
             offset: flight.off,
             bytes: chunk,
-        });""",
+        }));""",
                     new="        let _ = chunk;",
                 ),
             ),
@@ -622,7 +596,7 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
         self.ghost_tx_written = Ghost(self.ghost_tx_written@.remove(connection));
         self.ghost_closed = Ghost(self.ghost_closed@.insert(connection, closed_hist));
         flight_remove(&mut self.accept_flight, connection);
-        self.outputs.push_back(Output::Close { connection });""",
+        self.outputs.push_back(Output::Close(Close { connection }));""",
                     new="""        // C2: mutated (SilentWriteDrop) — silently drop pending tx_buf and advance tx_off instead of closing.
         let mut entry = vec_replace(&mut self.connections, c_idx, (0u64, ConnectionRecord::default()));
         let dropped = entry.1.tx_buf.len();

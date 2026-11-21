@@ -3,23 +3,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use uniserve_core::connections::{ConnId, ConnState, ConnectionFault, Connections, Input, Output};
+use uniserve_core::connections::{
+    ConnId, ConnState, ConnectionFault, Connections, Input, Output, recorded,
+};
 use uniserve_core::machine::{Machine as _, drain, replay};
 
 #[test]
 fn c1_inbound_bytes_delivered_in_order_once() {
     let mut machine = Connections::new([1]);
     machine.take(Input::Take { listener: 1 });
-    machine.take(Input::Accept {
-        listener: 1,
-        connection: 10,
-    });
+    machine.take(recorded::accept(1, 10));
     assert_eq!(
         drain(&mut machine),
-        vec![Output::Accepted {
-            listener: 1,
-            connection: 10,
-        }]
+        vec![recorded::grant(1), recorded::accepted(1, 10)]
     );
 
     machine.take(Input::Read {
@@ -30,11 +26,11 @@ fn c1_inbound_bytes_delivered_in_order_once() {
         connection: 10,
         len: 7,
     });
-    machine.take(Input::AcceptNeedMore {
-        connection: 10,
-        generation: 0,
-    });
-    assert!(drain(&mut machine).is_empty());
+    machine.take(recorded::need_more(10, 0));
+    assert_eq!(
+        drain(&mut machine),
+        vec![recorded::call(10, 0, 0, b"GET /he".to_vec())]
+    );
     assert_eq!(machine.rx_off(10), 0);
 
     machine.take(Input::Read {
@@ -45,18 +41,15 @@ fn c1_inbound_bytes_delivered_in_order_once() {
         connection: 10,
         len: 31,
     });
-    machine.take(Input::AcceptCommit {
-        connection: 10,
-        generation: 0,
-        consumed: 24,
-    });
+    let _call = drain(&mut machine);
+    machine.take(recorded::commit(10, 0, 24));
     assert_eq!(
         drain(&mut machine),
-        vec![Output::Delivered {
-            connection: 10,
-            offset: 0,
-            bytes: b"GET /health HTTP/1.1\r\n\r\n".to_vec(),
-        }]
+        vec![recorded::delivered(
+            10,
+            0,
+            b"GET /health HTTP/1.1\r\n\r\n".to_vec()
+        )]
     );
     assert_eq!(machine.rx_off(10), 24);
     assert_eq!(machine.unread(10), b"GET /v1");
@@ -79,10 +72,7 @@ fn c2_outbound_order_and_write_error_closes_connection() {
     });
     let _ = drain(&mut machine);
 
-    machine.take(Input::Written {
-        connection: 7,
-        count: 19,
-    });
+    machine.take(recorded::written(7, 0, 19));
     assert_eq!(
         drain(&mut machine),
         vec![Output::Flushed {
@@ -94,8 +84,8 @@ fn c2_outbound_order_and_write_error_closes_connection() {
     assert_eq!(machine.tx_off(7), 19);
     assert_eq!(machine.pending_write(7), b"hello");
 
-    machine.take(Input::WriteError { connection: 7 });
-    assert_eq!(drain(&mut machine), vec![Output::Close { connection: 7 }]);
+    machine.take(recorded::write_error(7));
+    assert_eq!(drain(&mut machine), vec![recorded::close(7)]);
     assert_eq!(machine.state(7), ConnState::Closed);
     assert_eq!(machine.live_count(), 0);
     assert!(machine.pending_write(7).is_empty());
@@ -106,10 +96,7 @@ fn c2_outbound_order_and_write_error_closes_connection() {
 fn c3_daemon_exec_and_engine_loss_preserve_state_and_reject_stale_generation() {
     let mut machine = Connections::new([1, 2]);
     machine.take(Input::Take { listener: 1 });
-    machine.take(Input::Accept {
-        listener: 1,
-        connection: 9,
-    });
+    machine.take(recorded::accept(1, 9));
     machine.take(Input::Read {
         connection: 9,
         bytes: b"abcdef".to_vec(),
@@ -118,11 +105,7 @@ fn c3_daemon_exec_and_engine_loss_preserve_state_and_reject_stale_generation() {
         connection: 9,
         len: 3,
     });
-    machine.take(Input::AcceptCommit {
-        connection: 9,
-        generation: 0,
-        consumed: 3,
-    });
+    machine.take(recorded::commit(9, 0, 3));
     machine.take(Input::AcceptStart {
         connection: 9,
         len: 3,
@@ -132,15 +115,16 @@ fn c3_daemon_exec_and_engine_loss_preserve_state_and_reject_stale_generation() {
     // Daemon exec preserves listeners, open connections, and unread/unwritten rx/tx buffers.
     machine.take(Input::StopIntake);
     machine.take(Input::DaemonExecStart);
-    assert_eq!(
-        drain(&mut machine),
-        vec![Output::ExecStarted { exec_count: 1 }]
-    );
-    let snapshot = machine.snapshot();
+    let mut started = drain(&mut machine);
+    let Some(Output::Handover(handover)) = started.pop() else {
+        panic!("an exec's start is answered with a handover");
+    };
+    assert!(started.is_empty());
+    let snapshot = machine.snapshot(&handover);
     assert_eq!(snapshot.connections[&9].rx_off, 3);
     assert_eq!(snapshot.connections[&9].rx_buf, b"def");
-    let mut resumed = Connections::restore(snapshot);
-    resumed.take(Input::DaemonExecFinish);
+    let (mut resumed, adopted) = Connections::restore(snapshot);
+    resumed.take(adopted.finished());
     assert_eq!(
         drain(&mut resumed),
         vec![Output::ExecFinished { exec_count: 1 }]
@@ -157,7 +141,10 @@ fn c3_daemon_exec_and_engine_loss_preserve_state_and_reject_stale_generation() {
     resumed.take(Input::LoseEngine);
     assert_eq!(
         drain(&mut resumed),
-        vec![Output::EngineLost { loss_count: 1 }]
+        vec![
+            recorded::call(9, 0, 3, b"def".to_vec()),
+            Output::EngineLost { loss_count: 1 },
+        ]
     );
     resumed.take(Input::RestartEngine);
     assert_eq!(
@@ -168,11 +155,8 @@ fn c3_daemon_exec_and_engine_loss_preserve_state_and_reject_stale_generation() {
         connection: 9,
         len: 3,
     });
-    resumed.take(Input::AcceptCommit {
-        connection: 9,
-        generation: 0,
-        consumed: 3,
-    });
+    let _call = drain(&mut resumed);
+    resumed.take(recorded::commit(9, 0, 3));
     resumed.take(Input::Respond {
         connection: 9,
         generation: 0,
@@ -193,18 +177,10 @@ fn c3_daemon_exec_and_engine_loss_preserve_state_and_reject_stale_generation() {
             }),
         ]
     );
-    resumed.take(Input::AcceptCommit {
-        connection: 9,
-        generation: 1,
-        consumed: 3,
-    });
+    resumed.take(recorded::commit(9, 1, 3));
     assert_eq!(
         drain(&mut resumed),
-        vec![Output::Delivered {
-            connection: 9,
-            offset: 3,
-            bytes: b"def".to_vec(),
-        }]
+        vec![recorded::delivered(9, 3, b"def".to_vec())]
     );
     assert_eq!(resumed.rx_off(9), 6);
     assert!(resumed.unread(9).is_empty());
@@ -223,10 +199,7 @@ fn c1_c2_c3_replay_trace_holds_invariants_at_every_step() {
 
     let inputs = vec![
         Input::Take { listener: 1 },
-        Input::Accept {
-            listener: 1,
-            connection: 1,
-        },
+        recorded::accept(1, 1),
         Input::Read {
             connection: 1,
             bytes: b"GET /health HTTP/1.1\r\n\r\n".to_vec(),
@@ -241,11 +214,7 @@ fn c1_c2_c3_replay_trace_holds_invariants_at_every_step() {
             connection: 1,
             len: 24,
         },
-        Input::AcceptCommit {
-            connection: 1,
-            generation: 1,
-            consumed: 24,
-        },
+        recorded::commit(1, 1, 24),
         Input::Respond {
             connection: 1,
             generation: 1,
@@ -253,11 +222,8 @@ fn c1_c2_c3_replay_trace_holds_invariants_at_every_step() {
         },
         Input::StopIntake,
         Input::DaemonExecStart,
-        Input::DaemonExecFinish,
-        Input::Written {
-            connection: 1,
-            count: 40,
-        },
+        recorded::exec_finish(1),
+        recorded::written(1, 0, 40),
         Input::Close { connection: 1 },
     ];
 
@@ -282,12 +248,10 @@ fn c1_c2_c3_replay_trace_holds_invariants_at_every_step() {
         }
         for out in &outputs {
             match out {
-                Output::Delivered {
-                    connection, bytes, ..
-                } => obs_delivered
-                    .entry(*connection)
+                Output::Delivered(delivered) => obs_delivered
+                    .entry(delivered.connection())
                     .or_default()
-                    .extend_from_slice(bytes),
+                    .extend_from_slice(delivered.bytes()),
                 Output::Flushed {
                     connection, bytes, ..
                 } => obs_written
@@ -334,10 +298,7 @@ fn opening_transferring_and_closing_1000_connections_stays_bounded() {
     // Interleave 10 live connections with 1,000 short-lived connections closed in varied orders.
     for live_id in 1u64..=10 {
         machine.take(Input::Take { listener: 1 });
-        machine.take(Input::Accept {
-            listener: 1,
-            connection: live_id,
-        });
+        machine.take(recorded::accept(1, live_id));
         machine.take(Input::Read {
             connection: live_id,
             bytes: b"keepalive".to_vec(),
@@ -347,10 +308,7 @@ fn opening_transferring_and_closing_1000_connections_stays_bounded() {
 
     for cid in 11u64..=1010 {
         machine.take(Input::Take { listener: 1 });
-        machine.take(Input::Accept {
-            listener: 1,
-            connection: cid,
-        });
+        machine.take(recorded::accept(1, cid));
         machine.take(Input::Read {
             connection: cid,
             bytes: in_chunk.clone(),
@@ -359,11 +317,7 @@ fn opening_transferring_and_closing_1000_connections_stays_bounded() {
             connection: cid,
             len: in_chunk.len(),
         });
-        machine.take(Input::AcceptCommit {
-            connection: cid,
-            generation: 0,
-            consumed: in_chunk.len() - 12,
-        });
+        machine.take(recorded::commit(cid, 0, in_chunk.len() - 12));
         // Unread buffer must hold only the unconsumed 12-byte tail.
         assert_eq!(machine.rx_buf(cid).len(), 12);
         assert_eq!(machine.unread(cid).len(), 12);
@@ -373,18 +327,16 @@ fn opening_transferring_and_closing_1000_connections_stays_bounded() {
             generation: 0,
             bytes: out_chunk.clone(),
         });
-        machine.take(Input::Written {
-            connection: cid,
-            count: out_chunk.len() - 7,
-        });
+        machine.take(recorded::written(
+            cid,
+            machine.tx_off(cid),
+            out_chunk.len() - 7,
+        ));
         // Pending write buffer must hold only the unwritten 7-byte tail.
         assert_eq!(machine.tx_buf(cid).len(), 7);
         assert_eq!(machine.pending_write(cid).len(), 7);
 
-        machine.take(Input::Written {
-            connection: cid,
-            count: 7,
-        });
+        machine.take(recorded::written(cid, machine.tx_off(cid), 7));
         assert!(machine.tx_buf(cid).is_empty());
 
         machine.take(Input::Close { connection: cid });
@@ -394,7 +346,7 @@ fn opening_transferring_and_closing_1000_connections_stays_bounded() {
     // Only the 10 live connections remain in runtime memory and in `HandoffSnapshot`.
     assert_eq!(machine.live_count(), 10);
     assert_eq!(machine.open_connections().len(), 10);
-    let snap = machine.snapshot();
+    let snap = machine.snapshot(&recorded::handover_permit(machine.exec_count()));
     assert_eq!(snap.connections.len(), 10);
     for live_id in 1u64..=10 {
         assert_eq!(snap.connections[&live_id].rx_buf, b"keepalive");
@@ -409,7 +361,12 @@ fn opening_transferring_and_closing_1000_connections_stays_bounded() {
     }
     assert_eq!(machine.live_count(), 0);
     assert!(machine.open_connections().is_empty());
-    assert!(machine.snapshot().connections.is_empty());
+    assert!(
+        machine
+            .snapshot(&recorded::handover_permit(machine.exec_count()))
+            .connections
+            .is_empty()
+    );
     assert!(machine.invariants_hold());
 }
 
@@ -420,6 +377,7 @@ fn opening_transferring_and_closing_1000_connections_stays_bounded() {
 fn an_exec_holds_every_connection_taken_before_its_intake_stopped() {
     let mut machine = Connections::new([1]);
     machine.take(Input::Take { listener: 1 });
+    assert_eq!(drain(&mut machine), vec![recorded::grant(1)]);
     machine.take(Input::StopIntake);
     assert!(!machine.intake_open());
     assert_eq!(machine.taking(), 1);
@@ -431,19 +389,20 @@ fn an_exec_holds_every_connection_taken_before_its_intake_stopped() {
     assert!(matches!(drain(&mut machine).as_slice(), [Output::Fault(_)]));
 
     // The connection taken before the stop is accepted, and the exec then holds it.
-    machine.take(Input::Accept {
-        listener: 1,
-        connection: 7,
-    });
+    machine.take(recorded::accept(1, 7));
     let _ = drain(&mut machine);
     assert_eq!(machine.taking(), 0);
     machine.take(Input::DaemonExecStart);
-    assert_eq!(drain(&mut machine), vec![Output::ExecStarted { exec_count: 1 }]);
-    assert!(machine.snapshot().connections.contains_key(&7));
+    let mut started = drain(&mut machine);
+    let Some(Output::Handover(handover)) = started.pop() else {
+        panic!("an exec's start is answered with a handover");
+    };
+    assert!(started.is_empty());
+    assert!(machine.snapshot(&handover).connections.contains_key(&7));
 
     // The image that goes on with the deployment opens the intake again.
-    let mut resumed = Connections::restore(machine.snapshot());
-    resumed.take(Input::DaemonExecFinish);
+    let (mut resumed, adopted) = Connections::restore(machine.snapshot(&handover));
+    resumed.take(adopted.finished());
     let _ = drain(&mut resumed);
     assert!(resumed.intake_open());
 }

@@ -230,11 +230,11 @@ struct ReplicaHandoff {
 }
 
 #[derive(Default)]
-struct Descriptors(Vec<OwnedFd>);
+struct Descriptors(Vec<Option<OwnedFd>>);
 
 impl Descriptors {
     fn push(&mut self, descriptor: OwnedFd) -> usize {
-        self.0.push(descriptor);
+        self.0.push(Some(descriptor));
         self.0.len() - 1
     }
 
@@ -243,6 +243,10 @@ impl Descriptors {
             .into_iter()
             .map(|descriptor| self.push(descriptor))
             .collect()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &OwnedFd> {
+        self.0.iter().flatten()
     }
 }
 
@@ -272,6 +276,10 @@ fn read_config(printed: &str) -> anyhow::Result<Config> {
 }
 
 /// Executes `image` in place with the deployment captured in `ctx`.
+///
+/// When the exec does not replace this image, the connections ([`crate::connections::Held`]),
+/// the paused responses (which go on in this image), accept driving, the listeners' intake and
+/// the leader's admissions are given back to it, in the reverse order they were taken.
 pub(crate) async fn exec(
     ctx: ExecContext,
     config: Option<Config>,
@@ -310,8 +318,10 @@ pub(crate) async fn exec(
     let _driving = connections.stop_driving_accepts().await;
     // Pause in-flight compute streams at clean event boundaries while engines and sockets are
     // still live, then flush any outbound socket writes before freezing `Connections`.
-    let (streams, _streams_paused) = active_streams.pause_all().await;
+    let (streams, _streams_paused) = active_streams.pause_all(&connections).await;
     connections.flush_outbound().await;
+
+    // What can fail without having handed anything over.
     let engines = leader.engine_handoff()?;
     let serving = engines[0].config.clone();
     let options = config.unwrap_or_else(|| serving.clone());
@@ -341,14 +351,20 @@ pub(crate) async fn exec(
         .context("this leader starts no engine of its own")?;
     let config_printed = crate::config::printed(&options)?;
     let serving_printed = crate::config::printed(&serving)?;
+    let replica_configs = engines
+        .iter()
+        .map(|replica| crate::config::printed(&replica.config))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let requests_descriptor = control.duplicate_requests()?;
     info!(
         image = image.as_raw_fd(),
         "the daemon executes its next image: the deployment stops at a boundary"
     );
 
     let mut descriptors = Descriptors::default();
-    let (connections_handoff, conn_fd_triples) = connections
+    let (connections_handoff, conn_fd_triples, _held) = connections
         .hand_over()
+        .await
         .context("handing over live connections and shared-memory buffers")?;
     let connection_fds: Vec<[usize; 3]> = conn_fd_triples
         .into_iter()
@@ -360,6 +376,7 @@ pub(crate) async fn exec(
             ]
         })
         .collect();
+
     let (service, service_descriptors) = {
         let mut daemon = service::lock(&daemon);
         daemon
@@ -369,7 +386,7 @@ pub(crate) async fn exec(
     };
     let service_descriptors = descriptors.extend(service_descriptors);
     let mut replicas = Vec::new();
-    for replica in &engines {
+    for (replica, config) in engines.iter().zip(replica_configs) {
         let control = match replica.client.as_ref().and_then(|client| client.take_control()) {
             Some(control) => {
                 let control = control
@@ -385,13 +402,14 @@ pub(crate) async fn exec(
             engine: replica.engine,
             next_engine: replica.next_engine,
             served: replica.served.clone(),
-            config: crate::config::printed(&replica.config)?,
+            config,
             paused: replica.paused,
             asleep: replica.asleep,
             sleep_paused: replica.sleep_paused,
             unavailable: replica.unavailable.clone(),
         });
     }
+
     let [client, admin, command] = listeners;
     let mut listener = |(handoff, fds): (ListenerHandoff, Vec<OwnedFd>)| {
         let count = fds.len();
@@ -408,15 +426,10 @@ pub(crate) async fn exec(
     let commanded = commanded.map(|fd| descriptors.push(fd));
     let requests = Indexed {
         value: control.request_address().to_owned(),
-        at: descriptors.push(control.duplicate_requests()?),
+        at: descriptors.push(requests_descriptor),
     };
-    for replica in &engines {
-        if let Some(client) = &replica.client {
-            client.attach(&requests.value);
-        }
-    }
     let previous = previous.map(|previous| descriptors.push(previous));
-    let handoff = Handoff {
+    let mut handoff = Handoff {
         format: FORMATS.newest(),
         refused: None,
         config: config_printed,
@@ -448,12 +461,25 @@ pub(crate) async fn exec(
         previous,
         descriptors: Vec::new(),
     };
-    Err(execute(handoff, descriptors, &image))
+    // The engines dial the request socket again once the next image runs; the dial waits in its
+    // backlog until the image accepts it.
+    for replica in &engines {
+        if let Some(client) = &replica.client {
+            client.attach(&handoff.requests.value);
+        }
+    }
+    Err(execute(&mut handoff, &descriptors, &image))
 }
 
-fn execute(mut handoff: Handoff, descriptors: Descriptors, image: &OwnedFd) -> anyhow::Error {
-    handoff.descriptors = descriptors.0.iter().map(AsRawFd::as_raw_fd).collect();
-    let error = match exec_with(&handoff, &descriptors, image) {
+/// Executes `image` with `handoff`, then this daemon's own image when `image` cannot be
+/// executed, with the refusal stated; returns why neither replaced the process.
+fn execute(handoff: &mut Handoff, descriptors: &Descriptors, image: &OwnedFd) -> anyhow::Error {
+    handoff.descriptors = descriptors
+        .0
+        .iter()
+        .map(|descriptor| descriptor.as_ref().map_or(-1, AsRawFd::as_raw_fd))
+        .collect();
+    let error = match exec_with(handoff, descriptors, image) {
         Ok(never) => match never {},
         Err(error) => error,
     };
@@ -463,7 +489,7 @@ fn execute(mut handoff: Handoff, descriptors: Descriptors, image: &OwnedFd) -> a
         Ok(own) => OwnedFd::from(own),
         Err(own) => return anyhow::Error::new(own).context(error),
     };
-    match exec_with(&handoff, &descriptors, &own) {
+    match exec_with(handoff, descriptors, &own) {
         Ok(never) => match never {},
         Err(again) => again.context(error),
     }
@@ -480,7 +506,7 @@ fn exec_with(
     file.write_all(&encoded).context("writing the handoff")?;
     file.rewind().context("writing the handoff")?;
     let file = OwnedFd::from(file);
-    for descriptor in descriptors.0.iter().chain(std::iter::once(&file)) {
+    for descriptor in descriptors.iter().chain(std::iter::once(&file)) {
         inherit(descriptor).context("keeping a descriptor across the exec")?;
     }
     let mut arguments = vec![
@@ -603,8 +629,8 @@ pub(crate) async fn resume_handoff(
         let mut handoff = handoff;
         handoff.refused = Some(format!("{reason:#}"));
         handoff.previous = None;
-        let descriptors = Descriptors(taken.into_iter().flatten().collect());
-        return Err(execute(handoff, descriptors, &previous));
+        let descriptors = Descriptors(taken);
+        return Err(execute(&mut handoff, &descriptors, &previous));
     }
     info!(
         elapsed_ms = began.elapsed().as_millis() as u64,
@@ -1102,12 +1128,13 @@ mod tests {
         client_sock.write_all(&payload).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
-        // An exec's first transition stops the listeners' intake.
-
-        let _stopped = manager.stop_accepting().await;
-
-        let (connections_handoff, fds) = manager.hand_over().unwrap();
+        // An exec stops the listeners' intake and the handler calls before its handover.
+        let stopped = manager.stop_accepting().await;
+        let driving = manager.stop_driving_accepts().await;
+        let (connections_handoff, fds, held) = manager.hand_over().await.unwrap();
         shutdown.cancel();
+        // The exec replaces this image: nothing it held is given back.
+        let _replaced = std::mem::ManuallyDrop::new((held, driving, stopped));
 
         let encoded = service::msgpack::encode(&connections_handoff)
             .expect("ConnectionsHandoff encodes cleanly");

@@ -1,10 +1,21 @@
 //! OS connection backend over [`uniserve_core::connections::Connections`].
 //!
-//! The daemon owns TCP/Unix listening sockets, accepted connection file descriptors, and
-//! anonymous shared-memory buffers (`ShmBuffer`), and drives every lifecycle transition through
-//! the verified pure-Rust [`Connections`] state machine. Protocol parsing (HTTP/1.1, OpenAI,
-//! SQL, Dynamo, OTLP, Prometheus) lives outside the daemon in wasm packages (`packages/*`); the
-//! daemon never parses HTTP or runs package code.
+//! The daemon owns TCP/Unix listening sockets and accepted connection file descriptors, and
+//! carries out the outputs of the verified [`Connections`] machine, which holds every
+//! connection's state: its unconsumed received bytes, its unwritten response bytes and their
+//! committed offsets. Each effect on a connection flows from a permit only the machine makes: a
+//! take from a backlog from a `Grant`, serving a socket from an `Accepted`, handing bytes to the
+//! handler from a `Call`, starting a stream from a `Delivered` commit, writing bytes from a
+//! `Write` (whose progress the writer reports by consuming it), closing from a `Close`, and an
+//! exec's handover from a `Handover`. A response the machine refuses therefore has no effect.
+//! Protocol parsing (HTTP/1.1, OpenAI, SQL, Dynamo, OTLP, Prometheus) lives outside the daemon in
+//! wasm packages (`packages/*`); the daemon never parses HTTP or runs package code.
+//!
+//! Across an in-place `exec` ([`ConnectionManager::hand_over`]) every connection's reader and
+//! writer stop first, between two system calls and with every byte they read or wrote reported
+//! to the machine, so the handover states exactly what the next image goes on from: it reads
+//! what the sockets received meanwhile and writes every unwritten byte once. An exec that does
+//! not replace the image gives the machine back to this one ([`Held`]).
 
 pub mod command;
 pub(crate) mod listener;
@@ -13,24 +24,26 @@ pub(crate) mod shm;
 
 use std::collections::BTreeMap;
 use std::io;
-use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio_util::either::Either;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uniserve_core::Machine as _;
 use uniserve_core::connections::{
-    ConnId, Connections, HandoffSnapshot, Input, ListenerId, Output,
+    ConnId, ConnectionFault, Connections, Delivered, EngineGen, Grant, HandoffSnapshot, Handover,
+    Input, ListenerId, Output, Write,
 };
 
 use self::listener::Listener;
-use self::shm::ShmBuffer;
 
 /// Listener slot registered in [`Connections`] for the daemon's client socket.
 pub(crate) const CLIENT_LISTENER: ListenerId = 0;
@@ -38,31 +51,32 @@ pub(crate) const CLIENT_LISTENER: ListenerId = 0;
 /// Listener slot registered in [`Connections`] for the daemon's admin Unix socket.
 pub(crate) const ADMIN_LISTENER: ListenerId = 1;
 
+/// How long an exec waits for the handler calls in flight to settle before it abandons the rest,
+/// whose bytes stay unread for the image that goes on.
+const ACCEPT_GRACE: Duration = Duration::from_secs(2);
+
 /// Inherited `(socket_fd, rx_memfd, tx_memfd)` triples passed across daemon `exec`.
 pub(crate) type HandoffFds = Vec<(OwnedFd, OwnedFd, OwnedFd)>;
-
-/// Feeds one input into [`Connections`] and drains all emitted outputs.
-fn step(machine: &mut Connections, input: Input) -> Vec<Output> {
-    machine.take(input);
-    let mut outputs = Vec::new();
-    while let Some(output) = machine.next() {
-        outputs.push(output);
-    }
-    outputs
-}
 
 /// Log targets of the daemon's OS connection layer (`--log-level-http`).
 pub const LOG_TARGETS: &[&str] = &["daemon::connections"];
 
 /// Synchronous callback supplied by a byte-stream consumer (for example a test harness) to react
-/// to newly arrived bytes on a connection.
+/// to the bytes a handler call hands over: the connection, the call's engine generation, and the
+/// connection's unread bytes.
 pub(crate) type ByteConsumer =
-    Arc<dyn Fn(ConnId, u64, &[u8]) -> ByteDecision + Send + Sync + 'static>;
+    Arc<dyn Fn(ConnId, EngineGen, &[u8]) -> ByteDecision + Send + Sync + 'static>;
 
 /// Asynchronous callback supplied by a byte-stream consumer (such as the daemon's engine
 /// `HandleBytes` bridge) so socket readers await engine RPCs directly without `block_in_place`.
-pub(crate) type AsyncByteConsumer =
-    Arc<dyn Fn(ConnId, u64, Vec<u8>) -> BoxFuture<'static, ByteDecision> + Send + Sync + 'static>;
+pub(crate) type AsyncByteConsumer = Arc<
+    dyn Fn(ConnId, EngineGen, Vec<u8>) -> BoxFuture<'static, ByteDecision> + Send + Sync + 'static,
+>;
+
+/// What starts the response a [`ByteDecision::Stream`] decided, once the machine committed its
+/// request bytes: it receives the commit's [`Delivered`] permit, so no response starts for a
+/// commit the machine refused.
+pub(crate) type StreamStart = Box<dyn FnOnce(Delivered) + Send + 'static>;
 
 #[derive(Clone)]
 enum Consumer {
@@ -70,9 +84,7 @@ enum Consumer {
     Async(AsyncByteConsumer),
 }
 
-/// What a byte consumer decides after inspecting unread bytes in a connection's shared-memory
-/// buffer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a byte consumer decides after inspecting unread bytes in a connection's buffer.
 pub(crate) enum ByteDecision {
     /// Need more bytes before a complete frame/request is present.
     NeedMore,
@@ -82,15 +94,50 @@ pub(crate) enum ByteDecision {
         response: Vec<u8>,
         close_after: bool,
     },
-    /// Consumed `consumed` bytes, optionally wrote `initial` bytes, and left the connection open
-    /// so an async responder task can stream subsequent chunks via
-    /// [`ConnectionManager::send_response`] and finish with [`ConnectionManager::close_connection`].
-    Stream { consumed: usize, initial: Vec<u8> },
+    /// Consumed `consumed` bytes, wrote `initial` bytes (a response head), and left the
+    /// connection open for the response `start` starts once the machine committed the bytes; it
+    /// streams subsequent chunks ([`ConnectionManager::respond`]) and ends the response.
+    Stream {
+        consumed: usize,
+        initial: Vec<u8>,
+        start: StreamStart,
+    },
     /// Protocol framing error: write optional bytes and close the connection.
     Close { response: Vec<u8> },
 }
 
-/// One preserved connection crossing an in-place daemon `exec`.
+impl std::fmt::Debug for ByteDecision {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NeedMore => formatter.write_str("NeedMore"),
+            Self::Commit {
+                consumed,
+                response,
+                close_after,
+            } => formatter
+                .debug_struct("Commit")
+                .field("consumed", consumed)
+                .field("response", &response.len())
+                .field("close_after", close_after)
+                .finish(),
+            Self::Stream {
+                consumed, initial, ..
+            } => formatter
+                .debug_struct("Stream")
+                .field("consumed", consumed)
+                .field("initial", &initial.len())
+                .finish(),
+            Self::Close { response } => formatter
+                .debug_struct("Close")
+                .field("response", &response.len())
+                .finish(),
+        }
+    }
+}
+
+/// One preserved connection crossing an in-place daemon `exec`: its socket's kind and listener,
+/// and where its unconsumed received bytes (`rx`) and unwritten response bytes (`tx`) lie in the
+/// two memfds that travel with it (`[read_pos, write_pos)` of each).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ConnectionRecord {
     pub(crate) id: ConnId,
@@ -114,26 +161,85 @@ pub(crate) struct ConnectionsHandoff {
     pub(crate) next_id: u64,
 }
 
+/// A connection's socket, TCP or Unix, shared by its reader and writer.
+///
+/// Each half holds the socket behind `Arc` rather than `into_split()` (`OwnedWriteHalf`), because
+/// Tokio's `OwnedWriteHalf::drop` calls `shutdown(SHUT_WR)` on the kernel socket, which would
+/// close the client's connection when an exec stops the writer.
+#[derive(Clone)]
+enum Socket {
+    Tcp(Arc<TcpStream>),
+    Unix(Arc<UnixStream>),
+}
+
+impl Socket {
+    fn of(stream: Either<TcpStream, UnixStream>) -> Self {
+        match stream {
+            Either::Left(tcp) => Self::Tcp(Arc::new(tcp)),
+            Either::Right(unix) => Self::Unix(Arc::new(unix)),
+        }
+    }
+
+    async fn readable(&self) -> io::Result<()> {
+        match self {
+            Self::Tcp(tcp) => tcp.readable().await,
+            Self::Unix(unix) => unix.readable().await,
+        }
+    }
+
+    async fn writable(&self) -> io::Result<()> {
+        match self {
+            Self::Tcp(tcp) => tcp.writable().await,
+            Self::Unix(unix) => unix.writable().await,
+        }
+    }
+
+    fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(tcp) => tcp.try_read(buf),
+            Self::Unix(unix) => unix.try_read(buf),
+        }
+    }
+
+    fn try_write(&self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(tcp) => tcp.try_write(bytes),
+            Self::Unix(unix) => unix.try_write(bytes),
+        }
+    }
+
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Tcp(tcp) => tcp.as_fd(),
+            Self::Unix(unix) => unix.as_fd(),
+        }
+    }
+}
+
 /// Per-connection OS state paired with its entry in [`Connections`].
 struct LiveConnection {
     listener: ListenerId,
     unix: bool,
+    /// A duplicate of the socket's descriptor: what the handover passes on, and what this
+    /// image's reader and writer start again from when an exec does not happen.
     fd: OwnedFd,
-    rx: ShmBuffer,
-    tx: ShmBuffer,
+    /// The writer's queue: each [`Write`] the machine handed, in order.
     outbound: mpsc::UnboundedSender<Outbound>,
-    /// Monotonic sequence incremented after every `AcceptCommit` + initial response enqueue so
-    /// spawned streaming tasks never write chunks ahead of the HTTP response head.
-    commit_tx: watch::Sender<u64>,
+    /// Stops the connection's reader and writer between two system calls for a handover.
+    halt: CancellationToken,
+    /// The task that runs the reader and, once it ends, waits for the writer.
+    io: Option<JoinHandle<Vec<Write>>>,
+    /// The daemon's shutdown, which ends the reader without closing the connection.
+    shutdown: CancellationToken,
 }
 
 enum Outbound {
-    Write(Vec<u8>),
+    Write(Write),
     Flush(tokio::sync::oneshot::Sender<()>),
     Close,
 }
 
-/// Daemon-side connection manager backing [`Connections`] with OS sockets and `memfd` buffers.
+/// Daemon-side connection manager backing [`Connections`] with OS sockets.
 pub(crate) struct ConnectionManager {
     state: Mutex<ManagerState>,
     consumer: Mutex<Option<Consumer>>,
@@ -144,27 +250,27 @@ pub(crate) struct ConnectionManager {
     intake: watch::Sender<(bool, u64)>,
     /// Tracks whether `drive_accept` may initiate new `AcceptStart` cycles and how many
     /// `drive_accept` iterations are currently in flight (`(accept_open, accept_inflight)`).
-    /// Stopped and drained before daemon `exec` so `Connections::accept_flight` is empty across
-    /// handoff and every accepted compute request is registered before `ActiveStreams::pause_all`.
+    /// Stopped and drained before daemon `exec` so no handler call is in flight across the
+    /// handover and every accepted compute request is registered before `ActiveStreams::pause_all`.
     accept_gate: watch::Sender<(bool, usize)>,
+    /// The engine generation the machine states alive, `None` while it states no engine alive:
+    /// what a response formatted by an engine waits on before it is written under it.
+    engine: watch::Sender<Option<EngineGen>>,
 }
 
-/// A take of one connection from a listener's backlog that the machine granted
-/// ([`Input::Take`]): the accept loop takes a connection only while it holds one, and settles it
-/// with the connection's registration ([`ConnectionManager::register`]) or, dropped unused,
-/// with [`Input::Untake`].
+/// A take of one connection from a listener's backlog that the machine granted (its [`Grant`]):
+/// the accept loop takes a connection only while it holds one, and settles it with the
+/// connection's registration ([`ConnectionManager::register`]) or, dropped unused, with the
+/// grant's `untaken`.
 pub(crate) struct Take {
     manager: Arc<ConnectionManager>,
-    listener: ListenerId,
-    settled: bool,
+    grant: Option<Grant>,
 }
 
 impl Drop for Take {
     fn drop(&mut self) {
-        if !self.settled {
-            self.manager.step_intake(Input::Untake {
-                listener: self.listener,
-            });
+        if let Some(grant) = self.grant.take() {
+            self.manager.step_intake(grant.untaken());
         }
     }
 }
@@ -194,6 +300,9 @@ impl Drop for AcceptDriveStop {
         let published = {
             let mut state = service::lock(&self.manager.state);
             state.accept_open = true;
+            if state.abandon.is_cancelled() {
+                state.abandon = CancellationToken::new();
+            }
             (state.accept_open, state.accept_inflight)
         };
         self.manager.accept_gate.send_replace(published);
@@ -218,12 +327,82 @@ impl Drop for AcceptFlightGuard {
     }
 }
 
+/// The connections held for an exec's handover ([`ConnectionManager::hand_over`]): every
+/// connection's reader and writer stopped, and the machine's [`Handover`]. A successful exec
+/// replaces the process and drops nothing; dropping it means the exec did not happen, and gives
+/// the machine and the connections back to this image: the handover's `failed` report, readers
+/// and writers started again, and every unwritten byte handed to them again.
+pub(crate) struct Held {
+    manager: Arc<ConnectionManager>,
+    handover: Option<Handover>,
+    /// The writes the stopped writers had not written, per connection, while the machine holds no
+    /// handover: given back to the restarted writers in order.
+    unwritten: BTreeMap<ConnId, Vec<Write>>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.manager
+            .give_back(self.handover.take(), std::mem::take(&mut self.unwritten));
+    }
+}
+
 struct ManagerState {
     machine: Connections,
     live: BTreeMap<ConnId, LiveConnection>,
     next_id: u64,
     accept_open: bool,
     accept_inflight: usize,
+    /// Cancelled once an exec's grace for the handler calls in flight ran out: each call still
+    /// waiting is abandoned, its bytes left unread.
+    abandon: CancellationToken,
+}
+
+impl ManagerState {
+    /// Takes `input` and carries out the writes and closes it gives under the same lock, so they
+    /// reach each connection's writer in the machine's order; returns the other outputs: the
+    /// permits the caller acts on and the records.
+    fn step(&mut self, input: Input) -> Vec<Output> {
+        self.machine.take(input);
+        let mut kept = Vec::new();
+        while let Some(output) = self.machine.next() {
+            match output {
+                Output::Write(write) => {
+                    // A write for a connection without a writer is not carried out: its bytes
+                    // stay unwritten in the machine.
+                    if let Some(conn) = self.live.get(&write.connection()) {
+                        let _ = conn.outbound.send(Outbound::Write(write));
+                    }
+                }
+                Output::Close(close) => {
+                    if let Some(conn) = self.live.remove(&close.connection()) {
+                        let _ = conn.outbound.send(Outbound::Close);
+                    }
+                }
+                Output::Fault(fault) => {
+                    debug!(%fault, "the connections machine refused an input");
+                    kept.push(Output::Fault(fault));
+                }
+                other => kept.push(other),
+            }
+        }
+        kept
+    }
+
+    /// The engine generation the machine states alive.
+    fn engine(&self) -> Option<EngineGen> {
+        self.machine
+            .engine_alive()
+            .then(|| self.machine.engine_gen())
+    }
+}
+
+/// The refusal among `outputs`, if the machine refused the input that gave them.
+fn refusal(outputs: &[Output]) -> Option<&ConnectionFault> {
+    outputs.iter().find_map(|output| match output {
+        Output::Fault(fault) => Some(fault),
+        _ => None,
+    })
 }
 
 fn payload_too_large_response(max_bytes: usize) -> Vec<u8> {
@@ -246,43 +425,44 @@ fn payload_too_large_response(max_bytes: usize) -> Vec<u8> {
 impl ConnectionManager {
     /// Creates a new connection manager with an empty [`Connections`] state machine.
     pub(crate) fn new(max_buffer_bytes: usize) -> Arc<Self> {
+        let machine = Connections::new([CLIENT_LISTENER, ADMIN_LISTENER]);
+        let engine = machine.engine_alive().then(|| machine.engine_gen());
         Arc::new(Self {
             state: Mutex::new(ManagerState {
-                machine: Connections::new([CLIENT_LISTENER, ADMIN_LISTENER]),
+                machine,
                 live: BTreeMap::new(),
                 next_id: 1,
                 accept_open: true,
                 accept_inflight: 0,
+                abandon: CancellationToken::new(),
             }),
             consumer: Mutex::new(None),
             max_buffer_bytes: AtomicUsize::new(max_buffer_bytes),
             intake: watch::Sender::new((true, 0)),
             accept_gate: watch::Sender::new((true, 0)),
+            engine: watch::Sender::new(engine),
         })
     }
 
     /// Restores a connection manager across `exec` from `handoff` and its inherited descriptors
-    /// (`[socket_fd, rx_memfd, tx_memfd]` per connection in `handoff.connections` order),
-    /// hydrating `Connections` buffers from the kernel memfds (so the handoff file carries zero
-    /// duplicate payload bytes), driving `DaemonExecFinish`, and resuming socket I/O tasks under
-    /// `shutdown`.
+    /// (`[socket_fd, rx_memfd, tx_memfd]` per connection in `handoff.connections` order): reads
+    /// each connection's buffered bytes back from its memfds into the machine it restores
+    /// (so the handoff file carries none of them), starts each connection's reader and writer
+    /// under `shutdown`, and reports the adoption (`DaemonExecFinish`), whose writes hand every
+    /// unwritten byte to the writers once.
     pub(crate) fn resume(
         mut handoff: ConnectionsHandoff,
         fds: Vec<(OwnedFd, OwnedFd, OwnedFd)>,
         consumer: Option<ByteConsumer>,
         shutdown: CancellationToken,
     ) -> anyhow::Result<Arc<Self>> {
-        let max_live_id = handoff
-            .connections
-            .iter()
-            .map(|c| c.id)
-            .max()
-            .unwrap_or(0);
+        let max_live_id = handoff.connections.iter().map(|c| c.id).max().unwrap_or(0);
         let max_machine_id = handoff
             .machine
             .connections
             .keys()
             .copied()
+            .chain(handoff.machine.closed.iter().map(|&(_, hi)| hi))
             .max()
             .unwrap_or(0);
         let next_id = handoff
@@ -291,34 +471,20 @@ impl ConnectionManager {
             .max(max_machine_id.saturating_add(1))
             .max(1);
 
-        // Reconstruct each connection's memfds first and hydrate `HandoffSnapshot`'s empty
-        // `rx_buf`/`tx_buf` from those memfds before restoring `Connections`. `DaemonExecFinish`
-        // then emits `Output::Write` exactly once for any pending `tx_buf`.
-        let mut prepared = Vec::with_capacity(handoff.connections.len());
+        let mut sockets = Vec::with_capacity(handoff.connections.len());
         for (record, (socket_fd, rx_fd, tx_fd)) in handoff.connections.into_iter().zip(fds) {
-            let mut rx = ShmBuffer::from_fd(rx_fd, record.rx_read_pos, record.rx_write_pos)?;
-            let mut tx = ShmBuffer::from_fd(tx_fd, record.tx_read_pos, record.tx_write_pos)?;
             if let Some(entry) = handoff.machine.connections.get_mut(&record.id) {
-                if entry.rx_buf.is_empty() && rx.readable_len() > 0 {
-                    entry.rx_buf = rx.peek_all()?;
-                }
-                if entry.tx_buf.is_empty() && tx.readable_len() > 0 {
-                    entry.tx_buf = tx.peek_all()?;
-                }
+                entry.rx_buf = shm::take(rx_fd, record.rx_read_pos, record.rx_write_pos)?;
+                entry.tx_buf = shm::take(tx_fd, record.tx_read_pos, record.tx_write_pos)?;
             }
-            // Clear the tx memfd cursor now that `Connections` owns pending outbound bytes;
-            // hot-path writes stay in RAM and only spill to `tx` on the next `hand_over()`.
-            let tx_len = tx.readable_len();
-            tx.consume(tx_len);
-            let stream = stream_from_fd(socket_fd.try_clone()?, record.unix)?;
-            prepared.push((record, socket_fd, rx, tx, stream));
+            sockets.push((record, socket_fd));
         }
 
-        let mut machine = Connections::restore(handoff.machine);
-        let outputs = step(&mut machine, Input::DaemonExecFinish);
+        let (machine, adopted) = Connections::restore(handoff.machine);
         let intake = (machine.intake_open(), machine.taking());
-        let default_limit = proto::config::REQUEST_BODY_BYTES
-            .saturating_add(proto::config::REQUEST_HEAD_BYTES);
+        let engine = machine.engine_alive().then(|| machine.engine_gen());
+        let default_limit =
+            proto::config::REQUEST_BODY_BYTES.saturating_add(proto::config::REQUEST_HEAD_BYTES);
         let manager = Arc::new(Self {
             state: Mutex::new(ManagerState {
                 machine,
@@ -326,26 +492,37 @@ impl ConnectionManager {
                 next_id,
                 accept_open: true,
                 accept_inflight: 0,
+                abandon: CancellationToken::new(),
             }),
             consumer: Mutex::new(consumer.map(Consumer::Sync)),
             max_buffer_bytes: AtomicUsize::new(default_limit),
             intake: watch::Sender::new(intake),
             accept_gate: watch::Sender::new((true, 0)),
+            engine: watch::Sender::new(engine),
         });
 
-        for (record, socket_fd, rx, tx, stream) in prepared {
-            manager.attach_live(
-                record.id,
-                record.listener,
-                record.unix,
-                socket_fd,
-                rx,
-                tx,
-                stream,
-                shutdown.clone(),
-            );
+        {
+            let mut state = service::lock(&manager.state);
+            for (record, socket_fd) in sockets {
+                let stream = stream_from_fd(socket_fd.try_clone()?, record.unix)?;
+                manager.attach(
+                    &mut state,
+                    record.id,
+                    record.listener,
+                    record.unix,
+                    socket_fd,
+                    stream,
+                    shutdown.clone(),
+                );
+            }
+            let finished = state.step(adopted.finished());
+            if let Some(fault) = refusal(&finished) {
+                anyhow::bail!("the restored connections refused their adoption: {fault}");
+            }
+            manager
+                .intake
+                .send_replace((state.machine.intake_open(), state.machine.taking()));
         }
-        manager.apply_outputs(outputs);
         Ok(manager)
     }
 
@@ -376,47 +553,6 @@ impl ConnectionManager {
         service::lock(&self.state).live.get(&id).map(|c| c.listener)
     }
 
-    /// Current commit sequence of `id`, used with [`Self::wait_commit_after`] by spawned
-    /// streaming tasks to ensure `ByteDecision::Stream`'s initial head is enqueued first.
-    pub(crate) fn commit_seq(&self, id: ConnId) -> Option<u64> {
-        service::lock(&self.state)
-            .live
-            .get(&id)
-            .map(|c| *c.commit_tx.borrow())
-    }
-
-    /// Waits until `id`'s commit sequence advances past `seq` (meaning `drive_accept` has
-    /// committed `ByteDecision::Stream` and enqueued its initial bytes), or `id` closes.
-    pub(crate) async fn wait_commit_after(&self, id: ConnId, seq: u64) {
-        let mut rx = {
-            let state = service::lock(&self.state);
-            let Some(conn) = state.live.get(&id) else {
-                return;
-            };
-            if *conn.commit_tx.borrow() > seq {
-                return;
-            }
-            conn.commit_tx.subscribe()
-        };
-        while *rx.borrow_and_update() <= seq {
-            if rx.changed().await.is_err() {
-                break;
-            }
-        }
-    }
-
-    /// Resolves once connection `id` is closed and removed from the live table.
-    pub(crate) async fn wait_closed(&self, id: ConnId) {
-        let mut rx = {
-            let state = service::lock(&self.state);
-            let Some(conn) = state.live.get(&id) else {
-                return;
-            };
-            conn.commit_tx.subscribe()
-        };
-        while rx.changed().await.is_ok() {}
-    }
-
     /// Runs the accept loop on `listener` under [`CLIENT_LISTENER`] until `accepting` is cancelled.
     #[cfg_attr(
         not(test),
@@ -432,7 +568,7 @@ impl ConnectionManager {
 
     /// Runs the accept loop on `listener`, registering accepted sockets under `listener_id`, until
     /// `accepting` is cancelled. The loop drives the machine's intake (C4): it takes a connection
-    /// from the listener's backlog only under a take the machine granted ([`Input::Take`]), and
+    /// from the listener's backlog only under a take the machine granted (a [`Grant`]), and
     /// while an exec stops the intake it takes none, so a client that connects meanwhile waits in
     /// the backlog for the next image, which inherits the listener and accepts it.
     pub(crate) async fn serve_on(
@@ -468,41 +604,47 @@ impl ConnectionManager {
                 Err(error) => {
                     drop(take);
                     warn!(listener = listener_id, %error, "accepting on listener failed");
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
         }
     }
 
-    /// A take of one connection from `listener`'s backlog, when the machine grants it
-    /// ([`Input::Take`]); `None` while an exec stops the intake.
+    /// A take of one connection from `listener`'s backlog, when the machine grants it (its
+    /// [`Grant`]); `None` while an exec stops the intake.
     pub(crate) fn take(self: &Arc<Self>, listener: ListenerId) -> Option<Take> {
-        let granted = self.step_intake(Input::Take { listener });
-        granted.then(|| Take {
-            manager: Arc::clone(self),
-            listener,
-            settled: false,
-        })
-    }
-
-    /// Steps the machine's intake with `input` and publishes the intake it then states; whether
-    /// the machine took the input (no fault).
-    fn step_intake(&self, input: Input) -> bool {
         let mut state = service::lock(&self.state);
-        let outputs = step(&mut state.machine, input);
+        let outputs = state.step(Input::Take { listener });
         let intake = (state.machine.intake_open(), state.machine.taking());
         drop(state);
         self.intake.send_replace(intake);
-        !outputs
-            .iter()
-            .any(|output| matches!(output, Output::Fault(_)))
+        let grant = outputs.into_iter().find_map(|output| match output {
+            Output::Grant(grant) => Some(grant),
+            _ => None,
+        })?;
+        Some(Take {
+            manager: Arc::clone(self),
+            grant: Some(grant),
+        })
+    }
+
+    /// Steps the machine's intake with `input` and publishes the intake it then states.
+    fn step_intake(&self, input: Input) {
+        let mut state = service::lock(&self.state);
+        let _ = state.step(input);
+        let intake = (state.machine.intake_open(), state.machine.taking());
+        drop(state);
+        self.intake.send_replace(intake);
     }
 
     /// Registers one already-accepted TCP or Unix stream under [`CLIENT_LISTENER`] in
-    /// [`Connections`] with shared-memory rx/tx buffers and spawns its reader/writer tasks.
+    /// [`Connections`] and spawns its reader/writer tasks.
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "delegates to accept_stream_on for CLIENT_LISTENER")
+        allow(
+            dead_code,
+            reason = "delegates to accept_stream_on for CLIENT_LISTENER"
+        )
     )]
     pub(crate) fn accept_stream(
         self: &Arc<Self>,
@@ -513,8 +655,8 @@ impl ConnectionManager {
     }
 
     /// Registers one already-connected TCP or Unix stream under `listener_id` in [`Connections`]
-    /// with shared-memory rx/tx buffers and spawns its reader/writer tasks, under a take the
-    /// machine grants it first; refused while an exec stops the intake.
+    /// and spawns its reader/writer tasks, under a take the machine grants it first; refused
+    /// while an exec stops the intake.
     pub(crate) fn accept_stream_on(
         self: &Arc<Self>,
         listener_id: ListenerId,
@@ -527,44 +669,41 @@ impl ConnectionManager {
         self.register(take, stream, shutdown)
     }
 
-    /// Registers `stream`, the connection taken under `take`, in [`Connections`] with shared-memory
-    /// rx/tx buffers and spawns its reader/writer tasks: its `Accept` settles the take.
+    /// Registers `stream`, the connection taken under `take`, in [`Connections`] and serves its
+    /// socket once the machine accepted it ([`Output::Accepted`]): its `Accept` settles the take.
     pub(crate) fn register(
         self: &Arc<Self>,
         mut take: Take,
         stream: Either<TcpStream, UnixStream>,
         shutdown: CancellationToken,
     ) -> io::Result<ConnId> {
-        let listener_id = take.listener;
+        let Some(grant) = take.grant.take() else {
+            return Err(io::Error::other("the take was settled already"));
+        };
+        let listener_id = grant.listener();
         let (unix, fd) = match &stream {
             Either::Left(tcp) => (false, tcp.as_fd().try_clone_to_owned()?),
             Either::Right(uds) => (true, uds.as_fd().try_clone_to_owned()?),
         };
-        let rx = ShmBuffer::new(ShmBuffer::INITIAL_CAPACITY)?;
-        let tx = ShmBuffer::new(ShmBuffer::INITIAL_CAPACITY)?;
-        let (id, outputs) = {
-            let mut state = service::lock(&self.state);
-            let id: ConnId = state.next_id;
-            state.next_id = state.next_id.saturating_add(1);
-            let outputs = step(
-                &mut state.machine,
-                Input::Accept {
-                    listener: listener_id,
-                    connection: id,
-                },
-            );
-            take.settled = true;
-            let intake = (state.machine.intake_open(), state.machine.taking());
-            self.intake.send_replace(intake);
-            (id, outputs)
-        };
-        for output in &outputs {
-            if let Output::Fault(fault) = output {
-                warn!(conn = id, listener = listener_id, ?fault, "Connections::Accept faulted");
-            }
+        let mut state = service::lock(&self.state);
+        let id: ConnId = state.next_id;
+        state.next_id = state.next_id.saturating_add(1);
+        let outputs = state.step(grant.accepted(id));
+        self.intake
+            .send_replace((state.machine.intake_open(), state.machine.taking()));
+        let accepted = outputs.iter().any(
+            |output| matches!(output, Output::Accepted(accepted) if accepted.connection() == id),
+        );
+        if !accepted {
+            // The machine did not accept it: the stream drops, closing the connection.
+            let fault = refusal(&outputs)
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            return Err(io::Error::other(format!(
+                "the connections machine refused connection {id}: {fault}"
+            )));
         }
-        self.attach_live(id, listener_id, unix, fd, rx, tx, stream, shutdown);
-        self.apply_outputs(outputs);
+        self.attach(&mut state, id, listener_id, unix, fd, stream, shutdown);
         Ok(id)
     }
 
@@ -579,69 +718,55 @@ impl ConnectionManager {
         service::lock(&self.state).machine.unread(id).to_vec()
     }
 
-    /// Appends outbound response `bytes` to `id`'s send buffer under the current live engine
-    /// generation (reattaching the engine in [`Connections`] first if a serving engine has already
-    /// recovered ahead of the status watcher) so streaming chunks are never dropped across an
-    /// engine switch or trial rollback. Returns `false` if `id` has already closed.
-    pub(crate) fn send_response_current(&self, id: ConnId, bytes: Vec<u8>) -> bool {
-        if bytes.is_empty() {
-            return self.is_live(id);
+    /// Appends response `bytes` an engine formatted under `generation` to `id`'s send buffer:
+    /// the machine refuses them, and nothing is written, when the generation is no longer the
+    /// live engine's (the bytes are then formatted again under the current one) or `id` closed.
+    pub(crate) fn respond(
+        &self,
+        id: ConnId,
+        generation: EngineGen,
+        bytes: Vec<u8>,
+    ) -> Result<(), ConnectionFault> {
+        let mut state = service::lock(&self.state);
+        let outputs = state.step(Input::Respond {
+            connection: id,
+            generation,
+            bytes,
+        });
+        match refusal(&outputs) {
+            Some(fault) => Err(fault.clone()),
+            None => Ok(()),
         }
-        let (live, outputs) = {
-            let mut state = service::lock(&self.state);
-            if !state.live.contains_key(&id) {
-                return false;
-            }
-            let mut out = Vec::new();
-            if !state.machine.engine_alive() {
-                out.extend(step(&mut state.machine, Input::RestartEngine));
-            }
-            let generation = state.machine.engine_gen();
-            let respond_out = step(
-                &mut state.machine,
-                Input::Respond {
-                    connection: id,
-                    generation,
-                    bytes,
-                },
-            );
-            for output in &respond_out {
-                if let Output::Fault(fault) = output {
-                    warn!(conn = id, generation, ?fault, "Connections::Respond faulted");
-                }
-            }
-            out.extend(respond_out);
-            (state.live.contains_key(&id), out)
-        };
-        self.apply_outputs(outputs);
-        live
     }
 
-    /// Appends outbound response `bytes` to `id`'s send buffer under engine `generation` and
-    /// schedules them for socket transmission without closing the connection. Returns `false` if
-    /// `id` has already closed.
-    #[cfg(test)]
-    pub(crate) fn send_response(&self, id: ConnId, generation: u64, bytes: Vec<u8>) -> bool {
-        if bytes.is_empty() {
-            return self.is_live(id);
-        }
-        let (live, outputs) = {
-            let mut state = service::lock(&self.state);
-            if !state.live.contains_key(&id) {
-                return false;
-            }
-            let out = step(
-                &mut state.machine,
-                Input::Respond {
-                    connection: id,
-                    generation,
-                    bytes,
-                },
-            );
-            (state.live.contains_key(&id), out)
+    /// Appends response bytes the daemon itself produced (an error response of its own) to
+    /// `id`'s send buffer under the live engine's generation; whether they were queued (not when
+    /// no engine is alive or `id` closed).
+    pub(crate) fn respond_current(&self, id: ConnId, bytes: Vec<u8>) -> bool {
+        let mut state = service::lock(&self.state);
+        let Some(generation) = state.engine() else {
+            return false;
         };
-        self.apply_outputs(outputs);
-        live
+        let outputs = state.step(Input::Respond {
+            connection: id,
+            generation,
+            bytes,
+        });
+        refusal(&outputs).is_none()
+    }
+
+    /// The generation of the engine the machine states alive, once it states one: what an
+    /// engine's formatted response is written under ([`Self::respond`]).
+    pub(crate) async fn serving_generation(&self) -> EngineGen {
+        let mut engine = self.engine.subscribe();
+        loop {
+            if let Some(generation) = *engine.borrow_and_update() {
+                return generation;
+            }
+            if engine.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
     }
 
     /// Closes connection `id` through [`Connections`] and shuts down its write half after any
@@ -665,7 +790,7 @@ impl ConnectionManager {
                 .collect()
         };
         let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
+            Duration::from_millis(50),
             futures::future::join_all(waiters),
         )
         .await;
@@ -687,9 +812,11 @@ impl ConnectionManager {
         stop
     }
 
-    /// Stops initiating new `drive_accept` cycles and waits for all in-flight `HandleBytes`
-    /// accept cycles to settle so `Connections::accept_flight` is empty and every accepted compute
-    /// request is registered before daemon `exec` hands over connections and pauses active streams.
+    /// Stops initiating new `drive_accept` cycles and settles every handler call in flight: each
+    /// has [`ACCEPT_GRACE`] to end, and the rest are abandoned (their bytes stay unread, for the
+    /// image that goes on with the connection), so no call is in flight across the handover and
+    /// every compute request whose bytes were committed is registered before daemon `exec`
+    /// pauses active streams.
     pub(crate) async fn stop_driving_accepts(self: &Arc<Self>) -> AcceptDriveStop {
         let mut gate = self.accept_gate.subscribe();
         let published = {
@@ -701,58 +828,112 @@ impl ConnectionManager {
         let stop = AcceptDriveStop {
             manager: Arc::clone(self),
         };
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            gate.wait_for(|(_, inflight)| *inflight == 0),
-        )
-        .await;
+        let settled =
+            tokio::time::timeout(ACCEPT_GRACE, gate.wait_for(|(_, inflight)| *inflight == 0))
+                .await
+                .is_ok();
+        if !settled {
+            service::lock(&self.state).abandon.cancel();
+            let _ = gate.wait_for(|(_, inflight)| *inflight == 0).await;
+        }
         stop
     }
 
-    /// Freezes connection state for an in-place daemon `exec` (`DaemonExecStart`), returning the
-    /// serializable handoff snapshot and the inherited `(socket_fd, rx_memfd, tx_memfd)` triples.
+    /// Holds every connection for an in-place daemon `exec`: stops each connection's reader and
+    /// writer between two system calls (each having reported every byte it read or wrote to the
+    /// machine), then starts the machine's handover (`DaemonExecStart`) and returns the
+    /// serializable handoff, the inherited `(socket_fd, rx_memfd, tx_memfd)` triples, and the
+    /// [`Held`] connections, whose drop gives everything back to this image when the exec does not
+    /// happen.
     ///
-    /// Unread inbound bytes stay in `rx_memfd` and any unsent outbound bytes are flushed into
-    /// `tx_memfd` once here, then cleared from [`HandoffSnapshot`] so the msgpack handoff file
-    /// carries zero duplicate connection payload bytes.
-    pub(crate) fn hand_over(&self) -> io::Result<(ConnectionsHandoff, HandoffFds)> {
-        let mut state = service::lock(&self.state);
-        let started = step(&mut state.machine, Input::DaemonExecStart);
-        if let Some(Output::Fault(fault)) = started
-            .iter()
-            .find(|output| matches!(output, Output::Fault(_)))
-        {
-            return Err(io::Error::other(format!(
-                "the connections cannot be handed over: {fault}"
-            )));
+    /// Every connection's unconsumed received bytes and unwritten response bytes, as the machine
+    /// states them, travel in its two memfds, so the handoff file carries none of them.
+    ///
+    /// # Errors
+    ///
+    /// Fails when accepts are still driven (the exec stops them first,
+    /// [`Self::stop_driving_accepts`]), when the machine refuses the handover, or when a memfd or
+    /// a descriptor cannot be made; the connections are given back then.
+    pub(crate) async fn hand_over(
+        self: &Arc<Self>,
+    ) -> io::Result<(ConnectionsHandoff, HandoffFds, Held)> {
+        let stopped: Vec<(ConnId, JoinHandle<Vec<Write>>)> = {
+            let mut state = service::lock(&self.state);
+            if state.accept_open || state.accept_inflight > 0 {
+                return Err(io::Error::other(
+                    "the connections cannot be handed over while handler calls are driven",
+                ));
+            }
+            state
+                .live
+                .iter_mut()
+                .filter_map(|(&id, conn)| {
+                    conn.halt.cancel();
+                    conn.io.take().map(|io| (id, io))
+                })
+                .collect()
+        };
+        let mut held = Held {
+            manager: Arc::clone(self),
+            handover: None,
+            unwritten: BTreeMap::new(),
+        };
+        for (id, io) in stopped {
+            match io.await {
+                Ok(unwritten) => {
+                    held.unwritten.insert(id, unwritten);
+                }
+                Err(error) => warn!(conn = id, %error, "a connection's reader or writer failed"),
+            }
         }
-        let mut snapshot = state.machine.snapshot();
+
+        let mut state = service::lock(&self.state);
+        let started = state.step(Input::DaemonExecStart);
+        let handover = started.into_iter().find_map(|output| match output {
+            Output::Handover(handover) => Some(handover),
+            Output::Fault(fault) => {
+                warn!(%fault, "the connections machine refused the handover");
+                None
+            }
+            _ => None,
+        });
+        let Some(handover) = handover else {
+            drop(state);
+            return Err(io::Error::other(
+                "the connections machine refused the handover",
+            ));
+        };
+        // The machine states every unwritten byte now, and its handover failure or the next
+        // image's adoption hands them to writers again: the stopped writers' writes go.
+        held.unwritten.clear();
+        let mut snapshot = state.machine.snapshot(&handover);
+        held.handover = Some(handover);
         let next_id = state.next_id;
         let mut records = Vec::with_capacity(state.live.len());
         let mut fds = Vec::with_capacity(state.live.len());
-        for (&id, conn) in &mut state.live {
-            if let Some(entry) = snapshot.connections.get_mut(&id) {
-                if !entry.tx_buf.is_empty() {
-                    conn.tx.push(&entry.tx_buf)?;
-                }
-                entry.rx_buf.clear();
-                entry.tx_buf.clear();
-            }
+        for (&id, conn) in &state.live {
+            let unread = state.machine.unread(id);
+            let pending = state.machine.pending_write(id);
+            fds.push((
+                conn.fd.try_clone()?,
+                shm::hold(unread)?,
+                shm::hold(pending)?,
+            ));
             records.push(ConnectionRecord {
                 id,
                 listener: conn.listener,
                 unix: conn.unix,
-                rx_read_pos: conn.rx.read_pos(),
-                rx_write_pos: conn.rx.write_pos(),
-                tx_read_pos: conn.tx.read_pos(),
-                tx_write_pos: conn.tx.write_pos(),
+                rx_read_pos: 0,
+                rx_write_pos: unread.len(),
+                tx_read_pos: 0,
+                tx_write_pos: pending.len(),
             });
-            fds.push((
-                conn.fd.try_clone()?,
-                conn.rx.duplicate_fd()?,
-                conn.tx.duplicate_fd()?,
-            ));
+            if let Some(entry) = snapshot.connections.get_mut(&id) {
+                entry.rx_buf.clear();
+                entry.tx_buf.clear();
+            }
         }
+        drop(state);
         Ok((
             ConnectionsHandoff {
                 machine: snapshot,
@@ -760,48 +941,80 @@ impl ConnectionManager {
                 next_id,
             },
             fds,
+            held,
         ))
     }
 
-    /// Notifies [`Connections`] that the engine process was lost (C2/C3: sockets stay open,
-    /// unread bytes remain buffered in `ShmBuffer`).
-    pub(crate) fn lose_engine(&self) {
-        let outputs = {
-            let mut state = service::lock(&self.state);
-            if !state.machine.engine_alive() {
-                return;
+    /// Gives the connections held for an exec back to this image ([`Held`]): starts every
+    /// stopped connection's reader and writer again, then reports the handover's failure, whose
+    /// writes hand every unwritten byte to the new writers, or, when the machine held no
+    /// handover, hands them the writes the stopped writers had not written.
+    fn give_back(
+        self: &Arc<Self>,
+        handover: Option<Handover>,
+        unwritten: BTreeMap<ConnId, Vec<Write>>,
+    ) {
+        let mut state = service::lock(&self.state);
+        let stopped: Vec<ConnId> = state
+            .live
+            .iter()
+            .filter(|(_, conn)| conn.halt.is_cancelled())
+            .map(|(&id, _)| id)
+            .collect();
+        for id in stopped {
+            if let Err(error) = self.restart(&mut state, id) {
+                warn!(conn = id, %error, "a connection could not be served again; it closes");
+                let _ = state.step(Input::Close { connection: id });
             }
-            step(&mut state.machine, Input::LoseEngine)
+        }
+        match handover {
+            Some(handover) => {
+                let cancelled = state.step(handover.failed());
+                if let Some(fault) = refusal(&cancelled) {
+                    warn!(%fault, "the connections machine refused the handover's failure");
+                }
+            }
+            None => {
+                for (id, writes) in unwritten {
+                    if let Some(conn) = state.live.get(&id) {
+                        for write in writes {
+                            let _ = conn.outbound.send(Outbound::Write(write));
+                        }
+                    }
+                }
+            }
+        }
+        let engine = state.engine();
+        drop(state);
+        self.engine.send_replace(engine);
+    }
+
+    /// Notifies [`Connections`] that the engine processes it answers to were lost (C2/C3: sockets
+    /// stay open, unread bytes remain buffered, handler calls in flight are dropped).
+    pub(crate) fn lose_engine(&self) {
+        let engine = {
+            let mut state = service::lock(&self.state);
+            if state.machine.engine_alive() {
+                let _ = state.step(Input::LoseEngine);
+            }
+            state.engine()
         };
-        self.apply_outputs(outputs);
+        self.engine.send_replace(engine);
     }
 
     /// Notifies [`Connections`] that a new engine generation is attached and ready to accept
-    /// buffered bytes. When the engine is already marked alive, avoids issuing a redundant
-    /// `Input::RestartEngine` fault and drives any buffered connections directly.
+    /// buffered bytes, and drives every connection with unread bytes. When the engine is already
+    /// marked alive, drives the buffered connections without a new generation.
     pub(crate) fn restart_engine(self: &Arc<Self>) {
-        let (outputs, pending_ids) = {
+        let engine = {
             let mut state = service::lock(&self.state);
-            let outputs = if state.machine.engine_alive() {
-                Vec::new()
-            } else {
-                step(&mut state.machine, Input::RestartEngine)
-            };
-            let ids: Vec<ConnId> = state
-                .live
-                .keys()
-                .copied()
-                .filter(|&id| !state.machine.unread(id).is_empty())
-                .collect();
-            (outputs, ids)
+            if !state.machine.engine_alive() {
+                let _ = state.step(Input::RestartEngine);
+            }
+            state.engine()
         };
-        self.apply_outputs(outputs);
-        for id in pending_ids {
-            let mgr = Arc::clone(self);
-            tokio::spawn(async move {
-                mgr.drive_accept(id).await;
-            });
-        }
+        self.engine.send_replace(engine);
+        self.drive_pending();
     }
 
     /// Drives buffered unread bytes on every live connection without transitioning engine
@@ -851,262 +1064,283 @@ impl ConnectionManager {
         service::lock(&self.state).machine.engine_gen()
     }
 
+    /// Serves connection `id`'s socket, which the machine accepted: records it and spawns its
+    /// reader and writer.
     #[expect(
         clippy::too_many_arguments,
-        reason = "binds connection id, listener id, socket type, fd, shm buffers, stream, and shutdown token"
+        reason = "binds the manager's state, connection id, listener id, socket kind, fd, stream, and shutdown token"
     )]
-    fn attach_live(
+    fn attach(
         self: &Arc<Self>,
+        state: &mut ManagerState,
         id: ConnId,
         listener: ListenerId,
         unix: bool,
         fd: OwnedFd,
-        rx: ShmBuffer,
-        tx: ShmBuffer,
         stream: Either<TcpStream, UnixStream>,
         shutdown: CancellationToken,
     ) {
-        let (tx_chan, mut rx_chan) = mpsc::unbounded_channel::<Outbound>();
-        let (commit_tx, _) = watch::channel(0u64);
-        service::lock(&self.state).live.insert(
+        let halt = CancellationToken::new();
+        let (outbound, queue) = mpsc::unbounded_channel::<Outbound>();
+        let io = tokio::spawn(Arc::clone(self).serve_socket(
+            id,
+            Socket::of(stream),
+            queue,
+            halt.clone(),
+            shutdown.clone(),
+        ));
+        state.live.insert(
             id,
             LiveConnection {
                 listener,
                 unix,
                 fd,
-                rx,
-                tx,
-                outbound: tx_chan,
-                commit_tx,
+                outbound,
+                halt,
+                io: Some(io),
+                shutdown,
             },
         );
+    }
 
-        let manager = Arc::clone(self);
-        // Hold each socket behind `Arc` rather than `into_split()` (`OwnedWriteHalf`), because
-        // Tokio's `OwnedWriteHalf::drop` calls `shutdown(SHUT_WR)` on the underlying kernel socket
-        // description — which would close client connections during an `exec` handover.
-        tokio::spawn(async move {
-            match stream {
-                Either::Left(tcp) => {
-                    let tcp = Arc::new(tcp);
-                    let write_tcp = Arc::clone(&tcp);
-                    let writer_manager = Arc::clone(&manager);
-                    let write_task = tokio::spawn(async move {
-                        while let Some(msg) = rx_chan.recv().await {
-                            match msg {
-                                Outbound::Write(bytes) => {
-                                    if write_all_tcp(&write_tcp, &bytes).await.is_err() {
-                                        writer_manager.on_write_error(id);
-                                        return;
-                                    }
-                                    writer_manager.on_written(id, bytes.len());
-                                }
-                                Outbound::Flush(done) => {
-                                    let _ = done.send(());
-                                }
-                                Outbound::Close => {
-                                    let _ = rustix::net::shutdown(
-                                        write_tcp.as_fd(),
-                                        rustix::net::Shutdown::Write,
-                                    );
-                                    return;
-                                }
-                            }
-                        }
-                    });
-                    let mut buf = [0_u8; 8192];
-                    let mut cancelled = false;
-                    loop {
-                        let readable = tokio::select! {
-                            () = shutdown.cancelled() => {
-                                cancelled = true;
-                                break;
-                            }
-                            res = tcp.readable() => res,
-                        };
-                        if readable.is_err() {
-                            break;
-                        }
-                        match tcp.try_read(&mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => manager.on_socket_read(id, &buf[..n]).await,
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                            Err(_) => break,
-                        }
-                    }
-                    if !cancelled {
-                        manager.on_close(id);
-                    }
-                    write_task.abort();
-                }
-                Either::Right(uds) => {
-                    let uds = Arc::new(uds);
-                    let write_uds = Arc::clone(&uds);
-                    let writer_manager = Arc::clone(&manager);
-                    let write_task = tokio::spawn(async move {
-                        while let Some(msg) = rx_chan.recv().await {
-                            match msg {
-                                Outbound::Write(bytes) => {
-                                    if write_all_unix(&write_uds, &bytes).await.is_err() {
-                                        writer_manager.on_write_error(id);
-                                        return;
-                                    }
-                                    writer_manager.on_written(id, bytes.len());
-                                }
-                                Outbound::Flush(done) => {
-                                    let _ = done.send(());
-                                }
-                                Outbound::Close => {
-                                    let _ = rustix::net::shutdown(
-                                        write_uds.as_fd(),
-                                        rustix::net::Shutdown::Write,
-                                    );
-                                    return;
-                                }
-                            }
-                        }
-                    });
-                    let mut buf = [0_u8; 8192];
-                    let mut cancelled = false;
-                    loop {
-                        let readable = tokio::select! {
-                            () = shutdown.cancelled() => {
-                                cancelled = true;
-                                break;
-                            }
-                            res = uds.readable() => res,
-                        };
-                        if readable.is_err() {
-                            break;
-                        }
-                        match uds.try_read(&mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => manager.on_socket_read(id, &buf[..n]).await,
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                            Err(_) => break,
-                        }
-                    }
-                    if !cancelled {
-                        manager.on_close(id);
-                    }
-                    write_task.abort();
-                }
+    /// Starts connection `id`'s reader and writer again after a handover stopped them.
+    fn restart(self: &Arc<Self>, state: &mut ManagerState, id: ConnId) -> io::Result<()> {
+        let Some(conn) = state.live.get_mut(&id) else {
+            return Ok(());
+        };
+        let stream = stream_from_fd(conn.fd.try_clone()?, conn.unix)?;
+        let halt = CancellationToken::new();
+        let (outbound, queue) = mpsc::unbounded_channel::<Outbound>();
+        let io = tokio::spawn(Arc::clone(self).serve_socket(
+            id,
+            Socket::of(stream),
+            queue,
+            halt.clone(),
+            conn.shutdown.clone(),
+        ));
+        conn.outbound = outbound;
+        conn.halt = halt;
+        conn.io = Some(io);
+        Ok(())
+    }
+
+    /// Reads connection `id`'s socket into the machine and drives its handler calls, beside a
+    /// writer that writes what the machine hands it, until the peer closes (the connection
+    /// closes), the daemon shuts down, or a handover halts both. Returns the writes a halted
+    /// writer had not written.
+    async fn serve_socket(
+        self: Arc<Self>,
+        id: ConnId,
+        socket: Socket,
+        queue: mpsc::UnboundedReceiver<Outbound>,
+        halt: CancellationToken,
+        shutdown: CancellationToken,
+    ) -> Vec<Write> {
+        let writer =
+            tokio::spawn(Arc::clone(&self).write_socket(id, socket.clone(), queue, halt.clone()));
+        let mut buf = [0_u8; 8192];
+        let ended = loop {
+            let readable = tokio::select! {
+                biased;
+                () = halt.cancelled() => break Ended::Halted,
+                () = shutdown.cancelled() => break Ended::Shutdown,
+                readable = socket.readable() => readable,
+            };
+            if readable.is_err() {
+                break Ended::Closed;
             }
-        });
+            match socket.try_read(&mut buf) {
+                Ok(0) => break Ended::Closed,
+                // The bytes reach the machine before the reader waits again, so a halt never
+                // finds bytes read and not reported.
+                Ok(n) => self.on_socket_read(id, &buf[..n]).await,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => break Ended::Closed,
+            }
+        };
+        match ended {
+            Ended::Halted => writer.await.unwrap_or_default(),
+            Ended::Shutdown => {
+                writer.abort();
+                Vec::new()
+            }
+            Ended::Closed => {
+                // The peer is gone: the machine closes the connection, whose writer ends once
+                // it wrote what it was handed before the close.
+                self.on_close(id);
+                writer.await.unwrap_or_default()
+            }
+        }
+    }
+
+    /// Writes each [`Write`] the machine hands connection `id`, reporting every system call's
+    /// progress by consuming the write, until the connection closes or a handover halts it
+    /// between two system calls. Returns the writes it had not written when halted: the one in
+    /// progress with its remaining bytes, then those still queued.
+    async fn write_socket(
+        self: Arc<Self>,
+        id: ConnId,
+        socket: Socket,
+        mut queue: mpsc::UnboundedReceiver<Outbound>,
+        halt: CancellationToken,
+    ) -> Vec<Write> {
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = halt.cancelled() => return unwritten(None, queue),
+                next = queue.recv() => next,
+            };
+            match next {
+                None => return Vec::new(),
+                Some(Outbound::Flush(done)) => {
+                    let _ = done.send(());
+                }
+                Some(Outbound::Close) => {
+                    let _ = rustix::net::shutdown(socket.as_fd(), rustix::net::Shutdown::Write);
+                    return Vec::new();
+                }
+                Some(Outbound::Write(mut write)) => loop {
+                    let ready = tokio::select! {
+                        biased;
+                        () = halt.cancelled() => return unwritten(Some(write), queue),
+                        ready = socket.writable() => ready,
+                    };
+                    let wrote = match ready {
+                        Ok(()) => socket.try_write(write.bytes()),
+                        Err(error) => Err(error),
+                    };
+                    match wrote {
+                        Ok(0) => {
+                            self.report(id, write.failed());
+                            return Vec::new();
+                        }
+                        Ok(count) => {
+                            let (written, rest) = write.wrote(count);
+                            self.report(id, written);
+                            match rest {
+                                Some(rest) => write = rest,
+                                None => break,
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(_) => {
+                            self.report(id, write.failed());
+                            return Vec::new();
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    /// Reports a socket write's progress or failure to the machine.
+    fn report(&self, id: ConnId, input: Input) {
+        let outputs = service::lock(&self.state).step(input);
+        if let Some(fault) = refusal(&outputs) {
+            debug!(conn = id, %fault, "the connections machine refused a socket write's report");
+        }
     }
 
     async fn on_socket_read(self: &Arc<Self>, id: ConnId, bytes: &[u8]) {
         let max_buf = self.max_buffer_bytes.load(Ordering::Relaxed);
-        let (oversized, outputs) = {
+        let oversized = {
             let mut state = service::lock(&self.state);
-            let Some(readable_len) = state.live.get(&id).map(|conn| conn.rx.readable_len()) else {
+            if !state.live.contains_key(&id) {
                 return;
-            };
-            if max_buf > 0 && readable_len.saturating_add(bytes.len()) > max_buf {
-                let response = payload_too_large_response(max_buf);
-                let mut out = if state.machine.engine_alive() {
-                    let generation = state.machine.engine_gen();
-                    step(
-                        &mut state.machine,
-                        Input::Respond {
-                            connection: id,
-                            generation,
-                            bytes: response,
-                        },
-                    )
-                } else {
-                    if let Some(conn) = state.live.get(&id) {
-                        let _ = conn.outbound.send(Outbound::Write(response));
-                    }
-                    Vec::new()
-                };
-                out.extend(step(&mut state.machine, Input::Close { connection: id }));
-                (true, out)
-            } else {
-                let Some(conn) = state.live.get_mut(&id) else {
-                    return;
-                };
-                if let Err(error) = conn.rx.push(bytes) {
-                    warn!(conn = id, %error, "writing received bytes to shared memory failed");
-                    return;
-                }
-                let out = step(
-                    &mut state.machine,
-                    Input::Read {
+            }
+            let buffered = state.machine.unread(id).len();
+            if max_buf > 0 && buffered.saturating_add(bytes.len()) > max_buf {
+                // The daemon's own answer to a request beyond the buffer, under the live engine's
+                // generation; with no engine alive the connection closes without one.
+                if let Some(generation) = state.engine() {
+                    let _ = state.step(Input::Respond {
                         connection: id,
-                        bytes: bytes.to_vec(),
-                    },
-                );
-                (false, out)
+                        generation,
+                        bytes: payload_too_large_response(max_buf),
+                    });
+                }
+                let _ = state.step(Input::Close { connection: id });
+                true
+            } else {
+                let outputs = state.step(Input::Read {
+                    connection: id,
+                    bytes: bytes.to_vec(),
+                });
+                if let Some(fault) = refusal(&outputs) {
+                    warn!(conn = id, %fault, "the connections machine refused received bytes");
+                }
+                false
             }
         };
-        self.apply_outputs(outputs);
         if !oversized {
             self.drive_accept(id).await;
         }
     }
 
+    /// Hands `id`'s unread bytes to the byte consumer in a handler call the machine started (a
+    /// `Call`) and carries the consumer's decision out only through the machine: the commit,
+    /// the response and the close each take effect once it accepted them, and a decision it
+    /// refused (an engine generation it no longer serves) leaves the bytes unread for the next
+    /// call.
     async fn drive_accept(self: &Arc<Self>, id: ConnId) {
         let consumer = service::lock(&self.consumer).clone();
         let Some(consumer) = consumer else {
             return;
         };
         loop {
-            let (generation, bytes, _flight) = {
+            let (call, abandon, _flight) = {
                 let mut state = service::lock(&self.state);
                 if !state.accept_open || !state.live.contains_key(&id) {
                     return;
                 }
-                // Read unread bytes directly from `Connections` RAM rather than issuing `lseek` +
-                // `read` syscalls against `rx_memfd` on every accept step.
-                let unread = state.machine.unread(id);
-                if unread.is_empty() {
+                let len = state.machine.unread(id).len();
+                if len == 0 {
                     return;
                 }
-                let bytes = unread.to_vec();
-                let outputs = step(
-                    &mut state.machine,
-                    Input::AcceptStart {
-                        connection: id,
-                        len: bytes.len(),
-                    },
-                );
-                if let Some(Output::Fault(fault)) = outputs
-                    .iter()
-                    .find(|out| matches!(out, Output::Fault(_)))
-                {
-                    warn!(conn = id, ?fault, "Connections::AcceptStart faulted");
+                let outputs = state.step(Input::AcceptStart {
+                    connection: id,
+                    len,
+                });
+                let Some(call) = outputs.into_iter().find_map(|output| match output {
+                    Output::Call(call) => Some(call),
+                    _ => None,
+                }) else {
                     return;
-                }
+                };
                 state.accept_inflight += 1;
                 let published = (state.accept_open, state.accept_inflight);
-                let generation = state.machine.engine_gen();
+                let abandon = state.abandon.clone();
                 drop(state);
                 self.accept_gate.send_replace(published);
                 (
-                    generation,
-                    bytes,
+                    call,
+                    abandon,
                     AcceptFlightGuard {
                         manager: Arc::clone(self),
                     },
                 )
             };
+            let generation = call.generation();
 
-            let decision = match &consumer {
-                Consumer::Sync(f) => f(id, generation, &bytes),
-                Consumer::Async(f) => f(id, generation, bytes).await,
+            let decided = tokio::select! {
+                biased;
+                () = abandon.cancelled() => None,
+                decision = async {
+                    match &consumer {
+                        Consumer::Sync(f) => f(id, generation, call.bytes()),
+                        Consumer::Async(f) => f(id, generation, call.bytes().to_vec()).await,
+                    }
+                } => Some(decision),
+            };
+            // An exec abandoned the call: it consumed nothing, and its bytes stay unread.
+            let Some(decision) = decided else {
+                let _ = service::lock(&self.state).step(call.need_more());
+                return;
             };
 
             match decision {
                 ByteDecision::NeedMore => {
-                    let outputs = step(
-                        &mut service::lock(&self.state).machine,
-                        Input::AcceptNeedMore {
-                            connection: id,
-                            generation,
-                        },
-                    );
-                    self.apply_outputs(outputs);
+                    let _ = service::lock(&self.state).step(call.need_more());
                     return;
                 }
                 ByteDecision::Commit {
@@ -1114,36 +1348,22 @@ impl ConnectionManager {
                     response,
                     close_after,
                 } => {
-                    let outputs = {
+                    let committed = {
                         let mut state = service::lock(&self.state);
-                        let mut out = step(
-                            &mut state.machine,
-                            Input::AcceptCommit {
-                                connection: id,
-                                generation,
-                                consumed,
-                            },
-                        );
-                        if let Some(conn) = state.live.get_mut(&id) {
-                            conn.rx.consume(consumed);
+                        let outputs = state.step(call.commit(consumed));
+                        if refusal(&outputs).is_some() {
+                            false
+                        } else {
                             if !response.is_empty() {
-                                out.extend(step(
-                                    &mut state.machine,
-                                    Input::Respond {
-                                        connection: id,
-                                        generation,
-                                        bytes: response,
-                                    },
-                                ));
+                                self.respond_committed(&mut state, id, generation, response);
                             }
+                            if close_after {
+                                let _ = state.step(Input::Close { connection: id });
+                            }
+                            true
                         }
-                        if close_after {
-                            out.extend(step(&mut state.machine, Input::Close { connection: id }));
-                        }
-                        out
                     };
-                    self.apply_outputs(outputs);
-                    if close_after {
+                    if !committed || close_after {
                         return;
                     }
                     let has_more = {
@@ -1154,155 +1374,101 @@ impl ConnectionManager {
                         return;
                     }
                 }
-                ByteDecision::Stream { consumed, initial } => {
-                    let outputs = {
+                ByteDecision::Stream {
+                    consumed,
+                    initial,
+                    start,
+                } => {
+                    let delivered = {
                         let mut state = service::lock(&self.state);
-                        let mut out = step(
-                            &mut state.machine,
-                            Input::AcceptCommit {
-                                connection: id,
-                                generation,
-                                consumed,
-                            },
-                        );
-                        if let Some(conn) = state.live.get_mut(&id) {
-                            conn.rx.consume(consumed);
-                            if !initial.is_empty() {
-                                out.extend(step(
-                                    &mut state.machine,
-                                    Input::Respond {
-                                        connection: id,
-                                        generation,
-                                        bytes: initial,
-                                    },
-                                ));
+                        let outputs = state.step(call.commit(consumed));
+                        let delivered = outputs.into_iter().find_map(|output| match output {
+                            Output::Delivered(delivered) => Some(delivered),
+                            _ => None,
+                        });
+                        match delivered {
+                            Some(delivered)
+                                if initial.is_empty()
+                                    || self
+                                        .respond_committed(&mut state, id, generation, initial) =>
+                            {
+                                Some(delivered)
                             }
+                            _ => None,
                         }
-                        out
                     };
-                    self.apply_outputs(outputs);
-                    // Signal any spawned streaming task that `initial` has been enqueued onto
-                    // `conn.outbound` so subsequent chunks are strictly ordered after the head.
-                    if let Some(conn) = service::lock(&self.state).live.get(&id) {
-                        conn.commit_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+                    // The response starts only for bytes the machine committed, after its head
+                    // was queued: its chunks follow the head on the writer's queue.
+                    if let Some(delivered) = delivered {
+                        start(delivered);
                     }
                     return;
                 }
                 ByteDecision::Close { response } => {
-                    let outputs = {
-                        let mut state = service::lock(&self.state);
-                        let mut out = step(
-                            &mut state.machine,
-                            Input::AcceptNeedMore {
-                                connection: id,
-                                generation,
-                            },
-                        );
-                        if state.live.contains_key(&id) && !response.is_empty() {
-                            out.extend(step(
-                                &mut state.machine,
-                                Input::Respond {
-                                    connection: id,
-                                    generation,
-                                    bytes: response,
-                                },
-                            ));
-                        }
-                        out.extend(step(&mut state.machine, Input::Close { connection: id }));
-                        out
-                    };
-                    self.apply_outputs(outputs);
+                    let mut state = service::lock(&self.state);
+                    let outputs = state.step(call.need_more());
+                    if refusal(&outputs).is_some() {
+                        return;
+                    }
+                    if !response.is_empty() {
+                        self.respond_committed(&mut state, id, generation, response);
+                    }
+                    let _ = state.step(Input::Close { connection: id });
                     return;
                 }
             }
         }
     }
 
-    fn on_written(&self, id: ConnId, count: usize) {
-        let outputs = step(
-            &mut service::lock(&self.state).machine,
-            Input::Written {
-                connection: id,
-                count,
-            },
-        );
-        self.apply_outputs(outputs);
-    }
-
-    fn on_write_error(&self, id: ConnId) {
-        let outputs = step(
-            &mut service::lock(&self.state).machine,
-            Input::WriteError { connection: id },
-        );
-        self.apply_outputs(outputs);
-    }
-
-    fn on_close(&self, id: ConnId) {
-        let outputs = step(
-            &mut service::lock(&self.state).machine,
-            Input::Close { connection: id },
-        );
-        self.apply_outputs(outputs);
-    }
-
-    fn apply_outputs(&self, outputs: Vec<Output>) {
-        let mut state = service::lock(&self.state);
-        for output in outputs {
-            match output {
-                Output::Write {
-                    connection, bytes, ..
-                } => {
-                    if let Some(conn) = state.live.get(&connection)
-                        && !bytes.is_empty()
-                    {
-                        let _ = conn.outbound.send(Outbound::Write(bytes));
-                    }
-                }
-                Output::Close { connection } => {
-                    if let Some(conn) = state.live.remove(&connection) {
-                        let _ = conn.outbound.send(Outbound::Close);
-                    }
-                }
-                Output::Fault(fault) => {
-                    debug!(%fault, "connection fault signalled");
-                }
-                Output::Accepted { .. }
-                | Output::Connect { .. }
-                | Output::Delivered { .. }
-                | Output::Flushed { .. }
-                | Output::ExecStarted { .. }
-                | Output::ExecFinished { .. }
-                | Output::EngineLost { .. }
-                | Output::EngineRestarted { .. } => {}
+    /// Queues `response` for the request bytes the machine just committed under `generation`;
+    /// one the machine refuses (its send buffer would overflow) closes the connection rather
+    /// than leaving the request without its response. Whether it was queued.
+    fn respond_committed(
+        &self,
+        state: &mut ManagerState,
+        id: ConnId,
+        generation: EngineGen,
+        response: Vec<u8>,
+    ) -> bool {
+        let outputs = state.step(Input::Respond {
+            connection: id,
+            generation,
+            bytes: response,
+        });
+        match refusal(&outputs) {
+            None => true,
+            Some(fault) => {
+                warn!(conn = id, %fault, "the response of a committed request was refused; the connection closes");
+                let _ = state.step(Input::Close { connection: id });
+                false
             }
         }
     }
+
+    fn on_close(&self, id: ConnId) {
+        let _ = service::lock(&self.state).step(Input::Close { connection: id });
+    }
 }
 
-async fn write_all_tcp(stream: &TcpStream, mut bytes: &[u8]) -> io::Result<()> {
-    while !bytes.is_empty() {
-        stream.writable().await?;
-        match stream.try_write(bytes) {
-            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
-            Ok(n) => bytes = &bytes[n..],
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
+/// How a connection's reader ended.
+enum Ended {
+    /// A handover stopped it.
+    Halted,
+    /// The daemon shuts down; the connection stays open for the process's end.
+    Shutdown,
+    /// The peer closed the connection or its socket failed.
+    Closed,
 }
 
-async fn write_all_unix(stream: &UnixStream, mut bytes: &[u8]) -> io::Result<()> {
-    while !bytes.is_empty() {
-        stream.writable().await?;
-        match stream.try_write(bytes) {
-            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
-            Ok(n) => bytes = &bytes[n..],
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(e) => return Err(e),
+/// The writes a halted writer had not written: `current`, then every write still queued.
+fn unwritten(current: Option<Write>, mut queue: mpsc::UnboundedReceiver<Outbound>) -> Vec<Write> {
+    let mut writes: Vec<Write> = current.into_iter().collect();
+    while let Ok(next) = queue.try_recv() {
+        if let Outbound::Write(write) = next {
+            writes.push(write);
         }
     }
-    Ok(())
+    writes
 }
 
 fn stream_from_fd(fd: OwnedFd, unix: bool) -> io::Result<Either<TcpStream, UnixStream>> {
@@ -1320,16 +1486,77 @@ fn stream_from_fd(fd: OwnedFd, unix: bool) -> io::Result<Either<TcpStream, UnixS
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::*;
     use crate::config::AdminConfig;
 
+    /// A consumer that answers every complete request (`\r\n\r\n`) with `body` and closes.
+    fn answering(body: &'static str) -> ByteConsumer {
+        Arc::new(move |_id, _generation, bytes| {
+            let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+                return ByteDecision::NeedMore;
+            };
+            ByteDecision::Commit {
+                consumed: end + 4,
+                response: format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes(),
+                close_after: true,
+            }
+        })
+    }
+
+    /// Hands `manager`'s connections over as an exec does: the intake stopped, the handler calls
+    /// settled, every reader and writer stopped.
+    async fn hand_over(
+        manager: &Arc<ConnectionManager>,
+    ) -> (
+        ConnectionsHandoff,
+        HandoffFds,
+        Held,
+        AcceptDriveStop,
+        AcceptStop,
+    ) {
+        let accepting = manager.stop_accepting().await;
+        let driving = manager.stop_driving_accepts().await;
+        let (handoff, fds, held) = manager.hand_over().await.unwrap();
+        (handoff, fds, held, driving, accepting)
+    }
+
+    /// The previous image as `fexecve` leaves it: replaced without running a destructor, so the
+    /// held connections are never given back to it.
+    fn replaced(held: Held, driving: AcceptDriveStop, accepting: AcceptStop) {
+        let _replaced = std::mem::ManuallyDrop::new((held, driving, accepting));
+    }
+
+    /// A socket pair whose kernel buffers hold far less than a large response, so its writer
+    /// waits for the client part way through.
+    fn narrow_pair() -> (UnixStream, UnixStream) {
+        let (server, client) = UnixStream::pair().unwrap();
+        rustix::net::sockopt::set_socket_send_buffer_size(&server, 16 * 1024).unwrap();
+        rustix::net::sockopt::set_socket_recv_buffer_size(&client, 16 * 1024).unwrap();
+        (server, client)
+    }
+
+    async fn read_all(client: &mut UnixStream) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut bytes))
+            .await
+            .expect("the response ends")
+            .unwrap();
+        bytes
+    }
+
     /// Loopback end-to-end test: raw HTTP/1.1 bytes arrive on a real TCP socket, cross the
-    /// daemon's `ConnectionManager` + `ShmBuffer` + `uniserve_core::Connections` state machine,
-    /// and receive a byte-stream response without Axum or in-daemon HTTP parsing.
+    /// daemon's `ConnectionManager` and the `uniserve_core::Connections` machine, and receive a
+    /// byte-stream response without Axum or in-daemon HTTP parsing.
     #[tokio::test]
-    async fn tcp_loopback_roundtrips_through_shm_and_connections_machine() {
+    async fn tcp_loopback_roundtrips_through_the_connections_machine() {
         let listener = Listener::bind(&AdminConfig {
             host: "127.0.0.1".to_owned(),
             port: 0,
@@ -1340,17 +1567,7 @@ mod tests {
         let addr = listener.endpoint().unwrap().to_string();
 
         let manager = ConnectionManager::new(64 * 1024);
-        manager.set_consumer(Some(Arc::new(|_id, _gen, bytes| {
-            let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
-                return ByteDecision::NeedMore;
-            };
-            ByteDecision::Commit {
-                consumed: end + 4,
-                response: b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
-                    .to_vec(),
-                close_after: true,
-            }
-        })));
+        manager.set_consumer(Some(answering("ok")));
 
         let shutdown = CancellationToken::new();
         let server = tokio::spawn(Arc::clone(&manager).serve(listener, shutdown.clone()));
@@ -1358,7 +1575,7 @@ mod tests {
         let mut client = TcpStream::connect(&addr).await.unwrap();
         // Send fragmented request across two writes to exercise `NeedMore` -> `Commit`.
         client.write_all(b"GET /health HTTP/1.1\r\n").await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
         client.write_all(b"host: localhost\r\n\r\n").await.unwrap();
 
         let mut resp = Vec::new();
@@ -1372,65 +1589,196 @@ mod tests {
         server.await.unwrap().unwrap();
     }
 
-    /// Daemon `exec` handoff preserves an open socket and buffered unread bytes in its
-    /// `ShmBuffer`, and a subsequent `RestartEngine` replays them without byte loss (C2/C3).
+    /// Bytes a client sends while an exec's handover holds its connection (the old image's
+    /// reader stopped, the next image not yet reading) reach the next image's handler exactly
+    /// once, after the bytes received before the handover, which travel in the handover.
     #[tokio::test]
-    async fn exec_handoff_and_engine_restart_preserve_buffered_bytes() {
-        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
+    async fn bytes_arriving_during_a_handover_are_delivered_once_after_resume() {
+        let (server_sock, mut client) = UnixStream::pair().unwrap();
         let shutdown = CancellationToken::new();
         let manager = ConnectionManager::new(64 * 1024);
-        // Simulate engine loss before client bytes arrive: bytes buffer in ShmBuffer.
-        manager.lose_engine();
+        // The first image's handler always needs more: the request is not complete before the
+        // handover.
+        manager.set_consumer(Some(Arc::new(|_id, _generation, _bytes| {
+            ByteDecision::NeedMore
+        })));
         manager
             .accept_stream(Either::Right(server_sock), shutdown.clone())
             .unwrap();
-
-        client_sock
-            .write_all(b"GET /health HTTP/1.1\r\nhost: local\r\n\r\n")
+        client
+            .write_all(b"POST /v1/chat HTTP/1.1\r\n")
             .await
             .unwrap();
-        // Give reader task a moment to copy bytes into ShmBuffer.
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        assert_eq!(manager.open_count(), 1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
 
-        // Hand over across simulated exec.
-        // An exec's first transition stops the listeners' intake.
-        let _stopped = manager.stop_accepting().await;
-        let (handoff, fds) = manager.hand_over().unwrap();
+        let (handoff, fds, held, driving, accepting) = hand_over(&manager).await;
+        // The handover holds the connection: these bytes wait in the socket.
+        client.write_all(b"host: x\r\n\r\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
         shutdown.cancel();
-        assert_eq!(handoff.connections.len(), 1);
-        assert!(handoff.connections[0].rx_write_pos > 0);
+        replaced(held, driving, accepting);
 
-        // Resume in next image with a consumer and restart engine.
-        let next_shutdown = CancellationToken::new();
+        let committed = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&committed);
+        let next = CancellationToken::new();
         let resumed = ConnectionManager::resume(
             handoff,
             fds,
-            Some(Arc::new(|_id, _gen, bytes| {
+            Some(Arc::new(move |_id, _generation, bytes| {
                 let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
                     return ByteDecision::NeedMore;
                 };
+                service::lock(&seen).push(bytes[..end + 4].to_vec());
                 ByteDecision::Commit {
                     consumed: end + 4,
-                    response: b"HTTP/1.1 200 OK\r\ncontent-length: 7\r\nconnection: close\r\n\r\nresumed"
-                        .to_vec(),
+                    response: b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_vec(),
                     close_after: true,
                 }
             })),
-            next_shutdown.clone(),
+            next.clone(),
         )
         .unwrap();
-        resumed.restart_engine();
-        assert_eq!(resumed.engine_generation(), 1);
+        resumed.drive_pending();
 
-        let mut resp = Vec::new();
-        client_sock.read_to_end(&mut resp).await.unwrap();
-        assert!(
-            String::from_utf8_lossy(&resp).ends_with("resumed"),
-            "unexpected response: {}",
-            String::from_utf8_lossy(&resp)
+        let response = read_all(&mut client).await;
+        assert!(response.starts_with(b"HTTP/1.1 204"));
+        assert_eq!(
+            *service::lock(&committed),
+            vec![b"POST /v1/chat HTTP/1.1\r\nhost: x\r\n\r\n".to_vec()]
         );
-        next_shutdown.cancel();
+        next.cancel();
+    }
+
+    /// A response larger than the socket's buffer, to a client that reads only after the exec,
+    /// reaches it exactly once: the old image's writer stopped between two writes having
+    /// reported what it wrote, and the next image writes the rest from there.
+    #[tokio::test]
+    async fn a_response_written_across_a_handover_reaches_the_client_once() {
+        let body: Vec<u8> = (0..(1 << 20)).map(|i| (i % 251) as u8).collect();
+        let (server_sock, mut client) = narrow_pair();
+        let shutdown = CancellationToken::new();
+        let manager = ConnectionManager::new(64 * 1024);
+        let response = body.clone();
+        manager.set_consumer(Some(Arc::new(move |_id, _generation, bytes| {
+            let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+                return ByteDecision::NeedMore;
+            };
+            ByteDecision::Commit {
+                consumed: end + 4,
+                response: response.clone(),
+                close_after: false,
+            }
+        })));
+        manager
+            .accept_stream(Either::Right(server_sock), shutdown.clone())
+            .unwrap();
+        client
+            .write_all(b"GET /large HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        // The writer fills the socket's buffer and waits for the client, which does not read.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let (handoff, fds, held, driving, accepting) = hand_over(&manager).await;
+        let carried = handoff.connections[0].tx_write_pos;
+        assert!(
+            carried > 0 && carried < body.len(),
+            "carried {carried} bytes"
+        );
+        shutdown.cancel();
+        replaced(held, driving, accepting);
+
+        let next = CancellationToken::new();
+        let resumed = ConnectionManager::resume(handoff, fds, None, next.clone()).unwrap();
+        let mut received = vec![0_u8; body.len()];
+        tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut received))
+            .await
+            .expect("the response ends")
+            .unwrap();
+        assert!(received == body, "the response arrived altered");
+        resumed.close_connection(1);
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty(), "{} bytes arrived twice", rest.len());
+        next.cancel();
+    }
+
+    /// An exec that fails after the handover gives the connections back to this image: the bytes
+    /// that waited in the socket meanwhile are read and answered, a response written in part
+    /// before the handover is finished from where it stopped, and the listeners accept again.
+    #[tokio::test]
+    async fn a_failed_handover_resumes_serving() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("client.sock");
+        let listener = Listener::bind_over(&sock_path, 0o600).unwrap();
+        let manager = ConnectionManager::new(64 * 1024);
+        manager.set_consumer(Some(answering("served")));
+        let shutdown = CancellationToken::new();
+        let server = tokio::spawn(Arc::clone(&manager).serve(listener, shutdown.clone()));
+
+        let mut client = UnixStream::connect(&sock_path).await.unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let (_handoff, _fds, held, driving, accepting) = hand_over(&manager).await;
+        client.write_all(b"\r\n").await.unwrap();
+        // The exec did not happen: what it held is given back, in the order it was taken.
+        drop(held);
+        drop(driving);
+        drop(accepting);
+
+        let response = read_all(&mut client).await;
+        assert!(
+            String::from_utf8_lossy(&response).ends_with("served"),
+            "unexpected response: {}",
+            String::from_utf8_lossy(&response)
+        );
+
+        let mut later = UnixStream::connect(&sock_path).await.unwrap();
+        later.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let response = read_all(&mut later).await;
+        assert!(String::from_utf8_lossy(&response).ends_with("served"));
+        shutdown.cancel();
+        server.await.unwrap().unwrap();
+    }
+
+    /// A response the writer had written in part when a failed exec's handover stopped it is
+    /// finished from where it stopped, once.
+    #[tokio::test]
+    async fn a_failed_handover_finishes_a_response_from_where_it_stopped() {
+        let body: Vec<u8> = (0..(1 << 20)).map(|i| (i % 241) as u8).collect();
+        let (server_sock, mut client) = narrow_pair();
+        let shutdown = CancellationToken::new();
+        let manager = ConnectionManager::new(64 * 1024);
+        let response = body.clone();
+        manager.set_consumer(Some(Arc::new(move |_id, _generation, bytes| {
+            let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+                return ByteDecision::NeedMore;
+            };
+            ByteDecision::Commit {
+                consumed: end + 4,
+                response: response.clone(),
+                close_after: true,
+            }
+        })));
+        manager
+            .accept_stream(Either::Right(server_sock), shutdown.clone())
+            .unwrap();
+        client
+            .write_all(b"GET /large HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let (_handoff, _fds, held, driving, accepting) = hand_over(&manager).await;
+        drop(held);
+        drop(driving);
+        drop(accepting);
+
+        let received = read_all(&mut client).await;
+        assert_eq!(received.len(), body.len());
+        assert!(received == body, "the response arrived altered");
+        shutdown.cancel();
     }
 
     /// A client that connects while an exec's handover holds the accept loops waits in the
@@ -1444,18 +1792,7 @@ mod tests {
         let listener = Listener::bind_over(&sock_path, 0o600).unwrap();
 
         let manager = ConnectionManager::new(64 * 1024);
-        manager.set_consumer(Some(Arc::new(|_id, _generation, bytes| {
-            let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
-                return ByteDecision::NeedMore;
-            };
-            ByteDecision::Commit {
-                consumed: end + 4,
-                response:
-                    b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\nserved"
-                        .to_vec(),
-                close_after: true,
-            }
-        })));
+        manager.set_consumer(Some(answering("served")));
         let shutdown = CancellationToken::new();
         let server = tokio::spawn(Arc::clone(&manager).serve(listener, shutdown.clone()));
 
@@ -1463,18 +1800,14 @@ mod tests {
         let mut client = UnixStream::connect(&sock_path).await.unwrap();
         client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
         let mut first = [0_u8; 1];
-        let early = tokio::time::timeout(
-            std::time::Duration::from_millis(200),
-            client.read(&mut first),
-        );
+        let early = tokio::time::timeout(Duration::from_millis(200), client.read(&mut first));
         assert!(
             early.await.is_err(),
             "a client was answered while accepting was stopped"
         );
 
         drop(stopped);
-        let mut response = Vec::new();
-        client.read_to_end(&mut response).await.unwrap();
+        let response = read_all(&mut client).await;
         assert!(
             String::from_utf8_lossy(&response).ends_with("served"),
             "unexpected response: {}",
@@ -1484,6 +1817,8 @@ mod tests {
         server.await.unwrap().unwrap();
     }
 
+    /// A streamed response starts only once the machine committed its request bytes, after its
+    /// head: its chunks follow the head.
     #[tokio::test]
     async fn admin_listener_and_streaming_response_deliver_chunks_in_order() {
         let dir = tempfile::tempdir().unwrap();
@@ -1492,7 +1827,6 @@ mod tests {
 
         let manager = ConnectionManager::new(64 * 1024);
         let mgr_weak = Arc::downgrade(&manager);
-        let handle = tokio::runtime::Handle::current();
         manager.set_consumer(Some(Arc::new(move |id, generation, bytes| {
             let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
                 return ByteDecision::NeedMore;
@@ -1501,14 +1835,17 @@ mod tests {
                 return ByteDecision::NeedMore;
             };
             assert_eq!(mgr.listener_of(id), Some(ADMIN_LISTENER));
-            handle.spawn(async move {
-                mgr.send_response(id, generation, b"chunk-1\n".to_vec());
-                mgr.send_response(id, generation, b"chunk-2\n".to_vec());
-                mgr.close_connection(id);
-            });
             ByteDecision::Stream {
                 consumed: end + 4,
                 initial: b"HTTP/1.1 200 OK\r\n\r\nhead\n".to_vec(),
+                start: Box::new(move |delivered| {
+                    assert_eq!(delivered.connection(), id);
+                    tokio::spawn(async move {
+                        mgr.respond(id, generation, b"chunk-1\n".to_vec()).unwrap();
+                        mgr.respond(id, generation, b"chunk-2\n".to_vec()).unwrap();
+                        mgr.close_connection(id);
+                    });
+                }),
             }
         })));
 
@@ -1524,8 +1861,7 @@ mod tests {
             .write_all(b"POST /admin/query HTTP/1.1\r\nhost: admin\r\n\r\n")
             .await
             .unwrap();
-        let mut resp = Vec::new();
-        client.read_to_end(&mut resp).await.unwrap();
+        let resp = read_all(&mut client).await;
         assert_eq!(
             String::from_utf8(resp).unwrap(),
             "HTTP/1.1 200 OK\r\n\r\nhead\nchunk-1\nchunk-2\n"
@@ -1533,6 +1869,58 @@ mod tests {
 
         shutdown.cancel();
         server.await.unwrap().unwrap();
+    }
+
+    /// A commit the machine refuses (the engine generation changed while the handler ran) has no
+    /// effect: the stream it decided does not start, its head is not written, and the request
+    /// bytes stay unread for the call under the new generation, which streams the response once.
+    #[tokio::test]
+    async fn a_refused_commit_starts_no_stream() {
+        let (server_sock, mut client) = UnixStream::pair().unwrap();
+        let shutdown = CancellationToken::new();
+        let manager = ConnectionManager::new(64 * 1024);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
+        let mgr_weak = Arc::downgrade(&manager);
+        let (counted, starts) = (Arc::clone(&calls), Arc::clone(&started));
+        manager.set_consumer(Some(Arc::new(move |id, generation, bytes| {
+            let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+                return ByteDecision::NeedMore;
+            };
+            let Some(mgr) = mgr_weak.upgrade() else {
+                return ByteDecision::NeedMore;
+            };
+            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                // The engine that ran this call is replaced before it answers.
+                mgr.lose_engine();
+                mgr.restart_engine();
+            }
+            let starts = Arc::clone(&starts);
+            ByteDecision::Stream {
+                consumed: end + 4,
+                initial: format!("HTTP/1.1 200 OK\r\n\r\ngeneration {generation}\n").into_bytes(),
+                start: Box::new(move |_delivered| {
+                    starts.fetch_add(1, Ordering::SeqCst);
+                    mgr.close_connection(id);
+                }),
+            }
+        })));
+        manager
+            .accept_stream(Either::Right(server_sock), shutdown.clone())
+            .unwrap();
+        client
+            .write_all(b"POST /v1/chat/completions HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+
+        let resp = read_all(&mut client).await;
+        assert_eq!(
+            String::from_utf8(resp).unwrap(),
+            "HTTP/1.1 200 OK\r\n\r\ngeneration 1\n"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        shutdown.cancel();
     }
 
     #[tokio::test]
@@ -1552,9 +1940,7 @@ mod tests {
         );
         client_sock.write_all(req.as_bytes()).await.unwrap();
 
-        let mut resp = Vec::new();
-        client_sock.read_to_end(&mut resp).await.unwrap();
-        let text = String::from_utf8(resp).unwrap();
+        let text = String::from_utf8(read_all(&mut client_sock).await).unwrap();
         assert!(
             text.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
             "expected 413 response, got:\n{text}"
@@ -1569,20 +1955,7 @@ mod tests {
     async fn exec_handoff_with_only_closed_connections_does_not_reuse_closed_conn_ids() {
         let shutdown = CancellationToken::new();
         let manager = ConnectionManager::new(64 * 1024);
-        let echo_consumer = || -> ByteConsumer {
-            Arc::new(|_id, _gen, bytes| {
-                let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
-                    return ByteDecision::NeedMore;
-                };
-                ByteDecision::Commit {
-                    consumed: end + 4,
-                    response: b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
-                        .to_vec(),
-                    close_after: true,
-                }
-            })
-        };
-        manager.set_consumer(Some(echo_consumer()));
+        manager.set_consumer(Some(answering("ok")));
 
         // Open and close a connection before `exec`, leaving zero live connections at handoff.
         {
@@ -1594,24 +1967,20 @@ mod tests {
                 .write_all(b"POST /admin/query HTTP/1.1\r\nhost: admin\r\n\r\n")
                 .await
                 .unwrap();
-            let mut resp = Vec::new();
-            client_sock.read_to_end(&mut resp).await.unwrap();
+            let resp = read_all(&mut client_sock).await;
             assert!(String::from_utf8_lossy(&resp).ends_with("ok"));
         }
         assert_eq!(manager.open_count(), 0);
 
-        // An exec's first transition stops the listeners' intake.
-
-        let _stopped = manager.stop_accepting().await;
-
-        let (handoff, fds) = manager.hand_over().unwrap();
+        let (handoff, fds, held, driving, accepting) = hand_over(&manager).await;
         shutdown.cancel();
+        replaced(held, driving, accepting);
         assert!(handoff.connections.is_empty());
         assert!(handoff.next_id > 1);
 
         let next_shutdown = CancellationToken::new();
         let resumed =
-            ConnectionManager::resume(handoff, fds, Some(echo_consumer()), next_shutdown.clone())
+            ConnectionManager::resume(handoff, fds, Some(answering("ok")), next_shutdown.clone())
                 .unwrap();
         let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
         resumed
@@ -1625,14 +1994,7 @@ mod tests {
             .write_all(b"POST /admin/query HTTP/1.1\r\nhost: admin\r\n\r\n")
             .await
             .unwrap();
-        let mut resp = Vec::new();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            client_sock.read_to_end(&mut resp),
-        )
-        .await
-        .expect("post-exec connection must not stall on DuplicateConnId")
-        .unwrap();
+        let resp = read_all(&mut client_sock).await;
         assert!(String::from_utf8_lossy(&resp).ends_with("ok"));
         next_shutdown.cancel();
     }
@@ -1653,14 +2015,11 @@ mod tests {
             .unwrap();
         let payload = b"GET /health HTTP/1.1\r\nhost: local\r\n\r\n";
         client_sock.write_all(payload).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
 
-        // An exec's first transition stops the listeners' intake.
-
-        let _stopped = manager.stop_accepting().await;
-
-        let (handoff, fds) = manager.hand_over().unwrap();
+        let (handoff, fds, held, driving, accepting) = hand_over(&manager).await;
         shutdown.cancel();
+        replaced(held, driving, accepting);
         let rec = handoff.machine.connections.get(&conn_id).unwrap();
         assert!(
             rec.rx_buf.is_empty(),
@@ -1674,8 +2033,7 @@ mod tests {
 
         // Resume with an async consumer and verify buffered rx bytes are rehydrated from memfd.
         let next_shutdown = CancellationToken::new();
-        let resumed =
-            ConnectionManager::resume(handoff, fds, None, next_shutdown.clone()).unwrap();
+        let resumed = ConnectionManager::resume(handoff, fds, None, next_shutdown.clone()).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_clone = Arc::clone(&seen);
         resumed.set_async_consumer(Some(Arc::new(move |_id, _gen, bytes| {
@@ -1684,8 +2042,9 @@ mod tests {
                 *service::lock(&seen_clone) = bytes.clone();
                 ByteDecision::Commit {
                     consumed: bytes.len(),
-                    response: b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nasync"
-                        .to_vec(),
+                    response:
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nasync"
+                            .to_vec(),
                     close_after: true,
                 }
             })
@@ -1693,66 +2052,9 @@ mod tests {
         resumed.restart_engine();
         assert_eq!(resumed.engine_generation(), 1);
 
-        let mut resp = Vec::new();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            client_sock.read_to_end(&mut resp),
-        )
-        .await
-        .expect("resumed async consumer responds")
-        .unwrap();
+        let resp = read_all(&mut client_sock).await;
         assert_eq!(*service::lock(&seen), payload);
         assert!(String::from_utf8_lossy(&resp).ends_with("async"));
         next_shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn stream_commit_seq_orders_response_head_strictly_before_spawned_chunks() {
-        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
-        let shutdown = CancellationToken::new();
-        let manager = ConnectionManager::new(64 * 1024);
-        let mgr_weak = Arc::downgrade(&manager);
-        manager.set_async_consumer(Some(Arc::new(move |id, _gen, bytes| {
-            let mgr_weak = std::sync::Weak::clone(&mgr_weak);
-            Box::pin(async move {
-                let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
-                    return ByteDecision::NeedMore;
-                };
-                if let Some(mgr) = mgr_weak.upgrade() {
-                    let seq = mgr.commit_seq(id).unwrap_or(0);
-                    tokio::spawn(async move {
-                        mgr.wait_commit_after(id, seq).await;
-                        mgr.send_response_current(id, b"data: tok1\n\n".to_vec());
-                        mgr.send_response_current(id, b"data: [DONE]\n\n".to_vec());
-                        mgr.close_connection(id);
-                    });
-                }
-                ByteDecision::Stream {
-                    consumed: end + 4,
-                    initial: b"HTTP/1.1 200 OK\r\n\r\n".to_vec(),
-                }
-            })
-        })));
-
-        manager
-            .accept_stream(Either::Right(server_sock), shutdown.clone())
-            .unwrap();
-        client_sock
-            .write_all(b"POST /v1/chat/completions HTTP/1.1\r\n\r\n")
-            .await
-            .unwrap();
-        let mut resp = Vec::new();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            client_sock.read_to_end(&mut resp),
-        )
-        .await
-        .expect("streamed response finishes")
-        .unwrap();
-        assert_eq!(
-            String::from_utf8(resp).unwrap(),
-            "HTTP/1.1 200 OK\r\n\r\ndata: tok1\n\ndata: [DONE]\n\n"
-        );
-        shutdown.cancel();
     }
 }

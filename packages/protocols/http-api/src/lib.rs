@@ -264,7 +264,7 @@ pub fn register() {
 #[cfg(test)]
 mod tests {
     use uniserve::handler::Usage;
-    use uniserve_core::connections::{Connections, Input, Output as ConnOutput};
+    use uniserve_core::connections::{Connections, Input, Output as ConnOutput, recorded};
     use uniserve_core::machine::{Machine as _, drain};
 
     use super::*;
@@ -277,10 +277,7 @@ mod tests {
         let handler = HttpApi::with_api_key("secret");
         let mut conns = Connections::new([1]);
         conns.take(Input::Take { listener: 1 });
-        conns.take(Input::Accept {
-            listener: 1,
-            connection: 1,
-        });
+        conns.take(recorded::accept(1, 1));
         let _ = drain(&mut conns);
 
         // Fragment 1: incomplete HTTP/1.1 request -> Handler returns Ok(None) -> AcceptNeedMore.
@@ -294,10 +291,7 @@ mod tests {
             len: avail,
         });
         assert!(handler.accept(conns.unread(1)).unwrap().is_none());
-        conns.take(Input::AcceptNeedMore {
-            connection: 1,
-            generation: conns.engine_gen(),
-        });
+        conns.take(recorded::need_more(1, conns.engine_gen()));
         assert_eq!(conns.rx_off(1), 0);
 
         // Fragment 2 completes `/health` AND pipelines an unauthorized `/v1/models` request.
@@ -308,10 +302,14 @@ mod tests {
         });
 
         // Daemon `exec` happens before engine commits `/health`: unread bytes survive intact.
+        conns.take(Input::StopIntake);
         conns.take(Input::DaemonExecStart);
-        let _ = drain(&mut conns);
-        let mut conns = Connections::restore(conns.snapshot());
-        conns.take(Input::DaemonExecFinish);
+        let mut started = drain(&mut conns);
+        let Some(ConnOutput::Handover(handover)) = started.pop() else {
+            panic!("an exec's start is answered with a handover");
+        };
+        let (mut conns, adopted) = Connections::restore(conns.snapshot(&handover));
+        conns.take(adopted.finished());
         let _ = drain(&mut conns);
 
         // Engine dies mid-accept and restarts at generation 1.
@@ -332,11 +330,7 @@ mod tests {
             len: avail,
         });
         let (consumed1, req1) = handler.accept(conns.unread(1)).unwrap().unwrap();
-        conns.take(Input::AcceptCommit {
-            connection: 1,
-            generation: 1,
-            consumed: consumed1,
-        });
+        conns.take(recorded::commit(1, 1, consumed1));
         let resp1 = handler.respond(&req1, &[]);
         assert!(resp1.finished);
         conns.take(Input::Respond {
@@ -357,11 +351,7 @@ mod tests {
             len: avail2,
         });
         let (consumed2, req2) = handler.accept(conns.unread(1)).unwrap().unwrap();
-        conns.take(Input::AcceptCommit {
-            connection: 1,
-            generation: 1,
-            consumed: consumed2,
-        });
+        conns.take(recorded::commit(1, 1, consumed2));
         let resp2 = handler.respond(&req2, &[]);
         assert!(resp2.finished);
         assert!(

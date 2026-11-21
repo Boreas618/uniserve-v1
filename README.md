@@ -23,7 +23,7 @@ Each node runs two processes from the single `uniserve` binary:
 The shipped source files in `core/src/` are verified directly in place under Verus with zero `assume`, `admit`, `external_body`, `unsafe`, or `serde`, and zero duplicate model copies ([tools/verification/README.md](tools/verification/README.md)):
 
 ```bash
-VERUS_THREADS=16 tools/verification/scripts/verus_core.sh   # 2,674 verified, 0 errors
+VERUS_THREADS=16 tools/verification/scripts/verus_core.sh   # 2,856 verified, 0 errors
 ```
 
 Every core machine also carries:

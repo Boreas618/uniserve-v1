@@ -63,10 +63,29 @@ struct LiveDeployment {
 type PauseTx = tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<Option<StreamHandoff>>>;
 type PauseRx = tokio::sync::oneshot::Receiver<tokio::sync::oneshot::Sender<Option<StreamHandoff>>>;
 
+/// How long an exec waits for each compute response to reach a clean event boundary and hand
+/// itself over; one that does not by then is stopped and ended with an error response.
+const PAUSE_GRACE: Duration = Duration::from_secs(2);
+
+/// Resumes in this image a response an exec that did not happen had handed over.
+pub(crate) type Resume = Arc<dyn Fn(&Arc<ActiveStreams>, StreamHandoff) + Send + Sync>;
+
+/// One in-flight compute response: its connection, whether it streams (its head left with its
+/// request's commit), where an exec's pause reaches it, and its task.
+struct ActiveStream {
+    conn_id: uniserve_core::connections::ConnId,
+    streamed: bool,
+    pause: PauseTx,
+    task: tokio::task::JoinHandle<()>,
+}
+
 #[derive(Default)]
 struct ActiveStreamsState {
     paused: bool,
-    entries: BTreeMap<uniserve_core::connections::ConnId, PauseTx>,
+    /// The identity the next response takes: responses are keyed by their own identity, so two
+    /// responses of one connection (a pipelined request's after another's) never collide.
+    next: u64,
+    entries: BTreeMap<u64, ActiveStream>,
 }
 
 /// Registry of in-flight compute response tasks that can pause at a clean event boundary and
@@ -74,87 +93,199 @@ struct ActiveStreamsState {
 #[derive(Default)]
 pub(crate) struct ActiveStreams {
     state: Mutex<ActiveStreamsState>,
+    /// What resumes the responses a failed exec had handed over; installed while a deployment
+    /// serves.
+    resume: Mutex<Option<Resume>>,
 }
 
-/// RAII guard restoring `ActiveStreams` intake if daemon `exec` aborts before replacing the
-/// process.
+/// The responses paused for a daemon `exec` ([`ActiveStreams::pause_all`]). A successful exec
+/// replaces the process and drops nothing; dropping it means the exec did not happen: the
+/// registry takes responses again, and every response handed over goes on in this image.
 pub(crate) struct ActiveStreamsPauseGuard {
     streams: Arc<ActiveStreams>,
+    handed: Vec<StreamHandoff>,
 }
 
 impl Drop for ActiveStreamsPauseGuard {
     fn drop(&mut self) {
         service::lock(&self.streams.state).paused = false;
+        let resume = service::lock(&self.streams.resume).clone();
+        let handed = std::mem::take(&mut self.handed);
+        match resume {
+            Some(resume) => {
+                for stream in handed {
+                    resume(&self.streams, stream);
+                }
+            }
+            None => {
+                if !handed.is_empty() {
+                    warn!(
+                        responses = handed.len(),
+                        "responses handed over to an exec that did not happen have no deployment to go on in"
+                    );
+                }
+            }
+        }
     }
 }
 
 impl ActiveStreams {
-    /// Synchronously registers `conn_id` before `ByteDecision::Stream` consumes its bytes.
-    /// Returns `None` once [`Self::pause_all`] has frozen registrations for daemon `exec`, telling
-    /// the byte consumer to return `NeedMore` so unread request bytes survive intact across `exec`.
-    fn try_register(
+    /// Starts the response `task` makes for `conn_id`, registered so that an exec's pause
+    /// reaches it; `streamed` says whether its head already left. Returns `false`, starting
+    /// nothing, once [`Self::pause_all`] froze the registry for an exec.
+    fn spawn<F, Fut>(
         self: &Arc<Self>,
         conn_id: uniserve_core::connections::ConnId,
-    ) -> Option<(PauseRx, ActiveStreamGuard)> {
-        let mut state = service::lock(&self.state);
-        if state.paused {
-            return None;
-        }
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        state.entries.insert(conn_id, tx);
-        Some((
-            rx,
+        streamed: bool,
+        task: F,
+    ) -> bool
+    where
+        F: FnOnce(PauseRx, ActiveStreamGuard) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let id = {
+            let mut state = service::lock(&self.state);
+            if state.paused {
+                return false;
+            }
+            state.next += 1;
+            state.next - 1
+        };
+        let (pause, pause_rx) = tokio::sync::oneshot::channel();
+        // Made outside the lock: a task that drops its registration at once removes it then.
+        let future = task(
+            pause_rx,
             ActiveStreamGuard {
                 streams: Arc::clone(self),
-                conn_id,
+                id,
             },
-        ))
+        );
+        let mut state = service::lock(&self.state);
+        if state.paused {
+            // An exec's pause came meanwhile: the response does not start.
+            drop(state);
+            drop(future);
+            return false;
+        }
+        // Spawned under the lock: the task's registration, which its end removes, is in place
+        // before it can end.
+        let task = tokio::spawn(future);
+        state.entries.insert(
+            id,
+            ActiveStream {
+                conn_id,
+                streamed,
+                pause,
+                task,
+            },
+        );
+        true
+    }
+
+    /// Installs what resumes the responses a failed exec had handed over.
+    pub(crate) fn set_resume(&self, resume: Option<Resume>) {
+        *service::lock(&self.resume) = resume;
     }
 
     /// Signals every active compute task to pause at its next clean event boundary, detach its
-    /// engine stream without cancelling it, and return its serializable [`StreamHandoff`].
+    /// engine streams without cancelling them, and return its serializable [`StreamHandoff`].
+    ///
+    /// Every response whose request bytes were committed is accounted for: it is handed over,
+    /// or it ended its own response, or, when it does not reach a boundary within
+    /// [`PAUSE_GRACE`], it is stopped before it writes again and ended here with an error
+    /// response (or, when its head already left, with the connection's close).
     pub(crate) async fn pause_all(
         self: &Arc<Self>,
+        conns: &Arc<ConnectionManager>,
     ) -> (Vec<StreamHandoff>, ActiveStreamsPauseGuard) {
-        let pending: Vec<_> = {
+        let pending: Vec<ActiveStream> = {
             let mut state = service::lock(&self.state);
             state.paused = true;
             std::mem::take(&mut state.entries).into_values().collect()
         };
+        let paused = pending.into_iter().map(|stream| async move {
+            let ActiveStream {
+                conn_id,
+                streamed,
+                pause,
+                mut task,
+            } = stream;
+            let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+            // A task that no longer listens for the pause has the grace to end by itself.
+            let listening = pause.send(reply_tx).is_ok();
+            let answered = tokio::time::timeout(PAUSE_GRACE, async {
+                if listening {
+                    (&mut reply_rx).await.ok()
+                } else {
+                    let _ = (&mut task).await;
+                    None
+                }
+            })
+            .await;
+            match answered {
+                Ok(Some(handoff)) => handoff,
+                // The task ended its response without handing it over.
+                Ok(None) if listening || task.is_finished() => None,
+                Ok(None) | Err(_) => {
+                    // Past the grace: the task stops at its next await, before it writes again,
+                    // unless it handed itself over meanwhile.
+                    task.abort();
+                    let ended = (&mut task).await.is_ok();
+                    match reply_rx.try_recv() {
+                        Ok(handoff) => handoff,
+                        Err(_) if ended => None,
+                        Err(_) => {
+                            end_unfinished(conns, conn_id, streamed);
+                            None
+                        }
+                    }
+                }
+            }
+        });
+        let handed: Vec<StreamHandoff> = futures::future::join_all(paused)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
         let guard = ActiveStreamsPauseGuard {
             streams: Arc::clone(self),
+            handed: handed.clone(),
         };
-        let mut replies = Vec::with_capacity(pending.len());
-        for trigger in pending {
-            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-            if trigger.send(reply_tx).is_ok() {
-                replies.push(reply_rx);
-            }
-        }
-        let results = futures::future::join_all(
-            replies
-                .into_iter()
-                .map(|reply_rx| tokio::time::timeout(Duration::from_secs(2), reply_rx)),
-        )
-        .await;
-        let handoffs = results
-            .into_iter()
-            .filter_map(|outcome| outcome.ok()?.ok()?)
-            .collect();
-        (handoffs, guard)
+        (handed, guard)
     }
+}
+
+/// Ends a compute response that cannot go on, whose request bytes were committed: a response
+/// whose head has not left is answered with a 503 its client retries; one that streams, whose
+/// head left, ends with its connection's close.
+fn end_unfinished(
+    conns: &ConnectionManager,
+    conn_id: uniserve_core::connections::ConnId,
+    streamed: bool,
+) {
+    if !streamed {
+        let response = http_error_response(
+            503,
+            "Service Unavailable",
+            "server_restarting",
+            "The server restarted before the response was ready; retry the request",
+            Some(1),
+            true,
+        );
+        conns.respond_current(conn_id, response);
+    }
+    conns.close_connection(conn_id);
+    crate::observation::record::REQUESTS.record_completed(true);
 }
 
 struct ActiveStreamGuard {
     streams: Arc<ActiveStreams>,
-    conn_id: uniserve_core::connections::ConnId,
+    id: u64,
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
-        service::lock(&self.streams.state)
-            .entries
-            .remove(&self.conn_id);
+        service::lock(&self.streams.state).entries.remove(&self.id);
     }
 }
 
@@ -1314,35 +1445,45 @@ impl Node {
                                         }))
                                         .map(|(prefill, decode)| (target(prefill), target(decode)))
                                         .collect();
-                                if let Some(conns) = conns_opt {
-                                    // Register synchronously before returning `ByteDecision::Stream`
-                                    // so `ActiveStreams::pause_all` can never miss a compute request
-                                    // whose bytes have already been consumed from `rx_buf`.
-                                    let Some((pause_rx, stream_guard)) =
-                                        bridge_streams.try_register(conn_id)
-                                    else {
-                                        return crate::connections::ByteDecision::NeedMore;
-                                    };
-                                    let commit_seq = conns.commit_seq(conn_id).unwrap_or(0);
-                                    let task_leader = Arc::clone(&bridge_leader);
-                                    let task_recorder = bridge_recorder.clone();
-                                    tokio::spawn(drive_compute_request(
-                                        conn_id,
-                                        commit_seq,
-                                        task_leader,
-                                        task_recorder,
-                                        conns,
-                                        pause_rx,
-                                        stream_guard,
-                                        task,
-                                        routes,
-                                        permit,
-                                        server_cfg.request_timeout,
-                                    ));
-                                }
+                                let Some(conns) = conns_opt else {
+                                    return crate::connections::ByteDecision::NeedMore;
+                                };
+                                // The response starts only once the machine committed its request
+                                // bytes and queued its head; it is registered then, within the
+                                // accept call an exec waits for before it pauses the responses, so
+                                // the pause reaches every response whose bytes were committed.
+                                let task_leader = Arc::clone(&bridge_leader);
+                                let task_recorder = bridge_recorder.clone();
+                                let request_timeout = server_cfg.request_timeout;
+                                let start: crate::connections::StreamStart =
+                                    Box::new(move |_delivered| {
+                                        let streamed = task.streamed;
+                                        let started = bridge_streams.spawn(
+                                            conn_id,
+                                            streamed,
+                                            |pause_rx, guard| {
+                                                drive_compute_request(
+                                                    conn_id,
+                                                    task_leader,
+                                                    task_recorder,
+                                                    Arc::clone(&conns),
+                                                    pause_rx,
+                                                    guard,
+                                                    task,
+                                                    routes,
+                                                    permit,
+                                                    request_timeout,
+                                                )
+                                            },
+                                        );
+                                        if !started {
+                                            end_unfinished(&conns, conn_id, streamed);
+                                        }
+                                    });
                                 crate::connections::ByteDecision::Stream {
                                     consumed,
                                     initial: response,
+                                    start,
                                 }
                             }
                             Ok(other) => {
@@ -1389,23 +1530,40 @@ impl Node {
             // without emitting a redundant `Input::RestartEngine` when the engine is already live.
             self.connections.drive_pending();
         }
+        let resume: Resume = {
+            let leader = Arc::clone(&leader);
+            let recorder = self.recorder.clone();
+            let conns = Arc::clone(&self.connections);
+            let in_flight = Arc::clone(&in_flight);
+            Arc::new(move |streams: &Arc<ActiveStreams>, stream: StreamHandoff| {
+                let conn_id = stream.conn_id;
+                let streamed = stream.streamed;
+                let task_leader = Arc::clone(&leader);
+                let task_recorder = recorder.clone();
+                let task_conns = Arc::clone(&conns);
+                let permit = in_flight.acquire_unbounded();
+                let request_timeout = leader.server_config().request_timeout;
+                let started = streams.spawn(conn_id, streamed, |pause_rx, guard| {
+                    resume_compute_request(
+                        stream,
+                        task_leader,
+                        task_recorder,
+                        task_conns,
+                        pause_rx,
+                        guard,
+                        permit,
+                        request_timeout,
+                    )
+                });
+                if !started {
+                    end_unfinished(&conns, conn_id, streamed);
+                }
+            })
+        };
         for stream in streams {
-            let task_leader = Arc::clone(&leader);
-            let task_recorder = self.recorder.clone();
-            let task_conns = Arc::clone(&self.connections);
-            let task_streams = Arc::clone(&self.active_streams);
-            let permit = in_flight.acquire_unbounded();
-            let request_timeout = leader.server_config().request_timeout;
-            tokio::spawn(resume_compute_request(
-                stream,
-                task_leader,
-                task_recorder,
-                task_conns,
-                task_streams,
-                permit,
-                request_timeout,
-            ));
+            resume(&self.active_streams, stream);
         }
+        self.active_streams.set_resume(Some(resume));
         // Wake buffered connections whenever a replica recovers from an engine crash or switches
         // to a newly serving engine client, and mark engine loss when no replica serves.
         let recovery_watcher = {
@@ -1434,16 +1592,24 @@ impl Node {
                     else {
                         break;
                     };
+                    // The machine's engine generation is the set of serving engine processes:
+                    // a process that left ends it (its handler calls and the responses it
+                    // formatted are refused from then on), and the processes serving then
+                    // start the next.
                     let current = live_clients(&leader);
                     let had_serving = !previous.is_empty();
-                    let has_new_serving = current
+                    let departed = previous
                         .iter()
-                        .any(|candidate| !previous.iter().any(|old| old.ptr_eq(candidate)));
-                    if current.is_empty() && had_serving {
+                        .any(|old| !current.iter().any(|now| old.ptr_eq(now)));
+                    let arrived = current
+                        .iter()
+                        .any(|now| !previous.iter().any(|old| old.ptr_eq(now)));
+                    if departed {
                         connections.lose_engine();
-                    } else if !had_serving && !current.is_empty() {
+                    }
+                    if !current.is_empty() && (departed || !had_serving) {
                         connections.restart_engine();
-                    } else if has_new_serving {
+                    } else if arrived {
                         connections.drive_pending();
                     }
                     previous = current;
@@ -1501,6 +1667,7 @@ impl Node {
             info!("probes over the run: {line}");
         }
         self.set(Serving::Stopping);
+        self.active_streams.set_resume(None);
         self.connections.lose_engine();
         if installed_bridge {
             self.connections.set_consumer(None);
@@ -2033,9 +2200,13 @@ async fn send_format(
     events: Vec<proto::request::wire::TimedEvent>,
 ) -> Option<FormatResult> {
     // Retry across transient engine deaths (such as trial rollback or standby promotion/relaunch)
-    // by awaiting a live serving client via `leader.wait_client()`.
+    // by awaiting a live serving client via `leader.wait_client()`. The response is written under
+    // the engine generation the connections machine stated when the formatting began: when the
+    // serving engines changed meanwhile the machine refuses it, nothing is written, and the same
+    // events are formatted again under the engines serving now.
     let mut attempt = 0u32;
-    let reply = loop {
+    loop {
+        let generation = conns.serving_generation().await;
         let client = match leader.wait_client().await {
             Ok(client) => client,
             Err(error) => {
@@ -2051,13 +2222,45 @@ async fn send_format(
             .await
         {
             Ok(crate::engine::client::EngineReply::FormattedEvents {
-                session,
+                session: next_session,
                 response,
                 finished,
                 failed,
                 samples,
             }) => {
-                break (session, response, finished, failed, samples);
+                let live = if response.is_empty() {
+                    conns.is_live(conn_id)
+                } else {
+                    match conns.respond(conn_id, generation, response) {
+                        Ok(()) => true,
+                        Err(
+                            uniserve_core::connections::ConnectionFault::StaleGeneration { .. }
+                            | uniserve_core::connections::ConnectionFault::EngineNotAlive,
+                        ) if attempt < 8 => {
+                            attempt += 1;
+                            continue;
+                        }
+                        Err(fault) => {
+                            if conns.is_live(conn_id) {
+                                warn!(conn_id, %fault, "a formatted response was refused");
+                            }
+                            false
+                        }
+                    }
+                };
+                if !samples.is_empty() {
+                    recorder.samples(
+                        &crate::observation::Labels::new(),
+                        recorder.revision(),
+                        &samples,
+                    );
+                }
+                return Some(FormatResult {
+                    session: next_session,
+                    finished,
+                    failed,
+                    live,
+                });
             }
             Err(error)
                 if attempt < 8
@@ -2079,26 +2282,7 @@ async fn send_format(
                 return None;
             }
         }
-    };
-    let (next_session, response, finished, failed, samples) = reply;
-    if !samples.is_empty() {
-        recorder.samples(
-            &crate::observation::Labels::new(),
-            recorder.revision(),
-            &samples,
-        );
     }
-    let live = if response.is_empty() {
-        conns.is_live(conn_id)
-    } else {
-        conns.send_response_current(conn_id, response)
-    };
-    Some(FormatResult {
-        session: next_session,
-        finished,
-        failed,
-        live,
-    })
 }
 
 /// Unconditional in-flight compute-task tracker enforcing optional concurrency limits and
@@ -2336,11 +2520,10 @@ type ChoiceRoute = (Option<(u32, u32)>, Option<(u32, u32)>);
 /// refused refuses the response.
 #[expect(
     clippy::too_many_arguments,
-    reason = "carries connection, commit sequence, leader, recorder, streams registry, task, routes, concurrency permit, and timeout"
+    reason = "carries connection, leader, recorder, streams registry, task, routes, concurrency permit, and timeout"
 )]
 async fn drive_compute_request(
     conn_id: uniserve_core::connections::ConnId,
-    commit_seq: u64,
     leader: Arc<Leader>,
     recorder: Recorder,
     conns: Arc<ConnectionManager>,
@@ -2352,10 +2535,6 @@ async fn drive_compute_request(
     request_timeout: Option<Duration>,
 ) {
     use proto::request::{Event, RejectionKind, Request as EngineRequest, RequestId, wire};
-
-    // Ensure `ByteDecision::Stream`'s initial response head has been committed and enqueued onto
-    // `conn_id`'s outbound queue before any chunk or error response is written.
-    conns.wait_commit_after(conn_id, commit_seq).await;
 
     // Per `ServerConfig::request_timeout`, timeout bounds time until response head is sent;
     // streamed requests have already sent their HTTP response head during `HandleBytes`.
@@ -2372,7 +2551,7 @@ async fn drive_compute_request(
             None,
             true,
         );
-        conns.send_response_current(conn_id, response);
+        conns.respond_current(conn_id, response);
         conns.close_connection(conn_id);
         crate::observation::record::REQUESTS.record_completed(true);
     };
@@ -2473,23 +2652,23 @@ async fn drive_compute_request(
 /// Resumes an in-flight compute response handed across daemon `exec` by taking over each of its
 /// choices' engine streams at the position the response consumed, and continuing formatting
 /// onto `stream.conn_id`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "carries the handoff, leader, recorder, connections, pause, registration, concurrency permit, and timeout"
+)]
 async fn resume_compute_request(
     stream: StreamHandoff,
     leader: Arc<Leader>,
     recorder: Recorder,
     conns: Arc<ConnectionManager>,
-    active_streams: Arc<ActiveStreams>,
+    pause_rx: PauseRx,
+    _guard: ActiveStreamGuard,
     _permit: InFlightGuard,
     request_timeout: Option<Duration>,
 ) {
     use proto::request::{Request as EngineRequest, RequestId, wire};
 
     let conn_id = stream.conn_id;
-    let Some((pause_rx, _guard)) = active_streams.try_register(conn_id) else {
-        conns.close_connection(conn_id);
-        crate::observation::record::REQUESTS.record_completed(true);
-        return;
-    };
 
     // A response of one choice states its stream in the handoff's own fields.
     let handoffs = if stream.choices.is_empty() {
@@ -2592,7 +2771,7 @@ async fn run_compute_loop(
             None,
             true,
         );
-        conns.send_response_current(conn_id, response);
+        conns.respond_current(conn_id, response);
         conns.close_connection(conn_id);
         crate::observation::record::REQUESTS.record_completed(true);
     };
@@ -2815,5 +2994,143 @@ async fn run_compute_loop(
             conns.close_connection(conn_id);
             crate::observation::record::REQUESTS.record_completed(true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::AsyncReadExt as _;
+    use tokio::net::UnixStream;
+    use tokio_util::either::Either;
+
+    use super::*;
+
+    /// The handoff of a response on `conn_id`.
+    fn handoff(conn_id: uniserve_core::connections::ConnId) -> StreamHandoff {
+        StreamHandoff {
+            conn_id,
+            replica: 0,
+            engine_request: 7,
+            consumed: 3,
+            record: None,
+            session: b"session".to_vec(),
+            streamed: true,
+            return_logprobs: false,
+            buffered_events: Vec::new(),
+            choices: Vec::new(),
+        }
+    }
+
+    /// A response that answers an exec's pause with its handoff.
+    async fn handing_over(
+        conn_id: uniserve_core::connections::ConnId,
+        pause: PauseRx,
+        _guard: ActiveStreamGuard,
+    ) {
+        if let Ok(reply) = pause.await {
+            let _ = reply.send(Some(handoff(conn_id)));
+        }
+    }
+
+    /// A connection served by `conns`, and its client.
+    fn connection(
+        conns: &Arc<ConnectionManager>,
+        shutdown: &CancellationToken,
+    ) -> (uniserve_core::connections::ConnId, UnixStream) {
+        let (server, client) = UnixStream::pair().unwrap();
+        let id = conns
+            .accept_stream(Either::Right(server), shutdown.clone())
+            .unwrap();
+        (id, client)
+    }
+
+    /// Every response whose request bytes were committed is accounted for at an exec's pause:
+    /// one that hands itself over is in the handover, and one that reaches no clean boundary
+    /// within the grace is stopped and ended with an error response, never left without one.
+    #[tokio::test]
+    async fn a_response_that_does_not_pause_is_ended_with_an_error() {
+        let shutdown = CancellationToken::new();
+        let conns = ConnectionManager::new(64 * 1024);
+        let streams = Arc::new(ActiveStreams::default());
+        let (slow, mut slow_client) = connection(&conns, &shutdown);
+        let (quick, _quick_client) = connection(&conns, &shutdown);
+
+        // Its response waits on something that never ends (a submission or a formatting
+        // call), never reaching a boundary at which it reads the pause.
+        assert!(streams.spawn(slow, false, |pause, guard| async move {
+            let _held = (pause, guard);
+            std::future::pending::<()>().await;
+        }));
+        assert!(streams.spawn(quick, true, move |pause, guard| {
+            handing_over(quick, pause, guard)
+        }));
+        let (handed, paused) = streams.pause_all(&conns).await;
+
+        assert_eq!(handed.len(), 1);
+        assert_eq!(handed[0].conn_id, quick);
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            slow_client.read_to_end(&mut response),
+        )
+        .await
+        .expect("the stopped response's connection closes")
+        .unwrap();
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{response}"
+        );
+        assert!(!conns.is_live(slow));
+        assert!(conns.is_live(quick));
+        // The exec replaces this image: nothing is resumed here.
+        let _replaced = std::mem::ManuallyDrop::new(paused);
+        shutdown.cancel();
+    }
+
+    /// An exec that does not happen gives the responses it paused back: the registry takes
+    /// responses again, and each one handed over goes on in this image.
+    #[tokio::test]
+    async fn a_failed_exec_resumes_the_responses_it_handed_over() {
+        let shutdown = CancellationToken::new();
+        let conns = ConnectionManager::new(64 * 1024);
+        let streams = Arc::new(ActiveStreams::default());
+        let (id, _client) = connection(&conns, &shutdown);
+        let resumed = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&resumed);
+        streams.set_resume(Some(Arc::new(
+            move |_streams: &Arc<ActiveStreams>, stream: StreamHandoff| {
+                service::lock(&seen).push(stream.conn_id);
+            },
+        )));
+
+        assert!(streams.spawn(id, true, move |pause, guard| handing_over(id, pause, guard)));
+        let (handed, paused) = streams.pause_all(&conns).await;
+        assert_eq!(handed.len(), 1);
+        assert!(!streams.spawn(id, true, |_pause, _guard| async {}));
+
+        drop(paused);
+        assert_eq!(*service::lock(&resumed), vec![id]);
+        assert!(streams.spawn(id, true, |_pause, _guard| async {}));
+        shutdown.cancel();
+    }
+
+    /// Two responses of one connection (a pipelined request's after another's) are two
+    /// registrations: an exec's pause reaches both.
+    #[tokio::test]
+    async fn responses_of_one_connection_do_not_collide() {
+        let shutdown = CancellationToken::new();
+        let conns = ConnectionManager::new(64 * 1024);
+        let streams = Arc::new(ActiveStreams::default());
+        let (id, _client) = connection(&conns, &shutdown);
+
+        assert!(streams.spawn(id, true, move |pause, guard| handing_over(id, pause, guard)));
+        assert!(streams.spawn(id, true, move |pause, guard| handing_over(id, pause, guard)));
+        let (handed, paused) = streams.pause_all(&conns).await;
+        assert_eq!(handed.len(), 2);
+        let _replaced = std::mem::ManuallyDrop::new(paused);
+        shutdown.cancel();
     }
 }

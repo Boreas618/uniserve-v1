@@ -287,6 +287,15 @@ DaemonExecFinish ==
     /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execCount, taking,
                    engineVars, delivered, written>>
 
+\* An exec whose handover began did not replace the image, which goes on with the machine it
+\* handed over; its intake stays stopped until ResumeIntake gives the listeners back.
+DaemonExecCancel ==
+    /\ execing
+    /\ execing' = FALSE
+    /\ lastEvent' = "ExecCancelled"
+    /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execCount, intakeOpen, taking,
+                   engineVars, delivered, written>>
+
 LoseEngine ==
     /\ engineAlive
     /\ lossCount < MaxLosses
@@ -345,6 +354,7 @@ Next ==
     \/ \E c \in Conns : CloseConn(c)
     \/ DaemonExecStart
     \/ DaemonExecFinish
+    \/ DaemonExecCancel
     \/ LoseEngine
     \/ RestartEngine
     \/ \E c \in Conns : HazardStaleAcceptCommit(c)

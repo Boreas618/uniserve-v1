@@ -65,3 +65,15 @@ Each entry is written before the run it names and is not edited afterwards; the 
     - `MC_MultiRecovery`: 30 traces, 339 steps, 14/14 actions, **0 mismatches**.
   - **Rust-side hazards (`scripts/rust_hazards.py`):** baseline PASS; **11/11** surgical guard mutations on shipped `core/src/connections.rs` broke their exact target properties (`SkipReadByte` → `C1_InboundOrder`, `DuplicateConsume` → `C1_InboundOrder`, `SkipWriteByte` → `C2_OutboundOrder`, `DuplicateWrite` → `C2_OutboundOrder`, `SilentWriteDrop` → `C2_OutboundOrder`, `DropConnOnExec` → `C3_Survival`, `DropBufOnExec` → `C3_Survival`, `ResetTxOffOnExec` → `C3_Survival`, `DropBufOnLoss` → `C3_Survival`, `ResetRxOffOnLoss` → `C3_Survival`, `StaleAcceptCommit` → `C1_InboundOrder`).
   - **TLA+ hazards (`suite.sh hazards`):** **11/11** `ok`.
+
+## 5. `DaemonExecCancel`, the machine's permits, and restore equality, 2026-11-30
+
+- **Change:** `Connections.tla` gains `DaemonExecCancel` (an exec whose handover began does not replace the image, which goes on with the machine it handed over, its intake still stopped); `ConnectionsStep.tla` proves its step and survival case; the trace harness and `tlc_drive.py` map it to `Input::DaemonExecCancel`. The shipped machine's effect-permitting outputs (`Grant`, `Accepted`, `Dial`, `Call`, `Delivered`, `Write`, `Close`, `Handover`) and the responses they make (`Grant::accepted`, `Call::commit`, `Write::wrote`, `Handover::failed`, `Resumed::finished`, ...) are private-field types, so the TLC → Rust driver and the Rust hazard harness build recorded inputs and outputs through `connections::recorded` (verification builds only) and compile the core subset with `feature = "verification"`; `SocketWrite` answers the write handed at the committed offset.
+- **Prediction:** TLAPS proves every `ConnectionsStep` obligation; TLC finds no violation in `MC_Recovery`; the TLC → Rust replay finds no mismatch and reaches `DaemonExecCancel`; the Rust hazard baseline passes and all 11 hazards break their properties.
+- **Commands:** `UNISERVE_TOOLS_DIR=/workspace/dev/tools scripts/prove.sh ConnectionsStep`; `scripts/tlc.sh MC_Recovery`; `python3 scripts/tlc_drive.py`; `python3 scripts/rust_hazards.py`.
+- **Outcome:**
+  - **TLAPS:** `ConnectionsStep`: all 284 obligations proved (`ConnectionsProof` unchanged, 55).
+  - **TLC:** `MC_Recovery`: model checking completed, no error, 31,510 distinct states (182,215 generated, depth 18).
+  - **TLC → Rust:** `MC_Stream` 25 traces / 621 steps / 14 actions, `MC_Recovery` 30 / 784 / 19 (with `DaemonExecCancel`), `MC_MultiRecovery` 30 / 860 / 19, **0 mismatches**.
+  - **Rust-side hazards:** baseline PASS; **11/11** hazards break their target properties.
+  - **Not rerun:** `MC_Stream` and `MC_MultiRecovery` exhaustive TLC, liveness configurations, witnesses and TLA+ hazards (`suite.sh design liveness witnesses hazards`), and the Rust → TLC trace export (`trace.py`).

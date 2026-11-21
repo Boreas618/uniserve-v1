@@ -137,11 +137,26 @@ where
 pub fn replay_checked<M, F>(
     machine: &mut M,
     trace: impl IntoIterator<Item = (M::Input, Vec<M::Output>)>,
-    mut invariant: F,
+    invariant: F,
 ) -> Result<usize, HarnessError>
 where
     M: Machine,
     M::Output: PartialEq,
+    F: FnMut(&M) -> Result<(), String>,
+{
+    let (inputs, expected): (Vec<M::Input>, Vec<Vec<M::Output>>) = trace.into_iter().unzip();
+    replay_borrowed(machine, inputs.into_iter().zip(expected.iter()), invariant)
+}
+
+/// [`replay_checked`] over recorded outputs it borrows.
+fn replay_borrowed<'a, M, F>(
+    machine: &mut M,
+    trace: impl IntoIterator<Item = (M::Input, &'a Vec<M::Output>)>,
+    mut invariant: F,
+) -> Result<usize, HarnessError>
+where
+    M: Machine,
+    M::Output: PartialEq + 'a,
     F: FnMut(&M) -> Result<(), String>,
 {
     invariant(machine).map_err(|detail| HarnessError::Invariant { step: 0, detail })?;
@@ -150,7 +165,7 @@ where
     for (index, (input, expected)) in trace.into_iter().enumerate() {
         machine.take(input);
         let actual = drain(machine);
-        if actual != expected {
+        if actual != *expected {
             return Err(HarnessError::OutputMismatch { step: index });
         }
         invariant(machine).map_err(|detail| HarnessError::Invariant {
@@ -194,7 +209,7 @@ pub fn mutate<M, F>(
 where
     M: Machine,
     M::Input: Clone,
-    M::Output: Clone + PartialEq,
+    M::Output: PartialEq,
     F: FnMut(&M) -> Result<(), String>,
 {
     invariant(&reference).map_err(|detail| HarnessError::Invariant { step: 0, detail })?;
@@ -213,7 +228,12 @@ where
     let mut results = Vec::with_capacity(mutations.len());
     for mutation in mutations {
         let mut candidate = (mutation.make)();
-        match replay_checked(&mut candidate, recorded.clone(), &mut invariant) {
+        // The recorded outputs are compared in place: an output that permits an effect is not
+        // `Clone`, so a trace is replayed by reference.
+        let trace = recorded
+            .iter()
+            .map(|(input, expected): &(M::Input, Vec<M::Output>)| (input.clone(), expected));
+        match replay_borrowed(&mut candidate, trace, &mut invariant) {
             Ok(_) => {
                 return Err(HarnessError::MutationSurvived {
                     rule: mutation.rule.to_owned(),
