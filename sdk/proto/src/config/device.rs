@@ -334,7 +334,10 @@ pub struct PeakMemory {
     /// A CuTe DSL job: the kernel traced in its interpreter, ptxas and the host link.
     #[serde(with = "values::bytes")]
     pub cute_dsl: u64,
-    /// A CUDA job: nvcc, cicc and ptxas over one translation unit.
+    /// A CUDA job: nvcc, cicc and ptxas over its translation units, `max_jobs` of them at once.
+    /// The heaviest, trtllm-gen's FMHA launch code with its entry (two units of 1.3 GiB each in
+    /// the CUDA front end), holds 2.8 GiB at its peak on GB200 with CUDA 13.0; the routed MoE
+    /// products hold 1.9 GiB.
     #[serde(with = "values::bytes")]
     pub cuda: u64,
 }
