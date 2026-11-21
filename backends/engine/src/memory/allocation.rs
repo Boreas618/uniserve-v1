@@ -230,50 +230,6 @@ impl Storage {
         Ok(lock(self.segments()?).import_many(imports)?)
     }
 
-    /// Maps each segment of `imports`, an `(index, descriptor, handle_offset)` mapping a
-    /// sub-range of a physical allocation retained at the Storage Server
-    /// (`SegmentedMapping::import_many_offset`).
-    pub(crate) fn import_segments_offset(
-        &self,
-        imports: &[(usize, &OwnedFd, usize)],
-    ) -> Result<()> {
-        Ok(lock(self.segments()?).import_many_offset(imports)?)
-    }
-
-    /// Creates one physical device allocation of `bytes` bytes on `device`, exports its POSIX
-    /// descriptor, and maps each `(storage, part_index, handle_offset)` sub-range in `planes`
-    /// into its segmented mapping.
-    ///
-    /// Packing every plane and column of one KV segment into a single physical VMM allocation
-    /// cuts per-segment file descriptors and `cuMemCreate` calls from `planes * columns` down to
-    /// `1`. If mapping any plane fails, all parts mapped on earlier planes are unmapped before
-    /// returning the error.
-    pub(crate) fn create_packed_segments(
-        device: DeviceId,
-        bytes: usize,
-        planes: &[(&Storage, Vec<(usize, usize)>)],
-    ) -> Result<OwnedFd> {
-        let descriptor = platform::create_descriptor(device, bytes)?;
-        let mut mapped: Vec<(&Storage, Vec<usize>)> = Vec::with_capacity(planes.len());
-        for (storage, parts) in planes {
-            if parts.is_empty() {
-                continue;
-            }
-            let imports: Vec<(usize, &OwnedFd, usize)> = parts
-                .iter()
-                .map(|&(index, offset)| (index, &descriptor, offset))
-                .collect();
-            if let Err(error) = storage.import_segments_offset(&imports) {
-                for (prev_storage, prev_indices) in &mapped {
-                    let _ = prev_storage.release_segments(prev_indices);
-                }
-                return Err(error);
-            }
-            mapped.push((*storage, parts.iter().map(|&(index, _)| index).collect()));
-        }
-        Ok(descriptor)
-    }
-
     /// Unmaps every segment in `indices` in one context entry, as their storage is given back.
     /// The caller has retired every device access to them.
     pub(crate) fn release_segments(&self, indices: &[usize]) -> Result<()> {

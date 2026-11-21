@@ -649,14 +649,13 @@ impl StorageClient {
     }
 
     /// Allocates, maps, and publishes `requests` (each `(plane_index, part_index, key)`) across
-    /// `planes`, packing every part that shares `(device, segment.epoch, segment.ordinal)` into a
-    /// single physical VMM allocation and POSIX descriptor.
+    /// `planes` in one atomic Storage Server `put`.
     ///
-    /// Packing cuts per-segment VMM allocations and retained file descriptors from
-    /// `planes * columns` down to `1`, and publishes all created segments across all planes in one
-    /// atomic `put`. On any failure, every newly mapped part across all planes is unmapped before
-    /// returning the error.
-    fn create_and_publish_packed_segments(
+    /// Each mapped segment part receives its own physical VMM allocation mapped at offset 0
+    /// (CUDA's `cuMemMap` requires `offset == 0`), and every created part across all planes is
+    /// admitted against the GPU quota and published together. On any failure, every newly mapped
+    /// part across all planes is unmapped before returning the error.
+    fn create_and_publish_segments(
         state: &mut State,
         planes: &[(&SegmentedConfig<'_>, &Storage)],
         requests: &[(usize, usize, Key)],
@@ -665,74 +664,41 @@ impl StorageClient {
             return Ok(());
         }
 
-        // Group parts by `(device, epoch, ordinal)` so all planes and columns of one KV segment
-        // share a single physical allocation and file descriptor.
-        let mut groups: BTreeMap<(i32, u64, u32), Vec<(usize, usize, Key, usize)>> = BTreeMap::new();
-        for &(plane_idx, part_idx, key) in requests {
-            let config = planes[plane_idx].0;
-            let part = &config.parts[part_idx];
-            groups
-                .entry((config.device.0, part.segment.epoch, part.segment.ordinal))
-                .or_default()
-                .push((plane_idx, part_idx, key, part.length));
-        }
-
         let mut mapped_by_plane: Vec<Vec<usize>> = vec![Vec::new(); planes.len()];
         let mut tensors = Vec::with_capacity(requests.len());
-        let mut records_and_fds: Vec<(StorageRecord, OwnedFd)> = Vec::with_capacity(groups.len());
+        let mut records_and_fds: Vec<(StorageRecord, OwnedFd)> = Vec::with_capacity(requests.len());
 
         let result: Result<()> = (|| {
-            for ((device_ordinal, epoch, ordinal), parts) in groups {
-                let device = DeviceId(device_ordinal);
-                let gpu = state.gpu(device)?;
-                let mut total_bytes: usize = 0;
-                let mut per_plane: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
-                let mut placed = Vec::with_capacity(parts.len());
-
-                for (plane_idx, part_idx, key, length) in parts {
-                    let offset = total_bytes;
-                    total_bytes = total_bytes.checked_add(length).ok_or_else(|| {
-                        Error::Invalid("packed KV segment byte length overflowed".into())
-                    })?;
-                    per_plane.entry(plane_idx).or_default().push((part_idx, offset));
-                    placed.push((plane_idx, part_idx, key, offset, length));
-                }
-
-                let plane_slices: Vec<(&Storage, Vec<(usize, usize)>)> = per_plane
-                    .into_iter()
-                    .map(|(plane_idx, slices)| (planes[plane_idx].1, slices))
-                    .collect();
-                let descriptor =
-                    Storage::create_packed_segments(device, total_bytes, &plane_slices)?;
-
-                for &(plane_idx, part_idx, _, _, _) in &placed {
-                    mapped_by_plane[plane_idx].push(part_idx);
-                }
+            for &(plane_idx, part_idx, key) in requests {
+                let (config, storage) = planes[plane_idx];
+                let gpu = state.gpu(config.device)?;
+                let part = &config.parts[part_idx];
+                let bytes = part.length as u64;
+                let descriptor = storage.create_segment(part_idx)?;
+                mapped_by_plane[plane_idx].push(part_idx);
 
                 let storage_idx = u32::try_from(records_and_fds.len())
-                    .map_err(|_| Error::Invalid("a cache plane has too many segments".into()))?;
+                    .map_err(|_| Error::Invalid("a cache plane has too many parts".into()))?;
                 let record = StorageRecord {
                     location: Location::Device { gpu },
-                    bytes: total_bytes as u64,
+                    bytes,
                     // The quota reserves the storages of one segment together, as the cache's.
-                    segment: Some(Segment { epoch, ordinal }),
+                    segment: Some(Segment {
+                        epoch: part.segment.epoch,
+                        ordinal: part.segment.ordinal,
+                    }),
                     fabric: None,
                 };
+                let mut tensor = byte_tensor(
+                    key,
+                    segment_name(config.name, part),
+                    0,
+                    bytes,
+                    Sharing::Private,
+                );
+                tensor.storage = storage_idx;
+                tensors.push(tensor);
                 records_and_fds.push((record, descriptor));
-
-                for (plane_idx, part_idx, key, offset, length) in placed {
-                    let config = planes[plane_idx].0;
-                    let part = &config.parts[part_idx];
-                    let mut tensor = byte_tensor(
-                        key,
-                        segment_name(config.name, part),
-                        offset as u64,
-                        length as u64,
-                        Sharing::Private,
-                    );
-                    tensor.storage = storage_idx;
-                    tensors.push(tensor);
-                }
             }
 
             let storages: Vec<(StorageRecord, std::os::fd::BorrowedFd<'_>)> = records_and_fds
@@ -1410,8 +1376,7 @@ impl ExclusiveStorage for StorageClient {
         // Phase 1: fetch descriptors for all planes from the Storage Server under the client lock.
         struct Fetched {
             keys: Vec<Key>,
-            storages: Vec<(StorageRecord, OwnedFd)>,
-            found: Vec<(usize, usize, usize)>,
+            found: BTreeMap<Key, OwnedFd>,
         }
         let mut fetched = Vec::with_capacity(configs.len());
         {
@@ -1430,73 +1395,77 @@ impl ExclusiveStorage for StorageClient {
                     .map(|(index, key)| (*key, index))
                     .collect();
                 let (got, descriptors) = self.take_parts(state, config, &keys)?;
-                let storages: Vec<(StorageRecord, OwnedFd)> =
-                    got.storages.into_iter().zip(descriptors).collect();
-                let mut found = Vec::with_capacity(got.tensors.len());
+                let mut storages: Vec<Option<(StorageRecord, OwnedFd)>> = got
+                    .storages
+                    .into_iter()
+                    .zip(descriptors)
+                    .map(Some)
+                    .collect();
+                let mut found = BTreeMap::new();
                 for tensor in &got.tensors {
-                    let storage_idx = tensor.storage as usize;
-                    let (record, _) = storages.get(storage_idx).ok_or_else(|| {
-                        Error::Interface("a retained segment names no storage".into())
-                    })?;
+                    let (record, descriptor) = storages
+                        .get_mut(tensor.storage as usize)
+                        .and_then(Option::take)
+                        .ok_or_else(|| {
+                            Error::Interface("a retained segment was named twice".into())
+                        })?;
                     let index = *indices
                         .get(&tensor.key)
                         .ok_or_else(|| Error::Interface("an unasked segment was found".into()))?;
                     let part_len = config.parts[index].length as u64;
-                    let inside = tensor
-                        .offset
-                        .checked_add(part_len)
-                        .is_some_and(|end| end <= record.bytes);
-                    if !inside {
+                    if tensor.offset != 0 || record.bytes != part_len {
                         return Err(Error::Interface(
-                            "a retained segment lies outside its storage".into(),
+                            "a retained segment does not match its storage".into(),
                         ));
                     }
-                    found.push((index, storage_idx, tensor.offset as usize));
+                    found.insert(tensor.key, descriptor);
                 }
-                fetched.push(Fetched {
-                    keys,
-                    storages,
-                    found,
-                });
+                fetched.push(Fetched { keys, found });
             }
         }
 
         // Phase 2: reserve VA ranges and import existing VMM segments in parallel across planes.
         let imported: Vec<(Arc<Storage>, Vec<bool>)> = if configs.len() == 1 {
             let config = &configs[0];
-            let item = &fetched[0];
+            let item = fetched.pop().ok_or_else(|| {
+                Error::Invariant("segmented_many fetched no plane".into())
+            })?;
+            let keys = item.keys;
             let storage = Storage::segmented(config.device, &config.lengths(), config.access)?;
-            let mapped = import_found_offsets(&storage, item.keys.len(), &item.storages, &item.found)?;
+            let mapped = import_found(&storage, &keys, item.found)?;
+            fetched.push(Fetched {
+                keys,
+                found: BTreeMap::new(),
+            });
             vec![(storage, mapped)]
         } else {
+            let mut results = Vec::with_capacity(configs.len());
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(configs.len());
-                for (config, item) in configs.iter().zip(&fetched) {
+                for (config, item) in configs.iter().zip(fetched.iter_mut()) {
+                    let found = std::mem::take(&mut item.found);
+                    let keys = &item.keys;
                     handles.push(scope.spawn(move || -> Result<(Arc<Storage>, Vec<bool>)> {
                         let storage =
                             Storage::segmented(config.device, &config.lengths(), config.access)?;
-                        let mapped = import_found_offsets(
-                            &storage,
-                            item.keys.len(),
-                            &item.storages,
-                            &item.found,
-                        )?;
+                        let mapped = import_found(&storage, keys, found)?;
                         Ok((storage, mapped))
                     }));
                 }
-                handles
-                    .into_iter()
-                    .map(|handle| {
+                for handle in handles {
+                    results.push(
                         handle
                             .join()
-                            .map_err(|_| Error::Invariant("a plane import thread panicked".into()))?
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })?
+                            .map_err(|_| Error::Invariant("a plane import thread panicked".into()))??,
+                    );
+                }
+                Ok::<(), Error>(())
+            })?;
+            results
         };
 
-        // Phase 3: pack, allocate, and publish all missing parts across all planes under the
-        // client lock (1 VMM allocation and 1 FD per segment), then record mapped keys.
+        // Phase 3: allocate, map, and publish all missing parts across all planes in one atomic
+        // `put`, then record mapped keys.
         let mut state = lock(&self.state);
         let state = &mut *state;
         let mut created_flags: Vec<Vec<bool>> = Vec::with_capacity(configs.len());
@@ -1519,7 +1488,7 @@ impl ExclusiveStorage for StorageClient {
             .zip(&imported)
             .map(|(config, (storage, _))| (config, storage.as_ref()))
             .collect();
-        Self::create_and_publish_packed_segments(state, &plane_refs, &missing)?;
+        Self::create_and_publish_segments(state, &plane_refs, &missing)?;
 
         let mut out = Vec::with_capacity(configs.len());
         for ((item, (storage, _)), created) in fetched.into_iter().zip(imported).zip(created_flags) {
@@ -1616,7 +1585,7 @@ impl ExclusiveStorage for StorageClient {
                 keys.push(key);
             }
         }
-        Self::create_and_publish_packed_segments(&mut state, restores, &requests)?;
+        Self::create_and_publish_segments(&mut state, restores, &requests)?;
 
         state.taken.extend(keys.iter().copied());
         state.retained.extend(keys);
@@ -1650,27 +1619,6 @@ fn import_found(
     let mut imported = vec![false; keys.len()];
     for (index, _) in &imports {
         imported[*index] = true;
-    }
-    Ok(imported)
-}
-
-/// Maps into `storage` every part listed in `found` as `(part_index, storage_index, handle_offset)`
-/// against `storages`, supporting both single-part storages and shared multi-part segment storages.
-fn import_found_offsets(
-    storage: &Storage,
-    parts: usize,
-    storages: &[(StorageRecord, OwnedFd)],
-    found: &[(usize, usize, usize)],
-) -> Result<Vec<bool>> {
-    let lent: Vec<(usize, &OwnedFd, usize)> = found
-        .iter()
-        .map(|&(index, storage_idx, offset)| (index, &storages[storage_idx].1, offset))
-        .collect();
-    storage.import_segments_offset(&lent)?;
-
-    let mut imported = vec![false; parts];
-    for &(index, _, _) in found {
-        imported[index] = true;
     }
     Ok(imported)
 }
