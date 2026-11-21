@@ -9,6 +9,10 @@
 (*   its context and durable blocks.                                       *)
 (* - Q4: after engine loss, every running request's record is a valid      *)
 (*   continuation record from which a replacement engine can resume.       *)
+(* - Q5: a record ends exactly once, by a stop fact, by `Discard`, or by   *)
+(*   its final step: a running record holds no committed token that meets  *)
+(*   a stop fact, an ended record never runs again, and only an ended      *)
+(*   record is forgotten.                                                  *)
 (***************************************************************************)
 EXTENDS Requests
 
@@ -16,6 +20,7 @@ TypeOK ==
     /\ rstate \in [Requests -> ReqStates]
     /\ prompt \in [Requests -> Seq(Tokens)]
     /\ seed \in [Requests -> Seeds \cup {NONE}]
+    /\ stopOf \in [Requests -> StopRecs]
     /\ recTokens \in [Requests -> Seq(Tokens)]
     /\ recPos \in [Requests -> Nat]
     /\ durablePos \in [Requests -> Nat]
@@ -36,10 +41,10 @@ Q1_TokenFromCompletedStep ==
                /\ tokenOrigin[q][i].req = q
                /\ tokenOrigin[q][i].ranks = Ranks
 
-\* Q2 (action property): recTokens[q] grows only by appending at the end.
+\* Q2 (action property): while a record exists, recTokens[q] grows only by appending at the end.
 AppendOnlyAction ==
     \A q \in Requests :
-        rstate[q] # "new" =>
+        rstate[q] # "new" /\ rstate'[q] # "new" =>
             /\ Len(recTokens[q]) <= Len(recTokens'[q])
             /\ \A i \in 1..Len(recTokens[q]) : recTokens'[q][i] = recTokens[q][i]
 
@@ -66,8 +71,22 @@ Q4_ResumableAfterLoss ==
             /\ recPos[q] <= durablePos[q]
             /\ (~engineAlive => ~mounted[q] /\ ~step[q].active)
 
+\* Q5: a running record holds no committed token that meets a stop fact.
+Q5_RunningMeetsNoStop ==
+    \A q \in Requests :
+        rstate[q] = "running" => \A i \in 1..Len(recTokens[q]) : ~StopAt(stopOf[q], recTokens[q], i)
+
+\* Q5 (action property): an ended record never runs again, and only an ended record leaves.
+EndsOnceAction ==
+    \A q \in Requests :
+        /\ rstate[q] = "done" => rstate'[q] # "running"
+        /\ rstate[q] = "running" => rstate'[q] # "new"
+
+Q5_EndsOnce == [][EndsOnceAction]_vars
+
 Safety ==
     /\ Q1_TokenFromCompletedStep
     /\ Q3_PositionCommitted
     /\ Q4_ResumableAfterLoss
+    /\ Q5_RunningMeetsNoStop
 =============================================================================

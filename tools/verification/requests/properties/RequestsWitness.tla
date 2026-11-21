@@ -17,4 +17,8 @@ NoEngineRestarted == lastEvent # "EngineRestarted"
 NoResumedAfterLoss == lastEvent # "ResumedAfterLoss"
 NoTokenAfterLoss == lastEvent # "TokenAfterLoss"
 NoDoneAfterLoss == lastEvent # "DoneAfterLoss"
+NoStopped == lastEvent # "Stopped"
+NoMapped == lastEvent # "Mapped"
+NoDiscarded == lastEvent # "Discarded"
+NoForgotten == lastEvent # "Forgotten"
 =============================================================================

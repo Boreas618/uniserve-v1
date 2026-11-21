@@ -34,7 +34,7 @@ use uniserve_core::harness::{self, Mutation};
 use uniserve_core::machine::{Machine, drain};
 use uniserve_core::registry::{Binding, Registry};
 use uniserve_core::requests::{
-    Input as ReqInput, Output as ReqOutput, RankId, RecordState, Requests,
+    Input as ReqInput, Output as ReqOutput, RankId, RecordState, Requests, Stop,
 };
 
 // ---------------------------------------------------------------------------
@@ -2232,6 +2232,7 @@ impl RequestsDriver {
                 request,
                 prompt,
                 seed,
+                ..
             } => (
                 "Admit",
                 Json::obj(vec![
@@ -2285,6 +2286,16 @@ impl RequestsDriver {
                 "Discard",
                 Json::obj(vec![("q", Json::Uint(*request))]),
             ),
+            ReqInput::Mapped { request, prefix } => (
+                "Mapped",
+                Json::obj(vec![
+                    ("q", Json::Uint(*request)),
+                    ("prefix", Json::usize(*prefix)),
+                ]),
+            ),
+            ReqInput::Forget { request } => {
+                ("Forget", Json::obj(vec![("q", Json::Uint(*request))]))
+            }
             ReqInput::LoseEngine => ("LoseEngine", Json::obj(vec![])),
             ReqInput::RestartEngine => ("RestartEngine", Json::obj(vec![])),
         };
@@ -2322,6 +2333,12 @@ fn export_requests_traces() {
             request: 1,
             prompt: vec![10, 20, 30, 40],
             seed: 42,
+            stop: Stop {
+                max_tokens: u32::MAX,
+                min_tokens: 0,
+                eos: Vec::new(),
+                ignore_eos: false,
+            },
         });
         // Refusal: duplicate admit.
         assert!(matches!(
@@ -2329,6 +2346,12 @@ fn export_requests_traces() {
                 request: 1,
                 prompt: vec![10, 20, 30, 40],
                 seed: 42,
+                stop: Stop {
+                    max_tokens: u32::MAX,
+                    min_tokens: 0,
+                    eos: Vec::new(),
+                    ignore_eos: false,
+                },
             })
 .as_slice(),
             [ReqOutput::Rejected {.. }]
@@ -2524,11 +2547,23 @@ fn export_requests_traces() {
             request: 1,
             prompt: vec![1, 2],
             seed: 7,
+            stop: Stop {
+                max_tokens: u32::MAX,
+                min_tokens: 0,
+                eos: Vec::new(),
+                ignore_eos: false,
+            },
         });
         drv.apply(ReqInput::Admit {
             request: 2,
             prompt: vec![3, 4],
             seed: 9,
+            stop: Stop {
+                max_tokens: u32::MAX,
+                min_tokens: 0,
+                eos: Vec::new(),
+                ignore_eos: false,
+            },
         });
         drv.apply(ReqInput::Mount { request: 1 });
         drv.apply(ReqInput::Mount { request: 2 });
@@ -2688,16 +2723,34 @@ fn export_requests_traces() {
             request: 1,
             prompt: vec![5],
             seed: 1,
+            stop: Stop {
+                max_tokens: u32::MAX,
+                min_tokens: 0,
+                eos: Vec::new(),
+                ignore_eos: false,
+            },
         });
         drv.apply(ReqInput::Admit {
             request: 2,
             prompt: vec![6, 7],
             seed: 2,
+            stop: Stop {
+                max_tokens: u32::MAX,
+                min_tokens: 0,
+                eos: Vec::new(),
+                ignore_eos: false,
+            },
         });
         drv.apply(ReqInput::Admit {
             request: 3,
             prompt: vec![8, 9, 10],
             seed: 3,
+            stop: Stop {
+                max_tokens: u32::MAX,
+                min_tokens: 0,
+                eos: Vec::new(),
+                ignore_eos: false,
+            },
         });
         for q in [1, 2, 3] {
             drv.apply(ReqInput::Mount { request: q });
@@ -3905,6 +3958,12 @@ fn shared_harness_replay_and_mutation_across_core_machines() {
             request: 1,
             prompt: vec![1, 2],
             seed: 5,
+            stop: Stop {
+                max_tokens: u32::MAX,
+                min_tokens: 0,
+                eos: Vec::new(),
+                ignore_eos: false,
+            },
         },
         ReqInput::Mount { request: 1 },
         ReqInput::Launch {

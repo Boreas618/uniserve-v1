@@ -12,6 +12,13 @@
 (* committed position and generated token back to Requests. Engine loss    *)
 (* drops only volatile engine state; every running request's record stays  *)
 (* resumable by a replacement engine.                                      *)
+(*                                                                         *)
+(* A request's stop facts are values the protocol package states when it   *)
+(* renders the request (`Stop`): its record ends at the first committed    *)
+(* token that meets one. A prefix of the record its contexts found cached  *)
+(* is committed with no step (`Mapped`); a running request is discarded    *)
+(* (`Discard`); an ended record leaves, so its id may be admitted again    *)
+(* (`Forget`).                                                             *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -23,6 +30,7 @@ CONSTANTS
     PromptLen,  \* [Requests -> Nat]: prompt length per request (>= 1)
     MaxGen,     \* bound on generated tokens per request (>= 1)
     MaxLosses,  \* bound on engine losses (Nat in TLAPS)
+    StopChoices,\* the stop facts a request may be admitted with: a set of StopRecs
     Hazards     \* active hazard names ({} for the design)
 
 NONE == "none"
@@ -46,11 +54,24 @@ MakeOrigin(launched, q, rks) ==
 OriginRecs ==
     [fromLaunch : BOOLEAN, req : Requests, ranks : SUBSET Ranks]
 
+\* Stop facts: the most tokens, the fewest before an end-of-sequence token ends the record, the
+\* end-of-sequence tokens, and whether they end nothing.
+StopRecs == [max : Nat, min : Nat, eos : SUBSET Tokens, ignore : BOOLEAN]
+
+\* The stop facts of a record that was never admitted or was forgotten.
+NoStop == [max |-> 0, min |-> 0, eos |-> {}, ignore |-> TRUE]
+
+\* Whether the `i`-th generated token of `toks` meets a stop fact of `st`.
+StopAt(st, toks, i) ==
+    \/ i >= st.max
+    \/ (~st.ignore /\ toks[i] \in st.eos /\ i >= st.min)
+
 VARIABLES
     \* Daemon-held durable request records and durable context block watermark.
     rstate,       \* [Requests -> ReqStates]
     prompt,       \* [Requests -> Seq(Tokens)]: immutable prompt tokens
     seed,         \* [Requests -> Seeds \cup {NONE}]: immutable RNG seed
+    stopOf,       \* [Requests -> StopRecs]: immutable stop facts
     recTokens,    \* [Requests -> Seq(Tokens)]: committed generated tokens
     recPos,       \* [Requests -> Nat]: position the record says the request reached
     durablePos,   \* [Requests -> Nat]: highest position durably committed in daemon blocks
@@ -65,9 +86,9 @@ VARIABLES
     step,         \* [Requests -> StepRecs]: in-flight step launched by scheduler
     lastEvent     \* STRING: witness tag
 
-daemonVars == <<rstate, prompt, seed, recTokens, recPos, durablePos, tokenOrigin>>
+daemonVars == <<rstate, prompt, seed, stopOf, recTokens, recPos, durablePos, tokenOrigin>>
 engineVars == <<engineAlive, engineGen, lossCount, mounted, ctxCommitted, step>>
-vars == <<rstate, prompt, seed, recTokens, recPos, durablePos, tokenOrigin,
+vars == <<rstate, prompt, seed, stopOf, recTokens, recPos, durablePos, tokenOrigin,
           engineAlive, engineGen, lossCount, mounted, ctxCommitted, step, lastEvent>>
 
 \* Total tokens currently in request q's record (prompt + committed generated tokens).
@@ -80,6 +101,7 @@ Init ==
     /\ rstate = [q \in Requests |-> "new"]
     /\ prompt = [q \in Requests |-> <<>>]
     /\ seed = [q \in Requests |-> NONE]
+    /\ stopOf = [q \in Requests |-> NoStop]
     /\ recTokens = [q \in Requests |-> <<>>]
     /\ recPos = [q \in Requests |-> 0]
     /\ durablePos = [q \in Requests |-> 0]
@@ -96,14 +118,17 @@ Init ==
 (* Request admission and mounting on the active engine.                    *)
 (***************************************************************************)
 
-\* Daemon admits a request with a parsed prompt of length PromptLen[q] and an RNG seed.
-Admit(q, pSeq, s) ==
+\* Daemon admits a request with a parsed prompt of length PromptLen[q], an RNG seed, and the stop
+\* facts its protocol package stated.
+Admit(q, pSeq, s, st) ==
     /\ rstate[q] = "new"
     /\ pSeq \in [1..PromptLen[q] -> Tokens]
     /\ s \in Seeds
+    /\ st \in StopChoices
     /\ rstate' = [rstate EXCEPT ![q] = "running"]
     /\ prompt' = [prompt EXCEPT ![q] = pSeq]
     /\ seed' = [seed EXCEPT ![q] = s]
+    /\ stopOf' = [stopOf EXCEPT ![q] = st]
     /\ lastEvent' = "Admitted"
     /\ UNCHANGED <<recTokens, recPos, durablePos, tokenOrigin, engineVars>>
 
@@ -117,6 +142,22 @@ Mount(q) ==
     /\ ctxCommitted' = [ctxCommitted EXCEPT ![q] = recPos[q]]
     /\ lastEvent' = IF lossCount > 0 THEN "ResumedAfterLoss" ELSE "Mounted"
     /\ UNCHANGED <<daemonVars, engineAlive, engineGen, lossCount, step>>
+
+\* The contexts found the record's first n positions cached: the record reaches them with no
+\* step, leaving a position for a step to compute.
+Mapped(q, n) ==
+    /\ engineAlive
+    /\ rstate[q] = "running"
+    /\ mounted[q]
+    /\ ~step[q].active
+    /\ recPos[q] < n
+    /\ n < TotalLen(q)
+    /\ recPos' = [recPos EXCEPT ![q] = n]
+    /\ ctxCommitted' = [ctxCommitted EXCEPT ![q] = n]
+    /\ durablePos' = [durablePos EXCEPT ![q] = Max2(@, n)]
+    /\ lastEvent' = "Mapped"
+    /\ UNCHANGED <<rstate, prompt, seed, stopOf, recTokens, tokenOrigin,
+                   engineAlive, engineGen, lossCount, mounted, step>>
 
 (***************************************************************************)
 (* Step launch, per-rank completion, context commit, and record commit.    *)
@@ -159,7 +200,7 @@ ContextCommit(q) ==
        /\ durablePos' = [durablePos EXCEPT ![q] = Max2(@, newPos)]
        /\ step' = [step EXCEPT ![q].ctxDone = TRUE]
        /\ lastEvent' = "CtxCommitted"
-       /\ UNCHANGED <<rstate, prompt, seed, recTokens, recPos, tokenOrigin,
+       /\ UNCHANGED <<rstate, prompt, seed, stopOf, recTokens, recPos, tokenOrigin,
                       engineAlive, engineGen, lossCount, mounted>>
 
 \* Daemon records the committed step's position (prefill chunk without token emission).
@@ -174,10 +215,11 @@ RecordCommitPosOnly(q) ==
        /\ recPos' = [recPos EXCEPT ![q] = targetPos]
        /\ step' = [step EXCEPT ![q] = NoStep]
        /\ lastEvent' = "PosCommitted"
-       /\ UNCHANGED <<rstate, prompt, seed, recTokens, durablePos, tokenOrigin,
+       /\ UNCHANGED <<rstate, prompt, seed, stopOf, recTokens, durablePos, tokenOrigin,
                       engineAlive, engineGen, lossCount, mounted, ctxCommitted>>
 
-\* Daemon records the committed step's position and appends one newly sampled token.
+\* Daemon records the committed step's position and appends one newly sampled token; a token
+\* that meets a stop fact ends the record (unless hazard `IgnoreStop`).
 RecordCommitToken(q, tok) ==
     /\ engineAlive
     /\ rstate[q] = "running"
@@ -188,15 +230,20 @@ RecordCommitToken(q, tok) ==
     /\ Len(recTokens[q]) < MaxGen
     /\ LET targetPos == IF step[q].ctxDone THEN ctxCommitted[q] ELSE recPos[q] + step[q].count
            orig == MakeOrigin(TRUE, step[q].req, step[q].ranks)
+           toks == Append(recTokens[q], tok)
+           stops == StopAt(stopOf[q], toks, Len(toks)) /\ "IgnoreStop" \notin Hazards
        IN
        /\ targetPos = TotalLen(q)
        /\ recPos' = [recPos EXCEPT ![q] = targetPos]
-       /\ recTokens' = [recTokens EXCEPT ![q] = Append(@, tok)]
+       /\ recTokens' = [recTokens EXCEPT ![q] = toks]
        /\ tokenOrigin' = [tokenOrigin EXCEPT ![q] = Append(@, orig)]
        /\ step' = [step EXCEPT ![q] = NoStep]
-       /\ lastEvent' = IF lossCount > 0 THEN "TokenAfterLoss" ELSE "TokenCommitted"
-       /\ UNCHANGED <<rstate, prompt, seed, durablePos,
-                      engineAlive, engineGen, lossCount, mounted, ctxCommitted>>
+       /\ rstate' = IF stops THEN [rstate EXCEPT ![q] = "done"] ELSE rstate
+       /\ mounted' = IF stops THEN [mounted EXCEPT ![q] = FALSE] ELSE mounted
+       /\ ctxCommitted' = IF stops THEN [ctxCommitted EXCEPT ![q] = 0] ELSE ctxCommitted
+       /\ lastEvent' = IF stops THEN "Stopped"
+                       ELSE IF lossCount > 0 THEN "TokenAfterLoss" ELSE "TokenCommitted"
+       /\ UNCHANGED <<prompt, seed, stopOf, durablePos, engineAlive, engineGen, lossCount>>
 
 \* Daemon records the final committed step and marks request q done.
 RecordFinish(q) ==
@@ -213,8 +260,38 @@ RecordFinish(q) ==
        /\ step' = [step EXCEPT ![q] = NoStep]
        /\ mounted' = [mounted EXCEPT ![q] = FALSE]
        /\ lastEvent' = IF lossCount > 0 THEN "DoneAfterLoss" ELSE "RequestDone"
-       /\ UNCHANGED <<prompt, seed, recTokens, durablePos, tokenOrigin,
+       /\ UNCHANGED <<prompt, seed, stopOf, recTokens, durablePos, tokenOrigin,
                       engineAlive, engineGen, lossCount, ctxCommitted>>
+
+\* A running request is discarded: its record ends where it reached, its volatile mount and
+\* steps in flight dropped.
+Discard(q) ==
+    /\ rstate[q] = "running"
+    /\ rstate' = [rstate EXCEPT ![q] = "done"]
+    /\ mounted' = [mounted EXCEPT ![q] = FALSE]
+    /\ ctxCommitted' = [ctxCommitted EXCEPT ![q] = 0]
+    /\ step' = [step EXCEPT ![q] = NoStep]
+    /\ lastEvent' = "Discarded"
+    /\ UNCHANGED <<prompt, seed, stopOf, recTokens, recPos, durablePos, tokenOrigin,
+                   engineAlive, engineGen, lossCount>>
+
+\* An ended record leaves, so its id may be admitted again. Hazard `ForgetRunning` forgets a
+\* running record too.
+Forget(q) ==
+    /\ rstate[q] = "done" \/ ("ForgetRunning" \in Hazards /\ rstate[q] = "running")
+    /\ rstate' = [rstate EXCEPT ![q] = "new"]
+    /\ prompt' = [prompt EXCEPT ![q] = <<>>]
+    /\ seed' = [seed EXCEPT ![q] = NONE]
+    /\ stopOf' = [stopOf EXCEPT ![q] = NoStop]
+    /\ recTokens' = [recTokens EXCEPT ![q] = <<>>]
+    /\ recPos' = [recPos EXCEPT ![q] = 0]
+    /\ durablePos' = [durablePos EXCEPT ![q] = 0]
+    /\ tokenOrigin' = [tokenOrigin EXCEPT ![q] = <<>>]
+    /\ mounted' = [mounted EXCEPT ![q] = FALSE]
+    /\ ctxCommitted' = [ctxCommitted EXCEPT ![q] = 0]
+    /\ step' = [step EXCEPT ![q] = NoStep]
+    /\ lastEvent' = "Forgotten"
+    /\ UNCHANGED <<engineAlive, engineGen, lossCount>>
 
 (***************************************************************************)
 (* Engine loss and recovery (Q4).                                          *)
@@ -234,18 +311,18 @@ LoseEngine ==
        THEN \E q \in Requests :
               /\ rstate[q] = "running"
               /\ seed' = [seed EXCEPT ![q] = NONE]
-              /\ UNCHANGED <<rstate, prompt, recTokens, recPos, durablePos, tokenOrigin>>
+              /\ UNCHANGED <<rstate, prompt, stopOf, recTokens, recPos, durablePos, tokenOrigin>>
        ELSE IF "DropBlocksOnLoss" \in Hazards /\ \E q \in Requests : rstate[q] = "running" /\ recPos[q] > 0
        THEN \E q \in Requests :
               /\ rstate[q] = "running" /\ recPos[q] > 0
               /\ durablePos' = [durablePos EXCEPT ![q] = 0]
-              /\ UNCHANGED <<rstate, prompt, seed, recTokens, recPos, tokenOrigin>>
+              /\ UNCHANGED <<rstate, prompt, seed, stopOf, recTokens, recPos, tokenOrigin>>
        ELSE IF "TruncateTokensOnLoss" \in Hazards /\ \E q \in Requests : rstate[q] = "running" /\ Len(recTokens[q]) > 0
        THEN \E q \in Requests :
               /\ rstate[q] = "running" /\ Len(recTokens[q]) > 0
               /\ recTokens' = [recTokens EXCEPT ![q] = <<>>]
               /\ tokenOrigin' = [tokenOrigin EXCEPT ![q] = <<>>]
-              /\ UNCHANGED <<rstate, prompt, seed, recPos, durablePos>>
+              /\ UNCHANGED <<rstate, prompt, seed, stopOf, recPos, durablePos>>
        ELSE UNCHANGED daemonVars
     /\ lastEvent' = "EngineLost"
     /\ UNCHANGED engineGen
@@ -271,7 +348,7 @@ HazardUnlaunchedToken(q, tok) ==
     /\ recTokens' = [recTokens EXCEPT ![q] = Append(@, tok)]
     /\ tokenOrigin' = [tokenOrigin EXCEPT ![q] = Append(@, MakeOrigin(FALSE, q, {}))]
     /\ lastEvent' = NONE
-    /\ UNCHANGED <<rstate, prompt, seed, recPos, durablePos, engineVars>>
+    /\ UNCHANGED <<rstate, prompt, seed, stopOf, recPos, durablePos, engineVars>>
 
 \* Hazard `WrongRequestToken`: appends a token attributed to another request q2 # q.
 HazardWrongRequestToken(q, q2, tok) ==
@@ -284,7 +361,7 @@ HazardWrongRequestToken(q, q2, tok) ==
     /\ recTokens' = [recTokens EXCEPT ![q] = Append(@, tok)]
     /\ tokenOrigin' = [tokenOrigin EXCEPT ![q] = Append(@, MakeOrigin(TRUE, q2, step[q2].ranks))]
     /\ lastEvent' = NONE
-    /\ UNCHANGED <<rstate, prompt, seed, recPos, durablePos, engineVars>>
+    /\ UNCHANGED <<rstate, prompt, seed, stopOf, recPos, durablePos, engineVars>>
 
 \* Hazard `OverwriteToken`: modifies or removes an already-committed token.
 HazardOverwriteToken(q) ==
@@ -294,17 +371,21 @@ HazardOverwriteToken(q) ==
     /\ recTokens' = [recTokens EXCEPT ![q] = SubSeq(@, 1, Len(@) - 1)]
     /\ tokenOrigin' = [tokenOrigin EXCEPT ![q] = SubSeq(@, 1, Len(@) - 1)]
     /\ lastEvent' = NONE
-    /\ UNCHANGED <<rstate, prompt, seed, recPos, durablePos, engineVars>>
+    /\ UNCHANGED <<rstate, prompt, seed, stopOf, recPos, durablePos, engineVars>>
 
 Next ==
-    \/ \E q \in Requests : \E pSeq \in [1..PromptLen[q] -> Tokens], s \in Seeds : Admit(q, pSeq, s)
+    \/ \E q \in Requests : \E pSeq \in [1..PromptLen[q] -> Tokens], s \in Seeds, st \in StopChoices :
+          Admit(q, pSeq, s, st)
     \/ \E q \in Requests : Mount(q)
+    \/ \E q \in Requests : \E n \in 1..(PromptLen[q] + MaxGen) : Mapped(q, n)
     \/ \E q \in Requests : \E k \in 1..(PromptLen[q] + MaxGen) : Launch(q, k)
     \/ \E q \in Requests, r \in Ranks : RankFinish(q, r)
     \/ \E q \in Requests : ContextCommit(q)
     \/ \E q \in Requests : RecordCommitPosOnly(q)
     \/ \E q \in Requests, tok \in Tokens : RecordCommitToken(q, tok)
     \/ \E q \in Requests : RecordFinish(q)
+    \/ \E q \in Requests : Discard(q)
+    \/ \E q \in Requests : Forget(q)
     \/ LoseEngine
     \/ RestartEngine
     \/ \E q \in Requests, tok \in Tokens : HazardUnlaunchedToken(q, tok)
