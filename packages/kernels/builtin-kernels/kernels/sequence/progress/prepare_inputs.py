@@ -80,11 +80,11 @@ def prepare_inputs(
     checkpoints,  # *u32 [rows]
     checkpoint_blocks,  # *u32 [rows]
     tokens,  # the step's tokens: the stride between two stages of `draws`
+    pages,  # columns per row of `tables`
+    state_pages,  # columns per row of `state_tables`
+    state_page,  # tokens per state checkpoint page (0 disables device checkpoints)
     width: tl.constexpr,
-    pages: tl.constexpr,
     page_tokens: tl.constexpr,
-    state_pages: tl.constexpr,
-    state_page: tl.constexpr,
     block: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -113,32 +113,31 @@ def prepare_inputs(
     tl.store(seq_lens + row, end_pos.to(tl.uint32))
 
     # Recurrent-state checkpoint calculation directly on the device from `length` and `state_tables`.
-    if state_page > 0:
-        boundary = (end_pos // state_page) * state_page
-        keep_every = (state_flags & 1) != 0
-        keep_exact = (state_flags & 2) != 0
-        safe_interval = tl.where(state_interval > 0, state_interval, 1)
-        interval_hit = (state_interval == 0) | ((boundary % safe_interval) == 0)
-        cp = tl.where(
-            (count > 0) & (boundary > length) & (keep_every | interval_hit),
-            boundary,
-            0,
-        )
-        cp = tl.where((count > 0) & (cp == 0) & keep_exact, end_pos, cp)
-        safe_cp = tl.maximum(cp, 1)
-        state_idx = (safe_cp - 1) // state_page
-        state_table = state_tables + row.to(tl.int64) * state_pages
-        cb = tl.load(
-            state_table + state_idx,
-            mask=(cp > 0) & (state_idx < state_pages),
-            other=NONE,
-        )
-        cp = tl.where(cb != NONE, cp, 0)
-        tl.store(checkpoints + row, cp.to(tl.uint32))
-        tl.store(checkpoint_blocks + row, cb.to(tl.uint32))
-    else:
-        tl.store(checkpoints + row, tl.zeros((), dtype=tl.uint32))
-        tl.store(checkpoint_blocks + row, tl.full((), NONE, dtype=tl.uint32))
+    has_state_page = state_page > 0
+    state_page_i32 = state_page.to(tl.int32)
+    safe_state_page = tl.where(has_state_page, state_page_i32, 1)
+    boundary = (end_pos // safe_state_page) * safe_state_page
+    keep_every = (state_flags & 1) != 0
+    keep_exact = (state_flags & 2) != 0
+    safe_interval = tl.where(state_interval > 0, state_interval, 1)
+    interval_hit = (state_interval == 0) | ((boundary % safe_interval) == 0)
+    cp = tl.where(
+        has_state_page & (count > 0) & (boundary > length) & (keep_every | interval_hit),
+        boundary,
+        0,
+    )
+    cp = tl.where(has_state_page & (count > 0) & (cp == 0) & keep_exact, end_pos, cp)
+    safe_cp = tl.maximum(cp, 1)
+    state_idx = ((safe_cp - 1) // safe_state_page).to(tl.int64)
+    state_table = state_tables + row.to(tl.int64) * state_pages
+    cb = tl.load(
+        state_table + state_idx,
+        mask=has_state_page & (cp > 0) & (state_idx < state_pages),
+        other=NONE,
+    )
+    cp = tl.where(cb != NONE, cp, 0)
+    tl.store(checkpoints + row, cp.to(tl.uint32))
+    tl.store(checkpoint_blocks + row, cb.to(tl.uint32))
 
     for start in range(0, extent, block):
         t = start + tl.arange(0, block)
@@ -199,7 +198,7 @@ def prepare_inputs(
         # The cache slot of the token's entry: its page's unit, through the
         # row's page table, and its offset in the page.
         cache = length + t
-        page = cache // page_tokens
+        page = (cache // page_tokens).to(tl.int64)
         unit = tl.load(table + page, mask=real & (page < pages), other=0)
         unit = unit.to(tl.int64)
         entry = tl.where(

@@ -131,8 +131,12 @@ def test_rows_take_their_staged_tokens_or_their_progress(
     # Row 0: the verification, 4 tokens at stride 4; row 1: the prompt's 3
     # tokens, drawn from position 1, and a padding token; row 2: padding.
     rows = u32(
-        [0, 0, 4, 4, 0, NONE, 1, 4, 3, 4, 1, 0, 2, 8, 0, 2, 0, NONE]
-    ).reshape(3, 6)
+        [
+            0, 0, 4, 4, 0, NONE, 0, 0,
+            1, 4, 3, 4, 1, 0, 0, 0,
+            2, 8, 0, 2, 0, NONE, 0, 0,
+        ]
+    ).reshape(3, 8)
     tokens = 10
     staged = u32([NONE] * 4 + [11, 12, 13] + [NONE] * 3)
     staged_positions = torch.tensor(
@@ -151,6 +155,8 @@ def test_rows_take_their_staged_tokens_or_their_progress(
     slots = u32([9] * tokens)
     draws = torch.full((2, tokens), 9.0, dtype=torch.float32).cuda()
     seq_lens = u32([9] * 3)
+    checkpoints = u32([9] * 3)
+    checkpoint_blocks = u32([9] * 3)
 
     kernel.prepare_inputs[(3,)](
         lengths,
@@ -164,15 +170,20 @@ def test_rows_take_their_staged_tokens_or_their_progress(
         staged_slots,
         tables,
         seeds,
+        tables,
         ids,
         parents,
         positions,
         slots,
         draws,
         seq_lens,
+        checkpoints,
+        checkpoint_blocks,
         tokens,
+        pages,
+        pages,
+        0,
         width=width,
-        pages=pages,
         page_tokens=page,
         block=4,
     )
@@ -211,7 +222,7 @@ def test_a_tree_of_proposals_takes_positions_by_depth(
         .reshape(2, width)
     )
     tables = u32([1, 2, 0, 0]).reshape(1, 4)
-    rows = u32([0, 0, 4, 4, 0, NONE]).reshape(1, 6)
+    rows = u32([0, 0, 4, 4, 0, NONE, 0, 0]).reshape(1, 8)
     staged = u32([NONE] * 4)
     staged_positions = torch.zeros(4, dtype=torch.int32).cuda()
     staged_slots = u32([NONE] * 4)
@@ -222,6 +233,8 @@ def test_a_tree_of_proposals_takes_positions_by_depth(
     slots = u32([0] * 4)
     draws = torch.zeros((2, 4), dtype=torch.float32).cuda()
     seq_lens = u32([0])
+    checkpoints = u32([0])
+    checkpoint_blocks = u32([0])
 
     kernel.prepare_inputs[(1,)](
         lengths,
@@ -235,15 +248,20 @@ def test_a_tree_of_proposals_takes_positions_by_depth(
         staged_slots,
         tables,
         seeds,
+        tables,
         ids,
         parents,
         positions,
         slots,
         draws,
         seq_lens,
+        checkpoints,
+        checkpoint_blocks,
         4,
+        4,
+        4,
+        0,
         width=width,
-        pages=4,
         page_tokens=4,
         block=4,
     )
@@ -272,7 +290,7 @@ def test_a_slot_without_proposals_still_reserves_its_positions(
         .reshape(2, width)
     )
     tables = u32([1, 2, 3, 0]).reshape(1, 4)
-    rows = u32([0, 0, 5, 5, 0, NONE]).reshape(1, 6)
+    rows = u32([0, 0, 5, 5, 0, NONE, 0, 0]).reshape(1, 8)
     staged = u32([NONE] * 5)
     outputs = [
         u32([9] * 5),
@@ -281,8 +299,10 @@ def test_a_slot_without_proposals_still_reserves_its_positions(
         u32([9] * 5),
         torch.zeros((2, 5), dtype=torch.float32).cuda(),
         u32([0]),
+        u32([0]),
+        u32([0]),
     ]
-    ids, parents, positions, slots, _, seq_lens = outputs
+    ids, parents, positions, slots, _, seq_lens, _, _ = outputs
 
     kernel.prepare_inputs[(1,)](
         lengths,
@@ -296,17 +316,20 @@ def test_a_slot_without_proposals_still_reserves_its_positions(
         u32([NONE] * 5),
         tables,
         u32([3, 0]).reshape(1, 2),
+        tables,
         *outputs,
         5,
+        4,
+        4,
+        0,
         width=width,
-        pages=4,
         page_tokens=4,
         block=8,
     )
 
     assert as_int(ids) == [40, 0, 0, 0, 0]
-    assert as_int(parents) == [-1, 0, 1, 2, 3]
-    assert as_int(positions) == [6, 7, 8, 9, 10]
+    assert as_int(parents) == [-1, -1, -1, 2, 3]
+    assert as_int(positions) == [6, 6, 6, 9, 10]
     # Cache positions 6..10: unit 2's offsets 2, 3, then unit 3's 0..2.
     assert as_int(slots) == [10, 11, 12, 13, 14]
     assert as_int(seq_lens) == [11]
