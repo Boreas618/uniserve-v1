@@ -94,10 +94,12 @@ pub(crate) struct StreamHandoff {
     pub(crate) replica: usize,
     pub(crate) engine_request: u64,
     pub(crate) consumed: u64,
+    #[serde(default)]
     pub(crate) acknowledgement: Option<AcknowledgementHandoff>,
     pub(crate) record: Option<Vec<u8>>,
     pub(crate) session: Vec<u8>,
     pub(crate) streamed: bool,
+    #[serde(default)]
     pub(crate) has_stop_strings: bool,
     pub(crate) return_logprobs: bool,
     /// Prost-encoded `wire::TimedEvent`s already consumed from the engine before `exec` (for

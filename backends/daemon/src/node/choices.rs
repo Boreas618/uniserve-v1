@@ -38,6 +38,7 @@ pub(crate) struct ChoiceHandoff {
     pub(crate) replica: usize,
     pub(crate) engine_request: u64,
     pub(crate) consumed: u64,
+    #[serde(default)]
     pub(crate) acknowledgement: Option<AcknowledgementHandoff>,
     pub(crate) record: Option<Vec<u8>>,
     pub(crate) ended: bool,
