@@ -943,6 +943,139 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
             )));
         }
 
+        let value_rows = a.axes == VALUE_KEY;
+        let qkv_stride = a.qkv.strides()[0];
+        let gate_stride = a.a.strides()[0];
+        let z_width = value_heads * value_dim;
+        let z_ok = a.gate.shape() == [tokens, z_width]
+            && a.gate.dtype() == dtype
+            && a.gate.strides()[1] == 1
+            && a.norm_weight.shape() == [value_dim]
+            && a.norm_weight.dtype() == dtype
+            && a.norm_weight.strides() == [1];
+        let qkv_ok = a.qkv.strides()[1] == 1
+            && a.conv_weight.dtype() == dtype
+            && a.conv_weight.strides() == [conv_width, 1]
+            && a.a.shape() == [tokens, value_heads]
+            && a.b.shape() == [tokens, value_heads]
+            && a.a.strides() == [gate_stride, 1]
+            && a.b.strides() == [gate_stride, 1]
+            && a.a_log.shape() == [value_heads]
+            && a.dt_bias.shape() == [value_heads]
+            && [a.a, a.b, a.a_log, a.dt_bias]
+                .iter()
+                .all(|t| t.dtype() == dtype);
+
+        // Single-kernel fused `causal_conv1d (WIDTH=4, SiLU) + gdn_recurrent + gated_rms_norm`
+        // for recurrent `KeyValue` steps (`K=V=128`), eliminating 30 `causal_conv1d` launches and
+        // `[tokens, channels]` HBM round-trips per step.
+        if qkv_ok && z_ok && !value_rows && key_dim == 128 && value_dim == 128 && conv_width == 4 {
+            let z_stride = a.gate.strides()[0];
+            addressable(
+                NAME,
+                (qkv_stride * tokens)
+                    .max(gate_stride * tokens)
+                    .max(z_stride * tokens),
+            )?;
+            let mut matrices = context::field(a.present, a.layer, MATRICES)?;
+            let rows = requests(NAME, &matrices)?;
+            let state_dtype = matrices.frames.dtype();
+            let state_element = match state_dtype {
+                DType::F32 => Some("fp32"),
+                DType::Bf16 => Some("bf16"),
+                _ => None,
+            };
+            let (_, per_token) =
+                token_blocks(NAME, (&matrices.token_blocks, &matrices.blocks), tokens)?;
+            let chunked =
+                per_token == 0 && matrices.span == 0 && matrices.page.is_multiple_of(CHUNK);
+            if !chunked && rows * key_heads <= 16_384 && let Some(state_element) = state_element {
+                let mut window = context::field(a.present, a.layer, WINDOW)?;
+                if requests(NAME, &window)? == rows && window.frames.dtype() == dtype {
+                    let elements = value_heads * key_dim * value_dim;
+                    let block_stride = frame_stride(NAME, &matrices.frames, state_dtype, elements)?;
+                    let conv_block_stride =
+                        frame_stride(NAME, &window.frames, dtype, (conv_width - 1) * channels)?;
+                    let scale = (key_dim as f32).sqrt().recip();
+                    contiguous_output(NAME, a.out, &[tokens, value_heads, value_dim], dtype)?;
+                    let (mat_tb, _) =
+                        token_blocks(NAME, (&matrices.token_blocks, &matrices.blocks), tokens)?;
+                    let (conv_tb, conv_per_token) =
+                        token_blocks(NAME, (&window.token_blocks, &window.blocks), tokens)?;
+                    // Split `V = 128` across a 4-CTA hardware thread-block cluster with full
+                    // 64-bit `uint2` (`kVecV = 4`) coalesced state I/O and batched end-of-step
+                    // DSMEM RMSNorm (only 2 cluster barriers total for `count <= 8`) when
+                    // `rows * value_heads` severely under-subscribes the GPU's SMs
+                    // (`pairs * 8 <= sms`, e.g. BS=1..2). Wider batches (`BS >= 8`) run on the
+                    // single-CTA `gdn_conv_recurrent_norm_kernel` without inter-CTA sync overhead.
+                    let sms = usize::try_from(compute::properties()?.multiprocessors)
+                        .unwrap_or(1)
+                        .max(1);
+                    let pairs = rows * value_heads;
+                    let cluster_v = if pairs * 8 <= sms { 4usize } else { 1usize };
+                    let kernel_name = if cluster_v > 1 {
+                        "gdn_conv_recurrent_norm_cluster_kernel"
+                    } else {
+                        "gdn_conv_recurrent_norm_kernel"
+                    };
+                    let module = compute::module(
+                        RULE_CUDA,
+                        &[
+                            ("KERNEL", Value::Text(kernel_name)),
+                            ("dtype", Value::Text(element)),
+                            ("state_dtype", Value::Text(state_element)),
+                            ("KEY_HEADS", Value::from(key_heads)),
+                            ("VALUE_HEADS", Value::from(value_heads)),
+                            ("KEY_DIM", Value::from(key_dim)),
+                            ("VALUE_DIM", Value::from(value_dim)),
+                            ("TILE_V", Value::from(32usize)),
+                            ("VALUE_ROWS", Value::from(false)),
+                            ("CLUSTER_V", Value::from(cluster_v)),
+                        ],
+                    )?;
+                    return compute::launch(
+                        &module,
+                        Grid::new([cluster_v, value_heads, rows]),
+                        &mut [
+                            Arg::Read(a.qkv),
+                            Arg::Read(a.conv_weight),
+                            Arg::Read(a.a),
+                            Arg::Read(a.b),
+                            Arg::Read(a.a_log),
+                            Arg::Read(a.dt_bias),
+                            Arg::Read(&matrices.offsets),
+                            Arg::Read(&matrices.queries),
+                            Arg::Read(&matrices.lengths),
+                            Arg::Read(&matrices.blocks),
+                            Arg::Read(&matrices.checkpoints),
+                            Arg::Read(&matrices.checkpoint_blocks),
+                            Arg::Read(mat_tb),
+                            Arg::Write(&mut matrices.frames),
+                            Arg::Read(&window.blocks),
+                            Arg::Read(&window.checkpoint_blocks),
+                            Arg::Read(conv_tb),
+                            Arg::Write(&mut window.frames),
+                            Arg::Write(&mut *a.out),
+                            Arg::from(qkv_stride),
+                            Arg::from(gate_stride),
+                            Arg::from(block_stride),
+                            Arg::from(conv_block_stride),
+                            Arg::from(scale),
+                            Arg::from(per_token),
+                            Arg::from(conv_per_token),
+                            Arg::from(i32::MAX as usize),
+                            Arg::from(tokens),
+                            Arg::Read(a.gate),
+                            Arg::Read(a.norm_weight),
+                            Arg::from(z_stride),
+                            Arg::from(a.eps),
+                            Arg::from(usize::from(a.sigmoid_gate)),
+                        ],
+                    );
+                }
+            }
+        }
+
         let mut mixed = Tensor::temporary(&[tokens, channels], dtype);
         call::<CausalConv1d>(CausalConv1dArgs {
             x: a.qkv,
@@ -963,26 +1096,7 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
         let key = slice_heads(key_width, key_heads, key_dim)?;
         let value = slice_heads(2 * key_width, value_heads, value_dim)?;
 
-        let value_rows = a.axes == VALUE_KEY;
         let row_stride = query.strides()[0];
-        let gate_stride = a.a.strides()[0];
-        let z_width = value_heads * value_dim;
-        let z_ok = a.gate.shape() == [tokens, z_width]
-            && a.gate.dtype() == dtype
-            && a.gate.strides()[1] == 1
-            && a.norm_weight.shape() == [value_dim]
-            && a.norm_weight.dtype() == dtype
-            && a.norm_weight.strides() == [1];
-        let qkv_ok = a.a.shape() == [tokens, value_heads]
-            && a.b.shape() == [tokens, value_heads]
-            && a.a.strides() == [gate_stride, 1]
-            && a.b.strides() == [gate_stride, 1]
-            && a.a_log.shape() == [value_heads]
-            && a.dt_bias.shape() == [value_heads]
-            && [a.a, a.b, a.a_log, a.dt_bias]
-                .iter()
-                .all(|t| t.dtype() == dtype);
-
         if qkv_ok && z_ok && !value_rows && key_dim == 128 && value_dim == 128 {
             let z_stride = a.gate.strides()[0];
             addressable(

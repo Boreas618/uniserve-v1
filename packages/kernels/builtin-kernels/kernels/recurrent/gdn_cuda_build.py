@@ -36,8 +36,13 @@ def compile(request):
     value_dim = int(request.field("VALUE_DIM"))
     tile_v = int(request.field("TILE_V"))
     value_rows = 1 if bool(request.field("VALUE_ROWS")) else 0
+    cluster_v = int(request.fields.get("CLUSTER_V", 1))
     kernel_name = str(request.fields.get("KERNEL", "gdn_recurrent_kernel"))
-    fused_norm = kernel_name == "gdn_recurrent_norm_kernel"
+    fused_conv = kernel_name in (
+        "gdn_conv_recurrent_norm_kernel",
+        "gdn_conv_recurrent_norm_cluster_kernel",
+    )
+    fused_norm = fused_conv or kernel_name == "gdn_recurrent_norm_kernel"
 
     unit = cuda.Unit(
         source=request.package / "gdn_cuda.cu",
@@ -51,43 +56,81 @@ def compile(request):
             "UNISERVE_VALUE_DIM": value_dim,
             "UNISERVE_TILE_V": tile_v,
             "UNISERVE_VALUE_ROWS": value_rows,
+            "UNISERVE_CLUSTER_V": cluster_v,
         },
     )
-    signature = {
-        "query_ptr": ptr_ty,
-        "key_ptr": ptr_ty,
-        "value_ptr": ptr_ty,
-        "a_ptr": ptr_ty,
-        "b_ptr": ptr_ty,
-        "a_log_ptr": ptr_ty,
-        "dt_bias_ptr": ptr_ty,
-        "offsets_ptr": "*i32",
-        "queries_ptr": "*i32",
-        "seq_lens_ptr": "*i32",
-        "blocks_ptr": "*i32",
-        "checkpoints_ptr": "*i32",
-        "checkpoint_blocks_ptr": "*i32",
-        "token_blocks_ptr": "*i32",
-        "state_ptr": state_ptr_ty,
-        "out_ptr": ptr_ty,
-        "row_stride": "i32",
-        "gate_stride": "i32",
-        "block_stride": "i64",
-        "scale": "fp32",
-        "per_token": "i32",
-        "recurrent_tokens": "i32",
-        "tokens": "i32",
-    }
-    if fused_norm:
-        signature.update(
-            {
-                "z_ptr": ptr_ty,
-                "norm_weight_ptr": ptr_ty,
-                "z_stride": "i32",
-                "norm_eps": "fp32",
-                "sigmoid_gate": "i32",
-            }
-        )
+    if fused_conv:
+        signature = {
+            "qkv_ptr": ptr_ty,
+            "conv_weight_ptr": ptr_ty,
+            "a_ptr": ptr_ty,
+            "b_ptr": ptr_ty,
+            "a_log_ptr": ptr_ty,
+            "dt_bias_ptr": ptr_ty,
+            "offsets_ptr": "*i32",
+            "queries_ptr": "*i32",
+            "seq_lens_ptr": "*i32",
+            "blocks_ptr": "*i32",
+            "checkpoints_ptr": "*i32",
+            "checkpoint_blocks_ptr": "*i32",
+            "token_blocks_ptr": "*i32",
+            "state_ptr": state_ptr_ty,
+            "conv_blocks_ptr": "*i32",
+            "conv_checkpoint_blocks_ptr": "*i32",
+            "conv_token_blocks_ptr": "*i32",
+            "conv_state_ptr": ptr_ty,
+            "out_ptr": ptr_ty,
+            "qkv_stride": "i32",
+            "gate_stride": "i32",
+            "block_stride": "i64",
+            "conv_block_stride": "i64",
+            "scale": "fp32",
+            "per_token": "i32",
+            "conv_per_token": "i32",
+            "recurrent_tokens": "i32",
+            "tokens": "i32",
+            "z_ptr": ptr_ty,
+            "norm_weight_ptr": ptr_ty,
+            "z_stride": "i32",
+            "norm_eps": "fp32",
+            "sigmoid_gate": "i32",
+        }
+    else:
+        signature = {
+            "query_ptr": ptr_ty,
+            "key_ptr": ptr_ty,
+            "value_ptr": ptr_ty,
+            "a_ptr": ptr_ty,
+            "b_ptr": ptr_ty,
+            "a_log_ptr": ptr_ty,
+            "dt_bias_ptr": ptr_ty,
+            "offsets_ptr": "*i32",
+            "queries_ptr": "*i32",
+            "seq_lens_ptr": "*i32",
+            "blocks_ptr": "*i32",
+            "checkpoints_ptr": "*i32",
+            "checkpoint_blocks_ptr": "*i32",
+            "token_blocks_ptr": "*i32",
+            "state_ptr": state_ptr_ty,
+            "out_ptr": ptr_ty,
+            "row_stride": "i32",
+            "gate_stride": "i32",
+            "block_stride": "i64",
+            "scale": "fp32",
+            "per_token": "i32",
+            "recurrent_tokens": "i32",
+            "tokens": "i32",
+        }
+        if fused_norm:
+            signature.update(
+                {
+                    "z_ptr": ptr_ty,
+                    "norm_weight_ptr": ptr_ty,
+                    "z_stride": "i32",
+                    "norm_eps": "fp32",
+                    "sigmoid_gate": "i32",
+                }
+            )
     cuda.cubin(
         request,
         unit,
@@ -97,5 +140,6 @@ def compile(request):
             signature=signature,
             shared=0,
             pdl=True,
+            num_ctas=cluster_v,
         ),
     )

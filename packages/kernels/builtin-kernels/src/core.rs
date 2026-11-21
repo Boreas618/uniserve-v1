@@ -117,6 +117,22 @@ const CAT_CUDA_SOURCE: Source = Source::Cuda {
     module: "cat_build",
 };
 
+const ROW_GATHER_CUDA_SOURCE: Source = Source::Cuda {
+    files: &[
+        uniserve::kernel_file!("row_gather_cuda.cu", "row_gather_cuda.cu"),
+        uniserve::kernel_file!("row_gather_build.py", "row_gather_build.py"),
+    ],
+    module: "row_gather_build",
+};
+
+const RMS_NORM_CUDA_SOURCE: Source = Source::Cuda {
+    files: &[
+        uniserve::kernel_file!("rms_norm_cuda.cu", "norm/rms_norm_cuda.cu"),
+        uniserve::kernel_file!("rms_norm_build.py", "norm/rms_norm_build.py"),
+    ],
+    module: "rms_norm_build",
+};
+
 const MXFP8_GEMM_SOURCE: Source = Source::Cuda {
     files: &[
         uniserve::kernel_file!("build.py", "linear/mxfp8/build.py"),
@@ -302,6 +318,15 @@ impl Kernel<Cat> for BuiltinCat {
     }
 }
 
+fn row_gather_kernel(dtype: DType) -> Option<&'static str> {
+    match dtype {
+        DType::U32 => Some("uniserve_row_gather_u32_u128"),
+        DType::I32 => Some("uniserve_row_gather_i32_u128"),
+        DType::I64 => Some("uniserve_row_gather_i64_u128"),
+        _ => None,
+    }
+}
+
 struct BuiltinEmbedding;
 impl Kernel<Embedding> for BuiltinEmbedding {
     fn launch(&self, a: EmbeddingArgs<'_>) -> Result<()> {
@@ -315,6 +340,33 @@ impl Kernel<Embedding> for BuiltinEmbedding {
         let (vocab_rows, hidden) = (table_shape[0], table_shape[1]);
         if tokens == 0 || hidden == 0 {
             return Ok(());
+        }
+        let row_bytes = hidden.saturating_mul(a.table.dtype().size());
+        if let Some(kernel) = row_gather_kernel(a.ids.dtype())
+            && a.table.dtype() == a.out.dtype()
+            && row_bytes.is_multiple_of(16)
+            && is_row_major_contiguous(&a.ids.shape(), &a.ids.strides())
+            && is_row_major_contiguous(&table_shape, &a.table.strides())
+            && is_row_major_contiguous(&a.out.shape(), &a.out.strides())
+        {
+            let tiles_per_row = (row_bytes / 16).div_ceil(256).max(1);
+            let program =
+                compute::module(ROW_GATHER_CUDA_SOURCE, &[("KERNEL", Value::Text(kernel))])?;
+            return compute::launch(
+                &program,
+                Grid::linear(tokens * tiles_per_row),
+                &mut [
+                    Arg::Read(a.ids),
+                    Arg::Read(a.table),
+                    Arg::Write(a.out),
+                    Arg::from(tokens),
+                    Arg::from(row_bytes),
+                    Arg::from(a.first),
+                    Arg::from(vocab_rows),
+                    Arg::from(tiles_per_row),
+                    Arg::from(0i32),
+                ],
+            );
         }
         // Small batches launch 1 token per CTA with a 1024-column tile to avoid
         // masked rows and sequential column passes on single-request decode.
@@ -448,6 +500,33 @@ impl Kernel<IndexSelect> for BuiltinIndexSelect {
         if count == 0 || width == 0 {
             return Ok(());
         }
+        let row_bytes = width.saturating_mul(a.x.dtype().size());
+        if let Some(kernel) = row_gather_kernel(a.indices.dtype())
+            && a.x.dtype() == a.out.dtype()
+            && row_bytes.is_multiple_of(16)
+            && is_row_major_contiguous(&a.indices.shape(), &a.indices.strides())
+            && is_row_major_contiguous(&a.x.shape(), &a.x.strides())
+            && is_row_major_contiguous(&a.out.shape(), &a.out.strides())
+        {
+            let tiles_per_row = (row_bytes / 16).div_ceil(256).max(1);
+            let program =
+                compute::module(ROW_GATHER_CUDA_SOURCE, &[("KERNEL", Value::Text(kernel))])?;
+            return compute::launch(
+                &program,
+                Grid::linear(count * tiles_per_row),
+                &mut [
+                    Arg::Read(a.indices),
+                    Arg::Read(a.x),
+                    Arg::Write(a.out),
+                    Arg::from(count),
+                    Arg::from(row_bytes),
+                    Arg::from(0i64),
+                    Arg::from(a.x.len()),
+                    Arg::from(tiles_per_row),
+                    Arg::from(1i32),
+                ],
+            );
+        }
         let constants: [Constant; 8] = [
             ("hidden_ptr", ptr_unaligned(a.x.dtype())),
             ("rows_ptr", ptr_unaligned(a.indices.dtype())),
@@ -484,6 +563,34 @@ impl Kernel<RmsNorm> for BuiltinRmsNorm {
         }
         let gain = numel(&a.weight.shape());
         let groups = gain.checked_div(columns).unwrap_or(1).max(1);
+        if groups == 1
+            && columns <= 8192
+            && columns.is_multiple_of(8)
+            && a.x.dtype() == DType::Bf16
+            && a.weight.dtype() == DType::Bf16
+            && a.out.dtype() == DType::Bf16
+            && is_row_major_contiguous(&shape, &a.x.strides())
+            && is_row_major_contiguous(&a.weight.shape(), &a.weight.strides())
+            && is_row_major_contiguous(&a.out.shape(), &a.out.strides())
+        {
+            let program = compute::module(
+                RMS_NORM_CUDA_SOURCE,
+                &[("KERNEL", Value::Text("uniserve_rms_norm_bf16"))],
+            )?;
+            return compute::launch(
+                &program,
+                Grid::linear(num_rows),
+                &mut [
+                    Arg::Read(a.x),
+                    Arg::Read(a.weight),
+                    Arg::Write(a.out),
+                    Arg::from(num_rows),
+                    Arg::from(columns as i32),
+                    Arg::from(a.eps),
+                    Arg::from(i32::from(a.centred)),
+                ],
+            );
+        }
         let tile = row_tile(columns);
         let constants: [Constant; 10] = [
             ("x_ptr", ptr(a.x.dtype())),

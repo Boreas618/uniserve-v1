@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Fused `topk_softmax` + `sort_routing` single-CTA PDL CUDA kernel for small BF16 MoE batches
-// (`tokens <= 32`, `experts == 256`, `top == 8`, `renormalize == true`).
+// Fused `topk_softmax` + `sort_routing` single-CTA PDL CUDA kernel for BF16 MoE batches
+// (`tokens <= 64`, `experts == 256`, `top == 8`, `renormalize == true`).
 //
-// Launches 32 warps (1024 threads) so each token owns its own warp with zero token loop:
-// eliminates the intermediate `[tokens, top]` HBM write/read of expert ids and the kernel launch
-// boundary between `topk_softmax` and `sort_routing` across all 43 MoE layers per step. Because
-// all `top == 8` experts chosen for a single token are strictly distinct (and any physical slot
-// map is a permutation), lanes `0..7` count and scatter permuted indices with zero collisions,
-// zero `__match_any_sync`, and bit-identical weights and ascending expanded-route order.
+// Launches 32 warps (1024 threads) so each warp handles up to 2 tokens (`tokens <= 32` runs a
+// single pass with zero extra work; `tokens <= 64` runs 2 passes): eliminates the intermediate
+// `[tokens, top]` HBM write/read of expert ids, avoids launching a multi-CTA router that would
+// compete for SMs with overlapped shared-expert MMA, and preserves bit-identical weights and
+// ascending expanded-route order via single-cycle `__popc` bitmasks.
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -20,7 +19,6 @@
 namespace {
 
 constexpr int kWarps = 32;
-constexpr int kThreads = kWarps * 32;  // 1024
 constexpr int kExperts = 256;
 constexpr int kTop = 8;
 constexpr unsigned kAll = 0xffffffffu;
@@ -43,8 +41,8 @@ __device__ __forceinline__ int32_t tiles_of(int32_t count, int32_t tile_tokens) 
 
 }  // namespace
 
-// Grid: `(1, 1, 1)`, Block: `(1024, 1, 1)` (32 warps, 1 warp per token), `pdl = True`.
-extern "C" __global__ void __launch_bounds__(1024) uniserve_topk_sort_bf16(
+template <int kMaxWords>
+__device__ __forceinline__ void topk_sort_bf16_impl(
     const __nv_bfloat16* __restrict__ scores,
     const int32_t* __restrict__ map,
     const int32_t* __restrict__ live,
@@ -62,14 +60,16 @@ extern "C" __global__ void __launch_bounds__(1024) uniserve_topk_sort_bf16(
     int32_t local_experts,
     int32_t local_offset,
     int32_t tile_tokens) {
-  if (tokens > kWarps || local_experts <= 0 || local_experts > kExperts || tile_tokens <= 0) {
+  static_assert(kMaxWords == 1 || kMaxWords == 2, "kMaxWords must be 1 or 2");
+  if (tokens > kWarps * kMaxWords || local_experts <= 0 || local_experts > kExperts ||
+      tile_tokens <= 0) {
     __trap();
   }
 
-  // `uint8_t` suffices because each warp owns at most 1 token (count in {0, 1}), fitting the
-  // entire `32 x 256` per-warp table in 8 KiB of shared memory (4x smaller than `int32_t`).
-  __shared__ uint8_t warp_counts[kWarps * kExperts];
-  __shared__ int32_t totals[kExperts];
+  // Each expert's presence across up to `32 * kMaxWords` tokens fits in `kMaxWords` `uint32_t`
+  // bitmasks (`1` or `2 KiB` smem), turning Phase 2 counts and Phase 3 ranks into single-cycle
+  // `__popc` instructions with zero bank-conflicted byte loops.
+  __shared__ uint32_t expert_mask[kExperts][kMaxWords];
   __shared__ int32_t starts[kExperts];
   __shared__ int32_t warp_tile_sums[8];
 
@@ -77,11 +77,15 @@ extern "C" __global__ void __launch_bounds__(1024) uniserve_topk_sort_bf16(
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
 
-  // Phase 0: zero per-warp counts (2 `uint32_t` stores/thread) while overlapping router GEMM tail.
-  const int32_t hist_u32 = (kWarps * local_experts + 3) >> 2;
-  uint32_t* wc_u32 = reinterpret_cast<uint32_t*>(warp_counts);
-  for (int32_t idx = tid; idx < hist_u32; idx += kThreads) {
-    wc_u32[idx] = 0u;
+  // Phase 0: zero bitmask words per expert in 1 store/thread while overlapping router GEMM.
+  if constexpr (kMaxWords == 1) {
+    if (tid < local_experts) {
+      expert_mask[tid][0] = 0u;
+    }
+  } else {
+    if (tid < local_experts * 2) {
+      expert_mask[tid >> 1][tid & 1] = 0u;
+    }
   }
   __syncthreads();
 
@@ -93,12 +97,21 @@ extern "C" __global__ void __launch_bounds__(1024) uniserve_topk_sort_bf16(
   if (live_tok < 0) live_tok = 0;
   if (live_tok > tokens) live_tok = tokens;
 
-  int32_t cached_local = -2;
-  const int32_t row = warp;
-  if (row < tokens) {
+  const bool vec_aligned =
+      ((row_stride & 7) == 0) && ((reinterpret_cast<uintptr_t>(scores) & 15u) == 0u);
+  int32_t cached_local[kMaxWords];
+#pragma unroll
+  for (int w_idx = 0; w_idx < kMaxWords; ++w_idx) {
+    cached_local[w_idx] = -2;
+  }
+
+#pragma unroll
+  for (int32_t w_idx = 0; w_idx < kMaxWords; ++w_idx) {
+    const int32_t row = w_idx * kWarps + warp;
+    if (row >= tokens) {
+      break;
+    }
     const int64_t row_off = static_cast<int64_t>(row) * row_stride;
-    const bool vec_aligned =
-        ((row_stride & 7) == 0) && ((reinterpret_cast<uintptr_t>(scores) & 15u) == 0u);
     uint32_t packed[8];
     const int32_t base = lane * 8;
     if (vec_aligned) {
@@ -190,9 +203,9 @@ extern "C" __global__ void __launch_bounds__(1024) uniserve_topk_sort_bf16(
         const int32_t slot = (map != nullptr && named) ? map[my_expert] : my_expert;
         const int32_t loc = slot - local_offset;
         const int32_t local_ex = (loc >= 0 && loc < local_experts) ? loc : -1;
-        cached_local = local_ex;
+        cached_local[w_idx] = local_ex;
         if (local_ex >= 0) {
-          warp_counts[warp * local_experts + local_ex] = 1u;
+          atomicOr(&expert_mask[local_ex][w_idx], 1u << warp);
         }
         if (load != nullptr && named) {
           atomicAdd(load + my_expert, 1ull);
@@ -202,24 +215,20 @@ extern "C" __global__ void __launch_bounds__(1024) uniserve_topk_sort_bf16(
   }
   __syncthreads();
 
-  // Phase 2: fuse per-warp prefix sum and intra-warp tile prefix scan into one pass (no barrier
-  // between them), then compute cross-warp offsets locally in each of warps 0..7 via 3 shuffles
-  // (collapsing 4 CTA barriers down to 1 before emitting tile metadata and direct scatter).
-  int32_t my_total = 0;
+  auto count_expert = [&](int32_t ex) -> int32_t {
+    int32_t cnt = __popc(expert_mask[ex][0]);
+    if constexpr (kMaxWords > 1) {
+      cnt += __popc(expert_mask[ex][1]);
+    }
+    return cnt;
+  };
+
+  // Phase 2: single-cycle `__popc` expert totals + intra-warp tile prefix scan in warps 0..7,
+  // followed by cross-warp 3-shuffle scan (zero serial token loops or byte-bank conflicts).
   int32_t my_in_warp_start = 0;
   if (warp < 8) {
     const int32_t ex = tid;
-    if (ex < local_experts) {
-      int32_t running = 0;
-      for (int w = 0; w < tokens; ++w) {
-        uint8_t* cell = &warp_counts[w * local_experts + ex];
-        const int32_t c = static_cast<int32_t>(*cell);
-        *cell = static_cast<uint8_t>(running);
-        running += c;
-      }
-      my_total = running;
-      totals[ex] = running;
-    }
+    const int32_t my_total = (ex < local_experts) ? count_expert(ex) : 0;
     const int32_t t = (ex < local_experts) ? tiles_of(my_total, tile_tokens) : 0;
     int32_t inc = t;
 #pragma unroll
@@ -262,7 +271,7 @@ extern "C" __global__ void __launch_bounds__(1024) uniserve_topk_sort_bf16(
   // Emit `tile_to_expert`, `tile_to_limit`, and `-1` padding for `r >= count` concurrently with
   // direct Phase 3 scatter for `r < count` (disjoint indices; no intermediate barrier needed).
   for (int32_t expert = warp; expert < local_experts; expert += kWarps) {
-    const int32_t count = totals[expert];
+    const int32_t count = count_expert(expert);
     if (count == 0) {
       continue;
     }
@@ -283,18 +292,31 @@ extern "C" __global__ void __launch_bounds__(1024) uniserve_topk_sort_bf16(
     }
   }
 
-  // Phase 3: direct single-shot scatter from `cached_local` on lanes `0..7` (no loop!).
-  if (row < tokens && lane < kTop) {
-    const int32_t route = row * kTop + lane;
-    if (cached_local >= 0) {
-      const int32_t dst_row =
-          starts[cached_local] * tile_tokens +
-          static_cast<int32_t>(warp_counts[warp * local_experts + cached_local]);
-      expanded_to_permuted[route] = dst_row;
-      permuted_to_expanded[dst_row] = route;
-      permuted_to_token[dst_row] = row;
-    } else {
-      expanded_to_permuted[route] = cached_local;
+  // Phase 3: direct single-shot scatter using 1-cycle `__popc` prefix ranks across bitmask words
+  // for bit-identical ascending token order within every expert's tile span.
+  if (lane < kTop) {
+    const uint32_t below_mask = (1u << warp) - 1u;
+#pragma unroll
+    for (int32_t w_idx = 0; w_idx < kMaxWords; ++w_idx) {
+      const int32_t row = w_idx * kWarps + warp;
+      if (row >= tokens) {
+        break;
+      }
+      const int32_t route = row * kTop + lane;
+      const int32_t loc = cached_local[w_idx];
+      if (loc >= 0) {
+        int32_t rank = __popc(expert_mask[loc][w_idx] & below_mask);
+#pragma unroll
+        for (int32_t pw = 0; pw < w_idx; ++pw) {
+          rank += __popc(expert_mask[loc][pw]);
+        }
+        const int32_t dst_row = starts[loc] * tile_tokens + rank;
+        expanded_to_permuted[route] = dst_row;
+        permuted_to_expanded[dst_row] = route;
+        permuted_to_token[dst_row] = row;
+      } else {
+        expanded_to_permuted[route] = loc;
+      }
     }
   }
 
@@ -302,4 +324,53 @@ extern "C" __global__ void __launch_bounds__(1024) uniserve_topk_sort_bf16(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 #endif
+}
+
+// Grid: `(1, 1, 1)`, Block: `(1024, 1, 1)` (32 warps), `pdl = True`.
+extern "C" __global__ void __launch_bounds__(1024) uniserve_topk_sort_32_bf16(
+    const __nv_bfloat16* __restrict__ scores,
+    const int32_t* __restrict__ map,
+    const int32_t* __restrict__ live,
+    unsigned long long* __restrict__ load,
+    float* __restrict__ weights,
+    int32_t* __restrict__ tile_to_expert,
+    int32_t* __restrict__ tile_to_limit,
+    int32_t* __restrict__ expanded_to_permuted,
+    int32_t* __restrict__ permuted_to_expanded,
+    int32_t* __restrict__ permuted_to_token,
+    int32_t* __restrict__ total_padded_tokens,
+    int32_t* __restrict__ num_non_exiting_tiles,
+    int64_t row_stride,
+    int32_t tokens,
+    int32_t local_experts,
+    int32_t local_offset,
+    int32_t tile_tokens) {
+  topk_sort_bf16_impl<1>(
+      scores, map, live, load, weights, tile_to_expert, tile_to_limit, expanded_to_permuted,
+      permuted_to_expanded, permuted_to_token, total_padded_tokens, num_non_exiting_tiles,
+      row_stride, tokens, local_experts, local_offset, tile_tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(1024) uniserve_topk_sort_64_bf16(
+    const __nv_bfloat16* __restrict__ scores,
+    const int32_t* __restrict__ map,
+    const int32_t* __restrict__ live,
+    unsigned long long* __restrict__ load,
+    float* __restrict__ weights,
+    int32_t* __restrict__ tile_to_expert,
+    int32_t* __restrict__ tile_to_limit,
+    int32_t* __restrict__ expanded_to_permuted,
+    int32_t* __restrict__ permuted_to_expanded,
+    int32_t* __restrict__ permuted_to_token,
+    int32_t* __restrict__ total_padded_tokens,
+    int32_t* __restrict__ num_non_exiting_tiles,
+    int64_t row_stride,
+    int32_t tokens,
+    int32_t local_experts,
+    int32_t local_offset,
+    int32_t tile_tokens) {
+  topk_sort_bf16_impl<2>(
+      scores, map, live, load, weights, tile_to_expert, tile_to_limit, expanded_to_permuted,
+      permuted_to_expanded, permuted_to_token, total_padded_tokens, num_non_exiting_tiles,
+      row_stride, tokens, local_experts, local_offset, tile_tokens);
 }

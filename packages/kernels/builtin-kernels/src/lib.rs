@@ -529,6 +529,11 @@ mod tests {
                 608,
             ),
             (
+                "packages/kernels/builtin-kernels/kernels/moe/shared_overlap_build.py",
+                "packages/kernels/builtin-kernels/kernels/moe/shared_overlap.h",
+                648,
+            ),
+            (
                 "packages/kernels/builtin-kernels/kernels/moe/gate_up_build.py",
                 "packages/kernels/builtin-kernels/kernels/moe/gate_up.h",
                 680,

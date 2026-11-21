@@ -29,7 +29,9 @@
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <type_traits>
 
+#include "flashinfer/trtllm/batched_gemm/trtllmGen_bmm_export/BatchedGemmInterface.h"
 #include "flashinfer/trtllm/fused_moe/runner.h"
 
 #include <uniserve_trtllm/cubins.h>
@@ -174,10 +176,81 @@ int launch(Call* call, void* stream) {
   };
 
   auto& runner = Product::runner();
-  int32_t const config = runner.getDefaultValidConfigIndex(
+  int32_t config = runner.getDefaultValidConfigIndex(
       problem.top, problem.hidden, problem.intermediate, problem.experts, problem.rows);
   if (config < 0) {
     return refuse(call, "no compiled tactic serves this problem's shape");
+  }
+
+  // Blackwell SM100 tactic refinements over FlashInfer's generic default heuristic:
+  //
+  // 1. Single-K-tile routed GEMM (`contraction_k <= mTileK`, e.g. FC2 at `K = 128`): MMA duration
+  //    already hides TMA latency with 4 stages, while deeper pipelines consume 218-230 KB of SMEM
+  //    and impede downstream PDL co-residency (`uniserve_combine_add_f32_bf16`). Selecting the
+  //    minimum-SMEM valid config unlocks PDL overlap across all token tile sizes (`mTileN >= 8`).
+  // 2. Narrow memory-bound multi-K-tile GEMM (`mTileN <= 8`, `contraction_k > mTileK`, e.g. FC1
+  //    at `K = 2048`): 8-row MMA tiles are weight-bandwidth bound, so disabling 2x MMA loop
+  //    unrolling (`mUseUnrollLoop2xForMma = false`) avoids double-stage stall/register overhead
+  //    while retaining the full persistent TMA prefetch depth (`s6`).
+  constexpr bool kIsGemm2 =
+      std::is_same_v<typename Product::Runner,
+                     tensorrt_llm::kernels::trtllmgen_moe::Gemm2::Runner>;
+  int32_t const contraction_k = kIsGemm2 ? problem.intermediate : problem.hidden;
+  batchedGemm::batchedGemm::BatchedGemmInterface const iface;
+  auto const* configs = iface.getBatchedGemmConfigs();
+  size_t const num_configs = iface.getNumBatchedGemmConfigs();
+  if (configs != nullptr && static_cast<size_t>(config) < num_configs) {
+    auto const& def = configs[config];
+    if (contraction_k <= def.mOptions.mTileK && def.mOptions.mTileN >= 16) {
+      uint32_t best_smem = def.mSharedMemSize;
+      for (int64_t const cand_i64 : runner.getPassingConfigIndices()) {
+        int32_t const cand = static_cast<int32_t>(cand_i64);
+        if (cand < 0 || static_cast<size_t>(cand) >= num_configs || cand == config) {
+          continue;
+        }
+        auto const& c = configs[cand];
+        if (c.mSharedMemSize >= best_smem) {
+          continue;
+        }
+        if (c.mOptions.mTileM == def.mOptions.mTileM &&
+            c.mOptions.mTileN == def.mOptions.mTileN &&
+            c.mOptions.mTileK == def.mOptions.mTileK &&
+            c.mOptions.mClusterDimX == def.mOptions.mClusterDimX &&
+            c.mOptions.mClusterDimY == def.mOptions.mClusterDimY &&
+            c.mOptions.mTileScheduler == def.mOptions.mTileScheduler &&
+            c.mOptions.mNumSlicesForSplitK == def.mOptions.mNumSlicesForSplitK &&
+            c.mOptions.mUseUnrollLoop2xForMma == def.mOptions.mUseUnrollLoop2xForMma &&
+            runner.isValidConfigIndex(cand, problem.top, problem.hidden, problem.intermediate,
+                                      problem.experts, problem.rows)) {
+          best_smem = c.mSharedMemSize;
+          config = cand;
+        }
+      }
+    } else if (def.mOptions.mTileN <= 8 && def.mOptions.mUseUnrollLoop2xForMma) {
+      uint32_t best_smem = 0;
+      for (int64_t const cand_i64 : runner.getPassingConfigIndices()) {
+        int32_t const cand = static_cast<int32_t>(cand_i64);
+        if (cand < 0 || static_cast<size_t>(cand) >= num_configs || cand == config) {
+          continue;
+        }
+        auto const& c = configs[cand];
+        if (c.mOptions.mUseUnrollLoop2xForMma || c.mSharedMemSize <= best_smem) {
+          continue;
+        }
+        if (c.mOptions.mTileM == def.mOptions.mTileM &&
+            c.mOptions.mTileN == def.mOptions.mTileN &&
+            c.mOptions.mTileK == def.mOptions.mTileK &&
+            c.mOptions.mClusterDimX == def.mOptions.mClusterDimX &&
+            c.mOptions.mClusterDimY == def.mOptions.mClusterDimY &&
+            c.mOptions.mTileScheduler == def.mOptions.mTileScheduler &&
+            c.mOptions.mNumSlicesForSplitK == def.mOptions.mNumSlicesForSplitK &&
+            runner.isValidConfigIndex(cand, problem.top, problem.hidden, problem.intermediate,
+                                      problem.experts, problem.rows)) {
+          best_smem = c.mSharedMemSize;
+          config = cand;
+        }
+      }
+    }
   }
   // The library's own requirement for the chosen tactic. A buffer shorter than that is refused
   // with both numbers -- the caller sizes it from the bucket's route count

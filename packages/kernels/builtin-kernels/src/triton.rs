@@ -323,34 +323,83 @@ pub(crate) fn launch_gemm(
         && weight.dtype() == DType::Bf16
         && out.dtype() == DType::Bf16
         && m <= 16
-        && n <= 8192
-        && k >= 128
-        && k.is_multiple_of(32)
+        && (m == 1 || n <= 8192)
         && in_stride.is_multiple_of(8)
         && w_stride.is_multiple_of(8)
     {
-        let (kernel, tile_m, tile_n) = if n <= 1024 {
-            ("uniserve_gemm_bf16_m16n8", 16usize, 8usize)
-        } else {
-            ("uniserve_gemm_bf16_m16n16", 16usize, 16usize)
-        };
-        let program = compute::module(SMALL_BF16_GEMM_SOURCE, &[("KERNEL", Value::Text(kernel))])?;
-        return compute::launch(
-            &program,
-            Grid::new([n.div_ceil(tile_n), m.div_ceil(tile_m), 1]),
-            &mut [
-                Arg::Read(input),
-                Arg::Read(weight),
-                Arg::Write(out),
-                Arg::from(m as i32),
-                Arg::from(n as i32),
-                Arg::from(k as i32),
-                Arg::from(in_stride as i64),
-                Arg::from(w_stride as i64),
-                Arg::from(out_stride as i64),
-                Arg::from(alpha),
-            ],
-        );
+        if m <= 4 && k >= 64 && k.is_multiple_of(8) {
+            let (rows_per_cta, kernel) = if n <= 1024 && k >= 1024 {
+                (
+                    1usize,
+                    match m {
+                        1 => "uniserve_gemv_bf16_m1_r1",
+                        4 => "uniserve_gemv_bf16_m4_r1",
+                        _ => "uniserve_gemv_bf16_m8_r1",
+                    },
+                )
+            } else if n <= 1024 && k >= 512 {
+                (
+                    2usize,
+                    match m {
+                        1 => "uniserve_gemv_bf16_m1_r2",
+                        4 => "uniserve_gemv_bf16_m4_r2",
+                        _ => "uniserve_gemv_bf16_m8_r2",
+                    },
+                )
+            } else {
+                (
+                    4usize,
+                    match m {
+                        1 => "uniserve_gemv_bf16_m1_r4",
+                        4 => "uniserve_gemv_bf16_m4_r4",
+                        _ => "uniserve_gemv_bf16_m8_r4",
+                    },
+                )
+            };
+            let program =
+                compute::module(SMALL_BF16_GEMM_SOURCE, &[("KERNEL", Value::Text(kernel))])?;
+            return compute::launch(
+                &program,
+                Grid::linear(n.div_ceil(rows_per_cta)),
+                &mut [
+                    Arg::Read(input),
+                    Arg::Read(weight),
+                    Arg::Write(out),
+                    Arg::from(m as i32),
+                    Arg::from(n as i32),
+                    Arg::from(k as i32),
+                    Arg::from(in_stride as i64),
+                    Arg::from(w_stride as i64),
+                    Arg::from(out_stride as i64),
+                    Arg::from(alpha),
+                ],
+            );
+        }
+        if k >= 128 && k.is_multiple_of(32) {
+            let (kernel, tile_m, tile_n) = if n <= 1024 {
+                ("uniserve_gemm_bf16_m16n8", 16usize, 8usize)
+            } else {
+                ("uniserve_gemm_bf16_m16n16", 16usize, 16usize)
+            };
+            let program =
+                compute::module(SMALL_BF16_GEMM_SOURCE, &[("KERNEL", Value::Text(kernel))])?;
+            return compute::launch(
+                &program,
+                Grid::new([n.div_ceil(tile_n), m.div_ceil(tile_m), 1]),
+                &mut [
+                    Arg::Read(input),
+                    Arg::Read(weight),
+                    Arg::Write(out),
+                    Arg::from(m as i32),
+                    Arg::from(n as i32),
+                    Arg::from(k as i32),
+                    Arg::from(in_stride as i64),
+                    Arg::from(w_stride as i64),
+                    Arg::from(out_stride as i64),
+                    Arg::from(alpha),
+                ],
+            );
+        }
     }
 
     let in_ty = cublas_type(input.dtype())?;

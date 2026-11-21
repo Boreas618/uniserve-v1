@@ -727,13 +727,12 @@ fn trtllm_serves(
 /// tactic the cache and the extents select (the module documentation).
 fn attend(
     operator: &str,
-    query: &Tensor,
+    (query, out): (&Tensor, &mut Tensor),
     (keys, values): (&mut Pages, &Pages),
     coords: Coords<'_>,
     scale: f32,
     max_kv_len: usize,
     pre_staged: bool,
-    out: &mut Tensor,
 ) -> Result<()> {
     let extents = extents(operator, query, out, (keys, values), coords, max_kv_len)?;
     // The planes' element type decides whether they are read through scales, so a mismatch in
@@ -1204,13 +1203,12 @@ impl Kernel<PagedAttention> for BuiltinPagedAttention {
         };
         attend(
             NAME,
-            a.query,
+            (a.query, a.out),
             (&mut keys, &values),
             coords,
             a.scale,
             a.max_kv_len,
             false,
-            a.out,
         )
     }
 }
@@ -1255,13 +1253,12 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
         };
         attend(
             NAME,
-            a.query,
+            (a.query, a.out),
             (&mut keys, &values),
             coords,
             a.scale,
             a.max_kv_len,
             true,
-            a.out,
         )
     }
 }
@@ -1371,9 +1368,34 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             let q_stride = a.query.strides()[0];
             let k_stride = a.key.strides()[0];
             let v_stride = a.value.strides()[0];
+            let fast_256 = head_dim == 256
+                && pairs.is_multiple_of(8)
+                && pairs <= 128
+                && q_stride.is_multiple_of(8)
+                && k_stride.is_multiple_of(8)
+                && v_stride.is_multiple_of(8)
+                && cache_strides[0].is_multiple_of(8)
+                && cache_strides[1].is_multiple_of(8)
+                && cache_strides[2].is_multiple_of(8);
+            let (kernel_name, grid) = if fast_256 && tokens >= 64 && tokens.is_multiple_of(4) {
+                (
+                    "uniserve_rope_kv_stage_256_w4_bf16",
+                    Grid::new([tokens / 4, q_heads + kv_heads, 1]),
+                )
+            } else if fast_256 {
+                (
+                    "uniserve_rope_kv_stage_256_bf16",
+                    Grid::new([tokens, q_heads + kv_heads, 1]),
+                )
+            } else {
+                (
+                    "uniserve_rope_kv_stage_bf16",
+                    Grid::new([tokens, q_heads + kv_heads, 1]),
+                )
+            };
             let module = compute::module(
                 FUSED_ATTENTION,
-                &[("KERNEL", Value::Text("uniserve_rope_kv_stage_bf16"))],
+                &[("KERNEL", Value::Text(kernel_name))],
             )?;
             let Pages {
                 blocks: ref mut key_blocks,
@@ -1400,7 +1422,7 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             column(NAME, "slots", slots_col, tokens)?;
             compute::launch(
                 &module,
-                Grid::new([tokens, q_heads + kv_heads, 1]),
+                grid,
                 &mut [
                     Arg::Read(a.query),
                     Arg::Read(a.key),
@@ -1561,14 +1583,25 @@ impl Kernel<GatedScatter> for BuiltinGatedScatter {
                     &mut *a.out
                 }
             };
+            let (kernel_name, grid) = if tokens >= 128 && width >= 1024 {
+                (
+                    "uniserve_gated_scatter_w4_bf16",
+                    Grid::new([tokens, width.div_ceil(1024), 1]),
+                )
+            } else {
+                (
+                    "uniserve_gated_scatter_bf16",
+                    Grid::new([tokens, width.div_ceil(256), 1]),
+                )
+            };
             let module = compute::module(
                 FUSED_ATTENTION,
-                &[("KERNEL", Value::Text("uniserve_gated_scatter_bf16"))],
+                &[("KERNEL", Value::Text(kernel_name))],
             )?;
             let gate_stride = a.gate.strides()[0];
             compute::launch(
                 &module,
-                Grid::new([tokens, width.div_ceil(256), 1]),
+                grid,
                 &mut [
                     Arg::Read(a.attended),
                     Arg::Read(a.gate),
