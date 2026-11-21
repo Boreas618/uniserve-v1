@@ -1,0 +1,286 @@
+------------------------------- MODULE Arena -------------------------------
+(* The arena section of the buffer pool's model: the ledger of one owner's *)
+(* arenas (core/src/buffer_pool/arena.rs). Each arena holds ranges of      *)
+(* cells, each a block's live page, bytes a page left that wait for their  *)
+(* readers' stamp, or the destination of a move in flight. The allocator   *)
+(* is any: an answer is any offset (or none) for each page asked, and a    *)
+(* `migrate` answer any move. The ledger checks every offset and move      *)
+(* against I1 and refuses the others.                                      *)
+(*                                                                         *)
+(* One group's stamps stand for every group's: a step's batch is stamped   *)
+(* `writers` + 1, and `completed` is the last batch that ended. A block    *)
+(* is one or two pages, placed whole or not at all; a page's alignment is  *)
+(* its length.                                                             *)
+(*                                                                         *)
+(* With a name in `Hazards`, a check of the ledger is left out:            *)
+(*   "NoFit"      an offset is accepted inside its arena, whatever it      *)
+(*                meets (I1 is not checked);                               *)
+(*   "EarlyFree"  an Advance returns every retired range, its readers'     *)
+(*                stamp reached or not (I2 is not checked);                *)
+(*   "EarlyMove"  a move's destination becomes its block's page when the   *)
+(*                move starts (I3's repointing on its end is not kept).    *)
+EXTENDS Naturals, FiniteSets, Sequences
+
+CONSTANTS Arenas,    \* the owner's arenas
+          Cells,     \* the cells of each arena
+          Blocks,    \* the blocks the owner's steps ask pages for
+          Lengths,   \* the lengths of a page, in cells
+          MaxStamp,  \* the last batch stamp
+          MaxId,     \* the last number of a question or a move
+          Hazards
+
+VARIABLES held,       \* per arena, the set of held ranges
+          completed,  \* the last batch that ended
+          writers,    \* the last batch stated to write the owner's pages
+          flights,    \* the moves in flight
+          question,   \* the question open, or the episode waiting
+          nextId,     \* the next number of a question or a move
+          freed       \* the places the step deallocated (for DeallocFree)
+
+vars == <<held, completed, writers, flights, question, nextId, freed>>
+
+NONE == "none"
+(* A move to a tier: its destination is no place of an arena.              *)
+Tier == [arena |-> "tier", off |-> 0, len |-> 0]
+(* The stamp of a move whose block was not released while it moved.        *)
+Unreleased == MaxStamp + 1
+
+Live(b) == [kind |-> "live", block |-> b, at |-> 0]
+Retired(s) == [kind |-> "retired", block |-> NONE, at |-> s]
+Moving(m) == [kind |-> "moving", block |-> NONE, at |-> m]
+
+Range(o, l, h) == [off |-> o, len |-> l, hold |-> h]
+Place(a, o, l) == [arena |-> a, off |-> o, len |-> l]
+PlaceOf(a, r) == Place(a, r.off, r.len)
+
+Apart(r, o, l) == r.off + r.len <= o \/ o + l <= r.off
+Within(o, l) == o + l <= Cells /\ o % l = 0
+Free(a, o, l, extra) == \A r \in held[a] \cup extra : Apart(r, o, l)
+FreePlace(p) == Free(p.arena, p.off, p.len, {})
+
+Idle == [kind |-> "idle"]
+IsIdle == question.kind = "idle"
+
+Max(x, y) == IF x >= y THEN x ELSE y
+
+LiveOf(b) == {<<a, r>> \in Arenas \X UNION {held[x] : x \in Arenas} :
+                r \in held[a] /\ r.hold = Live(b)}
+Sources == {f.from : f \in flights}
+
+TypeOK ==
+    /\ \A a \in Arenas : \A r \in held[a] :
+         r.off \in 0 .. Cells - 1 /\ r.len \in Lengths
+    /\ completed \in 0 .. MaxStamp
+    /\ writers \in 0 .. MaxStamp
+    /\ nextId \in 0 .. MaxId + 1
+
+Init ==
+    /\ held = [a \in Arenas |-> {}]
+    /\ completed = 0
+    /\ writers = 0
+    /\ flights = {}
+    /\ question = Idle
+    /\ nextId = 0
+    /\ freed = {}
+
+(* A step of the owner's group: its batch writes the owner's pages; it     *)
+(* asks pages for a block that holds none, when no question is open.       *)
+Step ==
+    /\ writers < MaxStamp
+    /\ writers' = writers + 1
+    /\ freed' = {}
+    /\ UNCHANGED <<held, completed, flights>>
+    /\ \/ /\ IsIdle
+          /\ nextId <= MaxId
+          /\ \E b \in Blocks, pages \in {<<p>> : p \in Arenas \X Lengths}
+                                       \cup {<<p, q>> : p, q \in Arenas \X Lengths} :
+               /\ LiveOf(b) = {}
+               /\ \A f \in flights : f.block # b
+               /\ question' = [kind |-> "allocate", id |-> nextId, block |-> b,
+                               pages |-> pages, second |-> FALSE]
+               /\ nextId' = nextId + 1
+       \/ UNCHANGED <<question, nextId>>
+
+(* The pages of an answer the ledger accepts, in order: each inside its    *)
+(* arena at its alignment and apart from what the arena holds and what the *)
+(* answer accepted before it.                                              *)
+RECURSIVE Accepted(_, _, _)
+Accepted(pages, offs, i) ==
+    IF i = 0 THEN {}
+    ELSE LET before == Accepted(pages, offs, i - 1)
+             a == pages[i][1]
+             l == pages[i][2]
+             o == offs[i]
+             prior == {r[2] : r \in {x \in before : x[1] = a}}
+         IN IF Within(o, l)
+               /\ ("NoFit" \in Hazards \/ Free(a, o, l, prior))
+            THEN before \cup {<<a, Range(o, l, NONE)>>}
+            ELSE before
+
+(* The allocator's offsets for the open `allocate` question. A block every *)
+(* page of which is accepted is placed; otherwise its pages are undone,    *)
+(* and the episode asks `migrate` after a first question and ends short    *)
+(* after a second.                                                         *)
+Answer ==
+    /\ question.kind = "allocate"
+    (* An offset of `Cells` stands for none: no room, or a page left out.   *)
+    /\ \E offs \in [1 .. Len(question.pages) -> 0 .. Cells] :
+         LET acc == Accepted(question.pages, offs, Len(question.pages))
+             whole == Cardinality(acc) = Len(question.pages)
+             b == question.block
+         IN /\ held' = IF whole
+                       THEN [a \in Arenas |-> held[a] \cup
+                               {Range(x[2].off, x[2].len, Live(b)) : x \in {y \in acc : y[1] = a}}]
+                       ELSE held
+            /\ freed' = IF whole THEN {} ELSE {Place(x[1], x[2].off, x[2].len) : x \in acc}
+            /\ IF whole \/ question.second
+               THEN question' = Idle /\ UNCHANGED nextId
+               ELSE /\ nextId <= MaxId
+                    /\ question' = [kind |-> "migrate", id |-> nextId, block |-> b,
+                                    pages |-> question.pages]
+                    /\ nextId' = nextId + 1
+    /\ UNCHANGED <<completed, writers, flights>>
+
+(* The allocator's moves for the open `migrate` question: at most one, from *)
+(* a live page that does not move, to a tier or to free cells of an arena  *)
+(* at the page's alignment. The ledger refuses any other.                  *)
+Migrated ==
+    /\ question.kind = "migrate"
+    /\ \E accept \in BOOLEAN :
+         \/ /\ ~accept
+            /\ UNCHANGED <<held, flights, nextId>>
+            /\ IF question.block = NONE
+               THEN question' = Idle
+               ELSE question' = [kind |-> "allocate", id |-> question.id, block |-> question.block,
+                                 pages |-> question.pages, second |-> TRUE]
+         \/ /\ accept
+            /\ nextId <= MaxId
+            /\ \E src \in Arenas, r \in UNION {held[x] : x \in Arenas},
+                  to \in (Arenas \X (0 .. Cells - 1)) \cup {<<"tier", 0>>} :
+                 /\ r \in held[src]
+                 /\ r.hold.kind = "live"
+                 /\ Place(src, r.off, r.len) \notin Sources
+                 /\ to[1] # "tier" => Within(to[2], r.len) /\ Free(to[1], to[2], r.len, {})
+                 /\ LET f == [id |-> nextId, block |-> r.hold.block,
+                              from |-> PlaceOf(src, r),
+                              to |-> IF to[1] = "tier" THEN Tier ELSE Place(to[1], to[2], r.len),
+                              after |-> writers, released |-> Unreleased]
+                    IN /\ flights' = flights \cup {f}
+                       /\ held' = IF to[1] = "tier" THEN held
+                                  ELSE IF "EarlyMove" \in Hazards
+                                  THEN [held EXCEPT ![to[1]] = @ \cup {Range(to[2], r.len, Live(f.block))}]
+                                  ELSE [held EXCEPT ![to[1]] = @ \cup {Range(to[2], r.len, Moving(nextId))}]
+                 /\ nextId' = nextId + 1
+            /\ question' = IF question.block = NONE THEN Idle
+                           ELSE [kind |-> "waiting", block |-> question.block,
+                                 pages |-> question.pages, flight |-> nextId]
+    /\ freed' = {}
+    /\ UNCHANGED <<completed, writers>>
+
+(* A move ended, `ok` or not, with the stamp of the last batch launched    *)
+(* with the page's old place.                                              *)
+Finish ==
+    /\ \E f \in flights, ok \in BOOLEAN, after \in 0 .. MaxStamp :
+         LET readers == IF f.released = Unreleased THEN after ELSE Max(after, f.released)
+             retire == ok \/ f.released # Unreleased
+             src == f.from
+             srcRange == Range(src.off, src.len, Live(f.block))
+             dstHold == IF ok /\ f.released = Unreleased THEN Live(f.block) ELSE Retired(readers)
+         IN /\ flights' = flights \ {f}
+            /\ held' = [a \in Arenas |->
+                 LET s1 == IF retire /\ a = src.arena
+                           THEN (held[a] \ {srcRange}) \cup {Range(src.off, src.len, Retired(readers))}
+                           ELSE held[a]
+                 IN IF f.to # Tier /\ a = f.to.arena
+                    THEN LET d == {r \in s1 : r.off = f.to.off /\ r.len = f.to.len}
+                         IN IF ok THEN (s1 \ d) \cup {Range(f.to.off, f.to.len, dstHold)}
+                            ELSE s1 \ d
+                    ELSE s1]
+            /\ freed' = IF ~ok /\ f.to # Tier THEN {f.to} ELSE {}
+            /\ question' = IF question.kind = "waiting" /\ question.flight = f.id
+                           THEN [kind |-> "allocate", id |-> question.flight, block |-> question.block,
+                                 pages |-> question.pages, second |-> TRUE]
+                           ELSE question
+    /\ UNCHANGED <<completed, writers, nextId>>
+
+(* The block gives its pages up; `after` is the stamp of the last batch    *)
+(* that may read them. A page that moves is marked and waits for the move. *)
+Release ==
+    /\ \E b \in Blocks, after \in writers .. MaxStamp :
+         /\ LiveOf(b) # {}
+         /\ held' = [a \in Arenas |->
+              {IF r.hold = Live(b) /\ Place(a, r.off, r.len) \notin Sources
+               THEN Range(r.off, r.len, Retired(after)) ELSE r : r \in held[a]}]
+         /\ flights' = {IF f.block = b /\ f.released = Unreleased THEN [f EXCEPT !.released = after] ELSE f
+                        : f \in flights}
+    /\ freed' = {}
+    /\ UNCHANGED <<completed, writers, question, nextId>>
+
+(* A batch ends: every retired range whose readers' stamp it reaches        *)
+(* returns; with no question open, the allocator is asked for its moves.   *)
+Advance ==
+    /\ completed < writers
+    /\ completed' = completed + 1
+    /\ LET due(r) == r.hold.kind = "retired" /\ ("EarlyFree" \in Hazards \/ r.hold.at <= completed + 1)
+       IN /\ held' = [a \in Arenas |-> {r \in held[a] : ~due(r)}]
+          /\ freed' = UNION {{PlaceOf(a, r) : r \in {x \in held[a] : due(x)}} : a \in Arenas}
+    /\ IF IsIdle /\ nextId <= MaxId
+       THEN /\ question' = [kind |-> "migrate", id |-> nextId, block |-> NONE, pages |-> <<>>]
+            /\ nextId' = nextId + 1
+       ELSE UNCHANGED <<question, nextId>>
+    /\ UNCHANGED <<writers, flights>>
+
+Next == Step \/ Answer \/ Migrated \/ Finish \/ Release \/ Advance
+
+Spec == Init /\ [][Next]_vars
+
+---------------------------------------------------------------------------
+(* I1: the held ranges of an arena are pairwise apart, inside it, aligned. *)
+I1 ==
+    \A a \in Arenas : \A r \in held[a] :
+        /\ Within(r.off, r.len)
+        /\ \A s \in held[a] : s # r => Apart(s, r.off, r.len)
+
+(* One holder: a place is held by one range, and a live range by one block. *)
+OneHolder ==
+    \A a \in Arenas : \A r, s \in held[a] :
+        (r.off = s.off /\ r.len = s.len) => r = s
+
+(* A move's source is its block's live page, its destination held for it.  *)
+MovesHeld ==
+    \A f \in flights :
+        /\ Range(f.from.off, f.from.len, Live(f.block)) \in held[f.from.arena]
+        /\ f.to # Tier => Range(f.to.off, f.to.len, Moving(f.id)) \in held[f.to.arena]
+
+(* A `Deallocate` names free places.                                       *)
+DeallocFree == \A p \in freed : FreePlace(p)
+
+(* I2 and deferred release, as properties of every step:                   *)
+(*   a retired range returns only once its readers' stamp is reached;      *)
+(*   a range is placed only in cells no range held before the step meets. *)
+ReturnedAfterReaders ==
+    [][\A a \in Arenas : \A r \in held[a] :
+         (r.hold.kind = "retired" /\ r \notin held'[a]) => r.hold.at <= completed']_vars
+
+PlacedInFree ==
+    [][\A a \in Arenas : \A r \in held'[a] :
+         (~\E s \in held[a] : s.off = r.off /\ s.len = r.len) => \A s \in held[a] : Apart(s, r.off, r.len)]_vars
+
+(* I3: a move's destination becomes its block's page only when the move   *)
+(* ends well, its source then retired; a live page turns only by its       *)
+(* block's release or its move's end, and never into another block's.     *)
+RepointedOnEnd ==
+    [][\A a \in Arenas : \A r \in held'[a] :
+         (r.hold.kind = "live" /\ \E s \in held[a] : s.off = r.off /\ s.len = r.len /\ s.hold.kind = "moving")
+         => \E f \in flights : f.to = PlaceOf(a, r) /\ f.released = Unreleased /\ \A g \in flights' : g.id # f.id]_vars
+
+LiveKeepsItsBlock ==
+    [][\A a \in Arenas : \A r \in held[a] : \A s \in held'[a] :
+         (r.hold.kind = "live" /\ s.off = r.off /\ s.len = r.len /\ s.hold.kind = "live")
+         => s.hold.block = r.hold.block]_vars
+
+(* A move carries the stamp of the last batch stated to write the owner's  *)
+(* pages.                                                                  *)
+MoveAfterWriters ==
+    [][\A f \in flights' : (\A g \in flights : g.id # f.id) => f.after = writers]_vars
+=============================================================================
