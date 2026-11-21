@@ -56,6 +56,11 @@ const MODEL: &str = "Model";
 
 /// The methods of the interface `Model` in their declaration order (`uniserve::register`).
 const OPEN: u32 = 0;
+
+/// The checkpoint a model opens from: the ambient `Checkpoint` of the rank's store (handle 0),
+/// which every module instance of the store reads, the model's and the kernels' it calls (a
+/// `load` kernel of the other module reads the same checkpoint).
+const CHECKPOINT: Handle = 0;
 const STATE: u32 = 1;
 const NEXT: u32 = 2;
 const FORWARD: u32 = 3;
@@ -118,7 +123,7 @@ impl Replaced for Loaded {
         let (listed, lent) = lock(&host).bridge_arguments(
             arguments,
             tensors,
-            loaded.registry.objects_mut().handles_mut(),
+            loaded.registry.objects_for("Kernel", key).handles_mut(),
         )?;
         *launched += 1;
         lock(&host).lend_reference(step, &lent);
@@ -193,7 +198,7 @@ impl Next {
         } else {
             "safetensors"
         };
-        let (objects, host, checkpoint_handle) = ShapeHost::new(Arc::clone(&checkpoint))
+        let (objects, host) = ShapeHost::new(Arc::clone(&checkpoint))
             .with_format(load_format)
             .with_drafts(drafts)
             .into_objects();
@@ -204,7 +209,7 @@ impl Next {
         }
 
         let model = registry
-            .call::<_, u64>(MODEL, &architecture, OPEN, &(checkpoint_handle, WHOLE))
+            .call::<_, u64>(MODEL, &architecture, OPEN, &(CHECKPOINT, WHOLE))
             .map_err(refused)?;
         registry.downgrade_owned(Objects::TENSOR_INTERFACE);
         let view = Request::new(uniserve::request::RequestId(0), None);
@@ -376,7 +381,7 @@ pub(crate) fn load_with_format(
     } else {
         Arc::new(nn::Checkpoint::open(checkpoint.root())?)
     };
-    let (shape_objects, shape_host, shape_checkpoint) = ShapeHost::new(Arc::clone(&opened))
+    let (shape_objects, shape_host) = ShapeHost::new(Arc::clone(&opened))
         .with_format(load_format)
         .with_quantization(quantization.clone())
         .with_drafts(drafts)
@@ -389,13 +394,7 @@ pub(crate) fn load_with_format(
             "no model is registered for {architecture}"
         )));
     }
-    let contexts = forward_one_token(
-        &mut shapes,
-        &shape_host,
-        shape_checkpoint,
-        architecture,
-        mesh,
-    )?;
+    let contexts = forward_one_token(&mut shapes, &shape_host, architecture, mesh)?;
     let model_from_deployment = shapes.resolves_in_deployment(MODEL, architecture);
     // Release the meta-device `Store` and its linear memory before instantiating the CUDA rank
     // `Store` and reading checkpoint weights.
@@ -444,7 +443,7 @@ pub(crate) fn load_with_format(
     // conversions and copies its loading asks the base for are kernels of these modules.
     let kernels = Arc::new(dispatch::Kernels::new(builtins, served.as_ref())?);
     let files = Files::of(checkpoint).with_format(load_format);
-    let (tensor_objects, tensor_host, tensor_checkpoint) = TensorHost::new(files.clone())
+    let (tensor_objects, tensor_host) = TensorHost::new(files.clone())
         .with_quantization(quantization.clone())
         .with_drafts(drafts)
         .bracketing(bracketed.clone())
@@ -474,7 +473,7 @@ pub(crate) fn load_with_format(
     });
     let _fallback_guard = fallback_ctx.as_ref().map(ops::Context::enter);
     let entered = ops::packages::enter(Arc::clone(&kernels) as Arc<dyn ops::Packages>);
-    let model = registry.call::<_, u64>(MODEL, architecture, OPEN, &(tensor_checkpoint, mesh));
+    let model = registry.call::<_, u64>(MODEL, architecture, OPEN, &(CHECKPOINT, mesh));
     drop(entered);
     drop(_fallback_guard);
     let open_keys: crate::modules::kernels::Keys = fallback_ctx
@@ -597,19 +596,21 @@ pub(crate) fn projection(projection: nn::family::Projection) -> uniserve::mesh::
 fn forward_one_token(
     registry: &mut Registry,
     host: &Arc<Mutex<ShapeHost>>,
-    checkpoint: Handle,
     architecture: &str,
     mesh: DeviceMesh,
 ) -> nn::Result<Vec<(String, Context)>> {
     let model: u64 = registry
-        .call(MODEL, architecture, OPEN, &(checkpoint, mesh))
+        .call(MODEL, architecture, OPEN, &(CHECKPOINT, mesh))
         .map_err(refused)?;
     registry.downgrade_owned(Objects::TENSOR_INTERFACE);
     let contexts: Vec<(String, Context)> = registry
         .call(MODEL, architecture, STATE, &model)
         .map_err(refused)?;
 
-    let (inputs, lent) = lock(host).prepare_pass(registry.objects_mut().handles_mut(), &contexts);
+    let (inputs, lent) = lock(host).prepare_pass(
+        registry.objects_for(MODEL, architecture).handles_mut(),
+        &contexts,
+    );
     let computed: Result<Outputs, _> = registry.call(
         MODEL,
         architecture,
@@ -945,7 +946,10 @@ impl PackageModel {
         self.guarded(|model, loaded| {
             let handle = loaded.model;
             let (contexts, requests) = lock(&loaded.host).prepare_encode_content(
-                loaded.registry.objects_mut().handles_mut(),
+                loaded
+                    .registry
+                    .objects_for(MODEL, &model.architecture)
+                    .handles_mut(),
                 &model.backings,
                 payload,
                 fields,
@@ -975,7 +979,7 @@ impl PackageModel {
     /// the cached device weights from `open` without rereading any checkpoint files.
     fn reload(&self, loaded: &mut LoadedState) -> nn::Result<()> {
         let (builtins, module) = (&self.builtins, self.module.as_ref());
-        let (objects, host, checkpoint) = lock(&loaded.host)
+        let (objects, host) = lock(&loaded.host)
             .reopened_from(
                 self.files.clone(),
                 self.bracketed.clone(),
@@ -998,7 +1002,7 @@ impl PackageModel {
         let open_guard = open_ctx.enter();
         let entered = ops::packages::enter(self.packages());
         let model = registry
-            .call::<_, u64>(MODEL, &self.architecture, OPEN, &(checkpoint, self.mesh))
+            .call::<_, u64>(MODEL, &self.architecture, OPEN, &(CHECKPOINT, self.mesh))
             .map_err(refused);
         drop(entered);
         drop(open_guard);
@@ -1017,7 +1021,7 @@ impl PackageModel {
     /// model's already-cached device weights (zero checkpoint I/O), enabling parallel CUDA graph
     /// capture across threads on the same device without contending on a single Wasm store mutex.
     pub fn clone_instance(&self) -> nn::Result<Arc<Self>> {
-        let ((objects, host, checkpoint), taken_down) = {
+        let ((objects, host), taken_down) = {
             let loaded = lock(&self.instance.0);
             let host = lock(&loaded.host);
             let cloned = host
@@ -1042,7 +1046,7 @@ impl PackageModel {
         let open_guard = open_ctx.enter();
         let entered = ops::packages::enter(self.packages());
         let model = registry
-            .call::<_, u64>(MODEL, &self.architecture, OPEN, &(checkpoint, self.mesh))
+            .call::<_, u64>(MODEL, &self.architecture, OPEN, &(CHECKPOINT, self.mesh))
             .map_err(refused);
         drop(entered);
         drop(open_guard);
@@ -1086,7 +1090,10 @@ impl PackageModel {
         let model = loaded.model;
         let (inputs, contexts) = {
             let mut host = lock(&loaded.host);
-            let handles = loaded.registry.objects_mut().handles_mut();
+            let handles = loaded
+                .registry
+                .objects_for(MODEL, &self.architecture)
+                .handles_mut();
             let positions = &batch.positions;
             let parents = match &batch.parents {
                 Some(parents) => host.lend(handles, parents.clone(), Access::Read),
@@ -1278,7 +1285,13 @@ impl PackageModel {
         self.guarded(|model, loaded| {
             let handle = loaded.model;
             let lent = lock(&loaded.host)
-                .prepare_logits(loaded.registry.objects_mut().handles_mut(), hidden);
+                .prepare_logits(
+                    loaded
+                        .registry
+                        .objects_for(MODEL, &model.architecture)
+                        .handles_mut(),
+                    hidden,
+                );
 
             let computed: Result<u32, _> =
                 loaded

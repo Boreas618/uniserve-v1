@@ -32,7 +32,7 @@ pub use probes::{
 };
 pub use registry::Registry;
 pub use uniserve::abi::{Argument, Level};
-pub use uniserve_core::{Access, Binding, Fault, Handle, Handles};
+pub use uniserve_core::{Access, Binding, Fault, Handle, Handles, Holder};
 
 /// Wall-clock period of one wasmtime epoch tick, in milliseconds.
 pub const EPOCH_TICK_MS: u64 = 10;

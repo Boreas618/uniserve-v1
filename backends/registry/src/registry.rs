@@ -1,6 +1,6 @@
 //! A thread's registry: the precompiled `uniserve-builtins` module and the deployment's module,
 //! executing through one unified wasm path over one `uniserve_core::Registry` and one
-//! `uniserve_core::Handles` table.
+//! `uniserve_core::Handles` table, in which each module's instance holds handles of its own.
 
 use std::time::Instant as Clock;
 
@@ -24,7 +24,10 @@ const KERNEL: &str = "Kernel";
 /// The unified package registry of one host thread: `uniserve-builtins` layered underneath an
 /// optional deployment module in a single wasmtime `Store`.
 ///
-/// - Both modules share one [`Objects`] handle table (`uniserve_core::Handles`).
+/// - Both modules' instances keep their handles in one [`Objects`] handle table
+///   (`uniserve_core::Handles`), each under a holder of its own: an instance reaches only the
+///   handles the base lent it, the ones it made, and the arguments another instance passed it for
+///   a call; the ambient services are every instance's.
 /// - Both modules register into one `uniserve_core::Registry<Entry>`, sealed immediately after
 ///   their `main` functions return (`Fault::Sealed`).
 /// - On a post-commit fault, [`Self::unregister`] removes the faulted registration so the key
@@ -104,14 +107,31 @@ impl Registry {
         &self.store.data().table
     }
 
-    /// The base objects and handle table shared by both modules.
+    /// The base objects and the handle table of both modules' instances.
     pub fn objects(&self) -> &Objects {
         &self.store.data().objects
     }
 
-    /// Mutable access to the base objects and handle table.
+    /// Mutable access to the base objects and the handle table, as the module instance whose
+    /// code ran last: the one a call returned from, whose outputs the base takes.
     pub fn objects_mut(&mut self) -> &mut Objects {
         &mut self.store.data_mut().objects
+    }
+
+    /// Mutable access to the base objects and the handle table, as the module instance whose
+    /// implementation of `interface` covers `key`: what the base lends or adopts from here on is
+    /// that instance's, for the call of it the base makes next. Where nothing covers `key`, as
+    /// the instance whose code ran last (the call fails unresolved).
+    pub fn objects_for(&mut self, interface: &str, key: &str) -> &mut Objects {
+        let state = self.store.data_mut();
+        if let Some(origin) = state
+            .table
+            .resolve(interface, key)
+            .map(|entry| entry.origin)
+        {
+            state.activate(origin);
+        }
+        &mut state.objects
     }
 
     /// Hands every span closed by calls through this registry to `observer`.
@@ -306,7 +326,7 @@ impl Registry {
             })?;
 
         arm_budget(&mut self.store, self.budget)?;
-        self.store.data_mut().active_origin = entry.origin;
+        self.store.data_mut().activate(entry.origin);
         self.store.data_mut().fault = None;
         self.store.data_mut().panic = None;
         self.store.data_mut().unwound = None;
