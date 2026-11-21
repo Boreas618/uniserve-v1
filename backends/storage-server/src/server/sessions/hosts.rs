@@ -33,7 +33,7 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::time::{Duration, Instant};
 
 use storage::client::Wait;
-use storage::protocol::{Priority, Region, Request, Role, Span, TaskStatus};
+use storage::protocol::{Priority, Region, Request, Response, Role, Span, TaskStatus};
 use storage::{Client, Error, Result};
 use uniserve::kv::Transport;
 
@@ -120,9 +120,10 @@ pub(super) fn transfer_at(
 }
 
 /// Runs a transfer at another host's Storage Server ([`transfer_at`]): once that server reported
-/// its end, whether it copied every span; or that the connection failed while it may run there.
-/// Nothing of it runs there before it is submitted, so a failure until then ends it as having
-/// copied nothing.
+/// its end, whether it copied every span; or that the task is lost: the connection failed while
+/// it may run there, or that host's Transfer Server did not see its copies end
+/// ([`TaskStatus::Lost`]). Nothing of it runs there before it is submitted, so a failure until
+/// then ends it as having copied nothing.
 fn transfer(
     endpoint: &str,
     (deployment, epoch): (String, u64),
@@ -148,11 +149,23 @@ fn transfer(
             return Heard::Ended(false);
         }
     };
-    let task = match client.copy(spans, Priority::Request, 0) {
-        Ok(task) => task,
+    let submission = Request::Submit {
+        spans,
+        priority: Priority::Request,
+        update: 0,
+    };
+    let answered = client
+        .submit(&submission, &[])
+        .and_then(|id| answer(&mut client, endpoint, id, cancel, limit));
+    let (task, stopped) = match answered {
+        Ok(Ok(accepted)) => accepted,
         // That host refused the task, which therefore never runs.
-        Err(error @ Error::Server { .. }) => {
-            tracing::warn!(endpoint, %error, "another host refused a transfer into a rank of its own");
+        Ok(Err(refusal)) => {
+            tracing::warn!(
+                endpoint,
+                refusal,
+                "another host refused a transfer into a rank of its own"
+            );
             return Heard::Ended(false);
         }
         // The submission may have reached that host, which then runs the task.
@@ -161,11 +174,60 @@ fn transfer(
             return Heard::Lost;
         }
     };
-    match ended(&mut client, endpoint, task, cancel, limit) {
-        Ok(complete) => Heard::Ended(complete),
+    match ended(&mut client, endpoint, task, (cancel, stopped), limit) {
+        Ok(TaskStatus::Complete) => Heard::Ended(true),
+        Ok(TaskStatus::Lost { message }) => {
+            tracing::warn!(
+                endpoint,
+                task,
+                message,
+                "another host's Transfer Server did not see a transfer's copies end; the transfer's blocks stay held"
+            );
+            Heard::Lost
+        }
+        Ok(TaskStatus::Cancelled | TaskStatus::Failed { .. }) => Heard::Ended(false),
         Err(error) => {
             tracing::warn!(endpoint, task, %error, "the connection to another host failed before a transfer's end; the transfer's blocks stay held");
             Heard::Lost
+        }
+    }
+}
+
+/// Waits for another host's answer to the submission `id` of a transfer for as long as
+/// `client`'s connection stands: the protocol's bound on the response passing answers nothing,
+/// since that host may have taken the task and run it. Returns the task that host runs, with
+/// whether the helper was stopped (`cancel`) meanwhile, so that the task is cancelled once its
+/// number is known; or that host's refusal.
+///
+/// # Errors
+///
+/// Fails when the connection fails, or that host answers out of protocol.
+fn answer(
+    client: &mut Client,
+    endpoint: &str,
+    id: u64,
+    cancel: &OwnedFd,
+    limit: Duration,
+) -> Result<std::result::Result<(u64, bool), String>> {
+    let mut stopped = false;
+    loop {
+        let interrupt = (!stopped).then(|| cancel.as_fd());
+        match client.wait_response(id, interrupt, Some(Instant::now() + limit))? {
+            Wait::Done((Response::Submitted { task }, _)) => return Ok(Ok((task, stopped))),
+            Wait::Done((Response::Error { kind, message }, _)) => {
+                return Ok(Err(format!("{kind:?}: {message}")));
+            }
+            Wait::Done((other, _)) => {
+                return Err(Error::Protocol(format!(
+                    "{other:?} answers a transfer's submission"
+                )));
+            }
+            Wait::Interrupted => stopped = true,
+            Wait::TimedOut => tracing::warn!(
+                endpoint,
+                limit_s = limit.as_secs(),
+                "another host has not answered a transfer's submission; still waiting, since it may run the transfer"
+            ),
         }
     }
 }
@@ -207,10 +269,10 @@ fn reached(client: &Client, spans: Vec<(Span, Here)>, port: Option<u16>) -> Resu
 }
 
 /// Waits for the end of the task `task` that `client`'s connection submitted, as that host
-/// reports it (`TaskEnded`), and returns whether it copied every span. Once stopped (`cancel`)
-/// or once `limit` passes, it cancels the task there, without blocking on the response's bound,
-/// and keeps waiting: a cancelled task ends only once the chunks it has in flight completed,
-/// which that host reports.
+/// reports it (`TaskEnded`), and returns how it ended. Once stopped (`cancel`, or `stopped`
+/// already) or once `limit` passes, it cancels the task there, without blocking on the
+/// response's bound, and keeps waiting: a cancelled task ends only once the chunks it has in
+/// flight completed, which that host reports.
 ///
 /// # Errors
 ///
@@ -219,14 +281,17 @@ fn ended(
     client: &mut Client,
     endpoint: &str,
     task: u64,
-    cancel: &OwnedFd,
+    (cancel, stopped): (&OwnedFd, bool),
     limit: Duration,
-) -> Result<bool> {
+) -> Result<TaskStatus> {
     let cancellation = Request::Cancel {
         tasks: vec![task],
         update: None,
     };
     let mut cancelled: Option<u64> = None;
+    if stopped {
+        cancelled = Some(client.submit(&cancellation, &[])?);
+    }
     loop {
         let interrupt = cancelled.is_none().then(|| cancel.as_fd());
         match client.wait_task(task, interrupt, Some(Instant::now() + limit))? {
@@ -234,7 +299,7 @@ fn ended(
                 if let Some(id) = cancelled {
                     let _ = client.take(id);
                 }
-                return Ok(status == TaskStatus::Complete);
+                return Ok(status);
             }
             Wait::Interrupted => {
                 if cancelled.is_none() {
@@ -531,6 +596,105 @@ mod tests {
             None,
             &cancel_fd,
             Duration::from_millis(100),
+        );
+        assert_eq!(heard, Heard::Lost);
+        peer.join().unwrap();
+    }
+
+    /// A peer that took the `Submit` and answers it only past the protocol's response bound
+    /// (`storage::protocol::RESPONSE`) may run the task all along: the helper waits for the
+    /// answer however late, cancels the task as soon as its number is known when it was stopped
+    /// meanwhile, and reports the task's end only once the peer reports it.
+    #[test]
+    fn a_transfer_answered_past_the_response_bound_is_cancelled_and_waited_for() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let (submitted_tx, submitted_rx) = mpsc::channel();
+        let (answer_tx, answer_rx) = mpsc::channel::<()>();
+
+        let peer = std::thread::spawn(move || {
+            let mut connection = accept(&listener);
+            let (copy, submitted) = request(&mut connection);
+            assert!(matches!(submitted, Request::Submit { .. }));
+            submitted_tx.send(()).unwrap();
+            // Nothing reaches the peer while its answer is late: no task number is known.
+            let early = connection.recv::<ClientMessage>(storage::protocol::RESPONSE);
+            assert!(matches!(early, Ok(None)), "{early:?}");
+            answer_rx.recv().unwrap();
+            respond(&mut connection, copy, Response::Submitted { task: 5 });
+
+            // The helper, stopped meanwhile, cancels the task once its number is known.
+            let (cancel, cancelled) = request(&mut connection);
+            assert!(matches!(cancelled, Request::Cancel { tasks, .. } if tasks == vec![5]));
+            respond(&mut connection, cancel, Response::Cancelled { tasks: 1 });
+            let ended = Event::TaskEnded {
+                task: 5,
+                bytes: 0,
+                status: TaskStatus::Cancelled,
+            };
+            connection.send(&ServerMessage::Event(ended)).unwrap();
+        });
+
+        let (stop, cancel_fd) = Stop::new().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let heard = transfer(
+                &endpoint,
+                ("test".into(), 1),
+                vec![(span(5, 6), Here::Neither)],
+                None,
+                &cancel_fd,
+                // The limit lies far beyond the test: only the peer's answers end the waits.
+                Duration::from_secs(600),
+            );
+            let _ = done_tx.send(heard);
+        });
+
+        submitted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        stop.stop();
+        let late = storage::protocol::RESPONSE + Duration::from_millis(500);
+        assert!(
+            done_rx.recv_timeout(late).is_err(),
+            "the transfer returned before the peer answered its submission"
+        );
+        answer_tx.send(()).unwrap();
+        let heard = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(heard, Heard::Ended(false));
+        worker.join().unwrap();
+        peer.join().unwrap();
+    }
+
+    /// A peer whose Transfer Server did not see the transfer's copies end reports it lost: it may
+    /// still copy, and the helper reports the transfer lost, not ended.
+    #[test]
+    fn a_transfer_the_peer_reports_lost_is_lost() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+
+        let peer = std::thread::spawn(move || {
+            let mut connection = accept(&listener);
+            let (copy, _) = request(&mut connection);
+            respond(&mut connection, copy, Response::Submitted { task: 8 });
+            let lost = Event::TaskEnded {
+                task: 8,
+                bytes: 0,
+                status: TaskStatus::Lost {
+                    message: "a READ was not seen to end".into(),
+                },
+            };
+            connection.send(&ServerMessage::Event(lost)).unwrap();
+            // The connection stays until the helper heard the report.
+            let _ = connection.recv::<ClientMessage>(Duration::from_secs(5));
+        });
+
+        let (_stop, cancel_fd) = Stop::new().unwrap();
+        let heard = transfer(
+            &endpoint,
+            ("test".into(), 1),
+            vec![(span(7, 8), Here::Neither)],
+            None,
+            &cancel_fd,
+            Duration::from_secs(600),
         );
         assert_eq!(heard, Heard::Lost);
         peer.join().unwrap();

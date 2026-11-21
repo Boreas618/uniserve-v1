@@ -80,10 +80,12 @@
 //!   report ends the task; a child's loss ends its tasks as failed once its
 //!   process has exited, so an end is reported only when nothing touches
 //!   the blocks any more (A5). A part on another host ends with that host's
-//!   report alone: a part whose helper's connection failed is lost, which
-//!   fails its task in the pool at once, and the task, quarantined once no
-//!   other part can report, keeps its blocks held for as long as this
-//!   process serves, and across its execs.
+//!   report alone: a part whose helper's connection failed is lost, as is a
+//!   part whose Transfer Server, here or there, did not see its copies with
+//!   another host end (`TaskStatus::Lost`). A lost part fails its task in
+//!   the pool at once, and the task, quarantined once no other part can
+//!   report, keeps its blocks held for as long as this process serves, and
+//!   across its execs.
 
 mod handoff;
 mod hosts;
@@ -215,8 +217,8 @@ pub(crate) struct Sessions {
     /// The tasks of a child whose connection closed, with the child's
     /// process: each ends once that process has exited.
     lost: Vec<(u32, u64)>,
-    /// The pools' tasks, by deployment, whose every part that did not end is lost on another
-    /// host ([`Sessions::parts_lost`]): no end of theirs is heard any more, so they never end
+    /// The pools' tasks, by deployment, whose every part that did not end is lost
+    /// ([`Sessions::parts_lost`]): no end of theirs is heard any more, so they never end
     /// here, and the pool keeps their blocks. Each keeps what holds the borrow of its import's
     /// lend of another host ([`Running::release`]). A restart in place passes them on with the
     /// pools.
@@ -1163,9 +1165,22 @@ impl Sessions {
         });
     }
 
-    /// `parts` of the pool task `number` that run on another host were lost: their helper's
-    /// connection to that host failed while they may still read or write the task's blocks
-    /// there, and their end is never heard. The pool fails the task at once
+    /// This host's Transfer Server reported the end of its part of the pool task `number`: the
+    /// part ends with it, except a part whose copies it did not see end
+    /// ([`storage::protocol::TaskStatus::Lost`]), which is lost as a part on another host is.
+    pub(super) fn transfer_ended(&mut self, number: u64, status: &storage::protocol::TaskStatus) {
+        match status {
+            storage::protocol::TaskStatus::Complete => self.end_pool_task(number, true),
+            storage::protocol::TaskStatus::Lost { .. } => self.parts_lost(number, 1),
+            storage::protocol::TaskStatus::Cancelled
+            | storage::protocol::TaskStatus::Failed { .. } => self.end_pool_task(number, false),
+        }
+    }
+
+    /// `parts` of the pool task `number` were lost: the helper's connection to the host that runs
+    /// them failed, or the Transfer Server that runs them did not see their copies end, while
+    /// they may still read or write the task's blocks, and their end is never heard. The pool
+    /// fails the task at once
     /// ([`polling::Pools::lost`]), which answers its request and stops its other parts, and keeps
     /// its blocks; the task waits for its other parts' ends, and is quarantined once only lost
     /// ones remain.
