@@ -13,17 +13,13 @@
 // below as test code, where a failed unwrap is the test's failure report.
 #![cfg(test)]
 
-#[cfg(feature = "ffmpeg")]
 use std::io::Write as _;
 
-#[cfg(feature = "ffmpeg")]
 use media::read::ConditionSource;
-#[cfg(feature = "ffmpeg")]
 use media::{
-    AudioTransform, ConditionProducts, ConditionRead, VideoClip, read_audio, read_conditions,
-    read_video,
+    AudioTransform, ConditionProducts, ConditionRead, ImageTransform, VideoClip, read_audio,
+    read_conditions, read_image, read_video,
 };
-use media::{ImageTransform, read_image};
 
 /// One embedded case: its name, its media and its expected output.
 type Embedded = (&'static str, &'static [u8], &'static [u8]);
@@ -50,18 +46,14 @@ const IMAGES: &[Embedded] = &[
     case!("images", "mirrored", "mirrored.jpeg"),
 ];
 
-#[cfg(feature = "ffmpeg")]
 const AUDIO_MANIFEST: &str = include_str!("fixtures/read/audio/cases.txt");
-#[cfg(feature = "ffmpeg")]
 const AUDIO: &[Embedded] = &[
     case!("audio", "stereo", "stereo.wav"),
     case!("audio", "mono", "mono.wav"),
     case!("audio", "noop", "noop.wav"),
 ];
 
-#[cfg(feature = "ffmpeg")]
 const VIDEO_MANIFEST: &str = include_str!("fixtures/read/video/cases.txt");
-#[cfg(feature = "ffmpeg")]
 const VIDEOS: &[Embedded] = &[
     case!("video", "scaled", "clip.mp4"),
     case!("video", "native", "clip.mp4"),
@@ -70,9 +62,7 @@ const VIDEOS: &[Embedded] = &[
 
 /// The soundtrack of `soundtrack.mp4`: its transform's fields and the
 /// expected `[samples, 2]` floats.
-#[cfg(feature = "ffmpeg")]
 const SOUNDTRACK_TRANSFORM: &str = include_str!("fixtures/read/video/soundtrack.audio.txt");
-#[cfg(feature = "ffmpeg")]
 const SOUNDTRACK: &[u8] = include_bytes!("fixtures/read/video/soundtrack.audio");
 
 /// Each manifest line's name, file and numeric fields, paired with its
@@ -109,7 +99,6 @@ struct ImageCase {
     expected: &'static [u8],
 }
 
-#[cfg(feature = "ffmpeg")]
 struct AudioCase {
     name: &'static str,
     media: &'static [u8],
@@ -117,7 +106,6 @@ struct AudioCase {
     expected: Vec<f32>,
 }
 
-#[cfg(feature = "ffmpeg")]
 struct VideoCase {
     name: &'static str,
     media: &'static [u8],
@@ -148,7 +136,6 @@ fn image_cases() -> Vec<ImageCase> {
 
 /// An audio transform from its manifest fields:
 /// `native_rate start source_samples samples rate`.
-#[cfg(feature = "ffmpeg")]
 fn audio_transform(values: &[usize]) -> AudioTransform {
     AudioTransform {
         native_rate: values[0] as u32,
@@ -159,7 +146,6 @@ fn audio_transform(values: &[usize]) -> AudioTransform {
     }
 }
 
-#[cfg(feature = "ffmpeg")]
 fn audio_cases() -> Vec<AudioCase> {
     cases(AUDIO_MANIFEST, AUDIO)
         .into_iter()
@@ -172,7 +158,6 @@ fn audio_cases() -> Vec<AudioCase> {
         .collect()
 }
 
-#[cfg(feature = "ffmpeg")]
 fn video_cases() -> Vec<VideoCase> {
     cases(VIDEO_MANIFEST, VIDEOS)
         .into_iter()
@@ -193,7 +178,6 @@ fn video_cases() -> Vec<VideoCase> {
 }
 
 /// The float32 samples of little-endian bytes.
-#[cfg(feature = "ffmpeg")]
 fn floats(bytes: &[u8]) -> Vec<f32> {
     bytes
         .as_chunks::<4>()
@@ -204,7 +188,6 @@ fn floats(bytes: &[u8]) -> Vec<f32> {
 }
 
 /// A reference video as the server hands it to the reader: a seekable file.
-#[cfg(feature = "ffmpeg")]
 fn video_file(media: &[u8]) -> std::fs::File {
     let mut file = tempfile::tempfile().expect("a scratch file");
     file.write_all(media).expect("writing the reference video");
@@ -213,7 +196,6 @@ fn video_file(media: &[u8]) -> std::fs::File {
 
 /// The clip of `case` as [`read_video`] decodes it on its own: what a
 /// condition reading the same clip places in its rows.
-#[cfg(feature = "ffmpeg")]
 fn decoded_frames(case: &VideoCase, clip: &VideoClip) -> Vec<u8> {
     let area = clip.resolution.0 as usize * clip.resolution.1 as usize;
     let mut frames = vec![0u8; clip.frames as usize * area * 3];
@@ -233,7 +215,6 @@ fn difference(actual: &[u8], expected: &[u8]) -> u8 {
 }
 
 /// The largest difference between two float sequences of one length.
-#[cfg(feature = "ffmpeg")]
 fn largest_error(actual: &[f32], expected: &[f32]) -> f32 {
     assert_eq!(actual.len(), expected.len());
     actual
@@ -247,12 +228,10 @@ fn largest_error(actual: &[f32], expected: &[f32]) -> f32 {
 /// resampler implements torchaudio's mathematics in its own summation order,
 /// and both round in float32, so the two differ by a few rounding steps of a
 /// unit-amplitude signal.
-#[cfg(feature = "ffmpeg")]
 const SAMPLE_TOLERANCE: f32 = 1e-5;
 
 /// The bound on a decoded reference frame's per-channel difference from the
 /// fixture's.
-#[cfg(feature = "ffmpeg")]
 const VIDEO_TOLERANCE: u8 = 2;
 
 #[test]
@@ -285,7 +264,6 @@ fn images_decode_and_fit_like_pillow() {
     }
 }
 
-#[cfg(feature = "ffmpeg")]
 #[test]
 fn audio_decodes_and_resamples_like_torchaudio() {
     for case in audio_cases() {
@@ -301,7 +279,6 @@ fn audio_decodes_and_resamples_like_torchaudio() {
     }
 }
 
-#[cfg(feature = "ffmpeg")]
 #[test]
 fn reference_videos_decode_to_the_frames_of_ffmpegs_filter_chain() {
     for case in video_cases() {
@@ -321,7 +298,6 @@ fn reference_videos_decode_to_the_frames_of_ffmpegs_filter_chain() {
     }
 }
 
-#[cfg(feature = "ffmpeg")]
 #[test]
 fn conditions_fill_both_products_from_an_image_and_a_track() {
     let image = &image_cases()[0];
@@ -364,7 +340,6 @@ fn conditions_fill_both_products_from_an_image_and_a_track() {
     );
 }
 
-#[cfg(feature = "ffmpeg")]
 #[test]
 fn conditions_take_a_reference_video_and_an_image_into_one_product() {
     let video = &video_cases()[0];
@@ -410,7 +385,6 @@ fn conditions_take_a_reference_video_and_an_image_into_one_product() {
     assert!(decoded[1].is_none());
 }
 
-#[cfg(feature = "ffmpeg")]
 #[test]
 fn conditions_take_a_reference_videos_encoded_prefix_and_return_every_frame() {
     // The `native` case decodes five frames; a model may consume fewer of
@@ -446,7 +420,6 @@ fn conditions_take_a_reference_videos_encoded_prefix_and_return_every_frame() {
     assert_eq!(decoded.pixels.len(), case.clip.frames as usize * area * 3);
 }
 
-#[cfg(feature = "ffmpeg")]
 #[test]
 fn conditions_read_a_reference_videos_soundtrack_from_its_file() {
     // The video and its soundtrack come from one file: the frames decode on a

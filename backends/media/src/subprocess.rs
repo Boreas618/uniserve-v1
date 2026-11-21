@@ -66,6 +66,7 @@ const MAX_MESSAGE_BYTES: usize = 16 << 20;
 /// Probed image facts returned across the subprocess boundary.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageFactsInfo {
+    /// The encoded format's MIME type (`image/png`).
     pub format: String,
     pub width: u32,
     pub height: u32,
@@ -420,7 +421,7 @@ impl Service {
                 let facts = probe::probe_image(slice)?;
                 Ok((
                     Response::ImageFacts(ImageFactsInfo {
-                        format: format!("{:?}", facts.format),
+                        format: facts.format.to_mime_type().to_owned(),
                         width: facts.width,
                         height: facts.height,
                     }),
@@ -2149,7 +2150,7 @@ mod tests {
         assert_eq!(
             reply,
             Response::ImageFacts(ImageFactsInfo {
-                format: "Png".to_owned(),
+                format: "image/png".to_owned(),
                 width: 1,
                 height: 1,
             })

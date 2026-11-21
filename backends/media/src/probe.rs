@@ -77,10 +77,38 @@ pub struct ImageFacts {
 /// Reads an image's format and displayed size from its header, without
 /// decoding its pixels.
 ///
+/// The header is a client's bytes, so without the `ffmpeg` feature (every
+/// serving binary) it is parsed in the supervised `uniserve-media` child,
+/// where a parser's fault ends only the child.
+///
 /// # Errors
 ///
 /// [`Error::Codec`] when the format is unknown or the header cannot be read.
 pub fn probe_image(encoded: &[u8]) -> Result<ImageFacts> {
+    #[cfg(feature = "ffmpeg")]
+    {
+        image_header(encoded)
+    }
+    #[cfg(not(feature = "ffmpeg"))]
+    {
+        let info = crate::subprocess::shared_client().probe_image(encoded)?;
+        let format = image::ImageFormat::from_mime_type(&info.format).ok_or_else(|| {
+            Error::Codec(format!(
+                "the media child names an unknown image format {:?}",
+                info.format
+            ))
+        })?;
+        Ok(ImageFacts {
+            format,
+            width: info.width,
+            height: info.height,
+        })
+    }
+}
+
+/// [`probe_image`] in this process: the `image` decoder's header, orientation applied.
+#[cfg(feature = "ffmpeg")]
+fn image_header(encoded: &[u8]) -> Result<ImageFacts> {
     use image::ImageDecoder as _;
     use image::metadata::Orientation;
 

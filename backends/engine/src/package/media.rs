@@ -52,15 +52,23 @@ pub(crate) struct HostMedia;
 
 impl MediaObject for HostMedia {
     fn decode_image(&self, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+        // The header and the pixels are decoded in the media child; the size the header states
+        // is checked against the readers' pixel bound before the result is allocated.
         let facts = probe_image(bytes).map_err(|err| Error::new(err.to_string()))?;
+        let pixels = u64::from(facts.width) * u64::from(facts.height);
+        if pixels > readable::IMAGE_PIXELS {
+            return Err(Error::new(format!(
+                "an image of {}x{} pixels exceeds the {} the reader decodes",
+                facts.width,
+                facts.height,
+                readable::IMAGE_PIXELS
+            )));
+        }
         let transform = ImageTransform {
             resized: (facts.width, facts.height),
             window: (0, 0, facts.width, facts.height),
         };
-        let len = (facts.width as usize)
-            .checked_mul(facts.height as usize)
-            .and_then(|n| n.checked_mul(3))
-            .ok_or_else(|| Error::new("decoded image exceeds host address space"))?;
+        let len = result_bytes("a decoded image", &[pixels, 3])?;
         let mut rgb = vec![0_u8; len];
         read_image(bytes, &transform, &mut rgb).map_err(|err| Error::new(err.to_string()))?;
         Ok((facts.width, facts.height, rgb))
