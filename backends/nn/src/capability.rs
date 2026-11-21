@@ -440,6 +440,7 @@ impl TokenBatch {
             checkpoint_blocks: by_row(&self.checkpoint_blocks)?,
             token_blocks: by_token(&self.token_blocks)?,
             parents: by_token(&self.parents)?,
+            next_ids: by_row(&self.next_ids)?,
             // `[2, tokens]`: each draw's row, its part's tokens laid out whole.
             draws: self
                 .draws
