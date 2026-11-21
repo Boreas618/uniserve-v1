@@ -1,0 +1,30 @@
+# The decode throughput measurement of expert-union microbatches (tools/cases/microbatches/measure.sh):
+# Qwen3.6-35B-A3B as two schedulers of one GPU each whose experts are split across both, the built-in
+# runner cutting each decode of `graph_runner::SPLIT_ROWS` rows or more into two microbatches.
+[package]
+name = "microbatches-split"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+graph-runner = { path = "../../../../../packages/runners/graph-runner" }
+qwen36 = { path = "../../../../../packages/models/qwen36" }
+uniserve = { path = "../../../../../sdk/uniserve" }
+
+[package.metadata.uniserve]
+model_dir = "/workspace/models/Qwen3.6-35B-A3B"
+served_model_name = "Qwen3.6-35B-A3B"
+max_model_len = 4096
+mem_fraction_static = 0.85
+max_running_requests = 256
+data_parallel_size = 2
+
+[package.metadata.uniserve.admin_config]
+host = "127.0.0.1"
+port = 18802
+
+[package.metadata.uniserve.moe_config]
+expert_parallel = true
+
+[workspace]
