@@ -69,10 +69,22 @@ impl Handoff {
     ///
     /// Why this build does not go on with the state.
     pub fn speaks(state: &[u8]) -> Result<(), String> {
-        let image: Image = ::storage::protocol::decode(state)
+        // Decode only the version header, skipping the full tensor and session tables so the
+        // pre-exec compatibility probe never allocates or copies tens of thousands of entries.
+        let image: ImageHeader = ::storage::protocol::decode(state)
             .map_err(|error| format!("the storage server's state does not read: {error}"))?;
         speaks(&image.protocol, &image.runtime, image.format)
     }
+}
+
+/// Version-only prefix of [`Image`] decoded by [`Handoff::speaks`] without materializing `State`.
+#[derive(Debug, Deserialize)]
+struct ImageHeader {
+    protocol: Vec<u32>,
+    runtime: Vec<u32>,
+    format: u32,
+    #[serde(default)]
+    _handoff: serde::de::IgnoredAny,
 }
 
 /// The versions the server's state is written in, beside the state: the image that reads it

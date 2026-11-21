@@ -497,6 +497,12 @@ impl Engine {
         }
         drop((remotes, liveness, prepared, peer_modules));
 
+        // The workers have all joined and drained their streams; stop queueing tens of thousands
+        // of deferred VMM unmaps into `cuda-reclaim` right before `PrimaryContext::reset_all`
+        // destroys the primary contexts outright.
+        if devices {
+            platform::reclaim::begin_discard();
+        }
         // The weight binding holds the owners of every rank's device storage; a peer's
         // operations thread held it until its link closed.
         let released = Arc::into_inner(binding).is_some() && streams_released;
@@ -585,7 +591,7 @@ pub(crate) fn resolve_family(checkpoint: &Path) -> Result<nn::family::Family> {
 pub(crate) fn start(
     launch: &EngineArgs,
     storage: &crate::memory::client::StorageLaunch,
-    schedule: (registry::Module, Option<registry::Module>),
+    schedule: std::thread::JoinHandle<Result<(registry::Module, Option<registry::Module>)>>,
     liveness: Arc<Liveness>,
     room: Arc<dyn RoomAsk>,
 ) -> Result<Engine> {
@@ -800,6 +806,9 @@ pub(crate) fn start(
     // and the Storage Server closes its session once the process has exited.
     // A lend of this host's schedulers names this host's Storage Server, at which an importing
     // replica of another host borrows it.
+    let schedule = schedule
+        .join()
+        .map_err(|_| anyhow::anyhow!("loading the schedule module panicked"))??;
     let mut lending = launch.clone();
     lending.engine_config.scheduler.storage = storage.tcp.clone();
     let mut engine = Engine::new(

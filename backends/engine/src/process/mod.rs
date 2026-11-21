@@ -271,12 +271,15 @@ pub fn run(launch: EngineArgs) -> Result<()> {
     let lost = main.link_closed();
     let room = main.room();
     let start: Start = Box::new(move |launch| {
-        // Every scheduler serves the deployment's schedule, when its module registers one, over
-        // the launch's built-in packages.
-        let schedule = generation::schedule(
-            &launch.engine_config.builtins,
-            launch.engine_config.package.as_ref(),
-        )?;
+        // Load the schedule wasm module on a background thread while the ranks initialize their
+        // communicators, profile models, and warm up graphs so schedule instantiation adds zero
+        // wall-clock startup latency.
+        let builtins = launch.engine_config.builtins.clone();
+        let package = launch.engine_config.package.clone();
+        let schedule = std::thread::Builder::new()
+            .name("engine-schedule-load".to_owned())
+            .spawn(move || generation::schedule(&builtins, package.as_ref()))
+            .context("starting schedule module load")?;
         let liveness = Liveness::new(lost);
 
         start::start(launch, &storage, schedule, liveness, room)

@@ -230,6 +230,16 @@ impl Storage {
         Ok(lock(self.segments()?).import_many(imports)?)
     }
 
+    /// Maps each segment of `imports`, an `(index, descriptor, handle_offset)` mapping a
+    /// sub-range of a physical allocation retained at the Storage Server
+    /// (`SegmentedMapping::import_many_offset`).
+    pub(crate) fn import_segments_offset(
+        &self,
+        imports: &[(usize, &OwnedFd, usize)],
+    ) -> Result<()> {
+        Ok(lock(self.segments()?).import_many_offset(imports)?)
+    }
+
     /// Unmaps every segment in `indices` in one context entry, as their storage is given back.
     /// The caller has retired every device access to them.
     pub(crate) fn release_segments(&self, indices: &[usize]) -> Result<()> {

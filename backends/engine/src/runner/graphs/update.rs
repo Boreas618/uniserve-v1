@@ -997,15 +997,16 @@ pub(super) fn needs_generation_capture(
 /// first, before it is captured. A cubin has no first use a capture cannot record.
 pub(super) fn first_uses(
     profiled: &Table,
-    bucket: &Bucket,
     next: &Generation,
     used: &super::FirstUses,
 ) -> Vec<Arc<ops::Image>> {
     let mut first: Vec<Arc<ops::Image>> = Vec::new();
     for (operator, key, _) in profiled {
         for kernel in next.images(operator, key) {
-            let key = super::FirstUseKey::new(&kernel, bucket);
-            let ran = used.get(&key).is_some_and(|used| used.strong_count() > 0);
+            let address = Arc::as_ptr(&kernel) as usize;
+            let ran = used
+                .get(&address)
+                .is_some_and(|used| used.strong_count() > 0);
             if !kernel.is_cubin() && !ran && !first.iter().any(|held| Arc::ptr_eq(held, &kernel)) {
                 first.push(kernel);
             }

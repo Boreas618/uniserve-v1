@@ -58,11 +58,11 @@
 
 namespace {
 
-/// The largest workspace a matmul may ask for. cuBLASLt's heuristic never
-/// needs more than a few tens of megabytes for these shapes; the cap keeps one
-/// program's matmul workspaces from growing without bound on a host that runs
-/// many.
-constexpr size_t kWorkspaceCap = 64u * 1024u * 1024u;
+/// Shared cuBLASLt workspace per device. One 32 MiB allocation per device satisfies cuBLASLt's
+/// heuristic for all shapes in this module, avoiding per-shape `cudaMalloc` calls so new bucket
+/// shapes can build their host-only descriptors and heuristic plans directly during CUDA graph
+/// capture once the device handle and workspace have been initialized outside capture.
+constexpr size_t kWorkspaceCap = 32u * 1024u * 1024u;
 
 /// Writes this entry's message into the call structure and returns the
 /// failure code the operator reports.
@@ -97,8 +97,8 @@ const char* cublas_status(cublasStatus_t status) {
   }
 }
 
-/// The matmul of one shape: the operation descriptor, the layouts, the
-/// algorithm cuBLASLt chose for it and the workspace that algorithm needs.
+/// The matmul of one shape: the operation descriptor, the layouts, and the
+/// algorithm cuBLASLt chose for it. Uses the device's shared workspace.
 struct Matmul {
   cublasLtMatmulDesc_t operation = nullptr;
   cublasLtMatrixLayout_t a = nullptr;
@@ -107,12 +107,8 @@ struct Matmul {
   cublasLtMatrixLayout_t d = nullptr;
   cublasLtMatmulAlgo_t algorithm{};
   size_t workspace_bytes = 0;
-  void* workspace = nullptr;
 
   ~Matmul() {
-    if (workspace != nullptr) {
-      cudaFree(workspace);
-    }
     if (operation != nullptr) {
       cublasLtMatmulDescDestroy(operation);
     }
@@ -131,27 +127,47 @@ struct Matmul {
   }
 };
 
-/// One cuBLASLt handle per device, created when the device is first used.
+/// Per-device cuBLASLt handle and single shared workspace, initialized once outside capture.
+struct DeviceContext {
+  cublasLtHandle_t handle = nullptr;
+  void* workspace = nullptr;
+  size_t workspace_bytes = 0;
+};
+
+/// One cuBLASLt handle and shared workspace per device, created when the device is first used.
 class Handles {
  public:
-  cublasLtHandle_t of(int device, cublasStatus_t* status) {
+  DeviceContext* of(int device, bool capturing, std::string* error) {
     std::lock_guard<std::mutex> guard(mutex_);
     auto found = handles_.find(device);
     if (found != handles_.end()) {
-      *status = CUBLAS_STATUS_SUCCESS;
-      return found->second;
+      return &found->second;
     }
-    cublasLtHandle_t handle = nullptr;
-    *status = cublasLtCreate(&handle);
-    if (*status == CUBLAS_STATUS_SUCCESS) {
-      handles_[device] = handle;
+    if (capturing) {
+      *error = "the cuBLASLt handle and workspace have not been initialized on this device yet; "
+               "run this module once outside a capture first";
+      return nullptr;
     }
-    return handle;
+    DeviceContext ctx{};
+    cublasStatus_t status = cublasLtCreate(&ctx.handle);
+    if (status != CUBLAS_STATUS_SUCCESS || ctx.handle == nullptr) {
+      *error = std::string("creating the cuBLASLt handle: ") + cublas_status(status);
+      return nullptr;
+    }
+    cudaError_t alloc = cudaMalloc(&ctx.workspace, kWorkspaceCap);
+    if (alloc != cudaSuccess) {
+      cublasLtDestroy(ctx.handle);
+      *error = std::string("allocating the shared cuBLASLt workspace: ") + cudaGetErrorString(alloc);
+      return nullptr;
+    }
+    ctx.workspace_bytes = kWorkspaceCap;
+    auto [it, _] = handles_.emplace(device, ctx);
+    return &it->second;
   }
 
  private:
   std::mutex mutex_;
-  std::unordered_map<int, cublasLtHandle_t> handles_;
+  std::unordered_map<int, DeviceContext> handles_;
 };
 
 Handles& handles() {
@@ -312,15 +328,6 @@ class MatmulCache {
     }
     matmul->algorithm = result.algo;
     matmul->workspace_bytes = result.workspaceSize;
-    if (matmul->workspace_bytes > 0) {
-      cudaError_t allocated = cudaMalloc(&matmul->workspace, matmul->workspace_bytes);
-      if (allocated != cudaSuccess) {
-        matmul->workspace = nullptr;
-        matmul->workspace_bytes = 0;
-        *error = std::string("allocating the matmul's workspace: ") + cudaGetErrorString(allocated);
-        return false;
-      }
-    }
     return true;
   }
 
@@ -354,36 +361,29 @@ extern "C" int uniserve_launch(UniserveGemmCall* call, void* stream) {
   if (current != cudaSuccess) {
     return fail(call, "reading the current device: %s", cudaGetErrorString(current));
   }
-  cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
-  cublasLtHandle_t handle = handles().of(device, &status);
-  if (handle == nullptr || status != CUBLAS_STATUS_SUCCESS) {
-    return fail(call, "creating the cuBLASLt handle: %s", cublas_status(status));
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  const bool capturing =
+      cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(stream), &capture) == cudaSuccess &&
+      capture != cudaStreamCaptureStatusNone;
+
+  std::string error;
+  DeviceContext* ctx = handles().of(device, capturing, &error);
+  if (ctx == nullptr) {
+    return fail(call, "%s", error.c_str());
   }
 
   MatmulKey key{device,      call->m,
                 call->n,     call->k,
                 call->input_row_stride, call->weight_row_stride,
                 call->out_row_stride};
-  // A matmul is built on its first call and that build allocates the algorithm's workspace with
-  // `cudaMalloc`, which a capture cannot carry: the allocation is not part of the graph, and the
-  // kernel then reads a pointer the graph never recorded. The refusal names the shape and the
-  // remedy rather than letting the fault surface as an illegal address at the kernel's first read.
-  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-  if (cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(stream), &capture) == cudaSuccess &&
-      capture != cudaStreamCaptureStatusNone && !matmuls().contains(key)) {
-    return fail(call,
-                "the matmul for [%lld, %lld] over %lld has not been built yet and building it "
-                "allocates its workspace, which a capture cannot carry; this shape has to run "
-                "once outside the bucket that captures it",
-                static_cast<long long>(call->m), static_cast<long long>(call->n),
-                static_cast<long long>(call->k));
-  }
 
-  std::string error;
-  Matmul* matmul = matmuls().of(key, handle, &error);
+  // Building a new matmul descriptor and querying cuBLASLt's heuristic are pure host operations
+  // using the already-allocated per-device workspace, so new shapes build safely inside capture.
+  Matmul* matmul = matmuls().of(key, ctx->handle, &error);
   if (matmul == nullptr) {
     return fail(call, "%s", error.c_str());
   }
+  cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
   if (UNISERVE_BIAS) {
     status = cublasLtMatmulDescSetAttribute(matmul->operation, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
                                             &call->bias, sizeof(call->bias));
@@ -408,9 +408,10 @@ extern "C" int uniserve_launch(UniserveGemmCall* call, void* stream) {
   }
 
   const float beta = 0.0f;
-  status = cublasLtMatmul(handle, matmul->operation, &call->alpha, call->weight, matmul->a,
+  void* workspace = matmul->workspace_bytes > 0 ? ctx->workspace : nullptr;
+  status = cublasLtMatmul(ctx->handle, matmul->operation, &call->alpha, call->weight, matmul->a,
                           call->input, matmul->b, &beta, call->out, matmul->c, call->out, matmul->d,
-                          &matmul->algorithm, matmul->workspace, matmul->workspace_bytes,
+                          &matmul->algorithm, workspace, matmul->workspace_bytes,
                           reinterpret_cast<cudaStream_t>(stream));
   if (status != CUBLAS_STATUS_SUCCESS) {
     return fail(call, "cuBLASLt refused [%lld, %lld] over %lld from [%lld, %lld] and [%lld, %lld]: %s",

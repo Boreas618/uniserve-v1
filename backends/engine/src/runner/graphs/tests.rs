@@ -368,10 +368,10 @@ fn captured_beside(
         };
         let rehearse = !first.is_empty();
         for kernel in &first {
-            runner.used.borrow_mut().insert(
-                super::FirstUseKey::new(kernel, bucket),
-                Arc::downgrade(kernel),
-            );
+            runner
+                .used
+                .borrow_mut()
+                .insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
         }
         let graph = capture.then(|| {
             instance

@@ -343,6 +343,12 @@ impl VirtualRange {
         (handle, bytes)
     }
 
+    /// Records a mapped segment whose handle is released elsewhere (e.g. shared across multiple
+    /// mapped sub-ranges of one physical allocation) for deferred unmap when this range drops.
+    pub(crate) fn defer_unmap(&mut self, address: u64, bytes: usize) {
+        self.mapped.push((address, bytes));
+    }
+
     /// Records a mapped segment and its backing handle for deferred teardown when this range drops.
     pub(crate) fn defer_segment(&mut self, address: u64, bytes: usize, handle: u64) {
         self.mapped.push((address, bytes));
@@ -500,9 +506,10 @@ pub struct SegmentedMapping {
     access: Vec<DeviceId>,
     /// The protection a segment is mapped with unless it states its own.
     protection: Protection,
-    /// Each segment's offset and length, its handle while mapped, and the
-    /// protection it is mapped with.
-    segments: Vec<(usize, usize, Option<u64>, Protection)>,
+    /// Each segment's offset and length, its refcounted physical handle while mapped (shared when
+    /// multiple segments map sub-ranges of one exported allocation), and the protection it is
+    /// mapped with.
+    segments: Vec<(usize, usize, Option<Arc<u64>>, Protection)>,
     /// Each segment's creating handle while this mapping created it and
     /// keeps it mapped, with the fabric handle it exports when it has one.
     created: Vec<Option<Arc<PhysicalAllocation>>>,
@@ -740,52 +747,76 @@ impl SegmentedMapping {
     }
 
     /// Maps every segment of `imports`, each `(index, descriptor)` of a physical allocation of
-    /// its length that another process created, with the mapping's protection: what a rank's
-    /// opening does for the thousands of segments of its KV planes an earlier epoch created. The
-    /// segments are mapped under one entry of the device's context, each imported from its
-    /// descriptor as lent, and their access is granted once per run of segments that lie back to
-    /// back, rather than once per segment: the driver's cost is per call, not per byte.
+    /// its length that another process created, with the mapping's protection.
+    pub fn import_many(&mut self, imports: &[(usize, &OwnedFd)]) -> Result<()> {
+        let with_offsets: Vec<(usize, &OwnedFd, usize)> = imports
+            .iter()
+            .map(|&(index, descriptor)| (index, descriptor, 0))
+            .collect();
+        self.import_many_offset(&with_offsets)
+    }
+
+    /// Maps every segment of `imports`, each `(index, descriptor, handle_offset)` mapping
+    /// `[handle_offset, handle_offset + segment_len)` of `descriptor`'s physical allocation with
+    /// the mapping's protection. Multiple segments referencing the same descriptor share one
+    /// `cuMemImportFromShareableHandle` call and one refcounted handle released once every
+    /// referencing segment unmaps.
     ///
     /// # Errors
     ///
     /// Fails when a segment does not exist or is mapped already, before anything is mapped, or
     /// when the driver refuses; the segments mapped before a refusal stay mapped, with their
     /// access granted.
-    pub fn import_many(&mut self, imports: &[(usize, &OwnedFd)]) -> Result<()> {
+    pub fn import_many_offset(&mut self, imports: &[(usize, &OwnedFd, usize)]) -> Result<()> {
         let mut placed = Vec::with_capacity(imports.len());
-        for &(index, descriptor) in imports {
+        for &(index, descriptor, handle_offset) in imports {
             let (offset, bytes) = self.unmapped(index)?;
-            placed.push((index, offset, bytes, descriptor));
+            placed.push((index, offset, bytes, descriptor, handle_offset));
         }
         if placed.is_empty() {
             return Ok(());
         }
         // Runs are found in address order, whatever order the caller named the segments in.
-        placed.sort_by_key(|&(_, offset, _, _)| offset);
+        placed.sort_by_key(|&(_, offset, _, _, _)| offset);
 
         let context = PrimaryContext::retain(self.device)?;
         let _guard = context.enter()?;
         let driver = driver()?;
         let protection = self.protection;
         let mut mapped: Vec<(usize, usize)> = Vec::with_capacity(placed.len());
+        let mut imported_handles: BTreeMap<i32, Arc<u64>> = BTreeMap::new();
         let mut result = Ok(());
-        for &(index, offset, bytes, descriptor) in &placed {
-            let handle = match import_descriptor(descriptor.as_fd()) {
-                Ok(handle) => handle,
-                Err(error) => {
-                    result = Err(error);
-                    break;
+        for &(index, offset, bytes, descriptor, handle_offset) in &placed {
+            let raw_fd = descriptor.as_raw_fd();
+            let (handle, newly_imported) = if let Some(existing) = imported_handles.get(&raw_fd) {
+                (Arc::clone(existing), false)
+            } else {
+                match import_descriptor(descriptor.as_fd()) {
+                    Ok(raw) => {
+                        let shared = Arc::new(raw);
+                        imported_handles.insert(raw_fd, Arc::clone(&shared));
+                        (shared, true)
+                    }
+                    Err(error) => {
+                        result = Err(error);
+                        break;
+                    }
                 }
             };
             let address = self.address + offset as u64;
             let map = driver.check(
                 // SAFETY: the target lies inside the reserved range, unmapped.
-                unsafe { (driver.mem_map)(address, bytes, 0, handle, 0) },
+                unsafe { (driver.mem_map)(address, bytes, handle_offset, *handle, 0) },
                 "cuMemMap",
             );
             if let Err(error) = map {
-                // SAFETY: the handle is this mapping's own reference.
-                unsafe { (driver.mem_release)(handle) };
+                if newly_imported {
+                    imported_handles.remove(&raw_fd);
+                    if let Some(raw) = Arc::into_inner(handle) {
+                        // SAFETY: this handle was just imported and never stored in any segment.
+                        unsafe { (driver.mem_release)(raw) };
+                    }
+                }
                 result = Err(error);
                 break;
             }
@@ -793,6 +824,7 @@ impl SegmentedMapping {
             self.segments[index].3 = protection;
             mapped.push((offset, bytes));
         }
+        drop(imported_handles);
 
         // One grant per run of mapped segments that lie back to back.
         let mut runs: Vec<(usize, usize)> = Vec::new();
@@ -927,10 +959,13 @@ impl SegmentedMapping {
                 // SAFETY: the segment was mapped by this mapping.
                 let unmapped =
                     driver.check(unsafe { (driver.mem_unmap)(address, bytes) }, "cuMemUnmap");
-                // SAFETY: the handle is this mapping's own reference.
-                let released =
-                    driver.check(unsafe { (driver.mem_release)(handle) }, "cuMemRelease");
-                result = result.and(unmapped).and(released);
+                result = result.and(unmapped);
+                if let Some(raw) = Arc::into_inner(handle) {
+                    // SAFETY: this was the last segment referencing the imported handle.
+                    let released =
+                        driver.check(unsafe { (driver.mem_release)(raw) }, "cuMemRelease");
+                    result = result.and(released);
+                }
                 if let Some(created) = created {
                     // Release the creating handle synchronously when this mapping is its
                     // last owner, avoiding a flood of per-segment reclaimer closures.
@@ -963,8 +998,11 @@ impl SegmentedMapping {
         let context = PrimaryContext::retain(self.device)?;
         let _guard = context.enter()?;
         for index in 0..self.segments.len() {
-            let (offset, bytes, handle, _) = self.segments[index];
-            if handle.is_some() {
+            let (offset, bytes, mapped) = {
+                let (offset, bytes, ref handle, _) = self.segments[index];
+                (offset, bytes, handle.is_some())
+            };
+            if mapped {
                 self.grant(offset, bytes, protection)?;
             }
             self.segments[index].3 = protection;
@@ -981,12 +1019,13 @@ impl SegmentedMapping {
     ///
     /// Fails when `index` is out of range, unmapped, or the driver refuses.
     pub fn protect_segment(&mut self, index: usize, protection: Protection) -> Result<()> {
-        let Some(&(offset, bytes, handle, _)) = self.segments.get(index) else {
+        let Some((offset, bytes, handle, _)) = self.segments.get(index) else {
             return Err(Error::invalid(format!("segment {index} does not exist")));
         };
         if handle.is_none() {
             return Err(Error::invalid(format!("segment {index} is not mapped")));
         }
+        let (offset, bytes) = (*offset, *bytes);
         let context = PrimaryContext::retain(self.device)?;
         let _guard = context.enter()?;
         self.grant(offset, bytes, protection)?;
@@ -1046,7 +1085,7 @@ impl SegmentedMapping {
             unsafe { (driver.mem_release)(handle) };
             return Err(error);
         }
-        self.segments[index].2 = Some(handle);
+        self.segments[index].2 = Some(Arc::new(handle));
         self.grant(offset, bytes, self.segments[index].3)
     }
 
@@ -1087,8 +1126,16 @@ impl Drop for SegmentedMapping {
         // segments queues one reclaimer job rather than thousands.
         for (index, (offset, bytes, handle, _)) in self.segments.iter_mut().enumerate() {
             if let Some(handle) = handle.take() {
-                self.range
-                    .defer_segment(self.address + *offset as u64, *bytes, handle);
+                match Arc::into_inner(handle) {
+                    Some(raw) => {
+                        self.range
+                            .defer_segment(self.address + *offset as u64, *bytes, raw);
+                    }
+                    None => {
+                        self.range
+                            .defer_unmap(self.address + *offset as u64, *bytes);
+                    }
+                }
             }
             // An allocation retained by another owner survives this mapping.
             if let Some(created) = self.created[index].take()
@@ -1113,7 +1160,7 @@ impl Drop for SegmentedMapping {
 /// aligned on segment boundaries (so per-segment `Protection` metadata cannot
 /// desynchronize from `cuMemSetAccess`), and backed by mapped segments.
 fn resolve_protect_range(
-    segments: &[(usize, usize, Option<u64>, Protection)],
+    segments: &[(usize, usize, Option<Arc<u64>>, Protection)],
     total_bytes: usize,
     granularity: usize,
     offset: usize,
@@ -1133,15 +1180,15 @@ fn resolve_protect_range(
 
     let start_index = segments
         .iter()
-        .position(|&(seg_offset, _, _, _)| seg_offset == offset)
+        .position(|(seg_offset, _, _, _)| *seg_offset == offset)
         .ok_or_else(|| Error::invalid("protection range start must align to a segment boundary"))?;
     let end_index = segments[start_index..]
         .iter()
-        .position(|&(seg_offset, seg_bytes, _, _)| seg_offset + seg_bytes == end)
+        .position(|(seg_offset, seg_bytes, _, _)| *seg_offset + *seg_bytes == end)
         .map(|rel| start_index + rel + 1)
         .ok_or_else(|| Error::invalid("protection range end must align to a segment boundary"))?;
 
-    for (index, &(_, _, handle, _)) in segments[start_index..end_index].iter().enumerate() {
+    for (index, (_, _, handle, _)) in segments[start_index..end_index].iter().enumerate() {
         if handle.is_none() {
             return Err(Error::invalid(format!(
                 "segment {} in protection range is not mapped",
@@ -1194,8 +1241,8 @@ mod tests {
     fn protect_range_resolves_aligned_mapped_segments_and_rejects_desync() {
         let gran = 2 << 20;
         let mut segments = vec![
-            (0, gran, Some(1), Protection::ReadWrite),
-            (gran, 2 * gran, Some(2), Protection::ReadWrite),
+            (0, gran, Some(Arc::new(1)), Protection::ReadWrite),
+            (gran, 2 * gran, Some(Arc::new(2)), Protection::ReadWrite),
             (3 * gran, gran, None, Protection::ReadWrite),
         ];
         let total = 4 * gran;

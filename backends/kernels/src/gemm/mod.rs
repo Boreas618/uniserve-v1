@@ -54,6 +54,10 @@ pub(crate) struct Call {
     pub(crate) weight: *const c_void,
     /// `[n]` when the epilogue adds a bias, null otherwise.
     pub(crate) bias: *const c_void,
+    /// `[1]` F32 weight scale for FP8, null for 16-bit or 32-bit weights.
+    pub(crate) weight_scale: *const f32,
+    /// `[1]` F32 input scale for FP8, null for 16-bit or 32-bit inputs.
+    pub(crate) input_scale: *const f32,
     /// Rows of the input and of the product.
     pub(crate) m: i64,
     /// Columns of the product.
@@ -268,6 +272,8 @@ impl Kernel<Gemm> for CublasLt {
             input: pointer(&args.input),
             weight: pointer(&args.weight),
             bias: args.bias.as_ref().map_or(std::ptr::null(), pointer),
+            weight_scale: std::ptr::null(),
+            input_scale: std::ptr::null(),
             m: shape.m as i64,
             n: shape.n as i64,
             k: shape.k as i64,

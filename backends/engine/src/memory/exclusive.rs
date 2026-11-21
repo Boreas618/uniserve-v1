@@ -129,6 +129,19 @@ pub trait ExclusiveStorage {
     /// whose storage does not exist.
     fn segmented(&self, config: &SegmentedConfig<'_>) -> Result<(Arc<Storage>, Vec<bool>)>;
 
+    /// Takes multiple segmented storages (such as a KV cache's key and value planes) together so
+    /// implementations backed by a Storage Server can import their device VMM mappings in
+    /// parallel across planes.
+    fn segmented_many(
+        &self,
+        configs: &[SegmentedConfig<'_>],
+    ) -> Result<Vec<(Arc<Storage>, Vec<bool>)>> {
+        configs
+            .iter()
+            .map(|config| self.segmented(config))
+            .collect()
+    }
+
     /// The key the Storage Server retains part `index` of `config` under and the UUID of its
     /// GPU, whether the part is mapped or not; `None` for storage local to the process.
     ///

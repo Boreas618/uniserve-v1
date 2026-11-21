@@ -145,43 +145,13 @@ pub struct Profiles {
     input_peak: u64,
 }
 
-/// Key for [`FirstUses`]: one native kernel image at one distinct bucket shape (`function`,
-/// whether logits are computed, `rows`, `tokens`, media `extent`, and expert `capacity`).
-/// Buckets sharing these fields launch identical matrix/tensor shapes (e.g. greedy vs sampled
-/// variants of one verify or prefill size) and share one rehearsal per native image.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct FirstUseKey {
-    image: usize,
-    function: Cow<'static, str>,
-    outputs: bool,
-    rows: u32,
-    tokens: u32,
-    extent: crate::batch::Extent,
-    capacity: u32,
-}
-
-impl FirstUseKey {
-    /// Constructs the rehearsal key for native kernel `image` launched in `bucket`.
-    pub fn new(image: &Arc<ops::Image>, bucket: &Bucket) -> Self {
-        Self {
-            image: Arc::as_ptr(image) as usize,
-            function: bucket.function.clone(),
-            outputs: bucket.mode.outputs,
-            rows: bucket.rows,
-            tokens: bucket.tokens,
-            extent: bucket.extent.clone(),
-            capacity: bucket.capacity,
-        }
-    }
-}
-
-/// The device's native kernels whose first use ran ([`Graphs::rehearse`]), keyed by
-/// [`FirstUseKey`]: a native entry's first use for a shape (such as cuBLASLt building a matmul
-/// plan and allocating its workspace) is host work a capture cannot record, and happens once per
-/// `(kernel, shape)` on a device, whichever bucket of that shape launches it first. The weak
+/// The device's native kernels whose first use ran ([`Graphs::rehearse`]), keyed by the image's
+/// address: a native entry's first use on a device (such as initializing its cuBLASLt handle and
+/// shared workspace, or building a trtllm-gen runner) is host work a capture cannot record, and
+/// happens once per native image on a device, whichever bucket launches it first. The weak
 /// reference keeps the address of an image the process released from naming another, and states
 /// that it was released.
-pub type FirstUses = std::collections::HashMap<FirstUseKey, std::sync::Weak<ops::Image>>;
+pub type FirstUses = std::collections::HashMap<usize, std::sync::Weak<ops::Image>>;
 
 /// The axes of a forward's partition as [`Graphs::set_axes`] takes them: per axis its group and
 /// this rank's place in it.
@@ -1433,7 +1403,7 @@ impl Graphs {
             .ok_or_else(|| Error::Invariant(format!("bucket {bucket} was not profiled")))?;
         self.verify_generation_launches(bucket, &profiled, serving, next)?;
 
-        Ok(first_uses(&profiled, bucket, next, used))
+        Ok(first_uses(&profiled, next, used))
     }
 
     /// Checks that `next` supplies every kernel `bucket` launches on this device (or every kernel

@@ -596,9 +596,26 @@ pub(crate) fn load_ranks(
     let targets: Members = Arc::default();
     let meetings = meetings(&model_runners)?;
     let barriers = step_barriers(&model_runners)?;
+    // When all local ranks belong to one symmetric tensor-parallel text group (no pipeline split
+    // and no expert union), every rank has identical model, cache layout, buckets, and kernel
+    // keys. Profile once on rank 0 with bounded parallelism instead of duplicating 4x identical
+    // profile passes across all ranks.
+    let symmetric_tp = count > 1
+        && model_runners.iter().all(|r| {
+            !r.is_video()
+                && r.union().is_none()
+                && r.pipeline_stages() == 1
+                && r.group() == model_runners[0].group()
+                && r.world_size() == model_runners[0].world_size()
+                && r.slots() == model_runners[0].slots()
+                && r.experts() == model_runners[0].experts()
+        });
+    let shared_profile = symmetric_tp.then(|| Arc::new(ProfileShare::new()));
+
     // Each rank's profile pass runs over instances of its runner, the process's host threads
-    // shared among its ranks, which load at once ([`ModelRunner::host_threads`]).
+    // shared among its ranks when profiling independently, or bounded on rank 0 when shared.
     let profilers = match model_runners.first() {
+        Some(first) if symmetric_tp => first.host_threads()?.get().min(24).max(1),
         Some(first) => (first.host_threads()?.get() / count.max(1)).max(1),
         None => 1,
     };
@@ -628,6 +645,11 @@ pub(crate) fn load_ranks(
                 }
                 None => None,
             };
+            let profile_role = match &shared_profile {
+                Some(share) if index == 0 => ProfileRole::Lead(Arc::clone(share)),
+                Some(share) => ProfileRole::Follower(Arc::clone(share)),
+                None => ProfileRole::Solo,
+            };
             let handle = std::thread::Builder::new()
                 .name(format!("rank-load-{index}"))
                 .spawn_scoped(scope, move || {
@@ -636,7 +658,7 @@ pub(crate) fn load_ranks(
                         host,
                         union,
                         (meets, step_barrier),
-                        (backing, profilers),
+                        (backing, profilers, profile_role),
                     )
                 })
                 .context("starting a rank's load")?;
@@ -702,6 +724,85 @@ fn agree_slots(hosts: &[HostGroup], fewest: &[u32]) -> Result<Vec<u32>> {
         .collect()
 }
 
+/// Profile output published by rank 0 of a symmetric local tensor-parallel group and adopted by
+/// its peer ranks to avoid duplicating identical meta-profile work across every GPU.
+#[derive(Clone)]
+struct SharedProfile {
+    multicast: bool,
+    profiles: Profiles,
+    vision_profiles: Option<Profiles>,
+    keys: Keys,
+    peaks: Peaks,
+    vision: Option<Peaks>,
+}
+
+/// Synchronizes a single shared profile pass from rank 0 to peer ranks in a symmetric local TP
+/// group.
+struct ProfileShare {
+    state: Mutex<Option<std::result::Result<SharedProfile, String>>>,
+    ready: std::sync::Condvar,
+}
+
+impl ProfileShare {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(None),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    fn publish(&self, outcome: std::result::Result<SharedProfile, String>) {
+        let mut guard = service::lock(&self.state);
+        if guard.is_none() {
+            *guard = Some(outcome);
+            self.ready.notify_all();
+        }
+    }
+
+    fn wait(&self) -> Result<SharedProfile> {
+        let mut guard = service::lock(&self.state);
+        loop {
+            if let Some(outcome) = guard.as_ref() {
+                return outcome
+                    .clone()
+                    .map_err(|msg| anyhow::anyhow!("rank 0 profile failed: {msg}"));
+            }
+            guard = self
+                .ready
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// Ensures follower ranks are always woken with an error if the lead rank exits early.
+struct LeadGuard(Option<Arc<ProfileShare>>);
+
+impl LeadGuard {
+    fn complete(mut self, profile: SharedProfile) {
+        if let Some(share) = self.0.take() {
+            share.publish(Ok(profile));
+        }
+    }
+}
+
+impl Drop for LeadGuard {
+    fn drop(&mut self) {
+        if let Some(share) = self.0.take() {
+            share.publish(Err(
+                "rank 0 returned before publishing its profile".to_owned()
+            ));
+        }
+    }
+}
+
+/// Role of a rank in symmetric TP profile sharing.
+enum ProfileRole {
+    Solo,
+    Lead(Arc<ProfileShare>),
+    Follower(Arc<ProfileShare>),
+}
+
 /// Loads one rank onto `backing` to its division over `host`, its member of the deployment's host
 /// group, and in an expert union `union`, its member of the union's host group with the union's
 /// join targets. `meets` holds the host meeting of each of the rank's collective groups that meets
@@ -711,7 +812,7 @@ fn load_rank(
     host: HostGroup,
     union: Option<(HostGroup, Members)>,
     (meets, step_barrier): (Vec<Option<Meet>>, Option<Arc<ops::collective::StepBarrier>>),
-    (backing, profilers): (Backing<'_>, usize),
+    (backing, profilers, profile_role): (Backing<'_>, usize, ProfileRole),
 ) -> Result<LoadedRank> {
     let device = model_runner
         .device()
@@ -749,41 +850,46 @@ fn load_rank(
         return load_video_rank(model_runner, device, client, host, meets, backing);
     }
 
-    // Step 3: the worker group's communicator, opened before any device measurement because
-    // NCCL keeps device buffers.
+    // Step 3 + 4 overlapped: open the worker group's communicator (primary context + NCCL +
+    // multicast) concurrently with loading the rank's meta model from checkpoint headers.
     let meet = meets.into_iter().next().flatten();
-    let group = match model_runner.parallel_groups()? {
-        Some(collective) => group_over(
-            &host,
-            device,
-            &collective,
-            client.is_some(),
-            meet,
-            step_barrier,
-        )
-        .context("forming the worker group's communicator")?,
-        None => None,
-    };
-    tracing::info!(
-        rank = model_runner.rank(),
-        elapsed_ms = elapsed_ms(),
-        "the rank's storage client and communicator are open"
-    );
-
-    // Steps 4-8: the meta load, the cache's layout, the meta owners and the profiled runner.
-    // Record the planned weight loads in the same pass so step 10 reuses them instead of loading
-    // the model a second time from checkpoint headers.
     let experts = model_runner.experts();
-    let planned = MetaWeights::new();
-    let meta = model_runner
-        .load_text(&planned, &experts)
-        .context("loading the epoch's model from its checkpoint's headers")?;
+    let (group, (planned, meta)) = std::thread::scope(|scope| -> Result<_> {
+        let model_runner_ref = &model_runner;
+        let experts_ref = &experts;
+        let meta_thread = std::thread::Builder::new()
+            .name(format!("rank-meta-{}", model_runner_ref.rank()))
+            .spawn_scoped(scope, move || {
+                let planned = MetaWeights::new();
+                let meta = model_runner_ref
+                    .load_text(&planned, experts_ref)
+                    .context("loading the epoch's model from its checkpoint's headers")?;
+                Ok::<_, anyhow::Error>((planned, meta))
+            })
+            .context("starting the rank's meta load")?;
+        let group = match model_runner.parallel_groups()? {
+            Some(collective) => group_over(
+                &host,
+                device,
+                &collective,
+                client.is_some(),
+                meet,
+                step_barrier,
+            )
+            .context("forming the worker group's communicator")?,
+            None => None,
+        };
+        let loaded = meta_thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("the rank's meta load panicked"))??;
+        Ok((group, loaded))
+    })?;
     let layout = Arc::new(model_runner.cache_layout(meta.as_ref())?);
     let least = fewest_units(&layout);
     tracing::info!(
         rank = model_runner.rank(),
         elapsed_ms = elapsed_ms(),
-        "the rank's model is loaded from its checkpoint's headers"
+        "the rank's communicator and meta model are ready"
     );
     let (meta_config, meta_cache) = meta_owners(&model_runner, meta.as_ref(), &layout)?;
 
@@ -798,96 +904,143 @@ fn load_rank(
         }
         None => None,
     };
-    let meta_member = match &union {
-        Some((group, targets, place, multiprocessors)) => model_runner.union_member(
-            (device, *multiprocessors),
-            meta.as_ref(),
-            Arc::clone(group),
-            join_hook(Arc::clone(targets), *place),
-        )?,
-        None => None,
-    };
-    let inputs = StepRunner::input_bytes(&meta_config, meta.as_ref())?;
-    crate::modules::kernels::ensure_base();
-    let unserved = Arc::new(crate::modules::kernels::generation(0));
-    let mut profiled = model_runner.runner(
-        Arc::clone(&meta),
-        meta_config.clone(),
-        Graphs::meta(Arc::clone(&unserved), inputs),
-        None,
-        &meta_cache,
-        group.clone(),
-        meta_member,
-        &unserved,
-    )?;
 
-    // A rank that encodes images profiles its causal runner lent a feature buffer, whose
-    // prefills place image rows, and its vision runner, over a media memory of no device: the
-    // region numbers it states are none of a forward's concern.
-    let class = encoder_class(&layout)?;
+    let has_multicast = group
+        .as_ref()
+        .is_some_and(|g| g.communicator().multicast().is_some());
     let images = model_runner.image_rows(meta.as_ref());
-    let media = if model_runner.encodes_images(meta.as_ref())? {
-        let slots = (0, model_runner.slots());
-        let memory = Arc::new(BufferMemory::meta(
-            model_runner.rank(),
-            (1, 1),
-            slots,
-            0,
-            &[],
-        )?);
-        profiled.set_features(Arc::clone(&memory), class)?;
-        Some(memory)
-    } else {
-        None
-    };
-    // The instances beside the profiled runner, each over a meta model and owners of its own; a
-    // member of an expert union profiles alone, its exchange recorded by its one member.
-    let beside = match &union {
-        Some(_) => Vec::new(),
-        None => profile_instances(
-            &model_runner,
-            profilers.saturating_sub(1),
-            (&layout, &experts),
-            (&unserved, inputs),
-            group.as_ref(),
-            media.as_ref().map(|_| class),
-        )?,
-    };
-    let profiles = profile(&profiled, beside)?;
-    tracing::info!(
-        rank = model_runner.rank(),
-        elapsed_ms = elapsed_ms(),
-        instances = profilers,
-        "the rank's causal runner was profiled"
-    );
-    let mut keys = keys(&profiled)?;
-    keys.extend(meta.open_keys().iter().cloned());
-    let graphs = crate::runner::Forward::graphs(&profiled);
-    let peaks = Peaks {
-        graph: graphs.peak(),
-        shadow: graphs.shadow_peak(StepRunner::cache_writes(&meta_config, &layout)),
-        inputs: graphs.input_peak(),
-    };
-    drop(profiled);
 
-    let (vision, vision_profiles) = match media {
-        Some(memory) => {
-            let inputs = vision::input_bytes(meta.as_ref(), images)?;
-            let graphs = Graphs::meta(Arc::clone(&unserved), inputs);
-            let model = Arc::clone(&meta);
-            let threads = model_runner.host_threads()?;
-            let runner = vision_runner(model, graphs, None, memory, (class, images), threads)?;
-            let profiles = profile(&runner, Vec::new())?;
-            let graphs = crate::runner::Forward::graphs(&runner);
-            keys.extend(graphs.keys());
-            let peaks = Peaks {
-                graph: graphs.peak(),
-                shadow: 0,
-                inputs: graphs.input_peak(),
-            };
-            (Some(peaks), Some(profiles))
+    // When a peer rank already ran the identical profile pass for this symmetric TP group with the
+    // same multicast capability, adopt its result directly instead of duplicating the pass.
+    let adopted = match &profile_role {
+        ProfileRole::Follower(share) => {
+            let shared = share.wait()?;
+            (shared.multicast == has_multicast).then_some(shared)
         }
-        None => (None, None),
+        ProfileRole::Lead(_) | ProfileRole::Solo => None,
+    };
+    let lead_guard = match profile_role {
+        ProfileRole::Lead(share) => Some(LeadGuard(Some(share))),
+        ProfileRole::Follower(_) | ProfileRole::Solo => None,
+    };
+
+    let (profiles, vision_profiles, keys, peaks, vision) = if let Some(shared) = adopted {
+        let mut keys = shared.keys;
+        keys.extend(meta.open_keys().iter().cloned());
+        tracing::info!(
+            rank = model_runner.rank(),
+            elapsed_ms = elapsed_ms(),
+            "the rank adopted its symmetric group's profile"
+        );
+        (
+            shared.profiles,
+            shared.vision_profiles,
+            keys,
+            shared.peaks,
+            shared.vision,
+        )
+    } else {
+        let meta_member = match &union {
+            Some((group, targets, place, multiprocessors)) => model_runner.union_member(
+                (device, *multiprocessors),
+                meta.as_ref(),
+                Arc::clone(group),
+                join_hook(Arc::clone(targets), *place),
+            )?,
+            None => None,
+        };
+        let inputs = StepRunner::input_bytes(&meta_config, meta.as_ref())?;
+        crate::modules::kernels::ensure_base();
+        let unserved = Arc::new(crate::modules::kernels::generation(0));
+        let mut profiled = model_runner.runner(
+            Arc::clone(&meta),
+            meta_config.clone(),
+            Graphs::meta(Arc::clone(&unserved), inputs),
+            None,
+            &meta_cache,
+            group.clone(),
+            meta_member,
+            &unserved,
+        )?;
+
+        // A rank that encodes images profiles its causal runner lent a feature buffer, whose
+        // prefills place image rows, and its vision runner, over a media memory of no device: the
+        // region numbers it states are none of a forward's concern.
+        let class = encoder_class(&layout)?;
+        let media = if model_runner.encodes_images(meta.as_ref())? {
+            let slots = (0, model_runner.slots());
+            let memory = Arc::new(BufferMemory::meta(
+                model_runner.rank(),
+                (1, 1),
+                slots,
+                0,
+                &[],
+            )?);
+            profiled.set_features(Arc::clone(&memory), class)?;
+            Some(memory)
+        } else {
+            None
+        };
+        // The instances beside the profiled runner, each over a meta model and owners of its own; a
+        // member of an expert union profiles alone, its exchange recorded by its one member.
+        let beside = match &union {
+            Some(_) => Vec::new(),
+            None => profile_instances(
+                &model_runner,
+                profilers.saturating_sub(1),
+                (&layout, &experts),
+                (&unserved, inputs),
+                group.as_ref(),
+                media.as_ref().map(|_| class),
+            )?,
+        };
+        let profiles = profile(&profiled, beside)?;
+        tracing::info!(
+            rank = model_runner.rank(),
+            elapsed_ms = elapsed_ms(),
+            instances = profilers,
+            "the rank's causal runner was profiled"
+        );
+        let mut keys = keys(&profiled)?;
+        keys.extend(meta.open_keys().iter().cloned());
+        let graphs = crate::runner::Forward::graphs(&profiled);
+        let peaks = Peaks {
+            graph: graphs.peak(),
+            shadow: graphs.shadow_peak(StepRunner::cache_writes(&meta_config, &layout)),
+            inputs: graphs.input_peak(),
+        };
+        drop(profiled);
+
+        let (vision, vision_profiles) = match media {
+            Some(memory) => {
+                let inputs = vision::input_bytes(meta.as_ref(), images)?;
+                let graphs = Graphs::meta(Arc::clone(&unserved), inputs);
+                let model = Arc::clone(&meta);
+                let threads = model_runner.host_threads()?;
+                let runner = vision_runner(model, graphs, None, memory, (class, images), threads)?;
+                let profiles = profile(&runner, Vec::new())?;
+                let graphs = crate::runner::Forward::graphs(&runner);
+                keys.extend(graphs.keys());
+                let peaks = Peaks {
+                    graph: graphs.peak(),
+                    shadow: 0,
+                    inputs: graphs.input_peak(),
+                };
+                (Some(peaks), Some(profiles))
+            }
+            None => (None, None),
+        };
+        if let Some(guard) = lead_guard {
+            guard.complete(SharedProfile {
+                multicast: has_multicast,
+                profiles: profiles.clone(),
+                vision_profiles: vision_profiles.clone(),
+                keys: keys.clone(),
+                peaks,
+                vision,
+            });
+        }
+        (profiles, vision_profiles, keys, peaks, vision)
     };
     tracing::info!(
         rank = model_runner.rank(),
