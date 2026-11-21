@@ -211,6 +211,12 @@ impl Connection {
         Ok(connection)
     }
 
+    /// Whether [`Connection::hand_over`] passes the connection on now: no frame waits to be
+    /// written and no received descriptor waits to be taken.
+    pub fn passes_on(&self) -> bool {
+        self.outbox.is_empty() && self.descriptors.is_empty()
+    }
+
     /// The connection's socket and the bytes it received and did not take, for another process to
     /// go on with ([`Connection::resume`]).
     ///
@@ -219,7 +225,7 @@ impl Connection {
     /// Fails with `WouldBlock` when frames wait to be written or received descriptors wait to be
     /// taken: neither crosses to the other process, so the connection is not passed on.
     pub fn hand_over(self) -> io::Result<SocketHandoff> {
-        if !self.outbox.is_empty() || !self.descriptors.is_empty() {
+        if !self.passes_on() {
             return Err(io::Error::new(
                 ErrorKind::WouldBlock,
                 "a connection with frames to write or descriptors to take cannot be passed on",

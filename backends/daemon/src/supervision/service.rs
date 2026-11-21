@@ -647,7 +647,7 @@ pub(crate) fn serve_leader(
     members: Vec<Membership>,
     updater: Updater,
     stop: &mut Stop,
-) -> anyhow::Result<Option<(ServiceHandoff, Vec<OwnedFd>)>> {
+) -> anyhow::Result<Option<Passed>> {
     let mut nodes = vec![Node {
         node_rank: 0,
         host: host.to_owned(),
@@ -710,7 +710,7 @@ pub(crate) struct LeaderService {
 pub(crate) fn run_leader(
     mut service: LeaderService,
     stop: &mut Stop,
-) -> anyhow::Result<Option<(ServiceHandoff, Vec<OwnedFd>)>> {
+) -> anyhow::Result<Option<Passed>> {
     loop {
         // What this node supervises now, for the daemon's process table: the
         // loop turns on events, so a reader of the table sees the processes
@@ -726,7 +726,9 @@ pub(crate) fn run_leader(
                 .collect(),
             storage: service.local.claims.version(),
         };
-        if stop.handoff() {
+        // The service hands over between two rounds at which every connection can pass on:
+        // a round writes what a connection still had to write.
+        if stop.handoff() && service.passes_on() {
             return service.hand_over().map(Some);
         }
         if stop.requested() {
@@ -1300,7 +1302,7 @@ pub(crate) fn serve_member(
     mut leader: Connection,
     version: u32,
     stop: &mut Stop,
-) -> anyhow::Result<Option<(ServiceHandoff, Vec<OwnedFd>)>> {
+) -> anyhow::Result<Option<Passed>> {
     loop {
         if stop.handoff() {
             let mut descriptors = Vec::new();
@@ -1313,7 +1315,11 @@ pub(crate) fn serve_member(
             };
             let mut ordered = vec![leader.descriptor];
             ordered.extend(descriptors);
-            return Ok(Some((handoff, ordered)));
+            return Ok(Some(Passed {
+                handoff,
+                descriptors: ordered,
+                updater: None,
+            }));
         }
         if stop.requested() {
             local.supervisor.terminate_all();
@@ -1492,8 +1498,19 @@ pub(crate) struct LocalHandoff {
 }
 
 impl LeaderService {
-    /// The handoff of everything the service holds.
-    fn hand_over(self) -> anyhow::Result<(ServiceHandoff, Vec<OwnedFd>)> {
+    /// Whether every connection of the service can pass on now: none has frames left to write or
+    /// descriptors left to take.
+    fn passes_on(&self) -> bool {
+        self.peers.values().all(|peer| peer.connection.passes_on())
+            && self
+                .members
+                .iter()
+                .all(|member| member.connection.passes_on())
+    }
+
+    /// The handoff of everything the service holds, with the updater's ends it held, which a
+    /// failed exec gives back to it ([`super::Daemon::take_back`]).
+    fn hand_over(self) -> anyhow::Result<Passed> {
         let Self {
             host,
             mut local,
@@ -1510,9 +1527,9 @@ impl LeaderService {
             // A spawn in flight is the next image's to learn of: the updater it serves records the
             // engines the previous image's daemon adopted.
             spawning: _,
-            // The updater's ends are the daemon's, not the service's: the next image makes its own
-            // when it resumes (`ProcessCommands`).
-            updater: _,
+            // The next image makes its own updater's ends when it resumes (`ProcessCommands`); an
+            // exec that does not happen gives these back to the service.
+            updater,
         } = self;
         let (listener_descriptor, endpoint) = listener.hand_over();
         let mut descriptors = vec![listener_descriptor];
@@ -1545,7 +1562,7 @@ impl LeaderService {
             descriptors.push(connection.descriptor);
         }
         let local = local.hand_over(&mut descriptors)?;
-        Ok((
+        let handoff = (
             ServiceHandoff::Leader {
                 host,
                 listener: endpoint,
@@ -1568,8 +1585,22 @@ impl LeaderService {
                 local,
             },
             descriptors,
-        ))
+        );
+        Ok(Passed {
+            handoff: handoff.0,
+            descriptors: handoff.1,
+            updater: Some(updater),
+        })
     }
+}
+
+/// What a service thread passes on when it stops for an exec: its handoff, the descriptors it
+/// names in order, and, on the leader, the updater's ends it held, which an exec that does not
+/// happen gives back to it.
+pub(crate) struct Passed {
+    pub(crate) handoff: ServiceHandoff,
+    pub(crate) descriptors: Vec<OwnedFd>,
+    pub(crate) updater: Option<Updater>,
 }
 
 /// Goes on with the service the previous image passed on, with its descriptors in the handoff's
@@ -1580,7 +1611,7 @@ pub(crate) fn resume(
     descriptors: Vec<OwnedFd>,
     updater: Updater,
     stop: &mut Stop,
-) -> anyhow::Result<Option<(ServiceHandoff, Vec<OwnedFd>)>> {
+) -> anyhow::Result<Option<Passed>> {
     let mut descriptors = descriptors.into_iter();
     let mut next = || {
         descriptors

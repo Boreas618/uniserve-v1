@@ -598,19 +598,20 @@ impl Supervisor {
             processes.push(process);
         }
         let mut reservations = Vec::with_capacity(self.reservations.len());
-        for (id, reservation) in self.reservations.drain() {
+        for (&id, reservation) in &self.reservations {
             reservations.push(ReservationHandoff {
                 id,
                 owner: reservation.owner,
-                group: reservation.group,
+                group: reservation.group.clone(),
             });
-            descriptors.push(OwnedFd::from(reservation.listener));
+            descriptors.push(OwnedFd::from(reservation.listener.try_clone()?));
         }
         descriptors.push(self.lifeline.read.try_clone()?);
         descriptors.push(self.lifeline.write.try_clone()?);
         descriptors.extend(reasons);
         let (gpus, registration) = self.gpus.hand_over()?;
         descriptors.push(registration);
+        self.reservations.clear();
         // The next image supervises and reaps them now, through their pidfds: the exec keeps
         // this process their parent.
         self.children.clear();

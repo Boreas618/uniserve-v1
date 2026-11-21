@@ -320,13 +320,18 @@ pub struct Daemon {
     /// The service's waker, fired with a stop.
     wake: Wake,
     /// The service thread, which ends stopped (`None`), or stopped for an exec with what it
-    /// served and its descriptors.
-    #[expect(
-        clippy::type_complexity,
-        reason = "the service thread's result is its handoff beside the descriptors it names"
-    )]
-    thread: Option<JoinHandle<anyhow::Result<Option<(ServiceHandoff, Vec<OwnedFd>)>>>>,
+    /// served, beside the stop it read, which goes on with the service if the exec does not
+    /// happen.
+    thread: Option<JoinHandle<Served>>,
+    /// The updater's ends and the stop of a service handed over for an exec
+    /// ([`Daemon::hand_over`]), for the service to go on with should the exec not replace the
+    /// image ([`Daemon::take_back`]).
+    passed: Option<(Option<service::Updater>, Stop)>,
 }
+
+/// How a service thread ended: stopped (`None`), or stopped for an exec with what it passes on;
+/// and the stop it read.
+type Served = (anyhow::Result<Option<service::Passed>>, Stop);
 
 /// The ends of the leader's service: the service's own ([`service::Updater`]) and the
 /// updater's ([`processes::ProcessLink`]), with the token channel that wakes the updater's thread
@@ -485,9 +490,10 @@ impl Starting {
             let thread = std::thread::Builder::new()
                 .name("daemon".into())
                 .spawn(move || {
-                    service::serve_leader(
+                    let served = service::serve_leader(
                         &host, local, listener, joins, members, service, &mut stop,
-                    )
+                    );
+                    (served, stop)
                 })
                 .context("starting the daemon's service")?;
             (Some(address), thread, Some((link, awake, table, spoken)))
@@ -499,7 +505,10 @@ impl Starting {
             let local = local(&options, address, true)?;
             let thread = std::thread::Builder::new()
                 .name("daemon".into())
-                .spawn(move || service::serve_member(local, leader, version, &mut stop))
+                .spawn(move || {
+                    let served = service::serve_member(local, leader, version, &mut stop);
+                    (served, stop)
+                })
                 .context("starting the daemon's service")?;
             (None, thread, None)
         };
@@ -555,16 +564,12 @@ impl Daemon {
 
     /// A running daemon of the service thread `thread`, which `wake` wakes; `ends` are the
     /// updater's ends of a leader's service, `None` on a member.
-    #[expect(
-        clippy::type_complexity,
-        reason = "the service thread's result is its handoff beside the descriptors it names"
-    )]
     fn running(
         address: Option<String>,
         requested: Arc<AtomicBool>,
         handoff: Arc<AtomicBool>,
         wake: Wake,
-        thread: JoinHandle<anyhow::Result<Option<(ServiceHandoff, Vec<OwnedFd>)>>>,
+        thread: JoinHandle<Served>,
         ends: Option<(
             processes::ProcessLink,
             std::sync::mpsc::Receiver<()>,
@@ -588,6 +593,7 @@ impl Daemon {
             handoff,
             wake,
             thread: Some(thread),
+            passed: None,
         }
     }
 
@@ -623,7 +629,10 @@ impl Daemon {
         } = LeaderEnds::new(&wake);
         let thread = std::thread::Builder::new()
             .name("daemon".into())
-            .spawn(move || service::resume(host, service, descriptors, ends, &mut stop))
+            .spawn(move || {
+                let served = service::resume(host, service, descriptors, ends, &mut stop);
+                (served, stop)
+            })
             .context("starting the daemon's service")?;
         Ok(Self::running(
             address,
@@ -650,10 +659,46 @@ impl Daemon {
             .thread
             .take()
             .context("the daemon's service is not running")?;
-        thread
+        let (served, stop) = thread
             .join()
-            .map_err(|_| anyhow::anyhow!("the daemon's service panicked"))??
-            .context("the daemon's service stopped before it passed on")
+            .map_err(|_| anyhow::anyhow!("the daemon's service panicked"))?;
+        let passed = served?.context("the daemon's service stopped before it passed on")?;
+        self.passed = Some((passed.updater, stop));
+        Ok((passed.handoff, passed.descriptors))
+    }
+
+    /// Goes on with the service this daemon handed over ([`Daemon::hand_over`]) when the exec it
+    /// was handed over for did not replace the image: the service thread starts again from its
+    /// own handoff and descriptors, as the next image would, with the updater's ends and the stop
+    /// it had, so every process stays supervised (its pidfd, its lifeline, its connections) and
+    /// the updater's link to the service holds.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no service was handed over or its thread cannot start; the handoff's
+    /// descriptors close then.
+    pub(crate) fn take_back(
+        &mut self,
+        host: String,
+        handoff: ServiceHandoff,
+        descriptors: Vec<OwnedFd>,
+    ) -> anyhow::Result<()> {
+        let (updater, mut stop) = self
+            .passed
+            .take()
+            .context("the daemon's service was not handed over")?;
+        stop.handoff.store(false, Ordering::Release);
+        // A member's service has no updater's ends: it resumes with ends nothing reads.
+        let updater = updater.unwrap_or_else(|| LeaderEnds::new(&self.wake).service);
+        let thread = std::thread::Builder::new()
+            .name("daemon".into())
+            .spawn(move || {
+                let served = service::resume(host, handoff, descriptors, updater, &mut stop);
+                (served, stop)
+            })
+            .context("starting the daemon's service again")?;
+        self.thread = Some(thread);
+        Ok(())
     }
 
     /// The versions the connections of the leader's service agreed on, as the service last
@@ -723,10 +768,10 @@ impl Daemon {
         let Some(thread) = self.thread.take() else {
             return Ok(());
         };
-        thread
+        let (served, _stop) = thread
             .join()
-            .map_err(|_| anyhow::anyhow!("the daemon's service panicked"))?
-            .map(drop)
+            .map_err(|_| anyhow::anyhow!("the daemon's service panicked"))?;
+        served.map(drop)
     }
 }
 
@@ -964,11 +1009,28 @@ mod tests {
     #[test]
     fn a_resumed_service_serves_the_connections_and_reservations_of_its_handoff() {
         for network in [false, true] {
-            resumed_service(network);
+            resumed_service(network, Resumption::NextImage);
         }
     }
 
-    fn resumed_service(network: bool) {
+    /// An exec that fails after the service handed its state over gives it back: the service
+    /// goes on in this image with every connection and reservation it served.
+    #[test]
+    fn a_service_taken_back_after_a_failed_exec_serves_its_connections_and_reservations() {
+        for network in [false, true] {
+            resumed_service(network, Resumption::TakenBack);
+        }
+    }
+
+    /// Which image goes on with a service handed over for an exec.
+    enum Resumption {
+        /// The next image, which the exec replaced this one with.
+        NextImage,
+        /// This image, whose exec did not happen.
+        TakenBack,
+    }
+
+    fn resumed_service(network: bool, resumption: Resumption) {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("process.sock");
         let join = network.then(|| Daemon::bind_join(&"127.0.0.1:0".parse().unwrap()).unwrap());
@@ -1022,11 +1084,20 @@ mod tests {
         };
 
         let (handoff, descriptors) = daemon.hand_over().unwrap();
-        // The daemon that passed on ends nothing and leaves its socket.
-        drop(daemon);
-        assert_eq!(socket.exists(), !network);
-        let mut next =
-            Daemon::resume("localhost".to_owned(), Some(address), handoff, descriptors).unwrap();
+        let mut next = match resumption {
+            Resumption::NextImage => {
+                // The daemon that passed on ends nothing and leaves its socket.
+                drop(daemon);
+                assert_eq!(socket.exists(), !network);
+                Daemon::resume("localhost".to_owned(), Some(address), handoff, descriptors).unwrap()
+            }
+            Resumption::TakenBack => {
+                daemon
+                    .take_back("localhost".to_owned(), handoff, descriptors)
+                    .unwrap();
+                daemon
+            }
+        };
 
         let nodes = ask(&mut client, 2, request::Kind::Nodes(NodesQuery {}));
         assert!(
