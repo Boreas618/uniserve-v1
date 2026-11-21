@@ -17,6 +17,7 @@
 //! marked where it stands. The design model is `tools/verification/buffer-pool`,
 //! mirrored 1-to-1 in [`spec`].
 
+pub mod arena;
 mod bridge;
 mod copies;
 mod holds;
