@@ -12,11 +12,18 @@
 //! modules a deployment needs by running each bucket's forward on the meta backend, where every
 //! `module` call is recorded instead of compiled, and compiles that list before the first step
 //! or an update's switch.
+//!
+//! The crate also holds the two mechanisms every native toolchain path of the base shares: the
+//! confined, bounded process every piece of package code runs in ([`child`], backend assumption
+//! J1), and the seals that let a base process trust an artifact another one wrote ([`seal`]).
 
 mod cache;
+pub mod cargo;
+pub mod child;
 mod environment;
 mod jobs;
 mod key;
+pub mod seal;
 mod source;
 mod target;
 
@@ -24,7 +31,7 @@ use std::path::{Path, PathBuf};
 
 pub use cache::{COMMITTED, Cache, Record, TOOLCHAIN};
 pub use environment::{Cuda, Cudnn, Entry, Environment, Kernels, PROJECT, Toolchain};
-pub use jobs::{DEFAULT_JOB_TIMEOUT, JobLimits, Jobs, Request, validate_workspace_path};
+pub use jobs::{DEFAULT_JOB_TIMEOUT, Jobs, Request, validate_workspace_path};
 pub use key::{Build, Key, digest};
 pub use source::{Constant, File, Kind, OwnedConstant, OwnedSource, Source, Value};
 pub use target::{Facts, Target};
@@ -63,6 +70,15 @@ pub enum Error {
         name: String,
         log: String,
     },
+
+    /// A toolchain child could not run: the host cannot confine it, or it cannot start.
+    #[error(transparent)]
+    Child(#[from] child::Error),
+
+    /// A module's files could not be sealed: a job's output that is not only regular files and
+    /// directories, or a file that cannot be read.
+    #[error("{0}")]
+    Seal(#[from] seal::Refused),
 }
 
 impl Error {

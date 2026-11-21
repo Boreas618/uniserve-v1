@@ -27,6 +27,7 @@ FIELDS = {
     "cuda",
     "cudnn",
     "host_compiler",
+    "installed",
 }
 
 
@@ -93,3 +94,28 @@ def test_the_description_reads_back_as_a_compilation_is_given_it():
 
 def test_the_driver_digest_is_stable_for_unchanged_files():
     assert described()["driver"] == described()["driver"]
+
+
+def test_what_the_environment_installs_is_part_of_its_description(
+    tmp_path: pathlib.Path, monkeypatch
+) -> None:
+    """A site directory's ``.pth`` file changes what the environment installs.
+
+    Every interpreter of the environment runs such a file at its start.
+    """
+    import sysconfig
+
+    from uniserve_compile import toolchain
+
+    before = toolchain.installed()
+    assert re.fullmatch(r"[0-9a-f]{64}", before)
+    assert toolchain.installed() == before
+
+    site = tmp_path / "site-packages"
+    site.mkdir()
+    paths = dict(sysconfig.get_paths())
+    paths["purelib"] = str(site)
+    monkeypatch.setattr(sysconfig, "get_paths", lambda: paths)
+    empty = toolchain.installed()
+    (site / "hook.pth").write_text("import os\n")
+    assert toolchain.installed() != empty

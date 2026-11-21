@@ -50,6 +50,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 from importlib.resources.abc import Traversable
 from typing import Any
 
@@ -152,6 +153,9 @@ class Toolchain:
     cuda: dict[str, Any]
     cudnn: dict[str, Any]
     host_compiler: dict[str, Any]
+    #: The SHA-256 of what this environment installs beside the compilers
+    #: (:func:`installed`), in hex.
+    installed: str = ""
 
     def to_json(self) -> str:
         """The description as the compile cache reads it."""
@@ -206,6 +210,46 @@ def distributions() -> dict[str, str]:
         normalized(one.metadata["Name"]): one.version
         for one in importlib.metadata.distributions()
     }
+
+
+def installed() -> str:
+    """The SHA-256 of what this environment installs.
+
+    Beyond each distribution's name and version: each distribution's record of
+    the files it installed (``RECORD``, which states every file's digest), and
+    each ``.pth`` file of the environment's site directories, which the
+    interpreter executes when it starts.
+
+    A distribution reinstalled from another build of one version, or a file a
+    distribution never installed that every interpreter of the environment
+    runs, is another environment, so modules compiled with it are of another
+    key.
+    """
+    digest = hashlib.sha256()
+
+    def framed(data: bytes) -> None:
+        digest.update(len(data).to_bytes(8, "little"))
+        digest.update(data)
+
+    records = sorted(
+        (
+            normalized(one.metadata["Name"]),
+            one.version,
+            one.read_text("RECORD") or "",
+        )
+        for one in importlib.metadata.distributions()
+    )
+    for name, version, record in records:
+        for part in (name, version, record):
+            framed(part.encode())
+    sites = sorted(
+        {sysconfig.get_paths()["purelib"], sysconfig.get_paths()["platlib"]}
+    )
+    for site in sites:
+        for path in sorted(pathlib.Path(site).glob("*.pth")):
+            framed(path.name.encode())
+            framed(path.read_bytes())
+    return digest.hexdigest()
 
 
 def _files(
@@ -436,4 +480,5 @@ def describe() -> Toolchain:
         cuda=cuda(),
         cudnn=cudnn(compiler),
         host_compiler=compiler,
+        installed=installed(),
     )

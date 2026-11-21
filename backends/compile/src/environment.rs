@@ -18,10 +18,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::child::{Child, Sink};
 use crate::key::hex;
 use crate::source::Kind;
 use crate::{Error, Result};
@@ -156,30 +158,34 @@ impl Environment {
         Ok(environment)
     }
 
-    /// The environment's own toolchain description, read from its program.
+    /// The environment's own toolchain description, read from its program, which runs as a
+    /// toolchain child ([`crate::child`]) like every job of the environment: it imports what the
+    /// environment holds, and writes nothing but a scratch directory of its own.
     ///
     /// # Errors
     ///
     /// [`Error::Toolchain`] naming why the environment cannot describe itself: its program
-    /// cannot be run, fails, or prints no description.
+    /// cannot be run, fails, runs past its limits, or prints no description.
     pub fn describe(&self) -> Result<Toolchain> {
         let missing = |message: String| Error::Toolchain {
             kind: None,
             message,
         };
-        let described = Command::new(&self.program)
+        let described = Child::new(&self.program, DESCRIBE_TIMEOUT, DESCRIBE_MEMORY)
             .args(["toolchain", "--json"])
-            .output()
+            .stdout(Sink::Capture)
+            .stderr(Sink::Capture)
+            .run()
             .map_err(|error| {
                 missing(format!(
                     "the compile environment cannot be run ({}: {error})",
                     self.program.display()
                 ))
             })?;
-        if !described.status.success() {
+        if !described.success() {
             return Err(missing(format!(
-                "{PROGRAM} toolchain --json failed with {}: {}",
-                described.status,
+                "{PROGRAM} toolchain --json ended with {:?}: {}",
+                described.outcome,
                 String::from_utf8_lossy(&described.stderr).trim()
             )));
         }
@@ -190,13 +196,23 @@ impl Environment {
         })
     }
 
-    /// The command of a compile job: the environment's interpreter running the compile driver.
-    pub fn compile(&self) -> Command {
-        let mut command = Command::new(&self.interpreter);
-        command.args(["-m", "uniserve_compile", "compile"]);
-        command
+    /// A compile job: the environment's interpreter running the compile driver in `workspace`,
+    /// a toolchain child ended once it runs `timeout` or holds `memory` bytes, which may write
+    /// nothing until its caller states where.
+    pub fn compile(&self, workspace: &Path, timeout: Duration, memory: u64) -> Child {
+        Child::new(&self.interpreter, timeout, memory)
+            .current_dir(workspace)
+            .args(["-m", "uniserve_compile", "compile"])
     }
 }
+
+/// The wall-clock limit of describing the environment: its program imports the environment's
+/// compilers once, which takes seconds.
+const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The memory limit of describing the environment, whose program imports Triton, the CuTe DSL
+/// and the CUDA bindings.
+const DESCRIBE_MEMORY: u64 = 8 << 30;
 
 /// A toolchain entry of the environment's description: what the host has, or why it has none.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,6 +292,11 @@ pub struct Toolchain {
     pub cuda: Entry<Cuda>,
     pub cudnn: Entry<Cudnn>,
     pub host_compiler: Entry<PathBuf>,
+    /// The SHA-256 of what the environment installs beyond the distributions' names and
+    /// versions: every distribution's record of its files and every `.pth` file of its site
+    /// directories (`uniserve_compile.toolchain.installed`).
+    #[serde(default)]
+    pub installed: String,
     /// The digest of everything above, which every key carries ([`Toolchain::identity`]);
     /// computed when the description is read, never printed by the environment.
     #[serde(default, skip_serializing)]
@@ -293,9 +314,9 @@ impl Toolchain {
 
     /// What every module compiled through this environment is compiled by, as one digest: the
     /// compile driver, the kernel sources' shared library, the version of every compiler and
-    /// library the environment describes, and its distributions. A build module may use any of
-    /// them (a CuTe DSL kernel linked by nvcc, FlashInfer's sources), so a change of any is
-    /// another key.
+    /// library the environment describes, its distributions, and what it installs. A build
+    /// module may use any of them (a CuTe DSL kernel linked by nvcc, FlashInfer's sources), so a
+    /// change of any is another key.
     pub fn identity(&self) -> &str {
         &self.identity
     }
@@ -325,7 +346,8 @@ impl Toolchain {
         // same toolchain.
         described.interpreter = PathBuf::new();
         let text = format!(
-            "driver {}; kernels {}; triton {}; cute_dsl {}; cuda {}; cudnn {}; distributions {:?}",
+            "driver {}; kernels {}; triton {}; cute_dsl {}; cuda {}; cudnn {}; distributions {:?}; \
+             installed {}",
             described.driver,
             match &described.kernels {
                 Entry::Available(kernels) => kernels.digest.as_str(),
@@ -342,6 +364,7 @@ impl Toolchain {
                 Entry::Missing(_) => "none",
             },
             described.distributions,
+            described.installed,
         );
         hex(&Sha256::digest(text.as_bytes()))
     }
