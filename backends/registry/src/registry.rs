@@ -17,6 +17,10 @@ use crate::instance::{
 use crate::objects::Objects;
 use crate::{Error, Result};
 
+/// The interface of kernels, whose faults the registry takes down itself: a kernel runs inside
+/// another registration's call or the base's, neither of which can attribute its fault.
+const KERNEL: &str = "Kernel";
+
 /// The unified package registry of one host thread: `uniserve-builtins` layered underneath an
 /// optional deployment module in a single wasmtime `Store`.
 ///
@@ -24,14 +28,24 @@ use crate::{Error, Result};
 /// - Both modules register into one `uniserve_core::Registry<Entry>`, sealed immediately after
 ///   their `main` functions return (`Fault::Sealed`).
 /// - On a post-commit fault, [`Self::unregister`] removes the faulted registration so the key
-///   immediately resolves to what it covered (typically `uniserve-builtins`). When the removed
-///   registration covered nothing beneath and the deployment instance trapped,
-///   [`Self::reinstantiate_deployment`] reloads a fresh deployment instance in place.
+///   immediately resolves to what it covered (typically `uniserve-builtins`). A kernel of the
+///   deployment's module that faults is taken down by the registry itself ([`Self::take_down`]),
+///   whichever registration's call it faulted in: the base's own kernel call, or a built-in
+///   model's, which no caller of the model can attribute. The deployment's instance that trapped
+///   is ended until [`Self::reinstantiate_deployment`] loads a fresh one under the same table, so
+///   every registration it covered stays beneath it and every registration taken down stays
+///   down.
 pub struct Registry {
     store: Store<StoreState>,
     deployment_module: Option<Module>,
     budget: Budget,
     deployment_ended: Option<Error>,
+    /// What the deployment's `main` registered, in order: what a fresh instance of the module
+    /// must register again for the table's entries to name its code.
+    deployment_registered: Vec<(String, String, Entry)>,
+    /// The `(interface, key)` of every registration taken down after its fault, in order
+    /// ([`Self::taken_down`]).
+    taken_down: Vec<(String, String)>,
 }
 
 impl Registry {
@@ -68,16 +82,20 @@ impl Registry {
         if let Some(builtins) = builtins {
             instantiate_and_run_main(&mut store, linker, builtins, Origin::Builtin, budget)?;
         }
+        store.data_mut().registered.clear();
         if let Some(deployment) = deployment {
             instantiate_and_run_main(&mut store, linker, deployment, Origin::Deployment, budget)?;
         }
         store.data_mut().table.seal();
+        let deployment_registered = std::mem::take(&mut store.data_mut().registered);
 
         Ok(Self {
             store,
             deployment_module: deployment.cloned(),
             budget,
             deployment_ended: None,
+            deployment_registered,
+            taken_down: Vec::new(),
         })
     }
 
@@ -164,49 +182,77 @@ impl Registry {
         self.resolves(interface, key)
     }
 
-    /// Reloads a fresh deployment instance in place when the previous deployment instance trapped
-    /// and its key covered nothing beneath.
+    /// Takes down the implementation in effect for `(interface, key)` after its fault:
+    /// unregistered when another registration covers `key` once it is gone, so `key` resolves to
+    /// what it covered from here on; kept when it covered nothing, its module's instance to be
+    /// loaded again under it ([`Self::reinstantiate_deployment`]), which serves the key again as
+    /// the same package's fresh instance. Returns
+    /// whether it was unregistered; a registry built again from the same modules takes down the
+    /// same registrations by the same calls ([`Self::taken_down`]).
+    pub fn take_down(&mut self, interface: &str, key: &str) -> bool {
+        let mut without = self.store.data().table.clone();
+        let covered = without.unregister(interface, key).is_some()
+            && without.resolve(interface, key).is_some();
+        if covered {
+            self.store.data_mut().table = without;
+            self.taken_down.push((interface.to_owned(), key.to_owned()));
+        }
+        covered
+    }
+
+    /// The `(interface, key)` of every registration this registry took down, in order: what a
+    /// registry built again from the same modules (a model's instance reloaded over its cached
+    /// tensors) takes down again, so a faulted implementation stays down.
+    pub fn taken_down(&self) -> &[(String, String)] {
+        &self.taken_down
+    }
+
+    /// Loads a fresh instance of the deployment's module in place of the one that trapped, under
+    /// the registration table as it stands: every built-in registration a deployment
+    /// registration covers stays beneath it, every registration taken down stays down, and the
+    /// key that covered nothing is served again by the fresh instance. The fresh instance's
+    /// `main` must register exactly what the first one did, so the table's entries name the same
+    /// code of it; one that registers otherwise is refused and the deployment's instance stays
+    /// ended.
     ///
     /// # Errors
     ///
-    /// [`Error::Load`] if no deployment module was provided or re-instantiation fails.
+    /// [`Error::Load`] if no deployment module was provided, its instantiation or `main` fails,
+    /// or its `main` registers otherwise than the first instance's did.
     pub fn reinstantiate_deployment(&mut self) -> Result<()> {
         let Some(module) = self.deployment_module.clone() else {
             return Err(Error::Load("no deployment module is loaded".to_owned()));
         };
-        // Rebuild the deployment layer cleanly in a fresh unsealed table containing the builtins
-        // layer first, then the re-instantiated deployment layer.
-        let mut table = CoreRegistry::new();
-        for interface in self
-            .store
-            .data()
-            .table
-            .interfaces()
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-        {
-            for (key, entry) in self
-                .store
-                .data()
-                .table
-                .all(&interface)
-                .filter(|(_, entry)| entry.origin == Origin::Builtin)
-                .map(|(key, entry)| (key.to_owned(), *entry))
-                .collect::<Vec<_>>()
-            {
-                let _ = table.register(&interface, &key, entry);
-            }
-        }
-        self.store.data_mut().table = table;
         let linker = shared_linker()?;
-        instantiate_and_run_main(
+
+        // The fresh `main` registers into a table of its own; the serving table stays as it is.
+        let previous = self.store.data().deployment_exports.clone();
+        let table = std::mem::replace(&mut self.store.data_mut().table, CoreRegistry::new());
+        self.store.data_mut().registered.clear();
+        let loaded = instantiate_and_run_main(
             &mut self.store,
             linker,
             &module,
             Origin::Deployment,
             self.budget,
-        )?;
-        self.store.data_mut().table.seal();
+        );
+        let state = self.store.data_mut();
+        state.table = table;
+        let registered = std::mem::take(&mut state.registered);
+
+        let refused = match loaded {
+            Err(error) => Some(error),
+            Ok(_) if registered != self.deployment_registered => Some(Error::Load(
+                "the deployment's module registers otherwise when it is loaded again, so the \
+                 registrations of its first instance name no code of the new one"
+                    .to_owned(),
+            )),
+            Ok(_) => None,
+        };
+        if let Some(error) = refused {
+            state.deployment_exports = previous;
+            return Err(error);
+        }
         self.deployment_ended = None;
         Ok(())
     }
@@ -263,6 +309,7 @@ impl Registry {
         self.store.data_mut().active_origin = entry.origin;
         self.store.data_mut().fault = None;
         self.store.data_mut().panic = None;
+        self.store.data_mut().unwound = None;
 
         let start = observed.then(Clock::now);
         let result = exchange(&mut self.store, &exports, entry, method, input);
@@ -282,8 +329,19 @@ impl Registry {
             Ok(message) => respond(&message),
             Err(error) => {
                 let classified = classify_trap(self.store.data_mut(), &error);
-                if entry.origin == Origin::Deployment {
+                // The trap unwound the deployment's instance when it ran in it, or in a kernel
+                // of it the call launched; the innermost such kernel is the registration at
+                // fault, and a kernel called by the base is at fault itself.
+                let unwound = self.store.data_mut().unwound.take();
+                if entry.origin == Origin::Deployment || unwound.is_some() {
                     self.deployment_ended = Some(classified.clone());
+                }
+                let faulted = unwound.or_else(|| {
+                    (entry.origin == Origin::Deployment && interface == KERNEL)
+                        .then(|| key.to_owned())
+                });
+                if let Some(kernel) = faulted {
+                    self.take_down(KERNEL, &kernel);
                 }
                 Err(classified)
             }
