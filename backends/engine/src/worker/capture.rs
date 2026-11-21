@@ -47,7 +47,7 @@ use service::lock;
 use crate::batch::BatchOutput;
 use crate::runner::Forward;
 use crate::runner::buckets::Bucket;
-use crate::runner::graphs::{FirstUses, Graph, Launches};
+use crate::runner::graphs::{FirstUses, Graph, Launches, RetargetPlan};
 use crate::worker::completion::{Fault, Status, Submission, SubmissionId, SubmissionState};
 use crate::worker::queue::Queue;
 use crate::worker::{Error, Job, Result};
@@ -76,6 +76,9 @@ pub(crate) struct Work {
     pub(crate) serving: Option<Arc<Generation>>,
     /// The buckets in the order they are examined.
     pub(crate) buckets: Vec<Handed>,
+    /// Pre-planned graph retargets executed concurrently on the background capture pool in MRU
+    /// order so kernel-source updates never block the worker serving thread.
+    pub(crate) retargets: Vec<(Key, RetargetPlan)>,
     /// The forward instances of the shapes the generation prepared, which capture their
     /// runners' buckets in place of the thread's own for this work.
     pub(crate) instances: Instances,
@@ -219,6 +222,89 @@ fn capture(
     used: &mut FirstUses,
 ) {
     let generation = work.kernels.number();
+
+    // Process pre-planned kernel-source graph retargets first (hottest MRU buckets first) across
+    // a small background worker pool so serving decode steps never pause during `cuGraphClone`.
+    if !work.retargets.is_empty() {
+        let retargets = std::mem::take(&mut work.retargets);
+        let total = retargets.len();
+        let began = Instant::now();
+        let failed = AtomicBool::new(false);
+        let total_nodes = AtomicUsize::new(0);
+        let cancelled = &work.cancelled;
+
+        // Share plans via a Mutex<Vec<Option<_>>> indexed by MRU order so threads claim the
+        // hottest buckets first without copying plans.
+        let next = AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<(Key, RetargetPlan)>>> = retargets
+            .into_iter()
+            .map(|item| Mutex::new(Some(item)))
+            .collect();
+        let workers = total.min(4).max(1);
+
+        let run_retarget = || {
+            while !cancelled.load(Ordering::Acquire) && !failed.load(Ordering::Acquire) {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                let Some(slot) = slots.get(idx) else {
+                    break;
+                };
+                let Some((key, plan)) = lock(slot).take() else {
+                    continue;
+                };
+                let built = plan.build();
+                let result = match built {
+                    Ok((graph, nodes)) => {
+                        total_nodes.fetch_add(nodes, Ordering::Relaxed);
+                        Ok(Some(graph))
+                    }
+                    Err(error) => Err(error),
+                };
+                let is_err = result.is_err();
+                let job = Job::Captured {
+                    generation,
+                    key,
+                    result,
+                };
+                if queue.submit(job).is_err() || is_err {
+                    failed.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        };
+
+        std::thread::scope(|scope| {
+            for slot in 1..workers {
+                let name = match device {
+                    Some(d) => format!("retarget-{}-w{slot}", d.0),
+                    None => format!("retarget-host-w{slot}"),
+                };
+                let _ = std::thread::Builder::new()
+                    .name(name)
+                    .spawn_scoped(scope, move || {
+                        let ctx = device.map(platform::PrimaryContext::retain);
+                        let _entered = match &ctx {
+                            Some(Ok(c)) => c.enter().ok(),
+                            _ => None,
+                        };
+                        run_retarget();
+                    });
+            }
+            run_retarget();
+        });
+
+        tracing::info!(
+            device = ?device,
+            generation,
+            retargeted = total,
+            nodes = total_nodes.load(Ordering::Relaxed),
+            elapsed_ms = began.elapsed().as_millis() as u64,
+            "background graph retargeting finished"
+        );
+        if failed.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire) {
+            return;
+        }
+    }
+
     let parallel_warmup = work.serving.is_none() && !work.extra_capturers.is_empty();
 
     if !parallel_warmup {

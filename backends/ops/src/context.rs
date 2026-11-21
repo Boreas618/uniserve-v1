@@ -2202,6 +2202,36 @@ pub fn retarget(
     Ok((Box::new(copy), nodes))
 }
 
+/// Clones the uninstantiated graph templates and host breaks of `recording` without calling CUDA,
+/// so a background worker can retarget the templates concurrently while the serving executable
+/// stays untouched on the serving thread.
+///
+/// # Errors
+///
+/// When `recording` is neither a meta recording nor a CUDA recording.
+pub fn clone_templates(recording: &dyn Recording) -> Result<Box<dyn Recording>> {
+    if recording.as_any().is::<MetaRecording>() {
+        return Ok(Box::new(MetaRecording));
+    }
+    let recording = recording
+        .as_any()
+        .downcast_ref::<CudaRecording>()
+        .ok_or_else(|| Error::Break("a recording of no device this backend captures".into()))?;
+    let segments = recording
+        .segments
+        .iter()
+        .map(|segment| Segment {
+            exec: None,
+            template: segment.template.clone(),
+            then: segment.then.clone(),
+        })
+        .collect();
+    Ok(Box::new(CudaRecording {
+        segments,
+        kernel_nodes: recording.kernel_nodes,
+    }))
+}
+
 /// What a meta forward records: nothing, since it launches nothing. Its replay performs nothing.
 #[derive(Debug)]
 pub(crate) struct MetaRecording;

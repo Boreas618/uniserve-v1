@@ -1195,35 +1195,46 @@ impl Thread {
                 .into_iter()
                 .map(|(bucket, launches, _)| (bucket, launches))
                 .collect();
-            let (mut captured, mut copied) = (Vec::new(), Vec::new());
+            let (mut captured, mut copied) = (BTreeSet::new(), BTreeSet::new());
             for bucket in held.keys() {
                 match graphs.retargets(bucket, next, &sources.replaced)? {
                     Retargeted::Kept => {}
-                    Retargeted::Capture => captured.push(bucket.clone()),
-                    Retargeted::Nodes(_) => copied.push(bucket.clone()),
+                    Retargeted::Capture => {
+                        captured.insert(bucket.clone());
+                    }
+                    Retargeted::Nodes(_) => {
+                        copied.insert(bucket.clone());
+                    }
                 }
             }
             planned.push((held, captured, copied));
         }
 
         let mut buckets = Vec::new();
+        let mut retargets = Vec::new();
         let mut copies = Vec::with_capacity(self.runners.len());
-        let mut nodes = 0;
         for (index, (mut held, captured, copied)) in planned.into_iter().enumerate() {
-            let begun = (|| -> Result<Vec<Bucket>> {
+            let begun = (|| -> Result<(
+                Vec<Bucket>,
+                Vec<(Key, crate::runner::graphs::RetargetPlan)>,
+            )> {
                 let graphs = self.runners[index].graphs();
-                let order = graphs.prepare(captured, Arc::clone(next))?;
-                for bucket in &copied {
-                    if let Retargeted::Nodes(count) =
-                        graphs.retarget(number, bucket, &sources.replaced)?
-                    {
-                        nodes += count;
+                let all: Vec<Bucket> = copied.iter().chain(captured.iter()).cloned().collect();
+                let order = graphs.prepare(all, Arc::clone(next))?;
+                let mut runner_retargets = Vec::with_capacity(copied.len());
+                let mut runner_captured = Vec::with_capacity(captured.len());
+                for bucket in order {
+                    if copied.contains(&bucket) {
+                        let plan = graphs.plan_retarget(number, &bucket, &sources.replaced)?;
+                        runner_retargets.push(((index, bucket), plan));
+                    } else {
+                        runner_captured.push(bucket);
                     }
                 }
-                Ok(order)
+                Ok((runner_captured, runner_retargets))
             })();
-            let order = match begun {
-                Ok(order) => order,
+            let (order, runner_retargets) = match begun {
+                Ok(built) => built,
                 Err(error) => {
                     for earlier in &self.runners[..=index] {
                         if let Err(error) = earlier.graphs().rollback(number) {
@@ -1237,7 +1248,8 @@ impl Thread {
                     return Err(error);
                 }
             };
-            copies.push(copied.len());
+            copies.push(runner_retargets.len());
+            retargets.extend(runner_retargets);
             buckets.extend(order.into_iter().map(|bucket| {
                 let launches = held.remove(&bucket);
                 ((index, bucket), launches, false)
@@ -1254,15 +1266,15 @@ impl Thread {
             device = ?self.device,
             generation = number,
             copied = ?copies,
-            nodes,
             captured = buckets.len(),
-            "a generation of other kernel sources copied the graphs that launch its modules"
+            "a generation of other kernel sources queued background graph retargets"
         );
-        self.hand(
+        self.hand_with_retargets(
             Arc::clone(next),
             Some(serving),
             buckets,
-            (capture::Instances::new(), false),
+            retargets,
+            (capture::Instances::new(), BTreeMap::new(), false),
         )
     }
 
@@ -1381,6 +1393,21 @@ impl Thread {
         kernels: Arc<Generation>,
         serving: Option<Arc<Generation>>,
         buckets: Vec<capture::Handed>,
+        extra: (
+            capture::Instances,
+            BTreeMap<usize, Vec<Box<dyn crate::runner::Forward>>>,
+            bool,
+        ),
+    ) -> Result<()> {
+        self.hand_with_retargets(kernels, serving, buckets, Vec::new(), extra)
+    }
+
+    fn hand_with_retargets(
+        &mut self,
+        kernels: Arc<Generation>,
+        serving: Option<Arc<Generation>>,
+        buckets: Vec<capture::Handed>,
+        retargets: Vec<(Key, crate::runner::graphs::RetargetPlan)>,
         (instances, extra_capturers, recapture): (
             capture::Instances,
             BTreeMap<usize, Vec<Box<dyn crate::runner::Forward>>>,
@@ -1391,20 +1418,26 @@ impl Thread {
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.cancelled.insert(number, Arc::clone(&cancelled));
         // A bucket handed with no launches of a serving graph has none: it comes first.
-        let fresh = buckets
+        let fresh = if retargets.is_empty() {
+            buckets
+                .iter()
+                .take_while(|(_, held, _)| held.is_none())
+                .count()
+        } else {
+            0
+        };
+        let order: Vec<Key> = retargets
             .iter()
-            .take_while(|(_, held, _)| held.is_none())
-            .count();
-        self.readiness.begin(
-            number,
-            buckets.iter().map(|(key, _, _)| key.clone()).collect(),
-            fresh,
-        );
+            .map(|(key, _)| key.clone())
+            .chain(buckets.iter().map(|(key, _, _)| key.clone()))
+            .collect();
+        self.readiness.begin(number, order, fresh);
 
         self.capturer.submit(Work {
             kernels,
             serving,
             buckets,
+            retargets,
             instances,
             extra_capturers,
             recapture,
