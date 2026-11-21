@@ -218,7 +218,8 @@ impl Event {
 ///
 /// Callers map the kind to their own vocabulary: an invalid request fails the
 /// same way on every retry, while an overloaded engine may accept the same
-/// request once its waiting queue drains.
+/// request once its waiting queue drains, and a rejected one once the
+/// deployment's schedule no longer rejects it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RejectionKind {
@@ -226,6 +227,10 @@ pub enum RejectionKind {
     Invalid,
     /// The waiting queue is at its bound.
     Overloaded,
+    /// The deployment's schedule ended the request while it waited
+    /// (`uniserve::schedule::Schedule::reject`): an overload, a quota or a
+    /// deadline the schedule states.
+    Rejected,
 }
 
 /// Kind of media referenced by an artifact event.

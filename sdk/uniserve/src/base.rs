@@ -647,6 +647,8 @@ pub(crate) enum RequestField {
     AdmittedAt = 6,
     Computed = 7,
     InFlight = 8,
+    /// `1` for a waiting request whose admission the base has started, `0` otherwise.
+    Admitting = 9,
 }
 
 /// The field `field` of the request record of `request`.

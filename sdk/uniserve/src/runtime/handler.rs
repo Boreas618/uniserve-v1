@@ -613,8 +613,8 @@ pub struct Usage {
 }
 
 /// Why the base failed or refused a request: an HTTP status, a stable code (`invalid_request_error`,
-/// `model_not_found`, `server_overloaded`, `server_error`), the text a client reads, and the
-/// request's parameter at fault when one is.
+/// `model_not_found`, `server_overloaded`, `request_rejected`, `server_error`), the text a client
+/// reads, and the request's parameter at fault when one is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Failure {
     pub status: u16,

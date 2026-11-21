@@ -33,6 +33,8 @@ pub struct Record {
     /// The group that holds the request's private contexts: `Some` for a running request,
     /// `None` for a waiting one.
     pub group: Option<GroupId>,
+    /// Whether the base has started the admission of the waiting request.
+    pub admitting: bool,
     /// The named outputs of the request's last step.
     pub outputs: Vec<(String, Vec<f32>)>,
     /// The extra fields the handler stored.
@@ -274,7 +276,7 @@ impl RequestStoreObject for Base {
         };
 
         // The fields by their index at the boundary: priority, arrival, last emission,
-        // generated, pending.
+        // generated, pending, and (at 9) whether the admission started.
         match field {
             0 => record.priority as i64 as u64,
             1 => record.arrived_at,
@@ -282,6 +284,7 @@ impl RequestStoreObject for Base {
             2 => record.emitted_at,
             3 => u64::from(record.generated),
             4 => u64::from(record.pending),
+            9 => u64::from(record.admitting),
             _ => 0,
         }
     }

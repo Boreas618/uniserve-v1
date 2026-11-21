@@ -51,6 +51,10 @@ impl Schedule for First {
     fn preempt(&mut self, queue: &Queue, _shortage: &Shortage) -> Vec<Victim> {
         queue.running().map(Victim::from).collect()
     }
+
+    fn reject(&mut self, _queue: &Queue) -> Vec<RequestId> {
+        Vec::new()
+    }
 }
 "#;
 
@@ -73,6 +77,10 @@ impl Schedule for First {
     fn preempt(&mut self, _queue: &Queue, _shortage: &Shortage) -> Vec<Victim> {
         Vec::new()
     }
+
+    fn reject(&mut self, _queue: &Queue) -> Vec<RequestId> {
+        Vec::new()
+    }
 }
 "#;
 
@@ -82,6 +90,7 @@ use uniserve::Result;
 use uniserve::compute::Arg;
 use uniserve::kernel::{Kernel, Op};
 use uniserve::register;
+use uniserve::request::RequestId;
 use uniserve::schedule::{Batch, Budget, Queue, Schedule, Shortage, Victim};
 use uniserve::tensor::Tensor;
 

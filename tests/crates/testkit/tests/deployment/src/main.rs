@@ -5,9 +5,13 @@
 //! to group 0. A request of priority [`TRAP`] makes it panic, which traps its instance; one of
 //! priority [`EXCESS`] makes it ask one token more than the request has pending, a value the
 //! interface refuses.
+//!
+//! Its `reject` names every waiting request of priority [`REJECTED`], and `pick` panics on being
+//! handed one, so a rejected request that reached `pick` would trap the instance. A waiting
+//! request of priority [`TWICE`] makes `reject` name it twice, an answer the interface refuses.
 
 use uniserve::register;
-use uniserve::request::Request;
+use uniserve::request::{Request, RequestId};
 use uniserve::schedule::{Batch, Budget, Queue, Schedule, Shortage, Victim};
 
 /// The priority of a request whose presence makes `pick` panic.
@@ -15,6 +19,12 @@ const TRAP: i32 = -1;
 
 /// The priority of a request `pick` asks one token too many of.
 const EXCESS: i32 = -2;
+
+/// The priority of a request `reject` names while it waits.
+const REJECTED: i32 = -3;
+
+/// The priority of a request `reject` names twice while it waits.
+const TWICE: i32 = -4;
 
 struct Ranked;
 
@@ -31,8 +41,10 @@ impl Schedule for Ranked {
 
         let (mut tokens, mut requests) = (budget.tokens, budget.requests);
         for request in ordered {
-            if request.priority() == TRAP {
-                panic!("a request of priority {TRAP}");
+            match request.priority() {
+                TRAP => panic!("a request of priority {TRAP}"),
+                REJECTED => panic!("a request `reject` named reached `pick`"),
+                _ => {}
             }
             let take = match request.priority() {
                 EXCESS => request.pending() + 1,
@@ -56,6 +68,18 @@ impl Schedule for Ranked {
         blocks
             .chain(running.into_iter().map(Victim::from))
             .collect()
+    }
+
+    fn reject(&mut self, queue: &Queue) -> Vec<RequestId> {
+        let mut rejected = Vec::new();
+        for request in queue.waiting().filter(|request| !request.admitting()) {
+            match request.priority() {
+                REJECTED => rejected.push(request.id()),
+                TWICE => rejected.extend([request.id(), request.id()]),
+                _ => {}
+            }
+        }
+        rejected
     }
 }
 
