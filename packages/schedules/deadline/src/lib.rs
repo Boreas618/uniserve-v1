@@ -163,6 +163,7 @@ mod tests {
             micros,
             capacity: 0,
             flags,
+            microbatches: 1,
         }
     }
 
