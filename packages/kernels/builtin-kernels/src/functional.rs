@@ -14,90 +14,84 @@ use layers::ops::{
     RotaryFactors, RotaryFactorsArgs, ScaleNoise, ScaleNoiseArgs, ScaledResidualLayerNorm,
     ScaledResidualLayerNormArgs, ScaledResidualRmsNorm, ScaledResidualRmsNormArgs, Silu, SiluArgs,
     Sinusoidal, SinusoidalArgs, Snake, SnakeArgs, SparseAttention, SparseAttentionArgs,
-    StitchTiles, StitchTilesArgs, ValueFirstSwiglu, ValueFirstSwigluArgs, VsaAddGatedTiles,
-    VsaAddGatedTilesArgs, VsaComposeGatedRows, VsaComposeGatedRowsArgs, VsaCompressPooled,
-    VsaCompressPooledArgs, VsaPrepareTiles, VsaPrepareTilesArgs, VsaScores, VsaScoresArgs,
-    VsaSelectTiles, VsaSelectTilesArgs, VsaZeroPadding, VsaZeroPaddingArgs, binary, padding,
+    StitchTiles, StitchTilesArgs, TensorExt, ValueFirstSwiglu, ValueFirstSwigluArgs,
+    VsaAddGatedTiles, VsaAddGatedTilesArgs, VsaComposeGatedRows, VsaComposeGatedRowsArgs,
+    VsaCompressPooled, VsaCompressPooledArgs, VsaPrepareTiles, VsaPrepareTilesArgs, VsaScores,
+    VsaScoresArgs, VsaSelectTiles, VsaSelectTilesArgs, VsaZeroPadding, VsaZeroPaddingArgs, padding,
     precision,
 };
 use uniserve::compute::{Arg, Constant, File, Grid, Source, Value};
 use uniserve::kernel::Kernel;
+use uniserve::primitives::{self, Conv, ConvArgs, ProductPrecision};
 use uniserve::tensor::{DType, Tensor};
 use uniserve::{Error, Result, base, compute, register};
 
-use crate::tensor::{launch_binary, launch_unary_fn};
 use crate::triton::{
     F32_ARG, F32_PTR, F32_PTR_UNALIGNED, I32_ARG, I32_PTR, I32_PTR_UNALIGNED, I64_ARG,
     I64_PTR_UNALIGNED, ROTARY_FACTORS_SECTIONED_SOURCE, ROTARY_FACTORS_SOURCE, U32_ARG, U64_ARG,
-    abi_dtype_name, cols, dtype_of, extent, launch_copy_strided, launch_fill, launch_gemm,
-    launch_scaled_add, native_dtype_code, numel, parse_extents, parse_ranges, ptr, ptr_unaligned,
-    row_stride, row_tile, row_warps, rows,
+    abi_dtype_name, cols, copy, dtype_of, extent, fill, launch_gemm, launch_scaled_add,
+    native_dtype_code, numel, parse_extents, parse_ranges, ptr, ptr_unaligned, row_stride,
+    row_tile, row_warps, rows,
 };
 
 const RMS_NORM_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "rms_norm.py",
-        text: include_str!("../../../../backends/kernels/src/element/norm/rms_norm.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "rms_norm.py",
+        "element/norm/rms_norm.py"
+    )],
     module: "rms_norm",
     kernel: "_rms_norm_kernel",
 };
 
 const LAYER_NORM_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "layer_norm.py",
-        text: include_str!("../../../../backends/kernels/src/element/norm/layer_norm.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "layer_norm.py",
+        "element/norm/layer_norm.py"
+    )],
     module: "layer_norm",
     kernel: "_layer_norm_kernel",
 };
 
 const MODULATED_RMS_NORM_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "modulated_rms_norm.py",
-        text: include_str!("../../../../backends/kernels/src/element/modulation/modulated_rms_norm.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "modulated_rms_norm.py",
+        "element/modulation/modulated_rms_norm.py"
+    )],
     module: "modulated_rms_norm",
     kernel: "_modulated_rms_kernel",
 };
 
 const SCALED_RESIDUAL_RMS_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "scaled_residual_rms_norm.py",
-        text: include_str!(
-            "../../../../backends/kernels/src/element/residual/scaled_residual_rms_norm.py"
-        ),
-    }],
+    files: &[uniserve::kernel_file!(
+        "scaled_residual_rms_norm.py",
+        "element/residual/scaled_residual_rms_norm.py"
+    )],
     module: "scaled_residual_rms_norm",
     kernel: "_scaled_residual_rms_norm_kernel",
 };
 
 const SCALED_RESIDUAL_LN_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "scaled_residual_layer_norm.py",
-        text: include_str!(
-            "../../../../backends/kernels/src/element/residual/scaled_residual_layer_norm.py"
-        ),
-    }],
+    files: &[uniserve::kernel_file!(
+        "scaled_residual_layer_norm.py",
+        "element/residual/scaled_residual_layer_norm.py"
+    )],
     module: "scaled_residual_layer_norm",
     kernel: "_scaled_residual_layer_norm_kernel",
 };
 
 const VALUE_FIRST_SWIGLU_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "value_first_swiglu.py",
-        text: include_str!(
-            "../../../../backends/kernels/src/element/activation/value_first_swiglu.py"
-        ),
-    }],
+    files: &[uniserve::kernel_file!(
+        "value_first_swiglu.py",
+        "element/activation/value_first_swiglu.py"
+    )],
     module: "value_first_swiglu",
     kernel: "_value_first_swiglu_kernel",
 };
 
-const ROPE_APPLY_FILES: &[File] = &[File {
-    path: "rope_apply.py",
-    text: include_str!("../../../../backends/kernels/src/sequence/rope/rope_apply.py"),
-}];
+const ROPE_APPLY_FILES: &[File] = &[uniserve::kernel_file!(
+    "rope_apply.py",
+    "sequence/rope/rope_apply.py"
+)];
 
 const ROPE_APPLY_FULL_SOURCE: Source = Source::Triton {
     files: ROPE_APPLY_FILES,
@@ -111,10 +105,10 @@ const ROPE_APPLY_NARROWED_SOURCE: Source = Source::Triton {
     kernel: "_rope_apply_narrowed_kernel",
 };
 
-const QK_NORM_ROPE_UNWEIGHTED_FILES: &[File] = &[File {
-    path: "qk_norm_rope.py",
-    text: include_str!("../../../../backends/kernels/src/sequence/rope/qk_norm_rope.py"),
-}];
+const QK_NORM_ROPE_UNWEIGHTED_FILES: &[File] = &[uniserve::kernel_file!(
+    "qk_norm_rope.py",
+    "sequence/rope/qk_norm_rope.py"
+)];
 
 const QK_NORM_ROPE_UNWEIGHTED_SOURCE: Source = Source::Triton {
     files: QK_NORM_ROPE_UNWEIGHTED_FILES,
@@ -130,224 +124,177 @@ const QK_NORM_ROPE_UNWEIGHTED_NARROWED_SOURCE: Source = Source::Triton {
 
 const DENSE_ATTENTION_F32_SOURCE: Source = Source::Cuda {
     files: &[
-        File {
-            path: "build.py",
-            text: include_str!("../../../../backends/kernels/src/attention/f32/build.py"),
-        },
-        File {
-            path: "dense.cu",
-            text: include_str!("../../../../backends/kernels/src/attention/f32/dense.cu"),
-        },
+        uniserve::kernel_file!("build.py", "attention/f32/build.py"),
+        uniserve::kernel_file!("dense.cu", "attention/f32/dense.cu"),
     ],
     module: "build",
 };
 
 const DENSE_ATTENTION_FA4_SOURCE: Source = Source::CuteDsl {
     files: &[
-        File {
-            path: "build.py",
-            text: include_str!("../../../../backends/kernels/src/attention/fa4/build.py"),
-        },
-        File {
-            path: "fa4.py",
-            text: include_str!("../../../../backends/kernels/src/attention/fa4/fa4.py"),
-        },
-        File {
-            path: "entry.cpp",
-            text: include_str!("../../../../backends/kernels/src/attention/fa4/entry.cpp"),
-        },
-        File {
-            path: "forward.toml",
-            text: include_str!("../../../../backends/kernels/src/attention/fa4/forward.toml"),
-        },
+        uniserve::kernel_file!("build.py", "attention/fa4/build.py"),
+        uniserve::kernel_file!("fa4.py", "attention/fa4/fa4.py"),
+        uniserve::kernel_file!("entry.cpp", "attention/fa4/entry.cpp"),
+        uniserve::kernel_file!("forward.toml", "attention/fa4/forward.toml"),
     ],
     module: "build",
 };
 
 const SPARSE_ATTENTION_SOURCE: Source = Source::Cuda {
     files: &[
-        File {
-            path: "build.py",
-            text: include_str!("../../../../backends/kernels/src/attention/tcgen05/build.py"),
-        },
-        File {
-            path: "attention.cu",
-            text: include_str!("../../../../backends/kernels/src/attention/tcgen05/attention.cu"),
-        },
-        File {
-            path: "unpaired-tile.patch",
-            text: include_str!(
-                "../../../../backends/kernels/src/attention/tcgen05/unpaired-tile.patch"
-            ),
-        },
+        uniserve::kernel_file!("build.py", "attention/tcgen05/build.py"),
+        uniserve::kernel_file!("attention.cu", "attention/tcgen05/attention.cu"),
+        uniserve::kernel_file!(
+            "unpaired-tile.patch",
+            "attention/tcgen05/unpaired-tile.patch"
+        ),
     ],
     module: "build",
 };
 
 const CONV_SOURCE: Source = Source::Cuda {
     files: &[
-        File {
-            path: "build.py",
-            text: include_str!("../../../../backends/kernels/src/conv/build.py"),
-        },
-        File {
-            path: "conv.cu",
-            text: include_str!("../../../../backends/kernels/src/conv/conv.cu"),
-        },
+        uniserve::kernel_file!("build.py", "conv/build.py"),
+        uniserve::kernel_file!("conv.cu", "conv/conv.cu"),
+        uniserve::kernel_file!("conv.h", "conv/conv.h"),
     ],
     module: "build",
 };
 
 const FRAME_PAD_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "frame_pad.py",
-        text: include_str!("../../../../backends/kernels/src/frame/frame_pad.py"),
-    }],
+    files: &[uniserve::kernel_file!("frame_pad.py", "frame/frame_pad.py")],
     module: "frame_pad",
     kernel: "_frame_pad_kernel",
 };
 
 const FRAME_MOMENTS_SOURCE: Source = Source::Cuda {
     files: &[
-        File {
-            path: "build.py",
-            text: include_str!("../../../../backends/kernels/src/frame/moments/build.py"),
-        },
-        File {
-            path: "moments.cu",
-            text: include_str!("../../../../backends/kernels/src/frame/moments/moments.cu"),
-        },
+        uniserve::kernel_file!("build.py", "frame/moments/build.py"),
+        uniserve::kernel_file!("moments.cu", "frame/moments/moments.cu"),
+        uniserve::kernel_file!("moments.h", "frame/moments/moments.h"),
     ],
     module: "build",
 };
 
 const FRAME_NORM_PAD_SOURCE: Source = Source::Cuda {
     files: &[
-        File {
-            path: "build.py",
-            text: include_str!("../../../../backends/kernels/src/frame/norm_pad/build.py"),
-        },
-        File {
-            path: "norm_pad.cu",
-            text: include_str!("../../../../backends/kernels/src/frame/norm_pad/norm_pad.cu"),
-        },
+        uniserve::kernel_file!("build.py", "frame/norm_pad/build.py"),
+        uniserve::kernel_file!("norm_pad.cu", "frame/norm_pad/norm_pad.cu"),
+        uniserve::kernel_file!("norm_pad.h", "frame/norm_pad/norm_pad.h"),
     ],
     module: "build",
 };
 
 const SNAKE_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "snake.py",
-        text: include_str!("../../../../backends/kernels/src/element/snake/snake.py"),
-    }],
+    files: &[uniserve::kernel_file!("snake.py", "element/snake/snake.py")],
     module: "snake",
     kernel: "_snake_kernel",
 };
 
 const ACTIVATION1D_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "activation1d.py",
-        text: include_str!("../../../../backends/kernels/src/element/activation1d/activation1d.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "activation1d.py",
+        "element/activation1d/activation1d.py"
+    )],
     module: "activation1d",
     kernel: "_activation1d_kernel",
 };
 
 const ADAPTIVE_POOL_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "adaptive_pool.py",
-        text: include_str!("../../../../backends/kernels/src/media/adaptive_pool/adaptive_pool.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "adaptive_pool.py",
+        "media/adaptive_pool/adaptive_pool.py"
+    )],
     module: "adaptive_pool",
     kernel: "_adaptive_pool_kernel",
 };
 
 const CROSS_FADE_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "cross_fade.py",
-        text: include_str!("../../../../backends/kernels/src/media/cross_fade/cross_fade.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "cross_fade.py",
+        "media/cross_fade/cross_fade.py"
+    )],
     module: "cross_fade",
     kernel: "_cross_fade_kernel",
 };
 
 const TILE_STITCH_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "tile_stitch.py",
-        text: include_str!("../../../../backends/kernels/src/media/tile_stitch/tile_stitch.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "tile_stitch.py",
+        "media/tile_stitch/tile_stitch.py"
+    )],
     module: "tile_stitch",
     kernel: "_tile_stitch_kernel",
 };
 
 const PHILOX_NOISE_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "philox_noise.py",
-        text: include_str!("../../../../backends/kernels/src/media/noise/philox_noise.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "philox_noise.py",
+        "media/noise/philox_noise.py"
+    )],
     module: "philox_noise",
     kernel: "_philox_noise_kernel",
 };
 
 const VSA_PREPARE_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "vsa_prepare_tiles.py",
-        text: include_str!("../../../../backends/kernels/src/sequence/vsa/vsa_prepare_tiles.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "vsa_prepare_tiles.py",
+        "sequence/vsa/vsa_prepare_tiles.py"
+    )],
     module: "vsa_prepare_tiles",
     kernel: "_prepare_tiles_kernel",
 };
 
 const VSA_SCORES_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "vsa_scores.py",
-        text: include_str!("../../../../backends/kernels/src/sequence/vsa/vsa_scores.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "vsa_scores.py",
+        "sequence/vsa/vsa_scores.py"
+    )],
     module: "vsa_scores",
     kernel: "_vsa_scores_kernel",
 };
 
 const VSA_SELECT_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "vsa_select_tiles.py",
-        text: include_str!("../../../../backends/kernels/src/sequence/vsa/vsa_select_tiles.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "vsa_select_tiles.py",
+        "sequence/vsa/vsa_select_tiles.py"
+    )],
     module: "vsa_select_tiles",
     kernel: "_select_tiles_kernel",
 };
 
 const VSA_ZERO_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "vsa_zero_padding.py",
-        text: include_str!("../../../../backends/kernels/src/sequence/vsa/vsa_zero_padding.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "vsa_zero_padding.py",
+        "sequence/vsa/vsa_zero_padding.py"
+    )],
     module: "vsa_zero_padding",
     kernel: "_zero_tile_padding_kernel",
 };
 
 const VSA_COMPRESS_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "vsa_compress_pooled.py",
-        text: include_str!("../../../../backends/kernels/src/sequence/vsa/vsa_compress_pooled.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "vsa_compress_pooled.py",
+        "sequence/vsa/vsa_compress_pooled.py"
+    )],
     module: "vsa_compress_pooled",
     kernel: "_vsa_compress_pooled_kernel",
 };
 
 const VSA_ADD_GATED_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "vsa_add_gated_tiles.py",
-        text: include_str!("../../../../backends/kernels/src/sequence/vsa/vsa_add_gated_tiles.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "vsa_add_gated_tiles.py",
+        "sequence/vsa/vsa_add_gated_tiles.py"
+    )],
     module: "vsa_add_gated_tiles",
     kernel: "_add_gated_tiles_kernel",
 };
 
 const VSA_COMPOSE_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "vsa_compose_gated_rows.py",
-        text: include_str!("../../../../backends/kernels/src/sequence/vsa/vsa_compose_gated_rows.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "vsa_compose_gated_rows.py",
+        "sequence/vsa/vsa_compose_gated_rows.py"
+    )],
     module: "vsa_compose_gated_rows",
     kernel: "_compose_gated_rows_kernel",
 };
@@ -355,10 +302,20 @@ const VSA_COMPOSE_SOURCE: Source = Source::Triton {
 /// Row block size shared by all VSA Triton kernels (`ops::vsa::BLOCK_ROWS`).
 const VSA_BLOCK_ROWS: usize = 16;
 
-fn launch_unary_tag(x: &Tensor, tag: &'static str, extra: &[f32]) -> Result<Tensor> {
-    let a = extra.first().copied().unwrap_or(0.0);
-    let b = extra.get(1).copied().unwrap_or(0.0);
-    launch_unary_fn(x, tag, a, b)
+/// `f(x)` with the function's scalars `a` and `b`, the `elementwise_unary` primitive into a new
+/// tensor.
+fn mapped(x: &Tensor, function: primitives::Unary, (a, b): (f32, f32)) -> Result<Tensor> {
+    let mut out = Tensor::temporary(&x.shape(), x.dtype());
+    if !x.shape().contains(&0) {
+        uniserve::kernel::call::<primitives::ElementwiseUnary>(primitives::ElementwiseUnaryArgs {
+            x,
+            out: &mut out,
+            function,
+            a: f64::from(a),
+            b: f64::from(b),
+        })?;
+    }
+    Ok(out)
 }
 
 fn cudnn_data_type(dtype: DType) -> Result<&'static str> {
@@ -490,29 +447,29 @@ fn launch_dense_attention(
                 args.push(Arg::Read(k_off));
             }
             None => {
-                args.push(Arg::Integer(0));
-                args.push(Arg::Integer(0));
+                args.push(Arg::from(0));
+                args.push(Arg::from(0));
             }
         }
         args.extend([
-            Arg::Integer(batch),
-            Arg::Integer(q_tokens),
-            Arg::Integer(kv_tokens),
-            Arg::Integer(max_q_len),
-            Arg::Integer(q_heads),
-            Arg::Integer(kv_heads),
-            Arg::Integer(head_dim),
-            Arg::Integer(q_st),
-            Arg::Integer(q_sh),
-            Arg::Integer(kv_st),
-            Arg::Integer(kv_sh),
-            Arg::Integer(o_st),
-            Arg::Integer(o_sh),
-            Arg::Float(scale),
-            Arg::Integer(usize::from(causal)),
-            Arg::Integer(dtype_q),
-            Arg::Integer(dtype_kv),
-            Arg::Integer(dtype_o),
+            Arg::from(batch),
+            Arg::from(q_tokens),
+            Arg::from(kv_tokens),
+            Arg::from(max_q_len),
+            Arg::from(q_heads),
+            Arg::from(kv_heads),
+            Arg::from(head_dim),
+            Arg::from(q_st),
+            Arg::from(q_sh),
+            Arg::from(kv_st),
+            Arg::from(kv_sh),
+            Arg::from(o_st),
+            Arg::from(o_sh),
+            Arg::from(scale),
+            Arg::from(usize::from(causal)),
+            Arg::from(dtype_q),
+            Arg::from(dtype_kv),
+            Arg::from(dtype_o),
         ]);
         return compute::launch(&program, Grid::linear(1), &mut args);
     }
@@ -561,24 +518,24 @@ fn launch_dense_attention(
             Arg::Read(value),
             Arg::Read(q_off),
             Arg::Read(k_off),
-            Arg::Integer(batch),
-            Arg::Integer(q_tokens),
-            Arg::Integer(kv_tokens),
-            Arg::Integer(max_q_len),
-            Arg::Integer(q_heads),
-            Arg::Integer(kv_heads),
-            Arg::Integer(head_dim),
-            Arg::Integer(q_st),
-            Arg::Integer(q_sh),
-            Arg::Integer(kv_st),
-            Arg::Integer(kv_sh),
-            Arg::Integer(o_st),
-            Arg::Integer(o_sh),
-            Arg::Float(scale),
-            Arg::Integer(usize::from(causal)),
-            Arg::Integer(dtype_q),
-            Arg::Integer(dtype_kv),
-            Arg::Integer(dtype_o),
+            Arg::from(batch),
+            Arg::from(q_tokens),
+            Arg::from(kv_tokens),
+            Arg::from(max_q_len),
+            Arg::from(q_heads),
+            Arg::from(kv_heads),
+            Arg::from(head_dim),
+            Arg::from(q_st),
+            Arg::from(q_sh),
+            Arg::from(kv_st),
+            Arg::from(kv_sh),
+            Arg::from(o_st),
+            Arg::from(o_sh),
+            Arg::from(scale),
+            Arg::from(usize::from(causal)),
+            Arg::from(dtype_q),
+            Arg::from(dtype_kv),
+            Arg::from(dtype_o),
         ],
     )
 }
@@ -619,9 +576,18 @@ fn launch_conv(
     let o5 = pad5(&o_shape);
     let channels_last = is_channels_last(&in_shape, &input.strides());
     let constants: [Constant; 3] = [
-        ("UNISERVE_CONV_INPUT", Value::Text(cudnn_data_type(input.dtype())?)),
-        ("UNISERVE_CONV_WEIGHT", Value::Text(cudnn_data_type(weight.dtype())?)),
-        ("UNISERVE_CONV_OUTPUT", Value::Text(cudnn_data_type(out.dtype())?)),
+        (
+            "UNISERVE_CONV_INPUT",
+            Value::Text(cudnn_data_type(input.dtype())?),
+        ),
+        (
+            "UNISERVE_CONV_WEIGHT",
+            Value::Text(cudnn_data_type(weight.dtype())?),
+        ),
+        (
+            "UNISERVE_CONV_OUTPUT",
+            Value::Text(cudnn_data_type(out.dtype())?),
+        ),
     ];
     let program = compute::module(CONV_SOURCE, &constants)?;
     let has_bias = bias.handle() != 0;
@@ -629,33 +595,33 @@ fn launch_conv(
     if has_bias {
         args.push(Arg::Read(bias));
     } else {
-        args.push(Arg::Integer(0));
+        args.push(Arg::from(0));
     }
     for dim in in5 {
-        args.push(Arg::Integer(dim));
+        args.push(Arg::from(dim));
     }
     for dim in w5 {
-        args.push(Arg::Integer(dim));
+        args.push(Arg::from(dim));
     }
     for dim in o5 {
-        args.push(Arg::Integer(dim));
+        args.push(Arg::from(dim));
     }
     for v in kernel {
-        args.push(Arg::Integer(v));
+        args.push(Arg::from(v));
     }
     for v in stride {
-        args.push(Arg::Integer(v));
+        args.push(Arg::from(v));
     }
     for v in padding {
-        args.push(Arg::Integer(v));
+        args.push(Arg::from(v));
     }
     for v in dilation {
-        args.push(Arg::Integer(v));
+        args.push(Arg::from(v));
     }
-    args.push(Arg::Integer(groups));
-    args.push(Arg::Integer(usize::from(transposed)));
-    args.push(Arg::Integer(usize::from(tf32 && input.dtype() == DType::F32)));
-    args.push(Arg::Integer(usize::from(channels_last)));
+    args.push(Arg::from(groups));
+    args.push(Arg::from(usize::from(transposed)));
+    args.push(Arg::from(usize::from(tf32 && input.dtype() == DType::F32)));
+    args.push(Arg::from(usize::from(channels_last)));
     compute::launch(&program, Grid::linear(1), &mut args)
 }
 
@@ -678,7 +644,7 @@ impl Kernel<Linear> for BuiltinLinear {
         )?;
         if handled.is_empty() {
             let bias = (a.bias.handle() != 0).then_some(a.bias);
-            launch_gemm(a.x, a.weight, bias, &mut out, false, 1.0)?;
+            launch_gemm(a.x, a.weight, bias, None, &mut out, false, 1.0)?;
         }
         *a.out = out;
         Ok(())
@@ -688,7 +654,7 @@ impl Kernel<Linear> for BuiltinLinear {
 struct BuiltinSilu;
 impl Kernel<Silu> for BuiltinSilu {
     fn launch(&self, a: SiluArgs<'_>) -> Result<()> {
-        *a.out = launch_unary_tag(a.x, "silu", &[])?;
+        *a.out = mapped(a.x, primitives::Unary::Silu, (0.0, 0.0))?;
         Ok(())
     }
 }
@@ -696,7 +662,7 @@ impl Kernel<Silu> for BuiltinSilu {
 struct BuiltinExp;
 impl Kernel<Exp> for BuiltinExp {
     fn launch(&self, a: ExpArgs<'_>) -> Result<()> {
-        *a.out = launch_unary_tag(a.x, "exp", &[])?;
+        *a.out = mapped(a.x, primitives::Unary::Exp, (0.0, 0.0))?;
         Ok(())
     }
 }
@@ -704,8 +670,8 @@ impl Kernel<Exp> for BuiltinExp {
 struct BuiltinGelu;
 impl Kernel<Gelu> for BuiltinGelu {
     fn launch(&self, a: GeluArgs<'_>) -> Result<()> {
-        // `elementwise_unary.py` spells exact GELU as `"gelu_erf"` and tanh approx as `"gelu"`.
-        *a.out = launch_unary_tag(a.x, "gelu_erf", &[])?;
+        // The primitive's `Gelu` is the tanh approximation and `GeluErf` the exact function.
+        *a.out = mapped(a.x, primitives::Unary::GeluErf, (0.0, 0.0))?;
         Ok(())
     }
 }
@@ -713,7 +679,7 @@ impl Kernel<Gelu> for BuiltinGelu {
 struct BuiltinGeluTanh;
 impl Kernel<GeluTanh> for BuiltinGeluTanh {
     fn launch(&self, a: GeluTanhArgs<'_>) -> Result<()> {
-        *a.out = launch_unary_tag(a.x, "gelu", &[])?;
+        *a.out = mapped(a.x, primitives::Unary::Gelu, (0.0, 0.0))?;
         Ok(())
     }
 }
@@ -723,11 +689,11 @@ impl Kernel<Clamp> for BuiltinClamp {
     fn launch(&self, a: ClampArgs<'_>) -> Result<()> {
         let dtype = a.x.dtype();
         let mut low_t = Tensor::temporary(&[1], dtype);
-        launch_fill(&mut low_t, a.low)?;
-        let clamped_low = launch_binary(a.x, &low_t, binary::MAXIMUM)?;
+        fill(&mut low_t, a.low)?;
+        let clamped_low = a.x.binary(&low_t, primitives::Binary::Maximum)?;
         let mut high_t = Tensor::temporary(&[1], dtype);
-        launch_fill(&mut high_t, a.high)?;
-        *a.out = launch_binary(&clamped_low, &high_t, binary::MINIMUM)?;
+        fill(&mut high_t, a.high)?;
+        *a.out = clamped_low.binary(&high_t, primitives::Binary::Minimum)?;
         Ok(())
     }
 }
@@ -735,7 +701,7 @@ impl Kernel<Clamp> for BuiltinClamp {
 struct BuiltinAffine;
 impl Kernel<Affine> for BuiltinAffine {
     fn launch(&self, a: AffineArgs<'_>) -> Result<()> {
-        *a.out = launch_unary_tag(a.x, "affine", &[a.mul, a.add])?;
+        *a.out = mapped(a.x, primitives::Unary::Affine, (a.mul, a.add))?;
         Ok(())
     }
 }
@@ -773,9 +739,9 @@ impl Kernel<LayerNorm> for BuiltinLayerNorm {
                     Arg::Read(a.weight),
                     Arg::Read(bias_ref),
                     Arg::Write(&mut out),
-                    Arg::Integer(columns),
-                    Arg::Float(a.eps),
-                    Arg::Integer(usize::from(has_bias)),
+                    Arg::from(columns),
+                    Arg::from(a.eps),
+                    Arg::from(usize::from(has_bias)),
                 ],
             )?;
         }
@@ -835,9 +801,9 @@ impl Kernel<ModulatedRmsNorm> for BuiltinModulatedRmsNorm {
                     Arg::Write(&mut out),
                     Arg::Read(a.weight),
                     Arg::Read(a.x),
-                    Arg::Integer(0),
-                    Arg::Integer(shift_stride),
-                    Arg::Integer(scale_stride),
+                    Arg::from(0),
+                    Arg::from(shift_stride),
+                    Arg::from(scale_stride),
                 ],
             )?;
         }
@@ -858,7 +824,7 @@ impl Kernel<ModulatedRmsNormResidual> for BuiltinModulatedRmsNormResidual {
         if num_rows > 0 && columns > 0 {
             // `_modulated_rms_kernel` with `HAS_UPDATE = true` reads `update_ptr`, adds
             // `gate * update` onto `hidden`, and stores the residual back into `update_ptr`.
-            launch_copy_strided(a.update, &mut residual)?;
+            copy(a.update, &mut residual)?;
             let block = columns.next_power_of_two();
             let gate_stride = row_stride(a.gate);
             let shift_stride = row_stride(a.shift);
@@ -902,9 +868,9 @@ impl Kernel<ModulatedRmsNormResidual> for BuiltinModulatedRmsNormResidual {
                     Arg::Write(&mut normalized),
                     Arg::Read(a.weight),
                     Arg::Read(a.hidden),
-                    Arg::Integer(gate_stride),
-                    Arg::Integer(shift_stride),
-                    Arg::Integer(scale_stride),
+                    Arg::from(gate_stride),
+                    Arg::from(shift_stride),
+                    Arg::from(scale_stride),
                 ],
             )?;
         }
@@ -1035,17 +1001,21 @@ impl Kernel<RotaryFactors> for BuiltinRotaryFactors {
                 Arg::Read(a.inv_freq),
                 Arg::Write(&mut cos),
                 Arg::Write(&mut sin),
-                Arg::Integer(total),
-                Arg::Integer(pairs),
-                Arg::Float(1.0),
+                Arg::from(total),
+                Arg::from(pairs),
+                Arg::from(1.0),
             ];
             if sectioned {
-                arguments.push(Arg::Integer(axes));
+                arguments.push(Arg::from(axes));
                 for w in widths {
-                    arguments.push(Arg::Integer(w));
+                    arguments.push(Arg::from(w));
                 }
             }
-            compute::launch(&program, Grid::linear(total.div_ceil(BLOCK)), &mut arguments)?;
+            compute::launch(
+                &program,
+                Grid::linear(total.div_ceil(BLOCK)),
+                &mut arguments,
+            )?;
         }
         *a.cos = cos;
         *a.sin = sin;
@@ -1084,7 +1054,7 @@ impl Kernel<EulerStep> for BuiltinEulerStep {
         // Flow-matching Euler step (`crates/nn/src/diffusion.rs`):
         // `out = sample + velocity * (sigma - sigma_next)` accumulated in FP32.
         let mut out = Tensor::temporary(&a.sample.shape(), a.sample.dtype());
-        launch_copy_strided(a.sample, &mut out)?;
+        copy(a.sample, &mut out)?;
         launch_scaled_add(&mut out, a.velocity, a.sigma - a.sigma_next, 1.0)?;
         *a.out = out;
         Ok(())
@@ -1097,7 +1067,7 @@ impl Kernel<ScaleNoise> for BuiltinScaleNoise {
         // Flow-matching initial noise scaling (`crates/nn/src/diffusion.rs`):
         // `out = sample + sample * (sigma - 1.0)` accumulated in FP32.
         let mut out = Tensor::temporary(&a.sample.shape(), a.sample.dtype());
-        launch_copy_strided(a.sample, &mut out)?;
+        copy(a.sample, &mut out)?;
         launch_scaled_add(&mut out, a.sample, a.sigma - 1.0, 1.0)?;
         *a.out = out;
         Ok(())
@@ -1110,7 +1080,7 @@ impl Kernel<AddNoise> for BuiltinAddNoise {
         // Flow-matching noising (`crates/nn/src/diffusion.rs`):
         // `out = t * sample + (1 - t) * noise` accumulated in FP32.
         let mut out = Tensor::temporary(&a.sample.shape(), a.sample.dtype());
-        launch_copy_strided(a.sample, &mut out)?;
+        copy(a.sample, &mut out)?;
         launch_scaled_add(&mut out, a.noise, 1.0 - a.t, a.t)?;
         *a.out = out;
         Ok(())
@@ -1238,8 +1208,8 @@ impl Kernel<VsaScores> for BuiltinVsaScores {
                     Arg::Read(a.pooled_query),
                     Arg::Read(a.pooled_key),
                     Arg::Write(&mut out),
-                    Arg::Integer(q_tiles),
-                    Arg::Integer(k_tiles),
+                    Arg::from(q_tiles),
+                    Arg::from(k_tiles),
                 ],
             )?;
         }
@@ -1288,9 +1258,9 @@ impl Kernel<VsaSelectTiles> for BuiltinVsaSelectTiles {
                     Arg::Read(a.keep),
                     Arg::Write(&mut indices),
                     Arg::Write(&mut counts),
-                    Arg::Integer(q_tiles),
-                    Arg::Integer(k_tiles),
-                    Arg::Integer(a.query_offset),
+                    Arg::from(q_tiles),
+                    Arg::from(k_tiles),
+                    Arg::from(a.query_offset),
                 ],
             )?;
         }
@@ -1334,26 +1304,26 @@ impl Kernel<SparseAttention> for BuiltinSparseAttention {
                     Arg::Read(a.key),
                     Arg::Read(a.value),
                     Arg::Write(&mut out),
-                    Arg::Integer(0),
+                    Arg::from(0),
                     Arg::Read(a.indices),
                     Arg::Read(a.counts),
                     Arg::Read(a.sizes),
-                    Arg::Integer(heads),
-                    Arg::Integer(query_rows),
-                    Arg::Integer(key_rows),
-                    Arg::Integer(q_rs),
-                    Arg::Integer(q_hs),
-                    Arg::Integer(o_rs),
-                    Arg::Integer(o_hs),
-                    Arg::Integer(k_rs),
-                    Arg::Integer(k_hs),
-                    Arg::Integer(v_rs),
-                    Arg::Integer(v_hs),
-                    Arg::Integer(selected),
-                    Arg::Integer(head_dim),
-                    Arg::Integer(q_dtype_code),
-                    Arg::Integer(out_dtype_code),
-                    Arg::Float(scale),
+                    Arg::from(heads),
+                    Arg::from(query_rows),
+                    Arg::from(key_rows),
+                    Arg::from(q_rs),
+                    Arg::from(q_hs),
+                    Arg::from(o_rs),
+                    Arg::from(o_hs),
+                    Arg::from(k_rs),
+                    Arg::from(k_hs),
+                    Arg::from(v_rs),
+                    Arg::from(v_hs),
+                    Arg::from(selected),
+                    Arg::from(head_dim),
+                    Arg::from(q_dtype_code),
+                    Arg::from(out_dtype_code),
+                    Arg::from(scale),
                 ],
             )?;
         }
@@ -1395,8 +1365,8 @@ impl Kernel<VsaZeroPadding> for BuiltinVsaZeroPadding {
             &mut [
                 Arg::Write(a.values),
                 Arg::Read(a.sizes),
-                Arg::Integer(strides[0]),
-                Arg::Integer(strides[1]),
+                Arg::from(strides[0]),
+                Arg::from(strides[1]),
             ],
         )
     }
@@ -1445,8 +1415,8 @@ impl Kernel<VsaCompressPooled> for BuiltinVsaCompressPooled {
                     Arg::Read(a.values),
                     Arg::Read(a.sizes),
                     Arg::Write(&mut out),
-                    Arg::Integer(q_tiles),
-                    Arg::Integer(k_tiles),
+                    Arg::from(q_tiles),
+                    Arg::from(k_tiles),
                 ],
             )?;
         }
@@ -1496,12 +1466,12 @@ impl Kernel<VsaAddGatedTiles> for BuiltinVsaAddGatedTiles {
                 Arg::Write(a.fine),
                 Arg::Read(a.compressed),
                 Arg::Read(a.gate),
-                Arg::Integer(out_s[0]),
-                Arg::Integer(out_s[1]),
-                Arg::Integer(gate_s[0]),
-                Arg::Integer(gate_s[1]),
-                Arg::Integer(comp_s[0]),
-                Arg::Integer(comp_s[1]),
+                Arg::from(out_s[0]),
+                Arg::from(out_s[1]),
+                Arg::from(gate_s[0]),
+                Arg::from(gate_s[1]),
+                Arg::from(comp_s[0]),
+                Arg::from(comp_s[1]),
             ],
         )
     }
@@ -1561,15 +1531,15 @@ impl Kernel<VsaComposeGatedRows> for BuiltinVsaComposeGatedRows {
                     Arg::Read(a.fine),
                     Arg::Read(a.compressed),
                     Arg::Read(a.gate),
-                    Arg::Integer(fine_s[0]),
-                    Arg::Integer(fine_s[1]),
-                    Arg::Integer(gate_s[0]),
-                    Arg::Integer(gate_s[1]),
-                    Arg::Integer(comp_s[0]),
-                    Arg::Integer(comp_s[1]),
-                    Arg::Integer(owner_rows),
-                    Arg::Integer(a.first),
-                    Arg::Integer(a.count),
+                    Arg::from(fine_s[0]),
+                    Arg::from(fine_s[1]),
+                    Arg::from(gate_s[0]),
+                    Arg::from(gate_s[1]),
+                    Arg::from(comp_s[0]),
+                    Arg::from(comp_s[1]),
+                    Arg::from(owner_rows),
+                    Arg::from(a.first),
+                    Arg::from(a.count),
                 ],
             )?;
         }
@@ -1608,8 +1578,8 @@ impl Kernel<RmsNormAs> for BuiltinRmsNormAs {
                     Arg::Read(a.x),
                     Arg::Read(a.weight),
                     Arg::Write(&mut out),
-                    Arg::Integer(columns),
-                    Arg::Float(a.eps),
+                    Arg::from(columns),
+                    Arg::from(a.eps),
                 ],
             )?;
         }
@@ -1629,7 +1599,7 @@ impl Kernel<ScaledResidualRmsNorm> for BuiltinScaledResidualRmsNorm {
         let mut residual = Tensor::temporary(&shape, dtype);
         let mut normalized = Tensor::temporary(&shape, activation);
         if num_rows > 0 && columns > 0 {
-            launch_copy_strided(a.hidden, &mut residual)?;
+            copy(a.hidden, &mut residual)?;
             let scale_width = numel(&a.scale.shape());
             let tile = row_tile(columns);
             let warps = if columns >= 2048 { 8 } else { 4 };
@@ -1659,8 +1629,8 @@ impl Kernel<ScaledResidualRmsNorm> for BuiltinScaledResidualRmsNorm {
                     Arg::Read(a.scale),
                     Arg::Read(a.weight),
                     Arg::Write(&mut normalized),
-                    Arg::Float(a.eps),
-                    Arg::Integer(scale_width),
+                    Arg::from(a.eps),
+                    Arg::from(scale_width),
                 ],
             )?;
         }
@@ -1711,8 +1681,8 @@ impl Kernel<ScaledResidualLayerNorm> for BuiltinScaledResidualLayerNorm {
                     Arg::Read(a.weight),
                     Arg::Read(a.bias),
                     Arg::Write(&mut out),
-                    Arg::Float(a.eps),
-                    Arg::Integer(scale_width),
+                    Arg::from(a.eps),
+                    Arg::from(scale_width),
                 ],
             )?;
         }
@@ -1764,8 +1734,8 @@ impl Kernel<ValueFirstSwiglu> for BuiltinValueFirstSwiglu {
                     Arg::Read(a.value_gate),
                     Arg::Write(&mut out),
                     Arg::Read(a.value_gate),
-                    Arg::Integer(elements),
-                    Arg::Integer(stride),
+                    Arg::from(elements),
+                    Arg::from(stride),
                 ],
             )?;
         }
@@ -1841,11 +1811,11 @@ impl Kernel<QkRmsRope> for BuiltinQkRmsRope {
             Arg::Read(a.sin),
             Arg::Write(&mut q_out),
             Arg::Write(&mut k_out),
-            Arg::Integer(tokens),
-            Arg::Float(a.eps),
+            Arg::from(tokens),
+            Arg::from(a.eps),
         ];
         if narrowed {
-            arguments.push(Arg::Integer(rotated));
+            arguments.push(Arg::from(rotated));
         }
         compute::launch(&program, Grid::linear(programs), &mut arguments)?;
         base::copy(a.query.handle(), q_out.handle())?;
@@ -1914,11 +1884,11 @@ impl Kernel<StitchTiles> for BuiltinStitchTiles {
             // `[tiles, frames, tile_h, tile_w, channels]` so `_tile_stitch_kernel` reads each
             // pixel directly with `PATCH_FRAMES = 1, PATCH_SIDE = 1`.
             let permuted = a.rasters.permute(&[0, 2, 3, 4, 1])?;
-            let mut tokens =
-                Tensor::temporary(&[tiles, frames, tile_h, tile_w, channels], dtype);
-            launch_copy_strided(&permuted, &mut tokens)?;
+            let mut tokens = Tensor::temporary(&[tiles, frames, tile_h, tile_w, channels], dtype);
+            copy(&permuted, &mut tokens)?;
 
-            let row_table_host = Tensor::host(&axis_stitch_table(&row_ranges, height), &[height, 3])?;
+            let row_table_host =
+                Tensor::host(&axis_stitch_table(&row_ranges, height), &[height, 3])?;
             let row_table = Tensor::temporary(&[height, 3], DType::I32);
             base::copy(row_table.handle(), row_table_host.handle())?;
 
@@ -1957,20 +1927,48 @@ impl Kernel<StitchTiles> for BuiltinStitchTiles {
                     Arg::Read(&row_table),
                     Arg::Read(&col_table),
                     Arg::Write(&mut out),
-                    Arg::Integer(frames),
-                    Arg::Integer(width),
-                    Arg::Integer(out_strides[0]),
-                    Arg::Integer(out_strides[1]),
-                    Arg::Integer(out_strides[2]),
-                    Arg::Integer(tile_columns),
-                    Arg::Integer(token_rows),
-                    Arg::Integer(tile_h),
-                    Arg::Integer(tile_w),
+                    Arg::from(frames),
+                    Arg::from(width),
+                    Arg::from(out_strides[0]),
+                    Arg::from(out_strides[1]),
+                    Arg::from(out_strides[2]),
+                    Arg::from(tile_columns),
+                    Arg::from(token_rows),
+                    Arg::from(tile_h),
+                    Arg::from(tile_w),
                 ],
             )?;
         }
         *a.out = out;
         Ok(())
+    }
+}
+
+/// The tensor library's convolution (`uniserve::primitives::Conv`) on its cuDNN module, into the
+/// output the caller allocated.
+struct BuiltinConv;
+impl Kernel<Conv> for BuiltinConv {
+    fn launch(&self, a: ConvArgs<'_>) -> Result<()> {
+        // The filter's spatial extents, one or three; an axis past the rank is one tap.
+        let mut taps = [1_usize; 3];
+        for (tap, &extent) in taps.iter_mut().zip(a.weight.shape().iter().skip(2)) {
+            *tap = extent;
+        }
+        let window = |values: [u32; 3]| values.map(|value| value as usize);
+        let unbound = Tensor::unbound();
+        launch_conv(
+            a.input,
+            a.weight,
+            a.bias.unwrap_or(&unbound),
+            a.out,
+            taps,
+            window(a.stride),
+            window(a.padding),
+            window(a.dilation),
+            a.groups as usize,
+            a.transposed,
+            a.precision == ProductPrecision::Tf32,
+        )
     }
 }
 
@@ -2023,9 +2021,8 @@ impl Kernel<ConvTranspose1d> for BuiltinConvTranspose1d {
         let (batch, _in_c, length) = (x_shape[0], x_shape[1], x_shape[2]);
         let out_c = w_shape[1] * a.groups;
         let k_len = w_shape[2];
-        let out_len = (length.saturating_sub(1)) * a.stride
-            + a.dilation * (k_len.saturating_sub(1))
-            + 1;
+        let out_len =
+            (length.saturating_sub(1)) * a.stride + a.dilation * (k_len.saturating_sub(1)) + 1;
         let out_len = out_len.saturating_sub(2 * a.padding);
         let mut out = Tensor::temporary(&[batch, out_c, out_len], a.x.dtype());
         if batch > 0 && out_len > 0 {
@@ -2082,9 +2079,9 @@ impl Kernel<Snake> for BuiltinSnake {
                     Arg::Read(a.x),
                     Arg::Read(a.alpha),
                     Arg::Write(&mut out),
-                    Arg::Integer(batch),
-                    Arg::Integer(channels),
-                    Arg::Integer(width),
+                    Arg::from(batch),
+                    Arg::from(channels),
+                    Arg::from(width),
                 ],
             )?;
         }
@@ -2130,10 +2127,10 @@ impl Kernel<AdaptiveAvgPool> for BuiltinAdaptiveAvgPool {
                 &mut [
                     Arg::Read(a.x),
                     Arg::Write(&mut out),
-                    Arg::Integer(num_rows),
-                    Arg::Integer(heads),
-                    Arg::Integer(width),
-                    Arg::Integer(output),
+                    Arg::from(num_rows),
+                    Arg::from(heads),
+                    Arg::from(width),
+                    Arg::from(output),
                 ],
             )?;
         }
@@ -2204,12 +2201,12 @@ impl Kernel<Activation1d> for BuiltinActivation1d {
                             Arg::Read(a.filter_up),
                             Arg::Read(a.filter_down),
                             Arg::Write(&mut out),
-                            Arg::Integer(channels),
-                            Arg::Integer(taps),
-                            Arg::Integer(ratio),
-                            Arg::Integer(length),
-                            Arg::Integer(out_length),
-                            Arg::Integer(BLOCK),
+                            Arg::from(channels),
+                            Arg::from(taps),
+                            Arg::from(ratio),
+                            Arg::from(length),
+                            Arg::from(out_length),
+                            Arg::from(BLOCK),
                         ],
                     )?;
                 }
@@ -2227,12 +2224,12 @@ impl Kernel<Activation1d> for BuiltinActivation1d {
                                 Arg::Read(a.filter_up),
                                 Arg::Read(a.filter_down),
                                 Arg::Write(&mut o_b),
-                                Arg::Integer(channels),
-                                Arg::Integer(taps),
-                                Arg::Integer(ratio),
-                                Arg::Integer(length),
-                                Arg::Integer(out_length),
-                                Arg::Integer(BLOCK),
+                                Arg::from(channels),
+                                Arg::from(taps),
+                                Arg::from(ratio),
+                                Arg::from(length),
+                                Arg::from(out_length),
+                                Arg::from(BLOCK),
                             ],
                         )?;
                     }
@@ -2323,22 +2320,22 @@ impl Kernel<Blend> for BuiltinBlend {
                     Arg::Read(a.previous),
                     Arg::Read(a.current),
                     Arg::Write(&mut out),
-                    Arg::Integer(a.extent),
-                    Arg::Integer(kernel_axis),
-                    Arg::Integer(shape[0]),
-                    Arg::Integer(frames),
-                    Arg::Integer(rows_dim),
-                    Arg::Integer(shape[3]),
-                    Arg::Integer(ps[0]),
-                    Arg::Integer(ps[1]),
-                    Arg::Integer(ps[2]),
-                    Arg::Integer(cs[0]),
-                    Arg::Integer(cs[1]),
-                    Arg::Integer(cs[2]),
-                    Arg::Integer(os[0]),
-                    Arg::Integer(os[1]),
-                    Arg::Integer(os[2]),
-                    Arg::Integer(BLOCK),
+                    Arg::from(a.extent),
+                    Arg::from(kernel_axis),
+                    Arg::from(shape[0]),
+                    Arg::from(frames),
+                    Arg::from(rows_dim),
+                    Arg::from(shape[3]),
+                    Arg::from(ps[0]),
+                    Arg::from(ps[1]),
+                    Arg::from(ps[2]),
+                    Arg::from(cs[0]),
+                    Arg::from(cs[1]),
+                    Arg::from(cs[2]),
+                    Arg::from(os[0]),
+                    Arg::from(os[1]),
+                    Arg::from(os[2]),
+                    Arg::from(BLOCK),
                 ],
             )?;
         }
@@ -2475,25 +2472,25 @@ impl Kernel<CausalPad> for BuiltinCausalPad {
                 &mut [
                     Arg::Read(a.x),
                     Arg::Write(&mut out),
-                    Arg::Integer(in_s[0]),
-                    Arg::Integer(in_s[1]),
-                    Arg::Integer(in_s[2]),
-                    Arg::Integer(in_s[3]),
-                    Arg::Integer(in_s[4]),
-                    Arg::Integer(out_s[0]),
-                    Arg::Integer(out_s[1]),
-                    Arg::Integer(out_s[2]),
-                    Arg::Integer(out_s[3]),
-                    Arg::Integer(out_s[4]),
-                    Arg::Integer(height),
-                    Arg::Integer(width),
-                    Arg::Integer(out_frames),
-                    Arg::Integer(out_height),
-                    Arg::Integer(out_width),
-                    Arg::Integer(channels),
-                    Arg::Integer(top),
-                    Arg::Integer(left),
-                    Arg::Integer(a.front),
+                    Arg::from(in_s[0]),
+                    Arg::from(in_s[1]),
+                    Arg::from(in_s[2]),
+                    Arg::from(in_s[3]),
+                    Arg::from(in_s[4]),
+                    Arg::from(out_s[0]),
+                    Arg::from(out_s[1]),
+                    Arg::from(out_s[2]),
+                    Arg::from(out_s[3]),
+                    Arg::from(out_s[4]),
+                    Arg::from(height),
+                    Arg::from(width),
+                    Arg::from(out_frames),
+                    Arg::from(out_height),
+                    Arg::from(out_width),
+                    Arg::from(channels),
+                    Arg::from(top),
+                    Arg::from(left),
+                    Arg::from(a.front),
                 ],
             )?;
         }
@@ -2573,15 +2570,15 @@ impl Kernel<FrameNormPad> for BuiltinFrameNormPad {
                     Grid::linear(1),
                     &mut [
                         Arg::Read(&x_s),
-                        Arg::Integer(in_s[0]),
-                        Arg::Integer(in_s[1]),
-                        Arg::Integer(in_s[2]),
-                        Arg::Integer(pixel_stride),
-                        Arg::Integer(frames),
-                        Arg::Integer(pixels),
-                        Arg::Integer(channels_per_group),
-                        Arg::Integer(a.groups),
-                        Arg::Float(a.eps),
+                        Arg::from(in_s[0]),
+                        Arg::from(in_s[1]),
+                        Arg::from(in_s[2]),
+                        Arg::from(pixel_stride),
+                        Arg::from(frames),
+                        Arg::from(pixels),
+                        Arg::from(channels_per_group),
+                        Arg::from(a.groups),
+                        Arg::from(a.eps),
                         Arg::Write(&mut mean_s),
                         Arg::Write(&mut rstd_s),
                     ],
@@ -2590,9 +2587,9 @@ impl Kernel<FrameNormPad> for BuiltinFrameNormPad {
                 let mut out_s_view = out.narrow(0, sample, 1)?;
                 let mut norm_args = vec![
                     Arg::Read(&x_s),
-                    Arg::Integer(in_s[0]),
-                    Arg::Integer(in_s[1]),
-                    Arg::Integer(in_s[2]),
+                    Arg::from(in_s[0]),
+                    Arg::from(in_s[1]),
+                    Arg::from(in_s[2]),
                     Arg::Read(&mean_s),
                     Arg::Read(&rstd_s),
                 ];
@@ -2600,30 +2597,30 @@ impl Kernel<FrameNormPad> for BuiltinFrameNormPad {
                     norm_args.push(Arg::Read(a.weight));
                     norm_args.push(Arg::Read(a.bias));
                 } else {
-                    norm_args.push(Arg::Integer(0));
-                    norm_args.push(Arg::Integer(0));
+                    norm_args.push(Arg::from(0));
+                    norm_args.push(Arg::from(0));
                 }
                 norm_args.extend([
                     Arg::Write(&mut out_s_view),
-                    Arg::Integer(out_s[0]),
-                    Arg::Integer(out_s[1]),
-                    Arg::Integer(out_s[2]),
-                    Arg::Integer(out_s[3]),
-                    Arg::Integer(out_s[4]),
-                    Arg::Integer(channels),
-                    Arg::Integer(frames),
-                    Arg::Integer(height),
-                    Arg::Integer(width),
-                    Arg::Integer(out_frames),
-                    Arg::Integer(out_rows),
-                    Arg::Integer(out_columns),
-                    Arg::Integer(channels_per_group),
-                    Arg::Integer(a.groups),
-                    Arg::Integer(top),
-                    Arg::Integer(left),
-                    Arg::Integer(a.front),
-                    Arg::Integer(reflect),
-                    Arg::Integer(normalization),
+                    Arg::from(out_s[0]),
+                    Arg::from(out_s[1]),
+                    Arg::from(out_s[2]),
+                    Arg::from(out_s[3]),
+                    Arg::from(out_s[4]),
+                    Arg::from(channels),
+                    Arg::from(frames),
+                    Arg::from(height),
+                    Arg::from(width),
+                    Arg::from(out_frames),
+                    Arg::from(out_rows),
+                    Arg::from(out_columns),
+                    Arg::from(channels_per_group),
+                    Arg::from(a.groups),
+                    Arg::from(top),
+                    Arg::from(left),
+                    Arg::from(a.front),
+                    Arg::from(reflect),
+                    Arg::from(normalization),
                 ]);
                 compute::launch(&norm_pad_prog, Grid::linear(1), &mut norm_args)?;
             }
@@ -2668,11 +2665,11 @@ impl Kernel<PhiloxNormalLike> for BuiltinPhiloxNormalLike {
                 &mut [
                     Arg::Write(&mut out),
                     Arg::Read(&keys_dev),
-                    Arg::Integer(count),
-                    Arg::Integer(0),
-                    Arg::Integer(0),
-                    Arg::Integer(0),
-                    Arg::Integer(a.offset),
+                    Arg::from(count),
+                    Arg::from(0),
+                    Arg::from(0),
+                    Arg::from(0),
+                    Arg::from(a.offset),
                 ],
             )?;
         }
@@ -2742,10 +2739,10 @@ impl Kernel<ApplyRotaryEmb> for BuiltinApplyRotaryEmb {
                 Arg::Read(a.cos),
                 Arg::Read(a.sin),
                 Arg::Write(&mut out),
-                Arg::Integer(tokens),
+                Arg::from(tokens),
             ];
             if narrowed {
-                arguments.push(Arg::Integer(rotated));
+                arguments.push(Arg::from(rotated));
             }
             compute::launch(
                 &program,
@@ -2786,6 +2783,7 @@ pub(crate) fn register() {
     register::kernel::<QkRmsRope>("", BuiltinQkRmsRope);
     register::kernel::<GridPositions>("", BuiltinGridPositions);
     register::kernel::<StitchTiles>("", BuiltinStitchTiles);
+    register::kernel::<Conv>("", BuiltinConv);
     register::kernel::<Conv1d>("", BuiltinConv1d);
     register::kernel::<ConvTranspose1d>("", BuiltinConvTranspose1d);
     register::kernel::<Snake>("", BuiltinSnake);

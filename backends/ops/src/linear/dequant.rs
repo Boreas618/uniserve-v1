@@ -6,12 +6,7 @@
 //!
 //! ```text
 //! dequant_gemm         out[m, n] = Σ_k x[m, k] · decode(w)[n, k]  (+ bias[n])
-//! gather_dequant_gemm  out[p, i] = act(gate_e · x[token(p)]) · (up_e · x[token(p)])
-//! route_dequant_gemm   out[p, h] = down_e · rows[p]
 //! ```
-//!
-//! The grouped forms are the routed experts' two products over the expert sort's maps, as
-//! [`crate::moe::grouped`] states them for dense stacks, with each expert's matrices encoded.
 //!
 //! Two encodings ([`Packing`]) are decoded:
 //!
@@ -26,7 +21,6 @@
 //! product of the decoded matrix to that accumulation's order.
 
 use crate::Op;
-use crate::activation::Activation;
 use crate::operand::Operand;
 
 /// How a weight-only matrix is encoded.
@@ -85,85 +79,4 @@ impl Op for DequantGemm {
     const NAME: &'static str = "dequant_gemm";
 
     type Args<'a> = DequantGemmArgs;
-}
-
-/// The arguments of `gather_dequant_gemm`, the routed experts' first product over an encoded
-/// `[up; gate]` stack.
-#[derive(Clone, crate::Args)]
-pub struct GatherDequantGemmArgs {
-    /// `[tokens, hidden]` BF16 or FP16, unit-strided per row: the token rows, which the product
-    /// gathers itself through `permuted_to_token`.
-    pub hidden: Operand,
-    /// The stack's encoded values, `[experts, 2 · width, hidden / 2]` U8 for NVFP4 and
-    /// `[experts, 2 · width, hidden]` E4M3 for FP8 blocks: each expert's up rows, then its gate
-    /// rows.
-    pub values: Operand,
-    /// The stack's scales, one expert's after another's in the layout [`DequantGemmArgs::scales`]
-    /// states for one matrix of `2 · width` rows.
-    pub scales: Operand,
-    /// `[2, experts]` F32: each NVFP4 expert's tensor scale of its up rows (row 0) and its gate
-    /// rows (row 1); absent for FP8 blocks.
-    pub tensor_scales: Option<Operand>,
-    /// `[tiles]` u32: the stack's expert each tile's rows belong to.
-    pub tile_to_expert: Operand,
-    /// `[tiles]` u32: the permuted row each tile's live rows end at.
-    pub tile_to_limit: Operand,
-    /// `[permuted rows]` u32: the token row each permuted row gathers, `u32::MAX` on padding.
-    pub permuted_to_token: Operand,
-    /// `[1]` u32: the tiles that have work.
-    pub num_non_exiting_tiles: Operand,
-    /// `[permuted rows, width]` in the token rows' type: the gated products, live rows written.
-    #[written]
-    pub out: Operand,
-    /// The gated activation: `silu` or `gelu_tanh`.
-    pub activation: Activation,
-    /// The stack's encoding.
-    pub packing: Packing,
-}
-
-/// The routed experts' first product over an encoded stack; see the module documentation.
-pub struct GatherDequantGemm;
-
-impl Op for GatherDequantGemm {
-    const NAME: &'static str = "gather_dequant_gemm";
-
-    type Args<'a> = GatherDequantGemmArgs;
-}
-
-/// The arguments of `route_dequant_gemm`, the routed experts' second product over an encoded
-/// `down` stack.
-#[derive(Clone, crate::Args)]
-pub struct RouteDequantGemmArgs {
-    /// `[permuted rows, width]` BF16 or FP16, contiguous: the first product's gated rows.
-    pub rows: Operand,
-    /// The stack's encoded values, `[experts, hidden, width / 2]` U8 for NVFP4 and
-    /// `[experts, hidden, width]` E4M3 for FP8 blocks.
-    pub values: Operand,
-    /// The stack's scales, one expert's after another's, as [`DequantGemmArgs::scales`] states
-    /// them for one matrix of `hidden` rows.
-    pub scales: Operand,
-    /// `[1, experts]` F32: each NVFP4 expert's tensor scale; absent for FP8 blocks.
-    pub tensor_scales: Option<Operand>,
-    /// `[tiles]` u32: the stack's expert each tile's rows belong to.
-    pub tile_to_expert: Operand,
-    /// `[tiles]` u32: the permuted row each tile's live rows end at.
-    pub tile_to_limit: Operand,
-    /// `[1]` u32: the tiles that have work.
-    pub num_non_exiting_tiles: Operand,
-    /// `[permuted rows, hidden]` in the rows' type: each live row's expert product, unweighted.
-    #[written]
-    pub out: Operand,
-    /// The token rows whose routes were sorted: the bucket's extent the program's tile follows.
-    pub tokens: u32,
-    /// The stack's encoding.
-    pub packing: Packing,
-}
-
-/// The routed experts' second product over an encoded stack; see the module documentation.
-pub struct RouteDequantGemm;
-
-impl Op for RouteDequantGemm {
-    const NAME: &'static str = "route_dequant_gemm";
-
-    type Args<'a> = RouteDequantGemmArgs;
 }

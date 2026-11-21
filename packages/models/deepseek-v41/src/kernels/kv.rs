@@ -30,13 +30,13 @@ pub struct SourceRows {
 impl SourceRows {
     pub(super) fn arguments(&self) -> [Arg<'static>; 7] {
         [
-            Arg::Integer(self.ratio),
-            Arg::Integer(self.src_plane),
-            Arg::Integer(self.entry_off),
-            Arg::Integer(self.key_off),
-            Arg::Integer(self.pool_kv_plane),
-            Arg::Integer(self.pool_sc_plane),
-            Arg::Integer(self.capacity),
+            Arg::from(self.ratio),
+            Arg::from(self.src_plane),
+            Arg::from(self.entry_off),
+            Arg::from(self.key_off),
+            Arg::from(self.pool_kv_plane),
+            Arg::from(self.pool_sc_plane),
+            Arg::from(self.capacity),
         ]
     }
 
@@ -145,8 +145,8 @@ impl Op for Commit {
         ];
         arguments.extend(a.place.arguments());
         arguments.extend([
-            Arg::Integer(a.window),
-            Arg::Integer(a.ratio),
+            Arg::from(a.window),
+            Arg::from(a.ratio),
             Arg::Write(a.win_plane),
             Arg::Write(a.pool_kv_plane),
             Arg::Write(a.pool_sc_plane),
@@ -255,7 +255,7 @@ impl Op for Compress {
         arguments.extend(a.rotation.arguments());
         arguments.extend(a.place.arguments());
         arguments.extend(a.source.arguments());
-        arguments.extend([Arg::Float(a.eps), Arg::Write(a.src_plane)]);
+        arguments.extend([Arg::from(a.eps), Arg::Write(a.src_plane)]);
         arguments
     }
 

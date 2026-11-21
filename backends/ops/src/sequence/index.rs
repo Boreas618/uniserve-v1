@@ -49,40 +49,16 @@
 //! bit for bit. The cost of the order is that a column is sequential: a scatter's work is spread
 //! over its columns, not along its axis.
 
-use std::fmt;
+use uniserve::primitives::Indexing;
 
 use crate::Op;
 use crate::operand::Operand;
 
-/// The function an `index` performs.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Function {
-    /// The destination reads the source at the indexed positions: `gather` and `index_select`.
-    Gather,
-    /// The source is stored at the indexed positions of the destination.
-    ScatterSet,
-    /// The source is added at the indexed positions of the destination: `scatter_add` and
-    /// `index_add`.
-    ScatterAdd,
-}
-
-impl Function {
-    /// Every function.
-    pub const ALL: [Self; 3] = [Self::Gather, Self::ScatterSet, Self::ScatterAdd];
-}
-
-impl fmt::Display for Function {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Gather => "gather",
-            Self::ScatterSet => "scatter_set",
-            Self::ScatterAdd => "scatter_add",
-        })
-    }
-}
+crate::listed_enumerations!(Indexing);
 
 /// The arguments of one `index`.
 #[derive(Clone, crate::Args)]
+#[listed]
 pub struct Args {
     /// The elements read, at any strides. A `gather` reads it at the indexed positions and it has
     /// the destination's shape off the axis; a scatter reads all of it.
@@ -98,7 +74,7 @@ pub struct Args {
     /// The axis the indices are positions along.
     pub axis: usize,
     /// The function performed.
-    pub function: Function,
+    pub function: Indexing,
 }
 
 /// Elements read or written at indexed positions along one axis.

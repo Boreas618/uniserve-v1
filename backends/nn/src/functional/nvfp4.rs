@@ -3,8 +3,7 @@
 //!
 //! A product over a calibrated NVFP4 weight reads its activation in the weight's own
 //! representation: packed E2M1 codes, two a byte, with one E4M3 scale per block of sixteen
-//! elements and one FP32 factor per row. The routed expert products of
-//! [`super::gather_gemm_nvfp4`] and [`super::route_gemm_nvfp4`] share [`launch_quantize`] and the
+//! elements and one FP32 factor per row. The packed products share [`launch_quantize`] and the
 //! CPU encoding/decoding helpers here.
 
 use ops::fp4::{BLOCK_ELEMENTS, Nvfp4Quantize, QuantizeArgs, ScaleLayout};
@@ -23,8 +22,7 @@ const E2M1: [f32; 16] = [
 /// kernel's three results `(values, scales, factor)`: `[m, k / 2]` packed codes, the block
 /// scales of `m` rows in `layout` as bytes, and `[m]` FP32 row factors.
 ///
-/// The results are the caller's: a packed product takes them at its row class, a routed product
-/// keeps the row factors beside the codes, and an expert exchange lends the rows its peers read.
+/// The results are the caller's: a packed product takes them at its row class.
 pub(crate) fn launch_quantize(
     rows: &Tensor,
     global_scale: &Tensor,

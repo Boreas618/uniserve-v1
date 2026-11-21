@@ -9,9 +9,10 @@
 //! out         = o_proj(o)
 //! ```
 
+use layers::quantization::Quantization;
 use std::ops::Range;
 
-use layers::nn::{Heads, Linear, RmsNorm};
+use layers::nn::{Heads, Linear, Partial, RmsNorm, RowLinear};
 use layers::ops::{
     ActAndMul, ActAndMulArgs, PagedAttention, PagedAttentionArgs, QkNormRope, QkNormRopeArgs,
     activation,
@@ -25,7 +26,7 @@ pub struct GatedAttention {
     /// time so Q, Gate, K, and V are each contiguous within a token's row (zero `Contiguous`
     /// copy and 1 GEMM instead of 3).
     qkv_gate: Linear,
-    output: Linear,
+    output: RowLinear,
     query_norm: RmsNorm,
     key_norm: RmsNorm,
     heads: Heads,
@@ -46,6 +47,7 @@ impl GatedAttention {
     /// and value heads evenly; weights the checkpoint lacks.
     pub fn new(
         weights: Weights<'_>,
+        quantization: &Quantization,
         hidden: usize,
         mesh: &DeviceMesh,
         heads: Heads,
@@ -61,10 +63,6 @@ impl GatedAttention {
         }
         let kv = tensor.over(heads.kv_heads)?;
 
-        let reduce = match parts {
-            1 => Parallel::None,
-            _ => Parallel::Row(tensor),
-        };
         let head_dim = heads.head_dim;
         let full_query = heads.heads * head_dim;
         let local_heads = heads.heads / parts;
@@ -82,18 +80,15 @@ impl GatedAttention {
             .collect();
         let kv_head_range = kv.range(heads.kv_heads);
         let kv_run = (kv_head_range.start * head_dim)..(kv_head_range.end * head_dim);
-        let q_sel: [(usize, &[Range<usize>]); 1] = [(0, q_runs.as_slice())];
-        let g_sel: [(usize, &[Range<usize>]); 1] = [(0, g_runs.as_slice())];
-        let kv_sel: [(usize, &[Range<usize>]); 1] = [(0, std::slice::from_ref(&kv_run))];
-        let total_rows = (2 * local_heads + 2 * local_kv_heads) * head_dim;
-        let q_weight = weights.at("q_proj").at("weight");
-        let fused_weight = Weights::concat(
-            &[total_rows, hidden],
+        let kv_runs = std::slice::from_ref(&kv_run);
+        let qkv_gate = Linear::concat(
+            quantization,
+            hidden,
             &[
-                (q_weight.clone(), q_sel.as_slice()),
-                (q_weight, g_sel.as_slice()),
-                (weights.at("k_proj").at("weight"), kv_sel.as_slice()),
-                (weights.at("v_proj").at("weight"), kv_sel.as_slice()),
+                (weights.at("q_proj"), q_runs.as_slice()),
+                (weights.at("q_proj"), g_runs.as_slice()),
+                (weights.at("k_proj"), kv_runs),
+                (weights.at("v_proj"), kv_runs),
             ],
         )?;
 
@@ -104,8 +99,8 @@ impl GatedAttention {
         };
 
         Ok(Self {
-            qkv_gate: Linear::from_weight(fused_weight, Parallel::None),
-            output: Linear::new(weights.at("o_proj"), full_query, hidden, reduce)?,
+            qkv_gate,
+            output: RowLinear::new(weights.at("o_proj"), quantization, full_query, hidden, tensor)?,
             query_norm: RmsNorm::centred(weights.at("q_norm"), heads.head_dim, eps)?,
             key_norm: RmsNorm::centred(weights.at("k_norm"), heads.head_dim, eps)?,
             heads,
@@ -123,7 +118,7 @@ impl GatedAttention {
         rope: (&Tensor, &Tensor),
         context: &mut Context,
         layer: usize,
-    ) -> Result<Tensor> {
+    ) -> Result<Partial> {
         let tokens = x.len();
         let Heads {
             heads,

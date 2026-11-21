@@ -1,5 +1,6 @@
 //! The model: open, declare, next, forward.
 
+use layers::quantization::Quantization;
 use layers::nn::{
     Embedding, GatedDeltaNet, Head, Linear, Mlp, Moe, Rotary, Routing, SparseMoe, sample,
     token_history,
@@ -13,7 +14,7 @@ use crate::ngram::PleLayer;
 use crate::step::{Columns, ngram_context};
 
 /// What one request keeps on the device.
-#[derive(State)]
+#[derive(Contexts)]
 pub struct Qwen4ExpState {
     /// The attention layers' keys, values and index keys: one position a token, never changed
     /// once written.
@@ -28,11 +29,12 @@ pub struct Qwen4ExpState {
     pub ring: Context,
 }
 
-/// What a decoder layer mixes its tokens with.
-#[allow(clippy::large_enum_variant)]
+/// What a decoder layer mixes its tokens with. Both mixers hold hundreds of bytes of weights'
+/// handles and shapes, of very different sizes, so each is boxed and every layer's mixer is one
+/// pointer.
 enum Mixer {
-    Attention(Attention),
-    Linear(GatedDeltaNet),
+    Attention(Box<Attention>),
+    Linear(Box<GatedDeltaNet>),
 }
 
 /// One decoder layer over hyper-connected streams: its PLE layer when it holds one, a token
@@ -57,6 +59,7 @@ impl DecoderLayer {
     pub fn new(
         config: &TextConfig,
         weights: Weights<'_>,
+        quantization: &Quantization,
         mesh: &DeviceMesh,
         (kind, ordinal, ple): (LayerType, usize, Option<usize>),
         block: String,
@@ -65,15 +68,19 @@ impl DecoderLayer {
         let shape = (config.hidden_size, config.hc_count, config.hc_lowrank);
 
         let mixer = match kind {
-            LayerType::FullAttention => {
-                Mixer::Attention(Attention::new(config, weights.at("self_attn"), mesh)?)
-            }
-            LayerType::LinearAttention => Mixer::Linear(GatedDeltaNet::new(
+            LayerType::FullAttention => Mixer::Attention(Box::new(Attention::new(
+                config,
+                weights.at("self_attn"),
+                quantization,
+                mesh,
+            )?)),
+            LayerType::LinearAttention => Mixer::Linear(Box::new(GatedDeltaNet::new(
                 config.gated_delta(),
                 weights.at("linear_attn"),
+                quantization,
                 config.hidden_size,
                 mesh,
-            )?),
+            )?)),
         };
         let ple = match ple {
             Some(id) => Some((
@@ -86,19 +93,19 @@ impl DecoderLayer {
         Ok(Self {
             ple,
             attn_hyper_connection: HyperConnection::new(
-                weights.at("attn_hyper_connection"),
+                weights.at("attn_hyper_connection"), quantization,
                 shape,
                 eps,
                 true,
             )?,
             mixer,
             mlp_hyper_connection: HyperConnection::new(
-                weights.at("mlp_hyper_connection"),
+                weights.at("mlp_hyper_connection"), quantization,
                 shape,
                 eps,
                 true,
             )?,
-            mlp: sparse_moe(config, weights.at("mlp"), mesh, block)?,
+            mlp: sparse_moe(config, weights.at("mlp"), quantization, mesh, block)?,
             ordinal,
             streams: config.hc_count,
         })
@@ -157,6 +164,7 @@ impl DecoderLayer {
         let (streams, input, logits) = self.attn_hyper_connection.forward(streams, pending)?;
         let logits = logits.ok_or_else(|| Error::new("a block's read states combine logits"))?;
 
+        // The hyper connection mixes whole outputs: each sum is reduced before it.
         let mixed = match &self.mixer {
             Mixer::Linear(network) => network.forward(&input, &mut state.gdn, self.ordinal)?,
             Mixer::Attention(attention) => attention.forward(
@@ -169,7 +177,8 @@ impl DecoderLayer {
                 &mut state.ring,
                 self.ordinal,
             )?,
-        };
+        }
+        .reduce()?;
         drop(input);
 
         let (streams, input, logits) = self
@@ -177,7 +186,7 @@ impl DecoderLayer {
             .forward(streams, Some((mixed, logits)))?;
         let logits = logits.ok_or_else(|| Error::new("a block's read states combine logits"))?;
 
-        let output = self.mlp.forward(&input)?;
+        let output = self.mlp.forward(&input)?.reduce()?;
         Ok((streams, output, logits))
     }
 }
@@ -193,6 +202,7 @@ impl DecoderLayer {
 fn sparse_moe(
     config: &TextConfig,
     weights: Weights<'_>,
+    quantization: &Quantization,
     mesh: &DeviceMesh,
     block: String,
 ) -> Result<SparseMoe> {
@@ -207,13 +217,6 @@ fn sparse_moe(
         )));
     }
 
-    let stacks = weights.at("experts").experts(
-        ["up_proj", "gate_proj", "down_proj"],
-        (experts, &block),
-        mesh.experts.range(experts),
-        width.range(intermediate),
-        config.hidden_size,
-    )?;
     let routing = Routing {
         experts,
         top: config.num_experts_per_tok,
@@ -221,31 +224,35 @@ fn sparse_moe(
         renormalize: true,
         block,
     };
+    let columns = width.range(intermediate);
+    let held = routing.held(mesh, columns.len())?;
+    let stacks = held.modules(
+        &weights.at("experts"),
+        quantization,
+        (experts, config.hidden_size),
+        &columns,
+    )?;
     let shared = match mesh.tensor.parts {
         1 => Parallel::None,
         _ => Parallel::Column(mesh.tensor),
     };
 
     Ok(SparseMoe::new(
-        Moe::new(
-            Linear::new(
-                weights.at("gate"),
-                config.hidden_size,
-                experts,
-                Parallel::None,
-            )?,
-            stacks,
-            routing,
-            mesh,
-        ),
+        Moe::new(stacks, routing, &held, mesh)?,
+        Linear::new(
+            weights.at("gate"), quantization,
+            config.hidden_size,
+            experts,
+            Parallel::None,
+        )?,
         Mlp::new(
-            weights.at("shared_expert"),
+            weights.at("shared_expert"), quantization,
             config.hidden_size,
             config.shared_expert_intermediate_size,
             shared,
         )?,
         Linear::new(
-            weights.at("shared_expert_gate"),
+            weights.at("shared_expert_gate"), quantization,
             config.hidden_size,
             1,
             Parallel::None,
@@ -263,8 +270,13 @@ pub struct Qwen4Exp {
     lm_head: Head,
     /// The sectioned rotation of every step, over the time, row and column coordinates.
     rotary: Rotary,
-    /// Bytes of each context.
-    bytes: [usize; 4],
+    /// Bytes of a position of the attention cache.
+    /// The key/value heads this rank keeps of every attention layer.
+    kv_heads: usize,
+    /// The tensor parts the rank's gated delta layers split their heads over.
+    parts: usize,
+    /// The element type of the activations the recurrent contexts keep.
+    dtype: DType,
 }
 
 impl Qwen4Exp {
@@ -355,11 +367,12 @@ impl Qwen4Exp {
 }
 
 impl Model for Qwen4Exp {
-    type State = Qwen4ExpState;
+    type Contexts = Qwen4ExpState;
 
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
         let config: Config = checkpoint.config()?;
-        let text = config.text_config;
+        let (text, quantization) = (config.text_config, config.quantization);
+        let quantization = &quantization;
         let dtype = text.dtype();
         let weights = checkpoint.weights(dtype).at("model").at("language_model");
         text.validate()?;
@@ -386,6 +399,7 @@ impl Model for Qwen4Exp {
                 DecoderLayer::new(
                     &text,
                     weights.at("layers").at(index),
+                    quantization,
                     mesh,
                     (kind, ordinal, ple),
                     format!("layers.{index}.mlp.experts"),
@@ -398,7 +412,6 @@ impl Model for Qwen4Exp {
             text.hidden_size,
             mesh.tensor,
         )?;
-        let element = embed_tokens.dtype().size();
         // The key/value heads a rank holds: its share, or the one head its consecutive ranks
         // share when the split exceeds them. The gated delta layers' state is the rank's share
         // of their heads; the PLE windows and the rings are every rank's whole.
@@ -408,46 +421,42 @@ impl Model for Qwen4Exp {
 
         Ok(Self {
             hyper_connection_mixer: HyperConnection::new(
-                weights.at("hyper_connection_mixer"),
+                weights.at("hyper_connection_mixer"), quantization,
                 (text.hidden_size, text.hc_count, text.hc_lowrank),
                 text.rms_norm_eps,
                 false,
             )?,
             lm_head: Head::vocab_parallel(
                 checkpoint.weights(dtype).at("lm_head"),
+                quantization,
                 text.hidden_size,
                 text.vocab_size,
                 mesh.tensor,
             )?,
             rotary: text.rotary()?,
-            bytes: [
-                text.attention_bytes(kv_heads, element),
-                text.gated_delta_bytes(parts, element),
-                text.ple_bytes(element),
-                text.ring_bytes(element),
-            ],
+            kv_heads,
+            parts,
+            dtype,
             embed_tokens,
             layers,
             config: text,
         })
     }
 
-    fn state(&self) -> Qwen4ExpState {
-        let [kv, gdn, ple, ring] = self.bytes;
-
+    fn contexts(&self) -> Qwen4ExpState {
         Qwen4ExpState {
-            kv: Context::append(kv),
-            gdn: Context::overwrite(gdn),
-            ple: Context::overwrite(ple),
-            ring: Context::overwrite(ring),
+            kv: self.config.attention_context(self.kv_heads, self.dtype),
+            gdn: self.config.gated_delta_context(self.parts, self.dtype),
+            ple: self.config.ple_context(self.dtype),
+            ring: self.config.ring_context(self.dtype),
         }
     }
 
-    fn next(&self, request: &Request) -> Option<Call> {
+    fn next(&self, request: &Request) -> Option<Forward> {
         // The tokens not yet computed: the rest of the prompt, or the token just sampled.
         match request.pending() {
             0 => None,
-            tokens => Some(Call::new("forward", tokens)),
+            tokens => Some(Forward::new("forward", tokens)),
         }
     }
 
@@ -456,7 +465,7 @@ impl Model for Qwen4Exp {
         let streams = self.decode(
             hidden,
             (batch.ids, batch.offsets, batch.positions),
-            batch.state,
+            batch.contexts,
         )?;
 
         // The read-out is row-wise, so it runs on the rows whose tokens are chosen.

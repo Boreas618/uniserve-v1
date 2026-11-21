@@ -2,7 +2,6 @@
 //! position, its request's state block and its place in its request's entry, and each token's n-gram
 //! context, as tensor expressions over the step's offsets, lengths and slots.
 
-use layers::ops::binary;
 use layers::prelude::*;
 
 /// One element of `value` in `like`'s element type on its device, `[1]`: an integer constant
@@ -24,7 +23,7 @@ fn arange(tokens: usize, like: &Tensor) -> Result<Tensor> {
 /// offsets) it lies in, clamped to the last entry, with the entry's first token and the first
 /// token past it: `(entry, first, end)`, `[tokens]` each, the entry U32 and the bounds I32.
 fn entries_of(offsets: &Tensor, tokens: usize) -> Result<(Tensor, Tensor, Tensor)> {
-    use binary::{GE, MINIMUM};
+    use uniserve::primitives::Binary::{Ge, Minimum};
 
     let entries = offsets.len() - 1;
     let offsets = offsets.to_dtype(DType::I32)?;
@@ -35,10 +34,10 @@ fn entries_of(offsets: &Tensor, tokens: usize) -> Result<(Tensor, Tensor, Tensor
     let ends = offsets.narrow(0, 1, entries)?;
     let entry = token
         .reshape(&[tokens, 1])?
-        .binary(&ends.reshape(&[1, entries])?, GE)?
+        .binary(&ends.reshape(&[1, entries])?, Ge)?
         .to_dtype(DType::I32)?
         .sum(1)?
-        .binary(&int(entries as i64 - 1, &offsets)?, MINIMUM)?
+        .binary(&int(entries as i64 - 1, &offsets)?, Minimum)?
         .to_dtype(DType::U32)?;
 
     let first = offsets.narrow(0, 0, entries)?.take(&entry, 0)?;
@@ -68,7 +67,7 @@ impl Columns {
     /// half) and continue in the state blocks `blocks` (`[entries]`, an overwritten context's
     /// past half).
     pub fn new(offsets: &Tensor, lengths: &Tensor, blocks: &Tensor, tokens: usize) -> Result<Self> {
-        use binary::{ADD, LT, MAXIMUM, SUB};
+        use uniserve::primitives::Binary::{Add, Lt, Maximum, Sub};
 
         let token = arange(tokens, offsets)?;
 
@@ -76,20 +75,20 @@ impl Columns {
         let (entry, first, end) = entries_of(offsets, tokens)?;
         let seen = lengths.to_dtype(DType::I32)?.take(&entry, 0)?;
         let position = seen
-            .binary(&end, SUB)?
-            .binary(&token, ADD)?
-            .scalar(MAXIMUM, 0.0)?;
-        let index = token.binary(&first, SUB)?.scalar(MAXIMUM, 0.0)?;
+            .binary(&end, Sub)?
+            .binary(&token, Add)?
+            .scalar(Maximum, 0.0)?;
+        let index = token.binary(&first, Sub)?.scalar(Maximum, 0.0)?;
 
         // A token past the state's last entry is padding: it names no block.
         let (state_entry, state_first, state_end) = entries_of(offsets, tokens)?;
         let block = blocks.view_as(DType::I32)?.take(&state_entry, 0)?;
         let none = int(-1, &block)?.broadcast_as(&[tokens])?;
-        let block = token.binary(&state_end, LT)?.where_cond(&block, &none)?;
-        let leading = token.binary(&state_first, SUB)?.scalar(MAXIMUM, 0.0)?;
+        let block = token.binary(&state_end, Lt)?.where_cond(&block, &none)?;
+        let leading = token.binary(&state_first, Sub)?.scalar(Maximum, 0.0)?;
         let trailing = state_end
-            .binary(&token, SUB)?
-            .binary(&int(1, &token)?, SUB)?;
+            .binary(&token, Sub)?
+            .binary(&int(1, &token)?, Sub)?;
 
         Ok(Self {
             entry,
@@ -106,7 +105,7 @@ impl Columns {
 /// first, then its own, from the step's token `ids` and, for an entry's first tokens, from the
 /// ids before the entry (`before`, `[entries, width]`).
 pub fn ngram_context(ids: &Tensor, before: &Tensor, columns: &Columns) -> Result<Tensor> {
-    use binary::{ADD, GE, MUL, SUB};
+    use uniserve::primitives::Binary::{Add, Ge, Mul, Sub};
 
     let (tokens, entries, width) = (ids.len(), before.len(), before.width());
     let index = &columns.index;
@@ -116,21 +115,21 @@ pub fn ngram_context(ids: &Tensor, before: &Tensor, columns: &Columns) -> Result
     // The history the context is read from: every entry's ids before it, `width` an entry, then
     // the step's token ids.
     let history = concat(&[&before.reshape(&[entries * width])?, ids], 0)?;
-    let own = token.binary(&constant(width * entries)?, ADD)?;
+    let own = token.binary(&constant(width * entries)?, Add)?;
     let before_entry = columns
         .entry
         .to_dtype(DType::I32)?
-        .binary(&constant(width)?, MUL)?;
+        .binary(&constant(width)?, Mul)?;
 
     let earlier = |back: usize| -> Result<Tensor> {
         // The token `back` before a token is the entry's own when the entry reaches that far
         // back, and the entry's history otherwise.
-        let in_entry = own.binary(&constant(back)?, SUB)?;
+        let in_entry = own.binary(&constant(back)?, Sub)?;
         let in_context = before_entry
-            .binary(index, ADD)?
-            .binary(&constant(width - back)?, ADD)?;
+            .binary(index, Add)?
+            .binary(&constant(width - back)?, Add)?;
         let at = index
-            .binary(&constant(back)?, GE)?
+            .binary(&constant(back)?, Ge)?
             .where_cond(&in_entry, &in_context)?;
 
         history.take(&at.to_dtype(DType::U32)?, 0)

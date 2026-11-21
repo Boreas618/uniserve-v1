@@ -26,6 +26,7 @@ use crate::operand::Operand;
 
 /// The arguments of one `cast`.
 #[derive(Clone, crate::Args)]
+#[listed]
 pub struct Args {
     /// The values, at any strides.
     pub x: Operand,

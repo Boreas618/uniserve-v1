@@ -33,6 +33,7 @@ use layers::ops::{
     DenseAttentionArgs, LayerNorm, LayerNormArgs, Snake, SnakeArgs, activation,
 };
 use layers::prelude::*;
+use layers::quantization::Quantization;
 
 use crate::audio::{AudioVaeConfig, Convolution};
 use crate::config::AUDIO_CHANNELS;
@@ -146,23 +147,35 @@ impl Projection {
                 .at("weight")
                 .select(&[wide, wide], &[(0, std::slice::from_ref(&rows))])?;
             let bias = attn.at(bias).tensor(&[wide], Parallel::None)?;
-            Ok(Linear::from_weight(weight, Parallel::None).with_bias(bias))
+            Ok(Linear::from_weight(weight).with_bias(bias))
         };
         let mlp = weights.at("mlp");
         let stored_biased = |w: Weights<'_>| -> Result<Linear> {
             let weight = w.at("weight").tensor(&[], Parallel::None)?;
             let bias = w.at("bias").tensor(&[], Parallel::None)?;
-            Ok(Linear::from_weight(weight, Parallel::None).with_bias(bias))
+            Ok(Linear::from_weight(weight).with_bias(bias))
         };
 
         Ok(Self {
             norm3: Norm::new(&weights.at("norm3"), wide)?,
-            proj: Linear::biased(weights.at("proj"), wide, channels, Parallel::None)?,
+            proj: Linear::biased(
+                weights.at("proj"),
+                &Quantization::DENSE,
+                wide,
+                channels,
+                Parallel::None,
+            )?,
             norm1: Norm::new(&weights.at("norm1"), wide)?,
             query: window(0, "q_bias")?,
             key: window(1, "zero_k_bias")?,
             value: window(2, "v_bias")?,
-            attn_proj: Linear::biased(attn.at("proj"), channels, channels, Parallel::None)?,
+            attn_proj: Linear::biased(
+                attn.at("proj"),
+                &Quantization::DENSE,
+                channels,
+                channels,
+                Parallel::None,
+            )?,
             norm2: Norm::new(&weights.at("norm2"), channels)?,
             mlp_norm: Norm::new(&mlp.at("norm"), channels)?,
             gate: stored_biased(mlp.at("w0"))?,

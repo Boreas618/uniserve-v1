@@ -36,8 +36,94 @@ use tensor::DType;
 
 use crate::{Error, Result};
 
-/// The derive of [`Layout`] for a `#[repr(C)]` call structure.
+/// The derive of [`Layout`] for a `#[repr(C)]` call structure, which implements [`Fields`] too.
 pub use ops_derive::Layout;
+
+/// One value of a call structure as a launch's fingerprint folds it (`crate::fingerprint`): a
+/// number, or an address, which folds as it does across equal tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Word {
+    Value(u64),
+    Address(u64),
+}
+
+/// The values of a call structure, every field in declaration order: what a native entry reads
+/// of a call, which its launch's fingerprint folds ([`crate::NativeCall`]). Derived with
+/// [`Layout`].
+pub trait Fields {
+    /// Folds every field's value through `fold`.
+    fn fold(&self, fold: &mut dyn FnMut(Word));
+}
+
+/// One field of a call structure ([`Fields`]).
+pub trait Field {
+    /// Folds the field's value through `fold`.
+    fn fold(&self, fold: &mut dyn FnMut(Word));
+}
+
+/// A number folds its bits.
+macro_rules! number_fields {
+    ($($number:ty),*) => {
+        $(impl Field for $number {
+            fn fold(&self, fold: &mut dyn FnMut(Word)) {
+                fold(Word::Value(*self as u64));
+            }
+        })*
+    };
+}
+
+number_fields!(i8, u8, i16, u16, i32, u32, i64, u64, isize, usize);
+
+impl Field for f32 {
+    fn fold(&self, fold: &mut dyn FnMut(Word)) {
+        fold(Word::Value(u64::from(self.to_bits())));
+    }
+}
+
+impl Field for f64 {
+    fn fold(&self, fold: &mut dyn FnMut(Word)) {
+        fold(Word::Value(self.to_bits()));
+    }
+}
+
+impl Field for bool {
+    fn fold(&self, fold: &mut dyn FnMut(Word)) {
+        fold(Word::Value(u64::from(*self)));
+    }
+}
+
+impl<T> Field for *const T {
+    fn fold(&self, fold: &mut dyn FnMut(Word)) {
+        fold(Word::Address(self.addr() as u64));
+    }
+}
+
+impl<T> Field for *mut T {
+    fn fold(&self, fold: &mut dyn FnMut(Word)) {
+        fold(Word::Address(self.addr() as u64));
+    }
+}
+
+impl<T: Field, const N: usize> Field for [T; N] {
+    fn fold(&self, fold: &mut dyn FnMut(Word)) {
+        for element in self {
+            element.fold(fold);
+        }
+    }
+}
+
+/// A function a call lends its entry folds its address: the same function is the same code.
+macro_rules! entry_fields {
+    ($(($($argument:ident),*)),*) => {
+        $(impl<R, $($argument),*> Field for unsafe extern "C" fn($($argument),*) -> R {
+            fn fold(&self, fold: &mut dyn FnMut(Word)) {
+                fold(Word::Value(*self as usize as u64));
+            }
+        })*
+    };
+}
+
+entry_fields!((), (A), (A, B), (A, B, C), (A, B, C, D), (A, B, C, D, E));
 
 /// A call structure's layout as Rust gives it: what its generated C declaration asserts.
 ///
@@ -159,6 +245,47 @@ pub const fn from_wire(dtype: proto::tensor::DType) -> DType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A call structure of a native entry, as a kernel declares one.
+    #[repr(C)]
+    #[derive(crate::abi::Layout)]
+    struct Call {
+        out: *mut std::ffi::c_void,
+        m: i64,
+        alpha: f32,
+        error: [c_char; 2],
+    }
+
+    /// The words a call's fields fold to, in declaration order.
+    fn words(call: &Call) -> Vec<Word> {
+        let mut words = Vec::new();
+        Fields::fold(call, &mut |word| words.push(word));
+        words
+    }
+
+    /// A call structure folds every field in declaration order, its addresses as addresses: a
+    /// call whose scalar differs folds to other words.
+    #[test]
+    fn a_call_structure_folds_every_field() {
+        let call = |alpha: f32| Call {
+            out: std::ptr::without_provenance_mut(0x7000),
+            m: 3,
+            alpha,
+            error: [0; 2],
+        };
+
+        assert_eq!(
+            words(&call(1.0)),
+            [
+                Word::Address(0x7000),
+                Word::Value(3),
+                Word::Value(u64::from(1.0_f32.to_bits())),
+                Word::Value(0),
+                Word::Value(0),
+            ]
+        );
+        assert_ne!(words(&call(1.0)), words(&call(0.5)));
+    }
 
     /// Every element type the ABI states, with its number (which stored modules were compiled
     /// against), its key spelling and its whole-byte size.

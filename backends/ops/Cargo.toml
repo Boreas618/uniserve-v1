@@ -28,10 +28,9 @@ half.workspace = true
 # The layout of each call structure a native package receives (`abi::Layout`), derived from the
 # structure's definition.
 ops-derive.workspace = true
-
-[dev-dependencies]
-# The meta forwards of `tests/meta_forward.rs` resolve their calls in the built-in kernels.
-kernels.workspace = true
+# The vocabulary of the tensor primitives a package's kernels compute (`uniserve::primitives`): the
+# functions an elementwise, an index and a reduce call name, which cross the module boundary.
+uniserve.workspace = true
 
 [lints]
 workspace = true

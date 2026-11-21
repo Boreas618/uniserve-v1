@@ -25,11 +25,11 @@ impl Op for CausalConv1d {
         vec![
             Arg::Read(arguments.x),
             Arg::Read(arguments.weight),
-            Arg::Integer(usize::from(arguments.silu)),
-            Arg::Integer(arguments.dilation),
+            Arg::from(usize::from(arguments.silu)),
+            Arg::from(arguments.dilation),
             Arg::Read(arguments.past),
             Arg::Write(arguments.present),
-            Arg::Integer(arguments.layer),
+            Arg::from(arguments.layer),
             Arg::Write(arguments.out),
         ]
     }
@@ -39,7 +39,7 @@ impl Op for CausalConv1d {
         Ok(CausalConv1dArgs {
             x: x.read()?,
             weight: weight.read()?,
-            silu: silu.integer()? != 0,
+            silu: silu.integer::<u64>()? != 0,
             dilation: dilation.integer()?,
             past: past.read()?,
             present: present.write()?,
@@ -48,6 +48,14 @@ impl Op for CausalConv1d {
         })
     }
 }
+
+/// The field of a layer's overwritten context that a [`CausalConv1d`] keeps: each request's last
+/// `(width − 1) · dilation` inputs of every channel, `[history, channels]`.
+pub const WINDOW: &str = "conv";
+
+/// The field of a layer's overwritten context that a [`GatedDeltaRule`] keeps: each request's
+/// state matrices, `[heads, key_dim, value_dim]` or `[heads, value_dim, key_dim]` by [`axes`].
+pub const MATRICES: &str = "recurrent";
 
 /// Matrix axis layouts for [`GatedDeltaRule`].
 pub mod axes {
@@ -95,10 +103,10 @@ impl Op for GatedDeltaRule {
             Arg::Read(arguments.b),
             Arg::Read(arguments.a_log),
             Arg::Read(arguments.dt_bias),
-            Arg::Integer(arguments.axes),
+            Arg::from(arguments.axes),
             Arg::Read(arguments.past),
             Arg::Write(arguments.present),
-            Arg::Integer(arguments.layer),
+            Arg::from(arguments.layer),
             Arg::Write(arguments.out),
         ]
     }

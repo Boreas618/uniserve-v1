@@ -56,8 +56,8 @@ macro_rules! operator {
 
     (@arg read, $value:expr) => { uniserve::compute::Arg::Read($value) };
     (@arg write, $value:expr) => { uniserve::compute::Arg::Write(&mut *$value) };
-    (@arg float, $value:expr) => { uniserve::compute::Arg::Float($value) };
-    (@arg integer, $value:expr) => { uniserve::compute::Arg::Integer($value) };
+    (@arg float, $value:expr) => { uniserve::compute::Arg::from($value) };
+    (@arg integer, $value:expr) => { uniserve::compute::Arg::from($value) };
 
     (@from read, $value:ident) => { $value.read()? };
     (@from write, $value:ident) => { $value.write()? };
@@ -85,20 +85,11 @@ pub use linear::*;
 pub use moe::*;
 pub use rope::*;
 
-/// The programs' source, `deepseek_v41.py`.
-const TEXT: &str = include_str!("../deepseek_v41.py");
-
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` Sparse Attention cubins.
 pub(super) const ATTEND_SM100: Source = Source::Cuda {
     files: &[
-        File {
-            path: "attend_sm100_build.py",
-            text: include_str!("../attend_sm100_build.py"),
-        },
-        File {
-            path: "attend_sm100.cu",
-            text: include_str!("../attend_sm100.cu"),
-        },
+        uniserve::kernel_file!("attend_sm100_build.py", "attend_sm100_build.py"),
+        uniserve::kernel_file!("attend_sm100.cu", "attend_sm100.cu"),
     ],
     module: "attend_sm100_build",
 };
@@ -106,14 +97,8 @@ pub(super) const ATTEND_SM100: Source = Source::Cuda {
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` HC, RoPE, and quant cubins.
 pub(super) const HC_ROPE_QUANT_SM100: Source = Source::Cuda {
     files: &[
-        File {
-            path: "hc_rope_quant_sm100_build.py",
-            text: include_str!("../hc_rope_quant_sm100_build.py"),
-        },
-        File {
-            path: "hc_rope_quant_sm100.cu",
-            text: include_str!("../hc_rope_quant_sm100.cu"),
-        },
+        uniserve::kernel_file!("hc_rope_quant_sm100_build.py", "hc_rope_quant_sm100_build.py"),
+        uniserve::kernel_file!("hc_rope_quant_sm100.cu", "hc_rope_quant_sm100.cu"),
     ],
     module: "hc_rope_quant_sm100_build",
 };
@@ -167,156 +152,46 @@ const PROGRAMS: [&str; 37] = [
     "dspark_pop_draft",
 ];
 
-/// The file of every program's module, `<program>.py`, each holding the whole source.
+/// The file of every program's module, `<program>.py`, each the package's kernel source
+/// `deepseek_v41.py`, which holds every program.
 const FILES: [File; 37] = [
-    File {
-        path: "block_linear.py",
-        text: TEXT,
-    },
-    File {
-        path: "bf16_linear.py",
-        text: TEXT,
-    },
-    File {
-        path: "linear_sum.py",
-        text: TEXT,
-    },
-    File {
-        path: "swiglu_quant.py",
-        text: TEXT,
-    },
-    File {
-        path: "route.py",
-        text: TEXT,
-    },
-    File {
-        path: "align.py",
-        text: TEXT,
-    },
-    File {
-        path: "quantize.py",
-        text: TEXT,
-    },
-    File {
-        path: "expert_gemm.py",
-        text: TEXT,
-    },
-    File {
-        path: "expert_act_quant.py",
-        text: TEXT,
-    },
-    File {
-        path: "combine.py",
-        text: TEXT,
-    },
-    File {
-        path: "hc_mix.py",
-        text: TEXT,
-    },
-    File {
-        path: "hc_mix_weights.py",
-        text: TEXT,
-    },
-    File {
-        path: "hc_reduce.py",
-        text: TEXT,
-    },
-    File {
-        path: "hc_post.py",
-        text: TEXT,
-    },
-    File {
-        path: "hc_expand.py",
-        text: TEXT,
-    },
-    File {
-        path: "rope_heads.py",
-        text: TEXT,
-    },
-    File {
-        path: "rope_heads_index.py",
-        text: TEXT,
-    },
-    File {
-        path: "split_q_kv_norm.py",
-        text: TEXT,
-    },
-    File {
-        path: "compress.py",
-        text: TEXT,
-    },
-    File {
-        path: "index_score_full.py",
-        text: TEXT,
-    },
-    File {
-        path: "select_topk_full.py",
-        text: TEXT,
-    },
-    File {
-        path: "select_candidate_blocks.py",
-        text: TEXT,
-    },
-    File {
-        path: "index_score_candidates.py",
-        text: TEXT,
-    },
-    File {
-        path: "select_topk_candidates.py",
-        text: TEXT,
-    },
-    File {
-        path: "attend.py",
-        text: TEXT,
-    },
-    File {
-        path: "attend_sum.py",
-        text: TEXT,
-    },
-    File {
-        path: "commit.py",
-        text: TEXT,
-    },
-    File {
-        path: "engram_hash.py",
-        text: TEXT,
-    },
-    File {
-        path: "engram_lookup.py",
-        text: TEXT,
-    },
-    File {
-        path: "engram_gate.py",
-        text: TEXT,
-    },
-    File {
-        path: "stream_mean_cat.py",
-        text: TEXT,
-    },
-    File {
-        path: "dspark_write_context.py",
-        text: TEXT,
-    },
-    File {
-        path: "dspark_build_block.py",
-        text: TEXT,
-    },
-    File {
-        path: "dspark_attend.py",
-        text: TEXT,
-    },
-    File {
-        path: "dspark_markov_argmax.py",
-        text: TEXT,
-    },
-    File {
-        path: "dspark_pack_drafts.py",
-        text: TEXT,
-    },
-    File {
-        path: "dspark_pop_draft.py",
-        text: TEXT,
-    },
+    uniserve::kernel_file!("block_linear.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("bf16_linear.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("linear_sum.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("swiglu_quant.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("route.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("align.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("quantize.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("expert_gemm.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("expert_act_quant.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("combine.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("hc_mix.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("hc_mix_weights.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("hc_reduce.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("hc_post.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("hc_expand.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("rope_heads.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("rope_heads_index.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("split_q_kv_norm.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("compress.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("index_score_full.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("select_topk_full.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("select_candidate_blocks.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("index_score_candidates.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("select_topk_candidates.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("attend.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("attend_sum.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("commit.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("engram_hash.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("engram_lookup.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("engram_gate.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("stream_mean_cat.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("dspark_write_context.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("dspark_build_block.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("dspark_attend.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("dspark_markov_argmax.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("dspark_pack_drafts.py", "deepseek_v41.py"),
+    uniserve::kernel_file!("dspark_pop_draft.py", "deepseek_v41.py"),
 ];
 
 /// Triton's pointer type of a tensor's elements. Every operand is a tensor the base allocated or
@@ -331,6 +206,8 @@ fn pointer(tensor: &Tensor) -> Value {
         DType::I64 => "*i64",
         DType::U32 => "*u32",
         DType::U8 => "*u8",
+        DType::I16 => "*i16",
+        DType::F64 => "*fp64",
     };
     Value::Type {
         name,
@@ -377,7 +254,7 @@ pub(super) fn launch(
                         aligned: value % 16 == 0,
                     },
                 ));
-                arguments.push(Arg::Integer(value));
+                arguments.push(Arg::from(value));
             }
             Param::Float(name, value) => {
                 compiled.push((
@@ -387,7 +264,7 @@ pub(super) fn launch(
                         aligned: false,
                     },
                 ));
-                arguments.push(Arg::Float(value));
+                arguments.push(Arg::from(value));
             }
         }
     }

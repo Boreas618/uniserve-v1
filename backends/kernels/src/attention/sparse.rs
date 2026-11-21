@@ -30,15 +30,15 @@ const TCGEN05: Source = Source::Cuda {
     files: &[
         File {
             path: "build.py",
-            text: include_str!("tcgen05/build.py"),
+            text: include_str!("../../../../packages/kernels/builtin-kernels/kernels/attention/tcgen05/build.py"),
         },
         File {
             path: "attention.cu",
-            text: include_str!("tcgen05/attention.cu"),
+            text: include_str!("../../../../packages/kernels/builtin-kernels/kernels/attention/tcgen05/attention.cu"),
         },
         File {
             path: "unpaired-tile.patch",
-            text: include_str!("tcgen05/unpaired-tile.patch"),
+            text: include_str!("../../../../packages/kernels/builtin-kernels/kernels/attention/tcgen05/unpaired-tile.patch"),
         },
     ],
     module: "build",

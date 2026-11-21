@@ -11,7 +11,7 @@ use platform::{CaptureStatus, DevicePtr, Stream};
 
 use crate::base::{BREAK, HostWork, Profiler};
 use crate::context::{self, Context};
-use crate::kernel::{Arguments, Image, LaunchGrid, NativeCall, Operand, join};
+use crate::kernel::{Arguments, Image, LaunchGrid, NativeCall, Operand, PACKAGE, join};
 use crate::{Args, Error, Op, Result};
 
 // ---------------------------------------------------------------------------
@@ -54,8 +54,10 @@ impl Module {
             return 0;
         }
         let mut requests = REQUESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut named = NAMED.lock().unwrap_or_else(PoisonError::into_inner);
         let mut removed = 0_usize;
         for key in keys {
+            named.remove(key);
             if requests.remove(key).is_some() {
                 removed += 1;
             }
@@ -205,37 +207,111 @@ where
     F: AsRef<[File<S>]>,
 {
     let context = context::current("a module")?;
-    let mut state = context.state();
+    let generation = generation_of(&context, &source.name())?;
+    let key = generation.module_key(source, constants)?;
+    remember(&key, source, constants);
+    reached(&context, generation, key, source.name())
+}
 
-    let generation = state.kernels.clone();
-    let key = match generation.as_ref() {
-        Some(generation) => generation.module_key(source, constants)?,
-        None => {
-            return Err(Error::Compile(format!(
-                "{}: the context's generation states no device a module is compiled for",
-                source.name()
-            )));
+/// One file of a kernel's source as a package's kernel names it: where the compile job's
+/// workspace holds it, and the file of a package's kernel sources it is, by the package's name and
+/// the file's path in the package's `kernels` directory ([`crate::sources::Sources`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NamedFile {
+    pub path: String,
+    pub package: String,
+    pub file: String,
+}
+
+/// A kernel's source as a package's kernel names it: the toolchain, the module the compilation
+/// enters (and, for Triton, its kernel), and each of its files by name, whose text the base reads
+/// from the kernel sources of the context's generation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Named {
+    pub kind: compile::Kind,
+    pub module: String,
+    pub kernel: Option<String>,
+    pub files: Vec<NamedFile>,
+}
+
+impl Named {
+    /// A name for the source in logs and refusals: its module and, for Triton, its kernel.
+    pub fn name(&self) -> String {
+        match &self.kernel {
+            Some(kernel) => format!("{}.{kernel}", self.module),
+            None => self.module.clone(),
         }
-    };
+    }
+}
+
+/// [`module`] of a source a package's kernel names, `source`, compiled with `constants`: its key
+/// is computed from the digests the context's generation holds of the files it names
+/// ([`crate::Generation::with_sources`]), and what the key stands for, the files' texts with the
+/// names, is remembered for the compile job and for a generation of other kernel sources
+/// ([`crate::Generation::replaced`]).
+///
+/// # Errors
+///
+/// As [`module`], and [`Error::Compile`] when the generation's kernel sources hold no file the
+/// source names.
+pub fn module_named(source: &Named, constants: &[(String, Value)]) -> Result<Module> {
+    let context = context::current("a module")?;
+    let generation = generation_of(&context, &source.name())?;
+    let key = generation.named_key(source, constants)?;
+    if !NAMED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&key)
+    {
+        let request = generation.named_request(&key, source, constants)?;
+        remember_named(&key, request, (source.clone(), constants.to_vec()));
+    }
+    reached(&context, generation, key, source.name())
+}
+
+/// The generation the installed `context` launches, which keys a module of the source `name`.
+fn generation_of(context: &Context, name: &str) -> Result<Arc<crate::Generation>> {
+    context.state().kernels.clone().ok_or_else(|| {
+        Error::Compile(format!(
+            "{name}: the context's generation states no device a module is compiled for"
+        ))
+    })
+}
+
+/// The module of `key` a call reached under `context` and its `generation`: recorded among the
+/// modules the call reached, and, under a launching context, the image the generation loaded.
+fn reached(
+    context: &Context,
+    generation: Arc<crate::Generation>,
+    key: Key,
+    name: String,
+) -> Result<Module> {
+    let mut state = context.state();
     if let Some(reached) = state.reached.last_mut() {
         reached.push(key.clone());
     } else if state.launches.is_some() {
         let range = crate::base::path(&state.paths);
         let entry = format!("launch module {}", key.as_str());
         if let Some(launches) = state.launches.as_mut() {
-            launches.push((Cow::Borrowed("launch"), entry, range, 0));
+            // The launch of the module that follows folds into this entry's fingerprint.
+            launches.push((
+                Cow::Borrowed("launch"),
+                entry,
+                range,
+                0,
+                crate::fingerprint::SEED,
+            ));
         }
     }
     drop(state);
-    remember(&key, source, constants);
 
     if context.is_meta() {
         return Ok(Module { key, image: None });
     }
     let image = generation
-        .and_then(|generation| generation.module(&key))
+        .module(&key)
         .ok_or_else(|| Error::MissingModule {
-            name: source.name(),
+            name,
             key: key.to_string(),
         })?;
     Ok(Module {
@@ -297,6 +373,41 @@ where
     }
 }
 
+/// What every module key a package's kernel computed of the source it names stands for: the
+/// source by name and the constants, from which a generation of other kernel sources computes the
+/// key of the same call ([`crate::Generation::replaced`]).
+static NAMED: LazyLock<Mutex<HashMap<Key, (Named, Vec<(String, Value)>)>>> =
+    LazyLock::new(Mutex::default);
+
+/// Records what `key`, the key of a source a package names, stands for: the compile request of
+/// the files' texts, and the source by name with its constants.
+pub(crate) fn remember_named(
+    key: &Key,
+    request: compile::Request,
+    named: (Named, Vec<(String, Value)>),
+) {
+    REQUESTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(key.clone())
+        .or_insert(request);
+    NAMED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(key.clone())
+        .or_insert(named);
+}
+
+/// The source by name and the constants `key` was computed from, for a key of a source a
+/// package names; `None` for any other key.
+pub(crate) fn named(key: &Key) -> Option<(Named, Vec<(String, Value)>)> {
+    NAMED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(key)
+        .cloned()
+}
+
 /// What `key` stands for: the source and constants a `module` call of this process computed it
 /// from, or `None` for a key no call of this process computed.
 pub fn request(key: &Key) -> Option<compile::Request> {
@@ -320,6 +431,22 @@ pub fn request(key: &Key) -> Option<compile::Request> {
 /// other arguments than one call structure; the driver's or the entry's failure.
 pub fn launch(module: &Module, grid: LaunchGrid, arguments: &mut [Arg<'_>]) -> Result<()> {
     let context = context::current("a launch")?;
+
+    // What a capture of this launch bakes into its kernel node: the module, the grid and every
+    // argument's value, folded into the fingerprint of the call recorded (`crate::fingerprint`),
+    // under a meta context as under one that launches. The module folds as its place among the
+    // modules the call reached, whose keys the call's entry names: two forwards whose calls reach
+    // modules compiled from other sources launch them alike when their entries differ in those
+    // keys alone.
+    context::fold_installed(|folder| {
+        folder.module(&module.key);
+        for blocks in grid.blocks {
+            folder.word(u64::from(blocks));
+        }
+        for argument in arguments.iter() {
+            fold_argument(folder, argument);
+        }
+    });
     let Some(stream) = context.stream() else {
         return Ok(());
     };
@@ -368,6 +495,60 @@ pub fn launch(module: &Module, grid: LaunchGrid, arguments: &mut [Arg<'_>]) -> R
     }
 }
 
+/// Folds one launch argument into a call's fingerprint: an operand's address, element type and
+/// layout, a pointer's address, a scalar's bits and its kind, and every field of a native call's
+/// structure ([`crate::abi::Fields`]).
+fn fold_argument(folder: &mut context::Folder<'_>, argument: &Arg<'_>) {
+    match argument {
+        Arg::Read(operand) | Arg::Write(operand) => {
+            folder.word(1);
+            folder.address(operand.ptr.address());
+            folder.text(crate::abi::name(operand.dtype));
+            for (dim, stride) in operand.dims().iter().zip(operand.strides()) {
+                folder.word(*dim as u64);
+                folder.word(*stride as u64);
+            }
+        }
+        Arg::Pointer(pointer) => {
+            folder.word(2);
+            folder.address(pointer.address());
+        }
+        Arg::I32(value) => {
+            folder.word(3);
+            folder.word(u64::from(*value as u32));
+        }
+        Arg::U32(value) => {
+            folder.word(4);
+            folder.word(u64::from(*value));
+        }
+        Arg::I64(value) => {
+            folder.word(5);
+            folder.word(*value as u64);
+        }
+        Arg::U64(value) => {
+            folder.word(6);
+            folder.word(*value);
+        }
+        Arg::F32(value) => {
+            folder.word(7);
+            folder.word(u64::from(value.to_bits()));
+        }
+        Arg::F64(value) => {
+            folder.word(8);
+            folder.word(value.to_bits());
+        }
+        // A native entry reads its call structure: every field folds, an address as across
+        // equal tables.
+        Arg::Native(call) => {
+            folder.word(9);
+            call.fold(&mut |word| match word {
+                crate::abi::Word::Value(value) => folder.word(value),
+                crate::abi::Word::Address(address) => folder.address(address),
+            });
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Operator dispatch
 // ---------------------------------------------------------------------------
@@ -409,12 +590,19 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
             reason: "the context holds no generation, whose registry resolves a kernel".to_owned(),
         })
     })?;
-    let (path, identity, kernel) = generation.resolve::<O>(&key).ok_or_else(|| {
-        refused(Error::Unsupported {
-            operation: "a call",
-            reason: "no kernel is registered at its key or any path above it".to_owned(),
-        })
-    })?;
+    // A kernel the process's base registers computes the call; any other call is a package's,
+    // resolved in the packages the computation in progress on this thread computes with.
+    let resolved = match generation.resolve::<O>(&key) {
+        Some((path, identity, kernel)) => Resolved::Base(path, identity, kernel),
+        None => Resolved::Packages(crate::kernel::current_packages().ok_or_else(|| {
+            refused(Error::Unsupported {
+                operation: "a call",
+                reason: "no kernel of the base covers its key, and no computation entered the \
+                         packages a package's kernel resolves in"
+                    .to_owned(),
+            })
+        })?),
+    };
 
     // What a compared call's shadow outputs take, the tensors it writes each from an alignment
     // boundary, is counted only when the table will hold it.
@@ -437,12 +625,28 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
     };
 
     if recording {
-        context.state().reached.push(Vec::new());
+        let mut state = context.state();
+        state.reached.push(Vec::new());
+        state.folding.push(crate::fingerprint::SEED);
     }
-    let launched = kernel.launch(arguments).map_err(refused);
+    let launched = match resolved {
+        Resolved::Base(path, identity, kernel) => kernel
+            .launch(arguments)
+            .map(|()| (path.to_owned(), identity.to_owned())),
+        Resolved::Packages(packages) => match arguments.list() {
+            Some(listed) => packages
+                .launch(&key, &listed)
+                .map(|path| (path, PACKAGE.to_owned())),
+            None => Err(Error::Unsupported {
+                operation: "a call",
+                reason: "its operator states no arguments a package's kernel takes".to_owned(),
+            }),
+        },
+    }
+    .map_err(refused);
     if recording {
         // A refused call computes nothing, so the table states no entry for it.
-        if launched.is_ok() {
+        if let Ok((path, identity)) = &launched {
             record(
                 &context,
                 Cow::Borrowed(O::NAME),
@@ -450,7 +654,9 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
                 shadow.unwrap_or(0),
             );
         } else {
-            let _ = context.state().reached.pop();
+            let mut state = context.state();
+            let _ = state.reached.pop();
+            let _ = state.folding.pop();
         }
     }
     launched?;
@@ -461,6 +667,14 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
             .map_err(|source| refused(Error::Probe(source)))?;
     }
     Ok(())
+}
+
+/// Where a call's kernel is: a kernel the process's base registers, with the path it is
+/// registered at and its identity, or one of the packages the computation in progress computes
+/// with ([`crate::kernel::enter`]).
+enum Resolved<'g, O: Op> {
+    Base(&'g str, &'g str, Arc<dyn crate::Kernel<O>>),
+    Packages(Arc<dyn crate::kernel::Packages>),
 }
 
 /// Begins a call at `key` whose kernel runs elsewhere than [`call`] (a kernel of a deployment's
@@ -483,6 +697,7 @@ pub fn begin_call(key: &str) -> Result<()> {
         let recording = state.launches.is_some();
         if recording {
             state.reached.push(Vec::new());
+            state.folding.push(crate::fingerprint::SEED);
         }
         (state.profiler.clone(), recording)
     };
@@ -561,6 +776,7 @@ fn record(
 ) {
     let mut state = context.state();
     let reached = state.reached.pop().unwrap_or_default();
+    let print = state.folding.pop().unwrap_or(crate::fingerprint::SEED);
     let range = crate::base::path(&state.paths);
 
     let mut entry = format!("{path} {identity}");
@@ -568,8 +784,14 @@ fn record(
         entry.push(' ');
         entry.push_str(key.as_str());
     }
+    // The call's fingerprint is its own and its nested calls': an inner call folds into its
+    // enclosing call's too, so the outer entry states every launch it caused.
+    let nested = state.folding.last().copied();
+    if let (Some(outer), Some(top)) = (nested, state.folding.last_mut()) {
+        *top = crate::fingerprint::fold(outer, print);
+    }
     if let Some(launches) = state.launches.as_mut() {
-        launches.push((operator, entry, range, shadow));
+        launches.push((operator, entry, range, shadow, print));
     }
 }
 
@@ -730,9 +952,73 @@ pub(crate) mod dispatch_tests {
         );
         call::<Fill>(FillArgs { out }).unwrap();
 
+        // The shadow output takes the tensor's bytes, and its difference two FP32 numbers from
+        // the next alignment boundary.
         let table = context.take_launches();
         assert_eq!(table.len(), 1);
-        assert_eq!(table[0].3, 3 * 50 * 2);
+        assert_eq!(
+            table[0].3,
+            (3 * 50 * 2_u64).next_multiple_of(crate::allocator::ALIGNMENT) + 8
+        );
+    }
+
+    struct Touch;
+
+    #[derive(Clone, crate::Args)]
+    struct TouchArgs {
+        elements: usize,
+    }
+
+    impl Op for Touch {
+        const NAME: &'static str = "touch";
+        type Args<'a> = TouchArgs;
+    }
+
+    /// A kernel whose launch reads one tensor it allocates, of the call's elements.
+    struct Touching;
+
+    impl Kernel<Touch> for Touching {
+        fn launch(&self, arguments: TouchArgs) -> Result<()> {
+            let tensor = crate::empty(arguments.elements, tensor::DType::BF16)?;
+            crate::operand(&tensor)?;
+            Ok(())
+        }
+    }
+
+    /// The fingerprints of the calls of one recorded forward of `Touch` over each of `calls`.
+    fn fingerprints(calls: &[usize]) -> Vec<u64> {
+        let mut registry = Registry::new();
+        registry.kernel::<Touch, _>("built-in", "", Touching);
+        let context = Context::meta(None);
+        context.set_kernels(Arc::new(
+            Generation::new(0).with_registry(Arc::new(registry)),
+        ));
+        context.record_launches();
+        let _guard = context.enter();
+        for elements in calls {
+            call::<Touch>(TouchArgs {
+                elements: *elements,
+            })
+            .unwrap();
+        }
+        context
+            .take_launches()
+            .into_iter()
+            .map(|(.., print)| print)
+            .collect()
+    }
+
+    /// Two forwards whose calls make the same operands state the same fingerprints, and a call
+    /// whose operand is another layout states another: the key alone does not tell them apart.
+    #[test]
+    fn a_call_fingerprints_the_operands_it_makes() {
+        let same = fingerprints(&[16, 32]);
+        assert_eq!(same, fingerprints(&[16, 32]));
+        assert_eq!(same.len(), 2);
+
+        let other = fingerprints(&[16, 64]);
+        assert_eq!(same[0], other[0]);
+        assert_ne!(same[1], other[1]);
     }
 
     #[test]
@@ -926,7 +1212,7 @@ mod profiler_tests {
         context
             .take_launches()
             .into_iter()
-            .map(|(_, _, path, _)| path)
+            .map(|(_, _, path, ..)| path)
             .collect()
     }
 
@@ -995,7 +1281,7 @@ pub fn graph_break(work: HostWork) -> Result<()> {
         let mut state = context.state();
         let path = crate::base::path(&state.paths);
         if let Some(launches) = state.launches.as_mut() {
-            launches.push((Cow::Borrowed(BREAK), String::new(), path, 0));
+            launches.push((Cow::Borrowed(BREAK), String::new(), path, 0, 0));
         }
         state.breaks.clone()
     };
@@ -1047,6 +1333,7 @@ mod breaks_tests {
                 std::borrow::Cow::Borrowed(BREAK),
                 String::new(),
                 String::new(),
+                0,
                 0
             )]
         );

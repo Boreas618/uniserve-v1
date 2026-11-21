@@ -1,6 +1,6 @@
-//! The weight-only products' kernels: `dequant_gemm`, `gather_dequant_gemm` and
-//! `route_dequant_gemm`, each a program of one Triton source (`dequant_gemm.py`) that decodes
-//! its weight's tiles in registers and multiplies them with the 16-bit activation.
+//! The weight-only product's kernel: `dequant_gemm`, a program of one Triton source
+//! (`dequant_gemm.py`) that decodes its weight's tiles in registers and multiplies them with the
+//! 16-bit activation.
 //!
 //! The tile is chosen from the extents a bucket fixes, never from data: a product of at most
 //! sixteen activation rows (a decode step's) takes sixteen-row tiles, a wider one 32-row tiles,
@@ -10,12 +10,8 @@
 //! (`artifacts/stages/2/case-packages/dequant-kernels/`).
 
 use ops::compute::{self, Arg, File, Source, Value};
-use ops::dequant::{
-    DequantGemm, DequantGemmArgs, GatherDequantGemm, GatherDequantGemmArgs, Packing,
-    RouteDequantGemm, RouteDequantGemmArgs,
-};
+use ops::dequant::{DequantGemm, DequantGemmArgs, Packing};
 use ops::fp4::{BLOCK_ELEMENTS, require_byte_scale};
-use ops::moe::TILE;
 use ops::{Error, Kernel, LaunchGrid, Operand, Registry, Result, abi};
 use tensor::DType;
 
@@ -34,17 +30,8 @@ const DENSE: Source = Source::Triton {
     kernel: "_dequant_gemm_kernel",
 };
 
-/// The grouped products' program.
-const GROUPED: Source = Source::Triton {
-    files: FILES,
-    module: "dequant_gemm",
-    kernel: "_grouped_dequant_gemm_kernel",
-};
-
 pub(crate) fn register(registry: &mut Registry) {
     registry.kernel::<DequantGemm, _>(crate::PACKAGE, "", DenseTriton);
-    registry.kernel::<GatherDequantGemm, _>(crate::PACKAGE, "", GatherTriton);
-    registry.kernel::<RouteDequantGemm, _>(crate::PACKAGE, "", RouteTriton);
 }
 
 /// The output columns a program covers.
@@ -279,235 +266,5 @@ fn scale_pointer(packing: Packing) -> Value {
     match packing {
         Packing::Nvfp4 => Value::of("*fp8e4nv"),
         Packing::Fp8Blocks { .. } => Value::aligned("*fp32"),
-    }
-}
-
-/// One grouped product's launch: `x` read through the maps (gathered by token when `gather`),
-/// a stack of `experts` matrices of `stack_rows` rows over `k` elements, `width` output columns.
-struct Grouped<'a> {
-    operator: &'static str,
-    x: &'a Operand,
-    values: &'a Operand,
-    scales: &'a Operand,
-    tensor_scales: Option<&'a Operand>,
-    maps: [&'a Operand; 4],
-    out: &'a Operand,
-    gated: Option<ops::activation::Activation>,
-    gather: bool,
-    tokens: u64,
-    packing: Packing,
-}
-
-impl Grouped<'_> {
-    fn launch(self) -> Result<()> {
-        let Self {
-            operator,
-            x,
-            values,
-            scales,
-            tensor_scales,
-            maps: [tile_to_expert, tile_to_limit, permuted_to_token, live_tiles],
-            out,
-            gated,
-            gather,
-            tokens,
-            packing,
-        } = self;
-
-        let dtype = x.dtype;
-        require_half(operator, dtype)?;
-        x.require_rank(operator, 2)?;
-        let k = x.dim(1);
-        x.require_row(operator, dtype, k)?;
-        let stride = x.stride(0);
-
-        values.require_rank(operator, 3)?;
-        let (experts, stack_rows) = (values.dim(0), values.dim(1));
-        let width = match gated {
-            Some(_) if stack_rows % 2 == 0 => stack_rows / 2,
-            Some(_) => {
-                return Err(Error::argument(
-                    operator,
-                    format!("an [up; gate] stack of {stack_rows} rows"),
-                ));
-            }
-            None => stack_rows,
-        };
-        // A decode bucket routes few rows into each expert: sixteen-row programs skip the rest
-        // of a sort tile at once.
-        let (block_m, nvfp4_step, warps, stages) = tile(tokens);
-        let (block_k, block_rows) = steps(operator, packing, k, nvfp4_step)?;
-        let pointer_type = require_encoded(
-            operator,
-            (values, scales),
-            Some(experts),
-            (stack_rows, k),
-            packing,
-        )?;
-        let projections = if gated.is_some() { 2 } else { 1 };
-        require_tensor_scales(operator, tensor_scales, &[projections, experts], packing)?;
-
-        let rows = out.dim(0);
-        out.require_shape(operator, &[rows, width])?;
-        out.require_row(operator, dtype, width)?;
-        if !rows.is_multiple_of(u64::from(TILE.0)) {
-            return Err(Error::argument(
-                operator,
-                format!(
-                    "{rows} permuted rows are not whole sort tiles of {}",
-                    TILE.0
-                ),
-            ));
-        }
-        let tiles = rows / u64::from(TILE.0);
-        let mut required = vec![
-            ("tile_to_expert", tile_to_expert, tiles),
-            ("tile_to_limit", tile_to_limit, tiles),
-            ("num_non_exiting_tiles", live_tiles, 1),
-        ];
-        if gather {
-            required.push(("permuted_to_token", permuted_to_token, rows));
-        }
-        for (what, map, extent) in required {
-            if map.dtype != DType::U32 || map.numel() < extent {
-                return Err(Error::argument(
-                    operator,
-                    format!(
-                        "the map {what} is {} {:?}; it holds {extent} u32 entries",
-                        abi::name(map.dtype),
-                        map.dims()
-                    ),
-                ));
-            }
-        }
-        require_offsets(
-            operator,
-            (rows * stride.max(k)).max(rows * width).max(stack_rows * k),
-        )?;
-
-        let activation = gated.map_or("silu", |activation| activation.as_str());
-        let module = compute::module(
-            &GROUPED,
-            &[
-                ("x_ptr", pointer(dtype, stride.is_multiple_of(8))),
-                ("values_ptr", Value::aligned(pointer_type)),
-                ("scales_ptr", scale_pointer(packing)),
-                ("tensor_scales_ptr", Value::of("*fp32")),
-                ("tile_to_expert_ptr", Value::of("*i32")),
-                ("tile_to_limit_ptr", Value::of("*i32")),
-                ("permuted_to_token_ptr", Value::of("*i32")),
-                ("live_tiles_ptr", Value::of("*i32")),
-                ("out_ptr", pointer(dtype, true)),
-                ("width", crate::triton::extent(width)),
-                ("k", Value::aligned("i32")),
-                ("x_row_stride", crate::triton::extent(stride)),
-                ("experts", Value::of("i32")),
-                ("PACKING", packing.as_str().into()),
-                ("GATHER", gather.into()),
-                ("GATED", gated.is_some().into()),
-                ("ACTIVATION", activation.into()),
-                ("TILE", u64::from(TILE.0).into()),
-                ("BLOCK_M", block_m.into()),
-                ("BLOCK_N", BLOCK_N.into()),
-                ("BLOCK_K", block_k.into()),
-                ("BLOCK_ROWS", block_rows.into()),
-                ("num_warps", warps.into()),
-                ("num_stages", stages.into()),
-            ],
-        )?;
-
-        let tensor_scales = tensor_scales.unwrap_or(out);
-        compute::launch(
-            &module,
-            LaunchGrid::new([
-                tiles * u64::from(TILE.0) / block_m,
-                width.div_ceil(BLOCK_N),
-                1,
-            ])?,
-            &mut [
-                Arg::Read(x),
-                Arg::Read(values),
-                Arg::Read(scales),
-                Arg::Read(tensor_scales),
-                Arg::Read(tile_to_expert),
-                Arg::Read(tile_to_limit),
-                Arg::Read(permuted_to_token),
-                Arg::Read(live_tiles),
-                Arg::Write(out),
-                Arg::I32(width as i32),
-                Arg::I32(k as i32),
-                Arg::I32(stride as i32),
-                Arg::I32(experts as i32),
-            ],
-        )
-    }
-}
-
-/// `gather_dequant_gemm` on the grouped program.
-struct GatherTriton;
-
-impl Kernel<GatherDequantGemm> for GatherTriton {
-    fn launch(&self, args: GatherDequantGemmArgs) -> Result<()> {
-        if !matches!(
-            args.activation,
-            ops::activation::Activation::Silu | ops::activation::Activation::GeluTanh
-        ) {
-            return Err(Error::argument(
-                "gather_dequant_gemm",
-                format!(
-                    "the gated activation {}: silu or gelu_tanh",
-                    args.activation
-                ),
-            ));
-        }
-
-        Grouped {
-            operator: "gather_dequant_gemm",
-            x: &args.hidden,
-            values: &args.values,
-            scales: &args.scales,
-            tensor_scales: args.tensor_scales.as_ref(),
-            maps: [
-                &args.tile_to_expert,
-                &args.tile_to_limit,
-                &args.permuted_to_token,
-                &args.num_non_exiting_tiles,
-            ],
-            out: &args.out,
-            gated: Some(args.activation),
-            gather: true,
-            tokens: args.hidden.dim(0),
-            packing: args.packing,
-        }
-        .launch()
-    }
-}
-
-/// `route_dequant_gemm` on the grouped program.
-struct RouteTriton;
-
-impl Kernel<RouteDequantGemm> for RouteTriton {
-    fn launch(&self, args: RouteDequantGemmArgs) -> Result<()> {
-        // The routed product reads the permuted rows themselves: the token map's port takes the
-        // tile map, which a program compiled without a gather never loads.
-        Grouped {
-            operator: "route_dequant_gemm",
-            x: &args.rows,
-            values: &args.values,
-            scales: &args.scales,
-            tensor_scales: args.tensor_scales.as_ref(),
-            maps: [
-                &args.tile_to_expert,
-                &args.tile_to_limit,
-                &args.tile_to_expert,
-                &args.num_non_exiting_tiles,
-            ],
-            out: &args.out,
-            gated: None,
-            gather: false,
-            tokens: u64::from(args.tokens),
-            packing: args.packing,
-        }
-        .launch()
     }
 }

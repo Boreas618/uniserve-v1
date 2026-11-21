@@ -24,6 +24,7 @@
 //! A model that computes a prompt whole (a text encoder) places its images itself, by the
 //! prompt's coordinates ([`rope_index`]) and image rows ([`vision_rows`]).
 
+use layers::quantization::Quantization;
 use layers::nn::{Linear, Rotary};
 use layers::ops::{
     ApplyRotaryEmb, ApplyRotaryEmbArgs, DenseAttentionVarlen, DenseAttentionVarlenArgs, Gelu,
@@ -36,6 +37,18 @@ use serde_json::Value;
 /// The tower's normalizations' variance floor, and its rotary base.
 const LAYER_NORM_EPS: f32 = 1e-6;
 const ROPE_THETA: f32 = 10_000.0;
+
+/// The function of a model that takes images which computes one image's rows into its context
+/// keyed by content.
+pub const ENCODE: &str = "encode";
+
+/// The token a Qwen chat template writes once where an image stands, which the image's rows
+/// replace.
+pub const IMAGE_PAD: &str = "<|image_pad|>";
+
+/// The markup a Qwen chat template writes for one image part: a vision block of one
+/// [`IMAGE_PAD`].
+pub const IMAGE_MARKUP: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
 /// The field of an `encode` call's request record that states the image's patch grid,
 /// `"time,rows,columns"`, as the base writes it.
@@ -382,16 +395,21 @@ pub struct VisionTower {
 }
 
 impl VisionTower {
-    /// The tower of `config` at `weights` (`model.visual`).
+    /// The tower of `config` at `weights` (`model.visual`), its projections in the
+    /// representation `quantization` states.
     ///
     /// # Errors
     ///
     /// A tensor the checkpoint does not hold.
-    pub fn new(config: VisionConfig, weights: &Weights<'_>) -> Result<Self> {
+    pub fn new(
+        config: VisionConfig,
+        weights: &Weights<'_>,
+        quantization: &Quantization,
+    ) -> Result<Self> {
         let hidden = config.hidden;
         let merged_width = hidden * config.merge * config.merge;
         let linear = |weights: Weights<'_>, input: usize, output: usize| {
-            Linear::biased(weights, input, output, Parallel::None)
+            Linear::biased(weights, quantization, input, output, Parallel::None)
         };
         let merger = |weights: Weights<'_>, postshuffle: bool| -> Result<PatchMerger> {
             let norm_width = if postshuffle { merged_width } else { hidden };
@@ -451,7 +469,7 @@ impl VisionTower {
         let patch_bias = patch_proj.at("bias").tensor(&[hidden], Parallel::None)?;
 
         Ok(Self {
-            patch_embed: Linear::from_weight(patch_weight, Parallel::None).with_bias(patch_bias),
+            patch_embed: Linear::from_weight(patch_weight).with_bias(patch_bias),
             pos_embed: weights.at("pos_embed").at("weight").tensor(
                 &[config.side * config.side, hidden],
                 Parallel::None,

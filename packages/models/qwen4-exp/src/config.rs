@@ -1,8 +1,10 @@
 //! The fields of `config.json` the model reads.
 
+use layers::quantization::Quantization;
 use layers::nn::{GatedDeltaConfig, NgramConfig, PleConfig, Rotary};
-use layers::ops::axes;
+use layers::ops::{INDEX_KEYS, KEYS, RING_KEYS, RING_POSITIONS, VALUES, WINDOW, axes};
 use serde::Deserialize;
+use uniserve::context::Context;
 use uniserve::prelude::{DType, Error, Result};
 
 /// A Qwen3.8 Flash Next checkpoint's configuration (`Qwen4ExpConfig`), whose language model's
@@ -10,6 +12,9 @@ use uniserve::prelude::{DType, Error, Result};
 #[derive(Clone, Debug, Deserialize)]
 pub struct Config {
     pub text_config: TextConfig,
+    /// How the checkpoint stores its projections (`quantization_config`), normalized as read.
+    #[serde(default, rename = "quantization_config")]
+    pub quantization: Quantization,
 }
 
 /// What a layer mixes its tokens with (`layer_types`).
@@ -221,37 +226,55 @@ impl TextConfig {
             .next_multiple_of(self.indexer_compress_ratio)
     }
 
-    /// The bytes one position takes over every attention layer on a rank that holds `kv_heads`
-    /// key/value heads, activations of `element` bytes: its keys and values, and its share of an
-    /// index key, which every rank keeps.
-    pub fn attention_bytes(&self, kv_heads: usize, element: usize) -> usize {
-        let index = self.indexer_head_dim * element / self.indexer_compress_ratio;
+    /// The appended context of every attention layer on a rank that holds `kv_heads` key/value
+    /// heads, in `dtype`: each position's keys and values, and the index key of each group of
+    /// `indexer_compress_ratio` positions, which every rank keeps.
+    pub fn attention_context(&self, kv_heads: usize, dtype: DType) -> Context {
+        let entry = [kv_heads, self.head_dim];
 
-        self.layers_of(LayerType::FullAttention) * (2 * kv_heads * self.head_dim * element + index)
+        Context::append(
+            self.layers_of(LayerType::FullAttention),
+            &[
+                (KEYS, dtype, &entry),
+                (VALUES, dtype, &entry),
+                (INDEX_KEYS, dtype, &[self.indexer_head_dim]),
+            ],
+        )
+        .every(INDEX_KEYS, self.indexer_compress_ratio)
     }
 
-    /// The bytes one request's state takes over every gated delta layer on a rank of a tensor
-    /// split of `parts`.
-    pub fn gated_delta_bytes(&self, parts: usize, element: usize) -> usize {
-        self.layers_of(LayerType::LinearAttention) * self.gated_delta().layer_bytes(parts, element)
+    /// The overwritten context of every gated delta layer on a rank of a tensor split of
+    /// `parts`, its convolution windows in `dtype`.
+    pub fn gated_delta_context(&self, parts: usize, dtype: DType) -> Context {
+        self.gated_delta()
+            .context(self.layers_of(LayerType::LinearAttention), parts, dtype)
     }
 
-    /// The bytes one request's PLE convolution windows take: the last `(taps − 1) · n` inputs
-    /// of the streams' width.
-    pub fn ple_bytes(&self, element: usize) -> usize {
+    /// The overwritten context of the PLE convolutions: each PLE layer keeps a request's last
+    /// `(taps − 1) · n` inputs of the streams' width, in `dtype`.
+    pub fn ple_context(&self, dtype: DType) -> Context {
         let window = (self.ple_conv_kernel_size - 1) * self.ngram_size;
 
-        self.ple_layer_ids.len() * window * self.streams_width() * element
+        Context::overwrite(
+            self.ple_layer_ids.len(),
+            &[(WINDOW, dtype, &[window, self.streams_width()])],
+        )
     }
 
-    /// The bytes one request's rings take: each attention layer's raw index keys and their
-    /// rotary coordinates, `capacity` of each, a coordinate row of the axes padded to a power of
-    /// two of I32 lanes, as the base's ring keeps them.
-    pub fn ring_bytes(&self, element: usize) -> usize {
-        let axes = self.rope_parameters.mrope_section.len();
-        let row = self.indexer_head_dim * element + axes.max(1).next_power_of_two() * 4;
+    /// The overwritten context of the rings: each attention layer keeps `capacity` of a
+    /// request's raw index keys in `dtype` and their rotary coordinates, a row of the axes padded
+    /// to a power of two of I32 lanes.
+    pub fn ring_context(&self, dtype: DType) -> Context {
+        let capacity = self.ring_capacity();
+        let lanes = self.rope_parameters.mrope_section.len().max(1).next_power_of_two();
 
-        self.layers_of(LayerType::FullAttention) * self.ring_capacity() * row
+        Context::overwrite(
+            self.layers_of(LayerType::FullAttention),
+            &[
+                (RING_KEYS, dtype, &[capacity, self.indexer_head_dim]),
+                (RING_POSITIONS, DType::I32, &[capacity, lanes]),
+            ],
+        )
     }
 
     pub fn dtype(&self) -> DType {

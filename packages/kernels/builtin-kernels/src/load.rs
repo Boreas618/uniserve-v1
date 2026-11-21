@@ -5,21 +5,33 @@ use std::sync::Mutex;
 
 use uniserve::checkpoint::{Load, LoadArgs};
 use uniserve::kernel::Kernel;
-use uniserve::tensor::Tensor;
+use uniserve::tensor::{DType, Tensor};
 use uniserve::tier::{Key, Tier};
 use uniserve::{Error, Result, base, register};
 
 /// Default safetensors weight loader registered at `load/safetensors`.
 ///
-/// Reads the checkpoint shard via [`uniserve::checkpoint::Weights::stored`] and verifies that its
-/// shape matches the model constructor's declared shard shape when the stored element type matches
-/// the requested compute dtype.
+/// Reads the checkpoint shard via [`uniserve::checkpoint::Weights::stored`] and delivers it in the
+/// element type the model computes with ([`LoadArgs::dtype`]), as `load/dummy` makes it:
+///
+/// - a floating-point tensor stored in another floating-point type (BF16, F16, F32) is read
+///   converted by the base, each element rounded to nearest even, so the stored type is never
+///   held beside it;
+/// - bytes stored as another byte type (U8, FP8) and 32-bit integers stored as the other 32-bit
+///   integer type are the same bits, viewed as the type the model reads them as;
+/// - any other pair is refused, naming both types, so a model never computes on a type it did not
+///   ask for.
+///
+/// A tensor stored in the requested type is checked against the model's declared shard shape.
 pub(crate) struct SafetensorsLoad;
 
 impl Kernel<Load> for SafetensorsLoad {
     fn launch(&self, a: LoadArgs<'_>) -> Result<()> {
-        let stored = a.weights.stored(a.parallel)?;
-        if !a.shape.is_empty() && stored.dtype() == a.dtype && stored.shape() != a.shape {
+        // The base reads a floating tensor in the requested floating type, converted as it
+        // reads it; any other comes in its stored type, which is viewed or refused below.
+        let stored = a.weights.stored(a.parallel, a.shape, a.dtype)?;
+        let held = stored.dtype();
+        if !a.shape.is_empty() && stored.shape() != a.shape {
             return Err(Error::new(format!(
                 "load/safetensors `{}`: expected shape {:?}, checkpoint holds {:?}",
                 a.weights.path(),
@@ -27,8 +39,23 @@ impl Kernel<Load> for SafetensorsLoad {
                 stored.shape(),
             )));
         }
-        *a.loaded = Some(stored);
-        Ok(())
+        if held == a.dtype {
+            *a.loaded = Some(stored);
+            return Ok(());
+        }
+
+        let bytes = |dtype: DType| matches!(dtype, DType::U8 | DType::Fp8);
+        let integers = |dtype: DType| matches!(dtype, DType::I32 | DType::U32);
+        if (bytes(held) && bytes(a.dtype)) || (integers(held) && integers(a.dtype)) {
+            *a.loaded = Some(stored.view_as(a.dtype)?);
+            return Ok(());
+        }
+        Err(Error::new(format!(
+            "load/safetensors `{}`: the model computes with {:?}, and the checkpoint holds \
+             {held:?}, which no conversion or view of the same bits turns into it",
+            a.weights.path(),
+            a.dtype,
+        )))
     }
 }
 

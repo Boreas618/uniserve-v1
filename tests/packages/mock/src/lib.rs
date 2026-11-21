@@ -11,7 +11,7 @@
 
 use layers::ops::{Sample, SampleArgs};
 use uniserve::checkpoint::{Load, LoadArgs};
-use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
+use uniserve::compute::{self, Arg, Constant, Grid, Source, Value};
 use uniserve::kernel::Kernel;
 use uniserve::speculative::{Accept, AcceptArgs};
 use uniserve::tensor::{DType, Tensor};
@@ -19,28 +19,19 @@ use uniserve::tier::{Key, Tier};
 use uniserve::{Error, Result, register};
 
 const FILL_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "fill.py",
-        text: include_str!("fill.py"),
-    }],
+    files: &[uniserve::kernel_file!("fill.py", "fill.py")],
     module: "fill",
     kernel: "fill",
 };
 
 const CONSTANT_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "constant.py",
-        text: include_str!("constant.py"),
-    }],
+    files: &[uniserve::kernel_file!("constant.py", "constant.py")],
     module: "constant",
     kernel: "constant",
 };
 
 const PREFIX_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "prefix.py",
-        text: include_str!("prefix.py"),
-    }],
+    files: &[uniserve::kernel_file!("prefix.py", "prefix.py")],
     module: "prefix",
     kernel: "prefix",
 };
@@ -67,6 +58,8 @@ fn triton_pointer(dtype: DType) -> Result<Value> {
         DType::I64 => "*i64",
         DType::U32 => "*u32",
         DType::U8 => "*u8",
+        DType::I16 => "*i16",
+        DType::F64 => "*fp64",
     };
     Ok(Value::Type {
         name,
@@ -107,8 +100,8 @@ fn fill(tensor: &mut Tensor, seed: u64) -> Result<()> {
         Grid::linear(count.div_ceil(BLOCK)),
         &mut [
             Arg::Write(tensor),
-            Arg::Integer(seed as usize),
-            Arg::Integer(count),
+            Arg::from(seed as usize),
+            Arg::from(count),
         ],
     )
 }
@@ -172,13 +165,14 @@ impl Kernel<Sample> for Fixed {
         compute::launch(
             &program,
             Grid::linear(count.div_ceil(BLOCK)),
-            &mut [Arg::Write(a.tokens), Arg::Integer(count)],
+            &mut [Arg::Write(a.tokens), Arg::from(count)],
         )
     }
 }
 
 /// Speculative acceptance at `accept`: accepts `min(self.accept, drafts_in_window)` drafts per
-/// request so every verification step commits a deterministic prefix length.
+/// request so every verification step commits a deterministic prefix length, whatever the
+/// rejection sampling method its `rates` and `draws` state.
 pub struct Agreed {
     accept: usize,
 }
@@ -222,7 +216,7 @@ impl Kernel<Accept> for Agreed {
                 Arg::Read(a.firsts),
                 Arg::Write(a.agreed),
                 Arg::Write(a.last),
-                Arg::Integer(rows),
+                Arg::from(rows),
             ],
         )
     }

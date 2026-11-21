@@ -45,12 +45,9 @@
 use crate::Op;
 use crate::operand::Operand;
 
-/// Channels of the packed output: the ImageNet constants' length, and the only value the reference's
-/// de-normalization has constants for.
-pub const CHANNELS: u32 = 3;
-
 /// The arguments of one `rgb_bytes` launch.
 #[derive(Clone, crate::Args)]
+#[listed]
 pub struct Args {
     /// `[channels, frames, rows, columns]` the normalized raster: the decoder's own element type
     /// (f16, bf16 or f32).

@@ -9,3 +9,4 @@ pub mod chat;
 pub mod nn;
 pub mod ops;
 pub mod prelude;
+pub mod quantization;

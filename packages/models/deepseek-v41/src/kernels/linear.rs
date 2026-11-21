@@ -1,6 +1,6 @@
 //! Quantization, block-scaled MXFP8 and BF16 linear projections, and bounded SwiGLU kernels.
 
-use uniserve::compute::{self, Arg, File, Grid, Source, Value};
+use uniserve::compute::{self, Arg, Grid, Source, Value};
 use uniserve::kernel::Kernel;
 use uniserve::tensor::{DType, Tensor};
 use uniserve::{Error, Result, register};
@@ -10,14 +10,8 @@ use super::{DEVICE_SMS, HC_ROPE_QUANT_SM100, LINEAR_PROGRAMS, Param, launch, war
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` dense MXFP8 GEMM cubins.
 const BLOCK_LINEAR_SM100: Source = Source::Cuda {
     files: &[
-        File {
-            path: "block_linear_sm100_build.py",
-            text: include_str!("../block_linear_sm100_build.py"),
-        },
-        File {
-            path: "block_linear_sm100.cu",
-            text: include_str!("../block_linear_sm100.cu"),
-        },
+        uniserve::kernel_file!("block_linear_sm100_build.py", "block_linear_sm100_build.py"),
+        uniserve::kernel_file!("block_linear_sm100.cu", "block_linear_sm100.cu"),
     ],
     module: "block_linear_sm100_build",
 };
@@ -51,8 +45,8 @@ impl Kernel<Quantize> for QuantizeKernel {
                 Arg::Read(a.x),
                 Arg::Write(a.codes),
                 Arg::Write(a.scales),
-                Arg::Integer(rows),
-                Arg::Integer(width),
+                Arg::from(rows),
+                Arg::from(width),
             ];
             return compute::launch(&module, Grid::linear(n_u4.div_ceil(256)), &mut args);
         }
@@ -194,15 +188,15 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
                 Arg::Write(&mut *a.out),
                 Arg::Write(&mut partial),
                 Arg::Write(&mut tmap_ws),
-                Arg::Integer(rows),
-                Arg::Integer(columns),
-                Arg::Integer(depth),
-                Arg::Integer(a_pitch),
-                Arg::Integer(s_pitch),
-                Arg::Integer(out_pitch),
-                Arg::Integer(a.groups),
-                Arg::Integer(splits),
-                Arg::Integer(chunk_k),
+                Arg::from(rows),
+                Arg::from(columns),
+                Arg::from(depth),
+                Arg::from(a_pitch),
+                Arg::from(s_pitch),
+                Arg::from(out_pitch),
+                Arg::from(a.groups),
+                Arg::from(splits),
+                Arg::from(chunk_k),
             ];
             compute::launch(
                 &module,
@@ -221,8 +215,8 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
             let mut sargs = vec![
                 Arg::Read(&partial),
                 Arg::Write(a.out),
-                Arg::Integer(count),
-                Arg::Integer(splits),
+                Arg::from(count),
+                Arg::from(splits),
             ];
             return compute::launch(&sum_mod, Grid::linear(count.div_ceil(1024)), &mut sargs);
         }
@@ -456,15 +450,15 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
             Arg::Write(&mut dummy_out),
             Arg::Write(&mut partial),
             Arg::Write(&mut tmap_ws),
-            Arg::Integer(rows),
-            Arg::Integer(columns),
-            Arg::Integer(depth),
-            Arg::Integer(a_pitch),
-            Arg::Integer(s_pitch),
-            Arg::Integer(out_pitch),
-            Arg::Integer(a.groups),
-            Arg::Integer(splits),
-            Arg::Integer(chunk_k),
+            Arg::from(rows),
+            Arg::from(columns),
+            Arg::from(depth),
+            Arg::from(a_pitch),
+            Arg::from(s_pitch),
+            Arg::from(out_pitch),
+            Arg::from(a.groups),
+            Arg::from(splits),
+            Arg::from(chunk_k),
         ];
         compute::launch(
             &module,
@@ -482,8 +476,8 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
             Arg::Read(&partial),
             Arg::Write(a.out_codes),
             Arg::Write(a.out_scales),
-            Arg::Integer(count),
-            Arg::Integer(splits),
+            Arg::from(count),
+            Arg::from(splits),
         ];
         compute::launch(
             &sum_q_mod,
@@ -637,9 +631,9 @@ impl Kernel<SwigluQuant> for SwigluQuantKernel {
                 Arg::Read(a.x),
                 Arg::Write(a.codes),
                 Arg::Write(a.scales),
-                Arg::Integer(rows),
-                Arg::Integer(width),
-                Arg::Float(a.limit),
+                Arg::from(rows),
+                Arg::from(width),
+                Arg::from(a.limit),
             ];
             return compute::launch(&module, Grid::linear(n_u4.div_ceil(256)), &mut args);
         }

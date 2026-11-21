@@ -1,8 +1,7 @@
 //! Shared n-gram token history, chunked table loading, E4M3 decoding, and PLE n-gram layers.
 //!
 //! Used by both Engram (`deepseek-v41`) and PLE (`qwen4-exp`) n-gram memory architectures:
-//! - [`token_history`] fetches each request's preceding token ids from the base's [`TokenHistory`]
-//!   operator;
+//! - [`token_history`] reads each row's preceding token ids the base lends the step;
 //! - [`chunked_rows`] loads row slices from huge tables stored across `<name>.<k>` row chunks;
 //! - [`e4m3_to_f32`] / [`e4m3_lut`] decode E4M3 table bytes into exact BF16/FP32 values;
 //! - [`NgramEmbedding`] and [`PleLayer`] implement hash-based E4M3 n-gram lookup, per-stream
@@ -15,29 +14,22 @@ use uniserve::compute::collective;
 use uniserve::context::Context;
 use uniserve::kernel::call;
 use uniserve::mesh::{Axis, Parallel, Split};
+use uniserve::primitives::Unary;
 use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result};
+use uniserve::{Error, Result, base};
 
 use super::hyper::centred_rms_norm;
 use super::layers::Linear;
-use crate::ops::{
-    CausalConv1d, CausalConv1dArgs, TensorExt, TokenHistory, TokenHistoryArgs, binary, concat,
-    unary,
-};
+use crate::ops::{CausalConv1d, CausalConv1dArgs, TensorExt, concat};
 
 /// One run of rows of a stored tensor, as a [`Selection`] of one axis lists it.
 type RowRun<'a> = [(usize, &'a [Range<usize>]); 1];
 
-/// Fetches `[requests, width]` U32 preceding token ids for every active request in the step,
-/// filling positions before the start of a sequence with `fill`.
+/// The step's `[tokens, width]` U32 token ids before each row, the oldest first, positions
+/// before a sequence's start holding `fill`: the history the base keeps for the model's
+/// declaration and lends the step (`base::token_history`).
 pub fn token_history(width: usize, fill: usize) -> Result<Tensor> {
-    let mut history = Tensor::unbound();
-    call::<TokenHistory>(TokenHistoryArgs {
-        width,
-        fill,
-        out: &mut history,
-    })?;
-    Ok(history)
+    Ok(Tensor::from_handle_raw(base::token_history(width, fill)?))
 }
 
 /// Loads rows `held` of a `[rows, width]` table stored either whole at `weights` (when
@@ -243,7 +235,7 @@ impl NgramEmbedding {
 
     /// Table row indices `[tokens, heads]` I64 for `context` (`[tokens, ngram_size]` U32).
     pub fn ids(&self, context: &Tensor) -> Result<Tensor> {
-        use binary::{ADD, EQ, LT, MUL, REMAINDER, XOR};
+        use uniserve::primitives::Binary::{Add, BitwiseXor, Eq, Lt, Mul, Remainder};
 
         let (tokens, order) = (context.len(), context.width());
         let wide = context.to_dtype(DType::I64)?;
@@ -252,7 +244,7 @@ impl NgramEmbedding {
         let eos = scalar_int(self.eos, &wide)?;
 
         let per = [tokens, self.heads_per_ngram];
-        let mut mixed = token(order - 1)?.binary(&multiplier(0)?, MUL)?;
+        let mut mixed = token(order - 1)?.binary(&multiplier(0)?, Mul)?;
         let mut ended: Option<Tensor> = None;
         let mut hashes = Vec::with_capacity(order - 1);
         for shift in 1..order {
@@ -260,9 +252,9 @@ impl NgramEmbedding {
             if let Some(ended) = &ended {
                 candidate = ended.where_cond(&eos.broadcast_as(&[tokens, 1])?, &candidate)?;
             }
-            ended = Some(candidate.binary(&eos, EQ)?);
+            ended = Some(candidate.binary(&eos, Eq)?);
 
-            mixed = mixed.binary(&candidate.binary(&multiplier(shift)?, MUL)?, XOR)?;
+            mixed = mixed.binary(&candidate.binary(&multiplier(shift)?, Mul)?, BitwiseXor)?;
             hashes.push(mixed.broadcast_as(&per)?);
         }
         let hashes = concat(&hashes.iter().collect::<Vec<_>>(), 1)?;
@@ -270,18 +262,18 @@ impl NgramEmbedding {
         // Non-negative remainder matching `torch.remainder`.
         let heads = self.ngram_heads_vocab_sizes.len();
         let sizes = self.ngram_heads_vocab_sizes.reshape(&[1, heads])?;
-        let remainders = hashes.binary(&sizes, REMAINDER)?;
+        let remainders = hashes.binary(&sizes, Remainder)?;
         let remainders = remainders
-            .scalar(LT, 0.0)?
-            .where_cond(&remainders.binary(&sizes, ADD)?, &remainders)?;
+            .scalar(Lt, 0.0)?
+            .where_cond(&remainders.binary(&sizes, Add)?, &remainders)?;
 
-        remainders.binary(&self.ngram_heads_offsets.reshape(&[1, heads])?, ADD)
+        remainders.binary(&self.ngram_heads_offsets.reshape(&[1, heads])?, Add)
     }
 
     /// Decoded and scaled n-gram embedding `[tokens, heads · head_dim]`, summed over the tensor
     /// group when sharded.
     pub fn forward(&self, context: &Tensor) -> Result<Tensor> {
-        use binary::{GE, LT, MAXIMUM, MINIMUM, MUL, SUB};
+        use uniserve::primitives::Binary::{Ge, Lt, Maximum, Minimum, Mul, Sub};
 
         let ids = self.ids(context)?;
         let (tokens, heads) = (ids.len(), ids.width());
@@ -290,13 +282,13 @@ impl NgramEmbedding {
 
         let local = ids
             .reshape(&[tokens * heads])?
-            .binary(&scalar_int(self.first, &ids)?, SUB)?;
+            .binary(&scalar_int(self.first, &ids)?, Sub)?;
         let owned = local
-            .scalar(GE, 0.0)?
-            .binary(&local.binary(&scalar_int(rows, &local)?, LT)?, MUL)?;
+            .scalar(Ge, 0.0)?
+            .binary(&local.binary(&scalar_int(rows, &local)?, Lt)?, Mul)?;
         let index = local
-            .scalar(MAXIMUM, 0.0)?
-            .binary(&scalar_int(rows - 1, &local)?, MINIMUM)?
+            .scalar(Maximum, 0.0)?
+            .binary(&scalar_int(rows - 1, &local)?, Minimum)?
             .to_dtype(DType::U32)?;
 
         let bytes = self
@@ -311,7 +303,7 @@ impl NgramEmbedding {
 
         let scaled = values
             .to_dtype(DType::F32)?
-            .binary(&self.weight_scale.to_dtype(DType::F32)?, MUL)?
+            .binary(&self.weight_scale.to_dtype(DType::F32)?, Mul)?
             .to_dtype(dtype)?;
         if !self.sharded {
             return scaled.reshape(&[tokens, heads * self.head_dim]);
@@ -375,7 +367,7 @@ impl PleLayer {
 
         Ok(Self {
             ple_embedding: NgramEmbedding::new(&config.ngram, weights.at("ple_embedding"), split)?,
-            key_proj: Linear::from_weight(key_proj, Parallel::None),
+            key_proj: Linear::from_weight(key_proj),
             norm_key: gain("norm_key")?,
             norm_query: gain("norm_query")?,
             norm_conv: gain("norm_conv")?,
@@ -397,7 +389,7 @@ impl PleLayer {
         windows: &mut Context,
         layer: usize,
     ) -> Result<Tensor> {
-        use binary::{ADD, DIV, MAXIMUM, MUL};
+        use uniserve::primitives::Binary::{Add, Div, Maximum, Mul};
 
         let tokens = streams.len();
         let (count, hidden) = (self.streams, self.hidden);
@@ -417,29 +409,29 @@ impl PleLayer {
         let query = centred_rms_norm(&streams.reshape(&per_stream)?, &self.norm_query, self.eps)?;
         let products = rounded(
             key.to_dtype(DType::F32)?
-                .binary(&query.to_dtype(DType::F32)?, MUL)?,
+                .binary(&query.to_dtype(DType::F32)?, Mul)?,
         )?;
         drop((key, query));
         let agreement = rounded(products.sum(1)?.reshape(&[tokens * count, 1])?)?;
-        let scaled = rounded(agreement.binary(&self.root_hidden, DIV)?)?;
+        let scaled = rounded(agreement.binary(&self.root_hidden, Div)?)?;
         let magnitude = rounded(
             scaled
-                .unary(unary::ABS)?
-                .scalar(MAXIMUM, 1e-6)?
-                .unary(unary::SQRT)?,
+                .unary(Unary::Abs)?
+                .scalar(Maximum, 1e-6)?
+                .unary(Unary::Sqrt)?,
         )?;
         let gate = rounded(
             scaled
-                .unary(unary::SIGN)?
-                .binary(&magnitude, MUL)?
-                .unary(unary::SIGMOID)?,
+                .unary(Unary::Sign)?
+                .binary(&magnitude, Mul)?
+                .unary(Unary::Sigmoid)?,
         )?;
 
         let gated = gate
             .reshape(&[tokens, count, 1])?
             .binary(
                 &value.to_dtype(DType::F32)?.reshape(&[tokens, 1, hidden])?,
-                MUL,
+                Mul,
             )?
             .to_dtype(dtype)?;
         let normalized = centred_rms_norm(&gated.reshape(&per_stream)?, &self.norm_conv, self.eps)?;
@@ -457,12 +449,12 @@ impl PleLayer {
             layer,
             out: &mut convolved,
         })?;
-        let activated = rounded(convolved.to_dtype(DType::F32)?.unary(unary::SILU)?)?;
+        let activated = rounded(convolved.to_dtype(DType::F32)?.unary(Unary::Silu)?)?;
 
         gated
             .reshape(&[tokens, width])?
             .to_dtype(DType::F32)?
-            .binary(&activated, ADD)?
+            .binary(&activated, Add)?
             .to_dtype(dtype)
     }
 }

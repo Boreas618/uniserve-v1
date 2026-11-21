@@ -1,6 +1,6 @@
 //! DSpark 3-layer speculative drafter and distributed local-top-1 argmax kernels.
 
-use uniserve::compute::{self, Arg, File, Grid, Source, Value};
+use uniserve::compute::{self, Arg, Grid, Source, Value};
 use uniserve::kernel::Kernel;
 use uniserve::{Result, register};
 
@@ -9,14 +9,8 @@ use super::{ATTEND_SM100, Param, launch, warps};
 /// Blackwell `sm_100a` CUDA C++ DSpark distributed local-top-1 argmax kernels (`Source::Cuda`).
 const DSPARK_CUDA: Source = Source::Cuda {
     files: &[
-        File {
-            path: "dspark_cuda.cu",
-            text: include_str!("../dspark_cuda.cu"),
-        },
-        File {
-            path: "dspark_cuda_build.py",
-            text: include_str!("../dspark_cuda_build.py"),
-        },
+        uniserve::kernel_file!("dspark_cuda.cu", "dspark_cuda.cu"),
+        uniserve::kernel_file!("dspark_cuda_build.py", "dspark_cuda_build.py"),
     ],
     module: "dspark_cuda_build",
 };
@@ -269,15 +263,15 @@ impl Kernel<DsparkAttendInvQuant> for DsparkAttendInvQuantKernel {
             Arg::Read(a.freq),
             Arg::Write(a.codes),
             Arg::Write(a.scales),
-            Arg::Integer(requests),
-            Arg::Integer(heads),
-            Arg::Integer(width),
-            Arg::Integer(pitch),
-            Arg::Integer(a.stage_off),
-            Arg::Integer(page),
-            Arg::Integer(a.window),
-            Arg::Integer(a.drafts),
-            Arg::Float(a.scale),
+            Arg::from(requests),
+            Arg::from(heads),
+            Arg::from(width),
+            Arg::from(pitch),
+            Arg::from(a.stage_off),
+            Arg::from(page),
+            Arg::from(a.window),
+            Arg::from(a.drafts),
+            Arg::from(a.scale),
         ];
         compute::launch(
             &module,
@@ -319,11 +313,11 @@ impl Kernel<DsparkLocalArgmax> for DsparkLocalArgmaxKernel {
             Arg::Read(a.local_base),
             Arg::Read(a.local_mk),
             Arg::Write(a.out_best),
-            Arg::Integer(shard_stride),
-            Arg::Integer(a.valid_cols),
-            Arg::Integer(a.rank_base),
-            Arg::Integer(a.step),
-            Arg::Integer(a.drafts),
+            Arg::from(shard_stride),
+            Arg::from(a.valid_cols),
+            Arg::from(a.rank_base),
+            Arg::from(a.step),
+            Arg::from(a.drafts),
         ];
         compute::launch(&module, Grid::linear(rows), &mut args)
     }
@@ -354,9 +348,9 @@ impl Kernel<DsparkReduceArgmax> for DsparkReduceArgmaxKernel {
         let mut args = vec![
             Arg::Read(a.all_best),
             Arg::Write(a.out_tok),
-            Arg::Integer(rows),
-            Arg::Integer(a.ranks),
-            Arg::Integer(a.vocab),
+            Arg::from(rows),
+            Arg::from(a.ranks),
+            Arg::from(a.vocab),
         ];
         compute::launch(&module, Grid::linear(rows.div_ceil(32)), &mut args)
     }
@@ -457,9 +451,9 @@ impl Kernel<LocalArgmax> for LocalArgmaxKernel {
         let mut args = vec![
             Arg::Read(a.local_logits),
             Arg::Write(a.out_best),
-            Arg::Integer(shard_stride),
-            Arg::Integer(a.valid_cols),
-            Arg::Integer(a.rank_base),
+            Arg::from(shard_stride),
+            Arg::from(a.valid_cols),
+            Arg::from(a.rank_base),
         ];
         compute::launch(&module, Grid::linear(rows), &mut args)
     }

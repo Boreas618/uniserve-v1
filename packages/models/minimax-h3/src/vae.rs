@@ -15,12 +15,12 @@ use std::ops::Range;
 use layers::nn::{Linear, Rotary};
 use layers::ops::{
     DenseAttentionVarlen, DenseAttentionVarlenArgs, Gemm, GemmArgs, GridPositions,
-    GridPositionsArgs, QkRmsRope, QkRmsRopeArgs, RmsNormAs, RmsNormAsArgs,
-    ScaledResidualLayerNorm, ScaledResidualLayerNormArgs, ScaledResidualRmsNorm,
-    ScaledResidualRmsNormArgs, StitchTiles, StitchTilesArgs, ValueFirstSwiglu,
-    ValueFirstSwigluArgs,
+    GridPositionsArgs, QkRmsRope, QkRmsRopeArgs, RmsNormAs, RmsNormAsArgs, ScaledResidualLayerNorm,
+    ScaledResidualLayerNormArgs, ScaledResidualRmsNorm, ScaledResidualRmsNormArgs, StitchTiles,
+    StitchTilesArgs, ValueFirstSwiglu, ValueFirstSwigluArgs,
 };
 use layers::prelude::*;
+use layers::quantization::Quantization;
 use serde_json::Value;
 
 /// The decoder's projections compute in FP16, its stream in FP32.
@@ -205,15 +205,19 @@ impl DecoderBlock {
     fn new(config: &VideoVaeConfig, weights: &Weights<'_>) -> Result<Self> {
         let width = (config.heads * config.head_dim) as usize;
         let square = |name: &str| -> Result<Linear> {
-            Linear::biased(weights.at(name), width, width, Parallel::None)?.to_dtype(ACTIVATION)
+            Linear::biased(
+                weights.at(name).with_dtype(ACTIVATION),
+                &Quantization::DENSE,
+                width,
+                width,
+                Parallel::None,
+            )
         };
         let stored = |name: &str| -> Result<Linear> {
-            let w = weights.at(name);
+            let w = weights.at(name).with_dtype(ACTIVATION);
             let weight = w.at("weight").tensor(&[], Parallel::None)?;
             let bias = w.at("bias").tensor(&[], Parallel::None)?;
-            Linear::from_weight(weight, Parallel::None)
-                .with_bias(bias)
-                .to_dtype(ACTIVATION)
+            Ok(Linear::from_weight(weight).with_bias(bias))
         };
         let vector = |name: &str| weights.at(name).tensor(&[width], Parallel::None);
 
@@ -360,8 +364,8 @@ impl VideoDecoder {
         let statistic = |values: &[f32], like: &Tensor| -> Result<Tensor> {
             Tensor::host(values, &[values.len()])?.to_device(like)
         };
-        let patch = (config.out_channels * config.temporal * config.spatial * config.spatial)
-            as usize;
+        let patch =
+            (config.out_channels * config.temporal * config.spatial * config.spatial) as usize;
         let post_quant = weights.at("post_quant_conv");
         let post_quant_conv = post_quant
             .at("weight")
@@ -381,8 +385,13 @@ impl VideoDecoder {
                 .tensor(&[channels], Parallel::None)?
                 .to_dtype(ACTIVATION)?,
             post_quant_conv,
-            proj_in: Linear::biased(decoder.at("proj_in"), channels, width, Parallel::None)?
-                .to_dtype(ACTIVATION)?,
+            proj_in: Linear::biased(
+                decoder.at("proj_in").with_dtype(ACTIVATION),
+                &Quantization::DENSE,
+                channels,
+                width,
+                Parallel::None,
+            )?,
             register_tokens: decoder
                 .at("register_tokens")
                 .tensor(&[], Parallel::None)?
@@ -398,8 +407,13 @@ impl VideoDecoder {
                     .at("bias")
                     .tensor(&[width], Parallel::None)?,
             ),
-            proj_out: Linear::biased(decoder.at("proj_out"), width, patch, Parallel::None)?
-                .to_dtype(ACTIVATION)?,
+            proj_out: Linear::biased(
+                decoder.at("proj_out").with_dtype(ACTIVATION),
+                &Quantization::DENSE,
+                width,
+                patch,
+                Parallel::None,
+            )?,
             rotary: Rotary::repeated(config.rope_theta, config.rotated as usize, 3)?,
             config,
         })

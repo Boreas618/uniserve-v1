@@ -18,14 +18,14 @@ use crate::context::{self, CudaRecording, MetaRecording};
 use crate::conv::Conv;
 use crate::copy_strided::CopyStrided;
 use crate::elementwise::{
-    BinaryArgs, BinaryFunction, ElementwiseBinary, ElementwiseUnary, ElementwiseWhere, UnaryArgs,
-    UnaryFunction, WhereArgs,
+    BinaryArgs, ElementwiseBinary, ElementwiseUnary, ElementwiseWhere, UnaryArgs, WhereArgs,
 };
 use crate::fill::Fill;
 use crate::gemm::{Gemm, WeightOrder};
 use crate::index::Index;
 use crate::reduce::Reduce;
 use crate::{Error, Op, Operand, Result, call, cast, conv, copy_strided, gemm, index, reduce};
+use uniserve::primitives::{Binary, Indexing, Reduction, Unary};
 
 // ---------------------------------------------------------------------------
 // Device
@@ -436,11 +436,20 @@ impl CudaStorage {
             Some(size) => self.address + offset * size as u64,
         };
 
-        Ok(Operand::with_layout(
-            DevicePtr::from_address(address),
-            self.dtype,
-            layout,
-        ))
+        let operand = Operand::with_layout(DevicePtr::from_address(address), self.dtype, layout);
+        // A kernel's operand is what its launch reads or writes, whether it reaches the launch
+        // as an argument or inside a native call's structure: it folds into the fingerprint of
+        // the call recorded (`crate::fingerprint`).
+        context::fold_installed(|folder| {
+            folder.word(10);
+            folder.address(address);
+            folder.text(crate::abi::name(self.dtype));
+            for (dim, stride) in operand.dims().iter().zip(operand.strides()) {
+                folder.word(*dim as u64);
+                folder.word(*stride as u64);
+            }
+        });
+        Ok(operand)
     }
 
     /// The device-to-host read: every element of the storage, at the same positions.
@@ -579,6 +588,41 @@ pub unsafe fn external(
     device: &Device,
 ) -> Result<Tensor> {
     borrowed(address, shape.into(), dtype, device)
+}
+
+/// The tensor `operand` views, over memory it borrows for the duration of a call: what the base
+/// lends a package's kernel for an operand of a call it computes ([`crate::Packages`]), with the
+/// operand's extents and strides, so a kernel reads a broadcast, a slice or a permutation as the
+/// view it is.
+///
+/// `device` is the device of the context the call computes under; over the meta device the
+/// tensor is a meta tensor at the operand's address, which a profile run's kernel folds into its
+/// launch's fingerprint as the GPU's does.
+///
+/// # Errors
+///
+/// As [`external`].
+///
+/// # Safety
+///
+/// As [`external`], for every element the operand's layout addresses.
+pub unsafe fn lent(operand: &Operand, device: &Device) -> Result<Tensor> {
+    let layout = operand.layout();
+    // The storage spans every element the view reaches: the last element's offset plus one.
+    let span = layout
+        .dims()
+        .iter()
+        .zip(layout.stride())
+        .map(|(&extent, &stride)| extent.saturating_sub(1) * stride)
+        .sum::<usize>()
+        + usize::from(layout.shape().elem_count() > 0);
+    let gpu = gpu(device, "a tensor over a lent operand")?;
+    let storage = CudaStorage::borrowed(operand.ptr.address(), span, operand.dtype, gpu)?;
+
+    Ok(Tensor::from_layout(
+        Storage::Backend(Box::new(storage)),
+        Layout::new(layout.shape().clone(), layout.stride().to_vec(), 0),
+    ))
 }
 
 /// A tensor over retained storage: a weight or a published constant, which stays mapped at
@@ -818,7 +862,7 @@ fn matrix(
 
 impl CudaStorage {
     /// `function` of every element `layout` views, with the function's `scalars`.
-    fn map(&self, function: UnaryFunction, scalars: [f64; 2], layout: &Layout) -> Result<Self> {
+    fn map(&self, function: Unary, scalars: [f64; 2], layout: &Layout) -> Result<Self> {
         let x = self.operand(layout)?;
         let (storage, out) = output(layout.shape(), self.dtype())?;
 
@@ -836,14 +880,14 @@ impl CudaStorage {
     /// `function` of the elements of `self` and `rhs`, which their layouts view in one shape.
     fn zip(
         &self,
-        function: BinaryFunction,
+        function: Binary,
         rhs: &dyn BackendStorage,
         lhs_layout: &Layout,
         rhs_layout: &Layout,
     ) -> Result<Self> {
         let lhs = self.operand(lhs_layout)?;
         let rhs = Self::of(rhs)?.operand(rhs_layout)?;
-        let (storage, out) = output(lhs_layout.shape(), function.output(self.dtype()))?;
+        let (storage, out) = output(lhs_layout.shape(), crate::elementwise::output(function, self.dtype()))?;
 
         if out.numel() > 0 {
             call::<ElementwiseBinary>(BinaryArgs {
@@ -884,14 +928,14 @@ impl CudaStorage {
     }
 
     /// The elements `layout` views folded along `axes` by `function`.
-    fn folded(&self, function: reduce::Function, layout: &Layout, axes: &[usize]) -> Result<Self> {
+    fn folded(&self, function: Reduction, layout: &Layout, axes: &[usize]) -> Result<Self> {
         let mut dims = layout.dims().to_vec();
         for &axis in axes {
             dims[axis] = 1;
         }
 
         let x = self.operand(layout)?;
-        let (storage, out) = output(&Shape::from_dims(&dims), function.output(self.dtype()))?;
+        let (storage, out) = output(&Shape::from_dims(&dims), reduce::output(function, self.dtype()))?;
 
         // A sum over an axis of no element still has outputs to write, which are zero.
         if out.numel() > 0 {
@@ -923,7 +967,7 @@ impl CudaStorage {
                 indices,
                 destination,
                 axis,
-                function: index::Function::Gather,
+                function: Indexing::Gather,
             })?;
         }
         Ok(storage)
@@ -932,7 +976,7 @@ impl CudaStorage {
     /// Stores or adds `source` at the positions `indices` name along `axis` of `destination`,
     /// which is contiguous.
     fn scatter(
-        function: index::Function,
+        function: Indexing,
         source: Operand,
         indices: Operand,
         destination: Operand,
@@ -1225,7 +1269,7 @@ impl BackendStorage for CudaStorage {
         add: f64,
     ) -> tensor::Result<Box<dyn BackendStorage>> {
         Ok(Box::new(self.map(
-            UnaryFunction::Affine,
+            Unary::Affine,
             [mul, add],
             layout,
         )?))
@@ -1233,7 +1277,7 @@ impl BackendStorage for CudaStorage {
 
     fn powf(&self, layout: &Layout, exponent: f64) -> tensor::Result<Box<dyn BackendStorage>> {
         Ok(Box::new(self.map(
-            UnaryFunction::Powf,
+            Unary::Powf,
             [exponent, 0.0],
             layout,
         )?))
@@ -1241,7 +1285,7 @@ impl BackendStorage for CudaStorage {
 
     fn elu(&self, layout: &Layout, alpha: f64) -> tensor::Result<Box<dyn BackendStorage>> {
         Ok(Box::new(self.map(
-            UnaryFunction::Elu,
+            Unary::Elu,
             [alpha, 0.0],
             layout,
         )?))
@@ -1249,26 +1293,26 @@ impl BackendStorage for CudaStorage {
 
     fn unary(&self, op: UnaryOp, layout: &Layout) -> tensor::Result<Box<dyn BackendStorage>> {
         let function = match op {
-            UnaryOp::Exp => UnaryFunction::Exp,
-            UnaryOp::Log => UnaryFunction::Log,
-            UnaryOp::Sin => UnaryFunction::Sin,
-            UnaryOp::Cos => UnaryFunction::Cos,
-            UnaryOp::Abs => UnaryFunction::Abs,
-            UnaryOp::Neg => UnaryFunction::Neg,
-            UnaryOp::Recip => UnaryFunction::Recip,
-            UnaryOp::Sqr => UnaryFunction::Sqr,
-            UnaryOp::Sqrt => UnaryFunction::Sqrt,
-            UnaryOp::Gelu => UnaryFunction::Gelu,
-            UnaryOp::GeluErf => UnaryFunction::GeluErf,
-            UnaryOp::Erf => UnaryFunction::Erf,
-            UnaryOp::Relu => UnaryFunction::Relu,
-            UnaryOp::Silu => UnaryFunction::Silu,
-            UnaryOp::Sigmoid => UnaryFunction::Sigmoid,
-            UnaryOp::Tanh => UnaryFunction::Tanh,
-            UnaryOp::Floor => UnaryFunction::Floor,
-            UnaryOp::Ceil => UnaryFunction::Ceil,
-            UnaryOp::Round => UnaryFunction::Round,
-            UnaryOp::Sign => UnaryFunction::Sign,
+            UnaryOp::Exp => Unary::Exp,
+            UnaryOp::Log => Unary::Log,
+            UnaryOp::Sin => Unary::Sin,
+            UnaryOp::Cos => Unary::Cos,
+            UnaryOp::Abs => Unary::Abs,
+            UnaryOp::Neg => Unary::Neg,
+            UnaryOp::Recip => Unary::Recip,
+            UnaryOp::Sqr => Unary::Sqr,
+            UnaryOp::Sqrt => Unary::Sqrt,
+            UnaryOp::Gelu => Unary::Gelu,
+            UnaryOp::GeluErf => Unary::GeluErf,
+            UnaryOp::Erf => Unary::Erf,
+            UnaryOp::Relu => Unary::Relu,
+            UnaryOp::Silu => Unary::Silu,
+            UnaryOp::Sigmoid => Unary::Sigmoid,
+            UnaryOp::Tanh => Unary::Tanh,
+            UnaryOp::Floor => Unary::Floor,
+            UnaryOp::Ceil => Unary::Ceil,
+            UnaryOp::Round => Unary::Round,
+            UnaryOp::Sign => Unary::Sign,
         };
 
         Ok(Box::new(self.map(function, [0.0; 2], layout)?))
@@ -1282,18 +1326,18 @@ impl BackendStorage for CudaStorage {
         rhs_layout: &Layout,
     ) -> tensor::Result<Box<dyn BackendStorage>> {
         let function = match op {
-            BinaryOp::Add => BinaryFunction::Add,
-            BinaryOp::Mul => BinaryFunction::Mul,
-            BinaryOp::Sub => BinaryFunction::Sub,
-            BinaryOp::Div => BinaryFunction::Div,
-            BinaryOp::Maximum => BinaryFunction::Maximum,
-            BinaryOp::Minimum => BinaryFunction::Minimum,
-            BinaryOp::Remainder => BinaryFunction::Remainder,
-            BinaryOp::BitwiseAnd => BinaryFunction::BitwiseAnd,
-            BinaryOp::BitwiseOr => BinaryFunction::BitwiseOr,
-            BinaryOp::BitwiseXor => BinaryFunction::BitwiseXor,
-            BinaryOp::BitwiseLeftShift => BinaryFunction::BitwiseLeftShift,
-            BinaryOp::BitwiseRightShift => BinaryFunction::BitwiseRightShift,
+            BinaryOp::Add => Binary::Add,
+            BinaryOp::Mul => Binary::Mul,
+            BinaryOp::Sub => Binary::Sub,
+            BinaryOp::Div => Binary::Div,
+            BinaryOp::Maximum => Binary::Maximum,
+            BinaryOp::Minimum => Binary::Minimum,
+            BinaryOp::Remainder => Binary::Remainder,
+            BinaryOp::BitwiseAnd => Binary::BitwiseAnd,
+            BinaryOp::BitwiseOr => Binary::BitwiseOr,
+            BinaryOp::BitwiseXor => Binary::BitwiseXor,
+            BinaryOp::BitwiseLeftShift => Binary::BitwiseLeftShift,
+            BinaryOp::BitwiseRightShift => Binary::BitwiseRightShift,
         };
 
         Ok(Box::new(self.zip(function, rhs, lhs_layout, rhs_layout)?))
@@ -1307,12 +1351,12 @@ impl BackendStorage for CudaStorage {
         rhs_layout: &Layout,
     ) -> tensor::Result<Box<dyn BackendStorage>> {
         let function = match op {
-            CmpOp::Eq => BinaryFunction::Eq,
-            CmpOp::Ne => BinaryFunction::Ne,
-            CmpOp::Le => BinaryFunction::Le,
-            CmpOp::Ge => BinaryFunction::Ge,
-            CmpOp::Lt => BinaryFunction::Lt,
-            CmpOp::Gt => BinaryFunction::Gt,
+            CmpOp::Eq => Binary::Eq,
+            CmpOp::Ne => Binary::Ne,
+            CmpOp::Le => Binary::Le,
+            CmpOp::Ge => Binary::Ge,
+            CmpOp::Lt => Binary::Lt,
+            CmpOp::Gt => Binary::Gt,
         };
 
         Ok(Box::new(self.zip(function, rhs, lhs_layout, rhs_layout)?))
@@ -1352,11 +1396,11 @@ impl BackendStorage for CudaStorage {
         dims: &[usize],
     ) -> tensor::Result<Box<dyn BackendStorage>> {
         let function = match op {
-            ReduceOp::Sum => reduce::Function::Sum,
-            ReduceOp::Min => reduce::Function::Min,
-            ReduceOp::Max => reduce::Function::Max,
-            ReduceOp::ArgMin => reduce::Function::ArgMin,
-            ReduceOp::ArgMax => reduce::Function::ArgMax,
+            ReduceOp::Sum => Reduction::Sum,
+            ReduceOp::Min => Reduction::Min,
+            ReduceOp::Max => Reduction::Max,
+            ReduceOp::ArgMin => Reduction::ArgMin,
+            ReduceOp::ArgMax => Reduction::ArgMax,
         };
 
         Ok(Box::new(self.folded(function, layout, dims)?))
@@ -1431,7 +1475,7 @@ impl BackendStorage for CudaStorage {
             let indices = Self::of(ids)?.along(ids_layout, src_layout.dims(), dim)?;
 
             Self::scatter(
-                index::Function::ScatterAdd,
+                Indexing::ScatterAdd,
                 source,
                 indices,
                 destination,
@@ -1455,7 +1499,7 @@ impl BackendStorage for CudaStorage {
         let destination = self.operand(layout)?;
 
         Ok(Self::scatter(
-            index::Function::ScatterSet,
+            Indexing::ScatterSet,
             source,
             indices,
             destination,
@@ -1477,7 +1521,7 @@ impl BackendStorage for CudaStorage {
         let destination = self.operand(layout)?;
 
         Ok(Self::scatter(
-            index::Function::ScatterAdd,
+            Indexing::ScatterAdd,
             source,
             indices,
             destination,

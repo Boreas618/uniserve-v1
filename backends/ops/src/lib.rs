@@ -14,11 +14,13 @@ pub mod comparison;
 pub mod context;
 mod dispatch;
 mod element;
+pub mod fingerprint;
 pub mod kernel;
 mod linear;
 mod media;
 pub mod moe;
 mod sequence;
+mod sources;
 
 pub mod allocator {
     pub use crate::base::{ALIGNMENT, Allocator};
@@ -31,9 +33,11 @@ pub mod breaks {
 
 pub mod compute {
     pub use crate::dispatch::{
-        Arg, Constant, File, LAUNCH_ENTRY, LOAD_ENTRY, Module, Source, StagedModule, Value, device,
-        launch, load, load_staged, module, request, stage, target,
+        Arg, Constant, File, LAUNCH_ENTRY, LOAD_ENTRY, Module, Named, NamedFile, Source,
+        StagedModule, Value, device, launch, load, load_staged, module, module_named, request,
+        stage, target,
     };
+    pub use crate::sources::{Sources, Text};
 }
 
 pub mod error {
@@ -46,6 +50,10 @@ pub mod generation {
 
 pub mod operand {
     pub use crate::kernel::Operand;
+}
+
+pub mod packages {
+    pub use crate::kernel::{Argument, Entered, Listed, Packages, enter};
 }
 
 pub mod profiler {
@@ -64,28 +72,24 @@ pub mod tolerance {
     };
 }
 
-pub use element::{
-    activation, cast, channel_affine, elementwise, fill, frame, modulation, norm, reduce, residual,
-    snake,
-};
-pub use linear::{dequant, dynamic_scale, embedding, fp4, fp8, gemm, logits, mxfp8};
-pub use media::{
-    activation1d, adaptive_pool, conv, cross_fade, noise, patch, pcm, posterior, rgb, tile_stitch,
-    unpatchify,
-};
-pub use sequence::{
-    block_copy, commit, copy_block, copy_strided, index, kv, position, recurrent, rope, rows,
-    sampler, transpose, values, vsa,
-};
+pub use element::{activation, cast, difference, elementwise, fill, reduce};
+pub use linear::{dequant, dynamic_scale, fp4, fp8, gemm, mxfp8};
+pub use media::{conv, pcm, rgb};
+pub use sequence::{commit, copy_strided, index, progress, rows, sampler, values};
 
-pub use backend::{GENERIC_OPERATORS, cuda, empty, external, meta, meta_tensor, operand, retained};
+pub use backend::{
+    GENERIC_OPERATORS, cuda, empty, external, lent, meta, meta_tensor, operand, retained,
+};
 pub use base::{Allocator, Error, Profiler, Result, Tolerance};
 pub use comparison::Comparison;
-pub use context::{Context, ContextGuard, Generation, Group, StepBarrier, has_base, set_base};
+pub use context::{
+    Context, ContextGuard, Generation, Group, Member, StepBarrier, has_base, retarget, set_base,
+    set_sources,
+};
 pub use dispatch::{LOAD_ENTRY, begin_call, call, end_call, graph_break};
 pub use fp4::{Nvfp4Gemm, Nvfp4Quantize, ScaleLayout};
 pub use kernel::{
-    Args, Arguments, CubinMetadata, Entry, Image, Kernel, LaunchGrid, LoadCall, NativeCall,
-    NativeEntry, NativeMetadata, Op, Operand, PACKAGE, Registry,
+    Args, Argument, Arguments, CubinMetadata, Entry, Image, Kernel, LaunchGrid, Listed, LoadCall,
+    NativeCall, NativeEntry, NativeMetadata, Op, Operand, PACKAGE, Packages, Registry, Replacement,
 };
 pub use ops_derive::Args;

@@ -3,7 +3,7 @@
 //! Architecture (matching the checkpoint's `inference/model.py` `DSparkBlock`):
 //! - Target backbone captures `h` entering `dspark_target_layer_ids = [37, 38, 39]`, averages
 //!   across `hc_mult = 4` streams, concatenates (`[tokens, 3 * 5120]`), and projects via
-//!   `main_norm(main_proj(...)) -> main_x [tokens, 5120]` BF16, kept in `batch.state.hidden`.
+//!   `main_norm(main_proj(...)) -> main_x [tokens, 5120]` BF16, kept in `batch.contexts.hidden`.
 //! - During `forward("draft")`:
 //!   - **Step 0** (called once per verify/prefill step with `tokens = bucket.tokens`, `last =
 //!     batch.logits [rows]`):
@@ -18,12 +18,12 @@
 //!     Pops `d1` / `d2` from `carry` in ~1 µs via `DsparkPopDraft` without recomputing any layer.
 
 use layers::nn::{Embedding, RmsNorm};
-use layers::ops::{IndexKeys, IndexKeysArgs, IndexSelect, IndexSelectArgs, KvWrite, KvWriteArgs};
+use layers::ops::{INDEX_KEYS, IndexSelect, IndexSelectArgs, KvWrite, KvWriteArgs};
 use layers::prelude::*;
 use uniserve::checkpoint::Selection;
 use uniserve::compute::collective;
 
-use crate::attention::{PLANE_WIDTH, Rope, WIN_STRIDE_BF16};
+use crate::attention::{Rope, WIN_STRIDE_BF16};
 use crate::config::Config;
 use crate::hyper::{Connection, NormQuant, Spread, Streams};
 use crate::kernels::{
@@ -474,19 +474,9 @@ impl Dspark {
         })?;
         drop(key);
 
-        let (mut draft_plane, mut draft_tables, mut draft_slots) =
-            (Tensor::unbound(), Tensor::unbound(), Tensor::unbound());
-        let (past, present) = drafter.split();
-        call::<IndexKeys>(IndexKeysArgs {
-            past,
-            present,
-            layer: 0,
-            width: PLANE_WIDTH,
-            ratio: 1,
-            keys: &mut draft_plane,
-            tables: &mut draft_tables,
-            slots: &mut draft_slots,
-        })?;
+        let (_, present) = drafter.split();
+        let lent = uniserve::context::pages(present, 0, INDEX_KEYS)?;
+        let (mut draft_plane, draft_tables, draft_slots) = (lent.blocks, lent.tables, lent.slots);
 
         // 2. Quantize `main_x` once and write MXFP8 context keys for all 3 stages.
         let (main_codes, main_scales) = quantize(main_x)?;

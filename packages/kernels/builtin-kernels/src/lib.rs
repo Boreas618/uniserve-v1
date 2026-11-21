@@ -1,12 +1,20 @@
 //! Built-in numerical kernels, safetensors weight loader (`load/safetensors`), and host storage
 //! tier (`Tier: host`) compiled into `uniserve-builtins`.
 
+mod attention;
 mod core;
 mod functional;
 mod indexed;
 mod load;
+mod media;
 mod moe;
+mod primitives;
+mod progress;
+mod quantized;
+mod quantized_moe;
 mod recurrent;
+mod rows;
+mod sampling;
 mod speculative;
 mod tensor;
 mod triton;
@@ -14,10 +22,18 @@ mod triton;
 /// Registers every built-in kernel and the built-in `"host"` storage tier.
 pub fn register() {
     load::register();
+    primitives::register();
+    sampling::register();
+    progress::register();
+    rows::register();
+    media::register();
     core::register();
+    quantized::register();
+    quantized_moe::register();
     tensor::register();
     moe::register();
     recurrent::register();
+    attention::register();
     indexed::register();
     functional::register();
     speculative::register();
@@ -38,6 +54,36 @@ mod tests {
         Some(rest[..end].to_owned())
     }
 
+    /// Every source file a Rust source block names, by its path in the crate: an
+    /// `include_str!("x")` of the crate's `src` directory, `src/x`, and a
+    /// `kernel_file!("p", "f")` of its `kernels` directory, `kernels/f`.
+    fn extract_sources(block: &str) -> Vec<String> {
+        let mut paths: Vec<String> = extract_include_strs(block)
+            .into_iter()
+            .map(|path| format!("src/{path}"))
+            .collect();
+        paths.extend(
+            extract_kernel_files(block)
+                .into_iter()
+                .map(|(_, file)| format!("kernels/{file}")),
+        );
+        paths
+    }
+
+    /// Collects every `kernel_file!("path", "file")` in a Rust source block, as `(path, file)`.
+    fn extract_kernel_files(block: &str) -> Vec<(String, String)> {
+        let mut files = Vec::new();
+        let mut cursor = block;
+        while let Some(idx) = cursor.find("kernel_file!(") {
+            cursor = &cursor[idx + "kernel_file!(".len()..];
+            let quoted: Vec<&str> = cursor.split('"').skip(1).step_by(2).take(2).collect();
+            if let [path, file] = quoted[..] {
+                files.push((path.to_owned(), file.to_owned()));
+            }
+        }
+        files
+    }
+
     /// Collects all `include_str!("...")` paths in a Rust source block.
     fn extract_include_strs(block: &str) -> Vec<String> {
         let mut paths = Vec::new();
@@ -55,6 +101,28 @@ mod tests {
         paths
     }
 
+    /// The path in the crate of the file a source block places at `<module>.py`, its build
+    /// module (`module: "<module>"`).
+    fn build_module(block: &str) -> Option<String> {
+        let module = block
+            .split("module: \"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or("build");
+        let placed = format!("{module}.py");
+        if let Some((_, file)) = extract_kernel_files(block)
+            .into_iter()
+            .find(|(path, _)| *path == placed)
+        {
+            return Some(format!("kernels/{file}"));
+        }
+        let at = block.find("path: \"build.py\"")?;
+        extract_include_strs(&block[at..])
+            .into_iter()
+            .next()
+            .map(|path| format!("src/{path}"))
+    }
+
     /// Resolves `const FOO_FILES: &[File] = &[ ... ];` definitions in a Rust source file.
     fn collect_file_slices(source: &str) -> BTreeMap<String, Vec<String>> {
         let mut map = BTreeMap::new();
@@ -70,7 +138,7 @@ mod tests {
                 && let Some(semi) = rest.find("];")
             {
                 let body = &rest[..semi + 1];
-                map.insert(name.to_owned(), extract_include_strs(body));
+                map.insert(name.to_owned(), extract_sources(body));
                 cursor = &rest[semi + 2..];
             }
         }
@@ -78,7 +146,9 @@ mod tests {
     }
 
     /// Computes C struct byte size and field offsets from a `build.py` JSON-like metadata dict.
-    fn parse_build_py_metadata_layout(build_py: &str) -> Result<(usize, usize, Option<usize>), String> {
+    fn parse_build_py_metadata_layout(
+        build_py: &str,
+    ) -> Result<(usize, usize, Option<usize>), String> {
         // Locate `"signature": { ... }` and `"error_bytes": N` in the build.py source.
         let sig_marker = "\"signature\": {";
         let sig_start = build_py
@@ -128,7 +198,9 @@ mod tests {
                     "i16" | "u16" => (2, 2),
                     "i32" | "u32" | "fp32" => (4, 4),
                     "i64" | "u64" | "fp64" => (8, 8),
-                    other => return Err(format!("unsupported metadata type `{other}` for `{name}`")),
+                    other => {
+                        return Err(format!("unsupported metadata type `{other}` for `{name}`"));
+                    }
                 }
             };
             max_align = max_align.max(align);
@@ -148,7 +220,11 @@ mod tests {
         offset += error_bytes;
         let tail_pad = (max_align - (offset % max_align)) % max_align;
         offset += tail_pad;
-        Ok((fields, offset, inline_error.or((error_bytes > 0).then_some(error_bytes))))
+        Ok((
+            fields,
+            offset,
+            inline_error.or((error_bytes > 0).then_some(error_bytes)),
+        ))
     }
 
     /// Scans every `.rs` file in `packages/builtin-kernels/src/` to verify:
@@ -159,7 +235,8 @@ mod tests {
     /// 3. No `*_SOURCE` constant is dead/unused.
     #[test]
     fn every_builtin_source_has_valid_triton_kernel_or_cuda_metadata() {
-        let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let src_dir = crate_dir.join("src");
         let mut rs_files: Vec<PathBuf> = fs::read_dir(&src_dir)
             .expect("read src dir")
             .filter_map(|e| e.ok().map(|e| e.path()))
@@ -221,7 +298,7 @@ mod tests {
                     pos = start + end + 2;
 
                     // Resolve embedded file paths directly or through a named `*_FILES` slice.
-                    let mut embedded = extract_include_strs(block);
+                    let mut embedded = extract_sources(block);
                     if embedded.is_empty()
                         && let Some(files_idx) = block.find("files:")
                     {
@@ -242,7 +319,7 @@ mod tests {
 
                     let resolved: Vec<PathBuf> = embedded
                         .iter()
-                        .map(|rel_path| src_dir.join(rel_path))
+                        .map(|rel_path| crate_dir.join(rel_path))
                         .collect();
                     for path in &resolved {
                         assert!(
@@ -256,9 +333,13 @@ mod tests {
                     match kind {
                         "Source::Triton" => {
                             triton_checked += 1;
-                            let kernel = extract_quoted_field(block, "kernel").unwrap_or_else(|| {
-                                panic!("missing `kernel` field in {}:\n{block}", rs_path.display())
-                            });
+                            let kernel =
+                                extract_quoted_field(block, "kernel").unwrap_or_else(|| {
+                                    panic!(
+                                        "missing `kernel` field in {}:\n{block}",
+                                        rs_path.display()
+                                    )
+                                });
                             let def_needle = format!("def {kernel}(");
                             let found = resolved.iter().any(|py_path| {
                                 let py_text = fs::read_to_string(py_path).expect("read .py");
@@ -277,15 +358,24 @@ mod tests {
                             } else {
                                 cute_dsl_checked += 1;
                             }
-                            let build_py_path = resolved
-                                .iter()
-                                .find(|p| p.file_name().is_some_and(|n| n == "build.py"))
+                            // The build module is the file the source places at
+                            // `build.py` (its `module: "build"`), whatever the package names
+                            // its own copy.
+                            let build_py_path = build_module(block)
+                                .map(|rel_path| crate_dir.join(rel_path))
+                                .or_else(|| {
+                                    resolved
+                                        .iter()
+                                        .find(|p| p.file_name().is_some_and(|n| n == "build.py"))
+                                        .cloned()
+                                })
                                 .unwrap_or_else(|| {
                                     panic!(
                                         "{kind} in {} lacks embedded build.py",
                                         rs_path.display()
                                     )
                                 });
+                            let build_py_path = &build_py_path;
                             let build_py =
                                 fs::read_to_string(build_py_path).expect("read build.py");
                             if build_py.contains("cuda.cubin(") {
@@ -343,48 +433,120 @@ mod tests {
     }
 
     /// Verifies that every native `build.py` `metadata.json` layout matches the `static_assert`
-    /// struct size in its generated C ABI header under `backends/kernels/python/.../include/`.
+    /// struct size in the C header that declares its call structure: a generated C ABI header
+    /// under `backends/kernels/python/.../include/`, or the header a package's source ships.
     #[test]
     fn cuda_build_py_metadata_sizes_match_c_abi_headers() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../..")
             .canonicalize()
             .expect("repo root");
-        let include_dir = repo_root.join("backends/kernels/python/src/uniserve_kernels/include");
-
+        // Each case is a build module, the header declaring its call structure, both by their
+        // paths in the repository, and the structure's size.
+        const GENERATED: &str = "backends/kernels/python/src/uniserve_kernels/include";
         let cases = [
-            ("backends/kernels/src/gemm/build.py", "uniserve_gemm.h", 600),
-            ("backends/kernels/src/linear/mxfp8/build.py", "uniserve_mxfp8_gemm.h", 616),
-            ("backends/kernels/src/attention/f32/build.py", "uniserve_dense_attention.h", 712),
-            ("backends/kernels/src/attention/fa4/build.py", "uniserve_dense_attention.h", 712),
-            ("backends/kernels/src/attention/tcgen05/build.py", "uniserve_sparse_attention.h", 704),
-            ("backends/kernels/src/attention/wgmma/build.py", "uniserve_sparse_attention.h", 704),
-            ("backends/kernels/src/conv/build.py", "uniserve_conv.h", 728),
-            ("backends/kernels/src/frame/moments/build.py", "uniserve_frame_moments.h", 608),
-            ("backends/kernels/src/frame/norm_pad/build.py", "uniserve_frame_norm_pad.h", 728),
-            ("backends/kernels/src/moe/sort/build.py", "uniserve_moe_sort.h", 648),
-            ("backends/kernels/src/moe/combine/build.py", "uniserve_moe_unpermute.h", 608),
+            (
+                "packages/kernels/builtin-kernels/kernels/attention/trtllm/build.py".to_owned(),
+                "packages/kernels/builtin-kernels/kernels/attention/trtllm/paged_attention.h"
+                    .to_owned(),
+                784,
+            ),
+            (
+                "packages/kernels/builtin-kernels/kernels/linear/gemm/build.py".to_owned(),
+                "packages/kernels/builtin-kernels/kernels/linear/gemm/gemm.h".to_owned(),
+                616,
+            ),
+            (
+                "packages/kernels/builtin-kernels/kernels/linear/mxfp8/build.py".to_owned(),
+                "packages/kernels/builtin-kernels/kernels/linear/mxfp8/mxfp8_gemm.h".to_owned(),
+                616,
+            ),
+            (
+                "backends/kernels/src/attention/f32/build.py".to_owned(),
+                format!("{GENERATED}/uniserve_dense_attention.h"),
+                712,
+            ),
+            (
+                "backends/kernels/src/attention/fa4/build.py".to_owned(),
+                format!("{GENERATED}/uniserve_dense_attention.h"),
+                712,
+            ),
+            (
+                "backends/kernels/src/attention/tcgen05/build.py".to_owned(),
+                format!("{GENERATED}/uniserve_sparse_attention.h"),
+                704,
+            ),
+            (
+                "backends/kernels/src/attention/wgmma/build.py".to_owned(),
+                format!("{GENERATED}/uniserve_sparse_attention.h"),
+                704,
+            ),
+            (
+                "packages/kernels/builtin-kernels/kernels/conv/build.py".to_owned(),
+                "packages/kernels/builtin-kernels/kernels/conv/conv.h".to_owned(),
+                728,
+            ),
+            (
+                "packages/kernels/builtin-kernels/kernels/frame/moments/build.py".to_owned(),
+                "packages/kernels/builtin-kernels/kernels/frame/moments/moments.h".to_owned(),
+                608,
+            ),
+            (
+                "packages/kernels/builtin-kernels/kernels/frame/norm_pad/build.py".to_owned(),
+                "packages/kernels/builtin-kernels/kernels/frame/norm_pad/norm_pad.h".to_owned(),
+                728,
+            ),
+            (
+                "packages/kernels/builtin-kernels/kernels/moe/sort_build.py".to_owned(),
+                "packages/kernels/builtin-kernels/kernels/moe/sort.h".to_owned(),
+                648,
+            ),
+            (
+                "packages/kernels/builtin-kernels/kernels/moe/combine_build.py".to_owned(),
+                "packages/kernels/builtin-kernels/kernels/moe/combine.h".to_owned(),
+                608,
+            ),
+            (
+                "packages/kernels/builtin-kernels/kernels/moe/gate_up_build.py".to_owned(),
+                "packages/kernels/builtin-kernels/kernels/moe/gate_up.h".to_owned(),
+                680,
+            ),
+            (
+                "packages/kernels/builtin-kernels/kernels/moe/down_build.py".to_owned(),
+                "packages/kernels/builtin-kernels/kernels/moe/down.h".to_owned(),
+                680,
+            ),
+            (
+                "packages/kernels/builtin-kernels/kernels/norm/all_reduce_add_rms_norm_build.py"
+                    .to_owned(),
+                "packages/kernels/builtin-kernels/kernels/norm/all_reduce_add_rms_norm.h"
+                    .to_owned(),
+                632,
+            ),
         ];
 
-        for (build_rel, header_name, expected_size) in cases {
-            let build_text =
-                fs::read_to_string(repo_root.join(build_rel)).expect("read build.py");
-            let (_, computed_size, error_len) =
-                parse_build_py_metadata_layout(&build_text).unwrap_or_else(|e| {
+        for (build_rel, header_rel, expected_size) in cases {
+            let build_text = fs::read_to_string(repo_root.join(&build_rel)).expect("read build.py");
+            let (_, computed_size, error_len) = parse_build_py_metadata_layout(&build_text)
+                .unwrap_or_else(|e| {
                     panic!("{build_rel}: {e}");
                 });
             assert_eq!(
                 computed_size, expected_size,
                 "{build_rel} metadata struct size mismatch"
             );
-            assert_eq!(error_len, Some(512), "{build_rel} error buffer must be 512 bytes");
+            assert_eq!(
+                error_len,
+                Some(512),
+                "{build_rel} error buffer must be 512 bytes"
+            );
 
             let header_text =
-                fs::read_to_string(include_dir.join(header_name)).expect("read C ABI header");
+                fs::read_to_string(repo_root.join(&header_rel)).expect("read C ABI header");
             let size_assert = format!("== {expected_size},");
             assert!(
                 header_text.contains(&size_assert),
-                "{header_name} does not assert sizeof == {expected_size}"
+                "{header_rel} does not assert sizeof == {expected_size}"
             );
         }
     }
@@ -410,8 +572,6 @@ mod tests {
                 1, 3, 0, // pos 5 -> tile 1, local 3, seam 0
             ]
         );
-        assert_eq!(crate::moe::moe_max_tiles(16, 8, 128, 128), 128);
-        assert_eq!(crate::moe::moe_max_permuted_rows(16, 8, 128, 128), 128 * 128);
     }
 
     #[test]
@@ -526,7 +686,7 @@ mod tests {
                 Argument::Read(3),
                 Argument::Write(4),
                 Argument::Integer(128),
-                Argument::Float(1e-6),
+                Argument::Float(f64::from(1e-6_f32)),
             ]
         );
     }

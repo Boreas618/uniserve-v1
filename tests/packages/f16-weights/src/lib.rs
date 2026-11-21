@@ -14,36 +14,36 @@
 
 use layers::ops::{Gemm, GemmArgs, TensorExt};
 use uniserve::checkpoint::{Load, LoadArgs};
-use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
+use uniserve::compute::{self, Arg, Constant, Grid, Source, Value};
 use uniserve::kernel::Kernel;
 use uniserve::tensor::DType;
 use uniserve::{Error, Result, register};
 
 /// The product's source: the Triton function `_gemm_f16_kernel` of the module `gemm_f16`.
 const SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "gemm_f16.py",
-        text: include_str!("gemm_f16.py"),
-    }],
+    files: &[uniserve::kernel_file!("gemm_f16.py", "gemm_f16.py")],
     module: "gemm_f16",
     kernel: "_gemm_f16_kernel",
 };
 
-/// Loads a BF16 tensor of the checkpoint as FP16.
+/// Loads a BF16 tensor of the checkpoint as FP16: the base reads it converted.
 pub struct HalfOnLoad;
 
 impl Kernel<Load> for HalfOnLoad {
     fn launch(&self, arguments: LoadArgs<'_>) -> Result<()> {
-        let stored = arguments.weights.stored(arguments.parallel)?;
-        if stored.shape() != arguments.shape {
+        let stored = arguments
+            .weights
+            .stored(arguments.parallel, arguments.shape, DType::F16)?;
+        if stored.shape() != arguments.shape || stored.dtype() != DType::F16 {
             return Err(Error::new(format!(
-                "weight `{}` has shape {:?}, expected {:?}",
+                "weight `{}` reads as {:?} {:?}, expected {:?} F16",
                 arguments.weights.path(),
                 stored.shape(),
+                stored.dtype(),
                 arguments.shape
             )));
         }
-        *arguments.loaded = Some(stored.to_dtype(DType::F16)?);
+        *arguments.loaded = Some(stored);
         Ok(())
     }
 }
@@ -140,9 +140,9 @@ impl Kernel<Gemm> for HalfGemm {
                 Arg::Read(&rows),
                 Arg::Read(weight),
                 Arg::Write(out),
-                Arg::Integer(m),
-                Arg::Integer(n),
-                Arg::Integer(k),
+                Arg::from(m),
+                Arg::from(n),
+                Arg::from(k),
             ],
         )
     }

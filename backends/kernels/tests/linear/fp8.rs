@@ -15,7 +15,8 @@ use nn::{DType, Device, Tensor};
 use ops::Tolerance;
 use ops::dynamic_scale::{self, DynamicScale, FLOOR, FP8_RANGE, NVFP4_RANGE};
 use ops::fp8::{E4M3_MAX, Fp8Gemm, Fp8GemmArgs, Fp8Quantize, Fp8QuantizeArgs};
-use ops::reduce::{self, Function, Reduce};
+use ops::reduce::{self, Reduce};
+use uniserve::primitives::Reduction;
 use support::Bench;
 use support::operands::{assert_close, real, reals, values};
 
@@ -42,7 +43,7 @@ fn dynamic_scales(x: &Tensor, weight_amax: &Tensor, range: f32) -> nn::Result<(T
         x: ops::operand(x)?,
         out: ops::operand(&partials)?,
         axes: &[1],
-        function: Function::AbsMax,
+        function: Reduction::AbsMax,
     })?;
     let encode = ops::empty(1, DType::F32)?;
     let alpha = ops::empty(1, DType::F32)?;

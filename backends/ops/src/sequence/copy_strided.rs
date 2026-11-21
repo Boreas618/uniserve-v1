@@ -27,6 +27,7 @@ use crate::operand::Operand;
 
 /// The arguments of one `copy_strided`.
 #[derive(Clone, crate::Args)]
+#[listed]
 pub struct Args {
     /// The elements to move, at any strides.
     pub source: Operand,

@@ -15,7 +15,10 @@ use uniserve::mesh::Parallel;
 use uniserve::tensor::{DType, Tensor};
 
 use super::layers::{Linear, RmsNorm};
-use crate::ops::{RmsNorm as RmsNormOp, RmsNormArgs, TensorExt, concat, unary};
+use uniserve::primitives::Unary;
+
+use crate::quantization::Quantization;
+use crate::ops::{RmsNorm as RmsNormOp, RmsNormArgs, TensorExt, concat};
 
 /// Normalizes each row of `x` (`[rows, width]`) by zero-centred `gain` (`1 + gain`).
 pub fn centred_rms_norm(x: &Tensor, gain: &Tensor, eps: f32) -> Result<Tensor> {
@@ -119,6 +122,7 @@ impl HyperConnection {
     /// `block_inject_weight`.
     pub fn new(
         weights: Weights<'_>,
+        quantization: &Quantization,
         (hidden, streams, rank): (usize, usize, usize),
         eps: f32,
         injects: bool,
@@ -127,17 +131,14 @@ impl HyperConnection {
         let width = layout.width();
         let down = weights.at("input_mix_weight_down").at("weight");
         let input_mix_weight_down = match injects {
-            true => Linear::from_weight(
-                Weights::concat(
-                    &[rank + streams, width],
-                    &[
-                        (down, &[]),
-                        (weights.at("block_inject_weight").at("weight"), &[]),
-                    ],
-                )?,
-                Parallel::None,
-            ),
-            false => Linear::from_weight(down.tensor(&[rank, width], Parallel::None)?, Parallel::None),
+            true => Linear::from_weight(Weights::concat(
+                &[rank + streams, width],
+                &[
+                    (down, &[]),
+                    (weights.at("block_inject_weight").at("weight"), &[]),
+                ],
+            )?),
+            false => Linear::from_weight(down.tensor(&[rank, width], Parallel::None)?),
         };
 
         Ok(Self {
@@ -145,6 +146,7 @@ impl HyperConnection {
             input_mix_weight_down,
             input_mix_weight_up: Linear::new(
                 weights.at("input_mix_weight_up"),
+                quantization,
                 rank,
                 width,
                 Parallel::None,
@@ -177,7 +179,7 @@ impl HyperConnection {
         let gain = logits
             .to_dtype(DType::F32)?
             .affine(1.0 / count as f32, 0.0)?
-            .unary(unary::SIGMOID)?
+            .unary(Unary::Sigmoid)?
             .affine(2.0, 0.0)?;
         let update = update.broadcast_mul(&gain.reshape(&[tokens, count, 1])?)?;
 
@@ -215,7 +217,7 @@ impl HyperConnection {
         let low = low
             .to_dtype(DType::F32)?
             .affine(1.0 / streams as f32, 0.0)?
-            .unary(unary::SILU)?
+            .unary(Unary::Silu)?
             .to_dtype(dtype)?;
         let gate = self.input_mix_weight_up.forward(&low)?;
         drop(low);
@@ -223,7 +225,7 @@ impl HyperConnection {
         // The gated mean of the streams, accumulated in FP32.
         let opened = gate
             .to_dtype(DType::F32)?
-            .unary(unary::SIGMOID)?
+            .unary(Unary::Sigmoid)?
             .reshape(&[tokens, streams, hidden])?;
         let wide = normalized
             .to_dtype(DType::F32)?

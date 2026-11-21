@@ -85,7 +85,6 @@ pub struct ExpertShape {
     pub experts: u32,
     pub intermediate: u32,
     pub top: u32,
-    pub encoded: bool,
 }
 
 /// A Ulysses sequence split.
