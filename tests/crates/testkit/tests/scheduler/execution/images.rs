@@ -28,16 +28,18 @@ const ENCODER_CLASS: u8 = 1;
 
 /// The key of the vision encoder output of an image of `digest` computed by the weights of
 /// `identity` (SD §4.3): `encoder_output` over the image's digest and no posterior draw, under
-/// the identity the encoding group states (none unless the case states one).
+/// the identity the encoding group states (none unless the case states one), bound to the
+/// numerics of the fakes' kernels that encode it (`testkit::numerics`).
 fn output_key(identity: &str, digest: [u8; 32]) -> Key {
     let mut inputs = Digest::new(b"image-encoding");
     inputs.bytes(&digest);
     inputs.number(0);
-    Key(encoder_output(
+    let content = Key(encoder_output(
         ImageEncoder::Vision.output(),
         identity,
         &inputs.finish(),
-    ))
+    ));
+    testkit::numerics().key(&content)
 }
 
 /// Chat request `id` of a prompt of 12 tokens whose image is that of request `image`.

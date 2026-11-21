@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
-use engine::batch::Capacity;
+use engine::batch::{Capacity, Numerics};
 use engine::batch::{Shape, StepMode};
 use engine::memory::pool::CacheLayout;
 use proto::config::{EngineArgs, WorkerGroupConfig};
@@ -142,6 +142,12 @@ pub fn launch(name: &str, schedulers: usize) -> EngineArgs {
 /// memory.
 pub fn cache() -> CacheLayout {
     CacheLayout::dense(BLOCK_TOKENS, 1, 1, 64, PrefixCacheDtype::BFloat16)
+}
+
+/// What the kernels of a fake engine compute with, which its schedulers bind their keys to
+/// (`engine::batch::Numerics`): a fake computes no forward, so every fake's are these.
+pub fn numerics() -> Numerics {
+    Numerics(storage::key::Digest::new(b"testkit-numerics").key())
 }
 
 /// What each worker group of a fake engine of `launch` serves over `cache`, as a rank start

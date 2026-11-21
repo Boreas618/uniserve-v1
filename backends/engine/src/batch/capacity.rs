@@ -54,7 +54,8 @@ pub struct Capacity {
     /// for a group that holds no cache.
     pub cache_groups: Vec<(ContextPolicy, u32)>,
     /// The page seed of each cache group, in class order (`storage::key::page_seed` of the
-    /// group's page identity: the weights that compute its pages and their layout), which roots
+    /// group's page identity: the weights that compute its pages and their layout), which,
+    /// bound to the numerics the serving kernels compute with (`super::Numerics::key`), roots
     /// the key chains of the group's blocks. Empty for a group that holds no cache.
     #[serde(with = "serde_keys")]
     pub seeds: Vec<storage::Key>,

@@ -35,10 +35,12 @@ mod tests;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use proto::config::SchedulerConfig;
+use proto::request::RequestId;
 use storage::Key;
 use storage::runtime::{self, Completion, Medium};
 
 use super::{Budget, ENCODER_IDENTITIES, Error, WorkerGroup, agreed, differ};
+use crate::batch::Numerics;
 use proto::config::KvEventsConfig;
 
 /// One block-lifecycle record emitted by the scheduler for out-of-band `kv-events` probes.
@@ -355,14 +357,26 @@ pub(crate) struct Kv {
     /// total evictable units drop below this level or a `Listing` succeeds.
     list_refused_evictable: Option<u64>,
 
-    /// Per cache group, in class order, the seed the key chains of its blocks are rooted at; a
-    /// request's `CachePolicy::state_seeds` override it. Empty until stated, which roots every
-    /// chain at the zero key, the seed of an empty identity.
+    /// Per cache group, in class order, the page seed of the weights and the layout of its
+    /// blocks (`Capacity::seeds`), whose key chains are rooted at it bound to [`Kv::numerics`];
+    /// a request's `CachePolicy::state_seeds` override the bound seed. Empty until stated, which
+    /// binds the zero key, the seed of an empty identity.
     seeds: Vec<Key>,
     /// The identity of the weights that compute the scheduler's encoder outputs, which keys them
     /// (`encoder_output`): what its encoding groups state (`Capacity::encoder_identity`), empty
     /// when none does.
     encoder_identity: String,
+    /// The numerics the batches the scheduler forms compute with, which every key it roots a
+    /// chain at or names an encoder output by is bound to ([`Numerics::key`]): a block the
+    /// kernels of another generation wrote is another block ([`Kv::renumber`]).
+    numerics: Numerics,
+    /// The requests keyed under other numerics than [`Kv::numerics`], each with the token up to
+    /// which the numerics its keys are bound to computed it: its chains extend no further and
+    /// nothing at or past that token is committed under them, so no block other numerics wrote is
+    /// published under keys of these ([`Kv::renumber`]). `None` for a request whose admission was
+    /// in flight when the numerics changed, whose hit states that token once it is admitted
+    /// ([`Kv::admitted`]).
+    stopped: HashMap<RequestId, Option<u32>>,
 
     /// The KV events recorded of the cached blocks the scheduler commits (`kv_events_config`).
     events: KvEventLog,
@@ -372,7 +386,8 @@ impl Kv {
     /// The KV decisions of the scheduler whose session the engine opened with `layout`, which
     /// `opened` responded, over its `groups` and its queue pair's capacity words at `registers`,
     /// whose records hold at most `record` bytes; `rank` is the scheduler's data-parallel rank,
-    /// which its KV events state until numbered. It knows no cached block yet.
+    /// which its KV events state until numbered, and `numerics` what the first generation's
+    /// kernels compute with. It knows no cached block yet.
     ///
     /// # Errors
     ///
@@ -386,7 +401,7 @@ impl Kv {
         registers: &runtime::Registers,
         record: usize,
         groups: &[WorkerGroup],
-        rank: u32,
+        (rank, numerics): (u32, Numerics),
     ) -> Result<Self, Error> {
         let stated = || groups.iter().map(|group| &group.capacity);
         let seeds = agreed(stated().map(|capacity| &capacity.seeds))
@@ -468,6 +483,8 @@ impl Kv {
             list_refused_evictable: None,
             seeds,
             encoder_identity,
+            numerics,
+            stopped: HashMap::new(),
             events: KvEventLog::new(rank),
         })
     }
@@ -1087,7 +1104,8 @@ pub(super) mod fixture {
     pub(crate) fn kv(record: usize) -> (Kv, Vec<WorkerGroup>) {
         let (layout, opened, groups) = session();
         let registers = &opened.registers[0];
-        let kv = Kv::new(&layout, &opened, registers, record, &groups, 0).unwrap();
+        let numerics = crate::scheduler::tests::numerics();
+        let kv = Kv::new(&layout, &opened, registers, record, &groups, (0, numerics)).unwrap();
         (kv, groups)
     }
 }

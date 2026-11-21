@@ -764,6 +764,7 @@ mod tests {
             ))),
             max_running_requests: config.max_running_requests.get(),
             served: Arc::new(crate::batch::Generations::new(1, 1)),
+            numerics: crate::scheduler::tests::numerics(),
             session: Box::new(|| Ok(())),
             workers: Vec::new(),
             groups: None,

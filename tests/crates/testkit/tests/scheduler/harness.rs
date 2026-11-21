@@ -366,7 +366,11 @@ impl Deployment {
             0,
             ends.remove(0),
             groups,
-            (builtins().clone(), self.schedule.clone()),
+            (
+                builtins().clone(),
+                self.schedule.clone(),
+                testkit::numerics(),
+            ),
             Box::new(fake.clone()),
             output,
             Arc::new(Generations::default()),

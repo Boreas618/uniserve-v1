@@ -58,6 +58,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::batch::Numerics;
 use crate::executor::messages::RankOperation;
 use crate::executor::peers::Liveness;
 use crate::worker::watchdog::Watchdog;
@@ -100,6 +101,7 @@ enum Completed {
     Switched {
         generation: u64,
         shaped: Option<Box<Shaped>>,
+        numerics: Numerics,
         result: Result<Option<generation::Switching>>,
     },
     /// The switch of generation `generation`'s buckets during its trial failed for `reason`.
@@ -346,6 +348,8 @@ struct Prepared {
     changed: Vec<String>,
     /// The kernel sources of the generation's packages, for a generation of other graph options.
     sources: Option<Arc<ops::compute::Sources>>,
+    /// What the generation's kernels compute with ([`crate::modules::numerics`]).
+    numerics: Numerics,
 }
 
 /// Runs the main process `launch` describes, until its daemon commands
@@ -413,9 +417,20 @@ pub fn run(launch: EngineArgs) -> Result<()> {
             .name("engine-schedule-load".to_owned())
             .spawn(move || generation::schedule(&builtins, package.as_ref()))
             .context("starting schedule module load")?;
+        // The packages' device slices, which a module built without them builds on demand, are
+        // built beside the ranks' start too: only the schedulers' keys wait for them.
+        let builtins = launch.engine_config.builtins.clone();
+        let package = launch.engine_config.package.clone();
+        let slices = std::thread::Builder::new()
+            .name("engine-slices".to_owned())
+            .spawn(move || {
+                crate::modules::slices(&builtins, package.as_ref())
+                    .context("building the packages' device slices")
+            })
+            .context("starting the device slices' build")?;
         let liveness = Liveness::new(lost);
 
-        start::start(launch, &storage, schedule, liveness, room)
+        start::start(launch, &storage, (schedule, slices), liveness, room)
     });
     if let Err(failed) = main.serve(start, filed) {
         let error = format!("{:#}", failed.error);
@@ -648,6 +663,9 @@ pub(crate) struct MainProcess {
     /// of a generation of other options keeps, with the bounds they held the engine to.
     options: proto::config::GraphOptions,
     kept_options: Option<Shaped>,
+    /// What the generation a trial keeps computes with, which its rollback keys the schedulers'
+    /// blocks by again (`Engine::numerics` holds the executing generation's).
+    kept_numerics: Option<Numerics>,
     /// The kernel sources of the generation switched to on trial, which the base takes once it
     /// commits ([`ops::set_sources`]).
     trial_sources: Option<Arc<ops::compute::Sources>>,
@@ -808,6 +826,7 @@ impl MainProcess {
             prepared: None,
             options,
             kept_options: None,
+            kept_numerics: None,
             trial_sources: None,
             switching: None,
             update_yielded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1339,8 +1358,9 @@ impl MainProcess {
             Completed::Switched {
                 generation,
                 shaped,
+                numerics,
                 result,
-            } => self.switched(generation, shaped.map(|shaped| *shaped), result),
+            } => self.switched(generation, (shaped.map(|shaped| *shaped), numerics), result),
             Completed::SwitchingFailed { generation, reason } => {
                 self.switching_failed(generation, reason);
             }
@@ -1947,6 +1967,9 @@ impl MainProcess {
             )
             .and_then(|(changed, sources)| {
                 let schedule = generation::schedule(&builtins, package.as_ref())?;
+                let slices = crate::modules::slices(&builtins, package.as_ref())
+                    .context("building the generation's device slices")?;
+                let numerics = crate::modules::numerics((&builtins, package.as_ref()), &slices);
                 // Judge paired-forward relative differences through the `trial` controller
                 // registered in the serving generation's modules (the kept side judges the
                 // candidate).
@@ -2011,6 +2034,7 @@ impl MainProcess {
                     shaped,
                     changed,
                     sources,
+                    numerics,
                 };
                 Ok((prepared, uncompared))
             });
@@ -2336,12 +2360,14 @@ impl MainProcess {
             schedule,
             shaped,
             sources,
+            numerics,
             ..
         } = prepared;
         self.trial_sources = sources;
         if engine.upstream.is_some() {
-            return self.switched(generation, shaped, Ok(None));
+            return self.switched(generation, (shaped, numerics), Ok(None));
         }
+        let kept_numerics = engine.numerics;
         let schedulers = engine.inboxes();
         let route = engine.groups.clone();
         let served = Arc::clone(&engine.served);
@@ -2370,19 +2396,23 @@ impl MainProcess {
                 (generation, failed),
                 &schedule,
                 limits.as_ref().map(|(next, kept)| (next, kept)),
+                (kept_numerics, numerics),
             );
             Completed::Switched {
                 generation,
                 shaped: shaped.map(Box::new),
+                numerics,
                 result: switched,
             }
         }));
     }
 
+    /// The switch to `generation`, of graph options `shaped` where they differ from the serving
+    /// ones and of kernels that compute with `numerics`, ended: on trial once it switched.
     fn switched(
         &mut self,
         generation: u64,
-        shaped: Option<Shaped>,
+        (shaped, numerics): (Option<Shaped>, Numerics),
         switched: Result<Option<generation::Switching>>,
     ) {
         let switching = match switched {
@@ -2399,11 +2429,13 @@ impl MainProcess {
         self.switching = switching;
         self.kept = Some(self.generation);
         self.generation = generation;
-        // The trial's batches are paired from here on, while a probe judges them.
-        if let Some(engine) = self.engine.as_ref() {
+        // The trial's batches are paired from here on, while a probe judges them; the
+        // generation's numerics are the engine's, the kept ones what a rollback serves again.
+        if let Some(engine) = self.engine.as_mut() {
             for shadow in engine.shadows() {
                 service::lock(&shadow).trial(generation);
             }
+            self.kept_numerics = Some(std::mem::replace(&mut engine.numerics, numerics));
         }
         // The engine holds its requests to the generation's graphs from its switch on, and
         // states them to its daemons.
@@ -2461,6 +2493,11 @@ impl MainProcess {
             .as_ref()
             .filter(|kept| kept.reshapes)
             .map(|kept| Arc::clone(&kept.bounds.scheduling));
+        // The trial keyed its blocks by numerics of its own when the two generations compute
+        // otherwise: the generation's own key them from its commit on.
+        let numerics = engine.numerics;
+        let kept_numerics = self.kept_numerics.unwrap_or(numerics);
+        let renumbered = (kept_numerics != numerics).then_some(numerics);
         self.serial(Box::new(move || {
             // The trial's buckets after its hottest group switch before the commit; a switch
             // that failed ends the trial in a rollback instead.
@@ -2475,7 +2512,7 @@ impl MainProcess {
                     route.as_deref(),
                     (&workers, &binding),
                     &served,
-                    (generation, kept),
+                    ((generation, kept), kept_numerics),
                     limits.as_ref(),
                 );
                 return Completed::RolledBack {
@@ -2489,6 +2526,7 @@ impl MainProcess {
                 route.as_deref(),
                 (&workers, &binding),
                 generation,
+                renumbered,
             );
             Completed::Committed {
                 generation,
@@ -2519,6 +2557,7 @@ impl MainProcess {
         }
         self.kept = None;
         self.kept_options = None;
+        self.kept_numerics = None;
         // Every generation made from now on keys its packages' kernels by the committed sources.
         if let Some(sources) = self.trial_sources.take() {
             ops::set_sources(sources);
@@ -2558,6 +2597,9 @@ impl MainProcess {
             .as_ref()
             .filter(|kept| kept.reshapes)
             .map(|kept| Arc::clone(&kept.bounds.scheduling));
+        // The kept generation's numerics key the schedulers' blocks again; a switch that never
+        // took effect kept none, and the serving ones stay.
+        let kept_numerics = self.kept_numerics.unwrap_or(engine.numerics);
         // The trial's buckets switch no further: the rollback fails the readiness the switch
         // waits on, and the switch's thread ends behind it.
         let switching = self.switching.take();
@@ -2570,7 +2612,7 @@ impl MainProcess {
                 route.as_deref(),
                 (&workers, &binding),
                 &served,
-                (generation, kept),
+                ((generation, kept), kept_numerics),
                 limits.as_ref(),
             );
             if let Some(Err(error)) = switching.map(generation::Switching::finish) {
@@ -2630,6 +2672,9 @@ impl MainProcess {
         // A switch that never took effect kept nothing, and nothing returns.
         if self.kept.take().is_some() {
             self.generation = kept;
+        }
+        if let (Some(numerics), Some(engine)) = (self.kept_numerics.take(), self.engine.as_mut()) {
+            engine.numerics = numerics;
         }
         self.trial_sources = None;
         self.end_trial();

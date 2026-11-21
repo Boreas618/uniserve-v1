@@ -46,7 +46,7 @@ pub use buffer_pool::InProcessPool;
 #[cfg(feature = "engine-fakes")]
 pub use executor::FakeExecutor;
 #[cfg(feature = "engine-fakes")]
-pub use pools::{BLOCK_TOKENS, args, cache, capacity, launch};
+pub use pools::{BLOCK_TOKENS, args, cache, capacity, launch, numerics};
 #[cfg(feature = "engine-fakes")]
 pub use serving::{LONG, StorageServer};
 #[cfg(feature = "engine-fakes")]

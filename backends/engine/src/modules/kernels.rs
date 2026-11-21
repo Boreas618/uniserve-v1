@@ -372,6 +372,16 @@ pub(crate) fn compiler() -> Option<&'static Compiler> {
     COMPILER.get().map(Arc::as_ref)
 }
 
+/// What the process's modules are compiled for: its compiler's toolchain, target and device, or
+/// the build of no device for a process whose start made no compiler (a start onto the meta
+/// device, a test), as the modules of such a process are keyed ([`meta_build`]).
+pub(crate) fn build() -> Build {
+    compiler().map_or_else(
+        || meta_build().as_ref().clone(),
+        |compiler| compiler.jobs.build().clone(),
+    )
+}
+
 /// The key of every module the process loaded, ascending: what its `Serving`, `Parked` and
 /// `Prepared` reports state, and the daemon adds to the revision's record. Empty for a process
 /// whose start made no compiler.

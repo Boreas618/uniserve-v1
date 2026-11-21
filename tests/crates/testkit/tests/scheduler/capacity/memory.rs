@@ -77,10 +77,11 @@ fn asked_by(harness: &Harness, owner: OwnerId) -> Vec<Request> {
     asked.collect()
 }
 
-/// The keys of every block of `tokens` under the zero seed and no isolation key, for cache group
-/// 0 of blocks of [`BLOCK`] tokens (SD §4.3): the keys the scheduler computes for a prompt.
+/// The keys of every block of `tokens` under the zero seed bound to the fakes' numerics and no
+/// isolation key, for cache group 0 of blocks of [`BLOCK`] tokens (SD §4.3): the keys the
+/// scheduler computes for a prompt.
 fn prompt_keys(tokens: &[u32]) -> Vec<Key> {
-    let mut parent = page_root(&Key([0; 32]), None);
+    let mut parent = page_root(&testkit::numerics().key(&Key([0; 32])), None);
     let (blocks, _) = tokens.as_chunks::<{ BLOCK as usize }>();
     blocks
         .iter()

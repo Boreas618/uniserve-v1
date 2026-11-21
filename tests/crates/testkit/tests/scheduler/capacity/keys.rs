@@ -1,14 +1,16 @@
 //! Keys (SD §8.1): the key of every block the scheduler names (SD §4.3) and what an admission
 //! and a request's outputs ask of the buffer pool by key (SD §4.1, §4.4). The chain of a prompt
-//! meets its fixed vectors, with and without an isolation key, and an isolated chain reaches only
-//! its own requests; an admission pins the device part of its hit within the reuse limit, loads
+//! is the one its root and its blocks compose, with and without an isolation key, and an
+//! isolated chain reaches only its own requests; an admission pins the device part of its hit
+//! within the reuse limit, loads
 //! the host part after it and clones a partial last block, and its prefill starts from the hit;
 //! a request commits its full blocks as they fill, and its partial last blocks under their tail
 //! keys when it leaves as migratable, per class; the read and write switches stop the one or the
 //! other; a resumed request reads the chain over its prompt and generated tokens whatever its read
 //! switch says.
 //!
-//! Every deployment here roots its chains at the zero seed: its groups state no page seeds.
+//! Every deployment here roots its chains at the zero seed bound to the fakes' numerics
+//! (`testkit::numerics`): its groups state no page seeds.
 
 use engine::batch::cache::ContextPolicy;
 use engine::scheduler::Message;
@@ -19,17 +21,6 @@ use storage::runtime::{Completion, OwnerId, Request};
 
 use crate::harness::{A, BLOCK, Deployment, Harness, prompt, row_positions, token};
 
-/// The keys of the blocks of the prompt `1..=8` in blocks of four tokens under the zero seed, in
-/// cache group 0: without an isolation key, and with isolation key 7 (SD §4.3).
-const PLAIN: [&str; 2] = [
-    "d82404dd8bfea249aec17a3856952089f9a004f8c56e533b9f9cbae86f47b421",
-    "ba86d1709ff8ac538e9aabba75a7f8838f16d3c622ce9b286bd63301cb520c37",
-];
-const ISOLATED: [&str; 2] = [
-    "e96a1c1f75c37f1ee0012bb59a32daabf95e1086c1e0585b2df75f575abd99d9",
-    "2fa8b480f6a0e7db59c2d7d139b2eb3ed0e146ea90f851648a545756422560d5",
-];
-
 fn hex(key: &Key) -> String {
     key.0.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -37,7 +28,15 @@ fn hex(key: &Key) -> String {
 /// The chain of `class` over the complete blocks of `tokens` under the zero seed, without an
 /// isolation key (SD §4.3).
 fn chain(class: u32, tokens: &[u32]) -> Vec<Key> {
-    let mut parent = page_root(&Key([0; 32]), None);
+    isolated_chain(class, tokens, None)
+}
+
+/// The chain of `class` over the complete blocks of `tokens` under the zero seed bound to the
+/// fakes' numerics and under `isolation` (SD §4.3): each block's key chains its parent's, from
+/// the root of the bound seed and the isolation key.
+fn isolated_chain(class: u32, tokens: &[u32], isolation: Option<u64>) -> Vec<Key> {
+    let seed = testkit::numerics().key(&Key([0; 32]));
+    let mut parent = page_root(&seed, isolation);
     let (blocks, _) = tokens.as_chunks::<{ BLOCK as usize }>();
     blocks
         .iter()
@@ -147,11 +146,11 @@ fn migrate(harness: &mut Harness, id: RequestId, tokens: usize) -> (OwnerId, Vec
     (owner, harness.tokens(id), written as u32 + 1)
 }
 
-/// The commits of the prompt `1..=8` carry the fixed vectors of the key chain: a block's key
-/// chains its parent's, from the root of the zero seed, without an isolation key and with one,
-/// at its position, with the block's tokens (SD §4.3; §4.4 "Commit").
+/// The commits of the prompt `1..=8` carry the keys of its chain: a block's key chains its
+/// parent's, from the root of the zero seed bound to the deployment's numerics, without an
+/// isolation key and with one, at its position, with the block's tokens (SD §4.3; §4.4 "Commit").
 #[test]
-fn the_commits_of_a_prompt_carry_the_fixed_vectors_of_its_key_chain() {
+fn the_commits_of_a_prompt_carry_the_keys_of_its_chain() {
     let mut harness = Deployment::tokens().build();
     let mut plain = token(1, 8, 1);
     plain.prompt_token_ids = (1..=8).collect();
@@ -166,14 +165,16 @@ fn the_commits_of_a_prompt_carry_the_fixed_vectors_of_its_key_chain() {
     let owners = [harness.owner(plain, A), harness.owner(isolated, A)];
     harness.settle(100);
 
-    for (owner, keys) in owners.into_iter().zip([PLAIN, ISOLATED]) {
+    let tokens: Vec<u32> = (1..=8).collect();
+    let chains = [None, Some(7)].map(|isolation| isolated_chain(0, &tokens, isolation));
+    for (owner, keys) in owners.into_iter().zip(chains) {
         let commits: Vec<(u8, u32, String, u16)> = commits(&harness, owner.unwrap())
             .iter()
             .map(|(class, at, key, tokens)| (*class, *at, hex(key), *tokens))
             .collect();
         let expected: Vec<(u8, u32, String, u16)> = (0..)
             .zip(keys)
-            .map(|(at, key)| (0, at, key.to_owned(), 4))
+            .map(|(at, key)| (0, at, hex(&key), 4))
             .collect();
         assert_eq!(commits, expected);
     }

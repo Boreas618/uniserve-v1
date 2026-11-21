@@ -68,7 +68,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::batch::{Capacity, Generations};
+use crate::batch::{Capacity, Generations, Numerics};
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
@@ -281,8 +281,10 @@ impl Scheduler {
     /// packages' module, constructed from the package's `parameters` and instantiated on the
     /// scheduler's own snapshot, as every later generation's is (SD §3.9, §5.2): the groups and
     /// the phases they serve, with no request and no cached block; its limits are checked against
-    /// what the workers captured. Its first request to the buffer pool is `List`, which teaches
-    /// it the cached blocks its session can reach (SD §4.5).
+    /// what the workers captured. Every key it names is bound to `numerics`, what the first
+    /// generation's kernels compute with, until a `Message::Numerics` names others. Its first
+    /// request to the buffer pool is `List`, which teaches it the cached blocks its session can
+    /// reach (SD §4.5).
     ///
     /// # Errors
     ///
@@ -305,7 +307,7 @@ impl Scheduler {
         scheduler: usize,
         queue: QueuePair,
         groups: Vec<(WorkerGroupConfig, Capacity)>,
-        (builtins, module): (registry::Module, Option<registry::Module>),
+        (builtins, module, numerics): (registry::Module, Option<registry::Module>, Numerics),
         executor: Box<dyn Executor>,
         output: Sender<Output>,
         generations: Arc<Generations>,
@@ -363,7 +365,7 @@ impl Scheduler {
             &registers,
             queue.max_record(),
             &workers,
-            index,
+            (index, numerics),
         )?;
         let limits = GenerationLimits {
             features: request::served_features(&workers),
@@ -574,6 +576,11 @@ impl Scheduler {
                 let _ = reply.send(self.schedule.rollback());
             }
             Message::CommitSchedule => self.schedule.commit(),
+            Message::Numerics(numerics, reply) => {
+                self.kv
+                    .renumber(numerics, self.requests.values_mut(), &self.groups);
+                let _ = reply.send(());
+            }
             Message::SetGraphs(limits, reply) => {
                 self.set_graphs(&limits);
                 let _ = reply.send(());
@@ -1429,6 +1436,7 @@ impl Scheduler {
                 encoding.1 = None;
             }
             request.unpinned.clear();
+            self.kv.requeued(request);
         }
     }
 
@@ -1436,6 +1444,7 @@ impl Scheduler {
     /// of `owners`.
     fn forget(&mut self, id: RequestId) {
         self.core.on_discard(id);
+        self.kv.forget(id);
         self.leave_groups(id);
         if let Some(request) = self.requests.remove(&id) {
             for (_, owner, _, _) in &request.attachments {
@@ -1479,6 +1488,7 @@ impl Scheduler {
         request.status = RequestStatus::Running;
         request.queued = false;
         request.last_progress = now;
+        self.kv.admitted(request, &self.groups);
         let cached_tokens = request.num_cached_tokens;
         let trace = request.input.trace();
         if trace != 0 {
