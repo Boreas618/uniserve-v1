@@ -2,16 +2,16 @@
 
 mod layout;
 mod load;
+mod member;
 mod memory;
 mod model;
 mod open;
-mod split;
 mod text;
 
 pub use self::layout::text_layout;
 pub(crate) use self::layout::{group_numbers, layout};
 pub(crate) use self::load::{Backing, FIRST_GENERATION, LoadedRank, Meeting, Resolved, load_ranks};
-pub(crate) use self::model::{ModelRunner, graph_buckets, placed_ranks, standby};
+pub(crate) use self::model::{ModelRunner, graph_buckets, members, standby};
 pub(crate) use self::open::{Place, bind, capacities, open_ranks, served, spawn};
 pub(crate) use self::text::Keys;
 

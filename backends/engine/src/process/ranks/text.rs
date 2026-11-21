@@ -35,7 +35,7 @@ use ops::Generation;
 use platform::Stream;
 use proto::config::WorkerGroupRole;
 
-use super::model::{ModelRunner, split};
+use super::model::{ModelRunner, member};
 use crate::batch::Capacity;
 use crate::memory::division::call_window;
 
@@ -50,10 +50,9 @@ impl ModelRunner {
     ///
     /// The runner issues its page work through the cache, its forwards split over its worker
     /// group's communicator `group` at this rank's position, a runner on a device counts its
-    /// routed layers' expert load (`Graphs::set_expert_load`), and `member` makes it the rank's
-    /// member of the node's
-    /// expert union: on a device its transport is created first, with `kernels`, on the stream
-    /// the runner's worker issues on.
+    /// routed layers' expert load (`Graphs::set_expert_load`), and `union_member` makes it the
+    /// rank's member of the node's expert union: on a device its transport is created first, with
+    /// `kernels`, on the stream the runner's worker issues on.
     ///
     /// # Errors
     ///
@@ -71,16 +70,16 @@ impl ModelRunner {
         stream: Option<Stream>,
         cache: &Arc<Mutex<KvCacheMemory>>,
         group: Option<Arc<ops::Group>>,
-        member: Option<Member>,
+        union_member: Option<Member>,
         kernels: &Generation,
     ) -> Result<StepRunner> {
         let mut runner = StepRunner::over_cache(model, config, graphs, stream.clone(), cache)
             .context("building the rank's causal runner")?;
 
-        // The group's one axis is its whole width: a rank's split is its position among the
-        // group's ranks. The meta contexts take the split alone: a profile run issues no
+        // The group's one axis is its whole width: a member's split is its position in the
+        // group's member order. The meta contexts take the split alone: a profile run issues no
         // collective.
-        let (rank, ranks) = split(self.mapping.position as usize, self.world_size);
+        let (rank, ranks) = member(self.member.position as usize, self.world_size);
         crate::runner::Forward::graphs(&runner).set_group(group, rank, ranks)?;
 
         // A serving runner counts the tokens each routed layer's experts take. The ranks of a
@@ -96,14 +95,14 @@ impl ModelRunner {
             }
         }
 
-        if let Some(mut member) = member {
+        if let Some(mut union_member) = union_member {
             if let Some(stream) = &stream {
-                member
+                union_member
                     .create_transport(kernels, stream)
                     .context("creating the expert union's transport")?;
             }
             runner
-                .join_union(member)
+                .join_union(union_member)
                 .context("joining the node's expert union")?;
         }
         Ok(runner)
