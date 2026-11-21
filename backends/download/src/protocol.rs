@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use service::{Connection, Message};
 
 use crate::error::{Error, Result};
-use crate::hub::HubSettings;
+use crate::hub::{HubAsset, HubSettings};
 use crate::source::{CheckpointResolver, CheckpointSource as _, HubSource, ResolvedCheckpoint};
 
 /// Command-line option naming the inherited Unix socketpair descriptor.
@@ -55,6 +55,11 @@ pub enum Request {
         settings: Option<HubSettings>,
         #[serde(default)]
         cache_only: bool,
+        /// The locator must pin a Hub revision (`hf://<owner>/<name>@<revision>[/<folder>]`,
+        /// [`HubAsset::parse_pin`]) and is resolved through the Hub alone: never a local path or
+        /// another source.
+        #[serde(default)]
+        pinned: bool,
     },
 }
 
@@ -133,6 +138,31 @@ impl Service {
                 files,
                 settings,
                 cache_only,
+                pinned: true,
+            } => {
+                let asset = HubAsset::parse_pin(&locator)?;
+                let source = match settings {
+                    Some(settings) => HubSource::with_settings(settings),
+                    None => HubSource::from_env(),
+                };
+                let resolved = if cache_only {
+                    source.cached(&asset)?
+                } else {
+                    Some(source.fetch(&asset, files.as_deref()).await?)
+                };
+                Ok(match resolved {
+                    Some(ResolvedCheckpoint { directory, files }) => {
+                        Response::Checkpoint { directory, files }
+                    }
+                    None => Response::NotFound,
+                })
+            }
+            Request::ResolveCheckpoint {
+                locator,
+                files,
+                settings,
+                cache_only,
+                pinned: false,
             } => {
                 let resolved = match settings {
                     Some(settings) => {
@@ -443,6 +473,7 @@ impl Client {
             files,
             settings,
             cache_only,
+            pinned: false,
         })? {
             Response::Checkpoint { directory, files } => {
                 Ok(Some(ResolvedCheckpoint { directory, files }))
@@ -511,6 +542,7 @@ mod tests {
                 files: None,
                 settings: None,
                 cache_only: false,
+                pinned: false,
             })
             .await;
         assert_eq!(
@@ -527,6 +559,7 @@ mod tests {
                 files: None,
                 settings: None,
                 cache_only: false,
+                pinned: false,
             })
             .await;
         assert!(matches!(resp, Response::Error { .. }));
@@ -537,9 +570,35 @@ mod tests {
                 files: None,
                 settings: None,
                 cache_only: false,
+                pinned: false,
             })
             .await;
         assert!(matches!(resp, Response::Error { .. }));
+    }
+
+    /// A pinned locator resolves only as a Hub release at a stated revision: a local directory
+    /// or an unpinned repository is refused.
+    #[tokio::test]
+    async fn a_pinned_locator_resolves_only_as_a_hub_revision() {
+        let service = Service::new();
+        let dir = tempfile::tempdir().unwrap();
+        for locator in [
+            dir.path().display().to_string(),
+            format!("file://{}", dir.path().display()),
+            "hf://org/model".to_owned(),
+            "org/model@main".to_owned(),
+        ] {
+            let resp = service
+                .dispatch(Request::ResolveCheckpoint {
+                    locator: locator.clone(),
+                    files: None,
+                    settings: None,
+                    cache_only: true,
+                    pinned: true,
+                })
+                .await;
+            assert!(matches!(resp, Response::Error { .. }), "{locator}: {resp:?}");
+        }
     }
 
     /// A source that takes `delay` to resolve any locator to `directory`.
@@ -603,6 +662,7 @@ mod tests {
                 files: None,
                 settings: None,
                 cache_only: false,
+                pinned: false,
             })
             .unwrap();
         let mut reports = 0;
@@ -649,6 +709,7 @@ mod tests {
                 files: None,
                 settings: None,
                 cache_only: true,
+                pinned: false,
             })
             .unwrap();
         assert_eq!(
