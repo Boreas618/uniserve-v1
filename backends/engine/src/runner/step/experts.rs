@@ -563,3 +563,51 @@ unsafe extern "C" fn barrier(handle: *mut c_void) -> i32 {
 
     i32::from(group.all_gather_fixed(&[], &mut []).is_err())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_union_step_is_cut_only_when_every_member_with_tokens_asks_for_the_same_parts() {
+        // Members that agree cut the step, and a member that joins follows them.
+        assert_eq!(step_parts(&[(64, 2), (40, 2)]), 2);
+        assert_eq!(step_parts(&[(64, 2), (0, 0)]), 2);
+
+        // A member whose bucket runs whole keeps every member's step whole.
+        assert_eq!(step_parts(&[(64, 2), (8, 1)]), 1);
+        assert_eq!(step_parts(&[(8, 1), (0, 0)]), 1);
+    }
+
+    #[test]
+    fn a_member_captures_its_cut_buckets_whole_and_its_join_cut() {
+        let class = |bucket: Bucket| bucket.at_capacity(1024);
+        let planned = Buckets::new([
+            class(Bucket::decode(64, true).in_parts(2)),
+            class(Bucket::decode(8, true)),
+            class(Bucket::expert_join()),
+        ]);
+        let captured = union_buckets(&planned).unwrap();
+
+        // Whatever parts the members agree, each bucket and the join are captured at them.
+        for parts in [1, 2] {
+            assert!(captured.contains(&class(Bucket::decode(64, true)).in_parts(parts)));
+            assert!(captured.contains(&class(Bucket::expert_join()).in_parts(parts)));
+        }
+        assert!(!captured.contains(&class(Bucket::decode(8, true)).in_parts(2)));
+
+        // A member asks for the runner's parts of its bucket's shape.
+        assert_eq!(asked_parts(&captured, &class(Bucket::decode(64, true))), 2);
+        assert_eq!(asked_parts(&captured, &class(Bucket::decode(8, true))), 1);
+    }
+
+    #[test]
+    fn a_shape_cut_otherwise_at_another_capacity_class_is_refused() {
+        let planned = Buckets::new([
+            Bucket::decode(64, true).at_capacity(1024).in_parts(2),
+            Bucket::decode(64, true).at_capacity(128),
+        ]);
+
+        assert!(union_buckets(&planned).is_err());
+    }
+}

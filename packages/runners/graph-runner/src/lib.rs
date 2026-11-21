@@ -364,4 +364,71 @@ mod tests {
             .collect();
         assert_eq!(join_caps, BTreeSet::from([8, 128, 1024]));
     }
+
+    /// The microbatches of each planned shape, by function and rows, over every capacity class.
+    fn parts(planned: &[Bucket]) -> BTreeSet<(String, u32, u32)> {
+        planned
+            .iter()
+            .map(|b| (b.function.to_string(), b.requests, b.microbatches))
+            .collect()
+    }
+
+    #[test]
+    fn an_expert_union_cuts_its_decodes_of_the_split_rows_and_more_in_two() {
+        let union = RunnerOptions {
+            decode_batch_sizes: Some(vec![1, 16, 32, 64]),
+            prefill_token_sizes: Some(vec![64]),
+            expert_capacity: 2048,
+            expert_beside: 128,
+            ..RunnerOptions::default()
+        };
+        let planned = plan_buckets(&["decode", "prefill"], &limits(64, 1024), &union, 32);
+
+        // A decode of 32 rows or more is cut in two at every capacity class; a smaller decode,
+        // a prefill and the join run whole.
+        let decodes: BTreeSet<(String, u32, u32)> = parts(&planned)
+            .into_iter()
+            .filter(|(function, _, _)| function == "decode")
+            .collect();
+        let decode = |rows, parts| ("decode".to_owned(), rows, parts);
+        assert_eq!(
+            decodes,
+            BTreeSet::from([decode(1, 1), decode(16, 1), decode(32, 2), decode(64, 2)])
+        );
+        assert!(
+            planned
+                .iter()
+                .filter(|b| b.function.as_ref() != "decode")
+                .all(|b| b.microbatches == 1)
+        );
+
+        // A verification is cut as a decode is.
+        let speculating = RunnerOptions {
+            drafts: 3,
+            ..union.clone()
+        };
+        let verify = plan_buckets(&["verify"], &limits(64, 1024), &speculating, 32);
+        assert!(
+            verify
+                .iter()
+                .filter(|b| b.function.as_ref() == "verify")
+                .all(|b| b.microbatches == u32::from(b.requests >= 32) + 1)
+        );
+
+        // `u32::MAX` cuts none.
+        let whole = plan_buckets(&["decode"], &limits(64, 1024), &union, u32::MAX);
+        assert!(whole.iter().all(|b| b.microbatches == 1));
+    }
+
+    #[test]
+    fn a_shape_outside_an_expert_union_runs_whole() {
+        let opts = RunnerOptions {
+            decode_batch_sizes: Some(vec![32, 64]),
+            prefill_token_sizes: Some(vec![64]),
+            ..RunnerOptions::default()
+        };
+        let planned = plan_buckets(&["decode", "prefill"], &limits(64, 1024), &opts, 2);
+
+        assert!(planned.iter().all(|b| b.microbatches == 1));
+    }
 }

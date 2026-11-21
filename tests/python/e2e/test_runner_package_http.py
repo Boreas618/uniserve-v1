@@ -25,6 +25,25 @@ Qwen3-32B (``Qwen3ForCausalLM``, BF16) serves on one GPU as the model package
   step boundary, and from then on the steps execute rather than replay. No
   request fails, every response of a prompt holds to its first one by vLLM's
   near-tie rule, and the update commits once it stood its trial.
+- **A decode cut into microbatches computes the whole decode's tokens.** A
+  runner of the deployment's own cuts every decode of two rows or more into
+  two microbatches (``Bucket::microbatches``): the base computes the model's
+  step once a part of the rows in one graph. Eight prompts at once, greedily,
+  are responded by it as by the built-in runner, which runs every decode
+  whole, by vLLM's near-tie rule, and the cut decodes' graphs were captured.
+
+Qwen3.6-35B-A3B (``Qwen3_5MoeForConditionalGeneration``, BF16) serves on two
+GPUs as two schedulers of one GPU each whose experts are split across both,
+an expert union of two members, with decodes of 1, 8 and 16 rows:
+
+- **An expert union's decodes cut into microbatches compute the whole
+  decodes' tokens.** The built-in runner registered with
+  ``graph_runner::register_split(2)`` cuts every decode of two rows or more in
+  two, and the members run each step whose members all ask for it in two
+  parts, one part's expert exchange beside the other's computation; with
+  ``register_split(u32::MAX)`` every step runs whole. Eight prompts at once,
+  greedily, are responded alike by both deployments by vLLM's near-tie rule,
+  and the cut decodes' graphs were captured.
 """
 
 from __future__ import annotations
@@ -46,8 +65,6 @@ from uniserve_testing.servers import Server
 pytestmark = [
     pytest.mark.e2e,
     pytest.mark.gpu,
-    pytest.mark.gpus(1),
-    pytest.mark.model("qwen3-dense"),
 ]
 
 #: The deployments' served model name.
@@ -108,6 +125,153 @@ SAMPLE = re.compile(
 #: How a replacement stands its trial: a quarter of a minute, after which it
 #: commits by itself.
 UPDATES = {"update_config": {"trial": "15s"}}
+
+#: The `main` of a deployment whose runner cuts every decode of two rows or
+#: more into two microbatches, and plans the built-in runner's shapes.
+HALVES = """\
+use uniserve::Result;
+use uniserve::model::Batch;
+use uniserve::runner::Runner;
+use uniserve::schedule::{Bucket, Budget};
+
+/// The built-in runner, its decodes of two rows or more cut in two.
+struct Halves(graph_runner::BuiltInRunner);
+
+impl Runner for Halves {
+    fn buckets(&self, functions: &[&str], limits: &Budget) -> Vec<Bucket> {
+        let mut buckets = self.0.buckets(functions, limits);
+        for bucket in &mut buckets {
+            if bucket.flags & Bucket::PROGRESS != 0 && bucket.requests >= 2 {
+                bucket.microbatches = 2;
+            }
+        }
+        buckets
+    }
+
+    fn warm_up(&mut self, prepared: &[Bucket]) -> Result<Vec<Bucket>> {
+        self.0.warm_up(prepared)
+    }
+
+    fn run(&mut self, batch: &mut Batch<'_>) -> Result<()> {
+        self.0.run(batch)
+    }
+}
+
+fn main() {
+    qwen3::register();
+    uniserve::register::runner(Halves(graph_runner::BuiltInRunner::default()));
+}
+"""
+
+#: The prompts each microbatch case asks at once, so that its decodes hold
+#: several rows, and the tokens each response generates.
+CONCURRENT_PROMPTS = (
+    "Name the planets of the solar system in order from the sun.",
+    "Write a haiku about a lighthouse in winter.",
+    "Explain in two sentences why the sky is blue.",
+    "List the first ten prime numbers, separated by commas.",
+    "Describe how the gears of a bicycle work.",
+    "Give three tips for writing clear documentation.",
+    chat.long_prompt(12),
+    chat.long_prompt(25),
+)
+CONCURRENT_TOKENS = 48
+
+#: What a server's log states of a bucket it captured cut into two parts.
+CUT = "in 2 microbatches"
+
+#: The served model name and the options of the expert-parallel Qwen3.6
+#: deployments: two schedulers of one GPU each, their experts split across
+#: both, decodes of 1, 8 and 16 rows.
+UNION_MODEL = "qwen3.6-union"
+UNION_OPTIONS: dict[str, Any] = {
+    "model": CHECKPOINTS["qwen3.6"].model,
+    "served_model_name": UNION_MODEL,
+    "max_model_len": 4096,
+    "data_parallel_size": 2,
+    "moe_config": {"expert_parallel": True},
+    "cuda_graph_config": {
+        "prefill_token_sizes": [512, 2048],
+        "decode_batch_sizes": [1, 8, 16],
+    },
+}
+
+
+def graph_runner(repository: Path) -> dict[str, Any]:
+    """The ``[dependencies]`` entry of the built-in runner's package."""
+    path = repository / "packages" / "runners" / "graph-runner"
+    return {"graph-runner": {"path": str(path)}}
+
+
+def union_main(split_rows: str) -> str:
+    """The `main` of an expert-parallel Qwen3.6 deployment whose built-in
+    runner cuts its decodes of `split_rows` rows or more in two.
+    """  # noqa: D205
+    return (
+        "fn main() {\n"
+        "    qwen36::register();\n"
+        f"    graph_runner::register_split({split_rows});\n"
+        "}\n"
+    )
+
+
+def concurrent(base_url: str, model: str) -> list[list[tuple[str, set[str]]]]:
+    """The ranked tokens of every prompt of :data:`CONCURRENT_PROMPTS`, all
+    asked at once, greedily, in the prompts' order.
+    """  # noqa: D205
+    responses: list[list[tuple[str, set[str]]]] = [
+        [] for _ in CONCURRENT_PROMPTS
+    ]
+    failures: list[str] = []
+
+    def ask(index: int) -> None:
+        try:
+            response = chat.complete(
+                base_url,
+                chat.body(
+                    model,
+                    CONCURRENT_PROMPTS[index],
+                    CONCURRENT_TOKENS,
+                    **chat.GREEDY,
+                    **chat.NO_THINKING,
+                    logprobs=True,
+                    top_logprobs=LOOP_TOP,
+                ),
+            )
+        except httpx.HTTPError as error:
+            failures.append(f"prompt {index}: {error!r}")
+            return
+        responses[index] = chat.ranked_tokens(response)
+
+    threads = [
+        threading.Thread(target=ask, args=(index,))
+        for index in range(len(CONCURRENT_PROMPTS))
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert not failures, failures
+    return responses
+
+
+def assert_cut_alike(
+    responses: dict[str, list[list[tuple[str, set[str]]]]],
+    logs: dict[str, str],
+) -> None:
+    """Hold the cut deployment's responses to the whole one's by vLLM's
+    near-tie rule, once its log shows decodes captured cut and the whole
+    one's none.
+    """  # noqa: D205
+    assert CUT in logs["halves"]
+    assert CUT not in logs["whole"]
+    for index, (expected, actual) in enumerate(
+        zip(responses["whole"], responses["halves"], strict=True)
+    ):
+        assert expected, f"prompt {index} generated nothing"
+        chat.assert_logprobs_close(expected, actual, f"prompt {index}")
+
 
 #: The prompts of the closed loop, one request in flight each.
 LOOP_PROMPTS = (
@@ -184,6 +348,8 @@ def replays(server: Server) -> float:
     return found
 
 
+@pytest.mark.gpus(1)
+@pytest.mark.model("qwen3-dense")
 def test_a_runner_that_executes_every_step_computes_the_graphs_logits(
     deployments: Deployments, repository: Path
 ) -> None:
@@ -278,6 +444,8 @@ class Traffic:
             thread.join()
 
 
+@pytest.mark.gpus(1)
+@pytest.mark.model("qwen3-dense")
 def test_a_runner_is_replaced_at_a_step_boundary_under_load(
     deployments: Deployments, repository: Path
 ) -> None:
@@ -321,3 +489,58 @@ def test_a_runner_is_replaced_at_a_step_boundary_under_load(
             chat.assert_logprobs_close(
                 responses[0], response, f"{prompt!r} {index}"
             )
+
+
+@pytest.mark.gpus(1)
+@pytest.mark.model("qwen3-dense")
+def test_a_decode_cut_into_microbatches_computes_the_whole_decodes_tokens(
+    deployments: Deployments, repository: Path
+) -> None:
+    responses: dict[str, list[list[tuple[str, set[str]]]]] = {}
+    logs: dict[str, str] = {}
+    for name, main, needs in (
+        ("whole", GRAPHS, dependencies(repository)),
+        (
+            "halves",
+            HALVES,
+            {**dependencies(repository), **graph_runner(repository)},
+        ),
+    ):
+        with deployments.serve(
+            OPTIONS, name=name, dependencies=needs, main=main
+        ) as server:
+            responses[name] = concurrent(server.base_url, SERVED_MODEL)
+            logs[name] = Path(server.log_path).read_text(errors="replace")
+
+    (deployments.directory / "microbatches.json").write_text(
+        json.dumps(responses, default=sorted, indent=1)
+    )
+    assert_cut_alike(responses, logs)
+
+
+@pytest.mark.gpus(2)
+@pytest.mark.model("qwen3.6")
+def test_an_expert_unions_decodes_cut_into_microbatches_compute_its_tokens(
+    deployments: Deployments, repository: Path
+) -> None:
+    needs = {
+        "uniserve": {"path": str(repository / "sdk" / "uniserve")},
+        "qwen36": {"path": str(repository / "packages" / "models" / "qwen36")},
+        **graph_runner(repository),
+    }
+    responses: dict[str, list[list[tuple[str, set[str]]]]] = {}
+    logs: dict[str, str] = {}
+    for name, split_rows in (("whole", "u32::MAX"), ("halves", "2")):
+        with deployments.serve(
+            UNION_OPTIONS,
+            name=f"union-{name}",
+            dependencies=needs,
+            main=union_main(split_rows),
+        ) as server:
+            responses[name] = concurrent(server.base_url, UNION_MODEL)
+            logs[name] = Path(server.log_path).read_text(errors="replace")
+
+    (deployments.directory / "microbatches.json").write_text(
+        json.dumps(responses, default=sorted, indent=1)
+    )
+    assert_cut_alike(responses, logs)
