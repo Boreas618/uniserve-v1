@@ -133,7 +133,7 @@ pub open spec fn without<V>(l: Element<V>, e: Element<V>) -> Element<V> {
     match (l, e) {
         (_, Element::Unit) => l,
         (Element::Frac(s, v), Element::Frac(q, _)) => {
-            if s == q {
+            if s <= q {
                 Element::Unit
             } else {
                 Element::Frac((s - q) as u64, v)
