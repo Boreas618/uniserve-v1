@@ -155,6 +155,9 @@ pub mod machine;
 pub mod model;
 pub mod theorems;
 
+#[cfg(test)]
+mod tests;
+
 pub use algebra::{Element, WHOLE};
 pub use machine::{
     Action, Evidence, Expiry, Fence, Input, Ledger, Loan, Output, Rearrangement, Refusal, Return,
