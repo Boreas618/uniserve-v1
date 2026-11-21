@@ -2,7 +2,7 @@
 //! runner copies into its input tensors (SD §2.3, §3.4 "What the three row functions write", §7.2
 //! "Sampling address"), restated on the batches `schedule` hands to the executor.
 //!
-//! A row's commit cells follow the commit table's meaning (`proto::module::commit`): its slot; its
+//! A row's commit cells follow the commit table's meaning (`uniserve::sampling::commit`): its slot; its
 //! mode (a prefill that samples states its lengths explicitly, a decode advances them by one, a
 //! verification by the span it accepts, any other row leaves them as they are); the task it
 //! sampled, numbered over the batch's sampling rows; the cache length a prefill or refill states;
@@ -16,7 +16,7 @@ use std::borrow::Cow;
 use engine::batch::cache::ContextPolicy;
 use engine::batch::philox::request_sampling_key;
 use engine::batch::{Batch, DraftWork, NewSlot, Row, StateCopy, StepMode, VisionRows};
-use proto::module::commit::{COMMIT_FIELDS, column, mode};
+use uniserve::sampling::commit::{COMMIT_FIELDS, column, mode};
 use proto::request::{GenerationRequest, SamplingParams};
 use storage::runtime::{Completion, Request};
 

@@ -938,12 +938,12 @@ mod tests {
         vec![
             vec![
                 StateField {
-                    name: "conv",
+                    name: "conv".to_owned(),
                     dtype: DType::BF16,
                     dims: vec![3, 8192],
                 },
                 StateField {
-                    name: "recurrent",
+                    name: "recurrent".to_owned(),
                     dtype: DType::F32,
                     dims: vec![32, 128, 128],
                 },

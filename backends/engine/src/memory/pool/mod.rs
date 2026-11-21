@@ -1084,7 +1084,7 @@ mod tests {
     fn config() -> KvCacheConfig {
         let state = vec![
             vec![StateField {
-                name: "state",
+                name: "state".to_owned(),
                 dtype: DType::U8,
                 dims: vec![40],
             }];
@@ -1206,7 +1206,7 @@ mod tests {
         let cache = KvCacheMemory::meta(config())?;
         let fields = vec![
             vec![StateField {
-                name: "state",
+                name: "state".to_owned(),
                 dtype: DType::U8,
                 dims: vec![40],
             }];
@@ -1355,8 +1355,7 @@ mod tests {
         assert!(refused(&mut cache, ((9, 3, 1), (UNITS, 6, 1))).contains("region 9"));
         assert!(refused(&mut cache, ((UNITS, 3, 1), (9, 6, 1))).contains("region 9"));
         assert!(
-            refused(&mut cache, ((HOST[0], 3, 1), (HOST[1], 6, 1)))
-                .contains("none of the cache's")
+            refused(&mut cache, ((HOST[0], 3, 1), (HOST[1], 6, 1))).contains("none of the cache's")
         );
         assert!(refused(&mut cache, ((HOST[0], 3, 2), (UNITS, 6, 1))).contains("one page"));
 
@@ -1484,7 +1483,7 @@ mod tests {
         )?;
         let fields = vec![
             vec![StateField {
-                name: "state",
+                name: "state".to_owned(),
                 dtype: DType::U8,
                 dims: vec![40],
             }];

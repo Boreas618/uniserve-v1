@@ -269,7 +269,10 @@ mod tests {
         let mut mock_b = [0u8; 64];
         assert!(reg.get(&k2, &mut mock_a).unwrap());
         assert!(reg.get(&k2, &mut mock_b).unwrap());
-        assert_eq!(mock_a, mock_b, "mock tier fill is deterministic per (seed, key)");
+        assert_eq!(
+            mock_a, mock_b,
+            "mock tier fill is deterministic per (seed, key)"
+        );
 
         // Unregistering `mock` restores `host` seamlessly.
         assert!(reg.unregister("mock"));

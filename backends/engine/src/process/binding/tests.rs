@@ -56,7 +56,11 @@ fn over(peers: Vec<Peer>, check: impl FnOnce(&WeightBinding)) -> Vec<Vec<DataOpe
         .iter()
         .map(|(_, remote)| Arc::clone(remote))
         .collect();
-    let binding = WeightBinding::new(Vec::new(), Target::default(), remotes);
+    let target = Target::of(
+        &testkit::serving::launch().engine_config,
+        std::collections::BTreeMap::new(),
+    );
+    let binding = WeightBinding::new(Vec::new(), target, remotes);
 
     check(&binding);
     drop(binding);
@@ -309,7 +313,7 @@ fn a_preparation_reports_what_peers_ranks_did_not_compare_once_the_shadow_pass_e
         move |operation: &DataOperation| match operation {
             DataOperation::Prepared {
                 generation: GENERATION,
-            } => OperatedReply::Unit,
+            } => OperatedReply::Changed(Vec::new()),
             DataOperation::Uncompared => OperatedReply::Uncompared(vec![entry.clone()]),
             other => panic!("the peer was sent {other:?}"),
         }
@@ -325,11 +329,12 @@ fn a_preparation_reports_what_peers_ranks_did_not_compare_once_the_shadow_pass_e
             // ended, and each entry is reported once.
             let changed = ["softmax".to_owned()];
             let uncompared =
-                generation::compare(&[], &[], binding, GENERATION, &changed, LONG).unwrap();
+                generation::compare(&[], (None, &[]), binding, GENERATION, &changed, LONG).unwrap();
             assert_eq!(uncompared, [entry.as_str()]);
 
             // An update that replaced none compares nothing.
-            let none = generation::compare(&[], &[], binding, GENERATION, &[], LONG).unwrap();
+            let none =
+                generation::compare(&[], (None, &[]), binding, GENERATION, &[], LONG).unwrap();
             assert!(none.is_empty());
         },
     );
@@ -341,6 +346,36 @@ fn a_preparation_reports_what_peers_ranks_did_not_compare_once_the_shadow_pass_e
     };
     let asked = vec![prepared.clone(), DataOperation::Uncompared, prepared];
     assert_eq!(operated, [asked.clone(), asked]);
+}
+
+/// A function a peer's preparation found changed on its ranks is compared, though the scheduler
+/// node's own ranks changed none: the shadow pass runs, and what the peers could not compare is
+/// asked once it ended.
+#[test]
+fn a_function_a_peer_s_preparation_changed_is_compared() {
+    const GENERATION: u64 = 4;
+    let entry = "the changed functions in bucket decode: no paired step".to_owned();
+    let response = {
+        let entry = entry.clone();
+        move |operation: &DataOperation| match operation {
+            DataOperation::Prepared {
+                generation: GENERATION,
+            } => OperatedReply::Changed(vec!["gemm/bf16".to_owned()]),
+            DataOperation::Uncompared => OperatedReply::Uncompared(vec![entry.clone()]),
+            other => panic!("the peer was sent {other:?}"),
+        }
+    };
+
+    let operated = over(vec![peer(1, vec![GroupId(0)], response)], |binding| {
+        let uncompared =
+            generation::compare(&[], (None, &[]), binding, GENERATION, &[], LONG).unwrap();
+        assert_eq!(uncompared, [entry.as_str()]);
+    });
+
+    let prepared = DataOperation::Prepared {
+        generation: GENERATION,
+    };
+    assert_eq!(operated, [vec![prepared, DataOperation::Uncompared]]);
 }
 
 #[test]

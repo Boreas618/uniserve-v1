@@ -135,7 +135,7 @@ impl HostGroup {
 
         let deadline = Instant::now() + rendezvous.timeout;
         let identity = Identity {
-            build: proto::BUILD.to_owned(),
+            build: proto::ENGINE_BUILD.to_owned(),
             epoch: rendezvous.epoch,
         };
         let (listener, table) = match rendezvous.listener {
@@ -411,7 +411,7 @@ impl service::Message for Value {
 /// formation's frames and the collectives' values are this build's, and the epoch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Identity {
-    /// The process's build (`proto::BUILD`).
+    /// The process's build (`proto::ENGINE_BUILD`).
     build: String,
     /// The engine number of the epoch's scheduler node.
     epoch: u64,

@@ -870,7 +870,7 @@ impl ModelRunner {
                 .zip(places)
                 .map(|(group, place)| {
                     let (rank, ranks) = split(place.rank() as usize, place.size() as usize);
-                    (group, rank, ranks)
+                    ops::Member::new(group, rank, ranks)
                 })
                 .collect();
             graphs.set_axes(axes)?;

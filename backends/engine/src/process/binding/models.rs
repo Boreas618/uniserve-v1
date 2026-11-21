@@ -56,18 +56,21 @@ pub(super) struct Drafting {
 impl WeightBinding {
     /// Whether a kernel generation of `options` serves its shapes with a model other than the
     /// serving one: its drafts differ from the serving ones, which load or release the drafter
-    /// and lay the model's recurrent state out, or it names another deployment module, whose
-    /// model computes another forward (module documentation).
+    /// and lay the model's recurrent state out, or it names another deployment module or other
+    /// built-in packages, whose model computes another forward (module documentation).
     fn loads_model(&self, options: &GraphOptions) -> bool {
         let target = lock(&self.target);
-        target.drafts != options.drafts || target.package != options.package
+        target.drafts != options.drafts
+            || target.package != options.package
+            || target.builtins != options.builtins
     }
 
-    /// The target the ranks serve, at the drafts and the module of `options`.
+    /// The target the ranks serve, at the drafts and the modules of `options`.
     fn drafting(&self, options: &GraphOptions) -> Target {
         Target {
             drafts: options.drafts,
             package: options.package.clone(),
+            builtins: options.builtins.clone(),
             ..self.target()
         }
     }
@@ -130,10 +133,10 @@ impl WeightBinding {
     }
 
     /// Loads, on each rank of this process whose worker is one of `workers`, the model kernel
-    /// generation `generation` of `options` serves its shapes with,
-    /// through the rank's store beside the weights that serve, and returns each worker's, in
-    /// their order (`None` as [`Self::meta_models`] states it). The generation's commit or its
-    /// release ends what the loads published.
+    /// generation `generation` of `options` serves its shapes with, through the rank's store
+    /// beside the weights that serve, every rank on a thread of its own, and returns each
+    /// worker's, in their order (`None` as [`Self::meta_models`] states it). The generation's
+    /// commit or its release ends what the loads published.
     ///
     /// # Errors
     ///
@@ -163,24 +166,49 @@ impl WeightBinding {
             target: target.clone(),
             ranks: Vec::new(),
         };
+        // Every rank loads through its own store at once: a load maps the weights its rank
+        // serves as they are and computes the model's tables, and no rank waits for another's.
+        let indices: Vec<Option<usize>> =
+            workers.iter().map(|worker| self.rank_of(worker)).collect();
+        let target = &target;
+        let loads: Vec<Option<Result<(Model, Loaded)>>> = std::thread::scope(|scope| {
+            let loading: Vec<_> = indices
+                .iter()
+                .map(|index| index.map(|index| scope.spawn(move || self.load_rank(index, target))))
+                .collect();
+            loading
+                .into_iter()
+                .map(|load| {
+                    load.map(|load| {
+                        load.join().unwrap_or_else(|_| {
+                            Err(Error::State(
+                                "a rank's load of the generation's model panicked",
+                            ))
+                        })
+                    })
+                })
+                .collect()
+        });
+
         let mut models = Vec::with_capacity(workers.len());
-        for worker in workers {
-            let Some(index) = self.rank_of(worker) else {
-                models.push(None);
-                continue;
-            };
-            match self.load_rank(index, &target) {
-                Ok((model, loaded)) => {
+        let mut failure = None;
+        for load in loads {
+            match load {
+                None => models.push(None),
+                Some(Ok((model, loaded))) => {
                     models.push(Some(model));
                     drafting.ranks.push(loaded);
                 }
-                Err(error) => {
-                    if let Err(released) = self.forget_added(&drafting) {
-                        tracing::warn!(%released, generation, "a failed load's weights were not released");
-                    }
-                    return Err(error);
+                Some(Err(error)) => {
+                    failure.get_or_insert(error);
                 }
             }
+        }
+        if let Some(error) = failure {
+            if let Err(released) = self.forget_added(&drafting) {
+                tracing::warn!(%released, generation, "a failed load's weights were not released");
+            }
+            return Err(error);
         }
 
         *held = Some(drafting);

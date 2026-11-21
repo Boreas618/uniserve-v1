@@ -50,6 +50,15 @@
 //! (`runner::step`, paired forwards), so a model that keeps a recurrent state pairs its
 //! decodes and verifications on the state they find.
 //!
+//! A shadow batch is a job of its own on every rank: one that fails, on one rank or on all,
+//! fails the pass and nothing else. The batch it shadows is a job of its own too, served and
+//! answered with its output as any batch is, and a paired forward's refused comparison is
+//! surfaced only once the forward ended, so every rank makes the same launches either way.
+//!
+//! A scheduler with no running request hands the pass no batch: the control thread then ends
+//! the pass and hands the route the engine's own shadow batches over the scheduler's groups
+//! ([`Shadow::groups`], `process::generation::shadow`), whose rows name no request slot.
+//!
 //! While a generation is on trial and a probe judges `Model::forward` (`agreement`), the engine
 //! keeps a trial open on the [`Shadow`] ([`Shadow::trial`]): a decode or a verification of each
 //! group is shadowed once every [`TRIAL_PERIOD`], and its paired forward is computed by the kept
@@ -371,6 +380,9 @@ fn returned(
 /// forms them are shadowed together.
 #[derive(Default)]
 pub struct Shadow {
+    /// The worker groups of the scheduler whose batches the pass shadows: where the engine runs
+    /// its own steps when the scheduler hands none (`process::generation::shadow`).
+    groups: Vec<GroupId>,
     /// The generation on trial whose batches are paired ([`Shadow::trial`]), and when each group
     /// last had one shadowed; `None` outside such a trial.
     trial: Option<(u64, HashMap<GroupId, Instant>)>,
@@ -389,6 +401,27 @@ pub struct Shadow {
 }
 
 impl Shadow {
+    /// The shadow pass over the batches of a scheduler of the worker groups `groups`, with no pass
+    /// open.
+    pub fn over(groups: Vec<GroupId>) -> Self {
+        Self {
+            groups,
+            ..Self::default()
+        }
+    }
+
+    /// The worker groups of the scheduler whose batches the pass shadows.
+    pub fn groups(&self) -> &[GroupId] {
+        &self.groups
+    }
+
+    /// Whether the open pass has shadowed a batch: the scheduler handed it a batch of running
+    /// requests since it opened. A pass that has shadowed none waits for a batch the scheduler
+    /// may never form.
+    pub fn started(&self) -> bool {
+        self.pass.is_some() && !self.shadowed.is_empty()
+    }
+
     /// Opens a pass of `generation`, which every rank of the scheduler's groups has prepared
     /// beside the serving one (`worker::Worker::prepare`). From the next batch on, each batch
     /// whose group and shape the pass has not shadowed is also run as a shadow batch of

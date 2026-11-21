@@ -7,11 +7,10 @@
 //! `packages/accept`), never a hardcoded engine sampler.
 
 use nn::NO_SLOT;
-use ops::sampler::ban_words;
-use proto::module::commit::{COMMIT_FIELDS, column};
-use proto::module::sampler::{PARAMETER_COLUMNS, TEMPERATURE, TOP_K};
+use uniserve::sampling::ban_words;
+use uniserve::sampling::commit::{COMMIT_FIELDS, column};
+use uniserve::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE, TOP_K};
 
-use crate::batch::philox::DrawAddress;
 use crate::error::{Error, Result};
 
 /// Builds a slot's initial token count row (`[vocabulary]` I32) from `history`.
@@ -105,27 +104,6 @@ pub(crate) fn write_parameters(columns: &[f32], encoded: &mut [f32]) -> Result<(
             row[TOP_K as usize] = 1.0;
         }
     }
-    Ok(())
-}
-
-/// Writes the uniform draw column directly into `encoded` (`[bucket_rows]` FP32).
-///
-/// # Errors
-///
-/// [`Error::Invalid`] when `addresses` exceeds `encoded.len()`.
-pub(crate) fn write_draws(addresses: &[DrawAddress], encoded: &mut [f32]) -> Result<()> {
-    let bucket_rows = encoded.len();
-    if addresses.len() > bucket_rows {
-        return Err(Error::Invalid(format!(
-            "{} draw addresses for a bucket of {bucket_rows} rows",
-            addresses.len()
-        )));
-    }
-
-    for (draw, address) in encoded[..addresses.len()].iter_mut().zip(addresses) {
-        *draw = address.uniform();
-    }
-    encoded[addresses.len()..].fill(0.0);
     Ok(())
 }
 

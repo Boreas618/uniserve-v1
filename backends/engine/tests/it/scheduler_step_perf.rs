@@ -3,17 +3,18 @@
 //! Run in release mode to record pre-/post-replacement timings:
 //! `cargo test --release -p engine --test scheduler_step_perf -- --ignored --nocapture`
 
-
 use std::collections::BTreeMap;
 use std::time::Instant;
 
 use engine::memory::tier::TierRegistry;
-use engine::scheduler::step_loop::{AcceptOp, NextCall, SampleOp, StepLoop, StepModel, StepOutputs};
+use engine::scheduler::step_loop::{
+    AcceptOp, NextCall, SampleOp, StepLoop, StepModel, StepOutputs,
+};
+use uniserve_core::Machine;
 use uniserve_core::contexts::{ContextDecl, Kind};
 use uniserve_core::handles::{Access, Handles};
 use uniserve_core::registry::Registry;
 use uniserve_core::scheduler::{Batch, Budget, Input as SchedInput, Scheduler, Work};
-use uniserve_core::Machine;
 
 struct BenchModel {
     max_gen: usize,
@@ -155,7 +156,8 @@ fn bench_core_scheduler_direct(batch_size: usize, steps: usize) -> (f64, u128, u
 fn bench_handles_and_registry(iters: usize) -> (f64, u128, u128, u128, u128) {
     let mut reg = Registry::new();
     reg.register("Kernel", "gated_delta_rule", 1u32).unwrap();
-    reg.register("Kernel", "gated_delta_rule/prefill", 2u32).unwrap();
+    reg.register("Kernel", "gated_delta_rule/prefill", 2u32)
+        .unwrap();
     reg.register("Schedule", "schedule", 3u32).unwrap();
     reg.seal();
 

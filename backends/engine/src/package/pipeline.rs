@@ -34,8 +34,11 @@ use super::rules::{RankRules, Root, Rules, VIDEO, file_objects, unplaced_network
 use super::video_api::{VideoCheckpoint, VideoFamily, VideoModel, VideoPlacement};
 use super::{refused, video};
 
-/// Weak-referenced cache of opened video package families keyed by `(package, architecture)`.
-type FamilyCache = Mutex<HashMap<(proto::config::Package, String), Weak<PackageFamily>>>;
+/// Weak-referenced cache of opened video package families keyed by `(builtins, package,
+/// architecture)`: the built-in packages and the deployment's package of a generation, and the
+/// checkpoint's architecture.
+type FamilyCache =
+    Mutex<HashMap<(proto::config::Package, proto::config::Package, String), Weak<PackageFamily>>>;
 
 /// Looks up a live `Arc<T>` in a weak-referenced cache, pruning dropped entries before inserting
 /// a newly constructed value on miss.
@@ -60,7 +63,8 @@ where
 
 /// The family of the checkpoint at `checkpoint` when the deployment's module `package` registers
 /// a video model for its architecture (`uniserve::register::video`); `None` otherwise, which
-/// leaves the checkpoint to the families the engine holds.
+/// leaves the checkpoint to the families the engine holds. Its ranks' models are opened over
+/// `builtins`, the built-in packages of the same generation as `package`.
 ///
 /// The family's request side is the one request processing serves the architecture with
 /// (`processing::FAMILIES`). One reference-counted family is shared while any generation or rank
@@ -70,9 +74,8 @@ where
 ///
 /// A module that does not build or whose `main` fails, a checkpoint that states no architecture,
 /// or an architecture request processing serves no family of.
-/// The video family of the checkpoint at `checkpoint` when the deployment's module `package`
-/// registers a video model for its architecture (`uniserve::register::video`); `None` otherwise.
 pub(crate) fn family(
+    builtins: &proto::config::Package,
     package: &proto::config::Package,
     checkpoint: &Path,
 ) -> nn::Result<Option<(processing::Family, Arc<dyn VideoFamily>)>> {
@@ -96,9 +99,14 @@ pub(crate) fn family(
         ))
     })?;
 
+    // The built-in packages' module builds here, so a family whose ranks cannot open their
+    // model over it fails its resolution rather than a rank's load.
+    super::module(builtins)?;
+
     let mut families = lock(FAMILIES.get_or_init(Mutex::default));
-    let key = (package.clone(), architecture.clone());
+    let key = (builtins.clone(), package.clone(), architecture.clone());
     let model = get_or_insert_weak(&mut families, key, || PackageFamily {
+        builtins: builtins.clone(),
         package: package.clone(),
         module,
         architecture,
@@ -110,6 +118,9 @@ pub(crate) fn family(
 /// A video architecture of a deployment's module, as a family execution opens its checkpoints
 /// through.
 struct PackageFamily {
+    /// The built-in packages of the generation the family serves, whose module every rank's
+    /// model registry layers `module` over.
+    builtins: proto::config::Package,
     package: proto::config::Package,
     module: Module,
     architecture: String,
@@ -169,6 +180,7 @@ impl VideoFamily for PackageFamily {
         Ok((
             composed,
             Box::new(PackageCheckpoint {
+                builtins: self.builtins.clone(),
                 package: self.package.clone(),
                 module: self.module.clone(),
                 architecture: self.architecture.clone(),
@@ -301,6 +313,8 @@ fn declarations(
 /// component reads its projections, the adapter fused into it, and the rules every rank of it
 /// opens its own of.
 struct PackageCheckpoint {
+    /// The built-in packages of the generation the checkpoint is opened for.
+    builtins: proto::config::Package,
     package: proto::config::Package,
     module: Module,
     architecture: String,
@@ -334,14 +348,15 @@ impl VideoCheckpoint for PackageCheckpoint {
         // before any weight is read.
         rules.requests()?;
 
+        let builtins = super::module(&self.builtins)?;
         video::load(
-            &self.module,
+            (&builtins, &self.module),
             (&self.architecture, checkpoint),
             self.declarations.clone(),
             loader,
             rules,
             (placement.capacity, placement.denoiser, placement.tensor),
-            &crate::probes::module_functions(Some(&self.package)),
+            &crate::probes::module_functions(&self.builtins, Some(&self.package)),
         )
     }
 }

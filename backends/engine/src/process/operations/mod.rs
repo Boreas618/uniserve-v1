@@ -380,8 +380,8 @@ fn read_spans(since: u64) -> Vec<service::span::Span> {
 }
 
 /// The end of a process's own preparation of a generation, as its control thread states it: the
-/// generation, and whether the preparation failed, with why.
-pub(crate) type Preparation = (u64, std::result::Result<(), String>);
+/// generation, and the functions it changes on this process's ranks, or why it failed.
+pub(crate) type Preparation = (u64, std::result::Result<Vec<String>, String>);
 
 /// What a peer runs each operation of the scheduler node's data plane with
 /// (`crate::executor::upstream::Upstream::serve`): [`operate`] on `binding` and `workers`, this
@@ -429,18 +429,26 @@ fn operate(
         Err(remaining) => remaining,
     };
     let reply = match operation {
-        Operation::UpdateRoom { operators, options } => {
-            let operators = operators.into_iter().collect();
+        Operation::UpdateRoom { options } => {
+            // Options that shape the runners otherwise measure their shapes; options of other
+            // modules alone keep them, and every graph of them is counted.
+            let serving = config.graph_options();
+            let reshapes = options
+                .as_ref()
+                .is_some_and(|options| options.reshapes(&serving));
             let shapes = match &options {
-                Some(options) => super::generation::measure(
+                // The room a shape takes follows from its forwards' allocations, whatever keys
+                // its modules are compiled under.
+                Some(options) if reshapes => super::generation::measure(
                     workers,
                     binding,
                     &super::shapes::runner_options(config, options)?,
+                    None,
                 )?,
-                None => super::generation::Shapes::new(),
+                _ => super::generation::Shapes::new(),
             };
             encoded(&super::generation::update_room_here(
-                workers, binding, &operators, &shapes,
+                workers, binding, &shapes,
             )?)
         }
         Operation::AwaitModules { generation } => {
@@ -463,13 +471,16 @@ fn operate(
             tuning.store(Arc::new(*values));
             encoded(&RankReports::None)
         }
-        Operation::Rank(RankOperation::ServeProbes { package, wasm }) => {
-            if let Some(pkg) = package.as_ref()
-                && !wasm.is_empty()
-            {
-                crate::modules::install_wasm(pkg, &wasm)?;
+        Operation::Rank(RankOperation::ServeProbes {
+            builtins,
+            package,
+            built,
+        }) => {
+            crate::modules::installed(&builtins, Some(&built.0))?;
+            if let Some(package) = package.as_ref() {
+                crate::modules::installed(package, built.1.as_ref())?;
             }
-            crate::probes::serve(package.as_ref());
+            crate::probes::serve(&builtins, package.as_ref());
             encoded(&RankReports::None)
         }
         Operation::Rank(operation) => encoded(&here(binding, &operation)?),
@@ -490,7 +501,11 @@ fn encoded(value: &impl serde::Serialize) -> Result<Vec<u8>, rmp_serde::encode::
 /// # Errors
 ///
 /// A preparation that failed, or that did not end within `bound`.
-fn prepared(preparations: &Receiver<Preparation>, generation: u64, bound: Duration) -> Result<()> {
+fn prepared(
+    preparations: &Receiver<Preparation>,
+    generation: u64,
+    bound: Duration,
+) -> Result<Vec<String>> {
     let deadline = Instant::now() + bound;
     loop {
         match preparations.recv_deadline(deadline) {

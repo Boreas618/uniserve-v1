@@ -207,7 +207,7 @@ fn built(
         0,
         engine,
         groups,
-        None,
+        built_in(),
         Box::new(Recording(Arc::clone(&executor))),
         output,
         Arc::new(crate::batch::Generations::default()),
@@ -282,6 +282,7 @@ pub(super) fn attached(attachments: &[(GroupId, OwnerId, u32)]) -> Request {
         token_ids: vec![1, 2, 3],
         num_prompt_tokens: 3,
         num_computed_tokens: 0,
+        num_tokens_in_flight: 0,
         num_cached_tokens: 0,
         num_host_tokens: 0,
         listing: 0,
@@ -1013,6 +1014,7 @@ fn a_step_takes_the_step_values_it_began_with_within_the_workers_capture() {
             host_tier: true,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
             state_blocks: 1,
+            synthetic_conditional_rates: Vec::new(),
         }
     );
 
@@ -1037,13 +1039,15 @@ fn a_step_takes_the_step_values_it_began_with_within_the_workers_capture() {
             host_tier: true,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
             state_blocks: 1,
+            synthetic_conditional_rates: Vec::new(),
         }
     );
 }
 
 /// The step values a scheduler keeps beside the budget follow the snapshot from the next step
 /// on: a group's queue depth and the call window it bounds, the statistics' report period, and
-/// the copy budget and the cache switches the step's batches and blocks are given.
+/// the copy budget, the synthetic acceptance rates and the cache switches the step's batches and
+/// blocks are given.
 #[test]
 fn a_step_takes_the_groups_depths_and_the_switches_of_its_snapshot() {
     let groups = configs().into_iter().map(|config| (config, capacity()));
@@ -1060,6 +1064,7 @@ fn a_step_takes_the_groups_depths_and_the_switches_of_its_snapshot() {
             .insert(named.clone(), NonZeroUsize::new(5).unwrap());
         tuning.report_period = std::time::Duration::from_millis(250);
         tuning.copy_budget = 4096;
+        tuning.synthetic_conditional_rates = vec![1.0, 1.0, 0.25];
         tuning.prefix_caching = false;
         tuning.host_tier = false;
     });
@@ -1072,8 +1077,9 @@ fn a_step_takes_the_groups_depths_and_the_switches_of_its_snapshot() {
         bench.scheduler.config.report_period,
         std::time::Duration::from_millis(250)
     );
-    let budget = bench.scheduler.budget;
+    let budget = &bench.scheduler.budget;
     assert_eq!(budget.copy_budget, 4096);
+    assert_eq!(budget.synthetic_conditional_rates, [1.0, 1.0, 0.25]);
     assert!(!budget.prefix_caching && !budget.host_tier);
 }
 
@@ -1252,6 +1258,13 @@ fn a_failed_executor_job_stops_the_loop_and_reaches_the_engine() {
     assert_eq!(failed, [format!("an executor failed: {failure}")]);
 }
 
+/// The modules of the built-in schedule alone, which a scheduler of the tests serves: the source
+/// tree's built-in packages' module and no deployment's.
+pub(crate) fn built_in() -> (registry::Module, Option<registry::Module>) {
+    let builtins = registry::tree_builtins().expect("the built-in packages build");
+    (builtins.clone(), None)
+}
+
 /// The step values of a scheduler of the tests, which no deployment changes: the default batch,
 /// and the capture's tokens and the default chunk.
 pub(crate) fn tuned() -> Arc<ArcSwap<Tuning>> {
@@ -1279,6 +1292,7 @@ pub(crate) fn tuned() -> Arc<ArcSwap<Tuning>> {
         lease: proto::config::DEFAULT_LEASE,
         boundary_interval: proto::config::DEFAULT_BOUNDARY_INTERVAL,
         state_interval: proto::config::DEFAULT_STATE_INTERVAL,
+        synthetic_conditional_rates: Vec::new(),
     }))
 }
 

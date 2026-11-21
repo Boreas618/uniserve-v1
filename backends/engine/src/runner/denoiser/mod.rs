@@ -85,7 +85,9 @@ use ::storage::manifest::{Encoding, Field, Logical, Segment, Span, StorageLayout
 use ::storage::runtime;
 use nn::Step;
 use platform::{Event, EventFlags, PitchedBatch, SourceOrder, Stream};
-use proto::video::{ConditionPiece, ConditionRole, ConditionShape, LatentShape, Layout, VideoRequest};
+use proto::video::{
+    ConditionPiece, ConditionRole, ConditionShape, LatentShape, Layout, VideoRequest,
+};
 use tensor::{DType, Tensor};
 use uniserve::video::{Phase, Product};
 
@@ -1064,6 +1066,8 @@ impl Forward for DenoiserRunner {
     /// A step's forward advances the latents of the state buffer in place, and a preparation's
     /// opens its request (module documentation); neither returns an output.
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
+        // The base's calls of operators in this forward resolve in the pipeline's modules.
+        let _packages = ops::packages::enter(self.model.packages());
         let (_, layout, warm, sets) = self.served(bucket)?;
 
         if bucket.function == "denoise" {
@@ -1161,11 +1165,16 @@ impl Runner for DenoiserRunner {
         self.instance(Arc::clone(&self.model), graphs)
     }
 
-    fn measure(&self, _options: &GraphOptions, model: Option<&Model>) -> Result<Option<Measure>> {
+    fn measure(
+        &self,
+        _options: &GraphOptions,
+        model: Option<&Model>,
+        kernels: &Arc<ops::Generation>,
+    ) -> Result<Option<Measure>> {
         let Some(model) = model.and_then(Model::video) else {
             return Ok(None);
         };
-        let graphs = self.graphs.measuring(self.graphs.kernels(), 0)?;
+        let graphs = self.graphs.measuring(Arc::clone(kernels), 0)?;
         Ok(Some(Measure {
             storage: 0,
             instance: self.instance(Arc::clone(model), graphs)?,

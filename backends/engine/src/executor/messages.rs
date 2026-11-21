@@ -275,8 +275,10 @@ pub enum DataOperation {
     /// Reclaims evicted GPU module images and retired page-locked buffers on the peer and flushes
     /// deferred CUDA frees; invoked only while the scheduler node holds a quiescent batch boundary.
     Reclaim,
-    /// Responds once the process's own preparation of generation `generation` ended, or the
-    /// preparation's failure: no shadow batch of the generation reaches its ranks before.
+    /// Responds once the process's own preparation of generation `generation` ended, with the
+    /// functions the generation changes on the process's ranks, which the scheduler node's shadow
+    /// pass compares, or the preparation's failure: no shadow batch of the generation reaches its
+    /// ranks before.
     Prepared { generation: u64 },
     /// Responds to the operators the process's ranks have no comparison for in the generation update
     /// in flight, each with the reason: those their preparation added and those the shadow
@@ -286,7 +288,6 @@ pub enum DataOperation {
     /// of the peer (`crate::process::binding::UpdateRoom`), its runners measured under
     /// `options`, the generation's graph options where they differ from the serving ones.
     UpdateRoom {
-        operators: Vec<String>,
         options: Option<proto::config::GraphOptions>,
     },
     /// Responds to the bytes each GPU's quota limit of the peer falls by under `fractions`, every
@@ -331,12 +332,14 @@ pub enum RankOperation {
     /// Reads the spans the process keeps in its rings that ended at or after `since`
     /// (nanoseconds since the Unix epoch). Responds with [`RankReports::Spans`].
     ReadSpans { since: u64 },
-    /// Replaces host-only probes on a peer process for an [`proto::reload::Effect::Program`]
-    /// swap, installing the precompiled `.wasm` bytes directly so the peer never runs `cargo`.
-    /// Responds with [`RankReports::None`].
+    /// Serves the probes of a program's packages, the built-in packages `builtins` and the
+    /// deployment's `package`, on a peer process for an [`proto::reload::Effect::Program`] swap,
+    /// installing the modules the scheduler node `built`, the built-in packages' and the
+    /// deployment's, so the peer never runs `cargo`. Responds with [`RankReports::None`].
     ServeProbes {
+        builtins: proto::config::Package,
         package: Option<proto::config::Package>,
-        wasm: Vec<u8>,
+        built: Box<(crate::modules::Built, Option<crate::modules::Built>)>,
     },
 }
 
@@ -396,7 +399,7 @@ pub(crate) struct AdapterReport {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OperatedReply {
     /// Acknowledgement for operations that return no payload (`SetFractions`, `SuspendGraphs`,
-    /// `RestoreGraphs`, `ReserveServing`, `LoadModules`, `Reclaim`, `Prepared`).
+    /// `RestoreGraphs`, `ReserveServing`, `LoadModules`, `Reclaim`).
     Unit,
     /// Boolean reply (`AwaitModules`).
     Bool(bool),
@@ -420,6 +423,8 @@ pub(crate) enum OperatedReply {
     ServingOrder(Vec<(u8, bool, Vec<String>)>),
     /// Operators left uncompared by a generation shadow pass (`Uncompared`).
     Uncompared(Vec<String>),
+    /// The functions a prepared generation changes on the peer's ranks (`Prepared`).
+    Changed(Vec<String>),
     /// Reports from a [`RankOperation`] (`DataOperation::Rank`).
     Rank(RankReports),
 }
@@ -440,6 +445,7 @@ impl OperatedReply {
             Self::WeightsUpdated(_) => "weights_updated",
             Self::ServingOrder(_) => "serving_order",
             Self::Uncompared(_) => "uncompared",
+            Self::Changed(_) => "changed",
             Self::Rank(_) => "rank",
         }
     }
@@ -629,7 +635,7 @@ pub(crate) struct PeerRegistration {
     /// with: a channel whose number differs belongs to another epoch and is
     /// refused.
     pub engine: u64,
-    /// The build the peer runs (`proto::BUILD`).
+    /// The build the peer runs (`proto::ENGINE_BUILD`).
     pub version: String,
 }
 
@@ -637,7 +643,7 @@ impl PeerRegistration {
     /// Whether this registration belongs to `engine` and was built as this
     /// process was.
     pub(crate) fn accepted_by(&self, engine: u64) -> bool {
-        self.engine == engine && self.version == proto::BUILD
+        self.engine == engine && self.version == proto::ENGINE_BUILD
     }
 }
 
@@ -684,18 +690,18 @@ mod registration_tests {
 
     #[test]
     fn a_registration_of_this_build_and_epoch_is_accepted() {
-        assert!(registration(7, proto::BUILD).accepted_by(7));
+        assert!(registration(7, proto::ENGINE_BUILD).accepted_by(7));
     }
 
     #[test]
     fn another_epoch_or_another_build_is_refused() {
-        assert!(!registration(8, proto::BUILD).accepted_by(7));
+        assert!(!registration(8, proto::ENGINE_BUILD).accepted_by(7));
         assert!(!registration(7, "2.0.0+0").accepted_by(7));
     }
 
     #[test]
     fn a_registration_survives_the_peer_encoding() {
-        let registration = registration(7, proto::BUILD);
+        let registration = registration(7, proto::ENGINE_BUILD);
         let encoded = service::msgpack::encode(&registration).expect("a registration encodes");
         let decoded: PeerRegistration = service::msgpack::decode(&encoded).expect("and decodes");
         assert_eq!(decoded, registration);

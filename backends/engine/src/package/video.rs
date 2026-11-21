@@ -55,7 +55,8 @@ const DECODER_AXES: &[Axis] = &[];
 
 /// The model a deployment's module registers for `architecture`, opened on this rank over
 /// `loader`'s weights of `checkpoint`, the files of the adapter fused into it among its own, as
-/// the rank's video pipeline. Each component reads its weights by its declaration of
+/// the rank's video pipeline, in a registry that layers the module over `builtins`, the built-in
+/// packages' module of the same generation. Each component reads its weights by its declaration of
 /// `declarations`: a projection its representation encodes is the base's.
 ///
 /// `rules` are the package's rules of the blocks the rank places: what it states of requests and
@@ -70,7 +71,7 @@ const DECODER_AXES: &[Axis] = &[];
 /// A module that registers no model for the architecture, an `open` that fails, or rules that
 /// do not state the facts a stage is sized by.
 pub(crate) fn load(
-    module: &Module,
+    (builtins, module): (&Module, &Module),
     (architecture, checkpoint): (&str, &nn::Checkpoint),
     declarations: BTreeMap<String, nn::quantization::Declaration>,
     loader: &WeightLoader<'_>,
@@ -117,14 +118,16 @@ pub(crate) fn load(
         true => module.clone(),
         false => module.probed(bracketed).map_err(refused)?,
     };
+    // The kernels the base's calls on the pipeline's behalf resolve in, from its open on.
+    let kernels = Arc::new(super::dispatch::Kernels::new(builtins, Some(&served))?);
     let files = rules.files(checkpoint);
     let (objects, host, checkpoint_handle) = TensorHost::new(files)
         .bracketing(bracketed.to_vec())
         .components(components)
         .declaring(declarations)
         .into_objects();
-    let mut registry =
-        Registry::with_builtins(Some(&served), objects, Budget::MODEL).map_err(refused)?;
+    let mut registry = Registry::with_builtins(builtins, Some(&served), objects, Budget::MODEL)
+        .map_err(refused)?;
 
     // SAFETY: the loader outlives the `open` below, after which the lending ends.
     unsafe { lock(&host).lend_loader(loader) };
@@ -140,29 +143,25 @@ pub(crate) fn load(
         ctx
     });
     let _fallback_guard = fallback_ctx.as_ref().map(ops::Context::enter);
+    let entered = ops::packages::enter(Arc::clone(&kernels) as Arc<dyn ops::Packages>);
     let model = registry.call::<_, u64>(MODEL, architecture, OPEN, &(checkpoint_handle, mesh));
+    drop(entered);
     drop(_fallback_guard);
     let open_keys: crate::modules::kernels::Keys = fallback_ctx
         .as_ref()
         .map(|ctx| {
             ctx.take_launches()
                 .into_iter()
-                .map(|(operator, key, _, _)| (operator, key))
+                .map(|(operator, key, ..)| (operator, key))
                 .collect()
         })
         .unwrap_or_default();
-    let materialized = if model.is_ok() {
-        lock(&host).materialize_stored(registry.objects_mut().handles_mut())
-    } else {
-        Ok(())
-    };
     lock(&host).end_lending(registry.objects_mut().handles_mut());
     // Denoiser ranks populate modulation tables during `initialize` and downgrade all owned
     // tensors immediately after that call; non-denoiser ranks downgrade right after `open`.
     if !rules.serves(Phase::Denoise) {
         registry.downgrade_owned(Objects::TENSOR_INTERFACE);
     }
-    materialized.map_err(refused)?;
     let model = model.map_err(refused)?;
 
     let opened = Opened {
@@ -187,6 +186,7 @@ pub(crate) fn load(
         },
         rules,
         model: opened,
+        kernels,
         capacity,
         open_keys,
     }))
@@ -198,6 +198,9 @@ struct PackageVideo {
     rules: Arc<RankRules>,
     facts: Facts,
     model: Opened,
+    /// The kernels of the pipeline's modules as the base calls them, which every computation with
+    /// the pipeline enters.
+    kernels: Arc<super::dispatch::Kernels>,
     capacity: LayoutCapacity,
     open_keys: crate::modules::kernels::Keys,
 }
@@ -233,6 +236,10 @@ fn axes(function: &str) -> &'static [Axis] {
 impl VideoModel for PackageVideo {
     fn serves(&self, phase: Phase) -> bool {
         self.rules.serves(phase)
+    }
+
+    fn packages(&self) -> Arc<dyn ops::Packages> {
+        Arc::clone(&self.kernels) as Arc<dyn ops::Packages>
     }
 
     fn capacity(&self) -> LayoutCapacity {

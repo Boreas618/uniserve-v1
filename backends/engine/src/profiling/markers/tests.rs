@@ -140,8 +140,25 @@ fn jobs(device: DeviceId) -> compile::Jobs {
 /// them.
 fn kernels(device: DeviceId) -> Kernels {
     let jobs = jobs(device);
-    let load = |constants: Vec<compile::Constant>| {
-        let source = kernels::range_marker::SOURCE;
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/kernels/builtin-kernels/kernels/sequence/range_marker");
+    let read = |file: &str| std::fs::read_to_string(directory.join(file)).unwrap();
+    let (build, unit) = (read("build.py"), read("range_marker.cu"));
+    let sources = ops::compute::Sources::of([
+        (
+            "builtin-kernels",
+            "sequence/range_marker/build.py",
+            build.as_str(),
+        ),
+        (
+            "builtin-kernels",
+            "sequence/range_marker/range_marker.cu",
+            unit.as_str(),
+        ),
+    ]);
+    let source = super::source(&sources).unwrap();
+    let load = |function: &'static str| {
+        let constants = super::constants(function);
         let request =
             compile::Request::new(jobs.key(&source, &constants).unwrap(), &source, &constants);
         let directory = jobs.ensure(&[request]).unwrap().remove(0);
@@ -149,8 +166,8 @@ fn kernels(device: DeviceId) -> Kernels {
         Arc::new(ops::compute::load(&device, &directory).unwrap())
     };
     Kernels {
-        stamp: load(kernels::range_marker::stamp()),
-        clock: load(kernels::range_marker::clock()),
+        stamp: load("stamp"),
+        clock: load("clock"),
     }
 }
 
@@ -189,7 +206,8 @@ fn installed(
     crate::modules::kernels::generation(1).with_modules(modules)
 }
 
-/// A captured forward of generation 1, whose package attached a probe to `rms_norm` and to the
+/// A captured forward of generation 1, whose package attached a probe to `elementwise_binary` and
+/// to the
 /// function `toy::Layer::forward`, carries stamps around every launch of the kernel and around
 /// the function, and none around another kernel; every replay hands on one span of each, on the
 /// device, within the step, named by the step's batch, though the graph was captured on another
@@ -204,18 +222,20 @@ fn a_capture_stamps_the_attached_kernels_and_functions_at_every_replay() {
     let device = DeviceId(0);
     let markers = Markers::install(vec![(device, kernels(device))], collect).unwrap();
     let points: BTreeSet<String> = [
-        "kernel::rms_norm".to_owned(),
+        "kernel::elementwise_binary".to_owned(),
         "toy::Layer::forward".to_owned(),
     ]
     .into();
     markers.place(1, Arc::new(points));
     markers.place(2, Arc::default());
 
-    // The layer: two normalizations, entered as a probed function of a module reports itself.
+    // The layer: two scalings, entered as a probed function of a module reports itself, each an
+    // `elementwise_binary` of the tree's built-in packages.
     let forward = |x: &tensor::Tensor, gain: &tensor::Tensor| -> nn::Result<()> {
+        let _packages = ops::packages::enter(crate::runner::graphs::tests::packages());
         let entered = ops::profiler::enter("toy::Layer::forward").unwrap();
-        let normed = nn::functional::rms_norm(x, gain, 1e-6, false, DType::F32)?;
-        nn::functional::rms_norm(&normed, gain, 1e-6, false, DType::F32)?;
+        let normed = crate::runner::graphs::tests::scaled(x, gain)?;
+        crate::runner::graphs::tests::scaled(&normed, gain)?;
         if let Some(entered) = entered {
             entered.exit().unwrap();
         }
@@ -240,7 +260,7 @@ fn a_capture_stamps_the_attached_kernels_and_functions_at_every_replay() {
     let table: Vec<(std::borrow::Cow<'static, str>, String, String)> = meta
         .take_launches()
         .into_iter()
-        .map(|(operator, key, path, _)| (operator, key, path))
+        .map(|(operator, key, path, ..)| (operator, key, path))
         .collect();
     let generation = Arc::new(installed(device, &table));
 
@@ -301,8 +321,8 @@ fn a_capture_stamps_the_attached_kernels_and_functions_at_every_replay() {
     let each = |batch| {
         [
             ("toy::Layer::forward".to_owned(), batch, true),
-            ("kernel::rms_norm".to_owned(), batch, true),
-            ("kernel::rms_norm".to_owned(), batch, true),
+            ("kernel::elementwise_binary".to_owned(), batch, true),
+            ("kernel::elementwise_binary".to_owned(), batch, true),
         ]
     };
     let expected: Vec<(String, u64, bool)> = each(0x5_0000_0007)

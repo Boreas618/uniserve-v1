@@ -8,6 +8,7 @@
 //!
 //! - [`executor`]: the fake executor, its output rule and its records of what it was passed.
 //! - [`assets`]: released checkpoints by Hugging Face repository and commit, read from the cache.
+//! - [`builtins`]: the built-in packages of the source tree, as a test's configuration names them.
 //! - [`buffer_pool`]: the in-process buffer pool and the knobs a case paces it with.
 //! - [`engine`]: the fake engine's start over both, and the thread that runs its control thread.
 //! - [`layouts`]: the worker-group layouts the engine's media tests place a pipeline in.
@@ -21,6 +22,8 @@
 pub mod assets;
 #[cfg(feature = "engine-fakes")]
 pub mod buffer_pool;
+#[cfg(feature = "engine-fakes")]
+pub mod builtins;
 #[cfg(feature = "engine-fakes")]
 pub mod engine;
 #[cfg(feature = "engine-fakes")]

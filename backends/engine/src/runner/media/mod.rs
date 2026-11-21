@@ -833,7 +833,7 @@ impl Runner for MediaHost {
     /// row's work to the thread pool (module documentation); `resume` is called once every
     /// row's work ended. A refused batch returns once the stream passed the copies that started
     /// with it.
-    fn start(&mut self, batch: &Batch, tables: &BlockTables, resume: Waker) -> Result<bool> {
+    fn start(&mut self, batch: &Arc<Batch>, tables: &BlockTables, resume: Waker) -> Result<bool> {
         if batch.media.is_empty() {
             return Ok(false);
         }

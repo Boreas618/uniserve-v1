@@ -2,13 +2,10 @@
 //! `forward`, and `draft` over strided/offset [`MetaTensor`] views using `uniserve-builtins`
 //! wasm kernels directly with zero hardcoded operator switches.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use nn::family::{ExpertOrder, ExpertShape};
-use nn::functional::StateAxes;
-use nn::quantization::{Declaration, Representation, Scheme};
-use ops::moe::grouped::packed_width;
 use registry::{
     Access, Argument, Fault, Handle, Handles, InterfaceBackend, ObjectEntry, Objects,
     check_operator_arguments, decode_borrowed, module_extra_borrows, ok_reply, reply,
@@ -24,11 +21,10 @@ use uniserve::objects::{
 
 use crate::memory::context::StateField;
 
-use super::files::{Files, concatenated, extents, holds, shard};
+use super::files::{Files, extents, holds, shard};
 use super::{
-    ExchangedLayer, Keys, MATRICES, RING_KEYS, RING_POSITIONS, Record, StepArgs, WINDOW,
-    check_step_tensors_borrows, code, contiguous_strides, dtype, held_experts, opened_key,
-    record_field, ring_lanes, selected_key, stack_key, state_axes, step_tensors_extra_borrows,
+    FIELD, PAGES, Paged, Record, StepArgs, check_step_tensors_borrows, code, contiguous_strides,
+    declared_fields, dtype, opened_key, record_field, selected_key, step_tensors_extra_borrows,
 };
 
 /// A strided, offset tensor view on the `"meta"` device: holds zero device storage while
@@ -261,47 +257,41 @@ fn derive_meta(
 
 /// Summary of model layout discovered by running one-token forward/draft on the `"meta"` device.
 pub(crate) struct ShapeSummary {
-    pub(crate) embedding: Option<(Vec<usize>, DType)>,
+    /// The width and element type of the model's hidden rows, its forward's last hidden state.
+    pub(crate) hidden: Option<(usize, DType)>,
+    /// The ids the model's logits span, their last extent.
     pub(crate) vocabulary: Option<usize>,
-    pub(crate) keys: Keys,
-    pub(crate) draft_keys: Keys,
-    pub(crate) index_keys: BTreeMap<String, (usize, usize)>,
-    pub(crate) states: BTreeMap<String, BTreeMap<usize, Vec<StateField>>>,
+    pub(crate) paged: Paged,
     pub(crate) rows: BTreeMap<String, (Vec<usize>, DType)>,
     pub(crate) history: Option<(usize, usize)>,
-    pub(crate) experts: BTreeSet<usize>,
     pub(crate) routed: Option<ExpertShape>,
-    pub(crate) exchanged: Vec<ExchangedLayer>,
     pub(crate) routed_blocks: BTreeMap<String, u32>,
 }
 
 /// The `"meta"` device backend (`device = "meta"`): executes model `open` and `forward` via
 /// `uniserve-builtins` wasm kernels over [`MetaTensor`] views, with no-op `Module::launch` and
-/// `Graph::replay` and zero hardcoded operator switches.
+/// `Graph::replay`.
 pub(crate) struct ShapeHost {
     checkpoint: Arc<nn::Checkpoint>,
     load_format: String,
-    keys: Keys,
-    draft_keys: Keys,
+    /// Each appended context whose fields a kernel borrowed (`context_pages`), with the functions
+    /// that did.
+    paged: Paged,
     drafting: bool,
     rows: BTreeMap<String, (Vec<usize>, DType)>,
-    embedding: Option<(Vec<usize>, DType)>,
+    hidden: Option<(usize, DType)>,
     vocabulary: Option<usize>,
-    states: BTreeMap<String, BTreeMap<usize, Vec<StateField>>>,
-    experts: BTreeSet<usize>,
-    index_keys: BTreeMap<String, (usize, usize)>,
     routed_blocks: BTreeMap<String, u32>,
     history: Option<(usize, usize)>,
     routed: Option<ExpertShape>,
-    exchanged: Vec<ExchangedLayer>,
     sources: HashMap<u32, String>,
-    stacked: HashSet<u32>,
     opening: bool,
     open_tensors: u32,
     order: ExpertOrder,
-    contexts: Vec<(u32, String)>,
+    /// The present half of each context lent to the call in progress, its name, and the fields
+    /// each of its layers keeps when the model declared the context overwritten.
+    contexts: Vec<(u32, String, Vec<StateField>)>,
     record: Option<Record>,
-    representation: Option<Representation>,
 }
 
 impl ShapeHost {
@@ -310,44 +300,21 @@ impl ShapeHost {
         Self {
             checkpoint,
             load_format: "safetensors".to_owned(),
-            keys: Keys::new(),
-            draft_keys: Keys::new(),
+            paged: Paged::new(),
             drafting: false,
             rows: BTreeMap::new(),
-            embedding: None,
+            hidden: None,
             vocabulary: None,
-            states: BTreeMap::new(),
-            experts: BTreeSet::new(),
-            index_keys: BTreeMap::new(),
             routed_blocks: BTreeMap::new(),
             history: None,
             routed: None,
-            exchanged: Vec::new(),
             sources: HashMap::new(),
-            stacked: HashSet::new(),
             opening: true,
             open_tensors: 0,
             order: ExpertOrder::new(),
             contexts: Vec::new(),
             record: None,
-            representation: None,
         }
-    }
-
-    /// Resolves the checkpoint's quantization scheme for `weight` once from its declaration.
-    fn scheme(&mut self, weight: &str) -> Result<Scheme, String> {
-        if self.representation.is_none() {
-            let representation = Declaration::read(&self.checkpoint)
-                .and_then(|declaration| declaration.resolve(&self.checkpoint))
-                .map_err(|error| format!("the checkpoint's representation: {error}"))?;
-            self.representation = Some(representation);
-        }
-        Ok(self
-            .representation
-            .as_ref()
-            .map_or(Scheme::Dense, |representation| {
-                representation.scheme(weight)
-            }))
     }
 
     /// Sets the deployment weight load format (`"safetensors"` or `"dummy"`).
@@ -442,7 +409,8 @@ impl ShapeHost {
             .map(|(name, context)| match context.keyed_by_content() {
                 true => (name.clone(), 0, 0),
                 false => {
-                    let (past, present) = self.lend_context(handles, name);
+                    let (past, present) =
+                        self.lend_context(handles, name, declared_fields(context));
                     (name.clone(), past, present)
                 }
             })
@@ -453,51 +421,48 @@ impl ShapeHost {
     pub(crate) fn finish_pass(&mut self, handles: &mut Handles<ObjectEntry>, clear_draft: bool) {
         self.end_call(handles);
         self.drafting = false;
+        // A model that computes no draft function keeps no drafter: what only its failed draft
+        // borrowed is no context of pages.
         if clear_draft {
-            self.draft_keys.clear();
+            for lenders in self.paged.values_mut() {
+                lenders.draft = false;
+            }
+            self.paged.retain(|_, lenders| lenders.forward);
         }
     }
 
-    /// Records fallback vocabulary / embedding dimensions obtained from `outputs.last_hidden()`
-    /// and `Model::compute_logits` when a deployment overrides `Sample` or `Embedding` (e.g.
-    /// `packages/mock`).
-    pub(crate) fn record_head_observation(
+    /// Records what the outputs of the model's forward over extents state: the width and
+    /// element type of its last hidden state `hidden`, and the vocabulary, the last extent of
+    /// the logits `logits` it computes of that state (`Model::compute_logits`).
+    pub(crate) fn record_outputs(
         &mut self,
         handles: &Handles<ObjectEntry>,
         hidden: Option<u32>,
         logits: Option<u32>,
     ) {
         if let Some(handle) = logits
-            && self.vocabulary.is_none()
             && let Ok(meta) = meta_ref(handles, handle)
-            && let Some(&vocab) = meta.shape.last()
-            && vocab > 0
+            && let Some(&vocabulary) = meta.shape.last()
+            && vocabulary > 0
         {
-            self.vocabulary = Some(vocab);
+            self.vocabulary = Some(vocabulary);
         }
         if let Some(handle) = hidden
-            && self.embedding.is_none()
             && let Ok(meta) = meta_ref(handles, handle)
             && let Some(&width) = meta.shape.last()
         {
-            let vocab = self.vocabulary.unwrap_or(1);
-            self.embedding = Some((vec![vocab, width], meta.dtype));
+            self.hidden = Some((width, meta.dtype));
         }
     }
 
     pub(crate) fn summary(&self) -> ShapeSummary {
         ShapeSummary {
-            embedding: self.embedding.clone(),
+            hidden: self.hidden,
             vocabulary: self.vocabulary,
-            keys: self.keys.clone(),
-            draft_keys: self.draft_keys.clone(),
-            index_keys: self.index_keys.clone(),
-            states: self.states.clone(),
+            paged: self.paged.clone(),
             rows: self.rows.clone(),
             history: self.history,
-            experts: self.experts.clone(),
             routed: self.routed,
-            exchanged: self.exchanged.clone(),
             routed_blocks: self.routed_blocks.clone(),
         }
     }
@@ -515,32 +480,23 @@ impl ShapeHost {
         handle
     }
 
-    fn source(
-        &self,
-        handles: &Handles<ObjectEntry>,
-        handle: u32,
-    ) -> Result<(String, Vec<usize>), String> {
-        let key = self
-            .sources
-            .get(&handle)
-            .cloned()
-            .unwrap_or_else(|| format!("tensor_{handle}"));
-        Ok((key, meta_ref(handles, handle)?.shape.clone()))
-    }
-
     fn route(&mut self, experts: Option<u32>, top: Option<u32>, intermediate: Option<u32>) {
         let routed = self.routed.get_or_insert(ExpertShape {
             experts: 0,
             intermediate: 0,
             top: 0,
-            encoded: false,
         });
         routed.experts = experts.unwrap_or(routed.experts);
         routed.top = top.unwrap_or(routed.top);
         routed.intermediate = intermediate.unwrap_or(routed.intermediate);
     }
 
-    fn lend_context(&mut self, handles: &mut Handles<ObjectEntry>, name: &str) -> (u32, u32) {
+    fn lend_context(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        name: &str,
+        fields: Vec<StateField>,
+    ) -> (u32, u32) {
         let (shape, dtype) = self
             .rows
             .get(name)
@@ -552,32 +508,96 @@ impl ShapeHost {
             MetaTensor::contiguous(vec![0], DType::U8),
             Access::Write,
         );
-        self.contexts.push((present, name.to_owned()));
+        self.contexts.push((present, name.to_owned(), fields));
         (past, present)
     }
 
     fn context(&self, present: u32) -> Option<String> {
         self.contexts
             .iter()
-            .find(|(handle, _)| *handle == present)
-            .map(|(_, name)| name.clone())
+            .find(|(handle, ..)| *handle == present)
+            .map(|(_, name, _)| name.clone())
     }
 
-    fn write_state(&mut self, present: u32, layer: u64, field: StateField) -> Result<(), String> {
-        let name = self
-            .context(present)
+    /// Field `name` of the overwritten context whose present half is `present`, lent for the
+    /// one-token probe: one request of one token (a step of one stride, span one), its state one
+    /// frame of the field's state, and no state kept after each token.
+    fn context_field(
+        &self,
+        handles: &mut Handles<ObjectEntry>,
+        present: u32,
+        name: &str,
+    ) -> Result<(Vec<u32>, Vec<u64>), String> {
+        let (_, context, fields) = self
+            .contexts
+            .iter()
+            .find(|(handle, ..)| *handle == present)
             .ok_or_else(|| format!("tensor {present} is the half of no context"))?;
-        let fields = self
-            .states
-            .entry(name)
-            .or_default()
-            .entry(layer as usize)
-            .or_default();
-        match fields.iter().position(|kept| kept.name == field.name) {
-            Some(index) => fields[index] = field,
-            None => fields.push(field),
+        let field = fields
+            .iter()
+            .find(|field| field.name == name)
+            .ok_or_else(|| format!("the context `{context}` declares no field `{name}`"))?;
+        let elements = field.dims.iter().product::<usize>();
+
+        let column = |length: usize| Some(MetaTensor::contiguous(vec![length], DType::U32));
+        let tensors = [
+            column(2),
+            column(1),
+            column(1),
+            column(1),
+            column(1),
+            Some(MetaTensor::contiguous(vec![1, elements], field.dtype)),
+            None,
+            column(1),
+        ];
+        let lent = FIELD.lend(tensors, |tensor, access| lend_meta(handles, tensor, access));
+        // A page of one position: the probe keeps no checkpoint inside a step.
+        Ok((lent, vec![1, 1]))
+    }
+
+    /// Field `name` of the appended context whose present half is `present`, lent for the
+    /// one-token probe: one row of one token over one block of one position, the row's table
+    /// one block, and the kernel workspace one byte. The context is recorded as one whose fields
+    /// the function in progress borrows, which makes it a context of pages ([`ShapeSummary`]).
+    fn context_pages(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        present: u32,
+        name: &str,
+    ) -> Result<(Vec<u32>, Vec<u64>), String> {
+        let (_, context, fields) = self
+            .contexts
+            .iter()
+            .find(|(handle, ..)| *handle == present)
+            .ok_or_else(|| format!("tensor {present} is the half of no context"))?;
+        let field = fields
+            .iter()
+            .find(|field| field.name == name)
+            .ok_or_else(|| format!("the context `{context}` declares no field `{name}`"))?;
+        let (context, entry) = (context.clone(), [&[1, 1], field.dims.as_slice()].concat());
+        let dtype = field.dtype;
+
+        let lenders = self.paged.entry(context).or_default();
+        match self.drafting {
+            true => lenders.draft = true,
+            false => lenders.forward = true,
         }
-        Ok(())
+
+        let meta = |shape: Vec<usize>, dtype| Some(MetaTensor::contiguous(shape, dtype));
+        let tensors = [
+            meta(entry, dtype),
+            None,
+            meta(vec![1], DType::U8),
+            meta(vec![1, 1], DType::U32),
+            meta(vec![1], DType::U32),
+            meta(vec![2], DType::U32),
+            meta(vec![1], DType::U32),
+            meta(vec![1], DType::U32),
+            meta(vec![1], DType::U8),
+        ];
+        let lent = PAGES.lend(tensors, |tensor, access| lend_meta(handles, tensor, access));
+        // A block of one position, and a step of one stride: one token a row.
+        Ok((lent, vec![1, 1]))
     }
 
     fn end_call(&mut self, handles: &mut Handles<ObjectEntry>) {
@@ -603,19 +623,22 @@ impl ShapeHost {
         }
     }
 
+    /// The read of the checkpoint's tensor `name` (its part `split` of axis `axis`) as a meta
+    /// tensor of the extents and the element type the device read gives it: a floating tensor in
+    /// the requested floating type, any other in its stored one.
     fn checkpoint_tensor(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         name: &str,
-        axis: u32,
-        split: Split,
+        (axis, split): (u32, Split),
+        dtype: DType,
     ) -> Result<u32, String> {
         if self.load_format == "dummy" {
             return Err(format!(
                 "load_format = \"dummy\" does not read checkpoint weight `{name}`"
             ));
         }
-        let (mut dims, dtype) = extents(&self.checkpoint, name)
+        let (mut dims, stored) = extents(&self.checkpoint, name)
             .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
         if split.parts > 1 {
             let (_, selection) = shard(name, &dims, (axis, split))?;
@@ -624,31 +647,33 @@ impl ShapeHost {
             }
         }
         let key = opened_key(name, axis, split);
-        Ok(self.adopt_read(handles, MetaTensor::contiguous(dims, dtype), Some(key)))
+        let read = MetaTensor::contiguous(dims, read_type(stored, dtype));
+        Ok(self.adopt_read(handles, read, Some(key)))
     }
 
+    /// The read of the entries `parts` names, viewed with the extents `shape`, as a meta tensor
+    /// ([`Self::checkpoint_tensor`]).
     fn checkpoint_select(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         parts: &[uniserve::base::Part],
+        (shape, dtype): (&[usize], DType),
     ) -> Result<u32, String> {
         if self.load_format == "dummy" {
             return Err("load_format = \"dummy\" does not read checkpoint shards".to_owned());
         }
-        let (shape, _) = concatenated(parts, |name| {
-            extents(&self.checkpoint, name).map(|(dims, _)| dims)
-        })?;
         let (first, _) = parts.first().ok_or("a read of no parts")?;
-        let (_, dtype) = extents(&self.checkpoint, first)
+        let (_, stored) = extents(&self.checkpoint, first)
             .ok_or_else(|| format!("the checkpoint holds no tensor `{first}`"))?;
-        Ok(self.adopt_read(
-            handles,
-            MetaTensor::contiguous(shape, dtype),
-            Some(selected_key(parts)),
-        ))
+        let read = MetaTensor::contiguous(shape.to_vec(), read_type(stored, dtype));
+        Ok(self.adopt_read(handles, read, Some(selected_key(parts))))
     }
 
-    fn expert_order(&self, block: &str) -> Vec<u32> {
+    fn routed(&mut self, block: &str, experts: u32, top: u32, intermediate: u32) -> Vec<u32> {
+        if !block.is_empty() {
+            self.routed_blocks.insert(block.to_owned(), experts);
+        }
+        self.route(Some(experts), Some(top), Some(intermediate));
         self.order.get(block).cloned().unwrap_or_default()
     }
 
@@ -678,309 +703,16 @@ impl ShapeHost {
         Ok(())
     }
 
-    /// Observes structural metadata reported by built-in kernels during meta forward/draft.
-    fn step_tensors(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        kind: &str,
-        args: &[u64],
-    ) -> Result<Vec<u32>, String> {
-        let (tag, payload) = kind.split_once(':').unwrap_or((kind, ""));
-        match tag {
-            "embedding" => {
-                if let [table] = args {
-                    let meta = meta_ref(handles, *table as u32)?;
-                    self.embedding = Some((meta.shape.clone(), meta.dtype));
-                }
-                Ok(Vec::new())
-            }
-            "vocab_unpad" => {
-                if let [vocab] = args {
-                    self.vocabulary = Some(*vocab as usize);
-                }
-                Ok(Vec::new())
-            }
-            "sample" => {
-                if let Some(&logits) = args.first()
-                    && let Ok(meta) = meta_ref(handles, logits as u32)
-                    && let Some(&vocab) = meta.shape.last()
-                {
-                    self.vocabulary = Some(vocab);
-                }
-                Ok(Vec::new())
-            }
-            "paged_attention" => {
-                let [_, key, _, _, present, layer, ..] = args else {
-                    return Ok(Vec::new());
-                };
-                if let Some(name) = self.context(*present as u32) {
-                    let meta = meta_ref(handles, *key as u32)?;
-                    let map = if self.drafting {
-                        &mut self.draft_keys
-                    } else {
-                        &mut self.keys
-                    };
-                    map.entry(name)
-                        .or_default()
-                        .insert(*layer as usize, (meta.shape.clone(), meta.dtype));
-                }
-                Ok(Vec::new())
-            }
-            "kv_write" => {
-                let [key, _, _, present, layer] = args else {
-                    return Ok(Vec::new());
-                };
-                if let Some(name) = self.context(*present as u32) {
-                    let meta = meta_ref(handles, *key as u32)?;
-                    let map = if self.drafting {
-                        &mut self.draft_keys
-                    } else {
-                        &mut self.keys
-                    };
-                    map.entry(name)
-                        .or_default()
-                        .insert(*layer as usize, (meta.shape.clone(), meta.dtype));
-                }
-                Ok(Vec::new())
-            }
-            "causal_conv1d" => {
-                let [x, weight, _, dilation, _, present, layer, _] = args else {
-                    return Ok(Vec::new());
-                };
-                let x_meta = meta_ref(handles, *x as u32)?.clone();
-                let w_meta = meta_ref(handles, *weight as u32)?.clone();
-                if let (&[_, channels], &[_, width]) =
-                    (x_meta.shape.as_slice(), w_meta.shape.as_slice())
-                {
-                    let history = width.saturating_sub(1) * *dilation as usize;
-                    let field = StateField {
-                        name: WINDOW,
-                        dtype: x_meta.dtype,
-                        dims: vec![history, channels],
-                    };
-                    self.write_state(*present as u32, *layer, field)?;
-                }
-                Ok(Vec::new())
-            }
-            "gated_delta_rule" => {
-                let [query, _, value, _, _, _, _, axes, _, present, layer, _] = args else {
-                    return Ok(Vec::new());
-                };
-                let q_meta = meta_ref(handles, *query as u32)?.clone();
-                let v_meta = meta_ref(handles, *value as u32)?.clone();
-                if let (&[_, _, key_dim], &[_, heads, value_dim]) =
-                    (q_meta.shape.as_slice(), v_meta.shape.as_slice())
-                {
-                    let dims = match state_axes(*axes)? {
-                        StateAxes::KeyValue => vec![heads, key_dim, value_dim],
-                        StateAxes::ValueKey => vec![heads, value_dim, key_dim],
-                    };
-                    let field = StateField {
-                        name: MATRICES,
-                        dtype: DType::F32,
-                        dims,
-                    };
-                    self.write_state(*present as u32, *layer, field)?;
-                }
-                Ok(Vec::new())
-            }
-            "topk_softmax" => {
-                if let [scores, top, ..] = args {
-                    let experts = meta_ref(handles, *scores as u32)?
-                        .shape
-                        .get(1)
-                        .copied()
-                        .unwrap_or(0);
-                    self.experts.insert(experts);
-                    if !payload.is_empty() {
-                        self.routed_blocks
-                            .insert(payload.to_owned(), experts as u32);
-                    }
-                    self.route(Some(experts as u32), Some(*top as u32), None);
-                }
-                Ok(Vec::new())
-            }
-            "gather_gemm" => {
-                if let [_, up_gate, ..] = args
-                    && !self.stacked.contains(&(*up_gate as u32))
-                {
-                    let width = meta_ref(handles, *up_gate as u32)?
-                        .shape
-                        .get(1)
-                        .copied()
-                        .unwrap_or(0)
-                        / 2;
-                    self.route(None, None, Some(width as u32));
-                }
-                Ok(Vec::new())
-            }
-            "expert_exchange" => {
-                if let [_, _, _, up_gate, down, experts, act, _] = args {
-                    if !self.stacked.contains(&(*up_gate as u32)) {
-                        let width = meta_ref(handles, *up_gate as u32)?
-                            .shape
-                            .get(1)
-                            .copied()
-                            .unwrap_or(0)
-                            / 2;
-                        self.route(None, None, Some(width as u32));
-                    }
-                    let up_src = self.source(handles, *up_gate as u32)?;
-                    let down_src = self.source(handles, *down as u32)?;
-                    if !self.drafting {
-                        self.exchanged
-                            .push((up_src, down_src, *experts as usize, *act));
-                    }
-                }
-                Ok(Vec::new())
-            }
-            "experts" => {
-                let parts: Vec<&str> = payload.split('|').collect();
-                let [list, projections, block] = parts.as_slice() else {
-                    return Ok(Vec::new());
-                };
-                let [_experts, first, held, first_column, columns, hidden_arg, dt] = args else {
-                    return Ok(Vec::new());
-                };
-                let names: Vec<&str> = projections.split(',').collect();
-                let held = *held as usize;
-                let share = *columns as usize;
-                let window = held_experts(&self.order, block, *first as usize, held);
-                let first_expert = window.first().copied().unwrap_or(0);
-                let col_range = (*first_column as u32)..(*first_column as u32 + *columns as u32);
-                let up_key = stack_key(list, "up_gate", &window, &col_range);
-                let down_key = stack_key(list, "down", &window, &col_range);
-
-                let (element, width, inputs, hidden, down_width, packed) = if let [up, _, down] =
-                    names.as_slice()
-                    && self.load_format != "dummy"
-                    && let Some(up_tensor) = self
-                        .checkpoint
-                        .tensor(&format!("{list}.{first_expert}.{up}.weight"))
-                    && let Some(down_tensor) = self
-                        .checkpoint
-                        .tensor(&format!("{list}.{first_expert}.{down}.weight"))
-                    && let (&[rows, inputs], &[hidden, _]) =
-                        (up_tensor.shape.dims(), down_tensor.shape.dims())
-                {
-                    // Packed codes are either calibrated NVFP4 stacks (padded to whole tiles with
-                    // fused exchange encoding) or weight-only NVFP4 stacks decoded on demand.
-                    let element = up_tensor.dtype;
-                    let weight_only = self.scheme(&format!("{list}.{first_expert}.{up}.weight"))?
-                        == Scheme::Nvfp4WeightOnly;
-                    let packed = element == DType::U8 && !weight_only;
-                    let width = match (share < rows, packed) {
-                        (true, true) => packed_width(share as u32) as usize,
-                        _ => share,
-                    };
-                    let down_width = if element == DType::U8 {
-                        width / 2
-                    } else {
-                        width
-                    };
-                    (element, width, inputs, hidden, down_width, packed)
-                } else {
-                    let element = dtype(*dt as u32)?;
-                    let hidden = *hidden_arg as usize;
-                    (element, share, hidden, hidden, share, false)
-                };
-
-                let up = self.adopt_read(
-                    handles,
-                    MetaTensor::contiguous(vec![held, 2 * width, inputs], element),
-                    Some(up_key),
-                );
-                let down = self.adopt_read(
-                    handles,
-                    MetaTensor::contiguous(vec![held, hidden, down_width], element),
-                    Some(down_key),
-                );
-                self.stacked.extend([up, down]);
-                self.route(None, None, Some(share as u32));
-                if let Some(routed) = self.routed.as_mut() {
-                    routed.encoded = packed;
-                }
-                Ok(vec![up, down])
-            }
-            "index_keys" => {
-                let [_, present, _layer, width, ratio] = args else {
-                    return Ok(Vec::new());
-                };
-                if let Some(name) = self.context(*present as u32) {
-                    self.index_keys
-                        .insert(name, (*width as usize, *ratio as usize));
-                }
-                Ok(vec![
-                    lend_meta(
-                        handles,
-                        MetaTensor::contiguous(vec![1, 1, *width as usize], DType::BF16),
-                        Access::Write,
-                    ),
-                    lend_meta(
-                        handles,
-                        MetaTensor::contiguous(vec![1, 1], DType::U32),
-                        Access::Read,
-                    ),
-                    lend_meta(
-                        handles,
-                        MetaTensor::contiguous(vec![1], DType::U32),
-                        Access::Read,
-                    ),
-                ])
-            }
-            "ring" => {
-                let [_, present, layer, capacity, _group, width, dt, axes] = args else {
-                    return Ok(Vec::new());
-                };
-                let element = dtype(*dt as u32)?;
-                let lanes = ring_lanes(*axes as usize);
-                self.write_state(
-                    *present as u32,
-                    *layer,
-                    StateField {
-                        name: RING_KEYS,
-                        dtype: element,
-                        dims: vec![*capacity as usize, *width as usize],
-                    },
-                )?;
-                self.write_state(
-                    *present as u32,
-                    *layer,
-                    StateField {
-                        name: RING_POSITIONS,
-                        dtype: DType::I32,
-                        dims: vec![*capacity as usize, lanes],
-                    },
-                )?;
-                Ok(vec![
-                    lend_meta(
-                        handles,
-                        MetaTensor::contiguous(
-                            vec![1, *capacity as usize, *width as usize],
-                            element,
-                        ),
-                        Access::Write,
-                    ),
-                    lend_meta(
-                        handles,
-                        MetaTensor::contiguous(vec![1, *capacity as usize, lanes], DType::I32),
-                        Access::Write,
-                    ),
-                ])
-            }
-            "token_history" => {
-                let [width, fill] = args else {
-                    return Ok(Vec::new());
-                };
-                self.history = Some((*width as usize, *fill as usize));
-                Ok(vec![lend_meta(
-                    handles,
-                    MetaTensor::contiguous(vec![1, *width as usize], DType::U32),
-                    Access::Read,
-                )])
-            }
-            _ => Ok(Vec::new()),
-        }
+    /// Records the model's declared token history, `width` ids before each row and `fill`
+    /// before a sequence's start, and lends a `[1, width]` U32 history of extents: a forward over
+    /// extents reads no ids.
+    fn token_history(&mut self, handles: &mut Handles<ObjectEntry>, width: u32, fill: u32) -> u32 {
+        self.history = Some((width as usize, fill as usize));
+        lend_meta(
+            handles,
+            MetaTensor::contiguous(vec![1, width as usize], DType::U32),
+            Access::Read,
+        )
     }
 
     fn tensor_reshape(
@@ -1088,12 +820,31 @@ impl InterfaceBackend for ShapeCheckpointBackend {
                 reply(host.checkpoint_holds(name))
             }
             2 => {
-                let (name, axis, split): (&str, u32, Split) = decode_borrowed(input)?;
-                reply(host.checkpoint_tensor(handles, name, axis, split))
+                let (name, axis, split, element, _layout): (
+                    &str,
+                    u32,
+                    Split,
+                    u32,
+                    uniserve::checkpoint::Layout,
+                ) = decode_borrowed(input)?;
+                reply(
+                    dtype(element).and_then(|dtype| {
+                        host.checkpoint_tensor(handles, name, (axis, split), dtype)
+                    }),
+                )
             }
             3 => {
-                let (parts,): (Vec<uniserve::base::Part>,) = uniserve::abi::decode(input)?;
-                reply(host.checkpoint_select(handles, &parts))
+                let (parts, shape, element, _layout): (
+                    Vec<uniserve::base::Part>,
+                    Vec<u64>,
+                    u32,
+                    uniserve::checkpoint::Layout,
+                ) = uniserve::abi::decode(input)?;
+                let shape: Vec<usize> = shape.into_iter().map(|extent| extent as usize).collect();
+                reply(
+                    dtype(element)
+                        .and_then(|dtype| host.checkpoint_select(handles, &parts, (&shape, dtype))),
+                )
             }
             4 => {
                 let (component,): (&str,) = decode_borrowed(input)?;
@@ -1215,9 +966,10 @@ impl InterfaceBackend for ShapeTensorBackend {
                     .cloned()
                     .map(|meta| adopt_meta(handles, meta, Access::Write)),
             ),
-            12 => Err(uniserve::Error::new(
-                "context_field is not served on meta device",
-            )),
+            12 => {
+                let (_layer, name): (u64, &str) = decode_borrowed(input)?;
+                reply(host.context_field(handles, handle, name))
+            }
             13 => reply(
                 meta_ref(handles, handle)
                     .map(|m| m.strides.iter().map(|&s| s as u64).collect::<Vec<_>>()),
@@ -1245,9 +997,50 @@ impl InterfaceBackend for ShapeTensorBackend {
                     vec![0u8; count * m.dtype.size_in_bytes().unwrap_or(1)]
                 })
             })),
+            20 => {
+                let (_layer, name): (u64, &str) = decode_borrowed(input)?;
+                reply(host.context_pages(handles, handle, name))
+            }
+            21 => {
+                let (_axis, ids, _weights): (u32, u32, u32) = uniserve::abi::decode(input)?;
+                reply(dispatched(handles, handle, ids))
+            }
+            22 => {
+                let (_axis, sums): (u32, u32) = uniserve::abi::decode(input)?;
+                reply(meta_ref(handles, sums).and_then(|_| meta_ref(handles, handle).map(drop)))
+            }
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }
+}
+
+/// What a dispatch of the rows `hidden` with their routes `ids` delivers under the meta device,
+/// which meets no other rank: rows of the extents it sent, lent as a dispatch lends them (the
+/// rows, ids, weights and live count read-only, the sums writable).
+fn dispatched(
+    handles: &mut Handles<ObjectEntry>,
+    hidden: u32,
+    ids: u32,
+) -> Result<Vec<u32>, String> {
+    let (rows, dtype) = {
+        let hidden = meta_ref(handles, hidden)?;
+        (hidden.shape.clone(), hidden.dtype)
+    };
+    let routes = meta_ref(handles, ids)?.shape.clone();
+    let lent = [
+        (MetaTensor::contiguous(rows.clone(), dtype), Access::Read),
+        (
+            MetaTensor::contiguous(routes.clone(), DType::U32),
+            Access::Read,
+        ),
+        (MetaTensor::contiguous(routes, DType::F32), Access::Read),
+        (MetaTensor::contiguous(vec![1], DType::U32), Access::Read),
+        (MetaTensor::contiguous(rows, dtype), Access::Write),
+    ];
+    Ok(lent
+        .into_iter()
+        .map(|(tensor, access)| lend_meta(handles, tensor, access))
+        .collect())
 }
 
 struct ShapeDeviceBackend(Arc<Mutex<ShapeHost>>);
@@ -1284,8 +1077,8 @@ impl InterfaceBackend for ShapeDeviceBackend {
             let (kind, args): (&str, StepArgs) =
                 decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             check_step_tensors_borrows(handles, kind, &args)?;
-            let mut host = lock(&self.0);
-            return Ok(reply(host.step_tensors(handles, kind, &args)));
+            // A forward over extents computes no projection: the base serves none of it.
+            return Ok(ok_reply(&Vec::<u32>::new()));
         }
         Ok(self.call(handles, handle, method, input))
     }
@@ -1337,15 +1130,24 @@ impl InterfaceBackend for ShapeDeviceBackend {
                 ok_reply(&handle)
             }
             4 => {
-                let (block,): (&str,) = decode_borrowed(input)?;
-                ok_reply(&host.expert_order(block))
+                let (block, experts, top, intermediate): (&str, u32, u32, u32) =
+                    decode_borrowed(input)?;
+                ok_reply(&host.routed(block, experts, top, intermediate))
             }
             5 => ok_reply(&()),
-            6 => {
-                let (kind, args): (&str, StepArgs) = decode_borrowed(input)?;
-                reply(host.step_tensors(handles, kind, &args))
+            6 => ok_reply(&Vec::<u32>::new()),
+            7 => reply(crate::modules::kernels::properties()),
+            // A meta forward lends no step: every row holds a token, nothing counts load, and
+            // it meets no other rank.
+            8 => ok_reply(&0u32),
+            9 => ok_reply(&0u32),
+            10 => ok_reply(&Option::<(Vec<u32>, u64, u64)>::None),
+            // A forward over extents alone is lent no sampling record.
+            11 => ok_reply(&Option::<Vec<u32>>::None),
+            12 => {
+                let (width, fill): (u32, u32) = uniserve::abi::decode(input)?;
+                ok_reply(&host.token_history(handles, width, fill))
             }
-            7 => ok_reply(&"meta"),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }
@@ -1381,13 +1183,22 @@ impl InterfaceBackend for ShapeModuleBackend {
         method: u32,
         input: &[u8],
     ) -> std::result::Result<uniserve::Result<Vec<u8>>, Fault> {
-        if method == 0 {
-            let (_grid, arguments): ([u64; 3], Vec<Argument>) =
-                uniserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
-            check_operator_arguments(handles, &arguments)?;
-            return Ok(ok_reply(&()));
-        }
-        Ok(self.call(handles, handle, method, input))
+        // A meta forward launches nothing, a collective launch (1) as little as another.
+        let arguments: Vec<Argument> = match method {
+            0 => {
+                let (_grid, arguments): ([u64; 3], Vec<Argument>) =
+                    uniserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                arguments
+            }
+            1 => {
+                let (_axis, _grid, arguments): (u32, [u64; 3], Vec<Argument>) =
+                    uniserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                arguments
+            }
+            _ => return Ok(self.call(handles, handle, method, input)),
+        };
+        check_operator_arguments(handles, &arguments)?;
+        Ok(ok_reply(&()))
     }
 
     fn call(
@@ -1398,7 +1209,7 @@ impl InterfaceBackend for ShapeModuleBackend {
         _input: &[u8],
     ) -> uniserve::Result<Vec<u8>> {
         match method {
-            0 => ok_reply(&()),
+            0 | 1 => ok_reply(&()),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }
@@ -1453,5 +1264,16 @@ impl RequestStoreObject for ShapeRequestStore {
             .extra
             .get(name)
             .cloned()
+    }
+}
+
+/// The element type a checkpoint read of a tensor stored as `stored` delivers when `requested`
+/// is asked: the requested type when both are floating (the read converts), the stored one
+/// otherwise.
+fn read_type(stored: DType, requested: DType) -> DType {
+    let floating = |dtype: DType| matches!(dtype, DType::BF16 | DType::F16 | DType::F32);
+    match floating(stored) && floating(requested) {
+        true => requested,
+        false => stored,
     }
 }

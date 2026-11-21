@@ -23,10 +23,10 @@ use std::time::{Duration, Instant};
 use engine::batch::{Batch, BatchId, BatchOutput, Columns, Shape as BatchShape};
 use engine::memory::tables::BlockTables;
 use engine::runner::buckets::Bucket;
-use engine::runner::graphs::{Costs, Graph, Graphs};
+use engine::runner::graphs::{Costs, FirstUses, Graph, Graphs};
 use engine::runner::{Forward, Runner};
 use engine::worker::{Error, Result};
-use nn::functional::{WeightOrder, embedding, rms_norm};
+use nn::functional::WeightOrder;
 use ops::Generation;
 use platform::{DeviceAllocation, DeviceRange, Stream};
 use storage::runtime::GroupId;
@@ -34,8 +34,8 @@ use tensor::{DType, Tensor};
 
 use device::{DEVICE, Kernels, TestResult};
 
-/// Whether a bucket is captured, and whether a rehearsal precedes its capture
-/// (`Graphs::examine`).
+/// Whether a bucket is captured (`Graphs::examine`), and whether a rehearsal precedes its capture
+/// (`Graphs::first_uses`).
 type Examination = (bool, bool);
 
 /// The model's width, layers and vocabulary: a 48-layer decoder of hidden width 2048.
@@ -124,9 +124,9 @@ impl Layered {
 
     /// The decoder over `ids`: its logits.
     fn forward(&self, ids: &Tensor) -> nn::Result<Tensor> {
-        let mut hidden = embedding(ids, &self.table, 0)?;
+        let mut hidden = self.table.index_select(ids, 0)?;
         for layer in &self.layers {
-            let normed = rms_norm(&hidden, &layer.gain, 1e-6, false, DType::F32)?;
+            let normed = hidden.broadcast_mul(&layer.gain)?;
             let up = nn::functional::linear(&normed, &layer.up, None, WeightOrder::NxK)?;
             let down = nn::functional::linear(&up, &layer.down, None, WeightOrder::NxK)?;
             hidden = hidden.broadcast_add(&down)?;
@@ -150,6 +150,7 @@ impl Forward for LayeredRunner {
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
+        let _packages = ops::packages::enter(device::packages());
         let ids = self.graphs.input(0, bucket.rows as usize, DType::U32)?;
         Ok(vec![self.model.forward(&ids)?])
     }
@@ -250,18 +251,25 @@ fn summary(times: &mut [Duration]) -> (f64, f64, f64) {
 fn capture_bucket(
     (capture, rehearsal): (&dyn Forward, &dyn Forward),
     bucket: &Bucket,
-    held: Option<&[(std::borrow::Cow<'static, str>, String, String)]>,
+    held: Option<&engine::runner::graphs::Launches>,
     serving: Option<&Generation>,
     kernels: &Arc<Generation>,
 ) -> Result<(Examination, Duration, Duration, Option<Graph>)> {
     let began = Instant::now();
-    let (captured, rehearse) = capture
+    let captured = capture
         .graphs()
         .examine(capture, bucket, held, serving, kernels)?;
     let examined = began.elapsed();
 
+    // The measurement rehearses every captured bucket whose launches include a native kernel,
+    // as if the device had run none of their first uses: the rehearsal's cost is what it reads.
     let began = Instant::now();
-    if captured && rehearse {
+    let rehearse = captured
+        && !capture
+            .graphs()
+            .first_uses(bucket, serving, kernels, &FirstUses::new())?
+            .is_empty();
+    if rehearse {
         rehearsal
             .graphs()
             .rehearse(rehearsal, bucket, kernels, false)?;
@@ -307,7 +315,7 @@ fn capture_costs_beside_serving_steps() -> TestResult {
     let mut kernels = Kernels::open()?;
     let profiled = LayeredRunner {
         model: Arc::new(Layered::meta()),
-        graphs: Graphs::meta(Arc::new(Generation::new(0)), INPUTS),
+        graphs: Graphs::meta(Arc::new(engine::modules::generation(0)), INPUTS),
     };
     profiled.graphs.profile_run(&profiled)?;
     let keys = profiled.graphs.keys();
@@ -395,10 +403,10 @@ fn update_beside(
 ) -> TestResult<(Vec<Duration>, Instances)> {
     let serving = runner.graphs.kernels();
     let number = next.number();
-    let buckets = runner.graphs.prepare(&*runner, Arc::clone(next))?;
+    let buckets = runner.graphs.prepare(runner.buckets(), Arc::clone(next))?;
     let held: Vec<_> = buckets
         .iter()
-        .map(|bucket| runner.graphs.launch_table(bucket))
+        .map(|bucket| runner.graphs.served_launches(bucket))
         .collect();
 
     let (buckets_ref, held_ref, serving_ref) = (&buckets, &held, &serving);
@@ -419,7 +427,7 @@ fn update_beside(
                         let (examination, examined, rehearsed, graph) = capture_bucket(
                             (capture, rehearsal),
                             bucket,
-                            held.as_deref(),
+                            held.as_ref(),
                             Some(serving_ref),
                             next,
                         )?;
@@ -494,7 +502,7 @@ fn a_warm_up_rehearses_in_the_runner_s_region_and_an_update_in_its_own() -> Test
     let mut kernels = Kernels::open()?;
     let profiled = LayeredRunner {
         model: Arc::new(Layered::meta()),
-        graphs: Graphs::meta(Arc::new(Generation::new(0)), INPUTS),
+        graphs: Graphs::meta(Arc::new(engine::modules::generation(0)), INPUTS),
     };
     profiled.graphs.profile_run(&profiled)?;
     let keys = profiled.graphs.keys();

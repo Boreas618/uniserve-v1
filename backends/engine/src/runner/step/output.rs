@@ -46,8 +46,8 @@
 //!   scheduled a row outside the entries its owner may write.
 //!
 //! [`verification_output`] names the same for a verification batch: a call's tokens are its
-//! accepted prefix, the drafts its own samples agreed with and the sample after them, each
-//! with its scores. The drafts a call proposes are added by `speculation::propose`.
+//! accepted prefix, the drafts its acceptance let stand and the sample after them, each with
+//! its scores (the forward keeps the tokens it commits, `speculation`). The drafts a call proposes are added by `speculation::propose`.
 
 use super::columns::Refusal;
 use super::readback::HostSlice;

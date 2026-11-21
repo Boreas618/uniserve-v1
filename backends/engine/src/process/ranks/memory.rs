@@ -1042,7 +1042,7 @@ mod tests {
         // field each, so a block is three units.
         let state = vec![
             vec![StateField {
-                name: "state",
+                name: "state".to_owned(),
                 dtype: DType::BF16,
                 dims: vec![3 * (16 << 10)],
             }];

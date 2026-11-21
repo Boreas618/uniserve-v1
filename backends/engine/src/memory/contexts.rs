@@ -94,8 +94,8 @@ impl ContextManager {
         &mut self.tiers
     }
 
-    /// Drives one [`Input`] through the verified `Contexts` machine, checks C1–C6 invariants,
-    /// captures any V1 read-only block publications, and returns all emitted [`Output`]s.
+    /// Drives one [`Input`] through the verified `Contexts` machine, checks its invariants,
+    /// captures any read-only block publications, and returns all emitted [`Output`]s.
     pub fn apply(&mut self, label: &str, input: Input) -> Result<Vec<Output>> {
         self.core.take(input);
         let mut outs = Vec::new();
@@ -173,8 +173,8 @@ impl ContextManager {
                 }
                 let skey = storage_key(&bkey);
                 if self.tiers.holds(&skey) {
-                    let bytes = self.core.decls()[ctx].bytes_per_position as usize
-                        * self.core.block_size();
+                    let bytes =
+                        self.core.decls()[ctx].bytes_per_position as usize * self.core.block_size();
                     let mut scratch = vec![0u8; bytes.max(64)];
                     let _ = self.tiers.get(&skey, &mut scratch)?;
                     if let Some(block_id) = self.core.load_tier_block(home, bkey) {
@@ -224,7 +224,10 @@ mod tests {
         // final token, matching `Contexts.tla` `Depths(r) = 0..(Len-1)`).
         let prompt: Vec<Token> = (1..=17).collect();
         let (req, prefix, _) = mgr.admit_with_tiers(0, prompt).unwrap();
-        assert_eq!(prefix, 16, "mock tier hits all full prompt prefix blocks on admission");
+        assert_eq!(
+            prefix, 16,
+            "mock tier hits all full prompt prefix blocks on admission"
+        );
         assert_eq!(mgr.core().requests()[req].n, 16);
         assert!(!mgr.take_pending_readonly().is_empty());
         assert!(mgr.trace().len() >= 2);
@@ -291,8 +294,14 @@ mod tests {
         assert_eq!(mgr.core().requests()[req].n, 4);
 
         // Group migration preserves committed positions without recomputation.
-        mgr.apply("MoveGroup", Input::MoveGroup { request: req, group: 1 })
-            .unwrap();
+        mgr.apply(
+            "MoveGroup",
+            Input::MoveGroup {
+                request: req,
+                group: 1,
+            },
+        )
+        .unwrap();
         assert_eq!(mgr.core().requests()[req].group, 1);
         assert_eq!(mgr.core().requests()[req].n, 4);
     }

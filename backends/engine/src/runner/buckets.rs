@@ -51,7 +51,8 @@ pub struct Bucket {
 }
 
 impl Bucket {
-    /// The bucket of a rank's join: the expert layers of one step, with no batch of its own.
+    /// The bucket of a rank's join: one step's forward over one row that holds no token, the
+    /// rank having no batch of its own.
     pub(crate) const fn expert_join() -> Self {
         Self {
             function: Cow::Borrowed("expert_join"),

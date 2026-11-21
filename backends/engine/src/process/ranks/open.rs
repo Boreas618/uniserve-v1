@@ -12,7 +12,7 @@ use uniserve::video::Phase;
 use super::layout::{group_numbers, product_buffer};
 use super::load::{Loaded, LoadedRank, encoder_bytes, join_hook, runner_peaks};
 use super::memory::{fewest_units, plane_segments};
-use super::text::{encoder_class, profile, vision_runner};
+use super::text::{encoder_class, vision_runner};
 use super::video::{Classes, boxed, latent_pages};
 use crate::batch::Capacity;
 use crate::executor::Route;
@@ -42,11 +42,11 @@ use crate::worker::{Sequences, Worker};
 ///   given back until a grow creates them;
 /// - the graph pool with the scratch and resident pools, the cache over those segments (a
 ///   recurrent state's blocks among its units), the scratch pages of paired forwards, and the serving runner in its region
-///   of the graph pool with its shadow region beside it, profiled again so its buckets can be
-///   captured;
+///   of the graph pool with its shadow region beside it, which takes the launch tables of the
+///   rank's one profile pass (`TextRank::profiles`) and profiles nothing again;
 /// - on a rank that encodes images, its media memory over its group's region of encoder outputs
 ///   ([`encoder_memory`]), which its causal runner is lent with a feature buffer, and its vision
-///   runner in its own region of the graph pool, profiled again.
+///   runner in its own region of the graph pool, which takes its profile pass's tables too.
 ///
 /// A rank of a dedicated expert group maps no region: its group serves no request, so the
 /// session states it nowhere, and each forward of its runner is the expert layers of a step of
@@ -160,6 +160,7 @@ fn open_rank(
     holder: Option<&Arc<StorageClient>>,
 ) -> Result<Segments> {
     let device = rank.device()?;
+    let began = std::time::Instant::now();
     // The session's statement of the rank's group: none for a rank that maps no region, whose
     // group the session states nowhere and which encodes no image.
     let group = match region {
@@ -264,23 +265,21 @@ fn open_rank(
         if let Some(memory) = &media {
             runner.set_features(Arc::clone(memory), class)?;
         }
-        profile(&runner)?;
-        let vision = match media {
-            Some(memory) => {
+        crate::runner::Forward::graphs(&runner).adopt_profiles(&rank.profiles);
+        let vision = match (media, &rank.vision_profiles) {
+            (Some(memory), Some(profiles)) => {
                 let inputs = vision::input_bytes(rank.model.as_ref(), images)?;
                 let graphs = Graphs::meta(Arc::clone(kernels), inputs);
                 let model = Arc::clone(&rank.model);
                 let threads = model_runner.host_threads()?;
-                Some(vision_runner(
-                    model,
-                    graphs,
-                    None,
-                    memory,
-                    (class, images),
-                    threads,
-                )?)
+                let runner = vision_runner(model, graphs, None, memory, (class, images), threads)?;
+                crate::runner::Forward::graphs(&runner).adopt_profiles(profiles);
+                Some(runner)
             }
-            None => None,
+            (Some(_), None) => {
+                bail!("a rank that encodes images holds no profile of its vision runner")
+            }
+            (None, _) => None,
         };
 
         rank.config = config;
@@ -324,6 +323,11 @@ fn open_rank(
         Stream::new(device).with_context(|| format!("creating device {}'s stream", device.0))?;
     let mut cache = KvCacheMemory::open(cache_config, (device, &peers), &*client, &stream)
         .context("opening the rank's KV cache")?;
+    tracing::info!(
+        rank = model_runner.rank(),
+        elapsed_ms = began.elapsed().as_millis() as u64,
+        "the rank mapped its KV cache's segments"
+    );
 
     // Step 20: the scratch page set of paired forwards, the pages the rows of a batch share,
     // from the scratch pool.
@@ -352,7 +356,8 @@ fn open_rank(
 
     // Steps 21-22: the serving runner in its region of the graph pool, its shadow region beside
     // it (the profile run's shadow figure less the scratch pages, which the scratch pool holds),
-    // profiled again so its buckets can be captured.
+    // with the launch tables of the rank's one profile pass, which its captures are checked
+    // against.
     let graphs = Graphs::new(
         stream.clone(),
         Arc::clone(kernels),
@@ -374,14 +379,16 @@ fn open_rank(
     if let Some(memory) = &media {
         runner.set_features(Arc::clone(memory), class)?;
     }
-    crate::runner::Forward::graphs(&runner).set_shadow(pool.shadow(rank.peaks.shadow)?)?;
-    profile(&runner)?;
+    let graphs = crate::runner::Forward::graphs(&runner);
+    graphs.set_shadow(pool.shadow(rank.peaks.shadow)?)?;
+    graphs.adopt_profiles(&rank.profiles);
     streams.push(("device", stream));
 
-    // The vision runner in its region of the graph pool, on a stream of its own, profiled again
-    // so its buckets can be captured; it computes no paired forward and keeps no shadow region.
-    let vision = match (media, rank.vision) {
-        (Some(memory), Some(peaks)) => {
+    // The vision runner in its region of the graph pool, on a stream of its own, with its
+    // launch tables from the profile pass; it computes no paired forward and keeps no shadow
+    // region.
+    let vision = match (media, rank.vision, &rank.vision_profiles) {
+        (Some(memory), Some(peaks), Some(profiles)) => {
             let encoding = Stream::new(device)
                 .with_context(|| format!("creating device {}'s stream", device.0))?;
             let graphs = Graphs::new(
@@ -396,6 +403,7 @@ fn open_rank(
             let issued = Some(encoding.clone());
             let threads = model_runner.host_threads()?;
             let runner = vision_runner(model, graphs, issued, memory, (class, images), threads)?;
+            crate::runner::Forward::graphs(&runner).adopt_profiles(profiles);
             streams.push(("device", encoding));
             Some(runner)
         }
@@ -404,6 +412,7 @@ fn open_rank(
 
     tracing::info!(
         rank = model_runner.rank(),
+        elapsed_ms = began.elapsed().as_millis() as u64,
         group = model_runner.group(),
         units,
         created = created.len(),

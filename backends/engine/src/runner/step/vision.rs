@@ -260,7 +260,8 @@ impl VisionState {
                         let patches = patch_bytes(&format, *grid)? as usize;
                         let bucket = bucket_of(*grid)?;
                         self.grid.set(*grid);
-                        graphs.prepare_inputs(runner, &bucket, |block| {
+                        // The host values follow the model the image's step computes at.
+                        graphs.prepare_inputs(runner.writer(&bucket), &bucket, |block| {
                             let out = block.get_mut(..patches).ok_or_else(|| {
                                 Error::Invariant(
                                     "an image's patch rows exceed the input block".into(),

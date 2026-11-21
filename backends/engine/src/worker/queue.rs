@@ -8,9 +8,11 @@
 //! - **Order.** A job is taken after every job submitted before it. A job of several turns (a
 //!   warm-up, a generation being prepared, a shadow batch) goes back to the tail after each
 //!   turn, so whatever was submitted meanwhile runs between two of its turns, and its
-//!   submission completes with its last turn. A batch whose host work runs on another thread
-//!   is held aside after its first turn and goes back to the tail once that work ended
-//!   ([`Queue::resume`]).
+//!   submission completes with its last turn. A batch whose work runs on another thread (host
+//!   work on a thread pool, or a step a runner's lander lands) is held aside after its first
+//!   turn and, once that work ended ([`Queue::resume`]), takes its place again among the jobs by
+//!   its submission: before every job submitted after it, so its settling turn waits for none of
+//!   them, and after those submitted before it.
 //! - **The job in flight.** From the moment the worker takes a job until it posts the job's
 //!   completion, the queue states what the worker is performing and since when. The control
 //!   thread reads it without waiting for the worker: the watchdog for a job that stopped making
@@ -66,6 +68,8 @@ pub(super) struct Entry {
     pub(super) submission: Arc<SubmissionState>,
     /// When the job was submitted: where a batch's queued time starts.
     pub(super) submitted: Instant,
+    /// The job's place among the queue's submissions.
+    pub(super) number: u64,
 }
 
 /// What the worker is performing.
@@ -77,6 +81,19 @@ struct InFlight {
     /// The work in flight, in words: the job, and once the worker stated it, the bucket,
     /// generation or operator the job is at.
     activity: String,
+}
+
+impl State {
+    /// Puts `entry`, the remainder of a batch whose work on another thread ended, before the
+    /// first queued job submitted after it.
+    fn take_back(&mut self, entry: Entry) {
+        let at = self
+            .pending
+            .iter()
+            .position(|queued| queued.number > entry.number)
+            .unwrap_or(self.pending.len());
+        self.pending.insert(at, entry);
+    }
 }
 
 impl Queue {
@@ -135,12 +152,14 @@ impl Queue {
             return Err(Error::State("the worker's queue is closed"));
         }
 
-        let (submission, completion) = Submission::pending(SubmissionId(state.next));
+        let number = state.next;
+        let (submission, completion) = Submission::pending(SubmissionId(number));
         state.next += 1;
         state.pending.push_back(Entry {
             job,
             submission: completion,
             submitted: Instant::now(),
+            number,
         });
         drop(state);
 
@@ -195,10 +214,10 @@ impl Queue {
         self.ready.notify_one();
     }
 
-    /// Ends the turn of the job in flight, which started the host work of the batch numbered
-    /// `sequence`, and holds `entry`, the batch's remainder, aside until that work ended
-    /// ([`Queue::resume`]): it then goes to the tail. In a queue closed meanwhile the job ends
-    /// as cancelled.
+    /// Ends the turn of the job in flight, which started the work of the batch numbered
+    /// `sequence` on another thread, and holds `entry`, the batch's remainder, aside until that
+    /// work ended ([`Queue::resume`]): it then takes its place by its submission. In a queue
+    /// closed meanwhile the job ends as cancelled.
     pub(super) fn park(&self, sequence: u64, entry: Entry) {
         let mut state = lock(&self.state);
         state.in_flight = None;
@@ -217,7 +236,7 @@ impl Queue {
         {
             Some(at) => {
                 state.resumed.swap_remove(at);
-                state.pending.push_back(entry);
+                state.take_back(entry);
                 drop(state);
                 self.ready.notify_one();
             }
@@ -225,8 +244,9 @@ impl Queue {
         }
     }
 
-    /// The host work of the batch numbered `sequence` ended: the batch's remainder goes to the
-    /// tail, now or when its turn holds it aside. The thread the work ended on calls it.
+    /// The work of the batch numbered `sequence` ended: the batch's remainder takes its place
+    /// among the jobs by its submission (module documentation), now or when its turn holds it
+    /// aside. The thread the work ended on calls it.
     pub(super) fn resume(&self, sequence: u64) {
         let mut state = lock(&self.state);
         if state.closed {
@@ -240,7 +260,7 @@ impl Queue {
         {
             Some(at) => {
                 let (_, entry) = state.parked.swap_remove(at);
-                state.pending.push_back(entry);
+                state.take_back(entry);
                 drop(state);
                 self.ready.notify_one();
             }

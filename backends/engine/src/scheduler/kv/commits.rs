@@ -615,26 +615,27 @@ fn give_up(
     asks.push(release(owner, number, range.start, range.end - range.start));
 }
 
-/// The checkpoint position the call of `batch`'s row `row` kept the recurrent state at, from the
-/// row's `checkpoints` column (`rows.rs`), when the tokens the call committed reach its boundary.
-/// A verification keeps the state after its tokens up to the boundary, its drafts among them,
-/// before it learns which drafts are accepted: when it rejects a draft before the boundary, the
-/// checkpoint holds the state of tokens the request does not have, so it is neither committed
-/// nor counted as written, and the entry stays writable for the call that next reaches the
-/// boundary, which keeps it again.
+/// The checkpoint position the call of `batch`'s row `row`, which started at cache position
+/// `start`, kept the recurrent state at: the row's `checkpoints` boundary (`rows.rs`), when the
+/// call's tokens from `start` reached it and the tokens it committed reach it. A call behind a
+/// verification in flight states the boundary any of its bases keeps and keeps it from the base
+/// it started at only where its tokens reach it ([`kept_behind`]), so `start` is the call's own,
+/// not the base it was stated at. A verification keeps the state after its tokens up to the
+/// boundary, its drafts among them, before it learns which drafts are accepted: when it rejects a
+/// draft before the boundary, the checkpoint holds the state of tokens the request does not have,
+/// so it is neither committed nor counted as written, and the entry stays writable for the call
+/// that next reaches the boundary, which keeps it again.
 fn kept_by(
     request: &Request,
-    (batch, row): (&Batch, usize),
+    (batch, row, start): (&Batch, usize, u32),
     groups: &[WorkerGroup],
 ) -> Option<u32> {
     let (_, block, _) = state_shape(request, groups)?;
     let boundary = u32::try_from(*batch.columns.checkpoints.get(row)?).ok()?;
-    let committed = request
-        .num_computed_tokens
-        .saturating_sub(request.in_flight("decode"));
+    let committed = request.landed_tokens();
     // The state a handoff keeps at its prompt's end ends no block: it is lent, never committed
     // under a block's key.
-    if boundary > committed || !boundary.is_multiple_of(block) {
+    if boundary <= start || boundary > committed || !boundary.is_multiple_of(block) {
         return None;
     }
     (boundary / block).checked_sub(1)
@@ -652,7 +653,7 @@ impl Kv {
     pub(crate) fn commit_filled(
         &mut self,
         request: &mut Request,
-        (batch, row): (&Batch, usize),
+        call: (&Batch, usize, u32),
         groups: &[WorkerGroup],
         budget: &Budget,
     ) -> Vec<runtime::Request> {
@@ -660,7 +661,7 @@ impl Kv {
         if !writes(request, groups, budget) {
             return Vec::new();
         }
-        let checkpoint = kept_by(request, (batch, row), groups);
+        let checkpoint = kept_by(request, call, groups);
         let commits = self.commits(request, checkpoint, false, groups);
         self.hand_commits(request, commits, groups)
     }
@@ -685,7 +686,7 @@ impl Kv {
             let [base, _] = checkpoints(request.blocks.get(class)?);
             let boundary = (base? + 1) * block;
             let lagging =
-                config.draft_tokens > 0 && request.num_draft_tokens < request.num_computed_tokens;
+                config.draft_tokens > 0 && request.num_draft_tokens < request.landed_tokens();
             let refilled = !lagging || boundary <= request.num_draft_tokens;
             (boundary <= request.num_computed_tokens && refilled).then_some(base?)
         });
@@ -702,9 +703,7 @@ impl Kv {
         tails: bool,
         groups: &[WorkerGroup],
     ) -> Vec<(u8, u32, Key, u16)> {
-        let visible = request
-            .num_computed_tokens
-            .saturating_sub(request.in_flight("decode"));
+        let visible = request.landed_tokens();
         let mut commits = Vec::new();
         let classes = shapes(request, groups).iter().zip(&request.blocks);
         for (index, (&(kind, block), table)) in classes.enumerate() {
@@ -859,18 +858,16 @@ impl Kv {
     pub(crate) fn give_up_behind(
         &mut self,
         request: &mut Request,
-        (batch, row): (&Batch, usize),
+        call: (&Batch, usize, u32),
         (groups, config): (&[WorkerGroup], &SchedulerConfig),
     ) -> Vec<runtime::Request> {
         let Some(owner) = kv_owner(request) else {
             return Vec::new();
         };
-        let visible = request
-            .num_computed_tokens
-            .saturating_sub(request.in_flight("decode"));
-        let written = kept_by(request, (batch, row), groups);
-        let lagging =
-            config.draft_tokens > 0 && request.num_draft_tokens < request.num_computed_tokens;
+        let batch = call.0;
+        let visible = request.landed_tokens();
+        let written = kept_by(request, call, groups);
+        let lagging = config.draft_tokens > 0 && request.num_draft_tokens < request.landed_tokens();
 
         let (mut asks, mut unpinned) = (Vec::new(), Vec::new());
         let mut tables = request.blocks.clone();

@@ -19,6 +19,7 @@ pub fn package() -> proto::config::Package {
     proto::config::Package {
         directory: directory.to_string_lossy().into_owned(),
         digest: String::new(),
+        kernels: proto::config::Kernels::new(),
     }
 }
 

@@ -12,7 +12,8 @@
 //!   forward runs once per captured bucket and is replayed from then on.
 //!
 //! A step is the model's own forward, whole: token ids in, each row's token out, the base's
-//! `sample` kernel being the runner's selection ([`crate::runner::model::CausalLm::step`]).
+//! `sample` operator's kernel choosing each row's token over the sampling record the step lends
+//! ([`crate::runner::model::Sampling`]).
 //!
 //! A model that declares a context keyed by content takes images: the context is its encoder's
 //! output, which the base lays out as the rank's encoder outputs, keyed by the image's digest
@@ -23,9 +24,8 @@
 //! ([`PackageModel::encode`]). A prefill lends the context as the rows its image tokens take and
 //! their marks, with each token's rotary coordinates as its positions (`uniserve::context`).
 
-#[cfg(test)]
-mod c5_tests;
 mod compute;
+pub(crate) mod dispatch;
 mod host;
 pub(crate) mod pipeline;
 #[cfg(test)]
@@ -50,8 +50,8 @@ use uniserve::request::Request;
 
 use crate::memory::context::{self, AttentionPlanes, ContextLayout, IndexKeys, StateField};
 use crate::memory::pool::Blocks;
-use crate::runner::model::{Images, StateViews};
-use host::{ExchangedLayer, Files, Keys, Overwritten, Replaced, Select, ShapeHost, TensorHost};
+use crate::runner::model::{Images, Sampling, StateViews};
+use host::{Files, Overwritten, Paged, Replaced, ShapeHost, TensorHost};
 
 /// The interface a model is registered under.
 const MODEL: &str = "Model";
@@ -105,6 +105,7 @@ impl Replaced for Loaded {
         arguments: &[Argument],
         tensors: &mut Handles<ObjectEntry>,
         launched: &mut u64,
+        step: &host::LentStep,
     ) -> Result<Option<&'static str>, String> {
         let mut loaded = lock(&self.0);
         let reference = if loaded.registry.resolves_in_deployment("Kernel", key) {
@@ -122,10 +123,12 @@ impl Replaced for Loaded {
             loaded.registry.objects_mut().handles_mut(),
         )?;
         *launched += 1;
+        lock(&host).lend_reference(step, &lent);
         let made = loaded
             .registry
             .call::<_, Vec<u32>>("Kernel", key, host::LAUNCH_ARGUMENTS, &listed)
             .map_err(|error| error.to_string());
+        lock(&host).end_reference();
         lock(&host).return_bridged(
             lent,
             made,
@@ -171,14 +174,16 @@ pub(crate) struct Waiting {
 }
 
 impl Next {
-    /// The model `module` or `uniserve-builtins` registers for the architecture of `checkpoint`,
-    /// opened over the checkpoint's extents; `None` when neither registers a model for it.
+    /// The model the deployment's `module` or the built-in packages' module `builtins` registers
+    /// for the architecture of `checkpoint`, opened over the checkpoint's extents; `None` when
+    /// neither registers a model for it.
     pub(crate) fn open(
+        builtins: &Module,
         module: Option<&Module>,
         checkpoint: Arc<nn::Checkpoint>,
     ) -> nn::Result<Option<Self>> {
         let architecture = architecture(checkpoint.root())?;
-        if !serves_architecture(module, &architecture)? {
+        if !serves_architecture(builtins, module, &architecture)? {
             return Ok(None);
         }
         // A config-only checkpoint (`load_format = "dummy"`) holds no weight shards; open `ShapeHost`
@@ -193,7 +198,7 @@ impl Next {
             .with_format(load_format)
             .into_objects();
         let mut registry =
-            Registry::with_builtins(module, objects, Budget::MODEL).map_err(refused)?;
+            Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
         if !registry.resolves(MODEL, &architecture) {
             return Ok(None);
         }
@@ -214,7 +219,10 @@ impl Next {
 
     /// What the request `waiting` states computes next: the function and the tokens that wait
     /// for it; `None` when the model ends the request.
-    pub(crate) fn next(&mut self, waiting: Waiting) -> nn::Result<Option<uniserve::model::Call>> {
+    pub(crate) fn next(
+        &mut self,
+        waiting: Waiting,
+    ) -> nn::Result<Option<uniserve::model::Forward>> {
         lock(&self.host).begin_next(
             waiting.prompt,
             waiting.generated,
@@ -296,51 +304,55 @@ pub(crate) fn architecture(checkpoint: &Path) -> nn::Result<String> {
         })
 }
 
-/// Checks whether `module` or `uniserve-builtins` registers a model for `architecture` using
-/// cached per-`Module` registration tables (instantiating each module at most once per process
-/// instead of spinning up a fresh `Registry` `Store` on every query).
-fn serves_architecture(module: Option<&Module>, architecture: &str) -> nn::Result<bool> {
-    if let Some(module) = module
-        && module
+/// Checks whether the deployment's `module` or the built-in packages' module `builtins`
+/// registers a model for `architecture` using cached per-`Module` registration tables
+/// (instantiating each module at most once per process instead of spinning up a fresh `Registry`
+/// `Store` on every query).
+fn serves_architecture(
+    builtins: &Module,
+    module: Option<&Module>,
+    architecture: &str,
+) -> nn::Result<bool> {
+    let registers = |module: &Module| -> nn::Result<bool> {
+        Ok(module
             .registrations(Budget::MODEL)
             .map_err(refused)?
             .resolve(MODEL, architecture)
-            .is_some()
+            .is_some())
+    };
+    if let Some(module) = module
+        && registers(module)?
     {
         return Ok(true);
     }
-    Ok(registry::builtins()
-        .map_err(refused)?
-        .registrations(Budget::MODEL)
-        .map_err(refused)?
-        .resolve(MODEL, architecture)
-        .is_some())
+    registers(builtins)
 }
 
-/// Whether the deployment's `module` or a built-in model package registers a model for
-/// `architecture`.
+/// Whether the deployment's `module` or a model package of the built-in packages' module
+/// `builtins` registers a model for `architecture`.
 ///
 /// # Errors
 ///
 /// A module whose `main` fails.
 pub(crate) fn serves(
+    builtins: &Module,
     module: Option<&Module>,
     _checkpoint: &nn::Checkpoint,
     architecture: &str,
 ) -> nn::Result<bool> {
-    serves_architecture(module, architecture)
+    serves_architecture(builtins, module, architecture)
 }
 
 #[cfg(test)]
 pub(crate) fn load(
-    module: Option<&Module>,
+    (builtins, module): (&Module, Option<&Module>),
     (architecture, family): (&str, &processing::Family),
     (checkpoint, mesh, order): (&nn::Checkpoint, DeviceMesh, &ExpertOrder),
     loader: &WeightLoader<'_>,
     bracketed: &[String],
 ) -> nn::Result<Arc<crate::package::PackageModel>> {
     load_with_format(
-        module,
+        (builtins, module),
         (architecture, family),
         (checkpoint, mesh, order),
         loader,
@@ -349,15 +361,25 @@ pub(crate) fn load(
     )
 }
 
+/// The model the deployment's `module` or the built-in packages' module `builtins` registers
+/// for `architecture`, opened over `checkpoint` at the rank's place `mesh` and read through
+/// `loader` in `load_format`; `bracketed` names the module functions the generation's probes
+/// attach to. Both modules are the ones of one generation's configuration
+/// (`proto::config::EngineConfig::builtins` and `package`).
+///
+/// # Errors
+///
+/// No model registered for the architecture, a module whose `main` or the model's `open` fails,
+/// or a forward that lays out no context of every layer's keys and values.
 pub(crate) fn load_with_format(
-    module: Option<&Module>,
+    (builtins, module): (&Module, Option<&Module>),
     (architecture, family): (&str, &processing::Family),
     (checkpoint, mesh, order): (&nn::Checkpoint, DeviceMesh, &ExpertOrder),
     loader: &WeightLoader<'_>,
     bracketed: &[String],
     load_format: &str,
 ) -> nn::Result<Arc<crate::package::PackageModel>> {
-    if !serves_architecture(module, architecture)? {
+    if !serves_architecture(builtins, module, architecture)? {
         return Err(refused(format!(
             "no model is registered for {architecture}"
         )));
@@ -372,7 +394,7 @@ pub(crate) fn load_with_format(
         .ordered(order.clone())
         .into_objects();
     let mut shapes =
-        Registry::with_builtins(module, shape_objects, Budget::MODEL).map_err(refused)?;
+        Registry::with_builtins(builtins, module, shape_objects, Budget::MODEL).map_err(refused)?;
     if !shapes.resolves(MODEL, architecture) {
         return Err(refused(format!(
             "no model is registered for {architecture}"
@@ -392,24 +414,22 @@ pub(crate) fn load_with_format(
     let summary = lock(&shape_host).summary();
     drop(shape_host);
 
-    let (table, dtype) = summary
-        .embedding
-        .ok_or_else(|| refused("its forward embeds no tokens"))?;
+    let (width, dtype) = summary
+        .hidden
+        .ok_or_else(|| refused("its forward outputs no hidden state"))?;
     let vocabulary = summary
         .vocabulary
         .ok_or_else(|| refused("its forward computes no logits over a vocabulary"))?;
     let backings = layout(
-        (&summary.keys, &summary.draft_keys, &summary.index_keys),
-        &summary.states,
+        &summary.paged,
         &summary.rows,
-        (&contexts, row_bytes(&table, dtype)?),
+        (&contexts, row_bytes(width, dtype)?),
     )?;
     let history = summary.history.map(|(width, fill)| TokenHistory {
         width: width as u32,
         fill: fill as u32,
     });
-    let experts = summary.experts;
-    let (routed, exchanged) = (summary.routed, summary.exchanged);
+    let routed = summary.routed;
     let routed_blocks = summary.routed_blocks;
 
     // An expert order names routed blocks of the model alone.
@@ -444,13 +464,17 @@ pub(crate) fn load_with_format(
         Some(_) => bracketed.to_vec(),
         None => Vec::new(),
     };
+    // The kernels the base's calls on the model's behalf resolve in, from its open on: the
+    // conversions and copies its loading asks the base for are kernels of these modules.
+    let kernels = Arc::new(dispatch::Kernels::new(builtins, served.as_ref())?);
     let files = Files::of(checkpoint).with_format(load_format);
     let (tensor_objects, tensor_host, tensor_checkpoint) = TensorHost::new(files.clone())
         .bracketing(bracketed.clone())
         .placed(mesh, order.clone())
         .into_objects();
     let mut registry =
-        Registry::with_builtins(served.as_ref(), tensor_objects, Budget::MODEL).map_err(refused)?;
+        Registry::with_builtins(builtins, served.as_ref(), tensor_objects, Budget::MODEL)
+            .map_err(refused)?;
     if !registry.resolves(MODEL, architecture) {
         return Err(refused(format!(
             "no model is registered for {architecture}"
@@ -471,31 +495,22 @@ pub(crate) fn load_with_format(
         ctx
     });
     let _fallback_guard = fallback_ctx.as_ref().map(ops::Context::enter);
+    let entered = ops::packages::enter(Arc::clone(&kernels) as Arc<dyn ops::Packages>);
     let model = registry.call::<_, u64>(MODEL, architecture, OPEN, &(tensor_checkpoint, mesh));
+    drop(entered);
     drop(_fallback_guard);
     let open_keys: crate::modules::kernels::Keys = fallback_ctx
         .as_ref()
         .map(|ctx| {
             ctx.take_launches()
                 .into_iter()
-                .map(|(operator, key, _, _)| (operator, key))
+                .map(|(operator, key, ..)| (operator, key))
                 .collect()
         })
         .unwrap_or_default();
-    // Materialize surviving uncast checkpoint weights before lending ends, then hold expert maps.
-    let materialized = if model.is_ok() {
-        lock(&tensor_host).materialize_stored(registry.objects_mut().handles_mut())
-    } else {
-        Ok(())
-    };
-    // Each routed block's experts are held in the slots its order states, the checkpoint's order
-    // when the deployment states none.
-    let held = lock(&tensor_host).hold_experts(&experts, &routed_blocks);
     lock(&tensor_host).end_lending(registry.objects_mut().handles_mut());
     // Every tensor created during `open` is published read-only from here on.
     registry.downgrade_owned(Objects::TENSOR_INTERFACE);
-    materialized.map_err(refused)?;
-    held.map_err(refused)?;
 
     let model = model.map_err(refused)?;
     #[derive(Debug)]
@@ -542,6 +557,8 @@ pub(crate) fn load_with_format(
 
     Ok(Arc::new(PackageModel {
         instance: Arc::new(Loaded::new(registry, tensor_host, model)),
+        kernels,
+        builtins: builtins.clone(),
         module: served,
         deployment: module.cloned(),
         bracketed,
@@ -554,9 +571,8 @@ pub(crate) fn load_with_format(
             intermediate: routed.intermediate * mesh.expert_tensor().parts,
             ..routed
         }),
-        exchanged,
         routed_blocks,
-        hidden: table.get(1).copied().unwrap_or(0) as u32,
+        hidden: width as u32,
         vocabulary: vocabulary as u32,
         dtype,
         drafts,
@@ -601,13 +617,13 @@ pub(crate) fn projection(projection: nn::family::Projection) -> uniserve::mesh::
     }
 }
 
-/// The bytes of one row of the model's width, the embedding table `table` (`[vocabulary,
-/// hidden]`) of `dtype` elements: what a position of its encoder's output holds.
-fn row_bytes(table: &[usize], dtype: DType) -> nn::Result<usize> {
+/// The bytes of one row of the model's width `width` of `dtype` elements: what a position of its
+/// encoder's output holds.
+fn row_bytes(width: usize, dtype: DType) -> nn::Result<usize> {
     let element = dtype
         .size_in_bytes()
-        .ok_or_else(|| refused("its embeddings are of an element type of no whole bytes"))?;
-    Ok(table.get(1).copied().unwrap_or(0) * element)
+        .ok_or_else(|| refused("its hidden state is of an element type of no whole bytes"))?;
+    Ok(width * element)
 }
 
 /// The images of a model that encodes images: the image processor `family` binds to
@@ -643,25 +659,6 @@ fn images(
                     path: checkpoint.root().to_path_buf(),
                     problem,
                 })?
-        } else if family.id == "package"
-            && processing::qwen_vl::ProcessorConfig::FILES
-                .iter()
-                .all(|name| checkpoint.root().join(name).is_file())
-        {
-            let [image_name, video_name] = processing::qwen_vl::ProcessorConfig::FILES;
-            let read = |name: &str| {
-                let path = checkpoint.root().join(name);
-                std::fs::read_to_string(&path).map_err(|source| nn::Error::Io { path, source })
-            };
-            let image_text = read(image_name)?;
-            let video_text = read(video_name)?;
-            let rules = processing::qwen_vl::ImageRules::parse(&image_text, &video_text).map_err(
-                |problem| nn::Error::Checkpoint {
-                    path: checkpoint.root().to_path_buf(),
-                    problem,
-                },
-            )?;
-            Box::new(rules)
         } else {
             return Err(refused(format!(
                 "it encodes images, and the family {} takes none",
@@ -704,13 +701,16 @@ fn forward_one_token(
         );
         match (function, computed) {
             ("forward", Ok(outputs)) => {
+                // The hidden state is read before `compute_logits` takes it: the model's call
+                // releases the handle it is lent.
                 let hidden = outputs.last_hidden().map(uniserve::tensor::Tensor::handle);
+                lock(host).record_outputs(registry.objects().handles(), hidden, None);
                 let logits = hidden.and_then(|hidden_h| {
                     registry
                         .call::<_, u32>(MODEL, architecture, COMPUTE_LOGITS, &(model, hidden_h))
                         .ok()
                 });
-                lock(host).record_head_observation(registry.objects().handles(), hidden, logits);
+                lock(host).record_outputs(registry.objects().handles(), None, logits);
                 lock(host).finish_pass(registry.objects_mut().handles_mut(), false);
             }
             (_, Ok(_)) => lock(host).finish_pass(registry.objects_mut().handles_mut(), false),
@@ -726,32 +726,28 @@ fn forward_one_token(
     Ok(contexts)
 }
 
-/// What the base lays out for the contexts a model declares, in the
-/// order it declares them, from what a forward of one token and a draft of one token wrote of
-/// them: `keys` the forward's attention layers wrote, `draft_keys` the draft's, `recorded` each
-/// overwritten context's layers' fields, and `rows` the hidden rows the forward copied into a
-/// context, each by the context's name.
+/// What the base lays out for the contexts a model declares, in the order it declares them,
+/// from each declaration and from which of the model's functions borrowed an appended context's
+/// fields in a forward of one token and a draft of one token: `paged` names each appended
+/// context a kernel borrowed fields of (`uniserve::context::pages`) with the functions that did,
+/// and `rows` the hidden rows the forward copied into a context, each by the context's name.
 ///
-/// - The appended context the forward's attention layers write is the model's cache: its bytes
-///   a position are what the forward of one token wrote for every layer, and a model has one.
-/// - An appended context only the draft's attention layers write is the drafter's cache.
+/// - An appended context whose fields the forward's kernels borrow is kept in the pool's pages,
+///   laid out from the fields the model declared for each of its layers (`Context::append`);
+///   one whose fields only the draft borrows is the drafter's cache.
 /// - An appended context the forward copies its hidden rows into is the rows the runner keeps
 ///   of a step, which the next draft reads: a position is one row of them.
 /// - An overwritten context is a state a request keeps, written in place by every step, whose
-///   snapshots the base keeps at block boundaries as checkpoints. Its layers are the ones the
-///   forward's recurrent operators wrote, each with the fields they wrote (a convolution's
-///   window, a delta rule's matrices); together they are the context's declared bytes. A context the forward wrote
-///   through no such operator is one field of its bytes.
+///   snapshots the base keeps at block boundaries as checkpoints. Its layers and their fields (a
+///   convolution's window, a delta rule's matrices) are the ones the model declared
+///   (`Context::overwrite`).
 /// - An appended context keyed by content is the encoder outputs of the request's images, one
 ///   row of the model's width, `row` bytes, a position; a model has at most one.
 ///
-/// Derives declaration-driven [`ContextLayout`]s from `Model::state` and the profile run:
-/// supports sliding-window contexts (`context.kept()`), multiple appended
-/// contexts, multiple overwritten contexts (including video diffusion state), and multiple
-/// content-keyed contexts with zero fixed backing enum.
+/// A declared appended context no function of the probe borrows or copies into (a secondary
+/// modality's context in a multi-context model) is kept as step rows.
 fn layout(
-    (keys, draft_keys, index_keys): (&Keys, &Keys, &BTreeMap<String, (usize, usize)>),
-    recorded: &BTreeMap<String, BTreeMap<usize, Vec<StateField>>>,
+    paged: &Paged,
     rows: &BTreeMap<String, (Vec<usize>, DType)>,
     (contexts, row): (&[(String, Context)], usize),
 ) -> nn::Result<Vec<ContextLayout>> {
@@ -775,40 +771,16 @@ fn layout(
             }
             ContextLayout::content(name.clone(), bytes as u64)
         } else if !context.appends() {
-            ContextLayout::overwritten(
-                name.clone(),
-                bytes as u64,
-                overwritten(name, bytes, recorded.get(name))?,
-            )
-        } else if let Some(layers) = keys.get(name) {
-            let (layers, kv_heads, head_dim, index_keys) =
-                pages(name, bytes, layers, index_keys.get(name))?;
+            ContextLayout::overwritten(name.clone(), bytes as u64, overwritten(name, context)?)
+        } else if let Some(lenders) = paged.get(name) {
+            // The forward's own cache, or the drafter's when only the draft borrows it.
+            let writer = (!lenders.forward).then(|| "draft".to_owned());
             ContextLayout::appended_planes(
                 name.clone(),
-                window,
-                bytes as u64,
-                AttentionPlanes {
-                    layers,
-                    kv_heads,
-                    head_dim,
-                    index_keys,
-                },
-                None,
-            )
-        } else if let Some(layers) = draft_keys.get(name) {
-            let (layers, kv_heads, head_dim, index_keys) =
-                pages(name, bytes, layers, index_keys.get(name))?;
-            ContextLayout::appended_planes(
-                name.clone(),
-                window,
-                bytes as u64,
-                AttentionPlanes {
-                    layers,
-                    kv_heads,
-                    head_dim,
-                    index_keys,
-                },
-                Some("draft".to_owned()),
+                (window, bytes as u64),
+                pages(name, context)?,
+                host::declared_fields(context),
+                writer,
             )
         } else if let Some((shape, dtype)) = rows.get(name) {
             let width = shape.last().copied().unwrap_or(0);
@@ -821,8 +793,6 @@ fn layout(
             }
             ContextLayout::ephemeral_rows(name.clone(), bytes as u64)
         } else {
-            // A declared appended context not touched in the one-token text probe (e.g. a
-            // secondary modality context in a multi-context model) is kept as an ephemeral layout.
             ContextLayout::ephemeral_rows(name.clone(), bytes as u64)
         };
         layouts.push(entry);
@@ -831,100 +801,82 @@ fn layout(
     Ok(layouts)
 }
 
-/// The appended context `name` of `bytes` a position whose attention layers write the keys
-/// `layers`, by the layer's index in it, and keep beside them the index keys `index` states,
-/// `(width, ratio)`: one key of `width` elements for every `ratio` positions. `(layers,
-/// kv_heads, head_dim, index_keys)` as [`Backing::Pages`] holds them.
-fn pages(
-    name: &str,
-    bytes: usize,
-    layers: &BTreeMap<usize, (Vec<usize>, DType)>,
-    index: Option<&(usize, usize)>,
-) -> nn::Result<context::KeyValues> {
-    let count = layers.len();
-    let Some((key, dtype)) = layers.values().next() else {
-        return Err(refused(format!(
-            "no attention layer writes its context `{name}`"
-        )));
+/// The pages the appended context `name` is laid out in, from the fields the model declared
+/// for each of its layers ([`context::PageField`]): its first two fields, one entry of
+/// `[kv_heads, head_dim]` of one element type at every position, are the pool's two planes, and
+/// a third, one entry of `[width]` every `ratio` positions, its index keys.
+fn pages(name: &str, context: &Context) -> nn::Result<AttentionPlanes> {
+    let (fields, strides) = (context.fields(), context.strides());
+    let refuse = |reason: String| {
+        refused(format!(
+            "its appended context `{name}` declares {fields:?} every {strides:?} positions: \
+             {reason}"
+        ))
     };
-    let &[_, kv_heads, head_dim] = key.as_slice() else {
-        return Err(refused(format!(
-            "its keys are {key:?}, not [tokens, heads, head_dim]"
-        )));
+    let (planes, index) = match fields {
+        [key, value] => ([key, value], None),
+        [key, value, index] => ([key, value], Some((index, strides[2]))),
+        _ => {
+            return Err(refuse(
+                "the pool keeps two planes and at most one field of index keys".to_owned(),
+            ));
+        }
     };
-    if layers.values().any(|other| other.0 != *key) || layers.keys().copied().ne(0..count) {
-        return Err(refused(format!(
-            "the attention layers of its context `{name}` write keys of different shapes or \
-             indices"
-        )));
+    let [(_, key_dtype, key), (_, value_dtype, value)] = planes;
+    let &[kv_heads, head_dim] = key.as_slice() else {
+        return Err(refuse("a plane's entry is [kv_heads, head_dim]".to_owned()));
+    };
+    if value != key || value_dtype != key_dtype || strides[..2] != [1, 1] {
+        return Err(refuse(
+            "the two planes keep an entry of one shape and type at every position".to_owned(),
+        ));
     }
+    if context.layers() == 0 || kv_heads == 0 || head_dim == 0 {
+        return Err(refuse(
+            "a context of pages keeps a layer of heads".to_owned(),
+        ));
+    }
+    let index_keys = match index {
+        None => None,
+        Some(((_, _, dims), ratio)) => {
+            let &[width] = dims.as_slice() else {
+                return Err(refuse("an index key's entry is [width]".to_owned()));
+            };
+            Some(IndexKeys {
+                width: width as u32,
+                ratio: ratio as u32,
+            })
+        }
+    };
 
-    let element = dtype
-        .size_in_bytes()
-        .ok_or_else(|| refused("its keys are of an element type of no whole bytes"))?;
-    // An index key of `width` elements stands for `ratio` positions: a position's share of it.
-    let indexed = index.map_or(0, |(width, ratio)| width * element / ratio.max(&1));
-    let written = count * (2 * kv_heads * head_dim * element + indexed);
-    if bytes != written {
-        return Err(refused(format!(
-            "its appended context `{name}` holds {bytes} bytes a position and its layers write \
-             {written} bytes a token"
-        )));
-    }
-    Ok((
-        count as u32,
-        kv_heads as u32,
-        head_dim as u32,
-        index.map(|&(width, ratio)| IndexKeys {
-            width: width as u32,
-            ratio: ratio as u32,
-        }),
-    ))
+    Ok(AttentionPlanes {
+        layers: context.layers() as u32,
+        kv_heads: kv_heads as u32,
+        head_dim: head_dim as u32,
+        index_keys,
+    })
 }
 
-/// The layers an overwritten context `name` of `bytes` is laid out as: the layers `written`
-/// states, in order, each with its fields; one layer of one field of its bytes when the forward
-/// wrote it through no recurrent operator.
-fn overwritten(
-    name: &str,
-    bytes: usize,
-    written: Option<&BTreeMap<usize, Vec<StateField>>>,
-) -> nn::Result<Vec<Vec<StateField>>> {
-    let Some(layers) = written.filter(|layers| !layers.is_empty()) else {
-        return Ok(vec![vec![StateField {
-            name: "overwritten",
-            dtype: DType::U8,
-            dims: vec![bytes],
-        }]]);
-    };
-    if layers.keys().copied().ne(0..layers.len()) {
+/// The layers an overwritten context `name` is laid out as: the fields the model declared for
+/// each of its layers, in order.
+fn overwritten(name: &str, context: &Context) -> nn::Result<Vec<Vec<StateField>>> {
+    let bytes = context.bytes();
+    let fields = host::declared_fields(context);
+    let layer = context::layer_bytes(&fields).map_err(refused)? as usize;
+    if layer == 0 || !bytes.is_multiple_of(layer) {
         return Err(refused(format!(
-            "its forward writes the layers {:?} of its context `{name}`, not every layer from \
-             the first",
-            layers.keys().collect::<Vec<_>>()
+            "its context `{name}` declares {bytes} bytes, no whole number of layers of {layer}"
         )));
     }
-
-    let layers: Vec<Vec<StateField>> = layers.values().cloned().collect();
-    let laid: u64 = layers
-        .iter()
-        .map(|fields| context::layer_bytes(fields))
-        .sum::<crate::error::Result<u64>>()
-        .map_err(refused)?;
-    if laid != bytes as u64 {
-        return Err(refused(format!(
-            "its context `{name}` declares {bytes} bytes and its layers write {laid}"
-        )));
-    }
-    Ok(layers)
+    Ok(vec![fields; bytes / layer])
 }
 
 /// The names of the fields of the layers `layers`, which every layer of an overwritten context
 /// a kernel addresses by name keeps alike.
-fn field_names(layers: &[Vec<StateField>]) -> Vec<&'static str> {
+fn field_names(layers: &[Vec<StateField>]) -> Vec<String> {
     layers
         .first()
-        .map(|fields| fields.iter().map(|field| field.name).collect())
+        .map(|fields| fields.iter().map(|field| field.name.clone()).collect())
         .unwrap_or_default()
 }
 
@@ -954,8 +906,14 @@ pub struct PackageModel {
     /// The model that replaces it in an update computes its compared calls' references in it
     /// ([`replaces`]).
     instance: Arc<Loaded>,
+    /// The kernels of the model's modules as the base calls them: what every computation with the
+    /// model, and its loading, resolves the base's calls of operators in ([`dispatch::Kernels`]).
+    kernels: Arc<dispatch::Kernels>,
+    /// The built-in packages' module of the generation the model was loaded for, which every
+    /// registry of the model (and of the rank's runner) layers the deployment's module over.
+    builtins: Module,
     /// The deployment's module (its probed copy when probes attach to its functions, which
-    /// `bracketed` names), `None` when running `uniserve-builtins` alone.
+    /// `bracketed` names), `None` when running the built-in packages alone.
     module: Option<Module>,
     /// The deployment's module, whether or not it registers the model: the module the rank's
     /// other packages (its runner) resolve in.
@@ -970,9 +928,6 @@ pub struct PackageModel {
     /// What the model's routed blocks state of their experts, `None` for a model that routes
     /// none.
     routed: Option<ExpertShape>,
-    /// The routed layers an expert group exchanges, which a step with no tokens of this rank's
-    /// own runs ([`CausalLm::join_expert_step`]).
-    exchanged: Vec<ExchangedLayer>,
     /// The routed blocks of the decoder stack by module path, each with its experts.
     routed_blocks: BTreeMap<String, u32>,
     hidden: u32,
@@ -1016,9 +971,9 @@ impl PackageModel {
         &self,
         function: &str,
         over: Over<'_>,
-        select: &mut Select<'_>,
+        sampling: Option<&Sampling>,
     ) -> nn::Result<(Tensor, Tensor)> {
-        self.guarded(|model, loaded| model.attempt(loaded, function, over, select))
+        self.guarded(|model, loaded| model.attempt(loaded, function, over, sampling))
     }
 
     /// `attempt` in the serving registry; when a deployment model traps, unregisters it so a
@@ -1029,6 +984,9 @@ impl PackageModel {
         &self,
         mut attempt: impl FnMut(&Self, &mut LoadedState) -> nn::Result<T>,
     ) -> nn::Result<T> {
+        // The base's calls on the model's behalf during the call (a host object's copy, a
+        // conversion) resolve in the model's modules.
+        let _packages = ops::packages::enter(self.packages());
         let mut loaded = lock(&self.instance.0);
         let first = attempt(self, &mut loaded);
         let Some(trap) = loaded.registry.deployment_ended() else {
@@ -1082,7 +1040,7 @@ impl PackageModel {
     /// Recovers after a deployment model trap by reloading a fresh instance of `self.module` over
     /// the cached device weights from `open` without rereading any checkpoint files.
     fn reload(&self, loaded: &mut LoadedState) -> nn::Result<()> {
-        let module = self.module.as_ref();
+        let (builtins, module) = (&self.builtins, self.module.as_ref());
         let (objects, host, checkpoint) = lock(&loaded.host)
             .reopened_from(
                 self.files.clone(),
@@ -1092,25 +1050,21 @@ impl PackageModel {
             )
             .into_objects();
         let mut registry =
-            Registry::with_builtins(module, objects, Budget::MODEL).map_err(refused)?;
+            Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
         // Isolate `Model::open` from any enclosing `examine` / `capture` context so reopening
         // over cached tensors never records `open`'s weight-loading operator calls into the
         // caller's launch table or touches a capture stream.
         let open_ctx = ops::Context::meta(None);
         open_ctx.set_kernels(Arc::new(crate::modules::kernels::generation(0)));
         let open_guard = open_ctx.enter();
+        let entered = ops::packages::enter(self.packages());
         let model = registry
             .call::<_, u64>(MODEL, &self.architecture, OPEN, &(checkpoint, self.mesh))
             .map_err(refused);
+        drop(entered);
         drop(open_guard);
-        let materialized = if model.is_ok() {
-            lock(&host).materialize_stored(registry.objects_mut().handles_mut())
-        } else {
-            Ok(())
-        };
         lock(&host).end_lending(registry.objects_mut().handles_mut());
         registry.downgrade_owned(Objects::TENSOR_INTERFACE);
-        materialized.map_err(refused)?;
         let model = model?;
         *loaded = LoadedState {
             registry,
@@ -1125,8 +1079,8 @@ impl PackageModel {
         &self,
         loaded: &mut LoadedState,
         function: &str,
-        (batch, (ids, logits, sampling), (pages, exchange), state, rows): Over<'_>,
-        select: &mut Select<'_>,
+        (batch, (ids, logits, parameters), (pages, exchange), state, rows): Over<'_>,
+        record: Option<&Sampling>,
     ) -> nn::Result<(Tensor, Tensor)> {
         let model = loaded.model;
         let (inputs, contexts) = {
@@ -1138,7 +1092,7 @@ impl PackageModel {
                 host.lend(handles, positions.clone(), Access::Read),
                 host.lend(handles, batch.query_offsets.clone(), Access::Read),
                 host.lend(handles, logits.clone(), Access::Read),
-                host.lend(handles, sampling.clone(), Access::Read),
+                host.lend(handles, parameters.clone(), Access::Read),
             ];
 
             let mut first = 0;
@@ -1165,7 +1119,7 @@ impl PackageModel {
                     } else {
                         let past = host.lend(handles, batch.seq_lens.clone(), Access::Read);
                         let present = host.lend(handles, batch.slot_mapping.clone(), Access::Write);
-                        appended = Some(present);
+                        appended = Some((present, field_names(&ctx.fields)));
                         contexts.push((name.clone(), past, present));
                         continue;
                     }
@@ -1217,19 +1171,19 @@ impl PackageModel {
                 ));
             }
 
-            let present = appended.ok_or_else(|| {
+            let (present, fields) = appended.ok_or_else(|| {
                 refused(format!(
                     "it declares no context of the keys and values its {function} writes"
                 ))
             })?;
-            // SAFETY: the batch, the context, the buffers and the selection outlive the call below,
-            // after which the lending ends.
+            // SAFETY: the batch, the context, the buffers and the sampling record outlive the call
+            // below, after which the lending ends.
             unsafe {
                 host.lend_step(
                     batch,
-                    ((present, pages), exchange),
+                    ((present, pages, fields), exchange),
                     (state, overwritten),
-                    select,
+                    record,
                 );
             }
             host.lend_rows(kept);
@@ -1295,18 +1249,20 @@ impl PackageModel {
         })
     }
 
-    /// Runs one step of `function` (default `"forward"`) over `batch`, contexts, and `select`.
+    /// Runs one step of the model's `forward` over `batch`, its contexts and the sampling record
+    /// its `sample` operator's kernel chooses the rows' tokens under (`None` where the step takes
+    /// each row's largest logit by the model's own selection).
     pub fn step(
         &self,
         batch: &TokenBatch,
         inputs: (&Tensor, &Tensor, &Tensor),
         (pages, state, exchange): (&Blocks, Option<&StateViews>, Option<&ExpertExchange>),
-        select: &mut dyn FnMut(&Tensor) -> nn::Result<Tensor>,
+        sampling: Option<&Sampling>,
     ) -> nn::Result<(Tensor, Tensor)> {
         self.call(
             "forward",
             (batch, inputs, (pages, exchange), state, None),
-            select,
+            sampling,
         )
     }
 
@@ -1316,56 +1272,43 @@ impl PackageModel {
         batch: &TokenBatch,
         (ids, hidden, logits): (&Tensor, &Tensor, &Tensor),
         pages: &Blocks,
-        select: &mut dyn FnMut(&Tensor) -> nn::Result<Tensor>,
     ) -> nn::Result<(Tensor, Tensor)> {
+        // A draft takes each row's largest logit: it is lent no sampling record.
         let over = (batch, (ids, logits, ids), (pages, None), None, Some(hidden));
-        self.call("draft", over, select)
+        self.call("draft", over, None)
     }
 
     /// Runs verification draft acceptance strictly through the registered `"accept"` kernel
-    /// (`uniserve-builtins::BuiltinAccept`, `packages/accept`, or `packages/mock::Agreed`).
+    /// (`packages/kernels/accept`, which `uniserve-builtins` registers, or a deployment's own,
+    /// such as `packages/mock::Agreed`), over the operands of `uniserve::speculative::AcceptArgs`:
+    /// the chosen tokens, the drafts, the windows and the first tokens, then each draft offset's
+    /// rate and each token's acceptance draw.
     pub fn accept(
         &self,
         chosen: &Tensor,
         drafts: &Tensor,
         windows: &Tensor,
         firsts: &Tensor,
+        rates: &Tensor,
+        draws: &Tensor,
     ) -> nn::Result<(Tensor, Tensor)> {
-        self.accept_in_module((chosen, drafts, windows, firsts))
-    }
-
-    /// Joins an expert-parallel step for ranks serving routed experts with no local tokens.
-    pub fn join_expert_step(&self, exchange: &ExpertExchange) -> nn::Result<()> {
-        if self.exchanged.is_empty() {
-            return Err(nn::Error::Unsupported(format!(
-                "{} exchanges no routed layer at this rank's place in the mesh, so it has no \
-                 expert step to join",
-                self.architecture
-            )));
-        }
-        let loaded = lock(&self.instance.0);
-        let result = lock(&loaded.host).join(&self.exchanged, exchange);
-        drop(loaded);
-        result
+        self.accept_in_module([chosen, drafts, windows, firsts, rates, draws])
     }
 
     /// Dispatches `"accept"` strictly through the unified package `Registry` (`Kernel<Accept>`).
-    fn accept_in_module(
-        &self,
-        (chosen, drafts, windows, firsts): (&Tensor, &Tensor, &Tensor, &Tensor),
-    ) -> nn::Result<(Tensor, Tensor)> {
+    fn accept_in_module(&self, read: [&Tensor; 6]) -> nn::Result<(Tensor, Tensor)> {
         self.guarded(|_, loaded| {
             let registered = loaded.registry.covering("Kernel", ACCEPT);
-            let compares = lock(&loaded.host).compares(ACCEPT);
 
+            // `AcceptArgs`' order: the chosen tokens first, the first tokens fourth.
+            let (chosen, firsts) = (read[0], read[3]);
             let rows = firsts.dims1()?;
             let agreed = Tensor::zeros(rows, DType::U32, chosen.device())?;
             let last = Tensor::zeros(rows, DType::U32, chosen.device())?;
             let (read, written) = {
                 let mut host = lock(&loaded.host);
                 let handles = loaded.registry.objects_mut().handles_mut();
-                let read = [chosen, drafts, windows, firsts]
-                    .map(|tensor| host.lend(handles, tensor.clone(), Access::Read));
+                let read = read.map(|tensor| host.lend(handles, tensor.clone(), Access::Read));
                 let written = [
                     host.lend(handles, agreed, Access::Write),
                     host.lend(handles, last, Access::Write),
@@ -1382,13 +1325,7 @@ impl PackageModel {
                 )
                 .collect();
 
-            let computed = kernel_call(
-                loaded,
-                registered.as_deref(),
-                compares,
-                &arguments,
-                &written,
-            );
+            let computed = kernel_call(loaded, registered.as_deref(), &arguments, &written);
             let outputs = {
                 let host = lock(&loaded.host);
                 let handles = loaded.registry.objects().handles();
@@ -1456,51 +1393,45 @@ impl PackageModel {
         self.encode(grid, pixels, out)
     }
 
+    /// The deployment's module of the generation the model was loaded for, whether or not it
+    /// registers the model: what the rank's runner resolves in over [`PackageModel::builtins`].
     pub fn module(&self) -> Option<Module> {
         self.deployment.clone()
+    }
+
+    /// The built-in packages' module of the generation the model was loaded for.
+    pub fn builtins(&self) -> &Module {
+        &self.builtins
     }
 
     pub fn replaces(&self, serving: &Arc<PackageModel>) {
         let replaced = Some(Arc::clone(&serving.instance) as Arc<dyn Replaced>);
         let loaded = lock(&self.instance.0);
         lock(&loaded.host).replace(replaced.as_ref());
+        self.kernels.replaces(&serving.kernels);
+    }
+
+    /// The kernels the base's calls on the model's behalf resolve in: what a computation with the
+    /// model enters (`ops::packages::enter`).
+    pub fn packages(&self) -> Arc<dyn ops::Packages> {
+        Arc::clone(&self.kernels) as Arc<dyn ops::Packages>
     }
 }
 
 /// The operator a verification's acceptance is (`uniserve::speculative::Accept`).
 const ACCEPT: &str = "accept";
 
+/// Computes the `accept` kernel over `arguments`, whose tensors `written` it writes, as a call of
+/// the base's: the launch table records it under the path it resolved to.
 fn kernel_call(
     loaded: &mut LoadedState,
     registered: Option<&str>,
-    compares: bool,
     arguments: &[registry::Argument],
     written: &[u32],
 ) -> Result<(), String> {
-    let key = ACCEPT;
     let path = registered.unwrap_or(ACCEPT);
-
-    ops::begin_call(key).map_err(|error| error.to_string())?;
-    let launched = (|| {
-        if compares {
-            let mut host = lock(&loaded.host);
-            let handles = loaded.registry.objects_mut().handles_mut();
-            host.lend_compare(handles, written)?;
-        }
-        let candidate = loaded
-            .registry
-            .call::<_, Vec<u32>>("Kernel", key, host::LAUNCH_ARGUMENTS, &arguments)
-            .map(drop)
-            .map_err(|error| error.to_string());
-        if !compares {
-            return candidate;
-        }
-        let mut host = lock(&loaded.host);
-        let handles = loaded.registry.objects_mut().handles_mut();
-        let restored = host.restore_compare(handles, written);
-        candidate.and(restored)?;
-        host.compare_call(handles, key, arguments, written)
-    })();
+    ops::begin_call(ACCEPT).map_err(|error| error.to_string())?;
+    let launched = dispatch::compute(loaded, ACCEPT, arguments, written);
     let ended = ops::end_call(path, ops::PACKAGE).map_err(|error| error.to_string());
     launched.and(ended)
 }
@@ -1509,42 +1440,56 @@ fn kernel_call(
 mod tests {
     use super::*;
 
-    /// The keys of `layers` attention layers of `kv_heads` heads of 128 BF16 elements written
-    /// into the context `context`, as a forward of one token writes them.
-    fn keys(context: &str, layers: usize, kv_heads: usize) -> Keys {
-        let written = (0..layers)
-            .map(|layer| (layer, (vec![1, kv_heads, 128], DType::BF16)))
-            .collect();
-        Keys::from([(context.to_owned(), written)])
+    use uniserve::tensor::DType as Element;
+
+    /// The keys and values of `layers` attention layers of `kv_heads` heads of 128 BF16 elements,
+    /// as a model declares their appended context.
+    fn attention(layers: usize, kv_heads: usize) -> Context {
+        let entry = [kv_heads, 128];
+        Context::append(
+            layers,
+            &[
+                ("key", Element::Bf16, &entry),
+                ("value", Element::Bf16, &entry),
+            ],
+        )
     }
 
-    /// The bytes a position of the attention layers' keys and values takes.
-    const KV: usize = 4 * 2 * 8 * 128 * 2;
-
-    /// The bytes of one row of the model's width: 2048 BF16 elements.
-    const ROW: usize = 2048 * 2;
-
-    /// What a forward of one token writes of a gated delta network's state in each of `layers`
-    /// layers: a window of three inputs of 64 BF16 channels, and four FP32 matrices of 16 × 16.
-    fn gated_delta(layers: usize) -> BTreeMap<String, BTreeMap<usize, Vec<StateField>>> {
-        let fields = vec![
-            StateField {
-                name: host::WINDOW,
-                dtype: DType::BF16,
-                dims: vec![3, 64],
-            },
-            StateField {
-                name: host::MATRICES,
-                dtype: DType::F32,
-                dims: vec![4, 16, 16],
-            },
-        ];
-        let written = (0..layers).map(|layer| (layer, fields.clone())).collect();
-        BTreeMap::from([("gdn".to_owned(), written)])
+    /// One BF16 row of `width` a position, as a model declares a context of rows.
+    fn rows_of(width: usize) -> Context {
+        Context::append(1, &[("features", Element::Bf16, &[width])])
     }
 
-    /// The bytes one layer of [`gated_delta`] keeps.
-    const GATED_DELTA: usize = 3 * 64 * 2 + 4 * 16 * 16 * 4;
+    /// The contexts whose fields a probe's forward (`true`) or draft borrowed, by name.
+    fn paged(lent: &[(&str, bool)]) -> Paged {
+        lent.iter()
+            .map(|&(name, forward)| {
+                let lenders = host::Lenders {
+                    forward,
+                    draft: !forward,
+                };
+                (name.to_owned(), lenders)
+            })
+            .collect()
+    }
+
+    /// The width of a row of the model: 2048 BF16 elements.
+    const WIDTH: usize = 2048;
+
+    /// The bytes of one row of the model's width.
+    const ROW: usize = WIDTH * 2;
+
+    /// A gated delta network's state as a model declares it for `layers` layers: a window of three
+    /// inputs of 64 BF16 channels, and four FP32 matrices of 16 × 16.
+    fn gated_delta(layers: usize) -> Context {
+        Context::overwrite(
+            layers,
+            &[
+                ("conv", uniserve::tensor::DType::Bf16, &[3, 64]),
+                ("recurrent", uniserve::tensor::DType::F32, &[4, 16, 16]),
+            ],
+        )
+    }
 
     /// The declarations `contexts`, each by name.
     fn named(contexts: Vec<(&str, Context)>) -> Vec<(String, Context)> {
@@ -1556,20 +1501,11 @@ mod tests {
 
     /// A hybrid model's declaration, the attention layers' keys and values appended and the
     /// gated delta layers' state overwritten, lays out the cache of the attention layers and a
-    /// state of the layers the forward wrote, each with the fields it wrote, in one run.
+    /// state of the declared layers, each with the fields the model declared, in order.
     #[test]
-    fn an_overwritten_context_is_laid_out_as_the_layers_its_forward_wrote() {
-        let contexts = named(vec![
-            ("kv", Context::append(KV)),
-            ("gdn", Context::overwrite(3 * GATED_DELTA)),
-        ]);
-        let backings = layout(
-            (&keys("kv", 4, 8), &Keys::new(), &BTreeMap::new()),
-            &gated_delta(3),
-            &BTreeMap::new(),
-            (&contexts, ROW),
-        )
-        .unwrap();
+    fn an_overwritten_context_is_laid_out_as_its_declared_fields() {
+        let contexts = named(vec![("kv", attention(4, 8)), ("gdn", gated_delta(3))]);
+        let backings = layout(&paged(&[("kv", true)]), &BTreeMap::new(), (&contexts, ROW)).unwrap();
 
         let [kv, gdn] = &backings[..] else {
             panic!("{backings:?}");
@@ -1582,50 +1518,33 @@ mod tests {
         assert!(gdn.is_overwrite());
         assert_eq!(gdn.fields.len(), 3);
         for fields in &gdn.fields {
-            let names: Vec<&str> = fields.iter().map(|field| field.name).collect();
-            assert_eq!(names, [host::WINDOW, host::MATRICES]);
-            assert_eq!(context::layer_bytes(fields).unwrap() as usize, GATED_DELTA);
+            let laid: Vec<(&str, DType, &[usize])> = fields
+                .iter()
+                .map(|field| (field.name.as_str(), field.dtype, field.dims.as_slice()))
+                .collect();
+            assert_eq!(
+                laid,
+                [
+                    ("conv", DType::BF16, &[3, 64][..]),
+                    ("recurrent", DType::F32, &[4, 16, 16][..]),
+                ]
+            );
         }
     }
 
-    /// An overwritten context whose declared bytes are not what its layers write refuses the
-    /// model; one the forward wrote through no recurrent operator is one field of its bytes.
+    /// An overwritten context that declares no field keeps no state the base can lay out, and
+    /// refuses the model.
     #[test]
-    fn an_overwritten_context_is_its_layers_bytes_or_one_field() {
+    fn an_overwritten_context_of_no_fields_refuses_the_model() {
         let contexts = named(vec![
-            ("kv", Context::append(KV)),
-            ("gdn", Context::overwrite(3 * GATED_DELTA + 1)),
+            ("kv", attention(4, 8)),
+            ("gdn", Context::overwrite(3, &[])),
         ]);
-        let refusal = layout(
-            (&keys("kv", 4, 8), &Keys::new(), &BTreeMap::new()),
-            &gated_delta(3),
-            &BTreeMap::new(),
-            (&contexts, ROW),
-        )
-        .err()
-        .map(|error| error.to_string())
-        .unwrap_or_default();
-        assert!(refusal.contains("declares"), "{refusal}");
-
-        let contexts = named(vec![
-            ("kv", Context::append(KV)),
-            ("gdn", Context::overwrite(4096)),
-        ]);
-        let backings = layout(
-            (&keys("kv", 4, 8), &Keys::new(), &BTreeMap::new()),
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            (&contexts, ROW),
-        )
-        .unwrap();
-        let [_, gdn] = &backings[..] else {
-            panic!("{backings:?}");
-        };
-        assert!(gdn.is_overwrite());
-        let [fields] = &gdn.fields[..] else {
-            panic!("{:?}", gdn.fields);
-        };
-        assert_eq!(context::layer_bytes(fields).unwrap(), 4096);
+        let refusal = layout(&paged(&[("kv", true)]), &BTreeMap::new(), (&contexts, ROW))
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(refusal.contains("`gdn`"), "{refusal}");
     }
 
     /// A model with a drafter declares the drafter's keys and values, which only its draft
@@ -1633,21 +1552,15 @@ mod tests {
     /// the rows the runner keeps, beside the model's cache.
     #[test]
     fn a_drafter_s_contexts_are_its_cache_and_the_kept_rows() {
-        const HIDDEN: usize = 2048;
         let contexts = named(vec![
-            ("kv", Context::append(KV)),
-            ("gdn", Context::overwrite(3 * GATED_DELTA)),
-            ("hidden", Context::append(HIDDEN * 2)),
-            ("draft", Context::append(2 * 8 * 128 * 2)),
+            ("kv", attention(4, 8)),
+            ("gdn", gated_delta(3)),
+            ("hidden", rows_of(WIDTH)),
+            ("draft", attention(1, 8)),
         ]);
-        let rows = BTreeMap::from([("hidden".to_owned(), (vec![1, HIDDEN], DType::BF16))]);
-        let backings = layout(
-            (&keys("kv", 4, 8), &keys("draft", 1, 8), &BTreeMap::new()),
-            &gated_delta(3),
-            &rows,
-            (&contexts, ROW),
-        )
-        .unwrap();
+        let rows = BTreeMap::from([("hidden".to_owned(), (vec![1, WIDTH], DType::BF16))]);
+        let lent = paged(&[("kv", true), ("draft", false)]);
+        let backings = layout(&lent, &rows, (&contexts, ROW)).unwrap();
 
         assert_eq!(backings[0].planes.unwrap().layers, 4);
         assert!(backings[0].writer.is_none());
@@ -1662,29 +1575,24 @@ mod tests {
     #[test]
     fn a_context_keyed_by_content_is_the_encoder_outputs() {
         let contexts = named(vec![
-            ("kv", Context::append(KV)),
-            ("image", Context::append(ROW).content()),
+            ("kv", attention(4, 8)),
+            ("image", rows_of(WIDTH).content()),
         ]);
-        let backings = layout(
-            (&keys("kv", 4, 8), &Keys::new(), &BTreeMap::new()),
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            (&contexts, ROW),
-        )
-        .unwrap();
+        let backings = layout(&paged(&[("kv", true)]), &BTreeMap::new(), (&contexts, ROW)).unwrap();
 
         assert!(backings[0].planes.is_some());
         assert_eq!(backings[1].name, "image");
         assert!(backings[1].is_content());
     }
 
-    /// Declaration-driven contexts accept sliding windows and multiple contexts (the architecture documentation
-    /// C3) while refusing byte-width mismatches and non-appended content contexts.
+    /// Pages are laid out from the declared fields: two planes of one entry a position and at
+    /// most one field of index keys, one entry every `ratio` positions. Other declarations, and
+    /// content contexts of another width than the model's rows, are refused; sliding windows and
+    /// several appended and content contexts are laid out.
     #[test]
-    fn declaration_driven_contexts_accept_windows_and_multiple_contexts_and_refuse_mismatches() {
-        let refused = |contexts: Vec<(&str, Context)>, written: Keys| match layout(
-            (&written, &Keys::new(), &BTreeMap::new()),
-            &BTreeMap::new(),
+    fn pages_are_laid_out_from_the_declared_fields_and_refuse_what_the_pool_cannot_keep() {
+        let refused = |contexts: Vec<(&str, Context)>| match layout(
+            &paged(&[("kv", true)]),
             &BTreeMap::new(),
             (&named(contexts), ROW),
         ) {
@@ -1692,44 +1600,63 @@ mod tests {
             Err(error) => error.to_string(),
         };
 
-        assert!(
-            refused(vec![("kv", Context::append(KV + 2))], keys("kv", 4, 8))
-                .contains("bytes a position")
+        // Planes of two shapes, and a single field, are no pages of the pool.
+        let skewed = Context::append(
+            2,
+            &[
+                ("key", Element::Bf16, &[8, 128]),
+                ("value", Element::Bf16, &[8, 64]),
+            ],
         );
+        assert!(refused(vec![("kv", skewed)]).contains("one shape and type"));
+        assert!(refused(vec![("kv", rows_of(WIDTH))]).contains("two planes"));
         assert!(
-            refused(
-                vec![
-                    ("kv", Context::append(KV)),
-                    ("image", Context::append(ROW + 2).content())
-                ],
-                keys("kv", 4, 8)
-            )
-            .contains("rows of the model's width")
-        );
-        assert!(
-            refused(
-                vec![
-                    ("kv", Context::append(KV)),
-                    ("image", Context::overwrite(ROW).content())
-                ],
-                keys("kv", 4, 8)
-            )
+            refused(vec![
+                ("kv", attention(4, 8)),
+                ("image", rows_of(WIDTH + 1).content())
+            ])
             .contains("rows of the model's width")
         );
 
-        // Sliding window + multiple appended + multiple content contexts are all supported (C3).
-        let mut both = keys("a", 4, 8);
-        both.extend(keys("b", 4, 8));
-        let multi = layout(
-            (&both, &Keys::new(), &BTreeMap::new()),
+        // An indexer's keys, one of 64 elements every four positions, beside the planes.
+        let indexed = Context::append(
+            4,
+            &[
+                ("key", Element::Bf16, &[8, 128]),
+                ("value", Element::Bf16, &[8, 128]),
+                ("index_keys", Element::Bf16, &[64]),
+            ],
+        )
+        .every("index_keys", 4);
+        let backings = layout(
+            &paged(&[("kv", true)]),
             &BTreeMap::new(),
+            (&named(vec![("kv", indexed)]), ROW),
+        )
+        .unwrap();
+        let planes = backings[0].planes.expect("the indexed planes");
+        assert_eq!(
+            planes.index_keys,
+            Some(IndexKeys {
+                width: 64,
+                ratio: 4
+            })
+        );
+        assert_eq!(
+            backings[0].decl.bytes_per_position,
+            4 * (2 * 8 * 128 * 2 + 64 * 2 / 4)
+        );
+
+        // Sliding window, several appended contexts and several content contexts.
+        let multi = layout(
+            &paged(&[("a", true), ("b", true)]),
             &BTreeMap::new(),
             (
                 &named(vec![
-                    ("a", Context::append(KV)),
-                    ("b", Context::append(KV).window(64)),
-                    ("image", Context::append(ROW).content()),
-                    ("audio", Context::append(ROW).content()),
+                    ("a", attention(4, 8)),
+                    ("b", attention(4, 8).window(64)),
+                    ("image", rows_of(WIDTH).content()),
+                    ("audio", rows_of(WIDTH).content()),
                 ]),
                 ROW,
             ),

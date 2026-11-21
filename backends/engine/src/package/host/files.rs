@@ -303,24 +303,26 @@ pub(super) fn read_shard(
         .map_err(|error| format!("loading `{name}`: {error}"))
 }
 
-/// The entries `parts` names of the checkpoint's tensors, concatenated along their first axis,
-/// read onto the device as stored or converted to `pinned`.
+/// The entries `parts` names of the checkpoint's tensors, concatenated along their first axis
+/// and viewed with the extents `shape`, read onto the device as stored or converted to `pinned`
+/// and arranged in `layout`.
 pub(super) fn read_select(
     loader: &WeightLoader<'_>,
     parts: &[uniserve::base::Part],
     pinned: Option<DType>,
+    (shape, layout): (&[usize], WeightLayout),
 ) -> Result<Tensor, String> {
     // A pipeline's tensor names its component first, whose stage holds it.
     let (stage, parts) = staged(loader.checkpoint(), parts)?;
     let loader = loader
         .reborrow(stage)
         .map_err(|error| format!("reading a component's tensor: {error}"))?;
-    let (shape, blocks) = concatenated(&parts, |name| {
+    let (_, blocks) = concatenated(&parts, |name| {
         stage
             .tensor(name)
             .map(|stored| stored.shape.dims().to_vec())
     })?;
-    let shape = Shape::from(shape);
+    let shape = Shape::from(shape.to_vec());
     let name = parts.first().map_or("", |(name, _)| name.as_str());
 
     pin(loader.root(), pinned)
@@ -330,7 +332,7 @@ pub(super) fn read_select(
                 parts: blocks,
                 shape: shape.clone(),
             },
-            WeightLayout::ROW_MAJOR,
+            layout,
             &shape,
             false,
         )

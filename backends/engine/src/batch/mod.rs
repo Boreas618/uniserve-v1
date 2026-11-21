@@ -445,6 +445,10 @@ mod image_bytes {
 /// - **calls** ([`Columns::calls`]): the commit table, one row per call, because a call states
 ///   once how its step advances the slot's device state however many rows it evaluated.
 ///
+/// Beside them a batch states values of the whole batch, which follow none of the counts: the page
+/// size, the bound on a sequence's keys, and the synthetic acceptance rates of its verifications'
+/// draft offsets.
+///
 /// The scheduler that fills these columns and the runner that stages them both read this, so the
 /// rule is stated once; [`Batch::check`] enforces it before a launch.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
@@ -457,14 +461,14 @@ pub struct Columns {
     pub input_ids: Vec<i32>,
     /// `[rows]` the sampler's slot view: the runner's per-slot sampling state.
     pub slots: Vec<i32>,
-    /// `rows x proto::module::sampler::PARAMETER_COLUMNS` f32 request parameters, row-major.
+    /// `rows x uniserve::sampling::parameters::PARAMETER_COLUMNS` f32 request parameters, row-major.
     pub parameters: Vec<f32>,
     /// `[rows]` where each row's draw lies: its request's Philox stream and the logical position
     /// of the token it samples ([`philox`]). The runner turns each into the row's uniform
     /// before the replay, so a sampled token depends on its request's seed and position alone. A
     /// greedy row and a row that samples nothing carry one too; its draw is never read.
     pub draws: Vec<DrawAddress>,
-    /// `slot_commit` (`proto::module::commit`)'s column table, column-major `[columns][calls]`
+    /// `slot_commit` (`uniserve::sampling::commit`)'s column table, column-major `[columns][calls]`
     /// i64; a negative commit slot belongs to a padded row and keeps its token state.
     pub commit: Vec<i64>,
     /// The KV page size in tokens, the same number the policy sees in `Room`.
@@ -503,6 +507,12 @@ pub struct Columns {
     /// however it is chunked (vLLM's alignment). A batch that names one is served by
     /// [`StepMode::PREFILL_SCORED`].
     pub targets: Vec<i32>,
+    /// `[drafts]` the conditional acceptance rate of each draft offset of a verification under
+    /// synthetic rejection sampling (`speculative_config.rejection_sample_method`), as of the
+    /// batch's revision; empty under the standard method. A verification's acceptance reads them
+    /// from a device column with each token's acceptance draw, which its [`DrawAddress`] states,
+    /// so every rank of the group decides alike and a change of method or rates needs no graph.
+    pub synthetic_conditional_rates: Vec<f32>,
 }
 
 /// The row columns of one token batch: plain host vectors in the layout of the device views a
@@ -557,7 +567,9 @@ pub struct Row {
 /// selection (`greedy = true`), distribution drawing (`greedy = false`), or full-prompt scoring
 /// (`scores = true`). Host work (`host = true`) runs outside device graphs and imposes no row
 /// bucket bound; `dealt = true` runs in every process holding ranks of the group.
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize,
+)]
 pub struct StepMode {
     /// Picks each row's token by argmax rather than drawing from the shaped distribution.
     pub greedy: bool,
@@ -1179,7 +1191,7 @@ impl Columns {
     /// Checks every mandatory column against the batch's token, row, and call counts and shape.
     fn check_required_counts(&self, shape: &Shape) -> ValidationResult<()> {
         let (tokens, rows, calls) = (self.tokens(), self.rows(), self.calls());
-        let parameters = proto::module::sampler::PARAMETER_COLUMNS as usize;
+        let parameters = uniserve::sampling::parameters::PARAMETER_COLUMNS as usize;
 
         for (name, actual, expected) in [
             ("positions", self.rows.positions.len(), tokens),
@@ -1193,7 +1205,7 @@ impl Columns {
             (
                 "commit",
                 self.commit.len(),
-                proto::module::commit::COMMIT_FIELDS * calls,
+                uniserve::sampling::commit::COMMIT_FIELDS * calls,
             ),
         ] {
             ensure_valid!(
@@ -1314,9 +1326,9 @@ impl CallOutput {
 
 #[cfg(test)]
 mod tests {
-    use proto::module::commit::COMMIT_FIELDS;
-    use proto::module::sampler::PARAMETER_COLUMNS;
     use proto::video::{LatentShape, Layout};
+    use uniserve::sampling::commit::COMMIT_FIELDS;
+    use uniserve::sampling::parameters::PARAMETER_COLUMNS;
 
     use super::*;
 

@@ -18,9 +18,10 @@
 //! points: it stores the batch's id in the stream's step cell, which the stamps the replay runs
 //! read, so every stamp names its step.
 //!
-//! **The kernels.** The device code is the built-in kernel package's range markers
-//! (`crates/kernels/src/range_marker`): a stamp kernel, and a clock kernel for calibrations. The
-//! start compiles both through the compile cache for its devices and loads them.
+//! **The kernels.** The device code is the range markers of the built-in package's kernel sources
+//! (`builtin-kernels`, `sequence/range_marker`): a stamp kernel, and a clock kernel for
+//! calibrations. The start compiles both from the sources its packages record through the compile
+//! cache for its devices and loads them.
 //!
 //! **What a stamp does.** It reads `%globaltimer`, takes the next sequence number from a device
 //! counter, and writes a 16-byte stamp (time, marker, step and the epoch tag below) into its slot
@@ -116,7 +117,38 @@ struct Launched {
     batch: u64,
 }
 
-/// The range markers' two modules (`kernels::range_marker`), loaded on one device.
+/// The package whose kernel sources hold the range markers' device code.
+const PACKAGE: &str = "builtin-kernels";
+
+/// The range markers' CUDA source among `sources`, the kernel sources of the packages a start
+/// serves: `build.py` compiles the kernel the constant `function` names ([`constants`]) into a
+/// cubin.
+///
+/// # Errors
+///
+/// Sources that hold no range markers.
+pub(crate) fn source(sources: &ops::compute::Sources) -> ops::Result<compile::OwnedSource> {
+    let file = |path: &'static str| -> ops::Result<compile::File<std::borrow::Cow<'static, str>>> {
+        let text = sources.file(PACKAGE, &format!("sequence/range_marker/{path}"))?;
+        Ok(compile::File {
+            path: path.into(),
+            text: text.text.to_string().into(),
+        })
+    };
+    Ok(compile::Source::Cuda {
+        files: vec![file("build.py")?, file("range_marker.cu")?],
+        module: "build".into(),
+    })
+}
+
+/// The constants of the range markers' module of `function`: `stamp`, the stamp of the device's
+/// timer, or `clock`, the read of its clock for a calibration.
+pub(crate) fn constants(function: &'static str) -> Vec<compile::OwnedConstant> {
+    vec![("function".into(), function.into())]
+}
+
+/// The range markers' two modules (`sequence/range_marker` of `builtin-kernels`), loaded on one
+/// device.
 pub(crate) struct Kernels {
     /// The stamp of the device's timer at an instance's entry and exit.
     pub(crate) stamp: Arc<Image>,
@@ -303,8 +335,8 @@ impl ops::Profiler for Capture {
 
 impl Markers {
     /// Installs the markers on every device of `kernels`, each with its loaded stamp and clock
-    /// modules (`kernels::range_marker`), as the process's markers, handing the spans of their
-    /// stamps to `sink`. A graph captured from here on carries the points its generation places
+    /// modules (`sequence/range_marker` of `builtin-kernels`), as the process's markers, handing
+    /// the spans of their stamps to `sink`. A graph captured from here on carries the points its generation places
     /// ([`profiler`]).
     ///
     /// # Errors

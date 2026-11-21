@@ -118,6 +118,11 @@ pub use crate::error::RunnerId;
 
 pub use self::graphs::Forward;
 
+/// A runner's two forward instances on its worker's capture thread: the capture instance over
+/// graphs beside the runner's and the rehearsal instance over a rehearsal's graphs
+/// ([`Runner::capturer`], [`Runner::instances`]).
+pub type Pair = (Box<dyn Forward>, Box<dyn Forward>);
+
 /// The options a kernel generation captures a causal runner's graphs for: the deployment's
 /// the buckets (`cuda_graph_config`, with the bounds of the deployment's batches), the
 /// candidates a scored row reports (`max_logprobs`) and the drafts a verification holds at most
@@ -135,6 +140,8 @@ pub struct GraphOptions {
     /// The deployment's root package whose module's model the runner computes with; `None`
     /// for the engine's own family.
     pub package: Option<proto::config::Package>,
+    /// The built-in packages whose module the runner's registries layer `package`'s over.
+    pub builtins: proto::config::Package,
 }
 
 /// A runner's shape under a generation's options, measured before anything of it is made
@@ -236,7 +243,9 @@ pub trait Runner: Forward {
     /// generation shapes: it takes a generation's kernels in its graphs as they are.
     ///
     /// `model` is the model a generation of other drafts or another deployment module loads for
-    /// the shape, loaded over meta weights (`None` for the serving one).
+    /// the shape, loaded over meta weights (`None` for the serving one), and `kernels` the
+    /// generation the profile run keys its modules under: the serving one with the generation's
+    /// kernel sources.
     ///
     /// # Errors
     ///
@@ -245,8 +254,9 @@ pub trait Runner: Forward {
         &self,
         options: &GraphOptions,
         model: Option<&model::Model>,
+        kernels: &std::sync::Arc<ops::Generation>,
     ) -> Result<Option<Measure>> {
-        let _ = (options, model);
+        let _ = (options, model, kernels);
         Ok(None)
     }
 
@@ -297,10 +307,11 @@ pub trait Runner: Forward {
         Err(crate::error::Error::State("the runner prepares no shape"))
     }
 
-    /// A forward of the serving shape that computes with the model of the prepared shape, over
-    /// `graphs`: what an update's paired forward runs on a batch the serving shape computed, so
-    /// both sides' functions read the same inputs, each compared call taking its reference from
-    /// the serving model. `None` while no shape of another model is
+    /// A forward of the serving shape that computes with the model of the prepared shape, or the
+    /// model a generation of other modules prepared in the serving shape
+    /// ([`Runner::prepare_model`]), over `graphs`: what an update's paired forward runs on a batch
+    /// the serving shape computed, so both sides' functions read the same inputs, each compared
+    /// call taking its reference from the serving model. `None` while no other model is
     /// prepared.
     ///
     /// # Errors
@@ -309,6 +320,13 @@ pub trait Runner: Forward {
     fn compared(&self, graphs: Graphs) -> Result<Option<Box<dyn Forward>>> {
         let _ = graphs;
         Ok(None)
+    }
+
+    /// The packages the serving model's base calls compute with (`ops::packages::enter`): what
+    /// measures each pair of an update's paired forward ([`Runner::compared`]). `None` for a
+    /// runner that computes with no model's packages.
+    fn packages(&self) -> Option<std::sync::Arc<dyn ops::Packages>> {
+        None
     }
 
     /// A forward of the serving shape that computes with the serving model, over `graphs`: the
@@ -325,9 +343,10 @@ pub trait Runner: Forward {
     }
 
     /// A forward of the serving shape that computes with the model of the shape a switch kept,
-    /// over `graphs`: the reference side of a paired forward while a generation of another model
-    /// is on trial, beside the candidate [`Runner::reference`] gives, the model that serves.
-    /// `None` while no shape is kept.
+    /// or the model a switch of models kept ([`Runner::switch_model`]), over `graphs`: the
+    /// reference side of a paired forward while a generation of another model is on trial,
+    /// beside the candidate [`Runner::reference`] gives, the model that serves. `None` while no
+    /// other model is kept.
     ///
     /// # Errors
     ///
@@ -335,6 +354,64 @@ pub trait Runner: Forward {
     fn kept(&self, graphs: Graphs) -> Result<Option<Box<dyn Forward>>> {
         let _ = graphs;
         Ok(None)
+    }
+
+    /// Two forward instances of the serving shape computing with `model`, the model a kernel
+    /// generation of other modules loaded over the serving weights, as [`Runner::capturer`] makes
+    /// the serving model's: one over graphs beside the runner's, whose meta forwards state what
+    /// each bucket launches over the runner's region (`Graphs::forward_launches`) and whose captures the
+    /// runner's graphs replay, and one over a rehearsal's graphs. `None` for a runner whose
+    /// computation no model of a text rank concerns: it takes the generation's kernels in its
+    /// graphs as they are.
+    ///
+    /// # Errors
+    ///
+    /// What allocating the instances' own tensors, or instantiating the model's runner policy,
+    /// fails with.
+    fn instances(&self, model: &model::Model) -> Result<Option<Pair>> {
+        let _ = model;
+        Ok(None)
+    }
+
+    /// Begins computing generation `number` with `model` beside the serving model, in the
+    /// serving shape's graphs: a step of a bucket that computes at the generation writes its host
+    /// values with it (`Graphs::computes_at`), its paired forwards compute with it
+    /// ([`Runner::compared`]), and its switch makes it the model that serves
+    /// ([`Runner::switch_model`]). Returns whether the runner computes with it: `false` for one
+    /// [`Runner::instances`] gives none.
+    ///
+    /// # Errors
+    ///
+    /// Another model held, or what making the model's forward fails with.
+    fn prepare_model(&mut self, number: u64, model: &model::Model) -> Result<bool> {
+        let _ = (number, model);
+        Ok(false)
+    }
+
+    /// Serves the model generation `number` prepared from the runner's next step on, with its
+    /// runner policy, and keeps the model that served for the steps that still compute at the
+    /// kept generation until the generation commits or rolls back. Returns whether the runner
+    /// prepared one.
+    ///
+    /// # Errors
+    ///
+    /// A model prepared for another generation.
+    fn switch_model(&mut self, number: u64) -> Result<bool> {
+        let _ = number;
+        Ok(false)
+    }
+
+    /// Releases the model the switch to generation `number` kept, once no step computes at the
+    /// kept generation. Returns whether the runner kept one.
+    fn commit_model(&mut self, number: u64) -> bool {
+        let _ = number;
+        false
+    }
+
+    /// Gives back the model of generation `number`: one prepared and never switched to is
+    /// released, and after a switch to it the kept model serves again from the next step on.
+    fn rollback_model(&mut self, number: u64) {
+        let _ = number;
     }
 
     /// Switches to the shape generation `number` prepared, whole: the runner serves it from its
@@ -415,6 +492,21 @@ pub trait Runner: Forward {
         ))
     }
 
+    /// The shadow batches the engine computes for the paired forwards of the generation being
+    /// prepared when no running request presents a step to shadow (`step::synthetic`): sequences
+    /// of batches whose rows name no request slot, each of which runs in its order with nothing
+    /// between, for every kind of step the generation's paired forwards compare. Their paired
+    /// forwards ([`Runner::prepare_shadow_inputs`]) read and write the runner's scratch memory
+    /// alone. A batch's number, group and kernel stamp are the caller's to state.
+    ///
+    /// # Errors
+    ///
+    /// A kind of step the runner cannot form a batch of. The default forms none: a runner that
+    /// computes no paired forward of its own steps.
+    fn synthetic(&self) -> Result<Vec<Vec<Batch>>> {
+        Ok(Vec::new())
+    }
+
     /// One step: prepare the inputs from `batch` and `tables`, run the bucket's graph, read the
     /// outputs. It returns once the device has completed the step.
     ///
@@ -431,7 +523,8 @@ pub trait Runner: Forward {
     /// Starts the work of `batch`, a batch with rows, that runs on beyond this call, and returns
     /// whether it started any: host work on a thread that is not the worker's, whose reads of
     /// the rank's memory are found through `tables` and copied to the host before this returns,
-    /// or a step issued on the device that this call does not wait for. `resume` is called once,
+    /// or a step issued on the device that this call does not wait for, which a thread of the
+    /// runner's lands and reads the outputs of; that thread holds the batch. `resume` is called once,
     /// from the thread that saw the work end, and the worker then calls [`Runner::execute`]
     /// with the same batch; it performs other jobs in between, the next batch's start
     /// included, so a device runner issues the next step behind this one on its stream.
@@ -440,7 +533,12 @@ pub trait Runner: Forward {
     ///
     /// What refuses the batch; no work of it is left running then. The default starts none: the
     /// runner's [`Runner::execute`] does all of a batch's work.
-    fn start(&mut self, batch: &Batch, tables: &BlockTables, resume: Waker) -> Result<bool> {
+    fn start(
+        &mut self,
+        batch: &std::sync::Arc<Batch>,
+        tables: &BlockTables,
+        resume: Waker,
+    ) -> Result<bool> {
         let _ = (batch, tables, resume);
         Ok(false)
     }

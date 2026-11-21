@@ -56,6 +56,10 @@ impl Scheduler {
         let calls = batch.requests.len() as u64;
         let waited = micros(formed.elapsed());
         add(&mut self.stats.step_counter, 1);
+        self.stats.peak_batches_in_flight = self
+            .stats
+            .peak_batches_in_flight
+            .max(self.batches_in_flight());
 
         let domain = &mut self.stats.domain_stats[domain_of(&batch.function)];
         add(&mut domain.launched_calls, calls);
@@ -121,9 +125,11 @@ impl Scheduler {
     }
 
     /// Counts the verification of row `row` of `batch`, which `call` responded: its drafts are the
-    /// call's input tokens after the first, the accepted ones the leading committed tokens equal
-    /// to them, the rejected ones the rest, and the committed ones every token `call` committed.
-    /// A call with no drafts is a decode and counts nothing here.
+    /// call's input tokens after the first, the accepted ones the committed tokens but the last
+    /// (a verification commits the drafts its acceptance let stand and the token chosen after
+    /// them, whichever rule accepted them, so a committed token equal to its draft need not be
+    /// an accepted one), the rejected ones the rest, and the committed ones every token `call`
+    /// committed. A call with no drafts is a decode and counts nothing here.
     pub(super) fn count_speculation(&mut self, batch: &Batch, row: usize, call: &CallOutput) {
         // The call's input tokens span the query offsets of its rows: the committed token, then
         // the drafts.
@@ -139,13 +145,8 @@ impl Scheduler {
             return;
         }
 
-        let accepted = call
-            .tokens
-            .iter()
-            .zip(drafts)
-            .take_while(|&(&token, &draft)| i64::from(token) == i64::from(draft))
-            .count() as u64;
         let drafts = drafts.len() as u64;
+        let accepted = (call.tokens.len() as u64).saturating_sub(1).min(drafts);
 
         let forward = self
             .stats
@@ -233,6 +234,14 @@ impl Scheduler {
         }
     }
 
+    /// The batches the scheduler's groups hold in flight now.
+    fn batches_in_flight(&self) -> u64 {
+        self.groups
+            .iter()
+            .map(|group| u64::from(group.occupancy.in_flight()))
+            .sum()
+    }
+
     /// When the next report is due: the loop need not wake for statistics before it.
     pub(super) fn stats_due(&self) -> Instant {
         self.published + self.config.report_period
@@ -256,6 +265,8 @@ impl Scheduler {
         }
 
         // The gauges as they are now, and the lifetime counts the scheduler keeps elsewhere.
+        report.batches_in_flight = self.batches_in_flight();
+        self.stats.peak_batches_in_flight = report.batches_in_flight;
         report.num_running_reqs = self.running.len() as u64;
         report.num_waiting_reqs = self.waiting.len() as u64;
         report.prefix_cache_usage = self.cache_usage();
@@ -638,21 +649,26 @@ mod tests {
         let start = scheduler.published;
 
         // Row 0 verifies drafts 21, 22, 23 after token 20 and commits 21 and a correction; row 1
-        // ends on a finish token among its drafts, 32, which it commits with 31; row 2 is a
-        // decode, which carries no drafts.
-        let batch = token_batch("verify", &[&[20, 21, 22, 23], &[30, 31, 32, 33], &[40]]);
+        // commits 31 and the token chosen after it, which equals the rejected draft 32, as a
+        // synthetic acceptance may reject a draft the model would choose; row 2 commits every
+        // draft and the token after them; row 3 is a decode, which carries no drafts.
+        let batch = token_batch(
+            "verify",
+            &[&[20, 21, 22, 23], &[30, 31, 32, 33], &[50, 51, 52], &[40]],
+        );
         scheduler.count_speculation(&batch, 0, &output(CallStatus::Ok, None, &[21, 99]));
         scheduler.count_speculation(&batch, 1, &output(CallStatus::Ok, None, &[31, 32]));
-        scheduler.count_speculation(&batch, 2, &output(CallStatus::Ok, None, &[41]));
+        scheduler.count_speculation(&batch, 2, &output(CallStatus::Ok, None, &[51, 52, 53]));
+        scheduler.count_speculation(&batch, 3, &output(CallStatus::Ok, None, &[41]));
         scheduler.publish_stats(start + Duration::from_secs(1));
 
         let [report] = reports(&outputs).try_into().unwrap();
         let forward = report.worker_forward_stats.unwrap();
-        assert_eq!(forward.spec_verify_rows, 2);
-        assert_eq!(forward.spec_verify_draft_tokens, 6);
-        assert_eq!(forward.spec_verify_accepted_tokens, 3);
-        assert_eq!(forward.spec_verify_rejected_tokens, 3);
-        assert_eq!(forward.spec_verify_committed_tokens, 4);
+        assert_eq!(forward.spec_verify_rows, 3);
+        assert_eq!(forward.spec_verify_draft_tokens, 8);
+        assert_eq!(forward.spec_verify_accepted_tokens, 4);
+        assert_eq!(forward.spec_verify_rejected_tokens, 4);
+        assert_eq!(forward.spec_verify_committed_tokens, 7);
     }
 
     #[test]

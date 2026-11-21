@@ -1,17 +1,18 @@
-//! A kernel package's `module` and `launch`, responded on a rank: the source a kernel of the
-//! deployment's module compiles, found in the generation through the compile cache, and its
-//! launch on the rank's stream.
+//! A kernel package's `module` and `launch`, responded on a rank: the source a kernel of a
+//! package names, found in the generation through the compile cache, and its launch on the rank's
+//! stream.
 //!
-//! A kernel the deployment's module registers runs inside the module: its `launch` computes the
-//! constants its arguments fix and calls the base's `module` with its source, which compiles
-//! nothing here. Under a meta context the call names the module's key, which a profile run's
-//! launch table records and the base compiles while it prepares; under a launching context the
-//! module is the one the generation loaded, and a miss is an error. Decoded sources and constants
-//! are passed as owned values directly to `ops::compute::module` without leaking `'static` memory.
+//! A kernel a package registers runs inside its module: its `launch` computes the constants its
+//! arguments fix and calls the base's `module` with its source, which names each file of the
+//! source by its package and its path in the package's `kernels` directory and holds no text. The
+//! generation's kernel sources hold every such file by its digest ([`ops::compute::Sources`]):
+//! the module's key is computed from the digests, and under a meta context the call names the key,
+//! which a profile run's launch table records and the base compiles while it prepares; under a
+//! launching context the module is the one the generation loaded, and a miss is an error.
 
-use compile::{File, Source, Value};
+use compile::{Kind, Value};
 use ops::LaunchGrid;
-use ops::compute::{Arg, Module};
+use ops::compute::{Arg, Module, Named, NamedFile};
 use registry::Argument;
 use serde::Deserialize;
 use tensor::Tensor;
@@ -34,10 +35,12 @@ enum Encoded {
     },
 }
 
+/// A file of a source as a package's module encodes it (`uniserve::compute::File`).
 #[derive(Deserialize)]
 struct EncodedFile {
     path: String,
-    text: String,
+    package: String,
+    file: String,
 }
 
 /// A constant's value as a package's module encodes it (`uniserve::compute::Value`).
@@ -51,45 +54,51 @@ enum EncodedValue {
     List(Vec<i64>),
 }
 
-/// Converts decoded package files into owned [`compile::File`] entries.
-fn decode_files(files: Vec<EncodedFile>) -> Vec<File<String>> {
+/// The files a package's module named, as the base names them.
+fn named_files(files: Vec<EncodedFile>) -> Vec<NamedFile> {
     files
         .into_iter()
-        .map(|file| File {
+        .map(|file| NamedFile {
             path: file.path,
-            text: file.text,
+            package: file.package,
+            file: file.file,
         })
         .collect()
 }
 
 /// The module of the `(source, constants)` message a package's kernel sent, through
-/// `ops::compute::module` under the context installed on this thread.
+/// `ops::compute::module_named` under the context installed on this thread.
 ///
 /// # Errors
 ///
-/// A message that does not decode, or the module's refusal (no device to compile for, a module
-/// the generation did not load).
+/// A message that does not decode, or the module's refusal (no device to compile for, a file the
+/// generation's kernel sources do not hold, a module the generation did not load).
 pub(crate) fn module(message: &[u8]) -> Result<Module, String> {
     let (source, constants): (Encoded, Vec<(String, EncodedValue)>) =
         uniserve::abi::decode(message).map_err(|error| error.to_string())?;
 
-    let source: Source<String, Vec<File<String>>> = match source {
+    let source = match source {
         Encoded::Triton {
             files,
             module,
             kernel,
-        } => Source::Triton {
-            files: decode_files(files),
+        } => Named {
+            kind: Kind::Triton,
             module,
-            kernel,
+            kernel: Some(kernel),
+            files: named_files(files),
         },
-        Encoded::CuteDsl { files, module } => Source::CuteDsl {
-            files: decode_files(files),
+        Encoded::CuteDsl { files, module } => Named {
+            kind: Kind::CuteDsl,
             module,
+            kernel: None,
+            files: named_files(files),
         },
-        Encoded::Cuda { files, module } => Source::Cuda {
-            files: decode_files(files),
+        Encoded::Cuda { files, module } => Named {
+            kind: Kind::Nvcc,
             module,
+            kernel: None,
+            files: named_files(files),
         },
     };
     let constants: Vec<(String, Value)> = constants
@@ -110,7 +119,7 @@ pub(crate) fn module(message: &[u8]) -> Result<Module, String> {
         })
         .collect();
 
-    ops::compute::module(&source, &constants).map_err(|error| error.to_string())
+    ops::compute::module_named(&source, &constants).map_err(|error| error.to_string())
 }
 
 /// Launches `module` over `grid` with `arguments`, each tensor the one `tensor` responds for its
@@ -145,8 +154,15 @@ pub(crate) fn launch(
         launched.push(match (argument, operand) {
             (Argument::Read(_), Some(operand)) => Arg::Read(operand),
             (Argument::Write(_), Some(operand)) => Arg::Write(operand),
-            (Argument::Float(value), _) => Arg::F32(*value),
-            (Argument::Integer(value), _) => Arg::U64(*value),
+            // A floating value converts to the parameter's floating type when the launch packs it.
+            (Argument::Float(value), _) => Arg::F64(*value),
+            // An integer is packed by its value, which the parameter's range must hold: a `u64`
+            // and an `i64` are both integers of the launch, so the one that holds it carries it.
+            (Argument::Integer(value), _) => match (i64::try_from(*value), u64::try_from(*value)) {
+                (Ok(value), _) => Arg::I64(value),
+                (_, Ok(value)) => Arg::U64(value),
+                _ => return Err(format!("the integer {value} fits no launch parameter")),
+            },
             (other, _) => return Err(format!("a launch takes no argument {other:?}")),
         });
     }
@@ -160,22 +176,18 @@ mod tests {
     use std::sync::Arc;
 
     use compile::{Build, File, Key, Source, Value};
+    use ops::compute::Sources;
     use ops::{Context, Generation};
 
+    /// A package's kernel names its file and the base keys the module by the file's digest in
+    /// the generation's kernel sources: the key is the one of the file's text, and what it stands
+    /// for is that text.
     #[test]
-    fn decoded_dynamic_source_matches_static_key_without_leaking() {
+    fn a_named_source_is_keyed_by_the_digest_of_the_file_it_names() {
+        const TEXT: &str = "@triton.jit\ndef add_kernel(x_ptr, BLOCK: tl.constexpr): pass\n";
         const FILES: &[File] = &[File {
             path: "dyn_add.py",
-            text: "@triton.jit\ndef add_kernel(x_ptr, BLOCK: tl.constexpr): pass\n",
-        }];
-        const STATIC_SOURCE: Source = Source::Triton {
-            files: FILES,
-            module: "dyn_add",
-            kernel: "add_kernel",
-        };
-        const WIRE_FILES: &[uniserve::compute::File] = &[uniserve::compute::File {
-            path: "dyn_add.py",
-            text: "@triton.jit\ndef add_kernel(x_ptr, BLOCK: tl.constexpr): pass\n",
+            text: TEXT,
         }];
         let build = Build {
             toolchain: "test-tc".to_owned(),
@@ -183,19 +195,33 @@ mod tests {
             device: "NVIDIA GB200".to_owned(),
         };
         let expected = Key::new(
-            &STATIC_SOURCE,
+            &Source::Triton {
+                files: FILES,
+                module: "dyn_add",
+                kernel: "add_kernel",
+            },
             &[("x_ptr", Value::aligned("*bf16")), ("BLOCK", 64_i64.into())],
             &build,
         )
         .unwrap();
 
+        let sources = Sources::of([("kernels", "element/dyn_add.py", TEXT)]);
         let context = Context::meta(None);
-        context.set_kernels(Arc::new(Generation::new(1).with_build(Arc::new(build))));
+        context.set_kernels(Arc::new(
+            Generation::new(1)
+                .with_build(Arc::new(build))
+                .with_sources(Arc::new(sources)),
+        ));
         let _guard = context.enter();
 
+        const NAMED: &[uniserve::compute::File] = &[uniserve::compute::File {
+            path: "dyn_add.py",
+            package: "kernels",
+            file: "element/dyn_add.py",
+        }];
         let payload = uniserve::abi::encode(&(
             uniserve::compute::Source::Triton {
-                files: WIRE_FILES,
+                files: NAMED,
                 module: "dyn_add",
                 kernel: "add_kernel",
             },
@@ -216,6 +242,6 @@ mod tests {
         assert_eq!(module.key(), &expected);
         let remembered = ops::compute::request(&expected).unwrap();
         assert_eq!(remembered.source.module(), "dyn_add");
-        assert_eq!(remembered.source.kernel(), Some("add_kernel"));
+        assert_eq!(remembered.source.files()[0].text, TEXT);
     }
 }

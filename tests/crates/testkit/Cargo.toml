@@ -25,6 +25,7 @@ engine-fakes = [
     "dep:uniserve",
     "dep:ops",
     "dep:platform",
+    "dep:registry",
     "dep:rustix",
     "dep:serde_json",
     "dep:uuid",
@@ -52,6 +53,9 @@ uniserve = { workspace = true, optional = true }
 # The kernel a test's generation holds and never launches (`serving::unlaunched_kernel`).
 ops = { workspace = true, optional = true }
 platform = { workspace = true, optional = true }
+# The built-in packages' module of the source tree a fake engine's schedulers serve
+# (`registry::tree_builtins`).
+registry = { workspace = true, optional = true }
 # The pipe that wakes a Storage Server's loop to stop.
 rustix = { workspace = true, features = ["pipe"], optional = true }
 # The reports of `cargo metadata` and of a policy package's build.

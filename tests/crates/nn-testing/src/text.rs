@@ -11,18 +11,10 @@ use nn::{Tensor, TokenBatch};
 /// whole chunks of the gated delta rule and whole groups of an indexer.
 pub const PAGE_TOKENS: u32 = 64;
 
-/// The most (row, query head) pairs a test's batch attends: a decode bucket of 4096 rows over
-/// 64 query heads.
-const ATTENDED_PAIRS: u64 = 4096 * 64;
-
-/// Bytes of the attention workspace a test lends a forward (`nn::functional::paged_attention`).
-///
-/// Execution reserves the workspace the loaded kernel needs; what a forward itself touches is
-/// the decode's arrival counters at its head, which it clears once per forward. A workspace of
-/// this size holds the counters of every batch a test attends
-/// ([`ops::attention::counter_bytes`] of [`ATTENDED_PAIRS`]), the meta device stating no
-/// multiprocessors of its own, so a profile run clears them as a deployment does.
-pub const WORKSPACE_BYTES: usize = ops::attention::counter_bytes(ATTENDED_PAIRS) as usize;
+/// Bytes of the kernel workspace a test lends a forward's appended context
+/// (`uniserve::context::Pages::workspace`): what a profile run's attention kernels carve their
+/// scratch from, as the rank's cache reserves it for a deployment.
+pub const WORKSPACE_BYTES: usize = 1 << 20;
 
 /// The batch of one forward (`decode` = true for decode, false for prefill) over pages of
 /// `page_size` tokens whose rows read at most `max_kv_len` keys: `columns` holds its `positions`,
@@ -50,13 +42,13 @@ pub fn batch(
         positions,
         slot_mapping,
         seq_lens,
+        queries: nn::spans(&query_offsets).expect("the rows' spans of their offsets"),
         query_offsets,
         logits_rows,
         decode,
         page_size,
         num_tokens,
         max_kv_len,
-        draft_lens: None,
         rope_positions: None,
         image_rows: None,
         live_tokens: None,

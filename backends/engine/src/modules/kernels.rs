@@ -28,6 +28,7 @@ use ops::Image;
 use ops::compute::StagedModule;
 use platform::DeviceId;
 use proto::config::EngineArgs;
+use uniserve::compute::Properties;
 
 /// Maximum number of unreferenced compiled module images retained per process in
 /// [`Compiler::images`] for fast rollback / re-attach before quiescent boundary pruning unloads
@@ -148,12 +149,93 @@ pub(crate) fn ensure_base() {
     if !ops::has_base() {
         kernels::install(Some(meta_build()));
     }
+    serve_built_sources();
+}
+
+/// Makes the kernel sources the packages of `launch` record those every generation of the process
+/// keys its packages' kernels by, from now on: what a start does before anything of it makes a
+/// generation (a runner's graphs, a model's opening), so no generation keys a kernel by sources
+/// the launch does not state. Setting them again for the same launch reads nothing new.
+///
+/// # Errors
+///
+/// A kernel source the host does not hold by the digest the launch records.
+pub(crate) fn serve(launch: &EngineArgs) -> Result<()> {
+    if STARTED.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(());
+    }
+    let config = &launch.engine_config;
+    let sources = super::sources(&config.builtins, config.package.as_ref(), None)
+        .context("reading the kernel sources of the epoch's packages")?;
+    ops::set_sources(Arc::new(sources));
+    STARTED.store(true, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+/// Whether a start set the process's kernel sources: those its launch's packages record.
+static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The kernel directories whose sources the process serves outside a start.
+static SERVED: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
+
+/// Outside a start (a test, a tool), the kernel sources every generation keys its packages'
+/// kernels by are those of the modules the process built ([`registry::built_kernel_directories`]),
+/// read again whenever it built a module of other path packages. The process computes with the
+/// tree's built-in packages there, so they are built first. A start's are its launch's.
+fn serve_built_sources() {
+    if STARTED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    if let Err(error) = registry::tree_builtins() {
+        tracing::warn!(%error, "the tree's built-in packages did not build");
+    }
+    let built = registry::built_kernel_directories();
+    let mut served = service::lock(&SERVED);
+    if *served == built {
+        return;
+    }
+    let mut files = Vec::new();
+    for (package, directory) in &built {
+        if let Err(error) = read_directory(directory, directory, &mut |file, text| {
+            files.push((package.clone(), file, text));
+        }) {
+            tracing::warn!(%error, directory = %directory.display(), "a kernel directory did not read");
+        }
+    }
+    ops::set_sources(Arc::new(ops::compute::Sources::of(files.iter().map(
+        |(package, file, text)| (package.as_str(), file.as_str(), text.as_str()),
+    ))));
+    *served = built;
+}
+
+/// Calls `found` with each file under `directory`, by its path relative to `root`, and its text.
+fn read_directory(
+    root: &Path,
+    directory: &Path,
+    found: &mut dyn FnMut(String, String),
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(directory)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            let unsourced = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| uniserve::compute::UNSOURCED.contains(&name));
+            if !unsourced {
+                read_directory(root, &path, found)?;
+            }
+        } else if let Ok(relative) = path.strip_prefix(root) {
+            let text = std::fs::read_to_string(&path)?;
+            found(relative.to_string_lossy().into_owned(), text);
+        }
+    }
+    Ok(())
 }
 
 /// Generation `number` of the process's base: the base a start set, or the built-in kernels keyed
 /// for no device when no start set one ([`ensure_base`]). Every generation of the engine is made
 /// here, so none resolves its calls in an empty registry.
-pub(crate) fn generation(number: u64) -> ops::Generation {
+pub fn generation(number: u64) -> ops::Generation {
     ensure_base();
     ops::Generation::new(number)
 }
@@ -175,6 +257,7 @@ pub(crate) fn generation(number: u64) -> ops::Generation {
 /// be created, a host with neither a compile environment nor a root that records one, or a
 /// recorded key that does not read.
 pub(crate) fn start(launch: &EngineArgs, meta: bool) -> Result<Option<Arc<Compiler>>> {
+    serve(launch)?;
     if meta || launch.devices.is_empty() {
         kernels::install(Some(meta_build()));
         return Ok(None);
@@ -183,11 +266,15 @@ pub(crate) fn start(launch: &EngineArgs, meta: bool) -> Result<Option<Arc<Compil
     let mut models = BTreeSet::new();
     for &ordinal in &launch.devices {
         let device = DeviceId(ordinal as i32);
-        let target = Target::arch(device.compute_capability()?)
-            .with_context(|| format!("the target of {device}"))?;
-        models.insert((target, device.name()?));
+        let capability = device.compute_capability()?;
+        let target = Target::arch(capability).with_context(|| format!("the target of {device}"))?;
+        let properties = (
+            (capability.0 as u32, capability.1 as u32),
+            device.multiprocessors()?,
+        );
+        models.insert((target, device.name()?, properties));
     }
-    let (target, name) = match models.len() {
+    let (target, name, (capability, multiprocessors)) = match models.len() {
         1 => models
             .into_iter()
             .next()
@@ -231,6 +318,11 @@ pub(crate) fn start(launch: &EngineArgs, meta: bool) -> Result<Option<Arc<Compil
     );
 
     kernels::install(Some(Arc::new(jobs.build().clone())));
+    // A process starts one epoch over devices of one model: their properties are every kernel's.
+    let _ = PROPERTIES.set(Properties {
+        capability,
+        multiprocessors,
+    });
     let compiler = Arc::new(Compiler {
         jobs,
         recorded,
@@ -244,6 +336,36 @@ pub(crate) fn start(launch: &EngineArgs, meta: bool) -> Result<Option<Arc<Compil
 
 /// The compiler of the process's devices, once its start made one.
 static COMPILER: std::sync::OnceLock<Arc<Compiler>> = std::sync::OnceLock::new();
+
+/// The properties of the process's devices, once its start found them.
+static PROPERTIES: std::sync::OnceLock<Properties> = std::sync::OnceLock::new();
+
+/// The properties of the process's devices (`uniserve::compute::Properties`), which every host a
+/// package's kernels run on states alike: the meta host of a profile run and a rank's GPU host
+/// answer with the GPU's, so a tactic derived from them launches the same grids on both. A
+/// process no start of devices set them in (a test, a tool) computes for its first visible GPU.
+///
+/// # Errors
+///
+/// A process that sees no GPU and whose start held none (a start onto the meta device).
+pub(crate) fn properties() -> std::result::Result<Properties, String> {
+    if let Some(properties) = PROPERTIES.get() {
+        return Ok(*properties);
+    }
+    let device = DeviceId(0);
+    let described = device.compute_capability().and_then(|capability| {
+        Ok(Properties {
+            capability: (capability.0 as u32, capability.1 as u32),
+            multiprocessors: device.multiprocessors()?,
+        })
+    });
+    match described {
+        Ok(properties) => Ok(*PROPERTIES.get_or_init(|| properties)),
+        Err(error) => Err(format!(
+            "a process that serves no GPU states no device properties: {error}"
+        )),
+    }
+}
 
 /// The compiler of the process's devices: `None` before a start of devices made one.
 pub(crate) fn compiler() -> Option<&'static Compiler> {
@@ -420,7 +542,7 @@ impl Compiler {
     pub(crate) fn images(
         &self,
         device: DeviceId,
-        sources: &[(compile::Source, Vec<compile::Constant>)],
+        sources: &[(compile::OwnedSource, Vec<compile::OwnedConstant>)],
     ) -> Result<Vec<Arc<Image>>> {
         let requests = sources
             .iter()

@@ -60,6 +60,9 @@ pub(super) struct State {
     /// The values area of a slot that holds the copies of each profiled bucket's forward at any
     /// offsets ([`input_bound`]).
     pub(super) inputs: HashMap<Bucket, u64>,
+    /// The furthest bytes of the allocator's region and of the input buffer the forwards of a
+    /// profile pass these graphs adopted reached ([`Graphs::adopt_profiles`]).
+    pub(super) adopted: (u64, u64),
     /// The graph of each captured bucket, by the generation it was captured for.
     pub(super) graphs: HashMap<(Bucket, u64), Graph>,
     /// The replays of each bucket since the graphs were made: what orders a generation's
@@ -123,22 +126,52 @@ impl Prepared {
 pub(super) enum Update {
     /// One generation serves and no other is held.
     Steady,
-    /// `next` is prepared beside the serving generation. `pending` are the captured buckets
-    /// whose result the capture thread has not installed; `switched` the installed ones that
-    /// serve from `next` ahead of the others ([`Graphs::switch_buckets`]).
+    /// `next` is prepared beside the serving generation. `examined` are the buckets the
+    /// generation captures again, `pending` those of them whose result the capture thread has
+    /// not installed, and `switched` the installed ones that serve from `next` ahead of the
+    /// others ([`Graphs::switch_buckets`]). Every other bucket keeps its graph.
     Preparing {
         next: Arc<Generation>,
+        examined: BTreeSet<Bucket>,
         pending: BTreeSet<Bucket>,
         switched: BTreeSet<Bucket>,
     },
     /// The prepared generation serves whole, on trial, and `kept` is the one it replaced.
-    Trial { kept: Arc<Generation> },
+    /// `held` are the buckets it captures again that every rank has not switched yet: each
+    /// serves from the kept generation's graph until its own is installed on every rank and
+    /// switched ([`Graphs::switch_buckets`]), and `pending` those of them whose capture is still
+    /// to be installed here. The trial commits once none is pending, switching the held ones
+    /// ([`Graphs::commit`]).
+    Trial {
+        kept: Arc<Generation>,
+        held: BTreeSet<Bucket>,
+        pending: BTreeSet<Bucket>,
+    },
+}
+
+/// What one bucket's forward launches over the runner's region, as a meta forward of it states
+/// it ([`Graphs::forward_launches`]): its launch table, the fingerprint of each entry
+/// (`ops::fingerprint`) and its input copies. Two forwards of a bucket whose launches are equal
+/// capture the same graph.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Launches {
+    pub(crate) table: Table,
+    pub(crate) prints: Vec<u64>,
+    pub(crate) copies: Copies,
 }
 
 /// One bucket's captured forward, as a capture made it.
 pub struct Graph {
     /// The launches of the forward, with a [`BREAK`] entry at each graph break.
     pub(super) table: Table,
+    /// The fingerprint of each entry of `table`, as the capture recorded it over the runner's
+    /// region ([`Graphs::capture`]): what a later generation's forward of the bucket, a meta
+    /// forward over the same region, is compared with ([`needs_generation_capture`]).
+    pub(super) prints: Vec<u64>,
+    /// The owners of the tables the captured launches read that a model's load equated with
+    /// another's (`ops::fingerprint`): the graph keeps them, so the memory its kernel nodes
+    /// address outlives the model that loaded it for as long as the graph can replay.
+    pub(super) _retained: Vec<ops::fingerprint::Owner>,
     /// The input copies a replay issues before the launch.
     pub(super) copies: Copies,
     /// The forward's outputs, at the addresses the capture allocated.
@@ -157,6 +190,128 @@ impl Graph {
     pub fn costs(&self) -> Costs {
         self.costs
     }
+
+    /// This graph as generation `next` computes it, where `next` compiles every module of a key
+    /// `replaced` maps under the key it is mapped to, from other kernel sources, and keeps every
+    /// other module, and `pairs` are those modules' images, the kept one first: its launch table
+    /// with each such key replaced, its fingerprints, copies and outputs as they are, and an
+    /// executable whose kernel nodes launch the pairs' second modules
+    /// ([`Executable::retargeted`]). The module the graph was captured with is the serving
+    /// model's, byte for byte, so its forward of the bucket makes the launches this graph's
+    /// table states with those keys replaced, each of the same arguments and grid
+    /// ([`ops::Image::replacement`]).
+    ///
+    /// # Errors
+    ///
+    /// A module `next` does not hold, or the driver's refusal of the executable's copy.
+    fn retargeted(
+        &self,
+        next: &Arc<Generation>,
+        replaced: &BTreeMap<compile::Key, compile::Key>,
+        pairs: &[(Arc<ops::Image>, Arc<ops::Image>)],
+    ) -> Result<(Self, usize)> {
+        let table: Table = self
+            .table
+            .iter()
+            .map(|(operator, entry, path)| {
+                let entry = entry
+                    .split(' ')
+                    .map(|word| {
+                        compile::Key::parse(word)
+                            .ok()
+                            .and_then(|key| replaced.get(&key))
+                            .map_or_else(|| word.to_owned(), |key| key.as_str().to_owned())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                (operator.clone(), entry, path.clone())
+            })
+            .collect();
+        let (executable, nodes) = match &self.executable {
+            Some(executable) => {
+                let kernels = super::capture::kernels_of(next, &table)?;
+                let (executable, nodes) = executable.retargeted(pairs, kernels)?;
+                (Some(executable), nodes)
+            }
+            None => (None, 0),
+        };
+        let graph = Self {
+            table,
+            prints: self.prints.clone(),
+            _retained: self._retained.clone(),
+            copies: self.copies.clone(),
+            outputs: self.outputs.clone(),
+            kernels: Arc::clone(next),
+            executable,
+            costs: self.costs,
+        };
+        Ok((graph, nodes))
+    }
+}
+
+/// The modules `graph`, the graph `bucket` serves from, launches that `next` compiles under the
+/// keys `replaced` maps them to, each with its image in `next`, the kept one first: what a copy of
+/// the graph launches in their place ([`Graph::retargeted`]). `None` when the call of such a
+/// module may launch the new one otherwise ([`ops::Replacement::Capture`]).
+///
+/// # Errors
+///
+/// A module the generations do not hold, or a new module of other parameters than its call's
+/// launch packs.
+fn retargeted_pairs(
+    bucket: &Bucket,
+    graph: &Graph,
+    next: &Generation,
+    replaced: &BTreeMap<compile::Key, compile::Key>,
+) -> Result<Option<Vec<(Arc<ops::Image>, Arc<ops::Image>)>>> {
+    let mut pairs: Vec<(Arc<ops::Image>, Arc<ops::Image>)> = Vec::new();
+    for (operator, entry, _) in &graph.table {
+        if operator.as_ref() == BREAK {
+            continue;
+        }
+        for word in entry.split(' ').skip(2) {
+            let Some((key, next_key)) = compile::Key::parse(word)
+                .ok()
+                .and_then(|key| replaced.get(&key).map(|next_key| (key, next_key)))
+            else {
+                continue;
+            };
+            let kept = graph.kernels.module(&key).ok_or_else(|| {
+                Error::Invariant(format!("bucket {bucket}'s graph holds no module {key}"))
+            })?;
+            let image = next.module(next_key).ok_or_else(|| {
+                Error::Invariant(format!(
+                    "generation {} holds no module {next_key}",
+                    next.number()
+                ))
+            })?;
+            match kept.replacement(&image)? {
+                ops::Replacement::Function => {
+                    if !pairs.iter().any(|(held, _)| Arc::ptr_eq(held, &kept)) {
+                        pairs.push((kept, image));
+                    }
+                }
+                ops::Replacement::Capture => return Ok(None),
+            }
+        }
+    }
+    Ok(Some(pairs))
+}
+
+/// What a generation of other kernel sources does with the graph a bucket serves from
+/// ([`Graphs::retargets`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Retargeted {
+    /// The graph launches no module the generation compiles from a changed source: it serves
+    /// the generation as it is.
+    Kept,
+    /// The generation holds the graph's copy whose kernel nodes launch the modules compiled from
+    /// the changed sources, this many nodes of it.
+    Nodes(usize),
+    /// A module of the graph the generation compiles from a changed source launches otherwise
+    /// (a native module, other definitions, scratch, cluster or launch modes): the bucket is
+    /// captured again under the generation.
+    Capture,
 }
 
 impl Graphs {
@@ -167,21 +322,20 @@ impl Graphs {
     ///
     /// As `ops::Context::set_group`.
     pub(crate) fn set_group(&self, group: Option<Arc<Group>>, rank: u64, ranks: u64) -> Result<()> {
-        self.set_axes(vec![(group, rank, ranks)])
+        self.set_axes(vec![ops::Member::new(group, rank, ranks)])
     }
 
     /// The axes of the runner's forwards partitioned along several: per axis, in the order the
     /// model addresses them by (`nn::collective::along`), its group and this rank's place in it
-    /// as [`Graphs::set_group`] takes one. The meta contexts take the splits alone.
+    /// as [`Graphs::set_group`] takes one. The meta contexts take the places without the groups
+    /// ([`ops::Member::split`]): a profile run issues no collective, and states the multicast
+    /// memory the groups lend as the launching context does.
     ///
     /// # Errors
     ///
     /// As `ops::Context::set_axes`.
     pub(crate) fn set_axes(&self, axes: Axes) -> Result<()> {
-        let splits: Axes = axes
-            .iter()
-            .map(|(_, rank, ranks)| (None, *rank, *ranks))
-            .collect();
+        let splits: Axes = axes.iter().map(ops::Member::split).collect();
         self.profile.set_axes(splits.clone())?;
         self.preparing.set_axes(splits)?;
 
@@ -251,15 +405,10 @@ impl Graphs {
         }
     }
 
-    /// The splits of the axes the profile context holds, with no group: what the meta contexts
+    /// The places on the axes the profile context holds, with no group: what the meta contexts
     /// of graphs beside these take.
     pub(super) fn splits(&self) -> Result<Axes> {
-        Ok(self
-            .profile
-            .splits()
-            .into_iter()
-            .map(|(rank, ranks)| (None, rank, ranks))
-            .collect())
+        Ok(self.profile.members())
     }
 
     // ---- The profile run ----
@@ -294,6 +443,79 @@ impl Graphs {
         Ok(())
     }
 
+    /// What generation `next`, of the serving modules byte for byte and other kernel sources,
+    /// does with the graph `bucket` serves from ([`Retargeted`]), where `replaced` maps the keys
+    /// of the serving modules compiled from a changed source to the keys `next` compiles them
+    /// under ([`ops::Generation::replaced`]): a graph that launches none of them serves `next` as
+    /// it is, one that launches them as their calls launch the new modules is copied
+    /// ([`Graphs::retarget`]), and one that launches any otherwise ([`ops::Replacement::Capture`])
+    /// is captured again. Nothing is changed.
+    ///
+    /// # Errors
+    ///
+    /// A module the generations do not hold, or a module compiled from a changed source that
+    /// takes other parameters than the call's launch packs: the update is refused while it
+    /// prepares, the serving graphs untouched.
+    pub(crate) fn retargets(
+        &self,
+        bucket: &Bucket,
+        next: &Generation,
+        replaced: &BTreeMap<compile::Key, compile::Key>,
+    ) -> Result<Retargeted> {
+        let state = self.state.borrow();
+        let Some((_, graph)) = state.served(bucket) else {
+            return Ok(Retargeted::Kept);
+        };
+        Ok(match retargeted_pairs(bucket, graph, next, replaced)? {
+            None => Retargeted::Capture,
+            Some(pairs) if pairs.is_empty() => Retargeted::Kept,
+            Some(_) => Retargeted::Nodes(0),
+        })
+    }
+
+    /// Gives generation `number`, being prepared beside the serving one with other kernel
+    /// sources and the serving modules byte for byte, the copy of the graph `bucket` serves from
+    /// whose kernel nodes launch the modules it compiles from the changed sources
+    /// ([`Graphs::retargets`]): the copy is instantiated beside the serving graph before its
+    /// first replay, and a batch stamped with the generation replays it from its switch on
+    /// ([`Graphs::switch`]). The serving graph is never changed, so a rollback replays it again
+    /// from one boundary. Returns what the generation does with the bucket's graph, the copy's
+    /// replaced kernel nodes counted.
+    ///
+    /// # Errors
+    ///
+    /// No generation `number` is being prepared, as [`Graphs::retargets`], or the driver's
+    /// refusal of the copy.
+    pub(crate) fn retarget(
+        &self,
+        number: u64,
+        bucket: &Bucket,
+        replaced: &BTreeMap<compile::Key, compile::Key>,
+    ) -> Result<Retargeted> {
+        let mut state = self.state.borrow_mut();
+        let next = match &state.update {
+            Update::Preparing { next, .. } if next.number() == number => Arc::clone(next),
+            _ => {
+                return Err(Error::Invariant(format!(
+                    "generation {number} is not being prepared: generation {} serves",
+                    state.serving.number()
+                )));
+            }
+        };
+        let Some((_, graph)) = state.served(bucket) else {
+            return Ok(Retargeted::Kept);
+        };
+        let pairs = match retargeted_pairs(bucket, graph, &next, replaced)? {
+            None => return Ok(Retargeted::Capture),
+            Some(pairs) if pairs.is_empty() => return Ok(Retargeted::Kept),
+            Some(pairs) => pairs,
+        };
+
+        let (copy, nodes) = graph.retargeted(&next, replaced, &pairs)?;
+        state.graphs.insert((bucket.clone(), number), copy);
+        Ok(Retargeted::Nodes(nodes))
+    }
+
     /// Begins preparing `next` beside the serving generation for paired forwards alone, when the
     /// generation captures the runner's graphs for another shape of it (`Runner::reshape`): no
     /// bucket of these graphs is examined, since the shape's graphs are captured for graphs of
@@ -312,18 +534,32 @@ impl Graphs {
         state.uncompared.clear();
         state.update = Update::Preparing {
             next,
+            examined: BTreeSet::new(),
             pending: BTreeSet::new(),
             switched: BTreeSet::new(),
         };
         Ok(())
     }
 
-    /// The buckets of the generation being prepared whose result is not installed yet, in
-    /// ascending order; empty when every one is, or no generation is being prepared.
+    /// The buckets the generation being prepared examines, in ascending order: those whose
+    /// launches it changes, or every captured bucket for a generation of other kernels alone
+    /// ([`Graphs::prepare`]). Empty when no generation is being prepared, or when one is for
+    /// paired forwards alone ([`Graphs::pair`]), which examines none of these graphs' buckets.
+    pub(crate) fn examined(&self) -> Vec<Bucket> {
+        match &self.state.borrow().update {
+            Update::Preparing { examined, .. } => examined.iter().cloned().collect(),
+            Update::Trial { .. } | Update::Steady => Vec::new(),
+        }
+    }
+
+    /// The buckets of the generation being prepared, or on trial, whose result is not installed
+    /// yet, in ascending order; empty when every one is, or no generation is in flight.
     pub(crate) fn pending(&self) -> Vec<Bucket> {
         match &self.state.borrow().update {
-            Update::Preparing { pending, .. } => pending.iter().cloned().collect(),
-            _ => Vec::new(),
+            Update::Preparing { pending, .. } | Update::Trial { pending, .. } => {
+                pending.iter().cloned().collect()
+            }
+            Update::Steady => Vec::new(),
         }
     }
 
@@ -336,32 +572,48 @@ impl Graphs {
     ///
     /// When `number` is not the generation being prepared, or a bucket's result is not
     /// installed yet.
+    /// On trial, the buckets of `buckets` the kept generation still serves switch to the
+    /// generation on trial the same way, which serves them from then on.
     pub fn switch_buckets(&self, number: u64, buckets: &[Bucket]) -> Result<()> {
         let mut state = self.state.borrow_mut();
-        let held: BTreeSet<Bucket> = state
+        let serving = state.serving.number();
+        let graphed: BTreeSet<Bucket> = state
             .graphs
             .keys()
             .map(|(bucket, _)| bucket.clone())
             .collect();
 
-        let Update::Preparing {
-            next,
-            pending,
-            switched,
-        } = &mut state.update
-        else {
-            return Err(Error::Invariant(format!(
-                "generation {number} is not being prepared"
-            )));
-        };
-        if next.number() != number {
-            return Err(Error::Invariant(format!(
-                "generation {number} is not being prepared: generation {} is",
-                next.number()
-            )));
-        }
+        let (pending, switched): (&BTreeSet<Bucket>, &mut BTreeSet<Bucket>) =
+            match &mut state.update {
+                Update::Preparing {
+                    next,
+                    pending,
+                    switched,
+                    ..
+                } if next.number() == number => (pending, switched),
+                Update::Trial { held, pending, .. } if serving == number => {
+                    for bucket in buckets.iter().filter(|bucket| held.contains(bucket)) {
+                        if pending.contains(bucket) {
+                            return Err(Error::Invariant(format!(
+                                "bucket {bucket} switches to generation {number} before its \
+                             capture was installed"
+                            )));
+                        }
+                    }
+                    for bucket in buckets {
+                        held.remove(bucket);
+                    }
+                    return Ok(());
+                }
+                _ => {
+                    return Err(Error::Invariant(format!(
+                        "generation {number} is neither being prepared nor on trial: generation \
+                     {serving} serves"
+                    )));
+                }
+            };
 
-        for bucket in buckets.iter().filter(|bucket| held.contains(bucket)) {
+        for bucket in buckets.iter().filter(|bucket| graphed.contains(bucket)) {
             if pending.contains(bucket) {
                 return Err(Error::Invariant(format!(
                     "bucket {bucket} switches to generation {number} before its capture was \
@@ -374,24 +626,27 @@ impl Graphs {
     }
 
     /// Switches to the prepared generation `number` whole: from the next step on every bucket
-    /// replays its graph of it, or the graph it kept, eager forwards launch its kernels, and it
-    /// serves on trial, the generation it replaces kept.
+    /// it keeps the graph of and every bucket switched ahead replays that graph, eager forwards
+    /// launch its kernels, and it serves on trial, the generation it replaces kept. A bucket it
+    /// captures again that has not switched ahead is held: the kept generation's graph serves it
+    /// until its capture is installed on every rank and it switches ([`Graphs::switch_buckets`]),
+    /// its capture going on meanwhile.
     ///
     /// # Errors
     ///
-    /// When `number` is not the prepared generation, or a bucket's result is not installed.
+    /// When `number` is not the prepared generation.
     pub fn switch(&self, number: u64) -> Result<()> {
         let mut state = self.state.borrow_mut();
 
-        let next = match &state.update {
-            Update::Preparing { next, pending, .. } if next.number() == number => {
-                if let Some(bucket) = pending.first() {
-                    return Err(Error::Invariant(format!(
-                        "generation {number} is not prepared: bucket {bucket} is still to be \
-                         examined"
-                    )));
-                }
-                Arc::clone(next)
+        let (next, held, pending) = match &mut state.update {
+            Update::Preparing {
+                next,
+                examined,
+                pending,
+                switched,
+            } if next.number() == number => {
+                let held: BTreeSet<Bucket> = examined.difference(switched).cloned().collect();
+                (Arc::clone(next), held, std::mem::take(pending))
             }
             _ => {
                 return Err(Error::Invariant(format!(
@@ -405,7 +660,11 @@ impl Graphs {
             cuda.launching.set_kernels(Arc::clone(&next));
         }
         let kept = std::mem::replace(&mut state.serving, next);
-        state.update = Update::Trial { kept };
+        state.update = Update::Trial {
+            kept,
+            held,
+            pending,
+        };
         Ok(())
     }
 
@@ -428,9 +687,10 @@ impl Graphs {
         self.state.borrow().uncompared.clone()
     }
 
-    /// Commits the trial of generation `number`: the kept generation is released, with every
-    /// graph a newer one replaced and the kernels only they held, once the device has passed
-    /// the last batch that replayed one.
+    /// Commits the trial of generation `number`: every bucket the generation still held switches
+    /// to its graph, and the kept generation is released, with every graph a newer one replaced
+    /// and the kernels only they held, once the device has passed the last batch that replayed
+    /// one.
     ///
     /// # Errors
     ///
@@ -438,10 +698,24 @@ impl Graphs {
     pub fn commit(&self, number: u64) -> Result<()> {
         {
             let state = self.state.borrow();
-            if !matches!(state.update, Update::Trial { .. }) || state.serving.number() != number {
+            let Update::Trial { pending, .. } = &state.update else {
                 return Err(Error::Invariant(format!(
                     "generation {number} is not on trial: generation {} serves",
                     state.serving.number()
+                )));
+            };
+            if state.serving.number() != number {
+                return Err(Error::Invariant(format!(
+                    "generation {number} is not on trial: generation {} serves",
+                    state.serving.number()
+                )));
+            }
+            // A bucket the generation holds switches here, which every rank does between the
+            // same two batches: its capture is installed, so the kept graph has a successor.
+            if let Some(bucket) = pending.first() {
+                return Err(Error::Invariant(format!(
+                    "generation {number} commits while bucket {bucket}'s capture is still to be \
+                     installed"
                 )));
             }
         }
@@ -479,7 +753,7 @@ impl Graphs {
         self.settle()?;
 
         let mut state = self.state.borrow_mut();
-        if let Update::Trial { kept } = std::mem::replace(&mut state.update, Update::Steady) {
+        if let Update::Trial { kept, .. } = std::mem::replace(&mut state.update, Update::Steady) {
             if let Some(cuda) = &self.device {
                 cuda.launching.set_kernels(Arc::clone(&kept));
             }
@@ -497,11 +771,12 @@ impl Graphs {
         Ok(())
     }
 
-    /// The device bytes a generation that replaces `operators` takes beside the serving graphs
-    /// until its commit: the instantiations of the serving graphs that launch one of them, each
-    /// captured again for it, and, when any does, a rehearsal's memory, a region as large as
-    /// the runner's. Each graph's figure is what its capture measured ([`Costs::bytes`]).
-    pub(crate) fn update_bytes(&self, operators: &BTreeSet<String>) -> u64 {
+    /// The device bytes a generation that captures `buckets` again (every bucket when `None`)
+    /// takes beside the serving graphs until its commit: the instantiations of their serving
+    /// graphs, each captured again for it, and, when it captures any, a rehearsal's memory, a
+    /// region as large as the runner's. Each graph's figure is what its capture measured
+    /// ([`Costs::bytes`]).
+    pub(crate) fn update_bytes(&self, buckets: Option<&BTreeSet<Bucket>>) -> u64 {
         let state = self.state.borrow();
         let serving = state.serving.number();
 
@@ -509,11 +784,8 @@ impl Graphs {
         let mut any = false;
         for ((bucket, generation), graph) in &state.graphs {
             let served = served(&state.graphs, serving, bucket).map(|(newest, _)| newest);
-            let launches = graph
-                .table
-                .iter()
-                .any(|(operator, _, _)| operators.contains(operator.as_ref()));
-            if served == Some(*generation) && launches {
+            let captured = buckets.is_none_or(|buckets| buckets.contains(bucket));
+            if served == Some(*generation) && captured {
                 graphs += graph.costs.bytes;
                 any = true;
             }
@@ -524,6 +796,70 @@ impl Graphs {
             _ => 0,
         };
         graphs + rehearsal
+    }
+
+    /// The device bytes the instantiations of the graphs that launch a module of a key of
+    /// `replaced` take, each at what its serving graph's measured ([`Costs::bytes`]): what a
+    /// generation of other kernel sources takes beside the serving graphs when it copies each of
+    /// them ([`Graphs::retarget_bytes`]), known before its modules are compiled.
+    pub(crate) fn named_bytes(&self, replaced: &BTreeMap<compile::Key, compile::Key>) -> u64 {
+        let state = self.state.borrow();
+        let serving = state.serving.number();
+        state
+            .graphs
+            .iter()
+            .filter(|((bucket, generation), _)| {
+                served(&state.graphs, serving, bucket).map(|(newest, _)| newest)
+                    == Some(*generation)
+            })
+            .filter(|(_, graph)| {
+                graph.table.iter().any(|(_, entry, _)| {
+                    entry.split(' ').skip(2).any(|word| {
+                        compile::Key::parse(word).is_ok_and(|key| replaced.contains_key(&key))
+                    })
+                })
+            })
+            .map(|(_, graph)| graph.costs.bytes)
+            .sum()
+    }
+
+    /// The device bytes generation `next`, of the serving modules and other kernel sources,
+    /// takes beside the serving graphs until its commit ([`Graphs::retargets`]): the
+    /// instantiation of each graph it copies or captures again, each at what its serving
+    /// graph's measured ([`Costs::bytes`]), and, when it captures any, a rehearsal's memory, a
+    /// region as large as the runner's.
+    ///
+    /// # Errors
+    ///
+    /// As [`Graphs::retargets`].
+    pub(crate) fn retarget_bytes(
+        &self,
+        next: &Generation,
+        replaced: &BTreeMap<compile::Key, compile::Key>,
+    ) -> Result<u64> {
+        let state = self.state.borrow();
+        let serving = state.serving.number();
+
+        let (mut graphs, mut captures) = (0, false);
+        for ((bucket, generation), graph) in &state.graphs {
+            let served = served(&state.graphs, serving, bucket).map(|(newest, _)| newest);
+            if served != Some(*generation) {
+                continue;
+            }
+            match retargeted_pairs(bucket, graph, next, replaced)? {
+                Some(pairs) if pairs.is_empty() => {}
+                Some(_) => graphs += graph.costs.bytes,
+                None => {
+                    graphs += graph.costs.bytes;
+                    captures = true;
+                }
+            }
+        }
+        let rehearsal = match &self.device {
+            Some(cuda) if captures => cuda.region.bytes() as u64,
+            _ => 0,
+        };
+        Ok(graphs + rehearsal)
     }
 
     /// The device bytes one graph of these graphs' instantiations takes, at the mean of the
@@ -630,10 +966,14 @@ fn changed_launches(table: &Table, serving: &Generation, next: &Generation) -> V
         .collect()
 }
 
-/// Whether `bucket` needs a fresh capture for `next` beside `serving` and its `held` table.
+/// Whether a bucket whose forward under `next` launches `profiled` needs a fresh capture beside
+/// `serving` and `held`, the launches of the graph it serves from: it has no graph, its launches
+/// are not the held graph's (another table, another fingerprint of an entry, other input
+/// copies), a launch's kernel is another image in `next`, or `next` places other probe points.
+/// A bucket none of these holds for captures the graph it holds.
 pub(super) fn needs_generation_capture(
-    profiled: &Table,
-    held: Option<&[(std::borrow::Cow<'static, str>, String, String)]>,
+    profiled: &Launches,
+    held: Option<&Launches>,
     serving: Option<&Generation>,
     next: &Generation,
 ) -> bool {
@@ -643,32 +983,35 @@ pub(super) fn needs_generation_capture(
     };
     match (held, serving) {
         (Some(held), Some(serving)) => {
-            !same_launches(held, profiled)
-                || !changed_launches(profiled, serving, next).is_empty()
+            held != profiled
+                || !changed_launches(&profiled.table, serving, next).is_empty()
                 || probes_moved(serving)
         }
         _ => true,
     }
 }
 
-/// Whether a captured `profiled` bucket launches any non-cubin kernel that needs rehearsal.
-pub(super) fn needs_generation_rehearsal(
+/// The native kernels `profiled`, a bucket's launch table for `bucket`, launches under `next`
+/// whose first use for that bucket's shape on the device has not run (`used` holds the ones that
+/// ran, [`super::FirstUses`]), each once, in launch order: what a rehearsal of the bucket runs
+/// first, before it is captured. A cubin has no first use a capture cannot record.
+pub(super) fn first_uses(
     profiled: &Table,
-    held: Option<&[(std::borrow::Cow<'static, str>, String, String)]>,
-    serving: Option<&Generation>,
+    bucket: &Bucket,
     next: &Generation,
-) -> bool {
-    let new_shapes = held.is_none_or(|held| !same_launches(held, profiled));
-    profiled.iter().any(|(operator, key, _)| {
-        let held = serving.map(|serving| serving.images(operator, key));
-        next.images(operator, key).iter().any(|kernel| {
-            !kernel.is_cubin()
-                && (new_shapes
-                    || held
-                        .as_ref()
-                        .is_none_or(|held| !held.iter().any(|held| Arc::ptr_eq(held, kernel))))
-        })
-    })
+    used: &super::FirstUses,
+) -> Vec<Arc<ops::Image>> {
+    let mut first: Vec<Arc<ops::Image>> = Vec::new();
+    for (operator, key, _) in profiled {
+        for kernel in next.images(operator, key) {
+            let key = super::FirstUseKey::new(&kernel, bucket);
+            let ran = used.get(&key).is_some_and(|used| used.strong_count() > 0);
+            if !kernel.is_cubin() && !ran && !first.iter().any(|held| Arc::ptr_eq(held, &kernel)) {
+                first.push(kernel);
+            }
+        }
+    }
+    first
 }
 
 /// Returns the device address and byte length to rehearse in: the runner's region when `alone`,
@@ -688,7 +1031,10 @@ pub(super) fn acquire_rehearsal_memory(cuda: &Cuda, alone: bool) -> Result<(u64,
     Ok((memory, bytes))
 }
 
-/// Checks that captured host-to-device input copies match the meta-prepared copies of `bucket`.
+/// Checks that the host-to-device copies `prepared`, which the meta forward before a replay of
+/// `bucket` made as it wrote the step's host values, are `copies`, those the bucket's capture
+/// recorded: the replay then issues the values where the graph reads them. A forward whose host
+/// values do not follow from the bucket alone fails its replay here.
 pub(super) fn check_prepared_copies(
     bucket: &Bucket,
     prepared: &Copies,
@@ -704,6 +1050,19 @@ pub(super) fn check_prepared_copies(
         )));
     }
     Ok(())
+}
+
+/// The buckets of a generation's preparation that its order `buckets` examines: they are
+/// pending until installed.
+pub(super) fn begin_preparing(state: &mut State, next: Arc<Generation>, buckets: &[Bucket]) {
+    let examined: BTreeSet<Bucket> = buckets.iter().cloned().collect();
+    state.uncompared.clear();
+    state.update = Update::Preparing {
+        next,
+        pending: examined.clone(),
+        examined,
+        switched: BTreeSet::new(),
+    };
 }
 
 /// Verifies `state` is steady and `next` is distinct from the currently serving generation.
@@ -732,6 +1091,16 @@ fn validate_install_state(
     let serving = state.serving.number();
     match &mut state.update {
         Update::Preparing { next, pending, .. } if next.number() == number => {
+            if !pending.remove(bucket) {
+                return Err(Error::Invariant(format!(
+                    "bucket {bucket} of generation {number} was installed already, or is \
+                     none the generation examines"
+                )));
+            }
+        }
+        // A bucket the generation on trial still captures is installed beside the kept graph
+        // that serves it until it switches.
+        Update::Trial { pending, .. } if serving == number => {
             if !pending.remove(bucket) {
                 return Err(Error::Invariant(format!(
                     "bucket {bucket} of generation {number} was installed already, or is \
@@ -808,6 +1177,7 @@ impl State {
             profiles: HashMap::new(),
             shadows: HashMap::new(),
             inputs: HashMap::new(),
+            adopted: (0, 0),
             graphs: HashMap::new(),
             uses: HashMap::new(),
             buffer,
@@ -861,16 +1231,29 @@ impl State {
     /// prepared when the bucket switched to it ahead of the others, otherwise the one that
     /// serves) and at or below the stamp.
     pub(super) fn chosen(&self, bucket: &Bucket, stamp: Option<u64>) -> Option<(u64, &Graph)> {
+        served(&self.graphs, self.computes_at(bucket, stamp), bucket)
+    }
+
+    /// The generation a step of `bucket` stamped with kernel generation `stamp` computes at: the
+    /// one the bucket serves from (the one being prepared when the bucket switched to it ahead of
+    /// the others, the kept one while the generation on trial holds the bucket, otherwise the one
+    /// that serves), at most the stamp. Its graph is the newest at or below it ([`served`]), and
+    /// its forward is the model of that generation's ([`Graphs::computes_at`]).
+    pub(super) fn computes_at(&self, bucket: &Bucket, stamp: Option<u64>) -> u64 {
         let mut top = self.serving.number();
-        if let Update::Preparing { next, switched, .. } = &self.update
-            && switched.contains(bucket)
-        {
-            top = next.number();
+        match &self.update {
+            Update::Preparing { next, switched, .. } if switched.contains(bucket) => {
+                top = next.number();
+            }
+            Update::Trial { kept, held, .. } if held.contains(bucket) => {
+                top = kept.number();
+            }
+            _ => {}
         }
         if let Some(stamp) = stamp {
             top = top.min(stamp);
         }
-        served(&self.graphs, top, bucket)
+        top
     }
 }
 
@@ -943,23 +1326,25 @@ pub(super) fn served<'a>(
 /// A copy starts at the first aligned offset after the one before it ends (`ops::input`), so the
 /// copies of another forward of no more copies and no more bytes in all end within this, however
 /// their sizes fall against the alignment.
-pub(super) fn input_bound(copies: &Copies) -> u64 {
+pub(crate) fn input_bound(copies: &[(u64, u64, u64)]) -> u64 {
     copies
         .iter()
         .map(|(_, _, bytes)| bytes + (ALIGNMENT - 1))
         .sum()
 }
 
-/// The launch table of the forward `recorded` states, and the most one of its launches carves
-/// from a shadow region when it is paired: its outputs and the operands it writes in place. A
-/// graph break carves nothing.
-pub(super) fn shadowed(recorded: Recorded) -> (Table, u64) {
+/// The launch table of the forward `recorded` states, the fingerprint of each entry, and the
+/// most one of its launches carves from a shadow region when it is paired: its outputs and the
+/// operands it writes in place. A graph break carves nothing.
+pub(super) fn shadowed(recorded: Recorded) -> (Table, Vec<u64>, u64) {
     let mut most = 0;
     let mut table = Vec::with_capacity(recorded.len());
+    let mut prints = Vec::with_capacity(recorded.len());
 
-    for (operator, key, path, bytes) in recorded {
+    for (operator, key, path, bytes, print) in recorded {
         most = most.max(bytes);
         table.push((operator, key, path));
+        prints.push(print);
     }
-    (table, most)
+    (table, prints, most)
 }

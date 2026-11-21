@@ -39,6 +39,7 @@ enum ReplyKind {
     WeightsUpdated,
     ServingOrder,
     Uncompared,
+    Changed,
     Rank,
 }
 
@@ -61,8 +62,8 @@ impl ReplyKind {
             | DataOperation::RestoreGraphs
             | DataOperation::ReserveServing
             | DataOperation::LoadModules { .. }
-            | DataOperation::Reclaim
-            | DataOperation::Prepared { .. } => Self::Unit,
+            | DataOperation::Reclaim => Self::Unit,
+            DataOperation::Prepared { .. } => Self::Changed,
             DataOperation::AwaitModules { .. } => Self::Bool,
             DataOperation::CommitExperts { .. } => Self::WeightsUpdated,
             DataOperation::ServingOrder => Self::ServingOrder,
@@ -110,6 +111,9 @@ impl ReplyKind {
                 .map_err(decode_err),
             Self::Uncompared => service::msgpack::decode(bytes)
                 .map(OperatedReply::Uncompared)
+                .map_err(decode_err),
+            Self::Changed => service::msgpack::decode(bytes)
+                .map(OperatedReply::Changed)
                 .map_err(decode_err),
             Self::Rank => service::msgpack::decode(bytes)
                 .map(OperatedReply::Rank)

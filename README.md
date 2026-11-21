@@ -108,6 +108,7 @@ Routes are served by the built-in WebAssembly protocol handlers (`packages/proto
 | `GET /health`, `GET /version` | Readiness and build metadata |
 | `GET /v1/models` | Served model identity |
 | `POST /v1/chat/completions` | Streaming and non-streaming chat, vision inputs, reasoning, and tool calls |
+| `POST /v1/completions` | Streaming and non-streaming text completion of a text or token-id prompt, or of a list of prompts with `n` samples each, with `echo`, logprobs and usage, as vLLM's completions endpoint |
 | `GET /v1/capabilities`, `POST /v1/videos/sync`, `/v1/videos[/{id}[/content]]` | Synchronous and asynchronous video generation |
 | `GET /metrics` | Prometheus metrics exposition |
 | `GET` / `POST /admin/query` (admin Unix socket) | Read-only SQL over the deployment's `stats` and `events` observation store ([docs/admin.md](docs/admin.md)) |

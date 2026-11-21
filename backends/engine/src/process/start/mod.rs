@@ -52,7 +52,7 @@
 //! then the workers, the peer links, the session, and the devices' contexts.
 
 use std::num::NonZeroU64;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -207,8 +207,9 @@ impl Engine {
     /// `pairs` and the executor `executor_of(index, groups, inbox)` gives it: the executor of
     /// its worker groups `groups`, which sends to its channel `inbox`, and the shadow pass over
     /// its batches. `capacities` is what each worker group of the session serves, by its number;
-    /// `schedule` the deployment's module, whose schedule every scheduler serves over the built-in
-    /// one (none for the built-in schedule alone), and `model` the checkpoint whose model the
+    /// `schedule` the first generation's modules, its built-in packages' module and its
+    /// deployment's module, whose schedule every scheduler serves over the built-in one (none for
+    /// the built-in schedule alone), and `model` the checkpoint whose model the
     /// executors compute, which a text deployment's schedulers ask what each request computes next
     /// (none for executors that compute no model); `session` what ends the session.
     ///
@@ -231,7 +232,10 @@ impl Engine {
         opened: &Opened,
         pairs: Vec<QueuePair>,
         capacities: Vec<(GroupId, Capacity)>,
-        (schedule, model): (Option<registry::Module>, Option<Arc<nn::Checkpoint>>),
+        (schedule, model): (
+            (registry::Module, Option<registry::Module>),
+            Option<Arc<nn::Checkpoint>>,
+        ),
         mut executor_of: impl FnMut(
             usize,
             &[GroupId],
@@ -360,7 +364,7 @@ impl Engine {
             groups: None,
             binding: Arc::new(WeightBinding::new(
                 Vec::new(),
-                LoadTarget::default(),
+                LoadTarget::of(config, std::collections::BTreeMap::new()),
                 Vec::new(),
             )),
             head: None,
@@ -561,7 +565,8 @@ pub(crate) fn resolve_family(checkpoint: &Path) -> Result<nn::family::Family> {
 /// pool, the workers and the schedulers (module documentation). Its checkpoint's family is
 /// resolved dynamically, its ranks' storage is at the Storage Server the daemon's claim responded
 /// with (`storage`), their kernels are compiled through the compile cache, and `schedule` is the
-/// deployment's module every scheduler's schedule is registered from. `liveness` is what a lost
+/// launch's built-in packages' module and deployment's module, every scheduler's schedule being
+/// registered from them ([`crate::process::generation::schedule`]). `liveness` is what a lost
 /// peer link marks; an engine of one main process holds it nowhere.
 ///
 /// The ranks load onto the meta device when the launch's `engine_config.device.device` is
@@ -580,14 +585,19 @@ pub(crate) fn resolve_family(checkpoint: &Path) -> Result<nn::family::Family> {
 pub(crate) fn start(
     launch: &EngineArgs,
     storage: &crate::memory::client::StorageLaunch,
-    schedule: Option<registry::Module>,
+    schedule: (registry::Module, Option<registry::Module>),
     liveness: Arc<Liveness>,
     room: Arc<dyn RoomAsk>,
 ) -> Result<Engine> {
+    // Every generation the start makes, from the family's resolution on, keys its packages'
+    // kernels by the kernel sources the launch records.
+    crate::modules::kernels::serve(launch)?;
+
     // Resolve packaged video families first, then text families.
     let checkpoint = Path::new(&launch.engine_config.model.model);
+    let builtins = &launch.engine_config.builtins;
     let (family, video_family) = match &launch.engine_config.package {
-        Some(package) => match crate::package::pipeline::family(package, checkpoint)? {
+        Some(package) => match crate::package::pipeline::family(builtins, package, checkpoint)? {
             Some((request, video)) => (nn::family::Family { request }, Some(video)),
             None => (resolve_family(checkpoint)?, None),
         },
@@ -800,7 +810,7 @@ pub(crate) fn start(
         capacities,
         (schedule, Some(Arc::new(model_runner.checkpoint_read()?))),
         |_, groups, inbox| {
-            let shadow = Arc::new(Mutex::new(Shadow::default()));
+            let shadow = Arc::new(Mutex::new(Shadow::over(groups.to_vec())));
             let groups =
                 WorkerExecutor::new(Arc::clone(&route), groups, inbox, Arc::clone(&shadow))?;
             Ok((Box::new(groups) as Box<dyn Executor>, shadow))
@@ -1070,6 +1080,7 @@ fn warm_up(workers: &[Arc<Worker>]) -> Result<()> {
             Some((device.0, free))
         })
         .collect();
+    let began = std::time::Instant::now();
     let submissions: Vec<_> = workers.iter().map(|worker| worker.warm_up()).collect();
 
     for (index, submission) in submissions.into_iter().enumerate() {
@@ -1086,6 +1097,11 @@ fn warm_up(workers: &[Arc<Worker>]) -> Result<()> {
             Status::Cancelled => bail!("rank {index}'s warm-up was cancelled"),
         }
     }
+    tracing::info!(
+        workers = workers.len(),
+        elapsed_ms = began.elapsed().as_millis() as u64,
+        "every worker captured its buckets"
+    );
     Ok(())
 }
 
@@ -1106,20 +1122,15 @@ fn weight_binding(
         }
     }
 
-    let target = LoadTarget {
-        checkpoint: PathBuf::from(&launch.engine_config.model.model),
-        experts: model_runner.experts(),
-        drafts: launch.engine_config.speculative.num_draft_tokens,
-        package: launch.engine_config.package.clone(),
-    };
+    let target = LoadTarget::of(&launch.engine_config, model_runner.experts());
     Ok(Arc::new(WeightBinding::new(served, target, remotes)))
 }
 
 /// Installs the probe points of the devices `model_runner` serves, after setting the NVTX
 /// ranges' switch as `profiling_config.nvtx_ranges` states and starting the engine's probe
-/// runtime over the deployment's package: the range markers on every device, with their modules
+/// runtime over the launch's built-in packages and deployment's package: the range markers on every device, with their modules
 /// compiled through `compiler`, the compile cache of the devices, placing in the first
-/// generation's graphs the device functions the package's probes attach to
+/// generation's graphs the device functions the packages' probes attach to
 /// (`crate::probes::device`); and the counters' record of each graph launch as a whole, in which
 /// the executables are then instantiated ([`crate::profiling::counters::record_whole_graphs`]).
 ///
@@ -1136,16 +1147,23 @@ fn instrument(
 ) -> Result<()> {
     let profiling = &launch.engine_config.profiling;
     crate::profiling::ranges::set_enabled(profiling.nvtx_ranges);
-    let package = launch.engine_config.package.as_ref();
-    crate::probes::start(package);
+    let (builtins, package) = (
+        &launch.engine_config.builtins,
+        launch.engine_config.package.as_ref(),
+    );
+    crate::probes::start(builtins, package);
 
     // A start of no device places no stamp, so its graphs carry none.
     if let Some(compiler) = compiler
-        && let Some(kernels) = model_runner.compile_range_markers(compiler)?
+        && let Some(kernels) = model_runner.compile_range_markers(
+            compiler,
+            &crate::modules::sources(builtins, package, None)
+                .context("reading the range markers' kernel sources")?,
+        )?
     {
         let markers = crate::profiling::markers::Markers::install(kernels, crate::probes::close)
             .context("installing the range markers")?;
-        markers.place(0, crate::probes::device(package));
+        markers.place(0, crate::probes::device(builtins, package));
     }
 
     crate::profiling::counters::record_whole_graphs();

@@ -4,8 +4,9 @@
 //! The members of an expert union run every expert layer together: an exchange launch on one
 //! member waits on its device for the same launch of every other. A member with a batch
 //! therefore needs every other member inside the same step. A member with a batch of its own
-//! runs it in that step, and a member without one **joins**: it runs the expert layers with
-//! no tokens of its own, so its experts serve the tokens routed to them.
+//! runs it in that step, and a member without one **joins**: it runs the forward of one row
+//! that holds no token (vLLM's dummy batch), whose routed layers dispatch no route of its own
+//! and whose experts serve the rows the other members route to them.
 //!
 //! ## The agreement
 //!
@@ -31,18 +32,18 @@
 //!
 //! ## The exchange
 //!
-//! The kernel package owns the transport. A member creates it once, collectively with the
-//! other members ([`Member::create_transport`]), and lends a forward the regions the transport
-//! laid out as the tensors of an `nn::ExpertExchange`. Before a transport exists the regions
-//! are meta tensors of the extents a transport of the member's shape lays out, which is what a
-//! profile run computes over. The package reaches the other members through the same host
-//! group, for the gathers and barriers of its own startup.
+//! The base owns the transport (`ops::moe::exchange`). A member creates it once, collectively
+//! with the other members ([`Member::create_transport`]), and lends a forward the regions the
+//! transport laid out as the tensors of an `nn::ExpertExchange`, which the forward's dispatches
+//! and combines move rows through (`collective::dispatch`, `collective::combine`). Before a
+//! transport exists the regions are meta tensors of the extents a transport of the member's
+//! shape lays out, which is what a profile run computes over. The transport's module reaches the
+//! other members through the same host group, for the gathers and barriers of its own startup.
 //!
-//! The exchanges differ in the module that creates the transport: `alltoall` and `deepep`
-//! dispatch and combine around each member's experts ([`Mode::Dispatch`]), and `megamoe` runs
-//! the whole expert layer in one launch ([`Mode::Fused`]). A member of the leading attention
-//! ranks holds no experts and only sends; a member past them holds experts alone, and every
-//! forward of its buckets is the join.
+//! The group's shape decides the transport (`ops::moe::exchange::Kind`): the all-to-all when
+//! every member holds experts, DeepEP when leading attention ranks hold none. A member of the
+//! leading attention ranks holds no experts and only sends; a member past them holds experts
+//! alone, and every forward of its buckets is the join.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -51,7 +52,7 @@ use crate::batch::{Batch, BatchId, Columns, Shape as BatchShape};
 use nn::ExpertExchange;
 use ops::Generation;
 use ops::moe::ExchangeTransport;
-use ops::moe::exchange::{Mode, Transport, TransportShape};
+use ops::moe::exchange::{Transport, TransportShape};
 use platform::Stream;
 use tensor::Tensor;
 
@@ -111,9 +112,7 @@ pub(crate) struct Regions {
     /// What the member states of the transport: the union's ranks, its own, and the rows.
     shape: TransportShape,
     /// The regions an exchange reads, as [`Member`] holds them.
-    regions: [Tensor; 7],
-    /// Whether one launch runs the whole expert layer.
-    fused: bool,
+    regions: [Tensor; 5],
 }
 
 impl Regions {
@@ -124,21 +123,19 @@ impl Regions {
     /// What `nn::ExpertExchange::check` refuses: a step of no row, or of more than the
     /// transport holds.
     pub(crate) fn exchange(&self, step_rows: u32) -> Result<ExpertExchange> {
-        let [states, ids, weights, combined, live, packed, packed_scales] = self.regions.clone();
+        let [states, ids, weights, combined, live] = self.regions.clone();
         let exchange = ExpertExchange {
             ranks: self.shape.ranks,
             attention: self.shape.attention_ranks,
             rank_rows: self.shape.max_tokens,
             step_rows,
             multiprocessors: self.shape.multiprocessors,
+            experts: self.shape.experts,
             states,
             ids,
             weights,
             combined,
             live,
-            packed,
-            packed_scales,
-            fused: self.fused,
             source_only: self.shape.rank < self.shape.attention_ranks,
         };
 
@@ -146,8 +143,8 @@ impl Regions {
         Ok(exchange)
     }
 
-    /// Whether the member holds experts alone: its forwards run the expert layers of other
-    /// members' tokens and have no tokens of their own.
+    /// Whether the member holds experts alone: its forwards are joins, which compute other
+    /// members' rows and have no tokens of their own.
     pub(crate) const fn experts_only(&self) -> bool {
         self.shape.attention_ranks > 0 && self.shape.rank >= self.shape.attention_ranks
     }
@@ -159,8 +156,6 @@ pub(crate) struct Member {
     group: Arc<HostGroup>,
     /// What the member states of the transport: the union's ranks, its own, and the rows.
     shape: TransportShape,
-    /// The module whose kernel creates the transport.
-    mode: Mode,
     /// What asks the other members to join a step.
     join: JoinHook,
     /// The steps the union has agreed: the number of the next one.
@@ -168,10 +163,8 @@ pub(crate) struct Member {
     /// The members' token counts of the step being agreed, four bytes a member.
     records: Vec<u8>,
     /// The regions an exchange reads, in the order `TransportShape::regions` states them:
-    /// states, ids, weights, combined, live, packed and packed scales.
-    regions: [Tensor; 7],
-    /// Whether one launch runs the whole expert layer.
-    fused: bool,
+    /// states, ids, weights, combined and live.
+    regions: [Tensor; 5],
     /// The rows per rank of the union's middle capture class (`moe_config.beside_rows`,
     /// [`classes`]).
     beside: u32,
@@ -191,8 +184,7 @@ impl Member {
     /// The member of `shape.rank` in the union whose members meet over `group`, before its
     /// transport exists.
     ///
-    /// `mode` is the module that creates the transport: [`Mode::Fused`] for an exchange whose
-    /// one launch runs the expert layer, [`Mode::Dispatch`] for any other. `join` submits a
+    /// `join` submits a
     /// join batch to the worker of every other member; the batch states the phase the
     /// asking member serves and its group is the hook's to address. `beside` is the rows per
     /// rank of the union's middle capture class ([`classes`]).
@@ -204,7 +196,6 @@ impl Member {
     pub(crate) fn new(
         group: Arc<HostGroup>,
         shape: TransportShape,
-        mode: Mode,
         join: JoinHook,
         beside: u32,
     ) -> Result<Self> {
@@ -221,7 +212,7 @@ impl Member {
 
         // A profile run computes over regions of the transport's extents and no memory.
         let meta = ops::meta();
-        let mut regions = Vec::with_capacity(7);
+        let mut regions = Vec::with_capacity(5);
         for (dtype, extents) in shape.regions() {
             let dims: Vec<usize> = extents.iter().map(|&extent| extent as usize).collect();
             // SAFETY: a tensor over the meta device has no memory: its address is never read.
@@ -243,20 +234,18 @@ impl Member {
             records: vec![0; 4 * group.size()],
             group,
             shape,
-            mode,
             join,
             round: 0,
             regions: regions.try_into().map_err(|_| {
                 Error::Invariant("a transport lays out another number of regions".into())
             })?,
-            fused: mode == Mode::Fused,
             beside,
             transport: None,
             link,
         })
     }
 
-    /// Creates the transport with the exchange kernel of `kernels`, collectively: every member
+    /// Creates the transport with the transport module `kernels` loaded, collectively: every member
     /// of the union calls this at the same point of its startup, each on its worker thread,
     /// and the call returns once the members have met. The regions the member lends are the
     /// transport's from then on.
@@ -270,7 +259,7 @@ impl Member {
             return Err(Error::State("the member holds its transport"));
         }
 
-        let module = Transport::module(kernels, &self.shape, self.mode)
+        let module = Transport::module(kernels, &self.shape)
             .map_err(|error| Error::Invalid(format!("the expert exchange's module: {error}")))?;
         let transport = Transport::create(
             module,
@@ -290,8 +279,6 @@ impl Member {
             views.weights,
             views.combined,
             views.live,
-            views.packed,
-            views.packed_scales,
         ];
         for (region, view) in self.regions.iter_mut().zip(lent) {
             // SAFETY: the region is the transport's own memory, laid out with these extents,
@@ -306,7 +293,6 @@ impl Member {
             }?;
         }
 
-        self.fused = views.fused;
         self.transport = Some(transport);
         Ok(())
     }
@@ -358,7 +344,6 @@ impl Member {
         Regions {
             shape: self.shape,
             regions: self.regions.clone(),
-            fused: self.fused,
         }
     }
 

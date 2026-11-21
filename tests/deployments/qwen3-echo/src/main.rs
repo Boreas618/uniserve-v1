@@ -37,8 +37,7 @@ impl Handler for Echo {
                 return Ok(Some((
                     consumed,
                     Request::reply(
-                        refused(400, &format!("the prompt is not UTF-8: {error}"))
-                            .to_http1_bytes(),
+                        refused(400, &format!("the prompt is not UTF-8: {error}")).to_http1_bytes(),
                     ),
                 )));
             }
@@ -75,16 +74,15 @@ impl Handler for Echo {
                 .to_http1_stream_head();
         }
 
-        // The text each step adds; the end of generation ends the line.
+        // The text each step adds; the end of generation ends the line, and the request's end
+        // the response.
         let mut body = Vec::new();
         let mut done = false;
         for output in outputs {
             match output {
                 Output::Text(text) => body.extend_from_slice(text.as_bytes()),
-                Output::Finished { .. } => {
-                    body.push(b'\n');
-                    done = true;
-                }
+                Output::Finished { .. } => body.push(b'\n'),
+                Output::Done(_) => done = true,
                 Output::Failed(Failure { message, .. }) => {
                     body.extend_from_slice(format!("\nfailed: {message}\n").as_bytes());
                     done = true;

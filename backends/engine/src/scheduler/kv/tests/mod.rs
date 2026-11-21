@@ -148,7 +148,7 @@ fn layout(shapes: &[(ContextPolicy, u32)], kv: KvCacheConfig, sized: usize) -> S
         0,
         engine,
         vec![(groups[0].clone(), stated)],
-        None,
+        crate::scheduler::tests::built_in(),
         Box::new(Stamps(Arc::clone(&stamped))),
         output,
         Arc::new(crate::batch::Generations::default()),

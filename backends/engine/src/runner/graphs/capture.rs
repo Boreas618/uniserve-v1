@@ -89,6 +89,25 @@ impl Executable {
         }
     }
 
+    /// An executable of the same forward whose kernel nodes launching the cubin of each pair's
+    /// first module launch its second's ([`ops::retarget`]), holding `kernels`, every kernel the
+    /// copy calls. The copy's recording is a copy of this one's templates, instantiated before its
+    /// first replay as a capture's is; this executable is left as it is, so the two serve their
+    /// generations side by side. Returns the copy and the number of kernel nodes whose function
+    /// it replaced.
+    ///
+    /// # Errors
+    ///
+    /// A pair of a native module, or the driver's refusal of a copy.
+    pub(crate) fn retargeted(
+        &self,
+        replaced: &[(Arc<Image>, Arc<Image>)],
+        kernels: Vec<Arc<Image>>,
+    ) -> Result<(Self, usize)> {
+        let (recording, nodes) = ops::retarget(&*self.recording, replaced)?;
+        Ok((Self::new(recording, kernels), nodes))
+    }
+
     /// Replays the executable through `device` on the stream of the context installed on this
     /// thread, after the work already queued on it.
     ///

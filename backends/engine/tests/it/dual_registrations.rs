@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use engine::memory::tier::{HostMemoryTier, MockTier, TierBackend as _, TierRegistry};
 use engine::scheduler::step_loop::{
-    AcceptOp, ArgmaxSample, ExactAccept, FixedSample, NextCall, SampleOp, ScriptedAccept,
-    StepLoop, StepModel, StepOutputs,
+    AcceptOp, ArgmaxSample, ExactAccept, FixedSample, NextCall, SampleOp, ScriptedAccept, StepLoop,
+    StepModel, StepOutputs,
 };
 use registry::{Budget as WasmBudget, Objects, Registry as WasmRegistry};
 use tensor::{DType, Tensor};
@@ -57,7 +57,8 @@ fn device_interface_exposes_both_cuda_and_meta_backends() {
 /// `Tier: host`, `sample`, and `accept` on the unified wasm32 path.
 #[test]
 fn builtins_wasm_module_resolves_load_tier_sample_and_accept() {
-    let reg = WasmRegistry::with_builtins(None, Objects::empty(), WasmBudget::MODEL)
+    let builtins = registry::tree_builtins().expect("the built-in packages build");
+    let reg = WasmRegistry::with_builtins(builtins, None, Objects::empty(), WasmBudget::MODEL)
         .expect("uniserve-builtins must load through the single wasm32 path");
 
     assert!(
@@ -262,9 +263,11 @@ fn sample_and_accept_interfaces_run_both_builtin_and_mock_registrations() {
         32,
         tiers,
     );
-    loop_.register_sample(Box::new(FixedSample { token: 1000 }))
+    loop_
+        .register_sample(Box::new(FixedSample { token: 1000 }))
         .expect("register mock sample");
-    loop_.register_accept(Box::new(ScriptedAccept { accept: 3 }))
+    loop_
+        .register_accept(Box::new(ScriptedAccept { accept: 3 }))
         .expect("register mock accept");
 
     // 9-token prompt (2 full blocks of 4 + 1 final token) hits `Tier: mock` for all 8 prefix
@@ -285,11 +288,7 @@ fn sample_and_accept_interfaces_run_both_builtin_and_mock_registrations() {
     // Step 2 runs verification with `ScriptedAccept(3)` -> commits 3 drafts + 1 bonus = 4 tokens of 1000.
     let faults = loop_.step(&model).expect("verification step");
     assert!(faults.is_empty(), "unexpected faults: {faults:?}");
-    let record = loop_
-        .requests()
-        .records()
-        .get(&1)
-        .expect("request record");
+    let record = loop_.requests().records().get(&1).expect("request record");
     assert_eq!(
         record.generated,
         vec![1000, 1000, 1000, 1000, 1000],
@@ -302,6 +301,7 @@ fn sample_and_accept_interfaces_run_both_builtin_and_mock_registrations() {
 #[test]
 fn os_independent_core_machines_compose_without_platform_handles() {
     let mut conns = Connections::new([0]);
+    conns.take(ConnInput::Take { listener: 0 });
     conns.take(ConnInput::Accept {
         listener: 0,
         connection: 1,

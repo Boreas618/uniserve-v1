@@ -8,11 +8,12 @@
 //! | --- | --- | --- |
 //! | `counts` | I32 `[slots, vocabulary]` | how often the slot's request has seen each token |
 //! | `bias` | F32 `[slots, vocabulary]` | the request's logit bias, `-inf` outside its allowed set |
-//! | `future` | U32 `[slots + 1, width]` | column 0: the token the slot's next decode step reads |
+//! | `future` | U32 `[slots + 1, width]` | the tokens the slot's next step holds: column 0 the token it continues from, the others the drafter's proposals after it |
+//! | `parents` | I32 `[slots + 1, width]` | each future token's parent among the slot's future tokens, −1 for column 0 |
 //! | `predicates` | U8 `[slots]` | whether the slot's request continues |
 //! | `logical`, `sampling`, `verified` | I32 `[slots + 1]` | the slot's logical and sampling positions and its verified cache length |
 //! | `bans` | U32 `[rows, ceil(vocabulary / 32)]` | the ban masks of the step being issued |
-//! | `context` | U32 `[slots + 1, width]` | the `width` token ids before the slot's next row, the oldest first (`nn::family::TokenHistory`) |
+//! | `context` | U32 `[slots + 1, width]` | the `width` token ids before the slot's next row, the oldest first (`uniserve::base::token_history`) |
 //!
 //! The last is held only where a forward reads it: for a model whose layers read token ids
 //! (`crate::runner::model::TextModel::token_history`).
@@ -30,17 +31,17 @@
 //!
 //! - at construction every table is zeroed;
 //! - a batch that starts a request on a slot ([`Slots::start`]) sets the slot's counts to the
-//!   request's own history, its bias row when the request states a bias or an allowed set,
+//!   request's own history, its future row to no proposal and its parents to a chain, its bias row when the request states a bias or an allowed set,
 //!   its context to the ids before the request's first token of the batch, the model's fill
 //!   id standing for those before the request's first token, and, when the request's first step
 //!   here is a decode, the state the engine that sampled its last token committed;
 //! - a batch whose rows ban tokens copies its masks to the head of `bans`
 //!   ([`Slots::ban`]).
 //!
-//! The copies read page-locked memory this module keeps until the step's stream work has
-//! completed: the runner brackets a step's writes with [`Slots::begin`] and
-//! [`Slots::settled`]. The forwards advance `context` themselves, as the commit
-//! advances the other tables (`super` module documentation, the forward).
+//! The copies read page-locked memory this module keeps until the stream has passed them: a
+//! step's writes take a staging turn no copy in flight reads ([`Slots::begin`]). The forwards
+//! advance `context` themselves, as the commit advances the other tables (`super` module
+//! documentation, the forward).
 //!
 //! ## Without a device
 //!
@@ -54,14 +55,18 @@ use nn::family::TokenHistory;
 
 use crate::batch::{Columns, NewSlot};
 use ops::allocator::ALIGNMENT;
-use ops::sampler::ban_words;
-use platform::{PinnedBuffer, Stream};
+use platform::{Event, EventFlags, PinnedBuffer, Stream};
 use strum::{EnumCount, EnumIter, IntoEnumIterator as _};
 use tensor::{DType, Shape, Tensor};
+use uniserve::sampling::ban_words;
 
 use super::columns::slot_row;
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
+
+/// A future column that holds no proposal (`uniserve::progress`): no step verifies it, and
+/// `prepare_inputs` embeds id 0 for it.
+pub(crate) const NO_PROPOSAL: u32 = u32::MAX;
 
 /// The least bytes of page-locked memory the write buffer grows by: a step's small writes
 /// (slot starts, a few ban masks) fit one such block.
@@ -76,6 +81,7 @@ enum Table {
     Counts,
     Bias,
     Future,
+    Parents,
     Predicates,
     Logical,
     Sampling,
@@ -99,6 +105,7 @@ impl Table {
             Self::Counts => ((slots, vocabulary).into(), DType::I32),
             Self::Bias => ((slots, vocabulary).into(), DType::F32),
             Self::Future => ((slots + 1, width).into(), DType::U32),
+            Self::Parents => ((slots + 1, width).into(), DType::I32),
             Self::Predicates => (slots.into(), DType::U8),
             Self::Logical | Self::Sampling | Self::Verified => ((slots + 1).into(), DType::I32),
             Self::Bans => {
@@ -119,6 +126,7 @@ struct Held {
     counts: Tensor,
     bias: Tensor,
     future: Tensor,
+    parents: Tensor,
     predicates: Tensor,
     logical: Tensor,
     sampling: Tensor,
@@ -156,17 +164,40 @@ struct Device {
     bans: Option<Arc<Storage>>,
     /// Each table's offset in `storage`, by the table's discriminant.
     offsets: [u64; Table::COUNT],
-    /// The page-locked blocks the step's copies read. A step that needs more than the blocks
-    /// hold adds one; the blocks are folded into one when the next step begins.
-    blocks: Vec<PinnedBuffer>,
+    /// The page-locked staging turns the steps' copies read, as `Readback` keeps its turns: a
+    /// step writes into one turn, and a turn is written again only once the event recorded
+    /// behind the copies that read it completed. A step never waits for an earlier step's
+    /// replay: a step that finds every turn still read takes a new one.
+    turns: Vec<Turn>,
+    /// The turn the step in progress writes into, from [`Slots::begin`] on.
+    current: Option<usize>,
     /// Folded page-locked blocks retained until the next quiescent generation boundary
     /// ([`Slots::drain_retired`] + `platform::reclaim::flush()`) or shutdown so serving never
     /// calls `cuMemFreeHost` on `cuda-reclaim` while TP ranks are in an NCCL collective.
     retired: Vec<PinnedBuffer>,
-    /// The bytes of the last block the step has written.
+}
+
+/// One staging turn: the page-locked blocks one step's copies read, and the event recorded on
+/// the stream behind them.
+struct Turn {
+    /// The blocks the turn's step wrote. A step that needs more than the blocks hold adds one;
+    /// the blocks are folded into one when a later step takes the turn.
+    blocks: Vec<PinnedBuffer>,
+    /// The bytes of the last block the turn's step has written.
     used: usize,
-    /// Whether copies were issued that the runner has not yet seen complete.
-    unsettled: bool,
+    /// Complete once the stream passed every copy that reads the turn; recorded when the next
+    /// step begins, behind everything the turn's step enqueued.
+    event: Event,
+}
+
+impl Turn {
+    fn new() -> Self {
+        Self {
+            blocks: Vec::new(),
+            used: 0,
+            event: Event::new(EventFlags::default()),
+        }
+    }
 }
 
 impl Device {
@@ -265,10 +296,9 @@ impl Slots {
                     storage: Arc::clone(&device.storage),
                     bans,
                     offsets: device.offsets,
-                    blocks: Vec::new(),
+                    turns: Vec::new(),
+                    current: None,
                     retired: Vec::new(),
-                    used: 0,
-                    unsettled: false,
                 })
             }
             None => {
@@ -357,10 +387,9 @@ impl Slots {
                     storage,
                     bans: None,
                     offsets,
-                    blocks: Vec::new(),
+                    turns: Vec::new(),
+                    current: None,
                     retired: Vec::new(),
-                    used: 0,
-                    unsettled: false,
                 })
             }
             None => None,
@@ -389,6 +418,7 @@ impl Slots {
             counts: table(Table::Counts)?,
             bias: table(Table::Bias)?,
             future: table(Table::Future)?,
+            parents: table(Table::Parents)?,
             predicates: table(Table::Predicates)?,
             logical: table(Table::Logical)?,
             sampling: table(Table::Sampling)?,
@@ -426,6 +456,12 @@ impl Slots {
         &self.tables.future
     }
 
+    /// The future tokens' parents, `[slots + 1, width]` I32, the padding row included: what
+    /// `prepare_inputs` walks for each future token's depth.
+    pub(crate) const fn parents(&self) -> &Tensor {
+        &self.tables.parents
+    }
+
     /// The logical positions, `[slots + 1]` I32, the padding row included.
     pub(crate) const fn logical(&self) -> &Tensor {
         &self.tables.logical
@@ -434,6 +470,12 @@ impl Slots {
     /// The sampling positions, `[slots + 1]` I32, the padding row included.
     pub(crate) const fn sampling(&self) -> &Tensor {
         &self.tables.sampling
+    }
+
+    /// The verified lengths, `[slots + 1]` I32, the padding row included: the cache position
+    /// each slot's first future token takes.
+    pub(crate) const fn verified(&self) -> &Tensor {
+        &self.tables.verified
     }
 
     /// The ban masks, `[rows, ceil(vocabulary / 32)]` U32.
@@ -468,34 +510,52 @@ impl Slots {
         ])
     }
 
-    /// Begins a step's writes: the copies of the step before have completed, so the memory
-    /// they read is written again.
+    /// Begins a step's writes into a staging turn no copy in flight reads.
+    ///
+    /// The previous step's turn gets its event, recorded behind everything that step enqueued
+    /// on the stream, so it is free again once the stream passed it. The step takes the first
+    /// turn whose event completed (a turn never recorded is free), or a new turn: it never
+    /// waits for the stream, so a step launched while earlier ones replay is not serialized
+    /// behind them.
     ///
     /// # Errors
     ///
-    /// When the stream cannot be waited for, or the write buffer cannot be allocated.
+    /// When an event cannot be recorded or queried, or the write buffer cannot be allocated.
     pub(crate) fn begin(&mut self) -> Result<()> {
         let Some(device) = &mut self.device else {
             return Ok(());
         };
 
-        // A step that failed before its stream event leaves copies the runner never saw
-        // complete; they are waited for before the memory they read is written.
-        if device.unsettled {
-            device.stream.synchronize()?;
-            device.unsettled = false;
+        if let Some(previous) = device.current.take() {
+            device.turns[previous].event.record(&device.stream)?;
         }
+        let mut free = None;
+        for (index, turn) in device.turns.iter().enumerate() {
+            if turn.event.query()? {
+                free = Some(index);
+                break;
+            }
+        }
+        let index = match free {
+            Some(index) => index,
+            None => {
+                device.turns.push(Turn::new());
+                device.turns.len() - 1
+            }
+        };
 
-        if device.blocks.len() > 1 {
-            let bytes: usize = device.blocks.iter().map(PinnedBuffer::len).sum();
+        let turn = &mut device.turns[index];
+        if turn.blocks.len() > 1 {
+            let bytes: usize = turn.blocks.iter().map(PinnedBuffer::len).sum();
             // Grow geometrically and retain old blocks until the next quiescent generation
             // boundary (`drain_retired` + `platform::reclaim::flush()`) so `cuMemFreeHost` never
             // runs on `cuda-reclaim` concurrently with TP NCCL collectives and `cuMemHostAlloc`.
             let grown = PinnedBuffer::new(device.stream.device(), bytes.next_power_of_two())?;
-            let old = std::mem::replace(&mut device.blocks, vec![grown]);
+            let old = std::mem::replace(&mut turn.blocks, vec![grown]);
             device.retired.extend(old);
         }
-        device.used = 0;
+        turn.used = 0;
+        device.current = Some(index);
         Ok(())
     }
 
@@ -519,13 +579,6 @@ impl Slots {
         let count = device.retired.len();
         device.retired.clear();
         count
-    }
-
-    /// States that the stream has passed every copy issued since [`Slots::begin`].
-    pub(crate) fn settled(&mut self) {
-        if let Some(device) = &mut self.device {
-            device.unsettled = false;
-        }
     }
 
     /// Starts the sampling state of the requests a batch starts on their slots, `new_slots`
@@ -606,6 +659,17 @@ impl Slots {
                     &row,
                 )?;
             }
+            // The slot's request has proposed nothing yet: its future row holds the token it
+            // continues from (the commit or the decode start below installs it) and no
+            // proposal, so no step verifies the drafts of the slot's earlier request. The
+            // drafter proposes a chain: each future token follows the one before it.
+            let row = u64::from(own) * 4 * u64::from(self.width);
+            let empty = vec![NO_PROPOSAL; self.width as usize - 1];
+            self.write(Table::Future, row + 4, &empty)?;
+
+            let chain: Vec<i32> = (-1..self.width as i32 - 1).collect();
+            self.write(Table::Parents, row, &chain)?;
+
             if decode {
                 self.start_decode(new.slot, columns)?;
             }
@@ -672,7 +736,7 @@ impl Slots {
         self.write(Table::Predicates, own, &[1_u8])
     }
 
-    /// Copies `values` to byte `offset` of `table`, on the stream.
+    /// Copies `values` to byte `offset` of `table`, on the stream, from the step's staging turn.
     fn write<T: bytemuck::Pod>(&mut self, table: Table, offset: u64, values: &[T]) -> Result<()> {
         let Some(device) = &mut self.device else {
             return Ok(());
@@ -681,38 +745,39 @@ impl Slots {
         if source.is_empty() {
             return Ok(());
         }
+        let index = device
+            .current
+            .ok_or(Error::State("slot state was written before its step began"))?;
+        let destination = device.address(table) + offset;
+        let stream_device = device.stream.device();
+        let turn = &mut device.turns[index];
 
-        // The bytes take the next free bytes of the last block, or a block of their own.
-        let free = device
+        // The bytes take the next free bytes of the turn's last block, or a block of their own.
+        let free = turn
             .blocks
             .last()
-            .map_or(0, |block| block.len() - device.used);
+            .map_or(0, |block| block.len() - turn.used);
         if source.len() > free {
             let bytes = source.len().max(WRITE_BLOCK);
-            device
-                .blocks
-                .push(PinnedBuffer::new(device.stream.device(), bytes)?);
-            device.used = 0;
+            turn.blocks.push(PinnedBuffer::new(stream_device, bytes)?);
+            turn.used = 0;
         }
-        let Some(block) = device.blocks.last() else {
+        let Some(block) = turn.blocks.last() else {
             return Err(Error::State("the slot state holds no write buffer"));
         };
-        let at = device.used;
-        device.used += source.len();
+        let at = turn.used;
+        turn.used += source.len();
 
         // SAFETY: `at + source.len()` bytes lie inside the block, as reserved above, and no
-        // copy in flight reads them: the bytes written since `begin` are disjoint, and the
-        // copies of earlier steps completed before `begin` returned.
+        // copy in flight reads them: the bytes written since `begin` are disjoint, and the turn
+        // was taken only once the event behind every earlier copy that read it completed.
         unsafe {
             std::ptr::copy_nonoverlapping(source.as_ptr(), block.as_ptr().add(at), source.len());
         }
 
-        let destination = device.address(table) + offset;
-        device.unsettled = true;
-
         // SAFETY: the destination is `source.len()` bytes of a table of this value's storage,
         // which the callers address by a slot or a row the table holds; the source stays as
-        // written until the step's copies have completed (`begin`).
+        // written until the turn's event, recorded behind the copy, completed (`begin`).
         unsafe {
             platform::memcpy_async(
                 destination,
@@ -730,7 +795,6 @@ impl Slots {
             return Ok(());
         };
         let destination = device.address(table) + offset;
-        device.unsettled = true;
 
         // SAFETY: the destination is a row of a table of this value's storage, which the
         // caller addresses by a slot the table holds.

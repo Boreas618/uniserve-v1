@@ -21,6 +21,16 @@ pub(crate) const DEVICE: DeviceId = DeviceId(0);
 /// A failure of the bench itself: a missing device, a module that does not compile or load.
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+/// The packages the device cases compute with: the tree's built-in kernels, one instance the
+/// process shares, entered by every case's forward (`ops::packages::enter`).
+pub(crate) fn packages() -> Arc<dyn ops::Packages> {
+    static TREE: std::sync::OnceLock<Arc<dyn ops::Packages>> = std::sync::OnceLock::new();
+    Arc::clone(TREE.get_or_init(|| {
+        let builtins = registry::tree_builtins().expect("the tree's built-in packages build");
+        engine::modules::packages(builtins, None).expect("the built-in packages instantiate")
+    }))
+}
+
 /// The compile jobs of the device's modules.
 pub(crate) struct Kernels {
     jobs: Jobs,
@@ -86,7 +96,11 @@ impl Kernels {
             let image = ops::compute::load(&self.device, &directory)?;
             modules.push((key, Arc::new(image)));
         }
-        Ok(Arc::new(Generation::new(number).with_modules(modules)))
+        // The engine's generation serves the kernel sources of the packages the process built,
+        // which a package's kernel names its files from.
+        Ok(Arc::new(
+            engine::modules::generation(number).with_modules(modules),
+        ))
     }
 }
 

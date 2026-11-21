@@ -174,6 +174,9 @@ pub(crate) trait VideoCheckpoint: Send + Sync {
 /// A loaded video generation pipeline, as execution sizes and serves it.
 pub(crate) trait VideoModel: Send + Sync {
     fn serves(&self, phase: Phase) -> bool;
+    /// The kernels the base's calls on the pipeline's behalf resolve in: what a computation with
+    /// the pipeline enters (`ops::packages::enter`).
+    fn packages(&self) -> std::sync::Arc<dyn ops::Packages>;
     fn capacity(&self) -> LayoutCapacity;
     fn text_width(&self) -> u32;
     fn conditioning_width(&self) -> Option<u32>;

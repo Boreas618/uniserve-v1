@@ -29,28 +29,14 @@ use nn::family::TextPlacement;
 use nn::{DType, ExpertExchange, ImageRows, MetaWeights, Split, Tensor};
 use nn_testing::text::{self, WORKSPACE_BYTES};
 use nn_testing::{Launch, PAGE_TOKENS, Release, meta, record};
+use testkit::assets::{
+    QWEN3_6_35B_A3B, QWEN3_6_35B_A3B_NVFP4, QWEN3_8_FLASH_NEXT_NVFP4, QWEN3_30B_A3B,
+    QWEN3_30B_A3B_NVFP4, QWEN3_32B,
+};
 
 use crate::memory::context::{self, state_layers};
 use crate::memory::pool::{Blocks, CacheLayout, KvCacheConfig, KvCacheMemory};
 use crate::runner::model::StateViews;
-
-/// Qwen3.6-35B-A3B in BF16, at the commit the end-to-end cases serve.
-const QWEN3_6_35B_A3B: Release = Release {
-    repository: "Qwen/Qwen3.6-35B-A3B",
-    revision: "345d467b117d1fd5eda9b879a5988de9ae5f47a7",
-};
-
-/// Qwen3-30B-A3B in BF16, every layer routed, at the commit the end-to-end cases serve.
-const QWEN3_30B_A3B: Release = Release {
-    repository: "Qwen/Qwen3-30B-A3B",
-    revision: "ad44e777bcd18fa416d9da3bd8f70d33ebb85d39",
-};
-
-/// Qwen3-32B, the dense Qwen3, at the commit the end-to-end cases serve.
-const QWEN3_32B: Release = Release {
-    repository: "Qwen/Qwen3-32B",
-    revision: "9216db5781bf21249d130ec9da846c4624c16137",
-};
 
 /// Request slots of the recurrent state's buffers.
 const SLOTS: usize = 8;
@@ -58,13 +44,6 @@ const SLOTS: usize = 8;
 /// The launch that clears the decode kernel's arrival counters: a fill of the cache's workspace
 /// (`nn::functional::zero_arrival_counters_`), the one fill of a step.
 const COUNTERS: &str = "fill";
-
-/// Qwen3.8 Flash Next exported by RadixArk, its experts NVFP4, at the commit the end-to-end
-/// cases serve.
-const QWEN3_8_FLASH_NEXT_NVFP4: Release = Release {
-    repository: "RadixArk/Qwen3.8-Flash-Next-NVFP4",
-    revision: "7b719225242aacd3dbd3f9407468c2ee9a9d2594",
-};
 
 /// The index columns of a meta batch of `rows` rows of `tokens` tokens in all, whose rows may
 /// each read `row_pages` pages.
@@ -281,6 +260,7 @@ fn loaded(
         let deployment = proto::config::Package {
             directory: root.to_string_lossy().into_owned(),
             digest: String::new(),
+            kernels: proto::config::Kernels::new(),
         };
         super::module(&deployment).unwrap_or_else(|error| panic!("the package: {error}"))
     });
@@ -288,7 +268,10 @@ fn loaded(
         super::architecture(checkpoint.root()).expect("the checkpoint's architecture");
     let loader = super::loader(&checkpoint, &store).expect("the checkpoint's declaration");
     super::load(
-        module.as_ref(),
+        (
+            registry::tree_builtins().expect("the built-in packages build"),
+            module.as_ref(),
+        ),
         (&architecture, &family.request),
         (
             &checkpoint,
@@ -342,26 +325,18 @@ fn assert_launches_repeat(what: &str, first: &[Launch], second: &[Launch]) {
 
 /// A profile run of `model` at one rank of a split, `what`: a decode and a prefill bucket, each
 /// step recorded at the rank's place `axes` in its group and lent the expert group's exchange
-/// over `exchanged` ranks for a rank of an expert group, and for such a rank the joined step of
-/// a step with no tokens of its own (every routed layer's exchange).
+/// over `exchanged` ranks for a rank of an expert group.
 fn assert_rank_profiles(
     what: &str,
     model: &crate::package::PackageModel,
     axes: &[Split],
     exchanged: Option<u32>,
 ) {
-    let routes = model.experts().map(|shape| {
-        (
-            model.hidden() as usize,
-            shape.top as usize,
-            model.dtype(),
-            shape.encoded,
-        )
-    });
+    let routes = model
+        .experts()
+        .map(|shape| (model.hidden() as usize, model.dtype(), shape));
 
-    // A selection that chooses a token for each row and launches nothing: the runner's sampler.
-    let choose = |logits: &Tensor| Ok(meta(logits.dims()[0], DType::U32));
-
+    // A step lends no sampling record: the model's `sample` takes each row's largest logit.
     for (decode, rows, tokens) in [(true, 8_usize, 8_usize), (false, 2, 512)] {
         let row_pages = (tokens / rows).div_ceil(PAGE_TOKENS as usize).max(2);
         let history = model.token_history();
@@ -382,28 +357,18 @@ fn assert_rank_profiles(
             || {
                 let launches = step(model, &batch, axes, |stated, ids, pages, state| {
                     let sampling = meta((rows, 4), DType::F32);
-                    let mut select = choose;
                     model
                         .step(
                             stated,
                             (ids, &stated.logits_rows, &sampling),
                             (pages, state, lent.as_ref()),
-                            &mut select,
+                            None,
                         )
                         .map(drop)
                 });
                 model_launches(what, launches)
             },
         );
-    }
-
-    if let Some(ranks) = exchanged {
-        let lent = exchange(ranks, routes.expect("routed experts"), 8);
-        profiled(&format!("{what}: a joined step"), || {
-            let (joined, recording) = record(axes, || model.join_expert_step(&lent));
-            joined.unwrap_or_else(|error| panic!("{what}: a joined step: {error}"));
-            recording.launches
-        });
     }
 }
 
@@ -476,13 +441,13 @@ const SEQUENCE_SPLITS: [&str; 4] = [
 
 /// The rows of an expert group's exchange over `ranks` ranks for a model of `hidden` columns in
 /// `dtype` routing `top` experts a token, as execution lends them to a bucket of `tokens` tokens
-/// (`runner::step::experts::Regions::exchange`): each rank may send every token. The
-/// exchange of encoded experts runs in one launch, as a rank creates its transport for them.
+/// (`runner::step::experts::Regions::exchange`): each rank may send every token.
 fn exchange(
     ranks: u32,
-    (hidden, top, dtype, encoded): (usize, usize, DType, bool),
+    (hidden, dtype, routed): (usize, DType, nn::family::ExpertShape),
     tokens: usize,
 ) -> ExpertExchange {
+    let top = routed.top as usize;
     let rank_rows = tokens as u32;
     let rows = ranks as usize * tokens;
 
@@ -492,14 +457,12 @@ fn exchange(
         rank_rows,
         step_rows: rank_rows,
         multiprocessors: 148,
+        experts: routed.experts,
         states: meta((rows, hidden), dtype),
         ids: meta((rows, top), DType::U32),
         weights: meta((rows, top), DType::F32),
         combined: meta((rows, hidden), dtype),
         live: meta(1, DType::U32),
-        packed: meta((tokens, hidden / 2), DType::U8),
-        packed_scales: meta((tokens, hidden / 16), DType::F8E4M3),
-        fused: encoded,
         source_only: false,
     }
 }
@@ -631,8 +594,7 @@ fn the_qwen36_package_profiles_every_rank_of_every_split() {
 
 /// Every rank of every split of Qwen3.8 Flash Next profiles through its package: the tensor
 /// splits of 2 and 4 (key/value heads replicated at 4), the tensor group holding whole experts
-/// and the expert group exchanging its NVFP4 experts' routes in one launch; its pipeline and
-/// sequence splits are refused.
+/// and the expert group exchanging its routes; its pipeline and sequence splits are refused.
 #[test]
 #[ignore = "reads the Hugging Face release RadixArk/Qwen3.8-Flash-Next-NVFP4 and builds a package \
             for wasm32"]
@@ -696,12 +658,6 @@ fn the_qwen3_package_profiles_routed_and_dense_qwen3() {
     assert_rank_profiles("Qwen3-32B", &dense, &[], None);
 }
 
-/// Qwen3-30B-A3B exported in NVFP4 by NVIDIA, its attention and its experts packed.
-const QWEN3_30B_A3B_NVFP4: Release = Release {
-    repository: "nvidia/Qwen3-30B-A3B-NVFP4",
-    revision: "2538ded2a4edb247b4d2b4a8ba24e44bd4c017c3",
-};
-
 /// The Qwen3 package profiles Qwen3-30B-A3B in NVFP4: its encoded projections and expert stacks
 /// read as the export stores them.
 #[test]
@@ -714,7 +670,7 @@ fn the_qwen3_package_profiles_an_nvfp4_export() {
         Some("qwen3"),
         &TextPlacement::WHOLE,
     );
-    assert!(model.experts().is_some_and(|experts| experts.encoded));
+    assert!(model.experts().is_some());
     assert_rank_profiles("Qwen3-30B-A3B-NVFP4", &model, &[], None);
 }
 
@@ -737,17 +693,9 @@ fn the_qwen36_package_profiles_its_buckets() {
     assert_rank_profiles("Qwen3.6-35B-A3B", &model, &[], None);
 }
 
-/// Qwen3.6-35B-A3B exported by NVIDIA in ModelOpt's mixed precision: its attention and gated
-/// delta projections per-tensor FP8, its experts, shared experts and head weight-only NVFP4
-/// (`W4A16_NVFP4`), each expert one module.
-const QWEN3_6_35B_A3B_NVFP4: Release = Release {
-    repository: "nvidia/Qwen3.6-35B-A3B-NVFP4",
-    revision: "1355db6a052410cfd62085d94b58866fd0f2c3c5",
-};
-
 /// The Qwen3.6 package profiles the NVFP4 export on one rank: its weight-only experts are read
 /// as the export stores them, one module an expert, and multiplied by the products that decode
-/// them, whose expert group exchanges unencoded rows.
+/// them.
 #[test]
 #[ignore = "reads the Hugging Face release nvidia/Qwen3.6-35B-A3B-NVFP4 and builds a package for \
             wasm32"]
@@ -758,7 +706,7 @@ fn the_qwen36_package_profiles_a_weight_only_export() {
         Some("qwen36"),
         &TextPlacement::WHOLE,
     );
-    assert!(model.experts().is_some_and(|experts| !experts.encoded));
+    assert!(model.experts().is_some());
     assert_rank_profiles("Qwen3.6-35B-A3B-NVFP4", &model, &[], None);
 }
 
@@ -873,20 +821,18 @@ fn the_qwen36_package_prefills_image_rows() {
         ..batch
     };
     let batch = images(batch(false, rows, tokens, row_pages));
-    let choose = |logits: &Tensor| Ok(meta(logits.dims()[0], DType::U32));
 
     profiled(
         "a prefill of 2 rows of 256 tokens holding image rows",
         || {
             let launches = step(&package, &batch, &[], |stated, ids, pages, state| {
                 let sampling = meta((rows, 4), DType::F32);
-                let mut select = choose;
                 package
                     .step(
                         stated,
                         (ids, &stated.logits_rows, &sampling),
                         (pages, state, None),
-                        &mut select,
+                        None,
                     )
                     .map(drop)
             });
@@ -952,14 +898,8 @@ fn the_qwen36_mtp_package_drafts() {
             &format!("a draft of {rows} rows of {tokens} entries"),
             || {
                 let launches = draft_step(shape, hidden, &batch, |ids, rows_from, cache| {
-                    let mut argmax = |logits: &Tensor| nn::functional::argmax(logits);
                     package
-                        .draft_step(
-                            &batch,
-                            (ids, rows_from, &batch.logits_rows),
-                            cache,
-                            &mut argmax,
-                        )
+                        .draft_step(&batch, (ids, rows_from, &batch.logits_rows), cache)
                         .map(drop)
                 });
                 model_launches("the package's drafter", launches)
@@ -983,17 +923,15 @@ fn a_kernel_package_s_calls_name_the_modules_they_reach() {
     );
     let (rows, tokens) = (8, 8);
     let decode = batch(true, rows, tokens, 1);
-    let choose = |logits: &Tensor| Ok(meta(logits.dims()[0], DType::U32));
 
     let recording = recorded_step(&package, &decode, &[], |stated, ids, pages, state| {
         let sampling = meta((rows, 4), DType::F32);
-        let mut select = choose;
         package
             .step(
                 stated,
                 (ids, &stated.logits_rows, &sampling),
                 (pages, state, None),
-                &mut select,
+                None,
             )
             .map(drop)
     });

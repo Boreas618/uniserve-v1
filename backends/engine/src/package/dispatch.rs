@@ -1,0 +1,212 @@
+//! The kernels of a model's modules as the base calls them: the deployment's module over the
+//! built-in packages' module, instantiated for the base's own calls of operators.
+//!
+//! Every device computation the base performs is a call of an operator (`ops::call`): a strided
+//! copy, a cast or an elementwise function of its tensor library, a runner's commit of a step's
+//! tokens, an acceptance of drafts. No kernel of the base computes it. A computation in progress
+//! enters the kernels of the model it computes with (`ops::packages::enter`), and each call
+//! resolves its kernel at the most specific path registered in those modules, as the model's own
+//! calls do in the model's instance. A kernel edited in a package is therefore a change of module,
+//! which a generation takes, whichever side of the module boundary calls it.
+//!
+//! The instance is the model's modules', of its own: a call the base makes from inside one of the
+//! model's calls (a host object copying between tensors while the model computes) runs in this
+//! instance while the model's is busy, so no instance is entered twice. The operands of a call
+//! are lent to the kernel as tensors over the caller's memory for the call alone, and the kernel
+//! writes the tensors it is lent in place: it makes none.
+//!
+//! A paired forward compares a call of a function the update changed as the model's instance
+//! compares its own calls (`host::TensorHost::lend_compare`): the candidate writes shadow
+//! outputs, and the reference is the kernels of the model the update replaces, or the call's own
+//! kernel launched again under the kept generation for an update that keeps the model.
+
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use registry::{Access, Argument, Budget, Module, Registry};
+use service::lock;
+
+use super::host::{self, Files, Replaced, TensorHost};
+use super::{Loaded, LoadedState, refused};
+
+thread_local! {
+    /// The instances this thread is inside a call of a package's kernel of, the base having made
+    /// the call: a kernel that reached the base's operators again from inside would enter its own
+    /// instance twice, while a call into another instance (the serving side's, measuring a
+    /// compared call) computes there.
+    static CALLING: RefCell<Vec<*const Loaded>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The kernels of a generation's modules, in the instance the base's calls resolve in
+/// ([`ops::Packages`]).
+pub(crate) struct Kernels(Arc<Loaded>);
+
+impl Kernels {
+    /// The kernels of the deployment's `module` over the built-in packages' `builtins`.
+    ///
+    /// # Errors
+    ///
+    /// A module that does not instantiate.
+    pub(crate) fn new(builtins: &Module, module: Option<&Module>) -> nn::Result<Self> {
+        let (objects, host, _) = TensorHost::new(Files::default()).into_objects();
+        let registry =
+            Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
+        // The instance opens no model: its one use is the kernels it registers.
+        Ok(Self(Arc::new(Loaded::new(registry, host, 0))))
+    }
+
+    /// The kernels of a generation that replaces `serving`'s, whose compared calls take their
+    /// references there.
+    pub(crate) fn replaces(&self, serving: &Kernels) {
+        let replaced = Some(Arc::clone(&serving.0) as Arc<dyn Replaced>);
+        let loaded = lock(&self.0.0);
+        lock(&loaded.host).replace(replaced.as_ref());
+    }
+}
+
+impl ops::Packages for Kernels {
+    fn launch(&self, key: &str, arguments: &[ops::Argument<'_>]) -> ops::Result<String> {
+        let refused = |reason: String| ops::Error::Unsupported {
+            operation: "a package's kernel the base calls",
+            reason,
+        };
+        let instance = Arc::as_ptr(&self.0);
+        if CALLING.with(|calling| calling.borrow().contains(&instance)) {
+            return Err(refused(format!(
+                "`{key}` was called from inside a kernel of the same instance the base called, \
+                 which computes over the tensors it is lent and calls no operator of the base"
+            )));
+        }
+        CALLING.with(|calling| calling.borrow_mut().push(instance));
+        let launched = {
+            let mut loaded = lock(&self.0.0);
+            launch(&mut loaded, key, arguments)
+        };
+        CALLING.with(|calling| calling.borrow_mut().pop());
+        launched.map_err(refused)
+    }
+}
+
+/// Launches the kernel at `key` of `loaded`'s registry over `arguments`, each operand lent as a
+/// tensor over the caller's memory for the call alone; returns the path the kernel is registered
+/// at.
+fn launch(
+    loaded: &mut LoadedState,
+    key: &str,
+    arguments: &[ops::Argument<'_>],
+) -> Result<String, String> {
+    let path = loaded
+        .registry
+        .covering("Kernel", key)
+        .ok_or_else(|| format!("no package registers a kernel at `{key}` or any path above it"))?;
+
+    // The operands are tensors of the device the call computes on, or meta tensors at their
+    // addresses under a profile run, which fold into its launches' fingerprints as the GPU's do.
+    let device = match ops::compute::device().map_err(|error| error.to_string())? {
+        Some(gpu) => ops::cuda(gpu.0 as usize),
+        None => ops::meta(),
+    };
+    let host = Arc::clone(&loaded.host);
+    let mut written = Vec::new();
+    let listed = {
+        let mut host = lock(&host);
+        let handles = loaded.registry.objects_mut().handles_mut();
+        let mut lend = |operand: &ops::Operand, access: Access| -> Result<u32, String> {
+            // SAFETY: the caller's operand addresses memory that stays valid for the call, which
+            // the kernel computes over before the lending ends below.
+            let tensor =
+                unsafe { ops::lent(operand, &device) }.map_err(|error| error.to_string())?;
+            Ok(host.lend(handles, tensor, access))
+        };
+        let mut listed = Vec::with_capacity(arguments.len());
+        for argument in arguments {
+            listed.push(match argument {
+                ops::Argument::Read(operand) => Argument::Read(lend(operand, Access::Read)?),
+                ops::Argument::Write(operand) => {
+                    let handle = lend(operand, Access::Write)?;
+                    written.push(handle);
+                    Argument::Write(handle)
+                }
+                ops::Argument::Integer(value) => Argument::Integer(*value),
+                ops::Argument::Float(value) => Argument::Float(*value),
+                ops::Argument::Text(text) => Argument::Text(text.clone()),
+            });
+        }
+        listed
+    };
+
+    let computed = compute(loaded, key, &listed, &written);
+    lock(&host).end_lending(loaded.registry.objects_mut().handles_mut());
+
+    // A deployment module that trapped is instantiated again, so the next call finds it whole.
+    if loaded.registry.deployment_ended().is_some() {
+        loaded
+            .registry
+            .reinstantiate_deployment()
+            .map_err(|error| error.to_string())?;
+    }
+    computed.map(|()| path)
+}
+
+/// Computes the kernel at `key` over the lent `arguments`, whose tensors `written` the call
+/// writes: by the kernel alone, or, in a paired forward that compares the call, by the candidate
+/// over shadow outputs and then by the reference over the tensors themselves.
+pub(super) fn compute(
+    loaded: &mut LoadedState,
+    key: &str,
+    arguments: &[Argument],
+    written: &[u32],
+) -> Result<(), String> {
+    let compares = lock(&loaded.host).compares(key);
+    let lent = match compares {
+        true => {
+            let mut host = lock(&loaded.host);
+            let handles = loaded.registry.objects_mut().handles_mut();
+            host.lend_compare(handles, written)
+        }
+        false => Ok(()),
+    };
+
+    // A candidate whose lend or launch fails refuses the update without abandoning the forward:
+    // the reference runs over the real tensors all the same (`TensorHost::refuse_call`).
+    let candidate = lent.and_then(|()| {
+        let made = loaded
+            .registry
+            .call::<_, Vec<u32>>("Kernel", key, host::LAUNCH_ARGUMENTS, &arguments)
+            .map_err(|error| error.to_string())?;
+        match made.is_empty() {
+            true => Ok(()),
+            false => Err(format!(
+                "`{key}` made {} tensors, and a kernel the base calls writes those it is lent",
+                made.len()
+            )),
+        }
+    });
+    if !compares {
+        return candidate;
+    }
+
+    let mut host = lock(&loaded.host);
+    let handles = loaded.registry.objects_mut().handles_mut();
+    host.restore_compare(handles, written)?;
+    if !host.reruns() {
+        return match candidate {
+            Ok(()) => host.compare_call(handles, key, arguments, written),
+            Err(reason) => host.refuse_call(handles, key, arguments, &reason),
+        };
+    }
+    drop(host);
+
+    // An update that keeps the model computes the reference by the call's own kernel launched
+    // again over the real tensors, under the kept generation, whose modules it replaces.
+    ops::comparison::keep(true).map_err(|error| error.to_string())?;
+    let reference = loaded
+        .registry
+        .call::<_, Vec<u32>>("Kernel", key, host::LAUNCH_ARGUMENTS, &arguments)
+        .map(drop)
+        .map_err(|error| error.to_string());
+    ops::comparison::keep(false).map_err(|error| error.to_string())?;
+    let mut host = lock(&loaded.host);
+    let handles = loaded.registry.objects_mut().handles_mut();
+    host.rerun_call(handles, key, written, (candidate, reference))
+}

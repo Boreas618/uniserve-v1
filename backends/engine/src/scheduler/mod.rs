@@ -206,7 +206,7 @@ pub struct Scheduler {
     /// What the model said each request computes next (`Model::next`), with how far the request
     /// had come when it was asked ([`Request::computed`]); a request is asked again once it came
     /// further. Empty for a scheduler that asks no model ([`Scheduler::serve_model`]).
-    next: HashMap<RequestId, (request::Progress, Option<uniserve::model::Call>)>,
+    next: HashMap<RequestId, (request::Progress, Option<uniserve::model::Forward>)>,
     executor: Box<dyn Executor>,
     output: Sender<Output>,
     /// While `update` applies a batch's output, the events it has produced, which leave together
@@ -271,7 +271,8 @@ impl Scheduler {
     /// The scheduler's limits are `config`'s, lowered to what the workers hold (SD §7.1): the
     /// running requests to the slots the groups hold for them, a step's tokens to the widest
     /// prefill bucket the workers captured and its calls to their largest bucket's rows. Its
-    /// policy is `module`, constructed from the package's `parameters` and instantiated on the
+    /// policy is `module` over `builtins`, the first generation's deployment module and built-in
+    /// packages' module, constructed from the package's `parameters` and instantiated on the
     /// scheduler's own snapshot, as every later generation's is (SD §3.9, §5.2): the groups and
     /// the phases they serve, with no request and no cached block; its limits are checked against
     /// what the workers captured. Its first request to the buffer pool is `List`, which teaches
@@ -298,7 +299,7 @@ impl Scheduler {
         scheduler: usize,
         queue: QueuePair,
         groups: Vec<(WorkerGroupConfig, Capacity)>,
-        module: Option<registry::Module>,
+        (builtins, module): (registry::Module, Option<registry::Module>),
         executor: Box<dyn Executor>,
         output: Sender<Output>,
         generations: Arc<Generations>,
@@ -342,7 +343,7 @@ impl Scheduler {
 
         let bounds = ceilings(workers.iter().map(|worker| &worker.capacity));
         let schedule =
-            Schedule::new(module, config.schedule_fuel.get()).map_err(Error::Schedule)?;
+            Schedule::new(builtins, module, config.schedule_fuel.get()).map_err(Error::Schedule)?;
         let budget = Budget::of(&tuning.load(), &bounds, &config);
 
         // The groups of a media deployment serve parts of one pipeline, whose products the
@@ -562,8 +563,11 @@ impl Scheduler {
             Message::Drain(cause, deadline, shrink, reply) => {
                 self.drain(cause, deadline, shrink, reply);
             }
-            Message::SetSchedule(module, reply) => {
-                let switched = self.schedule.switch(module).map_err(Error::Schedule);
+            Message::SetSchedule(builtins, module, reply) => {
+                let switched = self
+                    .schedule
+                    .switch(builtins, module)
+                    .map_err(Error::Schedule);
                 let _ = reply.send(switched);
             }
             Message::RollbackSchedule(reply) => {
@@ -881,14 +885,7 @@ impl Scheduler {
                 // The tokens the step charges the call (`charge`): a verification's are its token
                 // and its drafts, beyond which its proposals write (`holds_blocks_for`).
                 let tokens = match function {
-                    "verify" => {
-                        let group = request
-                            .placement
-                            .get(function)
-                            .and_then(|id| self.group(*id));
-                        let eos = group.map_or(&[][..], |group| &group.capacity.eos_token_ids[..]);
-                        1 + request.drafts(eos)
-                    }
+                    "verify" => 1 + request.drafts(),
                     _ => end.saturating_sub(start),
                 };
                 let call = (function, tokens);

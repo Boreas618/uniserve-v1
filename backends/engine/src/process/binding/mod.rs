@@ -120,9 +120,9 @@ use crate::worker::{Error, Result, Worker};
 /// value and state planes, with the flags, scales and index keys beside them.
 pub(crate) const KV_POOL: &str = "kv";
 
-/// What a load of the served model reads: which checkpoint, which expert sits in which slot, and
-/// the drafts it serves.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// What a load of the served model reads: which checkpoint, which expert sits in which slot, the
+/// drafts it serves, and the packages whose modules compute it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Target {
     /// The checkpoint's directory.
     pub checkpoint: PathBuf,
@@ -136,6 +136,26 @@ pub(crate) struct Target {
     /// The deployment's root package whose module's model the rank loads; `None` for the
     /// engine's own family.
     pub package: Option<proto::config::Package>,
+    /// The built-in packages of the same generation, whose module the rank's model registry
+    /// layers `package`'s over.
+    pub builtins: proto::config::Package,
+}
+
+impl Target {
+    /// What the ranks of a launch of `config` load: its checkpoint at its drafts, computed by its
+    /// packages, with each routed layer's experts in the slots `experts` states.
+    pub(crate) fn of(
+        config: &proto::config::EngineConfig,
+        experts: BTreeMap<String, Vec<u32>>,
+    ) -> Self {
+        Self {
+            checkpoint: PathBuf::from(&config.model.model),
+            experts,
+            drafts: config.speculative.num_draft_tokens,
+            package: config.package.clone(),
+            builtins: config.builtins.clone(),
+        }
+    }
 }
 
 /// How a rank loads its model: the model crates are the executable's, so this crate reaches them
@@ -824,22 +844,21 @@ impl WeightBinding {
             .collect()
     }
 
-    /// What a generation update that replaces `operators` asks of every rank's device, this
-    /// process's (`extra`, each rank's bytes beside what serves, by its device) then each
-    /// peer's, in rank order ([`UpdateRoom`]); a peer measures its own runners under `options`,
-    /// the generation's graph options where they differ from the serving ones.
+    /// What a generation update asks of every rank's device, this process's (`extra`, each
+    /// rank's bytes beside what serves, by its device) then each peer's, in rank order
+    /// ([`UpdateRoom`]); a peer measures its own runners under `options`, the generation's graph
+    /// options where they differ from the serving ones, and counts every graph of a runner they
+    /// keep the shape of.
     ///
     /// # Errors
     ///
     /// When a rank's quota or device cannot be read, here or on a peer's host.
     pub(crate) fn update_rooms(
         &self,
-        operators: &BTreeSet<String>,
         options: Option<&proto::config::GraphOptions>,
         extra: impl Fn(DeviceId) -> u64,
     ) -> Result<Vec<UpdateRoom>> {
         let responses = self.ask_peers(None, || DataOperation::UpdateRoom {
-            operators: operators.iter().cloned().collect(),
             options: options.cloned(),
         })?;
         let here = self.update_rooms_here(extra);
@@ -1182,15 +1201,24 @@ impl WeightBinding {
     }
 
     /// Waits until every peer's own preparation of generation `generation` ended, which its
-    /// daemon commands (`docs/architecture.md`, "Generations"): no shadow batch of the generation
-    /// reaches a peer's ranks before they hold it.
+    /// daemon commands (`docs/architecture.md`, "Generations"), and returns the functions the
+    /// generation changes on the peers' ranks, each once: no shadow batch of the generation
+    /// reaches a peer's ranks before they hold it, and the shadow pass compares what any rank's
+    /// preparation found changed.
     ///
     /// # Errors
     ///
     /// A peer whose preparation failed, or did not end within its bound.
-    pub(crate) fn prepared(&self, generation: u64) -> Result<()> {
+    pub(crate) fn prepared(&self, generation: u64) -> Result<Vec<String>> {
         let responses = self.ask_peers(None, || DataOperation::Prepared { generation })?;
-        expect_unit(responses)
+        let changed: BTreeSet<String> = collect_replies(responses, |reply| match reply {
+            OperatedReply::Changed(changed) => Ok(changed),
+            other => Err(other),
+        })?
+        .into_iter()
+        .flatten()
+        .collect();
+        Ok(changed.into_iter().collect())
     }
 
     /// The operators every peer's ranks have no comparison for in the generation update in

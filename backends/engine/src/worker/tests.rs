@@ -12,7 +12,6 @@ use crate::batch::{
     Batch, BatchId, BatchOutput, CallOutput, CallStatus, Columns, MediaRow, Shape as BatchShape,
 };
 use crossbeam_channel::{Receiver, Sender};
-use nn::functional::{embedding, rms_norm};
 use ops::Generation;
 use proto::request::RequestId;
 use storage::QueuePair;
@@ -20,7 +19,7 @@ use storage::runtime::{self, Completion, GroupId, Medium, OwnerId, Request, Run}
 use tensor::{DType, Tensor};
 
 use super::watchdog::Watchdog;
-use super::{Sequences, Worker};
+use super::{Change, Sequences, Worker};
 use crate::executor::Route;
 use crate::executor::peers::{Liveness, Remote, accept, register};
 use crate::executor::upstream::Upstream;
@@ -101,7 +100,7 @@ impl LoggingRunner {
             ops::retained(address, dims, DType::BF16, &ops::meta()).unwrap()
         };
 
-        Self {
+        let runner = Self {
             name,
             functions: vec![function.to_owned()],
             buckets: vec![
@@ -118,7 +117,11 @@ impl LoggingRunner {
             copying: false,
             in_flight: None,
             launched: Vec::new(),
-        }
+        };
+        // A start profiles every runner of a rank before its worker captures the runner's
+        // buckets (`process::ranks`), so the workers here are handed profiled runners too.
+        runner.graphs.profile_run(&runner).unwrap();
+        runner
     }
 
     fn state(&self, what: String) {
@@ -132,14 +135,11 @@ impl Forward for LoggingRunner {
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
+        let _packages = ops::packages::enter(crate::runner::graphs::tests::packages());
         let ids = self.graphs.input(0, bucket.rows as usize, DType::U32)?;
-        let hidden = embedding(&ids, &self.table, 0)?;
-        Ok(vec![rms_norm(
-            &hidden,
-            &self.gain,
-            1e-6,
-            false,
-            hidden.dtype(),
+        let hidden = crate::runner::graphs::tests::embedded(&ids, &self.table)?;
+        Ok(vec![crate::runner::graphs::tests::scaled(
+            &hidden, &self.gain,
         )?])
     }
 
@@ -197,7 +197,7 @@ impl Runner for LoggingRunner {
 
     /// A runner with steps in flight launches every batch with rows and returns: the test ends
     /// its device work.
-    fn start(&mut self, batch: &Batch, tables: &BlockTables, resume: Waker) -> Result<bool> {
+    fn start(&mut self, batch: &Arc<Batch>, tables: &BlockTables, resume: Waker) -> Result<bool> {
         let _ = tables;
         let Some(in_flight) = &self.in_flight else {
             return Ok(false);
@@ -315,7 +315,6 @@ fn profiled_keys() -> std::collections::BTreeSet<(std::borrow::Cow<'static, str>
         Arc::new(crate::modules::kernels::generation(0)),
         &Log::default(),
     );
-    profiled.graphs.profile_run(&profiled).unwrap();
     profiled.graphs.keys()
 }
 
@@ -717,8 +716,8 @@ fn a_generation_is_prepared_switched_to_and_committed_on_every_runner_between_ba
     lock(&log).clear();
 
     // The preparation captures every bucket beside the serving graphs, which serve meanwhile.
-    let next = replacing(&kernels, 2, "rms_norm");
-    output_of(&worker.prepare(next, None).unwrap());
+    let next = replacing(&kernels, 2, "elementwise_binary");
+    output_of(&worker.prepare(next, Change::Kernels).unwrap());
     output_of(&worker.ready(2, None));
     assert_eq!(captures(&log).len(), 6);
     assert_eq!(generations(&worker), [1, 1]);
@@ -765,7 +764,10 @@ fn buckets_become_ready_in_order_and_switch_ahead_of_the_others() {
     // installed, is refused.
     let (release, held) = hold(&worker);
     let prepare = worker
-        .prepare(replacing(&kernels, 2, "rms_norm"), None)
+        .prepare(
+            replacing(&kernels, 2, "elementwise_binary"),
+            Change::Kernels,
+        )
         .unwrap();
     let early = worker
         .switch_buckets(2, vec![(0, Bucket::decode(2, true))])
@@ -780,8 +782,8 @@ fn buckets_become_ready_in_order_and_switch_ahead_of_the_others() {
     );
 
     // Graphs with no device replay nothing, so every bucket was replayed as often: the order is
-    // the runner's capture order, largest first.
-    let order = worker.order(2).unwrap();
+    // the runner's capture order, largest first, and every bucket has a graph that serves it.
+    let (order, fresh) = worker.order(2).unwrap();
     assert_eq!(
         order,
         [
@@ -790,6 +792,7 @@ fn buckets_become_ready_in_order_and_switch_ahead_of_the_others() {
             (0, Bucket::decode(2, true)),
         ]
     );
+    assert_eq!(fresh, 0);
 
     // Once ready, a bucket switches ahead of the others; a key of a bucket the worker holds no
     // graph of is ready at once.
@@ -813,7 +816,10 @@ fn a_generation_is_rolled_back_prepared_or_on_trial() {
     // starts from the serving generation.
     output_of(
         &worker
-            .prepare(replacing(&kernels, 2, "rms_norm"), None)
+            .prepare(
+                replacing(&kernels, 2, "elementwise_binary"),
+                Change::Kernels,
+            )
             .unwrap(),
     );
     output_of(&worker.rollback(2).unwrap());
@@ -825,7 +831,10 @@ fn a_generation_is_rolled_back_prepared_or_on_trial() {
     // On trial: the generation it replaced serves again.
     output_of(
         &worker
-            .prepare(replacing(&kernels, 3, "rms_norm"), None)
+            .prepare(
+                replacing(&kernels, 3, "elementwise_binary"),
+                Change::Kernels,
+            )
             .unwrap(),
     );
     output_of(&worker.ready(3, None));
@@ -839,33 +848,44 @@ fn a_generation_is_rolled_back_prepared_or_on_trial() {
     assert_eq!(generations(&worker), [1, 1]);
 }
 
+/// A switch taken before the capture thread gave back any bucket serves the generation on every
+/// runner, the buckets still captured held on the kept one; their captures are installed during
+/// the trial, which then commits, or rolls every runner back.
 #[test]
-fn a_switch_before_every_capture_was_installed_switches_no_runner() {
+fn a_switch_before_every_capture_was_installed_holds_the_buckets_still_captured() {
     let log = Log::default();
     let (worker, kernels) = worker(&["a", "b"], &log);
     output_of(&worker.warm_up().unwrap());
 
-    // The preparation begins, and the switch is taken before the capture thread given back
-    // any bucket.
+    // The preparation begins, and the switch is taken before the capture thread gave back any
+    // bucket.
     let (release, held) = hold(&worker);
     let prepare = worker
-        .prepare(replacing(&kernels, 2, "rms_norm"), None)
+        .prepare(
+            replacing(&kernels, 2, "elementwise_binary"),
+            Change::Kernels,
+        )
         .unwrap();
     let switch = worker.switch(2).unwrap();
     drop(release);
     output_of(&held);
-
-    let refused = failure_of(&switch);
-    assert!(refused.contains("is not prepared"), "{refused}");
     output_of(&prepare);
+    output_of(&switch);
+    assert_eq!(generations(&worker), [2, 2]);
+
+    // Every capture is installed on trial, and the rollback serves the kept generation again.
+    output_of(&worker.ready(2, None));
+    output_of(&worker.rollback(2).unwrap());
     assert_eq!(generations(&worker), [1, 1]);
 
     // A generation that lacks a kernel the runners launch fails its capture: it is never
     // ready, and is not being prepared once rolled back.
-    output_of(&worker.rollback(2).unwrap());
     output_of(
         &worker
-            .prepare(Arc::new(crate::modules::kernels::generation(4)), None)
+            .prepare(
+                Arc::new(crate::modules::kernels::generation(4)),
+                Change::Kernels,
+            )
             .unwrap(),
     );
     let refused = failure_of(&worker.ready(4, None));
@@ -873,7 +893,10 @@ fn a_switch_before_every_capture_was_installed_switches_no_runner() {
     output_of(&worker.rollback(4).unwrap());
     output_of(
         &worker
-            .prepare(replacing(&kernels, 5, "rms_norm"), None)
+            .prepare(
+                replacing(&kernels, 5, "elementwise_binary"),
+                Change::Kernels,
+            )
             .unwrap(),
     );
     output_of(&worker.ready(5, None));
@@ -888,7 +911,11 @@ fn a_preparation_that_keeps_every_graph_captures_nothing() {
     output_of(&worker.warm_up().unwrap());
     lock(&log).clear();
 
-    output_of(&worker.prepare(Arc::new(kernels.next(2)), None).unwrap());
+    output_of(
+        &worker
+            .prepare(Arc::new(kernels.next(2)), Change::Kernels)
+            .unwrap(),
+    );
     output_of(&worker.submit(1, batch(1, "decode", 2)).unwrap());
     output_of(&worker.ready(2, None));
     assert!(captures(&log).is_empty());
@@ -1001,6 +1028,35 @@ fn the_watchdog_reads_the_job_in_flight_longest_with_its_batch() {
     );
 }
 
+/// A batch whose work runs on another thread (a step its runner's lander lands) takes its place
+/// again by its submission once that work ended: its settling turn comes before every job
+/// submitted after it, and after those submitted before it.
+#[test]
+fn a_resumed_batch_settles_before_the_jobs_submitted_after_it() {
+    let queue = super::queue::Queue::new(vec!["decode".to_owned()]);
+    let execute = |id: u64| super::Job::Execute {
+        batch: Arc::new(batch(id, "decode", 2)),
+        sequence: Some(id),
+        guard: None,
+    };
+    let taken = |queue: &super::queue::Queue| match queue.next().map(|entry| entry.job) {
+        Some(super::Job::Execute { batch, .. }) => batch.id.0,
+        _ => panic!("the queue held no batch"),
+    };
+
+    let _first = queue.submit(execute(1)).unwrap();
+    let _before = queue.submit(execute(2)).unwrap();
+    let entry = queue.next().unwrap();
+    queue.park(1, entry);
+    // Batch 2 was submitted after batch 1 and is taken while batch 1's work runs.
+    assert_eq!(taken(&queue), 2);
+
+    let _after = queue.submit(execute(3)).unwrap();
+    queue.resume(1);
+    assert_eq!(taken(&queue), 1, "the settling turn waits for no later job");
+    assert_eq!(taken(&queue), 3);
+}
+
 #[test]
 fn a_closed_queue_cancels_its_queued_jobs_and_takes_no_other() {
     let log = Log::default();
@@ -1046,7 +1102,10 @@ fn a_shadow_batch_compares_only_what_its_generation_changes() {
     // A generation that changes no function runs no paired forward.
     output_of(
         &worker
-            .prepare(replacing(&kernels, 2, "rms_norm"), None)
+            .prepare(
+                replacing(&kernels, 2, "elementwise_binary"),
+                Change::Kernels,
+            )
             .unwrap(),
     );
     output_of(&shadow(2));

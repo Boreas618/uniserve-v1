@@ -51,10 +51,11 @@ mod shapes;
 pub(crate) mod start;
 pub(crate) mod video;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::executor::messages::RankOperation;
@@ -99,7 +100,12 @@ enum Completed {
     Switched {
         generation: u64,
         shaped: Option<Box<Shaped>>,
-        result: Result<()>,
+        result: Result<Option<generation::Switching>>,
+    },
+    /// The switch of generation `generation`'s buckets during its trial failed for `reason`.
+    SwitchingFailed {
+        generation: u64,
+        reason: String,
     },
     Committed {
         generation: u64,
@@ -143,15 +149,19 @@ enum Completed {
     InstallProgram {
         front: usize,
         id: u64,
-        package: Option<proto::config::Package>,
-        module: Option<registry::Module>,
-        wasm: Vec<u8>,
+        /// The program's packages, the built-in packages and the deployment's.
+        target: (proto::config::Package, Option<proto::config::Package>),
+        /// The program's modules, the built-in packages' and the deployment's, which every
+        /// scheduler's schedule switches to.
+        schedule: (registry::Module, Option<registry::Module>),
+        /// The same modules as the reply hands them to the siblings.
+        built: (crate::modules::Built, Option<crate::modules::Built>),
     },
     ProgramInstalled {
         front: usize,
         id: u64,
-        package: Option<proto::config::Package>,
-        wasm: Vec<u8>,
+        target: (proto::config::Package, Option<proto::config::Package>),
+        built: (crate::modules::Built, Option<crate::modules::Built>),
         result: Result<()>,
     },
     Noop,
@@ -185,18 +195,25 @@ pub(crate) enum Input {
 }
 
 /// A prepared generation's graph options where they differ from the serving ones, with the
-/// bounds they hold the engine to ([`shapes::Bounds`]).
+/// bounds they hold the engine to ([`shapes::Bounds`]), and whether they shape the runners
+/// otherwise (`generation::Options::reshapes`): only such options switch the schedulers' limits.
 struct Shaped {
     options: proto::config::GraphOptions,
     bounds: shapes::Bounds,
+    reshapes: bool,
 }
 
-/// What a preparation made ready: the deployment's module the generation's schedulers serve
-/// (none for the built-in schedule alone), and its graph options where they differ from the
-/// serving ones.
+/// What a preparation made ready: the modules the generation's schedulers serve, its built-in
+/// packages' module and its deployment's module (none for the built-in schedule alone), and its
+/// graph options where they differ from the serving ones.
 struct Prepared {
-    schedule: Option<registry::Module>,
+    schedule: (registry::Module, Option<registry::Module>),
     shaped: Option<Shaped>,
+    /// The functions the generation changes on this process's ranks, which a peer states to the
+    /// scheduler node's shadow pass (`generation::compare`).
+    changed: Vec<String>,
+    /// The kernel sources of the generation's packages, for a generation of other graph options.
+    sources: Option<Arc<ops::compute::Sources>>,
 }
 
 /// Runs the main process `launch` describes, until its daemon commands
@@ -254,8 +271,12 @@ pub fn run(launch: EngineArgs) -> Result<()> {
     let lost = main.link_closed();
     let room = main.room();
     let start: Start = Box::new(move |launch| {
-        // Every scheduler serves the deployment's schedule, when its module registers one.
-        let schedule = generation::schedule(launch.engine_config.package.as_ref())?;
+        // Every scheduler serves the deployment's schedule, when its module registers one, over
+        // the launch's built-in packages.
+        let schedule = generation::schedule(
+            &launch.engine_config.builtins,
+            launch.engine_config.package.as_ref(),
+        )?;
         let liveness = Liveness::new(lost);
 
         start::start(launch, &storage, schedule, liveness, room)
@@ -377,6 +398,13 @@ pub(crate) struct MainProcess {
     /// of a generation of other options keeps, with the bounds they held the engine to.
     options: proto::config::GraphOptions,
     kept_options: Option<Shaped>,
+    /// The kernel sources of the generation switched to on trial, which the base takes once it
+    /// commits ([`ops::set_sources`]).
+    trial_sources: Option<Arc<ops::compute::Sources>>,
+    /// The switch of the trial's buckets after its hottest group, which goes on while the
+    /// generation is on trial ([`generation::Switching`]): the commit waits for it, and a
+    /// rollback stops it.
+    switching: Option<generation::Switching>,
     /// Whether the KV cache gave segments back for the graphs of the generation update in
     /// flight, which it grows back into once the update ends.
     update_yielded: Arc<std::sync::atomic::AtomicBool>,
@@ -393,8 +421,9 @@ pub(crate) struct MainProcess {
     /// The engine's identity of each admitted request, by its stream's front and the identity
     /// that front gives it: each front numbers its own requests.
     named: HashMap<(usize, RequestId), RequestId>,
-    /// The engine identity the next admitted request takes.
-    next_request: u64,
+    /// The engine identity the next admitted request takes, and the identity the next choice
+    /// that `HandleBytes` lowers names its probe spans by: one sequence, so no two collide.
+    next_request: Arc<AtomicU64>,
     /// The requests the pause gate holds, in arrival order, each with its front and the media of
     /// its conditions.
     held: VecDeque<(usize, wire::Request, Vec<Arc<proto::MappedMedia>>)>,
@@ -492,13 +521,15 @@ impl MainProcess {
             prepared: None,
             options,
             kept_options: None,
+            trial_sources: None,
+            switching: None,
             update_yielded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             engine: None,
             streams: HashMap::new(),
             finished: HashMap::new(),
             finished_order: VecDeque::new(),
             named: HashMap::new(),
-            next_request: 1,
+            next_request: Arc::new(AtomicU64::new(1)),
             held: VecDeque::new(),
             paused: false,
             recompute: false,
@@ -562,14 +593,14 @@ impl MainProcess {
     fn handle_bytes(&mut self, front: usize, req: wire::HandleBytes) {
         let slot = Arc::clone(&self.handler);
         let router_slot = Arc::clone(&self.router);
-        let package = self.options.package.clone();
+        let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
         let chat = self.chat_engine();
         let video = self.video_engine();
         let limits = self.engine.as_ref().map(|e| e.limits.clone());
         let fallback_max_logprobs = self.options.max_logprobs;
         let engine_config = self.launch.engine_config.clone();
-        let probe_request_id = self.next_request;
-        self.next_request = self.next_request.saturating_add(1);
+        let probes = Arc::clone(&self.next_request);
+        let agreed = self.agreed;
         let arrived_at = crate::probes::now();
 
         self.work(Box::new(move || {
@@ -585,12 +616,14 @@ impl MainProcess {
                     host.set_context(context);
                     host.set_video_engine(video);
                 } else {
+                    let built = crate::package::module(&builtins)
+                        .map_err(|err| anyhow::anyhow!("{err}"))?;
                     let module = package
                         .as_ref()
                         .map(crate::package::module)
                         .transpose()
                         .map_err(|err| anyhow::anyhow!("{err}"))?;
-                    let host = handlers::HandlerHost::new(module.as_ref(), "/", context)
+                    let host = handlers::HandlerHost::new(&built, module.as_ref(), "/", context)
                         .map_err(|err| anyhow::anyhow!("{err}"))?;
                     host.set_video_engine(video);
                     *guard = Some(host);
@@ -677,33 +710,52 @@ impl MainProcess {
                                     compute: None,
                                 })
                             };
-                        let body = match request.action() {
-                            Some(uniserve::request::Action::Chat(body)) => body.clone(),
-                            _ => {
-                                return Ok(Some(wire::operated::Reports::HandledBytes(
-                                    respond_failed(
-                                        host,
-                                        &key,
-                                        &request,
-                                        uniserve::handler::Failure {
-                                            status: 501,
-                                            code: "unsupported_action".to_owned(),
-                                            message: "action is not supported on this engine"
-                                                .to_owned(),
-                                            param: None,
-                                        },
-                                    )?,
-                                )));
+                        // A chat request renders its messages into one choice and a
+                        // completion tokenizes its prompts into one choice per prompt and
+                        // sample; every choice lowers into a generation request of its own,
+                        // which the rest of this path routes, submits and formats alike. The
+                        // daemon's engine client names each request as it submits it.
+                        let lowered = match request.action() {
+                            Some(uniserve::request::Action::Chat(body)) => chat
+                                .lower_request(
+                                    body,
+                                    RequestId(0),
+                                    request.is_streamed(),
+                                    limits.as_ref(),
+                                    fallback_max_logprobs,
+                                )
+                                .map(|lowered| vec![lowered]),
+                            Some(uniserve::request::Action::Completion(body)) => chat
+                                .lower_completion(
+                                    body,
+                                    RequestId(0),
+                                    request.is_streamed(),
+                                    limits.as_ref(),
+                                    fallback_max_logprobs,
+                                ),
+                            _ => Err(uniserve::handler::Failure {
+                                status: 501,
+                                code: "unsupported_action".to_owned(),
+                                message: "action is not supported on this engine".to_owned(),
+                                param: None,
+                            }),
+                        }
+                        .and_then(|choices| {
+                            // A daemon of an earlier interface computes one choice per response.
+                            if choices.len() > 1 && agreed.0 < proto::CHOICES {
+                                return Err(uniserve::handler::Failure {
+                                    status: 501,
+                                    code: "unsupported_action".to_owned(),
+                                    message: "this deployment's daemon computes one choice per \
+                                              response"
+                                        .to_owned(),
+                                    param: Some("prompt".to_owned()),
+                                });
                             }
-                        };
-                        let lowered = match chat.lower_request(
-                            &body,
-                            RequestId(probe_request_id),
-                            request.is_streamed(),
-                            limits.as_ref(),
-                            fallback_max_logprobs,
-                        ) {
-                            Ok(lowered) => lowered,
+                            Ok(choices)
+                        });
+                        let mut choices = match lowered {
+                            Ok(choices) => choices.into_iter(),
                             Err(failure) => {
                                 return Ok(Some(wire::operated::Reports::HandledBytes(
                                     respond_failed(host, &key, &request, failure)?,
@@ -711,25 +763,7 @@ impl MainProcess {
                             }
                         };
 
-                        // Route across serving replicas using the deployment's wasm `Schedule`.
-                        let slots: Vec<router::Slot> =
-                            req.slots.iter().map(router::Slot::from).collect();
-                        let route = service::lock(&router_slot).route(
-                            &engine_config,
-                            package.as_ref(),
-                            &lowered.generation,
-                            &slots,
-                        );
-                        let (prefill_slot, decode_slot) = match route {
-                            Some((prefill, decode)) => {
-                                (u32::try_from(prefill).ok(), u32::try_from(decode).ok())
-                            }
-                            None => (None, None),
-                        };
-
                         let streamed = request.is_streamed();
-                        let has_stop_strings = !lowered.stop_strings.is_empty();
-                        let return_logprobs = lowered.return_logprobs;
                         // Strip the raw HTTP body immediately after lowering so neither the
                         // initial SSE head nor subsequent `FormatEvents` IPC calls copy or
                         // serialize large prompts through msgpack or wasm linear memory.
@@ -740,34 +774,72 @@ impl MainProcess {
                         } else {
                             Vec::new()
                         };
-                        let prompt_tail =
-                            chat.prompt_reasoning_tail(&lowered.generation.prompt_token_ids);
-                        let session = chat::ChatFormatSession::new(
-                            key,
-                            request,
-                            &lowered,
-                            prompt_tail,
-                            probe_request_id,
-                            arrived_at,
-                        );
+
+                        // Each choice is routed across the serving replicas by the deployment's
+                        // wasm `Schedule`, and its probe spans name a request of its own.
+                        let slots: Vec<router::Slot> =
+                            req.slots.iter().map(router::Slot::from).collect();
+                        let mut has_stop_strings = false;
+                        let mut return_logprobs = false;
+                        let mut prepare = |lowered: chat::LoweredChatRequest| {
+                            let route = service::lock(&router_slot).route(
+                                &engine_config,
+                                (&builtins, package.as_ref()),
+                                &lowered.generation,
+                                &slots,
+                            );
+                            let (prefill_slot, decode_slot) = match route {
+                                Some((prefill, decode)) => {
+                                    (u32::try_from(prefill).ok(), u32::try_from(decode).ok())
+                                }
+                                None => (None, None),
+                            };
+                            has_stop_strings |= !lowered.stop_strings.is_empty();
+                            return_logprobs |= lowered.return_logprobs;
+                            let prompt_tail =
+                                chat.prompt_reasoning_tail(&lowered.generation.prompt_token_ids);
+                            let session = chat::ChatFormatSession::new(
+                                key.clone(),
+                                request.clone(),
+                                &lowered,
+                                prompt_tail,
+                                probes.fetch_add(1, Ordering::Relaxed),
+                                arrived_at,
+                            );
+                            let wire_request =
+                                proto::request::Request::Generation(Box::new(lowered.generation))
+                                    .encode_wire();
+                            let task = wire::ComputeChoice {
+                                request: wire_request,
+                                prefill_slot,
+                                decode_slot,
+                            };
+                            (session, task)
+                        };
+                        let first = choices
+                            .next()
+                            .map(&mut prepare)
+                            .ok_or_else(|| anyhow::anyhow!("a request lowered into no choice"))?;
+                        let (others, tasks): (Vec<_>, Vec<_>) = choices.map(prepare).unzip();
+
+                        let (first, first_task) = first;
+                        let session = chat::ChatFormatSession::response(first, others);
                         let encoded_session = service::msgpack::encode(&session)
                             .map_err(|err| anyhow::anyhow!("encoding chat session: {err}"))?;
-                        let wire_request =
-                            proto::request::Request::Generation(Box::new(lowered.generation))
-                                .encode_wire();
                         wire::HandledBytes {
                             need_more: false,
                             consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
                             response: initial,
                             close_after: false,
                             compute: Some(wire::ComputeTask {
-                                request: wire_request,
+                                request: first_task.request,
                                 session: encoded_session,
                                 streamed,
                                 has_stop_strings,
                                 return_logprobs,
-                                prefill_slot,
-                                decode_slot,
+                                prefill_slot: first_task.prefill_slot,
+                                decode_slot: first_task.decode_slot,
+                                choices: tasks,
                             }),
                         }
                     }
@@ -787,7 +859,7 @@ impl MainProcess {
     /// engine-hosted wasm `HandlerHost`.
     fn format_events(&mut self, front: usize, req: wire::FormatEvents) {
         let slot = Arc::clone(&self.handler);
-        let package = self.options.package.clone();
+        let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
         let chat = self.chat_engine();
 
         self.work(Box::new(move || {
@@ -800,7 +872,7 @@ impl MainProcess {
                     if let Some(ev) = timed.event {
                         let (_, event) = proto::request::Event::from_wire(ev, None)
                             .map_err(|err| anyhow::anyhow!("decoding scheduler event: {err}"))?;
-                        decoded.push((timed.at_ns, event));
+                        decoded.push((timed.choice, timed.at_ns, event));
                     }
                 }
                 let respond_fn = |key: &str,
@@ -812,12 +884,15 @@ impl MainProcess {
                     // worker threads.
                     let mut guard = service::lock(&slot);
                     if guard.is_none() {
+                        let built =
+                            crate::package::module(&builtins).map_err(|err| err.to_string())?;
                         let module = package
                             .as_ref()
                             .map(crate::package::module)
                             .transpose()
                             .map_err(|err| err.to_string())?;
                         let host = handlers::HandlerHost::new(
+                            &built,
                             module.as_ref(),
                             "/",
                             handlers::HandlerContext::default(),
@@ -963,6 +1038,9 @@ impl MainProcess {
                 shaped,
                 result,
             } => self.switched(generation, shaped.map(|shaped| *shaped), result),
+            Completed::SwitchingFailed { generation, reason } => {
+                self.switching_failed(generation, reason);
+            }
             Completed::Committed { generation, result } => self.committed(generation, result),
             Completed::RolledBack {
                 kept,
@@ -1022,17 +1100,17 @@ impl MainProcess {
             Completed::InstallProgram {
                 front,
                 id,
-                package,
-                module,
-                wasm,
-            } => self.install_program(front, id, package, module, wasm),
+                target,
+                schedule,
+                built,
+            } => self.install_program(front, id, target, schedule, built),
             Completed::ProgramInstalled {
                 front,
                 id,
-                package,
-                wasm,
+                target,
+                built,
                 result,
-            } => self.program_installed(front, id, package, wasm, result),
+            } => self.program_installed(front, id, target, built, result),
             Completed::Noop => {}
         }
     }
@@ -1423,16 +1501,22 @@ impl MainProcess {
             Ok(generation) => generation,
             Err(report) => return self.report(report),
         };
-        // The device functions the probes of the generation's package attach to, whose stamps
+        // The device functions the probes of the generation's packages attach to, whose stamps
         // every capture of it carries: a bucket whose serving graph holds other stamps is
         // captured again.
         if let Some(markers) = crate::profiling::markers::Markers::installed() {
-            let package = prepare
+            let (builtins, package) = prepare
                 .graphs
                 .clone()
                 .and_then(|graphs| proto::config::GraphOptions::try_from(graphs).ok())
-                .map_or_else(|| self.options.package.clone(), |graphs| graphs.package);
-            markers.place(generation, crate::probes::device(package.as_ref()));
+                .map_or_else(
+                    || (self.options.builtins.clone(), self.options.package.clone()),
+                    |graphs| (graphs.builtins, graphs.package),
+                );
+            markers.place(
+                generation,
+                crate::probes::device(&builtins, package.as_ref()),
+            );
         }
         let shaped = match self.shaped(prepare.graphs.clone()) {
             Ok(shaped) => shaped,
@@ -1453,16 +1537,16 @@ impl MainProcess {
             let reason = "the engine has not started".to_owned();
             return self.report(lifecycle::prepare_failed(reason));
         };
-        // The schedulers serve the module of the generation's package: the one its graph options
-        // state, or the serving one.
-        let package = shaped
+        // The schedulers serve the modules of the generation's packages: the ones its graph
+        // options state, or the serving ones.
+        let stated = shaped
             .as_ref()
-            .map_or(&self.options, |(_, shaped)| &shaped.options)
-            .package
-            .clone();
+            .map_or(&self.options, |(_, shaped)| &shaped.options);
+        let (builtins, package) = (stated.builtins.clone(), stated.package.clone());
 
         let shadows = engine.shadows();
         let workers = engine.workers.clone();
+        let route = engine.groups.clone();
         let binding = Arc::clone(&engine.binding);
         let peer_modules = engine.peer_modules.clone();
         let control = self.completed.0.clone();
@@ -1493,14 +1577,16 @@ impl MainProcess {
         let room_workers = workers.clone();
         let options = shaped.as_ref().and_then(|(options, _)| options.clone());
         let stated = options.as_ref().map(|options| options.stated.clone());
-        let room = move |operators: &BTreeSet<String>, shapes: &generation::Shapes| -> Result<()> {
+        let room = move |recaptured: &[crate::worker::Recaptured],
+                         shapes: &generation::Shapes|
+              -> Result<()> {
             let Some((schedulers, head, binding)) = &parts else {
                 return Ok(());
             };
             let rooms = generation::update_room(
                 &room_workers,
                 binding,
-                operators,
+                recaptured,
                 (shapes, stated.as_ref()),
             )?;
             let lacking: BTreeMap<[u8; 16], u64> = rooms
@@ -1526,18 +1612,25 @@ impl MainProcess {
                 &boundary,
                 &room,
             )
-            .and_then(|()| {
-                let schedule = generation::schedule(package.as_ref())?;
-                // The functions a generation of another deployment module changes are compared
-                // with what serves them now; every peer prepares the generation from its own
-                // daemon's command.
-                let changed = options
-                    .as_ref()
-                    .map(|options| options.compared.0.clone())
-                    .unwrap_or_default();
-                let uncompared =
-                    generation::compare(&shadows, &workers, &binding, generation, &changed, bound)?;
-                let prepared = Prepared { schedule, shaped };
+            .and_then(|(changed, sources)| {
+                let schedule = generation::schedule(&builtins, package.as_ref())?;
+                // The functions the generation changes are compared with what serves them now;
+                // every peer prepares the generation from its own daemon's command, and states
+                // the functions it changes on its ranks once its preparation ended.
+                let uncompared = generation::compare(
+                    &shadows,
+                    (route.as_deref(), &workers),
+                    &binding,
+                    generation,
+                    &changed,
+                    bound,
+                )?;
+                let prepared = Prepared {
+                    schedule,
+                    shaped,
+                    changed,
+                    sources,
+                };
                 Ok((prepared, uncompared))
             });
             Completed::Prepared {
@@ -1602,6 +1695,10 @@ impl MainProcess {
         if stated == self.options {
             return Ok(None);
         }
+        // Only the buckets, the candidates and the drafts shape the runners: options that differ
+        // in their modules alone keep every runner's shape and graphs, and capture again only the
+        // buckets whose launches the generation's model changes.
+        let reshapes = stated.reshapes(&self.options);
         let engine = self
             .engine
             .as_ref()
@@ -1610,21 +1707,30 @@ impl MainProcess {
         let runners = shapes::runner_options(config, &stated)
             .map_err(|error| format!("the generation's graph options: {error:#}"))?;
         let bounds = engine.bounds().under(config, &runners, stated.max_logprobs);
-        // A generation whose package's probes attach to other device functions captures every
+        // A generation whose packages' probes attach to other device functions captures every
         // graph again, with the stamps moved.
-        let recapture = crate::probes::device(stated.package.as_ref())
-            != crate::probes::device(self.options.package.as_ref());
-        let compared = compared(&self.options, &stated, &self.launch.engine_config)?;
+        let recapture = crate::probes::device(&stated.builtins, stated.package.as_ref())
+            != crate::probes::device(&self.options.builtins, self.options.package.as_ref());
+        // A generation that reshapes the runners compares every path a changed module registers;
+        // one that keeps the shapes compares the functions its profile finds changed.
+        let tolerance = self.launch.engine_config.worker.compare_tolerance;
+        let compared = match reshapes {
+            true => compared(&self.options, &stated, &self.launch.engine_config)?,
+            false => (Vec::new(), tolerance),
+        };
         Ok(Some((
             Some(generation::Options {
                 stated: stated.clone(),
                 runners,
+                reshapes,
                 recapture,
                 compared,
+                serving: self.options.clone(),
             }),
             Shaped {
                 options: stated,
                 bounds,
+                reshapes,
             },
         )))
     }
@@ -1635,9 +1741,9 @@ impl MainProcess {
         &mut self,
         front: usize,
         id: u64,
-        package: Option<proto::config::Package>,
-        module: Option<registry::Module>,
-        wasm: Vec<u8>,
+        target: (proto::config::Package, Option<proto::config::Package>),
+        schedule: (registry::Module, Option<registry::Module>),
+        built: (crate::modules::Built, Option<crate::modules::Built>),
     ) {
         if let Some(refusal) = self.lifecycle.boundary_refusal() {
             return self.operated(front, id, Err(anyhow::anyhow!("{refusal}")));
@@ -1656,44 +1762,41 @@ impl MainProcess {
         };
         let schedulers = engine.inboxes();
         self.serial(Box::new(move || {
-            let result = generation::swap_schedule(&schedulers, &module);
+            let result = generation::swap_schedule(&schedulers, &schedule);
             Completed::ProgramInstalled {
                 front,
                 id,
-                package,
-                wasm,
+                target,
+                built,
                 result,
             }
         }));
     }
 
-    /// Finalizes an [`proto::reload::Effect::Program`] swap once every scheduler switched cleanly.
+    /// Finalizes an [`proto::reload::Effect::Program`] swap once every scheduler switched cleanly:
+    /// the generation serves the program's packages `target` from here on, so every host program
+    /// opened after this point (the handlers, the router's schedule, the probes, each new
+    /// request's processor) is the target's, while the devices keep computing with the modules
+    /// they hold, whose device slices are the target's.
     fn program_installed(
         &mut self,
         front: usize,
         id: u64,
-        package: Option<proto::config::Package>,
-        wasm: Vec<u8>,
+        (builtins, package): (proto::config::Package, Option<proto::config::Package>),
+        built: (crate::modules::Built, Option<crate::modules::Built>),
         result: Result<()>,
     ) {
         if let Err(error) = result {
             return self.operated(front, id, Err(error));
         }
+        self.options.builtins.clone_from(&builtins);
         self.options.package.clone_from(&package);
+        self.launch.engine_config.builtins = builtins;
         self.launch.engine_config.package = package;
-        crate::probes::serve(self.options.package.as_ref());
+        crate::probes::serve(&self.options.builtins, self.options.package.as_ref());
         *service::lock(&self.handler) = None;
         service::lock(&self.router).clear();
-        self.operated(
-            front,
-            id,
-            Ok(Some(wire::operated::Reports::ProgramApplied(
-                wire::ProgramApplied {
-                    swapped: true,
-                    wasm,
-                },
-            ))),
-        );
+        self.operated(front, id, Ok(Some(reports::program_applied(true, built))));
     }
 
     fn prepared(&mut self, generation: u64, prepared: Result<(Prepared, Vec<String>)>) {
@@ -1704,7 +1807,7 @@ impl MainProcess {
             .and_then(|engine| engine.prepared.as_ref())
         {
             let result = match &prepared {
-                Ok(_) => Ok(()),
+                Ok((prepared, _)) => Ok(prepared.changed.clone()),
                 Err(error) => Err(format!("{error:#}")),
             };
             let _ = told.send((generation, result));
@@ -1760,9 +1863,9 @@ impl MainProcess {
     }
 
     /// `Switch`: the prepared generation's schedule serves from one batch boundary of every
-    /// scheduler and its kernels bucket by bucket as every rank captured them, the previous
-    /// generation kept; `Switched` is reported once the last bucket switched, which begins the
-    /// trial.
+    /// scheduler, its hottest group of buckets as every rank captured them, then its kernels
+    /// whole, the previous generation kept; `Switched` is reported then, which begins the trial,
+    /// and the other groups switch during the trial ([`generation::Switching`]).
     fn switch(&mut self, generation: u64) {
         if let Err(report) = lifecycle::switch(self.lifecycle, &mut self.update, generation) {
             return self.report(report);
@@ -1775,27 +1878,42 @@ impl MainProcess {
 
         // A peer's ranks switch between the scheduler node's batches, on its frame: its own
         // daemon's command is acknowledged at once.
-        let Prepared { schedule, shaped } = prepared;
+        let Prepared {
+            schedule,
+            shaped,
+            sources,
+            ..
+        } = prepared;
+        self.trial_sources = sources;
         if engine.upstream.is_some() {
-            return self.switched(generation, shaped, Ok(()));
+            return self.switched(generation, shaped, Ok(None));
         }
         let schedulers = engine.inboxes();
         let route = engine.groups.clone();
         let served = Arc::clone(&engine.served);
         let workers = engine.workers.clone();
-        let limits = shaped.as_ref().map(|shaped| {
-            (
-                Arc::clone(&shaped.bounds.scheduling),
-                Arc::clone(&engine.graphs),
-            )
+        // Only options that shape the runners otherwise hold the schedulers to other limits.
+        let limits = shaped
+            .as_ref()
+            .filter(|shaped| shaped.reshapes)
+            .map(|shaped| {
+                (
+                    Arc::clone(&shaped.bounds.scheduling),
+                    Arc::clone(&engine.graphs),
+                )
+            });
+        // A switch of the trial's buckets that fails ends the trial in a rollback.
+        let control = self.completed.0.clone();
+        let failed: generation::Failed = Box::new(move |reason| {
+            let _ = control.send(Completed::SwitchingFailed { generation, reason });
         });
         self.serial(Box::new(move || {
             let switched = generation::switch(
                 &schedulers,
-                route.as_deref(),
+                route.as_ref(),
                 &workers,
                 &served,
-                generation,
+                (generation, failed),
                 &schedule,
                 limits.as_ref().map(|(next, kept)| (next, kept)),
             );
@@ -1807,15 +1925,24 @@ impl MainProcess {
         }));
     }
 
-    fn switched(&mut self, generation: u64, shaped: Option<Shaped>, switched: Result<()>) {
-        if let Err(error) = switched {
-            if lifecycle::switch_failed(&mut self.update, generation) {
-                let reason = format!("the switch to generation {generation} failed: {error:#}");
-                self.report(lifecycle::rolled_back(reason));
+    fn switched(
+        &mut self,
+        generation: u64,
+        shaped: Option<Shaped>,
+        switched: Result<Option<generation::Switching>>,
+    ) {
+        let switching = match switched {
+            Ok(switching) => switching,
+            Err(error) => {
+                if lifecycle::switch_failed(&mut self.update, generation) {
+                    let reason = format!("the switch to generation {generation} failed: {error:#}");
+                    self.report(lifecycle::rolled_back(reason));
+                }
+                return self.discard(generation);
             }
-            return self.discard(generation);
-        }
+        };
 
+        self.switching = switching;
         self.kept = Some(self.generation);
         self.generation = generation;
         // The trial's batches are paired from here on, while a probe judges them.
@@ -1830,12 +1957,13 @@ impl MainProcess {
             let kept = Shaped {
                 options: std::mem::replace(&mut self.options, shaped.options),
                 bounds: engine.bounds(),
+                reshapes: shaped.reshapes,
             };
             engine.set_bounds(shaped.bounds);
             self.kept_options = Some(kept);
             self.announce(true);
-            // The probes, handlers, and routing schedule of the package that serves from now on.
-            crate::probes::serve(self.options.package.as_ref());
+            // The probes, handlers, and routing schedule of the packages that serve from now on.
+            crate::probes::serve(&self.options.builtins, self.options.package.as_ref());
             *service::lock(&self.handler) = None;
             service::lock(&self.router).clear();
         }
@@ -1872,7 +2000,36 @@ impl MainProcess {
         let schedulers = engine.inboxes();
         let route = engine.groups.clone();
         let workers = engine.workers.clone();
+        let served = Arc::clone(&engine.served);
+        let switching = self.switching.take();
+        let limits = self
+            .kept_options
+            .as_ref()
+            .filter(|kept| kept.reshapes)
+            .map(|kept| Arc::clone(&kept.bounds.scheduling));
         self.serial(Box::new(move || {
+            // The trial's buckets after its hottest group switch before the commit; a switch
+            // that failed ends the trial in a rollback instead.
+            if let Some(Err(error)) = switching.map(generation::Switching::finish) {
+                let kept = generation - 1;
+                let reason = format!(
+                    "generation {generation}'s buckets did not switch before its commit: \
+                     {error:#}"
+                );
+                let rolled = generation::rollback(
+                    &schedulers,
+                    route.as_deref(),
+                    (&workers, &binding),
+                    &served,
+                    (generation, kept),
+                    limits.as_ref(),
+                );
+                return Completed::RolledBack {
+                    kept,
+                    reason,
+                    result: rolled,
+                };
+            }
             let committed = generation::commit(
                 &schedulers,
                 route.as_deref(),
@@ -1886,6 +2043,18 @@ impl MainProcess {
         }));
     }
 
+    /// The switch of generation `generation`'s buckets during its trial failed for `reason`: a
+    /// generation still on trial rolls back by itself, as one whose batches fault does.
+    fn switching_failed(&mut self, generation: u64, reason: String) {
+        if self.update != Update::Trial(generation) {
+            return;
+        }
+        if let Some(generation) = lifecycle::fault_on_trial(self.lifecycle, &mut self.update) {
+            let reason = format!("generation {generation}'s buckets did not switch: {reason}");
+            self.roll_back(generation, true, reason);
+        }
+    }
+
     fn committed(&mut self, generation: u64, committed: Result<()>) {
         if let Err(error) = committed {
             let reason = format!("the commit of generation {generation} failed: {error:#}");
@@ -1896,6 +2065,10 @@ impl MainProcess {
         }
         self.kept = None;
         self.kept_options = None;
+        // Every generation made from now on keys its packages' kernels by the committed sources.
+        if let Some(sources) = self.trial_sources.take() {
+            ops::set_sources(sources);
+        }
         self.end_trial();
         self.grow_after_update();
         self.report(lifecycle::committed());
@@ -1925,10 +2098,18 @@ impl MainProcess {
         let workers = engine.workers.clone();
         let binding = Arc::clone(&engine.binding);
         let served = Arc::clone(&engine.served);
+        // Only options that shaped the runners otherwise held the schedulers to other limits.
         let limits = self
             .kept_options
             .as_ref()
+            .filter(|kept| kept.reshapes)
             .map(|kept| Arc::clone(&kept.bounds.scheduling));
+        // The trial's buckets switch no further: the rollback fails the readiness the switch
+        // waits on, and the switch's thread ends behind it.
+        let switching = self.switching.take();
+        if let Some(switching) = &switching {
+            switching.stop();
+        }
         self.serial(Box::new(move || {
             let rolled = generation::rollback(
                 &schedulers,
@@ -1938,6 +2119,9 @@ impl MainProcess {
                 (generation, kept),
                 limits.as_ref(),
             );
+            if let Some(Err(error)) = switching.map(generation::Switching::finish) {
+                tracing::info!(generation, %error, "the trial's buckets stopped switching");
+            }
             Completed::RolledBack {
                 kept,
                 reason,
@@ -1993,12 +2177,13 @@ impl MainProcess {
         if self.kept.take().is_some() {
             self.generation = kept;
         }
+        self.trial_sources = None;
         self.end_trial();
         if let (Some(kept), Some(engine)) = (self.kept_options.take(), self.engine.as_mut()) {
             self.options = kept.options;
             engine.set_bounds(kept.bounds);
             self.announce(true);
-            crate::probes::serve(self.options.package.as_ref());
+            crate::probes::serve(&self.options.builtins, self.options.package.as_ref());
             *service::lock(&self.handler) = None;
             service::lock(&self.router).clear();
         }

@@ -223,10 +223,11 @@ impl Storage {
         Ok(lock(self.segments()?).create(index)?)
     }
 
-    /// Maps segment `index` from the descriptor of storage another process created and the
-    /// Storage Server retains.
-    pub(crate) fn import_segment(&self, index: usize, descriptor: &OwnedFd) -> Result<()> {
-        Ok(lock(self.segments()?).import(index, descriptor)?)
+    /// Maps each segment of `imports`, an `(index, descriptor)` of storage another process created
+    /// and the Storage Server retains, under one entry of the device's context and with one access
+    /// grant per run of segments that lie back to back (`SegmentedMapping::import_many`).
+    pub(crate) fn import_segments(&self, imports: &[(usize, &OwnedFd)]) -> Result<()> {
+        Ok(lock(self.segments()?).import_many(imports)?)
     }
 
     /// Unmaps every segment in `indices` in one context entry, as their storage is given back.
