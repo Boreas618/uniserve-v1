@@ -448,6 +448,11 @@ pub fn launch(module: &Module, grid: LaunchGrid, arguments: &mut [Arg<'_>]) -> R
         }
     });
     let Some(stream) = context.stream() else {
+        for argument in arguments.iter() {
+            if let Arg::Write(operand) = argument {
+                context::note_written(operand.dtype, operand.dims(), operand.strides());
+            }
+        }
         return Ok(());
     };
     let image = module.image.as_ref().ok_or_else(|| Error::MissingModule {
@@ -601,7 +606,11 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
     // boundary, is counted only when the table will hold it.
     let shadow = recording.then(|| {
         let mut arguments = arguments.clone();
-        crate::comparison::bytes(arguments.written().into_iter().map(|written| &*written))
+        let written = arguments.written();
+        for operand in &written {
+            context::note_written(operand.dtype, operand.dims(), operand.strides());
+        }
+        crate::comparison::bytes(written.into_iter().map(|written| &*written))
     });
 
     // A profiler is set only on a context that captures, which records the launch table: the

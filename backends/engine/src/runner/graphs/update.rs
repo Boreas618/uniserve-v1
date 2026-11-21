@@ -54,6 +54,9 @@ pub(super) struct State {
     pub(super) stamp: Option<u64>,
     /// The launch table of each profiled bucket.
     pub(super) profiles: HashMap<Bucket, Table>,
+    /// Distinct `(dtype, merged_rank)` layouts written during profiling, used to compile and load
+    /// the `difference` + `fill` kernels shadow comparisons invoke on those outputs.
+    pub(super) written_layouts: std::collections::HashSet<(tensor::DType, usize)>,
     /// The most one paired call of each profiled bucket's forward carves from a shadow region
     /// ([`shadowed`]).
     pub(super) shadows: HashMap<Bucket, u64>,
@@ -1176,6 +1179,7 @@ impl State {
             update: Update::Steady,
             stamp: None,
             profiles: HashMap::new(),
+            written_layouts: std::collections::HashSet::new(),
             shadows: HashMap::new(),
             inputs: HashMap::new(),
             adopted: (0, 0),

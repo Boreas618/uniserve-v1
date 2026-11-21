@@ -137,6 +137,7 @@ type Copies = Vec<(u64, u64, u64)>;
 #[derive(Clone, Debug, Default)]
 pub struct Profiles {
     tables: std::collections::HashMap<Bucket, Table>,
+    written_layouts: std::collections::HashSet<(DType, usize)>,
     shadows: std::collections::HashMap<Bucket, u64>,
     inputs: std::collections::HashMap<Bucket, u64>,
     /// The furthest byte of the allocator's region a profiled forward reached.
@@ -656,8 +657,10 @@ impl Graphs {
     /// largest paired call ([`shadowed`]) these graphs keep.
     fn profile(&self, runner: &dyn Forward, bucket: &Bucket) -> Result<Table> {
         let (table, _, copies, shadow) = self.meta_forward(&self.profile, runner, bucket, true)?;
+        let written = self.profile.take_written_layouts();
 
         self.keep_profile(bucket, &table, &copies, shadow);
+        self.state.borrow_mut().written_layouts.extend(written);
         Ok(table)
     }
 
@@ -669,6 +672,7 @@ impl Graphs {
 
         Profiles {
             tables: state.profiles.clone(),
+            written_layouts: state.written_layouts.clone(),
             shadows: state.shadows.clone(),
             inputs: state.inputs.clone(),
             peak: peak.max(self.profile.peak()),
@@ -695,6 +699,9 @@ impl Graphs {
                 .iter()
                 .map(|(bucket, table)| (bucket.clone(), table.clone())),
         );
+        state
+            .written_layouts
+            .extend(profiles.written_layouts.iter().copied());
         state.shadows.extend(
             profiles
                 .shadows
@@ -835,6 +842,11 @@ impl Graphs {
             .filter(|(operator, _, _)| operator.as_ref() != BREAK)
             .map(|(operator, key, _)| (operator.clone(), key.clone()))
             .collect()
+    }
+
+    /// Distinct `(dtype, merged_rank)` layouts written during the profile runs of these graphs.
+    pub fn written_layouts(&self) -> std::collections::HashSet<(DType, usize)> {
+        self.state.borrow().written_layouts.clone()
     }
 
     /// Whether the shadow comparison attached to these graphs holds superseded page-locked buffers

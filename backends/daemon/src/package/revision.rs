@@ -318,7 +318,9 @@ impl Revisions {
         toml::from_str(&text).with_context(|| format!("reading {}", path.display()))
     }
 
-    /// Revision `number`: its package and record.
+    /// Revision `number`: its package and record, preserving the built-in packages recorded for
+    /// that revision so edits to built-in packages are detected as changes against the serving
+    /// revision.
     ///
     /// # Errors
     ///
@@ -329,29 +331,45 @@ impl Revisions {
         let mut files = BTreeMap::new();
         super::collect(&path.join(SOURCE), &path.join(SOURCE), &mut files)?;
         let mut source = record.source.clone();
-        // What a revision serves is its own package with the base's built-in packages, and a
-        // package's kernel sources are data apart from its module. The revision's own package
-        // keeps its source and digest; a revision an image began whose modules held their kernel
-        // sources names none, and is served with those its package's directories hold. The
-        // built-in packages are this image's, whatever image recorded the revision: the ones of
-        // this image's tree, digested and kept as a read keeps them (`package::builtins`), which
-        // its record then names, so no engine builds an earlier image's built-in packages
-        // against this image's base.
-        // A package of no source (no directory) holds no kernel sources.
-        if source.kernels.is_empty()
-            && !source.directory.as_os_str().is_empty()
-            && source.directory.join(super::MANIFEST).is_file()
-        {
-            source.kernels = super::source(&source.directory)
-                .with_context(|| format!("reading revision {number}'s kernel sources"))?
-                .kernels;
-        }
+        // Only backfill kernel sources and built-in packages for legacy revisions recorded before
+        // `builtins` existed in revision metadata.
+        let builtins = match record.builtins.clone() {
+            Some(recorded) => recorded,
+            None => {
+                if source.kernels.is_empty()
+                    && !source.directory.as_os_str().is_empty()
+                    && source.directory.join(super::MANIFEST).is_file()
+                {
+                    source.kernels = super::source(&source.directory)
+                        .with_context(|| format!("reading revision {number}'s kernel sources"))?
+                        .kernels;
+                }
+                let current =
+                    super::builtins().context("reading this image's built-in packages")?;
+                self.serve_with(number, &current)?;
+                current
+            }
+        };
+        let mut package = Package::from_files(files, source)
+            .with_context(|| format!("reading revision {number}'s package"))?;
+        package.config.builtins = Some(builtins);
+        Ok((package, record))
+    }
+
+    /// Revision `number` refreshed to this executable image's built-in packages, used after a
+    /// daemon `exec` so the newly executed image serves the revision with its own tree's built-in
+    /// packages and records them on the revision.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the revision is missing, does not read, or cannot be updated.
+    pub fn load_for_image(&self, number: u64) -> anyhow::Result<(Package, Record)> {
+        let (mut package, mut record) = self.load(number)?;
         let builtins = super::builtins().context("reading this image's built-in packages")?;
         if record.builtins.as_ref() != Some(&builtins) {
             self.serve_with(number, &builtins)?;
+            record.builtins = Some(builtins.clone());
         }
-        let mut package = Package::from_files(files, source)
-            .with_context(|| format!("reading revision {number}'s package"))?;
         package.config.builtins = Some(builtins);
         Ok((package, record))
     }
@@ -762,6 +780,27 @@ mod tests {
         let (package, record) = revisions.load(1).unwrap();
         assert_eq!(package, first);
         assert_eq!(record.result, Status::Converged);
+    }
+
+    /// Loading a revision preserves its recorded built-in packages digest rather than overwriting
+    /// it with the live working tree's digest, so edits to built-in packages trigger updates.
+    #[test]
+    fn load_preserves_recorded_builtins_digest() {
+        let state = tempfile::tempdir().unwrap();
+        let revisions = Revisions::open(state.path().join("qwen3")).unwrap();
+        let mut first = package("model = \"m\"\n");
+        let recorded = proto::config::Package {
+            directory: "/srv/uniserve/packages/builtins".to_owned(),
+            digest: "1111111111111111".to_owned(),
+            kernels: proto::config::Kernels::new(),
+        };
+        first.config.builtins = Some(recorded.clone());
+        let one = revisions.begin(&first, "start", None, &[], false).unwrap();
+        revisions.converged(one, 0.1, KEPT).unwrap();
+
+        let (loaded, record) = revisions.load(one).unwrap();
+        assert_eq!(loaded.config.builtins.as_ref(), Some(&recorded));
+        assert_eq!(record.builtins.as_ref(), Some(&recorded));
     }
 
     /// A change that runs another `uniserve` executable records the daemon's exec as its effect

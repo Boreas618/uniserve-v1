@@ -1004,6 +1004,11 @@ fn load_rank(
         let mut keys = keys(&profiled)?;
         keys.extend(meta.open_keys().iter().cloned());
         let graphs = crate::runner::Forward::graphs(&profiled);
+        keys.extend(ops::comparison::profile_difference(
+            Arc::clone(&unserved),
+            meta.packages(),
+            &graphs.written_layouts(),
+        ));
         let peaks = Peaks {
             graph: graphs.peak(),
             shadow: graphs.shadow_peak(StepRunner::cache_writes(&meta_config, &layout)),
@@ -1021,6 +1026,11 @@ fn load_rank(
                 let profiles = profile(&runner, Vec::new())?;
                 let graphs = crate::runner::Forward::graphs(&runner);
                 keys.extend(graphs.keys());
+                keys.extend(ops::comparison::profile_difference(
+                    Arc::clone(&unserved),
+                    meta.packages(),
+                    &graphs.written_layouts(),
+                ));
                 let peaks = Peaks {
                     graph: graphs.peak(),
                     shadow: 0,

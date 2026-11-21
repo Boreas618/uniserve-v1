@@ -577,6 +577,52 @@ pub fn compare(
     Ok(())
 }
 
+/// Profiles `difference` (and its inner `fill`) under a meta context for every `(dtype, rank)`
+/// layout observed during a runner's profile run, returning `(operator, launch_entry)` keys so
+/// startup compiles and loads the exact comparison kernels shadow passes invoke.
+pub fn profile_difference(
+    generation: Arc<crate::Generation>,
+    packages: Arc<dyn Packages>,
+    layouts: &std::collections::HashSet<(DType, usize)>,
+) -> Vec<(std::borrow::Cow<'static, str>, String)> {
+    if layouts.is_empty() {
+        return Vec::new();
+    }
+    let context = crate::Context::meta(None);
+    context.set_kernels(generation);
+    context.record_launches();
+    let _guard = context.enter();
+    let _entered = crate::kernel::enter(packages);
+
+    let out = Operand::new(DevicePtr::from_address(0), DType::F32, &[2]);
+    for &(dtype, rank) in layouts {
+        let operand = if rank <= 1 {
+            Operand::new(DevicePtr::from_address(0), dtype, &[2])
+        } else {
+            // Non-contiguous strides (`3^i * 2`) prevent `merge` from collapsing axes so the
+            // exact rank-`rank` traversal specialization is compiled.
+            let dims = vec![2_u64; rank];
+            let mut strides = vec![0_u64; rank];
+            let mut stride = 2_u64;
+            for slot in strides.iter_mut().rev() {
+                *slot = stride;
+                stride = stride.saturating_mul(3);
+            }
+            Operand::with_strides(DevicePtr::from_address(0), dtype, &dims, &strides)
+        };
+        let _ = crate::call::<crate::difference::Difference>(crate::difference::Args {
+            reference: operand.clone(),
+            candidate: operand,
+            out: out.clone(),
+        });
+    }
+    context
+        .take_launches()
+        .into_iter()
+        .map(|(operator, key, ..)| (operator, key))
+        .collect()
+}
+
 impl std::fmt::Debug for Comparison {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut debug = formatter.debug_struct("Comparison");
