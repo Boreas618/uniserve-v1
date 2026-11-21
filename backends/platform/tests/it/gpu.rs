@@ -1341,6 +1341,86 @@ fn recapture_builds_an_executable_of_the_new_capture() {
     );
 }
 
+/// `write` compiled from another source: it stores its value plus 100, the same
+/// parameters taken, as a kernel compiled again from an edited source is.
+const EDITED_WRITE: &str = ".version 8.0
+.target sm_50
+.address_size 64
+
+.visible .entry write(.param .u64 out, .param .u32 value)
+{
+    .reg .u64 %rd<3>;
+    .reg .u32 %r<4>;
+    ld.param.u64 %rd1, [out];
+    ld.param.u32 %r1, [value];
+    add.u32 %r3, %r1, 100;
+    mov.u32 %r2, %tid.x;
+    mul.wide.u32 %rd2, %r2, 4;
+    add.u64 %rd2, %rd1, %rd2;
+    st.global.u32 [%rd2], %r3;
+    ret;
+}
+";
+
+/// A copy of a template whose kernel node launches another function of the
+/// same parameters computes that function over the node's own grid and
+/// arguments, with the block the copy states, while the template's executable,
+/// instantiated before the copy was made, keeps launching what it captured.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn a_copy_of_a_template_launches_another_function_at_its_kernel_nodes() {
+    let _driver = exclusive_driver();
+    let device = Device::new(DEVICE).unwrap();
+    let library = kernels(&device);
+    let write = library.kernel("write").unwrap();
+    let edited = Library::load(&device, EDITED_WRITE.as_bytes()).unwrap();
+    let edited_write = edited.kernel("write").unwrap();
+    let stream = Stream::new(DEVICE).unwrap();
+    let storage = DeviceAllocation::linear(DEVICE, 64).unwrap();
+    let host = PinnedBuffer::new(DEVICE, 64).unwrap();
+    let mut out = storage.address();
+
+    let capture = Capture::begin(&stream, CaptureMode::Relaxed).unwrap();
+    let mut five = 5u32;
+    let mut parameters: [*mut c_void; 2] = [(&raw mut out).cast(), (&raw mut five).cast()];
+    // SAFETY: `parameters` matches `write(u64, u32)` and `storage` outlives
+    // every replay of the captured graph.
+    unsafe {
+        write.launch_ex(
+            &stream,
+            &LaunchConfig::new([1, 1, 1], [8, 1, 1]),
+            &mut parameters,
+        )
+    }
+    .unwrap();
+    let captured = capture.end().unwrap();
+    let kept = captured.instantiate().unwrap();
+
+    // The copy's node launches the edited function over sixteen threads.
+    let retarget = platform::Retarget {
+        function: &edited_write,
+        block: [16, 1, 1],
+        shared_memory: 0,
+    };
+    let (copy, replaced) = captured.with_functions(&[(&write, retarget)]).unwrap();
+    assert_eq!(replaced, 1);
+    let copied = copy.instantiate().unwrap();
+
+    let launched = |exec: &platform::GraphExec| {
+        // SAFETY: the fill and the copy address the allocation and the pinned buffer.
+        unsafe { memset_d32(storage.address(), 0, 16, &stream) }.unwrap();
+        exec.launch(&stream).unwrap();
+        // SAFETY: the copy reads the allocation into the pinned buffer.
+        unsafe { memcpy_async(host.address(), storage.address(), 64, &stream) }.unwrap();
+        stream.synchronize().unwrap();
+        words(&host)
+    };
+    assert_eq!(launched(&copied), vec![105; 16], "the copy runs the edited function");
+    let mut captured_words = vec![5; 8];
+    captured_words.extend([0; 8]);
+    assert_eq!(launched(&kept), captured_words, "the kept executable runs what it captured");
+}
+
 /// An executable takes a new capture of its own topology in place: its next
 /// launch runs the new capture's arguments, with no instantiation.
 #[test]

@@ -63,6 +63,15 @@ const TWOSHOT_FLAG_OFFSET_BYTES: u64 = 128;
 /// (256 bytes, placing the two counters on separate 128 B cache lines).
 const STATE_BYTES: usize = 32 * size_of::<u64>();
 
+/// The multicast memory a communicator lends the kernels that meet its ranks through it
+/// ([`MulticastWindow`]): the one-shot and two-shot windows and the flag window of a kernel
+/// family as large as this module's own (2 + 2 + 24 + 2 MiB), rounded up to a power of two. The
+/// kernels divide it as their protocol needs; the base never reads it.
+const LENT_BYTES: usize = 32 * 1024 * 1024;
+/// The rank's own zeroed memory lent beside it: the counters a kernel family's barriers keep
+/// across its launches, a 128-byte cache line each.
+const LOCAL_BYTES: usize = 4096;
+
 /// `CU_MULTICAST_GRANULARITY_MINIMUM`.
 const CU_MULTICAST_GRANULARITY_MINIMUM: u32 = 0;
 
@@ -356,12 +365,14 @@ impl Drop for MulticastBuffer {
     }
 }
 
-/// Shared NVSwitch multicast backing windows for one local communicator.
+/// Shared NVSwitch multicast backing windows for one local communicator: the all-reduce's own,
+/// and the region it lends the kernels of packages ([`MulticastWindow`]).
 struct MulticastGroup {
     buf1a: MulticastBuffer,
     buf1b: MulticastBuffer,
     buf2: MulticastBuffer,
     flag: MulticastBuffer,
+    lent: MulticastBuffer,
 }
 
 /// Embedded `multicast_sm100.ptx` targets architecture-specific `sm_100a`,
@@ -401,11 +412,13 @@ impl MulticastGroup {
         let buf1b = MulticastBuffer::create(api, driver, devices, ONESHOT_SLOT_BYTES).ok()?;
         let buf2 = MulticastBuffer::create(api, driver, devices, TWOSHOT_MAX_BYTES).ok()?;
         let flag = MulticastBuffer::create(api, driver, devices, FLAG_BYTES).ok()?;
+        let lent = MulticastBuffer::create(api, driver, devices, LENT_BYTES).ok()?;
         Some(Arc::new(Self {
             buf1a,
             buf1b,
             buf2,
             flag,
+            lent,
         }))
     }
 }
@@ -422,6 +435,30 @@ pub(super) struct MulticastRank {
     twoshot_bf16: Function,
     state1: DeviceAllocation,
     state2: DeviceAllocation,
+    /// The rank's own zeroed memory lent with [`MulticastGroup::lent`].
+    local: DeviceAllocation,
+}
+
+/// The multicast memory a communicator lends the kernels that meet its ranks through it: one
+/// multicast object of the communicator's devices, this rank's mappings of it, and memory of
+/// this rank alone, zeroed when the communicator was created.
+///
+/// A store or a reduction through `multicast` with a `multimem` instruction reaches the same
+/// offset of every rank's `unicast` memory, and a `multimem` load reduction reads them all. The
+/// memory lives as long as the communicator and the base never reads or resets it: the kernels
+/// own how they divide it and the protocol of their barriers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MulticastWindow {
+    /// This rank's own memory bound to the object.
+    pub unicast: u64,
+    /// The object's multicast address range on this rank.
+    pub multicast: u64,
+    /// The bytes of either.
+    pub bytes: usize,
+    /// The rank's own zeroed memory.
+    pub local: u64,
+    /// The bytes of `local`.
+    pub local_bytes: usize,
 }
 
 // SAFETY: every field is `Send`; `Communicator` enforces single-thread use.
@@ -474,12 +511,14 @@ impl MulticastRank {
 
         let state1 = DeviceAllocation::linear(device, STATE_BYTES)?;
         let state2 = DeviceAllocation::linear(device, STATE_BYTES)?;
+        let local = DeviceAllocation::linear(device, LOCAL_BYTES)?;
 
         let stream = Stream::new(device)?;
-        // SAFETY: both allocations belong exclusively to this rank and are not yet in use.
+        // SAFETY: the allocations belong exclusively to this rank and are not yet in use.
         unsafe {
             memset_d8(state1.address(), 0, STATE_BYTES, &stream)?;
             memset_d8(state2.address(), 0, STATE_BYTES, &stream)?;
+            memset_d8(local.address(), 0, LOCAL_BYTES, &stream)?;
         }
         stream.synchronize()?;
 
@@ -494,7 +533,20 @@ impl MulticastRank {
             twoshot_bf16,
             state1,
             state2,
+            local,
         })
+    }
+
+    /// The multicast memory this rank lends ([`MulticastWindow`]).
+    pub(super) fn window(&self) -> MulticastWindow {
+        let slice = &self.group.lent.slices[self.rank];
+        MulticastWindow {
+            unicast: slice.uc_addr,
+            multicast: slice.mc_addr,
+            bytes: self.group.lent.bytes,
+            local: self.local.address(),
+            local_bytes: LOCAL_BYTES,
+        }
     }
 
     /// Launches the `multimem` All-Reduce on `stream` if eligible, returning

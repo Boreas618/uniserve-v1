@@ -441,6 +441,24 @@ index_op_tuple!("see [TensorIndex#method.i]", A, B, C, D, E, F);
 index_op_tuple!("see [TensorIndex#method.i]", A, B, C, D, E, F, G);
 
 impl Tensor {
+    /// A view of `storage` under `layout`: its extents, strides and start offset, in elements.
+    ///
+    /// The caller ensures that every element the layout addresses lies in the storage. This is
+    /// how a device backend lends an operand it was handed as a strided view (a broadcast, a
+    /// slice, a permutation) as the tensor it is.
+    pub fn from_layout(storage: Storage, layout: Layout) -> Self {
+        let dtype = storage.dtype();
+        let device = storage.device();
+        let tensor_ = Tensor_ {
+            id: TensorId::new(),
+            storage: Arc::new(RwLock::new(storage)),
+            layout,
+            dtype,
+            device,
+        };
+        Tensor(Arc::new(tensor_))
+    }
+
     pub(crate) fn of_storage<S: Into<Shape>>(storage: Storage, shape: S) -> Self {
         let dtype = storage.dtype();
         let device = storage.device();

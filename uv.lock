@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = "==3.12.*"
 resolution-markers = [
     "sys_platform == 'win32'",
@@ -10,6 +10,7 @@ resolution-markers = [
 [manifest]
 members = [
     "uniserve",
+    "uniserve-kernels",
     "uniserve-testing",
 ]
 overrides = [
@@ -915,6 +916,7 @@ test = [
     { name = "safetensors" },
     { name = "torch" },
     { name = "transformers" },
+    { name = "uniserve-kernels" },
     { name = "uniserve-testing" },
 ]
 
@@ -932,9 +934,15 @@ requires-dist = [
     { name = "safetensors", marker = "extra == 'test'" },
     { name = "torch", marker = "extra == 'test'", specifier = ">=2.13,<2.14" },
     { name = "transformers", marker = "extra == 'test'", specifier = ">=4.57.1" },
+    { name = "uniserve-kernels", marker = "extra == 'test'", editable = "backends/kernels/python" },
     { name = "uniserve-testing", marker = "extra == 'test'", editable = "tests/support" },
 ]
 provides-extras = ["test", "dev", "gpu"]
+
+[[package]]
+name = "uniserve-kernels"
+version = "2.0.0"
+source = { editable = "backends/kernels/python" }
 
 [[package]]
 name = "uniserve-testing"

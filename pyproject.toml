@@ -33,6 +33,9 @@ test = [
     "pytest-xdist>=3.6",
     # The tests' pytest plugin and shared helpers (`tests/support`).
     "uniserve-testing",
+    # The library the package's kernel sources import, as the compile environment installs
+    # it: the GPU tests of a kernel launch its source as the package compiles it.
+    "uniserve-kernels",
     # The HTTP tests compare served tensors, and tokenize with the
     # tokenizer of the checkpoint they serve.
     "safetensors",
@@ -55,12 +58,13 @@ gpu = [
 
 [tool.uv.sources]
 uniserve-testing = { workspace = true }
+uniserve-kernels = { workspace = true }
 
 # The Python packages the repository holds, locked with the root project. The
 # compile cache's environment is a project of its own with its own lock, which
 # holds the compilers apart from the development tools.
 [tool.uv.workspace]
-members = ["tests/support"]
+members = ["tests/support", "backends/kernels/python"]
 exclude = ["backends/compile/python"]
 
 [tool.uv]

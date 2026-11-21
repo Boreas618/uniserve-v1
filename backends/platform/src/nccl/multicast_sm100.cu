@@ -28,6 +28,7 @@
 // / replay with zero host synchronization or barrier resets between calls.
 
 #include <cstdint>
+#include <cuda_bf16.h>
 
 // GPU-wide + NVSwitch single-packet barrier.
 // Every CTA calls once its prior writes are complete; the final arriving CTA on

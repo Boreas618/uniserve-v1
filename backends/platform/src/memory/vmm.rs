@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 
 use crate::driver::{driver, in_context, reserve_addresses};
@@ -206,31 +206,48 @@ impl ShareableHandle {
 
     /// Imports a new reference to the exported physical allocation.
     pub(super) fn import(&self) -> Result<u64> {
-        let driver = driver()?;
-        let mut handle = 0;
-        let status = match self {
-            // The driver reads a fabric handle through the pointer.
-            Self::Fabric(bytes) => unsafe {
-                // SAFETY: the 64 handle bytes are live for the call.
-                (driver.mem_import_from_shareable_handle)(
-                    &mut handle,
-                    bytes.as_ptr().cast_mut().cast(),
-                    sys::CU_MEM_HANDLE_TYPE_FABRIC,
-                )
-            },
-            // A POSIX descriptor travels by value in the pointer argument.
-            Self::Descriptor(fd) => unsafe {
-                // SAFETY: the descriptor is open for the call.
-                (driver.mem_import_from_shareable_handle)(
-                    &mut handle,
-                    fd.as_raw_fd() as isize as *mut c_void,
-                    sys::CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
-                )
-            },
-        };
-        driver.check(status, "cuMemImportFromShareableHandle")?;
-        Ok(handle)
+        match self {
+            Self::Fabric(bytes) => {
+                let driver = driver()?;
+                let mut handle = 0;
+                driver.check(
+                    // SAFETY: the driver reads the 64 handle bytes, live for the call, through the
+                    // pointer and writes one handle to the local `handle`.
+                    unsafe {
+                        (driver.mem_import_from_shareable_handle)(
+                            &mut handle,
+                            bytes.as_ptr().cast_mut().cast(),
+                            sys::CU_MEM_HANDLE_TYPE_FABRIC,
+                        )
+                    },
+                    "cuMemImportFromShareableHandle",
+                )?;
+                Ok(handle)
+            }
+            Self::Descriptor(fd) => import_descriptor(fd.as_fd()),
+        }
     }
+}
+
+/// Imports a new reference to the physical allocation `descriptor` exports, a POSIX descriptor
+/// the caller keeps: the driver reads the descriptor during the call and keeps nothing of it, so
+/// a descriptor a Storage Server lent is imported as it is, without a duplicate.
+fn import_descriptor(descriptor: BorrowedFd<'_>) -> Result<u64> {
+    let driver = driver()?;
+    let mut handle = 0;
+    driver.check(
+        // SAFETY: the descriptor is open for the call and travels by value in the pointer
+        // argument; the driver writes one handle to the local `handle`.
+        unsafe {
+            (driver.mem_import_from_shareable_handle)(
+                &mut handle,
+                descriptor.as_raw_fd() as isize as *mut c_void,
+                sys::CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+            )
+        },
+        "cuMemImportFromShareableHandle",
+    )?;
+    Ok(handle)
 }
 
 /// A reserved virtual address range, the segments mapped into it and the
@@ -722,6 +739,76 @@ impl SegmentedMapping {
         self.import_protected(index, descriptor, self.protection)
     }
 
+    /// Maps every segment of `imports`, each `(index, descriptor)` of a physical allocation of
+    /// its length that another process created, with the mapping's protection: what a rank's
+    /// opening does for the thousands of segments of its KV planes an earlier epoch created. The
+    /// segments are mapped under one entry of the device's context, each imported from its
+    /// descriptor as lent, and their access is granted once per run of segments that lie back to
+    /// back, rather than once per segment: the driver's cost is per call, not per byte.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a segment does not exist or is mapped already, before anything is mapped, or
+    /// when the driver refuses; the segments mapped before a refusal stay mapped, with their
+    /// access granted.
+    pub fn import_many(&mut self, imports: &[(usize, &OwnedFd)]) -> Result<()> {
+        let mut placed = Vec::with_capacity(imports.len());
+        for &(index, descriptor) in imports {
+            let (offset, bytes) = self.unmapped(index)?;
+            placed.push((index, offset, bytes, descriptor));
+        }
+        if placed.is_empty() {
+            return Ok(());
+        }
+        // Runs are found in address order, whatever order the caller named the segments in.
+        placed.sort_by_key(|&(_, offset, _, _)| offset);
+
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        let driver = driver()?;
+        let protection = self.protection;
+        let mut mapped: Vec<(usize, usize)> = Vec::with_capacity(placed.len());
+        let mut result = Ok(());
+        for &(index, offset, bytes, descriptor) in &placed {
+            let handle = match import_descriptor(descriptor.as_fd()) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            };
+            let address = self.address + offset as u64;
+            let map = driver.check(
+                // SAFETY: the target lies inside the reserved range, unmapped.
+                unsafe { (driver.mem_map)(address, bytes, 0, handle, 0) },
+                "cuMemMap",
+            );
+            if let Err(error) = map {
+                // SAFETY: the handle is this mapping's own reference.
+                unsafe { (driver.mem_release)(handle) };
+                result = Err(error);
+                break;
+            }
+            self.segments[index].2 = Some(handle);
+            self.segments[index].3 = protection;
+            mapped.push((offset, bytes));
+        }
+
+        // One grant per run of mapped segments that lie back to back.
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for (offset, bytes) in mapped {
+            match runs.last_mut() {
+                Some((start, length)) if *start + *length == offset => *length += bytes,
+                _ => runs.push((offset, bytes)),
+            }
+        }
+        for (offset, bytes) in runs {
+            let granted = self.grant(offset, bytes, protection);
+            result = result.and(granted);
+        }
+        result
+    }
+
     /// Replace this range's backing at unchanged addresses.
     ///
     /// Each allocation is its byte extent and exported descriptor. Their
@@ -787,10 +874,7 @@ impl SegmentedMapping {
         let (offset, bytes) = self.unmapped(index)?;
         let context = PrimaryContext::retain(self.device)?;
         let _guard = context.enter()?;
-        let duplicate = descriptor
-            .try_clone()
-            .map_err(|error| Error::invalid(format!("duplicating a descriptor: {error}")))?;
-        let handle = ShareableHandle::Descriptor(duplicate).import()?;
+        let handle = import_descriptor(descriptor.as_fd())?;
         self.segments[index].3 = protection;
         self.map(index, offset, bytes, handle)
     }

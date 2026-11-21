@@ -58,7 +58,9 @@ mod sys;
 pub use context::{DeviceGuard, PrimaryContext, profiler_start, profiler_stop};
 pub use device::{DeviceAttribute, DeviceId, DevicePtr, DeviceRange, DeviceUuid, MemoryInfo};
 pub use error::{Error, Result};
-pub use graph::{Capture, CaptureMode, Graph, GraphExec, GraphNode, GraphNodeKind, open_captures};
+pub use graph::{
+    Capture, CaptureMode, Graph, GraphExec, GraphNode, GraphNodeKind, Retarget, open_captures,
+};
 pub use kernel::launch::{
     Cluster, ClusterScheduling, Function, FunctionAttribute, LaunchConfig, ParamInfo,
 };
@@ -75,7 +77,7 @@ pub use memory::pool::{Budget, PoolKind, VirtualPool};
 pub use memory::vmm::{
     HandleType, PhysicalAllocation, Protection, SegmentedMapping, ShareableHandle, created_bytes,
 };
-pub use nccl::{Communicator, DataType, UniqueId};
+pub use nccl::{Communicator, DataType, MulticastWindow, UniqueId};
 pub use nvml::{Nvml, NvmlMemory};
 pub use stream::{CaptureStatus, Device, Event, EventFlags, IpcEventHandle, Stream, WaitValue};
 
