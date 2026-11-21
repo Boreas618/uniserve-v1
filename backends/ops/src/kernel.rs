@@ -401,6 +401,9 @@ struct Word {
 enum Value {
     /// A device address.
     Address(u64),
+    /// The address a tensor view starts at, with the element type the view holds: what a
+    /// pointer parameter of a wider element type is held to.
+    Operand { address: u64, dtype: DType },
     /// An integer: every `u64` and every `i64` is one.
     Integer(i128),
     /// A single-precision float.
@@ -414,6 +417,9 @@ impl Value {
     fn describe(self) -> String {
         match self {
             Self::Address(address) => format!("the device address {address:#x}"),
+            Self::Operand { address, dtype } => {
+                format!("a {} view at {address:#x}", crate::abi::name(dtype))
+            }
             Self::Integer(value) => format!("the integer {value}"),
             Self::F32(value) => format!("the f32 {value}"),
             Self::F64(value) => format!("the f64 {value}"),
@@ -424,8 +430,10 @@ impl Value {
 /// What a parameter of a module's signature reads, by its type's spelling.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Reads {
-    /// A device address: `*bf16`, `*i32`, ...
-    Address,
+    /// A device address: `*bf16`, `*i32`, ... An operand it takes must hold elements of
+    /// `element` bytes, the size the program indexes it in; a byte pointer (`*u8`, `*i8`, a
+    /// C entry's opaque buffer) and a pointee of no known size take a view of any element type.
+    Address { element: Option<usize> },
     /// An integer of the range a type of that many bits and signedness holds.
     Integer { min: i128, max: i128 },
     /// `fp32`.
@@ -437,8 +445,15 @@ enum Reads {
 impl Reads {
     /// What a parameter of type `ty` reads, or `None` for a type no launch word fills.
     fn of(ty: &str) -> Option<Self> {
-        if ty.starts_with('*') {
-            return Some(Self::Address);
+        if let Some(pointee) = ty.strip_prefix('*') {
+            let element = match pointee {
+                "bf16" | "fp16" | "f16" | "half" | "i16" | "u16" => Some(2),
+                "fp32" | "f32" | "float" | "i32" | "u32" => Some(4),
+                "fp64" | "f64" | "double" | "i64" | "u64" => Some(8),
+                // A byte pointer addresses the bytes of any element type.
+                _ => None,
+            };
+            return Some(Self::Address { element });
         }
         let integer = |bits: u32, signed: bool| {
             let (min, max) = if signed {
@@ -467,7 +482,15 @@ impl Reads {
     /// parameter's bytes are the word's low bytes), or `None` when the parameter cannot hold it.
     fn encode(self, value: Value) -> Option<u64> {
         match (self, value) {
-            (Self::Address, Value::Address(address)) => Some(address),
+            (Self::Address { .. }, Value::Address(address)) => Some(address),
+            // A view's elements are those the program indexes: a packed element (F4) is
+            // addressed as its bytes.
+            (Self::Address { element }, Value::Operand { address, dtype }) => {
+                let held = dtype.size_in_bytes().unwrap_or(1);
+                element
+                    .is_none_or(|element| element == held)
+                    .then_some(address)
+            }
             // Two's complement truncated to the word: the low bytes of a value the range holds are
             // the parameter's bytes, whatever its width.
             (Self::Integer { min, max }, Value::Integer(value)) => {
@@ -503,9 +526,16 @@ impl Arguments {
         self.packed(name, Value::Address(pointer.address()))
     }
 
-    /// The address a tensor view starts at, for the parameter `name`.
+    /// The address a tensor view starts at, for the parameter `name`, which the kernel's
+    /// signature holds to the view's element size.
     pub fn view(&mut self, name: impl Into<Cow<'static, str>>, view: &Operand) -> &mut Self {
-        self.pointer(name, view.ptr)
+        self.packed(
+            name,
+            Value::Operand {
+                address: view.ptr.address(),
+                dtype: view.dtype,
+            },
+        )
     }
 
     /// An `u64` value of the parameter `name`.
@@ -658,7 +688,7 @@ impl Arguments {
                 // Cubin kernels accept a null pointer (`0`) for optional `*T` parameters (such as
                 // `map`/`live`/`load` in `topk_softmax`). Non-zero integers remain refused so
                 // callers cannot forge device addresses from scalars.
-                (Reads::Address, Value::Integer(0)) => Some(0),
+                (Reads::Address { .. }, Value::Integer(0)) => Some(0),
                 _ => reads.encode(word.value),
             };
             let Some(encoded) = encoded else {
@@ -849,9 +879,10 @@ impl NativeMetadata {
             buffer.resize(buffer.len() + pad, 0);
 
             let value = match arg {
-                crate::compute::Arg::Read(op) | crate::compute::Arg::Write(op) => {
-                    Value::Address(op.ptr.address())
-                }
+                crate::compute::Arg::Read(op) | crate::compute::Arg::Write(op) => Value::Operand {
+                    address: op.ptr.address(),
+                    dtype: op.dtype,
+                },
                 crate::compute::Arg::Pointer(ptr) => Value::Address(ptr.address()),
                 crate::compute::Arg::I32(v) => Value::Integer(i128::from(*v)),
                 crate::compute::Arg::U32(v) => Value::Integer(i128::from(*v)),
@@ -872,7 +903,7 @@ impl NativeMetadata {
                 // Native C entries accept a null pointer (`0`) for optional `*T` fields (e.g.
                 // `bias = None` in `gemm`). Non-zero integers remain refused so packages cannot
                 // forge arbitrary device addresses.
-                (Reads::Address, Value::Integer(0)) => Some(0),
+                (Reads::Address { .. }, Value::Integer(0)) => Some(0),
                 // WASM launches pass `f32` scalars; widening `f32` into `double` (`fp64`) fields
                 // such as `uniserve_dense_attention_call::scale` is lossless.
                 (Reads::F64, Value::F32(v)) => Some(f64::from(v).to_bits()),
@@ -924,7 +955,7 @@ fn parse_fixed_value(reads: Reads, literal: &str) -> Option<Value> {
         Reads::Integer { .. } => literal.parse::<i128>().ok().map(Value::Integer),
         Reads::F32 => literal.parse::<f32>().ok().map(Value::F32),
         Reads::F64 => literal.parse::<f64>().ok().map(Value::F64),
-        Reads::Address => (literal == "0").then_some(Value::Address(0)),
+        Reads::Address { .. } => (literal == "0").then_some(Value::Address(0)),
     }
 }
 
@@ -1493,6 +1524,41 @@ mod kernel_tests {
                 0,
                 0
             ]
+        );
+    }
+
+    /// A pointer parameter indexes its operand in the elements its type states: a view of
+    /// another element size is refused before the launch, whatever access it was lent with,
+    /// while a view of the same size (an `I32` view of `U32` bits) and a byte pointer, which a
+    /// C entry's opaque buffer is, take it.
+    #[test]
+    fn a_pointer_parameter_refuses_an_operand_of_another_element_size() {
+        let module = metadata(r#"{"cache_ptr":"*bf16","n":"i32"}"#, 0);
+        let lent = super::Operand::new(DevicePtr::from_address(0x2000), tensor::DType::I32, &[4]);
+
+        let mut arguments = Arguments::new("operator");
+        arguments.view("cache_ptr", &lent).u32("n", 4);
+        match arguments.parameters(&module).unwrap_err() {
+            Error::Signature { problem, .. } => {
+                assert!(problem.contains("`cache_ptr`"), "{problem}");
+            }
+            other => panic!("expected a signature refusal, not {other}"),
+        }
+
+        let halves = super::Operand::new(DevicePtr::from_address(0x2000), tensor::DType::F16, &[4]);
+        let mut arguments = Arguments::new("operator");
+        arguments.view("cache_ptr", &halves).u32("n", 4);
+        assert_eq!(
+            read(arguments.parameters(&module).unwrap()),
+            [0x2000, 4, 0, 0]
+        );
+
+        let bytes = metadata(r#"{"buffer":"*u8","n":"i32"}"#, 0);
+        let mut arguments = Arguments::new("operator");
+        arguments.view("buffer", &lent).u32("n", 16);
+        assert_eq!(
+            read(arguments.parameters(&bytes).unwrap()),
+            [0x2000, 16, 0, 0]
         );
     }
 
