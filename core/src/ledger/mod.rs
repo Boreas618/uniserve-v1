@@ -31,7 +31,12 @@
 //!
 //! Every transition is proved in place with Verus to keep the invariant and to perform exactly the
 //! step of [`machine::step`], whose closed forms are in [`model`]; each single-fragment step is a
-//! frame-preserving update (Definition 3).
+//! frame-preserving update (Definition 3). [`theorems`] proves the five theorems of §4.10 over
+//! that specification: plugin independence (generically over any specification with decision
+//! points, and for the ledger, whose decisions are answered with
+//! [`Pick`](crate::decision::Pick)s of the [`Candidates`](crate::decision::Candidates) a decision
+//! loan lends, [`Loan::rearrange`]), isolation, composition in space and in time, and
+//! reclamation.
 //!
 //! # Only the ledger permits a loan's effects
 //!
@@ -148,6 +153,7 @@
 pub mod algebra;
 pub mod machine;
 pub mod model;
+pub mod theorems;
 
 pub use algebra::{Element, WHOLE};
 pub use machine::{

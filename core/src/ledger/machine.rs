@@ -13,6 +13,7 @@ use vstd::resource::algebra::ResourceAlgebra;
 use super::algebra::*;
 use super::model::*;
 use crate::collections::{DenseMap, FifoQueue};
+use crate::decision::{Brand, Candidates, Pick};
 use crate::machine::Machine;
 
 verus! {
@@ -189,6 +190,7 @@ pub struct Watch {
     term: Term,
 }
 
+// NAME-PENDING: Fence
 /// A request to fence a loan's borrower: revoke its access (a remote host's memory registration,
 /// a local process), after which its late writes have no effect.
 #[derive(Debug, PartialEq, Eq)]
@@ -2082,6 +2084,7 @@ impl Loan {
         &self.items
     }
 
+    // NAME-PENDING: act
     /// Asks to act on `resource` with `access` through this loan: the ledger allows it only if
     /// the loan holds a fragment of `resource` that permits `access`.
     pub fn act(&self, resource: ResourceId, access: Access) -> Input {
@@ -2101,13 +2104,47 @@ impl Loan {
         })
     }
 
-    /// A decision's answer: each pick `(candidate, target)` assigns a candidate whose
-    /// assignment this loan may rearrange to a resource this loan was lent.
+    /// A decision's answer as numbers (for an answer that crossed a module boundary as indices
+    /// and was converted back): each pick `(candidate, target)` assigns a candidate whose
+    /// assignment this loan may rearrange to a resource this loan was lent. The ledger accepts it
+    /// only if it is built from this loan's candidates.
     pub fn rearranged(self, picks: Vec<(ResourceId, ResourceId)>) -> Input {
         Input::Rearrange(Rearrangement {
             generation: self.generation,
             picks,
         })
+    }
+
+    /// Lends this decision loan's resources to `choose` as the [`Candidates`] of one decision,
+    /// and gives back its answer as the decision's rearrangement: each target with the candidates
+    /// assigned to it.
+    ///
+    /// `choose` is generic over the decision's brand, so every pick it returns is one of this
+    /// loan's candidates and names it once ([`crate::decision`]): its answer is built from the
+    /// lent candidates by construction, which is what Theorem 1 requires of a plugin. The ledger
+    /// still checks that each assigned candidate is one whose assignment the loan may rearrange.
+    pub fn rearrange<F>(self, choose: F) -> Input
+    where
+        F: for<'s> FnOnce(
+            Candidates<'s, (ResourceId, Access)>,
+        ) -> Vec<(
+            Pick<'s, (ResourceId, Access)>,
+            Vec<Pick<'s, (ResourceId, Access)>>,
+        )>,
+    {
+        let views = self.items.clone();
+        let picks = Brand::new(|brand| {
+            let answer = choose(brand.lend(views.clone()));
+            let mut picks = Vec::new();
+            for (target, assigned) in answer {
+                let target = views[brand.index(target)].0;
+                for candidate in assigned {
+                    picks.push((views[brand.index(candidate)].0, target));
+                }
+            }
+            picks
+        });
+        self.rearranged(picks)
     }
 }
 
@@ -2121,6 +2158,7 @@ impl Watch {
         self.term
     }
 
+    // NAME-PENDING: exited
     /// The local process that held the loan exited with `status` (from `waitpid`): evidence of
     /// its end, which only its supervisor observes.
     pub fn exited(self, status: i32) -> Input {
@@ -2130,6 +2168,7 @@ impl Watch {
         })
     }
 
+    // NAME-PENDING: expired
     /// The plugin call that held the loan ended without an answer: it trapped, ran out of its
     /// instruction budget or passed its wall-clock bound, which the runtime that runs it observes.
     pub fn expired(self) -> Input {
@@ -2138,6 +2177,7 @@ impl Watch {
         })
     }
 
+    // NAME-PENDING: timed_out
     /// The borrower passed its time bound. This is a report, not evidence: the watch stays, and
     /// the ledger answers with a [`Fence`].
     pub fn timed_out(&self) -> Input {
@@ -2153,6 +2193,7 @@ impl Fence {
         self.generation
     }
 
+    // NAME-PENDING: revoked
     /// The borrower's access was revoked (a remote host's memory registration, writes relayed
     /// under the loan's generation): its late writes have no effect, which is evidence of its end.
     pub fn revoked(self) -> Input {

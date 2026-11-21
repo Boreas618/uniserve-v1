@@ -112,6 +112,7 @@ pub open spec fn authoritative<V>(a: Element<V>) -> bool {
     }
 }
 
+// NAME-PENDING: fits
 /// What the fragments lent out of the authoritative element `a` may combine to: nothing, its
 /// whole, or shares of its content.
 ///
@@ -125,6 +126,7 @@ pub open spec fn fits<V>(lent: Element<V>, a: Element<V>) -> bool {
     }
 }
 
+// NAME-PENDING: without
 /// The combination `l` of every fragment with the fragment `e` taken out of it.
 ///
 /// It is the frame that remains when a holder of `e` returns it: `rest == without(e · rest, e)`
@@ -297,6 +299,7 @@ pub proof fn lemma_frame<P: PCM>(a: P, a2: P, b: P, b2: P)
 // Combining every element of a finite map
 // ---------------------------------------------------------------------------
 
+// NAME-PENDING: combine
 /// The combination of every element of `parts`, folded with the monoid's operation.
 ///
 /// The fold picks its next key with `choose`; because the operation is associative and
