@@ -28,6 +28,7 @@ pub mod handles;
 #[cfg(any(test, feature = "verification"))]
 pub mod harness;
 pub mod key;
+pub mod ledger;
 pub mod machine;
 pub mod registry;
 pub mod requests;
