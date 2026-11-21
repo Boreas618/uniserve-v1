@@ -441,6 +441,10 @@ impl ContentState {
         Ok(others)
     }
 
+    pub(crate) fn has_pending(&self) -> bool {
+        self.copied
+    }
+
     pub(crate) fn settle(&mut self, stream: Option<&Stream>) -> Result<()> {
         if std::mem::take(&mut self.copied)
             && let Some(stream) = stream

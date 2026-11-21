@@ -664,6 +664,30 @@ pub fn current() -> Option<(Arc<Mutex<Comparison>>, Stream)> {
     Some((comparison, stream))
 }
 
+/// Runs `f` with the current thread's paired-forward comparison temporarily suspended.
+///
+/// Used by paired-forward harness setup (such as copying live recurrent state into isolated
+/// verification blocks inside the full multi-gigabyte state pool before the model executes) so
+/// internal setup copies do not attempt to shadow-clone the entire state pool into the bounded
+/// per-call shadow region. Every model operator inside the forward still runs under full
+/// shadow comparison.
+pub fn without_comparison<T>(f: impl FnOnce() -> T) -> T {
+    let saved = context::installed().and_then(|ctx| {
+        let prev = ctx.state().comparison.take();
+        prev.map(|comparison| (ctx, comparison))
+    });
+    struct Restore(Option<(Arc<context::Context>, Arc<dyn std::any::Any + Send + Sync>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some((ctx, comparison)) = self.0.take() {
+                ctx.state().comparison = Some(comparison);
+            }
+        }
+    }
+    let _restore = Restore(saved);
+    f()
+}
+
 /// Makes the calls this thread's paired forward launches from now on compute under the kept
 /// generation (`true`), whose modules the paired generation replaces, or under the paired
 /// generation again (`false`): what a compared call's reference is computed within. The

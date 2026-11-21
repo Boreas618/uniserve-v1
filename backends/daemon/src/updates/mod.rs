@@ -656,6 +656,13 @@ impl Updater {
         self.publish(&state, driven, now_ns);
     }
 
+    /// Stops a supervised engine launch directly through the process table (used when an epoch
+    /// upgrade detects a predecessor engine whose operations thread is unresponsive and must
+    /// recover the replica with retained weights).
+    pub(crate) fn stop_launch(&self, group: &str, launch: u64) {
+        self.lock().processes.stop(group, Some(launch));
+    }
+
     /// The number and phase of the update in flight, as they change.
     pub(crate) fn watch(&self) -> tokio::sync::watch::Receiver<Option<(u64, Phase)>> {
         self.phase.subscribe()

@@ -417,6 +417,9 @@ pub(crate) struct Row<'a> {
 pub(crate) struct Table {
     limits: Limits,
     metrics: HashMap<String, Metric>,
+    /// Highest revision currently present in `metrics`, maintained in O(1) on write so
+    /// Prometheus scrapes never scan high-cardinality series just to find it.
+    latest_revision: u64,
 }
 
 impl Table {
@@ -424,6 +427,7 @@ impl Table {
         Self {
             limits,
             metrics: HashMap::new(),
+            latest_revision: 0,
         }
     }
 
@@ -462,6 +466,9 @@ impl Table {
         let data = revisions.entry(revision).or_default();
         data.record(now, value, instrument, &self.limits);
         data.prune(now, instrument, &self.limits);
+        if revision > self.latest_revision {
+            self.latest_revision = revision;
+        }
 
         Ok(())
     }
@@ -474,6 +481,27 @@ impl Table {
             for revisions in metric.series.values_mut() {
                 for data in revisions.values_mut() {
                     data.prune(now, instrument, limits);
+                }
+            }
+        }
+    }
+
+    /// Ages only the metrics named in `names` (or every metric when `None`) to time `now`,
+    /// so narrow readers (e.g. per-second probe summaries) never scan unrelated high-cardinality
+    /// metrics such as `uniserve_expert_tokens_total` under the stats lock.
+    pub(crate) fn prune_names(&mut self, names: Option<&[String]>, now: i64) {
+        let Some(names) = names else {
+            self.prune(now);
+            return;
+        };
+        let limits = &self.limits;
+        for name in names {
+            if let Some(metric) = self.metrics.get_mut(name.as_str()) {
+                let instrument = metric.instrument;
+                for revisions in metric.series.values_mut() {
+                    for data in revisions.values_mut() {
+                        data.prune(now, instrument, limits);
+                    }
                 }
             }
         }
@@ -494,6 +522,15 @@ impl Table {
             });
             !metric.series.is_empty()
         });
+        if revision == self.latest_revision {
+            self.latest_revision = self
+                .metrics
+                .values()
+                .flat_map(|entry| entry.series.values())
+                .flat_map(|revisions| revisions.keys().copied())
+                .max()
+                .unwrap_or(0);
+        }
     }
 
     /// The fine buckets that start at or after `from` and end at or before `to` (nanoseconds
@@ -570,15 +607,35 @@ impl Table {
     /// Visits one already-folded bucket per `(name, labels)` series across all
     /// held revisions, matching `telemetry::prometheus::exposition` in O(series)
     /// time without scanning historical time buckets.
+    ///
+    /// Omits `uniserve_expert_tokens_total`: on MoE models (e.g. 40 layers x 256 experts =
+    /// 10,240 series) that per-expert routing counter is a high-cardinality SQL profiling
+    /// series (`docs/profiling.md`, queried via `/admin/query` -> `stats_snapshot_json`),
+    /// not a low-cardinality Prometheus scrape metric.
     pub(crate) fn prometheus_rows<'a>(
         &'a self,
         mut visit: impl FnMut(&'a str, Instrument, &'a Labels, u64, &Bucket),
     ) {
+        let latest_revision = self.latest_revision;
+
         for (name, entry) in &self.metrics {
+            if name == "uniserve_expert_tokens_total" {
+                continue;
+            }
+            // High-cardinality per-kernel profiling histograms (`kernel_seconds`, 30+ kernels x
+            // 60 buckets) are exported on `/metrics` only while recorded on the active revision;
+            // once a latency probe is detached, stale probe revisions stop inflating `/metrics`.
+            let active_revision_only = name == "kernel_seconds";
             let instrument = entry.instrument;
             for (labels, revisions) in &entry.series {
+                if active_revision_only && !revisions.contains_key(&latest_revision) {
+                    continue;
+                }
                 let mut combined: Option<(u64, Bucket)> = None;
                 for (&revision, data) in revisions {
+                    if active_revision_only && revision != latest_revision {
+                        continue;
+                    }
                     let Some(total) = &data.total else {
                         continue;
                     };

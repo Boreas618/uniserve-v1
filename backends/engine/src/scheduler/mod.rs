@@ -248,10 +248,14 @@ pub struct Scheduler {
     /// `Resized` states that the region holds no more than its bound, or when a drain ends the
     /// bound.
     bounded: Vec<(u8, Sender<u32>)>,
-    /// The replies owed to `Message::Demote` whose `Tail` is outstanding, each with its region
-    /// by number, in the order submitted: the buffer pool responds to the requests of one queue pair
-    /// in the order it takes them.
-    tails: Vec<(u8, Sender<u32>)>,
+    /// Regions for which the `Message::Bound` shrink fallback has already issued a `Tail -> Evict`
+    /// pass since the last bound or release, preventing repeated queries when tail units are pinned.
+    tail_evicted: std::collections::HashSet<u8>,
+    /// The `Tail` requests currently outstanding, each with its region by number, in the order
+    /// submitted: either a `Message::Demote` offloading tail blocks to host, or a `Message::Bound`
+    /// shrink evicting unpinned cached tail blocks outside the installed `Victims` head before
+    /// re-issuing `Resize`. The buffer pool responds to the requests of one queue pair in FIFO order.
+    tails: Vec<(u8, control::TailReply)>,
     /// The replies owed to `Message::Demote`: the keys of the host stores each demotion issued
     /// and the blocks it demoted, responded once no store of those keys is held or outstanding.
     demoting: Vec<(std::collections::HashSet<storage::Key>, u32, Sender<u32>)>,
@@ -414,6 +418,7 @@ impl Scheduler {
             warm_ups: HashMap::new(),
             resizing: Vec::new(),
             bounded: Vec::new(),
+            tail_evicted: std::collections::HashSet::new(),
             tails: Vec::new(),
             demoting: Vec::new(),
             // Batch numbers carry the data-parallel rank from bit 40, so the batches of one

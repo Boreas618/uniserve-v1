@@ -280,14 +280,34 @@ pub(crate) struct Kv {
     unpinned_units: Vec<u32>,
     /// Per region, the block ids ordered by the last `Schedule::preempt` batch.
     planned: Vec<Vec<u64>>,
+    /// Per region, membership index of `planned` for O(1) dirty detection and deduplication.
+    planned_set: Vec<HashSet<u64>>,
+    /// Per region, cached sum of units of blocks in `planned` (valid when `!planned_dirty[region]`).
+    planned_units: Vec<u32>,
+    /// Per region, whether an id present in `planned` left `unpinned` and requires pruning.
+    planned_dirty: Vec<bool>,
+    /// Per region, monotonic version bumped whenever `planned` changes.
+    planned_version: Vec<u64>,
     /// Per region, whether new unpinned candidates arrived since `planned` was populated.
     needs_replan: Vec<bool>,
     /// Per region, the numbers of the keys of the last `Victims` the scheduler submitted there:
     /// the head of `planned` it installed.
     installed: Vec<Vec<u64>>,
+    /// Per region, membership index of `installed` for O(1) head-cache invalidation.
+    installed_set: Vec<HashSet<u64>>,
+    /// Per region, the `(planned_version, reserve, fits)` tuple from which `installed` was built.
+    installed_meta: Vec<(u64, u32, usize)>,
     /// Per region, the numbers of the keys of the last `Victims` the buffer pool responded there:
     /// the head the buffer pool holds while a later `Victims` is without a response.
     responded: Vec<Vec<u64>>,
+    /// Per region, membership index of `responded` for O(1) head-cache invalidation.
+    responded_set: Vec<HashSet<u64>>,
+    /// Per region, whether cached `beyond_head` / `left_head` sums need recomputation.
+    head_dirty: Vec<bool>,
+    /// Per region, cached units of blocks in `installed` that remain in `unpinned`.
+    cached_head_unpinned_units: Vec<u32>,
+    /// Per region, cached `left_head` units for `installed ∪ responded`.
+    cached_left_head: Vec<u32>,
     /// The blocks a request gave up before the buffer pool responded to their `Commit`, by
     /// [`Cached::id`] of the key: the last use each enters the eviction order with once its
     /// `Committed` is read, as `unpin` ranked it among its request's blocks then. An entry leaves
@@ -304,6 +324,19 @@ pub(crate) struct Kv {
     /// `offload` offers each again once something that could change that response has happened. A
     /// block leaves when it is offered again, has a host copy, or has no device copy.
     unstored: HashSet<u64>,
+    /// True when at least one entry in `unstored` is held back by pins or an in-flight host store
+    /// rather than `store_refused`, requiring a scan on the next step.
+    unstored_has_unblocked: bool,
+    /// Per region, minimum `stores` count recorded among currently refused entries in `unstored`.
+    unstored_min_stores: Vec<u64>,
+    /// Per region, minimum `Full` `available` word recorded among currently refused entries in `unstored`.
+    unstored_min_avail: Vec<u32>,
+    /// LRU-ordered refused blocks ready to be retried in bounded `OFFERS_PER_STEP` chunks so a
+    /// full warm host tier never triggers a single-step 100k-key retry storm.
+    retry_queue: std::collections::VecDeque<u64>,
+    /// Per region, the `(stores, word)` at which the last refused host store occurred while
+    /// `retry_queue` was draining; pauses further retry pops for that region until space opens.
+    retry_blocked_at: Vec<Option<(u64, Option<u32>)>>,
     /// The device pages that became ones no request holds and no host copy backs, in the order
     /// they did, each once: what the next steps offer to the host KV cache, at most
     /// `cache::OFFERS_PER_STEP` a step ([`Kv::unhosted`]). A page a `Listing` states waits for
@@ -317,6 +350,10 @@ pub(crate) struct Kv {
     /// takes them: a resumed request waits for one asked after it arrived.
     lists_asked: u64,
     lists_responded: u64,
+    /// Total evictable units across fixed-size regions when a `List` was last refused for
+    /// exceeding the completion ring (`Cause::Request`). Suppresses tight-loop retries until
+    /// total evictable units drop below this level or a `Listing` succeeds.
+    list_refused_evictable: Option<u64>,
 
     /// Per cache group, in class order, the seed the key chains of its blocks are rooted at; a
     /// request's `CachePolicy::state_seeds` override it. Empty until stated, which roots every
@@ -401,18 +438,34 @@ impl Kv {
             unpinned: vec![BTreeSet::new(); count],
             unpinned_units: vec![0; count],
             planned: vec![Vec::new(); count],
+            planned_set: vec![HashSet::new(); count],
+            planned_units: vec![0; count],
+            planned_dirty: vec![false; count],
+            planned_version: vec![0; count],
             needs_replan: vec![false; count],
             installed: vec![Vec::new(); count],
+            installed_set: vec![HashSet::new(); count],
+            installed_meta: vec![(u64::MAX, 0, 0); count],
             responded: vec![Vec::new(); count],
+            responded_set: vec![HashSet::new(); count],
+            head_dirty: vec![false; count],
+            cached_head_unpinned_units: vec![0; count],
+            cached_left_head: vec![0; count],
             given_up: HashMap::new(),
             committing: HashMap::new(),
             stores: vec![0; count],
             unstored: HashSet::new(),
+            unstored_has_unblocked: false,
+            unstored_min_stores: vec![u64::MAX; count],
+            unstored_min_avail: vec![u32::MAX; count],
+            retry_queue: std::collections::VecDeque::new(),
+            retry_blocked_at: vec![None; count],
             offers: std::collections::VecDeque::new(),
             offering: HashSet::new(),
             listing: false,
             lists_asked: 0,
             lists_responded: 0,
+            list_refused_evictable: None,
             seeds,
             encoder_identity,
             events: KvEventLog::new(rank),
@@ -690,6 +743,7 @@ impl Kv {
     pub(crate) fn read_capacity(&mut self, asked: &[(usize, u32)]) {
         for at in 0..self.used.len() {
             let (_, region) = self.used[at];
+            self.refresh_head_cache(region);
             let [available, retiring, _] = self.words[region];
             // A stale view counts nothing beyond the head: the units there may be blocks the
             // buffer pool cannot evict for this queue pair.
@@ -709,9 +763,80 @@ impl Kv {
         }
     }
 
+    /// Recomputes cached `installed` / `responded` head-unit summaries for `region` only when an
+    /// entry in those sets changed, keeping steady-state `read_capacity` O(1).
+    fn refresh_head_cache(&mut self, region: usize) {
+        if !self.head_dirty.get(region).copied().unwrap_or(false) {
+            return;
+        }
+        let (head_unpinned, left) = match (
+            self.unpinned.get(region),
+            self.installed.get(region),
+            self.installed_set.get(region),
+            self.responded.get(region),
+        ) {
+            (Some(unpinned), Some(installed), Some(installed_set), Some(responded)) => {
+                let mut head_unpinned = 0u32;
+                let mut left = 0u32;
+                for id in installed {
+                    match self.cache.get(id) {
+                        Some(row) if unpinned.contains(id) => {
+                            head_unpinned =
+                                head_unpinned.saturating_add(self.class_units(row.class, region));
+                        }
+                        Some(row) => {
+                            left = left.saturating_add(self.class_units(row.class, region).max(1));
+                        }
+                        None => {
+                            left = left.saturating_add(1);
+                        }
+                    }
+                }
+                if responded != installed {
+                    for id in responded {
+                        if installed_set.contains(id) {
+                            continue;
+                        }
+                        match self.cache.get(id) {
+                            Some(_) if unpinned.contains(id) => {}
+                            Some(row) => {
+                                left =
+                                    left.saturating_add(self.class_units(row.class, region).max(1));
+                            }
+                            None => {
+                                left = left.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                (head_unpinned, left)
+            }
+            _ => (0, 0),
+        };
+        if let Some(slot) = self.cached_head_unpinned_units.get_mut(region) {
+            *slot = head_unpinned;
+        }
+        if let Some(slot) = self.cached_left_head.get_mut(region) {
+            *slot = left;
+        }
+        if let Some(dirty) = self.head_dirty.get_mut(region) {
+            *dirty = false;
+        }
+    }
+
     /// The units of `unpinned[region]` beyond the head installed there, which the buffer pool's
     /// `available` word does not count: it evicts them once a later `Victims` names them.
     pub(crate) fn beyond_head(&self, region: usize) -> u32 {
+        if !self.head_dirty.get(region).copied().unwrap_or(true) {
+            return self.unpinned_units.get(region).map_or(0, |units| {
+                units.saturating_sub(
+                    self.cached_head_unpinned_units
+                        .get(region)
+                        .copied()
+                        .unwrap_or(0),
+                )
+            });
+        }
         let (Some(unpinned), Some(installed)) =
             (self.unpinned.get(region), self.installed.get(region))
         else {
@@ -788,22 +913,46 @@ impl Kv {
     /// one is without a response, the last responded; both are counted. A block that left `cache` is
     /// counted as one unit.
     pub(crate) fn left_head(&self, region: usize) -> u32 {
-        let (Some(unpinned), Some(installed), Some(responded)) = (
+        if !self.head_dirty.get(region).copied().unwrap_or(true) {
+            return self.cached_left_head.get(region).copied().unwrap_or(0);
+        }
+        let (Some(unpinned), Some(installed), Some(installed_set), Some(responded)) = (
             self.unpinned.get(region),
             self.installed.get(region),
+            self.installed_set.get(region),
             self.responded.get(region),
         ) else {
             return 0;
         };
-        let heads: HashSet<u64> = installed.iter().chain(responded).copied().collect();
-        heads
-            .into_iter()
-            .map(|id| match self.cache.get(&id) {
-                Some(_) if unpinned.contains(&id) => 0,
-                Some(row) => self.class_units(row.class, region).max(1),
-                None => 1,
-            })
-            .fold(0, u32::saturating_add)
+        let mut left = 0u32;
+        for id in installed {
+            match self.cache.get(id) {
+                Some(_) if unpinned.contains(id) => {}
+                Some(row) => {
+                    left = left.saturating_add(self.class_units(row.class, region).max(1));
+                }
+                None => {
+                    left = left.saturating_add(1);
+                }
+            }
+        }
+        if responded != installed {
+            for id in responded {
+                if installed_set.contains(id) {
+                    continue;
+                }
+                match self.cache.get(id) {
+                    Some(_) if unpinned.contains(id) => {}
+                    Some(row) => {
+                        left = left.saturating_add(self.class_units(row.class, region).max(1));
+                    }
+                    None => {
+                        left = left.saturating_add(1);
+                    }
+                }
+            }
+        }
+        left
     }
 
     /// The buffer pool responded to a `Victims` of region `number` naming `keys`: the head it holds
@@ -813,6 +962,13 @@ impl Kv {
             && let Some(responded) = self.responded.get_mut(region)
         {
             *responded = keys.iter().map(Cached::id).collect();
+            if let Some(set) = self.responded_set.get_mut(region) {
+                set.clear();
+                set.extend(responded.iter().copied());
+            }
+            if let Some(dirty) = self.head_dirty.get_mut(region) {
+                *dirty = true;
+            }
         }
     }
 

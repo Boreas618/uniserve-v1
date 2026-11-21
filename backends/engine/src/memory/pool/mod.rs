@@ -180,6 +180,11 @@ pub struct KvCacheMemory {
     host: Option<HostTier>,
     /// The scratch pages of shadow forwards, once opened ([`Self::open_scratch`]).
     scratch: Option<ScratchPages>,
+    /// Per-unit flag indicating that a pool unit may contain raw state bytes whose dtype differs
+    /// from the attention cache's element type and therefore must have its value planes zeroed
+    /// once before reuse as an attention KV page. Always empty when
+    /// `config.layout.state_may_poison_attention()` is `false`.
+    dirty_values: Vec<bool>,
 }
 
 impl KvCacheMemory {
@@ -226,6 +231,11 @@ impl KvCacheMemory {
             regions: None,
             host: None,
             scratch: None,
+            dirty_values: if config.layout.state_may_poison_attention() {
+                vec![true; config.units as usize]
+            } else {
+                Vec::new()
+            },
             config,
         })
     }
@@ -266,6 +276,12 @@ impl KvCacheMemory {
         )?;
         let workspace = Storage::linear(device, config.workspace_bytes as usize)?;
 
+        let dirty_values = if config.layout.state_may_poison_attention() {
+            vec![true; config.units as usize]
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             config,
             planes,
@@ -274,6 +290,7 @@ impl KvCacheMemory {
             regions: None,
             host: None,
             scratch: None,
+            dirty_values,
         })
     }
 
@@ -465,10 +482,22 @@ impl KvCacheMemory {
 
         let groups = self.config.layout.group_count();
         let state = self.config.layout.state_group();
+        let track_dirty = !self.dirty_values.is_empty();
         let mut resets = Vec::new();
         for change in changes {
             // A state block is written whole by its first forward or copy before one reads it.
+            // When state fields use a different element type than attention KV planes (e.g. F32
+            // state beside a BF16 KV cache), mark those units dirty so recycling them as
+            // attention pages later clears their value planes once.
             if Some(usize::from(change.class)) == state {
+                if track_dirty && let Some((_, first, count)) = change.run {
+                    let end = (first as usize)
+                        .saturating_add(count as usize)
+                        .min(self.dirty_values.len());
+                    for flag in &mut self.dirty_values[(first as usize).min(end)..end] {
+                        *flag = true;
+                    }
+                }
                 continue;
             }
             let Some((_, first, count)) = change.run.filter(|_| change.reset) else {
@@ -494,29 +523,42 @@ impl KvCacheMemory {
         // The pooled tables check every change before they write a row.
         self.tables.apply(changes, stream)?;
 
-        // A page's units are reset (flags and scales). In a hybrid cache whose state blocks share
-        // the unit pool, values are cleared too so unwritten slots of a partial page never read
-        // raw state bytes (e.g. F32 bit patterns that decode as BF16 NaN), including units left
-        // behind by coalesced detach/import sequences, failed imports, or another epoch sharing
-        // the region. Merging adjacent runs keeps prefill resets to one fill pass per run.
+        // Reset flags and scales for every newly allocated attention page. Value planes are
+        // zeroed only for units that could hold incompatible state-group bit patterns (such as
+        // F32 state recycled into a BF16 KV cache), avoiding redundant multi-megabyte memsets on
+        // same-dtype hybrid caches (e.g. BF16 state + BF16 KV) and on recycled attention pages.
         if let Some(stream) = stream {
-            let clear_values = state.is_some();
             let merged = merge_runs(resets);
             if !merged.is_empty() {
                 self.planes.set_units_private(&merged, true)?;
             }
             for (first, count) in merged {
-                self.planes
-                    .reset_units(first, count, clear_values, stream)?;
+                if !track_dirty {
+                    self.planes.reset_units(first, count, false, stream)?;
+                    continue;
+                }
+                let mut cursor = first;
+                let end = first + count;
+                while cursor < end {
+                    let dirty = self.dirty_values[cursor as usize];
+                    let run_start = cursor;
+                    while cursor < end && self.dirty_values[cursor as usize] == dirty {
+                        if dirty {
+                            self.dirty_values[cursor as usize] = false;
+                        }
+                        cursor += 1;
+                    }
+                    self.planes
+                        .reset_units(run_start, cursor - run_start, dirty, stream)?;
+                }
             }
         }
         Ok(())
     }
 
-    /// Reports whether applying `transitions` would change the hardware VMM protection
-    /// (`ReadWrite <-> ReadOnly`) of any currently-mapped segment of this cache's device unit
-    /// region.
-    pub(crate) fn will_change_protections(&self, transitions: &[(Run, bool)]) -> bool {
+    /// Reports whether applying `transitions` requires upgrading any currently-`ReadOnly` mapped
+    /// segment of this cache's device unit region back to `ReadWrite`.
+    pub(crate) fn needs_writable_protections(&self, transitions: &[(Run, bool)]) -> bool {
         let Some(regions) = self.regions.as_ref() else {
             return false;
         };
@@ -527,14 +569,20 @@ impl KvCacheMemory {
                 (region == unit_region && count > 0).then_some((first, count, writable))
             })
             .collect();
-        self.planes.will_change_protections(&ordered)
+        self.planes.needs_writable_protections(&ordered)
     }
 
     /// Applies V1 read-only / read-write hardware protection transitions from
     /// [`BlockTables::take_protections`] for runs belonging to this cache's device unit region,
     /// preserving exact chronological order so a commit followed by a
-    /// private reallocation of the same unit leaves the unit writable.
-    pub(crate) fn apply_protections(&mut self, transitions: &[(Run, bool)]) -> Result<()> {
+    /// private reallocation of the same unit leaves the unit writable. When `apply_readonly` is
+    /// `false`, `ReadWrite -> ReadOnly` downgrades are deferred to
+    /// [`Self::flush_readonly_protections`].
+    pub(crate) fn apply_protections(
+        &mut self,
+        transitions: &[(Run, bool)],
+        apply_readonly: bool,
+    ) -> Result<()> {
         let Some(regions) = self.regions.as_ref() else {
             return Ok(());
         };
@@ -545,7 +593,13 @@ impl KvCacheMemory {
                 (region == unit_region && count > 0).then_some((first, count, writable))
             })
             .collect();
-        self.planes.apply_unit_protections(&ordered)
+        self.planes
+            .apply_unit_protections(&ordered, apply_readonly)
+    }
+
+    /// Flushes deferred V1 `ReadWrite -> ReadOnly` segment downgrades at a settled boundary.
+    pub(crate) fn flush_readonly_protections(&mut self) -> Result<()> {
+        self.planes.flush_readonly_protections()
     }
 
     /// Maps the cache's host tier: part `part` (the rank's index in its worker group) of each
@@ -741,11 +795,21 @@ impl KvCacheMemory {
             .map(|&(_, to)| (to.1, to.2))
             .collect();
         if !dest_runs.is_empty() {
+            if !self.dirty_values.is_empty() {
+                for &(first, count) in &dest_runs {
+                    let end = (first as usize)
+                        .saturating_add(count as usize)
+                        .min(self.dirty_values.len());
+                    for flag in &mut self.dirty_values[(first as usize).min(end)..end] {
+                        *flag = true;
+                    }
+                }
+            }
             let dest_transitions: Vec<(u32, u32, bool)> = dest_runs
                 .iter()
                 .map(|&(first, count)| (first, count, true))
                 .collect();
-            if self.planes.will_change_protections(&dest_transitions) {
+            if self.planes.needs_writable_protections(&dest_transitions) {
                 stream.synchronize()?;
             }
             self.planes.set_units_private(&dest_runs, true)?;

@@ -142,6 +142,15 @@ impl Scheduler {
     }
 }
 
+/// Action to take when an outstanding `Request::Tail` completes for a region.
+pub(super) enum TailReply {
+    /// `Message::Demote`: offer undemoted tail blocks to the host tier and reply with the count.
+    Demote(Sender<u32>),
+    /// `Message::Bound` shrink fallback: evict unpinned device-cached tail blocks that were not
+    /// covered by the small installed `Victims` head, then re-issue `Resize` to `units`.
+    EvictAndResize(u32),
+}
+
 impl Scheduler {
     /// `Message::Demote`: the cached blocks of region `region` (by number) a shrink to `units`
     /// may evict, those that lie past its first `units` units, which the buffer pool names
@@ -153,32 +162,45 @@ impl Scheduler {
             return;
         }
         self.submit(runtime::Request::Tail { region, units });
-        self.tails.push((region, reply));
+        self.tails.push((region, TailReply::Demote(reply)));
     }
 
-    /// The response to a demotion's `Tail`: of the blocks `keys` names, those with no host copy are
-    /// offered to the host tier (`Scheduler::offload`, which skips a block its class or the
-    /// step's values give no host tier), and the demotion's reply is responded to with the blocks
-    /// offered once every store they started ended ([`Scheduler::respond_to_demotions`]).
+    /// The response to a region's `Request::Tail`: either a `Message::Demote` offering undemoted
+    /// blocks to the host tier, or a `Message::Bound` shrink fallback evicting unpinned cached
+    /// tail blocks that lay outside the installed `Victims` head and retrying `Resize`.
     pub(super) fn demote_tail(&mut self, region: u8, keys: &[storage::Key]) {
         let Some(at) = self.tails.iter().position(|(owed, _)| *owed == region) else {
             return;
         };
-        let (_, reply) = self.tails.remove(at);
-        let pages = self.kv.undemoted(keys);
-        let ids: Vec<u64> = pages.iter().map(|(page, _)| page.0).collect();
-        self.offload(&ids);
+        match self.tails.remove(at).1 {
+            TailReply::Demote(reply) => {
+                let pages = self.kv.undemoted(keys);
+                let ids: Vec<u64> = pages.iter().map(|(page, _)| page.0).collect();
+                self.offload(&ids);
 
-        // The demotion waits for the stores it started, of the keys now stored or storing.
-        let storing = self.host_stores();
-        let keys = pages
-            .into_iter()
-            .map(|(_, key)| key)
-            .filter(|key| storing.contains(key))
-            .collect::<std::collections::HashSet<_>>();
-        let demoted = u32::try_from(keys.len()).unwrap_or(u32::MAX);
-        self.demoting.push((keys, demoted, reply));
-        self.respond_to_demotions();
+                // The demotion waits for the stores it started, of the keys now stored or storing.
+                let storing = self.host_stores();
+                let keys = pages
+                    .into_iter()
+                    .map(|(_, key)| key)
+                    .filter(|key| storing.contains(key))
+                    .collect::<std::collections::HashSet<_>>();
+                let demoted = u32::try_from(keys.len()).unwrap_or(u32::MAX);
+                self.demoting.push((keys, demoted, reply));
+                self.respond_to_demotions();
+            }
+            TailReply::EvictAndResize(units) => {
+                let unpinned = self.kv.unpinned_tail_keys(keys);
+                if unpinned.is_empty() {
+                    return;
+                }
+                for evict in self.kv.evict_requests(&unpinned) {
+                    self.submit(evict);
+                }
+                self.resizing.push((region, None));
+                self.submit(runtime::Request::Resize { region, units });
+            }
+        }
     }
 
     /// Responds to each `Message::Demote` whose stores all ended.
@@ -217,6 +239,7 @@ impl Scheduler {
     /// Bounds region `region` (by number) to `units` from here on, and asks the buffer pool for
     /// that size.
     fn set_bound(&mut self, region: u8, units: u32) {
+        self.tail_evicted.remove(&region);
         if let Some(index) = self.kv.region_index(region) {
             self.kv.bound(index, units);
             if let Some(released) = self.released.get_mut(index) {
@@ -228,16 +251,37 @@ impl Scheduler {
 
     /// Responds to each `Message::Bound` of region `region` (by number) whose region holds no more
     /// than its bound now, with the units it holds, after a `Resized` set the region's capacity.
+    ///
+    /// When `Resize` stopped short while this scheduler tracks cached blocks, recent cached blocks
+    /// in the tail may lie outside the small `Victims` head that `BufferPool::resize` scans. Query
+    /// `Request::Tail` once per bound/release cycle to evict unpinned tail blocks and retry `Resize`.
     pub(super) fn respond_to_bounds(&mut self, region: u8) {
         let Some(index) = self.kv.region_index(region) else {
             return;
         };
         let units = self.kv.capacity(index);
-        let reached = self.kv.bound_of(index).is_some_and(|bound| units <= bound);
-        if !reached {
+        let Some(bound) = self.kv.bound_of(index) else {
+            return;
+        };
+        if units > bound {
+            let waiting = self.bounded.iter().any(|(owed, _)| *owed == region);
+            let tail_in_flight = self.tails.iter().any(|(owed, _)| *owed == region);
+            if waiting
+                && self.kv.has_cached()
+                && !self.resizing_region(region)
+                && !tail_in_flight
+                && self.tail_evicted.insert(region)
+            {
+                self.tails.push((region, TailReply::EvictAndResize(bound)));
+                self.submit(runtime::Request::Tail {
+                    region,
+                    units: bound,
+                });
+            }
             return;
         }
 
+        self.tail_evicted.remove(&region);
         let (responded, owed): (Vec<_>, Vec<_>) = std::mem::take(&mut self.bounded)
             .into_iter()
             .partition(|(owed, _)| *owed == region);
@@ -252,6 +296,7 @@ impl Scheduler {
     /// ended the bounds, so no shrink toward them follows.
     pub(super) fn end_bounds(&mut self) {
         self.kv.end_bounds();
+        self.tail_evicted.clear();
         for (region, reply) in std::mem::take(&mut self.bounded) {
             let units = self
                 .kv
@@ -277,6 +322,7 @@ impl Scheduler {
                 continue;
             }
 
+            self.tail_evicted.remove(&number);
             self.submit(runtime::Request::Resize {
                 region: number,
                 units: bound,

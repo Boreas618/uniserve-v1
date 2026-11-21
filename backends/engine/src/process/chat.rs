@@ -231,6 +231,12 @@ pub(super) struct ChatFormatSession {
     emitted_reasoning_len: usize,
     emitted_content_len: usize,
     emitted_tools: Vec<(String, usize)>,
+    /// Number of leading tokens in `tokens` already incrementally decoded during streaming.
+    #[serde(default)]
+    decoded_prefix_tokens: usize,
+    /// Accumulated decoded prefix for `tokens[..decoded_prefix_tokens]` when `message == true`.
+    #[serde(default)]
+    decoded_text: String,
     /// Whether the generated text is parsed into a chat message: a chat message opens (its role)
     /// once the request is scheduled, while a completion's text first responds with its first
     /// tokens. A session an earlier build encoded is a chat's.
@@ -320,6 +326,8 @@ impl ChatFormatSession {
             emitted_reasoning_len: 0,
             emitted_content_len: 0,
             emitted_tools: Vec::new(),
+            decoded_prefix_tokens: 0,
+            decoded_text: String::new(),
             message: lowered.message,
             echo: lowered.echo.clone(),
             tokens_by_id: lowered.tokens_by_id,
@@ -1352,6 +1360,103 @@ impl ChatEngine {
         text
     }
 
+    /// Incrementally decodes newly appended `session.tokens` in O(1) time per step using a
+    /// bounded BPE prefix context window, holding back incomplete trailing UTF-8 sequences until
+    /// `finished`. Falls back to full-sequence decoding if a migrated session has uninitialized
+    /// prefix state or if a tokenizer rewrites characters across the context window.
+    fn advance_streaming_outputs(
+        &self,
+        session: &mut ChatFormatSession,
+        fallback: Option<&Modules>,
+        finished: bool,
+    ) -> Result<(Vec<Output>, bool), String> {
+        const CONTEXT_TOKENS: usize = 6;
+
+        let migrated_mid_stream = session.decoded_prefix_tokens == 0
+            && (session.emitted_content_len > 0
+                || session.emitted_reasoning_len > 0
+                || !session.emitted_tools.is_empty());
+        if migrated_mid_stream {
+            let safe = self.safe_streaming_text(session, finished);
+            return self.diff_streaming_outputs(session, fallback, &safe, finished);
+        }
+
+        let prev_len = session.decoded_prefix_tokens;
+        let total_len = session.tokens.len();
+        if total_len > prev_len {
+            let read_start = prev_len.saturating_sub(CONTEXT_TOKENS);
+            let prev_ctx = if prev_len > read_start {
+                self.decode_tokens(
+                    &session.tokens[read_start..prev_len],
+                    session.skip_special_tokens,
+                )
+            } else {
+                String::new()
+            };
+
+            // Find the furthest token boundary `target_len` in `min_target..=total_len` whose
+            // decoded text does not end in an incomplete UTF-8 replacement char (`!finished`).
+            // Bounding the lookback keeps streaming decode O(1) even if a model emits consecutive
+            // invalid UTF-8 byte tokens.
+            const MAX_UTF8_LOOKBACK: usize = 8;
+            let min_target = total_len.saturating_sub(MAX_UTF8_LOOKBACK).max(prev_len);
+            let mut target_len = total_len;
+            let mut full_ctx =
+                self.decode_tokens(&session.tokens[read_start..target_len], session.skip_special_tokens);
+            if !finished {
+                while target_len > min_target && full_ctx.ends_with('\u{FFFD}') {
+                    target_len -= 1;
+                    if target_len == prev_len {
+                        full_ctx = prev_ctx.clone();
+                        break;
+                    }
+                    full_ctx = self.decode_tokens(
+                        &session.tokens[read_start..target_len],
+                        session.skip_special_tokens,
+                    );
+                }
+                if full_ctx.ends_with('\u{FFFD}') && target_len == min_target && min_target > prev_len {
+                    target_len = prev_len;
+                    full_ctx = prev_ctx.clone();
+                }
+            }
+
+            if target_len > prev_len {
+                let Some(delta) = full_ctx.strip_prefix(&prev_ctx) else {
+                    // Tokenizer rewrote characters across the context boundary: fall back to full
+                    // decode and resync the prefix cursor.
+                    let safe = self.safe_streaming_text(session, finished);
+                    if session.message {
+                        session.decoded_text = safe.clone();
+                        session.decoded_prefix_tokens = total_len;
+                    }
+                    return self.diff_streaming_outputs(session, fallback, &safe, finished);
+                };
+                session.decoded_prefix_tokens = target_len;
+                if !session.message {
+                    session.emitted_content_len += delta.len();
+                    let out = if delta.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Output::Text(delta.to_owned())]
+                    };
+                    return Ok((out, false));
+                }
+                session.decoded_text.push_str(delta);
+            } else if !session.message {
+                return Ok((Vec::new(), false));
+            }
+        } else if !session.message {
+            return Ok((Vec::new(), false));
+        }
+
+        // Chat (`message == true`): parse the incrementally maintained decoded prefix.
+        let text = std::mem::take(&mut session.decoded_text);
+        let result = self.diff_streaming_outputs(session, fallback, &text, finished);
+        session.decoded_text = text;
+        result
+    }
+
     /// Computes incremental `Output` deltas from `safe_text` against the bytes already emitted by
     /// `session`, returning `(outputs, added_reasoning)`.
     fn diff_streaming_outputs(
@@ -1573,14 +1678,15 @@ impl ChatEngine {
                 Event::TextToken { .. } => {
                     // Coalesce consecutive `TextToken` (+ paired `TokenLogprobs`) events that
                     // arrived together (e.g. from one speculative verification step) into a single
-                    // detokenize + parse + wasm `respond` call while preserving exact per-token
-                    // probe spans and stop-string semantics.
+                    // detokenize + parse + wasm `respond` call and a single `Handler::respond`
+                    // probe span while preserving exact TTFT, ITL, and stop-string semantics.
                     let mut run_tokens: Vec<u32> = Vec::new();
                     let logprob_start = session.token_logprobs.len();
+                    let mut last_tok_ns = at_ns;
                     while let Some((tok_ns, Event::TextToken { id: token, logprob })) =
                         events.get(i)
                     {
-                        let tok_ns = *tok_ns;
+                        last_tok_ns = *tok_ns;
                         let token = *token;
                         session.tokens.push(token);
                         run_tokens.push(token);
@@ -1615,27 +1721,41 @@ impl ChatEngine {
                             }
                         }
 
-                        // Close `Handler::respond` token probe span (`TTFT` / `ITL`).
-                        let admitted_at = session.admitted_at.unwrap_or(session.arrived_at);
-                        let span_samples = close_respond_span(
-                            session.probe_request_id,
-                            session.priority,
-                            session.arrived_at,
-                            admitted_at,
-                            session.emitted_at,
-                            tok_ns,
-                            session.prompt_len,
-                            u32::try_from(session.tokens.len()).unwrap_or(u32::MAX),
-                            1,
-                            vec![token],
-                        );
-                        batch.samples.extend(span_samples);
-                        session.emitted_at = tok_ns;
-
                         if !matches!(events.get(i + 1), Some((_, Event::TextToken { .. }))) {
                             break;
                         }
                         i += 1;
+                    }
+
+                    // Close one coalesced `Handler::respond` probe span (`TTFT` / `ITL`) per step.
+                    // The request's first token emission stays synchronous so TTFT reaches the
+                    // daemon before the first SSE chunk leaves; steady-state intermediate decode
+                    // steps close asynchronously to avoid serializing every worker on the probe
+                    // thread.
+                    if !run_tokens.is_empty() {
+                        let admitted_at = session.admitted_at.unwrap_or(session.arrived_at);
+                        let generated = u32::try_from(session.tokens.len()).unwrap_or(u32::MAX);
+                        let is_first = session.tokens.len() == run_tokens.len();
+                        let span = super::handlers::RespondSpan {
+                            request_id: session.probe_request_id,
+                            priority: session.priority,
+                            arrived_at: session.arrived_at,
+                            admitted_at,
+                            emitted_at: session.emitted_at,
+                            end_ns: last_tok_ns,
+                            prompt: session.prompt_len,
+                            generated,
+                            pending: 1,
+                            tokens: run_tokens.clone(),
+                        };
+                        if is_first {
+                            batch
+                                .samples
+                                .extend(super::handlers::close_respond_span_sync(span));
+                        } else {
+                            super::handlers::close_respond_span_async(span);
+                        }
+                        session.emitted_at = last_tok_ns;
                     }
 
                     if session.streamed && !run_tokens.is_empty() {
@@ -1710,9 +1830,8 @@ impl ChatEngine {
                         if !session.prompt_emitted {
                             final_outputs.push(self.prompt_output(session));
                         }
-                        let safe = self.safe_streaming_text(session, true);
                         let (deltas, _) =
-                            self.diff_streaming_outputs(session, fallback, &safe, true)?;
+                            self.advance_streaming_outputs(session, fallback, true)?;
                         final_outputs.extend(deltas);
                         final_outputs.push(self.finished_output(
                             session,
@@ -1759,9 +1878,8 @@ impl ChatEngine {
         if !session.prompt_emitted {
             outputs.push(self.prompt_output(session));
         }
-        let safe = self.safe_streaming_text(session, false);
         let (deltas, in_reasoning) =
-            self.diff_streaming_outputs(session, fallback, &safe, false)?;
+            self.advance_streaming_outputs(session, fallback, false)?;
         outputs.extend(deltas);
 
         let by_id = session.tokens_by_id;

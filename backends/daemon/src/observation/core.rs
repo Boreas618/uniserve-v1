@@ -108,6 +108,63 @@ impl Core {
         table.record(name, labels, revision, instrument, &value, now)
     }
 
+    /// Records a batch of counter updates under a single `stats` lock acquisition and single
+    /// wall-clock read, avoiding per-series lock/syscall churn on high-cardinality updates such
+    /// as per-expert routing counters.
+    pub(super) fn record_counters_batch(
+        &self,
+        name: &str,
+        revision: u64,
+        entries: &[(Labels, f64)],
+    ) -> Result<(), Error> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let now = nanos(self.now());
+        let mut table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        for (labels, value) in entries {
+            table.record(
+                name,
+                labels,
+                revision,
+                Instrument::Counter,
+                &stats::Value::Number(*value),
+                now,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Records a heterogeneous batch of probe samples under a single `stats` lock acquisition and
+    /// single wall-clock read, preventing per-sample lock contention against `/metrics` scrapes
+    /// during high-batch-size serving.
+    pub(super) fn record_batch<'a>(
+        &self,
+        revision: u64,
+        entries: impl IntoIterator<Item = (&'a str, Labels, Instrument, stats::Value)>,
+    ) -> Result<(), Error> {
+        let mut iter = entries.into_iter().peekable();
+        if iter.peek().is_none() {
+            return Ok(());
+        }
+        let now = nanos(self.now());
+        let mut table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        for (name, labels, instrument, value) in iter {
+            let valid = name
+                .bytes()
+                .next()
+                .is_some_and(|first| !first.is_ascii_digit())
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+            if !valid {
+                return Err(Error::Name(name.to_owned()));
+            }
+            table.record(name, &labels, revision, instrument, &value, now)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn append(&self, kind: Kind, labels: Labels, fields: Fields, revision: u64) -> u64 {
         let now = self.now();
         let id = {
@@ -143,9 +200,30 @@ impl Core {
     }
 
     /// Ages the `stats` table to `now` and reads it.
+    #[cfg(test)]
     pub(super) fn read_stats<T>(&self, now: i64, read: impl FnOnce(&stats::Table) -> T) -> T {
         let mut table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
         table.prune(now);
+        read(&table)
+    }
+
+    /// Ages only `names` (or every metric when `None`) to `now` and reads the `stats` table.
+    pub(super) fn read_stats_named<T>(
+        &self,
+        names: Option<&[String]>,
+        now: i64,
+        read: impl FnOnce(&stats::Table) -> T,
+    ) -> T {
+        let mut table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        table.prune_names(names, now);
+        read(&table)
+    }
+
+    /// Reads the `stats` table without pruning every historical series; safe for readers such as
+    /// Prometheus exposition that only inspect running `total` summaries (which are invariant
+    /// under time-bucket pruning).
+    pub(super) fn read_stats_current<T>(&self, read: impl FnOnce(&stats::Table) -> T) -> T {
+        let table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
         read(&table)
     }
 

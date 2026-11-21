@@ -968,3 +968,91 @@ fn a_duplicate_is_given_up_without_unpinning_the_cached_block() {
         "the block is still held: {written:?}"
     );
 }
+
+/// When `Message::Bound`'s initial `Resize` stops short while unpinned cached blocks exist in the
+/// tail outside the small `Victims` head, the scheduler queries `Request::Tail`, evicts unpinned
+/// tail keys (leaving pinned keys untouched), and retries `Resize` until the bound is reached.
+#[test]
+fn a_bound_evicts_cached_tail_blocks_outside_victims_head() {
+    let (mut bench, _outputs) = scheduler();
+    let unpinned_key = super::super::tests::key(10);
+    let pinned_key = super::super::tests::key(11);
+    bench.scheduler.kv.insert(Cached {
+        key: unpinned_key,
+        class: 0,
+        tokens: 16,
+        tiers: DEVICE,
+        groups: 1 << A.0,
+        pins: 0,
+        last_used: 1,
+        refused: None,
+    });
+    bench.scheduler.kv.insert(Cached {
+        key: pinned_key,
+        class: 0,
+        tokens: 16,
+        tiers: DEVICE,
+        groups: 1 << A.0,
+        pins: 1,
+        last_used: 2,
+        refused: None,
+    });
+
+    let (reply, replied) = crossbeam_channel::bounded(1);
+    bench.scheduler.bound(5, 30, reply);
+    let initial = respond(
+        &mut bench,
+        &[Completion::Resized {
+            units: 32,
+            evicted: Vec::new(),
+        }],
+    );
+    assert!(
+        initial
+            .iter()
+            .any(|req| matches!(req, runtime::Request::Resize { region: 5, units: 30 })),
+        "expected initial Resize: {initial:?}"
+    );
+    assert!(replied.try_recv().is_err());
+
+    let tail_query = respond(
+        &mut bench,
+        &[Completion::Tail {
+            keys: vec![unpinned_key, pinned_key],
+        }],
+    );
+    assert!(
+        tail_query
+            .iter()
+            .any(|req| matches!(req, runtime::Request::Tail { region: 5, units: 30 })),
+        "expected Tail query after short Resize: {tail_query:?}"
+    );
+
+    let evict_and_resize = respond(
+        &mut bench,
+        &[
+            Completion::Evicted {
+                keys: vec![unpinned_key],
+            },
+            Completion::Resized {
+                units: 30,
+                evicted: Vec::new(),
+            },
+        ],
+    );
+    assert!(
+        evict_and_resize.iter().any(|req| matches!(
+            req,
+            runtime::Request::Evict { keys } if keys == &[unpinned_key]
+        )),
+        "expected Evict of only unpinned tail key: {evict_and_resize:?}"
+    );
+    assert!(
+        evict_and_resize
+            .iter()
+            .any(|req| matches!(req, runtime::Request::Resize { region: 5, units: 30 })),
+        "expected follow-up Resize after tail Evict: {evict_and_resize:?}"
+    );
+    assert_eq!(replied.try_recv(), Ok(30));
+    assert!(bench.scheduler.bounded.is_empty());
+}

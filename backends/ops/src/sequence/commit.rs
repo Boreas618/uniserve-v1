@@ -93,3 +93,65 @@ impl Op for SlotCommit {
 
     type Args<'a> = CommitArgs;
 }
+
+/// The arguments of `verify_commit`.
+#[derive(Clone, ops::Args)]
+#[listed]
+pub struct VerifyCommitArgs {
+    pub columns: Operand,
+    pub commit_mask: Operand,
+    pub firsts: Operand,
+    pub committed: Operand,
+    pub ids: Operand,
+    pub valid: Operand,
+    pub active: Operand,
+    pub continuation: Operand,
+    pub points: Operand,
+    pub call_slots: Operand,
+    pub prop_tokens: Operand,
+    pub prop_parents: Operand,
+    pub token_frames: Operand,
+    pub state_frames: Operand,
+    #[written]
+    pub future: Operand,
+    #[written]
+    pub future_parents: Operand,
+    #[written]
+    pub predicates: Operand,
+    #[written]
+    pub logical: Operand,
+    #[written]
+    pub sampling: Operand,
+    #[written]
+    pub verified: Operand,
+    #[written]
+    pub penalties: Operand,
+    #[written]
+    pub agreed_out: Operand,
+    #[written]
+    pub last_out: Operand,
+    #[written]
+    pub logical_out: Operand,
+    #[written]
+    pub sampling_out: Operand,
+    #[written]
+    pub from_frames: Operand,
+    #[written]
+    pub from_first: Operand,
+    #[written]
+    pub into_first: Operand,
+    pub rows: u64,
+    pub drafts: u64,
+    pub frames: u64,
+    pub write_proposal: u64,
+}
+
+/// Fused verification epilogue: commit verified tokens, install proposals, prepare state-frame
+/// indices, and gather updated slot positions in a single launch.
+pub struct VerifyCommit;
+
+impl Op for VerifyCommit {
+    const NAME: &'static str = "verify_commit";
+
+    type Args<'a> = VerifyCommitArgs;
+}

@@ -20,13 +20,14 @@ use crate::batch::Batch;
 use crate::batch::cache::LIVE;
 use crate::memory::context::state_layers;
 use nn::NO_SLOT;
-use platform::{Event, Stream};
+use platform::Stream;
 use storage::runtime::Run;
 
 use super::{PageWork, PageWorkHook, StepConfig, StepRunner};
 use crate::error::{Error, Result};
 use crate::memory::pool::KvCacheMemory;
 use crate::memory::tables::BlockTables;
+use crate::runner::CopyWait;
 use crate::runner::graphs::Graphs;
 use service::lock;
 
@@ -147,19 +148,23 @@ fn attention_groups(cache: &KvCacheMemory) -> impl Iterator<Item = usize> + '_ {
 ///   the scratch pages each row takes, from the first page the hook is given for it, for every
 ///   attention group.
 pub(crate) fn page_work(cache: Arc<Mutex<KvCacheMemory>>, stream: Option<Stream>) -> PageWorkHook {
-    // The events behind the copies issued for the batch being served.
-    let mut copied: Vec<Event> = Vec::new();
+    // In-flight copy waits kept for `settle()` barriers; overlapping batches await their own
+    // `CopyWait`s on the lander thread and completed entries are pruned on subsequent copy issues.
+    let mut copied: Vec<Arc<CopyWait>> = Vec::new();
 
     Box::new(move |work: PageWork<'_>| {
         let mut cache = lock(&cache);
 
         match work {
             PageWork::Tables(changes) => cache.apply(changes, stream.as_ref())?,
-            PageWork::WillChangeProtection(transitions, changes) => {
-                changes.set(cache.will_change_protections(transitions));
+            PageWork::NeedsWritableProtection(transitions, changes) => {
+                changes.set(cache.needs_writable_protections(transitions));
             }
-            PageWork::Protect(transitions) => cache.apply_protections(transitions)?,
-            PageWork::Copies(copies) => {
+            PageWork::Protect(transitions, apply_readonly) => {
+                cache.apply_protections(transitions, apply_readonly)?;
+            }
+            PageWork::FlushReadOnly => cache.flush_readonly_protections()?,
+            PageWork::Copies(copies, waits) => {
                 // The cache copies a unit's bytes as its own layout holds them: a copy of another
                 // encoding is refused, and the worker reports it failed.
                 if let Some(copy) = copies.iter().find(|copy| copy.encodings.is_some()) {
@@ -169,11 +174,16 @@ pub(crate) fn page_work(cache: Arc<Mutex<KvCacheMemory>>, stream: Option<Stream>
                         copy.request.0
                     )));
                 }
+                copied.retain(|wait| !wait.is_done());
                 let runs: Vec<(Run, Run)> = copies
                     .iter()
                     .flat_map(|copy| copy.runs.iter().copied())
                     .collect();
-                copied.extend(cache.copy(&runs, stream.as_ref())?);
+                for event in cache.copy(&runs, stream.as_ref())? {
+                    let wait = Arc::new(CopyWait::new(event));
+                    copied.push(Arc::clone(&wait));
+                    waits.push(wait);
+                }
             }
             PageWork::BeforeReplay(batch, tables) => {
                 let copies = state_copies(&cache, batch, tables)?;
@@ -182,8 +192,8 @@ pub(crate) fn page_work(cache: Arc<Mutex<KvCacheMemory>>, stream: Option<Stream>
                 }
             }
             PageWork::Ended => {
-                for event in copied.drain(..) {
-                    event.synchronize()?;
+                for wait in copied.drain(..) {
+                    wait.wait()?;
                 }
             }
             PageWork::Holds(region, held) => held.set(cache.holds(region)),

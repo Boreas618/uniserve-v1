@@ -1643,8 +1643,9 @@ fn file(shared: &Shared, id: RequestId, event: Event) {
 
 /// The events of one request this daemon takes ahead of its `Consumed` reports, which it states
 /// to every engine in its welcome (`wire::Welcome::event_window`): a request's events queue in its
-/// stream unboundedly, so the window bounds what a slow consumer leaves queued.
-pub(crate) const EVENT_WINDOW: u32 = 64;
+/// stream unboundedly, so the window bounds what a slow consumer leaves queued while giving
+/// speculative decoding enough credit headroom to never stall the scheduler on bursts.
+pub(crate) const EVENT_WINDOW: u32 = 256;
 
 /// The events a consumer takes between two `Consumed` reports while its request streams: half the
 /// window, so the engine always holds at least half a window of credit for a consumer that keeps

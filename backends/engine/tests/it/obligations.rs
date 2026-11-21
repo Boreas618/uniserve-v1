@@ -79,7 +79,7 @@ use engine::executor::upstream::Upstream;
 use engine::memory::tables::{BlockCopy, BlockTables, Change};
 use engine::runner::buckets::Bucket;
 use engine::runner::graphs::Graphs;
-use engine::runner::{Forward, HostForward, Runner};
+use engine::runner::{CopyWait, Forward, HostForward, Runner};
 use engine::worker::completion::{Status, Submission};
 use engine::worker::{Error, Result};
 use engine::worker::{Sequences, Worker};
@@ -1111,7 +1111,13 @@ impl Runner for Reader {
 
     /// A two-turn reader launches the batch: it states what the batch reads now, as a device
     /// step reads its tables when it is issued, and returns with the step in flight.
-    fn start(&mut self, batch: &Arc<Batch>, tables: &BlockTables, resume: Resume) -> Result<bool> {
+    fn start(
+        &mut self,
+        batch: &Arc<Batch>,
+        tables: &BlockTables,
+        _copy_waits: &mut Vec<Arc<CopyWait>>,
+        resume: Resume,
+    ) -> Result<bool> {
         if self.turns == Turns::One {
             return Ok(false);
         }

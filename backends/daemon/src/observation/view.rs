@@ -102,14 +102,14 @@ impl Series {
 
         let mut instrument = None;
         let mut windows = BTreeMap::new();
-        self.core.read_stats(now, |table| {
+        let names = [self.name.clone()];
+        self.core.read_stats_named(Some(&names), now, |table| {
             instrument = table.instrument(&self.name);
             let Some(instrument) = instrument else {
                 return;
             };
 
             let mut folds: BTreeMap<String, Fold<'_>> = BTreeMap::new();
-            let names = [self.name.clone()];
             table.rows(Some(&names), now, |row| {
                 if row.bucket.start < start {
                     return;

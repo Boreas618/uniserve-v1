@@ -38,9 +38,17 @@ const EVICT_RECORD: usize = 13;
 /// well within `DEFAULT_SCHEDULE_FUEL` regardless of cache size.
 pub(crate) const SHORTAGE_BLOCKS: usize = 512;
 
+/// Maximum keys installed in one buffer-pool `Victims` head (`8 * SHORTAGE_BLOCKS = 4,096`
+/// blocks).
+///
+/// Bounding the installed head keeps `Schedule::preempt` chunk counts, `Victims` record sizes,
+/// and `Kv::refresh_head_cache` scans strictly bounded even when a 64 MiB ring and hundreds of
+/// thousands of cached prefix blocks are active.
+const MAX_VICTIM_HEAD: usize = SHORTAGE_BLOCKS * 8;
+
 /// The most blocks one step offers to the host KV cache: a long context's blocks leave over the
 /// steps after it.
-pub(crate) const OFFERS_PER_STEP: usize = 1024;
+pub(crate) const OFFERS_PER_STEP: usize = 256;
 
 /// A cached block the scheduler knows of.
 ///
@@ -171,7 +179,19 @@ impl Kv {
                 .map(|(group, _)| group)
         };
         match (asked, completion, copy) {
-            (R::List, Completion::Listing { keys }, None) => self.listed(keys, groups),
+            (R::List, Completion::Listing { keys }, None) => {
+                self.list_refused_evictable = None;
+                self.listed(keys, groups);
+            }
+            (
+                R::List,
+                Completion::Refused {
+                    cause: Cause::Request,
+                },
+                None,
+            ) => {
+                self.list_refused_evictable = Some(self.fixed_evictable_units(groups));
+            }
             (
                 R::Commit {
                     class,
@@ -373,6 +393,15 @@ impl Kv {
             let word = full.then(|| self.word(region, 0));
             self.change_row(key, None, groups, |row| row.refused = Some((stores, word)));
             self.unstored.insert(Cached::id(key));
+            if let Some(min_stores) = self.unstored_min_stores.get_mut(region) {
+                *min_stores = (*min_stores).min(stores);
+            }
+            if let (Some(w), Some(min_avail)) = (word, self.unstored_min_avail.get_mut(region)) {
+                *min_avail = (*min_avail).min(w);
+            }
+            if let Some(slot) = self.retry_blocked_at.get_mut(region) {
+                *slot = Some((stores, word));
+            }
         }
     }
 
@@ -458,8 +487,15 @@ impl Kv {
             });
         }
         self.listing = false;
-        for planned in &mut self.planned {
-            planned.clear();
+        for (region, planned) in self.planned.iter_mut().enumerate() {
+            if !planned.is_empty() {
+                planned.clear();
+                self.planned_set[region].clear();
+                self.planned_units[region] = 0;
+                self.planned_version[region] = self.planned_version[region].wrapping_add(1);
+            }
+            self.planned_dirty[region] = false;
+            self.head_dirty[region] = true;
         }
         self.needs_replan.fill(true);
     }
@@ -589,6 +625,22 @@ impl Kv {
             ) && unpinned.remove(&id)
             {
                 *unpinned_units = unpinned_units.saturating_sub(units);
+                if !after_regions.iter().any(|&(r, _)| r == region) {
+                    if self.planned_set.get(region).is_some_and(|set| set.contains(&id)) {
+                        self.planned_dirty[region] = true;
+                    }
+                    if self
+                        .installed_set
+                        .get(region)
+                        .is_some_and(|set| set.contains(&id))
+                        || self
+                            .responded_set
+                            .get(region)
+                            .is_some_and(|set| set.contains(&id))
+                    {
+                        self.head_dirty[region] = true;
+                    }
+                }
             }
         }
         let last_used_changed = before.map(|row| row.last_used) != after.map(|row| row.last_used);
@@ -600,6 +652,18 @@ impl Kv {
             {
                 *unpinned_units = unpinned_units.saturating_add(units);
                 let newly_unpinned = !before_regions.iter().any(|&(r, _)| r == region);
+                if newly_unpinned
+                    && (self
+                        .installed_set
+                        .get(region)
+                        .is_some_and(|set| set.contains(&id))
+                        || self
+                            .responded_set
+                            .get(region)
+                            .is_some_and(|set| set.contains(&id)))
+                {
+                    self.head_dirty[region] = true;
+                }
                 if (newly_unpinned || last_used_changed)
                     && (self.listing || unpinned.len() <= SHORTAGE_BLOCKS)
                     && let Some(replan) = self.needs_replan.get_mut(region)
@@ -609,8 +673,28 @@ impl Kv {
             }
         }
         match after {
-            Some(row) => self.cache.insert(id, row),
-            None => self.cache.remove(&id),
+            Some(row) => {
+                self.cache.insert(id, row);
+                if row.tiers & HOST != 0 || row.tiers & DEVICE == 0 {
+                    self.unstored.remove(&id);
+                } else if row.pins == 0
+                    && before.is_some_and(|prev| prev.pins > 0)
+                    && self.unstored.contains(&id)
+                {
+                    self.unstored_has_unblocked = true;
+                }
+            }
+            None => {
+                self.cache.remove(&id);
+                self.unstored.remove(&id);
+                for region in 0..self.head_dirty.len() {
+                    if self.installed_set[region].contains(&id)
+                        || self.responded_set[region].contains(&id)
+                    {
+                        self.head_dirty[region] = true;
+                    }
+                }
+            }
         };
         self.events.changed(key, after.map_or(0, |row| row.tiers));
 
@@ -853,7 +937,8 @@ impl Kv {
         config: &SchedulerConfig,
         groups: &[WorkerGroup],
     ) -> (Vec<VictimRegion>, bool) {
-        let fits = self.record.saturating_sub(VICTIMS_RECORD) / size_of::<Key>();
+        let fits = (self.record.saturating_sub(VICTIMS_RECORD) / size_of::<Key>())
+            .min(MAX_VICTIM_HEAD);
         let mut regions = Vec::with_capacity(self.used.len());
         for (number, region) in self.used.clone() {
             let taken = taking.get(region).copied().unwrap_or(0);
@@ -867,32 +952,66 @@ impl Kv {
                 .get(region)
                 .is_none_or(std::collections::BTreeSet::is_empty);
             let (replace, batches) = if empty {
-                if let Some(planned) = self.planned.get_mut(region) {
+                if let Some(planned) = self.planned.get_mut(region)
+                    && !planned.is_empty()
+                {
                     planned.clear();
+                    self.planned_set[region].clear();
+                    self.planned_units[region] = 0;
+                    self.planned_version[region] = self.planned_version[region].wrapping_add(1);
+                }
+                if let Some(dirty) = self.planned_dirty.get_mut(region) {
+                    *dirty = false;
                 }
                 if let Some(replan) = self.needs_replan.get_mut(region) {
                     *replan = false;
                 }
                 (true, Vec::new())
             } else {
-                // Prune any blocks from the previous schedule batch that were pinned or evicted.
-                if let (Some(planned), Some(unpinned)) =
-                    (self.planned.get_mut(region), self.unpinned.get(region))
-                {
-                    planned.retain(|id| unpinned.contains(id));
+                // Prune `planned` only when an entry present in `planned_set` actually left
+                // `unpinned`, keeping steady-state steps O(1) even with hundreds of thousands of
+                // cached prefix blocks.
+                if self.planned_dirty.get(region).copied().unwrap_or(false) {
+                    let old_len = self.planned.get(region).map_or(0, Vec::len);
+                    if let (Some(planned), Some(planned_set), Some(unpinned)) = (
+                        self.planned.get_mut(region),
+                        self.planned_set.get_mut(region),
+                        self.unpinned.get(region),
+                    ) {
+                        planned.retain(|id| {
+                            if unpinned.contains(id) {
+                                true
+                            } else {
+                                planned_set.remove(id);
+                                false
+                            }
+                        });
+                    }
+                    let units = self
+                        .planned
+                        .get(region)
+                        .into_iter()
+                        .flatten()
+                        .map(|id| {
+                            self.cache
+                                .get(id)
+                                .map_or(0, |row| self.class_units(row.class, region))
+                                .max(1)
+                        })
+                        .fold(0, u32::saturating_add);
+                    if let Some(slot) = self.planned_units.get_mut(region) {
+                        *slot = units;
+                    }
+                    if let Some(dirty) = self.planned_dirty.get_mut(region) {
+                        *dirty = false;
+                    }
+                    if self.planned.get(region).map_or(0, Vec::len) != old_len
+                        && let Some(ver) = self.planned_version.get_mut(region)
+                    {
+                        *ver = ver.wrapping_add(1);
+                    }
                 }
-                let planned_units: u32 = self
-                    .planned
-                    .get(region)
-                    .into_iter()
-                    .flatten()
-                    .map(|id| {
-                        self.cache
-                            .get(id)
-                            .map_or(0, |row| self.class_units(row.class, region))
-                            .max(1)
-                    })
-                    .fold(0, u32::saturating_add);
+                let planned_units = self.planned_units.get(region).copied().unwrap_or(0);
                 let planned_len = self.planned.get(region).map_or(0, Vec::len);
                 let unpinned_len = self.unpinned.get(region).map_or(0, |s| s.len());
                 let unpinned_units = self.unpinned_units.get(region).copied().unwrap_or(0);
@@ -917,16 +1036,7 @@ impl Kv {
                             .min(unpinned_len)
                             .min(fits)
                     };
-                    let existing: HashSet<u64> = if replan {
-                        HashSet::new()
-                    } else {
-                        self.planned
-                            .get(region)
-                            .into_iter()
-                            .flatten()
-                            .copied()
-                            .collect()
-                    };
+                    let planned_set = self.planned_set.get(region);
                     let take_count = if replan {
                         want_blocks
                     } else {
@@ -939,7 +1049,7 @@ impl Kv {
                         .get(region)
                         .into_iter()
                         .flatten()
-                        .filter(|id| !existing.contains(id))
+                        .filter(|id| replan || !planned_set.is_some_and(|set| set.contains(id)))
                         .filter_map(|&id| self.cache.get(&id).map(|row| (id, row)))
                         .take(take_count)
                         .map(|(id, row)| {
@@ -970,6 +1080,13 @@ impl Kv {
         }
 
         // Fixed-size classes can check the pool's `evictable` word against known unpinned units.
+        let total_evictable = self.fixed_evictable_units(groups);
+        if self
+            .list_refused_evictable
+            .is_some_and(|limit| total_evictable < limit)
+        {
+            self.list_refused_evictable = None;
+        }
         let unknown = self.used.iter().any(|&(_, region)| {
             let largest = self
                 .classes_in(region, groups)
@@ -987,7 +1104,20 @@ impl Kv {
                 && self.word(region, 2) > known
         });
         let asked = self.lists_asked > self.lists_responded;
-        (regions, unknown && !asked)
+        let refused = self.list_refused_evictable.is_some();
+        (regions, unknown && !asked && !refused)
+    }
+
+    /// Total `evictable` units currently reported by the buffer pool across fixed-size regions.
+    fn fixed_evictable_units(&self, groups: &[WorkerGroup]) -> u64 {
+        self.used
+            .iter()
+            .filter(|&&(_, region)| {
+                self.classes_in(region, groups)
+                    .all(|class| self.classes[usize::from(class)].units > 0)
+            })
+            .map(|&(_, region)| u64::from(self.word(region, 2)))
+            .fold(0, u64::saturating_add)
     }
 
     /// Applies an optional fresh `Schedule::preempt` block ordering to `region` and returns a
@@ -1001,19 +1131,62 @@ impl Kv {
         replace: bool,
         ordered: Option<&[u64]>,
     ) -> Option<runtime::Request> {
-        if let Some(ids) = ordered
-            && let (Some(planned), Some(unpinned)) =
-                (self.planned.get_mut(region), self.unpinned.get(region))
-        {
-            if replace {
-                planned.clear();
-            }
-            let mut seen: HashSet<u64> = planned.iter().copied().collect();
-            for &id in ids {
-                if unpinned.contains(&id) && seen.insert(id) {
-                    planned.push(id);
+        if let Some(ids) = ordered {
+            let mut changed = false;
+            let mut start_idx = 0usize;
+            if let (Some(planned), Some(planned_set), Some(unpinned)) = (
+                self.planned.get_mut(region),
+                self.planned_set.get_mut(region),
+                self.unpinned.get(region),
+            ) {
+                if replace && !planned.is_empty() {
+                    planned.clear();
+                    planned_set.clear();
+                    self.planned_units[region] = 0;
+                    changed = true;
+                }
+                start_idx = planned.len();
+                for &id in ids {
+                    if unpinned.contains(&id) && planned_set.insert(id) {
+                        planned.push(id);
+                        changed = true;
+                    }
                 }
             }
+            let added_units: u32 = self
+                .planned
+                .get(region)
+                .map_or(&[][..], |planned| &planned[start_idx..])
+                .iter()
+                .map(|id| {
+                    self.cache
+                        .get(id)
+                        .map_or(0, |row| self.class_units(row.class, region))
+                        .max(1)
+                })
+                .fold(0, u32::saturating_add);
+            if added_units > 0
+                && let Some(slot) = self.planned_units.get_mut(region)
+            {
+                *slot = slot.saturating_add(added_units);
+            }
+            if changed && let Some(ver) = self.planned_version.get_mut(region) {
+                *ver = ver.wrapping_add(1);
+            }
+        }
+
+        let current_meta = (
+            self.planned_version.get(region).copied().unwrap_or(0),
+            reserve,
+            fits,
+        );
+        if ordered.is_none()
+            && self.installed_meta.get(region).copied() == Some(current_meta)
+        {
+            return None;
+        }
+        if let Some(meta) = self.installed_meta.get_mut(region) {
+            *meta = current_meta;
         }
 
         let (mut head, mut covered) = (Vec::new(), 0u32);
@@ -1034,6 +1207,13 @@ impl Kv {
                 .iter()
                 .filter_map(|id| Some(self.cache.get(id)?.key))
                 .collect();
+            if let Some(set) = self.installed_set.get_mut(region) {
+                set.clear();
+                set.extend(head.iter().copied());
+            }
+            if let Some(dirty) = self.head_dirty.get_mut(region) {
+                *dirty = true;
+            }
             if let Some(installed) = self.installed.get_mut(region) {
                 *installed = head;
             }
@@ -1088,36 +1268,141 @@ impl Kv {
     /// least recently used first, once something
     /// that could change that response has happened, while no request holds it and it has a device
     /// copy and no host copy (SD §4.4 "The write policy").
+    fn retry_region_blocked(&self, region: usize) -> bool {
+        let Some((stores, word)) = self.retry_blocked_at.get(region).copied().flatten() else {
+            return false;
+        };
+        let stored = self.stores.get(region).copied().unwrap_or(0);
+        stored == stores && word.is_none_or(|w| self.word(region, 0) <= w)
+    }
+
+    fn unstored_needs_scan(&self) -> bool {
+        if self.unstored.is_empty() {
+            return false;
+        }
+        if self.unstored_has_unblocked {
+            return true;
+        }
+        for region in 0..self.stores.len() {
+            if self.stores[region] > self.unstored_min_stores[region]
+                || self.word(region, 0) > self.unstored_min_avail[region]
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns whether any previously refused host-offload entry in `retry_queue` or `unstored`
+    /// may now be eligible to retry, avoiding O(|unstored|) rescans on every step while the host
+    /// tier is full.
+    pub(crate) fn has_offload_retries(&self) -> bool {
+        if !self.retry_queue.is_empty() {
+            let any_unblocked =
+                (0..self.retry_blocked_at.len()).any(|r| !self.retry_region_blocked(r));
+            if any_unblocked {
+                return true;
+            }
+        }
+        self.unstored_needs_scan()
+    }
+
     pub(crate) fn offload(
         &mut self,
         pages: &[u64],
         storing: &HashSet<Key>,
         groups: &[WorkerGroup],
     ) -> Vec<runtime::Request> {
-        // The blocks offered again; one still held back stays recorded, and one with a host copy
-        // or no device copy leaves the record.
-        let mut again: Vec<(u64, u64)> = Vec::new();
-        let mut held_back = HashSet::new();
-        for id in std::mem::take(&mut self.unstored) {
-            let Some(row) = self.cache.get(&id) else {
-                continue;
-            };
-            if row.tiers & HOST != 0 || row.tiers & DEVICE == 0 {
-                continue;
+        let retry_budget = OFFERS_PER_STEP.saturating_sub(pages.len());
+        let mut again: Vec<u64> = Vec::new();
+
+        if retry_budget > 0 {
+            // Refill the bounded LRU `retry_queue` from `unstored` only when `retry_queue` is
+            // empty and host capacity or store count has advanced.
+            if self.retry_queue.is_empty() && self.unstored_needs_scan() {
+                let mut held_back = HashSet::new();
+                let mut has_unblocked = false;
+                let mut min_stores = vec![u64::MAX; self.stores.len()];
+                let mut min_avail = vec![u32::MAX; self.stores.len()];
+                let mut ready: Vec<(u64, u64)> = Vec::new();
+                for id in std::mem::take(&mut self.unstored) {
+                    let Some(row) = self.cache.get(&id) else {
+                        continue;
+                    };
+                    if row.tiers & HOST != 0 || row.tiers & DEVICE == 0 {
+                        continue;
+                    }
+                    if self.store_refused(row) {
+                        if let (Some((stores, word)), Some(region)) =
+                            (row.refused, self.host_region(row.class))
+                        {
+                            min_stores[region] = min_stores[region].min(stores);
+                            if let Some(w) = word {
+                                min_avail[region] = min_avail[region].min(w);
+                            }
+                        }
+                        held_back.insert(id);
+                    } else if row.pins > 0 || storing.contains(&row.key) {
+                        has_unblocked = true;
+                        held_back.insert(id);
+                    } else {
+                        ready.push((row.last_used, id));
+                    }
+                }
+                self.unstored = held_back;
+                self.unstored_has_unblocked = has_unblocked;
+                self.unstored_min_stores = min_stores;
+                self.unstored_min_avail = min_avail;
+                ready.sort_unstable();
+                self.retry_queue.extend(ready.into_iter().map(|(_, id)| id));
+                self.retry_blocked_at.fill(None);
             }
-            if row.pins > 0 || storing.contains(&row.key) || self.store_refused(row) {
-                held_back.insert(id);
-            } else {
-                again.push((row.last_used, id));
+
+            // Pop at most `retry_budget` ready retries per step so a full host tier cannot stall
+            // the scheduler with a single multi-megabyte `Store` batch.
+            while again.len() < retry_budget {
+                let Some(id) = self.retry_queue.pop_front() else {
+                    break;
+                };
+                let Some(row) = self.cache.get(&id) else {
+                    continue;
+                };
+                if row.tiers & HOST != 0 || row.tiers & DEVICE == 0 {
+                    continue;
+                }
+                let Some(region) = self.host_region(row.class) else {
+                    continue;
+                };
+                if self.retry_region_blocked(region) {
+                    self.retry_queue.push_front(id);
+                    break;
+                }
+                if self.store_refused(row) {
+                    if let Some((stores, word)) = row.refused {
+                        self.unstored_min_stores[region] =
+                            self.unstored_min_stores[region].min(stores);
+                        if let Some(w) = word {
+                            self.unstored_min_avail[region] =
+                                self.unstored_min_avail[region].min(w);
+                        }
+                    }
+                    self.unstored.insert(id);
+                } else if row.pins > 0 || storing.contains(&row.key) {
+                    self.unstored_has_unblocked = true;
+                    self.unstored.insert(id);
+                } else {
+                    again.push(id);
+                }
             }
         }
-        self.unstored = held_back;
-        again.sort_unstable();
+        if pages.is_empty() && again.is_empty() {
+            return Vec::new();
+        }
 
         let mut offered = HashSet::new();
         let mut stores: Vec<(GroupId, Vec<Key>)> = Vec::new();
         let named = pages.iter().copied();
-        for id in named.chain(again.into_iter().map(|(_, id)| id)) {
+        for id in named.chain(again) {
             let Some(row) = self.cache.get(&id) else {
                 continue;
             };
@@ -1166,17 +1451,45 @@ impl Kv {
             .collect()
     }
 
+    /// Whether this scheduler currently tracks any cached blocks.
+    pub(crate) fn has_cached(&self) -> bool {
+        !self.cache.is_empty()
+    }
+
+    /// Of `keys`, those not pinned by any active request of this scheduler (`pins == 0` or absent
+    /// from local cache tracking). `BufferPool::evict` safely skips any block still pinned
+    /// (`block_refs > 1`) and evicts only device copies while leaving host copies intact.
+    pub(crate) fn unpinned_tail_keys(&self, keys: &[Key]) -> Vec<Key> {
+        keys.iter()
+            .copied()
+            .filter(|key| {
+                let id = Cached::id(key);
+                self.cache
+                    .get(&id)
+                    .is_none_or(|row| row.key != *key || row.pins == 0)
+            })
+            .collect()
+    }
+
+    /// Packs `keys` into `Request::Evict` messages bounded by the queue record capacity.
+    pub(crate) fn evict_requests(&self, keys: &[Key]) -> Vec<runtime::Request> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let fits = self.record.saturating_sub(EVICT_RECORD) / size_of::<Key>();
+        keys.chunks(fits.max(1))
+            .map(|chunk| runtime::Request::Evict {
+                keys: chunk.to_vec(),
+            })
+            .collect()
+    }
+
     /// `Flush` (SD §2.4): `Evict`s that name every key of `cache`, as many per record as a record
     /// holds; the buffer pool evicts those that no request pins, and `cache` keeps the keys its
     /// `Evicted` does not list.
     pub(crate) fn flush(&self) -> Vec<runtime::Request> {
-        let fits = self.record.saturating_sub(EVICT_RECORD) / size_of::<Key>();
         let keys: Vec<Key> = self.cache.values().map(|row| row.key).collect();
-        keys.chunks(fits.max(1))
-            .map(|keys| runtime::Request::Evict {
-                keys: keys.to_vec(),
-            })
-            .collect()
+        self.evict_requests(&keys)
     }
 }
 
@@ -1596,6 +1909,39 @@ mod tests {
         assert_eq!(alone.victims(), (Vec::new(), true));
         alone.kv.submitted(&runtime::Request::List);
         assert_eq!(alone.victims(), (Vec::new(), false), "one is asked");
+    }
+
+    /// A `List` refused for exceeding the completion ring must not be re-submitted in a tight
+    /// loop while evictable units stay at or above the refused level; it retries once evictable
+    /// units drop.
+    #[test]
+    fn a_refused_list_does_not_spin_until_evictable_units_drop() {
+        let mut alone = alone();
+        alone.list(&[(key(1), DEVICE)]);
+        let _ = alone.victims();
+
+        // Three unpinned units in the region, only one known: asks for a `List`.
+        alone.kv.set_words(0, [0, 0, 3]);
+        assert_eq!(alone.victims(), (Vec::new(), true));
+        alone.kv.submitted(&runtime::Request::List);
+
+        // Buffer pool refuses the `List` as oversized for the completion ring.
+        alone.learn(
+            &runtime::Request::List,
+            &Completion::Refused {
+                cause: Cause::Request,
+            },
+            false,
+        );
+        assert_eq!(
+            alone.victims(),
+            (Vec::new(), false),
+            "must not livelock re-asking List at same evictable count"
+        );
+
+        // Once evictable units drop below the refused level (still above known), `List` retries.
+        alone.kv.set_words(0, [0, 0, 2]);
+        assert_eq!(alone.victims(), (Vec::new(), true));
     }
 
     /// A pin holds a key's device block; its host copy stays in the host region's order, which

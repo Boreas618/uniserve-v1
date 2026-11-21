@@ -462,6 +462,11 @@ impl Slots {
         &self.tables.parents
     }
 
+    /// The continuation predicates, `[slots]` U8.
+    pub(crate) const fn predicates(&self) -> &Tensor {
+        &self.tables.predicates
+    }
+
     /// The logical positions, `[slots + 1]` I32, the padding row included.
     pub(crate) const fn logical(&self) -> &Tensor {
         &self.tables.logical
