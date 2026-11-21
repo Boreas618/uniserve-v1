@@ -71,6 +71,12 @@ wasmtime = { workspace = true, optional = true }
 [dev-dependencies]
 # The step values a scheduler of the harness reads at every step, which a case replaces.
 arc-swap.workspace = true
+# The allocator the arena suite replays, the base it serves its calls from, and the digest that
+# pins its workloads to the published traces.
+sha2.workspace = true
+slab.workspace = true
+uniserve.workspace = true
+uniserve-testing.workspace = true
 nn.workspace = true
 # The scheduler's records in a case's output, filtered by `RUST_LOG`: its step trace.
 tracing-subscriber.workspace = true
