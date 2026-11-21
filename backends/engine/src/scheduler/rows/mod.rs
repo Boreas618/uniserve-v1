@@ -947,9 +947,13 @@ fn ends_with_image(input: &GenerationRequest) -> bool {
 }
 
 /// The sampler's parameter columns of one row, in the sampler's order: temperature, top-k,
-/// top-p, min-p, the repetition, frequency and presence penalties, and an eighth that no
-/// operator reads.
+/// top-p, min-p, the repetition, frequency and presence penalties, and the log-probabilities it
+/// reports (`uniserve::sampling::parameters::LOGPROBS`).
 fn parameters(sampling: &SamplingParams) -> [f32; PARAMETERS] {
+    let logprobs = match sampling.generated_logprobs_requested() {
+        true => sampling.n_logprobs as f32 + 1.0,
+        false => 0.0,
+    };
     [
         sampling.temperature,
         sampling.top_k as f32,
@@ -958,7 +962,7 @@ fn parameters(sampling: &SamplingParams) -> [f32; PARAMETERS] {
         sampling.repetition_penalty,
         sampling.frequency_penalty,
         sampling.presence_penalty,
-        0.0,
+        logprobs,
     ]
 }
 

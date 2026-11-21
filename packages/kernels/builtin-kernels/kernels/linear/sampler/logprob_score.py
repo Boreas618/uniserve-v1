@@ -20,6 +20,10 @@ def _logprob_score_kernel(
     rows,
     columns,
     STEP: tl.constexpr,  # noqa: N803
+    requested_ptr,
+    SELECTED: tl.constexpr,  # noqa: N803
+    REQUESTED_STRIDE: tl.constexpr,  # noqa: N803
+    LEAST: tl.constexpr,  # noqa: N803
     PDL: tl.constexpr,  # noqa: N803
 ):
     """Compute chosen-token log-probability and rank in one streaming pass.
@@ -31,6 +35,13 @@ def _logprob_score_kernel(
     dependent_launch.prologue(PDL)
 
     row = tl.program_id(0).to(tl.int64)
+
+    # A row whose request asks for less than this kernel computes stores nothing: its outputs
+    # are read for no request.
+    if SELECTED:
+        asked = tl.load(requested_ptr + row * REQUESTED_STRIDE)
+        if asked < LEAST:
+            return
     base = row * columns
     token = tl.load(tokens_ptr + row).to(tl.int64)
     inside = (token >= 0) & (token < columns)

@@ -139,6 +139,18 @@ impl Module {
         bytes: &[u8],
         compiled: Option<Arc<Path>>,
     ) -> Result<Self> {
+        // A module speaks the encodings of the SDK it was built against: only one of this base's
+        // SDK reads and writes what this base does.
+        let built = identity(bytes)?;
+        if built.as_deref() != Some(abi::IDENTITY) {
+            return Err(Error::Load(format!(
+                "the module was built against the SDK of ABI identity {}, and this base speaks \
+                 {}: build it again from the base's SDK",
+                built.as_deref().unwrap_or("none"),
+                abi::IDENTITY
+            )));
+        }
+
         // W1: a package module may reach the host ONLY through `uniserve` imports (never WASI).
         for import in module.imports() {
             if import.module() != abi::IMPORTS {
@@ -941,6 +953,25 @@ fn fault_trap(caller: &mut Caller<'_, StoreState>, fault: Fault) -> wasmtime::Er
     wasmtime::Error::msg(message)
 }
 
+/// The ABI identity of the SDK `bytes` was built against: its custom section
+/// [`abi::IDENTITY_SECTION`] as text, `None` for a module that holds none.
+///
+/// # Errors
+///
+/// [`Error::Load`] for bytes that do not parse as a module.
+fn identity(bytes: &[u8]) -> Result<Option<String>> {
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        let payload =
+            payload.map_err(|error| Error::Load(format!("the module does not parse: {error}")))?;
+        if let wasmparser::Payload::CustomSection(section) = payload
+            && section.name() == abi::IDENTITY_SECTION
+        {
+            return Ok(Some(String::from_utf8_lossy(section.data()).into_owned()));
+        }
+    }
+    Ok(None)
+}
+
 /// The kind and the 128-bit value of one [`ARG_ENTRY`]-byte entry (`uniserve::abi::ArgEntry`).
 fn entry_of(entry: &[u8; ARG_ENTRY]) -> (u32, u128) {
     let mut kind = [0; 4];
@@ -1524,7 +1555,11 @@ mod tests {
     #[test]
     fn a_cached_module_keeps_its_code_and_replaces_a_file_it_cannot_read() {
         let cache = tempfile::tempdir().unwrap();
-        let bytes = wat::parse_str(r#"(module (func (export "f")))"#).unwrap();
+        let wat_src = format!(
+            r#"(module (@custom "uniserve_abi" "{}") (func (export "f")))"#,
+            abi::IDENTITY
+        );
+        let bytes = wat::parse_str(&wat_src).unwrap();
         let kept = |module: &Module| module.module.get_export("f").is_some();
 
         let first = Module::cached(&bytes, cache.path()).unwrap();
@@ -1546,6 +1581,20 @@ mod tests {
         let compiled = Module::cached(&bytes, cache.path()).unwrap();
         assert!(kept(&compiled));
         assert_ne!(std::fs::read(&files[0]).unwrap(), b"not compiled code");
+    }
+
+    #[test]
+    fn module_with_missing_or_mismatched_abi_identity_is_rejected() {
+        let missing = wat::parse_str(r#"(module (func (export "f")))"#).unwrap();
+        let err = Module::new(&missing).expect_err("missing ABI section must fail");
+        assert!(matches!(err, Error::Load(ref msg) if msg.contains("ABI identity none")));
+
+        let wrong = wat::parse_str(
+            r#"(module (@custom "uniserve_abi" "0000000000000000000000000000000000000000000000000000000000000000") (func (export "f")))"#,
+        )
+        .unwrap();
+        let err = Module::new(&wrong).expect_err("mismatched ABI section must fail");
+        assert!(matches!(err, Error::Load(ref msg) if msg.contains("ABI identity 0000")));
     }
 
     #[test]

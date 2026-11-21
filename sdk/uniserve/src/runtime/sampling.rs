@@ -76,6 +76,10 @@ pub mod parameters {
     pub const FREQUENCY_PENALTY: u32 = 5;
     /// The presence penalty, 0 for none.
     pub const PRESENCE_PENALTY: u32 = 6;
+    /// The log-probabilities the row reports: 0 for none, and otherwise one more than the most
+    /// likely candidates it reports beside its token's. A step that scores its rows scores only
+    /// the rows of a positive value, and selects candidates only for rows above one.
+    pub const LOGPROBS: u32 = 7;
 }
 
 /// Folds a step's chosen tokens into the slots' device state, as its commit table states.

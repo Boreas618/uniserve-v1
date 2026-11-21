@@ -29,10 +29,16 @@ fn cache_io(path: impl Into<PathBuf>, source: io::Error) -> nn::Error {
     }
 }
 
-/// Returns the digest-keyed cached `.wasm` artifact path when `digest` is a non-empty hex digest.
+/// The cached `.wasm` artifact of the package of `digest`, keyed by the digest and the SDK's ABI
+/// identity (`uniserve::abi::IDENTITY`), when `digest` is a non-empty hex digest: no process
+/// reads a module another SDK's build left.
 fn cached_wasm_path(cache: &Path, digest: &str) -> Option<PathBuf> {
     if !digest.is_empty() && digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        Some(cache.join("wasm").join(format!("{digest}.wasm")))
+        Some(
+            cache
+                .join("wasm")
+                .join(format!("{digest}-{}.wasm", uniserve::abi::IDENTITY)),
+        )
     } else {
         None
     }

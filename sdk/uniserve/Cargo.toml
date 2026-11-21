@@ -6,6 +6,10 @@ license.workspace = true
 publish = false
 description = "The interface crate of UniServe packages: the one mechanism of interfaces, the standard interfaces, the calls a package makes to the base, and the layer library models are written with."
 
+[build-dependencies]
+# The ABI identity's digest of the SDK's sources (`build.rs`).
+sha2.workspace = true
+
 [dependencies]
 # The encodings of the floating element types a scalar is stored as (`DType::bits`).
 float8.workspace = true
