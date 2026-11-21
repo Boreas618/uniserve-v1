@@ -362,11 +362,23 @@ struct Pending {
 /// engine's own identity of it (`wire::Accepted::engine_request`).
 type Admission = (u32, RequestId);
 
+/// The requests in flight on the engine's request link, and whether the link takes more.
+#[derive(Default)]
+struct Requests {
+    /// Each request in flight, by the identity this connection gave it.
+    pending: HashMap<RequestId, Pending>,
+    /// Why the link takes no request any more, once its reader ended. The reader's end sets it
+    /// under the lock every registration takes ([`EngineClient::register`]), so a request either
+    /// registers before the end, which then answers it, or is refused: none lands in the table
+    /// after the end took the requests it answers.
+    closed: Option<String>,
+}
+
 /// The connection's state shared between the client, its streams and its
 /// reader.
 struct Shared {
     writer: Mutex<Connection>,
-    requests: Mutex<HashMap<RequestId, Pending>>,
+    requests: Mutex<Requests>,
     /// Notified whenever the last request in flight ends ([`EngineClient::drained`]).
     drained: tokio::sync::Notify,
     state: watch::Sender<EngineState>,
@@ -671,25 +683,19 @@ impl EngineClient {
         mut request: Request,
         scheduler: Option<u32>,
     ) -> Result<(EventStream, Option<u32>), SubmitError> {
-        if let EngineState::Failed(reason) = self.state() {
-            return Err(SubmitError::Unavailable(reason));
-        }
-        if self.state() == EngineState::Stopped {
-            return Err(SubmitError::Unavailable("its process ended".to_owned()));
-        }
         let id = RequestId(self.shared.next_id.fetch_add(1, Ordering::Relaxed));
         let Request::Generation(generation) = &mut request;
         generation.request_id = id;
         let (events, receiver) = mpsc::unbounded_channel();
         let (accepted, acceptance) = oneshot::channel();
-        lock(&self.shared.requests).insert(
+        self.register(
             id,
             Pending {
                 events,
                 accepted: Some(accepted),
                 scheduler: None,
             },
-        );
+        )?;
         // The stream exists before the acceptance arrives, so that dropping
         // the submission while it waits cancels the request.
         let mut stream = EventStream {
@@ -749,22 +755,16 @@ impl EngineClient {
     ///
     /// Fails when the engine serves no requests.
     pub fn take_over(&self, engine: RequestId, consumed: u64) -> Result<EventStream, SubmitError> {
-        if let EngineState::Failed(reason) = self.state() {
-            return Err(SubmitError::Unavailable(reason));
-        }
-        if self.state() == EngineState::Stopped {
-            return Err(SubmitError::Unavailable("its process ended".to_owned()));
-        }
         let request = RequestId(self.shared.next_id.fetch_add(1, Ordering::Relaxed));
         let (events, receiver) = mpsc::unbounded_channel();
-        lock(&self.shared.requests).insert(
+        self.register(
             request,
             Pending {
                 events,
                 accepted: None,
                 scheduler: None,
             },
-        );
+        )?;
         let stream = EventStream {
             id: request,
             engine: Some(engine),
@@ -782,6 +782,35 @@ impl EngineClient {
             }),
         );
         Ok(stream)
+    }
+
+    /// Files request `id` among the requests in flight, so the reader routes its frames to it,
+    /// unless the engine takes no request: its link ended, or it stated that it failed or
+    /// stopped.
+    ///
+    /// The check and the insertion hold the lock the reader's end takes to close the table and
+    /// take its requests, so the reader answers every request this files, and none it refuses.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the engine takes no request, with the reason.
+    fn register(&self, id: RequestId, pending: Pending) -> Result<(), SubmitError> {
+        let mut requests = lock(&self.shared.requests);
+        if let Some(reason) = &requests.closed {
+            return Err(SubmitError::Unavailable(reason.clone()));
+        }
+        match self.state() {
+            EngineState::Failed(reason) => return Err(SubmitError::Unavailable(reason)),
+            EngineState::Stopped => {
+                return Err(SubmitError::Unavailable("its process ended".to_owned()));
+            }
+            EngineState::Starting
+            | EngineState::Parked
+            | EngineState::Serving
+            | EngineState::Draining => {}
+        }
+        requests.pending.insert(id, pending);
+        Ok(())
     }
 
     /// Waits until this parked engine, and every peer of its world, serves:
@@ -846,7 +875,7 @@ impl EngineClient {
     /// accepted and that have not ended.
     pub fn in_flight_by_scheduler(&self) -> Vec<u32> {
         let mut counts = vec![0_u32; self.info.schedulers as usize];
-        for pending in lock(&self.shared.requests).values() {
+        for pending in lock(&self.shared.requests).pending.values() {
             if let Some(count) = pending
                 .scheduler
                 .and_then(|scheduler| counts.get_mut(scheduler as usize))
@@ -859,7 +888,7 @@ impl EngineClient {
 
     /// The requests submitted to the engine that have not ended.
     pub fn in_flight(&self) -> usize {
-        lock(&self.shared.requests).len()
+        lock(&self.shared.requests).pending.len()
     }
 
     /// Resolves once no request submitted to the engine is in flight: at once when none is, else
@@ -1530,7 +1559,7 @@ fn file_event_frame(
 /// Records the engine's acceptance of a submitted request.
 fn file_accepted(shared: &Shared, accepted: wire::Accepted) {
     let mut requests = lock(&shared.requests);
-    if let Some(pending) = requests.get_mut(&RequestId(accepted.request)) {
+    if let Some(pending) = requests.pending.get_mut(&RequestId(accepted.request)) {
         pending.scheduler = Some(accepted.scheduler);
         if let Some(responder) = pending.accepted.take() {
             let engine = RequestId(accepted.engine_request);
@@ -1604,7 +1633,13 @@ fn fail_pending_requests(shared: &Shared) {
         shared.state.send_replace(EngineState::Stopped);
     }
     lock(&shared.responses).clear();
-    let pending: Vec<(RequestId, Pending)> = lock(&shared.requests).drain().collect();
+    // Closed and drained under one lock: a registration lands before this and is answered
+    // below, or after it and is refused.
+    let pending: Vec<(RequestId, Pending)> = {
+        let mut requests = lock(&shared.requests);
+        requests.closed = Some("the engine's request link closed".to_owned());
+        requests.pending.drain().collect()
+    };
     shared.drained.notify_waiters();
     for (_, mut request) in pending {
         if let Some(responder) = request.accepted.take() {
@@ -1624,7 +1659,7 @@ fn fail_pending_requests(shared: &Shared) {
 fn file(shared: &Shared, id: RequestId, event: Event) {
     let terminal = event.is_terminal();
     let mut requests = lock(&shared.requests);
-    let Some(pending) = requests.get_mut(&id) else {
+    let Some(pending) = requests.pending.get_mut(&id) else {
         return;
     };
     // The engine accepts a request before any of its scheduler's events; an
@@ -1634,8 +1669,8 @@ fn file(shared: &Shared, id: RequestId, event: Event) {
     }
     let _ = pending.events.send(event);
     if terminal {
-        requests.remove(&id);
-        if requests.is_empty() {
+        requests.pending.remove(&id);
+        if requests.pending.is_empty() {
             shared.drained.notify_waiters();
         }
     }
@@ -1973,6 +2008,50 @@ mod tests {
         let (submitted, _) = client.submit(request(0), None).await.unwrap();
         assert_eq!(submitted.engine_id(), Some(submitted.id()));
         assert_ne!(submitted.id(), stream.id());
+    }
+
+    /// A client of a serving engine over a socket pair, and the engine's end of the request link.
+    fn linked() -> (EngineClient, Connection) {
+        let (daemon, engine) = std::os::unix::net::UnixStream::pair().unwrap();
+        let reader = Connection::new(daemon).unwrap();
+        let writer = reader.writer().unwrap();
+        let client = EngineClient::new(
+            reader,
+            writer,
+            1,
+            engine_info(),
+            EngineState::Serving,
+            Box::new(|_| {}),
+            None,
+        )
+        .unwrap();
+        (client, Connection::new(engine).unwrap())
+    }
+
+    /// Once the engine's link ended, the client takes no request: a submission and a takeover
+    /// are refused, and nothing is left in flight.
+    #[tokio::test]
+    async fn a_client_whose_link_ended_refuses_every_request() {
+        let (client, engine) = linked();
+        drop(engine);
+        let mut states = client.states();
+        states
+            .wait_for(|state| !matches!(state, EngineState::Serving))
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            client.submit(request(8), None).await,
+            Err(SubmitError::Unavailable(_))
+        ));
+        assert!(matches!(
+            client.take_over(RequestId(7), 0),
+            Err(SubmitError::Unavailable(_))
+        ));
+        assert_eq!(client.in_flight(), 0);
+        tokio::time::timeout(std::time::Duration::from_secs(1), client.drained())
+            .await
+            .expect("the client drains");
     }
 
     /// An engine's report of what it serves leaves out none of what the request interface
