@@ -36,6 +36,9 @@ const QUEUE_FULL: &str = "scheduler waiting queue is full";
 /// The rejection of a waiting request whose least need exceeds the whole cache (SD §7.2).
 const OVER_CAPACITY: &str = "request exceeds total KV capacity";
 
+/// The rejection of a waiting request the deployment's schedule named in its `reject`.
+const REJECTED: &str = "the deployment's schedule rejected the request while it waited";
+
 /// A step's budgets: the tokens and the calls still to be charged.
 type Budget = (u32, usize);
 
@@ -197,15 +200,17 @@ impl Scheduler {
     /// its queue holds beside its batches in flight, each sealed with its number, generation and
     /// shape.
     ///
-    /// The policy is told what changed and asked for the step's decision; a fault rolls it back and
-    /// forms nothing. The running requests named in the decision's work are scheduled in its order,
-    /// then the draft refills it names; then every running request whose blocks no longer cover its
-    /// next call and the low watermark asks for more, ahead of the step's admissions; then the
-    /// blocks the policy offloads are stored to the host and the waiting requests it names are
-    /// prefetched for; then, unless the scheduler drains, the waiting requests it rejects leave and
-    /// those it admits start their admission, resumed requests first and in its order otherwise,
-    /// until the first that does not fit. A group with copies its workers have not finished, for
-    /// which the step formed no batch, is sent an empty one, which runs the copies (SD §2.1).
+    /// The policy is told what changed and asked for the step's decision: first the waiting
+    /// requests it rejects, which leave at once, then the step's work over the queue without them;
+    /// a fault rolls it back and forms nothing, and a refused rejection rejects nothing. The
+    /// running requests named in the decision's work are scheduled in its order, then the draft
+    /// refills it names; then every running request whose blocks no longer cover its next call and
+    /// the low watermark asks for more, ahead of the step's admissions; then the blocks the policy
+    /// offloads are stored to the host and the waiting requests it names are prefetched for; then,
+    /// unless the scheduler drains, the waiting requests it admits start their admission, resumed
+    /// requests first and in its order otherwise, until the first that does not fit. A group with
+    /// copies its workers have not finished, for which the step formed no batch, is sent an empty
+    /// one, which runs the copies (SD §2.1).
     ///
     /// Nothing is formed while every group's queue is full, and nothing once the scheduler has
     /// failed (a starved request alone, or a batch the step could not seal).
@@ -1386,6 +1391,15 @@ impl Scheduler {
         let owner = OwnerId(self.next_owner);
         self.next_owner += 1;
         owner
+    }
+
+    /// Ends each of `rejected`, the waiting requests the schedule's `reject` named and the
+    /// interface allowed (`package::rejects_checked`), with `RejectionKind::Rejected`: exactly
+    /// these, each of which holds nothing and leaves at once.
+    pub(super) fn reject_named(&mut self, rejected: &[RequestId]) {
+        for &id in rejected {
+            self.reject_waiting(id, RejectionKind::Rejected, REJECTED);
+        }
     }
 
     /// Rejects waiting request `id` with `kind` and `message`, when it waits and has not started

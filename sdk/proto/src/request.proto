@@ -1348,6 +1348,8 @@ enum RejectionKind {
   REJECTION_KIND_OVERLOADED = 1;
   reserved 2;
   reserved "REJECTION_KIND_ROLE";
+  // The deployment's schedule ended the request while it waited.
+  REJECTION_KIND_REJECTED = 3;
 }
 
 message Failed {

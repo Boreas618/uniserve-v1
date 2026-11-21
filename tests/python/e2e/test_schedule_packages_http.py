@@ -653,6 +653,7 @@ def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
 #: interface refuses.
 EXCESS_MAIN = """
 use uniserve::register;
+use uniserve::request::RequestId;
 use uniserve::schedule::{Batch, Budget, Queue, Schedule, Shortage, Victim};
 
 struct Excess;
@@ -681,6 +682,10 @@ impl Schedule for Excess {
     fn preempt(&mut self, queue: &Queue, shortage: &Shortage) -> Vec<Victim> {
         let blocks = shortage.blocks().iter().map(Victim::from);
         blocks.chain(queue.running().map(Victim::from)).collect()
+    }
+
+    fn reject(&mut self, _queue: &Queue) -> Vec<RequestId> {
+        Vec::new()
     }
 }
 
@@ -766,6 +771,7 @@ def test_a_value_the_interface_refuses_rolls_the_schedules_trial_back(
 TRAP_MAIN = """
 use arrival::Arrival;
 use uniserve::register;
+use uniserve::request::RequestId;
 use uniserve::schedule::{Batch, Budget, Queue, Schedule, Shortage, Victim};
 
 #[derive(Default)]
@@ -788,6 +794,10 @@ impl Schedule for Trapping {
 
     fn preempt(&mut self, queue: &Queue, shortage: &Shortage) -> Vec<Victim> {
         self.arrival.preempt(queue, shortage)
+    }
+
+    fn reject(&mut self, queue: &Queue) -> Vec<RequestId> {
+        self.arrival.reject(queue)
     }
 }
 

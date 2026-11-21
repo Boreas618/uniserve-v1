@@ -10,11 +10,13 @@
 //! In a shortage, the shared blocks no record holds are given up first, the least recently read
 //! first; then the short group's running requests with the most pending, the latest arrival
 //! first among equals: the reverse of the order they were served in.
+//!
+//! It rejects no request: a waiting request waits until a step admits it.
 
 use std::cmp::Reverse;
 
 use uniserve::register;
-use uniserve::request::Request;
+use uniserve::request::{Request, RequestId};
 use uniserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
 
 /// Shortest pending first.
@@ -98,6 +100,10 @@ impl Schedule for ShortestFirst {
             .map(Victim::from)
             .chain(requests.into_iter().map(Victim::from))
             .collect()
+    }
+
+    fn reject(&mut self, _queue: &Queue) -> Vec<RequestId> {
+        Vec::new()
     }
 }
 

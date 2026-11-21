@@ -13,6 +13,7 @@
 use layers::ops::{Add, AddArgs, Cat, CatArgs};
 use layers::prelude::*;
 use uniserve::compute::Arg;
+use uniserve::request::RequestId;
 use uniserve::schedule::{Batch as Work, Budget, Queue, Schedule, Shortage, Victim};
 
 /// `out = 2 x`, by one of two kernels.
@@ -196,6 +197,10 @@ impl Schedule for Fifo {
 
     fn preempt(&mut self, queue: &Queue, _shortage: &Shortage) -> Vec<Victim> {
         queue.running().map(Victim::from).collect()
+    }
+
+    fn reject(&mut self, _queue: &Queue) -> Vec<RequestId> {
+        Vec::new()
     }
 }
 

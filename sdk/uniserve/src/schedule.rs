@@ -14,7 +14,8 @@ use crate::stats::Series;
 use crate::time::Instant;
 
 /// A schedule. A step's work is a set of (request, group, tokens): once those are decided,
-/// nothing else about the step is open.
+/// nothing else about the step is open. Which waiting requests end without running is decided
+/// before it (`reject`), and what gives way in a shortage when it arises (`preempt`).
 #[interface]
 pub trait Schedule {
     /// Every step: the batch of each group.
@@ -23,6 +24,17 @@ pub trait Schedule {
     /// When a group is short of memory: what gives way, private contexts of requests and
     /// shared blocks alike, in the order the base takes them.
     fn preempt(&mut self, queue: &Queue, shortage: &Shortage) -> Vec<Victim>;
+
+    /// Every step, before `pick` on the same queue: the waiting requests that end now without
+    /// running, each answered with an error (an overload, a quota, a deadline it can no longer
+    /// meet). A waiting request neither rejected nor placed in a batch waits.
+    ///
+    /// Each id must be one of `queue.waiting()` whose admission has not started
+    /// ([`Request::admitting`]), named once. An answer that names any other is refused whole:
+    /// the base rejects none of it and forms nothing of the step, as for a refused `pick`. The
+    /// base rejects exactly the requests the answer names, and `pick` is then handed the queue
+    /// without them.
+    fn reject(&mut self, queue: &Queue) -> Vec<RequestId>;
 }
 
 /// The work of one group in one step.

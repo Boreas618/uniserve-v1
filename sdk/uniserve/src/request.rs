@@ -327,6 +327,14 @@ impl Request {
         base::request_field(self.id.0, RequestField::InFlight) as u32
     }
 
+    /// Whether the base has started the admission of this waiting request: it is placing the
+    /// request's memory, a round whose responses arrive in later steps. Such a request is still
+    /// one of `Queue::waiting` (naming it in a batch continues its admission), but it is past
+    /// rejection: `Schedule::reject` may not name it. `false` for a running request.
+    pub fn admitting(&self) -> bool {
+        base::request_field(self.id.0, RequestField::Admitting) != 0
+    }
+
     /// The group that holds the request's private contexts; `None` for a waiting request.
     pub fn group(&self) -> Option<GroupId> {
         self.group
