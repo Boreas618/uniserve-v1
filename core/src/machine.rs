@@ -51,6 +51,48 @@ pub trait Machine: Sized {
 
 } // verus!
 
+/// The native code a machine's outputs leave through and its inputs arrive from: the only code
+/// that calls the operating system, a device driver, the network or a package's module.
+///
+/// A backend sees each output, never the machine. Whatever it needs to carry an output out is in
+/// the output, and the effect it makes is the one the output names: a backend has no other source
+/// of an effect, because every value that permits one (a batch to launch, a block to free, bytes
+/// to write) is a type only its machine constructs, whose fields are private. What it gives back
+/// is what happened: how an output it carried out ended, bytes read, the time, and a package's
+/// answer to a question the machine asked, each made by consuming the output it answers. The
+/// machine checks each against what it asked for, so a report of something it never asked for,
+/// or an answer to a question it never put, changes nothing.
+///
+/// A backend must report truthfully what it saw (`specs/core.md` §6.4): a timeout or a peer that
+/// disconnected is not the end of a task, and only the executor's end report or the exit of the
+/// process that ran it is.
+pub trait Backend<M: Machine> {
+    /// Carries one output out.
+    fn perform(&mut self, output: M::Output);
+
+    /// What happened next; `None` once the backend stops.
+    fn wait(&mut self) -> Option<M::Input>;
+}
+
+/// Joins a machine and its backend: carries out every output the machine gives, then gives the
+/// machine what happened next, until the backend stops.
+///
+/// This loop is the whole of what stands between a machine and its effects. A process's other code
+/// holds no state the machine holds and makes no effect: what it would have decided is a package's
+/// answer, and what it would have done is an output.
+pub fn run<M: Machine, B: Backend<M>>(machine: &mut M, backend: &mut B) {
+    loop {
+        while let Some(output) = machine.next() {
+            backend.perform(output);
+        }
+
+        let Some(input) = backend.wait() else {
+            return;
+        };
+        machine.take(input);
+    }
+}
+
 /// Drains every output currently queued by `machine` in FIFO order.
 pub fn drain<M: Machine>(machine: &mut M) -> Vec<M::Output> {
     let mut outputs = Vec::new();

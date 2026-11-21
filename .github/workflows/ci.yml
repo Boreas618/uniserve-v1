@@ -19,6 +19,9 @@ jobs:
       # libx264 from source (its `vendored` feature), which assembles x86-64 kernels with nasm;
       # bindgen loads libclang to generate the NVTX and NIXL bindings.
       - run: sudo apt-get update && sudo apt-get install -y nasm libclang-18-dev
+      # The layer rules (`specs/core-audit.md` §2.1) need cargo-deny's `bans` check.
+      - run: cargo install cargo-deny --locked
+      - run: just rules
       - run: just fmt
       - run: just clippy --features media/vendored
       # Every test package runs past a failure, so one does not hide the others.
