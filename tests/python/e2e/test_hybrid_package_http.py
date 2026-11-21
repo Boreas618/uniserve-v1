@@ -20,10 +20,18 @@ forward writes and keeps snapshots of at block boundaries.
   module panics (``tests/deployments/qwen36-trap``): the base loads the
   package again at each trap, the update commits, no request fails, and
   every response of a prompt holds to its first by the near-tie rule.
-- With speculative decoding, the package of the model and its
-  multi-token-prediction drafter (``packages/qwen36-mtp``) verifies the
-  drafts its own draft function proposes, and its greedy responses are held to
-  the built-in package's speculating deployment's.
+- With speculative decoding (``speculative_config``), the package's model
+  speculates through its multi-token-prediction head: a request past its
+  prompt runs the function ``verify`` over its token and the drafts the head
+  proposed, and the model accepts the standing drafts and proposes the next
+  ones from the last standing position (the step's ``commit`` and
+  ``propose``). Its greedy responses are held to the built-in package's
+  speculating deployment's, and its verifications accept drafts.
+- Speculation leaves the greedy tokens as they are: a draft stands only where
+  it is the target's own greedy token, and the gated delta state goes on from
+  the last standing position, so the package's greedy responses with
+  speculation are held to its responses without it by the near-tie rule,
+  while its verifications accept drafts.
 - Served as a prefill replica and a decode replica, each request is passed
   off with its pages and the gated delta state's snapshot at the prompt's
   last block boundary, so the decode replica computes fewer than a block of
@@ -77,7 +85,6 @@ PROMPTS = (
 
 # The `main` of a deployment that serves the package.
 MAIN = "fn main() {\n    qwen36::register();\n}\n"
-MTP_MAIN = MAIN
 #: The ``main`` of the divided deployment: the package and the schedule
 #: ``disaggregation``, which computes prompts on replica 0 and tokens on
 #: replica 1.
@@ -98,7 +105,7 @@ BLOCK = 64
 
 # The lines the engine writes when a rank serves the deployment's model
 # package, and when the package trapped and was loaded again
-# (`crates/engine/src/package/mod.rs`).
+# (`backends/engine/src/package/mod.rs`).
 SERVED = "the deployment's model package serves the checkpoint's architecture"
 RELOADED = "the model package trapped and was loaded again"
 
@@ -257,7 +264,7 @@ def test_the_hybrid_package_drafts_as_the_built_in_package(
         options,
         name="package-mtp",
         dependencies=_dependencies(repository, "qwen36"),
-        main=MTP_MAIN,
+        main=MAIN,
     ) as server:
         responses = _ranked(server.base_url, prompts)
         accepted = _accepted(server)
@@ -278,8 +285,44 @@ def test_the_hybrid_package_drafts_as_the_built_in_package(
     )
     assert SERVED in log
     _assert_close(builtin, responses)
-    # The package's drafter proposed drafts its verifications accepted.
+    # The package's MTP head proposed drafts its verifications accepted.
     assert accepted > 0, (accepted, builtin_accepted)
+
+
+def test_the_hybrid_package_speculating_responds_as_without_speculation(
+    deployments: Deployments, repository: Path
+):
+    dependencies = _dependencies(repository, "qwen36")
+    with deployments.serve(
+        OPTIONS, name="package", dependencies=dependencies, main=MAIN
+    ) as server:
+        plain = _ranked(server.base_url)
+
+    with deployments.serve(
+        merged(OPTIONS, SPECULATIVE),
+        name="package-mtp",
+        dependencies=dependencies,
+        main=MAIN,
+    ) as server:
+        speculated = _ranked(server.base_url)
+        accepted = _accepted(server)
+
+    (deployments.directory / "responses.json").write_text(
+        json.dumps(
+            {
+                "without speculation": plain,
+                "speculating": {"responses": speculated, "accepted": accepted},
+            },
+            default=sorted,
+            indent=1,
+        )
+    )
+    # Each prompt's greedy tokens are the target's whether or not drafts
+    # stood for some of them: verification is lossless.
+    _assert_close(plain, speculated)
+    # The speculating deployment's verifications accepted drafts, so some of
+    # its tokens stood as drafts rather than one step a token.
+    assert accepted > 0, accepted
 
 
 class Traffic:
