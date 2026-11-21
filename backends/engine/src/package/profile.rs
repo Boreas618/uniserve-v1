@@ -243,10 +243,9 @@ type Model = Arc<crate::package::PackageModel>;
 /// The model package registered for `release`'s architecture, loaded from its headers through a
 /// meta store at the mesh the base derives from `placement`, as a rank loads it: the model the
 /// root crate `tests/deployments/<root>` registers, built for wasm32, or for no root the base's
-/// built-in package. `family` is the checkpoint's family as request processing serves it.
+/// built-in package.
 fn loaded(
     release: Release,
-    family: nn::family::Family,
     root: Option<&str>,
     placement: &TextPlacement,
 ) -> nn::Result<Model> {
@@ -272,7 +271,7 @@ fn loaded(
             registry::tree_builtins().expect("the built-in packages build"),
             module.as_ref(),
         ),
-        (&architecture, &family.request),
+        &architecture,
         (
             &checkpoint,
             // An expert group of one-rank schedulers is an expert union.
@@ -288,13 +287,8 @@ fn loaded(
 }
 
 /// [`loaded`], which must load.
-fn model(
-    release: Release,
-    family: nn::family::Family,
-    root: Option<&str>,
-    placement: &TextPlacement,
-) -> Model {
-    loaded(release, family, root, placement)
+fn model(release: Release, root: Option<&str>, placement: &TextPlacement) -> Model {
+    loaded(release, root, placement)
         .unwrap_or_else(|error| panic!("{release}: the package's model: {error}"))
 }
 
@@ -378,7 +372,6 @@ fn assert_rank_profiles(
 /// group's ranks exchange their routes.
 fn assert_splits_profile(
     release: Release,
-    family: nn::family::Family,
     root: &str,
     placements: &[Shape],
     refused: &[&str],
@@ -387,7 +380,7 @@ fn assert_splits_profile(
         for rank in 0..*ranks {
             let placement = placed(*ranks, rank);
             let model = match (
-                loaded(release, family.clone(), Some(root), &placement),
+                loaded(release, Some(root), &placement),
                 refused.contains(shape),
             ) {
                 (Ok(model), false) => model,
@@ -572,7 +565,7 @@ const SPLITS: &[Shape] = &[
 #[test]
 #[ignore = "reads the Hugging Face release Qwen/Qwen3-30B-A3B and builds a package for wasm32"]
 fn the_qwen3_package_profiles_every_rank_of_every_split() {
-    assert_splits_profile(QWEN3_30B_A3B, nn::family::QWEN3, "qwen3", SPLITS, &[]);
+    assert_splits_profile(QWEN3_30B_A3B, "qwen3", SPLITS, &[]);
 }
 
 /// Every rank of every split of Qwen3.6-35B-A3B profiles through the Qwen3.6 package: the tensor
@@ -583,13 +576,7 @@ fn the_qwen3_package_profiles_every_rank_of_every_split() {
 #[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
 fn the_qwen36_package_profiles_every_rank_of_every_split() {
     let refused = [&["pipeline of 4"][..], &SEQUENCE_SPLITS[..]].concat();
-    assert_splits_profile(
-        QWEN3_6_35B_A3B,
-        nn::family::QWEN3_5_MOE,
-        "qwen36",
-        SPLITS,
-        &refused,
-    );
+    assert_splits_profile(QWEN3_6_35B_A3B, "qwen36", SPLITS, &refused);
 }
 
 /// Every rank of every split of Qwen3.8 Flash Next profiles through its package: the tensor
@@ -604,13 +591,7 @@ fn the_qwen4_exp_package_profiles_every_rank_of_every_split() {
         &SEQUENCE_SPLITS[..],
     ]
     .concat();
-    assert_splits_profile(
-        QWEN3_8_FLASH_NEXT_NVFP4,
-        nn::family::QWEN4_EXP,
-        "qwen4-exp",
-        SPLITS,
-        &refused,
-    );
+    assert_splits_profile(QWEN3_8_FLASH_NEXT_NVFP4, "qwen4-exp", SPLITS, &refused);
 }
 
 /// The base's built-in model packages serve every causal family a deployment names without a
@@ -620,14 +601,14 @@ fn the_qwen4_exp_package_profiles_every_rank_of_every_split() {
 #[ignore = "reads the Hugging Face releases of every built-in model package"]
 fn the_built_in_packages_profile_every_causal_family() {
     let releases = [
-        (QWEN3_32B, nn::family::QWEN3),
-        (QWEN3_30B_A3B, nn::family::QWEN3),
-        (QWEN3_30B_A3B_NVFP4, nn::family::QWEN3),
-        (QWEN3_6_35B_A3B, nn::family::QWEN3_5_MOE),
-        (QWEN3_8_FLASH_NEXT_NVFP4, nn::family::QWEN4_EXP),
+        QWEN3_32B,
+        QWEN3_30B_A3B,
+        QWEN3_30B_A3B_NVFP4,
+        QWEN3_6_35B_A3B,
+        QWEN3_8_FLASH_NEXT_NVFP4,
     ];
-    for (release, family) in releases {
-        let model = model(release, family, None, &TextPlacement::WHOLE);
+    for release in releases {
+        let model = model(release, None, &TextPlacement::WHOLE);
         assert_rank_profiles(&format!("{release}, built in"), &model, &[], None);
     }
 }
@@ -638,22 +619,12 @@ fn the_built_in_packages_profile_every_causal_family() {
 #[ignore = "reads the Hugging Face releases Qwen/Qwen3-30B-A3B and Qwen/Qwen3-32B and builds a \
             package for wasm32"]
 fn the_qwen3_package_profiles_routed_and_dense_qwen3() {
-    let routed = model(
-        QWEN3_30B_A3B,
-        nn::family::QWEN3,
-        Some("qwen3"),
-        &TextPlacement::WHOLE,
-    );
+    let routed = model(QWEN3_30B_A3B, Some("qwen3"), &TextPlacement::WHOLE);
     assert!(routed.experts().is_some());
     assert_eq!(routed.expert_layers().len(), 48);
     assert_rank_profiles("Qwen3-30B-A3B", &routed, &[], None);
 
-    let dense = model(
-        QWEN3_32B,
-        nn::family::QWEN3,
-        Some("qwen3"),
-        &TextPlacement::WHOLE,
-    );
+    let dense = model(QWEN3_32B, Some("qwen3"), &TextPlacement::WHOLE);
     assert!(dense.experts().is_none() && dense.expert_layers().is_empty());
     assert_rank_profiles("Qwen3-32B", &dense, &[], None);
 }
@@ -664,12 +635,7 @@ fn the_qwen3_package_profiles_routed_and_dense_qwen3() {
 #[ignore = "reads the Hugging Face release nvidia/Qwen3-30B-A3B-NVFP4 and builds a package for \
             wasm32"]
 fn the_qwen3_package_profiles_an_nvfp4_export() {
-    let model = model(
-        QWEN3_30B_A3B_NVFP4,
-        nn::family::QWEN3,
-        Some("qwen3"),
-        &TextPlacement::WHOLE,
-    );
+    let model = model(QWEN3_30B_A3B_NVFP4, Some("qwen3"), &TextPlacement::WHOLE);
     assert!(model.experts().is_some());
     assert_rank_profiles("Qwen3-30B-A3B-NVFP4", &model, &[], None);
 }
@@ -679,12 +645,7 @@ fn the_qwen3_package_profiles_an_nvfp4_export() {
 #[test]
 #[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
 fn the_qwen36_package_profiles_its_buckets() {
-    let model = model(
-        QWEN3_6_35B_A3B,
-        nn::family::QWEN3_5_MOE,
-        Some("qwen36"),
-        &TextPlacement::WHOLE,
-    );
+    let model = model(QWEN3_6_35B_A3B, Some("qwen36"), &TextPlacement::WHOLE);
     assert_eq!(
         context::pages(&model.contexts()).map(|(layers, ..)| layers),
         Some(10)
@@ -700,12 +661,7 @@ fn the_qwen36_package_profiles_its_buckets() {
 #[ignore = "reads the Hugging Face release nvidia/Qwen3.6-35B-A3B-NVFP4 and builds a package for \
             wasm32"]
 fn the_qwen36_package_profiles_a_weight_only_export() {
-    let model = model(
-        QWEN3_6_35B_A3B_NVFP4,
-        nn::family::QWEN3_5_MOE,
-        Some("qwen36"),
-        &TextPlacement::WHOLE,
-    );
+    let model = model(QWEN3_6_35B_A3B_NVFP4, Some("qwen36"), &TextPlacement::WHOLE);
     assert!(model.experts().is_some());
     assert_rank_profiles("Qwen3.6-35B-A3B-NVFP4", &model, &[], None);
 }
@@ -718,7 +674,6 @@ fn the_qwen36_package_profiles_a_weight_only_export() {
 fn the_chunked_gated_delta_package_profiles_qwen36() {
     let model = model(
         QWEN3_6_35B_A3B,
-        nn::family::QWEN3_5_MOE,
         Some("qwen36-chunked-delta"),
         &TextPlacement::WHOLE,
     );
@@ -730,12 +685,7 @@ fn the_chunked_gated_delta_package_profiles_qwen36() {
 #[test]
 #[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
 fn the_f16_weights_package_profiles_qwen36() {
-    let model = model(
-        QWEN3_6_35B_A3B,
-        nn::family::QWEN3_5_MOE,
-        Some("qwen36-f16"),
-        &TextPlacement::WHOLE,
-    );
+    let model = model(QWEN3_6_35B_A3B, Some("qwen36-f16"), &TextPlacement::WHOLE);
     assert_eq!(model.dtype(), DType::F16);
     assert_rank_profiles("Qwen3.6-35B-A3B f16", &model, &[], None);
 }
@@ -750,7 +700,6 @@ fn the_f16_weights_package_profiles_qwen36() {
 fn the_qwen4_exp_package_profiles_its_buckets() {
     let model = model(
         QWEN3_8_FLASH_NEXT_NVFP4,
-        nn::family::QWEN4_EXP,
         Some("qwen4-exp"),
         &TextPlacement::WHOLE,
     );
@@ -770,12 +719,7 @@ const WITH_VISION: TextPlacement = TextPlacement {
 #[test]
 #[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
 fn the_qwen36_package_encodes_an_image() {
-    let package = model(
-        QWEN3_6_35B_A3B,
-        nn::family::QWEN3_5_MOE,
-        Some("qwen36"),
-        &WITH_VISION,
-    );
+    let package = model(QWEN3_6_35B_A3B, Some("qwen36"), &WITH_VISION);
     let encoder = package.images().expect("the package's images");
 
     let grid = encoder.image_grid(448, 672).expect("an image's grid");
@@ -802,12 +746,7 @@ fn the_qwen36_package_encodes_an_image() {
 #[test]
 #[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
 fn the_qwen36_package_prefills_image_rows() {
-    let package = model(
-        QWEN3_6_35B_A3B,
-        nn::family::QWEN3_5_MOE,
-        Some("qwen36"),
-        &WITH_VISION,
-    );
+    let package = model(QWEN3_6_35B_A3B, Some("qwen36"), &WITH_VISION);
 
     let (rows, tokens) = (2_usize, 512_usize);
     let row_pages = (tokens / rows).div_ceil(PAGE_TOKENS as usize);
@@ -879,12 +818,7 @@ fn the_qwen36_mtp_package_drafts() {
         draft_tokens: DRAFTS,
         ..TextPlacement::WHOLE
     };
-    let package = model(
-        QWEN3_6_35B_A3B,
-        nn::family::QWEN3_5_MOE,
-        Some("qwen36-mtp"),
-        &placement,
-    );
+    let package = model(QWEN3_6_35B_A3B, Some("qwen36-mtp"), &placement);
     assert!(package.has_drafter(), "the package's drafter");
 
     let hidden = package.hidden() as usize;
@@ -915,12 +849,7 @@ fn the_qwen36_mtp_package_drafts() {
 #[test]
 #[ignore = "reads the Hugging Face release Qwen/Qwen3-32B and builds a package for wasm32"]
 fn a_kernel_package_s_calls_name_the_modules_they_reach() {
-    let package = model(
-        QWEN3_32B,
-        nn::family::QWEN3,
-        Some("qwen3-chunked-norm"),
-        &TextPlacement::WHOLE,
-    );
+    let package = model(QWEN3_32B, Some("qwen3-chunked-norm"), &TextPlacement::WHOLE);
     let (rows, tokens) = (8, 8);
     let decode = batch(true, rows, tokens, 1);
 

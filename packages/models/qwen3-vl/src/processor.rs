@@ -15,11 +15,12 @@
 //! lands on the same side. The patch rows are the processor's `pixel_values`: each patch
 //! channel-major, the patches of a merge block together ([`ImagePatches`]).
 
-use crate::protocol::video::VisionGrid;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-use crate::image::{ImageBlock, ImagePatches, ImageProcessor};
+use uniserve::checkpoint::Checkpoint;
+use uniserve::image::{ImageBlock, ImagePatches, ImageProcessor};
+use uniserve::video::VisionGrid;
+use uniserve::{Error, Result as SdkResult};
 
 /// The rate the video processor samples a clip at, in frames per second.
 pub const SAMPLE_FPS: f64 = 2.0;
@@ -39,10 +40,6 @@ pub const IMAGE_PAD: &str = "<|image_pad|>";
 
 /// The token one video block repeats per vision token.
 pub const VIDEO_PAD: &str = "<|video_pad|>";
-
-/// The markup Qwen chat templates write for one image part: a vision block of one placeholder.
-static MARKUP: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| [VISION_START, IMAGE_PAD, VISION_END].concat());
 
 /// Media the processor cannot size, named in request terms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -295,32 +292,37 @@ impl ImageRules {
 }
 
 impl ImageProcessor for ImageRules {
-    fn placeholder(&self) -> &str {
-        IMAGE_PAD
-    }
-
-    fn markup(&self) -> &str {
-        &MARKUP
+    fn open(checkpoint: &Checkpoint) -> SdkResult<Self> {
+        let image_bytes = checkpoint.file(ProcessorConfig::FILES[0])?;
+        let image_text = String::from_utf8(image_bytes)
+            .map_err(|err| Error::new(format!("{}: {err}", ProcessorConfig::FILES[0])))?;
+        let video_text = match checkpoint.file(ProcessorConfig::FILES[1]) {
+            Ok(bytes) => String::from_utf8(bytes)
+                .map_err(|err| Error::new(format!("{}: {err}", ProcessorConfig::FILES[1])))?,
+            // Checkpoints that publish only the primary image processor file reuse it.
+            Err(_) => image_text.clone(),
+        };
+        Self::parse(&image_text, &video_text).map_err(Error::new)
     }
 
     /// The block an image takes in a context: its merged rows, and the positions the text after
     /// it advances by ([`position_span`]).
-    fn block(&self, width: u32, height: u32) -> Result<ImageBlock, String> {
+    fn block(&self, width: u32, height: u32) -> SdkResult<ImageBlock> {
         let grid = self
             .config
             .image_grid(height, width)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| Error::new(error.to_string()))?;
         Ok(ImageBlock {
             tokens: grid.t * self.config.block_tokens(grid),
             positions: position_span(grid, self.config.merge_size),
         })
     }
 
-    fn grid(&self, width: u32, height: u32) -> Result<[u32; 3], String> {
+    fn grid(&self, width: u32, height: u32) -> SdkResult<[u32; 3]> {
         let grid = self
             .config
             .image_grid(height, width)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| Error::new(error.to_string()))?;
         Ok([grid.t, grid.h, grid.w])
     }
 
@@ -343,8 +345,8 @@ impl ImageProcessor for ImageRules {
         u32::try_from(self.config.image_max_pixels / token).unwrap_or(u32::MAX)
     }
 
-    fn coordinates(&self, grid: [u32; 3]) -> Result<Vec<Vec<i32>>, String> {
-        block_coordinates(grid, self.config.merge_size)
+    fn coordinates(&self, grid: [u32; 3]) -> SdkResult<Vec<Vec<i32>>> {
+        block_coordinates(grid, self.config.merge_size).map_err(Error::new)
     }
 }
 
@@ -567,7 +569,7 @@ mod tests {
     #[test]
     fn an_image_block_is_encoded_from_its_grid_at_raster_coordinates() {
         let rules = rules();
-        assert_eq!(rules.grid(672, 448), Ok([1, 28, 42]));
+        assert_eq!(rules.grid(672, 448).unwrap(), [1, 28, 42]);
 
         let patches = rules.patches();
         assert_eq!((patches.side, patches.temporal, patches.merge), (16, 2, 2));

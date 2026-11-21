@@ -25,12 +25,7 @@
 //! `video_decoder` (with the clip splice), `audio_decoder` and `latent_encoder` (the condition
 //! encoders, held by the ranks that prepare a request's latents).
 
-use processing::minimax_h3::{
-    AUDIO_CHANNELS, AUDIO_HOP, AUDIO_SAMPLE_RATE, ConditionPacking, DenoiserInfo, FPS, FRAMES,
-    MIN_SECONDS, PATCH_PIXELS, PreparedCondition, REFERENCE_LIMITS, RESOLUTION_RULE,
-    ReferenceLimits, ServedResolution, VideoTask, VisualRows, condition_tiles, named_resolutions,
-};
-use processing::qwen_vl::ProcessorConfig;
+use qwen3_vl::ProcessorConfig;
 use serde_json::Value;
 use uniserve::options::Quantization;
 use uniserve::prelude::*;
@@ -38,6 +33,11 @@ use uniserve::prelude::*;
 use crate::config::{self, DenoiserConfig, LATENT_COMPRESSION};
 use crate::packing;
 use crate::precision;
+use crate::request::{
+    AUDIO_CHANNELS, AUDIO_HOP, AUDIO_SAMPLE_RATE, ConditionPacking, DenoiserInfo, FPS, FRAMES,
+    MIN_SECONDS, PATCH_PIXELS, PreparedCondition, REFERENCE_LIMITS, RESOLUTION_RULE,
+    ReferenceLimits, ServedResolution, VideoTask, VisualRows, condition_tiles, named_resolutions,
+};
 use crate::vae;
 use crate::video::{
     AudioFormat, Block, Clip, Component, ConditionBounds, ConditionMediaKind, ConditionPiece,
@@ -461,7 +461,7 @@ fn reference_rows(shape: &ConditionShape, packing: &ConditionPacking) -> u32 {
 
 /// The frames of the least video of the frame rule that lasts at least `seconds`.
 fn timeline(seconds: f64) -> Result<u32> {
-    let frames = processing::requested_frames(seconds, FPS);
+    let frames = crate::request::video::frames::requested_frames(seconds, FPS);
     if !seconds.is_finite() || frames == 0 || frames > u32::MAX - FRAMES.clip_frames {
         return Err(Error::new(format!(
             "{seconds} seconds is not a positive number of frames at {FPS} frames per second"
@@ -1154,7 +1154,7 @@ impl Video for MinimaxH3Pipeline {
             let taken = if condition.role == ConditionRole::Reference {
                 reference_rows(condition, &packing)
             } else {
-                let image = processing::ImageMetadata {
+                let image = uniserve::video_processor::ImageMetadata {
                     width: condition.width,
                     height: condition.height,
                 };
@@ -1168,7 +1168,7 @@ impl Video for MinimaxH3Pipeline {
                     self.processor()?,
                 )
                 .map_err(|error| Error::new(format!("a keyframe of {width}x{height}: {error}")))?;
-                processing::minimax_h3::condition_rows(&[prepared], resolution, &packing)
+                crate::request::condition_rows(&[prepared], resolution, &packing)
             };
             rows = rows.saturating_add(taken);
         }

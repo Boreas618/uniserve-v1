@@ -18,23 +18,45 @@
 pub mod processor;
 pub mod prompt;
 pub mod rules;
+pub mod video;
 pub mod wire;
 
 use std::num::NonZeroU32;
 
-use crate::protocol::video::Resolution;
+use qwen3_vl::ProcessorConfig;
 use serde::{Deserialize, Serialize};
+use uniserve::video::Resolution;
 
-use crate::qwen_vl::ProcessorConfig;
-use crate::video::frames::FrameClips;
-use crate::video::resolution::{ResolutionError, ResolutionRule};
-use crate::video::{VideoBinding, VideoFamily, VideoProcessor};
+use self::video::frames::FrameClips;
+use self::video::resolution::{ResolutionError, ResolutionRule};
 
 pub use processor::H3Processor;
 pub use rules::{
     AudioClip, Generation, Preparation, PreparedCondition, ReferenceSizing, VideoClip, Vision,
     VisualRows, condition_rows, condition_tiles,
 };
+
+/// A model's tokenizer vocabulary as request prompt framing reads it.
+pub trait Vocabulary {
+    fn token_id(&self, token: &str) -> Option<u32>;
+    fn encode(&self, text: &str) -> std::result::Result<Vec<u32>, VocabularyError>;
+}
+
+/// A tokenizer's failure to encode text.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct VocabularyError(pub String);
+
+impl Vocabulary for uniserve::video_processor::Vocabulary {
+    fn token_id(&self, token: &str) -> Option<u32> {
+        uniserve::video_processor::Vocabulary::token_id(self, token)
+    }
+
+    fn encode(&self, text: &str) -> std::result::Result<Vec<u32>, VocabularyError> {
+        uniserve::video_processor::Vocabulary::encode(self, text)
+            .map_err(|err| VocabularyError(err.to_string()))
+    }
+}
 
 /// Frames per second of every generated video: the clock durations and reference videos are
 /// counted on.
@@ -514,58 +536,9 @@ impl DenoiserInfo {
     }
 }
 
-/// MiniMax-H3 as request processing serves it: the model crate's family states
-/// `Serving::Video(&processing::minimax_h3::H3Family)`.
-pub struct H3Family;
-
 /// The pipeline class a MiniMax-H3 checkpoint declares (`modular_model_index.json`'s
 /// `_class_name`).
 pub const PIPELINE_CLASS: &str = "MiniMaxH3ModularPipeline";
-
-/// Where a FastH3 export of MiniMax-H3 pins the MiniMax-H3 release it continues: the inference
-/// description FastVideo publishes at the export's root, whose `base_model_revision` names the
-/// release (`hf://MiniMaxAI/MiniMax-H3@<commit>`) whose stage folders the export omits.
-const BASE_PIN: crate::BasePin = crate::BasePin {
-    file: "fastvideo_inference.json",
-    field: "base_model_revision",
-};
-
-/// The MiniMax-H3 family as request processing serves it: a diffusers modular pipeline, which every
-/// release and export publishes with its `modular_model_index.json`, served through its video
-/// processor ([`H3Family`]).
-pub const FAMILY: crate::Family = crate::Family {
-    id: "minimax_h3",
-    root: crate::RootFile::ModularIndex,
-    classes: &[PIPELINE_CLASS],
-    serving: crate::Serving::Video(&H3Family),
-};
-
-impl VideoFamily for H3Family {
-    fn processor_files(&self) -> &'static [(&'static str, &'static str)] {
-        &PROCESSOR_FILES
-    }
-
-    fn default_sizes(&self) -> &'static [&'static str] {
-        &DEFAULT_SIZES
-    }
-
-    fn default_max_seconds(&self) -> f64 {
-        MAX_SECONDS
-    }
-
-    fn processing_parts(&self) -> &'static [&'static str] {
-        // The conditioner's tokenizer and processor, and the video and audio schedules.
-        &["tokenizer", "processor", "scheduler", "audio_scheduler"]
-    }
-
-    fn base_pin(&self) -> Option<crate::BasePin> {
-        Some(BASE_PIN)
-    }
-
-    fn bind(&self, binding: VideoBinding<'_>) -> Result<Box<dyn VideoProcessor>, String> {
-        Ok(Box::new(H3Processor::bind(binding)?))
-    }
-}
 
 /// The vectors the request rules are tested against, generated from the diffusers MiniMax-H3
 /// pipeline and the checkpoint's Qwen3-VL processor and tokenizer (`vectors.json`, whose

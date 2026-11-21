@@ -14,7 +14,6 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use base64::Engine as _;
 use proto::request::{Request as EngineRequest, wire};
 use registry::{Access, Budget, Error as RegistryError, Module, Objects, Registry};
 use serde::{Deserialize, Serialize};
@@ -22,7 +21,7 @@ use uniserve::handler::{Failure, Job, JobStatus, Output};
 use uniserve::objects::{HandlerHostObject, ObservationObject};
 use uniserve::request::{Action, Request};
 
-use crate::process::video::{self, VideoEngine};
+use crate::process::video::VideoEngine;
 
 /// Interface name of byte-stream protocol handlers.
 const INTERFACE: &str = "Handler";
@@ -185,35 +184,12 @@ fn effective_capabilities_bytes(
     if !bridge.serves_video {
         return Vec::new();
     }
-    if !obj.contains_key("video") {
-        let video_caps = match video {
-            Some(Ok(engine)) => engine.capabilities(),
-            _ => build_video_capabilities(&bridge),
-        };
-        obj.insert("video".to_owned(), video_caps);
+    if !obj.contains_key("video")
+        && let Some(Ok(engine)) = video
+    {
+        obj.insert("video".to_owned(), engine.capabilities());
     }
     serde_json::to_vec(&doc).unwrap_or_default()
-}
-
-fn decode_bridge_denoiser(
-    bridge: &VideoBridgeContext,
-) -> Option<processing::minimax_h3::DenoiserInfo> {
-    bridge
-        .video_denoiser_b64
-        .as_deref()
-        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
-        .and_then(|bytes| processing::minimax_h3::DenoiserInfo::decode(&bytes).ok())
-}
-
-fn build_video_capabilities(bridge: &VideoBridgeContext) -> serde_json::Value {
-    let denoiser = decode_bridge_denoiser(bridge);
-    video::fallback_capabilities(
-        denoiser.as_ref(),
-        &bridge.sizes,
-        bridge.max_seconds,
-        bridge.fps,
-        bridge.denoise_steps,
-    )
 }
 
 fn extract_video_bridge(raw: &[u8]) -> Option<VideoBridgeContext> {
@@ -1193,19 +1169,13 @@ impl HandlerHost {
                         message: format!("video request processor failed to initialize: {err}"),
                         param: None,
                     }),
-                    None => {
-                        let denoiser = decode_bridge_denoiser(bridge);
-                        video::lower_video_request_fallback(
-                            content_type,
-                            body,
-                            denoiser.as_ref(),
-                            &bridge.sizes,
-                            bridge.max_seconds,
-                            bridge.fps,
-                            bridge.denoise_steps,
-                            &bridge.model,
-                        )
-                    }
+                    None => Err(Failure {
+                        status: 503,
+                        code: "service_unavailable".to_owned(),
+                        message: "no video request processor is bound for this deployment"
+                            .to_owned(),
+                        param: None,
+                    }),
                 };
                 match lowered {
                     Ok((job, diffusion)) => {
@@ -1784,6 +1754,113 @@ mod tests {
         )
         .expect("instantiate HandlerHost");
 
+        // Bind a real wasm `VideoProcessor` from the `minimax-h3` deployment package over a
+        // minimal fixture checkpoint (no fallback path).
+        fn put_varint(out: &mut Vec<u8>, mut value: u64) {
+            loop {
+                let byte = (value & 0x7f) as u8;
+                value >>= 7;
+                if value == 0 {
+                    out.push(byte);
+                    break;
+                }
+                out.push(byte | 0x80);
+            }
+        }
+        fn put_len(out: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
+            out.push(tag);
+            put_varint(out, bytes.len() as u64);
+            out.extend_from_slice(bytes);
+        }
+        let served_res = |short_edge: u32, ratio: &str, width: u32, height: u32| -> Vec<u8> {
+            let mut res = Vec::new();
+            res.push(0x08);
+            put_varint(&mut res, u64::from(width));
+            res.push(0x10);
+            put_varint(&mut res, u64::from(height));
+            let mut msg = Vec::new();
+            msg.push(0x08);
+            put_varint(&mut msg, u64::from(short_edge));
+            put_len(&mut msg, 0x12, ratio.as_bytes());
+            put_len(&mut msg, 0x1a, &res);
+            msg
+        };
+        let mut denoiser_bytes = Vec::new();
+        put_len(&mut denoiser_bytes, 0x0a, b"t2va");
+        denoiser_bytes.push(0x10);
+        put_varint(&mut denoiser_bytes, 9);
+        denoiser_bytes.push(0x19);
+        denoiser_bytes.extend_from_slice(&12.0_f64.to_le_bytes());
+        denoiser_bytes.push(0x21);
+        denoiser_bytes.extend_from_slice(&3.0_f64.to_le_bytes());
+        put_len(&mut denoiser_bytes, 0x2a, &served_res(768, "16:9", 1344, 768));
+        put_len(&mut denoiser_bytes, 0x2a, &served_res(768, "9:16", 768, 1344));
+        put_len(&mut denoiser_bytes, 0x32, &[]);
+        put_len(&mut denoiser_bytes, 0x3a, &[0x10, 1, 0x1a, 3, 1, 1, 1]);
+
+        let ckpt = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ckpt.path().join("modular_model_index.json"),
+            r#"{"_class_name":"MiniMaxH3ModularPipeline"}"#,
+        )
+        .unwrap();
+        let proc_dir = ckpt.path().join("processor");
+        std::fs::create_dir_all(&proc_dir).unwrap();
+        let proc_cfg = r#"{"patch_size":16,"temporal_patch_size":2,"merge_size":2,"size":{"shortest_edge":65536,"longest_edge":16777216}}"#;
+        std::fs::write(proc_dir.join("preprocessor_config.json"), proc_cfg).unwrap();
+        std::fs::write(proc_dir.join("video_preprocessor_config.json"), proc_cfg).unwrap();
+
+        let tok_dir = ckpt.path().join("tokenizer");
+        std::fs::create_dir_all(&tok_dir).unwrap();
+        let mut vocab = tokenizers::models::bpe::Vocab::new();
+        let mut next_id = 0_u32;
+        vocab.insert("<unk>".to_owned(), next_id);
+        next_id += 1;
+        for byte in 32_u8..=126_u8 {
+            let ch = if byte == b' ' {
+                "Ġ".to_owned()
+            } else {
+                (byte as char).to_string()
+            };
+            vocab.insert(ch, next_id);
+            next_id += 1;
+        }
+        let bpe = tokenizers::models::bpe::BPE::builder()
+            .vocab_and_merges(vocab, Vec::new())
+            .unk_token("<unk>".to_owned())
+            .build()
+            .unwrap();
+        let mut tok = tokenizers::Tokenizer::new(bpe);
+        tok.with_pre_tokenizer(Some(
+            tokenizers::pre_tokenizers::byte_level::ByteLevel::new(false, true, false),
+        ));
+        tok.save(tok_dir.join("tokenizer.json"), false).unwrap();
+        let expected_tokens = tok
+            .encode("ocean waves at sunset", false)
+            .unwrap()
+            .get_ids()
+            .to_vec();
+
+        let minimax_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/deployments/minimax-h3");
+        let minimax_pkg = proto::config::Package {
+            directory: minimax_dir.to_string_lossy().into_owned(),
+            digest: String::new(),
+            kernels: proto::config::Kernels::new(),
+        };
+        let minimax_mod = crate::package::module(&minimax_pkg).expect("minimax-h3 package builds");
+        let video_engine = VideoEngine::load(
+            registry::tree_builtins().expect("the built-in packages build"),
+            Some(&minimax_mod),
+            ckpt.path(),
+            &denoiser_bytes,
+            Some(15.0),
+            2048,
+            &serde_json::Map::new(),
+        )
+        .expect("bind wasm VideoEngine");
+        host.set_video_engine(Some(Ok(Arc::new(video_engine))));
+
         // 1. GET /v1/capabilities returns 200 with model + video + video_jobs.
         match host
             .accept(b"GET /v1/capabilities HTTP/1.1\r\nHost: local\r\n\r\n")
@@ -1871,17 +1948,14 @@ mod tests {
 
         // 5. POST /v1/videos and POST /v1/videos/sync lower to valid DiffusionRequest dispatches.
         let body = br#"{"prompt":"ocean waves at sunset","seconds":5,"size":"1344x768","seed":42}"#;
-        let expected_tokens: Vec<u32> = "ocean waves at sunset"
-            .bytes()
-            .map(|byte| u32::from(byte) + 1)
-            .collect();
         let expected_conditions = proto::video::Conditions {
             conditions: Vec::new(),
             prompt_tokens: u32::try_from(expected_tokens.len()).unwrap(),
             vision_spans: Vec::new(),
         };
         let expected_enc =
-            video::encoder_inputs(&expected_conditions, &expected_tokens, &[]).unwrap();
+            crate::process::video::encoder_inputs(&expected_conditions, &expected_tokens, &[])
+                .unwrap();
         let expected_wire = EngineRequest::Diffusion(Box::new(DiffusionRequest {
             request_id: RequestId(0),
             trace: 0,
@@ -1892,7 +1966,7 @@ mod tests {
             priority: 0,
             sampling: DiffusionSamplingParams {
                 num_frames: 124,
-                video_units: processing::minimax_h3::FRAMES.units(124).max(1),
+                video_units: 7,
                 seed: 42,
                 width: 1344,
                 height: 768,

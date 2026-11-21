@@ -1,8 +1,6 @@
 //! A rank started on the meta device against a Storage Server in the test's process, in the
 //! order a session opens before its ranks map memory.
 
-use std::path::Path;
-
 use crate::batch::cache::ContextPolicy;
 use crate::worker::completion::{Status, Submission};
 use proto::config::EngineArgs;
@@ -69,10 +67,7 @@ fn succeeded(submission: crate::worker::Result<Submission>) {
 
 /// The ranks of `launch`'s process loaded onto the meta device to their division.
 pub(crate) fn loaded(launch: &EngineArgs) -> Vec<LoadedRank> {
-    let family =
-        crate::process::start::resolve_family(Path::new(&launch.engine_config.model.model))
-            .unwrap();
-    let model_runner = ModelRunner::of(launch, family).unwrap();
+    let model_runner = ModelRunner::of(launch).unwrap();
 
     load_ranks(model_runner.ranks().unwrap(), META, launch, Meeting::Local).unwrap()
 }

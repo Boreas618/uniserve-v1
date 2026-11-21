@@ -1,18 +1,12 @@
-//! A model package's request processing as the engine calls it: the `Processor` the generation's
-//! modules register at the checkpoint's architecture, opened over the checkpoint's files
-//! (`uniserve::processor`).
+//! Model package request processors as the engine calls them:
 //!
-//! A processor runs on the host and computes nothing on a device, so it is opened in instances of
-//! its own, apart from the ranks' models and from the protocol handlers, whose host objects are
-//! the checkpoint's files alone ([`FileBackend`]). Every chat request of the engine renders
-//! through one, and every streamed step of a response parses through one, so the instances of a
-//! generation form a pool: a call takes an idle instance, or opens another, and gives it back
-//! once it returns, and the calls of concurrent requests run at once. An instance whose call
-//! faults is dropped, and the next call opens a fresh one.
-//!
-//! A request is processed by the processor of the generation it arrived in to its end: its
-//! session names that generation's modules ([`Modules`]), and the pools of the generations still
-//! named by requests in flight stay open beside the serving one.
+//! - chat `Processor` (`uniserve::processor`), pooled per generation (`Modules`) so concurrent
+//!   chat requests run without serialization and in-flight sessions keep their arrival generation;
+//! - multimodal `ImageProcessor` (`uniserve::image`), opened per generation for chat prompt image
+//!   sizing and per worker rank for vision bucket sizing and coordinate generation;
+//! - video `VideoProcessor` (`uniserve::video_processor`), opened per checkpoint and denoiser
+//!   binding with a lent host `Vocabulary` object so video request validation and lowering live
+//!   inside the video model package.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -22,20 +16,34 @@ use registry::{Access, Budget, Handle, Handles, InterfaceBackend, Module, Object
 use registry::{Registry, decode_borrowed, reply};
 use serde::{Deserialize, Serialize};
 use service::lock;
+use uniserve::image::{ImageBlock, ImagePatches};
 use uniserve::interface::Interface;
-use uniserve::objects::CheckpointObject;
+use uniserve::objects::{CheckpointObject, VocabularyObject};
 use uniserve::processor::{Completion, Messages, Prompt, Refusal};
+use uniserve::video_processor::{InputError, MediaMetadata, VideoBinding, VideoInput, VideoSpec};
 
 use super::host::Files;
 
-/// The interface processors are registered under.
+/// Interface names and method ordinals matching `sdk/uniserve`.
 const PROCESSOR: &str = "Processor";
-
-/// The methods of the interface `Processor` in their declaration order
-/// (`uniserve::processor::Processing`).
 const OPEN: u32 = 0;
 const RENDER: u32 = 1;
 const PARSE: u32 = 2;
+
+const IMAGE_PROCESSOR: &str = "ImageProcessor";
+const IMG_OPEN: u32 = 0;
+const IMG_BLOCK: u32 = 1;
+const IMG_GRID: u32 = 2;
+const IMG_PATCHES: u32 = 3;
+const IMG_MAX_TOKENS: u32 = 4;
+const IMG_COORDINATES: u32 = 5;
+
+const VIDEO_PROCESSOR: &str = "VideoProcessor";
+const VID_OPEN: u32 = 0;
+const VID_CAPABILITIES: u32 = 1;
+const VID_DENOISE_STEPS: u32 = 2;
+const VID_CHECK: u32 = 3;
+const VID_PROCESS: u32 = 4;
 
 /// The generations whose pools stay open: the serving one and those requests in flight still
 /// name, as an update leaves at most one generation on trial beside the kept one.
@@ -105,11 +113,6 @@ impl Processors {
 
     /// `messages` rendered by the processor `modules` register: the prompt, or why the
     /// processor refuses the conversation.
-    ///
-    /// # Errors
-    ///
-    /// No processor registered for the checkpoint's architecture, modules that do not load, or
-    /// a processor that fails or faults.
     pub(crate) fn render(
         &self,
         modules: &Modules,
@@ -118,14 +121,22 @@ impl Processors {
         self.pool(modules)?.call(RENDER, messages)
     }
 
+    /// Sizes an image of `width` x `height` pixels through the `ImageProcessor` registered by
+    /// `modules` for this checkpoint's architecture; returns `Ok(None)` when no `ImageProcessor`
+    /// is registered or the checkpoint declares no image processor files.
+    pub(crate) fn image_block(
+        &self,
+        modules: &Modules,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<ImageBlock>, String> {
+        self.pool(modules)?.image_block(width, height)
+    }
+
     /// `completion` parsed by the processor `modules` register: the message it states, as
     /// JSON. When `modules` cannot be loaded in this engine (for instance, an in-flight session
     /// migrated across an epoch switch whose SDK ABI changed) and `fallback` names another
     /// generation, parses with `fallback` instead.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::render`], and a completion the processor refuses to parse.
     pub(crate) fn parse(
         &self,
         modules: &Modules,
@@ -196,11 +207,7 @@ impl Processors {
         pools.truncate(POOLS);
         Ok(pool)
     }
-}
 
-impl Processors {
-    /// A pool of `builtins` and `package` for the checkpoint's architecture; `None` for a
-    /// checkpoint that declares none.
     fn pooled(&self, builtins: Module, package: Option<Module>) -> Option<Arc<Pool>> {
         Some(Arc::new(Pool {
             builtins,
@@ -208,29 +215,29 @@ impl Processors {
             architecture: self.architecture.clone()?,
             checkpoint: self.checkpoint.clone(),
             idle: Mutex::new(Vec::new()),
+            image: Mutex::new(None),
         }))
     }
 }
 
-/// The instances of one generation's processor.
+/// The instances of one generation's chat and image processors.
 struct Pool {
     builtins: Module,
     package: Option<Module>,
     architecture: String,
     checkpoint: PathBuf,
-    /// The instances no call holds.
     idle: Mutex<Vec<Instance>>,
+    /// Lazily opened `ImageProcessor` for this generation (`None` = unopened, `Some(None)` = none
+    /// registered for this architecture).
+    image: Mutex<Option<Option<WasmImageProcessor>>>,
 }
 
-/// An instance of the generation's modules with its processor opened.
 struct Instance {
     registry: Registry,
     processor: u64,
 }
 
 impl Pool {
-    /// Method `method` of the processor called on `arguments` in an idle instance, or in one
-    /// opened for it.
     fn call<A: Serialize, R: serde::de::DeserializeOwned>(
         &self,
         method: u32,
@@ -242,9 +249,12 @@ impl Pool {
             None => self.open()?,
         };
 
-        let called = instance
-            .registry
-            .call(PROCESSOR, &self.architecture, method, &(instance.processor, arguments));
+        let called = instance.registry.call(
+            PROCESSOR,
+            &self.architecture,
+            method,
+            &(instance.processor, arguments),
+        );
         instance.registry.end_call();
         match called {
             Ok(result) => {
@@ -260,7 +270,23 @@ impl Pool {
         }
     }
 
-    /// An instance of the modules with the processor opened over the checkpoint's files.
+    fn image_block(&self, width: u32, height: u32) -> Result<Option<ImageBlock>, String> {
+        let mut guard = lock(&self.image);
+        if guard.is_none() {
+            let opened = WasmImageProcessor::open(
+                &self.builtins,
+                self.package.as_ref(),
+                &self.architecture,
+                &self.checkpoint,
+            )?;
+            *guard = Some(opened);
+        }
+        match guard.as_ref().and_then(Option::as_ref) {
+            Some(processor) => processor.block(width, height).map(Some),
+            None => Ok(None),
+        }
+    }
+
     fn open(&self) -> Result<Instance, String> {
         let mut objects = Objects::new();
         objects.register_backend(FileBackend(Files::at(self.checkpoint.clone())));
@@ -284,6 +310,228 @@ impl Pool {
             registry,
             processor,
         })
+    }
+}
+
+/// An opened wasm `ImageProcessor` instance backed by the checkpoint's files.
+pub(crate) struct WasmImageProcessor {
+    architecture: String,
+    instance: Mutex<Instance>,
+    patches: ImagePatches,
+    max_tokens: u32,
+}
+
+impl WasmImageProcessor {
+    /// Opens the `ImageProcessor` registered for `architecture` in `(builtins, package)` over
+    /// `checkpoint`'s files; returns `Ok(None)` when no `ImageProcessor` is registered.
+    pub(crate) fn open(
+        builtins: &Module,
+        package: Option<&Module>,
+        architecture: &str,
+        checkpoint: &Path,
+    ) -> Result<Option<Self>, String> {
+        let mut objects = Objects::new();
+        objects.register_backend(FileBackend(Files::at(checkpoint.to_path_buf())));
+        let handle: Handle =
+            objects.adopt_payload(<dyn CheckpointObject as Interface>::NAME, (), Access::Read);
+        let mut registry = Registry::with_builtins(builtins, package, objects, Budget::MODEL)
+            .map_err(|error| error.to_string())?;
+        if !registry.resolves(IMAGE_PROCESSOR, architecture) {
+            return Ok(None);
+        }
+
+        let processor: u64 = registry
+            .call(IMAGE_PROCESSOR, architecture, IMG_OPEN, &handle)
+            .map_err(|error| format!("opening the image processor of {architecture}: {error}"))?;
+        registry.end_call();
+
+        let patches: ImagePatches = registry
+            .call(IMAGE_PROCESSOR, architecture, IMG_PATCHES, &processor)
+            .map_err(|error| format!("reading image patches of {architecture}: {error}"))?;
+        registry.end_call();
+
+        let max_tokens: u32 = registry
+            .call(IMAGE_PROCESSOR, architecture, IMG_MAX_TOKENS, &processor)
+            .map_err(|error| format!("reading max image tokens of {architecture}: {error}"))?;
+        registry.end_call();
+
+        Ok(Some(Self {
+            architecture: architecture.to_owned(),
+            instance: Mutex::new(Instance {
+                registry,
+                processor,
+            }),
+            patches,
+            max_tokens,
+        }))
+    }
+
+    pub(crate) fn block(&self, width: u32, height: u32) -> Result<ImageBlock, String> {
+        let mut guard = lock(&self.instance);
+        let handle = guard.processor;
+        let result = guard
+            .registry
+            .call(IMAGE_PROCESSOR, &self.architecture, IMG_BLOCK, &(handle, width, height));
+        guard.registry.end_call();
+        result.map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn grid(&self, width: u32, height: u32) -> Result<[u32; 3], String> {
+        let mut guard = lock(&self.instance);
+        let handle = guard.processor;
+        let result = guard
+            .registry
+            .call(IMAGE_PROCESSOR, &self.architecture, IMG_GRID, &(handle, width, height));
+        guard.registry.end_call();
+        result.map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn patches(&self) -> ImagePatches {
+        self.patches
+    }
+
+    pub(crate) fn max_tokens(&self) -> u32 {
+        self.max_tokens
+    }
+
+    pub(crate) fn coordinates(&self, grid: [u32; 3]) -> Result<Vec<Vec<i32>>, String> {
+        let mut guard = lock(&self.instance);
+        let handle = guard.processor;
+        let result = guard.registry.call(
+            IMAGE_PROCESSOR,
+            &self.architecture,
+            IMG_COORDINATES,
+            &(handle, grid),
+        );
+        guard.registry.end_call();
+        result.map_err(|error| error.to_string())
+    }
+}
+
+/// Host tokenizer interface lent to a wasm `VideoProcessor` via the `Vocabulary` base object.
+pub(crate) trait HostVocabulary: Send + Sync {
+    fn token_id(&self, token: &str) -> Option<u32>;
+    fn encode(&self, text: &str) -> Result<Vec<u32>, String>;
+}
+
+struct VideoInstance {
+    registry: Registry,
+    processor: u64,
+    vocabulary: Handle,
+}
+
+/// An opened wasm `VideoProcessor` instance backed by the checkpoint's files and host vocabulary.
+pub(crate) struct WasmVideoProcessor {
+    architecture: String,
+    instance: Mutex<VideoInstance>,
+    capabilities: serde_json::Value,
+    denoise_steps: u32,
+}
+
+impl WasmVideoProcessor {
+    /// Opens the `VideoProcessor` registered for `architecture` in `(builtins, package)` over
+    /// `checkpoint`'s files, `binding`, and host `vocabulary`.
+    pub(crate) fn open(
+        builtins: &Module,
+        package: Option<&Module>,
+        architecture: &str,
+        checkpoint: &Path,
+        binding: &VideoBinding,
+        vocabulary: Arc<dyn HostVocabulary>,
+    ) -> Result<Self, String> {
+        let mut objects = Objects::new();
+        objects.register_backend(FileBackend(Files::at(checkpoint.to_path_buf())));
+        objects.register_backend(VocabularyBackend(vocabulary));
+        let checkpoint_handle: Handle =
+            objects.adopt_payload(<dyn CheckpointObject as Interface>::NAME, (), Access::Read);
+        let vocab_handle: Handle =
+            objects.adopt_payload(<dyn VocabularyObject as Interface>::NAME, (), Access::Read);
+
+        let mut registry = Registry::with_builtins(builtins, package, objects, Budget::MODEL)
+            .map_err(|error| error.to_string())?;
+        if !registry.resolves(VIDEO_PROCESSOR, architecture) {
+            return Err(format!(
+                "no video processor is registered for {architecture}"
+            ));
+        }
+
+        let processor: u64 = registry
+            .call(
+                VIDEO_PROCESSOR,
+                architecture,
+                VID_OPEN,
+                &(checkpoint_handle, binding),
+            )
+            .map_err(|error| format!("opening the video processor of {architecture}: {error}"))?;
+        registry.end_call();
+
+        let cap_bytes: Vec<u8> = registry
+            .call(VIDEO_PROCESSOR, architecture, VID_CAPABILITIES, &processor)
+            .map_err(|error| format!("reading video capabilities of {architecture}: {error}"))?;
+        registry.end_call();
+        let capabilities: serde_json::Value = serde_json::from_slice(&cap_bytes)
+            .map_err(|error| format!("decoding video capabilities of {architecture}: {error}"))?;
+
+        let denoise_steps: u32 = registry
+            .call(VIDEO_PROCESSOR, architecture, VID_DENOISE_STEPS, &processor)
+            .map_err(|error| format!("reading denoise steps of {architecture}: {error}"))?;
+        registry.end_call();
+
+        Ok(Self {
+            architecture: architecture.to_owned(),
+            instance: Mutex::new(VideoInstance {
+                registry,
+                processor,
+                vocabulary: vocab_handle,
+            }),
+            capabilities,
+            denoise_steps,
+        })
+    }
+
+    pub(crate) fn capabilities(&self) -> &serde_json::Value {
+        &self.capabilities
+    }
+
+    pub(crate) fn denoise_steps(&self) -> u32 {
+        self.denoise_steps
+    }
+
+    pub(crate) fn check(&self, request: &VideoSpec) -> Result<(), InputError> {
+        let mut guard = lock(&self.instance);
+        let handle = guard.processor;
+        let called: Result<Result<(), InputError>, _> = guard.registry.call(
+            VIDEO_PROCESSOR,
+            &self.architecture,
+            VID_CHECK,
+            &(handle, request),
+        );
+        guard.registry.end_call();
+        match called {
+            Ok(res) => res,
+            Err(error) => Err(InputError::Internal(error.to_string())),
+        }
+    }
+
+    pub(crate) fn process(
+        &self,
+        request: &VideoSpec,
+        media: &[MediaMetadata],
+    ) -> Result<VideoInput, InputError> {
+        let mut guard = lock(&self.instance);
+        let handle = guard.processor;
+        let vocab = guard.vocabulary;
+        let called: Result<Result<VideoInput, InputError>, _> = guard.registry.call(
+            VIDEO_PROCESSOR,
+            &self.architecture,
+            VID_PROCESS,
+            &(handle, request, media, vocab),
+        );
+        guard.registry.end_call();
+        match called {
+            Ok(res) => res,
+            Err(error) => Err(InputError::Internal(error.to_string())),
+        }
     }
 }
 
@@ -317,6 +565,45 @@ impl InterfaceBackend for FileBackend {
             6 => registry::ok_reply(&uniserve::options::Quantization::default()),
             other => Err(uniserve::Error::new(format!(
                 "a processor's checkpoint lends its files alone, not method {other} of {}",
+                self.interface()
+            ))),
+        }
+    }
+}
+
+/// Host tokenizer backend lent to wasm `VideoProcessor` instances as `Vocabulary`.
+struct VocabularyBackend(Arc<dyn HostVocabulary>);
+
+impl InterfaceBackend for VocabularyBackend {
+    fn interface(&self) -> &'static str {
+        <dyn VocabularyObject as Interface>::NAME
+    }
+
+    fn access(&self, method: u32) -> Access {
+        <dyn VocabularyObject as Interface>::ACCESS
+            .get(method as usize)
+            .copied()
+            .unwrap_or(Access::Read)
+    }
+
+    fn call(
+        &mut self,
+        _handles: &mut Handles<ObjectEntry>,
+        _handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> uniserve::Result<Vec<u8>> {
+        match method {
+            0 => {
+                let (token,): (&str,) = decode_borrowed(input)?;
+                registry::ok_reply(&self.0.token_id(token))
+            }
+            1 => {
+                let (text,): (&str,) = decode_borrowed(input)?;
+                reply(self.0.encode(text))
+            }
+            other => Err(uniserve::Error::new(format!(
+                "unknown method {other} of {}",
                 self.interface()
             ))),
         }

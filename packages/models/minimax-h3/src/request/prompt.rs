@@ -16,9 +16,9 @@
 use std::borrow::Cow;
 
 use super::rules::{Generation, PROMPT, Preparation, Vision};
-use crate::qwen_vl::{IMAGE_PAD, VIDEO_PAD, VISION_END, VISION_START};
-use crate::video::InputError;
-use crate::vocabulary::Vocabulary;
+use super::video::InputError;
+use super::Vocabulary;
+use qwen3_vl::{PROCESSOR_IMAGE_PAD as IMAGE_PAD, VIDEO_PAD, VISION_END, VISION_START};
 
 /// One piece of the prompt, before tokenization.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,9 +158,9 @@ pub(super) mod tests {
 
     use super::super::rules::tests::Request;
     use super::super::vectors;
+    use super::super::{Vocabulary, VocabularyError};
     use super::{Segment, present, segments};
-    use crate::qwen_vl::{IMAGE_PAD, VIDEO_PAD, VISION_END, VISION_START};
-    use crate::vocabulary::{Vocabulary, VocabularyError};
+    use qwen3_vl::{PROCESSOR_IMAGE_PAD as IMAGE_PAD, VIDEO_PAD, VISION_END, VISION_START};
 
     /// The ids of the vision markers and placeholders in [`CharacterTokenizer`]'s vocabulary.
     const VISION_TOKENS: [(&str, u32); 4] = [
@@ -172,7 +172,7 @@ pub(super) mod tests {
 
     /// A deterministic tokenizer: one token per character, its code point, plus the vision markers
     /// and placeholders as special tokens.
-    pub(in crate::minimax_h3) struct CharacterTokenizer;
+    pub(in crate::request) struct CharacterTokenizer;
 
     impl Vocabulary for CharacterTokenizer {
         fn encode(&self, text: &str) -> Result<Vec<u32>, VocabularyError> {
@@ -335,7 +335,7 @@ pub(super) mod tests {
         for prompt in ["", " \n", &format!("a {IMAGE_PAD} b"), VISION_START] {
             let error = present(&CharacterTokenizer, &generation, prompt).unwrap_err();
             assert!(
-                matches!(&error, crate::InputError::Invalid { param, .. } if param == "prompt"),
+                matches!(&error, super::super::video::InputError::Invalid { param, .. } if param == "prompt"),
                 "{prompt:?}: {error}"
             );
         }

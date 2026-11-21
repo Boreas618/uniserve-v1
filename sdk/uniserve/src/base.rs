@@ -13,7 +13,7 @@ use crate::mesh::{Axis, DeviceMesh, Split};
 use crate::objects::{
     CheckpointObject, ClockObject, ConnectionObject, DeviceObject, GraphObject, HandlerHostObject,
     LogObject, ModuleObject, ObservationObject, QueueObject, RequestStoreObject, RunnerHostObject,
-    SeriesObject, SpanStoreObject, StatsObject, TensorObject,
+    SeriesObject, SpanStoreObject, StatsObject, TensorObject, VocabularyObject,
 };
 use crate::{Error, Result};
 
@@ -273,6 +273,16 @@ pub fn register(interface: &str, key: &str, entry: usize, dispatch: crate::abi::
 /// A file of the checkpoint, such as `config.json`.
 pub fn checkpoint_file(checkpoint: u32, name: &str) -> Result<Vec<u8>> {
     Proxy::<dyn CheckpointObject>::new(checkpoint).file(name)
+}
+
+/// The token identifier whose text is exactly `token` in `vocabulary`, if any.
+pub fn vocabulary_token_id(vocabulary: u32, token: &str) -> Option<u32> {
+    Proxy::<dyn VocabularyObject>::new(vocabulary).token_id(token)
+}
+
+/// Encodes `text` through `vocabulary` without adding special tokens.
+pub fn vocabulary_encode(vocabulary: u32, text: &str) -> Result<Vec<u32>> {
+    Proxy::<dyn VocabularyObject>::new(vocabulary).encode(text)
 }
 
 /// The parts of the checkpoint's tensors that `parts` names, concatenated along their first axis

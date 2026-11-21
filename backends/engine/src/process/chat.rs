@@ -18,7 +18,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use indexmap::IndexMap;
-use processing::{ImageProcessor, Registry as FamilyRegistry};
 use proto::request::{
     CachePolicy, Event, FinishReason, GenerationLimits, GenerationRequest, ImageEncoder,
     ImageEncoderInput, ImageInput, MultimodalInputs, PositionLogprobs, RejectionKind, RequestId,
@@ -91,7 +90,6 @@ pub(super) struct ChatEngine {
     tokenizer_error: Option<String>,
     /// The model packages' processors of the checkpoint, by the generation that registers them.
     processors: Processors,
-    images: Option<Box<dyn ImageProcessor>>,
     sampling_defaults: SamplingDefaults,
     max_model_len: u32,
     primary_eos: Option<u32>,
@@ -430,9 +428,6 @@ impl ChatEngine {
             .map(sampling_defaults_of)
             .unwrap_or_default();
 
-        // Bind the checkpoint's multimodal image processor when its files are present.
-        let images = load_image_processor(checkpoint_dir);
-
         // Resolve primary and full EOS token sets.
         let primary_eos = tokenizer
             .as_ref()
@@ -483,7 +478,6 @@ impl ChatEngine {
             tokenizer,
             tokenizer_error,
             processors: Processors::new(checkpoint_dir),
-            images,
             sampling_defaults,
             max_model_len,
             primary_eos,
@@ -1293,12 +1287,6 @@ impl ChatEngine {
 
         // Splice each image's block at its placeholder: the text between placeholders is
         // tokenized, and the block takes the rows its image encodes to.
-        let img_proc = self.images.as_deref().ok_or_else(|| {
-            invalid_request(
-                Some("messages"),
-                "unsupported multimodal content: image_url",
-            )
-        })?;
         let mut prompt_token_ids = Vec::new();
         let mut images = Vec::with_capacity(inputs.len());
         let mut rest = text.as_str();
@@ -1318,9 +1306,16 @@ impl ChatEngine {
             }
 
             let image = decode_image(input.bytes)?;
-            let block = img_proc
-                .block(image.width, image.height)
-                .map_err(|err| invalid_request(Some("messages"), err))?;
+            let block = self
+                .processors
+                .image_block(modules, image.width, image.height)
+                .map_err(|err| invalid_request(Some("messages"), err))?
+                .ok_or_else(|| {
+                    invalid_request(
+                        Some("messages"),
+                        "unsupported multimodal content: image_url",
+                    )
+                })?;
             let mut digest = storage::key::Digest::new(b"chat-image");
             digest.bytes(&image.digest);
             match isolation_key {
@@ -2142,15 +2137,6 @@ fn close_respond_span(
         pending,
         tokens,
     })
-}
-
-fn load_image_processor(checkpoint_dir: &Path) -> Option<Box<dyn ImageProcessor>> {
-    let config_text = read_optional(checkpoint_dir, "config.json");
-    let profile = config_text
-        .as_deref()
-        .and_then(|text| FamilyRegistry::builtin().resolve_chat_profile(text));
-    FamilyRegistry::builtin()
-        .bind_image_processor(profile, |name| read_optional(checkpoint_dir, name))
 }
 
 fn read_context_length(config_text: &str) -> Option<u32> {

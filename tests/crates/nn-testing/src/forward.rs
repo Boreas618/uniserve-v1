@@ -166,25 +166,27 @@ pub fn assert_operators(
 }
 
 /// Asserts that `what` launched something and that every launch of `launches` names its
-/// operator and its kernel key, neither naming a model family: no family id or model class of
-/// the families this tree serves (`processing::FAMILIES`), in any case. A kernel is chosen by what a layer computes, never by which model it serves.
+/// operator and its kernel key, neither naming a model family or architecture class, in any case.
+/// A kernel is chosen by what a layer computes, never by which model it serves.
 pub fn assert_generic(what: &str, launches: &[Launch]) {
     assert!(!launches.is_empty(), "{what} launched nothing");
 
     let families: BTreeSet<String> = [
-        processing::qwen::QWEN3,
-        processing::qwen::QWEN3_5_MOE,
-        processing::qwen::QWEN4_EXP,
-        processing::minimax_h3::FAMILY,
+        "qwen3",
+        "Qwen3ForCausalLM",
+        "Qwen3MoeForCausalLM",
+        "qwen3_5_moe",
+        "Qwen3_5MoeForConditionalGeneration",
+        "Qwen3_5MoeForCausalLM",
+        "qwen4_exp",
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4ExpForCausalLM",
+        "minimax_h3",
+        "MiniMaxH3ModularPipeline",
     ]
-        .iter()
-        .flat_map(|family| {
-            [family.id]
-                .into_iter()
-                .chain(family.classes.iter().copied())
-        })
-        .map(str::to_lowercase)
-        .collect();
+    .into_iter()
+    .map(str::to_lowercase)
+    .collect();
 
     for (index, (operator, key)) in launches.iter().enumerate() {
         assert!(

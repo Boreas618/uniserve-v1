@@ -18,8 +18,6 @@ compile.workspace = true
 # Meta tensors, the meta context a forward is recorded under, and the operators of the
 # backend's generic primitives.
 ops.workspace = true
-# The families this tree serves, whose names no kernel key may carry.
-processing.workspace = true
 # The precision policy a family opens a checkpoint under.
 proto.workspace = true
 # The safetensors format's own writer.

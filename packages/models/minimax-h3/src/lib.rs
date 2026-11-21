@@ -35,6 +35,7 @@ mod encoder;
 mod network;
 mod packing;
 mod precision;
+pub mod request;
 mod rules;
 mod splice;
 mod text;
@@ -60,9 +61,11 @@ pub const ARCHITECTURE: &str = "MiniMaxH3ModularPipeline";
 
 pub use crate::rules::MinimaxH3Pipeline;
 
-/// Registers the model and its pipeline's rules for checkpoints of [`ARCHITECTURE`].
+/// Registers the model, its pipeline rules, and its request processor for checkpoints of
+/// [`ARCHITECTURE`].
 pub fn register() {
     crate::video::register::<MinimaxH3, MinimaxH3Pipeline>(ARCHITECTURE);
+    uniserve::register::video_processor::<crate::request::H3Processor>(ARCHITECTURE);
 }
 
 /// The longest video, in seconds, and the largest resolution, in latent cells: the bound of a
