@@ -209,10 +209,15 @@ struct Deployment {
 }
 
 impl Deployment {
-    /// Uncommitted and discarded epochs keep their outputs private.
+    /// Uncommitted and discarded epochs keep their outputs private. An epoch that has since been
+    /// committed and published is never private even if an earlier rolled-back attempt reused the
+    /// same epoch number.
     fn private(&self) -> BTreeSet<u64> {
         let trial = self.epochs.difference(&self.published);
-        trial.chain(&self.discarded).copied().collect()
+        trial
+            .chain(self.discarded.difference(&self.published))
+            .copied()
+            .collect()
     }
 }
 

@@ -130,6 +130,7 @@ impl Server {
             claimed.clear();
         }
         epochs.insert(epoch);
+        discarded.remove(&epoch);
         epochs.retain(|epoch| !retired.contains(epoch));
         published.retain(|epoch| epochs.contains(epoch));
         claimed.retain(|epoch, _| epochs.contains(epoch));
@@ -277,6 +278,9 @@ impl Server {
             .filter(|epoch| !entry.published.contains(epoch))
             .collect();
         entry.published.extend(epochs);
+        for epoch in epochs {
+            entry.discarded.remove(epoch);
+        }
         Ok((Handling::Response(Response::Published, Vec::new()), newly))
     }
 
