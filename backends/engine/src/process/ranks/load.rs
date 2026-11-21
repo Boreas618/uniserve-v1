@@ -609,6 +609,14 @@ pub(crate) fn load_ranks(
                 && r.experts() == model_runners[0].experts()
         });
     let shared_profile = symmetric_tp.then(|| Arc::new(ProfileShare::new()));
+    let room_batcher = match backing {
+        Backing::Serving { room, .. }
+            if count > 1 && !model_runners.iter().any(ModelRunner::is_video) =>
+        {
+            Some(Arc::new(RoomBatcher::new(count, Arc::clone(room))))
+        }
+        _ => None,
+    };
 
     // Each rank's profile pass runs over instances of its runner, the process's host threads
     // shared among its ranks when profiling independently, or bounded on rank 0 when shared.
@@ -648,6 +656,9 @@ pub(crate) fn load_ranks(
                 Some(share) => ProfileRole::Follower(Arc::clone(share)),
                 None => ProfileRole::Solo,
             };
+            let room_guard = room_batcher
+                .as_ref()
+                .map(|batcher| RoomGuard(Some(Arc::clone(batcher))));
             let handle = std::thread::Builder::new()
                 .name(format!("rank-load-{index}"))
                 .spawn_scoped(scope, move || {
@@ -656,7 +667,7 @@ pub(crate) fn load_ranks(
                         host,
                         union,
                         (meets, step_barrier),
-                        (backing, profilers, profile_role),
+                        (backing, profilers, profile_role, room_guard),
                     )
                 })
                 .context("starting a rank's load")?;
@@ -801,6 +812,115 @@ enum ProfileRole {
     Follower(Arc<ProfileShare>),
 }
 
+/// Coalesces per-rank division room requests across all local ranks into one batched
+/// `RoomAsk::ask` RPC so the serving epoch executes one shrink instead of `N` serial shrinks.
+struct RoomBatcher {
+    expected: usize,
+    room: Arc<dyn RoomAsk>,
+    state: Mutex<RoomBatchState>,
+    ready: std::sync::Condvar,
+}
+
+struct RoomBatchState {
+    arrived: usize,
+    wanted: Vec<([u8; 16], u64)>,
+    outcome: Option<std::result::Result<(), String>>,
+}
+
+impl RoomBatcher {
+    fn new(expected: usize, room: Arc<dyn RoomAsk>) -> Self {
+        Self {
+            expected,
+            room,
+            state: Mutex::new(RoomBatchState {
+                arrived: 0,
+                wanted: Vec::new(),
+                outcome: None,
+            }),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    fn submit(&self, need: Option<([u8; 16], u64)>) -> Result<()> {
+        let to_ask = {
+            let mut guard = service::lock(&self.state);
+            if let Some(outcome) = guard.outcome.as_ref() {
+                return outcome
+                    .clone()
+                    .map_err(|reason| anyhow::anyhow!("making room for the ranks: {reason}"));
+            }
+            if let Some(entry) = need {
+                guard.wanted.push(entry);
+            }
+            guard.arrived += 1;
+            if guard.arrived == self.expected {
+                Some(std::mem::take(&mut guard.wanted))
+            } else {
+                None
+            }
+        };
+
+        if let Some(devices) = to_ask {
+            let outcome = if devices.is_empty() {
+                Ok(())
+            } else {
+                self.room.ask(&devices)
+            };
+            let mut guard = service::lock(&self.state);
+            guard.outcome = Some(outcome.clone());
+            self.ready.notify_all();
+            return outcome.map_err(|reason| {
+                anyhow::anyhow!(
+                    "the ranks' division requires room on {} GPU(s), and no room was made: \
+                     {reason}",
+                    devices.len()
+                )
+            });
+        }
+
+        let mut guard = service::lock(&self.state);
+        loop {
+            if let Some(outcome) = guard.outcome.as_ref() {
+                return outcome
+                    .clone()
+                    .map_err(|reason| anyhow::anyhow!("making room for the ranks: {reason}"));
+            }
+            guard = self
+                .ready
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn abort(&self, reason: &str) {
+        let mut guard = service::lock(&self.state);
+        if guard.outcome.is_none() {
+            guard.outcome = Some(Err(reason.to_owned()));
+            self.ready.notify_all();
+        }
+    }
+}
+
+/// Ensures peer ranks waiting at [`RoomBatcher`] are woken if a rank returns early.
+struct RoomGuard(Option<Arc<RoomBatcher>>);
+
+impl RoomGuard {
+    fn submit(mut self, need: Option<([u8; 16], u64)>) -> Result<()> {
+        match self.0.take() {
+            Some(batcher) => batcher.submit(need),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for RoomGuard {
+    fn drop(&mut self) {
+        if let Some(batcher) = self.0.take() {
+            batcher.abort("a peer rank exited before division room negotiation");
+        }
+    }
+}
+
 /// Loads one rank onto `backing` to its division over `host`, its member of the deployment's host
 /// group, and in an expert union `union`, its member of the union's host group with the union's
 /// join targets. `meets` holds the host meeting of each of the rank's collective groups that meets
@@ -810,7 +930,12 @@ fn load_rank(
     host: HostGroup,
     union: Option<(HostGroup, Members)>,
     (meets, step_barrier): (Vec<Option<Meet>>, Option<Arc<ops::collective::StepBarrier>>),
-    (backing, profilers, profile_role): (Backing<'_>, usize, ProfileRole),
+    (backing, profilers, profile_role, mut room_guard): (
+        Backing<'_>,
+        usize,
+        ProfileRole,
+        Option<RoomGuard>,
+    ),
 ) -> Result<LoadedRank> {
     let device = model_runner
         .device()
@@ -1186,15 +1311,24 @@ fn load_rank(
     };
     regions.push(("expert transport", transport));
     let tables = store.table_bytes();
-    model_runner.ask_division_room(
+    let need = model_runner.division_room_needed(
         &client,
         device,
         model.as_ref(),
         &layout,
         &regions,
         tables,
-        room.as_ref(),
     )?;
+    if let Some(guard) = room_guard.take() {
+        guard.submit(need)?;
+    } else if let Some((gpu, wanted)) = need {
+        room.ask(&[(gpu, wanted)]).map_err(|reason| {
+            anyhow::anyhow!(
+                "the rank's division requires {wanted} bytes of room on its GPU, and no room was \
+                 made: {reason}"
+            )
+        })?;
+    }
     let (slots, (units, first)) = model_runner.divide(
         &client,
         device,

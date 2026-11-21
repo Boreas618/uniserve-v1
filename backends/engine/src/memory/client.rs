@@ -417,23 +417,8 @@ impl StorageClient {
             .map(|entry| entry.bytes)
             .sum();
 
-        // Every exclusive tensor is a storage of its own. Those another epoch uses, as the
-        // storages of a region two epochs name, are not free.
-        let untaken: u64 = listing
-            .tensors
-            .iter()
-            .filter(|tensor| {
-                tensor.access == Sharing::Private
-                    && tensor.location == Location::Device { gpu }
-                    && self.retains(tensor)
-                    && tensor
-                        .retainers
-                        .iter()
-                        .all(|retainer| retainer.epoch == self.epoch)
-                    && !state.taken.contains(&tensor.key)
-            })
-            .map(|tensor| tensor.storage_bytes)
-            .sum();
+        let untaken = untaken_device_bytes(&listing, scope, self.epoch, gpu, &state.taken)
+            .min(total);
 
         Ok((total.saturating_sub(untaken), untaken))
     }
@@ -663,55 +648,123 @@ impl StorageClient {
             })
     }
 
-    /// Publishes the storages of the parts `created` of `config`, each as its index, its key and
-    /// the descriptor that maps it, as exclusive tensors of the rank's scope, in one request: the
-    /// Storage Server admits a request's new device storages against the GPU's quota at once,
-    /// so a cache of many segments is admitted once, not part by part.
-    fn publish_segments(
+    /// Allocates, maps, and publishes `requests` (each `(plane_index, part_index, key)`) across
+    /// `planes`, packing every part that shares `(device, segment.epoch, segment.ordinal)` into a
+    /// single physical VMM allocation and POSIX descriptor.
+    ///
+    /// Packing cuts per-segment VMM allocations and retained file descriptors from
+    /// `planes * columns` down to `1`, and publishes all created segments across all planes in one
+    /// atomic `put`. On any failure, every newly mapped part across all planes is unmapped before
+    /// returning the error.
+    fn create_and_publish_packed_segments(
         state: &mut State,
-        config: &SegmentedConfig<'_>,
-        created: &[(usize, Key, OwnedFd)],
-        gpu: [u8; 16],
+        planes: &[(&SegmentedConfig<'_>, &Storage)],
+        requests: &[(usize, usize, Key)],
     ) -> Result<()> {
-        if created.is_empty() {
+        if requests.is_empty() {
             return Ok(());
         }
 
-        let mut tensors = Vec::with_capacity(created.len());
-        let mut storages = Vec::with_capacity(created.len());
-        for (storage, (index, key, descriptor)) in created.iter().enumerate() {
-            let part = &config.parts[*index];
-            let bytes = part.length as u64;
-
-            let record = StorageRecord {
-                location: Location::Device { gpu },
-                bytes,
-                // The quota reserves the storages of one segment together, as the cache's.
-                segment: Some(Segment {
-                    epoch: part.segment.epoch,
-                    ordinal: part.segment.ordinal,
-                }),
-                fabric: None,
-            };
-            let mut tensor = byte_tensor(
-                *key,
-                segment_name(config.name, part),
-                0,
-                bytes,
-                Sharing::Private,
-            );
-            // Each tensor lies in the storage of the same position in the request.
-            tensor.storage = u32::try_from(storage)
-                .map_err(|_| Error::Invalid("a cache plane has too many parts".into()))?;
-
-            tensors.push(tensor);
-            storages.push((record, descriptor.as_fd()));
+        // Group parts by `(device, epoch, ordinal)` so all planes and columns of one KV segment
+        // share a single physical allocation and file descriptor.
+        let mut groups: BTreeMap<(i32, u64, u32), Vec<(usize, usize, Key, usize)>> = BTreeMap::new();
+        for &(plane_idx, part_idx, key) in requests {
+            let config = planes[plane_idx].0;
+            let part = &config.parts[part_idx];
+            groups
+                .entry((config.device.0, part.segment.epoch, part.segment.ordinal))
+                .or_default()
+                .push((plane_idx, part_idx, key, part.length));
         }
 
-        state
-            .client
-            .put(tensors, &storages)
-            .map_err(|error| storage_error("publishing a cache plane's segments", error))
+        let mut mapped_by_plane: Vec<Vec<usize>> = vec![Vec::new(); planes.len()];
+        let mut tensors = Vec::with_capacity(requests.len());
+        let mut records_and_fds: Vec<(StorageRecord, OwnedFd)> = Vec::with_capacity(groups.len());
+
+        let result: Result<()> = (|| {
+            for ((device_ordinal, epoch, ordinal), parts) in groups {
+                let device = DeviceId(device_ordinal);
+                let gpu = state.gpu(device)?;
+                let mut total_bytes: usize = 0;
+                let mut per_plane: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+                let mut placed = Vec::with_capacity(parts.len());
+
+                for (plane_idx, part_idx, key, length) in parts {
+                    let offset = total_bytes;
+                    total_bytes = total_bytes.checked_add(length).ok_or_else(|| {
+                        Error::Invalid("packed KV segment byte length overflowed".into())
+                    })?;
+                    per_plane.entry(plane_idx).or_default().push((part_idx, offset));
+                    placed.push((plane_idx, part_idx, key, offset, length));
+                }
+
+                let plane_slices: Vec<(&Storage, Vec<(usize, usize)>)> = per_plane
+                    .into_iter()
+                    .map(|(plane_idx, slices)| (planes[plane_idx].1, slices))
+                    .collect();
+                let descriptor =
+                    Storage::create_packed_segments(device, total_bytes, &plane_slices)?;
+
+                for &(plane_idx, part_idx, _, _, _) in &placed {
+                    mapped_by_plane[plane_idx].push(part_idx);
+                }
+
+                let storage_idx = u32::try_from(records_and_fds.len())
+                    .map_err(|_| Error::Invalid("a cache plane has too many segments".into()))?;
+                let record = StorageRecord {
+                    location: Location::Device { gpu },
+                    bytes: total_bytes as u64,
+                    // The quota reserves the storages of one segment together, as the cache's.
+                    segment: Some(Segment { epoch, ordinal }),
+                    fabric: None,
+                };
+                records_and_fds.push((record, descriptor));
+
+                for (plane_idx, part_idx, key, offset, length) in placed {
+                    let config = planes[plane_idx].0;
+                    let part = &config.parts[part_idx];
+                    let mut tensor = byte_tensor(
+                        key,
+                        segment_name(config.name, part),
+                        offset as u64,
+                        length as u64,
+                        Sharing::Private,
+                    );
+                    tensor.storage = storage_idx;
+                    tensors.push(tensor);
+                }
+            }
+
+            let storages: Vec<(StorageRecord, std::os::fd::BorrowedFd<'_>)> = records_and_fds
+                .iter()
+                .map(|(record, descriptor)| (*record, descriptor.as_fd()))
+                .collect();
+            state
+                .client
+                .put(tensors, &storages)
+                .map_err(|error| storage_error("publishing a cache plane's segments", error))
+        })();
+
+        if let Err(error) = result {
+            for (plane_idx, undo_indices) in mapped_by_plane.iter().enumerate() {
+                if undo_indices.is_empty() {
+                    continue;
+                }
+                planes[plane_idx]
+                    .1
+                    .release_segments(undo_indices)
+                    .map_err(|undo| {
+                        Error::Invariant(format!(
+                            "creating a cache plane's segments failed ({error}), and unmapping the \
+                             {} part(s) it created failed too ({undo})",
+                            undo_indices.len()
+                        ))
+                    })?;
+            }
+            return Err(error);
+        }
+
+        Ok(())
     }
 }
 
@@ -1356,7 +1409,6 @@ impl ExclusiveStorage for StorageClient {
 
         // Phase 1: fetch descriptors for all planes from the Storage Server under the client lock.
         struct Fetched {
-            gpu: [u8; 16],
             keys: Vec<Key>,
             storages: Vec<(StorageRecord, OwnedFd)>,
             found: Vec<(usize, usize, usize)>,
@@ -1402,7 +1454,6 @@ impl ExclusiveStorage for StorageClient {
                     found.push((index, storage_idx, tensor.offset as usize));
                 }
                 fetched.push(Fetched {
-                    gpu,
                     keys,
                     storages,
                     found,
@@ -1444,21 +1495,34 @@ impl ExclusiveStorage for StorageClient {
             })?
         };
 
-        // Phase 3: create and publish any missing parts under the client lock, then record keys.
+        // Phase 3: pack, allocate, and publish all missing parts across all planes under the
+        // client lock (1 VMM allocation and 1 FD per segment), then record mapped keys.
         let mut state = lock(&self.state);
         let state = &mut *state;
-        let mut out = Vec::with_capacity(configs.len());
-        for ((config, item), (storage, mapped)) in configs.iter().zip(fetched).zip(imported) {
-            let mut created = vec![false; item.keys.len()];
-            let mut made = Vec::new();
-            for (index, key) in item.keys.iter().enumerate() {
-                if mapped[index] || !config.parts[index].create {
+        let mut created_flags: Vec<Vec<bool>> = Vec::with_capacity(configs.len());
+        let mut missing = Vec::new();
+        for (plane_idx, ((config, item), (_, mapped))) in
+            configs.iter().zip(&fetched).zip(&imported).enumerate()
+        {
+            let mut flags = vec![false; item.keys.len()];
+            for (part_idx, key) in item.keys.iter().enumerate() {
+                if mapped[part_idx] || !config.parts[part_idx].create {
                     continue;
                 }
-                made.push((index, *key, storage.create_segment(index)?));
-                created[index] = true;
+                missing.push((plane_idx, part_idx, *key));
+                flags[part_idx] = true;
             }
-            Self::publish_segments(state, config, &made, item.gpu)?;
+            created_flags.push(flags);
+        }
+        let plane_refs: Vec<(&SegmentedConfig<'_>, &Storage)> = configs
+            .iter()
+            .zip(&imported)
+            .map(|(config, (storage, _))| (config, storage.as_ref()))
+            .collect();
+        Self::create_and_publish_packed_segments(state, &plane_refs, &missing)?;
+
+        let mut out = Vec::with_capacity(configs.len());
+        for ((item, (storage, _)), created) in fetched.into_iter().zip(imported).zip(created_flags) {
             for (index, key) in item.keys.iter().enumerate() {
                 if storage.segment_mapped(index)? {
                     state.taken.insert(*key);
@@ -1530,8 +1594,9 @@ impl ExclusiveStorage for StorageClient {
         self.restore_many(&[(config, storage)], segments)
     }
 
-    /// Creates the parts `segments` across every plane in `restores` and publishes all of them in
-    /// one atomic `put` so a mid-grow crash cannot leave one plane published without the other.
+    /// Creates the parts `segments` across every plane in `restores` (packed into one VMM
+    /// allocation per segment) and publishes all of them in one atomic `put` so a mid-grow crash
+    /// cannot leave one plane published without the other.
     fn restore_many(
         &self,
         restores: &[(&SegmentedConfig<'_>, &Storage)],
@@ -1541,71 +1606,17 @@ impl ExclusiveStorage for StorageClient {
             return Ok(());
         }
         let mut state = lock(&self.state);
-        let mut created: Vec<(&Storage, Vec<usize>)> = Vec::with_capacity(restores.len());
-        let mut tensors = Vec::with_capacity(restores.len() * segments.len());
-        let mut records_and_fds: Vec<(StorageRecord, OwnedFd)> =
-            Vec::with_capacity(restores.len() * segments.len());
+        let mut requests = Vec::with_capacity(restores.len() * segments.len());
         let mut keys = Vec::with_capacity(restores.len() * segments.len());
-
-        let result: Result<()> = (|| {
-            for &(config, storage) in restores {
-                let gpu = state.gpu(config.device)?;
-                let mut plane_indices = Vec::with_capacity(segments.len());
-                for &index in segments {
-                    let part = &config.parts[index];
-                    let bytes = part.length as u64;
-                    let key = self.part_key(config.name, part, &gpu)?;
-                    let descriptor = storage.create_segment(index)?;
-                    plane_indices.push(index);
-
-                    let record = StorageRecord {
-                        location: Location::Device { gpu },
-                        bytes,
-                        segment: Some(Segment {
-                            epoch: part.segment.epoch,
-                            ordinal: part.segment.ordinal,
-                        }),
-                        fabric: None,
-                    };
-                    let mut tensor = byte_tensor(
-                        key,
-                        segment_name(config.name, part),
-                        0,
-                        bytes,
-                        Sharing::Private,
-                    );
-                    tensor.storage = u32::try_from(records_and_fds.len())
-                        .map_err(|_| Error::Invalid("a cache plane has too many parts".into()))?;
-                    tensors.push(tensor);
-                    records_and_fds.push((record, descriptor));
-                    keys.push(key);
-                }
-                created.push((storage, plane_indices));
+        for (plane_idx, &(config, _)) in restores.iter().enumerate() {
+            let gpu = state.gpu(config.device)?;
+            for &part_idx in segments {
+                let key = self.part_key(config.name, &config.parts[part_idx], &gpu)?;
+                requests.push((plane_idx, part_idx, key));
+                keys.push(key);
             }
-            let storages: Vec<(StorageRecord, std::os::fd::BorrowedFd<'_>)> = records_and_fds
-                .iter()
-                .map(|(record, descriptor)| (*record, descriptor.as_fd()))
-                .collect();
-            state
-                .client
-                .put(tensors, &storages)
-                .map_err(|error| storage_error("publishing a cache plane's segments", error))
-        })();
-
-        // A failure unmaps every part created across all planes, which nothing retains: the set
-        // stays given back as it was, and a later call creates them again.
-        if let Err(error) = result {
-            for (storage, undo_indices) in &created {
-                storage.release_segments(undo_indices).map_err(|undo| {
-                    Error::Invariant(format!(
-                        "creating a cache plane's segments failed ({error}), and unmapping the \
-                         {} part(s) it created failed too ({undo})",
-                        undo_indices.len()
-                    ))
-                })?;
-            }
-            return Err(error);
         }
+        Self::create_and_publish_packed_segments(&mut state, restores, &requests)?;
 
         state.taken.extend(keys.iter().copied());
         state.retained.extend(keys);
@@ -1684,6 +1695,46 @@ pub(super) fn byte_tensor(
         strides: vec![1],
         access,
     }
+}
+
+/// Bytes of exclusive tensors on `gpu` retained exclusively by `(scope, epoch)` that this rank
+/// has not yet taken.
+///
+/// Uses each tensor's own byte span (`shape` product for `uint8` byte tensors) rather than
+/// `tensor.storage_bytes`, because packed KV segments place multiple exclusive tensors inside one
+/// shared physical VMM allocation; summing `storage_bytes` across them would overcount by the
+/// number of parts per segment.
+fn untaken_device_bytes(
+    listing: &storage::Listing,
+    scope: &Scope,
+    epoch: u64,
+    gpu: [u8; 16],
+    taken: &BTreeSet<Key>,
+) -> u64 {
+    listing
+        .tensors
+        .iter()
+        .filter(|tensor| {
+            tensor.access == Sharing::Private
+                && tensor.location == Location::Device { gpu }
+                && tensor
+                    .retainers
+                    .iter()
+                    .any(|retainer| retainer.scope == *scope && retainer.epoch == epoch)
+                && tensor
+                    .retainers
+                    .iter()
+                    .all(|retainer| retainer.epoch == epoch)
+                && !taken.contains(&tensor.key)
+        })
+        .map(|tensor| {
+            if tensor.dtype == "uint8" && !tensor.shape.is_empty() {
+                tensor.shape.iter().copied().fold(1_u64, u64::saturating_mul)
+            } else {
+                tensor.storage_bytes
+            }
+        })
+        .sum()
 }
 
 /// The name a part of a segmented storage is retained under.
@@ -1965,5 +2016,54 @@ mod tests {
             .map(|tensor| tensor.key)
             .collect();
         assert_eq!(retained, BTreeSet::from([key0, val0]));
+    }
+
+    /// Packed KV segments publish multiple exclusive `uint8` tensors backed by one shared
+    /// `StorageRecord`; `untaken_device_bytes` must count each tensor's own span rather than
+    /// overcounting the shared storage's full byte length once per tensor.
+    #[test]
+    fn untaken_device_bytes_does_not_overcount_packed_shared_storage() {
+        let gpu = [7_u8; 16];
+        let scope = Scope {
+            deployment: "dep".into(),
+            group: "model-0".into(),
+            rank: 0,
+        };
+        let retainer = storage::protocol::Retainer {
+            scope: scope.clone(),
+            epoch: 3,
+        };
+        let mut tensors = Vec::new();
+        for i in 0_u8..4 {
+            tensors.push(TensorListing {
+                key: Key([i + 1; 32]),
+                name: format!("prefix_cache.key.values#{i}/0"),
+                scopes: vec![scope.clone()],
+                retainers: vec![retainer.clone()],
+                location: Location::Device { gpu },
+                storage_bytes: 4 * 4096,
+                dtype: "uint8".into(),
+                shape: vec![4096],
+                access: Sharing::Private,
+                writer: None,
+            });
+        }
+        let listing = storage::Listing {
+            tensors,
+            device_bytes: Vec::new(),
+            host_bytes: Vec::new(),
+            deployments: Vec::new(),
+            connector: false,
+            children: Vec::new(),
+            transfer: None,
+            quotas: Vec::new(),
+            buffer_pools: Vec::new(),
+        };
+
+        let all_untaken = untaken_device_bytes(&listing, &scope, 3, gpu, &BTreeSet::new());
+        assert_eq!(all_untaken, 4 * 4096);
+
+        let one_taken = untaken_device_bytes(&listing, &scope, 3, gpu, &BTreeSet::from([Key([1; 32])]));
+        assert_eq!(one_taken, 3 * 4096);
     }
 }

@@ -92,18 +92,33 @@ impl Module {
         // The two builds read the same sources into separate target directories, so they run
         // at once: the slice costs no time beyond the module's own build.
         let (built, slice) = std::thread::scope(|scope| {
-            let slice = scope.spawn(|| slice(directory, &target.join(SLICE_TARGET), target));
-            let built = binary(directory, target, Image::Module);
+            let slice = scope.spawn(|| Self::build_slice(directory, target, target));
+            let built = Self::build_module(directory, target, target);
             let slice = slice
                 .join()
                 .unwrap_or_else(|_| Err(Error::Load("the slice's build panicked".to_owned())));
             (built, slice)
         });
-        let (file, kernels) = built?;
+        Ok(built?.with_slice(&slice?))
+    }
+
+    /// Builds only the wasm32 module binary of the root crate in `directory` into `target`,
+    /// caching its compiled code in `cache`, without building the device slice (`Module::slice`
+    /// is left `None`).
+    ///
+    /// Startup paths that do not compare two modules for host-only program updates call this
+    /// instead of [`Self::build`] and compute the slice on demand via [`Self::build_slice`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Load`] for a crate that does not build, builds no binary, or whose binary does
+    /// not compile.
+    pub fn build_module(directory: &Path, target: &Path, cache: &Path) -> Result<Self> {
+        let (file, kernels) = binary(directory, target, Image::Module)?;
         let bytes = std::fs::read(&file)
             .map_err(|error| Error::Load(format!("reading {}: {error}", file.display())))?;
 
-        let mut module = Self::cached(&bytes, target)?.with_slice(&slice?);
+        let mut module = Self::cached(&bytes, cache)?;
         {
             let mut built = BUILT
                 .lock()
@@ -116,6 +131,16 @@ impl Module {
         }
         module.kernels = kernels.into();
         Ok(module)
+    }
+
+    /// Builds only the device slice of the root crate in `directory` into `target/slice` and
+    /// returns its digest ([`Module::slice`]), caching compiled wasmtime artifacts in `cache`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Load`] when the slice does not build, compile, or parse.
+    pub fn build_slice(directory: &Path, target: &Path, cache: &Path) -> Result<String> {
+        slice(directory, &target.join(SLICE_TARGET), cache)
     }
 }
 
@@ -209,11 +234,9 @@ pub fn tree_builtins() -> Result<&'static Module> {
     BUILTINS
         .get_or_init(|| {
             let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-            Module::build(
-                &tree.join("packages/builtins"),
-                &tree.join("target/builtins"),
-            )
-            .map_err(|error| error.to_string())
+            let target = tree.join("target/builtins");
+            Module::build_module(&tree.join("packages/builtins"), &target, &target)
+                .map_err(|error| error.to_string())
         })
         .as_ref()
         .map_err(|error| Error::Load(error.clone()))

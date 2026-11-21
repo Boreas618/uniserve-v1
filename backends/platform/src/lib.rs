@@ -75,7 +75,8 @@ pub use memory::copy::{
 };
 pub use memory::pool::{Budget, PoolKind, VirtualPool};
 pub use memory::vmm::{
-    HandleType, PhysicalAllocation, Protection, SegmentedMapping, ShareableHandle, created_bytes,
+    HandleType, PhysicalAllocation, Protection, SegmentedMapping, ShareableHandle,
+    create_descriptor, created_bytes,
 };
 pub use nccl::{Communicator, DataType, MulticastWindow, UniqueId};
 pub use nvml::{Nvml, NvmlMemory};

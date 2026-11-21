@@ -570,14 +570,25 @@ impl MainProcess {
                     .as_ref()
                     .map(|package| crate::modules::installed(package, handed.1.as_ref()))
                     .transpose()?;
-                let built = (
-                    crate::modules::Built::of(&builtins),
-                    module.as_ref().map(crate::modules::Built::of),
-                );
                 let alike = crate::modules::computes_alike(
                     (&serving.0, serving.1.as_ref()),
                     (&target.0, target.1.as_ref()),
                 )?;
+                // Read the modules back after `computes_alike` so any on-demand slice digest is
+                // carried in `Built` when handing the compiled module to sibling processes.
+                let built = (
+                    crate::modules::module(&target.0)
+                        .map(|cached| crate::modules::Built::of(&cached))
+                        .unwrap_or_else(|_| crate::modules::Built::of(&builtins)),
+                    match (&target.1, &module) {
+                        (Some(package), Some(loaded)) => Some(
+                            crate::modules::module(package)
+                                .map(|cached| crate::modules::Built::of(&cached))
+                                .unwrap_or_else(|_| crate::modules::Built::of(loaded)),
+                        ),
+                        _ => None,
+                    },
+                );
                 if !alike {
                     return Ok(Program::Generation(built));
                 }
