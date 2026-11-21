@@ -17,12 +17,12 @@
 //!
 //! A model that declares a context keyed by content takes images: the context is its encoder's
 //! output, which the base lays out as the rank's encoder outputs, keyed by the image's digest
-//! and kept on the device and in the host encoder pool (`crate::runner::vision`). The rank sizes
-//! an image and lays its pixels out by the image processor the checkpoint's family binds to its
-//! processor files, the rules request processing sized the image's block by
-//! ([`processing::ImageProcessor`]), and the model's function `encode` computes the rows
-//! ([`PackageModel::encode`]). A prefill lends the context as the rows its image tokens take and
-//! their marks, with each token's rotary coordinates as its positions (`uniserve::context`).
+//! and kept on the device and in the host encoder pool (`crate::runner::step::content`). The
+//! model's processor sized the image's block from its probed dimensions; the rank decodes the
+//! client's container into a frame and the model's function `encode` resizes, normalizes and
+//! patches it on the device and computes the rows ([`PackageModel::encode_content`]). A prefill
+//! lends the context as the rows its image tokens take and their marks, with each token's rotary
+//! coordinates as its positions (`uniserve::context`).
 
 mod compute;
 pub(crate) mod dispatch;

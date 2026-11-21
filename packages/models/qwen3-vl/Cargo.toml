@@ -4,9 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "The Qwen3-VL vision tower as package code: tubelet patches to rows of a language model's width, the model's `encode` of an image into its context keyed by content, the placing of a prompt's image rows, and the prompt's M-RoPE coordinates."
+description = "The Qwen3-VL vision tower as package code: the sizing of a prompt's images, the model's `encode` of a decoded image (resized, normalized and patched on the device, then the tower's rows of a language model's width) into its context keyed by content, the placing of a prompt's image rows, and the prompt's M-RoPE coordinates."
 
 [dependencies]
+chat.workspace = true
 layers.workspace = true
 serde.workspace = true
 serde_json.workspace = true

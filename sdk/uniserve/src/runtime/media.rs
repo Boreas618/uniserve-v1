@@ -26,17 +26,6 @@ pub fn resize_image(
     base::media_resize_image(rgb, src, resized, crop)
 }
 
-/// Resamples planar u8 channels (`[channels, src_h, src_w]`) to `(dst_w, dst_h)` with
-/// antialiased bicubic filtering.
-pub fn resample_bicubic(
-    planes: &[u8],
-    channels: u32,
-    src: (u32, u32),
-    dst: (u32, u32),
-) -> Result<Vec<u8>> {
-    base::media_resample_bicubic(planes, channels, src, dst)
-}
-
 /// Decodes a video container to RGB24 frames at `fps` scaled to `(width, height)`, keeping
 /// `frames` frames from `start_frame`.
 pub fn decode_video(

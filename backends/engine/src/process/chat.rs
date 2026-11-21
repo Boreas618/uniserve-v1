@@ -1153,7 +1153,12 @@ impl ChatEngine {
     /// The prompt of the chat request `parsed`, which the processor of the generation `modules`
     /// renders: its tokens, the image blocks spliced at each image input's placeholder, and
     /// whether the completion begins inside the message's reasoning. `tools` are the callable
-    /// tools, as a JSON array; an image's digest is scoped by the request's `isolation_key`.
+    /// tools, as a JSON array.
+    ///
+    /// An image's block takes the rows the processor sized it to and advances the positions of
+    /// the text after it by the processor's stated advance; it carries the container the client
+    /// sent, which the rank decodes when it encodes the image, under a digest of those bytes
+    /// scoped by the request's `isolation_key`.
     fn build_prompt(
         &self,
         modules: &Modules,
@@ -2849,12 +2854,14 @@ struct NamedToolFunction {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::Arc;
 
     use base64::Engine as _;
     use serde_json::json;
     use tempfile::tempdir;
     use tokenizers::models::bpe::{BPE, Vocab};
     use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+    use uniserve::objects::MediaObject;
 
     use super::*;
 
@@ -2869,12 +2876,107 @@ mod tests {
     }
 
     /// The chat engine of the checkpoint at `dir`, its requests processed by the processors the
-    /// tree's built-in packages register.
+    /// tree's built-in packages register, lent [`HeaderProbe`] as the base's media backend.
     fn engine(dir: &Path, max_model_len: u32) -> ChatEngine {
-        let engine = ChatEngine::load(dir, max_model_len, &[]);
+        let mut engine = ChatEngine::load(dir, max_model_len, &[]);
+        engine.processors = Processors::with_media(dir, Arc::new(|| Box::new(HeaderProbe)));
         let builtins = registry::tree_builtins().expect("the built-in packages build");
-        engine.processors.adopt(&modules(), (builtins.clone(), None));
         engine
+            .processors
+            .adopt(&modules(), (builtins.clone(), None));
+        engine
+    }
+
+    /// The media backend of the tests, standing in for the media child at its process boundary:
+    /// it probes an image's size from its header in this process and decodes nothing, so a
+    /// request's lowering does not depend on a media binary the host provides.
+    struct HeaderProbe;
+
+    impl HeaderProbe {
+        fn refused<T>(what: &str) -> uniserve::Result<T> {
+            Err(uniserve::Error::new(format!(
+                "the tests' media backend {what}"
+            )))
+        }
+    }
+
+    impl MediaObject for HeaderProbe {
+        fn decode_image(&self, _bytes: &[u8]) -> uniserve::Result<(u32, u32, Vec<u8>)> {
+            Self::refused("decodes no image")
+        }
+
+        fn probe(&self, kind: &str, bytes: &[u8]) -> uniserve::Result<Vec<u8>> {
+            if kind != "image" {
+                return Self::refused("probes images alone");
+            }
+            let (width, height) = image::ImageReader::new(Cursor::new(bytes))
+                .with_guessed_format()
+                .map_err(|error| uniserve::Error::new(error.to_string()))?
+                .into_dimensions()
+                .map_err(|error| uniserve::Error::new(error.to_string()))?;
+            Ok(serde_json::to_vec(
+                &json!({"kind": "image", "width": width, "height": height}),
+            )?)
+        }
+
+        fn resize_image(
+            &self,
+            _rgb: &[u8],
+            _src: (u32, u32),
+            _resized: (u32, u32),
+            _crop: (u32, u32, u32, u32),
+        ) -> uniserve::Result<Vec<u8>> {
+            Self::refused("resizes no image")
+        }
+
+        fn decode_video(
+            &self,
+            _bytes: &[u8],
+            _fps: u32,
+            _width: u32,
+            _height: u32,
+            _start_frame: u32,
+            _frames: u32,
+        ) -> uniserve::Result<Vec<u8>> {
+            Self::refused("decodes no video")
+        }
+
+        fn decode_audio(
+            &self,
+            _bytes: &[u8],
+            _native_rate: u32,
+            _target_rate: u32,
+            _start_sample: u64,
+            _source_samples: u64,
+            _samples: u64,
+        ) -> uniserve::Result<Vec<u8>> {
+            Self::refused("decodes no audio")
+        }
+
+        fn encode_video(
+            &self,
+            _rgb: &[u8],
+            _width: u32,
+            _height: u32,
+            _frames: u32,
+            _fps: u32,
+        ) -> uniserve::Result<Vec<u8>> {
+            Self::refused("encodes no video")
+        }
+
+        fn encode_audio(&self, _pcm: &[u8], _sample_rate: u32) -> uniserve::Result<Vec<u8>> {
+            Self::refused("encodes no audio")
+        }
+
+        fn mux_mp4(
+            &self,
+            _units: &[Vec<u8>],
+            _audio: &[u8],
+            _frame_rate: u32,
+            _audio_rate: u32,
+        ) -> uniserve::Result<Vec<u8>> {
+            Self::refused("muxes nothing")
+        }
     }
 
     /// Builds a minimal Qwen3-like checkpoint on disk (BPE tokenizer with ChatML / `<think>` /
@@ -3222,6 +3324,9 @@ mod tests {
 
         // 672x448 -> 42x28 patches -> 21x14 = 294 merged tokens, 21 positions (matches test_vision_package_http.py).
         let img_url = png_data_url(672, 448);
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(img_url.trim_start_matches("data:image/png;base64,"))
+            .unwrap();
         let req = json!({
             "messages": [{
                 "role": "user",
@@ -3239,6 +3344,8 @@ mod tests {
         assert_eq!(r1.generation.multimodal_inputs.images.len(), 1);
         let image = &r1.generation.multimodal_inputs.images[0];
         assert_eq!(image.num_positions, 21);
+        // The input the image's encode decodes is the container the client sent.
+        assert_eq!(image.encoded, png);
         assert_eq!(image.encoders.len(), 1);
         assert_eq!(image.encoders[0].encoder, ImageEncoder::Vision);
         assert_eq!(image.encoders[0].num_cache_tokens, Some(294));

@@ -5,23 +5,25 @@
 //!   `smart_resize` of each ([`ProcessorConfig::image_grid`], [`ProcessorConfig::video_grid`]) and
 //!   the tokens one temporal block of a grid presents ([`ProcessorConfig::block_tokens`]);
 //! - [`ImageRules`] is the image processor bound to a checkpoint: the configuration and the pixel
-//!   normalization its image processor states, as request processing and the worker read them;
+//!   normalization its image processor states. Request processing sizes each image's block from
+//!   its probed dimensions ([`ImageRules::size`]); the model's `encode` resizes, normalizes and
+//!   patches the decoded frame on the device by the same rules ([`crate::VisionTower::encode`]);
 //! - [`sample_frames`] samples a clip at the video processor's 2 fps and labels its blocks;
 //! - [`position_span`] is how far an image block advances the rotary position of the text after
 //!   it, and [`block_coordinates`] the rotary coordinates of the block's own rows.
 //!
 //! The arithmetic follows transformers' `Qwen2VLImageProcessor` and `Qwen3VLVideoProcessor`
 //! operation for operation, in `f64` where they compute in Python floats, so that every rounding
-//! lands on the same side. The patch rows are the processor's `pixel_values`: each patch
-//! channel-major, the patches of a merge block together ([`ImagePatches`]).
+//! lands on the same side.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uniserve::checkpoint::Checkpoint;
-use uniserve::tensor::DType;
+use uniserve::processor::{Input, Refusal};
 use uniserve::{Error, Result as SdkResult};
 
-/// The context block an image occupies: merged feature rows and rotary position advance.
+/// The context block an image occupies: its merged rows, one context position each, and the
+/// rotary positions the text after it skips past its start ([`position_span`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageBlock {
     pub tokens: u32,
@@ -258,18 +260,25 @@ impl ProcessorConfig {
 const CLIP_MEAN: [f32; 3] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
 const CLIP_STD: [f32; 3] = [0.268_629_54, 0.261_302_6, 0.275_777_1];
 
+/// The rescale factor of an 8-bit pixel transformers' image processors apply when the
+/// configuration states none: `1 / 255`.
+const RESCALE: f64 = 1.0 / 255.0;
+
 /// The rotary axes of an image block's coordinates: time, row and column (Qwen3-VL's M-RoPE).
 const AXES: usize = 3;
 
 /// The image processor of a Qwen-VL checkpoint: its patch sizes and pixel budgets, and the
-/// normalization its image processor states (`image_mean`, `image_std`).
+/// normalization its image processor states (`image_mean`, `image_std`, `rescale_factor`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ImageRules {
     /// The image and video processors' patch sizes and budgets.
     pub config: ProcessorConfig,
-    /// The per-channel means and standard deviations an image's pixels are normalized by.
+    /// The per-channel means and standard deviations an image's rescaled pixels are normalized
+    /// by, as the configuration states them (on the 0..=1 scale of the rescaled pixels).
     pub mean: [f32; 3],
     pub std: [f32; 3],
+    /// The factor that rescales an 8-bit pixel to the scale of [`Self::mean`] (`1 / 255`).
+    pub rescale: f64,
 }
 
 impl ImageRules {
@@ -278,8 +287,8 @@ impl ImageRules {
     ///
     /// # Errors
     ///
-    /// As [`ProcessorConfig::parse`], and a normalization that is not three numbers a field or
-    /// whose deviations are not positive.
+    /// As [`ProcessorConfig::parse`], a normalization that is not three numbers a field or whose
+    /// deviations are not positive, and a rescale factor that is not a positive number.
     pub fn parse(image: &str, video: &str) -> Result<Self, String> {
         let config = ProcessorConfig::parse(image, video)?;
         let file = ProcessorConfig::FILES[0];
@@ -310,13 +319,27 @@ impl ImageRules {
         if std.iter().any(|value| *value <= 0.0) {
             return Err(format!("{file}: `image_std` must be positive, got {std:?}"));
         }
+        let rescale = match image.get("rescale_factor") {
+            None => RESCALE,
+            Some(value) => value
+                .as_f64()
+                .filter(|factor| factor.is_finite() && *factor > 0.0)
+                .ok_or_else(|| format!("{file}: `rescale_factor` must be a positive number"))?,
+        };
 
-        Ok(Self { config, mean, std })
+        Ok(Self {
+            config,
+            mean,
+            std,
+            rescale,
+        })
     }
-}
 
-impl ImageRules {
     /// Opens Qwen-VL image rules from a checkpoint's preprocessor config files.
+    ///
+    /// # Errors
+    ///
+    /// A checkpoint that holds no image processor config, or one [`Self::parse`] refuses.
     pub fn open(checkpoint: &Checkpoint) -> SdkResult<Self> {
         let image_bytes = checkpoint.file(ProcessorConfig::FILES[0])?;
         let image_text = String::from_utf8(image_bytes)
@@ -329,190 +352,105 @@ impl ImageRules {
         Self::parse(&image_text, &video_text).map_err(Error::new)
     }
 
-    /// The block an image takes in a context: its merged rows, and the positions the text after
-    /// it advances by ([`position_span`]).
+    /// The block an image of `width` by `height` pixels takes in a context: its merged rows,
+    /// and the positions the text after it advances by ([`position_span`]).
+    ///
+    /// # Errors
+    ///
+    /// An aspect beyond 200:1.
     pub fn block(&self, width: u32, height: u32) -> SdkResult<ImageBlock> {
-        let grid = self
-            .config
-            .image_grid(height, width)
-            .map_err(|error| Error::new(error.to_string()))?;
+        let grid = self.grid(width, height)?;
         Ok(ImageBlock {
             tokens: grid.t * self.config.block_tokens(grid),
             positions: position_span(grid, self.config.merge_size),
         })
     }
 
-    pub fn grid(&self, width: u32, height: u32) -> SdkResult<[u32; 3]> {
-        let grid = self
-            .config
+    /// The patch grid an image of `width` by `height` pixels resizes to.
+    ///
+    /// # Errors
+    ///
+    /// An aspect beyond 200:1.
+    pub fn grid(&self, width: u32, height: u32) -> SdkResult<VisionGrid> {
+        self.config
             .image_grid(height, width)
-            .map_err(|error| Error::new(error.to_string()))?;
-        Ok([grid.t, grid.h, grid.w])
+            .map_err(|error| Error::new(error.to_string()))
     }
 
-    /// A resized image's area is at most the image budget, in whole merged tokens.
-    pub fn max_tokens(&self) -> u32 {
-        let token = u64::from(self.config.factor()).pow(2).max(1);
-        u32::try_from(self.config.image_max_pixels / token).unwrap_or(u32::MAX)
+    /// Sizes each image input by its displayed dimensions, which the base's media backend
+    /// probes from the client's bytes (`uniserve::media::probe`): the rows its block takes
+    /// ([`Input::tokens`]) and the positions the text after it skips ([`Input::positions`]).
+    /// The bytes stay the client's; the model's `encode` resizes and patches the frame the base
+    /// decodes from them.
+    ///
+    /// # Errors
+    ///
+    /// An image the base cannot probe, or one of an aspect beyond 200:1, refused as the
+    /// request's `messages`.
+    pub fn size(&self, inputs: &mut [Input]) -> Result<(), Refusal> {
+        for input in inputs {
+            let refused = |message: String| Refusal::of("messages", message);
+            let probed = uniserve::media::probe("image", &input.bytes)
+                .map_err(|error| refused(format!("an image cannot be read: {error}")))?;
+            let (width, height) = probed_size(&probed).map_err(refused)?;
+            let block = self
+                .block(width, height)
+                .map_err(|error| refused(error.to_string()))?;
+            input.tokens = block.tokens;
+            input.positions = block.positions;
+        }
+        Ok(())
     }
 
-    pub fn coordinates(&self, grid: [u32; 3]) -> SdkResult<Vec<Vec<i32>>> {
-        block_coordinates(grid, self.config.merge_size).map_err(Error::new)
-    }
-
-    /// Decodes an image container via `uniserve::media`, resamples with antialiased bicubic
-    /// filtering, normalizes, and packs a 12-byte `[t, h, w]` LE header + patch rows of `dtype`.
-    pub fn encode_input_image(
-        &self,
-        bytes: &[u8],
-        dtype: DType,
-    ) -> SdkResult<(ImageBlock, Vec<u8>)> {
-        let (width, height, rgb) = uniserve::media::decode_image(bytes)?;
-        let grid = self.grid(width, height)?;
-        let block = self.block(width, height)?;
-        let dst_h = grid[1] * self.config.patch_size;
-        let dst_w = grid[2] * self.config.patch_size;
-
-        let area = width as usize * height as usize;
-        let mut planes = vec![0_u8; 3 * area];
-        for (idx, pixel) in rgb.chunks_exact(3).enumerate() {
-            planes[idx] = pixel[0];
-            planes[area + idx] = pixel[1];
-            planes[2 * area + idx] = pixel[2];
-        }
-        let planes = if (dst_h, dst_w) == (height, width) {
-            planes
-        } else {
-            uniserve::media::resample_bicubic(&planes, 3, (width, height), (dst_w, dst_h))?
-        };
-        let payload = self.pack_payload(&planes, grid, dtype)?;
-        Ok((block, payload))
-    }
-
-    /// Packs planar `[3, h * patch, w * patch]` u8 pixels into `[t, h, w]` header + normalized
-    /// merge-ordered patch rows of `dtype`.
-    pub fn pack_payload(&self, planes: &[u8], grid: [u32; 3], dtype: DType) -> SdkResult<Vec<u8>> {
-        let [time, g_rows, g_cols] = grid;
-        let patch = self.config.patch_size as usize;
-        let merge = self.config.merge_size as usize;
-        let temporal = self.config.temporal_patch_size as usize;
-        let channels = 3usize;
-        let h = g_rows as usize * patch;
-        let w = g_cols as usize * patch;
-        let r_area = h * w;
-        if planes.len() != channels * r_area {
-            return Err(Error::new(format!(
-                "expected {} planar bytes for {w}x{h} RGB, got {}",
-                channels * r_area,
-                planes.len()
-            )));
-        }
-        let element = match dtype {
-            DType::F32 => 4usize,
-            DType::Bf16 | DType::F16 => 2usize,
-            other => {
-                return Err(Error::new(format!(
-                    "unsupported Qwen-VL patch dtype {other:?}"
-                )));
-            }
-        };
-        let mean = self.mean.map(|v| v * 255.0);
-        let std = self.std.map(|v| v * 255.0);
-        let mut table = Vec::with_capacity(channels * 256 * element);
-        for c in 0..channels {
-            for b in 0..=u8::MAX {
-                let value = (f32::from(b) - mean[c]) / std[c];
-                match dtype {
-                    DType::F32 => table.extend_from_slice(&value.to_le_bytes()),
-                    DType::Bf16 => table.extend_from_slice(&f32_to_bf16_bits(value).to_le_bytes()),
-                    DType::F16 => table.extend_from_slice(&f32_to_f16_bits(value).to_le_bytes()),
-                    _ => unreachable!(),
-                }
-            }
-        }
-        let patches = time as usize * g_rows as usize * g_cols as usize;
-        let tubelet = channels * temporal * patch * patch;
-        let mut out = Vec::with_capacity(12 + patches * tubelet * element);
-        for dim in grid {
-            out.extend_from_slice(&dim.to_le_bytes());
-        }
-        let block_rows = g_rows as usize / merge;
-        let block_cols = g_cols as usize / merge;
-        for _ in 0..time as usize {
-            for block_row in 0..block_rows {
-                for block_col in 0..block_cols {
-                    for mr in 0..merge {
-                        for mc in 0..merge {
-                            let top = (block_row * merge + mr) * patch;
-                            let left = (block_col * merge + mc) * patch;
-                            for c in 0..channels {
-                                for _ in 0..temporal {
-                                    let plane = c * r_area;
-                                    for y in 0..patch {
-                                        let line = plane + (top + y) * w + left;
-                                        for x in 0..patch {
-                                            let entry = (c * 256 + usize::from(planes[line + x]))
-                                                * element;
-                                            out.extend_from_slice(&table[entry..entry + element]);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(out)
+    /// The per-channel mean and standard deviation on the 0..=255 scale of an 8-bit pixel, in
+    /// FP32, as transformers' torchvision image processors fuse the rescale into the
+    /// normalization (`_fuse_mean_std_and_rescale_factor`): each FP32 constant times the FP32
+    /// rounding of `1 / rescale`.
+    pub fn pixel_normalization(&self) -> ([f32; 3], [f32; 3]) {
+        let scale = (1.0 / self.rescale) as f32;
+        (
+            self.mean.map(|mean| mean * scale),
+            self.std.map(|std| std * scale),
+        )
     }
 }
 
-/// IEEE-754 round-to-nearest-even conversion from `f32` to `bf16` bits.
-fn f32_to_bf16_bits(value: f32) -> u16 {
-    let bits = value.to_bits();
-    if bits & 0x7fff_ffff > 0x7f80_0000 {
-        return ((bits >> 16) | 0x0040) as u16;
-    }
-    let lsb = (bits >> 16) & 1;
-    (bits.wrapping_add(0x7fff + lsb) >> 16) as u16
+/// The `(width, height)` an image probe states (`{"kind": "image", "width", "height"}`).
+fn probed_size(probed: &[u8]) -> Result<(u32, u32), String> {
+    let facts: Value = serde_json::from_slice(probed)
+        .map_err(|error| format!("the image probe is not JSON: {error}"))?;
+    let side = |key: &str| {
+        facts
+            .get(key)
+            .and_then(Value::as_u64)
+            .and_then(|side| u32::try_from(side).ok())
+            .filter(|side| *side > 0)
+            .ok_or_else(|| format!("the image probe states no positive `{key}`"))
+    };
+    Ok((side("width")?, side("height")?))
 }
 
-/// IEEE-754 round-to-nearest-even conversion from `f32` to `f16` bits.
-fn f32_to_f16_bits(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let mant = bits & 0x007f_ffff;
-    if exp == 0xff {
-        return sign
-            | 0x7c00
-            | if mant != 0 {
-                0x0200 | ((mant >> 13) as u16)
-            } else {
-                0
-            };
+/// Renders a conversation as a Qwen-VL model's processor does: the chat template's text, with
+/// one [`IMAGE_PAD`] where each image stands, and each image an input of the model's `encode`
+/// holding the client's bytes, sized from its probed dimensions ([`ImageRules::size`]). A
+/// checkpoint that states no image processor (`images` `None`) refuses a conversation with an
+/// image.
+///
+/// # Errors
+///
+/// A conversation `chat` refuses, and an image the rules refuse.
+pub fn render(
+    chat: &chat::Chat,
+    images: Option<&ImageRules>,
+    messages: &uniserve::processor::Messages,
+) -> Result<uniserve::processor::Prompt, Refusal> {
+    let mut prompt = chat.render(messages)?;
+    if !prompt.inputs.is_empty() {
+        let images = images
+            .ok_or_else(|| Refusal::of("messages", "unsupported multimodal content: image_url"))?;
+        images.size(&mut prompt.inputs)?;
     }
-    let new_exp = exp - 127 + 15;
-    if new_exp >= 31 {
-        return sign | 0x7c00;
-    }
-    if new_exp <= 0 {
-        if new_exp < -10 {
-            return sign;
-        }
-        let shifted = (mant | 0x0080_0000) >> (1 - new_exp);
-        let round = (shifted >> 12) & 1;
-        let sticky = (shifted & 0x0fff) != 0;
-        let lsb = (shifted >> 13) & 1;
-        let out = (shifted >> 13) + u32::from(round != 0 && (sticky || lsb != 0));
-        return sign | (out as u16);
-    }
-    let round = (mant >> 12) & 1;
-    let sticky = (mant & 0x0fff) != 0;
-    let lsb = (mant >> 13) & 1;
-    let out =
-        ((new_exp as u32) << 10) + (mant >> 13) + u32::from(round != 0 && (sticky || lsb != 0));
-    sign | (out as u16)
+    Ok(prompt)
 }
 
 /// The rotary coordinates of the merged rows of a vision block of `grid` (patches, `[time,
@@ -728,20 +666,279 @@ mod tests {
         assert!(rules().block(201, 1).is_err());
     }
 
-    /// The worker sizes an image to the grid of its block, lays it out by the stated
-    /// normalization, and places the block's merged rows in raster order from position 0, each
-    /// axis its own index; the largest block fills the image budget.
+    /// An image resizes to the grid of its block, whose merged rows take raster coordinates
+    /// from position 0, each axis its own index.
     #[test]
     fn an_image_block_is_encoded_from_its_grid_at_raster_coordinates() {
-        let rules = rules();
-        assert_eq!(rules.grid(672, 448).unwrap(), [1, 28, 42]);
-        assert_eq!(rules.max_tokens(), 16_777_216 / (32 * 32));
+        let grid = rules().grid(672, 448).unwrap();
+        assert_eq!((grid.t, grid.h, grid.w), (1, 28, 42));
 
-        let axes = rules.coordinates([1, 4, 6]).expect("whole merge blocks");
+        let axes = block_coordinates([1, 4, 6], 2).expect("whole merge blocks");
         assert_eq!(axes[0], vec![0; 6]);
         assert_eq!(axes[1], vec![0, 0, 0, 1, 1, 1]);
         assert_eq!(axes[2], vec![0, 1, 2, 0, 1, 2]);
-        assert!(rules.coordinates([1, 3, 6]).is_err());
+        assert!(block_coordinates([1, 3, 6], 2).is_err());
+    }
+
+    /// What transformers' Qwen2-VL image processor computed of each image of the encode's
+    /// fixtures (`tests/fixtures/pixels/generate.py`): its grid, and the FP32 constants it
+    /// normalizes an 8-bit pixel by.
+    const PROCESSED: &str = include_str!("../tests/fixtures/pixels/cases.txt");
+
+    /// Each fixture image resizes to the grid the reference processor resized it to, and its
+    /// pixels are normalized by the reference's FP32 constants to the bit, from the patching,
+    /// budget and normalization a configuration states.
+    #[test]
+    fn an_image_is_sized_and_normalized_as_the_reference_processor_does() {
+        let hex = |text: &str| -> Vec<u32> {
+            text.split(',')
+                .map(|word| u32::from_str_radix(word, 16).unwrap())
+                .collect()
+        };
+        for line in PROCESSED.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [
+                name,
+                width,
+                height,
+                low,
+                high,
+                t,
+                h,
+                w,
+                mean,
+                std,
+                pixel_mean,
+                pixel_std,
+            ] = fields[..]
+            else {
+                panic!("a case of twelve fields: {line}");
+            };
+            let config = format!(
+                r#"{{"patch_size": 16, "temporal_patch_size": 2, "merge_size": 2,
+                    "image_mean": [{mean}], "image_std": [{std}],
+                    "size": {{"shortest_edge": {low}, "longest_edge": {high}}}}}"#
+            );
+            let rules = ImageRules::parse(&config, &config).expect("a processor");
+
+            let grid = rules
+                .grid(width.parse().unwrap(), height.parse().unwrap())
+                .unwrap();
+            let expected: [u32; 3] = [t, h, w].map(|extent| extent.parse().unwrap());
+            assert_eq!([grid.t, grid.h, grid.w], expected, "{name}");
+
+            let (mean, std) = rules.pixel_normalization();
+            assert_eq!(mean.map(f32::to_bits).to_vec(), hex(pixel_mean), "{name}");
+            assert_eq!(std.map(f32::to_bits).to_vec(), hex(pixel_std), "{name}");
+        }
+    }
+
+    /// The base's media backend, standing in for the media child that probes a client's image:
+    /// it states the size of the image whose bytes are `width:height`, and refuses any other.
+    struct Probe;
+
+    impl uniserve::objects::MediaObject for Probe {
+        fn decode_image(&self, _bytes: &[u8]) -> SdkResult<(u32, u32, Vec<u8>)> {
+            Err(Error::new("a processor probes images, it decodes none"))
+        }
+
+        fn probe(&self, kind: &str, bytes: &[u8]) -> SdkResult<Vec<u8>> {
+            let text = std::str::from_utf8(bytes).map_err(|error| Error::new(error.to_string()))?;
+            let (width, height) = text
+                .split_once(':')
+                .ok_or_else(|| Error::new("an unknown image format"))?;
+            let side = |side: &str| {
+                side.parse::<u32>()
+                    .map_err(|error| Error::new(error.to_string()))
+            };
+            assert_eq!(kind, "image");
+            Ok(serde_json::to_vec(&serde_json::json!({
+                "kind": "image", "width": side(width)?, "height": side(height)?,
+            }))?)
+        }
+
+        fn resize_image(
+            &self,
+            _rgb: &[u8],
+            _src: (u32, u32),
+            _resized: (u32, u32),
+            _crop: (u32, u32, u32, u32),
+        ) -> SdkResult<Vec<u8>> {
+            Err(Error::new("a processor resizes no image"))
+        }
+
+        fn decode_video(
+            &self,
+            _bytes: &[u8],
+            _fps: u32,
+            _width: u32,
+            _height: u32,
+            _start_frame: u32,
+            _frames: u32,
+        ) -> SdkResult<Vec<u8>> {
+            Err(Error::new("a processor decodes no video"))
+        }
+
+        fn decode_audio(
+            &self,
+            _bytes: &[u8],
+            _native_rate: u32,
+            _target_rate: u32,
+            _start_sample: u64,
+            _source_samples: u64,
+            _samples: u64,
+        ) -> SdkResult<Vec<u8>> {
+            Err(Error::new("a processor decodes no audio"))
+        }
+
+        fn encode_video(
+            &self,
+            _rgb: &[u8],
+            _width: u32,
+            _height: u32,
+            _frames: u32,
+            _fps: u32,
+        ) -> SdkResult<Vec<u8>> {
+            Err(Error::new("a processor encodes no video"))
+        }
+
+        fn encode_audio(&self, _pcm: &[u8], _sample_rate: u32) -> SdkResult<Vec<u8>> {
+            Err(Error::new("a processor encodes no audio"))
+        }
+
+        fn mux_mp4(
+            &self,
+            _units: &[Vec<u8>],
+            _audio: &[u8],
+            _frame_rate: u32,
+            _audio_rate: u32,
+        ) -> SdkResult<Vec<u8>> {
+            Err(Error::new("a processor muxes nothing"))
+        }
+    }
+
+    /// Serves the base's `Media` object to a package's call on the test thread.
+    struct Media;
+
+    impl uniserve::base::test_objects::Dispatcher for Media {
+        fn call(
+            &mut self,
+            _handle: u32,
+            interface: &str,
+            method: u32,
+            input: &[u8],
+        ) -> SdkResult<Vec<u8>> {
+            use uniserve::interface::Interface;
+            assert_eq!(interface, "Media");
+            let mut probe: Box<dyn uniserve::objects::MediaObject> = Box::new(Probe);
+            <dyn uniserve::objects::MediaObject as Interface>::dispatch(&mut *probe, method, input)
+        }
+    }
+
+    /// A ChatML template writing Qwen's image markup for an image part.
+    const TEMPLATE: &str = concat!(
+        "{% for message in messages %}<|im_start|>{{ message.role }}\n",
+        "{% for part in message.content %}{% if part.type == 'image' %}",
+        "<|vision_start|><|image_pad|><|vision_end|>{% else %}{{ part.text }}{% endif %}",
+        "{% endfor %}<|im_end|>\n{% endfor %}<|im_start|>assistant\n",
+    );
+
+    /// The chat processor of a Qwen-VL model over [`TEMPLATE`].
+    fn chat() -> chat::Chat {
+        let formats = chat::Formats {
+            reasoning: None,
+            tool_calls: None,
+            images: Some(chat::ImageMarkup {
+                placeholder: IMAGE_PAD,
+                markup: crate::IMAGE_MARKUP,
+                function: crate::ENCODE,
+            }),
+        };
+        chat::Chat::new(formats, Some(TEMPLATE.to_owned()), None).expect("a template")
+    }
+
+    /// A user message of `parts`, each an image of the base64 `bytes` or a text.
+    fn conversation(parts: &[(&str, &str)]) -> uniserve::processor::Messages {
+        let content: Vec<serde_json::Value> = parts
+            .iter()
+            .map(|(kind, value)| match *kind {
+                "image" => serde_json::json!({"type": "image_url",
+                    "image_url": {"url": format!("data:image/png;base64,{value}")}}),
+                _ => serde_json::json!({"type": "text", "text": value}),
+            })
+            .collect();
+        let messages = serde_json::json!({"messages": [{"role": "user", "content": content}]});
+        uniserve::processor::Messages::new(messages.to_string().into_bytes())
+    }
+
+    /// `messages` rendered with the base's media object on the test thread.
+    fn rendered(
+        images: Option<&ImageRules>,
+        messages: &uniserve::processor::Messages,
+    ) -> Result<uniserve::processor::Prompt, Refusal> {
+        let chat = chat();
+        let (_, prompt) = uniserve::base::test_objects::scope(Box::new(Media), || {
+            render(&chat, images, messages)
+        });
+        prompt
+    }
+
+    /// The prompt's text holds one image pad where each image stands, and each image is an
+    /// input of `encode` holding the client's bytes, taking the rows of the grid its probed size
+    /// resizes to and skipping its larger merged side. An image the base cannot probe, one of an
+    /// aspect beyond 200:1, and any image of a checkpoint that states no image processor are
+    /// refused as the request's `messages`.
+    #[test]
+    fn render_states_each_image_at_its_placeholder_sized_from_its_probed_dimensions() {
+        let rules = rules();
+        // "672:448" is a 672 x 448 image: 42 x 28 patches, 21 x 14 merged rows, the longer side
+        // 21. "100:200" (width by height) falls under the 64Ki budget and grows to 24 x 12
+        // patches: 12 x 6 merged rows, the longer side 12.
+        let messages = conversation(&[
+            ("image", "NjcyOjQ0OA=="),
+            ("text", "and"),
+            ("image", "MTAwOjIwMA=="),
+            ("text", "what differs?"),
+        ]);
+        let prompt = rendered(Some(&rules), &messages).expect("two probed images");
+
+        let markup = crate::IMAGE_MARKUP;
+        assert_eq!(
+            prompt.text,
+            // The template's last newline is dropped, as Jinja drops it by default.
+            format!(
+                "<|im_start|>user\n{markup}and{markup}what differs?<|im_end|>\n<|im_start|>assistant"
+            )
+        );
+        let sized: Vec<_> = prompt
+            .inputs
+            .iter()
+            .map(|input| {
+                let fields = (input.function.as_str(), input.placeholder.as_str());
+                (
+                    fields,
+                    input.bytes.as_slice(),
+                    input.tokens,
+                    input.positions,
+                )
+            })
+            .collect();
+        let input = (crate::ENCODE, IMAGE_PAD);
+        assert_eq!(
+            sized,
+            vec![
+                (input, &b"672:448"[..], 21 * 14, 21),
+                (input, &b"100:200"[..], 12 * 6, 12)
+            ]
+        );
+
+        for refused in ["YSBKUEVH", "MjAxOjE="] {
+            let messages = conversation(&[("image", refused), ("text", "what is it?")]);
+            let refusal = rendered(Some(&rules), &messages).unwrap_err();
+            assert_eq!(refusal.param.as_deref(), Some("messages"), "{refusal}");
+        }
+        let refusal = rendered(None, &messages).unwrap_err();
+        assert_eq!(refusal.param.as_deref(), Some("messages"));
     }
 
     /// A configuration that states no normalization is normalized as transformers' processor
