@@ -187,6 +187,22 @@ __device__ __forceinline__ void cp_async_wait_all() {
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
 }
 
+__device__ __forceinline__ void ldmatrix_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(addr));
+}
+
+__device__ __forceinline__ void ldmatrix_x2(
+    uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1)
+                 : "r"(addr));
+}
+
 // 4-warp (128-thread, 2x2 warp grid) double-buffered `cp.async` BF16 Tensor-Core fused shared
 // expert (`(kBM/2) x (kBN/2)` per warp).
 // `kBK = 64` with `kSmemStride = 72` BF16 (36 words, 36 mod 32 = 4) guarantees 16-byte alignment
@@ -333,37 +349,64 @@ __device__ __forceinline__ void shared_expert_mma_impl(
             load_stage(nxt, k0 + kBK);
         }
 
-        // 4 steps of `mma.sync.aligned.m16n8k16` across BK=64 on stage `cur`.
+        // 4 steps of `mma.sync.aligned.m16n8k16` across BK=64 on stage `cur` via `ldmatrix`.
 #pragma unroll
         for (int kk = 0; kk < kBK; kk += 16) {
-            const int32_t k_lo = kk + tid4 * 2;
-            const int32_t k_hi = k_lo + 8;
-
             uint32_t a_frag[kMmaM][4];
 #pragma unroll
             for (int mi = 0; mi < kMmaM; ++mi) {
-                const int32_t a_row = warp_m + mi * 16 + group_id;
-                a_frag[mi][0] = *reinterpret_cast<const uint32_t*>(&s_a[cur][a_row][k_lo]);
-                a_frag[mi][1] = *reinterpret_cast<const uint32_t*>(&s_a[cur][a_row + 8][k_lo]);
-                a_frag[mi][2] = *reinterpret_cast<const uint32_t*>(&s_a[cur][a_row][k_hi]);
-                a_frag[mi][3] = *reinterpret_cast<const uint32_t*>(&s_a[cur][a_row + 8][k_hi]);
+                const int32_t a_row = warp_m + mi * 16 + (lane & 15);
+                const int32_t a_col = kk + ((lane >> 4) << 3);
+                ldmatrix_x4(
+                    a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
+                    &s_a[cur][a_row][a_col]);
             }
 
+            if constexpr (kMmaN % 2 == 0) {
 #pragma unroll
-            for (int ni = 0; ni < kMmaN; ++ni) {
-                const int32_t b_row = warp_n + ni * 8 + group_id;
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_b[cur][b_row][k_lo]);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_b[cur][b_row][k_hi]);
+                for (int ni = 0; ni < kMmaN; ni += 2) {
+                    const int32_t b_row = warp_n + (ni + (lane >> 4)) * 8 + (lane & 7);
+                    const int32_t b_col = kk + (((lane >> 3) & 1) << 3);
+                    uint32_t b00, b01, b10, b11;
+                    ldmatrix_x4(b00, b01, b10, b11, &s_b[cur][b_row][b_col]);
 #pragma unroll
-                for (int mi = 0; mi < kMmaM; ++mi) {
-                    asm volatile(
-                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-                        : "+f"(d[mi][ni][0]), "+f"(d[mi][ni][1]),
-                          "+f"(d[mi][ni][2]), "+f"(d[mi][ni][3])
-                        : "r"(a_frag[mi][0]), "r"(a_frag[mi][1]),
-                          "r"(a_frag[mi][2]), "r"(a_frag[mi][3]),
-                          "r"(b0), "r"(b1));
+                    for (int mi = 0; mi < kMmaM; ++mi) {
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                            : "+f"(d[mi][ni][0]), "+f"(d[mi][ni][1]),
+                              "+f"(d[mi][ni][2]), "+f"(d[mi][ni][3])
+                            : "r"(a_frag[mi][0]), "r"(a_frag[mi][1]),
+                              "r"(a_frag[mi][2]), "r"(a_frag[mi][3]),
+                              "r"(b00), "r"(b01));
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                            : "+f"(d[mi][ni + 1][0]), "+f"(d[mi][ni + 1][1]),
+                              "+f"(d[mi][ni + 1][2]), "+f"(d[mi][ni + 1][3])
+                            : "r"(a_frag[mi][0]), "r"(a_frag[mi][1]),
+                              "r"(a_frag[mi][2]), "r"(a_frag[mi][3]),
+                              "r"(b10), "r"(b11));
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int ni = 0; ni < kMmaN; ++ni) {
+                    const int32_t b_row = warp_n + ni * 8 + (lane & 7);
+                    const int32_t b_col = kk + (((lane >> 3) & 1) << 3);
+                    uint32_t b0, b1;
+                    ldmatrix_x2(b0, b1, &s_b[cur][b_row][b_col]);
+#pragma unroll
+                    for (int mi = 0; mi < kMmaM; ++mi) {
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                            : "+f"(d[mi][ni][0]), "+f"(d[mi][ni][1]),
+                              "+f"(d[mi][ni][2]), "+f"(d[mi][ni][3])
+                            : "r"(a_frag[mi][0]), "r"(a_frag[mi][1]),
+                              "r"(a_frag[mi][2]), "r"(a_frag[mi][3]),
+                              "r"(b0), "r"(b1));
+                    }
                 }
             }
         }
@@ -517,10 +560,11 @@ __device__ __forceinline__ uint4 pack_f32x8_to_bf16(const float (&acc)[8]) {
 //     + sigmoid(router_gate[m]) * ((silu(gate[m]) * up[m]) · weight[n]))
 //
 // Runs the entire shared-expert `cp.async` + `mma.sync` mainloop and stages the scaled MMA
-// tile into shared memory (reusing the finished `s_a`/`s_b` buffers) BEFORE `griddepcontrol.wait`,
-// then performs 128-bit (`uint4`, 8-BF16) coalesced reads of `products` and coalesced writes of
-// `out` across all batch sizes without cache-line sector amplification.
-template <int kBM, int kBN>
+// tile, `expanded_to_permuted`, and `route_weights` into shared memory (all reusing the finished
+// `s_a`/`s_b` buffers) BEFORE `griddepcontrol.wait`. Keeping static smem <= 14 KiB lets both
+// narrow (`BS=8`) and medium (`BS=16`) tiles co-reside on the same SMs as `FC2 s6` (215.7 KiB)
+// under Blackwell SM100's 227 KiB dynamic smem limit, unlocking full PDL overlap.
+template <int kBM, int kBN, int kBK>
 __device__ __forceinline__ void combine_shared_expert_mma_impl(
     const __nv_bfloat16* __restrict__ gate,
     const __nv_bfloat16* __restrict__ up,
@@ -537,7 +581,7 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
     int64_t gate_stride,
     int64_t up_stride,
     int64_t router_gate_stride) {
-    constexpr int kBK = 64;
+    static_assert(kBK == 32 || kBK == 64, "kBK must be 32 or 64");
     constexpr int kSmemStride = kBK + 8;
     constexpr int kOutStride = kBN + 4;
     constexpr int kThreads = 128;
@@ -546,22 +590,29 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
     constexpr int kWarpN = kBN / 2;
     constexpr int kMmaM = kWarpM / 16;
     constexpr int kMmaN = kWarpN / 8;
-    constexpr int kVecA = (kBM * (kBK / 8)) / kThreads;
-    constexpr int kVecB = (kBN * (kBK / 8)) / kThreads;
+    constexpr int kColsU4 = kBK / 8;
+    constexpr int kColShift = (kBK == 64) ? 3 : 2;
+    constexpr int kVecA = (kBM * kColsU4) / kThreads;
+    constexpr int kVecB = (kBN * kColsU4) / kThreads;
 
     union SharedBuf {
         struct {
             alignas(16) __nv_bfloat16 a[2][kBM][kSmemStride];
             alignas(16) __nv_bfloat16 b[2][kBN][kSmemStride];
         } mma;
-        alignas(16) float out[kBM][kOutStride];
+        struct {
+            alignas(16) float out[kBM][kOutStride];
+            alignas(16) int32_t perm[kBM][kMaxTop];
+            alignas(16) float rw[kBM][kMaxTop];
+        } epilogue;
     };
     __shared__ SharedBuf smem;
     __shared__ float s_sig[kBM];
-    __shared__ int32_t s_perm[kBM][kMaxTop];
-    __shared__ float s_rw[kBM][kMaxTop];
     auto& s_a = smem.mma.a;
     auto& s_b = smem.mma.b;
+    auto& s_out = smem.epilogue.out;
+    auto& s_perm = smem.epilogue.perm;
+    auto& s_rw = smem.epilogue.rw;
 
     const int32_t tid = threadIdx.x;
     const int32_t m_base = static_cast<int32_t>(blockIdx.y) * kBM;
@@ -605,8 +656,8 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
 #pragma unroll
         for (int u = 0; u < kVecB; ++u) {
             const int32_t idx = tid + u * kThreads;
-            const int32_t row = idx >> 3;
-            const int32_t col = (idx & 7) << 3;
+            const int32_t row = idx >> kColShift;
+            const int32_t col = (idx & (kColsU4 - 1)) << 3;
             const int32_t k_idx = k0 + col;
             const int32_t col_n = n_base + row;
             if (col_n < n && k_idx + 8 <= k) {
@@ -632,8 +683,8 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
 #pragma unroll
         for (int u = 0; u < kVecA; ++u) {
             const int32_t idx = tid + u * kThreads;
-            const int32_t row = idx >> 3;
-            const int32_t col = (idx & 7) << 3;
+            const int32_t row = idx >> kColShift;
+            const int32_t col = (idx & (kColsU4 - 1)) << 3;
             const int32_t k_idx = k0 + col;
             const int32_t m = m_base + row;
             if (m < tokens && k_idx + 8 <= k) {
@@ -677,34 +728,61 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
 
 #pragma unroll
         for (int kk = 0; kk < kBK; kk += 16) {
-            const int32_t k_lo = kk + tid4 * 2;
-            const int32_t k_hi = k_lo + 8;
-
             uint32_t a_frag[kMmaM][4];
 #pragma unroll
             for (int mi = 0; mi < kMmaM; ++mi) {
-                const int32_t a_row = warp_m + mi * 16 + group_id;
-                a_frag[mi][0] = *reinterpret_cast<const uint32_t*>(&s_a[cur][a_row][k_lo]);
-                a_frag[mi][1] = *reinterpret_cast<const uint32_t*>(&s_a[cur][a_row + 8][k_lo]);
-                a_frag[mi][2] = *reinterpret_cast<const uint32_t*>(&s_a[cur][a_row][k_hi]);
-                a_frag[mi][3] = *reinterpret_cast<const uint32_t*>(&s_a[cur][a_row + 8][k_hi]);
+                const int32_t a_row = warp_m + mi * 16 + (lane & 15);
+                const int32_t a_col = kk + ((lane >> 4) << 3);
+                ldmatrix_x4(
+                    a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
+                    &s_a[cur][a_row][a_col]);
             }
 
+            if constexpr (kMmaN % 2 == 0) {
 #pragma unroll
-            for (int ni = 0; ni < kMmaN; ++ni) {
-                const int32_t b_row = warp_n + ni * 8 + group_id;
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_b[cur][b_row][k_lo]);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_b[cur][b_row][k_hi]);
+                for (int ni = 0; ni < kMmaN; ni += 2) {
+                    const int32_t b_row = warp_n + (ni + (lane >> 4)) * 8 + (lane & 7);
+                    const int32_t b_col = kk + (((lane >> 3) & 1) << 3);
+                    uint32_t b00, b01, b10, b11;
+                    ldmatrix_x4(b00, b01, b10, b11, &s_b[cur][b_row][b_col]);
 #pragma unroll
-                for (int mi = 0; mi < kMmaM; ++mi) {
-                    asm volatile(
-                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-                        : "+f"(d[mi][ni][0]), "+f"(d[mi][ni][1]),
-                          "+f"(d[mi][ni][2]), "+f"(d[mi][ni][3])
-                        : "r"(a_frag[mi][0]), "r"(a_frag[mi][1]),
-                          "r"(a_frag[mi][2]), "r"(a_frag[mi][3]),
-                          "r"(b0), "r"(b1));
+                    for (int mi = 0; mi < kMmaM; ++mi) {
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                            : "+f"(d[mi][ni][0]), "+f"(d[mi][ni][1]),
+                              "+f"(d[mi][ni][2]), "+f"(d[mi][ni][3])
+                            : "r"(a_frag[mi][0]), "r"(a_frag[mi][1]),
+                              "r"(a_frag[mi][2]), "r"(a_frag[mi][3]),
+                              "r"(b00), "r"(b01));
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                            : "+f"(d[mi][ni + 1][0]), "+f"(d[mi][ni + 1][1]),
+                              "+f"(d[mi][ni + 1][2]), "+f"(d[mi][ni + 1][3])
+                            : "r"(a_frag[mi][0]), "r"(a_frag[mi][1]),
+                              "r"(a_frag[mi][2]), "r"(a_frag[mi][3]),
+                              "r"(b10), "r"(b11));
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int ni = 0; ni < kMmaN; ++ni) {
+                    const int32_t b_row = warp_n + ni * 8 + (lane & 7);
+                    const int32_t b_col = kk + (((lane >> 3) & 1) << 3);
+                    uint32_t b0, b1;
+                    ldmatrix_x2(b0, b1, &s_b[cur][b_row][b_col]);
+#pragma unroll
+                    for (int mi = 0; mi < kMmaM; ++mi) {
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                            : "+f"(d[mi][ni][0]), "+f"(d[mi][ni][1]),
+                              "+f"(d[mi][ni][2]), "+f"(d[mi][ni][3])
+                            : "r"(a_frag[mi][0]), "r"(a_frag[mi][1]),
+                              "r"(a_frag[mi][2]), "r"(a_frag[mi][3]),
+                              "r"(b0), "r"(b1));
+                    }
                 }
             }
         }
@@ -732,10 +810,10 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
 #pragma unroll
         for (int ni = 0; ni < kMmaN; ++ni) {
             const int32_t col = warp_n + ni * 8 + tid4 * 2;
-            smem.out[row0][col + 0] = sig0 * d[mi][ni][0];
-            smem.out[row0][col + 1] = sig0 * d[mi][ni][1];
-            smem.out[row1][col + 0] = sig1 * d[mi][ni][2];
-            smem.out[row1][col + 1] = sig1 * d[mi][ni][3];
+            s_out[row0][col + 0] = sig0 * d[mi][ni][0];
+            s_out[row0][col + 1] = sig0 * d[mi][ni][1];
+            s_out[row1][col + 0] = sig1 * d[mi][ni][2];
+            s_out[row1][col + 1] = sig1 * d[mi][ni][3];
         }
     }
 
@@ -786,10 +864,10 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
                     continue;
                 }
                 const int32_t col_u2 = col_n >> 2;
-                float a0 = smem.out[row][(vc << 2) + 0];
-                float a1 = smem.out[row][(vc << 2) + 1];
-                float a2 = smem.out[row][(vc << 2) + 2];
-                float a3 = smem.out[row][(vc << 2) + 3];
+                float a0 = s_out[row][(vc << 2) + 0];
+                float a1 = s_out[row][(vc << 2) + 1];
+                float a2 = s_out[row][(vc << 2) + 2];
+                float a3 = s_out[row][(vc << 2) + 3];
 
                 if (top == 8) {
                     const int32_t p0 = s_perm[row][0];
@@ -866,7 +944,7 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
             float acc[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                acc[j] = smem.out[row][(vc << 3) + j];
+                acc[j] = s_out[row][(vc << 3) + j];
             }
 
             if (top == 8) {
@@ -922,8 +1000,8 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
                 continue;
             }
             const int32_t col_u32 = col_n >> 1;
-            float rx = smem.out[row][(pc << 1) + 0];
-            float ry = smem.out[row][(pc << 1) + 1];
+            float rx = s_out[row][(pc << 1) + 0];
+            float ry = s_out[row][(pc << 1) + 1];
             for (int32_t r = 0; r < top; ++r) {
                 const int32_t p = s_perm[row][r];
                 if (p >= 0) {
@@ -959,7 +1037,7 @@ extern "C" __global__ void __launch_bounds__(128) uniserve_combine_shared_expert
     int64_t gate_stride,
     int64_t up_stride,
     int64_t router_gate_stride) {
-    combine_shared_expert_mma_impl<32, 16>(
+    combine_shared_expert_mma_impl<32, 16, 64>(
         gate, up, router_gate, weight, products, expanded_to_permuted, route_weights, out,
         tokens, k, n, top, gate_stride, up_stride, router_gate_stride);
 }
@@ -980,7 +1058,7 @@ extern "C" __global__ void __launch_bounds__(128) uniserve_combine_shared_expert
     int64_t gate_stride,
     int64_t up_stride,
     int64_t router_gate_stride) {
-    combine_shared_expert_mma_impl<32, 32>(
+    combine_shared_expert_mma_impl<32, 32, 64>(
         gate, up, router_gate, weight, products, expanded_to_permuted, route_weights, out,
         tokens, k, n, top, gate_stride, up_stride, router_gate_stride);
 }
@@ -1001,7 +1079,7 @@ extern "C" __global__ void __launch_bounds__(128) uniserve_combine_shared_expert
     int64_t gate_stride,
     int64_t up_stride,
     int64_t router_gate_stride) {
-    combine_shared_expert_mma_impl<64, 64>(
+    combine_shared_expert_mma_impl<64, 64, 64>(
         gate, up, router_gate, weight, products, expanded_to_permuted, route_weights, out,
         tokens, k, n, top, gate_stride, up_stride, router_gate_stride);
 }

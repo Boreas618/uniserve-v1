@@ -49,7 +49,10 @@ GATED_SCATTER_SIGNATURE = {
 
 KERNELS = {
     "uniserve_rope_kv_stage_bf16": (1, ROPE_KV_SIGNATURE),
+    "uniserve_rope_kv_stage_256_bf16": (1, ROPE_KV_SIGNATURE),
+    "uniserve_rope_kv_stage_256_w4_bf16": (4, ROPE_KV_SIGNATURE),
     "uniserve_gated_scatter_bf16": (1, GATED_SCATTER_SIGNATURE),
+    "uniserve_gated_scatter_w4_bf16": (4, GATED_SCATTER_SIGNATURE),
 }
 
 
