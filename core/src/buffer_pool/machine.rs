@@ -6,6 +6,11 @@
 //! event) is one variant of [`Input`]. Every action the pool asks its backend to perform (a
 //! queue-pair completion, a task start/stop, a handoff span event, or a synchronous control
 //! response) leaves in order via [`Machine::next`].
+//!
+//! The machine's steps are stated over [`PoolView`], the pool's abstraction: the design model's
+//! state ([`BufferPool::spec_view`]) and every output queued and not yet taken.
+//! [`BufferPool::spec_step`] is [`spec_take`], the abstract machine's step for one input, over
+//! the views before and after it; it constrains the outputs the step produces.
 
 use vstd::prelude::*;
 
@@ -13,7 +18,12 @@ use crate::key::Key;
 use crate::machine::Machine;
 use crate::storage::{Completion, GroupId, Open, OwnerId, Request, RequestId, Run, Segment};
 
+#[cfg(verus_keep_ghost)]
+use super::bridge::spec_kv_conserved;
+use super::spec::SpecPoolState;
 use super::{BufferPool, ClientId, LentBlocks, QueueId};
+#[cfg(verus_keep_ghost)]
+use super::{completions_of_others, seq_extends};
 
 verus! {
 
@@ -120,6 +130,131 @@ pub enum Output {
     Changed(bool),
 }
 
+/// The abstraction of a [`BufferPool`] that its machine steps are stated over.
+///
+/// `kv` is the pool in the terms of the design model `KvCore` ([`BufferPool::spec_view`]); the
+/// queues are every output produced and not yet taken by [`Machine::next`], each in the order
+/// `next` gives it: `next` takes the completions first, then the tasks to start, the tasks to
+/// stop, the span events, and the control responses.
+pub ghost struct PoolView {
+    pub kv: SpecPoolState,
+    /// How many regions the pool numbers.
+    pub regions: nat,
+    pub completions: Seq<(QueueId, RequestId, Completion)>,
+    pub started: Seq<(QueueId, RequestId)>,
+    pub stopped: Seq<(QueueId, RequestId)>,
+    pub spans: Seq<SpanEvent>,
+    pub responses: Seq<Output>,
+}
+
+impl BufferPool {
+    /// The abstraction function: the pool's [`PoolView`].
+    pub open(crate) spec fn view(&self) -> PoolView {
+        PoolView {
+            kv: self.spec_view(),
+            regions: self.num_regions_spec(),
+            completions: self.completions.view(),
+            started: self.started.view(),
+            stopped: self.stopped.view(),
+            spans: self.spans.view(),
+            responses: self.responses_out.view(),
+        }
+    }
+}
+
+/// The tasks to start and to stop and the span events queued before a step stay queued, in
+/// order, with whatever the step adds after them.
+pub open spec fn spec_tasks_kept(pre: PoolView, post: PoolView) -> bool {
+    &&& seq_extends(pre.started, post.started)
+    &&& seq_extends(pre.stopped, post.stopped)
+    &&& seq_extends(pre.spans, post.spans)
+}
+
+/// The step queues one control response, which `answers` describes, after those already queued.
+pub open spec fn spec_responds(pre: PoolView, post: PoolView, answers: spec_fn(Output) -> bool) -> bool {
+    &&& post.responses.len() == pre.responses.len() + 1
+    &&& post.responses.drop_last() == pre.responses
+    &&& answers(post.responses.last())
+}
+
+/// One step of the abstract machine for `input`, from `pre` to `post`.
+///
+/// - **Outputs.** A step retracts no output: every completion already queued stays queued in
+///   order with any new ones after it, except that closing a session drops its own undelivered
+///   completions (its queue pairs are gone); the same holds for the tasks to start and to stop and
+///   the span events. A control input (`Admit`, `Tick`, `Hold`, `ReleaseHolds`, `GrantSegment`,
+///   `WithdrawSegment`, `Borrow`, `GiveBack`, `ReleaseBorrows`) queues exactly one control response,
+///   of its own kind, after those already queued; every other input queues none.
+/// - **Capacity.** After every step the design model's conservation holds of the pool: free and
+///   held units lie in their regions and are disjoint, each region's free word counts its free
+///   units, its capacity counts its member units, and its free and held units fit in it.
+/// - **Clock and regions.** `Tick(now)` sets the clock to `now`; every other input leaves it.
+///   Only `Admit` numbers new regions.
+#[verifier::opaque]
+pub open spec fn spec_take(pre: PoolView, post: PoolView, input: Input) -> bool {
+    &&& spec_kv_conserved(post.kv)
+    &&& spec_tasks_kept(pre, post)
+    &&& match input {
+        Input::Close(client) => seq_extends(
+            completions_of_others(pre.completions, client),
+            post.completions,
+        ),
+        _ => seq_extends(pre.completions, post.completions),
+    }
+    &&& match input {
+        Input::Admit { .. } => spec_responds(pre, post, |o: Output| o is Admitted),
+        Input::Tick(_)
+        | Input::ReleaseHolds(_)
+        | Input::GiveBack { .. }
+        | Input::ReleaseBorrows { .. } => spec_responds(pre, post, |o: Output| o is Changed),
+        Input::Hold { .. } => spec_responds(pre, post, |o: Output| o is Held),
+        Input::GrantSegment { .. } | Input::WithdrawSegment { .. } => spec_responds(
+            pre,
+            post,
+            |o: Output| o is Segment,
+        ),
+        Input::Borrow { .. } => spec_responds(pre, post, |o: Output| o is Borrowed),
+        Input::Close(_)
+        | Input::Request { .. }
+        | Input::Advance { .. }
+        | Input::Done { .. }
+        | Input::Ended { .. }
+        | Input::Lost { .. }
+        | Input::CommitUpdate(_)
+        | Input::RollBack(_) => post.responses == pre.responses,
+    }
+    &&& match input {
+        Input::Tick(now) => post.kv.now == now && post.regions == pre.regions,
+        Input::Admit { .. } => post.kv.now == pre.kv.now && post.regions >= pre.regions,
+        _ => post.kv.now == pre.kv.now && post.regions == pre.regions,
+    }
+}
+
+impl BufferPool {
+    /// Queues the control response to the input being taken, after those already queued.
+    fn respond(&mut self, response: Output)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).spec_view() == old(self).spec_view(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+            final(self).completions.view() == old(self).completions.view(),
+            final(self).started.view() == old(self).started.view(),
+            final(self).stopped.view() == old(self).stopped.view(),
+            final(self).spans.view() == old(self).spans.view(),
+            final(self).responses_out.view().len() == old(self).responses_out.view().len() + 1,
+            final(self).responses_out.view().drop_last() == old(self).responses_out.view(),
+            final(self).responses_out.view().last() == response,
+    {
+        let ghost queued = self.responses_out.view();
+        self.responses_out.push_back(response);
+        proof {
+            assert(self.responses_out.view().drop_last() =~= queued);
+        }
+    }
+}
+
 impl Machine for BufferPool {
     type Input = Input;
     type Output = Output;
@@ -128,43 +263,19 @@ impl Machine for BufferPool {
         BufferPool::inv(self)
     }
 
+    /// The step of the abstract machine ([`spec_take`]) over the pool's abstraction
+    /// ([`BufferPool::view`]), between pools that hold the representation invariant.
     open spec fn spec_step(pre: Self, post: Self, input: Input) -> bool {
         &&& pre.inv()
         &&& post.inv()
-        &&& match input {
-            Input::Tick(now) => {
-                post.now_spec() == now && post.num_regions_spec() == pre.num_regions_spec()
-            }
-            Input::Admit {.. } => {
-                post.now_spec() == pre.now_spec()
-                    && post.num_regions_spec() >= pre.num_regions_spec()
-            }
-            Input::Close(_)
-            | Input::Request {.. }
-            | Input::Advance {.. }
-            | Input::Done {.. }
-            | Input::Ended {.. }
-            | Input::Lost {.. }
-            | Input::CommitUpdate(_)
-            | Input::RollBack(_)
-            | Input::Hold {.. }
-            | Input::ReleaseHolds(_)
-            | Input::GrantSegment {.. }
-            | Input::WithdrawSegment {.. }
-            | Input::Borrow {.. }
-            | Input::GiveBack {.. }
-            | Input::ReleaseBorrows {.. } => {
-                post.now_spec() == pre.now_spec()
-                    && post.num_regions_spec() == pre.num_regions_spec()
-            }
-        }
+        &&& spec_take(pre.view(), post.view(), input)
     }
 
     fn take(&mut self, input: Input) {
         match input {
             Input::Admit { client, open } => {
                 let result = self.admit(client, &open);
-                self.responses_out.push_back(Output::Admitted(result));
+                self.respond(Output::Admitted(result));
             }
             Input::Close(client) => self.close(client),
             Input::Request { queue, id, request } => BufferPool::take(self, queue, id, request),
@@ -175,7 +286,7 @@ impl Machine for BufferPool {
             } => self.advance(client, group, completed),
             Input::Tick(now) => {
                 let changed = self.tick(now);
-                self.responses_out.push_back(Output::Changed(changed));
+                self.respond(Output::Changed(changed));
             }
             Input::Done {
                 queue,
@@ -188,11 +299,11 @@ impl Machine for BufferPool {
             Input::RollBack(epoch) => self.roll_back(epoch),
             Input::Hold { holder, keys } => {
                 let runs = self.hold(holder, keys.as_slice());
-                self.responses_out.push_back(Output::Held(runs));
+                self.respond(Output::Held(runs));
             }
             Input::ReleaseHolds(holder) => {
                 let changed = self.release_holds(holder);
-                self.responses_out.push_back(Output::Changed(changed));
+                self.respond(Output::Changed(changed));
             }
             Input::GrantSegment {
                 region,
@@ -201,11 +312,11 @@ impl Machine for BufferPool {
                 units,
             } => {
                 let result = self.grant_segment(region, segment, first, units);
-                self.responses_out.push_back(Output::Segment(result));
+                self.respond(Output::Segment(result));
             }
             Input::WithdrawSegment { region, segment } => {
                 let result = self.withdraw_segment(region, segment);
-                self.responses_out.push_back(Output::Segment(result));
+                self.respond(Output::Segment(result));
             }
             Input::Borrow {
                 peer,
@@ -213,16 +324,21 @@ impl Machine for BufferPool {
                 owner,
             } => {
                 let lent = self.borrow(peer, client, owner);
-                self.responses_out.push_back(Output::Borrowed(lent));
+                self.respond(Output::Borrowed(lent));
             }
             Input::GiveBack { client, owner } => {
                 let changed = self.give_back(client, owner);
-                self.responses_out.push_back(Output::Changed(changed));
+                self.respond(Output::Changed(changed));
             }
             Input::ReleaseBorrows { peer, lend } => {
                 let changed = self.release_borrows(peer, lend);
-                self.responses_out.push_back(Output::Changed(changed));
+                self.respond(Output::Changed(changed));
             }
+        }
+        proof {
+            // The design model's capacity conservation, from the representation invariant.
+            self.lemma_inv_refines_spec_conservation();
+            reveal(spec_take);
         }
     }
 

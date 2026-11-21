@@ -32,7 +32,7 @@ mod state;
 mod tasks;
 mod util;
 
-pub use machine::{Input, Output, SpanEvent};
+pub use machine::{Input, Output, PoolView, SpanEvent};
 
 use std::time::Duration;
 use vstd::prelude::*;
@@ -731,6 +731,107 @@ pub(crate) open spec fn blocks_disjoint(blocks: Seq<Option<Block>>) -> bool {
         )
 }
 
+/// `pre` is a prefix of `post`: what `pre` holds stays, in order, with anything new after it.
+pub open spec fn seq_extends<T>(pre: Seq<T>, post: Seq<T>) -> bool {
+    &&& pre.len() <= post.len()
+    &&& forall|i: int| 0 <= i < pre.len() ==> #[trigger] post[i] == pre[i]
+}
+
+/// What every handler does to the pool's outputs: the completions, the tasks to start and to
+/// stop, and the span events already queued stay queued in the same order with any new ones
+/// after them, and no control response is queued (only [`crate::Machine::take`] queues those,
+/// one per control input).
+pub open(crate) spec fn keeps_outputs(pre: BufferPool, post: BufferPool) -> bool {
+    &&& seq_extends(pre.completions.view(), post.completions.view())
+    &&& seq_extends(pre.started.view(), post.started.view())
+    &&& seq_extends(pre.stopped.view(), post.stopped.view())
+    &&& seq_extends(pre.spans.view(), post.spans.view())
+    &&& post.responses_out.view() == pre.responses_out.view()
+}
+
+/// The completions in `queue` of every session but `client`, in order.
+pub open spec fn completions_of_others(
+    queue: Seq<(QueueId, RequestId, Completion)>,
+    client: ClientId,
+) -> Seq<(QueueId, RequestId, Completion)>
+    decreases queue.len(),
+{
+    if queue.len() == 0 {
+        queue
+    } else {
+        let others = completions_of_others(queue.drop_last(), client);
+        if queue.last().0.0 != client {
+            others.push(queue.last())
+        } else {
+            others
+        }
+    }
+}
+
+/// Dropping a session's completions from two queues one after the other drops them from each.
+pub proof fn lemma_others_append(
+    a: Seq<(QueueId, RequestId, Completion)>,
+    b: Seq<(QueueId, RequestId, Completion)>,
+    client: ClientId,
+)
+    ensures
+        completions_of_others(a + b, client)
+            == completions_of_others(a, client) + completions_of_others(b, client),
+    decreases b.len(),
+{
+    if b.len() == 0 {
+        assert(a + b =~= a);
+        assert(completions_of_others(a, client) + completions_of_others(b, client)
+            =~= completions_of_others(a, client));
+    } else {
+        lemma_others_append(a, b.drop_last(), client);
+        assert((a + b).drop_last() =~= a + b.drop_last());
+        assert((a + b).last() == b.last());
+        let left = completions_of_others(a, client);
+        let right = completions_of_others(b.drop_last(), client);
+        if b.last().0.0 != client {
+            assert(left + right.push(b.last()) =~= (left + right).push(b.last()));
+        }
+    }
+}
+
+/// What closing session `client` does to the pool's outputs: the completions of every other
+/// session already queued stay queued in the same order (the closed session's undelivered
+/// completions go with its queue pairs), the tasks to start and to stop and the span events
+/// already queued stay queued in order, anything new comes after them, and no control response
+/// is queued.
+pub open(crate) spec fn keeps_outputs_of_others(
+    pre: BufferPool,
+    post: BufferPool,
+    client: ClientId,
+) -> bool {
+    &&& seq_extends(
+        completions_of_others(pre.completions.view(), client),
+        post.completions.view(),
+    )
+    &&& seq_extends(pre.started.view(), post.started.view())
+    &&& seq_extends(pre.stopped.view(), post.stopped.view())
+    &&& seq_extends(pre.spans.view(), post.spans.view())
+    &&& post.responses_out.view() == pre.responses_out.view()
+}
+
+/// Dropping a session's completions from a queue keeps the order of the others: a queue that
+/// extends another drops to a queue that extends the other's drop.
+pub proof fn lemma_others_extend(
+    pre: Seq<(QueueId, RequestId, Completion)>,
+    post: Seq<(QueueId, RequestId, Completion)>,
+    client: ClientId,
+)
+    requires
+        seq_extends(pre, post),
+    ensures
+        seq_extends(completions_of_others(pre, client), completions_of_others(post, client)),
+{
+    let rest = post.subrange(pre.len() as int, post.len() as int);
+    assert(post =~= pre + rest);
+    lemma_others_append(pre, rest, client);
+}
+
 /// Termination weight of one deferred work item.
 pub(crate) open spec fn deferred_work_weight(work: Deferred) -> nat {
     match work {
@@ -1138,6 +1239,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
             final(self).spec_view() == old(self).spec_view(),
@@ -1410,6 +1512,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -1432,6 +1535,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -1452,6 +1556,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -1476,6 +1581,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -1496,6 +1602,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -1516,6 +1623,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -1537,6 +1645,7 @@ impl BufferPool {
             refs > 0,
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -1557,6 +1666,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).blocks@.len() == old(self).blocks@.len(),
@@ -1579,6 +1689,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).blocks@.len() == old(self).blocks@.len(),
@@ -1611,6 +1722,7 @@ impl BufferPool {
         while ri < run_info.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.blocks@.len() == old(self).blocks@.len(),
@@ -1662,6 +1774,7 @@ impl BufferPool {
                 ),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -1674,6 +1787,7 @@ impl BufferPool {
                 reused.is_none(),
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@ == old(self).regions@,
                 self.groups == old(self).groups,
@@ -1781,6 +1895,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -1804,6 +1919,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -1878,6 +1994,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -1953,6 +2070,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -2055,6 +2173,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -2087,6 +2206,7 @@ impl BufferPool {
         while i < runs.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.groups == old(self).groups,
@@ -2184,6 +2304,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -2195,6 +2316,7 @@ impl BufferPool {
         while ti < found.tables.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.groups == old(self).groups,
@@ -2206,6 +2328,7 @@ impl BufferPool {
             while tj < table.len()
                 invariant
                     self.inv(),
+                    keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
                     self.groups == old(self).groups,
@@ -2235,6 +2358,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -2315,6 +2439,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -2388,6 +2513,7 @@ impl BufferPool {
         while i < left.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.groups == old(self).groups,
@@ -2407,6 +2533,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -2480,6 +2607,7 @@ impl BufferPool {
         while i < left.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.groups == old(self).groups,
@@ -2499,6 +2627,7 @@ impl BufferPool {
             idx < old(self).regions@.len(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -2511,6 +2640,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -2519,6 +2649,7 @@ impl BufferPool {
         while i < self.regions.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.groups == old(self).groups,
@@ -2535,6 +2666,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -2543,6 +2675,7 @@ impl BufferPool {
         while i < self.regions.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.groups == old(self).groups,
@@ -2584,6 +2717,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -2606,6 +2740,7 @@ impl BufferPool {
             cidx < old(self).cache.keys_spec().len(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -2633,6 +2768,7 @@ impl BufferPool {
             cidx < old(self).cache.keys_spec().len(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -2662,6 +2798,7 @@ impl BufferPool {
             oidx < old(self).owners.keys_spec().len(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -2693,6 +2830,7 @@ impl BufferPool {
             oidx < old(self).owners.keys_spec().len(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -2715,6 +2853,7 @@ impl BufferPool {
             ridx < old(self).responses.keys_spec().len(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -2770,6 +2909,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -2795,6 +2935,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
     {
@@ -2806,6 +2947,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
     {
@@ -2829,6 +2971,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -2841,6 +2984,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -2865,6 +3009,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -2877,6 +3022,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -2913,6 +3059,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -2922,6 +3069,7 @@ impl BufferPool {
         while i < self.numbers.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 kept.wf(),
                 0 <= i <= self.numbers.keys_spec().len(),
             decreases self.numbers.keys_spec().len() - i,
@@ -2936,6 +3084,7 @@ impl BufferPool {
         self.numbers = kept;
     }
 
+    /// Drops the completions of session `client` not yet written: its queue pairs are gone.
     pub(crate) fn completions_remove_client(&mut self, client: ClientId)
         requires
             old(self).inv(),
@@ -2944,19 +3093,55 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
+            final(self).completions.view()
+                == completions_of_others(old(self).completions.view(), client),
+            final(self).started.view() == old(self).started.view(),
+            final(self).stopped.view() == old(self).stopped.view(),
+            final(self).spans.view() == old(self).spans.view(),
+            final(self).responses_out.view() == old(self).responses_out.view(),
     {
+        let ghost all = self.completions.view();
         let mut kept: Queue<(QueueId, RequestId, Completion)> = Queue::new();
         while !self.completions.is_empty()
             invariant
                 self.completions.wf(),
                 kept.wf(),
+                self.completions.view().len() <= all.len(),
+                // `kept` is what the loop dropped down to of the popped prefix of `all`.
+                self.completions.view() =~= all.subrange(
+                    all.len() - self.completions.view().len(),
+                    all.len() as int,
+                ),
+                kept.view() == completions_of_others(
+                    all.subrange(0, all.len() - self.completions.view().len()),
+                    client,
+                ),
             decreases self.completions.view().len(),
         {
+            let ghost done = all.len() - self.completions.view().len();
             if let Some(item) = self.completions.pop_front() {
+                let ghost before = all.subrange(0, done);
+                let ghost after = all.subrange(0, done + 1);
+                proof {
+                    assert(item == all[done]);
+                    assert(after.drop_last() =~= before);
+                    assert(after.last() == item);
+                    assert(completions_of_others(after, client) == if item.0.0 != client {
+                        completions_of_others(before, client).push(item)
+                    } else {
+                        completions_of_others(before, client)
+                    });
+                }
                 if item.0.0 != client {
                     kept.push_back(item);
                 }
+                proof {
+                    assert(all.len() - self.completions.view().len() == done + 1);
+                }
             }
+        }
+        proof {
+            assert(all.subrange(0, all.len() as int) =~= all);
         }
         self.completions = kept;
     }
@@ -2978,6 +3163,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -2990,6 +3176,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -3014,6 +3201,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -3026,6 +3214,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -3038,6 +3227,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -3050,6 +3240,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -3062,6 +3253,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -3086,6 +3278,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -3098,6 +3291,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -3120,6 +3314,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -3132,6 +3327,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -3144,6 +3340,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -3168,6 +3365,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -3192,6 +3390,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -3204,6 +3403,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -3216,6 +3416,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -3225,6 +3426,7 @@ impl BufferPool {
         while i < self.lends.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 kept.wf(),
                 0 <= i <= self.lends.keys_spec().len(),
             decreases self.lends.keys_spec().len() - i,
@@ -3248,6 +3450,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -3263,6 +3466,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -3279,6 +3483,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -3295,6 +3500,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
@@ -3433,6 +3639,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -3796,6 +4003,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -3860,6 +4068,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
     {
@@ -3867,6 +4076,7 @@ impl BufferPool {
         while si < after.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 0 <= si <= after@.len(),
@@ -3880,6 +4090,7 @@ impl BufferPool {
                     while bi < blocks.len()
                         invariant
                             self.inv(),
+                            keeps_outputs(*old(self), *self),
                             self.now == old(self).now,
                             self.regions@.len() == old(self).regions@.len(),
                             gidx < self.groups.keys_spec().len(),
@@ -3895,6 +4106,7 @@ impl BufferPool {
                     while at < def_len && self.groups.val_at(gidx).deferred[at].0 <= stamp
                         invariant
                             self.inv(),
+                            keeps_outputs(*old(self), *self),
                             gidx < self.groups.keys_spec().len(),
                             def_len == self.groups.vals_spec()[gidx as int].deferred@.len(),
                             0 <= at <= def_len,
@@ -3914,6 +4126,7 @@ impl BufferPool {
         while bi < blocks.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 0 <= bi <= blocks@.len(),
@@ -3929,6 +4142,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
     {
@@ -3955,6 +4169,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
@@ -3964,6 +4179,7 @@ impl BufferPool {
         while ci < self.copies.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 0 <= ci <= self.copies.keys_spec().len(),
             decreases self.copies.keys_spec().len() - ci,
         {
@@ -3973,6 +4189,7 @@ impl BufferPool {
                 while cj < list.len()
                     invariant
                         self.inv(),
+                        keeps_outputs(*old(self), *self),
                         0 <= cj <= list@.len(),
                     decreases list@.len() - cj,
                 {
@@ -3994,6 +4211,7 @@ impl BufferPool {
         while wi < writes.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@ == old(self).regions@,
                 self.groups == old(self).groups,
@@ -4243,6 +4461,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -4259,6 +4478,7 @@ impl BufferPool {
                 dev_at.is_none(),
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 cidx < self.cache.keys_spec().len(),
                 dev_len == self.cache.vals_spec()[cidx as int].device@.len(),
                 0 <= i <= dev_len,
@@ -4331,6 +4551,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -4339,6 +4560,7 @@ impl BufferPool {
         while ki < keys.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.groups == old(self).groups,
@@ -4353,6 +4575,7 @@ impl BufferPool {
         while n < count
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.groups == old(self).groups,
@@ -4381,6 +4604,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -4426,6 +4650,7 @@ impl BufferPool {
         while ri < regions.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 0 <= ri <= regions@.len(),
                 evictions@.len() == ri,
             decreases regions@.len() - ri,
@@ -4449,6 +4674,7 @@ impl BufferPool {
         while bi < count
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.groups == old(self).groups,
@@ -4466,6 +4692,7 @@ impl BufferPool {
         while rj < regions.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.groups == old(self).groups,
@@ -4479,6 +4706,7 @@ impl BufferPool {
             while ki < keys.len()
                 invariant
                     self.inv(),
+                    keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
                     self.groups == old(self).groups,
@@ -4493,6 +4721,7 @@ impl BufferPool {
             while bk < block_ids.len()
                 invariant
                     self.inv(),
+                    keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
                     self.groups == old(self).groups,
@@ -4602,6 +4831,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -4619,6 +4849,7 @@ impl BufferPool {
         while ki < keys.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 0 <= ki <= keys@.len(),
                 blocks@.len() == ki,
             decreases keys@.len() - ki,
@@ -4642,6 +4873,7 @@ impl BufferPool {
         while hi < keys.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 0 <= hi <= keys@.len(),
             decreases keys@.len() - hi,
         {
@@ -4666,6 +4898,7 @@ impl BufferPool {
         while bi < blocks.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.groups == old(self).groups,
@@ -4728,6 +4961,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
     {
@@ -4790,6 +5024,7 @@ impl BufferPool {
         while i < removed.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 0 <= i <= removed@.len(),
@@ -4821,6 +5056,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -4850,6 +5086,7 @@ impl BufferPool {
         while gi < self.groups.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@ == old(self).regions@,
                 self.groups == old(self).groups,
@@ -4861,6 +5098,7 @@ impl BufferPool {
             while di < deferred.len()
                 invariant
                     self.inv(),
+                    keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@ == old(self).regions@,
                     self.groups == old(self).groups,
@@ -4900,6 +5138,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             groups_deferred_weight(final(self).groups.vals_spec())
@@ -4911,6 +5150,7 @@ impl BufferPool {
         while after.len() > 0
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.groups == old(self).groups,
@@ -4925,6 +5165,7 @@ impl BufferPool {
                         while at < def_len && self.groups.val_at(gidx).deferred[at].0 <= stamp
                             invariant
                                 self.inv(),
+                                keeps_outputs(*old(self), *self),
                                 self.now == old(self).now,
                                 self.regions@ == old(self).regions@,
                                 self.groups == old(self).groups,
@@ -5071,6 +5312,7 @@ impl BufferPool {
             deferred_work_weight(work) == 1,
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             groups_deferred_weight(final(self).groups.vals_spec())
@@ -5106,6 +5348,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
@@ -5128,6 +5371,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
     {
@@ -5139,6 +5383,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
     {
@@ -5146,6 +5391,7 @@ impl BufferPool {
         while keep_going
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
             decreases groups_deferred_weight(self.groups.vals_spec()), if keep_going { 1int } else { 0int },
@@ -5157,6 +5403,7 @@ impl BufferPool {
             while gi < self.groups.len()
                 invariant
                     self.inv(),
+                    keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
                     self.groups.keys_spec().len() == n_groups,
@@ -5170,6 +5417,7 @@ impl BufferPool {
                     && self.groups.val_at(gi).deferred[0].0 <= completed
                     invariant
                         self.inv(),
+                        keeps_outputs(*old(self), *self),
                         self.now == old(self).now,
                         self.regions@.len() == old(self).regions@.len(),
                         self.groups.keys_spec().len() == n_groups,
@@ -5203,6 +5451,7 @@ impl BufferPool {
             while due.len() > 0
                 invariant
                     self.inv(),
+                    keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
                     groups_deferred_weight(self.groups.vals_spec()) + due_list_weight(due@) <= start_weight,
@@ -5248,6 +5497,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -5262,6 +5512,7 @@ impl BufferPool {
                 while i < blocks.len()
                     invariant
                         self.inv(),
+                        keeps_outputs(*old(self), *self),
                         self.now == old(self).now,
                         self.regions@.len() == old(self).regions@.len(),
                         self.groups == old(self).groups,
@@ -5352,6 +5603,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -5415,6 +5667,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -5424,6 +5677,7 @@ impl BufferPool {
         while ki < keys.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.groups == old(self).groups,
@@ -5448,6 +5702,7 @@ impl BufferPool {
             while ri < regions.len()
                 invariant
                     self.inv(),
+                    keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
                     self.groups == old(self).groups,
@@ -5472,6 +5727,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -5486,6 +5742,7 @@ impl BufferPool {
         while i < distinct.len()
             invariant
                 self.inv(),
+                keeps_outputs(*old(self), *self),
                 0 <= i <= distinct@.len(),
             decreases distinct@.len() - i,
         {
@@ -5649,6 +5906,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -5667,6 +5925,7 @@ impl BufferPool {
             while i < order.len()
                 invariant
                     self.inv(),
+                    keeps_outputs(*old(self), *self),
                     0 <= i <= order@.len(),
                 decreases order@.len() - i,
             {
@@ -5680,6 +5939,7 @@ impl BufferPool {
             while pi < past.len()
                 invariant
                     self.inv(),
+                    keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
                     self.groups == old(self).groups,
