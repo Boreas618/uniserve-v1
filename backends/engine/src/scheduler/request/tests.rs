@@ -72,11 +72,29 @@ fn group(id: u8, functions: &[&str], window: u32, chunk: u32) -> WorkerGroup {
         .iter()
         .map(|name| ((*name).to_owned(), 16))
         .collect();
+    let mut buckets = Vec::new();
+    let mut encoders = BTreeMap::new();
+    for name in functions.keys() {
+        match name.as_str() {
+            "prefill" => buckets.push(Shape::prefill(4, chunk, StepMode::PREFILL_OUTPUT)),
+            "decode" => buckets.push(Shape::decode(4, false)),
+            "verify" => buckets.push(Shape::verify(4, 16, false)),
+            "encode_image" => {
+                encoders.insert(ImageEncoder::Vision, name.clone());
+                buckets.push(Shape::encode_image(4, 0));
+            }
+            "encode_latent" => {
+                encoders.insert(ImageEncoder::Latent, name.clone());
+                buckets.push(Shape::host_tokens(name.clone(), 4, 0));
+            }
+            _ => {}
+        }
+    }
     let capacity = Capacity {
         functions,
         slots: 16,
         kv_cache: Some(KvCacheConfig::default()),
-        buckets: vec![Shape::prefill(4, chunk, StepMode::PREFILL_OUTPUT)],
+        buckets,
         max_model_len: 4096,
         bos_token_id: 1,
         eos_token_ids: vec![EOS],
@@ -86,7 +104,7 @@ fn group(id: u8, functions: &[&str], window: u32, chunk: u32) -> WorkerGroup {
         call_window: window,
         cache_groups: Vec::new(),
         seeds: Vec::new(),
-        ..Capacity::default()
+        encoders,
     };
     let layout = runtime::Group {
         id: GroupId(id),
@@ -229,19 +247,20 @@ fn stop_conditions_follow_their_order_and_the_floor() {
 /// call's bound: 4 for a decode, 4 and one per draft for a verification.
 #[test]
 fn the_window_reserves_the_bounds_of_calls_in_flight_and_the_terminal() {
+    let groups = [group(0, &["prefill", "decode", "verify"], 2, 64)];
     let mut request = running(tokens(&[1], 8));
     request.event_credit = 13;
-    assert!(request.has_event_room("decode"));
-    assert!(!request.has_event_room("verify"), "2 + 4 + 16 > 13");
+    assert!(request.has_event_room("decode", &groups));
+    assert!(!request.has_event_room("verify", &groups), "2 + 4 + 16 > 13");
 
     schedule(&mut request, "decode", 1, 1);
-    assert!(request.has_event_room("decode"), "4 + 2 + 4 <= 13");
+    assert!(request.has_event_room("decode", &groups), "4 + 2 + 4 <= 13");
     schedule(&mut request, "decode", 1, 1);
-    assert!(!request.has_event_room("decode"), "8 + 2 + 4 > 13");
+    assert!(!request.has_event_room("decode", &groups), "8 + 2 + 4 > 13");
 
     request.completed.insert("decode".to_owned(), 2);
     request.event_credit = 22;
-    assert!(request.has_event_room("verify"));
+    assert!(request.has_event_room("verify", &groups));
 }
 
 /// A decode pipelines behind its prompt's last chunk and its decodes within the group's call
@@ -378,15 +397,16 @@ fn drafts_are_bounded_by_the_tokens_left_and_the_floor() {
 /// tokens that verification commits: across the `min_tokens` floor, or with banned words.
 #[test]
 fn bans_wait_for_a_verification_that_may_cross_the_floor() {
+    let groups = [group(0, &["prefill", "verify"], 2, 64)];
     let mut input = tokens(&[1], 16);
     input.sampling.min_tokens = 3;
     let mut request = running(input);
     generate(&mut request, &[4]);
-    assert!(!request.bans_await_landing(), "nothing in flight");
+    assert!(!request.bans_await_landing(&groups), "nothing in flight");
 
     schedule(&mut request, "verify", 1, 4);
     assert!(
-        request.bans_await_landing(),
+        request.bans_await_landing(&groups),
         "1 generated, up to 5 in flight, floor 3"
     );
 
@@ -395,7 +415,7 @@ fn bans_wait_for_a_verification_that_may_cross_the_floor() {
     let mut request = running(input);
     generate(&mut request, &[4]);
     schedule(&mut request, "verify", 1, 4);
-    assert!(!request.bans_await_landing(), "the floor is reached");
+    assert!(!request.bans_await_landing(&groups), "the floor is reached");
 }
 
 /// A chunk takes a vision block whole when the limit holds it or the block starts it, and
@@ -444,7 +464,7 @@ fn an_image_is_encoded_ahead_of_the_chunk_that_reaches_it() {
     input.multimodal_inputs.images = vec![image(12, ImageEncoder::Vision, 3)];
     let mut request = running(input);
 
-    assert_eq!(request.needed("encode_image"), 1);
+    assert_eq!(request.needed("encode_image", &groups), 1);
     assert!(
         !request.ready("encode_image", &groups),
         "beyond the widest chunk"
@@ -471,7 +491,7 @@ fn an_image_is_encoded_ahead_of_the_chunk_that_reaches_it() {
     assert!(!request.ready("encode_image", &groups));
     request.completed.insert("encode_image".to_owned(), 1);
     request.encodings = vec![(Key([0; 32]), Some(0))];
-    assert_eq!(request.needed("encode_image"), 1);
+    assert_eq!(request.needed("encode_image", &groups), 1);
     assert!(!request.ready("encode_image", &groups));
     assert!(request.ready("prefill", &groups));
 }

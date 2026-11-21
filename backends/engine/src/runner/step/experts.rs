@@ -334,7 +334,7 @@ impl Member {
             schedule: step.schedule,
             revision: step.revision,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-            shape: BatchShape::expert_join(),
+            shape: BatchShape::expert_join_as(step.function.clone()),
             requests: Vec::new(),
             columns: Columns::default(),
             media: Vec::new(),

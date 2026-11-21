@@ -26,7 +26,7 @@
 //! outputs, one per media product kind, and the stored trajectories.
 
 use engine::batch::Generations;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -566,22 +566,45 @@ impl Deployment {
         let tokens = ["prefill", "decode", "verify"].into_iter().any(serves);
 
         let mut buckets = Vec::new();
+        let mut encoders = BTreeMap::new();
         if serves("prefill") {
-            buckets.push(Shape::prefill(
+            buckets.push(Shape::step(
+                "prefill",
+                StepMode::PREFILL_OUTPUT,
                 self.rows,
                 self.tokens,
-                StepMode::PREFILL_OUTPUT,
             ));
         }
         if serves("decode") {
-            buckets.push(Shape::decode(self.rows, false));
+            buckets.push(Shape::step(
+                "decode",
+                StepMode::DECODE_SAMPLED,
+                self.rows,
+                self.rows,
+            ));
         }
         if serves("verify") {
             let tokens = self.rows * (1 + self.drafts);
-            buckets.push(Shape::verify(self.rows, tokens, false));
+            buckets.push(Shape::step(
+                "verify",
+                StepMode::VERIFY_SAMPLED,
+                self.rows,
+                tokens,
+            ));
         }
         if serves("encode_image") {
-            buckets.push(Shape::encode_image(self.rows, self.tokens));
+            encoders.insert(
+                proto::request::ImageEncoder::Vision,
+                "encode_image".to_owned(),
+            );
+            buckets.push(Shape::host_tokens("encode_image", self.rows, self.tokens));
+        }
+        if serves("encode_latent") {
+            encoders.insert(
+                proto::request::ImageEncoder::Latent,
+                "encode_latent".to_owned(),
+            );
+            buckets.push(Shape::host_tokens("encode_latent", self.rows, self.tokens));
         }
 
         Capacity {
@@ -613,6 +636,7 @@ impl Deployment {
             buckets,
             max_model_len: 4096,
             bos_token_id: 1,
+            encoders,
             eos_token_ids: vec![EOS],
             token_history: 0,
             feature_bytes: if serves("encode_image") {

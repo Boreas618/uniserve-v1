@@ -315,7 +315,7 @@ fn a_prompt_that_transfers_keeps_its_last_boundary_and_its_end() {
     };
     let chunk =
         |session: &Session| fit_chunk(session.row(id), "prefill", 10, &session.scheduler.groups);
-    let kept = |session: &Session| kept_for(session.row(id), "prefill", (16, 18), 4, 4);
+    let kept = |session: &Session| kept_for(session.row(id), true, (16, 18), 4, 4);
     assert_eq!(chunk(&session), 10);
     assert_eq!(kept(&session), None);
 

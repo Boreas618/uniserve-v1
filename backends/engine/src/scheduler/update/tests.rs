@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 
 use crate::batch::{
-    Batch, BatchId, BatchOutput, CallOutput, CallStatus, Columns, ErrorCode, Row, Shape,
+    Batch, BatchId, BatchOutput, CallOutput, CallStatus, Columns, ErrorCode, Row, Shape, StepMode,
     TimingCounters,
 };
 use crossbeam_channel::Receiver;
@@ -16,7 +16,7 @@ use proto::request::{
 use storage::runtime::{self, Cause, Completion, OwnerId};
 
 use super::super::kv::{Cached, DEVICE};
-use super::super::tests::{A, B, Bench, OWNER_A, bench};
+use super::super::tests::{A, B, Bench, OWNER_A, bench, serve_functions};
 use super::super::{Blocks, Output, RequestStatus};
 
 const ID: RequestId = RequestId(1);
@@ -36,10 +36,7 @@ fn running(bench: &mut Bench, functions: &[&str]) {
     bench.attach(&[(A, OWNER_A, 3)]);
     let scheduler = &mut bench.scheduler;
     let group = &mut scheduler.groups[0];
-    group.capacity.functions = functions
-        .iter()
-        .map(|name| ((*name).to_owned(), group.capacity.slots))
-        .collect();
+    serve_functions(&mut group.capacity, functions);
     group.capacity.eos_token_ids = vec![EOS];
 
     let request = scheduler.requests.get_mut(&ID).unwrap();
@@ -80,7 +77,12 @@ fn batch(function: &'static str, start: u32, tokens: u32) -> Batch {
     columns.rows.seq_lens = vec![(start + tokens) as i32];
     columns.rows.logits_rows = vec![tokens as i32 - 1];
     columns.input_ids = vec![1; tokens as usize];
-    let mut shape = Shape::decode(1, true);
+    let mut shape = match function {
+        "prefill" => Shape::prefill(1, tokens, StepMode::PREFILL_OUTPUT),
+        "verify" => Shape::verify(1, tokens, true),
+        "encode_image" => Shape::encode_image(1, 0),
+        _ => Shape::decode(1, true),
+    };
     shape.tokens = tokens;
     Batch {
         id: BatchId(7),

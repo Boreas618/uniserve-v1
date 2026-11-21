@@ -1051,7 +1051,12 @@ mod tests {
             schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-            shape: Shape::prefill(calls.len() as u32, tokens, StepMode::PREFILL_OUTPUT),
+            shape: Shape::step(
+                "prefill",
+                StepMode::PREFILL_OUTPUT,
+                calls.len() as u32,
+                tokens,
+            ),
             requests: calls.iter().map(|call| RequestId(call.0)).collect(),
             columns: Columns {
                 rows,

@@ -24,7 +24,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::batch::{Extent, Shape, StepMode, is_token_function};
+use crate::batch::{Extent, Shape, StepMode};
 use crate::error::{Error, Result};
 
 /// A captured size: the rows and tokens a bucket's graph holds, and what it computes.
@@ -51,14 +51,18 @@ pub struct Bucket {
 }
 
 impl Bucket {
-    /// The bucket of a rank's join: one step's forward over one row that holds no token, the
-    /// rank having no batch of its own.
-    pub(crate) const fn expert_join() -> Self {
+    /// A bucket for opaque `function` with `mode` over `rows` rows and `tokens` tokens.
+    pub fn step(
+        function: impl Into<Cow<'static, str>>,
+        mode: StepMode,
+        rows: u32,
+        tokens: u32,
+    ) -> Self {
         Self {
-            function: Cow::Borrowed("expert_join"),
-            mode: StepMode::DEFAULT,
-            rows: 1,
-            tokens: 1,
+            function: function.into(),
+            mode,
+            rows,
+            tokens,
             extent: Extent::None,
             serves: None,
             capacity: 0,
@@ -73,78 +77,29 @@ impl Bucket {
         bucket
     }
 
-    /// A decode bucket of `rows` rows.
-    pub const fn decode(rows: u32, greedy: bool) -> Self {
-        Self {
-            function: Cow::Borrowed("decode"),
-            mode: if greedy {
-                StepMode::DECODE_GREEDY
-            } else {
-                StepMode::DECODE_SAMPLED
-            },
-            rows,
-            tokens: rows,
-            extent: Extent::None,
-            serves: None,
-            capacity: 0,
-        }
-    }
-
-    /// A verification bucket of `rows` verifications of at most `drafts` drafts each: a row is
-    /// a committed token followed by its drafts, so the bucket holds `rows · (drafts + 1)`
-    /// tokens.
-    pub(crate) const fn verify(rows: u32, drafts: u32, greedy: bool) -> Self {
-        Self {
-            function: Cow::Borrowed("verify"),
-            mode: if greedy {
-                StepMode::VERIFY_GREEDY
-            } else {
-                StepMode::VERIFY_SAMPLED
-            },
-            rows,
-            tokens: rows * (drafts + 1),
-            extent: Extent::None,
-            serves: None,
-            capacity: 0,
-        }
-    }
-
-    /// A prefill bucket of `rows` rows holding `tokens` tokens with `mode`.
-    pub(crate) const fn prefill(rows: u32, tokens: u32, mode: StepMode) -> Self {
-        Self {
-            function: Cow::Borrowed("prefill"),
-            mode,
-            rows,
-            tokens,
-            extent: Extent::None,
-            serves: None,
-            capacity: 0,
-        }
-    }
-
-    /// Whether this bucket is a decode bucket.
+    /// Whether this bucket is a non-speculative progress (decode) bucket.
     pub fn is_decode(&self) -> bool {
-        self.function == "decode"
+        self.mode.progress && !self.mode.verifies
     }
 
-    /// Whether this bucket is a verification bucket.
+    /// Whether this bucket is a speculative verification bucket.
     pub fn is_verify(&self) -> bool {
-        self.function == "verify"
+        self.mode.verifies
     }
 
-    /// Whether this bucket is a prefill bucket.
+    /// Whether this bucket is an ingest (prefill) bucket.
     pub fn is_prefill(&self) -> bool {
-        self.function == "prefill"
+        !self.mode.host && !self.mode.progress && !self.mode.join
     }
 
     /// Whether this bucket is an expert-union join bucket.
     pub fn is_expert_join(&self) -> bool {
-        self.function == "expert_join"
+        self.mode.join
     }
 
-    /// Whether this bucket is a media computation rather than a causal-LM forward.
+    /// Whether this bucket is a host/media computation rather than a device token step.
     pub fn is_media(&self) -> bool {
-        !is_token_function(&self.function)
+        self.mode.host
     }
 
     /// Human-readable label combining function name and mode.
@@ -222,6 +177,8 @@ impl Buckets {
         shapes: &[uniserve::schedule::Bucket],
         sampled: bool,
     ) -> Result<Self> {
+        use uniserve::schedule::Bucket as Planned;
+
         let mut buckets = Vec::new();
         for shape in shapes {
             if shape.requests == 0 {
@@ -230,61 +187,59 @@ impl Buckets {
                     shape.function
                 )));
             }
-            let function = shape.function.as_ref();
-            match function {
-                "decode" => {
-                    buckets.push(Bucket::decode(shape.requests, true).at_capacity(shape.capacity));
-                    if sampled {
-                        buckets.push(
-                            Bucket::decode(shape.requests, false).at_capacity(shape.capacity),
-                        );
-                    }
+            let function = shape.function.clone();
+            if shape.flags & Planned::JOIN != 0 {
+                buckets.push(
+                    Bucket::step(function, StepMode::EXPERT_JOIN, 1, 1)
+                        .at_capacity(shape.capacity),
+                );
+            } else if shape.flags & Planned::HOST != 0 {
+                buckets.push(
+                    Bucket::step(function, StepMode::HOST, shape.requests, shape.tokens)
+                        .at_capacity(shape.capacity),
+                );
+            } else if shape.flags & Planned::VERIFY != 0 {
+                if shape.tokens < shape.requests {
+                    return Err(Error::Invalid(format!(
+                        "runner planned verification bucket `{}` with {} tokens for {} requests",
+                        shape.function, shape.tokens, shape.requests
+                    )));
                 }
-                "verify" => {
-                    if shape.tokens < shape.requests {
-                        return Err(Error::Invalid(format!(
-                            "runner planned `verify` bucket with {} tokens for {} requests",
-                            shape.tokens, shape.requests
-                        )));
-                    }
-                    let drafts = (shape.tokens / shape.requests).saturating_sub(1);
+                let tokens = shape.requests * (shape.tokens / shape.requests);
+                buckets.push(
+                    Bucket::step(function.clone(), StepMode::VERIFY_GREEDY, shape.requests, tokens)
+                        .at_capacity(shape.capacity),
+                );
+                if sampled {
                     buckets.push(
-                        Bucket::verify(shape.requests, drafts, true).at_capacity(shape.capacity),
+                        Bucket::step(function, StepMode::VERIFY_SAMPLED, shape.requests, tokens)
+                            .at_capacity(shape.capacity),
                     );
-                    if sampled {
-                        buckets.push(
-                            Bucket::verify(shape.requests, drafts, false)
-                                .at_capacity(shape.capacity),
-                        );
-                    }
                 }
-                "prefill" => {
-                    let tokens = shape.tokens.max(shape.requests);
-                    for mode in [
-                        StepMode::PREFILL_WRITE,
-                        StepMode::PREFILL_OUTPUT,
-                        StepMode::PREFILL_GREEDY,
-                        StepMode::PREFILL_SCORED,
-                    ] {
-                        buckets.push(
-                            Bucket::prefill(shape.requests, tokens, mode)
-                                .at_capacity(shape.capacity),
-                        );
-                    }
+            } else if shape.flags & Planned::PROGRESS != 0 {
+                let tokens = shape.tokens.max(shape.requests);
+                buckets.push(
+                    Bucket::step(function.clone(), StepMode::DECODE_GREEDY, shape.requests, tokens)
+                        .at_capacity(shape.capacity),
+                );
+                if sampled {
+                    buckets.push(
+                        Bucket::step(function, StepMode::DECODE_SAMPLED, shape.requests, tokens)
+                            .at_capacity(shape.capacity),
+                    );
                 }
-                "expert_join" => {
-                    buckets.push(Bucket::expert_join().at_capacity(shape.capacity));
-                }
-                other => {
-                    buckets.push(Bucket {
-                        function: Cow::Owned(other.to_owned()),
-                        mode: StepMode::DECODE_GREEDY,
-                        rows: shape.requests,
-                        tokens: shape.tokens.max(shape.requests),
-                        extent: Extent::None,
-                        serves: None,
-                        capacity: shape.capacity,
-                    });
+            } else {
+                let tokens = shape.tokens.max(shape.requests);
+                for mode in [
+                    StepMode::PREFILL_WRITE,
+                    StepMode::PREFILL_OUTPUT,
+                    StepMode::PREFILL_GREEDY,
+                    StepMode::PREFILL_SCORED,
+                ] {
+                    buckets.push(
+                        Bucket::step(function.clone(), mode, shape.requests, tokens)
+                            .at_capacity(shape.capacity),
+                    );
                 }
             }
         }
@@ -296,16 +251,15 @@ impl Buckets {
 
     /// The scheduled function names a runner over these buckets serves.
     ///
-    /// `"expert_join"` is an auxiliary bucket issued beside a batch and serves no scheduled
-    /// function.
+    /// Expert-union join buckets (`mode.join`) are auxiliary buckets issued beside a batch and
+    /// serve no scheduled function.
     pub(crate) fn functions(&self) -> Vec<String> {
         let mut served = BTreeSet::new();
         for bucket in self.iter() {
-            let name = bucket.function.as_ref();
-            if name == "expert_join" {
+            if bucket.mode.join {
                 continue;
             }
-            served.insert(name.to_owned());
+            served.insert(bucket.function.as_ref().to_owned());
         }
         served.into_iter().collect()
     }
@@ -356,6 +310,69 @@ impl Buckets {
 }
 
 #[cfg(test)]
+impl Bucket {
+    /// The bucket of a rank's join: one step's forward over one row that holds no token.
+    pub(crate) const fn expert_join() -> Self {
+        Self {
+            function: Cow::Borrowed("expert_join"),
+            mode: StepMode::EXPERT_JOIN,
+            rows: 1,
+            tokens: 1,
+            extent: Extent::None,
+            serves: None,
+            capacity: 0,
+        }
+    }
+
+    /// A decode bucket of `rows` rows.
+    pub const fn decode(rows: u32, greedy: bool) -> Self {
+        Self {
+            function: Cow::Borrowed("decode"),
+            mode: if greedy {
+                StepMode::DECODE_GREEDY
+            } else {
+                StepMode::DECODE_SAMPLED
+            },
+            rows,
+            tokens: rows,
+            extent: Extent::None,
+            serves: None,
+            capacity: 0,
+        }
+    }
+
+    /// A verification bucket of `rows` verifications of at most `drafts` drafts each.
+    pub(crate) const fn verify(rows: u32, drafts: u32, greedy: bool) -> Self {
+        Self {
+            function: Cow::Borrowed("verify"),
+            mode: if greedy {
+                StepMode::VERIFY_GREEDY
+            } else {
+                StepMode::VERIFY_SAMPLED
+            },
+            rows,
+            tokens: rows * (drafts + 1),
+            extent: Extent::None,
+            serves: None,
+            capacity: 0,
+        }
+    }
+
+    /// A prefill bucket of `rows` rows holding `tokens` tokens with `mode`.
+    pub(crate) const fn prefill(rows: u32, tokens: u32, mode: StepMode) -> Self {
+        Self {
+            function: Cow::Borrowed("prefill"),
+            mode,
+            rows,
+            tokens,
+            extent: Extent::None,
+            serves: None,
+            capacity: 0,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -364,12 +381,20 @@ mod tests {
         requests: u32,
         tokens: u32,
     ) -> uniserve::schedule::Bucket {
+        use uniserve::schedule::Bucket as Planned;
+        let flags = match function {
+            "decode" => Planned::PROGRESS,
+            "verify" => Planned::PROGRESS | Planned::VERIFY,
+            "expert_join" => Planned::JOIN,
+            _ => 0,
+        };
         uniserve::schedule::Bucket {
             function: function.into(),
             tokens,
             requests,
             micros: 0,
             capacity: 0,
+            flags,
         }
     }
 

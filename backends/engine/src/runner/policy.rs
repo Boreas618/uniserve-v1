@@ -65,8 +65,25 @@ pub(crate) enum Decision {
     Execute,
 }
 
+fn mode_flags(mode: crate::batch::StepMode) -> u8 {
+    let mut flags = 0;
+    if mode.progress {
+        flags |= Shape::PROGRESS;
+    }
+    if mode.verifies {
+        flags |= Shape::VERIFY;
+    }
+    if mode.join {
+        flags |= Shape::JOIN;
+    }
+    if mode.host {
+        flags |= Shape::HOST;
+    }
+    flags
+}
+
 /// `bucket` as the runner reads it: its function at its tokens, rows, and expert capacity class;
-/// `None` for a host or media bucket or an auxiliary `"expert_join"` bucket.
+/// `None` for a host or media bucket or an auxiliary join bucket.
 pub(crate) fn shape(bucket: &Bucket) -> Option<Shape> {
     if bucket.extent != crate::batch::Extent::None
         || bucket.mode.host
@@ -81,11 +98,12 @@ pub(crate) fn shape(bucket: &Bucket) -> Option<Shape> {
         requests: bucket.rows,
         micros: 0,
         capacity: bucket.capacity,
+        flags: mode_flags(bucket.mode),
     })
 }
 
 /// A batch's shape as the runner reads it: the bucket of its function at its tokens and rows;
-/// `None` for a host, media, or `"expert_join"` batch.
+/// `None` for a host, media, or join batch.
 pub(crate) fn batch_shape(shape: &crate::batch::Shape) -> Option<Shape> {
     if shape.extent != crate::batch::Extent::None
         || shape.mode.host
@@ -99,6 +117,7 @@ pub(crate) fn batch_shape(shape: &crate::batch::Shape) -> Option<Shape> {
         requests: shape.rows,
         micros: 0,
         capacity: 0,
+        flags: mode_flags(shape.mode),
     })
 }
 
@@ -570,6 +589,7 @@ mod tests {
             requests: 2,
             micros: 0,
             capacity: 0,
+            flags: Shape::PROGRESS | Shape::VERIFY,
         };
         assert_eq!(decisions.of("verify", 7).unwrap(), Decision::Replay(shape));
     }

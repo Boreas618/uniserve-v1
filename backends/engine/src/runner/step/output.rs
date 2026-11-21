@@ -453,17 +453,12 @@ pub(crate) fn attach_proposals(
     if drafts == 0 {
         return Ok(());
     }
-    for (index, (call, output)) in columns.rows.calls.iter().zip(calls).enumerate() {
+    for (call, output) in columns.rows.calls.iter().zip(calls) {
         if output.status != CallStatus::Ok || output.tokens.is_empty() {
             continue;
         }
-        let row = if call.function == "verify" || call.function == "decode" {
-            index
-        } else {
-            let Some(last) = (call.rows.end as usize).checked_sub(1) else {
-                continue;
-            };
-            last
+        let Some(row) = (call.rows.end as usize).checked_sub(1) else {
+            continue;
         };
         let base = row * drafts;
         let slice = proposals.get(base..base + drafts).ok_or_else(|| {

@@ -244,7 +244,7 @@ impl Forward for Products {
     }
 
     fn eager_buckets(&self) -> Vec<Bucket> {
-        vec![Bucket::decode(1, true)]
+        vec![Bucket::step("decode", engine::batch::StepMode::DECODE_GREEDY, 1, 1)]
     }
 
     fn forward(&self, _bucket: &Bucket) -> Result<Vec<Tensor>> {
@@ -384,7 +384,7 @@ fn compare(
     };
     runner.graphs.profile_run(&runner)?;
 
-    let bucket = Bucket::decode(1, true);
+    let bucket = Bucket::step("decode", engine::batch::StepMode::DECODE_GREEDY, 1, 1);
     runner.graphs.prepare_inputs(&runner, &bucket, |columns| {
         runner.idle_inputs(&bucket, columns)
     })?;

@@ -423,6 +423,7 @@ mod tests {
             requests: tokens,
             micros,
             capacity: 0,
+            flags: Bucket::PROGRESS | Bucket::VERIFY,
         };
         let measured = Budget {
             buckets: vec![verify(4, 100), verify(16, 400)],

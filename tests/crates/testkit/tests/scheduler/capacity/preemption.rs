@@ -270,21 +270,22 @@ fn a_shortage_waits_for_what_was_given_back_then_and_not_for_later_give_backs() 
     }
     harness.settle(100);
 
-    let growing = harness.submit(token(10, 5, 30));
-    let ending = harness.submit(token(11, 6, 4));
+    let growing = harness.submit(token(10, 7, 30));
+    let ending = harness.submit(token(11, 5, 30));
     harness.run_until(40, |harness| {
         harness.tokens(growing).len() >= 2 && !harness.tokens(ending).is_empty()
     });
 
     // From now on a `Detach` is never responded to, and every other response comes 30 turns
-    // after its request: the first victim's `Evict` is still on its way back when the idle
-    // request ends.
+    // after its request: the first victim's `Evict` is still on its way back when the other
+    // request ends and submits its `Detach`.
     harness
         .pool
         .withhold(|request, _| matches!(request, Request::Detach { .. }));
     harness.pool.delay(30);
     harness.pool.set_capacity(kv, Some((0, 0, 0)));
     harness.run_until(40, |harness| evicted(harness));
+    harness.apply(Message::Cancel(ending, FinishReason::Stop));
     harness.run_until(40, |harness| harness.terminal(ending).is_some());
     let detached = harness
         .taken()

@@ -324,7 +324,7 @@ impl Scheduler {
         let Some(request) = self.requests.get(&id) else {
             return;
         };
-        let Some(owner) = kv::kv_owner(request) else {
+        let Some(owner) = kv::kv_owner(request, &self.groups) else {
             return self.finish(id, handoff_migratable(None));
         };
         let lease = u64::try_from(self.config.lease.as_nanos()).unwrap_or(u64::MAX);
@@ -657,7 +657,7 @@ impl Scheduler {
         let Some(request) = self.requests.get(&id) else {
             return 0;
         };
-        let Some(owner) = kv::kv_owner(request) else {
+        let Some(owner) = kv::kv_owner(request, &self.groups) else {
             return 0;
         };
         let mut short: u32 = 0;

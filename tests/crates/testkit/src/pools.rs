@@ -168,10 +168,10 @@ pub fn capacity(launch: &EngineArgs, cache: &CacheLayout) -> Capacity {
         StepMode::PREFILL_SCORED,
     ]
     .into_iter()
-    .map(|mode| Shape::prefill(BATCH_CALLS, BATCH_TOKENS, mode));
-    let decodes = [true, false]
+    .map(|mode| Shape::step("prefill", mode, BATCH_CALLS, BATCH_TOKENS));
+    let decodes = [StepMode::DECODE_GREEDY, StepMode::DECODE_SAMPLED]
         .into_iter()
-        .map(|greedy| Shape::decode(BATCH_CALLS, greedy));
+        .map(|mode| Shape::step("decode", mode, BATCH_CALLS, BATCH_CALLS));
     // The batches the launch's worker group keeps in flight, as a rank of it reports its window.
     #[expect(
         clippy::expect_used,

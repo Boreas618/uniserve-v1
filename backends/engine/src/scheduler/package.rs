@@ -579,12 +579,12 @@ impl Scheduler {
         Schedule::new(builtins.clone(), module.cloned(), fuel).map(drop)
     }
 
-    /// The groups a schedule sees: those whose workers serve `"prefill"` (falling back to any
-    /// group serving a function when none serves `"prefill"`, such as a decode-only test fixture),
-    /// by their index in the scheduler's groups.
+    /// The groups a schedule sees: those whose workers serve an ingest function (falling back to
+    /// any group serving a function when none serves an ingest function, such as a decode-only
+    /// test fixture), by their index in the scheduler's groups.
     fn scheduled_groups(&self) -> Vec<usize> {
         let primary: Vec<usize> = (0..self.groups.len())
-            .filter(|&index| self.groups[index].serves("prefill"))
+            .filter(|&index| self.groups[index].capacity.ingest_function().is_some())
             .collect();
         if !primary.is_empty() {
             return primary;
@@ -595,8 +595,8 @@ impl Scheduler {
     }
 
     /// The tokens `request`'s next call computes, as the schedule reads them (`pending()`): the
-    /// prompt left for a prefill, one for a decode, one and its drafts for a verification, one
-    /// for an image encoding; none while the step cannot form its call (its blocks or its
+    /// prompt left for an ingest call, one for a decode, one and its drafts for a verification,
+    /// one for an image encoding; none while the step cannot form its call (its blocks or its
     /// consumer's window, [`Request::callable`]) or it has no call ready.
     fn pending(&self, request: &Request) -> u32 {
         let prompt_left = request
@@ -610,12 +610,18 @@ impl Scheduler {
         if request.status != RequestStatus::Running || !request.callable {
             return 0;
         }
-        match request.ready_functions(&self.groups).next() {
-            None => 0,
-            Some("prefill") => prompt_left.max(1),
-            Some("verify") => 1 + request.drafts(),
+        let Some(function) = request.ready_functions(&self.groups).next() else {
+            return 0;
+        };
+        let group = request
+            .placement
+            .get(function)
+            .and_then(|id| self.group(*id));
+        match group {
+            Some(group) if group.capacity.is_ingest(function) => prompt_left.max(1),
+            Some(group) if group.capacity.is_verify(function) => 1 + request.drafts(),
             // A decode or an image encoding.
-            Some(_) => 1,
+            _ => 1,
         }
     }
 
@@ -637,11 +643,14 @@ impl Scheduler {
         }
     }
 
-    /// The queue number of the group that holds running `request`: the group of `"prefill"`,
-    /// falling back to any placed group.
+    /// The queue number of the group that holds running `request`: the group of its ingest
+    /// function, falling back to any placed group.
     fn holder(request: &Request, groups: &[usize], all: &[super::WorkerGroup]) -> Option<usize> {
-        if let Some(held) = request.placement.get("prefill").copied()
-            && let Some(position) = groups.iter().position(|&index| all[index].id() == held)
+        if let Some(held) = request.placement.iter().find_map(|(function, &group)| {
+            all.iter()
+                .any(|entry| entry.id() == group && entry.capacity.is_ingest(function))
+                .then_some(group)
+        }) && let Some(position) = groups.iter().position(|&index| all[index].id() == held)
         {
             return Some(position);
         }
@@ -769,18 +778,18 @@ impl Scheduler {
         batch: &crate::batch::Batch,
         output: &crate::batch::BatchOutput,
     ) {
-        let function = match batch.function.as_ref() {
-            "prefill" => "prefill",
-            "decode" => "decode",
-            "verify" => "verify",
-            _ => return,
-        };
+        if batch.shape.is_media() || batch.shape.is_expert_join() {
+            return;
+        }
         let measured = output.timing.device_us;
         if measured == 0 || output.calls.is_empty() {
             return;
         }
 
-        let call = uniserve::model::Forward::new(function, batch.columns.tokens() as u32);
+        let call = uniserve::model::Forward::named(
+            batch.function.as_ref().to_owned(),
+            batch.columns.tokens() as u32,
+        );
         let requests = u32::try_from(batch.requests.len()).unwrap_or(u32::MAX);
         let Some(shape) = Bucket::fit(&self.served_shapes(), &call, requests) else {
             return;

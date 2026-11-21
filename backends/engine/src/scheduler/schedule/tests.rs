@@ -6,7 +6,7 @@ use proto::config::{KvCacheConfig, WorkerGroupRole};
 use proto::request::{GenerationFeatures, GenerationLimits, GenerationRequest, RequestId};
 use storage::runtime::{self, Completion, Medium, OwnerId};
 
-use super::super::tests::{A, Bench, KV, OWNER_A, bench, key};
+use super::super::tests::{A, Bench, KV, OWNER_A, bench, buckets_for, key, serve_functions};
 use super::super::{Blocks, Output, Request, RequestStatus};
 
 /// The event window a test's consumer states in its welcome.
@@ -34,10 +34,7 @@ fn tokens(id: u64, prompt: &[u32], max: usize) -> GenerationRequest {
 fn serve(bench: &mut Bench, index: usize, role: WorkerGroupRole, functions: &[&str]) {
     let group = &mut bench.scheduler.groups[index];
     group.config.role = role;
-    group.capacity.functions = functions
-        .iter()
-        .map(|name| ((*name).to_owned(), group.capacity.slots))
-        .collect();
+    serve_functions(&mut group.capacity, functions);
 }
 
 /// Request 1 of the bench, attached to group A, running with its prefill placed there.
@@ -58,6 +55,7 @@ fn running(bench: &mut Bench) -> RequestId {
 #[test]
 fn a_call_takes_its_tokens_and_one_call_from_the_step() {
     let mut bench = bench(1024);
+    serve(&mut bench, 0, WorkerGroupRole::Model, &["prefill", "decode", "encode_image"]);
     let scheduler = &mut bench.scheduler;
     scheduler.tune(|tuning| tuning.chunked_prefill_size = std::num::NonZeroUsize::new(8));
     let mut request = Request::new(tokens(1, &[1; 20], 4).into(), 1, Instant::now(), WINDOW, 0);
@@ -182,21 +180,21 @@ fn a_generation_of_no_drafts_decodes_on_the_same_group() {
     let functions = |names: &[&str]| -> BTreeMap<String, u32> {
         names.iter().map(|name| ((*name).to_owned(), 16)).collect()
     };
-    let verifying = functions(&["prefill", "verify"]);
-    let decoding = functions(&["prefill", "decode"]);
-    let limits = |draft_tokens, functions: &BTreeMap<String, u32>| super::super::GraphLimits {
+    let verifying = ["prefill", "verify"];
+    let decoding = ["prefill", "decode"];
+    let limits = |draft_tokens, names: &[&str]| super::super::GraphLimits {
         config: proto::config::SchedulerConfig {
             draft_tokens,
             ..proto::config::SchedulerConfig::default()
         },
-        buckets: Vec::new(),
-        functions: vec![(A, functions.clone())],
+        buckets: vec![(A, buckets_for(names, 16))],
+        functions: vec![(A, functions(names))],
         max_logprobs: 0,
     };
 
     let mut bench = bench(1024);
     bench.scheduler.groups[0].capacity.cache_groups = vec![(ContextPolicy::append(), 16)];
-    bench.scheduler.groups[0].capacity.functions = verifying.clone();
+    serve_functions(&mut bench.scheduler.groups[0].capacity, &verifying);
     bench.scheduler.config.draft_tokens = 2;
     let id = running(&mut bench);
     let request = bench.scheduler.requests.get_mut(&id).unwrap();
@@ -226,6 +224,7 @@ fn a_generation_of_no_drafts_decodes_on_the_same_group() {
 #[test]
 fn headroom_leaves_the_units_a_short_request_waits_for() {
     let mut bench = bench(1024);
+    serve(&mut bench, 0, WorkerGroupRole::Model, &["prefill", "decode"]);
     bench.scheduler.groups[0].capacity.cache_groups = vec![(ContextPolicy::append(), 4)];
     let first = running(&mut bench);
     let scheduler = &mut bench.scheduler;

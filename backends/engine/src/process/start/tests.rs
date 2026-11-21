@@ -542,16 +542,27 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
 /// What a worker group serving `functions` states, with a prefill bucket of `tokens` tokens and
 /// encoder outputs of `feature_bytes` a token.
 fn capacity(functions: &[&str], tokens: u32, feature_bytes: u32) -> Capacity {
+    let mut encoders = BTreeMap::new();
+    let mut buckets = vec![
+        Shape::prefill(4, tokens, StepMode::PREFILL_OUTPUT),
+        Shape::decode(4, false),
+    ];
+    for &f in functions {
+        if f == "encode_image" {
+            encoders.insert(proto::request::ImageEncoder::Vision, f.to_owned());
+            buckets.push(Shape::encode_image(4, 0));
+        } else if f == "encode_latent" {
+            encoders.insert(proto::request::ImageEncoder::Latent, f.to_owned());
+            buckets.push(Shape::host_tokens(f.to_owned(), 4, 0));
+        }
+    }
     Capacity {
         functions: functions.iter().map(|f| ((*f).to_owned(), 4)).collect(),
         slots: 4,
         kv_cache: None,
         cache_groups: Vec::new(),
         seeds: Vec::new(),
-        buckets: vec![
-            Shape::prefill(4, tokens, StepMode::PREFILL_OUTPUT),
-            Shape::decode(4, false),
-        ],
+        buckets,
         max_model_len: 4096,
         bos_token_id: 1,
         eos_token_ids: vec![2],
@@ -559,7 +570,7 @@ fn capacity(functions: &[&str], tokens: u32, feature_bytes: u32) -> Capacity {
         feature_bytes,
         encoder_identity: String::new(),
         call_window: 2,
-        ..Capacity::default()
+        encoders,
     }
 }
 

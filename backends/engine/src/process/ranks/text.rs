@@ -291,18 +291,26 @@ impl ModelRunner {
             functions.insert(function.clone(), config.slots.max(1));
         }
 
-        // The shapes a batch is formed against: a drafter's bucket is issued behind the batch it
-        // follows, and no batch states it.
-        let buckets: Vec<_> = config
+        // The shapes a batch is formed against: auxiliary join buckets serve no scheduled call.
+        let mut buckets: Vec<_> = config
             .buckets
             .iter()
-            .filter(|bucket| !matches!(bucket.function.as_ref(), "draft" | "expert_join"))
+            .filter(|bucket| !bucket.mode.join)
             .map(|bucket| bucket.shape())
             .collect();
 
+        let mut encoders = BTreeMap::new();
         let mut feature_bytes = 0;
-        if images.is_some() {
-            functions.insert("encode_image".to_owned(), config.slots.max(1));
+        if images.is_some()
+            && let Some(function) = ContentState::function_name(text_model)
+        {
+            functions.insert(function.clone(), config.slots.max(1));
+            encoders.insert(proto::request::ImageEncoder::Vision, function.clone());
+            buckets.push(crate::batch::Shape::host_tokens(
+                function,
+                config.slots.max(1),
+                0,
+            ));
             feature_bytes = ContentState::row_bytes(text_model);
         }
 
@@ -329,7 +337,7 @@ impl ModelRunner {
             // the rank start (`crate::process::ranks::capacities`).
             encoder_identity: String::new(),
             call_window: u32::try_from(window).unwrap_or(u32::MAX),
-            ..Capacity::default()
+            encoders,
         })
     }
 }

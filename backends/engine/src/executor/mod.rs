@@ -218,7 +218,7 @@ impl Executor for WorkerExecutor {
     fn submit(&self, batch: Batch) {
         let group = batch.group;
         let shadow = lock(&self.shadow).shadow(&batch);
-        let before = matches!(batch.function.as_ref(), "decode" | "verify");
+        let before = batch.shape.mode.progress;
 
         // A decode's or a verification's shadow batch computes before the batch, on the state
         // the batch finds (module documentation).
@@ -464,7 +464,7 @@ impl Shadow {
     fn shadow(&mut self, batch: &Batch) -> Option<(u64, Batch)> {
         if self.pass.is_none() {
             let (generation, last) = self.trial.as_mut()?;
-            let judged = matches!(batch.function.as_ref(), "decode" | "verify")
+            let judged = batch.shape.mode.progress
                 && batch.kernels == *generation
                 && crate::probes::attached(MODEL_FORWARD);
             let due = last

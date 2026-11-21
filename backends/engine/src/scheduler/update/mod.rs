@@ -165,7 +165,7 @@ impl Scheduler {
             complete(request, batch.function.as_ref(), index);
             // The call's tokens leave those in flight whatever its output: a token call that
             // computes on is one that follows it.
-            if matches!(batch.function.as_ref(), "decode" | "verify") {
+            if batch.shape.mode.progress {
                 request.num_tokens_in_flight = request
                     .num_tokens_in_flight
                     .saturating_sub(tokens_of(&batch, row));
@@ -193,10 +193,12 @@ impl Scheduler {
 
             request.last_progress = Instant::now();
 
-            match batch.function.as_ref() {
-                "prefill" => self.update_prefill(id, &batch, row, call),
-                "decode" | "verify" => self.update_decode(id, &batch, row, call),
-                _ => self.update_media(id, &batch, row, call),
+            if batch.shape.is_prefill() {
+                self.update_prefill(id, &batch, row, call);
+            } else if batch.shape.mode.progress {
+                self.update_decode(id, &batch, row, call);
+            } else {
+                self.update_media(id, &batch, row, call);
             }
         }
 
@@ -289,7 +291,7 @@ impl Scheduler {
         if !self.requests.contains_key(&id) {
             return;
         }
-        if matches!(batch.function.as_ref(), "encode_image" | "encode_latent") {
+        if batch.shape.is_media() {
             self.commit_encoding(id, batch, row);
             // The request holds the output now; its next encoding is of the next it lacks.
             if let Some(request) = self.requests.get_mut(&id) {

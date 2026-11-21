@@ -26,7 +26,6 @@
 //! state a prompt that transfers its KV keeps at its end `p`, which ends no block, lies at the
 //! position of the block that holds token `p - 1` (`kv::state_position`).
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::iter;
 use std::ops::Range;
@@ -36,9 +35,8 @@ use crate::batch::ValidationResult;
 use crate::batch::philox::{DrawAddress, request_sampling_key};
 use crate::batch::{
     Batch, Extent, MediaRow, NewSlot, Row, Shape, StateCopy, StepMode, VisionRows,
-    is_token_function,
 };
-use proto::request::{GenerationRequest, ImageEncoder, RequestId, SamplingParams};
+use proto::request::{GenerationRequest, RequestId, SamplingParams};
 use uniserve::sampling::commit::{self, COMMIT_FIELDS};
 use uniserve::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
 
@@ -111,17 +109,23 @@ impl Scheduler {
         }
 
         // Where the call starts and how many of its tokens the context gives: a verification's
-        // first token is its committed token and the rest its drafts. A refill evaluates tokens
-        // the cache holds, from the end of the draft cache, and writes only the draft cache.
+        // first token is its committed token and the rest its drafts.
+        let is_ingest = capacity.is_ingest(function);
+        let is_verify = capacity.is_verify(function);
+        let is_progress = capacity.is_progress(function);
+        let is_decode = is_progress && !is_verify;
         let prompt = request.num_prompt_tokens;
-        let (start, context_tokens, writes) = match function {
-            "prefill" => (request.num_computed_tokens, tokens, true),
-            "decode" if tokens == 1 => (request.num_computed_tokens, 1, true),
-            "verify" => (request.num_computed_tokens, 1, true),
-            _ => return None,
+        let (start, context_tokens, writes) = if is_ingest {
+            (request.num_computed_tokens, tokens, true)
+        } else if is_decode && tokens == 1 {
+            (request.num_computed_tokens, 1, true)
+        } else if is_verify {
+            (request.num_computed_tokens, 1, true)
+        } else {
+            return None;
         };
         let end = start.checked_add(tokens)?;
-        if function == "prefill" && end > prompt {
+        if is_ingest && end > prompt {
             return None;
         }
 
@@ -147,17 +151,19 @@ impl Scheduler {
 
         // One call writes an image block whole. A decode and a verification continue from their
         // slot's progress on the device, so only they read a token in flight.
-        if cut || (!matches!(function, "decode" | "verify") && ids.contains(&-1)) {
+        if cut || (!is_progress && ids.contains(&-1)) {
             return None;
         }
 
         // Only the chunk that ends the prompt samples, and not when the context ends with an
         // image block; a decode and a verification sample their row.
         let image_end = ends_with_image(input);
-        let samples = match function {
-            "decode" | "verify" => true,
-            "prefill" => end == prompt && !image_end,
-            _ => false,
+        let samples = if is_progress {
+            true
+        } else if is_ingest {
+            end == prompt && !image_end
+        } else {
+            false
         };
         let generated = request.generated_ids();
 
@@ -181,8 +187,7 @@ impl Scheduler {
         // after it: the next input, after the last the next prompt token, after the prompt's last
         // none. A chunk with image blocks scores nothing.
         let mut targets = vec![-1; tokens as usize];
-        if function == "prefill" && input.sampling.prompt_logprobs_requested() && vision.is_empty()
-        {
+        if is_ingest && input.sampling.prompt_logprobs_requested() && vision.is_empty() {
             let next = match input.prompt_token_ids.get(text_end) {
                 Some(&token) => i32::try_from(token).ok()?,
                 None => -1,
@@ -201,10 +206,10 @@ impl Scheduler {
             super::group::state_interval(capacity),
         ) {
             state_interval_tokens = interval;
-            if function == "prefill" {
+            if is_ingest {
                 state_flag |= 1;
             }
-            if function == "prefill"
+            if is_ingest
                 && start < end
                 && end == request.num_prompt_tokens
                 && request.generation().is_some_and(|input| input.transfer)
@@ -216,8 +221,8 @@ impl Scheduler {
             }
             keep = kept_for(
                 request,
-                function,
-                (kept_from(request, function, start), end),
+                is_ingest,
+                (kept_from(request, is_verify, start), end),
                 block,
                 interval,
             );
@@ -229,15 +234,22 @@ impl Scheduler {
             key: request_sampling_key(input.sampling.seed, 0, id.0, 0),
             position: u64::from(after),
         };
-        let drawn = request.completed.get("decode").copied().unwrap_or(0)
-            + u32::from(start >= prompt && !image_end);
+        let decoded = capacity
+            .progress_function()
+            .filter(|progress| !capacity.is_verify(progress))
+            .and_then(|progress| request.completed.get(progress).copied())
+            .unwrap_or(0);
+        let drawn = decoded + u32::from(start >= prompt && !image_end);
 
         // The commit row: how the step advances the slot's device state.
-        let mode = match function {
-            "decode" => commit::mode::DECODE,
-            "verify" => commit::mode::VERIFY,
-            "prefill" if samples => commit::mode::EXPLICIT,
-            _ => commit::mode::CACHE,
+        let mode = if is_decode {
+            commit::mode::DECODE
+        } else if is_verify {
+            commit::mode::VERIFY
+        } else if is_ingest && samples {
+            commit::mode::EXPLICIT
+        } else {
+            commit::mode::CACHE
         };
         let columns = &batch.columns;
         let row = u32::try_from(columns.rows.calls.len()).ok()?;
@@ -261,10 +273,7 @@ impl Scheduler {
         cells[commit::column::MODE] = mode;
         cells[commit::column::TASK] = task;
         // A prefill states its cache extent.
-        cells[commit::column::CACHE_LENGTH] = match function {
-            "prefill" => i64::from(end),
-            _ => 0,
-        };
+        cells[commit::column::CACHE_LENGTH] = if is_ingest { i64::from(end) } else { 0 };
         cells[commit::column::LOGICAL] = logical;
         cells[commit::column::SAMPLING] = sampling;
         cells[commit::column::VISIBLE] = visible;
@@ -335,7 +344,7 @@ impl Scheduler {
         let calls = columns.rows.calls.len();
         columns.rows.calls.push(Row {
             slot,
-            function: static_function(function),
+            function: batch.function.clone(),
             cache_group: 0,
             rows: row..row + 1,
         });
@@ -393,12 +402,15 @@ impl Scheduler {
         let Some(request) = self.requests.get(&id) else {
             return false;
         };
+        let Some(capacity) = self.group(batch.group).map(|group| &group.capacity) else {
+            return false;
+        };
         let Some(slot) = request.slot_on(batch.group).filter(|slot| *slot != 0) else {
             return false;
         };
 
         let proto::request::Request::Generation(input) = &request.input;
-        let Some(row) = image_row(request, input, function, slot) else {
+        let Some(row) = image_row(request, input, capacity, function, slot) else {
             return false;
         };
 
@@ -508,21 +520,47 @@ impl Scheduler {
         let greedy_endings = sampling.iter().all(|row| greedy(*row));
         let greedy_rows = (0..columns.rows()).all(greedy);
 
-        let (function, mode) = match batch.function.as_ref() {
-            "prefill" if scores => (Cow::Borrowed("prefill"), StepMode::PREFILL_SCORED),
-            "prefill" if sampling.is_empty() => (Cow::Borrowed("prefill"), StepMode::PREFILL_WRITE),
-            "prefill" if greedy_endings => (Cow::Borrowed("prefill"), StepMode::PREFILL_GREEDY),
-            "prefill" => (Cow::Borrowed("prefill"), StepMode::PREFILL_OUTPUT),
-            "decode" if greedy_rows => (Cow::Borrowed("decode"), StepMode::DECODE_GREEDY),
-            "decode" => (Cow::Borrowed("decode"), StepMode::DECODE_SAMPLED),
-            "verify" if greedy_rows => (Cow::Borrowed("verify"), StepMode::VERIFY_GREEDY),
-            "verify" => (Cow::Borrowed("verify"), StepMode::VERIFY_SAMPLED),
-            "encode_image" | "encode_latent" => (Cow::Borrowed("encode_image"), StepMode::HOST),
-            _ => return None,
+        let capacity = &self.group(batch.group)?.capacity;
+        let f = batch.function.as_ref();
+        let mode = if capacity.is_ingest(f) {
+            if scores {
+                StepMode::PREFILL_SCORED
+            } else if sampling.is_empty() {
+                StepMode::PREFILL_WRITE
+            } else if greedy_endings {
+                StepMode::PREFILL_GREEDY
+            } else {
+                StepMode::PREFILL_OUTPUT
+            }
+        } else if capacity.is_verify(f) {
+            if greedy_rows {
+                StepMode::VERIFY_GREEDY
+            } else {
+                StepMode::VERIFY_SAMPLED
+            }
+        } else if capacity.is_progress(f) {
+            if greedy_rows {
+                StepMode::DECODE_GREEDY
+            } else {
+                StepMode::DECODE_SAMPLED
+            }
+        } else if capacity.is_encoder(f) {
+            StepMode::HOST
+        } else {
+            return None;
         };
 
-        let is_media = !is_token_function(&function);
-        let rows = if is_media {
+        let function = if mode.host {
+            capacity
+                .buckets
+                .iter()
+                .find(|shape| shape.function == f && shape.mode.host)
+                .or_else(|| capacity.buckets.iter().find(|shape| shape.mode.host))
+                .map_or_else(|| batch.function.clone(), |shape| shape.function.clone())
+        } else {
+            batch.function.clone()
+        };
+        let rows = if mode.host {
             batch.media.len()
         } else {
             columns.rows()
@@ -696,6 +734,7 @@ fn context(
 fn image_row(
     request: &Request,
     input: &GenerationRequest,
+    capacity: &Capacity,
     function: &str,
     slot: u32,
 ) -> Option<MediaRow> {
@@ -706,11 +745,7 @@ fn image_row(
         .iter()
         .flat_map(|image| image.encoders.iter().map(move |encoder| (image, encoder)))
         .nth(block)?;
-    let encodes = match encoder.encoder {
-        ImageEncoder::Vision => "encode_image",
-        ImageEncoder::Latent => "encode_latent",
-    };
-    if function != encodes {
+    if capacity.encoder_kind(function) != Some(encoder.encoder) {
         return None;
     }
     let output = u32::try_from(block).ok()?;
@@ -733,19 +768,6 @@ fn image_row(
         results: vec![output],
         reads: 0,
     })
-}
-
-/// Borrows static storage for canonical function names to keep hot-path batch assembly allocation-free.
-fn static_function(function: &str) -> Cow<'static, str> {
-    match function {
-        "prefill" => Cow::Borrowed("prefill"),
-        "decode" => Cow::Borrowed("decode"),
-        "verify" => Cow::Borrowed("verify"),
-        "encode_image" => Cow::Borrowed("encode_image"),
-        "encode_latent" => Cow::Borrowed("encode_latent"),
-        "expert_join" => Cow::Borrowed("expert_join"),
-        other => Cow::Owned(other.to_owned()),
-    }
 }
 
 /// The token request a request is.

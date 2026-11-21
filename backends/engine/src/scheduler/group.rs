@@ -189,11 +189,7 @@ pub(super) fn resolved(
         ));
     }
 
-    let sequences = |group: &&WorkerGroup| {
-        super::types::SEQUENCE_FUNCTIONS
-            .iter()
-            .any(|function| group.serves(function))
-    };
+    let sequences = |group: &&WorkerGroup| group.capacity.serves_tokens();
     if let Some(group) = groups
         .iter()
         .filter(sequences)
@@ -297,8 +293,24 @@ mod tests {
 
     fn capacity(functions: &[&str], rows: u32) -> Capacity {
         let mut map = BTreeMap::new();
+        let mut buckets = Vec::new();
+        let mut encoders = BTreeMap::new();
         for &function in functions {
             map.insert(function.to_owned(), rows);
+            match function {
+                "prefill" => buckets.push(Shape::prefill(rows, 512, StepMode::PREFILL_OUTPUT)),
+                "decode" => buckets.push(Shape::decode(rows, false)),
+                "verify" => buckets.push(Shape::verify(rows, rows * 4, false)),
+                "encode_image" => {
+                    encoders.insert(proto::request::ImageEncoder::Vision, function.to_owned());
+                    buckets.push(Shape::encode_image(rows, 0));
+                }
+                "encode_latent" => {
+                    encoders.insert(proto::request::ImageEncoder::Latent, function.to_owned());
+                    buckets.push(Shape::host_tokens(function.to_owned(), rows, 0));
+                }
+                _ => {}
+            }
         }
         Capacity {
             functions: map,
@@ -306,7 +318,7 @@ mod tests {
             kv_cache: None,
             cache_groups: Vec::new(),
             seeds: Vec::new(),
-            buckets: Vec::new(),
+            buckets,
             max_model_len: 4096,
             bos_token_id: 0,
             eos_token_ids: Vec::new(),
@@ -314,7 +326,7 @@ mod tests {
             feature_bytes: 0,
             encoder_identity: String::new(),
             call_window: 2,
-            ..Capacity::default()
+            encoders,
         }
     }
 
