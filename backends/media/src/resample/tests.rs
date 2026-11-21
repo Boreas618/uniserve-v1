@@ -52,3 +52,35 @@ fn bicubic_f32_resizes_to_the_same_size_as_a_copy() {
     let actual = bicubic_antialias_f32(&source, 2, 3, 4, 3, 4).unwrap();
     assert_eq!(actual, source);
 }
+
+/// Extents whose buffers overflow, or exceed the bound on what one resample holds
+/// (`limits::OUTPUT_BYTES`), are refused as invalid before anything is allocated.
+#[test]
+fn rasters_beyond_the_resample_bound_are_refused() {
+    use crate::Error;
+
+    // 2^28 channels of 2^28 x 256 pixels: 2^64 bytes, which wraps to zero unchecked.
+    let wrapping = bicubic_antialias_u8(&[], 1 << 28, 1 << 28, 256, 1 << 28, 255);
+    assert!(matches!(wrapping, Err(Error::Invalid(_))), "{wrapping:?}");
+    // 4294853786 x 1431693603 x 3 bytes is 2^64 + 41258, which wraps to 41258 unchecked.
+    let source = vec![0u8; 41_258];
+    let wrapping = lanczos_resize(
+        &source,
+        4_294_853_786,
+        1_431_693_603,
+        4_294_853_786,
+        1_431_693_603,
+    );
+    assert!(matches!(wrapping, Err(Error::Invalid(_))), "{wrapping:?}");
+
+    // A one-pixel image enlarged to 65535 x 65535: a 12.9 GB result.
+    let enlarged = bicubic_antialias_u8(&[0; 3], 3, 1, 1, 65_535, 65_535);
+    assert!(matches!(enlarged, Err(Error::Invalid(_))), "{enlarged:?}");
+    // A column turned into a row passes through a 65535 x 65535 intermediate raster.
+    let column = vec![0u8; 65_535 * 3];
+    let turned = lanczos_resize(&column, 1, 65_535, 65_535, 1);
+    assert!(matches!(turned, Err(Error::Invalid(_))), "{turned:?}");
+    // Coprime rates need 48001 filters of 44114 taps.
+    let coprime = sinc_resample(&[0.0; 2], 1, 2, 44_100, 48_001);
+    assert!(matches!(coprime, Err(Error::Invalid(_))), "{coprime:?}");
+}

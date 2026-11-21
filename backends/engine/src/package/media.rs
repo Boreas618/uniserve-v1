@@ -2,6 +2,10 @@
 //!
 //! Exposes pure container decoding, probing, LANCZOS image resizing, H.264/AAC encoding, and MP4
 //! muxing to host-side WebAssembly packages (`Processor`, `Handler`) with zero model knowledge.
+//!
+//! The extents a package passes are its own, so every result is sized with checked arithmetic
+//! and refused before the host does the work when it exceeds [`PACKAGE_BYTES`], the most a
+//! package's linear memory can receive.
 
 use std::io::Write;
 use std::time::Duration;
@@ -17,6 +21,30 @@ use uniserve::{Error, Result};
 
 /// Default timeout for container probes executed through `uniserve-media`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most bytes one media call returns to a package: the result is copied into the package's
+/// linear memory, which its budget bounds (`registry::Budget::DAEMON`, the budget of the
+/// processors and handlers this object serves), so a larger result could never be delivered.
+const PACKAGE_BYTES: usize = registry::Budget::DAEMON.memory;
+
+/// The bytes of a result `what` whose extents are `factors`.
+///
+/// # Errors
+///
+/// When the product overflows or exceeds [`PACKAGE_BYTES`].
+fn result_bytes(what: &str, factors: &[u64]) -> Result<usize> {
+    factors
+        .iter()
+        .try_fold(1u64, |product, &factor| product.checked_mul(factor))
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .filter(|&bytes| bytes <= PACKAGE_BYTES)
+        .ok_or_else(|| {
+            Error::new(format!(
+                "{what} of extents {factors:?} exceeds the {PACKAGE_BYTES} bytes a package can \
+                 receive"
+            ))
+        })
+}
 
 /// Stateless host service implementing [`MediaObject`] over `backends/media`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -107,13 +135,15 @@ impl MediaObject for HostMedia {
         (dst_w, dst_h): (u32, u32),
         (left, top, crop_w, crop_h): (u32, u32, u32, u32),
     ) -> Result<Vec<u8>> {
-        let expected = src_w as usize * src_h as usize * 3;
-        if rgb.len() != expected {
+        // Two `u32` sides and three channels cannot overflow 128 bits.
+        let expected = u128::from(src_w) * u128::from(src_h) * 3;
+        if expected != rgb.len() as u128 {
             return Err(Error::new(format!(
                 "resize_image expected {expected} RGB24 bytes for {src_w}x{src_h}, got {}",
                 rgb.len()
             )));
         }
+        result_bytes("a resized image", &[u64::from(dst_w), u64::from(dst_h), 3])?;
         let resized = if (src_w, src_h) == (dst_w, dst_h) {
             rgb.to_vec()
         } else {
@@ -146,6 +176,10 @@ impl MediaObject for HostMedia {
         (src_w, src_h): (u32, u32),
         (dst_w, dst_h): (u32, u32),
     ) -> Result<Vec<u8>> {
+        result_bytes(
+            "a resampled image",
+            &[u64::from(channels), u64::from(dst_w), u64::from(dst_h)],
+        )?;
         bicubic_antialias_u8(planes, channels as usize, src_h, src_w, dst_h, dst_w)
             .map_err(|err| Error::new(err.to_string()))
     }
@@ -159,6 +193,10 @@ impl MediaObject for HostMedia {
         start_frame: u32,
         frames: u32,
     ) -> Result<Vec<u8>> {
+        let len = result_bytes(
+            "a decoded video clip",
+            &[u64::from(frames), u64::from(width), u64::from(height), 3],
+        )?;
         let mut file = tempfile::tempfile().map_err(|err| Error::new(err.to_string()))?;
         file.write_all(bytes)
             .map_err(|err| Error::new(err.to_string()))?;
@@ -169,11 +207,6 @@ impl MediaObject for HostMedia {
             vae_frames: frames,
             start_frame,
         };
-        let len = (frames as usize)
-            .checked_mul(width as usize)
-            .and_then(|n| n.checked_mul(height as usize))
-            .and_then(|n| n.checked_mul(3))
-            .ok_or_else(|| Error::new("decoded video clip exceeds host address space"))?;
         let mut out = vec![0_u8; len];
         read_video(&file, &clip, &mut out).map_err(|err| Error::new(err.to_string()))?;
         Ok(out)
@@ -188,16 +221,18 @@ impl MediaObject for HostMedia {
         source_samples: u64,
         samples: u64,
     ) -> Result<Vec<u8>> {
+        let size = std::mem::size_of::<f32>() as u64;
+        let total = result_bytes("a decoded audio track", &[samples, 2, size])? / size as usize;
+        let sample_count = |count: u64| {
+            usize::try_from(count).map_err(|_| Error::new("an audio sample index exceeds the host"))
+        };
         let transform = AudioTransform {
             native_rate,
-            start: start_sample as usize,
-            source_samples: source_samples as usize,
-            samples: samples as usize,
+            start: sample_count(start_sample)?,
+            source_samples: sample_count(source_samples)?,
+            samples: sample_count(samples)?,
             rate: target_rate,
         };
-        let total = (samples as usize)
-            .checked_mul(2)
-            .ok_or_else(|| Error::new("decoded audio exceeds host address space"))?;
         let mut planar = vec![0.0_f32; total];
         read_audio(bytes, &transform, &mut planar).map_err(|err| Error::new(err.to_string()))?;
         let mut out = Vec::with_capacity(planar.len() * std::mem::size_of::<f32>());
@@ -215,8 +250,9 @@ impl MediaObject for HostMedia {
         frames: u32,
         fps: u32,
     ) -> Result<Vec<u8>> {
-        let expected = frames as usize * width as usize * height as usize * 3;
-        if rgb.len() != expected {
+        // Three `u32` extents and three channels cannot overflow 128 bits.
+        let expected = u128::from(frames) * u128::from(width) * u128::from(height) * 3;
+        if rgb.len() as u128 != expected {
             return Err(Error::new(format!(
                 "encode_video expected {expected} bytes for {frames}x{height}x{width}x3, got {}",
                 rgb.len()
@@ -269,5 +305,48 @@ impl MediaObject for HostMedia {
         container
             .finish(audio)
             .map_err(|err| Error::new(err.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A result a package could not receive is refused before the host does its work: an
+    /// enlargement, a resize or a decoded clip or track beyond the package's memory, and extents
+    /// whose byte count overflows.
+    #[test]
+    fn results_beyond_a_package_memory_are_refused_before_the_work() {
+        let media = HostMedia;
+        assert!(
+            media
+                .resample_bicubic(&[0; 3], 3, (1, 1), (65_535, 65_535))
+                .is_err()
+        );
+        assert!(
+            media
+                .resize_image(&[0; 3], (1, 1), (65_535, 65_535), (0, 0, 65_535, 65_535))
+                .is_err()
+        );
+        assert!(
+            media
+                .resize_image(&[0; 3], (u32::MAX, u32::MAX), (1, 1), (0, 0, 1, 1))
+                .is_err()
+        );
+        assert!(
+            media
+                .decode_video(b"", 24, u32::MAX, u32::MAX, 0, u32::MAX)
+                .is_err()
+        );
+        assert!(
+            media
+                .decode_audio(b"", 16_000, 16_000, 0, 0, u64::MAX)
+                .is_err()
+        );
+        assert!(
+            media
+                .encode_video(&[0; 3], u32::MAX, u32::MAX, u32::MAX, 24)
+                .is_err()
+        );
     }
 }
