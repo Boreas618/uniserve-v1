@@ -1,0 +1,227 @@
+//! KVGuard's defects whose act reaches a ledger of the core as an input, each written as the
+//! base code that commits it: the ledger refuses the act, or the act ends only the actor's own
+//! share, and nothing else changes.
+//!
+//! The buffer pool is the ledger of KV blocks on the serving path: every block an engine
+//! allocates, releases, publishes, loads, evicts or lends is a request on its queue pair. Test
+//! names start with the defect's identifier in KVGuard's Table 1 (arXiv:2611.06138).
+
+mod support;
+
+use support::{KV, Pool, key};
+use uniserve_core::storage::{Cause, Completion, Medium, OwnerId, Request};
+
+fn refused(cause: Cause) -> Option<Completion> {
+    Some(Completion::Refused { cause })
+}
+
+/// B4: a store job that names blocks a request never held. A commit names the block it
+/// publishes by the owner's position, and a position the owner does not hold is refused; a store
+/// to the host names blocks by key, and a key no committed block holds stores nothing.
+#[test]
+fn b04_publishing_or_storing_a_block_the_owner_does_not_hold_changes_nothing() {
+    let mut pool = Pool::new();
+    pool.attach(1);
+    let before = pool.observed();
+
+    assert_eq!(pool.commit(1, 0, 7), refused(Cause::Position));
+    let stored = pool.ask(Request::Store {
+        group: support::GROUP,
+        keys: vec![key(7)],
+        tier: Medium::Host,
+    });
+    assert_eq!(stored, Some(Completion::Stored { keys: Vec::new() }));
+
+    assert_eq!(pool.observed(), before);
+}
+
+/// B11: freeing a block the prefix cache still holds as if it were the request's own. A
+/// release ends only the releasing owner's reference: the block stays cached and readable by its
+/// key, and no allocation hands it out.
+#[test]
+fn b11_releasing_a_cached_block_ends_only_the_owner_s_reference() {
+    let mut pool = Pool::new();
+    pool.attach(1);
+    pool.attach(2);
+    pool.allocate(1, 0, 1);
+    assert_eq!(pool.commit(1, 0, 7), Some(Completion::Committed));
+    let pinned = pool.ask(Request::Pin {
+        owner: OwnerId(2),
+        class: KV,
+        at: 0,
+        keys: vec![key(7)],
+    });
+    let Some(Completion::Pinned { blocks, .. }) = pinned else {
+        panic!("{pinned:?}");
+    };
+    assert_eq!(blocks.len(), 1);
+
+    assert_eq!(pool.release(1, 0, 1), Some(Completion::Done));
+
+    // Three units are free; a fourth block is not to be had, since the cached block stays held.
+    let all = Request::Allocate {
+        owner: OwnerId(1),
+        class: KV,
+        at: 0,
+        count: 4,
+        units: 0,
+    };
+    assert_eq!(
+        pool.ask(all),
+        Some(Completion::Full {
+            region: support::UNITS
+        })
+    );
+    let pinned = pool.ask(Request::Pin {
+        owner: OwnerId(2),
+        class: KV,
+        at: 1,
+        keys: vec![key(7)],
+    });
+    assert!(
+        matches!(pinned, Some(Completion::Pinned { ref blocks, .. }) if blocks.len() == 1),
+        "{pinned:?}"
+    );
+}
+
+/// B12: a request's new block placed at a position its table already maps, so that one physical
+/// block is named twice. An allocation at an occupied position is refused.
+#[test]
+fn b12_an_allocation_at_a_position_the_owner_holds_is_refused() {
+    let mut pool = Pool::new();
+    pool.attach(1);
+    pool.allocate(1, 0, 2);
+    let before = pool.observed();
+
+    let aliased = Request::Allocate {
+        owner: OwnerId(1),
+        class: KV,
+        at: 1,
+        count: 1,
+        units: 0,
+    };
+    assert_eq!(pool.ask(aliased), refused(Cause::Position));
+
+    assert_eq!(pool.observed(), before);
+}
+
+/// B16: a page freed by two calls of one free group. The second release finds the position
+/// empty and is refused.
+#[test]
+fn b16_a_second_release_of_a_block_is_refused() {
+    let mut pool = Pool::new();
+    pool.attach(1);
+    pool.allocate(1, 0, 2);
+    assert_eq!(pool.release(1, 0, 1), Some(Completion::Done));
+    let before = pool.observed();
+
+    assert_eq!(pool.release(1, 0, 1), refused(Cause::Position));
+
+    assert_eq!(pool.observed(), before);
+}
+
+/// B17: evicting the device prefix a parked fetch still targets. A block an owner holds is not
+/// evicted.
+#[test]
+fn b17_eviction_leaves_a_held_block_in_place() {
+    let mut pool = Pool::new();
+    pool.attach(1);
+    pool.attach(2);
+    pool.allocate(1, 0, 1);
+    assert_eq!(pool.commit(1, 0, 7), Some(Completion::Committed));
+    let pinned = pool.ask(Request::Pin {
+        owner: OwnerId(2),
+        class: KV,
+        at: 0,
+        keys: vec![key(7)],
+    });
+    assert!(
+        matches!(pinned, Some(Completion::Pinned { .. })),
+        "{pinned:?}"
+    );
+    let before = pool.observed();
+
+    let evicted = pool.ask(Request::Evict { keys: vec![key(7)] });
+    assert_eq!(evicted, Some(Completion::Evicted { keys: Vec::new() }));
+
+    assert_eq!(pool.observed(), before);
+}
+
+/// B21: handing pages to a cross-replica transfer before the load that writes them ended. An
+/// owner a load still writes for is not lent; once the load's finish takes effect it is.
+#[test]
+fn b21_an_owner_a_load_still_writes_is_not_lent() {
+    let mut pool = Pool::new();
+    pool.attach(1);
+    pool.allocate(1, 0, 1);
+    assert_eq!(pool.commit(1, 0, 7), Some(Completion::Committed));
+    let store = pool.submit(Request::Store {
+        group: support::GROUP,
+        keys: vec![key(7)],
+        tier: Medium::Host,
+    });
+    assert!(matches!(
+        pool.completion(store),
+        Some(Completion::Copy { .. })
+    ));
+    let stored = pool.ask(Request::Finish {
+        copy: store,
+        ok: true,
+        after: Vec::new(),
+    });
+    assert_eq!(stored, Some(Completion::Stored { keys: Vec::new() }));
+    assert_eq!(
+        pool.ask(Request::Detach {
+            owner: OwnerId(1),
+            after: Vec::new()
+        }),
+        Some(Completion::Done)
+    );
+    let evicted = pool.ask(Request::Evict { keys: vec![key(7)] });
+    assert_eq!(evicted, Some(Completion::Evicted { keys: vec![key(7)] }));
+
+    // The host copy is loaded into owner 2's block by a copy that has not ended.
+    pool.attach(2);
+    let load = pool.submit(Request::Load {
+        owner: OwnerId(2),
+        class: KV,
+        at: 0,
+        keys: vec![key(7)],
+    });
+    assert!(matches!(
+        pool.completion(load),
+        Some(Completion::Copy { .. })
+    ));
+    let before = pool.observed();
+
+    let lend = Request::Lend {
+        owner: OwnerId(2),
+        lease: 1,
+        after: Vec::new(),
+    };
+    assert_eq!(pool.ask(lend.clone()), refused(Cause::Copy));
+    assert_eq!(pool.observed(), before);
+
+    let loaded = pool.ask(Request::Finish {
+        copy: load,
+        ok: true,
+        after: Vec::new(),
+    });
+    assert_eq!(loaded, Some(Completion::Loaded));
+    assert_eq!(pool.ask(lend), Some(Completion::Done));
+}
+
+/// B23: a cleanup that frees slot `-1`, outside the slots the request holds. A release past the
+/// owner's blocks is refused.
+#[test]
+fn b23_a_release_past_the_owner_s_blocks_is_refused() {
+    let mut pool = Pool::new();
+    pool.attach(1);
+    pool.allocate(1, 0, 1);
+    let before = pool.observed();
+
+    assert_eq!(pool.release(1, u32::MAX, 1), refused(Cause::Position));
+    assert_eq!(pool.release(1, 0, 2), refused(Cause::Position));
+
+    assert_eq!(pool.observed(), before);
+}
