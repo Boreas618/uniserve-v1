@@ -2,7 +2,9 @@
 
 One program writes one tile of one token's cache row into the page the scheduler
 assigned it, and raises the page's initialization flag on the tile that starts
-the row. A slot of ``-1`` writes nothing and initializes nothing.
+the row. A slot of ``-1`` writes nothing and initializes nothing, and neither
+does a slot past the layer's ``pages`` pages: the layers' planes lie one after
+another in one storage, so such a slot would write another layer's keys.
 
 The cache may hold another dense type than the keys (BF16 keys into an FP16
 cache, FP32 keys into a BF16 one): each element is rounded once into the
@@ -24,6 +26,7 @@ from uniserve_kernels import dependent_launch
         "key_row_stride",
         "value_row_stride",
         "page",
+        "pages",
         "heads",
         "head_dim",
     ]
@@ -40,6 +43,7 @@ def _kv_write_kernel(
     key_row_stride,
     value_row_stride,
     page,
+    pages,
     heads,
     head_dim,
     TILE: tl.constexpr,
@@ -58,7 +62,7 @@ def _kv_write_kernel(
 
     token = tl.program_id(0).to(tl.int64)
     slot = tl.load(slots_ptr + token).to(tl.int64)
-    if slot < 0:
+    if (slot < 0) | (slot >= pages.to(tl.int64) * page):
         return
 
     row = heads * head_dim
