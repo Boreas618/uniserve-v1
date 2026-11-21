@@ -18,7 +18,8 @@ use crate::hub::{Hub, HubAsset, HubSettings};
 pub struct ResolvedCheckpoint {
     /// Local directory containing the checkpoint files.
     pub directory: PathBuf,
-    /// Checkpoint-relative files reported by the source (empty for local or cache-only lookups).
+    /// Checkpoint-relative files the source checked the directory to hold (empty for a local
+    /// directory, or a cached snapshot read without the Hub's listing).
     pub files: Vec<String>,
 }
 
@@ -40,8 +41,8 @@ pub trait CheckpointSource: Send + Sync {
     /// Returns `Ok(None)` when the checkpoint is not present locally.
     fn resolve_cached(&self, locator: &str) -> Result<Option<ResolvedCheckpoint>>;
 
-    /// Resolves `locator` to a local directory, fetching `files` (or every file when `None`) if
-    /// not already present locally.
+    /// Resolves `locator` to a local directory holding `files` (every file when `None`), fetching
+    /// what is not present locally; a directory is returned only once it holds them all.
     async fn resolve(&self, locator: &str, files: Option<&[String]>) -> Result<ResolvedCheckpoint>;
 }
 
@@ -137,6 +138,39 @@ impl HubSource {
             None => Hub::from_env(),
         }
     }
+
+    /// Resolves `asset` to a complete local snapshot holding `files` (every file when `None`),
+    /// fetching what the cache lacks; see [`Hub::snapshot`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Hub::snapshot`].
+    pub async fn fetch(
+        &self,
+        asset: &HubAsset,
+        files: Option<&[String]>,
+    ) -> Result<ResolvedCheckpoint> {
+        let snapshot = self.hub()?.snapshot(asset, files).await?;
+        Ok(ResolvedCheckpoint {
+            directory: snapshot.directory().to_path_buf(),
+            files: snapshot.files().to_vec(),
+        })
+    }
+
+    /// Resolves `asset` from the cache alone; see [`Hub::try_cached_snapshot`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Hub::try_cached_snapshot`].
+    pub fn cached(&self, asset: &HubAsset) -> Result<Option<ResolvedCheckpoint>> {
+        Ok(self
+            .hub()?
+            .try_cached_snapshot(asset)?
+            .map(|snapshot| ResolvedCheckpoint {
+                directory: snapshot.directory().to_path_buf(),
+                files: snapshot.files().to_vec(),
+            }))
+    }
 }
 
 #[async_trait]
@@ -156,52 +190,11 @@ impl CheckpointSource for HubSource {
     }
 
     fn resolve_cached(&self, locator: &str) -> Result<Option<ResolvedCheckpoint>> {
-        let asset = HubAsset::parse_locator(locator)?;
-        let hub = self.hub()?;
-        Ok(hub
-            .try_cached_snapshot(&asset)?
-            .map(|snapshot| ResolvedCheckpoint {
-                directory: snapshot.directory().to_path_buf(),
-                files: Vec::new(),
-            }))
+        self.cached(&HubAsset::parse_locator(locator)?)
     }
 
     async fn resolve(&self, locator: &str, files: Option<&[String]>) -> Result<ResolvedCheckpoint> {
-        let asset = HubAsset::parse_locator(locator)?;
-        let hub = self.hub()?;
-
-        // Prefer an already-cached local snapshot before touching the network, matching offline
-        // and air-gapped deployment behavior when all requested files are present on disk.
-        if let Some(cached) = hub.try_cached_snapshot(&asset)? {
-            let complete = match files {
-                Some(selected) => selected
-                    .iter()
-                    .all(|file| cached.directory().join(file).is_file()),
-                None => true,
-            };
-            if complete {
-                return Ok(ResolvedCheckpoint {
-                    directory: cached.directory().to_path_buf(),
-                    files: Vec::new(),
-                });
-            }
-        }
-
-        let snapshot = hub.snapshot(&asset).await?;
-        match files {
-            Some(selected) => {
-                snapshot
-                    .fetch(|file| selected.iter().any(|name| name == file))
-                    .await?;
-            }
-            None => {
-                snapshot.fetch(|_| true).await?;
-            }
-        }
-        Ok(ResolvedCheckpoint {
-            directory: snapshot.directory().to_path_buf(),
-            files: snapshot.files().to_vec(),
-        })
+        self.fetch(&HubAsset::parse_locator(locator)?, files).await
     }
 }
 
@@ -293,6 +286,8 @@ pub fn uri_scheme(locator: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     struct StaticSchemeSource {
@@ -350,6 +345,8 @@ mod tests {
                 endpoint: None,
                 token: None,
                 offline: true,
+                timeout: Duration::from_secs(10),
+                listing_timeout: Duration::from_secs(10),
             })),
         ])
         .with_source(StaticSchemeSource {
