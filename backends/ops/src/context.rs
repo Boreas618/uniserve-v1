@@ -289,9 +289,10 @@ impl Generation {
             .collect()
     }
 
-    /// Whether a call of `operator` with the launch entry `key` resolves to a package kernel.
+    /// Whether a call of `operator` with the launch entry `key` resolves to a package kernel or a
+    /// direct compiled module launch (`"launch module <key>"`).
     fn resolves(&self, _operator: &str, key: &str) -> bool {
-        key.split(' ').nth(1) == Some(crate::PACKAGE)
+        matches!(key.split(' ').nth(1), Some(crate::PACKAGE | "module"))
     }
 
     /// The generation numbered `number` with this one's build, sources, and modules: what an
@@ -384,6 +385,7 @@ mod generation_tests {
         assert!(generation.contains("hc_expand", "hc_expand package"));
         assert!(generation.contains("range_marker", "range_marker/attention package"));
         assert!(!generation.contains("hc_expand", &format!("hc_expand package {unloaded}")));
+        assert!(!generation.contains("launch", &format!("launch module {unloaded}")));
         assert!(!generation.contains("hc_expand", "hc_expand built-in"));
         assert!(
             generation

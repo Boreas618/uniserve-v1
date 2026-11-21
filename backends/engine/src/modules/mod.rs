@@ -98,12 +98,12 @@ fn write_atomic(destination: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Keeping unchanged path dependencies (such as `sdk/uniserve` and schedule crates) at fixed paths
 /// with untouched mtimes preserves Cargo's incremental `rlib` cache across hot-update edits,
 /// turning a 1-line `src/main.rs` change from a ~18s full rebuild into an ~85ms incremental build.
-/// Stale files removed from the root package directory (`rel_pkg`) are pruned while dependency
-/// crates remain cached under `stage_root`.
+/// Stale files removed from `src_root` — across both the root package and any path dependency —
+/// are pruned so `stage_root` remains an exact mirror of `src_root` (preventing deleted files in
+/// dependencies like `sdk/uniserve/src` from skewing `build.rs` ABI hashes).
 fn sync_staging(src_root: &Path, stage_root: &Path, rel_pkg: &Path) -> io::Result<PathBuf> {
     let mut stack = vec![src_root.to_path_buf()];
-    let mut root_pkg_files = BTreeSet::new();
-    let src_pkg = src_root.join(rel_pkg);
+    let mut src_files = BTreeSet::new();
 
     while let Some(dir) = stack.pop() {
         for entry in fs::read_dir(&dir)? {
@@ -118,9 +118,7 @@ fn sync_staging(src_root: &Path, stage_root: &Path, rel_pkg: &Path) -> io::Resul
                 continue;
             }
             let rel = path.strip_prefix(src_root).unwrap_or(&path);
-            if path.starts_with(&src_pkg) {
-                root_pkg_files.insert(rel.to_path_buf());
-            }
+            src_files.insert(rel.to_path_buf());
             let dst = stage_root.join(rel);
             let bytes = fs::read(&path)?;
             let unchanged = fs::metadata(&dst)
@@ -138,27 +136,33 @@ fn sync_staging(src_root: &Path, stage_root: &Path, rel_pkg: &Path) -> io::Resul
         }
     }
 
-    // Remove source files deleted from the root package since the previous digest, preserving
-    // Cargo.lock when the source snapshot did not pin one.
+    // Prune every file under `stage_root` that is absent from `src_root` (preserving only a
+    // Cargo-generated root `Cargo.lock` when the source snapshot did not pin one), then remove
+    // any empty directories left behind.
     let stage_pkg = stage_root.join(rel_pkg);
-    if stage_pkg.is_dir() {
-        let mut prune = vec![stage_pkg.clone()];
+    if stage_root.is_dir() {
+        let mut prune = vec![stage_root.to_path_buf()];
+        let mut dirs = Vec::new();
         while let Some(dir) = prune.pop() {
             for entry in fs::read_dir(&dir)? {
                 let entry = entry?;
                 let path = entry.path();
                 let kind = entry.file_type()?;
                 if kind.is_dir() {
+                    dirs.push(path.clone());
                     prune.push(path);
                 } else if kind.is_file() {
                     let rel = path.strip_prefix(stage_root).unwrap_or(&path);
                     let is_lockfile = path.parent() == Some(stage_pkg.as_path())
                         && entry.file_name() == "Cargo.lock";
-                    if !is_lockfile && !root_pkg_files.contains(rel) {
+                    if !is_lockfile && !src_files.contains(rel) {
                         let _ = fs::remove_file(&path);
                     }
                 }
             }
+        }
+        for dir in dirs.into_iter().rev() {
+            let _ = fs::remove_dir(&dir);
         }
     }
 
@@ -576,6 +580,7 @@ mod tests {
         fs::write(snap1.join("work/pkg/src/main.rs"), b"fn main() { a(); }\n").unwrap();
         fs::write(snap1.join("work/pkg/src/old.rs"), b"pub fn old() {}\n").unwrap();
         fs::write(snap1.join("sdk/uniserve/src/lib.rs"), b"pub fn a() {}\n").unwrap();
+        fs::write(snap1.join("sdk/uniserve/src/removed.rs"), b"pub fn gone() {}\n").unwrap();
 
         let pkg_dir = sync_staging(&snap1, &stage, rel_pkg).unwrap();
         assert_eq!(pkg_dir, stage.join(rel_pkg));
@@ -583,7 +588,8 @@ mod tests {
         let mtime_before = fs::metadata(&dep_path).unwrap().modified().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
 
-        // Second snapshot edits only `src/main.rs`, removes `src/old.rs`, keeps `sdk/uniserve` identical.
+        // Second snapshot edits only `src/main.rs`, removes `src/old.rs` and `sdk/uniserve/src/removed.rs`,
+        // and keeps `sdk/uniserve/src/lib.rs` identical.
         fs::create_dir_all(snap2.join("work/pkg/src")).unwrap();
         fs::create_dir_all(snap2.join("sdk/uniserve/src")).unwrap();
         fs::write(snap2.join("work/pkg/Cargo.toml"), b"[package]\nname='p'\n").unwrap();
@@ -603,6 +609,10 @@ mod tests {
         assert!(
             !pkg_dir.join("src/old.rs").exists(),
             "removed root package files must be pruned from staging"
+        );
+        assert!(
+            !stage.join("sdk/uniserve/src/removed.rs").exists(),
+            "removed dependency files must be pruned from staging"
         );
     }
 }
