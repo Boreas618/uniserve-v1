@@ -27,6 +27,8 @@ extern crate self as uniserve;
 
 pub mod abi;
 pub mod base;
+#[cfg(target_arch = "wasm32")]
+mod entropy;
 pub mod kernel;
 pub mod mesh;
 pub mod objects;

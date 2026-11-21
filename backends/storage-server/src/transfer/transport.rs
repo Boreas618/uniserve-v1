@@ -11,7 +11,6 @@
 //!   [`nixl::Transfer::wait`] and [`mooncake::Batch::wait`].
 //! - [`LoopbackPair`] drives RDMA calibration reads over either transport with identical timing.
 
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use ::storage::protocol::{LinkEnd, Registration};
@@ -155,40 +154,44 @@ pub(crate) enum Flight {
 }
 
 impl Flight {
-    /// Waits until the transfer completes, from `expected` on, bounded by `timeout` and
-    /// interruptible via `cancelled`.
-    pub(crate) fn wait(
-        self,
-        expected: Instant,
-        timeout: Duration,
-        cancelled: Option<&AtomicBool>,
-    ) -> Result<(), Error> {
+    /// Waits until the transfer completes, from `expected` on, bounded by `timeout`. A transfer
+    /// whose wait failed may still run: [`Flight::settle`] tells whether it stopped.
+    pub(crate) fn wait(&mut self, expected: Instant, timeout: Duration) -> Result<(), Error> {
         match self {
-            Self::Nixl(transfer) => transfer.wait(expected, timeout, cancelled),
-            Self::Mooncake(batch) => batch.wait(expected, timeout, cancelled),
+            Self::Nixl(transfer) => transfer.wait(expected, timeout),
+            Self::Mooncake(batch) => batch.wait(expected, timeout),
+        }
+    }
+
+    /// Whether the transport shows that a transfer whose wait failed reads and writes its
+    /// regions no more: a NIXL transfer only once its status reports it complete, since a
+    /// failed NIXL request may keep operations of other descriptors in flight and its release
+    /// does not wait for them; a Transfer Engine batch once the engine frees it, which it does
+    /// only after every transfer of the batch ended.
+    pub(crate) fn settle(&mut self) -> bool {
+        match self {
+            Self::Nixl(transfer) => matches!(transfer.poll(), Ok(true)),
+            Self::Mooncake(batch) => batch.settle(),
         }
     }
 }
 
 /// Polls an in-flight RDMA transfer with bounded exponential backoff from `expected` until
-/// completion, timeout past `max(now, expected)`, or cancellation.
+/// completion or timeout past `max(now, expected)`.
 ///
 /// Both NIXL 1.5.1 and Mooncake Transfer Engine expose polling-only completion C APIs; this
 /// helper is the single shared completion-wait implementation for both transports.
-pub(crate) fn wait_poll<F>(
-    expected: Instant,
-    timeout: Duration,
-    cancelled: Option<&AtomicBool>,
-    poll: F,
-) -> Result<(), Error>
+pub(crate) fn wait_poll<F>(expected: Instant, timeout: Duration, poll: F) -> Result<(), Error>
 where
     F: FnMut() -> Result<bool, Error>,
 {
     let deadline = Instant::now().max(expected) + timeout;
-    crate::timer::poll_until(expected, deadline, cancelled, poll).map_err(|err| match err {
+    // Nothing cancels the wait: only the poll's end, or the timeout, ends it.
+    crate::timer::poll_until(expected, deadline, None, poll).map_err(|err| match err {
         crate::timer::PollError::Inner(error) => error,
-        crate::timer::PollError::TimedOut => Error::TransferTimeout { timeout },
-        crate::timer::PollError::Cancelled => Error::TransferCancelled,
+        crate::timer::PollError::TimedOut | crate::timer::PollError::Cancelled => {
+            Error::TransferTimeout { timeout }
+        }
     })
 }
 
@@ -383,8 +386,6 @@ pub(super) fn nixl_segment(kind: MemoryKind) -> nixl::Segment {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
-
     use super::*;
 
     #[test]
@@ -423,23 +424,17 @@ mod tests {
     }
 
     #[test]
-    fn wait_poll_handles_completion_cancellation_and_timeout() {
+    fn wait_poll_handles_completion_and_timeout() {
         let now = Instant::now();
         let mut polls = 0;
-        wait_poll(now, Duration::from_secs(1), None, || {
+        wait_poll(now, Duration::from_secs(1), || {
             polls += 1;
             Ok(polls >= 2)
         })
         .unwrap();
         assert_eq!(polls, 2);
 
-        let cancelled = AtomicBool::new(true);
-        let err =
-            wait_poll(now, Duration::from_secs(1), Some(&cancelled), || Ok(false)).unwrap_err();
-        assert!(matches!(err, Error::TransferCancelled));
-        assert!(cancelled.load(Ordering::Acquire));
-
-        let err = wait_poll(now, Duration::from_millis(5), None, || Ok(false)).unwrap_err();
+        let err = wait_poll(now, Duration::from_millis(5), || Ok(false)).unwrap_err();
         assert!(matches!(err, Error::TransferTimeout { .. }));
     }
 }

@@ -956,6 +956,7 @@ impl Server {
                     deployment,
                     epoch,
                     generation,
+                    claim,
                 },
             ) => {
                 if !local {
@@ -963,6 +964,7 @@ impl Server {
                         "a session is opened on the host: its queue pairs travel as descriptors",
                     ));
                 }
+                self.session_claim(&deployment, epoch, claim)?;
                 self.sessions
                     .open_pool(id, (&deployment, epoch, generation), open)
             }
@@ -972,8 +974,15 @@ impl Server {
                     deployment,
                     epoch,
                     generation,
+                    ..
                 },
-            ) => self.sessions.close_pool((&deployment, epoch, generation)),
+            ) => {
+                if !local {
+                    return Err(invalid("a session is closed on the host that opened it"));
+                }
+                self.sessions
+                    .close_pool(id, (&deployment, epoch, generation))
+            }
             (
                 Request::PlaceRemote {
                     region,
@@ -984,12 +993,16 @@ impl Server {
                     layout,
                 },
                 Role::Head {
-                    deployment, epoch, ..
+                    deployment,
+                    epoch,
+                    claim,
+                    ..
                 },
             ) => {
                 if !local {
                     return Err(invalid("a session's memory is stated on its host"));
                 }
+                self.session_claim(&deployment, epoch, claim)?;
                 self.sessions.place_remote(
                     id,
                     (&deployment, epoch),
@@ -1006,12 +1019,16 @@ impl Server {
                     units,
                 },
                 Role::Head {
-                    deployment, epoch, ..
+                    deployment,
+                    epoch,
+                    claim,
+                    ..
                 },
             ) => {
                 if !local {
                     return Err(invalid("a session's memory is stated on its host"));
                 }
+                self.session_claim(&deployment, epoch, claim)?;
                 self.sessions
                     .grant(id, (&deployment, epoch), region, *segment, (*first, *units))
             }
@@ -1021,6 +1038,9 @@ impl Server {
                     deployment, epoch, ..
                 },
             ) => {
+                // A withdrawal only takes memory out of the session, so its opener makes one
+                // under any claim: an engine whose epoch was retired withdraws its segments
+                // before its ranks release them.
                 if !local {
                     return Err(invalid("a session's memory is stated on its host"));
                 }
@@ -1275,6 +1295,37 @@ impl Server {
         }
     }
 
+    /// Refuses a head's session request unless the head states `deployment`'s current claim and
+    /// `epoch` is an epoch the claim holds. The token is the server's own, issued to the claim's
+    /// holder, which passes it only to the processes it launches: a process that names the
+    /// deployment in its hello without it opens, grows and places nothing of the deployment's
+    /// buffer pool. The connection that passes this check at [`Request::Open`] owns the session
+    /// from then on ([`sessions::Sessions::open_pool`]).
+    fn session_claim(
+        &self,
+        deployment: &str,
+        epoch: u64,
+        claim: Option<Claim>,
+    ) -> Result<(), (ErrorKind, String)> {
+        let Some(claim) = claim else {
+            return Err(invalid(&format!(
+                "a head of {deployment} that states no claim reaches no session: a session \
+                 opens only under the deployment's current claim"
+            )));
+        };
+        let held = self
+            .deployments
+            .get(deployment)
+            .is_some_and(|entry| entry.claim == claim && entry.epochs.contains(&epoch));
+        if !held {
+            return Err(invalid(&format!(
+                "a head of epoch {epoch} of {deployment} states no current claim of the \
+                 deployment that holds the epoch"
+            )));
+        }
+        Ok(())
+    }
+
     /// Whether `claim` is `deployment`'s current claim: a worker's request reaches the
     /// deployment's storage, its quota and its Transfer Server only under it.
     fn claimed_by(&self, deployment: &str, claim: Claim) -> bool {
@@ -1337,8 +1388,7 @@ impl Server {
                 if let TaskStatus::Failed { failure, message } = &status {
                     tracing::warn!(task, ?failure, %message, "a buffer pool's transfer task failed");
                 }
-                self.sessions
-                    .end_pool_task(number, status == TaskStatus::Complete);
+                self.sessions.transfer_ended(number, &status);
             }
             (transfers::Owner::Move { .. } | transfers::Owner::Pool { .. }, None) => {}
         }
@@ -1398,8 +1448,8 @@ impl Server {
         };
         let total = u64::from(limit) * bytes;
         self.admit_host(total)?;
-        let descriptor =
-            memory::shared_memory("uniserve-host-region", total, numa_node).map_err(resource)?;
+        let descriptor = memory::shared_memory("uniserve-host-region", total, numa_node, false)
+            .map_err(resource)?;
         let storage = self.next_storage;
         self.next_storage += 1;
         self.storages.insert(
@@ -1494,6 +1544,7 @@ impl Server {
                 deployment,
                 epoch,
                 generation,
+                ..
             }) => {
                 let engine = (deployment.clone(), *epoch, *generation);
                 if let Some(pool) = self.sessions.opened_by(&engine, id) {

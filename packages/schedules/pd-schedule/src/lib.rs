@@ -34,12 +34,14 @@
 //! still continue from, the least recently read first among each; then the short group's running
 //! requests give up their private contexts, the latest arrival first. The base takes victims in
 //! this order until the group has room.
+//!
+//! It rejects no request: a waiting request waits until a step admits it.
 
 use std::cmp::Reverse;
 use std::ops::Range;
 
 use uniserve::register;
-use uniserve::request::Request;
+use uniserve::request::{Request, RequestId};
 use uniserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
 use uniserve::stats::stats;
 use uniserve::time::{Duration, Instant, secs};
@@ -288,6 +290,10 @@ impl Schedule for Disaggregated {
         let requests = requests.into_iter().map(Victim::from);
 
         blocks.chain(requests).collect()
+    }
+
+    fn reject(&mut self, _queue: &Queue) -> Vec<RequestId> {
+        Vec::new()
     }
 }
 

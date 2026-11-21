@@ -53,7 +53,7 @@
 //! | [`BlockTables::apply`] | 2, the part before the stamp: the entries of a `Release`, a `Detach` or a `Lend` leave, the entry of a `Commit` or a `Replicate` becomes read-only, a given-up copy that no batch has started is dropped and its destinations are no longer awaited. The stamp itself, the sequence of the last batch launched, is the worker's |
 //! | [`BlockTables::run`], [`BlockTables::runs`], [`BlockTables::units`], [`BlockTables::entries`] | 1: the only source of a kernel's addresses and of a media copy's |
 //! | [`BlockTables::writable`] | 4: whether a batch may write a position |
-//! | [`BlockTables::take_changes`] | 1: what the runner writes into the device block table, each change once. A run is stated for reset only while its entry is in the table, so the units of a block that left are never touched. 4: and only while a batch may write it, so a block a `Commit` marked before the next batch is never reset |
+//! | [`BlockTables::changes`], [`BlockTables::written`] | 1: what the runner writes into the device block table, each change until every runner wrote it, so a failed write leaves no change unwritten. A run is stated for reset only while its entry is in the table, so the units of a block that left are never touched. 4: and only while a batch may write it, so a block a `Commit` marked before the next batch is never reset; each change states whether a batch may write the entry, which the device block table keeps beside the entry's unit for the kernels that compute write positions on the device |
 //! | [`BlockTables::queued_copies`], [`BlockTables::start_copy`] | 2 and 4: a copy is started once, by the batch that takes it, and only that copy writes its destination; a copy given up before a batch takes it never runs |
 //!
 //! Obligation 3, advancing `completed`, concerns batches and is not the table's.
@@ -150,7 +150,7 @@ pub struct BlockTables {
     /// it; and the owner whose request gave it. Every owner named here is in `slots` under that
     /// slot.
     entries: BTreeMap<(u32, u8, u32), Kept>,
-    /// The positions that changed since the changes were last taken, each with whether its
+    /// The positions that changed since the tables were last written, each with whether its
     /// entry's units were given by `Allocated` since then. The latest change of a position
     /// replaces the earlier ones.
     changed: BTreeMap<(u32, u8, u32), bool>,
@@ -158,8 +158,8 @@ pub struct BlockTables {
     /// position (`(0, 0)` where absent), maintained in lockstep with `entries` for O(1) page-table
     /// expansion without scanning the `BTreeMap`.
     dense_runs: HashMap<(u32, u8), Vec<(u32, u32)>>,
-    /// Per-run writability transitions `(run, writable)` observed since the last
-    /// [`Self::take_protections`]: `true` when a private block is mapped writable (`Allocated`,
+    /// Per-run writability transitions `(run, writable)` observed since the tables were last
+    /// written ([`Self::written`]): `true` when a private block is mapped writable (`Allocated`,
     /// `Cloned`, `Imported`), `false` when a block is published shared (`Commit`, `Replicate`,
     /// `Pinned`, `Loaded`). Used by the cache planes to enforce V1 read-only VMM protection.
     protections: Vec<(Run, bool)>,
@@ -339,18 +339,21 @@ impl BlockTables {
             })
     }
 
-    /// Takes the changes since the last call, in slot, class and position order, one per
-    /// position that changed: the state the position has now, whatever it passed through.
+    /// The changes since the tables were last written ([`Self::written`]), in slot, class and
+    /// position order, one per position that changed: the state the position has now, whatever
+    /// it passed through. They stay stated until [`Self::written`], so a write that failed is
+    /// stated again, whole, to the next one.
     ///
-    /// A change asks for a reset only of an entry that `Allocated` gave since the last call and
-    /// that a batch may still write: a reset writes the units, and a `Commit` passed between the
-    /// `Allocated` and the next batch made the block read-only (obligation 4).
-    pub(crate) fn take_changes(&mut self) -> Vec<Change> {
-        let changed = std::mem::take(&mut self.changed);
-
-        changed
-            .into_iter()
-            .map(|((slot, class, position), allocated)| {
+    /// A change asks for a reset only of an entry that `Allocated` gave since the tables were
+    /// last written and that a batch may still write: a reset writes the units, and a `Commit`
+    /// passed between the `Allocated` and the next batch made the block read-only (obligation
+    /// 4). Stating a change again is harmless: it states the position's whole entry, and no batch
+    /// runs between a failed write and the next one, so a repeated reset clears units no batch
+    /// wrote.
+    pub(crate) fn changes(&self) -> Vec<Change> {
+        self.changed
+            .iter()
+            .map(|(&(slot, class, position), &allocated)| {
                 let run = self.run(slot, class, position);
                 let writable = self
                     .entries
@@ -369,11 +372,20 @@ impl BlockTables {
             .collect()
     }
 
-    /// Takes every per-run writability transition `(run, writable)` recorded since the last call,
-    /// in order (`true` for private writable allocations, `false` for shared read-only commits or
-    /// pins), for V1 device VMM protection enforcement.
-    pub(crate) fn take_protections(&mut self) -> Vec<(Run, bool)> {
-        std::mem::take(&mut self.protections)
+    /// Every per-run writability transition `(run, writable)` recorded since the tables were last
+    /// written ([`Self::written`]), in order (`true` for private writable allocations, `false`
+    /// for shared read-only commits or pins), for V1 device VMM protection enforcement. A
+    /// transition applied again leaves the protection it set.
+    pub(crate) fn protections(&self) -> &[(Run, bool)] {
+        &self.protections
+    }
+
+    /// Every runner of the rank wrote [`Self::changes`] and applied [`Self::protections`]: they
+    /// are not stated again. Called only once every write succeeded; a rank whose write failed
+    /// keeps them stated, and the batch that would have read the tables fails instead.
+    pub(crate) fn written(&mut self) {
+        self.changed.clear();
+        self.protections.clear();
     }
 
     /// The copies no batch has started, oldest first, each with the bytes it moves summed over
@@ -669,7 +681,8 @@ impl BlockTables {
     ///   holds what a copy reads and writes until then;
     /// - `Commit`, `Replicate`: the entry it names becomes read-only, and stays so whatever the
     ///   response: a crossing reads the block once no batch in flight writes it, and none launched
-    ///   after the stamp does;
+    ///   after the stamp does. An entry that was writable is a change, which clears its writable
+    ///   bit in the device block table before the next batch;
     /// - `Finish` that reports a copy run: the copy is offered to no further batch, which it
     ///   already is once started;
     /// - `Finish` that gives a copy up: a copy that no batch has started is dropped and never
@@ -716,14 +729,15 @@ impl BlockTables {
             | Request::Replicate {
                 owner, class, at, ..
             } => {
+                let key = self.slot(*owner).map(|slot| (slot, *class, *at));
                 let mut protected = None;
-                let entry = self
-                    .slot(*owner)
-                    .and_then(|slot| self.entries.get_mut(&(slot, *class, *at)));
+                let mut turned = false;
+                let entry = key.and_then(|key| self.entries.get_mut(&key));
                 if let Some((runs, writable, holder)) = entry
                     && holder == owner
                 {
                     if *writable {
+                        turned = true;
                         protected = runs
                             .iter()
                             .copied()
@@ -733,6 +747,12 @@ impl BlockTables {
                 }
                 if let Some(run) = protected {
                     self.protections.push((run, false));
+                }
+                // The entry's writable bit in the device block table clears with the next write
+                // of the tables: the position is a change, its unit unchanged. An allocation not
+                // yet written stays marked as one, and is reset by no change: it is read-only.
+                if let Some(key) = key.filter(|_| turned) {
+                    self.changed.entry(key).or_insert(false);
                 }
                 Ok(())
             }

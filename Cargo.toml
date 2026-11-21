@@ -63,6 +63,7 @@ members = [
     "packages/schedules/arrival",
     "packages/schedules/cache-aware",
     "packages/schedules/chunked-prefill",
+    "packages/schedules/deadline",
     "packages/schedules/disaggregation",
     "packages/schedules/pd-schedule",
     "packages/schedules/prefill-share",
@@ -261,6 +262,11 @@ expect_used = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [workspace.lints.rust]
+# No crate may use `unsafe` unless it is a backend crate: the native code that calls the operating
+# system, a device driver, a vendor library or a package's module (`specs/core.md` §1). A backend
+# crate states its own `[lints]` table, which repeats this one without `unsafe_code`; every other
+# crate, a new one included, inherits the ban.
+unsafe_code = "forbid"
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "deny"
 # A module's device slice is built with `--cfg uniserve_slice="device"` (`registry::Module::build`).

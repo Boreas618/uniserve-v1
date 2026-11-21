@@ -35,7 +35,7 @@ use proto::process::{self, downstream, event, hello, reply, request, upstream};
 use proto::request::wire;
 use service::{Cancel, Cancellation, Connection, Listener, Wake, Waker};
 
-use crate::engine::client::{EngineClient, EngineInfo, EngineState, StatsSink};
+use crate::engine::client::{EngineClient, EngineInfo, EngineProcess, EngineState, StatsSink};
 
 /// How [`EngineControl::start`] numbers the engine processes of a world.
 #[derive(Debug, Clone, Copy)]
@@ -85,16 +85,108 @@ pub enum NodeReply {
 /// The worker group a daemon supervises an engine process under.
 pub(crate) const ENGINE_GROUP: &str = "engine";
 
+/// The daemon's process socket as the deployment's head reaches it, as a client that is no link
+/// of an engine: what engine control asks for every start, reservation and node operation, and
+/// what an engine's client asks to stop the engine's process when its request link fails
+/// ([`ProcessSocket::stop`]).
+#[derive(Debug, Clone)]
+pub struct ProcessSocket {
+    /// The daemon's process socket.
+    endpoint: service::Endpoint,
+    /// The deployment whose head the connections speak for.
+    deployment: String,
+}
+
+impl ProcessSocket {
+    /// The process socket at `endpoint` of the daemon serving `deployment`.
+    pub(crate) fn new(endpoint: service::Endpoint, deployment: String) -> Self {
+        Self {
+            endpoint,
+            deployment,
+        }
+    }
+
+    /// Connects to the daemon's process socket as a client of it, and returns the connection and
+    /// the deployment's nodes the daemon's welcome states. The daemon's service responds to every
+    /// request on it, so each read of a response ends with the response or with the connection's
+    /// end.
+    fn connect(&self) -> anyhow::Result<(Connection, Vec<process::Node>)> {
+        let mut control = Connection::connect(&self.endpoint)
+            .with_context(|| format!("connecting to the daemon at {}", self.endpoint))?;
+        let window = crate::supervision::engine_window();
+        control.deliver(&process::Hello {
+            oldest: window.oldest(),
+            newest: window.newest(),
+            build: proto::BUILD.to_owned(),
+            peer: Some(hello::Peer::Engine(process::Engine {
+                deployment: self.deployment.clone(),
+                // This connection asks the daemon's supervisor to start and stop processes; it is
+                // not one itself, so it states no engine number and no interface, and no command is
+                // addressed to it.
+                engine: 0,
+                interface: 0,
+            })),
+        })?;
+        let welcome: process::Welcome = control
+            .recv_next()
+            .context("the daemon closed the control connection before its welcome")?;
+        if let Some(refusal) = welcome.refusal {
+            return Err(
+                anyhow::Error::new(refusal).context("the daemon refused the control connection")
+            );
+        }
+
+        Ok((control, welcome.nodes))
+    }
+
+    /// Has the daemon stop launch `generation` of worker group `group` (an engine process is
+    /// the launch of its number in [`ENGINE_GROUP`]) on whichever node runs it, and returns once
+    /// the daemon reports it stopped.
+    ///
+    /// The report is the supervision's: a node responds to a stop once it signalled every
+    /// process of the launch and reaped it through its pidfd, and at once when it supervises none
+    /// of the launch any more, every one having exited and been reaped already; the leader
+    /// responds once every node did. Stopping a launch that ended is therefore harmless, and
+    /// what returns is the proof that the launch's processes run no more.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the daemon cannot be reached, closes the connection before it responds, or
+    /// responds with an error: the launch's end is then not proven.
+    pub(crate) fn stop(&self, group: &str, generation: u64) -> anyhow::Result<()> {
+        let (mut connection, _) = self.connect()?;
+        connection.deliver(&process::Upstream {
+            kind: Some(upstream::Kind::Request(process::Request {
+                id: 1,
+                kind: Some(request::Kind::Stop(process::Stop {
+                    group: group.to_owned(),
+                    generation: Some(generation),
+                })),
+            })),
+        })?;
+        let reply = await_reply(&mut connection, 1)
+            .with_context(|| format!("awaiting the stop of {group} launch {generation}"))?;
+        anyhow::ensure!(
+            reply.error.is_empty(),
+            "the daemon did not stop {group} launch {generation}: {}",
+            reply.error
+        );
+        anyhow::ensure!(
+            matches!(reply.kind, Some(reply::Kind::Stopped(_))),
+            "the daemon responded to the stop of {group} launch {generation} with no stop"
+        );
+        Ok(())
+    }
+}
+
 pub struct EngineControl {
     /// The request socket engine processes connect back to.
     requests: Listener,
     request_address: String,
-    /// The daemon's process socket.
-    processes: service::Endpoint,
+    /// The daemon's process socket, as the deployment's head reaches it.
+    processes: ProcessSocket,
     /// This node's host identity, where the engine process runs.
     host: String,
-    /// The deployment the engines serve.
-    deployment: String,
     next_engine: AtomicU64,
     /// Engine handoffs can connect in any order. Reading and assigning
     /// their greetings is serialized; each client keeps its buffered reader.
@@ -209,9 +301,8 @@ impl EngineControl {
         Ok(Self {
             requests,
             request_address,
-            processes,
+            processes: ProcessSocket::new(processes, deployment),
             host,
-            deployment,
             next_engine: AtomicU64::new(1),
             incoming: std::sync::Mutex::new(Incoming::default()),
             closing,
@@ -320,9 +411,13 @@ impl EngineControl {
         {
             // A peer holds no scheduler, so it reports no statistics.
             let sink = sinks.next().unwrap_or_else(|| Box::new(|_| {}));
+            let process = EngineProcess {
+                engine: launch.engine,
+                processes: self.processes.clone(),
+                control: Some(control),
+            };
             clients.push(
-                EngineClient::new(reader, writer, epoch, info, state, sink, Some(control))?
-                    .numbered(launch.engine)
+                EngineClient::new(reader, writer, epoch, info, state, sink, process)?
                     .on_host(&launch.host)
                     .speaking(version),
             );
@@ -345,9 +440,9 @@ impl EngineControl {
         args: EngineArgs,
         numbers: &[u64],
     ) -> anyhow::Result<(Vec<EngineArgs>, Vec<Vec<u64>>)> {
-        let processes = self.processes.to_string();
+        let processes = self.processes.endpoint.to_string();
         let interfaces = Interfaces {
-            deployment: &self.deployment,
+            deployment: &self.processes.deployment,
             requests: &self.request_address,
             processes: &processes,
         };
@@ -387,7 +482,7 @@ impl EngineControl {
     /// Reserves on `host` the world's two sockets, which the scheduler node's process inherits:
     /// its peer channel's listener and its ranks' host-collective rendezvous.
     fn reserve_world(&self, host: &str) -> anyhow::Result<(process::Reserved, process::Reserved)> {
-        let (mut control, _) = self.connect()?;
+        let (mut control, _) = self.processes.connect()?;
         let mut reserve = |id| -> anyhow::Result<process::Reserved> {
             control.deliver(&process::Upstream {
                 kind: Some(upstream::Kind::Request(process::Request {
@@ -431,7 +526,12 @@ impl EngineControl {
 
     /// The deployment the engines serve, which names its storage at the Storage Servers.
     pub(crate) fn deployment(&self) -> &str {
-        &self.deployment
+        &self.processes.deployment
+    }
+
+    /// The daemon's process socket the engines are supervised through, which stops them.
+    pub(crate) fn processes(&self) -> &ProcessSocket {
+        &self.processes
     }
 
     /// The request socket's address, which an engine attaches to
@@ -502,8 +602,15 @@ impl EngineControl {
         let version = welcome(&mut writer, &hello, engine)?;
         let (info, known) = await_start(&mut reader)?;
         tracing::info!(engine, build = %hello.build, version, "the update's target joined this daemon");
-        EngineClient::new(reader, writer, epoch, info, known, stats, None)
-            .map(|client| client.numbered(engine).speaking(version))
+        // The update supervises the process on a connection of its own; this daemon's supervision
+        // stops it all the same, by its launch number.
+        let process = EngineProcess {
+            engine,
+            processes: self.processes.clone(),
+            control: None,
+        };
+        EngineClient::new(reader, writer, epoch, info, known, stats, process)
+            .map(|client| client.speaking(version))
     }
 
     /// Takes over the engine `engine` a daemon this one replaced started,
@@ -551,6 +658,11 @@ impl EngineControl {
                 // A daemon adopts the engine of its own node, which runs on this host: the
                 // updater names the processes it drains and commands by their host
                 // (`EngineClient::processes`), as it does for an engine this control started.
+                let process = EngineProcess {
+                    engine,
+                    processes: self.processes.clone(),
+                    control,
+                };
                 return EngineClient::new(
                     reader,
                     writer,
@@ -558,49 +670,16 @@ impl EngineControl {
                     info.try_into()?,
                     EngineState::Serving,
                     stats,
-                    control,
+                    process,
                 )
                 .map(|client| {
                     client
-                        .numbered(engine)
                         .on_host(&self.host)
                         .speaking(version)
                         .built(&hello.build)
                 });
             }
         }
-    }
-
-    /// Connects to the daemon's process socket as a client of it, and returns the connection and
-    /// the deployment's nodes the daemon's welcome states. The daemon's service responds to every
-    /// request on it, so each read below ends with the response or with the connection's end.
-    fn connect(&self) -> anyhow::Result<(Connection, Vec<process::Node>)> {
-        let mut control = Connection::connect(&self.processes)
-            .with_context(|| format!("connecting to the daemon at {}", self.processes))?;
-        let window = crate::supervision::engine_window();
-        control.deliver(&process::Hello {
-            oldest: window.oldest(),
-            newest: window.newest(),
-            build: proto::BUILD.to_owned(),
-            peer: Some(hello::Peer::Engine(process::Engine {
-                deployment: self.deployment.clone(),
-                // This connection asks the daemon's supervisor to start and stop processes; it is
-                // not one itself, so it states no engine number and no interface, and no command is
-                // addressed to it.
-                engine: 0,
-                interface: 0,
-            })),
-        })?;
-        let welcome: process::Welcome = control
-            .recv_next()
-            .context("the daemon closed the control connection before its welcome")?;
-        if let Some(refusal) = welcome.refusal {
-            return Err(
-                anyhow::Error::new(refusal).context("the daemon refused the control connection")
-            );
-        }
-
-        Ok((control, welcome.nodes))
     }
 
     /// Executes a cluster-wide node control operation over the daemon's process socket.
@@ -634,7 +713,7 @@ impl EngineControl {
     /// The quotas every node's Storage Server keeps for the deployment, one report per node.
     /// Each node's daemon reads them over its claim, so no engine is asked.
     fn storage_reports(&self) -> anyhow::Result<Vec<NodeUsage>> {
-        let (mut connection, nodes) = self.connect()?;
+        let (mut connection, nodes) = self.processes.connect()?;
         let mut reports = Vec::with_capacity(nodes.len());
         for (index, node) in nodes.iter().enumerate() {
             let host = node.host.clone();
@@ -643,7 +722,7 @@ impl EngineControl {
                     id: index as u64 + 1,
                     kind: Some(request::Kind::Usage(process::UsageQuery {
                         host: host.clone(),
-                        deployment: self.deployment.clone(),
+                        deployment: self.processes.deployment.clone(),
                     })),
                 })),
             })?;
@@ -685,14 +764,14 @@ impl EngineControl {
     /// Fails when the daemon cannot be reached, and at the first node that refuses or does not
     /// reply in time.
     fn publish_epochs(&self, epochs: &[u64], hosts: &[String]) -> anyhow::Result<()> {
-        let (mut connection, _) = self.connect()?;
+        let (mut connection, _) = self.processes.connect()?;
         for host in hosts {
             connection.deliver(&process::Upstream {
                 kind: Some(upstream::Kind::Request(process::Request {
                     id: 1,
                     kind: Some(request::Kind::PublishEpochs(process::PublishEpochs {
                         host: host.clone(),
-                        deployment: self.deployment.clone(),
+                        deployment: self.processes.deployment.clone(),
                         epochs: epochs.to_vec(),
                     })),
                 })),
@@ -720,23 +799,23 @@ impl EngineControl {
     /// `epochs` and release their private caches (`Request::KeepWeights`), freeing GPU quota for
     /// a recovering epoch without reloading weights from disk.
     fn keep_weights(&self, epochs: &[u64], hosts: &[String]) -> anyhow::Result<()> {
-        let (mut connection, _) = self.connect()?;
+        let (mut connection, _) = self.processes.connect()?;
         for host in hosts {
             connection.deliver(&process::Upstream {
                 kind: Some(upstream::Kind::Request(process::Request {
                     id: 1,
                     kind: Some(request::Kind::KeepWeights(process::KeepWeights {
                         host: host.clone(),
-                        deployment: self.deployment.clone(),
+                        deployment: self.processes.deployment.clone(),
                         epochs: epochs.to_vec(),
                         to_host: false,
                         cache_keys: Vec::new(),
                     })),
                 })),
             })?;
-            let message: process::Downstream = connection.recv_next().context(
-                "the daemon closed the connection before it reported weight retention",
-            )?;
+            let message: process::Downstream = connection
+                .recv_next()
+                .context("the daemon closed the connection before it reported weight retention")?;
             let Some(downstream::Kind::Reply(reply)) = message.kind else {
                 anyhow::bail!("the daemon did not reply to weight retention");
             };
@@ -762,7 +841,7 @@ impl EngineControl {
     ///
     /// Fails when a node's daemon cannot be reached or refuses.
     fn throttle_transfers(&self, halve: bool) -> anyhow::Result<Vec<String>> {
-        let (mut connection, nodes) = self.connect()?;
+        let (mut connection, nodes) = self.processes.connect()?;
         let mut hosts = Vec::with_capacity(nodes.len());
         for node in nodes {
             connection.deliver(&process::Upstream {
@@ -771,7 +850,7 @@ impl EngineControl {
                     kind: Some(request::Kind::ThrottleTransfers(
                         process::ThrottleTransfers {
                             host: node.host.clone(),
-                            deployment: self.deployment.clone(),
+                            deployment: self.processes.deployment.clone(),
                             halve,
                         },
                     )),
@@ -804,14 +883,14 @@ impl EngineControl {
     /// Fails when a node's daemon cannot be reached, and at the first node whose server cannot
     /// take the settings, naming it.
     fn configure_storage(&self, settings: &storage::Settings) -> anyhow::Result<()> {
-        let (mut connection, nodes) = self.connect()?;
+        let (mut connection, nodes) = self.processes.connect()?;
         for (index, node) in nodes.iter().enumerate() {
             connection.deliver(&process::Upstream {
                 kind: Some(upstream::Kind::Request(process::Request {
                     id: index as u64 + 1,
                     kind: Some(request::Kind::ConfigureStorage(process::ConfigureStorage {
                         host: node.host.clone(),
-                        deployment: self.deployment.clone(),
+                        deployment: self.processes.deployment.clone(),
                         storage: Some(settings.into()),
                     })),
                 })),
@@ -841,7 +920,7 @@ impl EngineControl {
     ///
     /// Fails when a node's daemon cannot be reached or cannot read them.
     fn node_spans(&self, since: u64) -> anyhow::Result<Vec<(String, Vec<service::span::Span>)>> {
-        let (mut connection, nodes) = self.connect()?;
+        let (mut connection, nodes) = self.processes.connect()?;
         let mut spans = Vec::new();
         let mut id = 0;
         for node in &nodes {
@@ -856,7 +935,7 @@ impl EngineControl {
                         id,
                         kind: Some(request::Kind::Spans(process::SpansQuery {
                             host: node.host.clone(),
-                            deployment: self.deployment.clone(),
+                            deployment: self.processes.deployment.clone(),
                             since,
                         })),
                     })),
@@ -905,13 +984,13 @@ impl EngineControl {
     fn spawn(&self, launch: &EngineArgs, inherit: Vec<u64>) -> anyhow::Result<Connection> {
         let engine = launch.engine;
         let host = launch.host.as_str();
-        let (mut control, nodes) = self.connect()?;
+        let (mut control, nodes) = self.processes.connect()?;
         anyhow::ensure!(
             nodes.iter().any(|node| node.host == host),
             "engine host {host} has not joined the deployment"
         );
         anyhow::ensure!(
-            host == self.host || matches!(self.processes, service::Endpoint::Tcp { .. }),
+            host == self.host || matches!(self.processes.endpoint, service::Endpoint::Tcp { .. }),
             "a remote engine needs the deployment's network control address"
         );
 
@@ -938,7 +1017,8 @@ impl EngineControl {
         // The engine finds the modules the deployment's revision records by their keys: a
         // relaunch, a standby and a restarted node compile none of them.
         let mut launch = launch.clone();
-        launch.module_keys = crate::package::revision::recorded_module_keys(&self.deployment)?;
+        launch.module_keys =
+            crate::package::revision::recorded_module_keys(&self.processes.deployment)?;
         control.deliver(&process::Upstream {
             kind: Some(upstream::Kind::Request(process::Request {
                 id: 1,

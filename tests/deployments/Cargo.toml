@@ -6,6 +6,7 @@ resolver = "3"
 members = [
     "cache-aware",
     "chunked-prefill",
+    "deadline",
     "deepseek-v41",
     "disaggregation",
     "minimax-h3",

@@ -85,15 +85,31 @@ impl StepRunner {
         // slots its tokens write and the padding of the columns.
         let base = self.choose(batch)?;
 
-        // A refused call writes nothing and fails alone; the others are served.
+        // A refused call writes nothing and fails alone; the others are served. Its rows are laid
+        // out on no request slot (`columns::without_writes`): the cache slots the device computes
+        // for a decode's or a verification's rows come from their slot's table, which nulling
+        // the staged slots alone would leave them writing through.
         let (mapping, refused) = self.slot_mapping(batch, tables)?;
+        let inert;
+        let laid = match refused.is_empty() {
+            true => batch,
+            false => {
+                let columns = columns::without_writes(&batch.columns, &refused)
+                    .map_err(|error| Error::Invalid(format!("batch {}: {error}", batch.id.0)))?;
+                inert = Batch {
+                    columns,
+                    ..batch.clone()
+                };
+                &inert
+            }
+        };
         // When no expert union needs a second staging pass over `self.inputs`, write columns
         // directly into the pinned `InputBuffer` slot, saving host memcpy on wide steps.
         let direct = self.union.is_none();
         let masks = if direct {
-            self.prepare_direct_inputs(batch, &base, tables, &mapping)?
+            self.prepare_direct_inputs(laid, &base, tables, &mapping)?
         } else {
-            self.fill_inputs(batch, &base, tables, &mapping, None)?
+            self.fill_inputs(laid, &base, tables, &mapping, None)?
         };
         let images = self.content_copies(batch, tables)?;
 
@@ -110,8 +126,9 @@ impl StepRunner {
             self.place_content(batch, &images)?;
         }
 
+        // A refused call's slot is restored from no checkpoint: its rows read no live block.
         if let Some(hook) = self.page_work.as_mut() {
-            hook(PageWork::BeforeReplay(batch, tables))?;
+            hook(PageWork::BeforeReplay(laid, tables))?;
         }
 
         // A member of an expert union agrees the step with the other members, which blocks
@@ -136,11 +153,19 @@ impl StepRunner {
 
         let launched = Instant::now();
         span::begin(Stage::Launch, id);
-        let outputs = self.graphs.bracket_step(|| match self.eager.get() {
+        let mut outputs = self.graphs.bracket_step(|| match self.eager.get() {
             true => self.graphs.eager(&*self, &bucket),
             false => self.graphs.replay(&bucket),
         })?;
         span::end(Stage::Launch, id);
+
+        // The forward's last output is each row's write refusal (`prepare_inputs`); the step's
+        // own outputs are those before it, which it is read back behind.
+        let refusals = outputs.pop().ok_or_else(|| {
+            Error::Invariant(format!(
+                "the forward of bucket {bucket} returned no write refusals"
+            ))
+        })?;
 
         // Determine whether the model appended a trailing `[rows, drafts]` proposal tensor:
         // scored vs unscored output counts always differ by 2 or 4 (even), so an appended
@@ -167,6 +192,7 @@ impl StepRunner {
         };
         // The device-to-host stage lasts until the host holds the outputs (`land`).
         span::begin(Stage::CopyOut, id);
+        outputs.push(refusals);
         let pending = lock(readback).issue(&outputs, stream)?;
 
         Ok(Flight {
@@ -318,7 +344,12 @@ impl Forward for StepRunner {
         };
 
         // ---- Prepare inputs from each slot's progress on device ----
-        let prepared = self.prepare((rows, tokens), &pages[0].tables)?;
+        let scratch = match verify {
+            true => scratch_verify,
+            false => paired_nonverify,
+        };
+        let prepared = self.prepare((rows, tokens), (&pages[0].tables, scratch))?;
+        let refused = prepared.refused.clone();
         let ids = prepared.ids.clone();
         let positions = prepared.positions.clone();
         let seq_lens = prepared.seq_lens.clone();
@@ -642,6 +673,7 @@ impl Forward for StepRunner {
             outputs.extend(valid);
             outputs.push(agreed);
             outputs.extend(proposed);
+            outputs.push(refused);
             return Ok(outputs);
         }
 
@@ -709,6 +741,7 @@ impl Forward for StepRunner {
         outputs.extend(valid);
         outputs.extend(prompt);
         outputs.extend(proposed);
+        outputs.push(refused);
         Ok(outputs)
     }
 

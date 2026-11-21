@@ -8,7 +8,16 @@ use std::os::fd::OwnedFd;
 /// them to give, whose pages are allocated on `numa_node` when one is
 /// given: a rank's part of a host region, or the host copy of an epoch's
 /// weights.
-pub(crate) fn shared_memory(name: &str, bytes: u64, numa_node: Option<u32>) -> io::Result<OwnedFd> {
+///
+/// Memory created `sealable` takes seals until the server seals it read-only once it holds
+/// published content ([`seal_read_only`]); any other memory is created with every seal closed,
+/// so no process it reaches can seal it and refuse the writable mappings its ranks need.
+pub(crate) fn shared_memory(
+    name: &str,
+    bytes: u64,
+    numa_node: Option<u32>,
+    sealable: bool,
+) -> io::Result<OwnedFd> {
     use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
 
     // Huge pages hold the memory in fewer TLB entries for the copies that
@@ -16,7 +25,12 @@ pub(crate) fn shared_memory(name: &str, bytes: u64, numa_node: Option<u32>) -> i
     // size, which the file states as its block size; a shared mapping reserves its pages: a
     // mapping the host cannot reserve fails, so one is made and dropped here before the memory
     // is passed on.
-    let huge = memfd_create(name, MemfdFlags::CLOEXEC | MemfdFlags::HUGETLB)
+    let flags = if sealable {
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING
+    } else {
+        MemfdFlags::CLOEXEC
+    };
+    let huge = memfd_create(name, flags | MemfdFlags::HUGETLB)
         .ok()
         .and_then(|descriptor| {
             let page = u64::try_from(rustix::fs::fstat(&descriptor).ok()?.st_blksize).ok()?;
@@ -27,7 +41,7 @@ pub(crate) fn shared_memory(name: &str, bytes: u64, numa_node: Option<u32>) -> i
     let (descriptor, size) = match huge {
         Some(huge) => huge,
         None => {
-            let descriptor = memfd_create(name, MemfdFlags::CLOEXEC)?;
+            let descriptor = memfd_create(name, flags)?;
             ftruncate(&descriptor, bytes)?;
             (descriptor, bytes)
         }
@@ -36,6 +50,24 @@ pub(crate) fn shared_memory(name: &str, bytes: u64, numa_node: Option<u32>) -> i
         prefer_node(&descriptor, size, node)?;
     }
     Ok(descriptor)
+}
+
+/// Makes the memory of `descriptor`, created [`shared_memory`] `sealable`, read-only from now on
+/// for every process, through every descriptor of it: no mapping made later may write it, no
+/// `write(2)` reaches it, and its size stays (`F_SEAL_FUTURE_WRITE`, `F_SEAL_GROW`,
+/// `F_SEAL_SHRINK`, then `F_SEAL_SEAL`, so no seal is taken away). A writable mapping made before,
+/// the one the copy that filled it wrote through, keeps writing until its owner unmaps it: the
+/// caller seals once that writer has ended.
+///
+/// # Errors
+///
+/// The kernel's refusal: memory created without `sealable`, or a kernel without the seals.
+pub(crate) fn seal_read_only(descriptor: &OwnedFd) -> io::Result<()> {
+    use rustix::fs::{SealFlags, fcntl_add_seals};
+
+    let seals = SealFlags::FUTURE_WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL;
+    fcntl_add_seals(descriptor, seals)?;
+    Ok(())
 }
 
 /// Make `node` the preferred NUMA node of the pages of the shared memory
@@ -133,7 +165,7 @@ mod tests {
             .find(|node| allowed[*node as usize / 64] & 1 << (node % 64) != 0)
             .unwrap();
         let bytes = 4 << 20;
-        let descriptor = shared_memory("uniserve-host-memory", bytes, Some(node)).unwrap();
+        let descriptor = shared_memory("uniserve-host-memory", bytes, Some(node), false).unwrap();
 
         // A process's first touch allocates the pages, wherever it runs.
         // SAFETY: a new shared mapping of the memfd, unmapped below.
@@ -158,5 +190,53 @@ mod tests {
         assert_eq!(policy, libc::MPOL_PREFERRED);
         assert_eq!(preferred[node as usize / 64], 1 << (node % 64));
         assert_eq!(placed, node);
+    }
+
+    /// Whether a shared mapping of `bytes` of `descriptor` with `protection` can be made.
+    fn maps(descriptor: &OwnedFd, bytes: usize, protection: rustix::mm::ProtFlags) -> bool {
+        use rustix::mm::{MapFlags, mmap, munmap};
+
+        // SAFETY: a new shared mapping of the memfd, unmapped at once; nothing touches it.
+        match unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                bytes,
+                protection,
+                MapFlags::SHARED,
+                descriptor,
+                0,
+            )
+        } {
+            Ok(address) => {
+                // SAFETY: the mapping made above.
+                unsafe { munmap(address, bytes) }.unwrap();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Published content sealed read-only is mapped writable by no one afterwards, through the
+    /// very descriptor that created it, and stays readable; memory that is not sealable refuses
+    /// every seal, so no process it reaches seals it against its writers.
+    #[test]
+    fn sealed_memory_is_mapped_read_only_and_unsealable_memory_takes_no_seal() {
+        use rustix::mm::ProtFlags;
+
+        let bytes = 4 << 20;
+        let published = shared_memory("uniserve-published", bytes, None, true).unwrap();
+        let length = bytes as usize;
+        assert!(maps(&published, length, ProtFlags::READ | ProtFlags::WRITE));
+        seal_read_only(&published).unwrap();
+        assert!(!maps(
+            &published,
+            length,
+            ProtFlags::READ | ProtFlags::WRITE
+        ));
+        assert!(maps(&published, length, ProtFlags::READ));
+
+        let mutable = shared_memory("uniserve-mutable", bytes, None, false).unwrap();
+        assert!(seal_read_only(&mutable).is_err());
+        assert!(maps(&mutable, length, ProtFlags::READ | ProtFlags::WRITE));
     }
 }

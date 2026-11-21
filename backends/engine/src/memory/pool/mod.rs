@@ -317,6 +317,18 @@ impl KvCacheMemory {
         self.tables.table(group)
     }
 
+    /// The writable bits of attention group `group`'s pooled page table, `[slots + 1, width]`
+    /// U32 (`PageTables::writable_table`): what a kernel that computes write positions on the
+    /// device from the table reads before it writes an entry's block.
+    ///
+    /// # Errors
+    ///
+    /// A group that is no attention group of the cache.
+    pub(crate) fn writable_table(&self, group: usize) -> Result<Tensor> {
+        self.attention(group)?;
+        self.tables.writable_table(group)
+    }
+
     /// The pooled page table of attention group `group` as the host holds it,
     /// `[slots + 1, width]` row-major: what the device's table holds once the changes applied
     /// so far completed.
@@ -457,8 +469,8 @@ impl KvCacheMemory {
             .is_some_and(|regions| regions.units == region || regions.host.contains(&Some(region)))
     }
 
-    /// Applies `changes`, the rank's device block table's changes since the last batch
-    /// (`BlockTables::take_changes`), on `stream` for a cache on a device and with `None` for
+    /// Applies `changes`, the rank's device block table's changes since it was last written
+    /// (`BlockTables::changes`), on `stream` for a cache on a device and with `None` for
     /// one that holds none: the units of each entry the buffer pool allocated since are reset
     /// (flags cleared, scales set to one, values left: a block is written before it is read),
     /// and the attention groups' pooled rows that changed are written. A change of a class
@@ -543,13 +555,15 @@ impl KvCacheMemory {
                     let dirty = self.dirty_values[cursor as usize];
                     let run_start = cursor;
                     while cursor < end && self.dirty_values[cursor as usize] == dirty {
-                        if dirty {
-                            self.dirty_values[cursor as usize] = false;
-                        }
                         cursor += 1;
                     }
                     self.planes
                         .reset_units(run_start, cursor - run_start, dirty, stream)?;
+                    // A unit is clean once its value fill was issued: a failed fill leaves it
+                    // dirty, and the changes, which stay stated, fill it again.
+                    if dirty {
+                        self.dirty_values[run_start as usize..cursor as usize].fill(false);
+                    }
                 }
             }
         }
@@ -573,7 +587,7 @@ impl KvCacheMemory {
     }
 
     /// Applies V1 read-only / read-write hardware protection transitions from
-    /// [`BlockTables::take_protections`] for runs belonging to this cache's device unit region,
+    /// [`BlockTables::protections`] for runs belonging to this cache's device unit region,
     /// preserving exact chronological order so a commit followed by a
     /// private reallocation of the same unit leaves the unit writable. When `apply_readonly` is
     /// `false`, `ReadWrite -> ReadOnly` downgrades are deferred to
@@ -1510,11 +1524,12 @@ mod tests {
         assert!(KvCacheMemory::meta(config).is_err());
     }
 
-    /// The fixed bytes are the tables and the workspace.
+    /// The fixed bytes are the tables, each attention group's with its writable bits, and the
+    /// workspace.
     #[test]
     fn the_fixed_bytes_are_the_tables_and_the_workspace() {
         let config = two_groups();
-        assert_eq!(config.fixed_bytes(), 2 * 3 * 4 * 4 + (1 << 10));
+        assert_eq!(config.fixed_bytes(), 2 * (2 * 3 * 4 * 4) + (1 << 10));
     }
 
     /// A cache on a device takes its planes from the owner, lends tensors on its GPU, copies a

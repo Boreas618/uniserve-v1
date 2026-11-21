@@ -10,6 +10,8 @@ BATCH_SIGNATURE = {
     "count": "i32",
     "row_bytes": "i64",
     "num_views": "i32",
+    "src_rows": "i64",
+    "dst_rows": "i64",
 }
 
 SINGLE_SIGNATURE = {
@@ -20,6 +22,8 @@ SINGLE_SIGNATURE = {
     "count": "i32",
     "row_bytes": "i64",
     "same_buf": "i32",
+    "src_rows": "i64",
+    "dst_rows": "i64",
 }
 
 

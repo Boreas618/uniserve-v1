@@ -51,7 +51,7 @@ fn storage_launch(server: &StorageServer, launch: &EngineArgs) -> StorageLaunch 
     StorageLaunch {
         socket: server.socket.to_string_lossy().into_owned(),
         deployment: launch.deployment.clone(),
-        claim: [0; 16],
+        claim: server.claim(launch.epoch),
         tcp: None,
         peers: Vec::new(),
         epoch: launch.epoch,
@@ -135,8 +135,14 @@ fn stated(engine: &Engine) -> BTreeMap<String, u32> {
 /// The units in each region of `names` that the reader's layout `open` names: what a session of
 /// that layout, of epoch [`READER`], opened now at `server` is responded to.
 fn held(server: &StorageServer, open: &Open, names: &BTreeSet<String>) -> BTreeMap<String, u32> {
-    let mut reader =
-        StorageClient::connect_head(&server.socket, DEPLOYMENT, READER, READER).unwrap();
+    let mut reader = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        READER,
+        READER,
+        server.claim(READER),
+    )
+    .unwrap();
     let _pairs = reader.open(open.clone()).unwrap();
     let (_, opened) = reader.session().unwrap();
     let held = open
@@ -296,7 +302,7 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
     let storage = crate::memory::client::StorageLaunch {
         socket: server.socket.to_string_lossy().into_owned(),
         deployment: launch.deployment.clone(),
-        claim: [0; 16],
+        claim: server.claim(launch.epoch),
         tcp: None,
         peers: Vec::new(),
         epoch: launch.epoch,
@@ -342,7 +348,8 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
     let mut successor = launch.clone();
     successor.epoch = 2;
     let next_open = layout(&successor, &loaded(&successor)).unwrap();
-    let mut next = StorageClient::connect_head(&server.socket, DEPLOYMENT, 2, 2).unwrap();
+    let mut next =
+        StorageClient::connect_head(&server.socket, DEPLOYMENT, 2, 2, server.claim(2)).unwrap();
     let _pairs = next.open(next_open).unwrap();
     let (_, next_opened) = next.session().unwrap();
     let limit = open.regions[kv].limit;
@@ -364,9 +371,14 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
     engine
         .close(|scheduler, output| outputs.push((scheduler, output)))
         .unwrap();
-    let mut again =
-        StorageClient::connect_head(&server.socket, DEPLOYMENT, launch.epoch, launch.engine)
-            .unwrap();
+    let mut again = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        launch.epoch,
+        launch.engine,
+        storage.claim,
+    )
+    .unwrap();
     let _pairs = again.open(open).unwrap();
     again.close().unwrap();
     assert!(
@@ -388,7 +400,7 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
     let storage = crate::memory::client::StorageLaunch {
         socket: server.socket.to_string_lossy().into_owned(),
         deployment: launch.deployment.clone(),
-        claim: [0; 16],
+        claim: server.claim(launch.epoch),
         tcp: None,
         peers: Vec::new(),
         epoch: launch.epoch,
@@ -458,7 +470,7 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
     let storage = crate::memory::client::StorageLaunch {
         socket: server.socket.to_string_lossy().into_owned(),
         deployment: launch.deployment.clone(),
-        claim: [0; 16],
+        claim: server.claim(launch.epoch),
         tcp: None,
         peers: Vec::new(),
         epoch: launch.epoch,

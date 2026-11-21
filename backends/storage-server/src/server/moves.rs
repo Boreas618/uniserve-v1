@@ -14,7 +14,10 @@
 //! left go: each GPU's quota then reserves the move's effect at once, the
 //! device storage an offload freed for the other epoch, the device storage a
 //! restore took for the epoch that starts again. A copy that fails leaves
-//! every tensor where it was and releases the copies made so far.
+//! every tensor where it was and releases the copies made so far. An
+//! offload's host copy holds published weights once its copy ended, and is
+//! sealed read-only then ([`crate::memory::seal_read_only`]): no process
+//! maps it writable from then on, whatever descriptor of it it holds.
 //!
 //! The head's request gets its response when its move ends, and holds its
 //! connection meanwhile, as an exposure does.
@@ -184,7 +187,7 @@ impl Server {
             if to_host {
                 let bytes = self.moves.active[&number].items[index].bytes;
                 let gpu = self.moves.active[&number].items[index].gpu;
-                match crate::memory::shared_memory("uniserve-weights", bytes, None) {
+                match crate::memory::shared_memory("uniserve-weights", bytes, None, true) {
                     Ok(descriptor) => {
                         let target = self.add_storage(
                             StorageRecord {
@@ -273,6 +276,9 @@ impl Server {
             TaskStatus::Complete => None,
             TaskStatus::Cancelled => Some("the copy was cancelled".to_owned()),
             TaskStatus::Failed { message, .. } => Some(message.clone()),
+            // A move copies between this host's storages alone, which no copy leaves unseen: only
+            // a copy with another host is lost.
+            TaskStatus::Lost { message } => Some(message.clone()),
         };
         self.item_ended(number, index, failure);
     }
@@ -326,8 +332,24 @@ impl Server {
     }
 
     /// Item `index` of move `number` ended, with `failure` when it did not
-    /// copy; the move ends with its last item.
-    fn item_ended(&mut self, number: u64, index: usize, failure: Option<String>) {
+    /// copy; the move ends with its last item. The host copy an offload's
+    /// item filled holds published weights from then on: it is sealed
+    /// read-only, so no process maps it writable again (the Transfer Server's
+    /// mapping that wrote it was made before and is unmapped when the move
+    /// ends), and a copy that cannot be sealed fails its move.
+    fn item_ended(&mut self, number: u64, index: usize, mut failure: Option<String>) {
+        let Some(moving) = self.moves.active.get(&number) else {
+            return;
+        };
+        let target = moving.items[index].target;
+        if failure.is_none()
+            && moving.to_host
+            && let Some(entry) = target.and_then(|target| self.storages.get(&target))
+            && let Err(error) = crate::memory::seal_read_only(&entry._descriptor)
+        {
+            failure = Some(format!("sealing the host copy read-only: {error}"));
+        }
+
         let Some(moving) = self.moves.active.get_mut(&number) else {
             return;
         };

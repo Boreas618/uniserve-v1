@@ -77,9 +77,13 @@ extern "C" __global__ void __launch_bounds__(256) uniserve_verify_commit(
   // and proposal columns (`1..drafts+1`, disjoint from column 0 written in Phase 2).
   for (int32_t r = tid; r < rows; r += nthreads) {
     const int64_t row_base = static_cast<int64_t>(r) * width;
+    // The drafts that stand are the leading drafts whose flag is set: a chain's acceptance ends
+    // at its first rejected draft, so a flag past it accepts nothing, and the agreed length is
+    // at most the row's `drafts` whatever values the flags hold. It bounds every index below
+    // (`last`, the frames of `last`) to the row's own tokens.
     uint32_t agreed = 0u;
-    for (int32_t d = 0; d < drafts; ++d) {
-      agreed += commit_mask[row_base + 1 + d];
+    while (agreed < static_cast<uint32_t>(drafts) && commit_mask[row_base + 1 + agreed] != 0u) {
+      ++agreed;
     }
     const uint32_t last = firsts[r] + agreed;
     agreed_out[r] = agreed;
@@ -147,7 +151,8 @@ extern "C" __global__ void __launch_bounds__(256) uniserve_verify_commit(
         const int64_t pos = static_cast<int64_t>(r) * width + 1 + d;
         token = ids[pos] & kTokenValueMask;
         accepted = points_col[draft_flat];
-        const bool sel_active = (commit_mask[pos] != 0u);
+        // A draft counts once it stands: it lies within its row's agreed prefix.
+        const bool sel_active = (static_cast<uint32_t>(d) < agreed_out[r]);
         weight = sel_active ? 1 : 0;
       }
     }

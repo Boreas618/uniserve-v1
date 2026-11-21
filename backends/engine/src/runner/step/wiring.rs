@@ -74,6 +74,10 @@ impl StepRunner {
 
         let mut runner = Self::new(model, config, graphs, stream, groups, views)?;
         runner.state_table = cache.state_table()?;
+        // The first attention group is the one a step's device-placed cache slots address.
+        if let Some(group) = attention_groups(cache).next() {
+            runner.writable = Some(cache.writable_table(group)?);
+        }
         if cache.scratch_capacity() > 0 && runner.config.scratch_pages > 0 {
             runner.lend_scratch(cache)?;
         }

@@ -731,6 +731,7 @@ mod tests {
                 deployment: "model".into(),
                 epoch: 0,
                 generation: 0,
+                claim: None,
             },
         )
         .unwrap();
@@ -963,12 +964,27 @@ mod tests {
             }],
             schedulers: vec![vec![GroupId(0)]],
         };
+        // The daemon's claim, under which the engine's main process opens its session.
+        let mut daemon = Client::connect(
+            &path,
+            Role::Head {
+                deployment: "model".into(),
+                epoch: 0,
+                generation: 0,
+                claim: None,
+            },
+        )
+        .unwrap();
+        let claim = daemon
+            .claim(Claimant::Head, 0, Vec::new(), Vec::new())
+            .unwrap();
         let mut engine = Client::connect(
             &path,
             Role::Head {
                 deployment: "model".into(),
                 epoch: 0,
                 generation: 0,
+                claim: Some(claim),
             },
         )
         .unwrap();

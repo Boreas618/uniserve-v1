@@ -27,6 +27,23 @@ verus! {
 /// Runs of units as a completion states them.
 pub(crate) type Runs = Vec<crate::storage::Run>;
 
+/// Whether `tasks` lists `task`.
+fn lists_task(tasks: &[(QueueId, RequestId)], task: (QueueId, RequestId)) -> bool {
+    let mut i: usize = 0;
+    while i < tasks.len()
+        invariant
+            0 <= i <= tasks@.len(),
+        decreases tasks@.len() - i,
+    {
+        let other = tasks[i];
+        if other.0.0 == task.0.0 && other.0.1 == task.0.1 && other.1.0 == task.1.0 {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
 impl BufferPool {
     /// What a task copies: per copy, the key it is for if any, the runs it
     /// reads and writes, where the content it reads is valid and the
@@ -130,9 +147,11 @@ impl BufferPool {
         best
     }
 
-    /// Whether a task is outstanding: started and not ended, or not yet
-    /// passed to whoever runs it. A restart in place waits until none is.
-    pub fn tasks(&self) -> bool
+    /// Whether a task other than those of `beside` is outstanding: started and not ended, or not
+    /// yet passed to whoever runs it, or to stop. A restart in place waits until none is; the
+    /// tasks `beside` are those whose end whoever runs them can no longer hear ([`Self::lost`]),
+    /// which the restart passes on with the blocks their copies hold.
+    pub fn tasks(&self, beside: &[(QueueId, RequestId)]) -> bool
         requires
             self.inv(),
     {
@@ -146,6 +165,10 @@ impl BufferPool {
                 0 <= i <= self.copies.keys_spec().len(),
             decreases self.copies.keys_spec().len() - i,
         {
+            if lists_task(beside, *self.copies.key_at(i)) {
+                i = i + 1;
+                continue;
+            }
             let list = self.copies.val_at(i);
             let mut j: usize = 0;
             while j < list.len()
@@ -1279,63 +1302,119 @@ impl BufferPool {
                 0 <= di <= due@.len(),
             decreases due@.len() - di,
         {
-            let task = (due[di].1.0, RequestId(due[di].1.1));
-            let cidx = match self.copies_find(task) {
-                Some(idx) => idx,
-                None => {
-                    di = di + 1;
-                    continue;
-                }
-            };
-            let mut list: Vec<Copy> = Vec::new();
-            self.copies.swap_val(cidx, &mut list);
-            let list_len = list.len();
-            let mut j: usize = 0;
-            while j < list_len
-                invariant
-                    list_len == list@.len(),
-                    0 <= j <= list_len,
-                decreases list_len - j,
-            {
-                list[j].deadline = Some(Deadline::Passed);
-                j = j + 1;
-            }
-            let target = if list_len > 0 {
-                Some(list[0].to)
-            } else {
-                None
-            };
-            self.copies.swap_val(cidx, &mut list);
-            let completion = match target {
-                Some(Target::Entry { remote: true, .. }) => match self.responses_remove(task) {
-                    Some(keys) => Some(Completion::Stored { keys }),
-                    None => None,
-                },
-                Some(Target::Memory { .. }) => match self.responses_remove(task) {
-                    Some(_) => Some(Completion::Failed),
-                    None => None,
-                },
-                Some(Target::Entry { remote: false, .. }) => match self.responses_remove(task) {
-                    Some(keys) => {
-                        let n = if keys.len() > u32::MAX as usize {
-                            u32::MAX
-                        } else {
-                            keys.len() as u32
-                        };
-                        Some(self.prefetched(task, n))
-                    }
-                    None => None,
-                },
-                _ => None,
-            };
-            self.stopped.push_back(task);
-            if let Some(comp) = completion {
-                self.complete(task.0, task.1, comp);
-            }
+            self.pass_deadline((due[di].1.0, RequestId(due[di].1.1)));
             di = di + 1;
         }
         self.settle_counts();
         passed || expired
+    }
+
+    /// The executor of the started task `task` was lost before it reported the task's end:
+    /// whoever runs the task can no longer hear when it stops touching its blocks, as when its
+    /// connection to the host that copies it failed. The task failed. Its deadline passes now,
+    /// as at a [`Self::tick`] past it: it is told to stop, and its request is answered with what
+    /// was found. An import, which only its end answers otherwise, is answered `Failed` now and
+    /// its owner takes requests again; the blocks the import wrote never enter the owner's
+    /// table. R9: the task's copies keep every block they read and write, which no other request
+    /// is given, until its end is reported ([`Self::ended`]), which may never come. A task
+    /// already past its deadline or answered changes no more.
+    pub fn lost(&mut self, task: (QueueId, RequestId))
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        let cidx = match self.copies_find(task) {
+            Some(i) => i,
+            None => return,
+        };
+        let list = self.copies.val_at(cidx);
+        let due = list.len() > 0 && match list[0].deadline {
+            Some(dl) => dl.at().is_some(),
+            None => false,
+        };
+        if due {
+            self.pass_deadline(task);
+        }
+        if self.imports_find(task).is_some() {
+            let response = self.responses_remove(task);
+            let none: Vec<Copy> = Vec::new();
+            let completion = self.imported(task, none.as_slice(), false);
+            if let Some(trace) = self.traces_remove(task) {
+                self.spans.push_back(super::SpanEvent::End { trace });
+            }
+            if response.is_some() {
+                if let Some(comp) = completion {
+                    self.complete(task.0, task.1, comp);
+                }
+            }
+            self.settle();
+        }
+        self.settle_counts();
+    }
+
+    /// The deadline of `task` passes: the task is told to stop, and its request is answered with
+    /// what was found, except an import's, which its end answers. Its copies keep their blocks
+    /// until it ends (R9).
+    fn pass_deadline(&mut self, task: (QueueId, RequestId))
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let cidx = match self.copies_find(task) {
+            Some(idx) => idx,
+            None => return,
+        };
+        let mut list: Vec<Copy> = Vec::new();
+        self.copies.swap_val(cidx, &mut list);
+        let list_len = list.len();
+        let mut j: usize = 0;
+        while j < list_len
+            invariant
+                list_len == list@.len(),
+                0 <= j <= list_len,
+            decreases list_len - j,
+        {
+            list[j].deadline = Some(Deadline::Passed);
+            j = j + 1;
+        }
+        let target = if list_len > 0 {
+            Some(list[0].to)
+        } else {
+            None
+        };
+        self.copies.swap_val(cidx, &mut list);
+        let completion = match target {
+            Some(Target::Entry { remote: true, .. }) => match self.responses_remove(task) {
+                Some(keys) => Some(Completion::Stored { keys }),
+                None => None,
+            },
+            Some(Target::Memory { .. }) => match self.responses_remove(task) {
+                Some(_) => Some(Completion::Failed),
+                None => None,
+            },
+            Some(Target::Entry { remote: false, .. }) => match self.responses_remove(task) {
+                Some(keys) => {
+                    let n = if keys.len() > u32::MAX as usize {
+                        u32::MAX
+                    } else {
+                        keys.len() as u32
+                    };
+                    Some(self.prefetched(task, n))
+                }
+                None => None,
+            },
+            _ => None,
+        };
+        self.stopped.push_back(task);
+        if let Some(comp) = completion {
+            self.complete(task.0, task.1, comp);
+        }
     }
 }
 

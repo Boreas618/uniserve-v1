@@ -23,11 +23,14 @@
 //! The running pass stops at the step's token or request budget; what it leaves out computes in a
 //! later step. In a shortage the shared blocks no record holds go first, the least recently read first,
 //! then the short group's running requests, the lowest priority and the latest arrival first.
+//!
+//! It rejects no request: a waiting request waits until a step admits it, however long that takes;
+//! only the base's limits (`max_queued_requests`, `request_timeout`) refuse or end one.
 
 use std::cmp::Reverse;
 
 use uniserve::register;
-use uniserve::request::Request;
+use uniserve::request::{Request, RequestId};
 use uniserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
 
 /// First come first served.
@@ -134,6 +137,10 @@ impl Schedule for Arrival {
             .map(Victim::from)
             .chain(requests.into_iter().map(Victim::from))
             .collect()
+    }
+
+    fn reject(&mut self, _queue: &Queue) -> Vec<RequestId> {
+        Vec::new()
     }
 }
 
@@ -253,6 +260,27 @@ mod tests {
             .collect();
 
         assert_eq!(groups, [0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn no_request_is_rejected_however_long_it_waited() {
+        let mut base = Base::default();
+        base.record(1, running(1, 1, 3));
+        base.record(2, waiting(2, 100));
+        base.record(
+            3,
+            Record {
+                admitting: true,
+                ..waiting(3, 100)
+            },
+        );
+        // An hour after the waiting requests arrived.
+        base.at(3_600_000_000_000);
+        let queue = base.queue(&[0]);
+
+        let rejected = base.run(|| Arrival::default().reject(&queue));
+
+        assert!(rejected.is_empty(), "{rejected:?}");
     }
 
     #[test]

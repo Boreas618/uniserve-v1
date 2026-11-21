@@ -13,8 +13,8 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use engine::batch::Batch;
 use engine::batch::cache::ContextPolicy;
+use engine::batch::{Batch, ErrorCode};
 use engine::scheduler::{Message, Output};
 use proto::request::{Event, FinishReason, GenerationRequest, MigrationCause, RequestId};
 use storage::Key;
@@ -496,4 +496,50 @@ fn a_shrinking_drain_keeps_what_a_running_request_takes_when_the_words_predate_i
         panic!("{:?}", harness.events(running));
     };
     assert_eq!((reason, completion_tokens), (FinishReason::MaxTokens, 30));
+}
+
+/// The keys of the `Commit`s of request `id`'s owner on the deployment's group the buffer pool
+/// took.
+fn commits_of(harness: &Harness, id: RequestId) -> Vec<Key> {
+    let group = harness.batches_of(id)[0].group;
+    let owner = harness
+        .owner(id, group)
+        .expect("the request is attached to its group");
+    harness.committed(owner)
+}
+
+/// A request drained while a prefill chunk of it is on the device, whose call then fails, commits
+/// nothing of the positions that chunk counted: they hold no bytes the chunk wrote, and a request
+/// one of whose calls failed commits nothing more as it leaves.
+#[test]
+fn a_drained_request_whose_chunk_failed_commits_nothing_of_it() {
+    let mut harness = Deployment::tokens().chunk(8).build();
+    harness.fake.hold();
+    let id = harness.submit(token(1, 20, 4));
+    harness.run_until(20, |harness| harness.fake.held() >= 1);
+
+    // The first chunk lands; the second goes to the device, where its call fails.
+    harness.fake.release(1);
+    let full = 8 / BLOCK as usize;
+    harness.run_until(20, |harness| {
+        harness.fake.held() >= 1 && commits_of(harness, id).len() >= full
+    });
+    let landed = commits_of(&harness, id);
+    assert_eq!(
+        landed.len(),
+        full,
+        "the blocks of the first chunk's 8 tokens"
+    );
+    harness.fail_calls(id, Some((ErrorCode::ResourceError, None)));
+
+    let replied = harness.drain(Instant::now(), false);
+    harness.fake.resume();
+    assert!(replied_within(&mut harness, &replied, 10));
+    harness.run(10);
+
+    assert_eq!(
+        commits_of(&harness, id),
+        landed,
+        "nothing of the failed chunk is committed"
+    );
 }

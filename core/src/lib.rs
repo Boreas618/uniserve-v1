@@ -42,7 +42,7 @@ pub use device_storage::DeviceStorage;
 pub use fault::Fault;
 pub use handles::{Access, Handle, Handles};
 pub use key::Key;
-pub use machine::Machine;
+pub use machine::{Backend, Machine};
 pub use registry::{Binding, Registry};
 pub use requests::Requests;
 pub use scheduler::{Executor, Scheduler};

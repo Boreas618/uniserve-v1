@@ -1846,6 +1846,7 @@ impl ChatEngine {
                     let (status, code) = match kind {
                         RejectionKind::Invalid => (400, "invalid_request_error"),
                         RejectionKind::Overloaded => (503, "server_overloaded"),
+                        RejectionKind::Rejected => (503, "request_rejected"),
                     };
                     calls.push(failure(status, code, message.clone()));
                     return Ok(calls);

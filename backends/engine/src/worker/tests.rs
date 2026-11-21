@@ -92,6 +92,9 @@ struct LoggingRunner {
     in_flight: Option<Sender<(u64, Waker)>>,
     /// The batches launched and not landed.
     launched: Vec<u64>,
+    /// For a runner that states the tables' changes it is passed, the writes it still refuses
+    /// before it accepts them; `None` for a runner that accepts every write and states none.
+    writes: Option<usize>,
 }
 
 impl LoggingRunner {
@@ -117,6 +120,7 @@ impl LoggingRunner {
             copying: false,
             in_flight: None,
             launched: Vec::new(),
+            writes: None,
         };
         // A start profiles every runner of a rank before its worker captures the runner's
         // buckets (`process::ranks`), so the workers here are handed profiled runners too.
@@ -175,6 +179,7 @@ impl Runner for LoggingRunner {
             copying: false,
             in_flight: None,
             launched: Vec::new(),
+            writes: None,
         }))
     }
 
@@ -270,6 +275,25 @@ impl Runner for LoggingRunner {
 
     fn weights_changed(&mut self) -> Result<()> {
         self.state("weights changed".to_owned());
+        Ok(())
+    }
+
+    /// States each position a write is passed, refusing the writes the test asked it to.
+    fn write_tables(&mut self, changes: &[crate::memory::tables::Change]) -> Result<()> {
+        let Some(refusing) = self.writes.as_mut() else {
+            return Ok(());
+        };
+        let positions: Vec<(u32, u32, Option<Run>)> = changes
+            .iter()
+            .map(|change| (change.slot, change.position, change.run))
+            .collect();
+
+        if *refusing > 0 {
+            *refusing -= 1;
+            self.state(format!("refuse writing {positions:?}"));
+            return Err(Error::Invalid("the runner refuses the write".into()));
+        }
+        self.state(format!("write {positions:?}"));
         Ok(())
     }
 
@@ -1262,6 +1286,32 @@ fn a_completion_mapped_before_a_batch_is_seen_by_the_batch_on_every_rank() {
         Completion::Done,
     );
     assert!(stray.unwrap_err().to_string().contains("worker group 9"));
+}
+
+/// A write of the tables that fails fails its batch and takes no change from the tables: the
+/// next batch writes every change the failed one did not, before it reads the tables.
+#[test]
+fn changes_a_failed_write_did_not_write_are_written_by_the_next_batch() {
+    let log = Log::default();
+    let (mut runners, kernels) = ranks(1, &log);
+    runners[0].writes = Some(1);
+    let (route, _, _) = group((runners, kernels), Vec::new());
+    attach_and_allocate(&route);
+
+    assert!(failure_of(&route.submit(reading(1, 2)).unwrap()).contains("refuses the write"));
+    output_of(&route.submit(reading(2, 2)).unwrap());
+
+    let positions = "[(2, 0, Some((0, 7, 1))), (2, 1, Some((0, 9, 1)))]";
+    assert_eq!(
+        entries(&log),
+        [
+            format!("rank-0: refuse writing {positions}"),
+            format!("rank-0: write {positions}"),
+            "rank-0: execute 2 at generation 1 reading slot 2 at [(0, (0, 7, 1)), (1, (0, 9, \
+             1))]"
+                .to_owned(),
+        ]
+    );
 }
 
 #[test]

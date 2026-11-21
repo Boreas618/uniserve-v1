@@ -71,6 +71,18 @@ pub(crate) struct Request {
     /// takes them off when its output is applied, which takes back the drafts it rejected
     /// (vLLM's `num_output_placeholders`).
     pub num_tokens_in_flight: u32,
+    /// Of `num_computed_tokens`, the prompt tokens of the ingest calls in flight: a chunk adds its
+    /// tokens when it is scheduled and takes them off when its output is applied, whatever the
+    /// output. Its positions are not written before then, so nothing commits them.
+    pub num_ingest_in_flight: u32,
+    /// Whether a call of the request failed after the request ended: the positions
+    /// `num_computed_tokens` counts may hold bytes no call wrote, so nothing more of the request
+    /// is committed under a key.
+    pub unwritten: bool,
+    /// The recurrent-state checkpoint a KV import placed inside a block, by its block: that base
+    /// holds the state after the lent tokens, not after its block's boundary, so it is never
+    /// committed under that block's key.
+    pub unkeyed_state: Option<u32>,
     /// The tokens of its prefix hit, over all tiers.
     pub num_cached_tokens: u32,
     /// Of `num_cached_tokens`, the tokens its admission loaded from the host tier: the hit
@@ -227,6 +239,9 @@ impl Request {
             num_prompt_tokens,
             num_computed_tokens: 0,
             num_tokens_in_flight: 0,
+            num_ingest_in_flight: 0,
+            unwritten: false,
+            unkeyed_state: None,
             num_cached_tokens: 0,
             num_host_tokens: 0,
             listing: 0,
@@ -282,11 +297,13 @@ impl Request {
     }
 
     /// The tokens the calls whose outputs were applied computed: `num_computed_tokens` without
-    /// those of the decodes and verifications in flight, whose outputs may still take back a
-    /// verification's rejected drafts. The keys of every cache position before it are written.
+    /// those of the calls in flight, the ingest chunks not yet written and the decodes and
+    /// verifications whose outputs may still take back a verification's rejected drafts. The keys
+    /// of every cache position before it are written.
     pub(crate) fn landed_tokens(&self) -> u32 {
         self.num_computed_tokens
             .saturating_sub(self.num_tokens_in_flight)
+            .saturating_sub(self.num_ingest_in_flight)
     }
 
     /// Whether no call of the request is in flight.

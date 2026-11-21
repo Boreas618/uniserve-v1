@@ -263,7 +263,7 @@ fn read_spans(agent: &Agent, peer: &str, source: Region, destination: Region) {
     agent
         .read(peer, &spans)
         .unwrap()
-        .wait(started, Duration::from_secs(30), None)
+        .wait(started, Duration::from_secs(30))
         .unwrap();
 }
 

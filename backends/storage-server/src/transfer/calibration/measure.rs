@@ -473,7 +473,7 @@ impl Timing {
             let read = |len: usize| -> Result<Duration, Error> {
                 let started = Instant::now();
                 pair.read(&peer, source_region, destination_region, len)?
-                    .wait(started, CALIBRATION_WAIT_TIMEOUT, None)?;
+                    .wait(started, CALIBRATION_WAIT_TIMEOUT)?;
                 Ok(started.elapsed())
             };
             // The first READ over the connection also sets it up.

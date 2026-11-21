@@ -238,6 +238,7 @@ impl Kv {
                     let tokens = u16::try_from(block).unwrap_or(u16::MAX);
                     follow.push(commit(owner, class, at, *key, tokens));
                 }
+                request.unkeyed_state = key.is_none().then_some(at);
                 if let Some(table) = request.blocks.get_mut(usize::from(class)) {
                     *table = Blocks {
                         first: at,

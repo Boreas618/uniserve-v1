@@ -959,10 +959,17 @@ impl Scheduler {
         }
     }
 
-    /// Whether a `Release`, a `Commit` or a `Replicate` naming entries `request`
-    /// gives was passed to the executor after `request`, numbered `number`, was submitted: it is
-    /// being stamped, held, or outstanding under a later number. A request submitted after such
-    /// a `Release` waited behind it, so it was written after it.
+    /// Whether a request that overwrites entries `request` gives was passed to the executor after
+    /// `request`, numbered `number`, was submitted: it is being stamped, held, or outstanding
+    /// under a later number. A request submitted after such a `Release` waited behind it, so it
+    /// was written after it.
+    ///
+    /// The overwriting requests are those a worker applies to its device block tables before it
+    /// stamps them (`BlockTables::apply`): a `Release` takes the entries it names away, a
+    /// `Commit` or a `Replicate` makes its entry read-only, and a `Lend` or a `Detach` takes every
+    /// entry of its owner away. The tables have applied it by the time the completion arrives,
+    /// so mapping the completion would put back entries the request already took: an owner's
+    /// lent entries would stay in the slot a later owner attaches in.
     fn superseded(&self, number: u64, owner: Option<OwnerId>, request: &runtime::Request) -> bool {
         if owner.is_none() {
             return false;
@@ -973,6 +980,8 @@ impl Scheduler {
                 runtime::Request::Release { .. }
                     | runtime::Request::Commit { .. }
                     | runtime::Request::Replicate { .. }
+                    | runtime::Request::Lend { .. }
+                    | runtime::Request::Detach { .. }
             ) && overlap(request, other)
         };
 

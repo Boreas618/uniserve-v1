@@ -13,11 +13,13 @@
 //! In a shortage, the shared blocks no record holds are given up first, the least recently read
 //! first; then the short group's requests in prefill, the latest arrival first, and only then
 //! its decodes: a decode has produced output a client is reading.
+//!
+//! It rejects no request: a waiting request waits until a step admits it.
 
 use std::cmp::Reverse;
 
 use uniserve::register;
-use uniserve::request::Request;
+use uniserve::request::{Request, RequestId};
 use uniserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
 
 /// Decodes first; prefill bounded to `share` of the step's tokens.
@@ -126,6 +128,10 @@ impl Schedule for PrefillShare {
             .map(Victim::from)
             .chain(requests.into_iter().map(Victim::from))
             .collect()
+    }
+
+    fn reject(&mut self, _queue: &Queue) -> Vec<RequestId> {
+        Vec::new()
     }
 }
 

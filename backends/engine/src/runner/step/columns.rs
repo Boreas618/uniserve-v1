@@ -108,7 +108,10 @@
 //! at position `p / page_size` of the slot's table of the call's cache group, whose run's unit
 //! `u` gives the slot `u · page_size + p % page_size`. A token is written only into an entry
 //! the table states writable: a call one of whose tokens names a position whose entry is
-//! missing or read-only is refused, and none of its tokens writes.
+//! missing or read-only is refused, and none of its tokens writes. A refused call's rows are
+//! laid out on no request slot ([`without_writes`]), so the rows whose cache slots the device
+//! computes from their slot's table (a decode's, a verification's) write nothing either, and
+//! neither does the commit or the recurrent state of any of its rows.
 //!
 //! ## Request slots
 //!
@@ -635,6 +638,71 @@ pub(crate) fn slot_mapping(
         }
     }
     Ok((mapping, refused))
+}
+
+/// `columns` with the calls `refused` names ([`slot_mapping`]) laid out to write nothing: each
+/// such call's rows run on no request slot, its tokens write no cache position, its commit commits
+/// nothing, its rows keep no recurrent-state checkpoint and no state copy restores its slot.
+///
+/// A row on no slot gathers the padding row of the pooled page tables and of the slot state
+/// (module documentation), so the device computes no cache slot from the call's table, writes
+/// none of its state blocks and advances none of its slot state: the rows of a refused call run
+/// as padding rows do, and the call fails alone with what the host refused. The other calls are
+/// laid out as they were.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for a refusal that names no call of `columns`, or a call whose rows or
+/// tokens are none of the columns'.
+pub(crate) fn without_writes(columns: &Columns, refused: &[Refusal]) -> Result<Columns> {
+    let mut inert = columns.clone();
+    let calls = columns.rows.calls.len();
+
+    for &(index, _) in refused {
+        let call = columns.rows.calls.get(index).ok_or_else(|| {
+            Error::Invalid(format!(
+                "a refusal names call {index} of a batch of {calls} calls"
+            ))
+        })?;
+        let owned = call.rows.start as usize..call.rows.end as usize;
+        let offset = |row: usize| {
+            columns
+                .rows
+                .query_offsets
+                .get(row)
+                .and_then(|offset| usize::try_from(*offset).ok())
+                .filter(|offset| *offset <= columns.rows.tokens())
+        };
+        let (Some(first), Some(last), true) = (
+            offset(owned.start),
+            offset(owned.end),
+            owned.end <= inert.slots.len(),
+        ) else {
+            return Err(Error::Invalid(format!(
+                "refused call {index} owns rows {:?}, which the batch's columns do not hold",
+                call.rows
+            )));
+        };
+
+        inert.slots[owned.clone()].fill(-1);
+        // The optional row columns are empty when no row of the batch sets them.
+        if let Some(kept) = inert.checkpoints.get_mut(owned.clone()) {
+            kept.fill(0);
+        }
+        if let Some(flags) = inert.state_flags.get_mut(owned.clone()) {
+            flags.fill(0);
+        }
+        if let Some(positions) = inert.rows.cache_positions.get_mut(first..last) {
+            positions.fill(-1);
+        }
+        for field in [column::SLOT, column::TASK] {
+            if let Some(cell) = inert.commit.get_mut(field * calls + index) {
+                *cell = -1;
+            }
+        }
+        inert.state_copies.retain(|copy| copy.slot != call.slot);
+    }
+    Ok(inert)
 }
 
 /// Writes into `block`, the bytes of the input block, the columns of `columns` padded to
@@ -2465,5 +2533,118 @@ mod tests {
         let progress = read(&layout, &mut block, Column::Progress, PROGRESS_FIELDS);
         assert_eq!(progress[2], 1, "Progress.count must equal real_len");
         assert_eq!(progress[3], DRAFTS + 1, "Progress.extent must equal stride_q");
+    }
+
+    /// A decode call whose entry is read-only is refused, and its row is laid out on no request
+    /// slot: the device gathers the padding row of the page tables and of the slot state for it,
+    /// so it computes no cache slot from the call's table, and its commit commits nothing. The
+    /// call beside it is laid out as it was.
+    #[test]
+    fn a_refused_decode_call_runs_on_no_slot_and_commits_nothing() {
+        use storage::runtime::{Completion, OwnerId, Request, RequestId};
+
+        const SLOTS: u32 = 4;
+        let mut tables = BlockTables::new(GroupId(0), &[0], &[(0, 1024)]);
+        for (owner, slot, unit) in [(1, 1, 5), (2, 2, 6)] {
+            let attach = Request::Attach {
+                owner: OwnerId(owner),
+                group: GroupId(0),
+            };
+            tables
+                .map(slot, RequestId(owner), &attach, &Completion::Attached { slot })
+                .unwrap();
+            let allocate = Request::Allocate {
+                owner: OwnerId(owner),
+                class: 0,
+                at: 0,
+                count: 1,
+                units: 0,
+            };
+            let allocated = Completion::Allocated {
+                runs: vec![(0, unit, 1)],
+                evicted: Vec::new(),
+            };
+            tables
+                .map(slot, RequestId(10 + owner), &allocate, &allocated)
+                .unwrap();
+        }
+        // Owner 2's block is shared: no batch writes it.
+        let commit = Request::Commit {
+            owner: OwnerId(2),
+            class: 0,
+            at: 0,
+            key: storage::Key([2; 32]),
+            tokens: 16,
+            after: Vec::new(),
+        };
+        tables.apply(&commit).unwrap();
+
+        let call = |slot: u32, row: u32| Row {
+            slot,
+            function: Cow::Borrowed("decode"),
+            cache_group: 0,
+            rows: row..row + 1,
+        };
+        let mut commit = vec![0; COMMIT_FIELDS * 2];
+        commit[column::SLOT * 2..column::SLOT * 2 + 2].copy_from_slice(&[1, 2]);
+        commit[column::TASK * 2..column::TASK * 2 + 2].copy_from_slice(&[0, 1]);
+        let columns = Columns {
+            rows: Rows {
+                calls: vec![call(1, 0), call(2, 1)],
+                positions: vec![3, 3],
+                cache_positions: vec![3, 3],
+                seq_lens: vec![4, 4],
+                query_offsets: vec![0, 1, 2],
+                logits_rows: vec![0, 1],
+            },
+            input_ids: vec![-1, -1],
+            slots: vec![1, 2],
+            parameters: vec![0.0; 2 * PARAMETER_COLUMNS as usize],
+            draws: vec![DrawAddress::default(); 2],
+            commit,
+            page_size: 16,
+            max_kv_len: 1024,
+            ..Columns::default()
+        };
+
+        let (mapping, refused) = slot_mapping(&columns.rows, &tables, 16, 1).unwrap();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].0, 1);
+        assert!(refused[0].1.contains("is read-only"), "{}", refused[0].1);
+        let inert = without_writes(&columns, &refused).unwrap();
+
+        let bucket = Bucket::decode(2, true);
+        let layout = Layout::of([&bucket], 0, (0, 0)).unwrap();
+        let mut block = vec![0; layout.bytes() as usize];
+        fill(
+            &layout,
+            SLOTS,
+            32,
+            &inert,
+            &bucket,
+            &mapping,
+            None,
+            &mut block,
+        )
+        .unwrap();
+
+        // Call 0 runs on its slot's row 0; call 1 on the padding row, row `SLOTS`.
+        let progress = read(&layout, &mut block, Column::Progress, 2 * PROGRESS_FIELDS);
+        assert_eq!((progress[0], progress[PROGRESS_FIELDS]), (0, SLOTS));
+        assert_eq!(read(&layout, &mut block, Column::TableRows, 2), [0, SLOTS]);
+        assert_eq!(read(&layout, &mut block, Column::CallSlots, 2), [0, SLOTS]);
+        assert_eq!(read(&layout, &mut block, Column::Slots, 2), [0, NO_SLOT]);
+        assert_eq!(
+            read(&layout, &mut block, Column::SlotMapping, 2),
+            [5 * 16 + 3, NO_SLOT]
+        );
+        let committed = layout
+            .slice_mut::<i32>(&mut block, Column::Commit, COMMIT_FIELDS * layout.rows)
+            .unwrap()
+            .to_vec();
+        let at = column::SLOT * layout.rows;
+        assert_eq!(committed[at..at + 2], [0, -1]);
+        let at = column::TASK * layout.rows;
+        assert_eq!(committed[at..at + 2], [0, -1]);
     }
 }

@@ -170,13 +170,34 @@ impl Scheduler {
                 request.num_tokens_in_flight = request
                     .num_tokens_in_flight
                     .saturating_sub(tokens_of(&batch, row));
+            } else if batch.shape.is_prefill() {
+                request.num_ingest_in_flight = request
+                    .num_ingest_in_flight
+                    .saturating_sub(tokens_of(&batch, row));
             }
             if let Some(group) = group {
                 request.vacate_group(batch.function.as_ref(), &mut self.groups[group]);
             }
 
-            // Cancelled, preempted or finished while the call ran: its output is dropped.
+            // Cancelled, preempted or finished while the call ran: its output is dropped. A call
+            // that failed is judged first: a rank that can no longer serve stops the scheduler
+            // whatever the request, and the positions a failed call counted were not written, so
+            // the request commits nothing more as it leaves.
             if request.status == RequestStatus::Finished {
+                if call.status == CallStatus::Error {
+                    request.unwritten = true;
+                    if call.error_code == Some(ErrorCode::NumericalFault) {
+                        faulted.push(id);
+                    }
+                    if let Some(code) = call.error_code.filter(|code| code.fatal()) {
+                        let message = call.error_message.as_deref().unwrap_or("no message");
+                        return self.fail(Error::Executor(format!(
+                            "a worker's control-plane invariant failed in batch {}, call {row}: \
+                             {code}: {message}",
+                            batch.id.0
+                        )));
+                    }
+                }
                 self.release(id);
                 continue;
             }

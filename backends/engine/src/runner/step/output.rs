@@ -43,7 +43,14 @@
 //!   calls of the batch complete;
 //! - a call whose tokens name a cache entry the batch may not write (`columns::slot_mapping`)
 //!   wrote nothing and fails alone, as an invariant violation ([`refuse`]): the control plane
-//!   scheduled a row outside the entries its owner may write.
+//!   scheduled a row outside the entries its owner may write;
+//! - a call one of whose rows the device refused, a token it placed on the device naming an entry
+//!   whose writable bit is clear (`prepare_inputs`), wrote nothing there and fails alone the
+//!   same way ([`deny`]): the device's progress of the slot left the entries its owner may
+//!   write.
+//!
+//! Every forward's last output, after those above, is that refusal of each `prepare_inputs` row,
+//! U32 `[rows]`; the landing reads it apart from the step's own outputs.
 //!
 //! [`verification_output`] names the same for a verification batch: a call's tokens are its
 //! accepted prefix, the drafts its acceptance let stand and the sample after them, each with
@@ -374,10 +381,29 @@ fn verification_output_from_slices(
         let last = offset(row + 1).min(tokens_total);
         let real_len = last.saturating_sub(first).min(stride_q);
         let slot_base = index * stride_q;
+        // A verification of `real_len` tokens holds `real_len - 1` drafts, so it accepts at most
+        // `real_len` tokens. A longer agreed length is no acceptance of this row: the device
+        // commit advanced the slot past the tokens it verified, so the call fails as an
+        // invariant violation rather than completing with the tokens the row holds.
+        let accepted = (agreed[index] as usize).saturating_add(1);
+        if accepted > real_len {
+            tracing::error!(
+                call = index,
+                agreed = agreed[index],
+                tokens = real_len,
+                "a verification agreed past the drafts its row holds"
+            );
+            output.push(CallOutput {
+                status: CallStatus::Error,
+                error_code: Some(ErrorCode::InvariantViolation),
+                ..performed()
+            });
+            continue;
+        }
+
         // Check every token of the verification for sampling faults (matching `calls_output`
         // semantics where a fault on any token fails the call) while collecting only the accepted
         // prefix (`agreed + 1` tokens).
-        let accepted = agreed[index] as usize + 1;
         entry.tokens.reserve(accepted.min(real_len));
         entry.token_logprobs.reserve(accepted.min(real_len));
 
@@ -477,6 +503,39 @@ pub(crate) fn attach_proposals(
     Ok(())
 }
 
+/// Fails every call one of whose `prepare_inputs` rows the device refused (`denied[row]` set):
+/// a token of the row the device placed named an entry it may not write and wrote nothing, so
+/// the call fails as an invariant violation, as one the host refused ([`refuse`]). A
+/// verification's `prepare_inputs` rows are its calls, any other step's the batch's rows, which
+/// their calls own.
+pub(crate) fn deny(calls: &mut [CallOutput], columns: &Columns, verify: bool, denied: &[u32]) {
+    for (index, call) in columns.rows.calls.iter().enumerate() {
+        let rows = match verify {
+            true => index..index + 1,
+            false => call.rows.start as usize..call.rows.end as usize,
+        };
+        let refused = rows
+            .into_iter()
+            .any(|row| denied.get(row).is_some_and(|flag| *flag != 0));
+        if !refused {
+            continue;
+        }
+
+        tracing::error!(
+            call = index,
+            slot = call.slot,
+            "the device refused a write of a call outside the entries its owner may write"
+        );
+        if let Some(entry) = calls.get_mut(index) {
+            *entry = CallOutput {
+                status: CallStatus::Error,
+                error_code: Some(ErrorCode::InvariantViolation),
+                ..performed()
+            };
+        }
+    }
+}
+
 /// Fails each call of `refused`, by its index among `calls` with the reason it was refused
 /// (`columns::slot_mapping`): its tokens wrote no cache entry, so it reports no token and no
 /// state, as an invariant violation of the control plane, which scheduled a row outside the
@@ -493,5 +552,103 @@ pub(crate) fn refuse(calls: &mut [CallOutput], refused: &[Refusal]) {
                 ..performed()
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::*;
+    use crate::batch::{Row, Rows};
+
+    /// A call one of whose `prepare_inputs` rows the device refused fails as an invariant
+    /// violation, the calls beside it untouched: a decode's rows are the batch's, a verification's
+    /// its calls.
+    #[test]
+    fn a_call_whose_row_the_device_refused_fails() {
+        let call = |slot, rows| Row {
+            slot,
+            function: Cow::Borrowed("decode"),
+            cache_group: 0,
+            rows,
+        };
+        let columns = Columns {
+            rows: Rows {
+                calls: vec![call(1, 0..1), call(2, 1..3)],
+                ..Rows::default()
+            },
+            ..Columns::default()
+        };
+        let completed = || vec![performed(), performed()];
+
+        let mut calls = completed();
+        deny(&mut calls, &columns, false, &[0, 0, 1]);
+        assert_eq!(calls[0].status, CallStatus::Ok);
+        assert_eq!(calls[1].status, CallStatus::Error);
+        assert_eq!(calls[1].error_code, Some(ErrorCode::InvariantViolation));
+
+        // A verification's second `prepare_inputs` row is its second call.
+        let mut calls = completed();
+        deny(&mut calls, &columns, true, &[0, 1, 0]);
+        assert_eq!(calls[0].status, CallStatus::Ok);
+        assert_eq!(calls[1].status, CallStatus::Error);
+
+        let mut calls = completed();
+        deny(&mut calls, &columns, false, &[0, 0, 0]);
+        assert!(calls.iter().all(|call| call.status == CallStatus::Ok));
+    }
+
+    /// A verification of one draft stands at most that draft: an agreed length past it (here 5,
+    /// with the device's positions advanced by 6) fails the call as an invariant violation,
+    /// reporting no token and no position, instead of completing with the tokens the row holds.
+    #[test]
+    fn an_agreed_length_past_the_rows_drafts_fails_the_call() {
+        const DRAFTS: u32 = 1;
+        let bucket = Bucket::verify(1, DRAFTS, true);
+        let columns = Columns {
+            rows: Rows {
+                calls: vec![Row {
+                    slot: 1,
+                    function: Cow::Borrowed("verify"),
+                    cache_group: 0,
+                    rows: 0..1,
+                }],
+                positions: vec![10, 11],
+                cache_positions: vec![10, 11],
+                seq_lens: vec![12],
+                query_offsets: vec![0, 2],
+                logits_rows: vec![0],
+            },
+            slots: vec![1],
+            ..Columns::default()
+        };
+        let slices = |logical: &'static [i32]| OutputSlices {
+            tokens: &[7, 8],
+            logprobs: &[0.0, 0.0],
+            ranks: &[1, 1],
+            logical,
+            sampling: logical,
+            top_values: &[],
+            top_ids: &[],
+            valid: None,
+            prompt: None,
+            prompt_values: &[],
+            prompt_ids: &[],
+        };
+
+        let past = slices(&[16]);
+        let calls = verification_output_from_slices(&columns, &bucket, 32, 0, &past, &[5]).unwrap();
+        assert_eq!(calls[0].status, CallStatus::Error);
+        assert_eq!(calls[0].error_code, Some(ErrorCode::InvariantViolation));
+        assert!(calls[0].tokens.is_empty());
+        assert_eq!(calls[0].cache_computed_len, 0);
+
+        // The draft standing is the most the row accepts.
+        let stood = slices(&[12]);
+        let calls = verification_output_from_slices(&columns, &bucket, 32, 0, &stood, &[1]).unwrap();
+        assert_eq!(calls[0].status, CallStatus::Ok);
+        assert_eq!(calls[0].tokens, [7, 8]);
+        assert_eq!(calls[0].cache_computed_len, 12);
     }
 }

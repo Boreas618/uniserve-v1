@@ -12,7 +12,8 @@ use proto::request::{Event, FinishReason, RequestId, wire};
 use service::Connection;
 
 use crate::config::{Config, LoggingConfig};
-use crate::engine::client::{EngineClient, EngineInfo, EngineState};
+use crate::engine::client::{EngineClient, EngineInfo, EngineProcess, EngineState};
+use crate::engine::control::ProcessSocket;
 use crate::leader::Leader;
 
 /// Served model name the test leaders serve under.
@@ -43,6 +44,94 @@ pub(crate) fn engine_info() -> EngineInfo {
         },
         prefix_seeds: Vec::new(),
         stats_period: std::time::Duration::from_secs(1),
+    }
+}
+
+/// Engine process `engine` of a test that runs no daemon: its process socket reaches nothing, so
+/// a stop of the process fails. A scripted engine ends in order, reporting that it stopped, so
+/// its client never stops it.
+pub(crate) fn unsupervised(engine: u64) -> EngineProcess {
+    EngineProcess {
+        engine,
+        processes: ProcessSocket::new(
+            service::Endpoint::unix(std::path::Path::new(
+                "/nonexistent/uniserve-test/processes.sock",
+            )),
+            "test".to_owned(),
+        ),
+        control: None,
+    }
+}
+
+/// The daemon's process socket as a test plays it, at a socket of a directory of its own: it
+/// welcomes every connection and responds to each stop of an engine process once `stop` returned
+/// for its launch number, with the error `stop` returns, if any. Every other request is
+/// responded to with an error.
+pub(crate) struct Supervision {
+    pub(crate) processes: ProcessSocket,
+    _directory: tempfile::TempDir,
+}
+
+impl Supervision {
+    pub(crate) fn serve(stop: impl Fn(u64) -> Result<(), String> + Send + 'static) -> Self {
+        use proto::process::{downstream, reply, request, upstream};
+
+        let directory = tempfile::tempdir().expect("a directory for the process socket");
+        let path = directory.path().join("processes.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("a process socket");
+        std::thread::Builder::new()
+            .name("test-supervision".into())
+            .spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else {
+                        return;
+                    };
+                    let mut connection = Connection::new(stream).expect("a process connection");
+                    if connection.recv_next::<proto::process::Hello>().is_err() {
+                        continue;
+                    }
+                    let welcome = proto::process::Welcome {
+                        build: proto::BUILD.to_owned(),
+                        ..proto::process::Welcome::default()
+                    };
+                    if connection.deliver(&welcome).is_err() {
+                        continue;
+                    }
+                    while let Ok(proto::process::Upstream {
+                        kind: Some(upstream::Kind::Request(asked)),
+                    }) = connection.recv_next::<proto::process::Upstream>()
+                    {
+                        let mut responded = proto::process::Reply {
+                            id: asked.id,
+                            ..proto::process::Reply::default()
+                        };
+                        match asked.kind {
+                            Some(request::Kind::Stop(proto::process::Stop {
+                                generation: Some(engine),
+                                ..
+                            })) => match stop(engine) {
+                                Ok(()) => {
+                                    responded.kind =
+                                        Some(reply::Kind::Stopped(proto::process::Stopped {}));
+                                }
+                                Err(error) => responded.error = error,
+                            },
+                            _ => responded.error = "the test serves stops alone".to_owned(),
+                        }
+                        let message = proto::process::Downstream {
+                            kind: Some(downstream::Kind::Reply(responded)),
+                        };
+                        if connection.deliver(&message).is_err() {
+                            break;
+                        }
+                    }
+                }
+            })
+            .expect("start the test's supervision");
+        Self {
+            processes: ProcessSocket::new(service::Endpoint::unix(&path), "test".to_owned()),
+            _directory: directory,
+        }
     }
 }
 
@@ -112,9 +201,19 @@ pub(crate) fn scripted_client_with(
                             None => Ok(()),
                         }
                     }
+                    // An engine shuts down in order: it ends what it holds and reports that it
+                    // stopped before its link closes.
                     Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
                         kind: Some(wire::engine_command::Kind::Shutdown(_)),
-                    })) => break,
+                    })) => {
+                        let stopped = wire::State {
+                            state: wire::EngineState::Stopped as i32,
+                            info: None,
+                            error: String::new(),
+                        };
+                        let _ = write(&mut engine, wire::from_engine::Kind::State(stopped));
+                        break;
+                    }
                     Some(
                         wire::to_engine::Kind::Engine(_) | wire::to_engine::Kind::ConditionPart(_),
                     )
@@ -134,7 +233,7 @@ pub(crate) fn scripted_client_with(
         info,
         EngineState::Serving,
         Box::new(|_| {}),
-        None,
+        unsupervised(1),
     )
     .expect("a client");
     (

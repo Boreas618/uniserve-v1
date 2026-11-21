@@ -120,6 +120,68 @@ fn an_import_fills_blocks_of_its_own_from_the_lent_ones_which_it_holds_until_its
     assert_eq!(fixture.free(UNITS), before);
 }
 
+/// An import whose executor is lost (its connection to the host that writes the blocks failed)
+/// is answered `Failed` at once and told to stop, but every block it reads and writes stays held
+/// until its end is reported: the other host may still write them, so no request is given them
+/// meanwhile (R9).
+#[test]
+fn an_import_whose_executor_is_lost_fails_and_holds_its_blocks_until_its_end() {
+    let mut fixture = Fixture::new();
+    let before = fixture.free(UNITS);
+    fixture.attach(1, PREFILL);
+    fixture.allocate(1, 0, 2);
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 1_000,
+        after: Vec::new(),
+    };
+    assert_eq!(fixture.ask(lend), Some(Completion::Done));
+    fixture.attach(2, DECODE);
+    let id = fixture.submit(QUEUE, import(2, 0, 2, 1));
+    assert_eq!(drain_started(&mut fixture.pool), [(QUEUE, id)]);
+    assert!(fixture.pool.give_back(SERVING, OwnerId(1)));
+    assert_eq!(fixture.free(UNITS), before - 4);
+
+    fixture.pool.lost((QUEUE, id));
+    fixture.checked();
+    assert_eq!(fixture.response(id), Some(Completion::Failed));
+    assert_eq!(drain_stopped(&mut fixture.pool), [(QUEUE, id)]);
+    assert_eq!(fixture.pool.next_deadline(), None);
+    assert!(
+        !fixture.pool.tasks(&[(QUEUE, id)]),
+        "only the lost task is outstanding"
+    );
+    assert!(fixture.pool.tasks(&[]));
+    // The importing owner takes requests again; the blocks the import wrote are not its own.
+    assert_eq!(fixture.detach(2, Vec::new()), Some(Completion::Done));
+    // Neither the lent blocks it reads nor the blocks it writes are given to anyone else.
+    assert_eq!(fixture.free(UNITS), before - 4);
+    fixture.attach(3, DECODE);
+    let one = Request::Allocate {
+        owner: OwnerId(3),
+        class: KV,
+        at: 0,
+        count: 1,
+        units: 0,
+    };
+    assert_eq!(
+        fixture.ask(one),
+        Some(Completion::Full { region: UNITS }),
+        "a lost task's blocks were given to another owner"
+    );
+    // A second loss changes nothing more.
+    fixture.pool.lost((QUEUE, id));
+    fixture.checked();
+    assert!(fixture.drain_completions().is_empty());
+
+    // Its end, once reported, releases them, and answers nothing more.
+    fixture.pool.ended((QUEUE, id), false);
+    fixture.checked();
+    assert_eq!(fixture.response(id), None);
+    assert_eq!(fixture.free(UNITS), before);
+    assert!(!fixture.pool.tasks(&[]));
+}
+
 /// An import naming two classes of different block sizes in the same region (such as 1-unit KV
 /// blocks and multi-unit recurrent state blocks) must verify contiguous room for every size and
 /// allocate larger blocks first so small blocks never fragment a multi-unit run or produce empty
