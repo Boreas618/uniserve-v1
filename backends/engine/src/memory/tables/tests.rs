@@ -25,6 +25,13 @@ fn tables() -> BlockTables {
     BlockTables::new(GROUP, &[DEVICE, HOST, PRODUCTS], &UNIT_BYTES)
 }
 
+/// The changes a batch's write states, once every runner wrote them.
+fn written(tables: &mut BlockTables) -> Vec<Change> {
+    let changes = tables.changes();
+    tables.written();
+    changes
+}
+
 fn keys(count: u8) -> Vec<Key> {
     (0..count).map(|byte| Key([byte; 32])).collect()
 }
@@ -375,7 +382,7 @@ fn a_crossing_freezes_its_entry_and_maps_only_the_runs_of_each_process() {
     };
     for tables in [&mut writing, &mut reading] {
         tables.apply(&replicate).unwrap();
-        tables.take_changes();
+        written(tables);
     }
     assert!(!writing.writable(2, 5, 0));
 
@@ -392,11 +399,11 @@ fn a_crossing_freezes_its_entry_and_maps_only_the_runs_of_each_process() {
     }
     assert_eq!(writing.runs(2, 5, 0), [(PRODUCTS, 0, 3)]);
     assert!(!writing.writable(2, 5, 0));
-    assert_eq!(writing.take_changes(), []);
+    assert_eq!(written(&mut writing), []);
     assert_eq!(reading.runs(2, 5, 0), [(RECEIVING, 9, 3)]);
     assert!(!reading.writable(2, 5, 0));
     assert_eq!(
-        reading.take_changes(),
+        written(&mut reading),
         [Change {
             slot: 2,
             class: 5,
@@ -683,13 +690,13 @@ fn the_changes_are_taken_once_and_state_what_the_table_holds() {
 
     allocate(&mut tables, 1, 0, 0, &[(DEVICE, 7, 1), (DEVICE, 8, 1)]).unwrap();
     assert_eq!(
-        tables.take_changes(),
+        written(&mut tables),
         [
             change(0, Some((DEVICE, 7, 1)), true, true),
             change(1, Some((DEVICE, 8, 1)), true, true)
         ]
     );
-    assert_eq!(tables.take_changes(), []);
+    assert_eq!(written(&mut tables), []);
 
     // A commit changes no address; a release leaves the position without one.
     let commit = Request::Commit {
@@ -701,7 +708,7 @@ fn the_changes_are_taken_once_and_state_what_the_table_holds() {
         after: vec![],
     };
     tables.apply(&commit).unwrap();
-    assert_eq!(tables.take_changes(), []);
+    assert_eq!(written(&mut tables), []);
 
     let release = |at| Request::Release {
         owner: OwnerId(1),
@@ -711,7 +718,7 @@ fn the_changes_are_taken_once_and_state_what_the_table_holds() {
         after: vec![],
     };
     tables.apply(&release(1)).unwrap();
-    assert_eq!(tables.take_changes(), [change(1, None, false, false)]);
+    assert_eq!(written(&mut tables), [change(1, None, false, false)]);
 
     // A block that was allocated and released between two batches is not reset: its
     // units are no longer the owner's. A pinned block that took a released position is
@@ -732,13 +739,44 @@ fn the_changes_are_taken_once_and_state_what_the_table_holds() {
     };
     tables.map(2, RequestId(3), &pin, &pinned).unwrap();
     assert_eq!(
-        tables.take_changes(),
+        written(&mut tables),
         [
             change(1, None, false, false),
             change(2, Some((DEVICE, 20, 1)), false, false)
         ]
     );
-    assert_eq!(tables.take_changes(), []);
+    assert_eq!(written(&mut tables), []);
+}
+
+/// A write that failed leaves the tables' changes and protections stated: the next write states
+/// them again, with what changed since, until a write succeeds.
+#[test]
+fn changes_stay_stated_until_they_are_written() {
+    let mut tables = tables();
+    attach(&mut tables, 1, 2);
+    allocate(&mut tables, 1, 0, 0, &[(DEVICE, 7, 1)]).unwrap();
+    let allocated = Change {
+        slot: 2,
+        class: 0,
+        position: 0,
+        run: Some((DEVICE, 7, 1)),
+        reset: true,
+        writable: true,
+    };
+
+    // A write that fails takes nothing.
+    assert_eq!(tables.changes(), [allocated]);
+    assert_eq!(tables.protections(), [((DEVICE, 7, 1), true)]);
+
+    allocate(&mut tables, 1, 0, 1, &[(DEVICE, 8, 1)]).unwrap();
+    let later = Change {
+        position: 1,
+        run: Some((DEVICE, 8, 1)),
+        ..allocated
+    };
+    assert_eq!(written(&mut tables), [allocated, later]);
+    assert_eq!(tables.changes(), []);
+    assert_eq!(tables.protections(), []);
 }
 
 #[test]
@@ -768,7 +806,7 @@ fn an_allocated_entry_a_commit_marked_before_the_next_batch_is_not_reset() {
         writable,
     };
     assert_eq!(
-        tables.take_changes(),
+        written(&mut tables),
         [change(0, 7, false, false), change(1, 8, true, true)]
     );
 }
@@ -873,14 +911,14 @@ fn a_rank_keeps_the_run_of_a_block_in_its_own_region() {
         runs: vec![(DEVICE, 40, 1), (DEVICE, 41, 1)],
         evicted: vec![],
     };
-    tables.take_changes();
+    written(&mut tables);
     tables.map(4, RequestId(2), &import, &imported).unwrap();
     assert_eq!(
         entries(&tables, 4, 0),
         [(0, (DEVICE, 40, 1)), (1, (DEVICE, 41, 1))]
     );
     assert!(tables.writable(4, 0, 0) && tables.writable(4, 0, 1));
-    assert!(tables.take_changes().iter().all(|change| !change.reset));
+    assert!(written(&mut tables).iter().all(|change| !change.reset));
     tables.apply(&detach(2)).unwrap();
 
     // A load into another rank's memory, and a store from it to a host pool this rank
@@ -948,7 +986,7 @@ fn a_rank_keeps_the_run_of_a_block_in_its_own_region() {
 fn a_pinned_block_of_several_memories_keeps_every_run() {
     let mut pinning = tables().with_peers(&[OTHER_PRODUCTS]);
     attach(&mut pinning, 1, 1);
-    pinning.take_changes();
+    written(&mut pinning);
 
     let pin = Request::Pin {
         owner: OwnerId(1),
@@ -1023,7 +1061,7 @@ fn a_rank_keeps_every_run_its_process_maps_and_runs_the_copies_of_its_own_memory
 
     // A block the other rank alone holds is an entry this rank reaches, with nothing for
     // its own device table to address.
-    tables.take_changes();
+    written(&mut tables);
     let pin = Request::Pin {
         owner: OwnerId(1),
         class: 6,
@@ -1039,7 +1077,7 @@ fn a_rank_keeps_every_run_its_process_maps_and_runs_the_copies_of_its_own_memory
     assert_eq!(tables.run(1, 6, 0), None);
     assert_eq!(entries(&tables, 1, 6), []);
     assert_eq!(
-        tables.take_changes(),
+        written(&mut tables),
         [Change {
             slot: 1,
             class: 6,

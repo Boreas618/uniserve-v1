@@ -271,8 +271,8 @@ pub struct StepConfig {
 
 /// Which part of a batch's page work the rank's cache issues, with what that part reads.
 pub enum PageWork<'a> {
-    /// The rank's device block table changed at these positions since the last batch
-    /// ([`BlockTables::take_changes`]): the units the buffer pool allocated are reset and the
+    /// The rank's device block table changed at these positions since it was last written
+    /// ([`BlockTables::changes`]): the units the buffer pool allocated are reset and the
     /// pooled page tables' rows that changed are written, before the next forward reads them.
     Tables(&'a [Change]),
     /// Queries whether applying these V1 transitions requires upgrading at least one `ReadOnly`

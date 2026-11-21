@@ -457,8 +457,8 @@ impl KvCacheMemory {
             .is_some_and(|regions| regions.units == region || regions.host.contains(&Some(region)))
     }
 
-    /// Applies `changes`, the rank's device block table's changes since the last batch
-    /// (`BlockTables::take_changes`), on `stream` for a cache on a device and with `None` for
+    /// Applies `changes`, the rank's device block table's changes since it was last written
+    /// (`BlockTables::changes`), on `stream` for a cache on a device and with `None` for
     /// one that holds none: the units of each entry the buffer pool allocated since are reset
     /// (flags cleared, scales set to one, values left: a block is written before it is read),
     /// and the attention groups' pooled rows that changed are written. A change of a class
@@ -543,13 +543,15 @@ impl KvCacheMemory {
                     let dirty = self.dirty_values[cursor as usize];
                     let run_start = cursor;
                     while cursor < end && self.dirty_values[cursor as usize] == dirty {
-                        if dirty {
-                            self.dirty_values[cursor as usize] = false;
-                        }
                         cursor += 1;
                     }
                     self.planes
                         .reset_units(run_start, cursor - run_start, dirty, stream)?;
+                    // A unit is clean once its value fill was issued: a failed fill leaves it
+                    // dirty, and the changes, which stay stated, fill it again.
+                    if dirty {
+                        self.dirty_values[run_start as usize..cursor as usize].fill(false);
+                    }
                 }
             }
         }
@@ -573,7 +575,7 @@ impl KvCacheMemory {
     }
 
     /// Applies V1 read-only / read-write hardware protection transitions from
-    /// [`BlockTables::take_protections`] for runs belonging to this cache's device unit region,
+    /// [`BlockTables::protections`] for runs belonging to this cache's device unit region,
     /// preserving exact chronological order so a commit followed by a
     /// private reallocation of the same unit leaves the unit writable. When `apply_readonly` is
     /// `false`, `ReadWrite -> ReadOnly` downgrades are deferred to
