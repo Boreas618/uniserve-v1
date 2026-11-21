@@ -11,7 +11,7 @@ use std::fmt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::source::{File, Source, Value};
+use crate::source::{File, Kind, Source, Value};
 use crate::{Error, Result};
 
 /// The digest a compiled module is stored under, in lowercase hexadecimal.
@@ -58,16 +58,30 @@ impl Key {
         constants: &[(S, Value)],
         build: &Build,
     ) -> Result<Self> {
-        let mut files: Vec<(&str, String)> = source
+        let files: Vec<(&str, String)> = source
             .files()
             .iter()
-            .map(|file| {
-                (
-                    file.path.as_ref(),
-                    hex(&Sha256::digest(file.text.as_ref().as_bytes())),
-                )
-            })
+            .map(|file| (file.path.as_ref(), digest(file.text.as_ref().as_bytes())))
             .collect();
+        let entry = (source.kind(), source.module(), source.kernel());
+        Self::of(entry, &files, constants, build)
+    }
+
+    /// The key of the source of kind, module and kernel `entry` whose files are stated by their
+    /// paths in the workspace and their digests ([`digest`]), compiled with `constants` for
+    /// `build`: what [`Key::new`] computes of the files' texts, for a caller that holds the
+    /// digests of files it names (a package's kernel sources) and not their texts.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Constants`] when two constants share a name: a compilation binds a name once.
+    pub fn of<S: AsRef<str>>(
+        (kind, module, kernel): (Kind, &str, Option<&str>),
+        files: &[(&str, String)],
+        constants: &[(S, Value)],
+        build: &Build,
+    ) -> Result<Self> {
+        let mut files: Vec<(&str, String)> = files.to_vec();
         files.sort_unstable();
 
         let mut named: Vec<(&str, &Value)> = constants
@@ -76,17 +90,20 @@ impl Key {
             .collect();
         named.sort_by(|left, right| left.0.cmp(right.0));
         if let Some(window) = named.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+            let name = match kernel {
+                Some(kernel) => format!("{module}.{kernel}"),
+                None => module.to_owned(),
+            };
             return Err(Error::Constants(format!(
-                "{} is compiled with the constant {} twice",
-                source.name(),
+                "{name} is compiled with the constant {} twice",
                 window[0].0
             )));
         }
 
         let inputs = Inputs {
-            kind: source.kind().name(),
-            module: source.module(),
-            kernel: source.kernel(),
+            kind: kind.name(),
+            module,
+            kernel,
             files,
             constants: named,
             toolchain: &build.toolchain,
@@ -128,6 +145,12 @@ impl fmt::Display for Key {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
     }
+}
+
+/// The digest a key states of a file: the lowercase hexadecimal SHA-256 of its bytes. A
+/// package's kernel source is named by it wherever it is recorded, read or sent.
+pub fn digest(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
 }
 
 /// `bytes` in lowercase hexadecimal.

@@ -210,6 +210,14 @@ driver_table! {
     graph_destroy = "cuGraphDestroy": fn(Handle);
     graph_get_nodes = "cuGraphGetNodes": fn(Handle, *mut Handle, *mut usize);
     graph_node_get_type = "cuGraphNodeGetType": fn(Handle, *mut sys::CUgraphNodeType);
+    graph_clone = "cuGraphClone": fn(*mut Handle, Handle);
+    graph_node_find_in_clone = "cuGraphNodeFindInClone": fn(*mut Handle, Handle, Handle);
+    graph_kernel_node_get_params = "cuGraphKernelNodeGetParams_v2": fn(
+        Handle, *mut sys::CUDA_KERNEL_NODE_PARAMS,
+    );
+    graph_kernel_node_set_params = "cuGraphKernelNodeSetParams_v2": fn(
+        Handle, *const sys::CUDA_KERNEL_NODE_PARAMS,
+    );
     func_get_param_info = "cuFuncGetParamInfo": fn(
         Handle, usize, *mut usize, *mut usize,
     );

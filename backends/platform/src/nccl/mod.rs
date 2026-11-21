@@ -3,6 +3,8 @@
 mod ffi;
 mod multicast;
 
+pub use multicast::MulticastWindow;
+
 use std::ffi::c_void;
 
 use ffi::{Handle, api};
@@ -239,6 +241,13 @@ impl Communicator {
             )
         };
         api.check(status, "ncclAllReduce")
+    }
+
+    /// The multicast memory this communicator lends the kernels that meet its ranks through
+    /// it, or `None` when it has none: decided once, at [`Self::init_local`], for every rank
+    /// together (single-host Blackwell `sm_100a` devices with NVSwitch multicast).
+    pub fn multicast(&self) -> Option<multicast::MulticastWindow> {
+        self.multicast.as_ref().map(multicast::MulticastRank::window)
     }
 
     /// Gathers `count` elements from every rank into `recv`, rank-major.

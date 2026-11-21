@@ -9,15 +9,19 @@
 //! ([`GraphExec::update`]). The template stays alive as long as the executable
 //! or any node handle does.
 //!
-//! A graph is never changed node by node: the work of other kernels is a new
-//! capture of the same forward under them, which records whatever launches,
-//! launch attributes and library kernels they issue.
+//! A template is never changed once captured. The work of kernels whose launches
+//! another capture would record otherwise (other host code, grids, arguments or
+//! library kernels) is a new capture of the same forward under them; a kernel
+//! compiled again from another source with the same parameters is the same launch
+//! of another function, which a copy of the template takes at its kernel nodes
+//! ([`Graph::with_functions`]), instantiated beside the executable of the
+//! template it was copied from.
 
 use std::sync::Arc;
 
 use crate::driver::{self, Handle};
 use crate::sys::cuda as sys;
-use crate::{DeviceGuard, DeviceId, Error, PrimaryContext, Result, Stream, reclaim};
+use crate::{DeviceGuard, DeviceId, Error, Function, PrimaryContext, Result, Stream, reclaim};
 
 /// What a template graph, its executable and its nodes share: the `CUgraph`,
 /// the context it belongs to, and the device.
@@ -127,6 +131,86 @@ impl Graph {
             .collect())
     }
 
+    /// A copy of this template whose kernel nodes launch other functions: each kernel node
+    /// whose function is the first of a pair of `functions` launches the second in the copy
+    /// (`cuGraphClone`, then `cuGraphKernelNodeSetParams` on the copied node), with that
+    /// function's own block and dynamic shared memory, over the node's grid and arguments.
+    /// Every other node, every node attribute (a cluster, programmatic dependent launch) and
+    /// every dependency is the template's. This template and every executable of it are left as
+    /// they are, so the copy is instantiated beside them and either serves.
+    ///
+    /// Returns the copy and the number of kernel nodes whose function it replaced. The caller
+    /// guarantees each replacing function takes the parameters of the function it replaces:
+    /// the node's argument values are passed to it as they are.
+    ///
+    /// # Errors
+    ///
+    /// The driver's refusal of the copy, of a node's parameters, or of a function of another
+    /// context than the template's.
+    pub fn with_functions(&self, functions: &[(&Function, Retarget<'_>)]) -> Result<(Self, usize)> {
+        let driver = driver::driver()?;
+        let _context = self.core.context.enter()?;
+        let mut raw = std::ptr::null_mut();
+        driver.check(
+            // SAFETY: the template is live; the driver writes the copy's handle to `raw`.
+            unsafe { (driver.graph_clone)(&mut raw, self.core.raw) },
+            "cuGraphClone",
+        )?;
+        let copy = Self {
+            core: Arc::new(Core {
+                raw,
+                context: self.core.context.clone(),
+                device: self.core.device,
+            }),
+        };
+
+        let mut replaced = 0;
+        for node in self.node_handles()? {
+            let mut kind = 0;
+            driver.check(
+                // SAFETY: the node belongs to this live template.
+                unsafe { (driver.graph_node_get_type)(node, &mut kind) },
+                "cuGraphNodeGetType",
+            )?;
+            if kind != sys::CU_GRAPH_NODE_TYPE_KERNEL {
+                continue;
+            }
+            let mut params = sys::CUDA_KERNEL_NODE_PARAMS::default();
+            driver.check(
+                // SAFETY: the node is a kernel node of this live template; the driver writes its
+                // parameters, whose argument array stays the node's, into `params`.
+                unsafe { (driver.graph_kernel_node_get_params)(node, &mut params) },
+                "cuGraphKernelNodeGetParams",
+            )?;
+            let launched: Handle = params.func.cast();
+            let Some((_, to)) = functions.iter().find(|(from, _)| from.raw() == launched) else {
+                continue;
+            };
+
+            let mut copied = std::ptr::null_mut();
+            driver.check(
+                // SAFETY: `node` is a node of the template `copy` was cloned from.
+                unsafe { (driver.graph_node_find_in_clone)(&mut copied, node, copy.core.raw) },
+                "cuGraphNodeFindInClone",
+            )?;
+            params.func = to.function.raw().cast();
+            params.kern = std::ptr::null_mut();
+            params.blockDimX = to.block[0];
+            params.blockDimY = to.block[1];
+            params.blockDimZ = to.block[2];
+            params.sharedMemBytes = to.shared_memory;
+            driver.check(
+                // SAFETY: `copied` is a kernel node of the live copy; the argument array is the
+                // original node's, which the driver copies, and the function takes the same
+                // parameters by the caller's guarantee.
+                unsafe { (driver.graph_kernel_node_set_params)(copied, &params) },
+                "cuGraphKernelNodeSetParams",
+            )?;
+            replaced += 1;
+        }
+        Ok((copy, replaced))
+    }
+
     /// The graph's node handles, in the driver's order.
     fn node_handles(&self) -> Result<Vec<Handle>> {
         let driver = driver::driver()?;
@@ -149,6 +233,18 @@ impl Graph {
         nodes.truncate(count);
         Ok(nodes)
     }
+}
+
+/// What a kernel node launches in a copy of its template ([`Graph::with_functions`]): a function
+/// of the parameters the node's function takes, with the launch configuration of its own module.
+#[derive(Clone, Copy)]
+pub struct Retarget<'a> {
+    /// The function the copied node launches.
+    pub function: &'a Function,
+    /// Its thread block, `[x, y, z]`.
+    pub block: [u32; 3],
+    /// Its dynamic shared memory, in bytes.
+    pub shared_memory: u32,
 }
 
 /// One node of a template graph (`CUgraphNode`).

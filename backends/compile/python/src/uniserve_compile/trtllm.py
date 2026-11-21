@@ -788,12 +788,14 @@ def build_routed_gemm(
             name: resolve(value, enums)
             for name, value in selected.items()
         }
-        # The MMA tile and the cluster are the module's constants.
+        # The MMA tile and the cluster are the module's constants. Under `mTransposeMmaOutput = 1`
+        # (used by every `PermuteGemm1` and `Gemm2` runner), `mTileM` is the weight output-row tile
+        # (`columns`) and `mTileN` is the token tile (`rows`).
         rows, columns = request.field("tile")
         cluster_m, cluster_n = request.field("cluster")
         options.update(
-            mTileM=rows,
-            mTileN=columns,
+            mTileM=columns,
+            mTileN=rows,
             mClusterDimX=cluster_m,
             mClusterDimY=cluster_n,
         )
