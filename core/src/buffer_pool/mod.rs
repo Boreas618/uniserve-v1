@@ -58,6 +58,8 @@ use util::{
 };
 #[cfg(verus_keep_ghost)]
 use util::ranges_wf;
+#[cfg(verus_keep_ghost)]
+use image::{blocks_state, regions_state, same_state};
 
 verus! {
 
@@ -1602,6 +1604,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            same_state(*old(self), *final(self)),
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
@@ -1614,6 +1617,9 @@ impl BufferPool {
                 slot = Some(b);
             }
             self.blocks.set(id, slot);
+            proof {
+                assert(blocks_state(self.blocks@) =~= blocks_state(old(self).blocks@));
+            }
         }
     }
 
@@ -1623,6 +1629,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            same_state(*old(self), *final(self)),
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
@@ -1635,6 +1642,9 @@ impl BufferPool {
                 slot = Some(b);
             }
             self.blocks.set(id, slot);
+            proof {
+                assert(blocks_state(self.blocks@) =~= blocks_state(old(self).blocks@));
+            }
         }
     }
 
@@ -1645,6 +1655,7 @@ impl BufferPool {
             refs > 0,
         ensures
             final(self).inv(),
+            same_state(*old(self), *final(self)),
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
@@ -1657,6 +1668,9 @@ impl BufferPool {
                 slot = Some(b);
             }
             self.blocks.set(id, slot);
+            proof {
+                assert(blocks_state(self.blocks@) =~= blocks_state(old(self).blocks@));
+            }
         }
     }
 
@@ -1666,6 +1680,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            same_state(*old(self), *final(self)),
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
@@ -1679,6 +1694,9 @@ impl BufferPool {
                 slot = Some(b);
             }
             self.blocks.set(id, slot);
+            proof {
+                assert(blocks_state(self.blocks@) =~= blocks_state(old(self).blocks@));
+            }
         }
     }
 
@@ -1689,6 +1707,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            same_state(*old(self), *final(self)),
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -1722,6 +1741,7 @@ impl BufferPool {
         while ri < run_info.len()
             invariant
                 self.inv(),
+                same_state(*old(self), *self),
                 keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
@@ -1750,6 +1770,9 @@ impl BufferPool {
                         self.regions[r_idx].count_retiring(u, true);
                     }
                     Capacity::Nothing => {}
+                }
+                proof {
+                    assert(regions_state(self.regions@) =~= regions_state(old(self).regions@));
                 }
             }
             ri = ri + 1;
@@ -2666,6 +2689,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            same_state(*old(self), *final(self)),
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -2675,6 +2699,7 @@ impl BufferPool {
         while i < self.regions.len()
             invariant
                 self.inv(),
+                same_state(*old(self), *self),
                 keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
@@ -2683,6 +2708,9 @@ impl BufferPool {
             decreases self.regions@.len() - i,
         {
             self.regions[i].recount();
+            proof {
+                assert(regions_state(self.regions@) =~= regions_state(old(self).regions@));
+            }
             i = i + 1;
         }
     }
