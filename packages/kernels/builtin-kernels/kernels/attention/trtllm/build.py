@@ -81,7 +81,7 @@ def options(fields: dict[str, Any]) -> dict[str, Any]:
         "mHeadDimQk": fields["head_dim"],
         "mHeadDimV": fields["head_dim"],
         "mQkvLayout": "QkvLayout::PagedKv",
-        "mNumTokensPerPage": fields["page"],
+        "mNumTokensPerPage": min(fields["page"], 128),
         "mMaskType": (
             "TrtllmGenAttentionMaskType::Causal"
             if causal
@@ -99,6 +99,8 @@ def options(fields: dict[str, Any]) -> dict[str, Any]:
         "mSparseAttn": "TrtllmGenSparseMlaType::None",
         "mFp16Softmax": False,
         "mUsesSpcompress": False,
+        "mFusesDsv4InvRopeFp8Quant": False,
+        "mUsesDsv4Ue8m0ScaleO": False,
         "mEnablesBf16QFp8KvKOnlyTransform": False,
         "mSeparateTransformedKv": False,
     }

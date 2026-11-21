@@ -13,12 +13,12 @@ use uniserve::tensor::{DType, Tensor};
 use super::quantized::{Share, Weight};
 use crate::ops::{
     AddRmsNorm, AddRmsNormArgs, AllReduce, AllReduceAddRmsNorm, AllReduceAddRmsNormArgs,
-    AllReduceArgs, Embedding as EmbeddingOp, EmbeddingArgs, IndexSelect, IndexSelectArgs, InvFreq,
-    InvFreqArgs, KEYS, LocalArgmax, LocalArgmaxArgs, PagedAttention,
-    PagedAttentionArgs, QkNormRope, QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs,
-    RmsNorm as RmsNormOp, RmsNormArgs, RopeFrequencies, RopeFrequenciesArgs, Rotary as RotaryOp,
-    RotaryArgs, RotaryFactors, RotaryFactorsArgs, Sample, SampleArgs, SiluAndMul, SiluAndMulArgs,
-    TensorExt, VALUES, VocabUnpad, VocabUnpadArgs, concat, made,
+    AllReduceArgs, AllReduceArgmax, AllReduceArgmaxArgs, Embedding as EmbeddingOp, EmbeddingArgs,
+    IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, KEYS, LocalArgmax, LocalArgmaxArgs,
+    PagedAttention, PagedAttentionArgs, QkNormRope, QkNormRopeArgs, ReduceArgmax,
+    ReduceArgmaxArgs, RmsNorm as RmsNormOp, RmsNormArgs, RopeFrequencies, RopeFrequenciesArgs,
+    Rotary as RotaryOp, RotaryArgs, RotaryFactors, RotaryFactorsArgs, Sample, SampleArgs,
+    SiluAndMul, SiluAndMulArgs, TensorExt, VALUES, VocabUnpad, VocabUnpadArgs, concat, made,
 };
 use crate::quantization::{Quantization, Scheme};
 
@@ -68,6 +68,12 @@ impl Embedding {
     /// The element type of the table.
     pub fn dtype(&self) -> DType {
         self.table.dtype()
+    }
+
+    /// The whole `[vocabulary, width]` table when replicated on every rank (`None` when
+    /// vocabulary-sharded across tensor ranks).
+    pub fn table(&self) -> Option<&Tensor> {
+        (!self.split && self.first == 0).then_some(&self.table)
     }
 
     /// The rows of `ids`, `[tokens, width]`, all-reduced when split.
@@ -356,6 +362,14 @@ impl RowLinear {
     /// The axis the output's sum runs over, `None` for a map no rank splits.
     pub fn over(&self) -> Option<Axis> {
         self.over
+    }
+
+    /// The raw `[out_features, local_in_features]` weight tensor when this projection is dense.
+    pub fn dense_weight(&self) -> Option<&Tensor> {
+        match &self.weight {
+            Weight::Dense(weight) => Some(weight),
+            _ => None,
+        }
     }
 }
 
@@ -976,10 +990,10 @@ impl Head {
         })
     }
 
-    /// Pure-greedy distributed argmax over TP-sharded logits: each rank computes `(max_val,
-    /// min_global_idx)` over its local shard and gathers only 8 bytes/row instead of
-    /// `[rows, vocabulary]` logits (eliminating full-vocab `all_gather`, `VocabUnpad`, and FP32
-    /// `Sample`). Bit-exact with full-vocabulary greedy argmax.
+    /// Pure-greedy distributed argmax over TP-sharded logits for gathered `rows`: each rank
+    /// computes `(max_val, min_global_idx)` over its local shard and gathers only 8 bytes/row
+    /// instead of `[rows, vocabulary]` logits (eliminating full-vocab `all_gather`, `VocabUnpad`,
+    /// and FP32 `Sample`). Bit-exact with full-vocabulary greedy argmax.
     pub fn greedy_argmax(&self, hidden: &Tensor, rows: &Tensor) -> Result<Tensor> {
         let count = rows.len();
         let mut gathered = Tensor::temporary(&[count, hidden.width()], hidden.dtype());
@@ -988,24 +1002,28 @@ impl Head {
             indices: rows,
             out: &mut gathered,
         })?;
-        let local_logits = self.projection.forward(&gathered)?;
-        drop(gathered);
+        self.greedy_argmax_rows(&gathered)
+    }
+
+    /// Pure-greedy distributed argmax over every row of `hidden` without a preceding row gather.
+    pub fn greedy_argmax_rows(&self, hidden: &Tensor) -> Result<Tensor> {
+        let count = hidden.len();
+        let local_logits = self.projection.forward(hidden)?;
 
         let shard_step = self.vocabulary.div_ceil(self.ranks);
         let rank_base = self.rank * shard_step;
         let valid_cols = shard_step.min(self.vocabulary.saturating_sub(rank_base));
 
-        let mut local_best = Tensor::temporary(&[count, 2], DType::I32);
-        call::<LocalArgmax>(LocalArgmaxArgs {
-            local_logits: &local_logits,
-            out_best: &mut local_best,
-            valid_cols,
-            rank_base,
-        })?;
-        drop(local_logits);
-
         let mut tokens = Tensor::temporary(&[count], DType::U32);
         if self.ranks == 1 {
+            let mut local_best = Tensor::temporary(&[count, 2], DType::I32);
+            call::<LocalArgmax>(LocalArgmaxArgs {
+                local_logits: &local_logits,
+                out_best: &mut local_best,
+                valid_cols,
+                rank_base,
+            })?;
+            drop(local_logits);
             call::<ReduceArgmax>(ReduceArgmaxArgs {
                 all_best: &local_best,
                 out_tok: &mut tokens,
@@ -1013,14 +1031,16 @@ impl Head {
                 vocab: self.vocabulary,
             })?;
         } else {
-            let mut all_best = Tensor::temporary(&[count, 2 * self.ranks], DType::I32);
-            collective::all_gather(Axis::Tensor, &local_best, &mut all_best)?;
-            call::<ReduceArgmax>(ReduceArgmaxArgs {
-                all_best: &all_best,
+            call::<AllReduceArgmax>(AllReduceArgmaxArgs {
+                axis: Axis::Tensor as usize,
+                local_logits: &local_logits,
                 out_tok: &mut tokens,
+                valid_cols,
+                rank_base,
                 ranks: self.ranks,
                 vocab: self.vocabulary,
             })?;
+            drop(local_logits);
         }
         Ok(tokens)
     }

@@ -211,14 +211,21 @@ def _recurrent(
         state = state + k[:, None] * delta[None, :]
         out = tl.sum(q[:, None] * state, axis=0)
         tl.store(out_ptr + (token * VALUE_HEADS + head) * VALUE_DIM + columns, out)
+        # Match single-token HBM state rounding between tokens so multi-token verification
+        # matches single-token decoding bit-for-bit when the state pool is stored in BF16.
+        state_stored = state.to(head_ptr.dtype.element_ty)
+        state = state_stored.to(tl.float32)
 
         if checkpoint == start + index + 1:
             kept = tl.load(kept_block_ptr).to(tl.int64)
-            tl.store(head_ptr + kept * block_stride + tile, state)
+            tl.store(head_ptr + kept * block_stride + tile, state_stored)
         if per_token != 0:
             step = tl.load(token_blocks_ptr + token)
             if step >= 0:
-                tl.store(head_ptr + step.to(tl.int64) * block_stride + tile, state)
+                tl.store(
+                    head_ptr + step.to(tl.int64) * block_stride + tile,
+                    state_stored,
+                )
     return state
 
 
@@ -402,7 +409,7 @@ def _gdn_chunk_recurrence_kernel(
     head_ptr = state_ptr + head.to(tl.int64) * (KEY_DIM * VALUE_DIM)
     held_ptr = head_ptr + block_id.to(tl.int64) * block_stride
     if start > 0:
-        state = tl.load(held_ptr + tile)
+        state = tl.load(held_ptr + tile).to(tl.float32)
     else:
         state = tl.zeros((KEY_DIM, BLOCK), dtype=tl.float32)
 
@@ -460,9 +467,9 @@ def _gdn_chunk_recurrence_kernel(
         state = state * tl.exp(last) + _dot_tc(tl.trans(carried), fresh, DOT_MODE)
         if checkpoint == chunk_end:
             kept = tl.load(checkpoint_blocks_ptr + row).to(tl.int64)
-            tl.store(head_ptr + kept * block_stride + tile, state)
+            tl.store(head_ptr + kept * block_stride + tile, state.to(state_ptr.dtype.element_ty))
 
-    tl.store(held_ptr + tile, state)
+    tl.store(held_ptr + tile, state.to(state_ptr.dtype.element_ty))
 
 
 @triton.jit(do_not_specialize=["row_stride", "block_stride", "recurrent_tokens"])
@@ -526,7 +533,7 @@ def _gdn_chunk_state_kernel(
     head_ptr = state_ptr + head.to(tl.int64) * (KEY_DIM * VALUE_DIM)
     held_ptr = head_ptr + block_id.to(tl.int64) * block_stride
     if start > 0:
-        state = tl.load(held_ptr + tile)
+        state = tl.load(held_ptr + tile).to(tl.float32)
     else:
         state = tl.zeros((KEY_DIM, BLOCK), dtype=tl.float32)
 
@@ -574,10 +581,10 @@ def _gdn_chunk_state_kernel(
 
         if checkpoint == chunk_end:
             kept = tl.load(checkpoint_blocks_ptr + row).to(tl.int64)
-            tl.store(head_ptr + kept * block_stride + tile, state)
+            tl.store(head_ptr + kept * block_stride + tile, state.to(state_ptr.dtype.element_ty))
         chunk_idx += 1
 
-    tl.store(held_ptr + tile, state)
+    tl.store(held_ptr + tile, state.to(state_ptr.dtype.element_ty))
 
 
 @triton.jit(do_not_specialize=["row_stride", "recurrent_tokens"])
@@ -676,7 +683,16 @@ def _gdn_chunk_output_kernel(
     tl.store(out_ptrs, out, mask=valid[:, None])
 
 
-@triton.jit(do_not_specialize=["row_stride", "gate_stride", "block_stride", "per_token", "recurrent_tokens"])
+@triton.jit(
+    do_not_specialize=[
+        "row_stride",
+        "gate_stride",
+        "block_stride",
+        "per_token",
+        "recurrent_tokens",
+        "tokens",
+    ]
+)
 def _gated_delta_rule_kernel(
     query_ptr,
     key_ptr,
@@ -700,6 +716,7 @@ def _gated_delta_rule_kernel(
     scale,
     per_token,
     recurrent_tokens,
+    tokens,
     KEY_HEADS: tl.constexpr,  # noqa: N803
     VALUE_HEADS: tl.constexpr,  # noqa: N803
     KEY_DIM: tl.constexpr,  # noqa: N803
@@ -717,6 +734,16 @@ def _gated_delta_rule_kernel(
     key_head = head // (VALUE_HEADS // KEY_HEADS)
     columns = block * BLOCK + tl.arange(0, BLOCK)
     keys = tl.arange(0, KEY_DIM)
+
+    # Zero tail padding tokens past `offsets_ptr[rows]` in packed prefill buckets.
+    rows = tl.num_programs(2)
+    active = tl.load(offsets_ptr + rows)
+    for token_i in range(active + row, tokens, rows):
+        token = token_i.to(tl.int64)
+        tl.store(
+            out_ptr + (token * VALUE_HEADS + head) * VALUE_DIM + columns,
+            tl.zeros((BLOCK,), dtype=tl.float32),
+        )
 
     first = tl.load(offsets_ptr + row)
     count = tl.load(queries_ptr + row)
@@ -757,7 +784,7 @@ def _gated_delta_rule_kernel(
         head_ptr = state_ptr + head.to(tl.int64) * (KEY_DIM * VALUE_DIM)
         held_ptr = head_ptr + block_id.to(tl.int64) * block_stride
         if start > 0:
-            state = tl.load(held_ptr + tile)
+            state = tl.load(held_ptr + tile).to(tl.float32)
         else:
             state = tl.zeros((KEY_DIM, BLOCK), dtype=tl.float32)
         a_log = tl.load(a_log_ptr + head).to(tl.float32)
@@ -796,5 +823,5 @@ def _gated_delta_rule_kernel(
         # The thread that stores a state element need not be the one that loaded it: every load of
         # the block's state lands before any store of the new one.
         tl.debug_barrier()
-        tl.store(held_ptr + tile, state)
+        tl.store(held_ptr + tile, state.to(state_ptr.dtype.element_ty))
 

@@ -272,14 +272,26 @@ pub(crate) const GEMM_SOURCE: Source = Source::Cuda {
     module: "build",
 };
 
+/// Blackwell PDL-enabled small-M BF16 Tensor-Core GEMM (`small_bf16.cu`).
+pub(crate) const SMALL_BF16_GEMM_SOURCE: Source = Source::Cuda {
+    files: &[
+        uniserve::kernel_file!("build.py", "linear/gemm/small_bf16_build.py"),
+        uniserve::kernel_file!("small_bf16.cu", "linear/gemm/small_bf16.cu"),
+    ],
+    module: "build",
+};
+
 /// The factors that decode a per-tensor FP8 product's operands: `[1]` F32 device values, the
 /// weight's then the input's, which cuBLASLt multiplies the FP32 product by.
 pub(crate) type OperandScales<'a> = (&'a Tensor, &'a Tensor);
 
-/// Launches cuBLASLt's dense product `out = alpha · input @ weight^T (+ bias)` (`gemm.cpp`) via
-/// the positional `compute::launch` over its `.so`. `weight` is `[n, k]`, or `[k, n]` when `kxn`.
-/// An FP8 product passes its operands' tensor scales (`scales`), which the product multiplies by
-/// on the device; a 16-bit or 32-bit product passes none.
+/// Launches a dense product `out = alpha · input @ weight^T (+ bias)`.
+///
+/// Small-batch BF16 `NxK` projections without bias or FP8 scales (`m <= 16, n <= 8192`,
+/// `k >= 128`, `k % 32 == 0`, 8-element aligned strides) dispatch to the Blackwell PDL-enabled
+/// Tensor-Core kernel (`small_bf16.cu`), overlapping weight loads with the upstream kernel's tail
+/// and launching downstream PDL kernels without a full CUDA grid barrier. All other shapes and
+/// dtypes execute through cuBLASLt (`gemm.cpp`).
 pub(crate) fn launch_gemm(
     input: &Tensor,
     weight: &Tensor,
@@ -300,6 +312,47 @@ pub(crate) fn launch_gemm(
         return Ok(());
     }
 
+    let in_stride = row_stride(input);
+    let w_stride = row_stride(weight);
+    let out_stride = row_stride(out);
+
+    if !kxn
+        && bias.is_none()
+        && scales.is_none()
+        && input.dtype() == DType::Bf16
+        && weight.dtype() == DType::Bf16
+        && out.dtype() == DType::Bf16
+        && m <= 16
+        && n <= 8192
+        && k >= 128
+        && k.is_multiple_of(32)
+        && in_stride.is_multiple_of(8)
+        && w_stride.is_multiple_of(8)
+    {
+        let (kernel, tile_m, tile_n) = if n <= 1024 {
+            ("uniserve_gemm_bf16_m16n8", 16usize, 8usize)
+        } else {
+            ("uniserve_gemm_bf16_m16n16", 16usize, 16usize)
+        };
+        let program = compute::module(SMALL_BF16_GEMM_SOURCE, &[("KERNEL", Value::Text(kernel))])?;
+        return compute::launch(
+            &program,
+            Grid::new([n.div_ceil(tile_n), m.div_ceil(tile_m), 1]),
+            &mut [
+                Arg::Read(input),
+                Arg::Read(weight),
+                Arg::Write(out),
+                Arg::from(m as i32),
+                Arg::from(n as i32),
+                Arg::from(k as i32),
+                Arg::from(in_stride as i64),
+                Arg::from(w_stride as i64),
+                Arg::from(out_stride as i64),
+                Arg::from(alpha),
+            ],
+        );
+    }
+
     let in_ty = cublas_type(input.dtype())?;
     let w_ty = cublas_type(weight.dtype())?;
     let out_ty = cublas_type(out.dtype())?;
@@ -315,9 +368,6 @@ pub(crate) fn launch_gemm(
         ("UNISERVE_BIAS", Value::Bool(bias.is_some())),
     ];
     let program = compute::module(GEMM_SOURCE, &constants)?;
-    let in_stride = row_stride(input);
-    let w_stride = row_stride(weight);
-    let out_stride = row_stride(out);
 
     // An absent operand is a null pointer, which the module reads as none.
     let (weight_scale, input_scale) = scales.unzip();

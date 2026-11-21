@@ -49,6 +49,34 @@ constexpr int kWarps = kThreads / 32;
 constexpr int64_t kChunk = 4096;
 constexpr unsigned kAll = 0xffffffffu;
 
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void pdl_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+template <typename... Args>
+cudaError_t launch_pdl(void (*kernel)(Args...), int grid, size_t shared, cudaStream_t stream,
+                       Args... args) {
+  cudaLaunchConfig_t config = {};
+  config.gridDim = dim3(static_cast<unsigned>(grid), 1, 1);
+  config.blockDim = dim3(kThreads, 1, 1);
+  config.dynamicSmemBytes = shared;
+  config.stream = stream;
+  cudaLaunchAttribute attr = {};
+  attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr.val.programmaticStreamSerializationAllowed = 1;
+  config.attrs = &attr;
+  config.numAttrs = 1;
+  return cudaLaunchKernelEx(&config, kernel, args...);
+}
+
 /// The tiles `count` rows of one expert occupy.
 __device__ __forceinline__ int32_t tiles_of(int32_t count, int32_t tile_tokens) {
   return (count + tile_tokens - 1) / tile_tokens;
@@ -86,14 +114,17 @@ __device__ __forceinline__ void slice_of(int64_t first, int64_t past, int warp, 
 
 /// Counts the routes of `[first, past)` into each warp's row of `warp_counts`, then turns the rows
 /// into where each warp's slice starts within the chunk, and leaves the chunk's counts in `totals`.
+/// When `prezeroed` is true, `warp_counts` has already been zeroed and synchronized before `pdl_wait`.
 __device__ __forceinline__ void count_chunk(const uniserve_moe_sort_call& call, int64_t first,
                                             int64_t past, int64_t live, int32_t* warp_counts,
-                                            int32_t* totals) {
+                                            int32_t* totals, bool prezeroed = false) {
   const int local_experts = static_cast<int>(call.local_experts);
-  for (int index = threadIdx.x; index < kWarps * local_experts; index += blockDim.x) {
-    warp_counts[index] = 0;
+  if (!prezeroed) {
+    for (int index = threadIdx.x; index < kWarps * local_experts; index += blockDim.x) {
+      warp_counts[index] = 0;
+    }
+    __syncthreads();
   }
-  __syncthreads();
 
   const int warp = threadIdx.x / 32;
   const int lane = threadIdx.x % 32;
@@ -131,8 +162,55 @@ __device__ __forceinline__ void write_tiles(const uniserve_moe_sort_call& call,
   const int32_t tile_tokens = static_cast<int32_t>(call.tile_tokens);
   const int warp = threadIdx.x / 32;
   const int lane = threadIdx.x % 32;
-  // The first warp scans the experts, 32 at a time, and the last lane carries the running sum.
-  if (warp == 0) {
+  __shared__ int32_t warp_tile_sums[8];
+  if (local_experts <= 256) {
+    // Parallel 8-warp scan across up to 256 local experts (1 warp per 32 experts).
+    if (warp < 8) {
+      const int expert = warp * 32 + lane;
+      const int32_t tiles = expert < local_experts ? tiles_of(totals[expert], tile_tokens) : 0;
+      int32_t inclusive = tiles;
+#pragma unroll
+      for (int offset = 1; offset < 32; offset <<= 1) {
+        const int32_t below = __shfl_up_sync(kAll, inclusive, offset);
+        if (lane >= offset) {
+          inclusive += below;
+        }
+      }
+      if (lane == 31) {
+        warp_tile_sums[warp] = inclusive;
+      }
+      if (expert < local_experts) {
+        bases[expert] = inclusive - tiles;
+      }
+    }
+    __syncthreads();
+    if (warp == 0) {
+      const int32_t wsum = (lane < 8) ? warp_tile_sums[lane] : 0;
+      int32_t inc = wsum;
+#pragma unroll
+      for (int offset = 1; offset < 8; offset <<= 1) {
+        const int32_t below = __shfl_up_sync(kAll, inc, offset);
+        if (lane >= offset) {
+          inc += below;
+        }
+      }
+      if (lane < 8) {
+        warp_tile_sums[lane] = inc - wsum;
+      }
+      if (lane == 7) {
+        call.total_padded_tokens[0] = inc * tile_tokens;
+        call.num_non_exiting_tiles[0] = inc;
+      }
+    }
+    __syncthreads();
+    if (warp < 8) {
+      const int expert = warp * 32 + lane;
+      if (expert < local_experts) {
+        bases[expert] += warp_tile_sums[warp];
+      }
+    }
+  } else if (warp == 0) {
+    // Fallback single-warp scan for `local_experts > 256`.
     int32_t carried = 0;
     for (int first = 0; first < local_experts; first += 32) {
       const int expert = first + lane;
@@ -253,9 +331,17 @@ __global__ void __launch_bounds__(kThreads) sort_block_kernel(uniserve_moe_sort_
   int32_t* totals = warp_counts + kWarps * local_experts;
   int32_t* starts = totals + local_experts;
   const int64_t past = call.tokens * call.top;
-  const int64_t live = live_routes(call);
 
-  count_chunk(call, 0, past, live, warp_counts, totals);
+  // Zero shared histogram while overlapping upstream `topk_softmax` tail via Blackwell PDL, then
+  // wait before reading `call.ids` or `call.live_tokens`.
+  for (int index = threadIdx.x; index < kWarps * local_experts; index += blockDim.x) {
+    warp_counts[index] = 0;
+  }
+  __syncthreads();
+  pdl_wait();
+
+  const int64_t live = live_routes(call);
+  count_chunk(call, 0, past, live, warp_counts, totals, /*prezeroed=*/true);
   write_tiles(call, totals, starts);
   __syncthreads();
   for (int expert = threadIdx.x; expert < local_experts; expert += blockDim.x) {
@@ -263,6 +349,9 @@ __global__ void __launch_bounds__(kThreads) sort_block_kernel(uniserve_moe_sort_
   }
   __syncthreads();
   place_chunk(call, 0, past, live, warp_counts, starts);
+  // Every warp must finish placing its routes before signaling dependent `gate_up`.
+  __syncthreads();
+  pdl_trigger();
 }
 
 /// The chunk `blockIdx.x` owns, as `[first, past)`.
@@ -283,10 +372,18 @@ __global__ void __launch_bounds__(kThreads) sort_count_kernel(uniserve_moe_sort_
   int64_t past;
   chunk_of(call, &first, &past);
 
-  count_chunk(call, first, past, live_routes(call), warp_counts, totals);
+  for (int index = threadIdx.x; index < kWarps * local_experts; index += blockDim.x) {
+    warp_counts[index] = 0;
+  }
+  __syncthreads();
+  pdl_wait();
+
+  count_chunk(call, first, past, live_routes(call), warp_counts, totals, /*prezeroed=*/true);
   for (int expert = threadIdx.x; expert < local_experts; expert += blockDim.x) {
     call.expanded_to_permuted[first + expert] = totals[expert];
   }
+  __syncthreads();
+  pdl_trigger();
 }
 
 /// The second: turns each chunk's counts into its first row in each expert, and writes the tiles.
@@ -297,6 +394,7 @@ __global__ void __launch_bounds__(kThreads) sort_tiles_kernel(uniserve_moe_sort_
   int32_t* totals = shared;
   int32_t* bases = totals + local_experts;
 
+  pdl_wait();
   for (int expert = threadIdx.x; expert < local_experts; expert += blockDim.x) {
     int32_t running = 0;
     for (int chunk = 0; chunk < chunks; ++chunk) {
@@ -316,6 +414,8 @@ __global__ void __launch_bounds__(kThreads) sort_tiles_kernel(uniserve_moe_sort_
       call.expanded_to_permuted[chunk * kChunk + expert] += first_row;
     }
   }
+  __syncthreads();
+  pdl_trigger();
 }
 
 /// The third: each chunk reads its row before it overwrites the routes that row sits in.
@@ -329,12 +429,20 @@ __global__ void __launch_bounds__(kThreads) sort_place_kernel(uniserve_moe_sort_
   int64_t past;
   chunk_of(call, &first, &past);
 
+  for (int index = threadIdx.x; index < kWarps * local_experts; index += blockDim.x) {
+    warp_counts[index] = 0;
+  }
+  __syncthreads();
+  pdl_wait();
+
   for (int expert = threadIdx.x; expert < local_experts; expert += blockDim.x) {
     starts[expert] = call.expanded_to_permuted[first + expert];
   }
   const int64_t live = live_routes(call);
-  count_chunk(call, first, past, live, warp_counts, totals);
+  count_chunk(call, first, past, live, warp_counts, totals, /*prezeroed=*/true);
   place_chunk(call, first, past, live, warp_counts, starts);
+  __syncthreads();
+  pdl_trigger();
 }
 
 }  // namespace
@@ -365,18 +473,14 @@ int32_t uniserve_moe_sort_launch(const uniserve_moe_sort_call* call, void* strea
   cudaStream_t cs = reinterpret_cast<cudaStream_t>(stream);
   const size_t shared = static_cast<size_t>(shared_bytes);
   if (expanded <= kChunk) {
-    sort_block_kernel<<<1, kThreads, shared, cs>>>(*call);
-    return cudaGetLastError() == cudaSuccess ? 0 : 4;
+    return launch_pdl(sort_block_kernel, 1, shared, cs, *call) == cudaSuccess ? 0 : 4;
   }
   const int chunks = static_cast<int>((expanded + kChunk - 1) / kChunk);
-  sort_count_kernel<<<chunks, kThreads, shared, cs>>>(*call);
-  if (cudaGetLastError() != cudaSuccess) {
+  if (launch_pdl(sort_count_kernel, chunks, shared, cs, *call) != cudaSuccess) {
     return 4;
   }
-  sort_tiles_kernel<<<1, kThreads, shared, cs>>>(*call, chunks);
-  if (cudaGetLastError() != cudaSuccess) {
+  if (launch_pdl(sort_tiles_kernel, 1, shared, cs, *call, chunks) != cudaSuccess) {
     return 4;
   }
-  sort_place_kernel<<<chunks, kThreads, shared, cs>>>(*call);
-  return cudaGetLastError() == cudaSuccess ? 0 : 5;
+  return launch_pdl(sort_place_kernel, chunks, shared, cs, *call) == cudaSuccess ? 0 : 5;
 }

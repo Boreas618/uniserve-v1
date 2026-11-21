@@ -26,7 +26,6 @@ SELECTED = {
     "mBiasType": "BiasType::None",
     "mFusedAct": 0,
     "mEltwiseActType": "EltwiseActType::None",
-    "mTileScheduler": "TileScheduler::Persistent",
 }
 
 

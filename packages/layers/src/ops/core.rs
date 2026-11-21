@@ -648,6 +648,213 @@ impl Op for PagedAttention {
     }
 }
 
+/// Attends pre-staged `query` tokens over keys and values already written into `present` (for
+/// example by [`RopeKvStage`]), writing outputs in the kernel's native staged layout for
+/// [`GatedScatter`] or another post-processing op.
+pub struct StagedAttention;
+
+pub struct StagedAttentionArgs<'a> {
+    pub query: &'a Tensor,
+    pub past: &'a Tensor,
+    pub present: &'a mut Tensor,
+    pub layer: usize,
+    pub scale: f32,
+    pub max_kv_len: usize,
+    pub out: &'a mut Tensor,
+    pub lengths: &'a Tensor,
+    pub offsets: &'a Tensor,
+    pub queries: &'a Tensor,
+    pub slots: &'a Tensor,
+    pub span: usize,
+}
+
+impl Op for StagedAttention {
+    const NAME: &'static str = "staged_attention";
+    type Args<'a> = StagedAttentionArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut StagedAttentionArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.query),
+            Arg::Read(arguments.past),
+            Arg::Write(arguments.present),
+            Arg::from(arguments.layer),
+            Arg::from(arguments.scale),
+            Arg::from(arguments.max_kv_len),
+            Arg::Write(arguments.out),
+            Arg::read_bound(arguments.lengths),
+            Arg::read_bound(arguments.offsets),
+            Arg::read_bound(arguments.queries),
+            Arg::read_bound(arguments.slots),
+            Arg::from(arguments.span),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<StagedAttentionArgs<'a>> {
+        let [
+            query,
+            past,
+            present,
+            layer,
+            scale,
+            max_kv_len,
+            out,
+            lengths,
+            offsets,
+            queries,
+            slots,
+            span,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(StagedAttentionArgs {
+            query: query.read()?,
+            past: past.read()?,
+            present: present.write()?,
+            layer: layer.integer()?,
+            scale: scale.float()?,
+            max_kv_len: max_kv_len.integer()?,
+            out: out.write()?,
+            lengths: lengths.bound()?,
+            offsets: offsets.bound()?,
+            queries: queries.bound()?,
+            slots: slots.bound()?,
+            span: span.integer()?,
+        })
+    }
+}
+
+/// Fused Q/K RMSNorm + split-half RoPE + paged KV cache write + query staging for paged attention.
+pub struct RopeKvStage;
+
+pub struct RopeKvStageArgs<'a> {
+    pub query: &'a Tensor,
+    pub key: &'a Tensor,
+    pub value: &'a Tensor,
+    pub query_weight: &'a Tensor,
+    pub key_weight: &'a Tensor,
+    pub cos: &'a Tensor,
+    pub sin: &'a Tensor,
+    pub eps: f32,
+    pub centred: bool,
+    pub past: &'a Tensor,
+    pub present: &'a mut Tensor,
+    pub layer: usize,
+    pub queries: &'a Tensor,
+    pub slots: &'a Tensor,
+    pub span: usize,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for RopeKvStage {
+    const NAME: &'static str = "rope_kv_stage";
+    type Args<'a> = RopeKvStageArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut RopeKvStageArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.query),
+            Arg::Read(arguments.key),
+            Arg::Read(arguments.value),
+            Arg::Read(arguments.query_weight),
+            Arg::Read(arguments.key_weight),
+            Arg::Read(arguments.cos),
+            Arg::Read(arguments.sin),
+            Arg::from(arguments.eps),
+            Arg::from(usize::from(arguments.centred)),
+            Arg::Read(arguments.past),
+            Arg::Write(arguments.present),
+            Arg::from(arguments.layer),
+            Arg::read_bound(arguments.queries),
+            Arg::read_bound(arguments.slots),
+            Arg::from(arguments.span),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<RopeKvStageArgs<'a>> {
+        let [
+            query,
+            key,
+            value,
+            query_weight,
+            key_weight,
+            cos,
+            sin,
+            eps,
+            centred,
+            past,
+            present,
+            layer,
+            queries,
+            slots,
+            span,
+            out,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(RopeKvStageArgs {
+            query: query.read()?,
+            key: key.read()?,
+            value: value.read()?,
+            query_weight: query_weight.read()?,
+            key_weight: key_weight.read()?,
+            cos: cos.read()?,
+            sin: sin.read()?,
+            eps: eps.float()?,
+            centred: centred.integer::<u64>()? != 0,
+            past: past.read()?,
+            present: present.write()?,
+            layer: layer.integer()?,
+            queries: queries.bound()?,
+            slots: slots.bound()?,
+            span: span.integer()?,
+            out: out.write()?,
+        })
+    }
+}
+
+/// Fused attention output un-staging (matching [`RopeKvStage`]) + sigmoid gating `attended * sigmoid(gate)`.
+pub struct GatedScatter;
+
+pub struct GatedScatterArgs<'a> {
+    pub attended: &'a Tensor,
+    pub gate: &'a Tensor,
+    pub past: &'a Tensor,
+    pub present: &'a mut Tensor,
+    pub layer: usize,
+    pub queries: &'a Tensor,
+    pub span: usize,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for GatedScatter {
+    const NAME: &'static str = "gated_scatter";
+    type Args<'a> = GatedScatterArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut GatedScatterArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.attended),
+            Arg::Read(arguments.gate),
+            Arg::Read(arguments.past),
+            Arg::Write(arguments.present),
+            Arg::from(arguments.layer),
+            Arg::read_bound(arguments.queries),
+            Arg::from(arguments.span),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<GatedScatterArgs<'a>> {
+        let [attended, gate, past, present, layer, queries, span, out] =
+            listed(Self::NAME, arguments)?;
+        Ok(GatedScatterArgs {
+            attended: attended.read()?,
+            gate: gate.read()?,
+            past: past.read()?,
+            present: present.write()?,
+            layer: layer.integer()?,
+            queries: queries.bound()?,
+            span: span.integer()?,
+            out: out.write()?,
+        })
+    }
+}
+
 operator! {
     /// Computes each TP rank's local `(max_val_f32_bits, min_global_idx)` over `[rows, shard]`
     /// logits in BF16/FP16/FP32 and writes `[rows, 2]` I32 for distributed greedy argmax.
@@ -665,6 +872,21 @@ operator! {
     ReduceArgmax, ReduceArgmaxArgs = "reduce_argmax" {
         all_best: read,
         out_tok: write,
+        ranks: integer,
+        vocab: integer,
+    }
+}
+
+operator! {
+    /// Computes global greedy argmax over TP-sharded `[rows, shard]` logits across `axis` in one
+    /// fused NVSwitch `multimem` launch (falling back to `local_argmax` + `all_gather` +
+    /// `reduce_argmax`), writing `[rows]` U32 global token IDs.
+    AllReduceArgmax, AllReduceArgmaxArgs = "all_reduce_argmax" {
+        axis: integer,
+        local_logits: read,
+        out_tok: write,
+        valid_cols: integer,
+        rank_base: integer,
         ranks: integer,
         vocab: integer,
     }

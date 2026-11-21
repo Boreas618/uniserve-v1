@@ -18,18 +18,33 @@ def compile(request):
         raise SystemExit(f"unsupported gdn_recurrent dtype {dtype_name!r}")
     dtype_code, ptr_ty = DTYPE_INFO[dtype_name]
 
+    raw_state_dtype = request.field("state_dtype")
+    state_dtype_name = (
+        raw_state_dtype["type"]
+        if isinstance(raw_state_dtype, dict)
+        else str(raw_state_dtype)
+    ).lstrip("*")
+    if state_dtype_name not in ("fp32", "bf16"):
+        raise SystemExit(
+            f"unsupported gdn_recurrent state_dtype {state_dtype_name!r}"
+        )
+    state_dtype_code, state_ptr_ty = DTYPE_INFO[state_dtype_name]
+
     key_heads = int(request.field("KEY_HEADS"))
     value_heads = int(request.field("VALUE_HEADS"))
     key_dim = int(request.field("KEY_DIM"))
     value_dim = int(request.field("VALUE_DIM"))
     tile_v = int(request.field("TILE_V"))
     value_rows = 1 if bool(request.field("VALUE_ROWS")) else 0
+    kernel_name = str(request.fields.get("KERNEL", "gdn_recurrent_kernel"))
+    fused_norm = kernel_name == "gdn_recurrent_norm_kernel"
 
     unit = cuda.Unit(
         source=request.package / "gdn_cuda.cu",
         standard="c++20",
         definitions={
             "UNISERVE_DTYPE": dtype_code,
+            "UNISERVE_STATE_DTYPE": state_dtype_code,
             "UNISERVE_KEY_HEADS": key_heads,
             "UNISERVE_VALUE_HEADS": value_heads,
             "UNISERVE_KEY_DIM": key_dim,
@@ -53,7 +68,7 @@ def compile(request):
         "checkpoints_ptr": "*i32",
         "checkpoint_blocks_ptr": "*i32",
         "token_blocks_ptr": "*i32",
-        "state_ptr": "*fp32",
+        "state_ptr": state_ptr_ty,
         "out_ptr": ptr_ty,
         "row_stride": "i32",
         "gate_stride": "i32",
@@ -61,9 +76,26 @@ def compile(request):
         "scale": "fp32",
         "per_token": "i32",
         "recurrent_tokens": "i32",
+        "tokens": "i32",
     }
+    if fused_norm:
+        signature.update(
+            {
+                "z_ptr": ptr_ty,
+                "norm_weight_ptr": ptr_ty,
+                "z_stride": "i32",
+                "norm_eps": "fp32",
+                "sigmoid_gate": "i32",
+            }
+        )
     cuda.cubin(
         request,
         unit,
-        cuda.Kernel(name="gdn_recurrent_kernel", warps=4, signature=signature, shared=0),
+        cuda.Kernel(
+            name=kernel_name,
+            warps=8 if fused_norm else 4,
+            signature=signature,
+            shared=0,
+            pdl=True,
+        ),
     )

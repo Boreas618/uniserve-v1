@@ -30,8 +30,10 @@
 //! package's Triton programs, which widen each element to FP32 as they read it.
 
 use layers::ops::{
-    DEFAULT_SPAN, INDEX_KEYS, IndexScores, IndexScoresArgs, IndexedAttention,
-    IndexedAttentionArgs, KEYS, KvWrite, KvWriteArgs, PagedAttention, PagedAttentionArgs, VALUES,
+    ActAndMulArgs, DEFAULT_SPAN, GatedScatter, GatedScatterArgs, INDEX_KEYS, IndexScores,
+    IndexScoresArgs, IndexedAttention, IndexedAttentionArgs, KEYS, KvWrite, KvWriteArgs,
+    PagedAttention, PagedAttentionArgs, QkNormRopeArgs, RopeKvStage, RopeKvStageArgs,
+    StagedAttention, StagedAttentionArgs, VALUES, activation,
 };
 use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
 use uniserve::context::{self, Pages};
@@ -41,7 +43,7 @@ use uniserve::{Error, Result, kernel_file, register};
 
 use crate::triton::{
     F32_ARG, F32_PTR_UNALIGNED, I32_ARG, I32_PTR, I32_PTR_UNALIGNED, I64_ARG, abi_dtype_name,
-    contiguous_strides, native_dtype_code, ptr, ptr_unaligned,
+    contiguous_strides, copy, native_dtype_code, ptr, ptr_unaligned,
 };
 
 /// The paged programs' source: a decode program and a prefill program of one module.
@@ -86,6 +88,19 @@ const STAGE: Source = Source::Triton {
     kernel: "_stage_kernel",
 };
 
+/// Fused BF16 attention pre- and post-processing CUDA kernels (`rope_kv_stage` and
+/// `gated_scatter`), compiled to direct cubins.
+const FUSED_ATTENTION: Source = Source::Cuda {
+    files: &[
+        kernel_file!("fused_attention.cu", "attention/fused_attention.cu"),
+        kernel_file!(
+            "fused_attention_build.py",
+            "attention/fused_attention_build.py"
+        ),
+    ],
+    module: "fused_attention_build",
+};
+
 /// The scatter of a step's keys and values into dense pages of one type.
 const KV_WRITE: Source = Source::Triton {
     files: &[kernel_file!("kv_write.py", "attention/kv_write.py")],
@@ -126,8 +141,9 @@ const TRTLLM_TYPES: [DType; 2] = [DType::Bf16, DType::F16];
 /// The head widths the library's kernels are compiled for.
 const TRTLLM_HEADS: [usize; 3] = [64, 128, 256];
 
-/// The pages the library's paged kernels read.
-const TRTLLM_PAGES: [usize; 3] = [16, 32, 64];
+/// The pages the library's paged kernels read (`16, 32, 64` use fixed-page cubins; power-of-two
+/// pages `>= 128` use the dynamic-page `mNumTokensPerPage = 128` cubins in `fmhaKernels.cuh`).
+const TRTLLM_PAGES: [usize; 7] = [16, 32, 64, 128, 256, 512, 1024];
 
 /// The elements of one cache row a cache-write program covers: the head width rounded up to a
 /// power of two, at most this many.
@@ -498,7 +514,7 @@ fn write(
                     ("heads", I32_ARG),
                     ("head_dim", I32_ARG),
                     ("TILE", Value::from(tile)),
-                    ("PDL", Value::Bool(false)),
+                    ("PDL", Value::Bool(true)),
                     ("num_warps", Value::Integer(4)),
                 ],
             )?;
@@ -565,7 +581,7 @@ fn write_scaled(
             ("heads", I32_ARG),
             ("head_dim", I32_ARG),
             ("BLOCK", Value::from(write_tile(head_dim))),
-            ("PDL", Value::Bool(false)),
+            ("PDL", Value::Bool(true)),
             ("SCAN", Value::from(SCAN)),
             ("num_warps", Value::Integer(4)),
         ],
@@ -681,20 +697,30 @@ fn extents(
 const TRTLLM_CAPABILITY: u32 = 10;
 
 /// Whether trtllm-gen's library holds a kernel for a cache of `cache` read by `query` queries
-/// into an `out` output on a GPU of compute capability major `capability`, at the extents'
-/// head width and page: one 16-bit type throughout, at the architecture, widths and pages its
-/// kernels are compiled for.
-fn trtllm_serves(
+/// into an `out` output on a GPU of compute capability major `capability`, at `head_dim` and
+/// `page`: one 16-bit type throughout, at the architecture, widths and pages its kernels are
+/// compiled for.
+fn trtllm_matches(
     capability: u32,
     (query, cache, out): (DType, DType, DType),
-    extents: &Extents,
+    head_dim: usize,
+    page: usize,
 ) -> bool {
     capability == TRTLLM_CAPABILITY
         && TRTLLM_TYPES.contains(&query)
         && cache == query
         && out == query
-        && TRTLLM_HEADS.contains(&extents.head_dim)
-        && TRTLLM_PAGES.contains(&extents.page)
+        && TRTLLM_HEADS.contains(&head_dim)
+        && TRTLLM_PAGES.contains(&page)
+}
+
+/// Whether trtllm-gen's library holds a kernel for `extents`.
+fn trtllm_serves(
+    capability: u32,
+    types: (DType, DType, DType),
+    extents: &Extents,
+) -> bool {
+    trtllm_matches(capability, types, extents.head_dim, extents.page)
 }
 
 /// The paged attention of `query` over the layer's `keys` and `values` into `out`, with the
@@ -706,6 +732,7 @@ fn attend(
     coords: Coords<'_>,
     scale: f32,
     max_kv_len: usize,
+    pre_staged: bool,
     out: &mut Tensor,
 ) -> Result<()> {
     let extents = extents(operator, query, out, (keys, values), coords, max_kv_len)?;
@@ -719,8 +746,10 @@ fn attend(
     if trtllm_serves(capability, types, &extents) {
         return match extents.span {
             // A verification's rows hold up to `span` queries each: the generation kernels
-            // read them from the end of each row's span, where staging places them.
-            span if span > 1 => {
+            // read them from the end of each row's span, where staging places them. When the
+            // caller already staged `query` (e.g. via `rope_kv_stage`) and will un-stage `out`
+            // (e.g. via `gated_scatter`), skip both staging copies.
+            span if span > 1 && !pre_staged => {
                 let width = extents.q_heads * extents.head_dim;
                 let shape = [extents.tokens, extents.q_heads, extents.head_dim];
                 let mut staged = Tensor::temporary(&shape, query.dtype());
@@ -802,14 +831,16 @@ fn launch_trtllm(
     };
     let dtype = query.dtype();
     // The generation kernels a decode runs take the causal mask whatever the call's: one query
-    // token per row sees the same keys under either.
+    // token per row sees the same keys under either. Power-of-two pages >= 128 share the
+    // dynamic-page cubins keyed by `mNumTokensPerPage = 128` while passing the actual `extents.page`
+    // at runtime.
     let module = compute::module(
         TRTLLM,
         &[
             ("phase", Value::Text(phase.name())),
             ("dtype", Value::Text(abi_dtype_name(dtype))),
             ("head_dim", Value::from(extents.head_dim)),
-            ("page", Value::from(extents.page)),
+            ("page", Value::from(extents.page.min(128))),
             ("causal", Value::Bool(true)),
         ],
     )?;
@@ -1178,8 +1209,414 @@ impl Kernel<PagedAttention> for BuiltinPagedAttention {
             coords,
             a.scale,
             a.max_kv_len,
+            false,
             a.out,
         )
+    }
+}
+
+/// Attends pre-staged queries over keys and values already written into `present`, skipping
+/// `kv_write` and verification staging copies.
+struct BuiltinStagedAttention;
+
+impl Kernel<StagedAttention> for BuiltinStagedAttention {
+    fn launch(&self, a: StagedAttentionArgs<'_>) -> Result<()> {
+        const NAME: &str = "staged_attention";
+
+        let mut keys = context::pages(a.present, a.layer, KEYS)?;
+        let values = context::pages(a.present, a.layer, VALUES)?;
+        let slots = if a.slots.is_bound() {
+            a.slots.narrow(0, 0, a.slots.len())?
+        } else {
+            keys.slots.narrow(0, 0, keys.slots.len())?
+        };
+        let coords = Coords {
+            lengths: if a.lengths.is_bound() {
+                a.lengths
+            } else {
+                &values.lengths
+            },
+            offsets: if a.offsets.is_bound() {
+                a.offsets
+            } else {
+                &values.offsets
+            },
+            queries: if a.queries.is_bound() {
+                a.queries
+            } else {
+                &values.queries
+            },
+            slots: &slots,
+            span: if a.span == DEFAULT_SPAN {
+                keys.span
+            } else {
+                a.span
+            },
+        };
+        attend(
+            NAME,
+            a.query,
+            (&mut keys, &values),
+            coords,
+            a.scale,
+            a.max_kv_len,
+            true,
+            a.out,
+        )
+    }
+}
+
+/// Fuses Q/K per-head RMSNorm + split-half RoPE + paged KV cache write + verification query
+/// staging into a single CUDA kernel on BF16 caches, with an exact fallback for other types.
+struct BuiltinRopeKvStage;
+
+impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
+    fn launch(&self, a: RopeKvStageArgs<'_>) -> Result<()> {
+        const NAME: &str = "rope_kv_stage";
+
+        let (tokens, q_heads, head_dim) = heads_of(NAME, "query", a.query)?;
+        let (k_tokens, kv_heads, k_dim) = heads_of(NAME, "key", a.key)?;
+        let (v_tokens, v_heads, v_dim) = heads_of(NAME, "value", a.value)?;
+        if k_tokens != tokens || v_tokens != tokens || k_dim != head_dim || v_heads != kv_heads || v_dim != head_dim {
+            return Err(Error::new(format!(
+                "{NAME}: mismatched shapes query={:?}, key={:?}, value={:?}",
+                a.query.shape(),
+                a.key.shape(),
+                a.value.shape()
+            )));
+        }
+        if tokens == 0 {
+            if !a.out.is_bound() {
+                *a.out = Tensor::temporary(&[0, q_heads, head_dim], a.query.dtype());
+            }
+            return Ok(());
+        }
+
+        let mut keys = context::pages(a.present, a.layer, KEYS)?;
+        let mut values = context::pages(a.present, a.layer, VALUES)?;
+        let (page, cache_kv_heads, cache_dim) = plane_of(NAME, "keys", &keys)?;
+        if plane_of(NAME, "values", &values)? != (page, cache_kv_heads, cache_dim)
+            || (cache_kv_heads, cache_dim) != (kv_heads, head_dim)
+        {
+            return Err(Error::new(format!(
+                "{NAME}: KV heads ({kv_heads}, {head_dim}) do not match cache planes {:?} / {:?}",
+                keys.blocks.shape(),
+                values.blocks.shape()
+            )));
+        }
+        flags(NAME, "keys", &keys)?;
+        flags(NAME, "values", &values)?;
+        scale_of(NAME, "keys", &keys)?;
+        scale_of(NAME, "values", &values)?;
+
+        let effective_span = if a.span == DEFAULT_SPAN {
+            keys.span
+        } else {
+            a.span
+        };
+        let pairs = a.cos.width();
+        let (capability, _) = compute::properties()?.capability;
+        let stage_span = if effective_span > 1
+            && trtllm_matches(
+                capability,
+                (a.query.dtype(), keys.blocks.dtype(), a.query.dtype()),
+                head_dim,
+                page,
+            ) {
+            effective_span
+        } else {
+            0
+        };
+
+        let fast_bf16 = a.query.dtype() == DType::Bf16
+            && a.key.dtype() == DType::Bf16
+            && a.value.dtype() == DType::Bf16
+            && a.query_weight.dtype() == DType::Bf16
+            && a.key_weight.dtype() == DType::Bf16
+            && a.cos.dtype() == DType::F32
+            && a.sin.dtype() == DType::F32
+            && keys.blocks.dtype() == DType::Bf16
+            && values.blocks.dtype() == DType::Bf16
+            && values.blocks.strides() == keys.blocks.strides()
+            && a.query_weight.strides() == [1]
+            && a.key_weight.strides() == [1]
+            && a.cos.strides() == [pairs, 1]
+            && a.sin.strides() == [pairs, 1]
+            && head_dim <= 512
+            && pairs > 0
+            && 2 * pairs <= head_dim;
+
+        if fast_bf16 {
+            let mut allocated = if a.out.is_bound() {
+                None
+            } else {
+                Some(Tensor::temporary(&[tokens, q_heads, head_dim], DType::Bf16))
+            };
+            let staged_q = match allocated.as_mut() {
+                Some(tmp) => tmp,
+                None => {
+                    if a.out.shape() != [tokens, q_heads, head_dim]
+                        || a.out.dtype() != DType::Bf16
+                    {
+                        return Err(Error::new(format!(
+                            "{NAME}: out is {:?} of {:?}, [{tokens}, {q_heads}, {head_dim}] bf16 expected",
+                            a.out.shape(),
+                            a.out.dtype()
+                        )));
+                    }
+                    &mut *a.out
+                }
+            };
+            let cache_strides = keys.blocks.strides();
+            let q_stride = a.query.strides()[0];
+            let k_stride = a.key.strides()[0];
+            let v_stride = a.value.strides()[0];
+            let module = compute::module(
+                FUSED_ATTENTION,
+                &[("KERNEL", Value::Text("uniserve_rope_kv_stage_bf16"))],
+            )?;
+            let Pages {
+                blocks: ref mut key_blocks,
+                written: ref mut key_written,
+                slots: ref key_slots,
+                ..
+            } = keys;
+            let Pages {
+                blocks: ref mut value_blocks,
+                written: ref mut value_written,
+                queries: ref value_queries,
+                ..
+            } = values;
+            let queries_col = if a.queries.is_bound() {
+                a.queries
+            } else {
+                value_queries
+            };
+            let slots_col = if a.slots.is_bound() {
+                a.slots
+            } else {
+                key_slots
+            };
+            column(NAME, "slots", slots_col, tokens)?;
+            compute::launch(
+                &module,
+                Grid::new([tokens, q_heads + kv_heads, 1]),
+                &mut [
+                    Arg::Read(a.query),
+                    Arg::Read(a.key),
+                    Arg::Read(a.value),
+                    Arg::Read(a.query_weight),
+                    Arg::Read(a.key_weight),
+                    Arg::Read(a.cos),
+                    Arg::Read(a.sin),
+                    Arg::Read(queries_col),
+                    Arg::Read(slots_col),
+                    Arg::Write(staged_q),
+                    Arg::Write(key_blocks),
+                    Arg::Write(value_blocks),
+                    Arg::Write(key_written),
+                    Arg::Write(value_written),
+                    Arg::from(q_stride),
+                    Arg::from(k_stride),
+                    Arg::from(v_stride),
+                    Arg::from(cache_strides[0]),
+                    Arg::from(cache_strides[1]),
+                    Arg::from(cache_strides[2]),
+                    Arg::from(word(NAME, "q_heads", q_heads)?),
+                    Arg::from(word(NAME, "kv_heads", kv_heads)?),
+                    Arg::from(word(NAME, "head_dim", head_dim)?),
+                    Arg::from(word(NAME, "pairs", pairs)?),
+                    Arg::from(word(NAME, "page", page)?),
+                    Arg::from(word(NAME, "span", stage_span)?),
+                    Arg::from(usize::from(a.centred)),
+                    Arg::from(a.eps),
+                ],
+            )?;
+            if let Some(tmp) = allocated {
+                *a.out = tmp;
+            }
+            return Ok(());
+        }
+
+        // Exact fallback for non-BF16 / FP8 caches or wide heads.
+        let mut q_tmp = Tensor::temporary(&[tokens, q_heads, head_dim], a.query.dtype());
+        let mut k_tmp = Tensor::temporary(&[tokens, kv_heads, head_dim], a.key.dtype());
+        copy(a.query, &mut q_tmp)?;
+        copy(a.key, &mut k_tmp)?;
+        crate::core::BuiltinQkNormRope.launch(QkNormRopeArgs {
+            query: &mut q_tmp,
+            key: &mut k_tmp,
+            query_weight: a.query_weight,
+            key_weight: a.key_weight,
+            cos: a.cos,
+            sin: a.sin,
+            eps: a.eps,
+            centred: a.centred,
+        })?;
+        let slots = if a.slots.is_bound() {
+            a.slots.narrow(0, 0, a.slots.len())?
+        } else {
+            keys.slots.narrow(0, 0, keys.slots.len())?
+        };
+        write(NAME, (&k_tmp, a.value), &mut keys, &mut values, &slots)?;
+        if stage_span > 1 {
+            let queries_col = if a.queries.is_bound() {
+                a.queries
+            } else {
+                &values.queries
+            };
+            if a.out.is_bound() {
+                stage(
+                    &q_tmp,
+                    a.out,
+                    queries_col,
+                    (stage_span, q_heads * head_dim),
+                    true,
+                )?;
+            } else {
+                let mut staged = Tensor::temporary(&[tokens, q_heads, head_dim], a.query.dtype());
+                stage(
+                    &q_tmp,
+                    &mut staged,
+                    queries_col,
+                    (stage_span, q_heads * head_dim),
+                    true,
+                )?;
+                *a.out = staged;
+            }
+        } else if a.out.is_bound() {
+            copy(&q_tmp, a.out)?;
+        } else {
+            *a.out = q_tmp;
+        }
+        Ok(())
+    }
+}
+
+/// Fuses verification output un-staging with sigmoid head gating (`attended * sigmoid(gate)`).
+struct BuiltinGatedScatter;
+
+impl Kernel<GatedScatter> for BuiltinGatedScatter {
+    fn launch(&self, a: GatedScatterArgs<'_>) -> Result<()> {
+        const NAME: &str = "gated_scatter";
+
+        let (tokens, q_heads, head_dim) = heads_of(NAME, "attended", a.attended)?;
+        let width = q_heads * head_dim;
+        if a.gate.shape() != [tokens, width] || a.gate.strides().last() != Some(&1) {
+            return Err(Error::new(format!(
+                "{NAME}: gate {:?} strides {:?}, [{tokens}, {width}] unit-last expected",
+                a.gate.shape(),
+                a.gate.strides()
+            )));
+        }
+        if tokens == 0 {
+            if !a.out.is_bound() {
+                *a.out = Tensor::temporary(&[0, width], a.attended.dtype());
+            }
+            return Ok(());
+        }
+
+        let keys = context::pages(a.present, a.layer, KEYS)?;
+        let effective_span = if a.span == DEFAULT_SPAN {
+            keys.span
+        } else {
+            a.span
+        };
+        let queries_col = if a.queries.is_bound() {
+            a.queries
+        } else {
+            &keys.queries
+        };
+        let (capability, _) = compute::properties()?.capability;
+        let stage_span = if effective_span > 1
+            && trtllm_matches(
+                capability,
+                (a.attended.dtype(), keys.blocks.dtype(), a.attended.dtype()),
+                head_dim,
+                keys.page,
+            ) {
+            effective_span
+        } else {
+            0
+        };
+
+        let attended_contig =
+            a.attended.strides() == contiguous_strides(&[tokens, q_heads, head_dim]);
+        if a.attended.dtype() == DType::Bf16 && a.gate.dtype() == DType::Bf16 && attended_contig {
+            let mut allocated = if a.out.is_bound() {
+                None
+            } else {
+                Some(Tensor::temporary(&[tokens, width], DType::Bf16))
+            };
+            let out = match allocated.as_mut() {
+                Some(tmp) => tmp,
+                None => {
+                    if a.out.shape() != [tokens, width] || a.out.dtype() != DType::Bf16 {
+                        return Err(Error::new(format!(
+                            "{NAME}: out is {:?} of {:?}, [{tokens}, {width}] bf16 expected",
+                            a.out.shape(),
+                            a.out.dtype()
+                        )));
+                    }
+                    &mut *a.out
+                }
+            };
+            let module = compute::module(
+                FUSED_ATTENTION,
+                &[("KERNEL", Value::Text("uniserve_gated_scatter_bf16"))],
+            )?;
+            let gate_stride = a.gate.strides()[0];
+            compute::launch(
+                &module,
+                Grid::new([tokens, width.div_ceil(256), 1]),
+                &mut [
+                    Arg::Read(a.attended),
+                    Arg::Read(a.gate),
+                    Arg::Read(queries_col),
+                    Arg::Write(out),
+                    Arg::from(gate_stride),
+                    Arg::from(word(NAME, "width", width)?),
+                    Arg::from(word(NAME, "span", stage_span)?),
+                ],
+            )?;
+            if let Some(tmp) = allocated {
+                *a.out = tmp;
+            }
+            return Ok(());
+        }
+
+        // Exact fallback for non-BF16 or strided inputs.
+        if stage_span > 1 {
+            let mut unstaged = Tensor::temporary(&[tokens, q_heads, head_dim], a.attended.dtype());
+            stage(
+                a.attended,
+                &mut unstaged,
+                queries_col,
+                (stage_span, width),
+                false,
+            )?;
+            let flat = unstaged.reshape(&[tokens, width])?;
+            let mut gated_tmp = Tensor::unbound();
+            crate::core::BuiltinActAndMul.launch(ActAndMulArgs {
+                gate: a.gate,
+                value: &flat,
+                activation: activation::SIGMOID,
+                stepwise: 0,
+                out: &mut gated_tmp,
+            })?;
+            copy(&gated_tmp, a.out)
+        } else {
+            let flat = a.attended.reshape(&[tokens, width])?;
+            let mut gated_tmp = Tensor::unbound();
+            crate::core::BuiltinActAndMul.launch(ActAndMulArgs {
+                gate: a.gate,
+                value: &flat,
+                activation: activation::SIGMOID,
+                stepwise: 0,
+                out: &mut gated_tmp,
+            })?;
+            copy(&gated_tmp, a.out)
+        }
     }
 }
 
@@ -1364,6 +1801,9 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
 pub(crate) fn register() {
     register::kernel::<KvWrite>("", BuiltinKvWrite);
     register::kernel::<PagedAttention>("", BuiltinPagedAttention);
+    register::kernel::<StagedAttention>("", BuiltinStagedAttention);
+    register::kernel::<RopeKvStage>("", BuiltinRopeKvStage);
+    register::kernel::<GatedScatter>("", BuiltinGatedScatter);
     register::kernel::<IndexScores>("", BuiltinIndexScores);
     register::kernel::<IndexedAttention>("", BuiltinIndexedAttention);
 }
@@ -1423,10 +1863,25 @@ mod tests {
             (DType::Bf16, DType::Bf16, DType::Bf16),
             &extents(96, 16)
         ));
-        assert!(!trtllm_serves(
+        assert!(trtllm_serves(
             10,
             (DType::Bf16, DType::Bf16, DType::Bf16),
             &extents(128, 128)
+        ));
+        assert!(trtllm_serves(
+            10,
+            (DType::Bf16, DType::Bf16, DType::Bf16),
+            &extents(256, 512)
+        ));
+        assert!(!trtllm_serves(
+            10,
+            (DType::Bf16, DType::Bf16, DType::Bf16),
+            &extents(128, 96)
+        ));
+        assert!(!trtllm_serves(
+            10,
+            (DType::Bf16, DType::Bf16, DType::Bf16),
+            &extents(128, 2048)
         ));
         // Hopper and consumer Blackwell have no tensor memory to run its kernels in.
         for capability in [9, 12] {

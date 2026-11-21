@@ -219,6 +219,7 @@ extern "C" int32_t uniserve_launch(const uniserve_paged_attention_call* call, vo
   }
 
   TllmGenFmhaRunnerParams params{};
+  params.lseScale = 1.0f;
   params.mBf16QFp8KvTransformMode = Bf16QFp8KvTransformMode::Full;
   params.qPtr = const_cast<void*>(call->query);
   params.kPtr = const_cast<void*>(call->key);
@@ -259,9 +260,10 @@ extern "C" int32_t uniserve_launch(const uniserve_paged_attention_call* call, vo
   params.scaleSoftmaxLog2 = call->scale * M_LOG2E;
   params.scaleSoftmaxLog2Ptr = nullptr;
   params.oSfPtr = nullptr;
-  params.mChunkedAttentionSize = INT_MAX;
-  params.mAttentionWindowSize =
-      call->window_left < 0 ? INT_MAX : static_cast<int>(call->window_left + 1);
+  params.mChunkedAttentionSize = 0;
+  params.mLeftSlidingWindow =
+      call->window_left < 0 ? -1 : static_cast<int>(call->window_left);
+  params.mRightSlidingWindow = -1;
   params.mMaxSeqLenQ = call->max_q_len;
   params.mSumOfSeqLensQ = call->tokens;
   params.mUsesSharedPagedKvIdx = true;
@@ -269,6 +271,7 @@ extern "C" int32_t uniserve_launch(const uniserve_paged_attention_call* call, vo
   params.mUseBlockSparseAttention = false;
   params.mSparseMlaType = TrtllmGenSparseMlaType::None;
   params.mSparseMlaTopK = 0;
+  params.mFusesDsv4InvRopeFp8Quant = false;
   params.mSkipsSoftmaxWhenPossible = false;
   params.mSkipSoftmaxThresholdScaleFactor = 0.0f;
   params.mUseFp16Softmax = false;
@@ -276,15 +279,17 @@ extern "C" int32_t uniserve_launch(const uniserve_paged_attention_call* call, vo
   params.ptrAttentionSinks = nullptr;
 
   if (decode) {
-    // One or more uniform query tokens per request (single-token decode or speculative
-    // verification with `mMaxSeqLenQ = drafts + 1`): generation kernels group tokensQ and headsQ
-    // in a single KV pass with static multi-CTA KV splitting.
+    // Use FlashInfer's stock 1-wave KV-split policy (`mMultiCtasKvScratchBytes = 0`):
+    // small batches still split KV across SMs within one wave (`CgaSmemReduction` / 1-wave
+    // `GmemReduction`), while large batches (BS=64/128) walk shared long prefixes in lockstep
+    // inside L2 cache without multi-wave prefix eviction or GMEM partial reduction overhead.
     params.mMaskType = TrtllmGenAttentionMaskType::Causal;
     params.mKernelType = FmhaKernelType::Generation;
     params.mTileScheduler = TileScheduler::Static;
     params.mMultiCtasKvMode = true;
     params.multiCtasKvCounterPtr = reinterpret_cast<int32_t*>(arena);
     params.multiCtasKvScratchPtr = arena + counter;
+    params.mMultiCtasKvScratchBytes = 0;
     params.cumSeqLensQPtr = nullptr;
     params.cumSeqLensKvPtr = nullptr;
   } else {
@@ -294,6 +299,7 @@ extern "C" int32_t uniserve_launch(const uniserve_paged_attention_call* call, vo
     params.mTileScheduler = TileScheduler::Persistent;
     params.mMultiCtasKvMode = false;
     params.multiCtasKvScratchPtr = arena;
+    params.mMultiCtasKvScratchBytes = 0;
     params.cumSeqLensQPtr = const_cast<int32_t*>(call->cum_seq_lens_q);
     params.cumSeqLensKvPtr = nullptr;
   }

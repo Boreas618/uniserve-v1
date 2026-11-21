@@ -4,7 +4,7 @@
 // across an axis's ranks through the axis's lent multicast memory (`collective::multicast`),
 // with single-packet GPU-aggregated NVSwitch barriers and Programmatic Dependent Launch (PDL).
 //
-// Shared 32 MiB lent multicast window layout (disjoint 1-shot slots with `all_reduce_add_rms_norm`):
+// Shared lent multicast window layout (32 MiB total):
 //   region  [0, 4 MiB)        `all_reduce_add_rms_norm` one-shot ping-pong slots (2 x 2 MiB)
 //           [4 MiB, 5 MiB)    `all_reduce` one-shot slot 0 (<= 1 MiB)
 //           [5 MiB, 6 MiB)    `all_reduce` one-shot slot 1 (<= 1 MiB)
@@ -24,22 +24,26 @@
 
 #include "all_reduce.h"
 
+// `arrive_inc` allows variable-grid one-shot launches to maintain a fixed per-call
+// arrival stride (`sum_cta arrive_inc == arrival_stride`), preserving
+// `state_ptr[16] == seq * arrival_stride` across mixed grids and paired shadow runs.
 __device__ __forceinline__ void gpu_mc_barrier(
     uint64_t* local_arrive,
     uint64_t* mc_flag,
     uint64_t* local_flag,
     uint64_t* seq_update_ptr,
     uint64_t new_seq,
+    uint64_t arrive_inc,
     uint64_t target_arrive,
     uint64_t target_flag) {
   __syncthreads();
   if (threadIdx.x == 0) {
     uint64_t prev;
-    asm volatile("atom.acq_rel.gpu.global.add.u64 %0, [%1], 1;"
+    asm volatile("atom.acq_rel.gpu.global.add.u64 %0, [%1], %2;"
                  : "=l"(prev)
-                 : "l"(local_arrive)
+                 : "l"(local_arrive), "l"(arrive_inc)
                  : "memory");
-    if (prev + 1ULL == target_arrive) {
+    if (prev + arrive_inc == target_arrive) {
       if (seq_update_ptr != nullptr) {
         *seq_update_ptr = new_seq;
       }
@@ -70,7 +74,8 @@ __global__ void __launch_bounds__(512) uniserve_ar_oneshot_f32(
     uint64_t* __restrict__ local_flag,
     uint64_t* __restrict__ state_ptr,
     int64_t nranks,
-    int64_t n_elems) {
+    int64_t n_elems,
+    int32_t arrival_stride) {
   const int bid = blockIdx.x;
   const int tid = threadIdx.x;
   const int stride = gridDim.x * blockDim.x;
@@ -95,13 +100,17 @@ __global__ void __launch_bounds__(512) uniserve_ar_oneshot_f32(
     u4[v] = s4[v];
   }
 
+  const uint64_t arrive_inc =
+      (bid == 0) ? (static_cast<uint64_t>(arrival_stride - static_cast<int32_t>(gridDim.x)) + 1ULL)
+                 : 1ULL;
   gpu_mc_barrier(
       state_ptr + 16,
       mc_flag,
       local_flag,
       state_ptr,
       seq,
-      seq * static_cast<uint64_t>(gridDim.x),
+      arrive_inc,
+      seq * static_cast<uint64_t>(arrival_stride),
       seq * static_cast<uint64_t>(nranks));
 
   float* m = reinterpret_cast<float*>(mc_buf);
@@ -140,7 +149,8 @@ __global__ void __launch_bounds__(512) uniserve_ar_oneshot_bf16(
     uint64_t* __restrict__ local_flag,
     uint64_t* __restrict__ state_ptr,
     int64_t nranks,
-    int64_t n_elems) {
+    int64_t n_elems,
+    int32_t arrival_stride) {
   const int bid = blockIdx.x;
   const int tid = threadIdx.x;
   const int stride = gridDim.x * blockDim.x;
@@ -165,13 +175,17 @@ __global__ void __launch_bounds__(512) uniserve_ar_oneshot_bf16(
     u4[v] = s4[v];
   }
 
+  const uint64_t arrive_inc =
+      (bid == 0) ? (static_cast<uint64_t>(arrival_stride - static_cast<int32_t>(gridDim.x)) + 1ULL)
+                 : 1ULL;
   gpu_mc_barrier(
       state_ptr + 16,
       mc_flag,
       local_flag,
       state_ptr,
       seq,
-      seq * static_cast<uint64_t>(gridDim.x),
+      arrive_inc,
+      seq * static_cast<uint64_t>(arrival_stride),
       seq * static_cast<uint64_t>(nranks));
 
   uint32_t* m = reinterpret_cast<uint32_t*>(mc_buf);
@@ -238,6 +252,7 @@ __global__ void __launch_bounds__(512) uniserve_ar_twoshot_f32(
       local_flag,
       state_ptr,
       seq,
+      1ULL,
       (seq * 2ULL - 1ULL) * static_cast<uint64_t>(gridDim.x),
       (seq * 2ULL - 1ULL) * static_cast<uint64_t>(nranks));
 
@@ -279,6 +294,7 @@ __global__ void __launch_bounds__(512) uniserve_ar_twoshot_f32(
       local_flag,
       nullptr,
       0,
+      1ULL,
       (seq * 2ULL) * static_cast<uint64_t>(gridDim.x),
       (seq * 2ULL) * static_cast<uint64_t>(nranks));
 
@@ -336,6 +352,7 @@ __global__ void __launch_bounds__(512) uniserve_ar_twoshot_bf16(
       local_flag,
       state_ptr,
       seq,
+      1ULL,
       (seq * 2ULL - 1ULL) * static_cast<uint64_t>(gridDim.x),
       (seq * 2ULL - 1ULL) * static_cast<uint64_t>(nranks));
 
@@ -377,6 +394,7 @@ __global__ void __launch_bounds__(512) uniserve_ar_twoshot_bf16(
       local_flag,
       nullptr,
       0,
+      1ULL,
       (seq * 2ULL) * static_cast<uint64_t>(gridDim.x),
       (seq * 2ULL) * static_cast<uint64_t>(nranks));
 
@@ -495,11 +513,14 @@ int32_t launch(uniserve_all_reduce_call* call, cudaStream_t stream) {
     auto* uc_flag = reinterpret_cast<uint64_t*>(uc + kFlagBaseOffset + kOneShotFlagOffset);
     auto* state = reinterpret_cast<uint64_t*>(local + kLocalOneShotOffset);
     auto kernel = is_bf16 ? uniserve_ar_oneshot_bf16 : uniserve_ar_oneshot_f32;
+    const int64_t n_u4 = is_bf16 ? (call->count >> 3) : (call->count >> 2);
+    const int64_t needed_ctas = (n_u4 + kThreads - 1) / kThreads;
+    int oneshot_grid = needed_ctas < 1 ? 1 : (needed_ctas < grid ? static_cast<int>(needed_ctas) : grid);
     cudaError_t status = launch_pdl(
-        kernel, grid, stream, static_cast<const void*>(call->x), call->x,
+        kernel, oneshot_grid, stream, static_cast<const void*>(call->x), call->x,
         static_cast<void*>(uc + kOneShotOffset0), static_cast<void*>(uc + kOneShotOffset1),
         static_cast<void*>(mc + kOneShotOffset0), static_cast<void*>(mc + kOneShotOffset1),
-        mc_flag, uc_flag, state, call->ranks, call->count);
+        mc_flag, uc_flag, state, call->ranks, call->count, static_cast<int32_t>(grid));
     return status == cudaSuccess ? 0 : refuse(call, cudaGetErrorString(status));
   }
 

@@ -553,6 +553,11 @@ mod tests {
                 "packages/kernels/builtin-kernels/kernels/norm/all_reduce_add_rms_norm.h",
                 632,
             ),
+            (
+                "packages/kernels/builtin-kernels/kernels/collective/all_reduce_argmax_build.py",
+                "packages/kernels/builtin-kernels/kernels/collective/all_reduce_argmax.h",
+                632,
+            ),
         ];
 
         for (build_rel, header_rel, expected_size) in cases {

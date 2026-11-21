@@ -14,6 +14,7 @@ stay with the operator's Rust side.
 
 import triton
 import triton.language as tl
+from uniserve_kernels import dependent_launch
 
 
 @triton.jit(do_not_specialize=["columns", "heads", "gate_token_stride"])
@@ -28,6 +29,7 @@ def _gated_rms_norm_kernel(
     eps,
     BLOCK: tl.constexpr,  # noqa: N803
     SIGMOID: tl.constexpr,  # noqa: N803
+    PDL: tl.constexpr,  # noqa: N803
 ):
     """Normalize and gate one row per program.
 
@@ -37,6 +39,7 @@ def _gated_rms_norm_kernel(
     stride ``gate_token_stride``, and ``w`` is the ``[columns]`` weight. Every operand of
     the row is loaded before the store, so the output may alias either input.
     """
+    dependent_launch.prologue(PDL)
     row = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, BLOCK)
     mask = offsets < columns

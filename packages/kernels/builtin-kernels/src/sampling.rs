@@ -6,7 +6,10 @@ use layers::ops::{Sample, SampleArgs};
 use uniserve::compute::{self, Arg, Grid, Source, Value};
 use uniserve::kernel::Kernel;
 use uniserve::sampling::commit::COMMIT_FIELDS;
-use uniserve::sampling::{self, Logprobs, LogprobsArgs, Sampling, SlotCommit, SlotCommitArgs};
+use uniserve::sampling::{
+    self, Logprobs, LogprobsArgs, Sampling, SlotCommit, SlotCommitArgs, VerifyCommit,
+    VerifyCommitArgs,
+};
 use uniserve::tensor::{DType, Tensor};
 use uniserve::{Error, Result, kernel_file, register};
 
@@ -17,6 +20,17 @@ const SLOT_COMMIT: Source = Source::Triton {
     )],
     module: "slot_commit",
     kernel: "_slot_commit_kernel",
+};
+
+const VERIFY_COMMIT: Source = Source::Cuda {
+    files: &[
+        kernel_file!(
+            "verify_commit_build.py",
+            "sequence/commit/verify_commit_build.py"
+        ),
+        kernel_file!("verify_commit.cu", "sequence/commit/verify_commit.cu"),
+    ],
+    module: "verify_commit_build",
 };
 
 /// The integer type the commit's indices, positions and counts are read in.
@@ -224,6 +238,136 @@ impl Kernel<SlotCommit> for SlotCommitTriton {
                 Arg::from(args.count),
             ],
         )
+    }
+}
+
+/// Fused verification epilogue (`verify_commit`) on a single-block CUDA kernel.
+struct VerifyCommitCuda;
+
+impl Kernel<VerifyCommit> for VerifyCommitCuda {
+    fn launch(&self, args: VerifyCommitArgs<'_>) -> Result<()> {
+        let rows = args.rows;
+        let drafts = args.drafts;
+        let frames = args.frames;
+        let write_proposal = args.write_proposal;
+        if rows == 0 || drafts == 0 {
+            return Err(Error::new(
+                "verify_commit: rows and drafts must both be positive".to_owned(),
+            ));
+        }
+        let tokens = rows * (drafts + 1);
+        let table = ranked("the commit table", args.columns, 2)?;
+        if table[0] < COMMIT_FIELDS || table[1] < tokens {
+            return Err(Error::new(format!(
+                "verify_commit: commit table {table:?} too small for {tokens} tokens"
+            )));
+        }
+        typed("the commit table", args.columns, &[DType::I32])?;
+        let table_strides = args.columns.strides();
+        if table_strides[1] != 1 {
+            return Err(Error::new(format!(
+                "verify_commit: commit rows are not unit-strided ({table_strides:?})"
+            )));
+        }
+        let table_stride = table_strides[0];
+
+        let future_shape = ranked("future", args.future, 2)?;
+        let parents_shape = ranked("future_parents", args.future_parents, 2)?;
+        if future_shape[1] != drafts + 1 || parents_shape != future_shape {
+            return Err(Error::new(format!(
+                "verify_commit: future {future_shape:?} / parents {parents_shape:?} mismatch for {drafts} drafts"
+            )));
+        }
+        let num_slots = ranked("predicates", args.predicates, 1)?[0];
+        let penalties_shape = ranked("penalties", args.penalties, 2)?;
+        let penalties_strides = args.penalties.strides();
+        let vocab = penalties_shape[1];
+        if penalties_shape[0] < num_slots
+            || penalties_strides[1] != 1
+            || penalties_strides[0] != vocab
+        {
+            return Err(Error::new(format!(
+                "verify_commit: penalties {penalties_shape:?} strides {penalties_strides:?} invalid for {num_slots} slots"
+            )));
+        }
+
+        let future_stride = args.future.strides()[0];
+        let parents_stride = args.future_parents.strides()[0];
+        let has_valid = args.valid.shape().first().copied().unwrap_or(0) > 0;
+
+        let module = compute::module(VERIFY_COMMIT, &[])?;
+        let mut launch_args = vec![
+            Arg::Read(args.columns),
+            Arg::Read(args.commit_mask),
+            Arg::Read(args.firsts),
+            Arg::Read(args.committed),
+            Arg::Read(args.ids),
+            if has_valid {
+                Arg::Read(args.valid)
+            } else {
+                Arg::from(0_u64)
+            },
+            Arg::Read(args.active),
+            Arg::Read(args.continuation),
+            Arg::Read(args.points),
+            Arg::Read(args.call_slots),
+            if write_proposal != 0 {
+                Arg::Read(args.prop_tokens)
+            } else {
+                Arg::from(0_u64)
+            },
+            if write_proposal != 0 {
+                Arg::Read(args.prop_parents)
+            } else {
+                Arg::from(0_u64)
+            },
+            if frames > 0 {
+                Arg::Read(args.token_frames)
+            } else {
+                Arg::from(0_u64)
+            },
+            if frames > 0 {
+                Arg::Read(args.state_frames)
+            } else {
+                Arg::from(0_u64)
+            },
+            Arg::Write(args.future),
+            Arg::Write(args.future_parents),
+            Arg::Write(args.predicates),
+            Arg::Write(args.logical),
+            Arg::Write(args.sampling),
+            Arg::Write(args.verified),
+            Arg::Write(args.penalties),
+            Arg::Write(args.agreed_out),
+            Arg::Write(args.last_out),
+            Arg::Write(args.logical_out),
+            Arg::Write(args.sampling_out),
+            if frames > 0 {
+                Arg::Write(args.from_frames)
+            } else {
+                Arg::from(0_u64)
+            },
+            if frames > 0 {
+                Arg::Write(args.from_first)
+            } else {
+                Arg::from(0_u64)
+            },
+            if frames > 0 {
+                Arg::Write(args.into_first)
+            } else {
+                Arg::from(0_u64)
+            },
+            Arg::from(rows),
+            Arg::from(drafts),
+            Arg::from(frames),
+            Arg::from(num_slots),
+            Arg::from(table_stride),
+            Arg::from(future_stride),
+            Arg::from(parents_stride),
+            Arg::from(vocab),
+            Arg::from(write_proposal),
+        ];
+        compute::launch(&module, Grid::linear(1), &mut launch_args)
     }
 }
 
@@ -924,4 +1068,5 @@ pub(crate) fn register() {
     register::kernel::<Sample>("", SampleKernel);
     register::kernel::<Logprobs>("", LogprobsKernel);
     register::kernel::<SlotCommit>("", SlotCommitTriton);
+    register::kernel::<VerifyCommit>("", VerifyCommitCuda);
 }

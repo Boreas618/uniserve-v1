@@ -1,4 +1,4 @@
-"""Build module for vectorized direct `copy_rows` and batched `copy_rows_batch` CUDA kernels."""
+"""Build module for direct `copy_rows` and batched `copy_rows_batch` CUDA."""
 
 from uniserve_compile import cuda
 
@@ -42,5 +42,6 @@ def compile(request):
             warps=8,
             signature=signature,
             shared=0,
+            pdl=True,
         ),
     )

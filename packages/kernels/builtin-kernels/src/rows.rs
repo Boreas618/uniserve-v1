@@ -19,8 +19,10 @@ const COPY_ROWS: Source = Source::Cuda {
 /// The views one launch copies the rows of: the program's pointer parameters.
 const VIEWS: usize = 32;
 
-/// The most 16-byte words one block of a row moves: a row is split over at most sixteen blocks.
-const BLOCK_BYTES: usize = 16 * 1024;
+/// The most bytes one block of a row moves: a row is split over at most sixteen blocks.
+/// 64 KiB covers a 32 KiB page frame in one CTA (256 threads x 8 unrolled `uint4`s/thread),
+/// halving CTA launch count on recurrent-state verification copies.
+const BLOCK_BYTES: usize = 64 * 1024;
 
 fn refused(reason: String) -> Error {
     Error::new(format!("copy_rows_batch: {reason}"))
