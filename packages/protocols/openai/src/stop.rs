@@ -117,8 +117,10 @@ impl StopCriteria {
 /// Merges unstated sampling defaults from `generation_config.json` into a JSON request object.
 ///
 /// Only fills fields that are absent or `null` in `body`. When `apply_max_new_tokens` is true
-/// (chat completions), `max_new_tokens` fills `max_completion_tokens` if neither `max_tokens` nor
-/// `max_completion_tokens` was stated by the client.
+/// (chat completions), the checkpoint's `max_new_tokens` is stated as the request's
+/// `max_new_tokens` if the client stated neither `max_tokens` nor `max_completion_tokens`: a
+/// default the base caps by the room the context leaves, unlike a bound the client states, which
+/// the base refuses when the context cannot hold it.
 pub(crate) fn merge_generation_defaults(
     body: &mut Value,
     generation_config: &[u8],
@@ -153,13 +155,34 @@ pub(crate) fn merge_generation_defaults(
     if apply_max_new_tokens
         && is_unset(map, "max_tokens")
         && is_unset(map, "max_completion_tokens")
+        && is_unset(map, "max_new_tokens")
         && let Some(val) = cfg.get("max_new_tokens")
         && !val.is_null()
     {
-        map.insert("max_completion_tokens".to_owned(), val.clone());
+        map.insert("max_new_tokens".to_owned(), val.clone());
         changed = true;
     }
     changed
+}
+
+/// The `max_tokens` OpenAI's text completion endpoint takes for a request that leaves the field
+/// out (a stated `null` leaves the completion bounded by the context alone, as vLLM reads it).
+pub(crate) const DEFAULT_COMPLETION_MAX_TOKENS: u32 = 16;
+
+/// States OpenAI's default `max_tokens` ([`DEFAULT_COMPLETION_MAX_TOKENS`]) in a completion
+/// request `body` that leaves the field out; whether it did.
+pub(crate) fn state_completion_max_tokens(body: &mut Value) -> bool {
+    let Some(map) = body.as_object_mut() else {
+        return false;
+    };
+    if map.contains_key("max_tokens") {
+        return false;
+    }
+    map.insert(
+        "max_tokens".to_owned(),
+        Value::from(DEFAULT_COMPLETION_MAX_TOKENS),
+    );
+    true
 }
 
 fn is_unset(map: &Map<String, Value>, key: &str) -> bool {

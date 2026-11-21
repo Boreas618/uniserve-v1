@@ -1393,6 +1393,47 @@ mod tests {
         assert_eq!(document["usage"]["completion_tokens"], 4);
     }
 
+    /// The checkpoint's `max_new_tokens` reaches the base as the default bound of a request
+    /// whose client states none, never as a bound the client stated.
+    #[test]
+    fn generation_max_new_tokens_is_stated_as_the_default_bound() {
+        let served = vec!["qwen3-test".to_owned()];
+        let defaults = br#"{"temperature": 0.6, "max_new_tokens": 512}"#;
+        let body_of = |body: Value| {
+            let request = ChatCompletions
+                .accept_http_with_defaults(
+                    &http::Request::new(
+                        "POST",
+                        "/v1/chat/completions",
+                        Vec::new(),
+                        body.to_string().into_bytes(),
+                    ),
+                    &served,
+                    defaults,
+                    1_700_000_000_000_000_000,
+                )
+                .expect("accept");
+            let Some(uniserve::request::Action::Chat(payload)) = request.action() else {
+                panic!("a chat request");
+            };
+            serde_json::from_slice::<Value>(payload).expect("a JSON body")
+        };
+        let messages = serde_json::json!([{"role": "user", "content": "hi"}]);
+
+        let unbounded = body_of(serde_json::json!({"model": "qwen3-test", "messages": messages}));
+        assert_eq!(unbounded["max_new_tokens"], 512);
+        assert_eq!(unbounded["temperature"], 0.6);
+        assert!(unbounded.get("max_completion_tokens").is_none());
+
+        let bounded = body_of(serde_json::json!({
+            "model": "qwen3-test",
+            "messages": messages,
+            "max_tokens": 8,
+        }));
+        assert_eq!(bounded["max_tokens"], 8);
+        assert!(bounded.get("max_new_tokens").is_none());
+    }
+
     /// A step whose request holds a state this handler cannot read fails the response rather
     /// than continue from it.
     #[test]

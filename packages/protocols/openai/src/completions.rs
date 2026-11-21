@@ -13,6 +13,10 @@
 //! stream interleaves their chunks as their steps come, a document lists them in index order,
 //! and the usage counts each prompt's tokens once and every choice's generated tokens.
 //!
+//! A request that leaves `max_tokens` out generates at most 16 tokens a choice, OpenAI's default
+//! for the endpoint, which `accept` states to the base; a stated `null` leaves each choice bounded
+//! by the room the context leaves, and a bound the context cannot hold is refused.
+//!
 //! A choice's text is its generated text, after the prompt's text when the request echoes its
 //! prompt; with `echo` and `max_tokens: 0` it is the prompt's alone. `logprobs: k` lists each
 //! position of that text by its token, the token's log probability and its `k + 1` most likely
@@ -36,7 +40,7 @@ use crate::response::{
 };
 use crate::stop::{
     StopCriteria, TextStopBuffer, cut_at_stop, find_stop_string, match_stop_token,
-    merge_generation_defaults,
+    merge_generation_defaults, state_completion_max_tokens,
 };
 
 /// The text completion endpoint.
@@ -220,7 +224,8 @@ impl Completions {
         }
 
         let stop = StopCriteria::parse(&body)?;
-        let merged = merge_generation_defaults(&mut body, generation_defaults, false);
+        let defaulted = state_completion_max_tokens(&mut body);
+        let merged = merge_generation_defaults(&mut body, generation_defaults, false) || defaulted;
 
         // vLLM names a completion by the `x-request-id` header, else by the `request_id` its
         // body states.

@@ -559,3 +559,29 @@ fn stop_strings_across_steps_end_each_choice_before_them() {
         assert_eq!(choice["stop_reason"], "END");
     }
 }
+
+/// A request that leaves `max_tokens` out completes at most 16 tokens, OpenAI's default for the
+/// endpoint; one that states it, `null` included, reaches the base as it came.
+#[test]
+fn an_unstated_max_tokens_is_openais_default() {
+    let max_tokens = |body: &Value| {
+        let request = accept(body);
+        let Some(uniserve::request::Action::Completion(payload)) = request.action() else {
+            panic!("a completion request");
+        };
+        serde_json::from_slice::<Value>(payload).expect("a JSON body")["max_tokens"].clone()
+    };
+
+    assert_eq!(
+        max_tokens(&json!({"model": MODEL, "prompt": "hi"})),
+        json!(16)
+    );
+    assert_eq!(
+        max_tokens(&json!({"model": MODEL, "prompt": "hi", "max_tokens": null})),
+        Value::Null
+    );
+    assert_eq!(
+        max_tokens(&json!({"model": MODEL, "prompt": "hi", "max_tokens": 4})),
+        json!(4)
+    );
+}
