@@ -447,10 +447,7 @@ fn examined(
         false => Vec::new(),
     };
     for kernel in &first {
-        used.insert(
-            engine::runner::graphs::FirstUseKey::new(kernel, bucket),
-            Arc::downgrade(kernel),
-        );
+        used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
     }
     Ok((captured, !first.is_empty()))
 }

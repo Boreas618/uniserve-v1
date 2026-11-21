@@ -410,10 +410,6 @@ class PlanCache {
     if (it != plans_.end()) {
       return it->second.get();
     }
-    if (capturing) {
-      *error = "mxfp8_gemm plan cache miss during CUDA graph capture; run once eagerly first";
-      return nullptr;
-    }
 
     auto plan = std::make_unique<Plan>();
     cublasStatus_t status = cublasLtMatmulDescCreate(&plan->desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
@@ -536,7 +532,8 @@ class PlanCache {
       *error = "no valid cuBLASLt MXFP8 algorithm fits workspace";
       return nullptr;
     }
-    if (returned > 1 && sample_w != nullptr && sample_a != nullptr && sample_out != nullptr) {
+    if (!capturing && returned > 1 && sample_w != nullptr && sample_a != nullptr &&
+        sample_out != nullptr) {
       float best_ms = 1e30f;
       const float alpha = 1.0f;
       const float beta = 0.0f;

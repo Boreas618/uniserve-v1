@@ -62,9 +62,12 @@ fn storage_launch(server: &StorageServer, launch: &EngineArgs) -> StorageLaunch 
 
 /// The modules of the built-in schedule alone: the source tree's built-in packages' module and no
 /// deployment's.
-fn built_in_schedule() -> (registry::Module, Option<registry::Module>) {
-    let builtins = registry::tree_builtins().expect("the built-in packages build");
-    (builtins.clone(), None)
+fn built_in_schedule()
+-> std::thread::JoinHandle<anyhow::Result<(registry::Module, Option<registry::Module>)>> {
+    let builtins = registry::tree_builtins()
+        .expect("the built-in packages build")
+        .clone();
+    std::thread::spawn(move || Ok((builtins, None)))
 }
 
 /// `launch`'s engine, started on the meta device at `server` with the built-in schedule.

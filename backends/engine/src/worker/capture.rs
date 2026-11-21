@@ -281,10 +281,7 @@ fn capture_bucket(
             .graphs()
             .rehearse(rehearsal, bucket, &work.kernels, alone)?;
         for kernel in &first {
-            used.insert(
-                crate::runner::graphs::FirstUseKey::new(kernel, bucket),
-                Arc::downgrade(kernel),
-            );
+            used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
         }
     }
     let rehearsed = began.elapsed();

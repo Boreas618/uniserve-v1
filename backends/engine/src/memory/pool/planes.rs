@@ -1422,23 +1422,26 @@ pub(super) fn take_split(
         })
         .collect();
 
-    let mut storages = Vec::with_capacity(names.len());
-    let mut created = vec![false; parts.len()];
-    for name in names {
-        let config = SegmentedConfig {
+    let configs: Vec<SegmentedConfig<'_>> = names
+        .iter()
+        .map(|name| SegmentedConfig {
             name,
             device,
             parts: &segment_parts,
             access: peers,
-        };
-        let (storage, made) = owner.segmented(&config)?;
+        })
+        .collect();
+    let taken = owner.segmented_many(&configs)?;
 
+    let mut storages = Vec::with_capacity(names.len());
+    let mut created = vec![false; parts.len()];
+    for ((name, config), (storage, made)) in names.iter().zip(&configs).zip(taken) {
         let mut first = 0;
         for (index, part) in segment_parts.iter().enumerate() {
             if (index as u32).is_multiple_of(count) {
                 first = 0;
             }
-            if let Some((key, gpu)) = owner.segment_key(&config, index)?
+            if let Some((key, gpu)) = owner.segment_key(config, index)?
                 && storage.segment_mapped(index)?
             {
                 runs.push(crate::memory::pool::info::CachePlaneRun {

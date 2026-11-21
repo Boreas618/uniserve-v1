@@ -46,6 +46,12 @@ pub(crate) fn discarding() -> bool {
     DISCARDING.load(Ordering::Acquire)
 }
 
+/// Marks the process as exiting so subsequent object drops skip queueing deferred CUDA frees
+/// before [`crate::PrimaryContext::reset_all`] destroys every primary context.
+pub fn begin_discard() {
+    DISCARDING.store(true, Ordering::Release);
+}
+
 /// Failures recorded outside the worker (for example when the reclaimer thread
 /// could not be started and a release ran inline) or by the worker since the
 /// previous flush: their count and the first one.

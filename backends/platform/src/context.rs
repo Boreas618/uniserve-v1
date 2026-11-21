@@ -262,10 +262,12 @@ impl PrimaryContext {
         );
         result = result.and(counted);
 
-        let mut reset = Vec::new();
+        // Reset all active primary contexts concurrently across devices so multi-GPU shutdown does
+        // not pay serial per-GPU teardown latency.
+        let mut active_devices = Vec::new();
         for ordinal in 0..count {
             let device = DeviceId(ordinal);
-            let destroyed = device.handle().and_then(|handle| {
+            match device.handle().and_then(|handle| {
                 let (mut flags, mut active) = (0u32, 0i32);
                 driver.check(
                     // SAFETY: the driver writes the state of a valid device's
@@ -273,21 +275,61 @@ impl PrimaryContext {
                     unsafe { (driver.primary_ctx_get_state)(handle, &mut flags, &mut active) },
                     "cuDevicePrimaryCtxGetState",
                 )?;
-                if active == 0 {
-                    return Ok(false);
-                }
-                driver.check(
-                    // SAFETY: the caller guarantees that nothing uses the context
-                    // again; the next retain would create a new one.
+                Ok((handle, active != 0))
+            }) {
+                Ok((handle, true)) => active_devices.push((device, handle)),
+                Ok((_, false)) => {}
+                Err(error) => result = result.and(Err(error)),
+            }
+        }
+
+        let mut reset = Vec::with_capacity(active_devices.len());
+        if active_devices.len() <= 1 {
+            for (device, handle) in active_devices {
+                let res = driver.check(
+                    // SAFETY: the caller guarantees that nothing uses the context again; the next
+                    // retain would create a new one.
                     unsafe { (driver.primary_ctx_reset)(handle) },
                     "cuDevicePrimaryCtxReset_v2",
-                )?;
-                Ok(true)
+                );
+                match res {
+                    Ok(()) => reset.push(device),
+                    Err(error) => result = result.and(Err(error)),
+                }
+            }
+        } else {
+            let outcomes: Vec<(DeviceId, Result<()>)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = active_devices
+                    .into_iter()
+                    .map(|(device, handle)| {
+                        scope.spawn(move || {
+                            let res = driver.check(
+                                // SAFETY: the caller guarantees that nothing uses the context
+                                // again; each thread resets a distinct device handle.
+                                unsafe { (driver.primary_ctx_reset)(handle) },
+                                "cuDevicePrimaryCtxReset_v2",
+                            );
+                            (device, res)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            (
+                                DeviceId(-1),
+                                Err(Error::invalid("a device context reset thread panicked")),
+                            )
+                        })
+                    })
+                    .collect()
             });
-            match destroyed {
-                Ok(true) => reset.push(device),
-                Ok(false) => {}
-                Err(error) => result = result.and(Err(error)),
+            for (device, outcome) in outcomes {
+                match outcome {
+                    Ok(()) => reset.push(device),
+                    Err(error) => result = result.and(Err(error)),
+                }
             }
         }
         result.map(|()| reset)

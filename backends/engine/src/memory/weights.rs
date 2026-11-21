@@ -398,6 +398,8 @@ impl WeightStore {
                 record.bytes,
                 |client| client.put(pack.tensors.clone(), &[(record, pack.descriptor.as_fd())]),
             )?;
+            self.client
+                .record_retained(pack.tensors.iter().map(|tensor| tensor.key));
         }
 
         let loaded_tables = std::mem::take(&mut state.loading_tables);
@@ -858,6 +860,7 @@ impl WeightStore {
         let Some(tensor) = got.tensors.iter().find(|tensor| tensor.key == key) else {
             return Ok(None);
         };
+        self.client.record_retained([key]);
         let (record, descriptor) = got
             .storages
             .iter()
@@ -1022,6 +1025,7 @@ impl WeightStore {
         self.put("publishing a retained weight", record.bytes, |client| {
             client.put(vec![tensor.clone()], &[(record, descriptor.as_fd())])
         })?;
+        self.client.record_retained([key]);
         drop(written);
 
         // The weight is mapped as any reader maps it. When another rank published the key
