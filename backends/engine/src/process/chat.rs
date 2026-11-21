@@ -222,9 +222,13 @@ pub(super) struct ChatFormatSession {
     return_logprobs: bool,
     return_prompt_logprobs: bool,
     skip_special_tokens: bool,
+    #[serde(default)]
     include_stop_str_in_output: bool,
+    #[serde(default)]
     stop_strings: Vec<String>,
+    #[serde(default)]
     min_tokens: usize,
+    #[serde(default)]
     matched_stop: Option<(String, usize)>,
     /// The tools the model may call, as a JSON array.
     #[serde(default)]
