@@ -1489,6 +1489,19 @@ impl TensorHost {
         arguments: &[Argument],
         written: &[u32],
     ) -> Result<(), String> {
+        self.prepare_compare_call(handles, key, arguments, written)?
+            .run()
+    }
+
+    /// Runs the replaced reference kernel and captures all comparison operands so the caller can
+    /// invoke `ops::comparison::compare` after releasing its own locks and re-entrancy guards.
+    pub(crate) fn prepare_compare_call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        key: &str,
+        arguments: &[Argument],
+        written: &[u32],
+    ) -> Result<DeferredCompare, String> {
         let (comparison, stream) = ops::comparison::current()
             .ok_or_else(|| "a call is compared outside a paired forward".to_owned())?;
         let written = &self.outputs(written);
@@ -1496,7 +1509,7 @@ impl TensorHost {
         let Some(reference) = self.launch_replaced(handles, key, arguments)? else {
             return Err(format!("no replaced reference kernel covers `{key}`"));
         };
-        self.compare_written(handles, key, reference, written, &(comparison, stream))
+        self.prepare_compare_written(handles, key, reference, written, &(comparison, stream))
     }
 
     /// Ends the compared call at `key` whose reference the instance ran again under the kept
@@ -1508,30 +1521,45 @@ impl TensorHost {
         handles: &mut Handles<ObjectEntry>,
         key: &str,
         written: &[u32],
-        (candidate, reference): (Result<(), String>, Result<(), String>),
+        sides: (Result<(), String>, Result<(), String>),
     ) -> Result<(), String> {
+        if let Some(deferred) = self.prepare_rerun_call(handles, key, written, sides)? {
+            deferred.run()?;
+        }
+        Ok(())
+    }
+
+    /// Prepares the comparison operands for a rerun call so `ops::comparison::compare` can run
+    /// after releasing the caller's instance lock and re-entrancy guard.
+    pub(crate) fn prepare_rerun_call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        key: &str,
+        written: &[u32],
+        (candidate, reference): (Result<(), String>, Result<(), String>),
+    ) -> Result<Option<DeferredCompare>, String> {
         let (comparison, stream) = ops::comparison::current()
             .ok_or_else(|| "a call is compared outside a paired forward".to_owned())?;
         reference?;
         if let Err(reason) = candidate {
             self.saved_planes.clear();
             ops::comparison::lock(&comparison).refuse(key, &reason);
-            return Ok(());
+            return Ok(None);
         }
         let written = &self.outputs(written);
-        self.compare_written(handles, key, "kept", written, &(comparison, stream))
+        self.prepare_compare_written(handles, key, "kept", written, &(comparison, stream))
+            .map(Some)
     }
 
-    /// Compares the shadow outputs the candidate of the call at `key` wrote with what its
-    /// reference, run by `reference`, left at the `written` handles.
-    fn compare_written(
+    /// Collects the reference operands and keeps temporary snapshots alive for [`DeferredCompare`].
+    fn prepare_compare_written(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         key: &str,
         reference: &str,
         written: &[u32],
         (comparison, stream): &(Arc<Mutex<ops::Comparison>>, platform::Stream),
-    ) -> Result<(), String> {
+    ) -> Result<DeferredCompare, String> {
         let saved_planes = std::mem::take(&mut self.saved_planes);
         let mut ref_snapshots: Vec<Tensor> = Vec::new();
         let mut references = Vec::with_capacity(written.len());
@@ -1545,10 +1573,42 @@ impl TensorHost {
                 references.push(ops::operand(tensor).map_err(|error| error.to_string())?);
             }
         }
-        let result = ops::comparison::compare(comparison, key, reference, &references, stream)
-            .map_err(|error| error.to_string());
-        drop(ref_snapshots);
-        drop(saved_planes);
+        Ok(DeferredCompare {
+            comparison: Arc::clone(comparison),
+            key: key.to_owned(),
+            reference: reference.to_owned(),
+            references,
+            stream: stream.clone(),
+            _ref_snapshots: ref_snapshots,
+            _saved_planes: saved_planes,
+        })
+    }
+}
+
+/// Prepared operands and snapshots for a post-call `ops::comparison::compare` invocation,
+/// executed after releasing `Kernels` locks and re-entrancy tracking.
+pub(crate) struct DeferredCompare {
+    comparison: Arc<Mutex<ops::Comparison>>,
+    key: String,
+    reference: String,
+    references: Vec<ops::Operand>,
+    stream: platform::Stream,
+    _ref_snapshots: Vec<Tensor>,
+    _saved_planes: Vec<PlaneSnapshot>,
+}
+
+impl DeferredCompare {
+    pub(crate) fn run(self) -> Result<(), String> {
+        let result = ops::comparison::compare(
+            &self.comparison,
+            &self.key,
+            &self.reference,
+            &self.references,
+            &self.stream,
+        )
+        .map_err(|error| error.to_string());
+        drop(self._ref_snapshots);
+        drop(self._saved_planes);
         result
     }
 }

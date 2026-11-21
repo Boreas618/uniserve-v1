@@ -1254,11 +1254,9 @@ fn compared_module(
     if let Err(error) = operators.keep(true) {
         return Ok(Err(error));
     }
-    let reference = if same_instance {
-        launch_same_instance(caller, entry, typed)
-    } else {
-        launch_cross_instance(caller, caller_mem, entry, arguments, outputs, key)
-    };
+    // Method 0 (`launch_same_instance`) consumes `typed` once on the candidate launch; invoke
+    // method 1 (`launch_cross_instance`) for the reference rerun so `arguments` are decoded cleanly.
+    let reference = launch_cross_instance(caller, caller_mem, entry, arguments, outputs, key);
     let (handles, operators) = caller.data_mut().objects.handles_and_operators();
     let Some(operators) = operators else {
         return Ok(Err("this host does not compare updates".to_owned()));

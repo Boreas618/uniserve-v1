@@ -83,7 +83,11 @@ impl ops::Packages for Kernels {
             launch(&mut loaded, key, arguments)
         };
         CALLING.with(|calling| calling.borrow_mut().pop());
-        launched.map_err(refused)
+        let (path, deferred) = launched.map_err(refused)?;
+        if let Some(deferred) = deferred {
+            deferred.run().map_err(refused)?;
+        }
+        Ok(path)
     }
 }
 
@@ -94,7 +98,7 @@ fn launch(
     loaded: &mut LoadedState,
     key: &str,
     arguments: &[ops::Argument<'_>],
-) -> Result<String, String> {
+) -> Result<(String, Option<host::DeferredCompare>), String> {
     let path = loaded
         .registry
         .covering("Kernel", key)
@@ -145,7 +149,7 @@ fn launch(
             .reinstantiate_deployment()
             .map_err(|error| error.to_string())?;
     }
-    computed.map(|()| path)
+    computed.map(|deferred| (path, deferred))
 }
 
 /// Computes the kernel at `key` over the lent `arguments`, whose tensors `written` the call
@@ -156,7 +160,7 @@ pub(super) fn compute(
     key: &str,
     arguments: &[Argument],
     written: &[u32],
-) -> Result<(), String> {
+) -> Result<Option<host::DeferredCompare>, String> {
     let compares = lock(&loaded.host).compares(key);
     let lent = match compares {
         true => {
@@ -183,7 +187,7 @@ pub(super) fn compute(
         }
     });
     if !compares {
-        return candidate;
+        return candidate.map(|()| None);
     }
 
     let mut host = lock(&loaded.host);
@@ -191,8 +195,10 @@ pub(super) fn compute(
     host.restore_compare(handles, written)?;
     if !host.reruns() {
         return match candidate {
-            Ok(()) => host.compare_call(handles, key, arguments, written),
-            Err(reason) => host.refuse_call(handles, key, arguments, &reason),
+            Ok(()) => host
+                .prepare_compare_call(handles, key, arguments, written)
+                .map(Some),
+            Err(reason) => host.refuse_call(handles, key, arguments, &reason).map(|()| None),
         };
     }
     drop(host);
@@ -208,5 +214,5 @@ pub(super) fn compute(
     ops::comparison::keep(false).map_err(|error| error.to_string())?;
     let mut host = lock(&loaded.host);
     let handles = loaded.registry.objects_mut().handles_mut();
-    host.rerun_call(handles, key, written, (candidate, reference))
+    host.prepare_rerun_call(handles, key, written, (candidate, reference))
 }

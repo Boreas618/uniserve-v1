@@ -27,6 +27,7 @@ use crate::memory::pool::Blocks;
 use crate::runner::model::{Sampling, StateViews};
 
 pub(crate) use files::Files;
+pub(crate) use launch::DeferredCompare;
 pub(crate) use shape::ShapeHost;
 
 /// Looks up a [`Slot`] payload stored in `handles` under `"Tensor"`.
