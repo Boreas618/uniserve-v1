@@ -142,6 +142,11 @@ pub(crate) struct ConnectionManager {
     /// (`Connections::intake_open`, `Connections::taking`): what wakes the accept loops when an
     /// exec stops or resumes the intake, and an exec's stop once every granted take settled.
     intake: watch::Sender<(bool, u64)>,
+    /// Tracks whether `drive_accept` may initiate new `AcceptStart` cycles and how many
+    /// `drive_accept` iterations are currently in flight (`(accept_open, accept_inflight)`).
+    /// Stopped and drained before daemon `exec` so `Connections::accept_flight` is empty across
+    /// handoff and every accepted compute request is registered before `ActiveStreams::pause_all`.
+    accept_gate: watch::Sender<(bool, usize)>,
 }
 
 /// A take of one connection from a listener's backlog that the machine granted
@@ -177,10 +182,48 @@ impl Drop for AcceptStop {
     }
 }
 
+/// Stops `drive_accept` from initiating further `AcceptStart` cycles during a daemon `exec`
+/// ([`ConnectionManager::stop_driving_accepts`]); if dropped before `exec` replaces the process,
+/// re-enables accept driving and wakes any buffered connections.
+pub(crate) struct AcceptDriveStop {
+    manager: Arc<ConnectionManager>,
+}
+
+impl Drop for AcceptDriveStop {
+    fn drop(&mut self) {
+        let published = {
+            let mut state = service::lock(&self.manager.state);
+            state.accept_open = true;
+            (state.accept_open, state.accept_inflight)
+        };
+        self.manager.accept_gate.send_replace(published);
+        self.manager.drive_pending();
+    }
+}
+
+/// RAII guard decrementing `ManagerState::accept_inflight` when one `drive_accept` cycle finishes
+/// (`AcceptCommit`, `AcceptNeedMore`, or `Close`).
+struct AcceptFlightGuard {
+    manager: Arc<ConnectionManager>,
+}
+
+impl Drop for AcceptFlightGuard {
+    fn drop(&mut self) {
+        let published = {
+            let mut state = service::lock(&self.manager.state);
+            state.accept_inflight = state.accept_inflight.saturating_sub(1);
+            (state.accept_open, state.accept_inflight)
+        };
+        self.manager.accept_gate.send_replace(published);
+    }
+}
+
 struct ManagerState {
     machine: Connections,
     live: BTreeMap<ConnId, LiveConnection>,
     next_id: u64,
+    accept_open: bool,
+    accept_inflight: usize,
 }
 
 fn payload_too_large_response(max_bytes: usize) -> Vec<u8> {
@@ -208,10 +251,13 @@ impl ConnectionManager {
                 machine: Connections::new([CLIENT_LISTENER, ADMIN_LISTENER]),
                 live: BTreeMap::new(),
                 next_id: 1,
+                accept_open: true,
+                accept_inflight: 0,
             }),
             consumer: Mutex::new(None),
             max_buffer_bytes: AtomicUsize::new(max_buffer_bytes),
             intake: watch::Sender::new((true, 0)),
+            accept_gate: watch::Sender::new((true, 0)),
         })
     }
 
@@ -278,10 +324,13 @@ impl ConnectionManager {
                 machine,
                 live: BTreeMap::new(),
                 next_id,
+                accept_open: true,
+                accept_inflight: 0,
             }),
             consumer: Mutex::new(consumer.map(Consumer::Sync)),
             max_buffer_bytes: AtomicUsize::new(default_limit),
             intake: watch::Sender::new(intake),
+            accept_gate: watch::Sender::new((true, 0)),
         });
 
         for (record, socket_fd, rx, tx, stream) in prepared {
@@ -638,6 +687,28 @@ impl ConnectionManager {
         stop
     }
 
+    /// Stops initiating new `drive_accept` cycles and waits for all in-flight `HandleBytes`
+    /// accept cycles to settle so `Connections::accept_flight` is empty and every accepted compute
+    /// request is registered before daemon `exec` hands over connections and pauses active streams.
+    pub(crate) async fn stop_driving_accepts(self: &Arc<Self>) -> AcceptDriveStop {
+        let mut gate = self.accept_gate.subscribe();
+        let published = {
+            let mut state = service::lock(&self.state);
+            state.accept_open = false;
+            (state.accept_open, state.accept_inflight)
+        };
+        self.accept_gate.send_replace(published);
+        let stop = AcceptDriveStop {
+            manager: Arc::clone(self),
+        };
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            gate.wait_for(|(_, inflight)| *inflight == 0),
+        )
+        .await;
+        stop
+    }
+
     /// Freezes connection state for an in-place daemon `exec` (`DaemonExecStart`), returning the
     /// serializable handoff snapshot and the inherited `(socket_fd, rx_memfd, tx_memfd)` triples.
     ///
@@ -981,9 +1052,9 @@ impl ConnectionManager {
             return;
         };
         loop {
-            let (generation, bytes) = {
+            let (generation, bytes, _flight) = {
                 let mut state = service::lock(&self.state);
-                if !state.live.contains_key(&id) {
+                if !state.accept_open || !state.live.contains_key(&id) {
                     return;
                 }
                 // Read unread bytes directly from `Connections` RAM rather than issuing `lseek` +
@@ -1007,7 +1078,18 @@ impl ConnectionManager {
                     warn!(conn = id, ?fault, "Connections::AcceptStart faulted");
                     return;
                 }
-                (state.machine.engine_gen(), bytes)
+                state.accept_inflight += 1;
+                let published = (state.accept_open, state.accept_inflight);
+                let generation = state.machine.engine_gen();
+                drop(state);
+                self.accept_gate.send_replace(published);
+                (
+                    generation,
+                    bytes,
+                    AcceptFlightGuard {
+                        manager: Arc::clone(self),
+                    },
+                )
             };
 
             let decision = match &consumer {

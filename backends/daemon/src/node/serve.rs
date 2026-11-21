@@ -60,43 +60,69 @@ struct LiveDeployment {
     status_stop: CancellationToken,
 }
 
+type PauseTx = tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<Option<StreamHandoff>>>;
+type PauseRx = tokio::sync::oneshot::Receiver<tokio::sync::oneshot::Sender<Option<StreamHandoff>>>;
+
+#[derive(Default)]
+struct ActiveStreamsState {
+    paused: bool,
+    entries: BTreeMap<uniserve_core::connections::ConnId, PauseTx>,
+}
+
 /// Registry of in-flight compute response tasks that can pause at a clean event boundary and
 /// serialize their state across an in-place daemon `exec`.
 #[derive(Default)]
 pub(crate) struct ActiveStreams {
-    entries: Mutex<
-        BTreeMap<
-            uniserve_core::connections::ConnId,
-            tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<Option<StreamHandoff>>>,
-        >,
-    >,
+    state: Mutex<ActiveStreamsState>,
+}
+
+/// RAII guard restoring `ActiveStreams` intake if daemon `exec` aborts before replacing the
+/// process.
+pub(crate) struct ActiveStreamsPauseGuard {
+    streams: Arc<ActiveStreams>,
+}
+
+impl Drop for ActiveStreamsPauseGuard {
+    fn drop(&mut self) {
+        service::lock(&self.streams.state).paused = false;
+    }
 }
 
 impl ActiveStreams {
-    fn register(
+    /// Synchronously registers `conn_id` before `ByteDecision::Stream` consumes its bytes.
+    /// Returns `None` once [`Self::pause_all`] has frozen registrations for daemon `exec`, telling
+    /// the byte consumer to return `NeedMore` so unread request bytes survive intact across `exec`.
+    fn try_register(
         self: &Arc<Self>,
         conn_id: uniserve_core::connections::ConnId,
-    ) -> (
-        tokio::sync::oneshot::Receiver<tokio::sync::oneshot::Sender<Option<StreamHandoff>>>,
-        ActiveStreamGuard,
-    ) {
+    ) -> Option<(PauseRx, ActiveStreamGuard)> {
+        let mut state = service::lock(&self.state);
+        if state.paused {
+            return None;
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
-        service::lock(&self.entries).insert(conn_id, tx);
-        (
+        state.entries.insert(conn_id, tx);
+        Some((
             rx,
             ActiveStreamGuard {
                 streams: Arc::clone(self),
                 conn_id,
             },
-        )
+        ))
     }
 
     /// Signals every active compute task to pause at its next clean event boundary, detach its
     /// engine stream without cancelling it, and return its serializable [`StreamHandoff`].
-    pub(crate) async fn pause_all(&self) -> Vec<StreamHandoff> {
+    pub(crate) async fn pause_all(
+        self: &Arc<Self>,
+    ) -> (Vec<StreamHandoff>, ActiveStreamsPauseGuard) {
         let pending: Vec<_> = {
-            let mut entries = service::lock(&self.entries);
-            std::mem::take(&mut *entries).into_values().collect()
+            let mut state = service::lock(&self.state);
+            state.paused = true;
+            std::mem::take(&mut state.entries).into_values().collect()
+        };
+        let guard = ActiveStreamsPauseGuard {
+            streams: Arc::clone(self),
         };
         let mut replies = Vec::with_capacity(pending.len());
         for trigger in pending {
@@ -108,13 +134,14 @@ impl ActiveStreams {
         let results = futures::future::join_all(
             replies
                 .into_iter()
-                .map(|reply_rx| tokio::time::timeout(Duration::from_millis(500), reply_rx)),
+                .map(|reply_rx| tokio::time::timeout(Duration::from_secs(2), reply_rx)),
         )
         .await;
-        results
+        let handoffs = results
             .into_iter()
             .filter_map(|outcome| outcome.ok()?.ok()?)
-            .collect()
+            .collect();
+        (handoffs, guard)
     }
 }
 
@@ -125,7 +152,9 @@ struct ActiveStreamGuard {
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
-        service::lock(&self.streams.entries).remove(&self.conn_id);
+        service::lock(&self.streams.state)
+            .entries
+            .remove(&self.conn_id);
     }
 }
 
@@ -1286,17 +1315,25 @@ impl Node {
                                         .map(|(prefill, decode)| (target(prefill), target(decode)))
                                         .collect();
                                 if let Some(conns) = conns_opt {
+                                    // Register synchronously before returning `ByteDecision::Stream`
+                                    // so `ActiveStreams::pause_all` can never miss a compute request
+                                    // whose bytes have already been consumed from `rx_buf`.
+                                    let Some((pause_rx, stream_guard)) =
+                                        bridge_streams.try_register(conn_id)
+                                    else {
+                                        return crate::connections::ByteDecision::NeedMore;
+                                    };
                                     let commit_seq = conns.commit_seq(conn_id).unwrap_or(0);
                                     let task_leader = Arc::clone(&bridge_leader);
                                     let task_recorder = bridge_recorder.clone();
-                                    let task_streams = Arc::clone(&bridge_streams);
                                     tokio::spawn(drive_compute_request(
                                         conn_id,
                                         commit_seq,
                                         task_leader,
                                         task_recorder,
                                         conns,
-                                        task_streams,
+                                        pause_rx,
+                                        stream_guard,
                                         task,
                                         routes,
                                         permit,
@@ -2307,7 +2344,8 @@ async fn drive_compute_request(
     leader: Arc<Leader>,
     recorder: Recorder,
     conns: Arc<ConnectionManager>,
-    active_streams: Arc<ActiveStreams>,
+    pause_rx: PauseRx,
+    _guard: ActiveStreamGuard,
     task: proto::request::wire::ComputeTask,
     routes: Vec<ChoiceRoute>,
     _permit: InFlightGuard,
@@ -2315,7 +2353,6 @@ async fn drive_compute_request(
 ) {
     use proto::request::{Event, RejectionKind, Request as EngineRequest, RequestId, wire};
 
-    let (pause_rx, _guard) = active_streams.register(conn_id);
     // Ensure `ByteDecision::Stream`'s initial response head has been committed and enqueued onto
     // `conn_id`'s outbound queue before any chunk or error response is written.
     conns.wait_commit_after(conn_id, commit_seq).await;
@@ -2448,7 +2485,11 @@ async fn resume_compute_request(
     use proto::request::{Request as EngineRequest, RequestId, wire};
 
     let conn_id = stream.conn_id;
-    let (pause_rx, _guard) = active_streams.register(conn_id);
+    let Some((pause_rx, _guard)) = active_streams.try_register(conn_id) else {
+        conns.close_connection(conn_id);
+        crate::observation::record::REQUESTS.record_completed(true);
+        return;
+    };
 
     // A response of one choice states its stream in the handoff's own fields.
     let handoffs = if stream.choices.is_empty() {
