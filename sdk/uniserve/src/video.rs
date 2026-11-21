@@ -217,22 +217,6 @@ pub struct Component {
     pub weights: bool,
     pub base: bool,
     pub adapted: bool,
-    pub precision: Precision,
-}
-
-/// How the base reads a component's projections.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Precision {
-    Dense,
-    Converted(Vec<(String, Encoding)>),
-    Calibrated(Vec<(String, String)>),
-}
-
-/// The encoding a projection converted at load takes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Encoding {
-    Fp8,
-    Nvfp4,
 }
 
 /// Pixel, vision-patch, and audio formatting rules of a video pipeline.

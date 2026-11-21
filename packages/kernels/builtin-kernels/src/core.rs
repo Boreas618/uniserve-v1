@@ -259,17 +259,6 @@ impl Kernel<Embedding> for BuiltinEmbedding {
 struct BuiltinGemm;
 impl Kernel<Gemm> for BuiltinGemm {
     fn launch(&self, a: GemmArgs<'_>) -> Result<()> {
-        let handled = base::device_step_tensors(
-            "gemm",
-            &[
-                a.x.handle() as u64,
-                a.weight.handle() as u64,
-                a.out.handle() as u64,
-            ],
-        )?;
-        if !handled.is_empty() {
-            return Ok(());
-        }
         launch_gemm(a.x, a.weight, None, None, a.out, false, 1.0)
     }
 }

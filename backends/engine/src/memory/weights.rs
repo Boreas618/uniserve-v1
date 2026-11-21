@@ -1215,7 +1215,7 @@ fn weight_name(key: &Key) -> String {
 
 #[cfg(test)]
 mod tests {
-    use nn::{DType, WeightLayout};
+    use nn::{DType, Layout, Rows, Tiles};
 
     use super::*;
     use crate::memory::fixtures::identity;
@@ -1224,7 +1224,7 @@ mod tests {
         WeightKey {
             files: vec![identity(directory, file)],
             dtype,
-            layout: WeightLayout::ROW_MAJOR,
+            layout: Layout::ROW_MAJOR,
             tensors: vec![tensor.to_owned()],
             start: 0,
             shape: Shape::from((4, 8)),
@@ -1262,7 +1262,7 @@ mod tests {
         );
         // Another layout of the same bytes.
         let other = WeightKey {
-            layout: WeightLayout::UP_GATE,
+            layout: Layout::new(Rows::Shuffled { gated: true }, Tiles::BlockMajorK),
             ..base.clone()
         };
         assert_ne!(storage_key(&base), storage_key(&other));

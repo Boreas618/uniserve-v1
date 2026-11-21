@@ -34,13 +34,14 @@ impl Kernel<Load> for HalfOnLoad {
         let stored = arguments
             .weights
             .stored(arguments.parallel, arguments.shape, DType::F16)?;
-        if stored.shape() != arguments.shape || stored.dtype() != DType::F16 {
+        let expected = arguments.weights.extents(arguments.shape);
+        if stored.shape() != expected || stored.dtype() != DType::F16 {
             return Err(Error::new(format!(
                 "weight `{}` reads as {:?} {:?}, expected {:?} F16",
                 arguments.weights.path(),
                 stored.shape(),
                 stored.dtype(),
-                arguments.shape
+                expected
             )));
         }
         *arguments.loaded = Some(stored);

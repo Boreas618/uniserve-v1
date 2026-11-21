@@ -185,6 +185,14 @@ impl Held {
             }),
             Scheme::Nvfp4 => {
                 stack.whole(NVFP4_BLOCK)?;
+                let width = columns.len();
+                if !(2 * width).is_multiple_of(128) || !hidden.is_multiple_of(128) {
+                    return Err(Error::new(format!(
+                        "NVFP4 routed experts require 2 * intermediate ({}) and hidden ({hidden}) \
+                         to be multiples of 128 on each rank",
+                        2 * width
+                    )));
+                }
                 let all: Vec<usize> = (0..vocabulary).collect();
                 Ok(Stacks::Nvfp4 {
                     up_gate: Encoded {

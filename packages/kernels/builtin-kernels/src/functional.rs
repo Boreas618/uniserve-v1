@@ -633,19 +633,8 @@ impl Kernel<Linear> for BuiltinLinear {
             *last = a.weight.len();
         }
         let mut out = Tensor::temporary(&out_shape, a.x.dtype());
-        let handled = base::device_step_tensors(
-            "linear",
-            &[
-                a.x.handle() as u64,
-                a.weight.handle() as u64,
-                a.bias.handle() as u64,
-                out.handle() as u64,
-            ],
-        )?;
-        if handled.is_empty() {
-            let bias = (a.bias.handle() != 0).then_some(a.bias);
-            launch_gemm(a.x, a.weight, bias, None, &mut out, false, 1.0)?;
-        }
+        let bias = (a.bias.handle() != 0).then_some(a.bias);
+        launch_gemm(a.x, a.weight, bias, None, &mut out, false, 1.0)?;
         *a.out = out;
         Ok(())
     }

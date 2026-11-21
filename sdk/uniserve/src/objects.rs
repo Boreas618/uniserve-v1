@@ -34,6 +34,8 @@ pub trait CheckpointObject: Send {
     fn mesh(&self, component: &str) -> Result<DeviceMesh>;
     /// The deployment's weight load format (`load_format`, such as `"safetensors"` or `"dummy"`).
     fn format(&self) -> String;
+    /// The deployment's quantization policy (`model_config.quantization`).
+    fn quantization(&self) -> crate::options::Quantization;
 }
 
 /// A tensor handle in the instance's handle table.
@@ -101,10 +103,6 @@ pub trait DeviceObject: Send {
     fn routed(&mut self, block: &str, experts: u32, top: u32, intermediate: u32)
     -> Result<Vec<u32>>;
     fn wait(&mut self, axis: u32, work: u32) -> Result<()>;
-    /// The products of an encoded projection weight the base computes for built-in kernels
-    /// (`gemm`, `linear`, `cast` over a projection handle): one handled count, none where the
-    /// weight is a plain tensor the kernel computes with itself.
-    fn step_tensors(&mut self, kind: &str, args: &[u64]) -> Result<Vec<u32>>;
     /// The properties of the rank's GPU (`compute::Properties`), the same under the meta device
     /// as under the GPU itself.
     fn properties(&self) -> Result<crate::compute::Properties>;

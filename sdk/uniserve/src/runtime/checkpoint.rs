@@ -62,6 +62,11 @@ impl Checkpoint {
         base::checkpoint_format(self.id)
     }
 
+    /// The deployment's quantization policy (`model_config.quantization`).
+    pub fn quantization(&self) -> crate::options::Quantization {
+        base::checkpoint_quantization(self.id)
+    }
+
     /// The checkpoint's weights in the model's default compute element type `dtype`.
     pub fn weights(&self, dtype: DType) -> Weights<'_> {
         Weights {
@@ -219,6 +224,11 @@ impl<'checkpoint> Weights<'checkpoint> {
             layout,
             ..self.clone()
         }
+    }
+
+    /// The extents a read of logical extents `dims` is held in under this position's [`Layout`].
+    pub fn extents(&self, dims: &[usize]) -> Vec<usize> {
+        self.layout.extents(dims)
     }
 
     /// The element type requested when loading from this position.

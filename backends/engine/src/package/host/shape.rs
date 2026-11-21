@@ -23,8 +23,8 @@ use crate::memory::context::StateField;
 
 use super::files::{Files, extents, holds, shard};
 use super::{
-    FIELD, PAGES, Paged, Record, StepArgs, check_step_tensors_borrows, code, contiguous_strides,
-    declared_fields, dtype, opened_key, record_field, selected_key, step_tensors_extra_borrows,
+    FIELD, PAGES, Paged, Record, code, contiguous_strides, declared_fields, dtype, opened_key,
+    record_field, selected_key,
 };
 
 /// A strided, offset tensor view on the `"meta"` device: holds zero device storage while
@@ -274,6 +274,7 @@ pub(crate) struct ShapeSummary {
 pub(crate) struct ShapeHost {
     checkpoint: Arc<nn::Checkpoint>,
     load_format: String,
+    quantization: uniserve::options::Quantization,
     /// Each appended context whose fields a kernel borrowed (`context_pages`), with the functions
     /// that did.
     paged: Paged,
@@ -300,6 +301,7 @@ impl ShapeHost {
         Self {
             checkpoint,
             load_format: "safetensors".to_owned(),
+            quantization: uniserve::options::Quantization::default(),
             paged: Paged::new(),
             drafting: false,
             rows: BTreeMap::new(),
@@ -320,6 +322,15 @@ impl ShapeHost {
     /// Sets the deployment weight load format (`"safetensors"` or `"dummy"`).
     pub(crate) fn with_format(mut self, format: impl Into<String>) -> Self {
         self.load_format = format.into();
+        self
+    }
+
+    /// Sets the deployment quantization policy (`model_config.quantization`).
+    pub(crate) fn with_quantization(
+        mut self,
+        quantization: uniserve::options::Quantization,
+    ) -> Self {
+        self.quantization = quantization;
         self
     }
 
@@ -632,6 +643,7 @@ impl ShapeHost {
         name: &str,
         (axis, split): (u32, Split),
         dtype: DType,
+        layout: uniserve::checkpoint::Layout,
     ) -> Result<u32, String> {
         if self.load_format == "dummy" {
             return Err(format!(
@@ -646,8 +658,9 @@ impl ShapeHost {
                 dims[axis as usize] = runs.iter().map(|(_, len)| *len as usize).sum();
             }
         }
+        nn::check_arrange(name, &dims, layout).map_err(|error| error.to_string())?;
         let key = opened_key(name, axis, split);
-        let read = MetaTensor::contiguous(dims, read_type(stored, dtype));
+        let read = MetaTensor::contiguous(layout.extents(&dims), read_type(stored, dtype));
         Ok(self.adopt_read(handles, read, Some(key)))
     }
 
@@ -658,6 +671,7 @@ impl ShapeHost {
         handles: &mut Handles<ObjectEntry>,
         parts: &[uniserve::base::Part],
         (shape, dtype): (&[usize], DType),
+        layout: uniserve::checkpoint::Layout,
     ) -> Result<u32, String> {
         if self.load_format == "dummy" {
             return Err("load_format = \"dummy\" does not read checkpoint shards".to_owned());
@@ -665,7 +679,8 @@ impl ShapeHost {
         let (first, _) = parts.first().ok_or("a read of no parts")?;
         let (_, stored) = extents(&self.checkpoint, first)
             .ok_or_else(|| format!("the checkpoint holds no tensor `{first}`"))?;
-        let read = MetaTensor::contiguous(shape.to_vec(), read_type(stored, dtype));
+        nn::check_arrange(first, shape, layout).map_err(|error| error.to_string())?;
+        let read = MetaTensor::contiguous(layout.extents(shape), read_type(stored, dtype));
         Ok(self.adopt_read(handles, read, Some(selected_key(parts))))
     }
 
@@ -820,37 +835,35 @@ impl InterfaceBackend for ShapeCheckpointBackend {
                 reply(host.checkpoint_holds(name))
             }
             2 => {
-                let (name, axis, split, element, _layout): (
+                let (name, axis, split, element, layout): (
                     &str,
                     u32,
                     Split,
                     u32,
                     uniserve::checkpoint::Layout,
                 ) = decode_borrowed(input)?;
-                reply(
-                    dtype(element).and_then(|dtype| {
-                        host.checkpoint_tensor(handles, name, (axis, split), dtype)
-                    }),
-                )
+                reply(dtype(element).and_then(|dtype| {
+                    host.checkpoint_tensor(handles, name, (axis, split), dtype, layout)
+                }))
             }
             3 => {
-                let (parts, shape, element, _layout): (
+                let (parts, shape, element, layout): (
                     Vec<uniserve::base::Part>,
                     Vec<u64>,
                     u32,
                     uniserve::checkpoint::Layout,
                 ) = uniserve::abi::decode(input)?;
                 let shape: Vec<usize> = shape.into_iter().map(|extent| extent as usize).collect();
-                reply(
-                    dtype(element)
-                        .and_then(|dtype| host.checkpoint_select(handles, &parts, (&shape, dtype))),
-                )
+                reply(dtype(element).and_then(|dtype| {
+                    host.checkpoint_select(handles, &parts, (&shape, dtype), layout)
+                }))
             }
             4 => {
                 let (component,): (&str,) = decode_borrowed(input)?;
                 reply(host.checkpoint_mesh(component))
             }
             5 => ok_reply(&host.load_format),
+            6 => ok_reply(&host.quantization),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }
@@ -1057,32 +1070,6 @@ impl InterfaceBackend for ShapeDeviceBackend {
             .unwrap_or(Access::Write)
     }
 
-    fn extra_borrows(
-        &self,
-        _handle: Handle,
-        method: u32,
-        input: &[u8],
-    ) -> std::result::Result<Vec<(&'static str, Vec<(Handle, Access)>)>, Fault> {
-        step_tensors_extra_borrows(method, input)
-    }
-
-    fn dispatch(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        handle: Handle,
-        method: u32,
-        input: &[u8],
-    ) -> std::result::Result<uniserve::Result<Vec<u8>>, Fault> {
-        if method == 6 {
-            let (kind, args): (&str, StepArgs) =
-                decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;
-            check_step_tensors_borrows(handles, kind, &args)?;
-            // A forward over extents computes no projection: the base serves none of it.
-            return Ok(ok_reply(&Vec::<u32>::new()));
-        }
-        Ok(self.call(handles, handle, method, input))
-    }
-
     fn call(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
@@ -1135,16 +1122,15 @@ impl InterfaceBackend for ShapeDeviceBackend {
                 ok_reply(&host.routed(block, experts, top, intermediate))
             }
             5 => ok_reply(&()),
-            6 => ok_reply(&Vec::<u32>::new()),
-            7 => reply(crate::modules::kernels::properties()),
+            6 => reply(crate::modules::kernels::properties()),
             // A meta forward lends no step: every row holds a token, nothing counts load, and
             // it meets no other rank.
+            7 => ok_reply(&0u32),
             8 => ok_reply(&0u32),
-            9 => ok_reply(&0u32),
-            10 => ok_reply(&Option::<(Vec<u32>, u64, u64)>::None),
+            9 => ok_reply(&Option::<(Vec<u32>, u64, u64)>::None),
             // A forward over extents alone is lent no sampling record.
-            11 => ok_reply(&Option::<Vec<u32>>::None),
-            12 => {
+            10 => ok_reply(&Option::<Vec<u32>>::None),
+            11 => {
                 let (width, fill): (u32, u32) = uniserve::abi::decode(input)?;
                 ok_reply(&host.token_history(handles, width, fill))
             }

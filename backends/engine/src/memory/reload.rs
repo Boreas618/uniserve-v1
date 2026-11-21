@@ -16,7 +16,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 
-use nn::{FileIdentity, RetainedWeights, Shape, Tensor, WeightKey, WeightLayout};
+use nn::{FileIdentity, RetainedWeights, Shape, Tensor, WeightKey};
 
 use crate::error::{Error, Result};
 use crate::memory::weights::{WeightStore, refusal};
@@ -231,20 +231,13 @@ pub fn paired(
 /// whose file differs is another checkpoint's tensor of the same name, whose bytes the device
 /// does not hold. Any other weight gives `None`: its bytes are the checkpoint's to give.
 fn slots_of(serving: &WeightKey, target: &WeightKey) -> Option<Vec<usize>> {
-    let stack = matches!(
-        serving.layout,
-        WeightLayout::UP_GATE
-            | WeightLayout::DOWN
-            | WeightLayout::UP_GATE_BLOCK_K
-            | WeightLayout::DOWN_BLOCK_K
-    );
-    if serving.layout != target.layout || !stack {
+    if serving.layout != target.layout {
         return None;
     }
 
     let slots = *serving.shape.dims().first()?;
     let parts = serving.tensors.len();
-    if slots == 0 || parts == 0 || !parts.is_multiple_of(slots) {
+    if slots == 0 || parts <= 1 || !parts.is_multiple_of(slots) {
         return None;
     }
     let width = parts / slots;
@@ -398,7 +391,7 @@ impl RetainedWeights for Reload<'_> {
 
 #[cfg(test)]
 mod tests {
-    use nn::DType;
+    use nn::{DType, Layout};
 
     use super::*;
     use crate::memory::fixtures::identity;
@@ -409,7 +402,7 @@ mod tests {
         directory: &std::path::Path,
         file: &str,
         tensors: &[&str],
-        layout: WeightLayout,
+        layout: Layout,
         slots: usize,
     ) -> (WeightKey, bool) {
         let key = WeightKey {
@@ -425,17 +418,19 @@ mod tests {
         (key, false)
     }
 
+    const UP_GATE_LAYOUT: Layout = Layout::new(nn::Rows::Shuffled { gated: true }, nn::Tiles::BlockMajorK);
+
     #[test]
     fn another_expert_order_pairs_every_changed_weight_by_its_position() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let serving = [
-            weight(root, "a", &["norm"], WeightLayout::ROW_MAJOR, 1),
-            weight(root, "a", &["e0.up", "e1.up"], WeightLayout::UP_GATE, 2),
+            weight(root, "a", &["norm"], Layout::ROW_MAJOR, 1),
+            weight(root, "a", &["e0.up", "e1.up"], UP_GATE_LAYOUT, 2),
         ];
         let target = [
-            weight(root, "a", &["norm"], WeightLayout::ROW_MAJOR, 1),
-            weight(root, "a", &["e1.up", "e0.up"], WeightLayout::UP_GATE, 2),
+            weight(root, "a", &["norm"], Layout::ROW_MAJOR, 1),
+            weight(root, "a", &["e1.up", "e0.up"], UP_GATE_LAYOUT, 2),
         ];
 
         let pairs = paired(&serving, &target).unwrap();
@@ -448,18 +443,18 @@ mod tests {
     fn a_checkpoint_of_other_tensors_is_refused_by_its_first_difference() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        let serving = [weight(root, "a", &["norm"], WeightLayout::ROW_MAJOR, 1)];
+        let serving = [weight(root, "a", &["norm"], Layout::ROW_MAJOR, 1)];
 
-        let other = [weight(root, "b", &["other"], WeightLayout::ROW_MAJOR, 1)];
+        let other = [weight(root, "b", &["other"], Layout::ROW_MAJOR, 1)];
         let difference = paired(&serving, &other).unwrap_err().to_string();
         assert!(difference.contains("norm"), "{difference}");
 
         assert!(paired(&serving, &[]).is_err());
 
-        let wider = [weight(root, "b", &["norm"], WeightLayout::ROW_MAJOR, 2)];
+        let wider = [weight(root, "b", &["norm"], Layout::ROW_MAJOR, 2)];
         assert!(paired(&serving, &wider).is_err());
 
-        let (key, _) = weight(root, "b", &["norm"], WeightLayout::ROW_MAJOR, 1);
+        let (key, _) = weight(root, "b", &["norm"], Layout::ROW_MAJOR, 1);
         assert!(paired(&serving, &[(key, true)]).is_err());
     }
 
@@ -469,8 +464,8 @@ mod tests {
     fn a_table_is_compared_and_never_paired() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        let (serving, _) = weight(root, "a", &["table"], WeightLayout::ROW_MAJOR, 1);
-        let (target, _) = weight(root, "b", &["table"], WeightLayout::ROW_MAJOR, 1);
+        let (serving, _) = weight(root, "a", &["table"], Layout::ROW_MAJOR, 1);
+        let (target, _) = weight(root, "b", &["table"], Layout::ROW_MAJOR, 1);
 
         let pairs = paired(&[(serving, true)], &[(target, true)]).unwrap();
 
@@ -485,14 +480,14 @@ mod tests {
             root,
             "a",
             &["e0.up", "e0.gate", "e1.up", "e1.gate"],
-            WeightLayout::UP_GATE,
+            UP_GATE_LAYOUT,
             2,
         )];
         let target = [weight(
             root,
             "a",
             &["e1.up", "e1.gate", "e0.up", "e0.gate"],
-            WeightLayout::UP_GATE,
+            UP_GATE_LAYOUT,
             2,
         )];
 
@@ -509,8 +504,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let tensors = ["e0.up", "e0.gate", "e1.up", "e1.gate"];
-        let (serving, _) = weight(root, "a", &tensors, WeightLayout::UP_GATE, 2);
-        let (target, _) = weight(root, "b", &tensors, WeightLayout::UP_GATE, 2);
+        let (serving, _) = weight(root, "a", &tensors, UP_GATE_LAYOUT, 2);
+        let (target, _) = weight(root, "b", &tensors, UP_GATE_LAYOUT, 2);
 
         assert_eq!(slots_of(&serving, &target), None);
     }
@@ -518,7 +513,7 @@ mod tests {
     #[test]
     fn a_weight_that_is_no_stack_has_no_slots() {
         let directory = tempfile::tempdir().unwrap();
-        let (plain, _) = weight(directory.path(), "a", &["w"], WeightLayout::ROW_MAJOR, 1);
+        let (plain, _) = weight(directory.path(), "a", &["w"], Layout::ROW_MAJOR, 1);
 
         assert_eq!(slots_of(&plain, &plain), None);
     }

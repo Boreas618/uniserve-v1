@@ -499,7 +499,7 @@ impl WeightBinding {
                 let tensor = loader.load(
                     name,
                     &source,
-                    nn::WeightLayout::ROW_MAJOR,
+                    nn::Layout::ROW_MAJOR,
                     &shape,
                     None,
                     false,

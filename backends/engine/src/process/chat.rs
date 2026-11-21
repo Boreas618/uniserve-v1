@@ -1853,6 +1853,9 @@ impl ChatEngine {
                         let tok_ns = *tok_ns;
                         let token = *token;
                         if session.matched_stop.is_some() {
+                            if !matches!(events.get(i + 1), Some((_, Event::TextToken { .. }))) {
+                                break;
+                            }
                             i += 1;
                             continue;
                         }

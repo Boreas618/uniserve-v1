@@ -477,6 +477,8 @@ impl InterfaceBackend for FileBackend {
                     })?;
                 reply(root.file(&name))
             }
+            // quantization(&self) -> Quantization
+            6 => registry::ok_reply(&uniserve::options::Quantization::default()),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }

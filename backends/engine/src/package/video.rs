@@ -73,7 +73,7 @@ const DECODER_AXES: &[Axis] = &[];
 pub(crate) fn load(
     (builtins, module): (&Module, &Module),
     (architecture, checkpoint): (&str, &nn::Checkpoint),
-    declarations: BTreeMap<String, nn::quantization::Declaration>,
+    quantization: uniserve::options::Quantization,
     loader: &WeightLoader<'_>,
     rules: Arc<RankRules>,
     (capacity, split, text): (LayoutCapacity, DenoiserSplit, nn::Split),
@@ -124,7 +124,7 @@ pub(crate) fn load(
     let (objects, host, checkpoint_handle) = TensorHost::new(files)
         .bracketing(bracketed.to_vec())
         .components(components)
-        .declaring(declarations)
+        .with_quantization(quantization)
         .into_objects();
     let mut registry = Registry::with_builtins(builtins, Some(&served), objects, Budget::MODEL)
         .map_err(refused)?;

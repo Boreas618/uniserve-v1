@@ -66,13 +66,17 @@ fn keeps_a_schedule(node: &Node) -> bool {
 
 /// A deployment's module whose `main` traps: no registry of it is made.
 fn trapping() -> registry::Module {
-    let text = r#"(module
+    let text = format!(
+        r#"(module
+        (@custom "uniserve_abi" "{}")
         (memory (export "memory") 1)
         (func (export "uniserve_alloc") (param i32) (result i32) i32.const 0)
         (func (export "uniserve_free") (param i32 i32))
         (func (export "uniserve_invoke") (param i32 i32 i32 i32 i32) (result i64) i64.const 0)
-        (func (export "main") (param i32 i32) (result i32) unreachable))"#;
-    registry::Module::new(&wat::parse_str(text).unwrap()).unwrap()
+        (func (export "main") (param i32 i32) (result i32) unreachable))"#,
+        uniserve::abi::IDENTITY,
+    );
+    registry::Module::new(&wat::parse_str(&text).unwrap()).unwrap()
 }
 
 /// The modules of a generation that serves the source tree's built-in packages and `module`.

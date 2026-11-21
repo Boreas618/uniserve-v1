@@ -37,7 +37,7 @@ pub mod family;
 pub mod functional;
 mod load;
 
-pub use load::{adapter, checkpoint, quantization, var_builder, weights};
+pub use load::{adapter, checkpoint, var_builder, weights};
 
 pub use adapter::{Adapter, Fusion};
 pub use capability::{
@@ -54,6 +54,6 @@ pub use proto::video::{ConditionRole, LatentShape, VisionGrid};
 pub use tensor::{D, DType, Device, IndexOp, Module, Shape, Tensor};
 pub use var_builder::VarBuilder;
 pub use weights::{
-    MetaWeights, PartBlock, Provenance, RetainedWeights, WeightKey, WeightLayout, WeightLoader,
-    WeightSource,
+    Layout, MetaWeights, PartBlock, Provenance, RetainedWeights, Rows, Tiles, WeightKey,
+    WeightLoader, WeightSource, arrange, check_arrange,
 };

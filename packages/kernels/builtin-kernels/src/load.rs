@@ -31,11 +31,12 @@ impl Kernel<Load> for SafetensorsLoad {
         // reads it; any other comes in its stored type, which is viewed or refused below.
         let stored = a.weights.stored(a.parallel, a.shape, a.dtype)?;
         let held = stored.dtype();
-        if !a.shape.is_empty() && stored.shape() != a.shape {
+        let expected = a.weights.extents(a.shape);
+        if !a.shape.is_empty() && stored.shape() != expected {
             return Err(Error::new(format!(
                 "load/safetensors `{}`: expected shape {:?}, checkpoint holds {:?}",
                 a.weights.path(),
-                a.shape,
+                expected,
                 stored.shape(),
             )));
         }

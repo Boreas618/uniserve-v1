@@ -117,7 +117,9 @@ fn tree() -> PathBuf {
 
 /// The module of a crate named `name` whose `main` is `main` over `items` (beside
 /// [`PRELUDE`]), built as the base builds a deployment's root crate ([`Module::build`]). Each
-/// case writes its crate in a directory of its own, so the builds of one case are incremental.
+/// case writes its crate in a directory of its own, so the builds of one case are incremental;
+/// clearing only this crate's Cargo fingerprint avoids stale mtime hits on filesystems with
+/// 1-second timestamp granularity while keeping `uniserve` cached.
 fn build(name: &str, items: &[&str], main: &str) -> Module {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join("slice")
@@ -134,6 +136,17 @@ fn build(name: &str, items: &[&str], main: &str) -> Module {
     std::fs::write(directory.join("src/main.rs"), source).expect("the source");
 
     let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("slice-target");
+    for root in [target.clone(), target.join("slice")] {
+        let fp = root.join("wasm32-unknown-unknown/release/.fingerprint");
+        if let Ok(entries) = std::fs::read_dir(&fp) {
+            let prefix = format!("{name}-");
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+    }
     Module::build(&directory, &target).expect("the crate builds")
 }
 

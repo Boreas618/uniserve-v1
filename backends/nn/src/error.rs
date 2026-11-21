@@ -130,19 +130,6 @@ impl Error {
         }
     }
 
-    /// A configuration field of `owner` that does not hold what its reader requires.
-    pub(crate) fn config(
-        owner: impl Into<String>,
-        field: impl Into<String>,
-        problem: impl Into<String>,
-    ) -> Self {
-        Self::Config {
-            owner: owner.into(),
-            field: field.into(),
-            problem: problem.into(),
-        }
-    }
-
     /// A disagreement between what was asked of the weight `tensor` and the checkpoint.
     pub(crate) fn weight(tensor: &str, problem: impl Into<String>) -> Self {
         Self::Weight {

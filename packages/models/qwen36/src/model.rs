@@ -220,6 +220,7 @@ impl Model for Qwen36 {
     type Contexts = Qwen36State;
 
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
+        Quantization::check_own(checkpoint, "Qwen3.6")?;
         let config: Config = checkpoint.config()?;
         let text = &config.text_config;
         let dtype = text.dtype();

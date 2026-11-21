@@ -11,7 +11,7 @@
 
 use std::path::Path;
 
-use nn::{Adapter, Checkpoint, DType, Shape, Source, WeightLayout, WeightLoader, WeightSource};
+use nn::{Adapter, Checkpoint, DType, Layout, Shape, Source, WeightLoader, WeightSource};
 use nn_testing::{CpuWeights, TestFormat, encode, values, write_file};
 
 /// Writes the BF16 shard `name` of `tensors` in `directory`, stating `metadata`; every value
@@ -123,7 +123,7 @@ fn an_adapter_is_fused_into_every_read_of_what_it_edits() {
             .load(
                 "weight",
                 source,
-                WeightLayout::ROW_MAJOR,
+                Layout::ROW_MAJOR,
                 &Shape::from(shape),
                 pinned,
                 false,

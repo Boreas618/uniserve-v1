@@ -721,6 +721,10 @@ impl Model for MinimaxH3 {
             )));
         }
         let config = DenoiserConfig::read(checkpoint)?;
+        let policy = checkpoint.quantization();
+        let precisions = precision::validate(checkpoint, &[config.network], &policy)?;
+        let dense = layers::quantization::Quantization::DENSE;
+        let precision_for = |component: &str| precisions.get(component).unwrap_or(&dense);
         // A component the rank computes with has a place in the deployment's blocks; the rank
         // reads no weight of any other.
         let computes = |component: &str| checkpoint.mesh(component).ok();
@@ -733,7 +737,12 @@ impl Model for MinimaxH3 {
                 // their modulation holds the conditions' levels.
                 let levels = levels(&config.schedule, true);
                 Some(Network {
-                    transformer: Transformer::new(&config, weights.clone(), mesh)?,
+                    transformer: Transformer::new(
+                        &config,
+                        weights.clone(),
+                        mesh,
+                        precision_for(config.network),
+                    )?,
                     refiner: Refiner::new(&config.transformer, &weights)?,
                     modulation: Modulation::new(&config.transformer, &weights, &levels)?,
                 })
@@ -748,6 +757,7 @@ impl Model for MinimaxH3 {
                     ),
                     &checkpoint.weights(DType::Bf16).at("text_encoder"),
                     placed.tensor,
+                    precision_for("text_encoder"),
                 )
             })
             .transpose()?;
@@ -755,7 +765,11 @@ impl Model for MinimaxH3 {
         let (video_decoder, video_encoder) = match computes("vae") {
             None => (None, None),
             Some(_) => (
-                Some(VideoDecoder::new(VideoVaeConfig::read(checkpoint)?, &vae)?),
+                Some(VideoDecoder::new(
+                    VideoVaeConfig::read(checkpoint)?,
+                    &vae,
+                    precision_for("vae"),
+                )?),
                 Some(VideoEncoder::new(EncoderConfig::read(checkpoint)?, &vae)?),
             ),
         };
