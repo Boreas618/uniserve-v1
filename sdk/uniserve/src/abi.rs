@@ -93,6 +93,17 @@ pub enum Argument {
     Text(String),
 }
 
+/// The methods of [`crate::allocator::Allocator`] by the index the base dispatches them at: their
+/// declaration order, as for every interface.
+pub mod allocator {
+    /// [`crate::allocator::Allocator::allocate`].
+    pub const ALLOCATE: u32 = 0;
+    /// [`crate::allocator::Allocator::deallocate`].
+    pub const DEALLOCATE: u32 = 1;
+    /// [`crate::allocator::Allocator::migrate`].
+    pub const MIGRATE: u32 = 2;
+}
+
 /// The function a registration names to dispatch the base's calls to its implementation in wasm32:
 /// `entry` is the implementation, `method` the method's index in the interface's declaration
 /// order, and `input` the message of its arguments, which the function frees. Returns the

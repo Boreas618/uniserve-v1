@@ -1,5 +1,6 @@
 //! What a package's source usually names.
 
+pub use crate::allocator::Allocator;
 pub use crate::checkpoint::{Checkpoint, Load, LoadArgs, Weights};
 pub use crate::compute::{self, Grid, Source, collective, launch, module};
 pub use crate::context::Context;

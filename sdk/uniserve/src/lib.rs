@@ -12,6 +12,7 @@
 //! - the standard interfaces: [`tier::Tier`], [`model::Model`], [`handler::Handler`],
 //!   [`schedule::Schedule`], [`runner::Runner`], [`controller::Controller`], [`probe::Probe`],
 //!   [`kv::KvPolicy`], and [`progress::Accept`];
+//! - the placement of pages in the arenas of a host: [`allocator::Allocator`];
 //! - the calls a package makes to the base: [`checkpoint`], [`compute`], [`stats`], [`tensor`],
 //!   and [`mesh`];
 //! - the operators the base calls a package's kernels for: the tensor primitives its tensor
@@ -134,6 +135,7 @@ pub use runtime::{
     checkpoint, compute, context, controller, handler, kv, media, model, probe, processor,
     progress, runner, sampling, tier,
 };
+pub use runtime::allocator;
 pub use wire::{interface, options};
 
 pub use error::{Error, Result};

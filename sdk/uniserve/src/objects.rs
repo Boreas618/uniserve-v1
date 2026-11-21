@@ -1,9 +1,9 @@
 //! The base's objects as `#[interface]` traits.
 //!
 //! Every base object a package reaches across the module boundary (`Checkpoint`, `Tensor`,
-//! `Device`, `Module`, `RunnerHost`, `Graph`, `Queue`, `RequestStore`, `Stats`, `Series`,
-//! `SpanStore`, `HandlerHost`, `Log`, `Clock`, `Connection`, `Observation`) is declared here as
-//! an ordinary `#[interface]` trait. The macro generates both sides:
+//! `Device`, `Module`, `RunnerHost`, `Graph`, `Queue`, `RequestStore`, `AllocatorHost`, `Stats`,
+//! `Series`, `SpanStore`, `HandlerHost`, `Log`, `Clock`, `Connection`, `Observation`) is declared
+//! here as an ordinary `#[interface]` trait. The macro generates both sides:
 //!
 //! - On the package side, `Proxy<dyn Trait>` encodes arguments and calls the single `object`
 //!   boundary import with the receiver handle.
@@ -172,6 +172,14 @@ pub trait RequestStoreObject: Send {
     fn field(&self, request: u64, field: u32) -> u64;
     fn output(&self, request: u64, name: &str) -> Vec<f32>;
     fn extra(&self, request: u64, name: &str) -> Option<String>;
+}
+
+/// The arenas of the host and the pages the base holds in each, read by an allocator
+/// (`allocator::arenas`, `allocator::held`).
+#[interface(name = "AllocatorHost")]
+pub trait AllocatorHostObject: Send {
+    fn arenas(&self) -> Vec<crate::allocator::Arena>;
+    fn held(&self, arena: u32) -> Vec<crate::allocator::Page>;
 }
 
 /// Time-series lookup and metric recording for schedules, controllers, and probes.

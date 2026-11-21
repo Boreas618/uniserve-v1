@@ -11,10 +11,10 @@ pub use crate::abi::Part;
 use crate::interface::Proxy;
 use crate::mesh::{Axis, DeviceMesh, Split};
 use crate::objects::{
-    CheckpointObject, ClockObject, ConnectionObject, ControllerHostObject, DeviceObject,
-    GraphObject, HandlerHostObject, LogObject, MediaObject, ModuleObject, ObservationObject,
-    QueueObject, RequestStoreObject, RunnerHostObject, SeriesObject, SpanStoreObject, StatsObject,
-    TensorObject, VocabularyObject,
+    AllocatorHostObject, CheckpointObject, ClockObject, ConnectionObject, ControllerHostObject,
+    DeviceObject, GraphObject, HandlerHostObject, LogObject, MediaObject, ModuleObject,
+    ObservationObject, QueueObject, RequestStoreObject, RunnerHostObject, SeriesObject,
+    SpanStoreObject, StatsObject, TensorObject, VocabularyObject,
 };
 use crate::{Error, Result};
 
@@ -664,6 +664,16 @@ pub fn request_output(request: u64, name: &str) -> Vec<f32> {
 /// The extra field `name` the handler stored with the request.
 pub fn request_extra(request: u64, name: &str) -> Option<String> {
     Proxy::<dyn RequestStoreObject>::new(0).extra(request, name)
+}
+
+/// Every arena of the host, by its number ([`crate::allocator::arenas`]).
+pub fn allocator_arenas() -> Vec<crate::allocator::Arena> {
+    Proxy::<dyn AllocatorHostObject>::new(0).arenas()
+}
+
+/// The pages the base holds in arena `arena` ([`crate::allocator::held`]).
+pub fn allocator_held(arena: u32) -> Vec<crate::allocator::Page> {
+    Proxy::<dyn AllocatorHostObject>::new(0).held(arena)
 }
 
 /// What the base serves a video model with, as JSON; empty for any other model.
