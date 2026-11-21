@@ -11,10 +11,7 @@ use uniserve::{Error, Result};
 
 use super::layers::{Linear, Partial, RowLinear};
 use crate::quantization::Quantization;
-use crate::ops::{
-    CausalConv1d, CausalConv1dArgs, GatedDeltaRule, GatedDeltaRuleArgs, GatedRmsNorm,
-    GatedRmsNormArgs, MATRICES, WINDOW, axes,
-};
+use crate::ops::{GatedDelta, GatedDeltaArgs, MATRICES, WINDOW, axes};
 
 /// Shape and numerics of a gated delta network.
 #[derive(Clone, Copy, Debug)]
@@ -36,7 +33,8 @@ impl GatedDeltaConfig {
 
     /// The overwritten context of `layers` such networks of a rank with `parts` tensor parts:
     /// each layer keeps a request's convolution window, the last `width − 1` inputs of its
-    /// channels in `dtype`, and its rule's state matrices in F32, in the order [`Self::axes`]
+    /// channels in `dtype`, and its rule's state matrices in `dtype` (matching the activation
+    /// precision in HBM while the rule accumulates in FP32 registers), in the order [`Self::axes`]
     /// states.
     pub fn context(&self, layers: usize, parts: usize, dtype: DType) -> Context {
         let heads = self.value_heads / parts;
@@ -50,7 +48,7 @@ impl GatedDeltaConfig {
             layers,
             &[
                 (WINDOW, dtype, &[self.width - 1, self.channels(parts)]),
-                (MATRICES, DType::F32, &matrices),
+                (MATRICES, dtype, &matrices),
             ],
         )
     }
@@ -184,61 +182,31 @@ impl GatedDeltaNet {
         )?;
 
         let (past, present) = context.split();
-        let mut mixed = Tensor::temporary(&[tokens, self.channels], fused.dtype());
-        call::<CausalConv1d>(CausalConv1dArgs {
-            x: &qkv,
-            weight: &self.conv1d,
-            silu: true,
-            dilation: 1,
-            past,
-            present,
-            layer,
-            out: &mut mixed,
-        })?;
-        drop(qkv);
-
-        let key_width = key_heads * key_dim;
-        let query = heads_of(&mixed, 0, key_heads, key_dim)?;
-        let key = heads_of(&mixed, key_width, key_heads, key_dim)?;
-        let value = heads_of(&mixed, 2 * key_width, value_heads, value_dim)?;
-
-        let (past, present) = context.split();
-        let mut core = Tensor::temporary(&[tokens, value_heads, value_dim], query.dtype());
-        call::<GatedDeltaRule>(GatedDeltaRuleArgs {
-            query: &query,
-            key: &key,
-            value: &value,
+        let mut normed = Tensor::temporary(&[tokens, value_heads, value_dim], fused.dtype());
+        call::<GatedDelta>(GatedDeltaArgs {
+            qkv: &qkv,
+            conv_weight: &self.conv1d,
+            key_heads,
+            value_heads,
+            key_dim,
+            value_dim,
             a: &a,
             b: &b,
             a_log: &self.a_log,
             dt_bias: &self.dt_bias,
+            gate: &z,
+            norm_weight: &self.norm,
+            eps: self.config.eps,
+            sigmoid_gate: self.config.sigmoid_gate,
             axes: self.config.axes,
             past,
             present,
             layer,
-            out: &mut core,
-        })?;
-        drop((query, key, value, mixed, a, b));
-
-        let mut normed = Tensor::temporary(&[tokens, value_heads, value_dim], core.dtype());
-        call::<GatedRmsNorm>(GatedRmsNormArgs {
-            x: &core,
-            gate: &z,
-            weight: &self.norm,
-            eps: self.config.eps,
-            sigmoid: self.config.sigmoid_gate,
             out: &mut normed,
         })?;
-        drop((core, z, fused));
+        drop((qkv, a, b, z, fused));
 
         self.out_proj
             .forward(&normed.reshape(&[tokens, value_heads * value_dim])?)
     }
-}
-
-fn heads_of(x: &Tensor, first: usize, heads: usize, dim: usize) -> Result<Tensor> {
-    let (tokens, width) = (x.len(), x.width());
-
-    x.reshape(&[tokens, width / dim, dim])?
-        .narrow(1, first / dim, heads)
 }

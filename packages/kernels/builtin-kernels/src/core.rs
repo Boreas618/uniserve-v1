@@ -2,11 +2,12 @@
 
 use layers::ops::{
     ActAndMul, ActAndMulArgs, Add, AddArgs, AddRmsNorm, AddRmsNormArgs, AllReduce, AllReduceArgs,
-    AllReduceAddRmsNorm, AllReduceAddRmsNormArgs, Cat, CatArgs, Contiguous, ContiguousArgs,
-    Embedding, EmbeddingArgs, GatedRmsNorm, GatedRmsNormArgs, Gemm, GemmArgs, IndexSelect,
-    IndexSelectArgs, InvFreq, InvFreqArgs, LocalArgmax, LocalArgmaxArgs, Mxfp8Gemm, Mxfp8GemmArgs,
-    QkNormRope, QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs, RmsNorm, RmsNormArgs, Rotary,
-    RotaryArgs, SiluAndMul, SiluAndMulArgs, VocabUnpad, VocabUnpadArgs,
+    AllReduceAddRmsNorm, AllReduceAddRmsNormArgs, AllReduceArgmax, AllReduceArgmaxArgs, Cat,
+    CatArgs, Contiguous, ContiguousArgs, Embedding, EmbeddingArgs, GatedRmsNorm, GatedRmsNormArgs,
+    Gemm, GemmArgs, IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, LocalArgmax,
+    LocalArgmaxArgs, Mxfp8Gemm, Mxfp8GemmArgs, QkNormRope, QkNormRopeArgs, ReduceArgmax,
+    ReduceArgmaxArgs, RmsNorm, RmsNormArgs, Rotary, RotaryArgs, SiluAndMul, SiluAndMulArgs,
+    VocabUnpad, VocabUnpadArgs,
 };
 use uniserve::compute::{Arg, Constant, File, Grid, Source, Value, collective};
 use uniserve::kernel::Kernel;
@@ -108,6 +109,14 @@ const LOCAL_ARGMAX_CUDA_SOURCE: Source = Source::Cuda {
     module: "local_argmax_build",
 };
 
+const CAT_CUDA_SOURCE: Source = Source::Cuda {
+    files: &[
+        uniserve::kernel_file!("cat_cuda.cu", "cat_cuda.cu"),
+        uniserve::kernel_file!("cat_build.py", "cat_build.py"),
+    ],
+    module: "cat_build",
+};
+
 const MXFP8_GEMM_SOURCE: Source = Source::Cuda {
     files: &[
         uniserve::kernel_file!("build.py", "linear/mxfp8/build.py"),
@@ -122,6 +131,15 @@ const ALL_REDUCE_SOURCE: Source = Source::Cuda {
         uniserve::kernel_file!("build.py", "collective/all_reduce_build.py"),
         uniserve::kernel_file!("all_reduce.cu", "collective/all_reduce.cu"),
         uniserve::kernel_file!("all_reduce.h", "collective/all_reduce.h"),
+    ],
+    module: "build",
+};
+
+const ALL_REDUCE_ARGMAX_SOURCE: Source = Source::Cuda {
+    files: &[
+        uniserve::kernel_file!("build.py", "collective/all_reduce_argmax_build.py"),
+        uniserve::kernel_file!("all_reduce_argmax.cu", "collective/all_reduce_argmax.cu"),
+        uniserve::kernel_file!("all_reduce_argmax.h", "collective/all_reduce_argmax.h"),
     ],
     module: "build",
 };
@@ -176,7 +194,7 @@ fn launch_act_and_mul(
         ("ACTIVATION", Value::Text(activation_name)),
         ("BLOCK", Value::from(PACKED_BLOCK)),
         ("WIDE", Value::Bool(wide)),
-        ("PDL", Value::Bool(false)),
+        ("PDL", Value::Bool(true)),
         ("stepwise", Value::Bool(stepwise)),
         ("num_warps", Value::Integer(8)),
     ];
@@ -202,6 +220,23 @@ impl Kernel<Add> for BuiltinAdd {
     }
 }
 
+/// Returns true when `strides` form a dense row-major layout over `shape` (ignoring size-1 axes).
+fn is_row_major_contiguous(shape: &[usize], strides: &[usize]) -> bool {
+    if shape.len() != strides.len() {
+        return false;
+    }
+    let mut expected = 1usize;
+    for (&dim, &stride) in shape.iter().rev().zip(strides.iter().rev()) {
+        if dim > 1 {
+            if stride != expected {
+                return false;
+            }
+            expected = expected.saturating_mul(dim);
+        }
+    }
+    true
+}
+
 struct BuiltinCat;
 impl Kernel<Cat> for BuiltinCat {
     fn launch(&self, a: CatArgs<'_>) -> Result<()> {
@@ -212,6 +247,54 @@ impl Kernel<Cat> for BuiltinCat {
         if rank == 0 {
             return Err(Error::new("cat requires at least 1 axis"));
         }
+
+        let num_rows = rows(&out_shape);
+        if num_rows == 0 || (left_width == 0 && right_width == 0) {
+            return Ok(());
+        }
+
+        let left_shape = a.left.shape();
+        let right_shape = a.right.shape();
+        let elem_bytes = a.out.dtype().size();
+        let left_bytes = left_width.saturating_mul(elem_bytes);
+        let right_bytes = right_width.saturating_mul(elem_bytes);
+        let total_bytes = left_bytes.saturating_add(right_bytes);
+
+        let fast_eligible = a.left.dtype() == a.out.dtype()
+            && a.right.dtype() == a.out.dtype()
+            && left_shape.len() == rank
+            && right_shape.len() == rank
+            && left_shape[..rank - 1] == out_shape[..rank - 1]
+            && right_shape[..rank - 1] == out_shape[..rank - 1]
+            && left_width + right_width == out_shape[rank - 1]
+            && left_bytes.is_multiple_of(16)
+            && right_bytes.is_multiple_of(16)
+            && is_row_major_contiguous(&left_shape, &a.left.strides())
+            && is_row_major_contiguous(&right_shape, &a.right.strides())
+            && is_row_major_contiguous(&out_shape, &a.out.strides());
+
+        if fast_eligible {
+            let total_vecs = total_bytes / 16;
+            let tiles_per_row = total_vecs.div_ceil(256).max(1);
+            let program = compute::module(
+                CAT_CUDA_SOURCE,
+                &[("KERNEL", Value::Text("uniserve_cat2_last_axis_u128"))],
+            )?;
+            return compute::launch(
+                &program,
+                Grid::linear(num_rows * tiles_per_row),
+                &mut [
+                    Arg::Read(a.left),
+                    Arg::Read(a.right),
+                    Arg::Write(a.out),
+                    Arg::from(num_rows),
+                    Arg::from(left_bytes),
+                    Arg::from(right_bytes),
+                    Arg::from(tiles_per_row),
+                ],
+            );
+        }
+
         let left_slice = a.out.narrow(rank - 1, 0, left_width)?;
         base::copy(left_slice.handle(), a.left.handle())?;
         let right_slice = a.out.narrow(rank - 1, left_width, right_width)?;
@@ -222,8 +305,6 @@ impl Kernel<Cat> for BuiltinCat {
 struct BuiltinEmbedding;
 impl Kernel<Embedding> for BuiltinEmbedding {
     fn launch(&self, a: EmbeddingArgs<'_>) -> Result<()> {
-        const BLOCK: usize = 16;
-        const TILE: usize = 256;
         let tokens = a.ids.len();
         let table_shape = a.table.shape();
         if table_shape.len() != 2 {
@@ -235,6 +316,13 @@ impl Kernel<Embedding> for BuiltinEmbedding {
         if tokens == 0 || hidden == 0 {
             return Ok(());
         }
+        // Small batches launch 1 token per CTA with a 1024-column tile to avoid
+        // masked rows and sequential column passes on single-request decode.
+        let (block, tile): (usize, usize) = if tokens <= 16 {
+            (1, 1024)
+        } else {
+            (4, 512)
+        };
         let constants: [Constant; 11] = [
             ("ids_ptr", ptr_unaligned(a.ids.dtype())),
             ("weight_ptr", ptr_unaligned(a.table.dtype())),
@@ -243,15 +331,15 @@ impl Kernel<Embedding> for BuiltinEmbedding {
             ("hidden", I64_ARG),
             ("first", I64_ARG),
             ("rows", I64_ARG),
-            ("BLOCK", Value::from(BLOCK)),
-            ("TILE", Value::from(TILE)),
-            ("PDL", Value::Bool(false)),
+            ("BLOCK", Value::from(block)),
+            ("TILE", Value::from(tile)),
+            ("PDL", Value::Bool(true)),
             ("num_warps", Value::Integer(4)),
         ];
         let program = compute::module(EMBEDDING_SOURCE, &constants)?;
         compute::launch(
             &program,
-            Grid::linear(tokens.div_ceil(BLOCK)),
+            Grid::linear(tokens.div_ceil(block)),
             &mut [
                 Arg::Read(a.ids),
                 Arg::Read(a.table),
@@ -367,7 +455,7 @@ impl Kernel<IndexSelect> for BuiltinIndexSelect {
             ("count", I64_ARG),
             ("columns", I32_ARG),
             ("BLOCK", Value::from(BLOCK)),
-            ("PDL", Value::Bool(false)),
+            ("PDL", Value::Bool(true)),
             ("num_warps", Value::Integer(4)),
         ];
         let program = compute::module(LOGITS_GATHER_SOURCE, &constants)?;
@@ -404,7 +492,7 @@ impl Kernel<RmsNorm> for BuiltinRmsNorm {
             ("columns", extent(columns)),
             ("eps", F32_ARG),
             ("BLOCK", Value::from(tile)),
-            ("PDL", Value::Bool(false)),
+            ("PDL", Value::Bool(true)),
             ("CENTRED", Value::Bool(a.centred)),
             ("GROUPS", Value::from(groups)),
             ("num_warps", Value::Integer(row_warps(tile))),
@@ -445,7 +533,7 @@ impl Kernel<AddRmsNorm> for BuiltinAddRmsNorm {
             ("columns", extent(columns)),
             ("eps", F32_ARG),
             ("BLOCK", Value::from(tile)),
-            ("PDL", Value::Bool(false)),
+            ("PDL", Value::Bool(true)),
             ("CENTRED", Value::Bool(a.centred)),
             ("num_warps", Value::Integer(row_warps(tile))),
         ];
@@ -629,7 +717,7 @@ impl Kernel<Rotary> for BuiltinRotary {
             ("CUTS", Value::List(vec![0])),
             ("INTERLEAVED", Value::Bool(false)),
             ("BLOCK", Value::from(BLOCK)),
-            ("PDL", Value::Bool(false)),
+            ("PDL", Value::Bool(true)),
             ("num_warps", Value::Integer(4)),
         ];
         let program = compute::module(ROTARY_FACTORS_SOURCE, &constants)?;
@@ -649,7 +737,7 @@ impl Kernel<Rotary> for BuiltinRotary {
     }
 }
 
-struct BuiltinQkNormRope;
+pub(crate) struct BuiltinQkNormRope;
 impl Kernel<QkNormRope> for BuiltinQkNormRope {
     fn launch(&self, a: QkNormRopeArgs<'_>) -> Result<()> {
         const QK_NORM_ROWS: usize = 16;
@@ -713,7 +801,7 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
             ("INTERLEAVED", Value::Bool(false)),
             ("AFFINE", Value::Bool(true)),
             ("CENTRED", Value::Bool(a.centred)),
-            ("PDL", Value::Bool(false)),
+            ("PDL", Value::Bool(true)),
             ("num_warps", Value::Integer(4)),
         ]);
         let source = if narrowed {
@@ -760,7 +848,7 @@ impl Kernel<VocabUnpad> for BuiltinVocabUnpad {
             ("vocabulary", I32_ARG),
             ("ranks", I32_ARG),
             ("BLOCK", Value::from(BLOCK)),
-            ("PDL", Value::Bool(false)),
+            ("PDL", Value::Bool(true)),
             ("num_warps", Value::Integer(4)),
         ];
         let program = compute::module(VOCAB_UNPAD_SOURCE, &constants)?;
@@ -790,7 +878,7 @@ impl Kernel<Contiguous> for BuiltinContiguous {
     }
 }
 
-struct BuiltinActAndMul;
+pub(crate) struct BuiltinActAndMul;
 impl Kernel<ActAndMul> for BuiltinActAndMul {
     fn launch(&self, a: ActAndMulArgs<'_>) -> Result<()> {
         let shape = a.gate.shape();
@@ -822,7 +910,7 @@ impl Kernel<GatedRmsNorm> for BuiltinGatedRmsNorm {
             (1, columns, ptr(a.gate.dtype()))
         };
         let tile = row_tile(columns);
-        let constants: [Constant; 11] = [
+        let constants: [Constant; 12] = [
             ("x_ptr", ptr(a.x.dtype())),
             ("gate_ptr", gate_ptr),
             ("w_ptr", ptr(a.weight.dtype())),
@@ -833,6 +921,7 @@ impl Kernel<GatedRmsNorm> for BuiltinGatedRmsNorm {
             ("eps", F32_ARG),
             ("BLOCK", Value::from(tile)),
             ("SIGMOID", Value::Bool(a.sigmoid)),
+            ("PDL", Value::Bool(true)),
             ("num_warps", Value::Integer(row_warps(tile))),
         ];
         let program = compute::module(GATED_RMS_NORM_SOURCE, &constants)?;
@@ -913,6 +1002,83 @@ impl Kernel<ReduceArgmax> for BuiltinReduceArgmax {
     }
 }
 
+struct BuiltinAllReduceArgmax;
+impl Kernel<AllReduceArgmax> for BuiltinAllReduceArgmax {
+    fn launch(&self, a: AllReduceArgmaxArgs<'_>) -> Result<()> {
+        const MAX_MULTICAST_ROWS: usize = 65_536;
+        let rows = a.out_tok.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        let axis = Axis::of(a.axis as u32)
+            .ok_or_else(|| Error::new(format!("all_reduce_argmax: unknown axis {}", a.axis)))?;
+        let dtype_code = match a.local_logits.dtype() {
+            DType::Bf16 => Some(4_usize), // UNISERVE_DTYPE_BF16
+            DType::F16 => Some(3_usize),  // UNISERVE_DTYPE_F16
+            DType::F32 => Some(5_usize),  // UNISERVE_DTYPE_F32
+            _ => None,
+        };
+        let sm_ok = compute::properties()
+            .map(|p| p.capability >= (9, 0))
+            .unwrap_or(false);
+        let fits = sm_ok && dtype_code.is_some() && rows <= MAX_MULTICAST_ROWS;
+
+        if let Some(mut window) = collective::multicast(axis)?.filter(|_| fits) {
+            let program = compute::module(ALL_REDUCE_ARGMAX_SOURCE, &[])?;
+            let (region, local) = (window.unicast.len(), window.local.len());
+            let shard_stride = a.local_logits.width();
+            return collective::launch(
+                axis,
+                &program,
+                Grid::linear(1),
+                &mut [
+                    Arg::Read(a.local_logits),
+                    Arg::Write(a.out_tok),
+                    Arg::Write(&mut window.unicast),
+                    Arg::Write(&mut window.multicast),
+                    Arg::Write(&mut window.local),
+                    Arg::from(region),
+                    Arg::from(local),
+                    Arg::from(window.rank),
+                    Arg::from(window.ranks),
+                    Arg::from(rows),
+                    Arg::from(shard_stride),
+                    Arg::from(a.valid_cols),
+                    Arg::from(a.rank_base),
+                    Arg::from(a.vocab),
+                    Arg::from(dtype_code.unwrap_or(0)),
+                ],
+            );
+        }
+
+        let ranks = a.ranks;
+        let mut local_best = Tensor::temporary(&[rows, 2], DType::I32);
+        BuiltinLocalArgmax.launch(LocalArgmaxArgs {
+            local_logits: a.local_logits,
+            out_best: &mut local_best,
+            valid_cols: a.valid_cols,
+            rank_base: a.rank_base,
+        })?;
+        if ranks <= 1 {
+            BuiltinReduceArgmax.launch(ReduceArgmaxArgs {
+                all_best: &local_best,
+                out_tok: a.out_tok,
+                ranks: 1,
+                vocab: a.vocab,
+            })
+        } else {
+            let mut all_best = Tensor::temporary(&[rows, 2 * ranks], DType::I32);
+            collective::all_gather(axis, &local_best, &mut all_best)?;
+            BuiltinReduceArgmax.launch(ReduceArgmaxArgs {
+                all_best: &all_best,
+                out_tok: a.out_tok,
+                ranks,
+                vocab: a.vocab,
+            })
+        }
+    }
+}
+
 pub(crate) fn register() {
     register::kernel::<Add>("", BuiltinAdd);
     register::kernel::<Cat>("", BuiltinCat);
@@ -924,6 +1090,7 @@ pub(crate) fn register() {
     register::kernel::<AddRmsNorm>("", BuiltinAddRmsNorm);
     register::kernel::<AllReduce>("", BuiltinAllReduce);
     register::kernel::<AllReduceAddRmsNorm>("", BuiltinAllReduceAddRmsNorm);
+    register::kernel::<AllReduceArgmax>("", BuiltinAllReduceArgmax);
     register::kernel::<SiluAndMul>("", BuiltinSiluAndMul);
     register::kernel::<InvFreq>("", BuiltinInvFreq);
     register::kernel::<Rotary>("", BuiltinRotary);

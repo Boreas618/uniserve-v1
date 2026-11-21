@@ -53,7 +53,7 @@ constexpr bool kActivation = (UNISERVE_ACTIVATION != 0);
 
 __device__ __forceinline__ float maybe_silu(float x) {
   if constexpr (kActivation) {
-    return x / (1.0f + expf(-x));
+    return x / (1.0f + __expf(-x));
   } else {
     return x;
   }
@@ -75,8 +75,8 @@ __device__ __forceinline__ void store_ring_state(
 
 }  // namespace
 
-// Grid: (ceil(channels / 256), rows, 1), Block: (256, 1, 1).
-extern "C" __global__ void causal_conv1d_short(
+// Grid: (ceil(channels / 128), rows, 1), Block: (128, 1, 1).
+extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
     const elem_t* __restrict__ x_ptr,
     const elem_t* __restrict__ weight_ptr,
     elem_t* __restrict__ out_ptr,
@@ -92,9 +92,9 @@ extern "C" __global__ void causal_conv1d_short(
     int32_t x_row_stride_i32,
     int64_t block_stride,
     int32_t per_token) {
-  const int64_t ch = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+  const int64_t ch = static_cast<int64_t>(blockIdx.x) * 128 + threadIdx.x;
   const int64_t channels = static_cast<int64_t>(channels_i32);
-  if (ch >= channels) return;
+  const bool in_bounds = (ch < channels);
 
   const int row = static_cast<int>(blockIdx.y);
   const int32_t first = offsets_ptr[row];
@@ -102,16 +102,20 @@ extern "C" __global__ void causal_conv1d_short(
 
   // A step of one stride lays each request's span out whole; the span's tokens past the
   // request's queries are no request's, and their outputs are finite zeros.
-  for (int32_t i = count; i < offsets_ptr[row + 1] - first; ++i) {
-    out_ptr[static_cast<int64_t>(first + i) * channels + ch] = from_f32(0.0f);
+  if (in_bounds) {
+    for (int32_t i = count; i < offsets_ptr[row + 1] - first; ++i) {
+      out_ptr[static_cast<int64_t>(first + i) * channels + ch] = from_f32(0.0f);
+    }
   }
   if (count <= 0) return;
 
   const int32_t block_id = blocks_ptr[row];
   if (block_id < 0) {
-    const elem_t zero = from_f32(0.0f);
-    for (int32_t i = 0; i < count; ++i) {
-      out_ptr[static_cast<int64_t>(first + i) * channels + ch] = zero;
+    if (in_bounds) {
+      const elem_t zero = from_f32(0.0f);
+      for (int32_t i = 0; i < count; ++i) {
+        out_ptr[static_cast<int64_t>(first + i) * channels + ch] = zero;
+      }
     }
     return;
   }
@@ -123,9 +127,28 @@ extern "C" __global__ void causal_conv1d_short(
   const int64_t held_at = static_cast<int64_t>(block_id) * block_stride;
 
   float w[kWidth];
+  if (in_bounds) {
+#if UNISERVE_DTYPE == 1
+    if constexpr (kWidth == 4) {
+      const uint2 raw = *reinterpret_cast<const uint2*>(weight_ptr + ch * 4);
+      const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+      const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+      w[0] = w01.x;
+      w[1] = w01.y;
+      w[2] = w23.x;
+      w[3] = w23.y;
+    } else {
 #pragma unroll
-  for (int t = 0; t < kWidth; ++t) {
-    w[t] = to_f32(weight_ptr[ch * kWidth + t]);
+      for (int t = 0; t < kWidth; ++t) {
+        w[t] = to_f32(weight_ptr[ch * kWidth + t]);
+      }
+    }
+#else
+#pragma unroll
+    for (int t = 0; t < kWidth; ++t) {
+      w[t] = to_f32(weight_ptr[ch * kWidth + t]);
+    }
+#endif
   }
 
   // Fast register-specialized path for Qwen3.6's WIDTH=4, DILATION=1 (H=3).
@@ -133,49 +156,129 @@ extern "C" __global__ void causal_conv1d_short(
     float h0 = 0.0f;
     float h1 = 0.0f;
     float h2 = 0.0f;
-    if (start > 0) {
+    if (in_bounds && start > 0) {
       const elem_t* st = state_ptr + held_at;
       h0 = to_f32(st[0 * channels + ch]);
       h1 = to_f32(st[1 * channels + ch]);
       h2 = to_f32(st[2 * channels + ch]);
     }
 
-    for (int32_t i = 0; i < count; ++i) {
-      const int64_t tok = static_cast<int64_t>(first + i);
-      const float x_cur = to_f32(x_ptr[tok * x_row_stride + ch]);
-      const float acc = fmaf(w[3], x_cur, fmaf(w[2], h2, fmaf(w[1], h1, w[0] * h0)));
-      out_ptr[tok * channels + ch] = from_f32(maybe_silu(acc));
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
 
-      h0 = h1;
-      h1 = h2;
-      h2 = x_cur;
-
-      if (per_token != 0) {
-        const int32_t tb = token_blocks_ptr[tok];
-        if (tb >= 0) {
-          elem_t* dst = state_ptr + static_cast<int64_t>(tb) * block_stride;
+    if (count <= 4) {
+      // Decode / speculative verify fast path (`count in 1..4`): compute and store every
+      // `out_ptr` output FIRST, release downstream `gdn_recurrent_norm_kernel` via Blackwell PDL,
+      // and overlap all `WINDOW` state writebacks (`per_token` / `checkpoint` / `live`) with GDN.
+      float xs[4];
+      if (in_bounds) {
+        float hs0 = h0;
+        float hs1 = h1;
+        float hs2 = h2;
+#pragma unroll
+        for (int32_t i = 0; i < 4; ++i) {
+          if (i < count) {
+            const int64_t tok = static_cast<int64_t>(first + i);
+            const float x_cur = to_f32(x_ptr[tok * x_row_stride + ch]);
+            xs[i] = x_cur;
+            const float acc = fmaf(w[3], x_cur, fmaf(w[2], hs2, fmaf(w[1], hs1, w[0] * hs0)));
+            out_ptr[tok * channels + ch] = from_f32(maybe_silu(acc));
+            hs0 = hs1;
+            hs1 = hs2;
+            hs2 = x_cur;
+          }
+        }
+      }
+      __syncthreads();
+#if __CUDA_ARCH__ >= 900
+      asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+      if (!in_bounds) return;
+      for (int32_t i = 0; i < count; ++i) {
+        const int64_t tok = static_cast<int64_t>(first + i);
+        h0 = h1;
+        h1 = h2;
+        h2 = xs[i];
+        if (per_token != 0) {
+          const int32_t tb = token_blocks_ptr[tok];
+          if (tb >= 0) {
+            elem_t* dst = state_ptr + static_cast<int64_t>(tb) * block_stride;
+            dst[0 * channels + ch] = from_f32(h0);
+            dst[1 * channels + ch] = from_f32(h1);
+            dst[2 * channels + ch] = from_f32(h2);
+          }
+        }
+        if (checkpoint == start + i + 1) {
+          const int32_t kb = checkpoint_blocks_ptr[row];
+          elem_t* dst = state_ptr + static_cast<int64_t>(kb) * block_stride;
           dst[0 * channels + ch] = from_f32(h0);
           dst[1 * channels + ch] = from_f32(h1);
           dst[2 * channels + ch] = from_f32(h2);
         }
       }
-      if (checkpoint == start + i + 1) {
-        const int32_t kb = checkpoint_blocks_ptr[row];
-        elem_t* dst = state_ptr + static_cast<int64_t>(kb) * block_stride;
-        dst[0 * channels + ch] = from_f32(h0);
-        dst[1 * channels + ch] = from_f32(h1);
-        dst[2 * channels + ch] = from_f32(h2);
+      const bool already_live =
+          (per_token != 0) && (token_blocks_ptr[static_cast<int64_t>(first + count - 1)] == block_id);
+      if (!already_live) {
+        elem_t* st = state_ptr + held_at;
+        st[0 * channels + ch] = from_f32(h0);
+        st[1 * channels + ch] = from_f32(h1);
+        st[2 * channels + ch] = from_f32(h2);
       }
+      return;
     }
 
-    elem_t* st = state_ptr + held_at;
-    st[0 * channels + ch] = from_f32(h0);
-    st[1 * channels + ch] = from_f32(h1);
-    st[2 * channels + ch] = from_f32(h2);
+    if (in_bounds) {
+      for (int32_t i = 0; i < count; ++i) {
+        const int64_t tok = static_cast<int64_t>(first + i);
+        const float x_cur = to_f32(x_ptr[tok * x_row_stride + ch]);
+        const float acc = fmaf(w[3], x_cur, fmaf(w[2], h2, fmaf(w[1], h1, w[0] * h0)));
+        out_ptr[tok * channels + ch] = from_f32(maybe_silu(acc));
+
+        h0 = h1;
+        h1 = h2;
+        h2 = x_cur;
+
+        if (per_token != 0) {
+          const int32_t tb = token_blocks_ptr[tok];
+          if (tb >= 0) {
+            elem_t* dst = state_ptr + static_cast<int64_t>(tb) * block_stride;
+            dst[0 * channels + ch] = from_f32(h0);
+            dst[1 * channels + ch] = from_f32(h1);
+            dst[2 * channels + ch] = from_f32(h2);
+          }
+        }
+        if (checkpoint == start + i + 1) {
+          const int32_t kb = checkpoint_blocks_ptr[row];
+          elem_t* dst = state_ptr + static_cast<int64_t>(kb) * block_stride;
+          dst[0 * channels + ch] = from_f32(h0);
+          dst[1 * channels + ch] = from_f32(h1);
+          dst[2 * channels + ch] = from_f32(h2);
+        }
+      }
+
+      const bool already_live =
+          (per_token != 0) && (token_blocks_ptr[static_cast<int64_t>(first + count - 1)] == block_id);
+      if (!already_live) {
+        elem_t* st = state_ptr + held_at;
+        st[0 * channels + ch] = from_f32(h0);
+        st[1 * channels + ch] = from_f32(h1);
+        st[2 * channels + ch] = from_f32(h2);
+      }
+    }
+    __syncthreads();
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
     return;
   }
 
+  if (!in_bounds) return;
+
   // General WIDTH / DILATION ring buffer path.
+#if __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
   float hist[kHistory];
 #pragma unroll
   for (int j = 0; j < kHistory; ++j) {
@@ -216,7 +319,11 @@ extern "C" __global__ void causal_conv1d_short(
     }
   }
 
-  store_ring_state(state_ptr + held_at, hist, head, channels, ch);
+  const bool already_live =
+      (per_token != 0) && (token_blocks_ptr[static_cast<int64_t>(first + count - 1)] == block_id);
+  if (!already_live) {
+    store_ring_state(state_ptr + held_at, hist, head, channels, ch);
+  }
 }
 
 // Long-prefill token-parallel output pass (read-only on `state_ptr`).
@@ -259,10 +366,27 @@ extern "C" __global__ void causal_conv1d_prefill_out(
 
   const int64_t x_row_stride = static_cast<int64_t>(x_row_stride_i32);
   float w[kWidth];
+#if UNISERVE_DTYPE == 1
+  if constexpr (kWidth == 4) {
+    const uint2 raw = *reinterpret_cast<const uint2*>(weight_ptr + ch * 4);
+    const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+    const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+    w[0] = w01.x;
+    w[1] = w01.y;
+    w[2] = w23.x;
+    w[3] = w23.y;
+  } else {
+#pragma unroll
+    for (int t = 0; t < kWidth; ++t) {
+      w[t] = to_f32(weight_ptr[ch * kWidth + t]);
+    }
+  }
+#else
 #pragma unroll
   for (int t = 0; t < kWidth; ++t) {
     w[t] = to_f32(weight_ptr[ch * kWidth + t]);
   }
+#endif
 
   int32_t t = t_start;
   while (t < t_end && row < rows_i32) {

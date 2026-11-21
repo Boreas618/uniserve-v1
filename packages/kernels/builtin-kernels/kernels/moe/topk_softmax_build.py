@@ -39,5 +39,7 @@ def compile(request):
         "load": "*i64",
     }
     cuda.cubin(
-        request, unit, cuda.Kernel("uniserve_topk_softmax", warps, signature)
+        request,
+        unit,
+        cuda.Kernel("uniserve_topk_softmax", warps, signature, pdl=True),
     )

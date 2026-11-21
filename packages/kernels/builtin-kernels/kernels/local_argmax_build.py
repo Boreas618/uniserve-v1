@@ -4,7 +4,7 @@ from uniserve_compile import cuda
 
 KERNELS = {
     "uniserve_local_argmax_bf16": (
-        8,
+        32,
         {
             "local_logits": "*bf16",
             "out_best": "*i32",
@@ -14,7 +14,7 @@ KERNELS = {
         },
     ),
     "uniserve_local_argmax_fp16": (
-        8,
+        32,
         {
             "local_logits": "*fp16",
             "out_best": "*i32",
@@ -24,7 +24,7 @@ KERNELS = {
         },
     ),
     "uniserve_local_argmax_fp32": (
-        8,
+        32,
         {
             "local_logits": "*fp32",
             "out_best": "*i32",
@@ -56,5 +56,7 @@ def compile(request):
     cuda.cubin(
         request,
         unit,
-        cuda.Kernel(name=name, warps=warps, signature=signature, shared=0),
+        cuda.Kernel(
+            name=name, warps=warps, signature=signature, shared=0, pdl=True
+        ),
     )

@@ -35,7 +35,7 @@ def compile(request):
     )
 
     if kernel_name == "causal_conv1d_short":
-        warps = 8
+        warps = 4
         signature = {
             "x_ptr": ptr_ty,
             "weight_ptr": ptr_ty,
@@ -91,5 +91,11 @@ def compile(request):
     cuda.cubin(
         request,
         unit,
-        cuda.Kernel(name=kernel_name, warps=warps, signature=signature, shared=0),
+        cuda.Kernel(
+            name=kernel_name,
+            warps=warps,
+            signature=signature,
+            shared=0,
+            pdl=(kernel_name == "causal_conv1d_short"),
+        ),
     )

@@ -73,6 +73,20 @@ __device__ __forceinline__ float load_value(const void* data, int kind, int64_t 
   return __bfloat162float(static_cast<const __nv_bfloat16*>(data)[index]);
 }
 
+/// Maps raw BF16 bits to an order-preserving unsigned 16-bit key (canonicalizing `-0.0` to `+0.0`
+/// and mapping NaN to `0` below `-inf`) for single-instruction `redux.sync.max.u32` argmax.
+__device__ __forceinline__ uint16_t bf16_to_ordered_u16(uint16_t raw) {
+  if ((raw & 0x7fffu) > 0x7f80u) return 0u;
+  if (raw == 0x8000u) raw = 0x0000u;
+  return (raw & 0x8000u) ? static_cast<uint16_t>(~raw) : static_cast<uint16_t>(raw ^ 0x8000u);
+}
+
+__device__ __forceinline__ float ordered_u16_to_f32(uint16_t ord) {
+  const uint16_t raw =
+      (ord & 0x8000u) ? static_cast<uint16_t>(ord ^ 0x8000u) : static_cast<uint16_t>(~ord);
+  return __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&raw));
+}
+
 }  // namespace
 
 // The arguments are the operator's packed launch parameters: the scores, their
@@ -99,6 +113,170 @@ extern "C" __global__ void uniserve_topk_softmax(const void* scores, int score_k
   const int row = blockIdx.x * kWarpsPerBlock + threadIdx.x / kWarp;
   const int lane = threadIdx.x % kWarp;
   if (row >= rows) return;  // uniform per warp
+
+#if __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+  // When `renormalize != 0`, the full-row softmax normalizer `Z = sum_i exp(x_i - m)` cancels
+  // algebraically out of `p_j / sum_{k in top} p_k`: top-k selection on raw logits `x_i` is
+  // order-identical, so we avoid 256-way `expf` and evaluate `expf` only on the `top` picks.
+  // Each lane captures only its own pick (`lane == j`) into scalar registers, avoiding any
+  // dynamic array indexing or local-memory spills.
+  if (renormalize) {
+    float top_max = -INFINITY;
+    float my_raw = 0.f;
+    int my_expert = 0;
+
+    const int64_t row_off = static_cast<int64_t>(row) * row_stride;
+    const bool vec_bf16 =
+        (score_kind == kBFloat16) && (kIterations == 8) && (UNISERVE_EXPERTS == 256) &&
+        ((row_stride & 7) == 0) && ((reinterpret_cast<uintptr_t>(scores) & 15) == 0);
+    if (vec_bf16) {
+      // Pack `(ordered_bf16 << 16) | (0xffff - expert)` into one `uint32_t` so ties break by
+      // ascending expert id and each warp argmax executes in one `redux.sync.max.u32` instruction.
+      const uint4 raw = reinterpret_cast<const uint4*>(
+          static_cast<const __nv_bfloat16*>(scores) + row_off)[lane];
+      const uint16_t* raw16 = reinterpret_cast<const uint16_t*>(&raw);
+      const int base = lane * 8;
+      uint32_t packed[8];
+#pragma unroll
+      for (int it = 0; it < 8; ++it) {
+        const uint16_t ord = bf16_to_ordered_u16(raw16[it]);
+        packed[it] = (ord == 0u) ? 0u
+                                 : ((static_cast<uint32_t>(ord) << 16) |
+                                    static_cast<uint32_t>(0xffffu - static_cast<uint32_t>(base + it)));
+      }
+#pragma unroll
+      for (int j = 0; j < kTop; ++j) {
+        if (j >= top) {
+          continue;
+        }
+        uint32_t local_best = 0u;
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+          local_best = packed[it] > local_best ? packed[it] : local_best;
+        }
+        uint32_t winner = local_best;
+#if __CUDA_ARCH__ >= 800
+        asm volatile("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(winner) : "r"(local_best));
+#else
+#pragma unroll
+        for (int offset = kWarp / 2; offset > 0; offset /= 2) {
+          const uint32_t other = __shfl_xor_sync(0xffffffffu, winner, offset);
+          winner = other > winner ? other : winner;
+        }
+#endif
+        float pick_val = -INFINITY;
+        int pick_expert = INT_MAX;
+        if (winner != 0u) {
+          pick_val = ordered_u16_to_f32(static_cast<uint16_t>(winner >> 16));
+          pick_expert = static_cast<int>(0xffffu - (winner & 0xffffu));
+          if (local_best == winner) {
+#pragma unroll
+            for (int it = 0; it < 8; ++it) {
+              if (packed[it] == winner) {
+                packed[it] = 0u;
+                break;
+              }
+            }
+          }
+        }
+        if (j == 0) {
+          top_max = pick_val;
+        }
+        if (lane == j) {
+          my_raw = pick_val;
+          my_expert = pick_expert;
+        }
+      }
+    } else {
+      float values[kIterations];
+#pragma unroll
+      for (int it = 0; it < kIterations; ++it) {
+        const int expert = lane + it * kWarp;
+        values[it] = expert < experts ? load_value(scores, score_kind, row_off + expert) : -INFINITY;
+      }
+      unsigned taken = 0u;
+#pragma unroll
+      for (int j = 0; j < kTop; ++j) {
+        if (j >= top) {
+          continue;
+        }
+        float best = -INFINITY;
+        int best_expert = INT_MAX;
+        int best_it = -1;
+#pragma unroll
+        for (int it = 0; it < kIterations; ++it) {
+          const int expert = lane + it * kWarp;
+          if (expert < experts && !(taken >> it & 1u)) {
+            const float v = values[it];
+            if (v > best || (v == best && expert < best_expert)) {
+              best = v;
+              best_expert = expert;
+              best_it = it;
+            }
+          }
+        }
+#pragma unroll
+        for (int offset = kWarp / 2; offset > 0; offset /= 2) {
+          const float other = __shfl_xor_sync(0xffffffffu, best, offset);
+          const int other_expert = __shfl_xor_sync(0xffffffffu, best_expert, offset);
+          if (other > best || (other == best && other_expert < best_expert)) {
+            best = other;
+            best_expert = other_expert;
+          }
+        }
+        if (j == 0) {
+          top_max = best;
+        }
+        if (lane == j) {
+          my_raw = best;
+          my_expert = best_expert;
+        }
+        if (best_it >= 0 && (lane + best_it * kWarp) == best_expert) {
+          taken |= 1u << best_it;
+        }
+      }
+    }
+
+    // Each lane in `0..kTop-1` evaluates `expf` once for its own pick and sums across `kTop`
+    // lanes via the exact butterfly reduction (`lane ^ offset`).
+    const bool max_finite = isfinite(top_max);
+    float my_val = 0.f;
+    if (lane < top) {
+      const bool pick_valid = max_finite && (my_expert < experts) && isfinite(my_raw);
+      my_val = pick_valid ? expf(my_raw - top_max) : -1.f;
+    }
+    float sum = (lane < kTop) ? my_val : 0.f;
+#pragma unroll
+    for (int offset = kTop / 2; offset > 0; offset /= 2) {
+      sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    }
+    if (lane < top) {
+      const float total = sum < FLT_EPSILON ? FLT_EPSILON : sum;
+      const float weight = my_val / total;
+      const bool named = my_expert >= 0 && my_expert < experts;
+      const bool mapped = map != nullptr && named;
+      ids[static_cast<int64_t>(row) * top + lane] = mapped ? map[my_expert] : my_expert;
+      weights[static_cast<int64_t>(row) * top + lane] = weight;
+    }
+    __syncwarp();
+    // Release downstream MoE routing/GEMM once `ids` and `weights` are written, overlapping the
+    // optional expert-load counter atomics via Blackwell PDL.
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+    if (lane < top && load != nullptr && (live == nullptr || row < live[0])) {
+      if (my_expert >= 0 && my_expert < experts) {
+        atomicAdd(load + my_expert, 1ull);
+      }
+    }
+    return;
+  }
+
+  float top_value[kTop];
+  int top_expert[kTop];
 
   // Scores past the expert count are -inf, as PyTorch pads a row.
   float values[kIterations];
@@ -134,8 +312,6 @@ extern "C" __global__ void uniserve_topk_softmax(const void* scores, int score_k
 
   // Top-k by repeated warp arg-max; every lane ends with all k picks, in
   // descending order with equal values in ascending expert order.
-  float top_value[kTop];
-  int top_expert[kTop];
   unsigned taken = 0u;
 #pragma unroll
   for (int j = 0; j < kTop; ++j) {
@@ -209,4 +385,7 @@ extern "C" __global__ void uniserve_topk_softmax(const void* scores, int score_k
   if (load != nullptr && named && (live == nullptr || row < live[0])) {
     atomicAdd(load + expert, 1ull);
   }
+#if __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
 }

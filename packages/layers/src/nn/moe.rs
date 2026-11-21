@@ -17,8 +17,9 @@ use uniserve::tensor::{DType, Tensor};
 use super::experts::{Routes, Stacks};
 use super::layers::{Linear, Mlp, Partial, RowLinear};
 use crate::ops::{
-    SigmoidGatedAdd, SigmoidGatedAddArgs, SiluAndMul, SiluAndMulArgs,
-    TensorExt, TopkSoftmax, TopkSoftmaxArgs, activation,
+    SharedExpertAdd, SharedExpertAddArgs, SigmoidGatedAdd, SigmoidGatedAddArgs, SiluAndMul,
+    SiluAndMulArgs, SparseExperts, SparseExpertsArgs, TensorExt, TopkSoftmax, TopkSoftmaxArgs,
+    activation,
 };
 
 /// How a routed block selects experts.
@@ -295,7 +296,69 @@ impl SparseMoe {
                 let shared_up =
                     combined.narrow(1, shared + *local_intermediate, *local_intermediate)?;
 
-                let routed = self.experts.forward(x, &scores)?;
+                // When both the routed experts and the shared expert's down projection are dense
+                // BF16 on the same reduction axis without expert-parallel exchange, fuse routing,
+                // routed products, combine, and shared-expert down projection into `SparseExperts`.
+                if !self.experts.exchanges
+                    && let Stacks::Dense {
+                        up_gate,
+                        down: routed_down,
+                    } = &self.experts.stacks
+                    && let Some(shared_down) = down.dense_weight()
+                    && self.experts.over == down.over()
+                    && x.dtype() == DType::Bf16
+                    && combined.dtype() == DType::Bf16
+                    && up_gate.dtype() == DType::Bf16
+                    && shared_down.dtype() == DType::Bf16
+                    && local_intermediate.is_multiple_of(16)
+                    && shared_down.len().is_multiple_of(8)
+                {
+                    let mut out = x.like();
+                    call::<SparseExperts>(SparseExpertsArgs {
+                        hidden: x,
+                        scores: &scores,
+                        slots: &self.experts.slots,
+                        up_gate,
+                        down: routed_down,
+                        shared_gate: &shared_gate,
+                        shared_up: &shared_up,
+                        router_gate: &gate,
+                        shared_down,
+                        live: &compute::live_rows()?,
+                        top: self.experts.routing.top,
+                        renormalize: self.experts.routing.renormalize,
+                        experts: self.experts.routing.experts,
+                        first: self.experts.first,
+                        activation: activation::SILU,
+                        block: &self.experts.routing.block,
+                        out: &mut out,
+                    })?;
+                    return Ok(Partial::new(out, self.experts.over));
+                }
+
+                let mut routed = self.experts.forward(x, &scores)?;
+                drop(scores);
+
+                // When the shared expert's down projection is dense BF16 on the same reduction
+                // axis as the routed output, fuse `silu_and_mul + down + sigmoid_gated_add` into
+                // a single launch with no intermediate buffers.
+                if let Some(weight) = down.dense_weight()
+                    && routed.over() == down.over()
+                    && combined.dtype() == DType::Bf16
+                    && weight.dtype() == DType::Bf16
+                    && local_intermediate.is_multiple_of(16)
+                    && weight.len().is_multiple_of(8)
+                {
+                    call::<SharedExpertAdd>(SharedExpertAddArgs {
+                        gate: &shared_gate,
+                        up: &shared_up,
+                        router_gate: &gate,
+                        weight,
+                        target: routed.addend(),
+                    })?;
+                    return Ok(routed);
+                }
+
                 let mut hidden =
                     Tensor::temporary(&[x.len(), *local_intermediate], combined.dtype());
                 call::<SiluAndMul>(SiluAndMulArgs {
@@ -303,7 +366,7 @@ impl SparseMoe {
                     up: &shared_up,
                     out: &mut hidden,
                 })?;
-                drop((scores, shared_gate, shared_up));
+                drop((shared_gate, shared_up));
 
                 let update = down.forward(&hidden)?;
                 drop(hidden);

@@ -22,9 +22,11 @@ use crate::{
 const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The multicast memory a communicator lends collective kernels
-/// ([`MulticastWindow`]): 32 MiB, 2 MiB-aligned to satisfy NVSwitch multicast
-/// granularity. Kernels own how they divide it; the base never reads it.
-const LENT_BYTES: usize = 32 * 1024 * 1024;
+/// ([`MulticastWindow`]): 40 MiB, 2 MiB-aligned to satisfy NVSwitch multicast
+/// granularity (32 MiB shared one-shot/two-shot/argmax region plus 6 MiB for
+/// zero-barrier 3-ring Lamport one-shot buffers and 2 MiB alignment headroom).
+/// Kernels own how they divide it; the base never reads it.
+const LENT_BYTES: usize = 40 * 1024 * 1024;
 /// The rank's own zeroed memory lent beside it: per-kernel barrier counters,
 /// 128-byte cache-line separated.
 const LOCAL_BYTES: usize = 4096;

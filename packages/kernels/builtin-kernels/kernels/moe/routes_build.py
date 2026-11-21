@@ -39,6 +39,30 @@ KERNELS = {
             "held_experts": "i32",
         },
     ),
+    "uniserve_routes_down_shared_bf16": (
+        8,
+        {
+            "gated": "*bf16",
+            "down": "*bf16",
+            "ids": "*u32",
+            "weights": "*fp32",
+            "shared_gate": "*bf16",
+            "shared_up": "*bf16",
+            "router_gate": "*bf16",
+            "shared_down": "*bf16",
+            "out": "*bf16",
+            "tokens": "i32",
+            "top": "i32",
+            "hidden_size": "i32",
+            "intermediate": "i32",
+            "shared_k": "i32",
+            "first_expert": "i32",
+            "held_experts": "i32",
+            "shared_gate_stride": "i64",
+            "shared_up_stride": "i64",
+            "router_gate_stride": "i64",
+        },
+    ),
 }
 
 
@@ -53,5 +77,7 @@ def compile(request):
     cuda.cubin(
         request,
         unit,
-        cuda.Kernel(name=name, warps=warps, signature=signature, shared=shared),
+        cuda.Kernel(
+            name=name, warps=warps, signature=signature, shared=shared, pdl=True
+        ),
     )

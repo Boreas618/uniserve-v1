@@ -160,6 +160,151 @@ impl Op for FusedMoe {
     }
 }
 
+/// Fused routed experts and sigmoid-gated shared expert:
+///
+/// ```text
+/// ids, weights = topk_softmax(scores, top, renormalize, slots)
+/// out[t]       = Σ_k weights[t, k] · down_e · act(gate_e · hidden[t]) ⊙ (up_e · hidden[t])
+///              + sigmoid(router_gate[t]) · ((silu(shared_gate[t]) ⊙ shared_up[t]) · shared_downᵀ)
+/// ```
+///
+/// Fuses the shared expert's down projection directly into the routed experts' output epilogue
+/// (`routes_down_shared` on per-route steps and `combine_shared_expert` on tiled steps),
+/// eliminating the separate combine / `shared_expert_add` kernel launch and output round-trip.
+pub struct SparseExperts;
+
+pub struct SparseExpertsArgs<'a> {
+    pub hidden: &'a Tensor,
+    pub scores: &'a Tensor,
+    pub slots: &'a Tensor,
+    pub up_gate: &'a Tensor,
+    pub down: &'a Tensor,
+    pub shared_gate: &'a Tensor,
+    pub shared_up: &'a Tensor,
+    pub router_gate: &'a Tensor,
+    pub shared_down: &'a Tensor,
+    pub live: &'a Tensor,
+    pub top: usize,
+    pub renormalize: bool,
+    pub experts: usize,
+    pub first: usize,
+    pub activation: usize,
+    pub block: &'a str,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for SparseExperts {
+    const NAME: &'static str = "sparse_experts";
+    type Args<'a> = SparseExpertsArgs<'a>;
+
+    fn key(arguments: &SparseExpertsArgs<'_>) -> String {
+        arguments.up_gate.dtype().name().to_owned()
+    }
+
+    fn arguments<'a>(arguments: &'a mut SparseExpertsArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.hidden),
+            Arg::Read(arguments.scores),
+            Arg::Read(arguments.slots),
+            Arg::Read(arguments.up_gate),
+            Arg::Read(arguments.down),
+            Arg::Read(arguments.shared_gate),
+            Arg::Read(arguments.shared_up),
+            Arg::Read(arguments.router_gate),
+            Arg::Read(arguments.shared_down),
+            Arg::read_bound(arguments.live),
+            Arg::from(arguments.top),
+            Arg::from(usize::from(arguments.renormalize)),
+            Arg::from(arguments.experts),
+            Arg::from(arguments.first),
+            Arg::from(arguments.activation),
+            Arg::Text(arguments.block),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<SparseExpertsArgs<'a>> {
+        let [
+            hidden,
+            scores,
+            slots,
+            up_gate,
+            down,
+            shared_gate,
+            shared_up,
+            router_gate,
+            shared_down,
+            live,
+            top,
+            renormalize,
+            experts,
+            first,
+            activation,
+            block,
+            out,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(SparseExpertsArgs {
+            hidden: hidden.read()?,
+            scores: scores.read()?,
+            slots: slots.read()?,
+            up_gate: up_gate.read()?,
+            down: down.read()?,
+            shared_gate: shared_gate.read()?,
+            shared_up: shared_up.read()?,
+            router_gate: router_gate.read()?,
+            shared_down: shared_down.read()?,
+            live: live.bound()?,
+            top: top.integer()?,
+            renormalize: renormalize.integer::<u64>()? != 0,
+            experts: experts.integer()?,
+            first: first.integer()?,
+            activation: activation.integer()?,
+            block: block.text()?,
+            out: out.write()?,
+        })
+    }
+}
+
+/// `target += sigmoid(router_gate) · ((silu(gate) · up) · weightᵀ)`.
+///
+/// Fuses a dense shared expert's gated activation, down projection, and sigmoid-gated
+/// addition into the routed expert output in a single kernel launch.
+pub struct SharedExpertAdd;
+
+pub struct SharedExpertAddArgs<'a> {
+    pub gate: &'a Tensor,
+    pub up: &'a Tensor,
+    pub router_gate: &'a Tensor,
+    pub weight: &'a Tensor,
+    pub target: &'a mut Tensor,
+}
+
+impl Op for SharedExpertAdd {
+    const NAME: &'static str = "shared_expert_add";
+    type Args<'a> = SharedExpertAddArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut SharedExpertAddArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.gate),
+            Arg::Read(arguments.up),
+            Arg::Read(arguments.router_gate),
+            Arg::Read(arguments.weight),
+            Arg::Write(arguments.target),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<SharedExpertAddArgs<'a>> {
+        let [gate, up, router_gate, weight, target] = listed(Self::NAME, arguments)?;
+        Ok(SharedExpertAddArgs {
+            gate: gate.read()?,
+            up: up.read()?,
+            router_gate: router_gate.read()?,
+            weight: weight.read()?,
+            target: target.write()?,
+        })
+    }
+}
+
 /// `target += sigmoid(gate) · update`.
 pub struct SigmoidGatedAdd;
 

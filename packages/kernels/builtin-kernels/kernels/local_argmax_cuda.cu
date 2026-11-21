@@ -14,8 +14,8 @@
 
 namespace {
 
-constexpr int kWarps = 8;
-constexpr int kThreads = kWarps * 32;  // 256
+constexpr int kWarps = 32;
+constexpr int kThreads = kWarps * 32;  // 1024
 
 __device__ __forceinline__ bool better_pair(float v_a, uint32_t i_a, float v_b, uint32_t i_b) {
   return (v_a > v_b) || (v_a == v_b && i_a < i_b);
@@ -79,6 +79,10 @@ extern "C" __global__ void uniserve_local_argmax_bf16(
   const int tid = threadIdx.x;
   const __nv_bfloat16* __restrict__ row_ptr = local_logits + row * shard_stride;
 
+#if __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
   float best_v = -__int_as_float(0x7F800000);
   uint32_t best_i = 0xFFFFFFFFu;
 
@@ -128,6 +132,10 @@ extern "C" __global__ void uniserve_local_argmax_fp16(
   const int64_t row = blockIdx.x;
   const int tid = threadIdx.x;
   const __half* __restrict__ row_ptr = local_logits + row * shard_stride;
+
+#if __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
 
   float best_v = -__int_as_float(0x7F800000);
   uint32_t best_i = 0xFFFFFFFFu;
@@ -179,6 +187,10 @@ extern "C" __global__ void uniserve_local_argmax_fp32(
   const int tid = threadIdx.x;
   const float* __restrict__ row_ptr = local_logits + row * shard_stride;
 
+#if __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
   float best_v = -__int_as_float(0x7F800000);
   uint32_t best_i = 0xFFFFFFFFu;
 
@@ -219,6 +231,10 @@ extern "C" __global__ void uniserve_reduce_argmax(
     int64_t vocab) {
   const int64_t row = static_cast<int64_t>(blockIdx.x) * 32 + threadIdx.x;
   if (row >= rows) return;
+
+#if __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
 
   const uint32_t vocab_u32 = static_cast<uint32_t>(vocab);
   float best_v = -__int_as_float(0x7F800000);
