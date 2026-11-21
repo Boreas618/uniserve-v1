@@ -330,6 +330,51 @@ fn a_compile_jobs_memory_bound_holds_for_every_process_it_starts() {
     }
 }
 
+/// J1, memory, counts the job's own processes: a job started by a process far larger than the
+/// job's bound (an engine's heap) runs to its end while its processes stay under the bound, and
+/// is killed once they exceed it.
+#[test]
+fn a_compile_jobs_memory_bound_counts_its_own_processes_not_the_process_that_started_it() {
+    const MIB: i64 = 1 << 20;
+
+    let root = tempfile::tempdir().unwrap();
+    let tree = tree(root.path());
+    let config = CompileConfig {
+        peak_memory: PeakMemory {
+            cuda: 256 << 20,
+            ..PeakMemory::default()
+        },
+        ..unreserved()
+    };
+    let jobs = jobs(root.path(), &tree, &root.path().join("modules"), &config);
+
+    // Resident in this process, the one every job is started from, while both jobs run: four
+    // times the jobs' bound.
+    let heap = std::hint::black_box(vec![1_u8; 1 << 30]);
+
+    let compiled = |bytes: i64| {
+        let constants = [
+            ("bytes", Value::from(bytes)),
+            ("session", Value::from(false)),
+        ];
+        jobs.ensure(&[Request::new(
+            jobs.key(&HOG_SOURCE, &constants).unwrap(),
+            &HOG_SOURCE,
+            &constants,
+        )])
+    };
+
+    let published = compiled(64 * MIB).expect("a job whose processes hold 64 MiB of 256 MiB");
+    assert!(published[0].join("module.cubin").is_file());
+
+    let refused = compiled(384 * MIB)
+        .expect_err("the bound ends a job whose processes hold 384 MiB against 256 MiB")
+        .to_string();
+    assert!(refused.contains("exceeded memory limit"), "{refused}");
+
+    drop(heap);
+}
+
 /// A build module whose output holds a named pipe beside its module.
 const PIPE: &[File] = &[File {
     path: "build.py",

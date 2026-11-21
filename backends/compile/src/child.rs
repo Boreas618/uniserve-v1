@@ -14,7 +14,8 @@
 //!   the kernel; a host whose kernel offers no Landlock runs no toolchain child at all
 //!   ([`Error::Unconfined`]).
 //! - **Time and memory.** The child ends within its wall-clock limit and the resident memory of
-//!   all its processes stays within its memory limit, or every one of them is killed.
+//!   all its processes (the program and every process it starts) stays within its memory limit,
+//!   or every one of them is killed.
 //! - **Lifetime.** Every process the child starts ends with it: when the child's program exits,
 //!   when a limit is reached, and when the process that started it dies.
 //!
@@ -26,6 +27,12 @@
 //! lifeline): the base's exit, however it happens, closes the pipe and the reaper kills the tree.
 //! A cgroup would hold the tree as well; the subreaper needs no delegated cgroup hierarchy, which
 //! a container's read-only cgroup file system does not give.
+//!
+//! The reaper is no process of the child: it runs none of the child's code and allocates nothing
+//! once forked, so its resident pages are the base's, which the fork shares copy-on-write (an
+//! engine's whole heap). The memory limit therefore bounds the processes beneath the reaper alone,
+//! the memory the child's own work holds, which a caller reserves for it before it starts
+//! (`compile_config.peak_memory`).
 
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
@@ -345,7 +352,7 @@ impl Child {
                     limit: self.timeout,
                 });
             } else if self.memory > 0 {
-                let observed = tree_memory(reaper as u32);
+                let observed = held_memory(reaper as u32);
                 if observed > self.memory {
                     limited = Some(Outcome::MemoryExceeded {
                         observed,
@@ -739,29 +746,38 @@ pub fn available_memory() -> Option<u64> {
     Some(kilobytes * 1024)
 }
 
-/// The resident memory in bytes of every process of the tree under `root`, found through each
-/// process's list of children: the reaper's subreaper role keeps every process of the child in
-/// that tree, whatever session or process group it moved to.
-fn tree_memory(root: u32) -> u64 {
-    let mut pending = vec![root];
+/// The resident memory in bytes of every process the reaper `reaper` holds: its descendants,
+/// found through each process's list of children, without the reaper itself. The reaper's
+/// subreaper role keeps every process of the child beneath it, whatever session or process group
+/// it moved to; the reaper's own pages are the base's (see the module's documentation).
+fn held_memory(reaper: u32) -> u64 {
+    let mut pending = children(reaper);
     let mut total: u64 = 0;
     while let Some(pid) = pending.pop() {
         total = total.saturating_add(resident(pid));
-        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
-            continue;
-        };
-        for task in tasks.flatten() {
-            let Ok(children) = std::fs::read_to_string(task.path().join("children")) else {
-                continue;
-            };
-            pending.extend(
-                children
-                    .split_ascii_whitespace()
-                    .filter_map(|child| child.parse::<u32>().ok()),
-            );
-        }
+        pending.extend(children(pid));
     }
     total
+}
+
+/// The direct children of the process `pid`, across all its threads; none for a process that
+/// ended.
+fn children(pid: u32) -> Vec<u32> {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for task in tasks.flatten() {
+        let Ok(listed) = std::fs::read_to_string(task.path().join("children")) else {
+            continue;
+        };
+        found.extend(
+            listed
+                .split_ascii_whitespace()
+                .filter_map(|child| child.parse::<u32>().ok()),
+        );
+    }
+    found
 }
 
 /// The resident memory of the process `pid` in bytes (`VmRSS`); none for a process that ended.
