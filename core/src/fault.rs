@@ -46,20 +46,29 @@ pub enum Fault {
     /// The package attempted to register an implementation after `main` returned.
     Sealed { interface: String, key: String },
 
-    /// A batch names a group the deployment does not have, or one whose batch is still running.
+    /// A batch names a group the deployment does not have, one the step names twice, or one with
+    /// `queue_depth` batches in flight.
     NoGroup(GroupId),
 
-    /// A piece of work names a request that is not running, or one whose step is in flight.
+    /// A piece of work names a request that is not running, one with `call_window` steps in
+    /// flight, or one whose steps in flight run on another group.
     NoRequest(RequestId),
 
     /// A piece of work computes no token.
     NoTokens(RequestId),
 
-    /// More tokens than the request has waiting.
+    /// More tokens than the model stated for the request's next step.
     BeyondPending {
         request: RequestId,
         tokens: u32,
         pending: u32,
+    },
+
+    /// The step's work on a group needs more positions than the group can reserve now.
+    BeyondRoom {
+        group: GroupId,
+        needed: u32,
+        free: u32,
     },
 
     /// More tokens or more requests than the step's budget.
@@ -111,6 +120,14 @@ impl fmt::Display for Fault {
             } => write!(
                 formatter,
                 "Fault::BeyondPending(request={request}, tokens={tokens}, pending={pending})"
+            ),
+            Self::BeyondRoom {
+                group,
+                needed,
+                free,
+            } => write!(
+                formatter,
+                "Fault::BeyondRoom(group={group}, needed={needed}, free={free})"
             ),
             Self::BeyondBudget => formatter.write_str("Fault::BeyondBudget"),
             Self::Twice(request) => write!(formatter, "Fault::Twice({request})"),

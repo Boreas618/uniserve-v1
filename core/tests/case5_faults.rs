@@ -20,9 +20,21 @@ use uniserve_core::registry::{Binding, Registry};
 use uniserve_core::requests::{Input as ReqInput, Requests};
 use uniserve_core::scheduler::{
     Batch, Budget, Executor, ExecutorInput, ExecutorOutput, Input as SchedInput,
-    Output as SchedOutput, Scheduler, Work,
+    Output as SchedOutput, Pick, Scheduler, Work,
 };
 use uniserve_core::{Fault, Machine};
+
+/// The question the scheduler put last; the clock at `now` puts it when none is open.
+fn question(sched: &mut Scheduler, now: u64) -> Pick {
+    if let Some(SchedOutput::Pick(pick)) = sched.next() {
+        return pick;
+    }
+    sched.take(SchedInput::Tick { now });
+    match sched.next() {
+        Some(SchedOutput::Pick(pick)) => pick,
+        other => panic!("expected the question of a step, got {other:?}"),
+    }
+}
 
 #[test]
 fn case5_faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin() {
@@ -32,19 +44,19 @@ fn case5_faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin()
             tokens: 8,
             requests: 4,
             queue_depth: 1,
+            call_window: 1,
         },
         2,
     );
-    sched.take(SchedInput::Arrived {
+    sched.take(SchedInput::Demand {
         request: 1,
         pending: 3,
     });
-    sched.take(SchedInput::Arrived {
+    sched.take(SchedInput::Demand {
         request: 2,
         pending: 2,
     });
-
-    let before = sched.clone();
+    let mut now = 0;
 
     // Illegal schedules: nonexistent group, nonexistent request, zero tokens, beyond pending,
     // duplicate request across batches.
@@ -115,11 +127,17 @@ fn case5_faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin()
     ];
 
     for (batches, expected_fault) in bad_picks {
-        sched.take(SchedInput::Picked(batches));
+        now += 1;
+        let pick = question(&mut sched, now);
+        sched.take(pick.answer(batches));
         assert_eq!(sched.next(), Some(SchedOutput::Fault(expected_fault)));
         assert_eq!(sched.next(), None);
         // State is completely untouched after every rejected pick.
-        assert_eq!(sched, before);
+        assert_eq!((sched.pending(1), sched.pending(2)), (Some(3), Some(2)));
+        assert!(sched.is_ready(1) && sched.is_ready(2));
+        assert_eq!((sched.group_in_flight(0), sched.group_in_flight(1)), (0, 0));
+        assert_eq!(sched.refusals(), 0);
+        assert!(sched.check_invariants().is_ok());
     }
 
     // Stall watchdog: a schedule returning empty batches past the stall bound triggers
@@ -138,11 +156,15 @@ fn case5_faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin()
         Some(&"deploy/faulty-sched")
     );
 
-    sched.take(SchedInput::Picked(vec![]));
-    assert_eq!(sched.next(), None);
-    sched.take(SchedInput::Picked(vec![]));
-    assert_eq!(sched.next(), None);
-    sched.take(SchedInput::Picked(vec![]));
+    for _ in 0..2 {
+        now += 1;
+        let pick = question(&mut sched, now);
+        sched.take(pick.answer(vec![]));
+        assert_eq!(sched.next(), None);
+    }
+    now += 1;
+    let pick = question(&mut sched, now);
+    sched.take(pick.answer(vec![]));
     assert_eq!(
         sched.next(),
         Some(SchedOutput::Fault(Fault::Stalled {
@@ -160,7 +182,8 @@ fn case5_faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin()
     );
 
     // Built-in `arrival` now picks the waiting requests cleanly with zero failed requests.
-    sched.take(SchedInput::Picked(vec![Batch {
+    let pick = question(&mut sched, now + 1);
+    sched.take(pick.answer(vec![Batch {
         group: 0,
         work: vec![
             Work {

@@ -14,8 +14,8 @@ use proto::request::RequestId;
 use uniserve_core::Machine as _;
 use uniserve_core::requests::{Input as ReqInput, Requests};
 use uniserve_core::scheduler::{
-    Batch as CoreBatch, Budget as CoreBudget, Input as SchedInput, Output as SchedOutput,
-    Scheduler as CoreScheduler, Work as CoreWork,
+    Batch as CoreBatch, Budget as CoreBudget, Input as SchedInput, Launch as CoreLaunch,
+    Output as SchedOutput, Pick as CorePick, Scheduler as CoreScheduler, Work as CoreWork,
 };
 
 use crate::batch::{Batch, BatchId};
@@ -32,10 +32,17 @@ pub(super) struct CoreDriver {
     /// Deferred `(num_groups, max_tokens, max_calls, max_queue_depth)` ceiling update waiting for
     /// in-flight batches to drain before rebuilding `CoreScheduler`.
     pending_ceilings: Option<(u32, u32, usize, u32)>,
-    /// Per core group, the native batches of each step the core launched there, oldest first.
-    /// The core holds one batch per group and step; the step's native batches of that group (one
-    /// per function) are its parts, and the core's batch ends when the last of them ends.
-    launches: HashMap<u32, VecDeque<HashSet<BatchId>>>,
+    /// The core's open question of the next step, answered by the step's accepted calls.
+    pick: Option<CorePick>,
+    /// The core's faults since the last step was launched.
+    faults: Vec<uniserve_core::Fault>,
+    /// Per core group, the native batches of each step the core launched there, oldest first,
+    /// with the core's launch of that batch. The core holds one batch per group and step; the
+    /// step's native batches of that group (one per function) are its parts, and the core's batch
+    /// ends, by consuming its launch, when the last of them ends.
+    launches: HashMap<u32, VecDeque<(HashSet<BatchId>, CoreLaunch)>>,
+    /// Steps begun, the driver's clock for the core's step questions.
+    steps: u64,
     /// The core group of every native batch in `launches`.
     launched_batches: HashMap<BatchId, u32>,
     /// Tracks requests currently admitted in `CoreScheduler` (`request -> active`).
@@ -58,10 +65,12 @@ impl CoreDriver {
             .unwrap_or(1)
             .max(1);
         let max_in_flight = (max_queue_depth as usize).max(2);
+        // A request has at most as many steps in flight as its group has batches.
         let budget = CoreBudget {
             tokens: max_tokens.max(1),
             requests: u32::try_from(max_calls).unwrap_or(u32::MAX).max(1),
             queue_depth: max_queue_depth,
+            call_window: max_queue_depth,
         };
         // Production starvation is enforced by wall-clock `starvation_timeout`; `CoreScheduler`
         // validates group ownership, budget ceilings, duplicate-writer isolation, and queue depth.
@@ -73,7 +82,10 @@ impl CoreDriver {
             queue_depth: max_queue_depth as usize,
             max_in_flight,
             pending_ceilings: None,
+            pick: None,
+            faults: Vec::new(),
             launches: HashMap::new(),
+            steps: 0,
             launched_batches: HashMap::new(),
             active_sched: HashMap::new(),
             active_reqs: HashMap::new(),
@@ -92,8 +104,13 @@ impl CoreDriver {
             tokens: max_tokens.max(1),
             requests: u32::try_from(max_calls).unwrap_or(u32::MAX).max(1),
             queue_depth: max_queue_depth.max(1),
+            call_window: max_queue_depth.max(1),
         };
+        // The rebuilt scheduler put no question yet, and holds no batch the old one launched:
+        // the next step's clock puts its question.
         self.scheduler = CoreScheduler::new(num_groups.max(1), budget, u32::MAX);
+        self.pick = None;
+        self.launches.clear();
         self.queue_depth = max_queue_depth.max(1) as usize;
         self.max_in_flight = self.queue_depth.max(2);
         if self.active_reqs.is_empty() {
@@ -148,7 +165,7 @@ impl CoreDriver {
         self.in_flight_steps.entry(id).or_default().clear();
 
         if !self.active_sched.contains_key(&id) {
-            self.scheduler.take(SchedInput::Arrived {
+            self.scheduler.take(SchedInput::Demand {
                 request: id.0,
                 pending: pending.max(1),
             });
@@ -193,9 +210,18 @@ impl CoreDriver {
         self.drain_requests();
     }
 
-    /// The work of a step the core has accepted so far, one core batch per worker group.
-    pub(super) fn begin_step(&self) -> StepPick {
+    /// The work of a step the core has accepted so far, one core batch per worker group. The step
+    /// clock lets the core put the step's question.
+    pub(super) fn begin_step(&mut self) -> StepPick {
+        self.tick();
         StepPick::default()
+    }
+
+    /// Gives the core the driver's step clock, so it puts a question the last answer left unasked.
+    fn tick(&mut self) {
+        self.steps += 1;
+        self.scheduler.take(SchedInput::Tick { now: self.steps });
+        self.drain_scheduler();
     }
 
     /// Asks the core whether request `id` may compute `tokens` tokens on core group `group` in
@@ -217,27 +243,9 @@ impl CoreDriver {
         tokens: u32,
     ) -> Result<(), package::Fault> {
         // The request's waiting tokens are a fact of its state, given to the core before it
-        // judges the answer that names it.
-        if self.active_sched.contains_key(&id) {
-            if self.scheduler.pending(id.0) != Some(pending) {
-                self.scheduler.take(SchedInput::Demand {
-                    request: id.0,
-                    pending,
-                });
-                self.drain_scheduler();
-            }
-        } else {
-            self.scheduler.take(SchedInput::Arrived {
-                request: id.0,
-                pending,
-            });
-            self.drain_scheduler();
-            self.active_sched.insert(id, ());
-        }
-        if self.scheduler.pending(id.0).is_none() {
-            // The core ended the request at its last finished batch; it arrives again.
-            self.active_sched.remove(&id);
-            self.scheduler.take(SchedInput::Arrived {
+        // judges the answer that names it; the first statement registers the request.
+        if self.scheduler.pending(id.0) != Some(pending) {
+            self.scheduler.take(SchedInput::Demand {
                 request: id.0,
                 pending,
             });
@@ -269,22 +277,28 @@ impl CoreDriver {
         if pick.batches.is_empty() {
             return Ok(());
         }
-        let launched: Vec<u32> = pick.batches.iter().map(|batch| batch.group).collect();
-        self.scheduler.take(SchedInput::Picked(pick.batches));
-        let mut refusal = None;
-        while let Some(out) = self.scheduler.next() {
-            if let SchedOutput::Fault(fault) = out {
-                refusal = Some(fault);
-            }
+        // The calls were accepted against the state the open question was put in; a question the
+        // last answer left unasked is put by the step clock.
+        if self.pick.is_none() {
+            self.tick();
         }
-        if let Some(fault) = refusal {
+        let Some(question) = self.pick.take() else {
+            return Err(
+                "uniserve-core put no question for a step whose every call it accepted".to_owned(),
+            );
+        };
+        self.faults.clear();
+        self.scheduler.take(question.answer(pick.batches));
+        let launched = self.drain_scheduler();
+        if let Some(fault) = self.faults.first() {
             return Err(format!(
                 "uniserve-core refused a step whose every call it accepted: {fault:?}"
             ));
         }
 
         // The core's batch of each group is the step's native token batches of that group.
-        for group in launched {
+        for launch in launched {
+            let group = launch.group();
             let parts: HashSet<BatchId> = sealed
                 .iter()
                 .filter(|batch| core_group(batch, groups) == Some(group))
@@ -293,7 +307,10 @@ impl CoreDriver {
             for &id in &parts {
                 self.launched_batches.insert(id, group);
             }
-            self.launches.entry(group).or_default().push_back(parts);
+            self.launches
+                .entry(group)
+                .or_default()
+                .push_back((parts, launch));
         }
 
         for (id, bound) in pick.launches {
@@ -315,17 +332,21 @@ impl CoreDriver {
     pub(super) fn on_batch_finished(&mut self, batch_id: BatchId) {
         if let Some(group) = self.launched_batches.remove(&batch_id) {
             let queue = self.launches.entry(group).or_default();
-            if let Some(parts) = queue.iter_mut().find(|parts| parts.contains(&batch_id)) {
+            if let Some((parts, _)) = queue
+                .iter_mut()
+                .find(|(parts, _)| parts.contains(&batch_id))
+            {
                 parts.remove(&batch_id);
             }
-            while queue.front().is_some_and(HashSet::is_empty) {
-                queue.pop_front();
-                self.scheduler.take(SchedInput::Finished { group });
-                while let Some(out) = self.scheduler.next() {
-                    if let SchedOutput::Ended(req) = out {
-                        self.active_sched.remove(&RequestId(req));
-                    }
+            let mut ended = Vec::new();
+            while queue.front().is_some_and(|(parts, _)| parts.is_empty()) {
+                if let Some((_, launch)) = queue.pop_front() {
+                    ended.push(launch);
                 }
+            }
+            for launch in ended {
+                self.scheduler.take(launch.finished());
+                self.drain_scheduler();
             }
         }
         if self.launched_batches.is_empty()
@@ -425,8 +446,18 @@ impl CoreDriver {
         ))
     }
 
-    fn drain_scheduler(&mut self) {
-        while self.scheduler.next().is_some() {}
+    /// Takes the core scheduler's outputs: its question is kept to be answered, its faults are
+    /// recorded, and the launches are returned in the order the core gave them.
+    fn drain_scheduler(&mut self) -> Vec<CoreLaunch> {
+        let mut launched = Vec::new();
+        while let Some(output) = self.scheduler.next() {
+            match output {
+                SchedOutput::Pick(question) => self.pick = Some(question),
+                SchedOutput::Launch(launch) => launched.push(launch),
+                SchedOutput::Fault(fault) => self.faults.push(fault),
+            }
+        }
+        launched
     }
 
     fn drain_requests(&mut self) {
