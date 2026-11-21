@@ -2138,7 +2138,7 @@ struct RequestsDriver {
 impl RequestsDriver {
     fn new(scenario: &str, ranks: Vec<RankId>, prompt_len: BTreeMap<u64, usize>) -> Self {
         let reqs: Vec<u64> = prompt_len.keys().copied().collect();
-        let machine = Requests::new(ranks.iter().copied());
+        let machine = Requests::new(ranks.iter().copied(), 2);
         let mut drv = Self {
             reqs: reqs.clone(),
             machine,
@@ -2171,6 +2171,7 @@ impl RequestsDriver {
 .collect(),
                         ),
                     ),
+                    ("max_in_flight", Json::usize(2)),
                 ]),
             ),
             ("state", state),
@@ -2188,7 +2189,7 @@ impl RequestsDriver {
         let mut token_origin = Vec::new();
         let mut mounted = Vec::new();
         let mut ctx_committed = Vec::new();
-        let mut step = Vec::new();
+        let mut steps = Vec::new();
 
         for &q in &self.reqs {
             let k = q.to_string();
@@ -2203,7 +2204,7 @@ impl RequestsDriver {
                     token_origin.push((k.clone(), Json::Arr(vec![])));
                     mounted.push((k.clone(), Json::Bool(false)));
                     ctx_committed.push((k.clone(), Json::usize(0)));
-                    step.push((k, Json::Null));
+                    steps.push((k, Json::Arr(vec![])));
                 }
                 Some(rec) => {
                     let st_s = match rec.state {
@@ -2246,25 +2247,30 @@ impl RequestsDriver {
                     token_origin.push((k.clone(), Json::Arr(origins)));
                     mounted.push((k.clone(), Json::Bool(rec.mounted)));
                     ctx_committed.push((k.clone(), Json::usize(rec.ctx_committed)));
-                    let step_j = match &rec.step {
-                        None => Json::Null,
-                        Some(s) => Json::obj(vec![
-                            ("gen", Json::Uint(s.engine_gen)),
-                            ("req", Json::Uint(q)),
-                            ("count", Json::usize(s.count)),
-                            (
-                                "ranks",
-                                Json::Arr(
-                                    s.ranks_done
-.iter()
-.map(|&r| Json::Uint(u64::from(r)))
-.collect(),
-                                ),
-                            ),
-                            ("ctx_done", Json::Bool(s.context_committed)),
-                        ]),
-                    };
-                    step.push((k, step_j));
+                    let steps_j = Json::Arr(
+                        rec.steps
+                            .iter()
+                            .map(|s| {
+                                Json::obj(vec![
+                                    ("gen", Json::Uint(s.engine_gen)),
+                                    ("req", Json::Uint(q)),
+                                    ("bound", Json::usize(s.bound)),
+                                    ("committed", Json::usize(s.committed)),
+                                    (
+                                        "ranks",
+                                        Json::Arr(
+                                            s.ranks_done
+                                                .iter()
+                                                .map(|&r| Json::Uint(u64::from(r)))
+                                                .collect(),
+                                        ),
+                                    ),
+                                    ("ctx_done", Json::Bool(s.context_committed)),
+                                ])
+                            })
+                            .collect(),
+                    );
+                    steps.push((k, steps_j));
                 }
             }
         }
@@ -2282,7 +2288,7 @@ impl RequestsDriver {
             ("loss_count", Json::Uint(self.machine.loss_count())),
             ("mounted", Json::Obj(mounted)),
             ("ctx_committed", Json::Obj(ctx_committed)),
-            ("step", Json::Obj(step)),
+            ("steps", Json::Obj(steps)),
         ])
     }
 
@@ -2306,11 +2312,11 @@ impl RequestsDriver {
             ReqInput::Mount { request } => {
                 ("Mount", Json::obj(vec![("q", Json::Uint(*request))]))
             }
-            ReqInput::Launch { request, count } => (
+            ReqInput::Launch { request, bound } => (
                 "Launch",
                 Json::obj(vec![
                     ("q", Json::Uint(*request)),
-                    ("cnt", Json::usize(*count)),
+                    ("bound", Json::usize(*bound)),
                 ]),
             ),
             ReqInput::RankFinish { request, rank } => (
@@ -2320,23 +2326,29 @@ impl RequestsDriver {
                     ("r", Json::Uint(u64::from(*rank))),
                 ]),
             ),
-            ReqInput::ContextCommit { request } => (
+            ReqInput::ContextCommit { request, committed } => (
                 "ContextCommit",
-                Json::obj(vec![("q", Json::Uint(*request))]),
-            ),
-            ReqInput::RecordCommitPosOnly { request } => (
-                "RecordCommitPosOnly",
-                Json::obj(vec![("q", Json::Uint(*request))]),
-            ),
-            ReqInput::RecordCommitToken { request, token,.. } => (
-                "RecordCommitToken",
                 Json::obj(vec![
                     ("q", Json::Uint(*request)),
-                    ("tok", Json::Uint(u64::from(*token))),
+                    ("committed", Json::usize(*committed)),
                 ]),
             ),
-            ReqInput::RecordFinish { request,.. } => (
+            ReqInput::RecordCommitTokens { request, tokens, .. } => (
+                "RecordCommitTokens",
+                Json::obj(vec![
+                    ("q", Json::Uint(*request)),
+                    (
+                        "tokens",
+                        Json::Arr(tokens.iter().map(|&t| Json::Uint(u64::from(t))).collect()),
+                    ),
+                ]),
+            ),
+            ReqInput::RecordFinish { request, .. } => (
                 "RecordFinish",
+                Json::obj(vec![("q", Json::Uint(*request))]),
+            ),
+            ReqInput::Discard { request } => (
+                "Discard",
                 Json::obj(vec![("q", Json::Uint(*request))]),
             ),
             ReqInput::LoseEngine => ("LoseEngine", Json::obj(vec![])),
@@ -2388,19 +2400,11 @@ fn export_requests_traces() {
             [ReqOutput::Rejected {.. }]
         ));
         drv.apply(ReqInput::Mount { request: 1 });
-        // Refusal: launch 0 tokens or beyond pending.
+        // Refusal: launch 0 tokens.
         assert!(matches!(
             drv.apply(ReqInput::Launch {
                 request: 1,
-                count: 0
-            })
-.as_slice(),
-            [ReqOutput::Rejected {.. }]
-        ));
-        assert!(matches!(
-            drv.apply(ReqInput::Launch {
-                request: 1,
-                count: 5
+                bound: 0
             })
 .as_slice(),
             [ReqOutput::Rejected {.. }]
@@ -2409,7 +2413,7 @@ fn export_requests_traces() {
         // Chunk 1 of prefill: 2 of 4 prompt tokens.
         drv.apply(ReqInput::Launch {
             request: 1,
-            count: 2,
+            bound: 2,
         });
         drv.apply(ReqInput::RankFinish {
             request: 1,
@@ -2433,7 +2437,11 @@ fn export_requests_traces() {
             [ReqOutput::Rejected {.. }]
         ));
         assert!(matches!(
-            drv.apply(ReqInput::ContextCommit { request: 1 }).as_slice(),
+            drv.apply(ReqInput::ContextCommit {
+                request: 1,
+                committed: 2,
+            })
+.as_slice(),
             [ReqOutput::Rejected {.. }]
         ));
         drv.apply(ReqInput::RankFinish {
@@ -2444,29 +2452,40 @@ fn export_requests_traces() {
             request: 1,
             rank: 2,
         });
-        // Refusal: RecordCommitPosOnly before ContextCommit.
+        // Refusal: RecordCommitTokens before ContextCommit.
         assert!(matches!(
-            drv.apply(ReqInput::RecordCommitPosOnly { request: 1 })
-.as_slice(),
-            [ReqOutput::Rejected {.. }]
-        ));
-        drv.apply(ReqInput::ContextCommit { request: 1 });
-        // Refusal: RecordCommitToken when pos (2) < total_len (4).
-        assert!(matches!(
-            drv.apply(ReqInput::RecordCommitToken {
+            drv.apply(ReqInput::RecordCommitTokens {
                 request: 1,
-                token: 50,
+                tokens: vec![],
                 named_outputs: BTreeMap::new(),
             })
 .as_slice(),
             [ReqOutput::Rejected {.. }]
         ));
-        drv.apply(ReqInput::RecordCommitPosOnly { request: 1 });
+        drv.apply(ReqInput::ContextCommit {
+            request: 1,
+            committed: 2,
+        });
+        // Refusal: RecordCommitTokens with a generated token when pos (2) < total_len (4).
+        assert!(matches!(
+            drv.apply(ReqInput::RecordCommitTokens {
+                request: 1,
+                tokens: vec![50],
+                named_outputs: BTreeMap::new(),
+            })
+.as_slice(),
+            [ReqOutput::Rejected {.. }]
+        ));
+        drv.apply(ReqInput::RecordCommitTokens {
+            request: 1,
+            tokens: vec![],
+            named_outputs: BTreeMap::new(),
+        });
 
         // Chunk 2 of prefill: remaining 2 tokens -> reaches total_len=4, emits first token.
         drv.apply(ReqInput::Launch {
             request: 1,
-            count: 2,
+            bound: 2,
         });
         for r in [0, 1, 2] {
             drv.apply(ReqInput::RankFinish {
@@ -2474,8 +2493,11 @@ fn export_requests_traces() {
                 rank: r,
             });
         }
-        drv.apply(ReqInput::ContextCommit { request: 1 });
-        // Refusal: RecordFinish requires >= 1 generated token; RecordCommitPosOnly rejected at tail.
+        drv.apply(ReqInput::ContextCommit {
+            request: 1,
+            committed: 2,
+        });
+        // Refusal: RecordFinish requires >= 1 generated token; empty RecordCommitTokens rejected at tail.
         assert!(matches!(
             drv.apply(ReqInput::RecordFinish {
                 request: 1,
@@ -2485,20 +2507,24 @@ fn export_requests_traces() {
             [ReqOutput::Rejected {.. }]
         ));
         assert!(matches!(
-            drv.apply(ReqInput::RecordCommitPosOnly { request: 1 })
+            drv.apply(ReqInput::RecordCommitTokens {
+                request: 1,
+                tokens: vec![],
+                named_outputs: BTreeMap::new(),
+            })
 .as_slice(),
             [ReqOutput::Rejected {.. }]
         ));
-        drv.apply(ReqInput::RecordCommitToken {
+        drv.apply(ReqInput::RecordCommitTokens {
             request: 1,
-            token: 50,
+            tokens: vec![50],
             named_outputs: BTreeMap::from([("logprob".to_owned(), vec![1, 2])]),
         });
 
         // Decode step 1: compute pos 5 (token 50), emit token 60.
         drv.apply(ReqInput::Launch {
             request: 1,
-            count: 1,
+            bound: 1,
         });
         for r in [2, 0, 1] {
             drv.apply(ReqInput::RankFinish {
@@ -2506,17 +2532,20 @@ fn export_requests_traces() {
                 rank: r,
             });
         }
-        drv.apply(ReqInput::ContextCommit { request: 1 });
-        drv.apply(ReqInput::RecordCommitToken {
+        drv.apply(ReqInput::ContextCommit {
             request: 1,
-            token: 60,
+            committed: 1,
+        });
+        drv.apply(ReqInput::RecordCommitTokens {
+            request: 1,
+            tokens: vec![60],
             named_outputs: BTreeMap::new(),
         });
 
         // Final step: compute pos 6 (token 60) and RecordFinish.
         drv.apply(ReqInput::Launch {
             request: 1,
-            count: 1,
+            bound: 1,
         });
         for r in [1, 2, 0] {
             drv.apply(ReqInput::RankFinish {
@@ -2524,7 +2553,10 @@ fn export_requests_traces() {
                 rank: r,
             });
         }
-        drv.apply(ReqInput::ContextCommit { request: 1 });
+        drv.apply(ReqInput::ContextCommit {
+            request: 1,
+            committed: 1,
+        });
         drv.apply(ReqInput::RecordFinish {
             request: 1,
             named_outputs: BTreeMap::new(),
@@ -2533,7 +2565,7 @@ fn export_requests_traces() {
         assert!(matches!(
             drv.apply(ReqInput::Launch {
                 request: 1,
-                count: 1
+                bound: 1
             })
 .as_slice(),
             [ReqOutput::Rejected {.. }]
@@ -2547,7 +2579,7 @@ fn export_requests_traces() {
     );
 
     // Positive 2: two engine losses across 2 concurrent requests, including loss mid-rank-barrier
-    // and loss RIGHT BETWEEN ContextCommit and RecordCommitToken (durablePos > recPos).
+    // and loss RIGHT BETWEEN ContextCommit and RecordCommitTokens (durablePos > recPos).
     let loss_trace = {
         let mut drv = RequestsDriver::new(
             "pos_engine_loss_two_phase",
@@ -2570,7 +2602,7 @@ fn export_requests_traces() {
         // Req 2 finishes prefill and commits token 10.
         drv.apply(ReqInput::Launch {
             request: 2,
-            count: 2,
+            bound: 2,
         });
         drv.apply(ReqInput::RankFinish {
             request: 2,
@@ -2580,17 +2612,20 @@ fn export_requests_traces() {
             request: 2,
             rank: 1,
         });
-        drv.apply(ReqInput::ContextCommit { request: 2 });
-        drv.apply(ReqInput::RecordCommitToken {
+        drv.apply(ReqInput::ContextCommit {
             request: 2,
-            token: 10,
+            committed: 2,
+        });
+        drv.apply(ReqInput::RecordCommitTokens {
+            request: 2,
+            tokens: vec![10],
             named_outputs: BTreeMap::new(),
         });
 
         // Req 1 launches and completes only rank 0 -> LoseEngine #1 discards partial step.
         drv.apply(ReqInput::Launch {
             request: 1,
-            count: 2,
+            bound: 2,
         });
         drv.apply(ReqInput::RankFinish {
             request: 1,
@@ -2619,7 +2654,7 @@ fn export_requests_traces() {
         // Req 1 reaches ContextCommit (durablePos=2, recPos=0) -> LoseEngine #2 BEFORE RecordCommit!
         drv.apply(ReqInput::Launch {
             request: 1,
-            count: 2,
+            bound: 2,
         });
         drv.apply(ReqInput::RankFinish {
             request: 1,
@@ -2629,7 +2664,10 @@ fn export_requests_traces() {
             request: 1,
             rank: 1,
         });
-        drv.apply(ReqInput::ContextCommit { request: 1 });
+        drv.apply(ReqInput::ContextCommit {
+            request: 1,
+            committed: 2,
+        });
         drv.apply(ReqInput::LoseEngine);
         drv.apply(ReqInput::RestartEngine);
 
@@ -2640,7 +2678,7 @@ fn export_requests_traces() {
         // Finish req 2 (pos 3).
         drv.apply(ReqInput::Launch {
             request: 2,
-            count: 1,
+            bound: 1,
         });
         drv.apply(ReqInput::RankFinish {
             request: 2,
@@ -2650,7 +2688,10 @@ fn export_requests_traces() {
             request: 2,
             rank: 1,
         });
-        drv.apply(ReqInput::ContextCommit { request: 2 });
+        drv.apply(ReqInput::ContextCommit {
+            request: 2,
+            committed: 1,
+        });
         drv.apply(ReqInput::RecordFinish {
             request: 2,
             named_outputs: BTreeMap::new(),
@@ -2659,7 +2700,7 @@ fn export_requests_traces() {
         // Complete req 1: prefill -> token 11 -> decode -> RecordFinish.
         drv.apply(ReqInput::Launch {
             request: 1,
-            count: 2,
+            bound: 2,
         });
         drv.apply(ReqInput::RankFinish {
             request: 1,
@@ -2669,15 +2710,18 @@ fn export_requests_traces() {
             request: 1,
             rank: 1,
         });
-        drv.apply(ReqInput::ContextCommit { request: 1 });
-        drv.apply(ReqInput::RecordCommitToken {
+        drv.apply(ReqInput::ContextCommit {
             request: 1,
-            token: 11,
+            committed: 2,
+        });
+        drv.apply(ReqInput::RecordCommitTokens {
+            request: 1,
+            tokens: vec![11],
             named_outputs: BTreeMap::new(),
         });
         drv.apply(ReqInput::Launch {
             request: 1,
-            count: 1,
+            bound: 1,
         });
         drv.apply(ReqInput::RankFinish {
             request: 1,
@@ -2687,7 +2731,10 @@ fn export_requests_traces() {
             request: 1,
             rank: 1,
         });
-        drv.apply(ReqInput::ContextCommit { request: 1 });
+        drv.apply(ReqInput::ContextCommit {
+            request: 1,
+            committed: 1,
+        });
         drv.apply(ReqInput::RecordFinish {
             request: 1,
             named_outputs: BTreeMap::new(),
@@ -2723,11 +2770,11 @@ fn export_requests_traces() {
         }
         drv.apply(ReqInput::Launch {
             request: 1,
-            count: 1,
+            bound: 1,
         });
         drv.apply(ReqInput::Launch {
             request: 3,
-            count: 2,
+            bound: 2,
         });
         drv.apply(ReqInput::RankFinish {
             request: 1,
@@ -2741,18 +2788,28 @@ fn export_requests_traces() {
             request: 1,
             rank: 1,
         });
-        drv.apply(ReqInput::ContextCommit { request: 1 });
-        drv.apply(ReqInput::RecordCommitToken {
+        drv.apply(ReqInput::ContextCommit {
             request: 1,
-            token: 15,
+            committed: 1,
+        });
+        drv.apply(ReqInput::RecordCommitTokens {
+            request: 1,
+            tokens: vec![15],
             named_outputs: BTreeMap::new(),
         });
         drv.apply(ReqInput::RankFinish {
             request: 3,
             rank: 0,
         });
-        drv.apply(ReqInput::ContextCommit { request: 3 });
-        drv.apply(ReqInput::RecordCommitPosOnly { request: 3 });
+        drv.apply(ReqInput::ContextCommit {
+            request: 3,
+            committed: 2,
+        });
+        drv.apply(ReqInput::RecordCommitTokens {
+            request: 3,
+            tokens: vec![],
+            named_outputs: BTreeMap::new(),
+        });
 
         drv.apply(ReqInput::LoseEngine);
         drv.apply(ReqInput::RestartEngine);
@@ -2762,7 +2819,7 @@ fn export_requests_traces() {
         for (q, cnt) in [(1, 1), (2, 2), (3, 1)] {
             drv.apply(ReqInput::Launch {
                 request: q,
-                count: cnt,
+                bound: cnt,
             });
             drv.apply(ReqInput::RankFinish {
                 request: q,
@@ -2772,20 +2829,23 @@ fn export_requests_traces() {
                 request: q,
                 rank: 1,
             });
-            drv.apply(ReqInput::ContextCommit { request: q });
+            drv.apply(ReqInput::ContextCommit {
+                request: q,
+                committed: cnt,
+            });
         }
         drv.apply(ReqInput::RecordFinish {
             request: 1,
             named_outputs: BTreeMap::new(),
         });
-        drv.apply(ReqInput::RecordCommitToken {
+        drv.apply(ReqInput::RecordCommitTokens {
             request: 2,
-            token: 25,
+            tokens: vec![25],
             named_outputs: BTreeMap::new(),
         });
-        drv.apply(ReqInput::RecordCommitToken {
+        drv.apply(ReqInput::RecordCommitTokens {
             request: 3,
-            token: 35,
+            tokens: vec![35],
             named_outputs: BTreeMap::new(),
         });
         drv.lines
@@ -2812,10 +2872,10 @@ fn export_requests_traces() {
         ),
     );
 
-    // Negative 2: RecordCommitPosOnly claimed accepted before ContextCommit (violates Q3).
+    // Negative 2: RecordCommitTokens claimed accepted before ContextCommit (violates Q3).
     let mut neg2 = prefill_decode_trace;
     for rec in neg2.iter_mut().skip(1) {
-        if rec.is_step("RecordCommitPosOnly", true) {
+        if rec.is_step("RecordCommitTokens", true) {
             if let Some(r) = rec.get_mut("refused") {
                 *r = Json::Bool(false);
             }
@@ -2828,19 +2888,22 @@ fn export_requests_traces() {
         &mark_negative(
             neg2,
             "neg_record_before_context",
-            "RecordCommitPosOnly accepted before ContextCommit",
+            "RecordCommitTokens accepted before ContextCommit",
         ),
     );
 
-    // Negative 3: RecordCommitToken injected with no active step (violates Q1).
+    // Negative 3: RecordCommitTokens injected with no active step (violates Q1).
     let mut neg3 = multi_trace;
     if let Some(last) = neg3.last().cloned() {
         let mut fake = last;
         if let Some(a) = fake.get_mut("action") {
-            *a = Json::str("RecordCommitToken");
+            *a = Json::str("RecordCommitTokens");
         }
         if let Some(args) = fake.get_mut("args") {
-            *args = Json::obj(vec![("q", Json::Uint(2)), ("tok", Json::Uint(25))]);
+            *args = Json::obj(vec![
+                ("q", Json::Uint(2)),
+                ("tokens", Json::Arr(vec![Json::Uint(25)])),
+            ]);
         }
         if let Some(r) = fake.get_mut("refused") {
             *r = Json::Bool(false);
@@ -2856,7 +2919,7 @@ fn export_requests_traces() {
         &mark_negative(
             neg3,
             "neg_unlaunched_token",
-            "RecordCommitToken attempted with no active launched step",
+            "RecordCommitTokens attempted with no active launched step",
         ),
     );
 
@@ -2918,13 +2981,22 @@ impl ContextsDriver {
         scenario: &str,
         b: usize,
         max_len: usize,
-        max_drafts: usize,
+        max_bound: usize,
         decls: Vec<ContextDecl>,
         caps: Vec<usize>,
         total_blocks: usize,
         requests: Vec<(usize, Vec<u32>)>,
     ) -> Self {
-        let mut machine = Contexts::new(b, max_len, decls.clone(), caps.clone(), total_blocks);
+        let max_in_flight = 2usize;
+        let mut machine = Contexts::new(
+            b,
+            max_len,
+            max_bound,
+            max_in_flight,
+            decls.clone(),
+            caps.clone(),
+            total_blocks,
+        );
         let mut req_inits = Vec::new();
         for (id, (home, prompt)) in requests.into_iter().enumerate() {
             machine.take(CtxInput::AddRequest {
@@ -2947,7 +3019,8 @@ impl ContextsDriver {
         let config = Json::obj(vec![
             ("b", Json::usize(b)),
             ("max_len", Json::usize(max_len)),
-            ("max_drafts", Json::usize(max_drafts)),
+            ("max_bound", Json::usize(max_bound)),
+            ("max_in_flight", Json::usize(max_in_flight)),
             (
                 "vocab",
                 Json::Arr(vocab.iter().map(|&t| Json::Uint(u64::from(t))).collect()),
@@ -3051,7 +3124,7 @@ impl ContextsDriver {
         let mut grp = Vec::new();
         let mut tab = Vec::new();
         let mut live = Vec::new();
-        let mut step = Vec::new();
+        let mut steps = Vec::new();
 
         for (r, req) in self.machine.requests().iter().enumerate() {
             let k = r.to_string();
@@ -3080,30 +3153,49 @@ impl ContextsDriver {
                 k.clone(),
                 Json::Arr(req.live.iter().copied().map(Self::opt_blk).collect()),
             ));
-            let st_j = match &req.step {
-                None => Json::Null,
-                Some(s) => Json::obj(vec![
-                    ("base", Json::usize(s.base)),
-                    ("top", Json::usize(s.top)),
-                    (
-                        "inputs",
-                        Json::Arr(s.inputs.iter().map(|&t| Json::Uint(u64::from(t))).collect()),
-                    ),
-                    ("fwd", Json::Bool(s.forwarded)),
-                    (
-                        "blk",
-                        Json::Arr(
-                            s.blocks
-.iter()
-.map(|row| {
-                                    Json::Arr(row.iter().copied().map(Self::opt_blk).collect())
-                                })
-.collect(),
-                        ),
-                    ),
-                ]),
-            };
-            step.push((k, st_j));
+            let st_j = Json::Arr(
+                req.steps
+                    .iter()
+                    .map(|s| {
+                        let inputs: Vec<u32> = if s.forwarded {
+                            let mut inp = s.out[..s.committed_pos].to_vec();
+                            while inp.len() < s.top {
+                                inp.push(wrong_token(&inp));
+                            }
+                            inp
+                        } else {
+                            Vec::new()
+                        };
+                        Json::obj(vec![
+                            ("bound", Json::usize(s.bound)),
+                            ("base", Json::usize(s.base)),
+                            ("top", Json::usize(s.top)),
+                            ("m", Json::usize(s.committed_pos)),
+                            (
+                                "inputs",
+                                Json::Arr(inputs.iter().map(|&t| Json::Uint(u64::from(t))).collect()),
+                            ),
+                            (
+                                "out",
+                                Json::Arr(s.out.iter().map(|&t| Json::Uint(u64::from(t))).collect()),
+                            ),
+                            ("fwd", Json::Bool(s.forwarded)),
+                            (
+                                "blk",
+                                Json::Arr(
+                                    s.blocks
+                                        .iter()
+                                        .map(|row| {
+                                            Json::Arr(row.iter().copied().map(Self::opt_blk).collect())
+                                        })
+                                        .collect(),
+                                ),
+                            ),
+                        ])
+                    })
+                    .collect(),
+            );
+            steps.push((k, st_j));
         }
 
         let bstate = self
@@ -3147,7 +3239,7 @@ impl ContextsDriver {
             ("grp", Json::Obj(grp)),
             ("tab", Json::Obj(tab)),
             ("live", Json::Obj(live)),
-            ("step", Json::Obj(step)),
+            ("steps", Json::Obj(steps)),
             ("bstate", Json::Arr(bstate)),
             ("bkey", Json::Arr(bkey)),
             ("bgrp", Json::Arr(bgrp)),
@@ -3163,46 +3255,36 @@ impl ContextsDriver {
         let (action, args) = match &input {
             CtxInput::AddRequest {.. } => panic!("AddRequest must happen at init"),
             CtxInput::Admit { request } => ("Admit", Json::obj(vec![("r", Json::usize(*request))])),
-            CtxInput::Pick {
-                request,
-                tokens,
-                drafts,
-            } => (
+            CtxInput::Pick { request, bound } => (
                 "Pick",
                 Json::obj(vec![
                     ("r", Json::usize(*request)),
-                    ("tokens", Json::usize(*tokens)),
+                    ("bound", Json::usize(*bound)),
+                ]),
+            ),
+            CtxInput::Forward { request, tokens } => (
+                "Forward",
+                Json::obj(vec![
+                    ("r", Json::usize(*request)),
                     (
-                        "drafts",
-                        Json::Arr(drafts.iter().map(|&t| Json::Uint(u64::from(t))).collect()),
+                        "tokens",
+                        Json::Arr(tokens.iter().map(|&t| Json::Uint(u64::from(t))).collect()),
                     ),
                 ]),
             ),
-            CtxInput::Forward { request } => {
-                ("Forward", Json::obj(vec![("r", Json::usize(*request))]))
-            }
-            CtxInput::Commit {
-                request,
-                accepted,
-                sampled,
-                snapshots,
-            } => (
+            CtxInput::Commit { request, snapshots } => (
                 "Commit",
                 Json::obj(vec![
                     ("r", Json::usize(*request)),
-                    ("accepted", Json::usize(*accepted)),
-                    (
-                        "sampled",
-                        match sampled {
-                            None => Json::Null,
-                            Some(t) => Json::Uint(u64::from(*t)),
-                        },
-                    ),
                     (
                         "snapshots",
                         Json::Arr(snapshots.iter().map(|&c| Json::usize(c)).collect()),
                     ),
                 ]),
+            ),
+            CtxInput::Discard { request } => (
+                "Discard",
+                Json::obj(vec![("r", Json::usize(*request))]),
             ),
             CtxInput::Preempt { request } => {
                 ("Preempt", Json::obj(vec![("r", Json::usize(*request))]))
@@ -3259,7 +3341,7 @@ fn export_contexts_traces() {
             "pos_text_drafts_preempt_replace_fault",
             2,
             6,
-            2,
+            3,
             vec![ContextDecl::new("kv", CtxKind::Append, 0, false)],
             vec![6],
             6,
@@ -3268,8 +3350,7 @@ fn export_contexts_traces() {
         drv.apply(CtxInput::Admit { request: 0 });
         drv.apply(CtxInput::Pick {
             request: 0,
-            tokens: 2,
-            drafts: vec![],
+            bound: 2,
         });
         // Refusals while step active / not forwarded.
         assert!(matches!(
@@ -3283,18 +3364,17 @@ fn export_contexts_traces() {
         assert!(matches!(
             drv.apply(CtxInput::Commit {
                 request: 0,
-                accepted: 0,
-                sampled: None,
                 snapshots: vec![],
             })
 .as_slice(),
             [CtxOutput::Rejected {.. }]
         ));
-        drv.apply(CtxInput::Forward { request: 0 });
+        drv.apply(CtxInput::Forward {
+            request: 0,
+            tokens: vec![],
+        });
         drv.apply(CtxInput::Commit {
             request: 0,
-            accepted: 0,
-            sampled: None,
             snapshots: vec![],
         });
 
@@ -3310,23 +3390,22 @@ fn export_contexts_traces() {
             [CtxOutput::Rejected {.. }]
         ));
 
-        // Req 0 speculative decode with 2 drafts: d1 accepted, d2 rejected.
+        // Req 0 speculative decode with bound 3: 1 draft accepted + 1 rejected (2 tokens emitted).
         let rec0 = drv.machine.requests()[0].rec.clone();
         let d1 = next_token(&rec0);
         let mut after_d1 = rec0.clone();
         after_d1.push(d1);
-        let d2_bad = wrong_token(&after_d1);
         let tok_after_d1 = next_token(&after_d1);
         drv.apply(CtxInput::Pick {
             request: 0,
-            tokens: 3,
-            drafts: vec![d1, d2_bad],
+            bound: 3,
         });
-        drv.apply(CtxInput::Forward { request: 0 });
+        drv.apply(CtxInput::Forward {
+            request: 0,
+            tokens: vec![d1, tok_after_d1],
+        });
         drv.apply(CtxInput::Commit {
             request: 0,
-            accepted: 1,
-            sampled: Some(tok_after_d1),
             snapshots: vec![],
         });
         assert_eq!(drv.machine.requests()[0].n, 4);
@@ -3340,26 +3419,30 @@ fn export_contexts_traces() {
         let tok_final = next_token(&after_last);
         drv.apply(CtxInput::Pick {
             request: 0,
-            tokens: 2,
-            drafts: vec![d_last],
+            bound: 2,
         });
-        drv.apply(CtxInput::Forward { request: 0 });
+        drv.apply(CtxInput::Forward {
+            request: 0,
+            tokens: vec![d_last, tok_final],
+        });
         drv.apply(CtxInput::Commit {
             request: 0,
-            accepted: 1,
-            sampled: Some(tok_final),
             snapshots: vec![],
         });
         assert_eq!(drv.machine.requests()[0].state, RequestState::Done);
         assert_eq!(drv.machine.requests()[0].rec.len(), 7);
 
         // Req 1 takes a step then hits Fault (Append-only keeps committed n=2).
+        let rec1_f = drv.machine.requests()[1].rec.clone();
+        let tok_f = next_token(&rec1_f);
         drv.apply(CtxInput::Pick {
             request: 1,
-            tokens: 1,
-            drafts: vec![],
+            bound: 1,
         });
-        drv.apply(CtxInput::Forward { request: 1 });
+        drv.apply(CtxInput::Forward {
+            request: 1,
+            tokens: vec![tok_f],
+        });
         drv.apply(CtxInput::Fault);
         assert_eq!(drv.machine.requests()[1].state, RequestState::Running);
         assert_eq!(drv.machine.requests()[1].n, 2);
@@ -3374,14 +3457,14 @@ fn export_contexts_traces() {
         drv.apply(CtxInput::Admit { request: 1 });
         drv.apply(CtxInput::Pick {
             request: 1,
-            tokens: 2,
-            drafts: vec![],
+            bound: 2,
         });
-        drv.apply(CtxInput::Forward { request: 1 });
+        drv.apply(CtxInput::Forward {
+            request: 1,
+            tokens: vec![],
+        });
         drv.apply(CtxInput::Commit {
             request: 1,
-            accepted: 0,
-            sampled: None,
             snapshots: vec![],
         });
         drv.lines
@@ -3400,7 +3483,7 @@ fn export_contexts_traces() {
             "pos_hybrid_snapshots_fault",
             2,
             6,
-            1,
+            2,
             vec![
                 ContextDecl::new("kv", CtxKind::Append, 0, false),
                 ContextDecl::new("recurrent", CtxKind::Overwrite, 0, false),
@@ -3412,14 +3495,14 @@ fn export_contexts_traces() {
         drv.apply(CtxInput::Admit { request: 0 });
         drv.apply(CtxInput::Pick {
             request: 0,
-            tokens: 2,
-            drafts: vec![],
+            bound: 2,
         });
-        drv.apply(CtxInput::Forward { request: 0 });
+        drv.apply(CtxInput::Forward {
+            request: 0,
+            tokens: vec![],
+        });
         drv.apply(CtxInput::Commit {
             request: 0,
-            accepted: 0,
-            sampled: None,
             snapshots: vec![1],
         });
 
@@ -3433,20 +3516,23 @@ fn export_contexts_traces() {
         // Fault BEFORE Forward on hybrid model keeps req 1 running at n=2.
         drv.apply(CtxInput::Pick {
             request: 1,
-            tokens: 1,
-            drafts: vec![],
+            bound: 1,
         });
         drv.apply(CtxInput::Fault);
         assert_eq!(drv.machine.requests()[1].state, RequestState::Running);
         assert_eq!(drv.machine.requests()[1].n, 2);
 
         // Fault AFTER Forward on hybrid model MUST reset req 1 to waiting (live overwritten!).
+        let rec1_pre = drv.machine.requests()[1].rec.clone();
+        let tok_pre = next_token(&rec1_pre);
         drv.apply(CtxInput::Pick {
             request: 1,
-            tokens: 1,
-            drafts: vec![],
+            bound: 1,
         });
-        drv.apply(CtxInput::Forward { request: 1 });
+        drv.apply(CtxInput::Forward {
+            request: 1,
+            tokens: vec![tok_pre],
+        });
         drv.apply(CtxInput::Fault);
         assert_eq!(drv.machine.requests()[1].state, RequestState::Waiting);
         assert_eq!(drv.machine.requests()[1].n, 0);
@@ -3455,18 +3541,17 @@ fn export_contexts_traces() {
         drv.apply(CtxInput::Admit { request: 1 });
         assert_eq!(drv.machine.requests()[1].n, 2);
         let rec1 = drv.machine.requests()[1].rec.clone();
-        let bad_d = wrong_token(&rec1);
         let tok1 = next_token(&rec1);
         drv.apply(CtxInput::Pick {
             request: 1,
-            tokens: 2,
-            drafts: vec![bad_d],
+            bound: 2,
         });
-        drv.apply(CtxInput::Forward { request: 1 });
+        drv.apply(CtxInput::Forward {
+            request: 1,
+            tokens: vec![tok1],
+        });
         drv.apply(CtxInput::Commit {
             request: 1,
-            accepted: 0,
-            sampled: Some(tok1),
             snapshots: vec![],
         });
         assert_eq!(drv.machine.requests()[1].n, 3);
@@ -3476,28 +3561,28 @@ fn export_contexts_traces() {
         let tok2 = next_token(&rec1_b);
         drv.apply(CtxInput::Pick {
             request: 1,
-            tokens: 1,
-            drafts: vec![],
+            bound: 1,
         });
-        drv.apply(CtxInput::Forward { request: 1 });
+        drv.apply(CtxInput::Forward {
+            request: 1,
+            tokens: vec![tok2],
+        });
         drv.apply(CtxInput::Commit {
             request: 1,
-            accepted: 0,
-            sampled: Some(tok2),
             snapshots: vec![1],
         });
         let rec1_c = drv.machine.requests()[1].rec.clone();
         let tok3 = next_token(&rec1_c);
         drv.apply(CtxInput::Pick {
             request: 1,
-            tokens: 1,
-            drafts: vec![],
+            bound: 1,
         });
-        drv.apply(CtxInput::Forward { request: 1 });
+        drv.apply(CtxInput::Forward {
+            request: 1,
+            tokens: vec![tok3],
+        });
         drv.apply(CtxInput::Commit {
             request: 1,
-            accepted: 0,
-            sampled: Some(tok3),
             snapshots: vec![],
         });
         assert_eq!(drv.machine.requests()[1].state, RequestState::Done);
@@ -3515,7 +3600,7 @@ fn export_contexts_traces() {
             "pos_window_and_content",
             2,
             6,
-            0,
+            2,
             vec![
                 ContextDecl::new("win_kv", CtxKind::Append, 2, false),
                 ContextDecl::new("vision", CtxKind::Append, 0, true),
@@ -3527,14 +3612,14 @@ fn export_contexts_traces() {
         drv.apply(CtxInput::Admit { request: 0 });
         drv.apply(CtxInput::Pick {
             request: 0,
-            tokens: 2,
-            drafts: vec![],
+            bound: 2,
         });
-        drv.apply(CtxInput::Forward { request: 0 });
+        drv.apply(CtxInput::Forward {
+            request: 0,
+            tokens: vec![],
+        });
         drv.apply(CtxInput::Commit {
             request: 0,
-            accepted: 0,
-            sampled: None,
             snapshots: vec![],
         });
         // Remember win_kv block 0 so we can reclaim it after window evicts it.
@@ -3545,14 +3630,14 @@ fn export_contexts_traces() {
         // Commit positions 3..4: win_kv (window=2) evicts block 0, vision publishes [3, 4] by content!
         drv.apply(CtxInput::Pick {
             request: 0,
-            tokens: 2,
-            drafts: vec![],
+            bound: 2,
         });
-        drv.apply(CtxInput::Forward { request: 0 });
+        drv.apply(CtxInput::Forward {
+            request: 0,
+            tokens: vec![],
+        });
         drv.apply(CtxInput::Commit {
             request: 0,
-            accepted: 0,
-            sampled: None,
             snapshots: vec![],
         });
         assert_eq!(drv.machine.requests()[0].tab[0][0], None);
@@ -3564,26 +3649,26 @@ fn export_contexts_traces() {
         drv.apply(CtxInput::Admit { request: 1 });
         drv.apply(CtxInput::Pick {
             request: 1,
-            tokens: 2,
-            drafts: vec![],
+            bound: 2,
         });
-        drv.apply(CtxInput::Forward { request: 1 });
+        drv.apply(CtxInput::Forward {
+            request: 1,
+            tokens: vec![],
+        });
         drv.apply(CtxInput::Commit {
             request: 1,
-            accepted: 0,
-            sampled: None,
             snapshots: vec![],
         });
         drv.apply(CtxInput::Pick {
             request: 1,
-            tokens: 2,
-            drafts: vec![],
+            bound: 2,
         });
-        drv.apply(CtxInput::Forward { request: 1 });
+        drv.apply(CtxInput::Forward {
+            request: 1,
+            tokens: vec![],
+        });
         drv.apply(CtxInput::Commit {
             request: 1,
-            accepted: 0,
-            sampled: None,
             snapshots: vec![],
         });
         // Both requests' vision[1] now point to the exact same shared block!
@@ -3606,7 +3691,7 @@ fn export_contexts_traces() {
             "pos_multi_group_handoff",
             2,
             6,
-            0,
+            3,
             vec![
                 ContextDecl::new("kv", CtxKind::Append, 0, false),
                 ContextDecl::new("recurrent", CtxKind::Overwrite, 0, false),
@@ -3638,14 +3723,14 @@ fn export_contexts_traces() {
         drv.apply(CtxInput::Admit { request: 1 });
         drv.apply(CtxInput::Pick {
             request: 1,
-            tokens: 2,
-            drafts: vec![],
+            bound: 2,
         });
-        drv.apply(CtxInput::Forward { request: 1 });
+        drv.apply(CtxInput::Forward {
+            request: 1,
+            tokens: vec![],
+        });
         drv.apply(CtxInput::Commit {
             request: 1,
-            accepted: 0,
-            sampled: None,
             snapshots: vec![],
         });
 
@@ -3654,14 +3739,14 @@ fn export_contexts_traces() {
         drv.apply(CtxInput::Admit { request: 0 });
         drv.apply(CtxInput::Pick {
             request: 0,
-            tokens: 3,
-            drafts: vec![],
+            bound: 3,
         });
-        drv.apply(CtxInput::Forward { request: 0 });
+        drv.apply(CtxInput::Forward {
+            request: 0,
+            tokens: vec![],
+        });
         drv.apply(CtxInput::Commit {
             request: 0,
-            accepted: 0,
-            sampled: None,
             snapshots: vec![1],
         });
         assert_eq!(drv.machine.requests()[0].n, 3);
@@ -3684,14 +3769,14 @@ fn export_contexts_traces() {
         let tok = next_token(&rec0);
         drv.apply(CtxInput::Pick {
             request: 0,
-            tokens: 1,
-            drafts: vec![],
+            bound: 1,
         });
-        drv.apply(CtxInput::Forward { request: 0 });
+        drv.apply(CtxInput::Forward {
+            request: 0,
+            tokens: vec![tok],
+        });
         drv.apply(CtxInput::Commit {
             request: 0,
-            accepted: 0,
-            sampled: Some(tok),
             snapshots: vec![],
         });
         assert_eq!(drv.machine.requests()[0].n, 4);
@@ -3724,8 +3809,10 @@ fn export_contexts_traces() {
     for rec in neg2.iter_mut().skip(1) {
         if rec.is_step("Commit", false)
             && matches!(
-                rec.get("args").and_then(|a| a.get("accepted")),
-                Some(Json::Uint(1))
+                rec.get("state")
+                    .and_then(|s| s.get("n"))
+                    .and_then(|nm| nm.get("0")),
+                Some(Json::Uint(4))
             )
         {
             if let Some(r0) = rec
@@ -3898,7 +3985,7 @@ fn shared_harness_replay_and_mutation_across_core_machines() {
         ReqInput::Mount { request: 1 },
         ReqInput::Launch {
             request: 1,
-            count: 2,
+            bound: 2,
         },
         ReqInput::RankFinish {
             request: 1,
@@ -3908,19 +3995,22 @@ fn shared_harness_replay_and_mutation_across_core_machines() {
             request: 1,
             rank: 1,
         },
-        ReqInput::ContextCommit { request: 1 },
-        ReqInput::RecordCommitToken {
+        ReqInput::ContextCommit {
             request: 1,
-            token: 3,
+            committed: 2,
+        },
+        ReqInput::RecordCommitTokens {
+            request: 1,
+            tokens: vec![3],
             named_outputs: BTreeMap::new(),
         },
     ];
     let req_mut = harness::mutate(
-        Requests::new([0, 1]),
+        Requests::new([0, 1], 2),
         &req_inputs,
         vec![Mutation {
             rule: "single_rank_barrier",
-            make: Box::new(|| Requests::new([0])),
+            make: Box::new(|| Requests::new([0], 2)),
         }],
         Requests::check,
     );
@@ -3931,6 +4021,8 @@ fn shared_harness_replay_and_mutation_across_core_machines() {
         Contexts::new(
             2,
             6,
+            4,
+            2,
             vec![ContextDecl::new("kv", CtxKind::Append, window, false)],
             vec![6],
             6,
@@ -3944,14 +4036,14 @@ fn shared_harness_replay_and_mutation_across_core_machines() {
         CtxInput::Admit { request: 0 },
         CtxInput::Pick {
             request: 0,
-            tokens: 4,
-            drafts: vec![],
+            bound: 4,
         },
-        CtxInput::Forward { request: 0 },
+        CtxInput::Forward {
+            request: 0,
+            tokens: vec![2],
+        },
         CtxInput::Commit {
             request: 0,
-            accepted: 0,
-            sampled: Some(2),
             snapshots: vec![],
         },
     ];

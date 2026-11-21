@@ -96,6 +96,433 @@ pub open spec fn step_index(k: int, base: int, top: int, b: int) -> bool {
     k * b < top && (k + 1) * b > base
 }
 
+/// Sum of reserved `bound` across a sequence of in-flight steps (`Contexts.tla` `SumBounds`).
+pub open spec fn spec_sum_bounds(steps: Seq<Step>) -> nat
+    decreases steps.len(),
+{
+    if steps.len() == 0 {
+        0
+    } else {
+        spec_sum_bounds(steps.drop_last()) + steps.last().bound as nat
+    }
+}
+
+/// Length of the leading forwarded prefix of `steps` (`Contexts.tla` `LastRan`).
+pub open spec fn spec_ran_count(steps: Seq<Step>) -> nat
+    decreases steps.len(),
+{
+    if steps.len() == 0 {
+        0
+    } else if steps.last().forwarded {
+        steps.len()
+    } else {
+        spec_ran_count(steps.drop_last())
+    }
+}
+
+/// Highest position reserved by `req` (`Contexts.tla` `Upper`).
+pub open spec fn spec_upper(req: Request) -> int {
+    req.n as int + spec_sum_bounds(req.steps@) as int
+}
+
+/// Device committed position for `req` (`Contexts.tla` `DevN`).
+pub open spec fn spec_dev_n(req: Request) -> int {
+    let rc = spec_ran_count(req.steps@);
+    if rc == 0 {
+        req.n as int
+    } else {
+        req.steps@[(rc - 1) as int].committed_pos as int
+    }
+}
+
+/// Device token record for `req` (`Contexts.tla` `DevRec`).
+pub open spec fn spec_dev_rec(req: Request) -> Seq<Token> {
+    let rc = spec_ran_count(req.steps@);
+    if rc == 0 {
+        req.rec@
+    } else {
+        req.steps@[(rc - 1) as int].out@
+    }
+}
+
+/// Highest position written by `kept` or any forwarded step in `rest` (`Contexts.tla` `written`).
+pub open spec fn spec_written_max(kept: int, rest: Seq<Step>) -> int
+    decreases rest.len(),
+{
+    if rest.len() == 0 {
+        kept
+    } else {
+        let prev = spec_written_max(kept, rest.drop_last());
+        if rest.last().forwarded && (rest.last().top as int) > prev {
+            rest.last().top as int
+        } else {
+            prev
+        }
+    }
+}
+
+pub(super) proof fn lemma_sum_bounds_push(steps: Seq<Step>, s: Step)
+    ensures
+        spec_sum_bounds(steps.push(s)) == spec_sum_bounds(steps) + s.bound as nat,
+{
+    assert(steps.push(s).drop_last() =~= steps);
+}
+
+pub(super) proof fn lemma_sum_bounds_tail(steps: Seq<Step>)
+    requires
+        steps.len() > 0,
+    ensures
+        spec_sum_bounds(steps)
+            == steps[0].bound as nat + spec_sum_bounds(steps.subrange(1, steps.len() as int)),
+    decreases steps.len(),
+{
+    let n = steps.len() as int;
+    if n == 1 {
+        assert(steps.drop_last() =~= Seq::empty());
+        assert(steps.subrange(1, 1) =~= Seq::empty());
+    } else {
+        let p = steps.drop_last();
+        lemma_sum_bounds_tail(p);
+        let tail = steps.subrange(1, n);
+        assert(tail.drop_last() =~= p.subrange(1, n - 1));
+        assert(tail.last() == steps.last());
+        assert(p[0] == steps[0]);
+    }
+}
+
+pub(super) proof fn lemma_sum_bounds_update(steps: Seq<Step>, idx: int, s: Step)
+    requires
+        0 <= idx < steps.len(),
+        s.bound == steps[idx].bound,
+    ensures
+        spec_sum_bounds(steps.update(idx, s)) == spec_sum_bounds(steps),
+    decreases steps.len(),
+{
+    let u = steps.update(idx, s);
+    let n = steps.len() as int;
+    if idx == n - 1 {
+        assert(u.drop_last() =~= steps.drop_last());
+        assert(u.last().bound == steps.last().bound);
+    } else {
+        assert(u.drop_last() =~= steps.drop_last().update(idx, s));
+        assert(u.last() == steps.last());
+        lemma_sum_bounds_update(steps.drop_last(), idx, s);
+    }
+}
+
+pub(super) proof fn lemma_sum_bounds_subrange_mono(steps: Seq<Step>, i: int, j: int)
+    requires
+        0 <= i <= j <= steps.len(),
+    ensures
+        spec_sum_bounds(steps.subrange(0, i)) <= spec_sum_bounds(steps.subrange(0, j)),
+    decreases j - i,
+{
+    if i < j {
+        lemma_sum_bounds_subrange_mono(steps, i, j - 1);
+        assert(steps.subrange(0, j).drop_last() =~= steps.subrange(0, j - 1));
+    }
+}
+
+pub(super) proof fn lemma_sum_bounds_subrange_update(
+    steps: Seq<Step>,
+    idx: int,
+    s: Step,
+    k: int,
+)
+    requires
+        0 <= idx < steps.len(),
+        s.bound == steps[idx].bound,
+        0 <= k <= steps.len(),
+    ensures
+        spec_sum_bounds(steps.update(idx, s).subrange(0, k))
+            == spec_sum_bounds(steps.subrange(0, k)),
+{
+    if idx < k {
+        assert(steps.update(idx, s).subrange(0, k) =~= steps.subrange(0, k).update(idx, s));
+        lemma_sum_bounds_update(steps.subrange(0, k), idx, s);
+    } else {
+        assert(steps.update(idx, s).subrange(0, k) =~= steps.subrange(0, k));
+    }
+}
+
+pub(super) proof fn lemma_sum_bounds_tail_subrange(steps: Seq<Step>, k: int)
+    requires
+        steps.len() > 0,
+        1 <= k <= steps.len(),
+    ensures
+        spec_sum_bounds(steps.subrange(0, k))
+            == steps[0].bound as nat
+                + spec_sum_bounds(steps.subrange(1, steps.len() as int).subrange(0, k - 1)),
+{
+    let sub = steps.subrange(0, k);
+    lemma_sum_bounds_tail(sub);
+    assert(sub.subrange(1, k) =~= steps.subrange(1, steps.len() as int).subrange(0, k - 1));
+}
+
+pub(super) proof fn lemma_ran_count_props(steps: Seq<Step>)
+    requires
+        forall|i: int, j: int| 0 <= j < i < steps.len() && steps[i].forwarded ==> steps[j].forwarded,
+    ensures
+        spec_ran_count(steps) <= steps.len(),
+        forall|j: int| 0 <= j < spec_ran_count(steps) as int ==> steps[j].forwarded,
+        forall|j: int| spec_ran_count(steps) as int <= j < steps.len() ==> !steps[j].forwarded,
+        (spec_ran_count(steps) == 0) <==> (steps.len() == 0 || !steps[0].forwarded),
+    decreases steps.len(),
+{
+    if steps.len() > 0 {
+        if steps.last().forwarded {
+            assert(spec_ran_count(steps) == steps.len());
+            assert forall|j: int| 0 <= j < steps.len() implies steps[j].forwarded by {
+                if j < steps.len() - 1 {
+                    assert(steps[steps.len() - 1].forwarded);
+                }
+            };
+        } else {
+            let p = steps.drop_last();
+            assert forall|i: int, j: int| 0 <= j < i < p.len() && p[i].forwarded implies p[j].forwarded by {
+                assert(p[i] == steps[i] && p[j] == steps[j]);
+            };
+            lemma_ran_count_props(p);
+            assert forall|j: int| 0 <= j < spec_ran_count(steps) as int implies steps[j].forwarded by {
+                assert(steps[j] == p[j]);
+            };
+            assert forall|j: int| spec_ran_count(steps) as int <= j < steps.len() implies !steps[j].forwarded by {
+                if j < steps.len() - 1 {
+                    assert(steps[j] == p[j]);
+                } else {
+                    assert(steps[j] == steps.last());
+                }
+            };
+        }
+    }
+}
+
+pub(super) proof fn lemma_ran_count_push_unfwd(steps: Seq<Step>, s: Step)
+    requires
+        !s.forwarded,
+    ensures
+        spec_ran_count(steps.push(s)) == spec_ran_count(steps),
+{
+    assert(steps.push(s).drop_last() =~= steps);
+}
+
+pub(super) proof fn lemma_ran_count_update_fwd(steps: Seq<Step>, idx: int, s: Step)
+    requires
+        forall|i: int, j: int| 0 <= j < i < steps.len() && steps[i].forwarded ==> steps[j].forwarded,
+        idx == spec_ran_count(steps) as int,
+        0 <= idx < steps.len(),
+        s.forwarded,
+    ensures
+        spec_ran_count(steps.update(idx, s)) == (idx + 1) as nat,
+        forall|i: int, j: int|
+            0 <= j < i < steps.update(idx, s).len() && steps.update(idx, s)[i].forwarded
+                ==> steps.update(idx, s)[j].forwarded,
+    decreases steps.len() - idx,
+{
+    lemma_ran_count_props(steps);
+    let u = steps.update(idx, s);
+    let n = steps.len() as int;
+    assert forall|i: int, j: int| 0 <= j < i < n && u[i].forwarded implies u[j].forwarded by {
+        if i == idx {
+            assert(0 <= j < idx);
+            assert(steps[j].forwarded);
+        } else if i < idx {
+            assert(steps[j].forwarded);
+        } else {
+            assert(!steps[i].forwarded);
+        }
+    };
+    if idx == n - 1 {
+        assert(u.last().forwarded);
+    } else {
+        assert(!u.last().forwarded);
+        assert(u.drop_last() =~= steps.drop_last().update(idx, s));
+        lemma_ran_count_props(steps.drop_last());
+        assert(spec_ran_count(steps.drop_last()) == idx as nat);
+        lemma_ran_count_update_fwd(steps.drop_last(), idx, s);
+    }
+}
+
+pub(super) proof fn lemma_ran_count_tail_fwd(steps: Seq<Step>)
+    requires
+        steps.len() > 0,
+        steps[0].forwarded,
+        forall|i: int, j: int| 0 <= j < i < steps.len() && steps[i].forwarded ==> steps[j].forwarded,
+    ensures
+        spec_ran_count(steps) >= 1,
+        spec_ran_count(steps.subrange(1, steps.len() as int)) == (spec_ran_count(steps) - 1) as nat,
+    decreases steps.len(),
+{
+    lemma_ran_count_props(steps);
+    let n = steps.len() as int;
+    let tail = steps.subrange(1, n);
+    if n == 1 {
+        assert(tail =~= Seq::empty());
+    } else if steps.last().forwarded {
+        assert(tail.last().forwarded);
+    } else {
+        assert(!tail.last().forwarded);
+        assert(tail.drop_last() =~= steps.drop_last().subrange(1, n - 1));
+        lemma_ran_count_tail_fwd(steps.drop_last());
+    }
+}
+
+pub(super) proof fn lemma_written_max_props(kept: int, rest: Seq<Step>)
+    ensures
+        spec_written_max(kept, rest) >= kept,
+        forall|j: int| 0 <= j < rest.len() && rest[j].forwarded ==>
+            (rest[j].top as int) <= spec_written_max(kept, rest),
+    decreases rest.len(),
+{
+    if rest.len() > 0 {
+        let p = rest.drop_last();
+        lemma_written_max_props(kept, p);
+        assert forall|j: int| 0 <= j < rest.len() && rest[j].forwarded implies
+            (rest[j].top as int) <= spec_written_max(kept, rest)
+        by {
+            if j < rest.len() - 1 {
+                assert(rest[j] == p[j]);
+            } else {
+                assert(rest[j] == rest.last());
+            }
+        };
+    }
+}
+
+pub(super) proof fn lemma_step_chain_bounds(req: Request, max_len: int)
+    requires
+        req.state == RequestState::Running,
+        (req.n as int) < req.rec@.len(),
+        spec_upper(req) <= max_len,
+        forall|i: int, j: int|
+            0 <= j < i < req.steps@.len() && req.steps@[i].forwarded ==> req.steps@[j].forwarded,
+        forall|j: int| 0 <= j < req.steps@.len() && req.steps@[j].forwarded ==> {
+            let s = #[trigger] req.steps@[j];
+            let prev_n = if j == 0 { req.n as int } else { req.steps@[j - 1].committed_pos as int };
+            let prev_rec = if j == 0 { req.rec@ } else { req.steps@[j - 1].out@ };
+            &&& s.base as int == prev_n
+            &&& s.top as int == s.base as int + s.bound as int
+            &&& s.base < s.committed_pos
+            &&& s.committed_pos <= s.top
+            &&& s.out@.len() >= prev_rec.len()
+            &&& (s.committed_pos as int) < s.out@.len()
+            &&& s.out@.subrange(0, prev_rec.len() as int) =~= prev_rec
+        },
+    ensures
+        req.n as int <= spec_dev_n(req),
+        spec_dev_n(req) <= spec_upper(req),
+        spec_dev_n(req) <= max_len,
+        spec_dev_n(req) < spec_dev_rec(req).len(),
+        spec_dev_rec(req).len() >= req.rec@.len(),
+        spec_dev_rec(req).subrange(0, req.rec@.len() as int) =~= req.rec@,
+        forall|j: int| 0 <= j < spec_ran_count(req.steps@) as int ==> {
+            let s = #[trigger] req.steps@[j];
+            &&& req.n as int <= s.base as int
+            &&& (s.committed_pos as int) <= (s.top as int)
+            &&& (s.top as int) <= req.n as int + spec_sum_bounds(req.steps@.subrange(0, j + 1)) as int
+            &&& (s.top as int) <= spec_upper(req)
+            &&& (s.committed_pos as int) <= spec_dev_n(req)
+            &&& s.out@.len() <= spec_dev_rec(req).len()
+            &&& spec_dev_rec(req).subrange(0, s.out@.len() as int) =~= s.out@
+        },
+{
+    lemma_ran_count_props(req.steps@);
+    let rc = spec_ran_count(req.steps@) as int;
+    lemma_step_chain_prefix(req, max_len, rc);
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
+proof fn lemma_step_chain_prefix(req: Request, max_len: int, k: int)
+    requires
+        req.state == RequestState::Running,
+        (req.n as int) < req.rec@.len(),
+        spec_upper(req) <= max_len,
+        0 <= k <= spec_ran_count(req.steps@) as int,
+        forall|i: int, j: int|
+            0 <= j < i < req.steps@.len() && req.steps@[i].forwarded ==> req.steps@[j].forwarded,
+        forall|j: int| 0 <= j < req.steps@.len() && req.steps@[j].forwarded ==> {
+            let s = #[trigger] req.steps@[j];
+            let prev_n = if j == 0 { req.n as int } else { req.steps@[j - 1].committed_pos as int };
+            let prev_rec = if j == 0 { req.rec@ } else { req.steps@[j - 1].out@ };
+            &&& s.base as int == prev_n
+            &&& s.top as int == s.base as int + s.bound as int
+            &&& s.base < s.committed_pos
+            &&& s.committed_pos <= s.top
+            &&& s.out@.len() >= prev_rec.len()
+            &&& (s.committed_pos as int) < s.out@.len()
+            &&& s.out@.subrange(0, prev_rec.len() as int) =~= prev_rec
+        },
+    ensures
+        ({
+            let cur_n = if k == 0 { req.n as int } else { req.steps@[k - 1].committed_pos as int };
+            let cur_rec = if k == 0 { req.rec@ } else { req.steps@[k - 1].out@ };
+            &&& req.n as int <= cur_n
+            &&& cur_n <= req.n as int + spec_sum_bounds(req.steps@.subrange(0, k)) as int
+            &&& cur_n <= spec_upper(req)
+            &&& cur_n < cur_rec.len()
+            &&& cur_rec.len() >= req.rec@.len()
+            &&& cur_rec.subrange(0, req.rec@.len() as int) =~= req.rec@
+            &&& forall|j: int| 0 <= j < k ==> {
+                let s = #[trigger] req.steps@[j];
+                &&& req.n as int <= s.base as int
+                &&& (s.committed_pos as int) <= (s.top as int)
+                &&& (s.top as int) <= req.n as int + spec_sum_bounds(req.steps@.subrange(0, j + 1)) as int
+                &&& (s.top as int) <= spec_upper(req)
+                &&& (s.committed_pos as int) <= cur_n
+                &&& s.out@.len() <= cur_rec.len()
+                &&& cur_rec.subrange(0, s.out@.len() as int) =~= s.out@
+            }
+        }),
+    decreases k,
+{
+    lemma_ran_count_props(req.steps@);
+    if k == 0 {
+        assert(req.steps@.subrange(0, 0) =~= Seq::empty());
+        assert(req.rec@.subrange(0, req.rec@.len() as int) =~= req.rec@);
+    } else {
+        lemma_step_chain_prefix(req, max_len, k - 1);
+        let s = req.steps@[k - 1];
+        assert(s.forwarded);
+        let sub_k = req.steps@.subrange(0, k);
+        assert(sub_k.drop_last() =~= req.steps@.subrange(0, k - 1));
+        assert(sub_k.last() == s);
+        lemma_sum_bounds_subrange_mono(req.steps@, k, req.steps@.len() as int);
+        assert(req.steps@.subrange(0, req.steps@.len() as int) =~= req.steps@);
+        let prev_rec = if k == 1 { req.rec@ } else { req.steps@[k - 2].out@ };
+        assert(s.out@.subrange(0, req.rec@.len() as int) =~= req.rec@) by {
+            assert(s.out@.subrange(0, prev_rec.len() as int) =~= prev_rec);
+            assert(prev_rec.subrange(0, req.rec@.len() as int) =~= req.rec@);
+            assert forall|idx: int| 0 <= idx < req.rec@.len() implies s.out@.subrange(0, req.rec@.len() as int)[idx] == req.rec@[idx] by {
+                assert(s.out@.subrange(0, prev_rec.len() as int)[idx] == prev_rec[idx]);
+                assert(prev_rec.subrange(0, req.rec@.len() as int)[idx] == req.rec@[idx]);
+            };
+        };
+        assert forall|j: int| 0 <= j < k implies {
+            let sj = #[trigger] req.steps@[j];
+            &&& req.n as int <= sj.base as int
+            &&& (sj.committed_pos as int) <= (sj.top as int)
+            &&& (sj.top as int) <= req.n as int + spec_sum_bounds(req.steps@.subrange(0, j + 1)) as int
+            &&& (sj.top as int) <= spec_upper(req)
+            &&& (sj.committed_pos as int) <= s.committed_pos as int
+            &&& sj.out@.len() <= s.out@.len()
+            &&& s.out@.subrange(0, sj.out@.len() as int) =~= sj.out@
+        } by {
+            if j == k - 1 {
+                assert(s.out@.subrange(0, s.out@.len() as int) =~= s.out@);
+            } else {
+                let sj = req.steps@[j];
+                assert(prev_rec.subrange(0, sj.out@.len() as int) =~= sj.out@);
+                assert(s.out@.subrange(0, prev_rec.len() as int) =~= prev_rec);
+                assert forall|idx: int| 0 <= idx < sj.out@.len() implies s.out@.subrange(0, sj.out@.len() as int)[idx] == sj.out@[idx] by {
+                    assert(s.out@.subrange(0, prev_rec.len() as int)[idx] == prev_rec[idx]);
+                    assert(prev_rec.subrange(0, sj.out@.len() as int)[idx] == sj.out@[idx]);
+                };
+            }
+        };
+    }
+}
+
 pub open spec fn add_prefixes(ever: Set<Seq<Token>>, s: Seq<Token>, m: nat) -> Set<Seq<Token>>
     decreases m,
 {
@@ -270,6 +697,14 @@ impl Contexts {
         self.max_len
     }
 
+    pub open(super) spec fn spec_max_bound(&self) -> usize {
+        self.max_bound
+    }
+
+    pub open(super) spec fn spec_max_in_flight(&self) -> usize {
+        self.max_in_flight
+    }
+
     pub open(super) spec fn spec_num_indices(&self) -> usize {
         self.num_indices
     }
@@ -359,6 +794,7 @@ impl Contexts {
             KeyForm::Prefix => {
                 &&& key.tokens.len() >= self.block_size as nat
                 &&& key.tokens.len() % (self.block_size as nat) == 0
+                &&& self.ever@.contains(key.tokens)
                 &&& (key.ver == self.ver as nat ==> (
                     key.ctx < self.decls@.len()
                     && self.decls@[key.ctx as int].kind == Kind::Append
@@ -380,6 +816,8 @@ impl Contexts {
     pub open(super) spec fn state_config_wf(&self) -> bool {
         &&& self.block_size >= 1
         &&& self.max_len >= 1
+        &&& self.max_bound >= 1
+        &&& self.max_in_flight >= 1
         &&& (self.max_len as int) + (self.block_size as int) <= usize::MAX as int
         &&& self.num_indices as int == ((self.max_len as int) + (self.block_size as int) - 1) / (self.block_size as int)
         &&& (self.num_indices as int) * (self.block_size as int) <= usize::MAX as int
@@ -453,7 +891,7 @@ impl Contexts {
             &&& req.state != RequestState::Done ==> req.rec@.len() < self.max_len as int
             &&& req.state != RequestState::Running ==> {
                 &&& req.n == 0
-                &&& req.step.is_none()
+                &&& req.steps@.len() == 0
                 &&& forall|c: int, k: int|
                     0 <= c < self.decls@.len() && 0 <= k < self.num_indices as int ==>
                         req.tab@[c]@[k].is_none()
@@ -463,6 +901,8 @@ impl Contexts {
             &&& req.state == RequestState::Running ==> {
                 &&& (req.n as int) < req.rec@.len()
                 &&& (req.n as int) < self.max_len as int
+                &&& req.steps@.len() <= self.max_in_flight as nat
+                &&& spec_upper(req) <= self.max_len as int
                 &&& forall|c: int| 0 <= c < self.decls@.len() && self.decls@[c].kind == Kind::Append ==> {
                     &&& req.live@[c].is_none()
                     &&& forall|k: int| 0 <= k < self.num_indices as int ==>
@@ -471,10 +911,9 @@ impl Contexts {
                                 &&& (b as int) < self.blocks@.len()
                                 &&& self.blocks@[b as int].state != BlockState::Free
                                 &&& self.blocks@[b as int].group == Some(req.group)
+                                &&& k * (self.block_size as int) < spec_upper(req)
                                 &&& ((k + 1) * (self.block_size as int) > req.n as int ==>
                                     self.blocks@[b as int].state == BlockState::Private)
-                                &&& (req.step.is_none() ==>
-                                    k * (self.block_size as int) < req.n as int)
                             }
                             None => true,
                         }
@@ -504,71 +943,69 @@ impl Contexts {
 
     #[verifier::opaque]
     pub open(super) spec fn step_inv(&self) -> bool {
-        forall|r: int| 0 <= r < self.reqs@.len() ==>
-            match (#[trigger] self.reqs@[r]).step {
-                None => true,
-                Some(s) => {
-                    let req = self.reqs@[r];
-                    let prefix_len: int = if req.rec@.len() < s.top as int { req.rec@.len() as int } else { s.top as int };
-                    &&& req.state == RequestState::Running
-                    &&& s.base == req.n
-                    &&& s.base < s.top
-                    &&& s.top <= self.max_len
+        forall|r: int| 0 <= r < self.reqs@.len() && (#[trigger] self.reqs@[r]).state == RequestState::Running ==> {
+            let req = self.reqs@[r];
+            let bs = self.block_size as int;
+            &&& forall|c: int, k: int|
+                0 <= c < self.decls@.len()
+                && self.decls@[c].kind == Kind::Append
+                && 0 <= k < self.num_indices as int
+                && step_index(k, req.n as int, spec_upper(req), bs) ==>
+                match #[trigger] req.tab@[c]@[k] {
+                    Some(b) => (b as int) < self.blocks@.len()
+                        && self.blocks@[b as int].state == BlockState::Private,
+                    None => false,
+                }
+            &&& forall|i: int, j: int|
+                0 <= j < i < req.steps@.len() && req.steps@[i].forwarded ==>
+                    req.steps@[j].forwarded
+            &&& forall|j: int| 0 <= j < req.steps@.len() ==> {
+                let s = #[trigger] req.steps@[j];
+                let step_top_bound = req.n as int + spec_sum_bounds(req.steps@.subrange(0, j + 1)) as int;
+                &&& 1 <= s.bound <= self.max_bound
+                &&& s.blocks@.len() == self.decls@.len()
+                &&& forall|c: int| 0 <= c < self.decls@.len() ==>
+                    (#[trigger] s.blocks@[c])@.len() == self.num_indices as int
+                &&& forall|c: int, k: int|
+                    0 <= c < self.decls@.len()
+                    && self.decls@[c].kind == Kind::Append
+                    && 0 <= k < self.num_indices as int
+                    && step_index(k, req.n as int, step_top_bound, bs) ==>
+                    (#[trigger] s.blocks@[c]@[k]) == req.tab@[c]@[k]
+                &&& s.forwarded ==> {
+                    let prev_n = if j == 0 { req.n as int } else { req.steps@[j - 1].committed_pos as int };
+                    let prev_rec = if j == 0 { req.rec@ } else { req.steps@[j - 1].out@ };
+                    &&& s.base as int == prev_n
+                    &&& s.top as int == s.base as int + s.bound as int
+                    &&& s.base < s.committed_pos
+                    &&& s.committed_pos <= s.top
                     &&& s.inputs@.len() == s.top as int
-                    &&& s.inputs@.subrange(0, prefix_len) =~= req.rec@.subrange(0, prefix_len)
-                    &&& s.blocks@.len() == self.decls@.len()
-                    &&& forall|c: int| 0 <= c < self.decls@.len() ==>
-                        (#[trigger] s.blocks@[c])@.len() == self.num_indices as int
-                    &&& forall|c: int, k: int|
-                        0 <= c < self.decls@.len()
-                        && self.decls@[c].kind == Kind::Append
-                        && 0 <= k < self.num_indices as int ==> {
-                            &&& s.blocks@[c]@[k] == req.tab@[c]@[k]
-                            &&& (step_index(k, s.base as int, s.top as int, self.block_size as int) ==>
-                                match req.tab@[c]@[k] {
-                                    Some(b) => (b as int) < self.blocks@.len()
-                                        && self.blocks@[b as int].state == BlockState::Private,
-                                    None => false,
-                                })
-                            &&& (k * (self.block_size as int) >= s.top as int ==>
-                                req.tab@[c]@[k].is_none())
-                        }
-                    &&& s.forwarded ==> (
-                        forall|c: int, i: int|
-                            0 <= c < self.decls@.len()
-                            && self.decls@[c].kind == Kind::Append
-                            && (s.base as int) <= i < (s.top as int) ==>
-                            match #[trigger] req.tab@[c]@[block_of(i, self.block_size as int)] {
-                                Some(b) => self.blocks@[b as int].val@[slot_of(i, self.block_size as int)]
-                                    == Some(pos_content(
-                                        self.ver as nat,
-                                        c as nat,
-                                        self.decls@[c].by_content,
-                                        s.inputs@,
-                                        i,
-                                    )),
-                                None => false,
-                            }
-                    )
+                    &&& s.out@.len() >= prev_rec.len()
+                    &&& (s.committed_pos as int) < s.out@.len()
+                    &&& s.out@.subrange(0, prev_rec.len() as int) =~= prev_rec
+                    &&& s.out@.subrange(0, s.committed_pos as int) =~= s.inputs@.subrange(0, s.committed_pos as int)
                 }
             }
+        }
     }
 
     #[verifier::opaque]
     pub open(super) spec fn content_inv(&self) -> bool {
         forall|r: int| 0 <= r < self.reqs@.len() && (#[trigger] self.reqs@[r]).state == RequestState::Running ==> {
             let req = self.reqs@[r];
+            let dn = spec_dev_n(req);
+            let drec = spec_dev_rec(req);
             &&& forall|c: int, i: int|
                 0 <= c < self.decls@.len()
                 && self.decls@[c].kind == Kind::Append
-                && 0 <= i < req.n as int ==>
+                && 0 <= i < dn ==>
                 match #[trigger] req.tab@[c]@[block_of(i, self.block_size as int)] {
                     Some(b) => self.blocks@[b as int].val@[slot_of(i, self.block_size as int)]
                         == Some(pos_content(
                             self.ver as nat,
                             c as nat,
                             self.decls@[c].by_content,
-                            req.rec@,
+                            drec,
                             i,
                         )),
                     None => true,
@@ -577,14 +1014,9 @@ impl Contexts {
                 0 <= c < self.decls@.len()
                 && self.decls@[c].kind == Kind::Overwrite ==>
                 match req.live@[c] {
-                    Some(lb) => match req.step {
-                        Some(s) if s.forwarded =>
-                            self.blocks@[lb as int].val@[0]
-                                == Some(state_at(self.ver as nat, c as nat, s.inputs@, s.top as int)),
-                        _ =>
-                            self.blocks@[lb as int].val@[0]
-                                == Some(state_at(self.ver as nat, c as nat, req.rec@, req.n as int)),
-                    },
+                    Some(lb) =>
+                        self.blocks@[lb as int].val@[0]
+                            == Some(state_at(self.ver as nat, c as nat, drec, dn)),
                     None => false,
                 }
         }
@@ -661,26 +1093,32 @@ impl Contexts {
     }
 
     // -----------------------------------------------------------------------
-    // Public safety invariants C1–C6
+    // Public safety invariants C1–C6, C9, C10, C12
     // -----------------------------------------------------------------------
 
+    /// C1 (`ContextSafety.tla` `Coherent`).
     pub open(super) spec fn coherent(&self) -> bool {
         forall|r: int| 0 <= r < self.reqs@.len() && (#[trigger] self.reqs@[r]).state == RequestState::Running ==> {
             let req = self.reqs@[r];
+            let dn = spec_dev_n(req);
+            let drec = spec_dev_rec(req);
+            &&& drec.len() >= req.rec@.len()
+            &&& drec.subrange(0, req.rec@.len() as int) =~= req.rec@
+            &&& req.n as int <= dn
             &&& forall|c: int, i: int|
                 0 <= c < self.decls@.len()
                 && self.decls@[c].kind == Kind::Append
-                && 0 <= i < req.n as int
+                && 0 <= i < dn
                 && reads_pos(self.decls@[c].window as nat, req.n as nat, i as nat) ==>
                 match #[trigger] req.tab@[c]@[block_of(i, self.block_size as int)] {
                     Some(b) => {
-                        &&& i < req.rec@.len()
+                        &&& i < drec.len()
                         &&& self.blocks@[b as int].val@[slot_of(i, self.block_size as int)]
                             == Some(pos_content(
                                 self.ver as nat,
                                 c as nat,
                                 self.decls@[c].by_content,
-                                req.rec@,
+                                drec,
                                 i,
                             ))
                     }
@@ -690,21 +1128,17 @@ impl Contexts {
                 0 <= c < self.decls@.len()
                 && self.decls@[c].kind == Kind::Overwrite ==>
                 match req.live@[c] {
-                    Some(lb) => match req.step {
-                        Some(s) if s.forwarded =>
-                            self.blocks@[lb as int].val@[0]
-                                == Some(state_at(self.ver as nat, c as nat, s.inputs@, s.top as int)),
-                        _ => {
-                            &&& (req.n as int) <= req.rec@.len()
-                            &&& self.blocks@[lb as int].val@[0]
-                                == Some(state_at(self.ver as nat, c as nat, req.rec@, req.n as int))
-                        }
-                    },
+                    Some(lb) => {
+                        &&& dn <= drec.len()
+                        &&& self.blocks@[lb as int].val@[0]
+                            == Some(state_at(self.ver as nat, c as nat, drec, dn))
+                    }
                     None => false,
                 }
         }
     }
 
+    /// C2 (`ContextSafety.tla` `Retained`).
     pub open(super) spec fn retained(&self) -> bool {
         forall|r: int| 0 <= r < self.reqs@.len() && (#[trigger] self.reqs@[r]).state == RequestState::Running ==> {
             let req = self.reqs@[r];
@@ -724,6 +1158,7 @@ impl Contexts {
         }
     }
 
+    /// C3 (`ContextSafety.tla` `Keyed`).
     pub open(super) spec fn keyed(&self) -> bool {
         forall|b: int| 0 <= b < self.blocks@.len() && (#[trigger] self.blocks@[b]).state == BlockState::Shared ==>
             match self.blocks@[b].key {
@@ -732,6 +1167,7 @@ impl Contexts {
             }
     }
 
+    /// C4 (`ContextSafety.tla` `Snapshotted`).
     pub open(super) spec fn snapshotted(&self) -> bool {
         forall|b: int| 0 <= b < self.blocks@.len() && (#[trigger] self.blocks@[b]).state == BlockState::Shared ==>
             match self.blocks@[b].key {
@@ -740,6 +1176,29 @@ impl Contexts {
             }
     }
 
+    /// C9 (`ContextSafety.tla` `Reserved`): every position past `n[r]` through `Upper(r)` has a
+    /// private block owned exclusively by `r`.
+    pub open(super) spec fn reserved(&self) -> bool {
+        forall|r: int| 0 <= r < self.reqs@.len() && (#[trigger] self.reqs@[r]).state == RequestState::Running ==> {
+            let req = self.reqs@[r];
+            forall|c: int, k: int|
+                0 <= c < self.decls@.len()
+                && self.decls@[c].kind == Kind::Append
+                && 0 <= k < self.num_indices as int
+                && step_index(k, req.n as int, spec_upper(req), self.block_size as int) ==>
+                match #[trigger] req.tab@[c]@[k] {
+                    Some(b) => {
+                        &&& (b as int) < self.blocks@.len()
+                        &&& self.blocks@[b as int].state == BlockState::Private
+                        &&& self.spec_holds(r, b as int)
+                        &&& forall|r2: int| 0 <= r2 < self.reqs@.len() && self.spec_holds(r2, b as int) ==> r2 == r
+                    }
+                    None => false,
+                }
+        }
+    }
+
+    /// C5 (`ContextSafety.tla` `Isolated`).
     pub open(super) spec fn isolated(&self) -> bool {
         &&& forall|r1: int, r2: int, b: int|
             0 <= r1 < self.reqs@.len()
@@ -755,30 +1214,61 @@ impl Contexts {
                 &&& self.blocks@[b].state != BlockState::Free
                 &&& self.blocks@[b].group == Some(self.reqs@[r].group)
             }
-        &&& forall|r: int| 0 <= r < self.reqs@.len() ==>
-            match (#[trigger] self.reqs@[r]).step {
-                None => true,
-                Some(s) =>
-                    forall|c: int, k: int|
-                        0 <= c < self.decls@.len()
-                        && self.decls@[c].kind == Kind::Append
-                        && 0 <= k < self.num_indices as int
-                        && step_index(k, s.base as int, s.top as int, self.block_size as int) ==>
-                        match s.blocks@[c]@[k] {
-                            Some(b) => {
-                                &&& (b as int) < self.blocks@.len()
-                                &&& self.blocks@[b as int].state == BlockState::Private
-                                &&& self.spec_holds(r, b as int)
-                                &&& forall|r2: int| 0 <= r2 < self.reqs@.len() && self.spec_holds(r2, b as int) ==> r2 == r
-                            }
-                            None => false,
-                        },
+        &&& self.reserved()
+        &&& forall|r: int, j: int|
+            #![trigger self.reqs@[r].steps@[j]]
+            0 <= r < self.reqs@.len() && 0 <= j < self.reqs@[r].steps@.len() ==> {
+                let req = self.reqs@[r];
+                let s = req.steps@[j];
+                let step_upper = req.n as int + spec_sum_bounds(req.steps@.subrange(0, j + 1)) as int;
+                forall|c: int, k: int|
+                    0 <= c < self.decls@.len()
+                    && self.decls@[c].kind == Kind::Append
+                    && 0 <= k < self.num_indices as int
+                    && step_index(k, req.n as int, step_upper, self.block_size as int) ==>
+                    match #[trigger] s.blocks@[c]@[k] {
+                        Some(b) => {
+                            &&& (b as int) < self.blocks@.len()
+                            &&& self.blocks@[b as int].state == BlockState::Private
+                            &&& self.spec_holds(r, b as int)
+                            &&& forall|r2: int| 0 <= r2 < self.reqs@.len() && self.spec_holds(r2, b as int) ==> r2 == r
+                        }
+                        None => true,
+                    }
             }
     }
 
+    /// C6 (`ContextSafety.tla` `Bounded`).
     pub open(super) spec fn bounded(&self) -> bool {
         forall|g: int| 0 <= g < self.caps@.len() ==>
             self.group_used_set(g).len() <= self.caps@[g] as nat
+    }
+
+    /// C10 (`ContextSafety.tla` `Published`): every shared prefix or snapshot block holds a
+    /// committed prefix from `ever`.
+    pub open(super) spec fn published(&self) -> bool {
+        forall|b: int| 0 <= b < self.blocks@.len() && (#[trigger] self.blocks@[b]).state == BlockState::Shared ==>
+            match self.blocks@[b].key {
+                Some(k) => (k.form == KeyForm::Prefix || k.form == KeyForm::Snapshot)
+                    ==> self.ever@.contains(k.tokens@),
+                None => true,
+            }
+    }
+
+    /// C12 (`ContextSafety.tla` `Released`): every non-running request holds no steps in flight
+    /// and no non-shared blocks.
+    pub open(super) spec fn released(&self) -> bool {
+        forall|r: int| 0 <= r < self.reqs@.len() && (#[trigger] self.reqs@[r]).state != RequestState::Running ==> {
+            let req = self.reqs@[r];
+            &&& req.steps@.len() == 0
+            &&& forall|c: int, k: int|
+                0 <= c < self.decls@.len() && 0 <= k < self.num_indices as int ==>
+                    match #[trigger] req.tab@[c]@[k] {
+                        Some(b) => (b as int) < self.blocks@.len()
+                            && self.blocks@[b as int].state == BlockState::Shared,
+                        None => true,
+                    }
+        }
     }
 
     pub proof fn lemma_wf_implies_coherent(&self)
@@ -786,6 +1276,20 @@ impl Contexts {
         ensures self.coherent(),
     {
         reveal(Contexts::content_inv);
+        reveal(Contexts::step_inv);
+        assert forall|r: int|
+            0 <= r < self.reqs@.len() && (#[trigger] self.reqs@[r]).state == RequestState::Running
+        implies {
+            let req = self.reqs@[r];
+            let dn = spec_dev_n(req);
+            let drec = spec_dev_rec(req);
+            &&& drec.len() >= req.rec@.len()
+            &&& drec.subrange(0, req.rec@.len() as int) =~= req.rec@
+            &&& req.n as int <= dn
+            &&& dn < drec.len()
+        } by {
+            lemma_step_chain_bounds(self.reqs@[r], self.max_len as int);
+        };
     }
 
     pub proof fn lemma_wf_implies_retained(&self)
@@ -794,6 +1298,7 @@ impl Contexts {
     {
         reveal(Contexts::retained_inv);
         reveal(Contexts::content_inv);
+        reveal(Contexts::step_inv);
         assert forall|r: int|
             0 <= r < self.reqs@.len() && (#[trigger] self.reqs@[r]).state == RequestState::Running
         implies {
@@ -813,6 +1318,7 @@ impl Contexts {
                 }
         } by {
             let req = self.reqs@[r];
+            lemma_step_chain_bounds(req, self.max_len as int);
             assert forall|c: int, i: int|
                 0 <= c < self.decls@.len()
                 && self.decls@[c].kind == Kind::Append
@@ -830,7 +1336,55 @@ impl Contexts {
                 let k = block_of(i, self.block_size as int);
                 assert(req.tab@[c]@[k].is_some());
                 let b = req.tab@[c]@[k].unwrap();
+                assert(i < spec_dev_n(req));
                 assert(self.blocks@[b as int].val@[slot_of(i, self.block_size as int)].is_some());
+            };
+        };
+    }
+
+    pub proof fn lemma_wf_implies_reserved(&self)
+        requires self.state_wf(),
+        ensures self.reserved(),
+    {
+        reveal(Contexts::priv_unique);
+        reveal(Contexts::step_inv);
+        assert forall|r: int|
+            0 <= r < self.reqs@.len() && (#[trigger] self.reqs@[r]).state == RequestState::Running
+        implies {
+            let req = self.reqs@[r];
+            forall|c: int, k: int|
+                0 <= c < self.decls@.len()
+                && self.decls@[c].kind == Kind::Append
+                && 0 <= k < self.num_indices as int
+                && step_index(k, req.n as int, spec_upper(req), self.block_size as int) ==>
+                match #[trigger] req.tab@[c]@[k] {
+                    Some(b) => {
+                        &&& (b as int) < self.blocks@.len()
+                        &&& self.blocks@[b as int].state == BlockState::Private
+                        &&& self.spec_holds(r, b as int)
+                        &&& forall|r2: int| 0 <= r2 < self.reqs@.len() && self.spec_holds(r2, b as int) ==> r2 == r
+                    }
+                    None => false,
+                }
+        } by {
+            let req = self.reqs@[r];
+            assert forall|c: int, k: int|
+                0 <= c < self.decls@.len()
+                && self.decls@[c].kind == Kind::Append
+                && 0 <= k < self.num_indices as int
+                && step_index(k, req.n as int, spec_upper(req), self.block_size as int)
+            implies match #[trigger] req.tab@[c]@[k] {
+                Some(b) => {
+                    &&& (b as int) < self.blocks@.len()
+                    &&& self.blocks@[b as int].state == BlockState::Private
+                    &&& self.spec_holds(r, b as int)
+                    &&& forall|r2: int| 0 <= r2 < self.reqs@.len() && self.spec_holds(r2, b as int) ==> r2 == r
+                }
+                None => false,
+            } by {
+                let b = req.tab@[c]@[k].unwrap();
+                assert(self.spec_holds_tab(r, b as int));
+                assert(self.spec_holds(r, b as int));
             };
         };
     }
@@ -839,6 +1393,7 @@ impl Contexts {
         requires self.state_wf(),
         ensures self.isolated(),
     {
+        self.lemma_wf_implies_reserved();
         reveal(Contexts::priv_unique);
         reveal(Contexts::step_inv);
         assert forall|r: int, b: int|
@@ -866,47 +1421,55 @@ impl Contexts {
             }
         };
 
-        assert forall|r: int| 0 <= r < self.reqs@.len() implies
-            match (#[trigger] self.reqs@[r]).step {
-                None => true,
-                Some(s) =>
-                    forall|c: int, k: int|
-                        0 <= c < self.decls@.len()
-                        && self.decls@[c].kind == Kind::Append
-                        && 0 <= k < self.num_indices as int
-                        && step_index(k, s.base as int, s.top as int, self.block_size as int) ==>
-                        match s.blocks@[c]@[k] {
-                            Some(b) => {
-                                &&& (b as int) < self.blocks@.len()
-                                &&& self.blocks@[b as int].state == BlockState::Private
-                                &&& self.spec_holds(r, b as int)
-                                &&& forall|r2: int| 0 <= r2 < self.reqs@.len() && self.spec_holds(r2, b as int) ==> r2 == r
-                            }
-                            None => false,
-                        },
-            }
-        by {
-            if let Some(s) = self.reqs@[r].step {
-                assert forall|c: int, k: int|
-                    0 <= c < self.decls@.len()
-                    && self.decls@[c].kind == Kind::Append
-                    && 0 <= k < self.num_indices as int
-                    && step_index(k, s.base as int, s.top as int, self.block_size as int)
-                implies match s.blocks@[c]@[k] {
+        assert forall|r: int, j: int|
+            #![trigger self.reqs@[r].steps@[j]]
+            0 <= r < self.reqs@.len() && 0 <= j < self.reqs@[r].steps@.len()
+        implies {
+            let req = self.reqs@[r];
+            let s = req.steps@[j];
+            let step_upper = req.n as int + spec_sum_bounds(req.steps@.subrange(0, j + 1)) as int;
+            forall|c: int, k: int|
+                0 <= c < self.decls@.len()
+                && self.decls@[c].kind == Kind::Append
+                && 0 <= k < self.num_indices as int
+                && step_index(k, req.n as int, step_upper, self.block_size as int) ==>
+                match #[trigger] s.blocks@[c]@[k] {
                     Some(b) => {
                         &&& (b as int) < self.blocks@.len()
                         &&& self.blocks@[b as int].state == BlockState::Private
                         &&& self.spec_holds(r, b as int)
                         &&& forall|r2: int| 0 <= r2 < self.reqs@.len() && self.spec_holds(r2, b as int) ==> r2 == r
                     }
-                    None => false,
-                } by {
-                    assert(s.blocks@[c]@[k] == self.reqs@[r].tab@[c]@[k]);
-                    let b = s.blocks@[c]@[k].unwrap();
-                    assert(self.spec_holds_tab(r, b as int));
-                    assert(self.spec_holds(r, b as int));
-                };
-            }
+                    None => true,
+                }
+        } by {
+            let req = self.reqs@[r];
+            assert(req.state == RequestState::Running);
+            let s = req.steps@[j];
+            let step_upper = req.n as int + spec_sum_bounds(req.steps@.subrange(0, j + 1)) as int;
+            lemma_sum_bounds_subrange_mono(req.steps@, j + 1, req.steps@.len() as int);
+            assert(req.steps@.subrange(0, req.steps@.len() as int) =~= req.steps@);
+            assert(step_upper <= spec_upper(req));
+            assert forall|c: int, k: int|
+                0 <= c < self.decls@.len()
+                && self.decls@[c].kind == Kind::Append
+                && 0 <= k < self.num_indices as int
+                && step_index(k, req.n as int, step_upper, self.block_size as int)
+            implies match #[trigger] s.blocks@[c]@[k] {
+                Some(b) => {
+                    &&& (b as int) < self.blocks@.len()
+                    &&& self.blocks@[b as int].state == BlockState::Private
+                    &&& self.spec_holds(r, b as int)
+                    &&& forall|r2: int| 0 <= r2 < self.reqs@.len() && self.spec_holds(r2, b as int) ==> r2 == r
+                }
+                None => true,
+            } by {
+                assert(step_index(k, req.n as int, spec_upper(req), self.block_size as int));
+                assert(s.blocks@[c]@[k] == req.tab@[c]@[k]);
+                let b = s.blocks@[c]@[k].unwrap();
+                assert(self.spec_holds_tab(r, b as int));
+                assert(self.spec_holds(r, b as int));
+            };
         };
     }
 
@@ -922,6 +1485,18 @@ impl Contexts {
         };
     }
 
+    pub proof fn lemma_wf_implies_published(&self)
+        requires self.state_wf(),
+        ensures self.published(),
+    {
+    }
+
+    pub proof fn lemma_wf_implies_released(&self)
+        requires self.state_wf(),
+        ensures self.released(),
+    {
+    }
+
     pub proof fn lemma_wf_implies_safety(&self)
         requires
             self.state_wf(),
@@ -932,11 +1507,17 @@ impl Contexts {
             self.snapshotted(),
             self.isolated(),
             self.bounded(),
+            self.reserved(),
+            self.published(),
+            self.released(),
     {
         self.lemma_wf_implies_coherent();
         self.lemma_wf_implies_retained();
+        self.lemma_wf_implies_reserved();
         self.lemma_wf_implies_isolated();
         self.lemma_wf_implies_bounded();
+        self.lemma_wf_implies_published();
+        self.lemma_wf_implies_released();
     }
 
     // -----------------------------------------------------------------------
@@ -953,6 +1534,8 @@ impl Contexts {
 pub open spec fn spec_same_config(pre: Contexts, post: Contexts) -> bool {
     &&& post.spec_block_size() == pre.spec_block_size()
     &&& post.spec_max_len() == pre.spec_max_len()
+    &&& post.spec_max_bound() == pre.spec_max_bound()
+    &&& post.spec_max_in_flight() == pre.spec_max_in_flight()
     &&& post.spec_num_indices() == pre.spec_num_indices()
     &&& post.spec_decls() == pre.spec_decls()
     &&& post.spec_caps() == pre.spec_caps()
@@ -963,6 +1546,8 @@ pub open spec fn spec_same_config(pre: Contexts, post: Contexts) -> bool {
 pub open spec fn spec_same_config_allow_decls(pre: Contexts, post: Contexts) -> bool {
     &&& post.spec_block_size() == pre.spec_block_size()
     &&& post.spec_max_len() == pre.spec_max_len()
+    &&& post.spec_max_bound() == pre.spec_max_bound()
+    &&& post.spec_max_in_flight() == pre.spec_max_in_flight()
     &&& post.spec_num_indices() == pre.spec_num_indices()
     &&& post.spec_caps() == pre.spec_caps()
     &&& post.spec_blocks().len() == pre.spec_blocks().len()
@@ -1045,6 +1630,8 @@ pub open spec fn spec_inv(s: Contexts) -> bool {
 pub open spec fn spec_init(s: Contexts) -> bool {
     &&& s.spec_block_size() >= 1
     &&& s.spec_max_len() >= 1
+    &&& s.spec_max_bound() >= 1
+    &&& s.spec_max_in_flight() >= 1
     &&& (s.spec_max_len() as int) + (s.spec_block_size() as int) <= usize::MAX as int
     &&& s.spec_num_indices() as int
         == ((s.spec_max_len() as int) + (s.spec_block_size() as int) - 1) / (s.spec_block_size() as int)
@@ -1100,7 +1687,7 @@ pub open spec fn spec_add_request(
     &&& post.spec_reqs()[r].rec@ == prompt
     &&& post.spec_reqs()[r].n == 0
     &&& post.spec_reqs()[r].group == home
-    &&& post.spec_reqs()[r].step.is_none()
+    &&& post.spec_reqs()[r].steps@.len() == 0
     &&& spec_req_empty_cells(post.spec_reqs()[r], nc, ni)
 }
 
@@ -1125,7 +1712,7 @@ pub open spec fn spec_admit(pre: Contexts, post: Contexts, r: usize) -> bool {
     &&& (r as int) < pre.spec_reqs().len()
     &&& post.spec_reqs().len() == pre.spec_reqs().len()
     &&& pre.spec_reqs()[r as int].state == RequestState::Waiting
-    &&& pre.spec_reqs()[r as int].step.is_none()
+    &&& pre.spec_reqs()[r as int].steps@.len() == 0
     &&& ({
         let g = pre.spec_reqs()[r as int].group;
         let rec = pre.spec_reqs()[r as int].rec@;
@@ -1149,7 +1736,7 @@ pub open spec fn spec_admit(pre: Contexts, post: Contexts, r: usize) -> bool {
         &&& post.spec_reqs()[r as int].state == RequestState::Running
         &&& post.spec_reqs()[r as int].rec@ == rec
         &&& post.spec_reqs()[r as int].group == g
-        &&& post.spec_reqs()[r as int].step.is_none()
+        &&& post.spec_reqs()[r as int].steps@.len() == 0
         &&& post.spec_reqs()[r as int].tab@.len() == nc
         &&& post.spec_reqs()[r as int].live@.len() == nc
         &&& forall|c: int| 0 <= c < nc ==> (#[trigger] post.spec_reqs()[r as int].tab@[c])@.len() == ni
@@ -1228,28 +1815,28 @@ pub open spec fn spec_admit(pre: Contexts, post: Contexts, r: usize) -> bool {
     })
 }
 
-/// Whether `(c, k)` needs a fresh private block during `Pick(r)` for step `[base, top)`.
+/// Whether `(c, k)` needs a fresh private block during `Pick(r, bound)` for range `[from, top)`.
 pub open spec fn spec_pick_need(
     pre: Contexts,
     r: int,
+    from: int,
     top: int,
     c: int,
     k: int,
 ) -> bool {
     &&& pre.spec_decls()[c].kind == Kind::Append
-    &&& step_index(k, pre.spec_reqs()[r].n as int, top, pre.spec_block_size() as int)
+    &&& step_index(k, from, top, pre.spec_block_size() as int)
     &&& pre.spec_reqs()[r].tab@[c]@[k].is_none()
 }
 
-/// `Contexts.tla` `Pick(r)`: allocates private blocks for `k` new positions (plus optional `drafts`)
-/// and opens a step `[n[r], n[r] + k)` with `fwd = false`.
+/// `Contexts.tla` `Pick(r)`: reserves private blocks for `bound` positions past `Upper(r)` and
+/// appends an unforwarded step record to `steps[r]`.
 #[verifier::opaque]
 pub open spec fn spec_pick(
     pre: Contexts,
     post: Contexts,
     r: usize,
-    k: usize,
-    drafts: Seq<Token>,
+    bound: usize,
 ) -> bool {
     let nc = pre.spec_decls().len() as int;
     let ni = pre.spec_num_indices() as int;
@@ -1262,29 +1849,22 @@ pub open spec fn spec_pick(
     &&& (r as int) < pre.spec_reqs().len()
     &&& post.spec_reqs().len() == pre.spec_reqs().len()
     &&& pre.spec_reqs()[r as int].state == RequestState::Running
-    &&& pre.spec_reqs()[r as int].step.is_none()
+    &&& pre.spec_reqs()[r as int].steps@.len() < pre.spec_max_in_flight() as nat
+    &&& 1 <= bound <= pre.spec_max_bound()
     &&& ({
-        let base = pre.spec_reqs()[r as int].n;
-        let g = pre.spec_reqs()[r as int].group;
-        let rec = pre.spec_reqs()[r as int].rec@;
-        let l = rec.len() as int;
-        let top = (base as int) + (k as int);
-        let plen = if l < top { l } else { top };
+        let old_req = pre.spec_reqs()[r as int];
+        let g = old_req.group;
+        let from = spec_upper(old_req);
+        let top = from + (bound as int);
         let need_cnt = Contexts::count_pick_need_from(
             pre.spec_decls(),
-            pre.spec_reqs()[r as int].tab@,
-            base as int,
+            old_req.tab@,
+            from,
             top,
             bs,
             0,
         );
-        &&& 1 <= (k as int)
         &&& top <= pre.spec_max_len() as int
-        &&& if drafts.len() == 0 {
-            top <= l
-        } else {
-            top == l + drafts.len()
-        }
         &&& spec_room(pre, g as int, need_cnt)
         &&& spec_room(pre, g as int, spec_alloc_set(pre, post).len())
         // Other requests unchanged.
@@ -1292,16 +1872,16 @@ pub open spec fn spec_pick(
             (#[trigger] post.spec_reqs()[rr]) == pre.spec_reqs()[rr]
         // Request `r` keeps `Running`, `rec`, `n`, `group`, `live`.
         &&& post.spec_reqs()[r as int].state == RequestState::Running
-        &&& post.spec_reqs()[r as int].rec@ == rec
-        &&& post.spec_reqs()[r as int].n == base
+        &&& post.spec_reqs()[r as int].rec@ == old_req.rec@
+        &&& post.spec_reqs()[r as int].n == old_req.n
         &&& post.spec_reqs()[r as int].group == g
-        &&& post.spec_reqs()[r as int].live@ == pre.spec_reqs()[r as int].live@
+        &&& post.spec_reqs()[r as int].live@ == old_req.live@
         &&& post.spec_reqs()[r as int].tab@.len() == nc
         &&& forall|c: int| 0 <= c < nc ==> (#[trigger] post.spec_reqs()[r as int].tab@[c])@.len() == ni
         // Injective `f: need -> FreeBlocks` recorded directly in `post.reqs[r].tab`.
         &&& forall|c: int, idx: int| 0 <= c < nc && 0 <= idx < ni ==> {
             let new_cell = #[trigger] post.spec_reqs()[r as int].tab@[c]@[idx];
-            if spec_pick_need(pre, r as int, top, c, idx) {
+            if spec_pick_need(pre, r as int, from, top, c, idx) {
                 match new_cell {
                     Some(b) => {
                         &&& (b as int) < nb
@@ -1314,41 +1894,51 @@ pub open spec fn spec_pick(
                     None => false,
                 }
             } else {
-                new_cell == pre.spec_reqs()[r as int].tab@[c]@[idx]
+                new_cell == old_req.tab@[c]@[idx]
             }
         }
         &&& forall|c1: int, c2: int, k1: int, k2: int|
             0 <= c1 < nc && 0 <= c2 < nc && 0 <= k1 < ni && 0 <= k2 < ni
             && (c1 != c2 || k1 != k2)
-            && spec_pick_need(pre, r as int, top, c1, k1)
-            && spec_pick_need(pre, r as int, top, c2, k2) ==>
+            && spec_pick_need(pre, r as int, from, top, c1, k1)
+            && spec_pick_need(pre, r as int, from, top, c2, k2) ==>
             post.spec_reqs()[r as int].tab@[c1]@[k1] != post.spec_reqs()[r as int].tab@[c2]@[k2]
         // Frame: every block not allocated for `need` is unchanged.
         &&& forall|b: int| 0 <= b < nb ==> (
             !(exists|c: int, idx: int|
                 0 <= c < nc && 0 <= idx < ni
-                && spec_pick_need(pre, r as int, top, c, idx)
+                && spec_pick_need(pre, r as int, from, top, c, idx)
                 && post.spec_reqs()[r as int].tab@[c]@[idx] == Some(b as usize))
             ==> (#[trigger] post.spec_blocks()[b]) == pre.spec_blocks()[b]
         )
-        // Step record opened with `forwarded == false` and snapshot `blocks == tab'`.
-        &&& match post.spec_reqs()[r as int].step {
-            Some(s) => {
-                &&& s.base == base
-                &&& s.top as int == top
-                &&& !s.forwarded
-                &&& s.inputs@ =~= rec.subrange(0, plen) + drafts
-                &&& spec_tab_eq(s.blocks@, post.spec_reqs()[r as int].tab@, nc, ni)
-            }
-            None => false,
-        }
+        // New step appended at tail of `steps[r]` with `forwarded == false` and snapshot `blocks == tab'`.
+        &&& post.spec_reqs()[r as int].steps@.len() == old_req.steps@.len() + 1
+        &&& forall|j: int| 0 <= j < old_req.steps@.len() ==>
+            post.spec_reqs()[r as int].steps@[j] == old_req.steps@[j]
+        &&& ({
+            let s = post.spec_reqs()[r as int].steps@[old_req.steps@.len() as int];
+            &&& s.bound == bound
+            &&& !s.forwarded
+            &&& s.base == 0
+            &&& s.top == 0
+            &&& s.committed_pos == 0
+            &&& s.out@.len() == 0
+            &&& s.spec_inputs().len() == 0
+            &&& spec_tab_eq(s.blocks@, post.spec_reqs()[r as int].tab@, nc, ni)
+        })
     })
 }
 
-/// `Contexts.tla` `Forward(r)`: writes the active step's positions into its private appended blocks
-/// and overwrites every `Overwrite` context's live block in place, marking `step.forwarded = true`.
+/// `Contexts.tla` `Forward(r)`: executes the oldest unforwarded step `i = spec_ran_count(steps[r])`
+/// from `(DevN(r), DevRec(r))`, writes appended positions `base..top` into `s.blocks`, settles every
+/// `Overwrite` live block to `StateAt(ver, c, inputs, m)`, and records `(base, top, m, out, inputs)`.
 #[verifier::opaque]
-pub open spec fn spec_forward(pre: Contexts, post: Contexts, r: usize) -> bool {
+pub open spec fn spec_forward(
+    pre: Contexts,
+    post: Contexts,
+    r: usize,
+    tokens: Seq<Token>,
+) -> bool {
     let nc = pre.spec_decls().len() as int;
     let ni = pre.spec_num_indices() as int;
     let bs = pre.spec_block_size() as int;
@@ -1361,85 +1951,111 @@ pub open spec fn spec_forward(pre: Contexts, post: Contexts, r: usize) -> bool {
     &&& (r as int) < pre.spec_reqs().len()
     &&& post.spec_reqs().len() == pre.spec_reqs().len()
     &&& pre.spec_reqs()[r as int].state == RequestState::Running
-    &&& match pre.spec_reqs()[r as int].step {
-        None => false,
-        Some(s) => {
-            &&& !s.forwarded
+    &&& ({
+        let old_req = pre.spec_reqs()[r as int];
+        let rc = spec_ran_count(old_req.steps@) as int;
+        &&& 0 <= rc < old_req.steps@.len()
+        &&& !old_req.steps@[rc].forwarded
+        &&& ({
+            let s = old_req.steps@[rc];
+            let base = spec_dev_n(old_req);
+            let top = base + (s.bound as int);
+            let dev = spec_dev_rec(old_req);
+            let l = dev.len() as int;
+            let m: int = if top < l { top } else { l + (tokens.len() as int) - 1 };
+            let out: Seq<Token> = if top < l { dev } else { dev + tokens };
+            &&& if top < l {
+                tokens.len() == 0
+            } else {
+                1 <= tokens.len() && (tokens.len() as int) <= top - l + 1
+            }
             &&& forall|rr: int| 0 <= rr < pre.spec_reqs().len() && rr != r as int ==>
                 (#[trigger] post.spec_reqs()[rr]) == pre.spec_reqs()[rr]
             &&& post.spec_reqs()[r as int].state == RequestState::Running
-            &&& post.spec_reqs()[r as int].rec@ == pre.spec_reqs()[r as int].rec@
-            &&& post.spec_reqs()[r as int].n == pre.spec_reqs()[r as int].n
-            &&& post.spec_reqs()[r as int].group == pre.spec_reqs()[r as int].group
-            &&& spec_tab_eq(post.spec_reqs()[r as int].tab@, pre.spec_reqs()[r as int].tab@, nc, ni)
-            &&& post.spec_reqs()[r as int].live@ == pre.spec_reqs()[r as int].live@
-            &&& match post.spec_reqs()[r as int].step {
-                Some(s2) => {
-                    &&& s2.base == s.base
-                    &&& s2.top == s.top
-                    &&& s2.inputs@ == s.inputs@
-                    &&& s2.forwarded
-                    &&& spec_tab_eq(s2.blocks@, s.blocks@, nc, ni)
-                }
-                None => false,
-            }
-            &&& forall|b: int| 0 <= b < nb ==> {
-                let ob = pre.spec_blocks()[b];
-                let pb = #[trigger] post.spec_blocks()[b];
-                &&& pb.spec_state() == ob.spec_state()
-                &&& pb.spec_group() == ob.spec_group()
-                &&& pb.spec_key() == ob.spec_key()
-                &&& pb.spec_val().len() == bs
-                &&& forall|j: int| 0 <= j < bs ==> {
-                    if exists|c: int, k: int|
-                        0 <= c < nc && pre.spec_decls()[c].kind == Kind::Append
-                        && 0 <= k < ni
-                        && s.blocks@[c]@[k] == Some(b as usize)
-                        && (s.base as int) <= k * bs + j < (s.top as int)
-                    {
-                        forall|c: int, k: int|
+            &&& post.spec_reqs()[r as int].rec@ == old_req.rec@
+            &&& post.spec_reqs()[r as int].n == old_req.n
+            &&& post.spec_reqs()[r as int].group == old_req.group
+            &&& spec_tab_eq(post.spec_reqs()[r as int].tab@, old_req.tab@, nc, ni)
+            &&& post.spec_reqs()[r as int].live@ == old_req.live@
+            &&& post.spec_reqs()[r as int].steps@.len() == old_req.steps@.len()
+            &&& forall|j: int| 0 <= j < old_req.steps@.len() && j != rc ==>
+                post.spec_reqs()[r as int].steps@[j] == old_req.steps@[j]
+            &&& ({
+                let s2 = post.spec_reqs()[r as int].steps@[rc];
+                &&& s2.bound == s.bound
+                &&& s2.forwarded
+                &&& s2.base as int == base
+                &&& s2.top as int == top
+                &&& s2.committed_pos as int == m
+                &&& s2.out@ =~= out
+                &&& s2.spec_inputs().len() == top
+                &&& s2.spec_inputs().subrange(0, m) =~= out.subrange(0, m)
+                &&& spec_tab_eq(s2.blocks@, s.blocks@, nc, ni)
+                &&& forall|b: int| 0 <= b < nb ==> {
+                    let ob = pre.spec_blocks()[b];
+                    let pb = #[trigger] post.spec_blocks()[b];
+                    &&& pb.spec_state() == ob.spec_state()
+                    &&& pb.spec_group() == ob.spec_group()
+                    &&& pb.spec_key() == ob.spec_key()
+                    &&& pb.spec_val().len() == bs
+                    &&& forall|j: int| 0 <= j < bs ==> {
+                        if exists|c: int, k: int|
                             0 <= c < nc && pre.spec_decls()[c].kind == Kind::Append
                             && 0 <= k < ni
                             && s.blocks@[c]@[k] == Some(b as usize)
-                            && (s.base as int) <= k * bs + j < (s.top as int) ==>
-                            pb.spec_val()[j] == Some(pos_content(
-                                pre.spec_ver() as nat,
-                                c as nat,
-                                pre.spec_decls()[c].by_content,
-                                s.inputs@,
-                                k * bs + j,
-                            ))
-                    } else if j == 0 && exists|c: int|
-                        0 <= c < nc && pre.spec_decls()[c].kind == Kind::Overwrite
-                        && pre.spec_reqs()[r as int].live@[c] == Some(b as usize)
-                    {
-                        forall|c: int|
+                            && base <= k * bs + j < top
+                        {
+                            forall|c: int, k: int|
+                                0 <= c < nc && pre.spec_decls()[c].kind == Kind::Append
+                                && 0 <= k < ni
+                                && s.blocks@[c]@[k] == Some(b as usize)
+                                && base <= k * bs + j < top ==>
+                                pb.spec_val()[j] == Some(pos_content(
+                                    pre.spec_ver() as nat,
+                                    c as nat,
+                                    pre.spec_decls()[c].by_content,
+                                    s2.spec_inputs(),
+                                    k * bs + j,
+                                ))
+                        } else if j == 0 && exists|c: int|
                             0 <= c < nc && pre.spec_decls()[c].kind == Kind::Overwrite
-                            && pre.spec_reqs()[r as int].live@[c] == Some(b as usize) ==>
-                            pb.spec_val()[0] == Some(state_at(
-                                pre.spec_ver() as nat,
-                                c as nat,
-                                s.inputs@,
-                                s.top as int,
-                            ))
-                    } else {
-                        pb.spec_val()[j] == ob.spec_val()[j]
+                            && old_req.live@[c] == Some(b as usize)
+                        {
+                            forall|c: int|
+                                0 <= c < nc && pre.spec_decls()[c].kind == Kind::Overwrite
+                                && old_req.live@[c] == Some(b as usize) ==>
+                                pb.spec_val()[0] == Some(state_at(
+                                    pre.spec_ver() as nat,
+                                    c as nat,
+                                    s2.spec_inputs(),
+                                    m,
+                                ))
+                        } else {
+                            pb.spec_val()[j] == ob.spec_val()[j]
+                        }
                     }
                 }
-            }
-        }
-    }
+            })
+        })
+    })
 }
 
 /// Whether appended cell `(c, k)` of `r` is dropped during `Commit(r)` (`Contexts.tla` `dropped`).
-pub open spec fn spec_commit_dropped(pre: Contexts, r: int, c: int, k: int, m: int) -> bool {
+pub open spec fn spec_commit_dropped(
+    pre: Contexts,
+    r: int,
+    c: int,
+    k: int,
+    m: int,
+    reserved: int,
+) -> bool {
     let bs = pre.spec_block_size() as int;
     &&& pre.spec_decls()[c].kind == Kind::Append
     &&& match pre.spec_reqs()[r].tab@[c]@[k] {
         Some(b) => {
             &&& (b as int) < pre.spec_blocks().len()
             &&& pre.spec_blocks()[b as int].spec_state() == BlockState::Private
-            &&& (k * bs >= m || pre.commit_unheld(c, k, m))
+            &&& (k * bs >= reserved || pre.commit_unheld(c, k, m))
         }
         None => false,
     }
@@ -1478,41 +2094,16 @@ pub open spec fn spec_commit_dup(
     )
 }
 
-/// Committed depth `m` for `Commit(r)` (extracted as a `spec fn` so SMT patterns never expand an `if`).
-pub open spec fn spec_commit_m(s_top: usize, l: int, accepted: usize) -> int {
-    if (s_top as int) < l { s_top as int } else { l + (accepted as int) }
-}
-
-/// Post-commit token record `r2` for `Commit(r)` (extracted as a `spec fn` so SMT patterns never expand an `if`).
-pub open spec fn spec_commit_r2(
-    rec: Seq<Token>,
-    s_inputs: Seq<Token>,
-    s_top: usize,
-    accepted: usize,
-    sampled: Option<Token>,
-) -> Seq<Token> {
-    let l = rec.len() as int;
-    let m = spec_commit_m(s_top, l, accepted);
-    if (s_top as int) < l {
-        rec
-    } else {
-        match sampled {
-            Some(tok) => s_inputs.subrange(0, m).push(tok),
-            None => Seq::empty(),
-        }
-    }
-}
-
-/// `Contexts.tla` `Commit(r)`: keeps accepted positions, drops rejected tails and out-of-window blocks,
-/// publishes filled blocks (deduplicating against existing shared keys), snapshots requested `Overwrite`
-/// contexts at the deepest crossed committed boundary, and records committed prefixes in `ever`.
+/// `Contexts.tla` `Commit(r)`: lands the oldest forwarded step `steps[r][0]`, publishes filled
+/// blocks (deduplicating against existing shared keys), snapshots requested `Overwrite` contexts
+/// at the deepest crossed committed boundary, drops blocks outside the window or past the
+/// remaining in-flight reservation `reserved`, clears un-re-written ghost slots in `[written, s.top)`,
+/// and records committed prefixes in `ever`.
 #[verifier::opaque]
 pub open spec fn spec_commit(
     pre: Contexts,
     post: Contexts,
     r: usize,
-    accepted: usize,
-    sampled: Option<Token>,
     take_snaps: Seq<bool>,
 ) -> bool {
     let nc = pre.spec_decls().len() as int;
@@ -1526,148 +2117,57 @@ pub open spec fn spec_commit(
     &&& post.spec_reqs().len() == pre.spec_reqs().len()
     &&& pre.spec_reqs()[r as int].state == RequestState::Running
     &&& take_snaps.len() == nc
-    &&& match pre.spec_reqs()[r as int].step {
-        None => false,
-        Some(s) => {
-            let g = pre.spec_reqs()[r as int].group;
-            let rec = pre.spec_reqs()[r as int].rec@;
-            let l = rec.len() as int;
-            let m: int = spec_commit_m(s.top, l, accepted);
-            let r2: Seq<Token> = spec_commit_r2(rec, s.inputs@, s.top, accepted, sampled);
-            let qb: int = (m / bs) * bs;
-            let boundary: int = if qb > s.base as int { qb } else { 0 };
-            let done: bool = r2.len() >= pre.spec_max_len() as int;
-            let new_snaps_cnt = pre.count_new_snaps_from(g, s.inputs@, boundary, take_snaps, 0);
-            &&& s.forwarded
-            &&& ((s.top as int) >= l ==> (
-                (accepted as int) <= (s.top as int) - l
-                && sampled.is_some()
-            ))
-            &&& forall|c: int| 0 <= c < nc && take_snaps[c] ==>
-                pre.spec_decls()[c].kind == Kind::Overwrite && boundary > 0
-            &&& spec_room(pre, g as int, new_snaps_cnt)
-            &&& spec_room(pre, g as int, spec_alloc_set(pre, post).len())
-            // Committed prefixes history (`ever' = ever \cup {Prefix(r2, i) : i \in 1..m}`).
-            &&& post.spec_ever() =~= add_prefixes(pre.spec_ever(), r2, m as nat)
-            // Other requests unchanged.
-            &&& forall|rr: int| 0 <= rr < pre.spec_reqs().len() && rr != r as int ==>
-                (#[trigger] post.spec_reqs()[rr]) == pre.spec_reqs()[rr]
-            // Request `r` post-state.
-            &&& post.spec_reqs()[r as int].rec@ == r2
-            &&& post.spec_reqs()[r as int].group == g
-            &&& post.spec_reqs()[r as int].step.is_none()
-            &&& if done {
-                &&& post.spec_reqs()[r as int].state == RequestState::Done
-                &&& post.spec_reqs()[r as int].n == 0
-                &&& spec_req_empty_cells(post.spec_reqs()[r as int], nc, ni)
-            } else {
-                &&& post.spec_reqs()[r as int].state == RequestState::Running
-                &&& post.spec_reqs()[r as int].n as int == m
-                &&& post.spec_reqs()[r as int].live@ == pre.spec_reqs()[r as int].live@
-                &&& post.spec_reqs()[r as int].tab@.len() == nc
-                &&& forall|c: int| 0 <= c < nc ==> (#[trigger] post.spec_reqs()[r as int].tab@[c])@.len() == ni
-                // Appended cells (`newTab(c, k)`).
-                &&& forall|c: int, k: int|
-                    0 <= c < nc && pre.spec_decls()[c].kind == Kind::Append && 0 <= k < ni ==> {
-                    let cell = #[trigger] post.spec_reqs()[r as int].tab@[c]@[k];
-                    if spec_commit_dropped(pre, r as int, c, k, m) || pre.commit_unheld(c, k, m) {
-                        cell.is_none()
-                    } else if spec_commit_dup(pre, r as int, c, k, m, r2) {
-                        match cell {
-                            Some(sb) => spec_shared_matches(
-                                pre,
-                                g,
-                                sb,
-                                block_key_spec(
-                                    pre.spec_ver() as nat,
-                                    c as nat,
-                                    pre.spec_decls()[c].by_content,
-                                    r2,
-                                    k,
-                                    bs,
-                                ),
-                            ),
-                            None => false,
-                        }
-                    } else {
-                        cell == pre.spec_reqs()[r as int].tab@[c]@[k]
-                    }
-                }
-                // Overwritten snapshot cells.
-                &&& forall|c: int, k: int|
-                    0 <= c < nc && pre.spec_decls()[c].kind == Kind::Overwrite && 0 <= k < ni ==> {
-                    let cell = #[trigger] post.spec_reqs()[r as int].tab@[c]@[k];
-                    if take_snaps[c] && (k + 1) * bs == boundary {
-                        match cell {
-                            Some(sb) => spec_shared_matches(
-                                post,
-                                g,
-                                sb,
-                                snap_key_spec(pre.spec_ver() as nat, c as nat, s.inputs@, boundary),
-                            ),
-                            None => false,
-                        }
-                    } else {
-                        cell == pre.spec_reqs()[r as int].tab@[c]@[k]
-                    }
-                }
-            }
-            // Pool block transitions (`isSnap`, `ownFreed`, `published`, `isLive`, `clear`).
-            &&& forall|b: int| 0 <= b < nb ==> {
-                let ob = pre.spec_blocks()[b];
-                let pb = #[trigger] post.spec_blocks()[b];
-                let is_pub = exists|c: int, k: int|
-                    0 <= c < nc && 0 <= k < ni
-                    && (#[trigger] pre.spec_reqs()[r as int].tab@[c]@[k]) == Some(b as usize)
-                    && spec_commit_full(pre, r as int, c, k, m)
-                    && !spec_commit_dup(pre, r as int, c, k, m, r2);
-                let is_freed_append = exists|c: int, k: int|
-                    0 <= c < nc && 0 <= k < ni
-                    && (#[trigger] pre.spec_reqs()[r as int].tab@[c]@[k]) == Some(b as usize)
-                    && (spec_commit_dropped(pre, r as int, c, k, m)
-                        || spec_commit_dup(pre, r as int, c, k, m, r2));
-                let is_own_freed = if done {
-                    ob.spec_state() == BlockState::Private && pre.spec_holds(r as int, b) && !is_pub
-                } else {
-                    is_freed_append
-                };
-                if ob.spec_state() == BlockState::Free {
-                    if pb.spec_state() == BlockState::Free {
-                        pb == ob
-                    } else {
-                        exists|c: int|
-                            0 <= c < nc
-                            && take_snaps[c]
-                            && !pre.has_shared_key(
-                                g,
-                                snap_key_spec(pre.spec_ver() as nat, c as nat, s.inputs@, boundary),
-                            )
-                            && spec_shared_matches(
-                                post,
-                                g,
-                                b as usize,
-                                snap_key_spec(pre.spec_ver() as nat, c as nat, s.inputs@, boundary),
-                            )
-                            && pb.spec_val() =~= key_content(
-                                snap_key_spec(pre.spec_ver() as nat, c as nat, s.inputs@, boundary),
-                                bs as nat,
-                            )
-                    }
-                } else if is_own_freed {
-                    spec_block_free(pb, bs as nat)
-                } else if is_pub {
-                    &&& pb.spec_state() == BlockState::Shared
-                    &&& pb.spec_group() == Some(g)
-                    &&& pb.spec_val() == ob.spec_val()
-                    &&& forall|c: int, k: int|
-                        0 <= c < nc && 0 <= k < ni
-                        && (#[trigger] pre.spec_reqs()[r as int].tab@[c]@[k]) == Some(b as usize)
-                        && spec_commit_full(pre, r as int, c, k, m)
-                        && !spec_commit_dup(pre, r as int, c, k, m, r2) ==>
-                        spec_shared_matches(
-                            post,
+    &&& pre.spec_reqs()[r as int].steps@.len() >= 1
+    &&& ({
+        let old_req = pre.spec_reqs()[r as int];
+        let s = old_req.steps@[0];
+        let rest = old_req.steps@.subrange(1, old_req.steps@.len() as int);
+        let g = old_req.group;
+        let m: int = s.committed_pos as int;
+        let r2: Seq<Token> = s.out@;
+        let reserved: int = m + (spec_sum_bounds(rest) as int);
+        let written: int = spec_written_max(m, rest);
+        let qb: int = (m / bs) * bs;
+        let boundary: int = if qb > s.base as int { qb } else { 0 };
+        let done: bool = r2.len() >= pre.spec_max_len() as int;
+        let new_snaps_cnt = pre.count_new_snaps_from(g, r2, boundary, take_snaps, 0);
+        &&& s.forwarded
+        &&& forall|c: int| 0 <= c < nc && take_snaps[c] ==>
+            pre.spec_decls()[c].kind == Kind::Overwrite && boundary > 0
+        &&& spec_room(pre, g as int, new_snaps_cnt)
+        &&& spec_room(pre, g as int, spec_alloc_set(pre, post).len())
+        // Committed prefixes history (`ever' = ever \cup {Prefix(r2, i) : i \in 1..m}`).
+        &&& post.spec_ever() =~= add_prefixes(pre.spec_ever(), r2, m as nat)
+        // Other requests unchanged.
+        &&& forall|rr: int| 0 <= rr < pre.spec_reqs().len() && rr != r as int ==>
+            (#[trigger] post.spec_reqs()[rr]) == pre.spec_reqs()[rr]
+        // Request `r` post-state.
+        &&& post.spec_reqs()[r as int].rec@ == r2
+        &&& post.spec_reqs()[r as int].group == g
+        &&& if done {
+            &&& post.spec_reqs()[r as int].state == RequestState::Done
+            &&& post.spec_reqs()[r as int].n == 0
+            &&& post.spec_reqs()[r as int].steps@.len() == 0
+            &&& spec_req_empty_cells(post.spec_reqs()[r as int], nc, ni)
+        } else {
+            &&& post.spec_reqs()[r as int].state == RequestState::Running
+            &&& post.spec_reqs()[r as int].n as int == m
+            &&& post.spec_reqs()[r as int].steps@ =~= rest
+            &&& post.spec_reqs()[r as int].live@ == old_req.live@
+            &&& post.spec_reqs()[r as int].tab@.len() == nc
+            &&& forall|c: int| 0 <= c < nc ==> (#[trigger] post.spec_reqs()[r as int].tab@[c])@.len() == ni
+            // Appended cells (`newTab(c, k)`).
+            &&& forall|c: int, k: int|
+                0 <= c < nc && pre.spec_decls()[c].kind == Kind::Append && 0 <= k < ni ==> {
+                let cell = #[trigger] post.spec_reqs()[r as int].tab@[c]@[k];
+                if spec_commit_dropped(pre, r as int, c, k, m, reserved) || pre.commit_unheld(c, k, m) {
+                    cell.is_none()
+                } else if spec_commit_dup(pre, r as int, c, k, m, r2) {
+                    match cell {
+                        Some(sb) => spec_shared_matches(
+                            pre,
                             g,
-                            b as usize,
+                            sb,
                             block_key_spec(
                                 pre.spec_ver() as nat,
                                 c as nat,
@@ -1676,41 +2176,150 @@ pub open spec fn spec_commit(
                                 k,
                                 bs,
                             ),
-                        )
-                } else if !done && exists|c: int|
-                    0 <= c < nc && pre.spec_decls()[c].kind == Kind::Overwrite
-                    && pre.spec_reqs()[r as int].live@[c] == Some(b as usize)
-                {
-                    &&& pb.spec_state() == BlockState::Private
-                    &&& pb.spec_group() == Some(g)
-                    &&& pb.spec_key().is_none()
-                    &&& forall|c: int|
-                        0 <= c < nc && pre.spec_decls()[c].kind == Kind::Overwrite
-                        && pre.spec_reqs()[r as int].live@[c] == Some(b as usize) ==>
-                        pb.spec_val() =~= live_val_seq(
-                            bs as nat,
-                            state_at(pre.spec_ver() as nat, c as nat, s.inputs@, m),
-                        )
+                        ),
+                        None => false,
+                    }
                 } else {
-                    &&& pb.spec_state() == ob.spec_state()
-                    &&& pb.spec_group() == ob.spec_group()
-                    &&& pb.spec_key() == ob.spec_key()
-                    &&& pb.spec_val().len() == bs
-                    &&& forall|j: int| 0 <= j < bs ==> {
-                        if !done && exists|c: int, k: int|
-                            0 <= c < nc && pre.spec_decls()[c].kind == Kind::Append
-                            && 0 <= k < ni
-                            && pre.spec_reqs()[r as int].tab@[c]@[k] == Some(b as usize)
-                            && ob.spec_state() == BlockState::Private
-                            && k * bs + j >= m
-                        {
-                            pb.spec_val()[j].is_none()
-                        } else {
-                            pb.spec_val()[j] == ob.spec_val()[j]
-                        }
+                    cell == old_req.tab@[c]@[k]
+                }
+            }
+            // Overwritten snapshot cells.
+            &&& forall|c: int, k: int|
+                0 <= c < nc && pre.spec_decls()[c].kind == Kind::Overwrite && 0 <= k < ni ==> {
+                let cell = #[trigger] post.spec_reqs()[r as int].tab@[c]@[k];
+                if take_snaps[c] && (k + 1) * bs == boundary {
+                    match cell {
+                        Some(sb) => spec_shared_matches(
+                            post,
+                            g,
+                            sb,
+                            snap_key_spec(pre.spec_ver() as nat, c as nat, r2, boundary),
+                        ),
+                        None => false,
+                    }
+                } else {
+                    cell == old_req.tab@[c]@[k]
+                }
+            }
+        }
+        // Pool block transitions (`isSnap`, `ownFreed`, `published`, `clear`).
+        &&& forall|b: int| 0 <= b < nb ==> {
+            let ob = pre.spec_blocks()[b];
+            let pb = #[trigger] post.spec_blocks()[b];
+            let is_pub = exists|c: int, k: int|
+                0 <= c < nc && 0 <= k < ni
+                && (#[trigger] old_req.tab@[c]@[k]) == Some(b as usize)
+                && spec_commit_full(pre, r as int, c, k, m)
+                && !spec_commit_dup(pre, r as int, c, k, m, r2);
+            let is_freed_append = exists|c: int, k: int|
+                0 <= c < nc && 0 <= k < ni
+                && (#[trigger] old_req.tab@[c]@[k]) == Some(b as usize)
+                && (spec_commit_dropped(pre, r as int, c, k, m, reserved)
+                    || spec_commit_dup(pre, r as int, c, k, m, r2));
+            let is_own_freed = if done {
+                ob.spec_state() == BlockState::Private && pre.spec_holds(r as int, b) && !is_pub
+            } else {
+                is_freed_append
+            };
+            if ob.spec_state() == BlockState::Free {
+                if pb.spec_state() == BlockState::Free {
+                    pb == ob
+                } else {
+                    exists|c: int|
+                        0 <= c < nc
+                        && take_snaps[c]
+                        && !pre.has_shared_key(
+                            g,
+                            snap_key_spec(pre.spec_ver() as nat, c as nat, r2, boundary),
+                        )
+                        && spec_shared_matches(
+                            post,
+                            g,
+                            b as usize,
+                            snap_key_spec(pre.spec_ver() as nat, c as nat, r2, boundary),
+                        )
+                        && pb.spec_val() =~= key_content(
+                            snap_key_spec(pre.spec_ver() as nat, c as nat, r2, boundary),
+                            bs as nat,
+                        )
+                }
+            } else if is_own_freed {
+                spec_block_free(pb, bs as nat)
+            } else if is_pub {
+                &&& pb.spec_state() == BlockState::Shared
+                &&& pb.spec_group() == Some(g)
+                &&& pb.spec_val() == ob.spec_val()
+                &&& forall|c: int, k: int|
+                    0 <= c < nc && 0 <= k < ni
+                    && (#[trigger] old_req.tab@[c]@[k]) == Some(b as usize)
+                    && spec_commit_full(pre, r as int, c, k, m)
+                    && !spec_commit_dup(pre, r as int, c, k, m, r2) ==>
+                    spec_shared_matches(
+                        post,
+                        g,
+                        b as usize,
+                        block_key_spec(
+                            pre.spec_ver() as nat,
+                            c as nat,
+                            pre.spec_decls()[c].by_content,
+                            r2,
+                            k,
+                            bs,
+                        ),
+                    )
+            } else {
+                &&& pb.spec_state() == ob.spec_state()
+                &&& pb.spec_group() == ob.spec_group()
+                &&& pb.spec_key() == ob.spec_key()
+                &&& pb.spec_val().len() == bs
+                &&& forall|j: int| 0 <= j < bs ==> {
+                    if !done && exists|c: int, k: int|
+                        0 <= c < nc && pre.spec_decls()[c].kind == Kind::Append
+                        && 0 <= k < ni
+                        && old_req.tab@[c]@[k] == Some(b as usize)
+                        && ob.spec_state() == BlockState::Private
+                        && written <= k * bs + j
+                        && k * bs + j < s.top as int
+                    {
+                        pb.spec_val()[j].is_none()
+                    } else {
+                        pb.spec_val()[j] == ob.spec_val()[j]
                     }
                 }
             }
+        }
+    })
+}
+
+/// `Contexts.tla` `Discard(r)`: ends a running request while steps are in flight, releasing all
+/// its private and reserved blocks and clearing `steps[r]`.
+#[verifier::opaque]
+pub open spec fn spec_discard(pre: Contexts, post: Contexts, r: usize) -> bool {
+    let nc = pre.spec_decls().len() as int;
+    let ni = pre.spec_num_indices() as int;
+    let bs = pre.spec_block_size() as nat;
+    let nb = pre.spec_blocks().len() as int;
+    &&& spec_same_config(pre, post)
+    &&& post.spec_ver() == pre.spec_ver()
+    &&& post.spec_ever() =~= pre.spec_ever()
+    &&& spec_counters_match(post)
+    &&& (r as int) < pre.spec_reqs().len()
+    &&& post.spec_reqs().len() == pre.spec_reqs().len()
+    &&& pre.spec_reqs()[r as int].state == RequestState::Running
+    &&& pre.spec_reqs()[r as int].steps@.len() >= 1
+    &&& forall|rr: int| 0 <= rr < pre.spec_reqs().len() && rr != r as int ==>
+        (#[trigger] post.spec_reqs()[rr]) == pre.spec_reqs()[rr]
+    &&& post.spec_reqs()[r as int].state == RequestState::Done
+    &&& post.spec_reqs()[r as int].rec@ == pre.spec_reqs()[r as int].rec@
+    &&& post.spec_reqs()[r as int].n == 0
+    &&& post.spec_reqs()[r as int].group == pre.spec_reqs()[r as int].group
+    &&& post.spec_reqs()[r as int].steps@.len() == 0
+    &&& spec_req_empty_cells(post.spec_reqs()[r as int], nc, ni)
+    &&& forall|b: int| 0 <= b < nb ==> {
+        if pre.spec_blocks()[b].spec_state() == BlockState::Private && pre.spec_holds(r as int, b) {
+            spec_block_free(#[trigger] post.spec_blocks()[b], bs)
+        } else {
+            post.spec_blocks()[b] == pre.spec_blocks()[b]
         }
     }
 }
@@ -1730,14 +2339,14 @@ pub open spec fn spec_preempt(pre: Contexts, post: Contexts, r: usize) -> bool {
     &&& (r as int) < pre.spec_reqs().len()
     &&& post.spec_reqs().len() == pre.spec_reqs().len()
     &&& pre.spec_reqs()[r as int].state == RequestState::Running
-    &&& pre.spec_reqs()[r as int].step.is_none()
+    &&& pre.spec_reqs()[r as int].steps@.len() == 0
     &&& forall|rr: int| 0 <= rr < pre.spec_reqs().len() && rr != r as int ==>
         (#[trigger] post.spec_reqs()[rr]) == pre.spec_reqs()[rr]
     &&& post.spec_reqs()[r as int].state == RequestState::Waiting
     &&& post.spec_reqs()[r as int].rec@ == pre.spec_reqs()[r as int].rec@
     &&& post.spec_reqs()[r as int].n == 0
     &&& post.spec_reqs()[r as int].group == pre.spec_reqs()[r as int].group
-    &&& post.spec_reqs()[r as int].step.is_none()
+    &&& post.spec_reqs()[r as int].steps@.len() == 0
     &&& spec_req_empty_cells(post.spec_reqs()[r as int], nc, ni)
     &&& forall|b: int| 0 <= b < nb ==> {
         if pre.spec_blocks()[b].spec_state() == BlockState::Private && pre.spec_holds(r as int, b) {
@@ -1788,7 +2397,7 @@ pub open spec fn spec_replace(
     &&& post.spec_ever() =~= pre.spec_ever()
     &&& spec_counters_match(post)
     &&& post.spec_reqs().len() == nr
-    &&& forall|r: int| 0 <= r < nr ==> pre.spec_reqs()[r].step.is_none()
+    &&& forall|r: int| 0 <= r < nr ==> pre.spec_reqs()[r].steps@.len() == 0
     &&& forall|r: int| 0 <= r < nr ==> {
         let old_r = pre.spec_reqs()[r];
         let new_r = #[trigger] post.spec_reqs()[r];
@@ -1796,7 +2405,7 @@ pub open spec fn spec_replace(
         &&& new_r.rec@ == old_r.rec@
         &&& new_r.n == 0
         &&& new_r.group == old_r.group
-        &&& new_r.step.is_none()
+        &&& new_r.steps@.len() == 0
         &&& spec_req_empty_cells(new_r, target_decls.len() as int, ni)
     }
     &&& forall|b: int| 0 <= b < nb ==> {
@@ -1810,15 +2419,15 @@ pub open spec fn spec_replace(
     }
 }
 
-/// Whether request `r` has an active step lost to `Fault` (`Contexts.tla` `lost`).
+/// Whether request `r` has in-flight steps lost to `Fault` (`Contexts.tla` `lost`).
 pub open spec fn spec_fault_lost(pre: Contexts, r: int) -> bool {
-    pre.spec_reqs()[r].state == RequestState::Running && pre.spec_reqs()[r].step.is_some()
+    pre.spec_reqs()[r].state == RequestState::Running && pre.spec_reqs()[r].steps@.len() >= 1
 }
 
 /// Whether lost request `r` must be reset because a forwarded step overwrote an `Overwrite` context (`Contexts.tla` `invalid`).
 pub open spec fn spec_fault_invalid(pre: Contexts, r: int) -> bool {
     spec_fault_lost(pre, r)
-        && pre.spec_reqs()[r].step.unwrap().forwarded
+        && spec_ran_count(pre.spec_reqs()[r].steps@) > 0
         && pre.has_overwritten_spec()
 }
 
@@ -1850,16 +2459,16 @@ pub open spec fn spec_fault(pre: Contexts, post: Contexts) -> bool {
             &&& new_r.rec@ == old_r.rec@
             &&& new_r.n == 0
             &&& new_r.group == old_r.group
-            &&& new_r.step.is_none()
+            &&& new_r.steps@.len() == 0
             &&& spec_req_empty_cells(new_r, nc, ni)
         } else if spec_fault_kept(pre, r) {
-            let base = old_r.step.unwrap().base as int;
+            let base = old_r.n as int;
             &&& new_r.state == RequestState::Running
             &&& new_r.rec@ == old_r.rec@
             &&& new_r.n == old_r.n
             &&& new_r.group == old_r.group
             &&& new_r.live@ == old_r.live@
-            &&& new_r.step.is_none()
+            &&& new_r.steps@.len() == 0
             &&& new_r.tab@.len() == nc
             &&& forall|c: int| 0 <= c < nc ==> (#[trigger] new_r.tab@[c])@.len() == ni
             &&& forall|c: int, k: int| 0 <= c < nc && 0 <= k < ni ==> {
@@ -1881,7 +2490,7 @@ pub open spec fn spec_fault(pre: Contexts, post: Contexts) -> bool {
         let freed_by_kept = exists|r: int, c: int, k: int|
             0 <= r < nr && spec_fault_kept(pre, r)
             && 0 <= c < nc && pre.spec_decls()[c].kind == Kind::Append
-            && 0 <= k < ni && k * bs >= pre.spec_reqs()[r].step.unwrap().base as int
+            && 0 <= k < ni && k * bs >= pre.spec_reqs()[r].n as int
             && pre.spec_reqs()[r].tab@[c]@[k] == Some(b as usize);
         if freed_by_invalid || freed_by_kept {
             spec_block_free(pb, bs as nat)
@@ -1897,7 +2506,7 @@ pub open spec fn spec_fault(pre: Contexts, post: Contexts) -> bool {
                     && 0 <= k < ni
                     && pre.spec_reqs()[r].tab@[c]@[k] == Some(b as usize)
                     && ob.spec_state() == BlockState::Private
-                    && k * bs + j >= pre.spec_reqs()[r].step.unwrap().base as int
+                    && k * bs + j >= pre.spec_reqs()[r].n as int
                 {
                     pb.spec_val()[j].is_none()
                 } else {
@@ -1950,7 +2559,7 @@ pub open spec fn spec_move(pre: Contexts, post: Contexts, r: usize, g2: usize) -
     &&& post.spec_reqs().len() == pre.spec_reqs().len()
     &&& (g2 as int) < pre.spec_caps().len()
     &&& g2 != pre.spec_reqs()[r as int].group
-    &&& pre.spec_reqs()[r as int].step.is_none()
+    &&& pre.spec_reqs()[r as int].steps@.len() == 0
     &&& pre.spec_reqs()[r as int].state != RequestState::Done
     &&& forall|rr: int| 0 <= rr < pre.spec_reqs().len() && rr != r as int ==>
         (#[trigger] post.spec_reqs()[rr]) == pre.spec_reqs()[rr]
@@ -1958,7 +2567,7 @@ pub open spec fn spec_move(pre: Contexts, post: Contexts, r: usize, g2: usize) -
     &&& post.spec_reqs()[r as int].state == pre.spec_reqs()[r as int].state
     &&& post.spec_reqs()[r as int].rec@ == pre.spec_reqs()[r as int].rec@
     &&& post.spec_reqs()[r as int].n == pre.spec_reqs()[r as int].n
-    &&& post.spec_reqs()[r as int].step.is_none()
+    &&& post.spec_reqs()[r as int].steps@.len() == 0
     &&& if pre.spec_reqs()[r as int].state == RequestState::Waiting {
         &&& spec_req_empty_cells(post.spec_reqs()[r as int], nc, ni)
         &&& post.spec_blocks() == pre.spec_blocks()
@@ -2047,14 +2656,14 @@ pub open spec fn spec_move(pre: Contexts, post: Contexts, r: usize, g2: usize) -
     }
 }
 
-/// Disjunction of all ten `Contexts.tla` actions (`Hazards = {}`, plus `AddRequest`).
+/// Disjunction of all eleven `Contexts.tla` actions (`Hazards = {}`, plus `AddRequest`).
 pub open spec fn spec_next(pre: Contexts, post: Contexts) -> bool {
     ||| (exists|home: usize, prompt: Seq<Token>| spec_add_request(pre, post, home, prompt))
     ||| (exists|r: usize| spec_admit(pre, post, r))
-    ||| (exists|r: usize, k: usize, drafts: Seq<Token>| spec_pick(pre, post, r, k, drafts))
-    ||| (exists|r: usize| spec_forward(pre, post, r))
-    ||| (exists|r: usize, accepted: usize, sampled: Option<Token>, take_snaps: Seq<bool>|
-            spec_commit(pre, post, r, accepted, sampled, take_snaps))
+    ||| (exists|r: usize, bound: usize| spec_pick(pre, post, r, bound))
+    ||| (exists|r: usize, tokens: Seq<Token>| spec_forward(pre, post, r, tokens))
+    ||| (exists|r: usize, take_snaps: Seq<bool>| spec_commit(pre, post, r, take_snaps))
+    ||| (exists|r: usize| spec_discard(pre, post, r))
     ||| (exists|r: usize| spec_preempt(pre, post, r))
     ||| (exists|b: usize| spec_reclaim(pre, post, b))
     ||| (exists|decls: Option<Seq<ContextDecl>>| spec_replace(pre, post, decls))
@@ -2078,12 +2687,24 @@ pub open spec fn spec_handoff_keeps(pre: Contexts, post: Contexts) -> bool {
 pub open spec fn spec_fault_keeps(pre: Contexts, post: Contexts) -> bool {
     spec_fault(pre, post) ==> forall|r: int| 0 <= r < pre.spec_reqs().len() && r < post.spec_reqs().len() ==> (
         (pre.spec_reqs()[r].state == RequestState::Running
-            && (pre.spec_reqs()[r].step.is_none()
-                || !pre.spec_reqs()[r].step.unwrap().forwarded
+            && (spec_ran_count(pre.spec_reqs()[r].steps@) == 0
                 || !pre.has_overwritten_spec()))
         ==> (post.spec_reqs()[r].state == RequestState::Running
             && post.spec_reqs()[r].n == pre.spec_reqs()[r].n)
     )
+}
+
+/// C11 (`ContextSafety.tla` `Recorded`): a request's token record grows monotonically by appending
+/// committed tokens only; existing tokens are never mutated or truncated.
+pub open spec fn spec_recorded(pre: Contexts, post: Contexts) -> bool {
+    forall|r: int|
+        #![trigger pre.spec_reqs()[r]]
+        0 <= r < pre.spec_reqs().len() && r < post.spec_reqs().len() ==> {
+            let old_rec = pre.spec_reqs()[r].rec@;
+            let new_rec = post.spec_reqs()[r].rec@;
+            &&& new_rec.len() >= old_rec.len()
+            &&& new_rec.subrange(0, old_rec.len() as int) =~= old_rec
+        }
 }
 
 // ---------------------------------------------------------------------------

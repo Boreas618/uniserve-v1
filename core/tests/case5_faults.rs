@@ -29,6 +29,7 @@ fn case5_faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin()
         Budget {
             tokens: 8,
             requests: 4,
+            queue_depth: 1,
         },
         2,
     );
@@ -273,6 +274,8 @@ fn case5_fault_injection_preserves_contexts_requests_connections_and_executor() 
     let mut ctx = Contexts::new(
         2,
         8,
+        4,
+        2,
         vec![ContextDecl::new("kv", Kind::Append, 0, false)],
         vec![8],
         8,
@@ -284,22 +287,21 @@ fn case5_fault_injection_preserves_contexts_requests_connections_and_executor() 
     ctx.take(CtxInput::Admit { request: 0 });
     ctx.take(CtxInput::Pick {
         request: 0,
-        tokens: 2,
-        drafts: vec![],
+        bound: 2,
     });
-    ctx.take(CtxInput::Forward { request: 0 });
+    ctx.take(CtxInput::Forward {
+        request: 0,
+        tokens: vec![],
+    });
     ctx.take(CtxInput::Commit {
         request: 0,
-        accepted: 0,
-        sampled: None,
         snapshots: vec![],
     });
     while ctx.next().is_some() {}
     // Start an uncommitted step and inject a fault.
     ctx.take(CtxInput::Pick {
         request: 0,
-        tokens: 2,
-        drafts: vec![],
+        bound: 2,
     });
     ctx.take(CtxInput::Fault);
     let mut recovered = false;
@@ -313,7 +315,7 @@ fn case5_fault_injection_preserves_contexts_requests_connections_and_executor() 
     ctx.check().unwrap();
 
     // 2. Requests survive engine loss + restart with Q1-Q4 intact.
-    let mut reqs = Requests::new([0, 1]);
+    let mut reqs = Requests::new([0, 1], 2);
     reqs.take(ReqInput::Admit {
         request: 1,
         prompt: vec![10, 20],
@@ -322,7 +324,7 @@ fn case5_fault_injection_preserves_contexts_requests_connections_and_executor() 
     reqs.take(ReqInput::Mount { request: 1 });
     reqs.take(ReqInput::Launch {
         request: 1,
-        count: 1,
+        bound: 1,
     });
     reqs.take(ReqInput::RankFinish {
         request: 1,

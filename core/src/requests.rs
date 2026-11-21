@@ -521,9 +521,164 @@ pub struct TokenOrigin {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveStep {
     pub engine_gen: u64,
-    pub count: usize,
+    /// Maximum position advance reserved when this step was launched (`>= 1`).
+    pub bound: usize,
     pub ranks_done: RankSet,
     pub context_committed: bool,
+    /// Actual committed advance once `context_committed == true` (`1..=bound`, else `0`).
+    pub committed: usize,
+}
+
+/// Sum of reserved `bound` across a sequence of in-flight steps.
+pub open spec fn spec_in_flight_sum(steps: Seq<ActiveStep>) -> nat
+    decreases steps.len(),
+{
+    if steps.len() == 0 {
+        0
+    } else {
+        spec_in_flight_sum(steps.drop_last()) + steps.last().bound as nat
+    }
+}
+
+/// Sum of `committed` across a sequence of in-flight steps.
+pub open spec fn spec_committed_sum(steps: Seq<ActiveStep>) -> nat
+    decreases steps.len(),
+{
+    if steps.len() == 0 {
+        0
+    } else {
+        spec_committed_sum(steps.drop_last()) + steps.last().committed as nat
+    }
+}
+
+/// Helper: `spec_in_flight_sum` over `steps.push(s)`.
+pub proof fn lemma_in_flight_sum_push(steps: Seq<ActiveStep>, s: ActiveStep)
+    ensures
+        spec_in_flight_sum(steps.push(s)) == spec_in_flight_sum(steps) + s.bound as nat,
+{
+    assert(steps.push(s).drop_last() =~= steps);
+}
+
+/// Helper: `spec_committed_sum` over `steps.push(s)`.
+pub proof fn lemma_committed_sum_push(steps: Seq<ActiveStep>, s: ActiveStep)
+    ensures
+        spec_committed_sum(steps.push(s)) == spec_committed_sum(steps) + s.committed as nat,
+{
+    assert(steps.push(s).drop_last() =~= steps);
+}
+
+/// Helper: `spec_in_flight_sum` splits at head.
+pub proof fn lemma_in_flight_sum_tail(steps: Seq<ActiveStep>)
+    requires
+        steps.len() > 0,
+    ensures
+        spec_in_flight_sum(steps)
+            == steps[0].bound as nat + spec_in_flight_sum(steps.subrange(1, steps.len() as int)),
+    decreases steps.len(),
+{
+    let n = steps.len() as int;
+    if n == 1 {
+        assert(steps.drop_last() =~= Seq::empty());
+        assert(steps.subrange(1, 1) =~= Seq::empty());
+    } else {
+        let p = steps.drop_last();
+        lemma_in_flight_sum_tail(p);
+        let tail = steps.subrange(1, n);
+        assert(tail.drop_last() =~= p.subrange(1, n - 1));
+        assert(tail.last() == steps.last());
+        assert(p[0] == steps[0]);
+    }
+}
+
+/// Helper: `spec_committed_sum` splits at head.
+pub proof fn lemma_committed_sum_tail(steps: Seq<ActiveStep>)
+    requires
+        steps.len() > 0,
+    ensures
+        spec_committed_sum(steps)
+            == steps[0].committed as nat + spec_committed_sum(steps.subrange(1, steps.len() as int)),
+    decreases steps.len(),
+{
+    let n = steps.len() as int;
+    if n == 1 {
+        assert(steps.drop_last() =~= Seq::empty());
+        assert(steps.subrange(1, 1) =~= Seq::empty());
+    } else {
+        let p = steps.drop_last();
+        lemma_committed_sum_tail(p);
+        let tail = steps.subrange(1, n);
+        assert(tail.drop_last() =~= p.subrange(1, n - 1));
+        assert(tail.last() == steps.last());
+        assert(p[0] == steps[0]);
+    }
+}
+
+/// Helper: updating one step without changing `bound` preserves `spec_in_flight_sum`.
+pub proof fn lemma_in_flight_sum_update(steps: Seq<ActiveStep>, idx: int, s: ActiveStep)
+    requires
+        0 <= idx < steps.len(),
+        s.bound == steps[idx].bound,
+    ensures
+        spec_in_flight_sum(steps.update(idx, s)) == spec_in_flight_sum(steps),
+    decreases steps.len(),
+{
+    let u = steps.update(idx, s);
+    let n = steps.len() as int;
+    if idx == n - 1 {
+        assert(u.drop_last() =~= steps.drop_last());
+        assert(u.last().bound == steps.last().bound);
+    } else {
+        assert(u.drop_last() =~= steps.drop_last().update(idx, s));
+        assert(u.last() == steps.last());
+        lemma_in_flight_sum_update(steps.drop_last(), idx, s);
+    }
+}
+
+/// Helper: updating one step with `steps[idx].committed == 0` increases `spec_committed_sum` by `s.committed`.
+pub proof fn lemma_committed_sum_update(steps: Seq<ActiveStep>, idx: int, s: ActiveStep)
+    requires
+        0 <= idx < steps.len(),
+        steps[idx].committed == 0,
+    ensures
+        spec_committed_sum(steps.update(idx, s)) == spec_committed_sum(steps) + s.committed as nat,
+    decreases steps.len(),
+{
+    let u = steps.update(idx, s);
+    let n = steps.len() as int;
+    if idx == n - 1 {
+        assert(u.drop_last() =~= steps.drop_last());
+        assert(u.last().committed == s.committed);
+    } else {
+        assert(u.drop_last() =~= steps.drop_last().update(idx, s));
+        assert(u.last() == steps.last());
+        lemma_committed_sum_update(steps.drop_last(), idx, s);
+    }
+}
+
+/// Helper: `committed <= bound` per step implies `spec_committed_sum <= spec_in_flight_sum`.
+pub proof fn lemma_committed_le_in_flight(steps: Seq<ActiveStep>)
+    requires
+        forall|i: int| 0 <= i < steps.len() ==> steps[i].committed <= steps[i].bound,
+    ensures
+        spec_committed_sum(steps) <= spec_in_flight_sum(steps),
+    decreases steps.len(),
+{
+    if steps.len() > 0 {
+        lemma_committed_le_in_flight(steps.drop_last());
+    }
+}
+
+/// Helper: when all steps have `committed == 0`, `spec_committed_sum == 0`.
+pub proof fn lemma_committed_sum_zero(steps: Seq<ActiveStep>)
+    requires
+        forall|i: int| 0 <= i < steps.len() ==> steps[i].committed == 0,
+    ensures
+        spec_committed_sum(steps) == 0,
+    decreases steps.len(),
+{
+    if steps.len() > 0 {
+        lemma_committed_sum_zero(steps.drop_last());
+    }
 }
 
 /// Durable daemon-owned record of one request plus its volatile engine mount state.
@@ -548,14 +703,24 @@ pub struct RequestRecord {
     pub mounted: bool,
     /// Volatile: committed position in the current engine's context.
     pub ctx_committed: usize,
-    /// Volatile: active step in flight on the current engine.
-    pub step: Option<ActiveStep>,
+    /// Volatile: FIFO queue of in-flight steps on the current engine.
+    pub steps: Vec<ActiveStep>,
 }
 
 impl RequestRecord {
     /// Spec total token count (`prompt.len() + generated.len()`).
     pub open spec fn total_len_spec(&self) -> nat {
         self.prompt@.len() + self.generated@.len()
+    }
+
+    /// Spec sum of `bound` across all in-flight steps.
+    pub open spec fn in_flight_spec(&self) -> nat {
+        spec_in_flight_sum(self.steps@)
+    }
+
+    /// Spec sum of `committed` across all in-flight steps.
+    pub open spec fn committed_in_flight_spec(&self) -> nat {
+        spec_committed_sum(self.steps@)
     }
 
     /// Total tokens in this record (`prompt.len() + generated.len()`), saturating at `usize::MAX`.
@@ -571,6 +736,53 @@ impl RequestRecord {
         } else {
             usize::MAX
         }
+    }
+
+    /// Number of positions durably reflected in this request's record (`rec_pos`).
+    pub fn computed(&self) -> (res: usize)
+        ensures
+            res == self.rec_pos,
+    {
+        self.rec_pos
+    }
+
+    /// Total reserved position upper bound across all currently in-flight steps, saturating at `usize::MAX`.
+    pub fn in_flight(&self) -> (res: usize)
+        ensures
+            self.in_flight_spec() <= usize::MAX as nat ==> res as nat == self.in_flight_spec(),
+            self.in_flight_spec() > usize::MAX as nat ==> res == usize::MAX,
+    {
+        let n = self.steps.len();
+        let mut acc: usize = 0;
+        let mut overflow = false;
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                0 <= i <= n,
+                n == self.steps@.len(),
+                !overflow ==> acc as nat == spec_in_flight_sum(self.steps@.subrange(0, i as int)),
+                overflow ==> spec_in_flight_sum(self.steps@.subrange(0, i as int)) > usize::MAX as nat
+                    && acc == usize::MAX,
+            decreases n - i,
+        {
+            let b = self.steps[i].bound;
+            proof {
+                let next_sub = self.steps@.subrange(0, (i as int) + 1);
+                assert(next_sub.drop_last() =~= self.steps@.subrange(0, i as int));
+                assert(next_sub.last() == self.steps@[i as int]);
+            }
+            if !overflow && b <= usize::MAX - acc {
+                acc = acc + b;
+            } else {
+                overflow = true;
+                acc = usize::MAX;
+            }
+            i += 1;
+        }
+        proof {
+            assert(self.steps@.subrange(0, n as int) =~= self.steps@);
+        }
+        acc
     }
 
     /// Tokens still waiting to be computed (`total_len - rec_pos`).
@@ -982,19 +1194,19 @@ pub enum Input {
     },
     /// Mount running request `request` onto the live engine from its durable record.
     Mount { request: RequestId },
-    /// Scheduler launches a step of `count` tokens for mounted request `request`.
-    Launch { request: RequestId, count: usize },
-    /// Tensor-parallel rank `rank` finishes its work on `request`'s in-flight step.
+    /// Scheduler launches an in-flight step reserving at most `bound` positions for `request`.
+    Launch { request: RequestId, bound: usize },
+    /// Tensor-parallel rank `rank` finishes its work on `request`'s earliest unfinished step.
     RankFinish { request: RequestId, rank: RankId },
-    /// Engine commits `request`'s step positions to its context and daemon durable blocks.
-    ContextCommit { request: RequestId },
-    /// Daemon records committed prefill progress (`target_pos < total_len`, no new token).
-    RecordCommitPosOnly { request: RequestId },
-    /// Daemon records committed step progress at `total_len` and appends `token` plus any named
-    /// model outputs produced by this step.
-    RecordCommitToken {
+    /// Engine commits `committed` (`1..=bound`) positions for `request`'s earliest uncommitted step
+    /// to its context and daemon durable blocks.
+    ContextCommit { request: RequestId, committed: usize },
+    /// Daemon consumes the head committed step, advancing `rec_pos` by `s.committed` and appending
+    /// `tokens` (empty when `new_rec_pos < total_len`, or `new_rec_pos - total_len + 1` tokens
+    /// when `new_rec_pos >= total_len`) plus any named model outputs produced by this step.
+    RecordCommitTokens {
         request: RequestId,
-        token: Token,
+        tokens: Vec<Token>,
         named_outputs: BTreeMap<String, Vec<u8>>,
     },
     /// Daemon records completion of `request`'s final committed step.
@@ -1002,6 +1214,8 @@ pub enum Input {
         request: RequestId,
         named_outputs: BTreeMap<String, Vec<u8>>,
     },
+    /// Terminate a running request (clearing any in-flight steps and volatile mount state).
+    Discard { request: RequestId },
     /// Active engine process was lost: clear volatile mount/step state while preserving durable
     /// request records.
     LoseEngine,
@@ -1024,7 +1238,7 @@ pub enum Output {
     Launched {
         request: RequestId,
         engine_gen: u64,
-        count: usize,
+        bound: usize,
     },
     ContextCommitted {
         request: RequestId,
@@ -1034,9 +1248,9 @@ pub enum Output {
         request: RequestId,
         pos: usize,
     },
-    TokenCommitted {
+    TokensCommitted {
         request: RequestId,
-        token: Token,
+        tokens: Vec<Token>,
         pos: usize,
         after_loss: bool,
     },
@@ -1044,6 +1258,10 @@ pub enum Output {
         request: RequestId,
         pos: usize,
         after_loss: bool,
+    },
+    Discarded {
+        request: RequestId,
+        pos: usize,
     },
     EngineLost {
         resumable: Vec<RequestId>,
@@ -1061,6 +1279,7 @@ pub enum Output {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Requests {
     ranks: RankSet,
+    max_in_flight: usize,
     engine_alive: bool,
     engine_gen: u64,
     loss_count: u64,
@@ -1072,6 +1291,11 @@ impl Requests {
     /// Spec view of the fixed tensor-parallel rank set (`Requests.tla` `Ranks`).
     pub closed spec fn ranks_spec(&self) -> Set<RankId> {
         self.ranks.set_view()
+    }
+
+    /// Spec view of maximum concurrent in-flight steps per request.
+    pub closed spec fn max_in_flight_spec(&self) -> nat {
+        self.max_in_flight as nat
     }
 
     /// Spec view of `engineAlive`.
@@ -1103,17 +1327,23 @@ impl Requests {
             let rec = (#[trigger] self.records.entries_spec()[i]).1;
             &&& rec.named_outputs.wf()
             &&& forall|k: int| 0 <= k < rec.origins@.len() ==> rec.origins@[k].ranks.wf()
-            &&& match rec.step {
-                Some(s) => s.ranks_done.wf(),
-                None => true,
-            }
+            &&& forall|k: int| 0 <= k < rec.steps@.len() ==> rec.steps@[k].ranks_done.wf()
         }
     }
 }
 
 // ===========================================================================
-// 1-to-1 TLA+ specification of `Requests.tla` and Q1–Q4 proofs
+// 1-to-1 TLA+ specification of multi-in-flight `Requests` and Q1–Q4 proofs
 // ===========================================================================
+
+/// Compares two `ActiveStep` values on all modeled fields.
+pub open spec fn step_tla_eq(a: ActiveStep, b: ActiveStep) -> bool {
+    &&& a.engine_gen == b.engine_gen
+    &&& a.bound == b.bound
+    &&& a.ranks_done.set_view() =~= b.ranks_done.set_view()
+    &&& a.context_committed == b.context_committed
+    &&& a.committed == b.committed
+}
 
 /// Compares all TLA+-modeled fields of two `RequestRecord` values (ignoring `named_outputs`).
 pub open spec fn rec_tla_eq(a: RequestRecord, b: RequestRecord) -> bool {
@@ -1131,16 +1361,8 @@ pub open spec fn rec_tla_eq(a: RequestRecord, b: RequestRecord) -> bool {
     ))
     &&& a.mounted == b.mounted
     &&& a.ctx_committed == b.ctx_committed
-    &&& match (a.step, b.step) {
-        (None, None) => true,
-        (Some(sa), Some(sb)) => (
-            sa.engine_gen == sb.engine_gen
-            && sa.count == sb.count
-            && sa.ranks_done.set_view() =~= sb.ranks_done.set_view()
-            && sa.context_committed == sb.context_committed
-        ),
-        _ => false,
-    }
+    &&& a.steps@.len() == b.steps@.len()
+    &&& (forall|i: int| 0 <= i < a.steps@.len() ==> step_tla_eq(a.steps@[i], b.steps@[i]))
 }
 
 /// All durable/volatile fields except `q` are unchanged across a per-request transition.
@@ -1155,22 +1377,24 @@ pub open spec fn other_records_unchanged(pre: Requests, post: Requests, q: Reque
 /// Stuttering on all TLA+ state variables (e.g., when `take` emits `Output::Rejected`).
 pub open spec fn spec_stutter(pre: Requests, post: Requests) -> bool {
     &&& post.ranks_spec() =~= pre.ranks_spec()
+    &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
     &&& post.engine_alive_spec() == pre.engine_alive_spec()
     &&& post.engine_gen_spec() == pre.engine_gen_spec()
     &&& post.loss_count_spec() == pre.loss_count_spec()
     &&& post.records_spec() =~= pre.records_spec()
 }
 
-/// `Requests.tla` `Init`.
+/// `Requests` initial state predicate.
 pub open spec fn spec_init(s: Requests) -> bool {
     &&& !s.ranks_spec().is_empty()
+    &&& s.max_in_flight_spec() >= 1
     &&& s.engine_alive_spec()
     &&& s.engine_gen_spec() == 0
     &&& s.loss_count_spec() == 0
     &&& s.records_spec() =~= Map::empty()
 }
 
-/// `Requests.tla` `Admit(q, pSeq, s)`.
+/// `Admit(q, pSeq, s)`.
 pub open spec fn spec_admit(
     pre: Requests,
     post: Requests,
@@ -1182,6 +1406,7 @@ pub open spec fn spec_admit(
     &&& p_seq.len() >= 1
     &&& p_seq.len() <= usize::MAX as nat
     &&& post.ranks_spec() =~= pre.ranks_spec()
+    &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
     &&& post.engine_alive_spec() == pre.engine_alive_spec()
     &&& post.engine_gen_spec() == pre.engine_gen_spec()
     &&& post.loss_count_spec() == pre.loss_count_spec()
@@ -1198,11 +1423,11 @@ pub open spec fn spec_admit(
         &&& r.origins@.len() == 0
         &&& !r.mounted
         &&& r.ctx_committed == 0
-        &&& r.step.is_none()
+        &&& r.steps@.len() == 0
     }
 }
 
-/// `Requests.tla` `Mount(q)`.
+/// `Mount(q)`.
 pub open spec fn spec_mount(pre: Requests, post: Requests, q: RequestId) -> bool {
     &&& pre.engine_alive_spec()
     &&& pre.records_spec().dom().contains(q)
@@ -1211,7 +1436,7 @@ pub open spec fn spec_mount(pre: Requests, post: Requests, q: RequestId) -> bool
         let new_r = post.records_spec()[q];
         &&& old_r.state == RecordState::Running
         &&& !old_r.mounted
-        &&& old_r.step.is_none()
+        &&& old_r.steps@.len() == 0
         &&& post.records_spec().dom() =~= pre.records_spec().dom()
         &&& other_records_unchanged(pre, post, q)
         &&& new_r.state == old_r.state
@@ -1223,26 +1448,27 @@ pub open spec fn spec_mount(pre: Requests, post: Requests, q: RequestId) -> bool
         &&& new_r.origins@ == old_r.origins@
         &&& new_r.mounted
         &&& new_r.ctx_committed == old_r.rec_pos
-        &&& new_r.step.is_none()
+        &&& new_r.steps@.len() == 0
     }
     &&& post.ranks_spec() =~= pre.ranks_spec()
+    &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
     &&& post.engine_alive_spec() == pre.engine_alive_spec()
     &&& post.engine_gen_spec() == pre.engine_gen_spec()
     &&& post.loss_count_spec() == pre.loss_count_spec()
 }
 
-/// `Requests.tla` `Launch(q, k)`.
-pub open spec fn spec_launch(pre: Requests, post: Requests, q: RequestId, k: usize) -> bool {
+/// `Launch(q, bound)`: enqueues a new in-flight step with upper bound `bound` (`>= 1`).
+pub open spec fn spec_launch(pre: Requests, post: Requests, q: RequestId, bound: usize) -> bool {
     &&& pre.engine_alive_spec()
     &&& pre.records_spec().dom().contains(q)
-    &&& k >= 1
+    &&& bound >= 1
     &&& {
         let old_r = pre.records_spec()[q];
         let new_r = post.records_spec()[q];
         &&& old_r.state == RecordState::Running
         &&& old_r.mounted
-        &&& old_r.step.is_none()
-        &&& old_r.rec_pos as nat + k as nat <= old_r.total_len_spec()
+        &&& old_r.steps@.len() < pre.max_in_flight_spec()
+        &&& old_r.rec_pos as nat + spec_in_flight_sum(old_r.steps@) + bound as nat <= usize::MAX as nat
         &&& post.records_spec().dom() =~= pre.records_spec().dom()
         &&& other_records_unchanged(pre, post, q)
         &&& new_r.state == old_r.state
@@ -1254,22 +1480,25 @@ pub open spec fn spec_launch(pre: Requests, post: Requests, q: RequestId, k: usi
         &&& new_r.origins@ == old_r.origins@
         &&& new_r.mounted == old_r.mounted
         &&& new_r.ctx_committed == old_r.ctx_committed
-        &&& new_r.step.is_some()
+        &&& new_r.steps@.len() == old_r.steps@.len() + 1
+        &&& (forall|i: int| 0 <= i < old_r.steps@.len() ==> new_r.steps@[i] == old_r.steps@[i])
         &&& {
-            let s = new_r.step.unwrap();
+            let s = new_r.steps@[old_r.steps@.len() as int];
             &&& s.engine_gen == pre.engine_gen_spec()
-            &&& s.count == k
+            &&& s.bound == bound
             &&& s.ranks_done.set_view() =~= Set::empty()
             &&& !s.context_committed
+            &&& s.committed == 0
         }
     }
     &&& post.ranks_spec() =~= pre.ranks_spec()
+    &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
     &&& post.engine_alive_spec() == pre.engine_alive_spec()
     &&& post.engine_gen_spec() == pre.engine_gen_spec()
     &&& post.loss_count_spec() == pre.loss_count_spec()
 }
 
-/// `Requests.tla` `RankFinish(q, r)`.
+/// `RankFinish(q, r)`: marks rank `r` complete on the earliest uncommitted step `idx` lacking `r`.
 pub open spec fn spec_rank_finish(pre: Requests, post: Requests, q: RequestId, r: RankId) -> bool {
     &&& pre.engine_alive_spec()
     &&& pre.ranks_spec().contains(r)
@@ -1278,11 +1507,12 @@ pub open spec fn spec_rank_finish(pre: Requests, post: Requests, q: RequestId, r
         let old_r = pre.records_spec()[q];
         let new_r = post.records_spec()[q];
         &&& old_r.mounted
-        &&& old_r.step.is_some()
-        &&& {
-            let os = old_r.step.unwrap();
-            &&& !os.context_committed
-            &&& !os.ranks_done.set_view().contains(r)
+        &&& exists|idx: int| {
+            &&& 0 <= idx < old_r.steps@.len()
+            &&& !old_r.steps@[idx].context_committed
+            &&& !old_r.steps@[idx].ranks_done.set_view().contains(r)
+            &&& forall|j: int| 0 <= j < idx ==>
+                (old_r.steps@[j].context_committed || old_r.steps@[j].ranks_done.set_view().contains(r))
             &&& post.records_spec().dom() =~= pre.records_spec().dom()
             &&& other_records_unchanged(pre, post, q)
             &&& new_r.state == old_r.state
@@ -1294,106 +1524,97 @@ pub open spec fn spec_rank_finish(pre: Requests, post: Requests, q: RequestId, r
             &&& new_r.origins@ == old_r.origins@
             &&& new_r.mounted == old_r.mounted
             &&& new_r.ctx_committed == old_r.ctx_committed
-            &&& new_r.step.is_some()
+            &&& new_r.steps@.len() == old_r.steps@.len()
+            &&& (forall|j: int| 0 <= j < old_r.steps@.len() && j != idx ==>
+                new_r.steps@[j] == old_r.steps@[j])
             &&& {
-                let ns = new_r.step.unwrap();
+                let os = old_r.steps@[idx];
+                let ns = new_r.steps@[idx];
                 &&& ns.engine_gen == os.engine_gen
-                &&& ns.count == os.count
+                &&& ns.bound == os.bound
                 &&& ns.ranks_done.set_view() =~= os.ranks_done.set_view().insert(r)
                 &&& !ns.context_committed
+                &&& ns.committed == 0
             }
         }
     }
     &&& post.ranks_spec() =~= pre.ranks_spec()
+    &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
     &&& post.engine_alive_spec() == pre.engine_alive_spec()
     &&& post.engine_gen_spec() == pre.engine_gen_spec()
     &&& post.loss_count_spec() == pre.loss_count_spec()
 }
 
-/// `Requests.tla` `ContextCommit(q)` (`Hazards = {}`).
-pub open spec fn spec_context_commit(pre: Requests, post: Requests, q: RequestId) -> bool {
-    &&& pre.engine_alive_spec()
-    &&& pre.records_spec().dom().contains(q)
-    &&& {
-        let old_r = pre.records_spec()[q];
-        let new_r = post.records_spec()[q];
-        &&& old_r.state == RecordState::Running
-        &&& old_r.mounted
-        &&& old_r.step.is_some()
-        &&& {
-            let os = old_r.step.unwrap();
-            let new_pos = (old_r.ctx_committed as nat + os.count as nat);
-            let new_durable = if old_r.durable_pos as nat >= new_pos {
-                old_r.durable_pos as nat
-            } else {
-                new_pos
-            };
-            &&& !os.context_committed
-            &&& os.ranks_done.set_view() =~= pre.ranks_spec()
-            &&& post.records_spec().dom() =~= pre.records_spec().dom()
-            &&& other_records_unchanged(pre, post, q)
-            &&& new_r.state == old_r.state
-            &&& new_r.prompt@ == old_r.prompt@
-            &&& new_r.seed == old_r.seed
-            &&& new_r.generated@ == old_r.generated@
-            &&& new_r.rec_pos == old_r.rec_pos
-            &&& new_r.ctx_committed as nat == new_pos
-            &&& new_r.durable_pos as nat == new_durable
-            &&& new_r.origins@ == old_r.origins@
-            &&& new_r.mounted == old_r.mounted
-            &&& new_r.step.is_some()
-            &&& {
-                let ns = new_r.step.unwrap();
-                &&& ns.engine_gen == os.engine_gen
-                &&& ns.count == os.count
-                &&& ns.ranks_done.set_view() =~= os.ranks_done.set_view()
-                &&& ns.context_committed
-            }
-        }
-    }
-    &&& post.ranks_spec() =~= pre.ranks_spec()
-    &&& post.engine_alive_spec() == pre.engine_alive_spec()
-    &&& post.engine_gen_spec() == pre.engine_gen_spec()
-    &&& post.loss_count_spec() == pre.loss_count_spec()
-}
-
-/// `Requests.tla` `RecordCommitPosOnly(q)` (`Hazards = {}`).
-pub open spec fn spec_record_commit_pos_only(pre: Requests, post: Requests, q: RequestId) -> bool {
-    &&& pre.engine_alive_spec()
-    &&& pre.records_spec().dom().contains(q)
-    &&& {
-        let old_r = pre.records_spec()[q];
-        let new_r = post.records_spec()[q];
-        &&& old_r.state == RecordState::Running
-        &&& old_r.mounted
-        &&& old_r.step.is_some()
-        &&& old_r.step.unwrap().context_committed
-        &&& (old_r.ctx_committed as nat) < old_r.total_len_spec()
-        &&& post.records_spec().dom() =~= pre.records_spec().dom()
-        &&& other_records_unchanged(pre, post, q)
-        &&& new_r.state == old_r.state
-        &&& new_r.prompt@ == old_r.prompt@
-        &&& new_r.seed == old_r.seed
-        &&& new_r.generated@ == old_r.generated@
-        &&& new_r.rec_pos == old_r.ctx_committed
-        &&& new_r.durable_pos == old_r.durable_pos
-        &&& new_r.origins@ == old_r.origins@
-        &&& new_r.mounted == old_r.mounted
-        &&& new_r.ctx_committed == old_r.ctx_committed
-        &&& new_r.step.is_none()
-    }
-    &&& post.ranks_spec() =~= pre.ranks_spec()
-    &&& post.engine_alive_spec() == pre.engine_alive_spec()
-    &&& post.engine_gen_spec() == pre.engine_gen_spec()
-    &&& post.loss_count_spec() == pre.loss_count_spec()
-}
-
-/// `Requests.tla` `RecordCommitToken(q, tok)` (`Hazards = {}`).
-pub open spec fn spec_record_commit_token(
+/// `ContextCommit(q, committed)`: commits `committed` (`1..=bound`) positions for the earliest
+/// uncommitted step of `q` once all ranks finished it.
+pub open spec fn spec_context_commit(
     pre: Requests,
     post: Requests,
     q: RequestId,
-    tok: Token,
+    committed: usize,
+) -> bool {
+    &&& pre.engine_alive_spec()
+    &&& pre.records_spec().dom().contains(q)
+    &&& committed >= 1
+    &&& {
+        let old_r = pre.records_spec()[q];
+        let new_r = post.records_spec()[q];
+        &&& old_r.state == RecordState::Running
+        &&& old_r.mounted
+        &&& exists|idx: int| {
+            &&& 0 <= idx < old_r.steps@.len()
+            &&& !old_r.steps@[idx].context_committed
+            &&& forall|j: int| 0 <= j < idx ==> old_r.steps@[j].context_committed
+            &&& {
+                let os = old_r.steps@[idx];
+                let new_pos = old_r.ctx_committed as nat + committed as nat;
+                let new_durable = if old_r.durable_pos as nat >= new_pos {
+                    old_r.durable_pos as nat
+                } else {
+                    new_pos
+                };
+                &&& committed <= os.bound
+                &&& os.ranks_done.set_view() =~= pre.ranks_spec()
+                &&& post.records_spec().dom() =~= pre.records_spec().dom()
+                &&& other_records_unchanged(pre, post, q)
+                &&& new_r.state == old_r.state
+                &&& new_r.prompt@ == old_r.prompt@
+                &&& new_r.seed == old_r.seed
+                &&& new_r.generated@ == old_r.generated@
+                &&& new_r.rec_pos == old_r.rec_pos
+                &&& new_r.ctx_committed as nat == new_pos
+                &&& new_r.durable_pos as nat == new_durable
+                &&& new_r.origins@ == old_r.origins@
+                &&& new_r.mounted == old_r.mounted
+                &&& new_r.steps@.len() == old_r.steps@.len()
+                &&& (forall|j: int| 0 <= j < old_r.steps@.len() && j != idx ==>
+                    new_r.steps@[j] == old_r.steps@[j])
+                &&& {
+                    let ns = new_r.steps@[idx];
+                    &&& ns.engine_gen == os.engine_gen
+                    &&& ns.bound == os.bound
+                    &&& ns.ranks_done.set_view() =~= os.ranks_done.set_view()
+                    &&& ns.context_committed
+                    &&& ns.committed == committed
+                }
+            }
+        }
+    }
+    &&& post.ranks_spec() =~= pre.ranks_spec()
+    &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
+    &&& post.engine_alive_spec() == pre.engine_alive_spec()
+    &&& post.engine_gen_spec() == pre.engine_gen_spec()
+    &&& post.loss_count_spec() == pre.loss_count_spec()
+}
+
+/// `RecordCommitTokens(q, toks)`: consumes FIFO head step `steps[0]`, advances `rec_pos` by
+/// `steps[0].committed`, and appends 0 tokens (when `new_rec_pos < total_len`) or
+/// `new_rec_pos - total_len + 1` tokens with full rank provenance (when `new_rec_pos >= total_len`).
+pub open spec fn spec_record_commit_tokens(
+    pre: Requests,
+    post: Requests,
+    q: RequestId,
+    toks: Seq<Token>,
 ) -> bool {
     &&& pre.engine_alive_spec()
     &&& pre.records_spec().dom().contains(q)
@@ -1402,38 +1623,48 @@ pub open spec fn spec_record_commit_token(
         let new_r = post.records_spec()[q];
         &&& old_r.state == RecordState::Running
         &&& old_r.mounted
-        &&& old_r.step.is_some()
-        &&& old_r.step.unwrap().context_committed
-        &&& old_r.ctx_committed as nat == old_r.total_len_spec()
-        &&& old_r.total_len_spec() < usize::MAX as nat
-        &&& post.records_spec().dom() =~= pre.records_spec().dom()
-        &&& other_records_unchanged(pre, post, q)
-        &&& new_r.state == old_r.state
-        &&& new_r.prompt@ == old_r.prompt@
-        &&& new_r.seed == old_r.seed
-        &&& new_r.generated@ =~= old_r.generated@.push(tok)
-        &&& new_r.rec_pos == old_r.ctx_committed
-        &&& new_r.durable_pos == old_r.durable_pos
-        &&& new_r.origins@.len() == old_r.origins@.len() + 1
-        &&& (forall|i: int| 0 <= i < old_r.origins@.len() ==> new_r.origins@[i] == old_r.origins@[i])
+        &&& old_r.steps@.len() >= 1
+        &&& old_r.steps@[0].context_committed
         &&& {
-            let last_orig = new_r.origins@[old_r.origins@.len() as int];
-            let os = old_r.step.unwrap();
-            &&& last_orig.engine_gen == os.engine_gen
-            &&& last_orig.request == q
-            &&& last_orig.ranks.set_view() =~= os.ranks_done.set_view()
+            let s0 = old_r.steps@[0];
+            let new_rec_pos = old_r.rec_pos as nat + s0.committed as nat;
+            let expected_tokens: nat = if new_rec_pos < old_r.total_len_spec() {
+                0
+            } else {
+                (new_rec_pos - old_r.total_len_spec() + 1) as nat
+            };
+            &&& toks.len() == expected_tokens
+            &&& old_r.total_len_spec() + expected_tokens <= usize::MAX as nat
+            &&& post.records_spec().dom() =~= pre.records_spec().dom()
+            &&& other_records_unchanged(pre, post, q)
+            &&& new_r.state == old_r.state
+            &&& new_r.prompt@ == old_r.prompt@
+            &&& new_r.seed == old_r.seed
+            &&& new_r.generated@ =~= old_r.generated@ + toks
+            &&& new_r.rec_pos as nat == new_rec_pos
+            &&& new_r.durable_pos == old_r.durable_pos
+            &&& new_r.origins@.len() == old_r.origins@.len() + toks.len()
+            &&& (forall|i: int| 0 <= i < old_r.origins@.len() ==>
+                new_r.origins@[i] == old_r.origins@[i])
+            &&& (forall|i: int| old_r.origins@.len() <= i < new_r.origins@.len() ==> {
+                let orig = #[trigger] new_r.origins@[i];
+                &&& orig.engine_gen == s0.engine_gen
+                &&& orig.request == q
+                &&& orig.ranks.set_view() =~= s0.ranks_done.set_view()
+            })
+            &&& new_r.mounted == old_r.mounted
+            &&& new_r.ctx_committed == old_r.ctx_committed
+            &&& new_r.steps@ =~= old_r.steps@.subrange(1, old_r.steps@.len() as int)
         }
-        &&& new_r.mounted == old_r.mounted
-        &&& new_r.ctx_committed == old_r.ctx_committed
-        &&& new_r.step.is_none()
     }
     &&& post.ranks_spec() =~= pre.ranks_spec()
+    &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
     &&& post.engine_alive_spec() == pre.engine_alive_spec()
     &&& post.engine_gen_spec() == pre.engine_gen_spec()
     &&& post.loss_count_spec() == pre.loss_count_spec()
 }
 
-/// `Requests.tla` `RecordFinish(q)` (`Hazards = {}`).
+/// `RecordFinish(q)`: consumes final committed head step at `total_len` and ends `q`.
 pub open spec fn spec_record_finish(pre: Requests, post: Requests, q: RequestId) -> bool {
     &&& pre.engine_alive_spec()
     &&& pre.records_spec().dom().contains(q)
@@ -1442,30 +1673,62 @@ pub open spec fn spec_record_finish(pre: Requests, post: Requests, q: RequestId)
         let new_r = post.records_spec()[q];
         &&& old_r.state == RecordState::Running
         &&& old_r.mounted
-        &&& old_r.step.is_some()
-        &&& old_r.step.unwrap().context_committed
+        &&& old_r.steps@.len() >= 1
+        &&& old_r.steps@[0].context_committed
         &&& old_r.generated@.len() >= 1
-        &&& old_r.ctx_committed as nat == old_r.total_len_spec()
+        &&& {
+            let new_rec_pos = old_r.rec_pos as nat + old_r.steps@[0].committed as nat;
+            &&& new_rec_pos == old_r.total_len_spec()
+            &&& post.records_spec().dom() =~= pre.records_spec().dom()
+            &&& other_records_unchanged(pre, post, q)
+            &&& new_r.state == RecordState::Done
+            &&& new_r.prompt@ == old_r.prompt@
+            &&& new_r.seed == old_r.seed
+            &&& new_r.generated@ == old_r.generated@
+            &&& new_r.rec_pos as nat == new_rec_pos
+            &&& new_r.durable_pos == old_r.durable_pos
+            &&& new_r.origins@ == old_r.origins@
+            &&& !new_r.mounted
+            &&& new_r.ctx_committed == 0
+            &&& new_r.steps@.len() == 0
+        }
+    }
+    &&& post.ranks_spec() =~= pre.ranks_spec()
+    &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
+    &&& post.engine_alive_spec() == pre.engine_alive_spec()
+    &&& post.engine_gen_spec() == pre.engine_gen_spec()
+    &&& post.loss_count_spec() == pre.loss_count_spec()
+}
+
+/// `Discard(q)`: terminates running request `q`, dropping any volatile mount/in-flight steps while
+/// preserving its durable prompt, committed generated tokens, provenance, and durable position.
+pub open spec fn spec_discard(pre: Requests, post: Requests, q: RequestId) -> bool {
+    &&& pre.records_spec().dom().contains(q)
+    &&& {
+        let old_r = pre.records_spec()[q];
+        let new_r = post.records_spec()[q];
+        &&& old_r.state == RecordState::Running
         &&& post.records_spec().dom() =~= pre.records_spec().dom()
         &&& other_records_unchanged(pre, post, q)
         &&& new_r.state == RecordState::Done
         &&& new_r.prompt@ == old_r.prompt@
         &&& new_r.seed == old_r.seed
         &&& new_r.generated@ == old_r.generated@
-        &&& new_r.rec_pos == old_r.ctx_committed
+        &&& new_r.rec_pos == old_r.rec_pos
         &&& new_r.durable_pos == old_r.durable_pos
         &&& new_r.origins@ == old_r.origins@
         &&& !new_r.mounted
-        &&& new_r.ctx_committed == old_r.ctx_committed
-        &&& new_r.step.is_none()
+        &&& new_r.ctx_committed == 0
+        &&& new_r.steps@.len() == 0
     }
     &&& post.ranks_spec() =~= pre.ranks_spec()
+    &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
     &&& post.engine_alive_spec() == pre.engine_alive_spec()
     &&& post.engine_gen_spec() == pre.engine_gen_spec()
     &&& post.loss_count_spec() == pre.loss_count_spec()
 }
 
-/// `Requests.tla` `LoseEngine` (`Hazards = {}`).
+/// `LoseEngine`.
 pub open spec fn spec_lose_engine(pre: Requests, post: Requests) -> bool {
     &&& pre.engine_alive_spec()
     &&& pre.loss_count_spec() < u64::MAX
@@ -1473,6 +1736,7 @@ pub open spec fn spec_lose_engine(pre: Requests, post: Requests) -> bool {
     &&& post.loss_count_spec() == pre.loss_count_spec() + 1
     &&& post.engine_gen_spec() == pre.engine_gen_spec()
     &&& post.ranks_spec() =~= pre.ranks_spec()
+    &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
     &&& post.records_spec().dom() =~= pre.records_spec().dom()
     &&& forall|q: RequestId| pre.records_spec().dom().contains(q) ==> {
         let old_r = pre.records_spec()[q];
@@ -1486,11 +1750,11 @@ pub open spec fn spec_lose_engine(pre: Requests, post: Requests) -> bool {
         &&& new_r.origins@ == old_r.origins@
         &&& !new_r.mounted
         &&& new_r.ctx_committed == 0
-        &&& new_r.step.is_none()
+        &&& new_r.steps@.len() == 0
     }
 }
 
-/// `Requests.tla` `RestartEngine`.
+/// `RestartEngine`.
 pub open spec fn spec_restart_engine(pre: Requests, post: Requests) -> bool {
     &&& !pre.engine_alive_spec()
     &&& pre.engine_gen_spec() < u64::MAX
@@ -1498,25 +1762,26 @@ pub open spec fn spec_restart_engine(pre: Requests, post: Requests) -> bool {
     &&& post.engine_gen_spec() == pre.engine_gen_spec() + 1
     &&& post.loss_count_spec() == pre.loss_count_spec()
     &&& post.ranks_spec() =~= pre.ranks_spec()
+    &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
     &&& post.records_spec() =~= pre.records_spec()
 }
 
-/// Disjunction of all ten `Requests.tla` design actions (`Hazards = {}`).
+/// Disjunction of all ten `Requests` design actions.
 pub open spec fn spec_next(pre: Requests, post: Requests) -> bool {
     ||| (exists|q: RequestId, p_seq: Seq<Token>, seed: u64| spec_admit(pre, post, q, p_seq, seed))
     ||| (exists|q: RequestId| spec_mount(pre, post, q))
-    ||| (exists|q: RequestId, k: usize| spec_launch(pre, post, q, k))
+    ||| (exists|q: RequestId, bound: usize| spec_launch(pre, post, q, bound))
     ||| (exists|q: RequestId, r: RankId| spec_rank_finish(pre, post, q, r))
-    ||| (exists|q: RequestId| spec_context_commit(pre, post, q))
-    ||| (exists|q: RequestId| spec_record_commit_pos_only(pre, post, q))
-    ||| (exists|q: RequestId, tok: Token| spec_record_commit_token(pre, post, q, tok))
+    ||| (exists|q: RequestId, committed: usize| spec_context_commit(pre, post, q, committed))
+    ||| (exists|q: RequestId, toks: Seq<Token>| spec_record_commit_tokens(pre, post, q, toks))
     ||| (exists|q: RequestId| spec_record_finish(pre, post, q))
+    ||| (exists|q: RequestId| spec_discard(pre, post, q))
     ||| spec_lose_engine(pre, post)
     ||| spec_restart_engine(pre, post)
 }
 
-/// Q1 (`RequestsSafety.tla` `Q1_TokenFromCompletedStep`): every committed generated token
-/// originated from a step launched for that request that completed on every rank.
+/// Q1 (`Q1_TokenFromCompletedStep`): every committed generated token originated from a step
+/// launched for that request that completed on every rank.
 pub open spec fn q1_token_from_completed_step(s: Requests) -> bool {
     forall|q: RequestId| s.records_spec().dom().contains(q) ==> {
         let rec = s.records_spec()[q];
@@ -1528,8 +1793,8 @@ pub open spec fn q1_token_from_completed_step(s: Requests) -> bool {
     }
 }
 
-/// Q2 (`RequestsSafety.tla` `AppendOnlyAction` / `Q2_TokensAppendOnly`): once admitted, prompt
-/// and seed stay immutable and committed generated tokens only grow by appending at the tail.
+/// Q2 (`Q2_TokensAppendOnly`): once admitted, prompt and seed stay immutable and committed
+/// generated tokens only grow by appending at the tail.
 pub open spec fn q2_tokens_append_only(pre: Requests, post: Requests) -> bool {
     forall|q: RequestId| pre.records_spec().dom().contains(q) ==> {
         let old_r = pre.records_spec()[q];
@@ -1543,8 +1808,8 @@ pub open spec fn q2_tokens_append_only(pre: Requests, post: Requests) -> bool {
     }
 }
 
-/// Q3 (`RequestsSafety.tla` `Q3_PositionCommitted`): the record's position is committed in its
-/// durable blocks and active engine context.
+/// Q3 (`Q3_PositionCommitted`): the record's position is committed in its durable blocks and
+/// active engine context.
 pub open spec fn q3_position_committed(s: Requests) -> bool {
     forall|q: RequestId| s.records_spec().dom().contains(q) ==> {
         let rec = s.records_spec()[q];
@@ -1552,14 +1817,15 @@ pub open spec fn q3_position_committed(s: Requests) -> bool {
         &&& (rec.rec_pos as nat) <= rec.total_len_spec()
         &&& (rec.mounted ==> {
             &&& rec.rec_pos <= rec.ctx_committed
-            &&& ((rec.step.is_none() || !rec.step.unwrap().context_committed) ==>
+            &&& rec.ctx_committed <= rec.durable_pos
+            &&& ((rec.steps@.len() == 0 || !rec.steps@[0].context_committed) ==>
                 rec.rec_pos == rec.ctx_committed)
         })
     }
 }
 
-/// Q4 (`RequestsSafety.tla` `Q4_ResumableAfterLoss`): every running request holds a complete
-/// continuation record and drops all volatile engine mount/step state while the engine is lost.
+/// Q4 (`Q4_ResumableAfterLoss`): every running request holds a complete continuation record and
+/// drops all volatile engine mount/step state while the engine is lost.
 pub open spec fn q4_resumable_after_loss(s: Requests) -> bool {
     forall|q: RequestId| s.records_spec().dom().contains(q) ==> {
         let rec = s.records_spec()[q];
@@ -1568,42 +1834,46 @@ pub open spec fn q4_resumable_after_loss(s: Requests) -> bool {
             &&& (rec.rec_pos as nat) <= rec.total_len_spec()
             &&& rec.rec_pos <= rec.durable_pos
         })
-        &&& (!s.engine_alive_spec() ==> (!rec.mounted && rec.step.is_none() && rec.ctx_committed == 0))
+        &&& (!s.engine_alive_spec() ==> (!rec.mounted && rec.steps@.len() == 0 && rec.ctx_committed == 0))
     }
 }
 
-/// `RequestsInductive.tla` `StepInv` + `total_len <= usize::MAX` bound.
+/// Inductive step queue invariant (`StepInv`) + overflow bounds.
 pub open spec fn spec_step_inv(s: Requests) -> bool {
     forall|q: RequestId| s.records_spec().dom().contains(q) ==> {
         let rec = s.records_spec()[q];
         &&& rec.total_len_spec() <= usize::MAX as nat
         &&& (rec.mounted ==> s.engine_alive_spec() && rec.state == RecordState::Running)
-        &&& match rec.step {
-            None => true,
-            Some(st) => {
-                &&& s.engine_alive_spec()
-                &&& rec.state == RecordState::Running
-                &&& rec.mounted
-                &&& st.engine_gen == s.engine_gen_spec()
-                &&& st.count >= 1
-                &&& st.ranks_done.set_view().subset_of(s.ranks_spec())
-                &&& if st.context_committed {
-                    &&& st.ranks_done.set_view() =~= s.ranks_spec()
-                    &&& rec.ctx_committed as nat == rec.rec_pos as nat + st.count as nat
-                    &&& rec.ctx_committed <= rec.durable_pos
-                    &&& (rec.ctx_committed as nat) <= rec.total_len_spec()
-                } else {
-                    &&& rec.ctx_committed == rec.rec_pos
-                    &&& rec.rec_pos as nat + st.count as nat <= rec.total_len_spec()
-                }
+        &&& (!rec.mounted ==> rec.steps@.len() == 0)
+        &&& rec.steps@.len() <= s.max_in_flight_spec()
+        &&& rec.rec_pos as nat + spec_in_flight_sum(rec.steps@) <= usize::MAX as nat
+        &&& (rec.mounted ==>
+            rec.ctx_committed as nat == rec.rec_pos as nat + spec_committed_sum(rec.steps@))
+        &&& forall|i: int, j: int|
+            0 <= i < j < rec.steps@.len() && rec.steps@[j].context_committed ==>
+                rec.steps@[i].context_committed
+        &&& forall|i: int| 0 <= i < rec.steps@.len() ==> {
+            let st = #[trigger] rec.steps@[i];
+            &&& s.engine_alive_spec()
+            &&& rec.state == RecordState::Running
+            &&& rec.mounted
+            &&& st.engine_gen == s.engine_gen_spec()
+            &&& st.bound >= 1
+            &&& st.ranks_done.set_view().subset_of(s.ranks_spec())
+            &&& if st.context_committed {
+                &&& st.ranks_done.set_view() =~= s.ranks_spec()
+                &&& 1 <= st.committed <= st.bound
+            } else {
+                &&& st.committed == 0
             }
         }
     }
 }
 
-/// Full TLA+ inductive invariant (`RequestsInductive.tla` `IndInv`).
+/// Full inductive invariant (`IndInv`).
 pub open spec fn spec_inv(s: Requests) -> bool {
     &&& !s.ranks_spec().is_empty()
+    &&& s.max_in_flight_spec() >= 1
     &&& q1_token_from_completed_step(s)
     &&& q3_position_committed(s)
     &&& q4_resumable_after_loss(s)
@@ -1630,6 +1900,56 @@ pub proof fn lemma_requests_inv_implies_q1_q3_q4(s: Requests)
 {
 }
 
+proof fn lemma_tla_eq_preserves_sums(a: RequestRecord, b: RequestRecord)
+    requires
+        rec_tla_eq(a, b),
+    ensures
+        spec_in_flight_sum(a.steps@) == spec_in_flight_sum(b.steps@),
+        spec_committed_sum(a.steps@) == spec_committed_sum(b.steps@),
+{
+    lemma_steps_tla_eq_sums(a.steps@, b.steps@);
+}
+
+proof fn lemma_steps_tla_eq_sums(a: Seq<ActiveStep>, b: Seq<ActiveStep>)
+    requires
+        a.len() == b.len(),
+        forall|i: int| 0 <= i < a.len() ==> step_tla_eq(a[i], b[i]),
+    ensures
+        spec_in_flight_sum(a) == spec_in_flight_sum(b),
+        spec_committed_sum(a) == spec_committed_sum(b),
+    decreases a.len(),
+{
+    if a.len() > 0 {
+        lemma_steps_tla_eq_sums(a.drop_last(), b.drop_last());
+    }
+}
+
+proof fn lemma_other_records_preserve_inv(pre: Requests, post: Requests, q: RequestId)
+    requires
+        spec_inv(pre),
+        post.ranks_spec() =~= pre.ranks_spec(),
+        post.max_in_flight_spec() == pre.max_in_flight_spec(),
+        post.engine_alive_spec() == pre.engine_alive_spec(),
+        post.engine_gen_spec() == pre.engine_gen_spec(),
+        other_records_unchanged(pre, post, q),
+    ensures
+        forall|r: RequestId| r != q && post.records_spec().dom().contains(r) ==> {
+            let old_r = pre.records_spec()[r];
+            let new_r = post.records_spec()[r];
+            &&& spec_in_flight_sum(new_r.steps@) == spec_in_flight_sum(old_r.steps@)
+            &&& spec_committed_sum(new_r.steps@) == spec_committed_sum(old_r.steps@)
+        },
+{
+    assert forall|r: RequestId| r != q && post.records_spec().dom().contains(r) implies {
+        let old_r = pre.records_spec()[r];
+        let new_r = post.records_spec()[r];
+        &&& spec_in_flight_sum(new_r.steps@) == spec_in_flight_sum(old_r.steps@)
+        &&& spec_committed_sum(new_r.steps@) == spec_committed_sum(old_r.steps@)
+    } by {
+        lemma_tla_eq_preserves_sums(post.records_spec()[r], pre.records_spec()[r]);
+    };
+}
+
 proof fn lemma_admit_preserves_inv(pre: Requests, post: Requests, q: RequestId, p_seq: Seq<Token>, seed: u64)
     requires
         spec_inv(pre),
@@ -1638,6 +1958,7 @@ proof fn lemma_admit_preserves_inv(pre: Requests, post: Requests, q: RequestId, 
         spec_inv(post),
         q2_tokens_append_only(pre, post),
 {
+    lemma_other_records_preserve_inv(pre, post, q);
 }
 
 proof fn lemma_mount_preserves_inv(pre: Requests, post: Requests, q: RequestId)
@@ -1648,16 +1969,24 @@ proof fn lemma_mount_preserves_inv(pre: Requests, post: Requests, q: RequestId)
         spec_inv(post),
         q2_tokens_append_only(pre, post),
 {
+    lemma_other_records_preserve_inv(pre, post, q);
 }
 
-proof fn lemma_launch_preserves_inv(pre: Requests, post: Requests, q: RequestId, k: usize)
+proof fn lemma_launch_preserves_inv(pre: Requests, post: Requests, q: RequestId, bound: usize)
     requires
         spec_inv(pre),
-        spec_launch(pre, post, q, k),
+        spec_launch(pre, post, q, bound),
     ensures
         spec_inv(post),
         q2_tokens_append_only(pre, post),
 {
+    lemma_other_records_preserve_inv(pre, post, q);
+    let old_r = pre.records_spec()[q];
+    let new_r = post.records_spec()[q];
+    let s = new_r.steps@[old_r.steps@.len() as int];
+    assert(new_r.steps@ =~= old_r.steps@.push(s));
+    lemma_in_flight_sum_push(old_r.steps@, s);
+    lemma_committed_sum_push(old_r.steps@, s);
 }
 
 proof fn lemma_rank_finish_preserves_inv(pre: Requests, post: Requests, q: RequestId, r: RankId)
@@ -1668,46 +1997,114 @@ proof fn lemma_rank_finish_preserves_inv(pre: Requests, post: Requests, q: Reque
         spec_inv(post),
         q2_tokens_append_only(pre, post),
 {
-}
-
-proof fn lemma_context_commit_preserves_inv(pre: Requests, post: Requests, q: RequestId)
-    requires
-        spec_inv(pre),
-        spec_context_commit(pre, post, q),
-    ensures
-        spec_inv(post),
-        q2_tokens_append_only(pre, post),
-{
-}
-
-proof fn lemma_record_commit_pos_only_preserves_inv(pre: Requests, post: Requests, q: RequestId)
-    requires
-        spec_inv(pre),
-        spec_record_commit_pos_only(pre, post, q),
-    ensures
-        spec_inv(post),
-        q2_tokens_append_only(pre, post),
-{
-}
-
-proof fn lemma_record_commit_token_preserves_inv(pre: Requests, post: Requests, q: RequestId, tok: Token)
-    requires
-        spec_inv(pre),
-        spec_record_commit_token(pre, post, q, tok),
-    ensures
-        spec_inv(post),
-        q2_tokens_append_only(pre, post),
-{
+    lemma_other_records_preserve_inv(pre, post, q);
     let old_r = pre.records_spec()[q];
     let new_r = post.records_spec()[q];
+    let idx = choose|idx: int|
+        0 <= idx < old_r.steps@.len()
+        && !old_r.steps@[idx].context_committed
+        && !old_r.steps@[idx].ranks_done.set_view().contains(r)
+        && (forall|j: int| 0 <= j < idx ==>
+            (old_r.steps@[j].context_committed || old_r.steps@[j].ranks_done.set_view().contains(r)))
+        && (forall|j: int| 0 <= j < old_r.steps@.len() && j != idx ==>
+            new_r.steps@[j] == old_r.steps@[j])
+        && new_r.steps@[idx].engine_gen == old_r.steps@[idx].engine_gen
+        && new_r.steps@[idx].bound == old_r.steps@[idx].bound
+        && new_r.steps@[idx].ranks_done.set_view() =~= old_r.steps@[idx].ranks_done.set_view().insert(r)
+        && !new_r.steps@[idx].context_committed
+        && new_r.steps@[idx].committed == 0;
+    assert(new_r.steps@ =~= old_r.steps@.update(idx, new_r.steps@[idx]));
+    lemma_in_flight_sum_update(old_r.steps@, idx, new_r.steps@[idx]);
+    lemma_committed_sum_update(old_r.steps@, idx, new_r.steps@[idx]);
+}
+
+proof fn lemma_context_commit_preserves_inv(
+    pre: Requests,
+    post: Requests,
+    q: RequestId,
+    committed: usize,
+)
+    requires
+        spec_inv(pre),
+        spec_context_commit(pre, post, q, committed),
+    ensures
+        spec_inv(post),
+        q2_tokens_append_only(pre, post),
+{
+    lemma_other_records_preserve_inv(pre, post, q);
+    let old_r = pre.records_spec()[q];
+    let new_r = post.records_spec()[q];
+    let idx = choose|idx: int|
+        0 <= idx < old_r.steps@.len()
+        && !old_r.steps@[idx].context_committed
+        && (forall|j: int| 0 <= j < idx ==> old_r.steps@[j].context_committed)
+        && committed <= old_r.steps@[idx].bound
+        && old_r.steps@[idx].ranks_done.set_view() =~= pre.ranks_spec()
+        && new_r.steps@.len() == old_r.steps@.len()
+        && (forall|j: int| 0 <= j < old_r.steps@.len() && j != idx ==>
+            new_r.steps@[j] == old_r.steps@[j])
+        && new_r.steps@[idx].engine_gen == old_r.steps@[idx].engine_gen
+        && new_r.steps@[idx].bound == old_r.steps@[idx].bound
+        && new_r.steps@[idx].ranks_done.set_view() =~= old_r.steps@[idx].ranks_done.set_view()
+        && new_r.steps@[idx].context_committed
+        && new_r.steps@[idx].committed == committed;
+    assert(new_r.steps@ =~= old_r.steps@.update(idx, new_r.steps@[idx]));
+    lemma_in_flight_sum_update(old_r.steps@, idx, new_r.steps@[idx]);
+    lemma_committed_sum_update(old_r.steps@, idx, new_r.steps@[idx]);
+    assert(new_r.steps@[0].context_committed) by {
+        if idx == 0 {
+            assert(new_r.steps@[0].context_committed);
+        } else {
+            assert(old_r.steps@[0].context_committed);
+        }
+    };
+}
+
+proof fn lemma_record_commit_tokens_preserves_inv(
+    pre: Requests,
+    post: Requests,
+    q: RequestId,
+    toks: Seq<Token>,
+)
+    requires
+        spec_inv(pre),
+        spec_record_commit_tokens(pre, post, q, toks),
+    ensures
+        spec_inv(post),
+        q2_tokens_append_only(pre, post),
+{
+    lemma_other_records_preserve_inv(pre, post, q);
+    let old_r = pre.records_spec()[q];
+    let new_r = post.records_spec()[q];
+    let s0 = old_r.steps@[0];
+    lemma_in_flight_sum_tail(old_r.steps@);
+    lemma_committed_sum_tail(old_r.steps@);
+    assert(new_r.steps@ =~= old_r.steps@.subrange(1, old_r.steps@.len() as int));
+    assert(new_r.ctx_committed as nat == new_r.rec_pos as nat + spec_committed_sum(new_r.steps@));
+    assert(new_r.rec_pos as nat + spec_in_flight_sum(new_r.steps@) <= usize::MAX as nat);
+    if new_r.steps@.len() == 0 || !new_r.steps@[0].context_committed {
+        assert forall|i: int| 0 <= i < new_r.steps@.len() implies new_r.steps@[i].committed == 0 by {
+            if new_r.steps@[i].context_committed {
+                assert(0 < i);
+                assert(new_r.steps@[0].context_committed);
+            }
+        };
+        lemma_committed_sum_zero(new_r.steps@);
+        assert(new_r.rec_pos == new_r.ctx_committed);
+    }
     assert forall|i: int| 0 <= i < new_r.origins@.len() implies (
         new_r.origins@[i].request == q
         && new_r.origins@[i].ranks.set_view() =~= post.ranks_spec()
     ) by {
         if i < old_r.origins@.len() {
             assert(new_r.origins@[i] == old_r.origins@[i]);
+        } else {
+            assert(s0.ranks_done.set_view() =~= pre.ranks_spec());
         }
     };
+    assert forall|i: int| 0 <= i < old_r.generated@.len() implies
+        new_r.generated@[i] == old_r.generated@[i]
+    by {};
 }
 
 proof fn lemma_record_finish_preserves_inv(pre: Requests, post: Requests, q: RequestId)
@@ -1718,6 +2115,20 @@ proof fn lemma_record_finish_preserves_inv(pre: Requests, post: Requests, q: Req
         spec_inv(post),
         q2_tokens_append_only(pre, post),
 {
+    lemma_other_records_preserve_inv(pre, post, q);
+    let old_r = pre.records_spec()[q];
+    lemma_committed_sum_tail(old_r.steps@);
+}
+
+proof fn lemma_discard_preserves_inv(pre: Requests, post: Requests, q: RequestId)
+    requires
+        spec_inv(pre),
+        spec_discard(pre, post, q),
+    ensures
+        spec_inv(post),
+        q2_tokens_append_only(pre, post),
+{
+    lemma_other_records_preserve_inv(pre, post, q);
 }
 
 proof fn lemma_lose_engine_preserves_inv(pre: Requests, post: Requests)
@@ -1756,24 +2167,26 @@ pub proof fn lemma_requests_next_preserves_inv(pre: Requests, post: Requests)
     } else if exists|q: RequestId| spec_mount(pre, post, q) {
         let q = choose|q: RequestId| spec_mount(pre, post, q);
         lemma_mount_preserves_inv(pre, post, q);
-    } else if exists|q: RequestId, k: usize| spec_launch(pre, post, q, k) {
-        let (q, k) = choose|q: RequestId, k: usize| spec_launch(pre, post, q, k);
-        lemma_launch_preserves_inv(pre, post, q, k);
+    } else if exists|q: RequestId, bound: usize| spec_launch(pre, post, q, bound) {
+        let (q, bound) = choose|q: RequestId, bound: usize| spec_launch(pre, post, q, bound);
+        lemma_launch_preserves_inv(pre, post, q, bound);
     } else if exists|q: RequestId, r: RankId| spec_rank_finish(pre, post, q, r) {
         let (q, r) = choose|q: RequestId, r: RankId| spec_rank_finish(pre, post, q, r);
         lemma_rank_finish_preserves_inv(pre, post, q, r);
-    } else if exists|q: RequestId| spec_context_commit(pre, post, q) {
-        let q = choose|q: RequestId| spec_context_commit(pre, post, q);
-        lemma_context_commit_preserves_inv(pre, post, q);
-    } else if exists|q: RequestId| spec_record_commit_pos_only(pre, post, q) {
-        let q = choose|q: RequestId| spec_record_commit_pos_only(pre, post, q);
-        lemma_record_commit_pos_only_preserves_inv(pre, post, q);
-    } else if exists|q: RequestId, tok: Token| spec_record_commit_token(pre, post, q, tok) {
-        let (q, tok) = choose|q: RequestId, tok: Token| spec_record_commit_token(pre, post, q, tok);
-        lemma_record_commit_token_preserves_inv(pre, post, q, tok);
+    } else if exists|q: RequestId, committed: usize| spec_context_commit(pre, post, q, committed) {
+        let (q, committed) = choose|q: RequestId, committed: usize|
+            spec_context_commit(pre, post, q, committed);
+        lemma_context_commit_preserves_inv(pre, post, q, committed);
+    } else if exists|q: RequestId, toks: Seq<Token>| spec_record_commit_tokens(pre, post, q, toks) {
+        let (q, toks) = choose|q: RequestId, toks: Seq<Token>|
+            spec_record_commit_tokens(pre, post, q, toks);
+        lemma_record_commit_tokens_preserves_inv(pre, post, q, toks);
     } else if exists|q: RequestId| spec_record_finish(pre, post, q) {
         let q = choose|q: RequestId| spec_record_finish(pre, post, q);
         lemma_record_finish_preserves_inv(pre, post, q);
+    } else if exists|q: RequestId| spec_discard(pre, post, q) {
+        let q = choose|q: RequestId| spec_discard(pre, post, q);
+        lemma_discard_preserves_inv(pre, post, q);
     } else if spec_lose_engine(pre, post) {
         lemma_lose_engine_preserves_inv(pre, post);
     } else {
@@ -1783,13 +2196,15 @@ pub proof fn lemma_requests_next_preserves_inv(pre: Requests, post: Requests)
 }
 
 impl Requests {
-    /// Verified constructor from a non-empty `Vec<RankId>`.
-    pub fn from_ranks(ranks_vec: Vec<RankId>) -> (res: Self)
+    /// Verified constructor from a non-empty `Vec<RankId>` and positive `max_in_flight`.
+    pub fn from_ranks(ranks_vec: Vec<RankId>, max_in_flight: usize) -> (res: Self)
         requires
             ranks_vec@.len() > 0,
+            max_in_flight >= 1,
         ensures
             res.inv(),
             spec_init(res),
+            res.max_in_flight_spec() == max_in_flight as nat,
     {
         let mut ranks = RankSet::new();
         let n = ranks_vec.len();
@@ -1813,6 +2228,7 @@ impl Requests {
         }
         let res = Self {
             ranks,
+            max_in_flight,
             engine_alive: true,
             engine_gen: 0,
             loss_count: 0,
@@ -1823,6 +2239,14 @@ impl Requests {
             lemma_requests_init_inv(res);
         }
         res
+    }
+
+    /// Maximum concurrent in-flight steps per request.
+    pub fn max_in_flight(&self) -> (res: usize)
+        ensures
+            res as nat == self.max_in_flight_spec(),
+    {
+        self.max_in_flight
     }
 
     /// Whether an engine process is currently alive.
@@ -1922,6 +2346,7 @@ impl Requests {
         ensures
             final(self).outputs.wf(),
             final(self).ranks == old(self).ranks,
+            final(self).max_in_flight == old(self).max_in_flight,
             final(self).engine_alive == old(self).engine_alive,
             final(self).engine_gen == old(self).engine_gen,
             final(self).loss_count == old(self).loss_count,
@@ -1957,7 +2382,7 @@ impl Requests {
             named_outputs: NamedOutputs::new(),
             mounted: false,
             ctx_committed: 0,
-            step: None,
+            steps: Vec::new(),
         };
         self.records.insert_at(pos, request, rec);
         self.emit(Output::Admitted { request, pending });
@@ -1968,10 +2393,7 @@ impl Requests {
                 let r = (#[trigger] self.records.entries_spec()[i]).1;
                 &&& r.named_outputs.wf()
                 &&& forall|k: int| 0 <= k < r.origins@.len() ==> r.origins@[k].ranks.wf()
-                &&& match r.step {
-                    Some(s) => s.ranks_done.wf(),
-                    None => true,
-                }
+                &&& forall|k: int| 0 <= k < r.steps@.len() ==> r.steps@[k].ranks_done.wf()
             } by {
                 if i == pos as int {
                     assert(self.records.entries_spec()[i].1 == rec);
@@ -2006,7 +2428,7 @@ impl Requests {
         }
         if !matches!(self.records.entries[pos].1.state, RecordState::Running)
             || self.records.entries[pos].1.mounted
-            || self.records.entries[pos].1.step.is_some()
+            || !self.records.entries[pos].1.steps.is_empty()
         {
             self.emit(Output::Rejected {
                 reason: "request is not mountable",
@@ -2030,7 +2452,7 @@ impl Requests {
         }
     }
 
-    fn take_launch(&mut self, request: RequestId, count: usize)
+    fn take_launch(&mut self, request: RequestId, bound: usize)
         requires
             old(self).inv(),
         ensures
@@ -2050,14 +2472,15 @@ impl Requests {
             });
             return;
         }
-        let total = self.records.entries[pos].1.total_len();
         let rec_pos = self.records.entries[pos].1.rec_pos;
+        let cur_in_flight = self.records.entries[pos].1.in_flight();
+        let steps_len = self.records.entries[pos].1.steps.len();
         if !matches!(self.records.entries[pos].1.state, RecordState::Running)
             || !self.records.entries[pos].1.mounted
-            || self.records.entries[pos].1.step.is_some()
-            || count == 0
-            || rec_pos > total
-            || count > total - rec_pos
+            || steps_len >= self.max_in_flight
+            || bound == 0
+            || cur_in_flight > usize::MAX - rec_pos
+            || bound > usize::MAX - (rec_pos + cur_in_flight)
         {
             self.emit(Output::Rejected {
                 reason: "invalid launch parameters or request state",
@@ -2065,20 +2488,21 @@ impl Requests {
             return;
         }
         let engine_gen = self.engine_gen;
-        self.records.entries[pos].1.step = Some(ActiveStep {
+        self.records.entries[pos].1.steps.push(ActiveStep {
             engine_gen,
-            count,
+            bound,
             ranks_done: RankSet::new(),
             context_committed: false,
+            committed: 0,
         });
         self.emit(Output::Launched {
             request,
             engine_gen,
-            count,
+            bound,
         });
         proof {
             RecordMap::lemma_update_at_preserves_map(&old(self).records, &self.records, pos as int);
-            assert(spec_launch(*old(self), *self, request, count));
+            assert(spec_launch(*old(self), *self, request, bound));
             lemma_requests_next_preserves_inv(*old(self), *self);
             assert(self.wf());
         }
@@ -2104,42 +2528,74 @@ impl Requests {
             });
             return;
         }
-        let (step_committed, already_done) = match &self.records.entries[pos].1.step {
-            Some(s) => (s.context_committed, s.ranks_done.contains(rank)),
-            None => {
-                self.emit(Output::Rejected {
-                    reason: "no active step",
-                });
-                return;
-            }
-        };
-        if !self.records.entries[pos].1.mounted || step_committed || already_done {
+        if !self.records.entries[pos].1.mounted {
             self.emit(Output::Rejected {
-                reason: "rank already finished or context already committed",
+                reason: "request not mounted",
             });
             return;
         }
-        if let Some(step) = &mut self.records.entries[pos].1.step {
-            let _ = step.ranks_done.insert(rank);
+        let n_steps = self.records.entries[pos].1.steps.len();
+        let mut target: usize = n_steps;
+        let mut i: usize = 0;
+        while i < n_steps
+            invariant_except_break
+                target == n_steps,
+            invariant
+                self.inv(),
+                0 <= i <= n_steps,
+                n_steps == self.records.entries@[pos as int].1.steps@.len(),
+                (pos as int) < self.records.entries@.len(),
+                self.records.entries@[pos as int].0 == request,
+                forall|j: int| 0 <= j < i ==> {
+                    let s = #[trigger] self.records.entries@[pos as int].1.steps@[j];
+                    s.context_committed || s.ranks_done.set_view().contains(rank)
+                },
+            ensures
+                target <= n_steps,
+                target < n_steps ==> {
+                    let s = self.records.entries@[pos as int].1.steps@[target as int];
+                    &&& !s.context_committed
+                    &&& !s.ranks_done.set_view().contains(rank)
+                    &&& forall|j: int| 0 <= j < target as int ==> {
+                        let sj = #[trigger] self.records.entries@[pos as int].1.steps@[j];
+                        sj.context_committed || sj.ranks_done.set_view().contains(rank)
+                    }
+                },
+            decreases n_steps - i,
+        {
+            let s = &self.records.entries[pos].1.steps[i];
+            if !s.context_committed && !s.ranks_done.contains(rank) {
+                target = i;
+                break;
+            }
+            i += 1;
         }
+        if target == n_steps {
+            self.emit(Output::Rejected {
+                reason: "no uncommitted step awaiting this rank",
+            });
+            return;
+        }
+        let _ = self.records.entries[pos].1.steps[target].ranks_done.insert(rank);
         proof {
             RecordMap::lemma_update_at_preserves_map(&old(self).records, &self.records, pos as int);
+            assert(0 <= target as int && (target as int) < old(self).records_spec()[request].steps@.len());
             assert(spec_rank_finish(*old(self), *self, request, rank));
             lemma_requests_next_preserves_inv(*old(self), *self);
             assert(self.wf());
         }
     }
 
-    fn take_context_commit(&mut self, request: RequestId)
+    fn take_context_commit(&mut self, request: RequestId, committed: usize)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
             spec_next(*old(self), *final(self)) || spec_stutter(*old(self), *final(self)),
     {
-        if !self.engine_alive {
+        if !self.engine_alive || committed == 0 {
             self.emit(Output::Rejected {
-                reason: "engine not alive",
+                reason: "engine not alive or zero commit",
             });
             return;
         }
@@ -2150,102 +2606,97 @@ impl Requests {
             });
             return;
         }
-        let step_ref = match &self.records.entries[pos].1.step {
-            Some(s) => s,
-            None => {
-                self.emit(Output::Rejected {
-                    reason: "no active step",
-                });
-                return;
-            }
-        };
-        let all_ranks_done = step_ref.ranks_done.eq_set(&self.ranks);
-        let step_committed = step_ref.context_committed;
-        let step_count = step_ref.count;
         if !matches!(self.records.entries[pos].1.state, RecordState::Running)
             || !self.records.entries[pos].1.mounted
-            || step_committed
-            || !all_ranks_done
         {
             self.emit(Output::Rejected {
-                reason: "not all ranks finished before context commit",
+                reason: "request is not running and mounted",
             });
             return;
         }
-        let new_pos = self.records.entries[pos].1.ctx_committed + step_count;
+        let n_steps = self.records.entries[pos].1.steps.len();
+        let mut target: usize = n_steps;
+        let mut i: usize = 0;
+        while i < n_steps
+            invariant_except_break
+                target == n_steps,
+            invariant
+                self.inv(),
+                0 <= i <= n_steps,
+                n_steps == self.records.entries@[pos as int].1.steps@.len(),
+                (pos as int) < self.records.entries@.len(),
+                self.records.entries@[pos as int].0 == request,
+                forall|j: int| 0 <= j < i ==>
+                    self.records.entries@[pos as int].1.steps@[j].context_committed,
+            ensures
+                target <= n_steps,
+                target < n_steps ==> {
+                    &&& !self.records.entries@[pos as int].1.steps@[target as int].context_committed
+                    &&& forall|j: int| 0 <= j < target as int ==>
+                        self.records.entries@[pos as int].1.steps@[j].context_committed
+                },
+            decreases n_steps - i,
+        {
+            if !self.records.entries[pos].1.steps[i].context_committed {
+                target = i;
+                break;
+            }
+            i += 1;
+        }
+        if target == n_steps {
+            self.emit(Output::Rejected {
+                reason: "no uncommitted active step",
+            });
+            return;
+        }
+        let all_ranks_done = self.records.entries[pos].1.steps[target].ranks_done.eq_set(&self.ranks);
+        let step_bound = self.records.entries[pos].1.steps[target].bound;
+        if !all_ranks_done || committed > step_bound {
+            self.emit(Output::Rejected {
+                reason: "not all ranks finished or commit exceeds bound",
+            });
+            return;
+        }
+        proof {
+            let old_steps = self.records.entries@[pos as int].1.steps@;
+            let updated_step = ActiveStep {
+                committed,
+                context_committed: true,
+                ..old_steps[target as int]
+            };
+            let upd = old_steps.update(target as int, updated_step);
+            lemma_in_flight_sum_update(old_steps, target as int, updated_step);
+            lemma_committed_sum_update(old_steps, target as int, updated_step);
+            assert forall|k: int| 0 <= k < upd.len() implies upd[k].committed <= upd[k].bound by {};
+            lemma_committed_le_in_flight(upd);
+            assert(self.records.entries@[pos as int].1.ctx_committed as nat + committed as nat
+                <= usize::MAX as nat);
+        }
+        let new_pos = self.records.entries[pos].1.ctx_committed + committed;
         self.records.entries[pos].1.ctx_committed = new_pos;
         if new_pos > self.records.entries[pos].1.durable_pos {
             self.records.entries[pos].1.durable_pos = new_pos;
         }
-        if let Some(step) = &mut self.records.entries[pos].1.step {
-            step.context_committed = true;
-        }
+        self.records.entries[pos].1.steps[target].context_committed = true;
+        self.records.entries[pos].1.steps[target].committed = committed;
         self.emit(Output::ContextCommitted {
             request,
             pos: new_pos,
         });
         proof {
             RecordMap::lemma_update_at_preserves_map(&old(self).records, &self.records, pos as int);
-            assert(spec_context_commit(*old(self), *self, request));
+            assert(spec_context_commit(*old(self), *self, request, committed));
             lemma_requests_next_preserves_inv(*old(self), *self);
             assert(self.wf());
         }
     }
 
-    fn take_record_commit_pos_only(&mut self, request: RequestId)
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            spec_next(*old(self), *final(self)) || spec_stutter(*old(self), *final(self)),
-    {
-        if !self.engine_alive {
-            self.emit(Output::Rejected {
-                reason: "engine not alive",
-            });
-            return;
-        }
-        let (pos, found) = self.records.find_pos(request);
-        if !found {
-            self.emit(Output::Rejected {
-                reason: "unknown request",
-            });
-            return;
-        }
-        let step_committed = match &self.records.entries[pos].1.step {
-            Some(s) => s.context_committed,
-            None => false,
-        };
-        let total = self.records.entries[pos].1.total_len();
-        let ctx_pos = self.records.entries[pos].1.ctx_committed;
-        if !matches!(self.records.entries[pos].1.state, RecordState::Running)
-            || !self.records.entries[pos].1.mounted
-            || !step_committed
-            || ctx_pos >= total
-        {
-            self.emit(Output::Rejected {
-                reason: "context not committed or already at total_len",
-            });
-            return;
-        }
-        self.records.entries[pos].1.rec_pos = ctx_pos;
-        self.records.entries[pos].1.step = None;
-        self.emit(Output::PosCommitted {
-            request,
-            pos: ctx_pos,
-        });
-        proof {
-            RecordMap::lemma_update_at_preserves_map(&old(self).records, &self.records, pos as int);
-            assert(spec_record_commit_pos_only(*old(self), *self, request));
-            lemma_requests_next_preserves_inv(*old(self), *self);
-            assert(self.wf());
-        }
-    }
-
-    fn take_record_commit_token(
+    #[verifier::spinoff_prover]
+    #[verifier::rlimit(60)]
+    fn take_record_commit_tokens(
         &mut self,
         request: RequestId,
-        token: Token,
+        tokens: Vec<Token>,
         named_outputs: BTreeMap<String, Vec<u8>>,
     )
         requires
@@ -2267,51 +2718,170 @@ impl Requests {
             });
             return;
         }
-        let step_committed = match &self.records.entries[pos].1.step {
-            Some(s) => s.context_committed,
-            None => false,
-        };
-        let total = self.records.entries[pos].1.total_len();
-        let ctx_pos = self.records.entries[pos].1.ctx_committed;
         if !matches!(self.records.entries[pos].1.state, RecordState::Running)
             || !self.records.entries[pos].1.mounted
-            || !step_committed
-            || ctx_pos != total
-            || total == usize::MAX
+            || self.records.entries[pos].1.steps.is_empty()
+            || !self.records.entries[pos].1.steps[0].context_committed
         {
             self.emit(Output::Rejected {
-                reason: "context not committed at total_len",
+                reason: "head step is not context-committed",
             });
             return;
         }
-        let step = match self.records.entries[pos].1.step.take() {
-            Some(s) => s,
-            None => {
+        let total = self.records.entries[pos].1.total_len();
+        let old_rec_pos = self.records.entries[pos].1.rec_pos;
+        let head_committed = self.records.entries[pos].1.steps[0].committed;
+        proof {
+            lemma_in_flight_sum_tail(self.records.entries@[pos as int].1.steps@);
+            assert(old_rec_pos as nat + head_committed as nat <= usize::MAX as nat);
+        }
+        let new_rec_pos = old_rec_pos + head_committed;
+        if new_rec_pos < total {
+            if !tokens.is_empty() {
                 self.emit(Output::Rejected {
-                    reason: "missing active step",
+                    reason: "unexpected tokens before reaching total_len",
                 });
                 return;
             }
-        };
-        self.records.entries[pos].1.rec_pos = ctx_pos;
-        self.records.entries[pos].1.generated.push(token);
-        self.records.entries[pos].1.origins.push(TokenOrigin {
-            engine_gen: step.engine_gen,
-            request,
-            ranks: step.ranks_done,
-        });
+            let _ = self.records.entries[pos].1.steps.remove(0);
+            self.records.entries[pos].1.rec_pos = new_rec_pos;
+            self.records.entries[pos].1.named_outputs.extend_from_btree(&named_outputs);
+            self.emit(Output::PosCommitted {
+                request,
+                pos: new_rec_pos,
+            });
+            proof {
+                let ghost toks: Seq<Token> = Seq::empty();
+                RecordMap::lemma_update_at_preserves_map(&old(self).records, &self.records, pos as int);
+                assert(self.records.entries@[pos as int].1.steps@
+                    =~= old(self).records.entries@[pos as int].1.steps@.subrange(
+                        1,
+                        old(self).records.entries@[pos as int].1.steps@.len() as int,
+                    ));
+                assert(spec_record_commit_tokens(*old(self), *self, request, toks));
+                lemma_requests_next_preserves_inv(*old(self), *self);
+                assert(self.wf());
+            }
+            return;
+        }
+        if new_rec_pos == usize::MAX {
+            self.emit(Output::Rejected {
+                reason: "token sequence length overflow",
+            });
+            return;
+        }
+        let expected_tokens = (new_rec_pos - total) + 1;
+        if tokens.len() != expected_tokens {
+            self.emit(Output::Rejected {
+                reason: "committed token count does not match step advance",
+            });
+            return;
+        }
+        let step = self.records.entries[pos].1.steps.remove(0);
+        self.records.entries[pos].1.rec_pos = new_rec_pos;
+        let ghost toks_seq = tokens@;
+        let ghost orig_gen_len = self.records.entries@[pos as int].1.generated@.len();
+        let ghost orig_orig_len = self.records.entries@[pos as int].1.origins@.len();
+        let k_len = tokens.len();
+        let mut idx: usize = 0;
+        while idx < k_len
+            invariant
+                0 <= idx <= k_len,
+                k_len == tokens@.len(),
+                tokens@ == toks_seq,
+                (pos as int) < self.records.entries@.len(),
+                self.records.entries@.len() == old(self).records.entries@.len(),
+                forall|j: int| 0 <= j < self.records.entries@.len() && j != pos as int ==>
+                    self.records.entries@[j] == old(self).records.entries@[j],
+                self.records.entries@[pos as int].0 == request,
+                self.records.entries@[pos as int].1.state == old(self).records.entries@[pos as int].1.state,
+                self.records.entries@[pos as int].1.prompt@ == old(self).records.entries@[pos as int].1.prompt@,
+                self.records.entries@[pos as int].1.seed == old(self).records.entries@[pos as int].1.seed,
+                self.records.entries@[pos as int].1.rec_pos == new_rec_pos,
+                self.records.entries@[pos as int].1.durable_pos == old(self).records.entries@[pos as int].1.durable_pos,
+                self.records.entries@[pos as int].1.mounted == old(self).records.entries@[pos as int].1.mounted,
+                self.records.entries@[pos as int].1.ctx_committed == old(self).records.entries@[pos as int].1.ctx_committed,
+                self.records.entries@[pos as int].1.named_outputs.wf(),
+                self.records.entries@[pos as int].1.steps@
+                    =~= old(self).records.entries@[pos as int].1.steps@.subrange(
+                        1,
+                        old(self).records.entries@[pos as int].1.steps@.len() as int,
+                    ),
+                step == old(self).records.entries@[pos as int].1.steps@[0],
+                step.ranks_done.wf(),
+                orig_gen_len == old(self).records.entries@[pos as int].1.generated@.len(),
+                orig_orig_len == old(self).records.entries@[pos as int].1.origins@.len(),
+                self.records.entries@[pos as int].1.generated@
+                    =~= old(self).records.entries@[pos as int].1.generated@ + toks_seq.subrange(0, idx as int),
+                self.records.entries@[pos as int].1.origins@.len() == orig_orig_len + idx as int,
+                forall|j: int| 0 <= j < orig_orig_len ==>
+                    self.records.entries@[pos as int].1.origins@[j]
+                        == old(self).records.entries@[pos as int].1.origins@[j],
+                forall|j: int| orig_orig_len <= j < self.records.entries@[pos as int].1.origins@.len() ==> {
+                    let orig = #[trigger] self.records.entries@[pos as int].1.origins@[j];
+                    &&& orig.engine_gen == step.engine_gen
+                    &&& orig.request == request
+                    &&& orig.ranks.wf()
+                    &&& orig.ranks.set_view() =~= step.ranks_done.set_view()
+                },
+                self.ranks == old(self).ranks,
+                self.max_in_flight == old(self).max_in_flight,
+                self.engine_alive == old(self).engine_alive,
+                self.engine_gen == old(self).engine_gen,
+                self.loss_count == old(self).loss_count,
+                self.outputs == old(self).outputs,
+            decreases k_len - idx,
+        {
+            let tok = tokens[idx];
+            self.records.entries[pos].1.generated.push(tok);
+            let ranks_copy = step.ranks_done.clone_set();
+            self.records.entries[pos].1.origins.push(TokenOrigin {
+                engine_gen: step.engine_gen,
+                request,
+                ranks: ranks_copy,
+            });
+            proof {
+                assert(toks_seq.subrange(0, (idx as int) + 1)
+                    =~= toks_seq.subrange(0, idx as int).push(tok));
+            }
+            idx += 1;
+        }
         self.records.entries[pos].1.named_outputs.extend_from_btree(&named_outputs);
         let after_loss = self.loss_count > 0;
-        self.emit(Output::TokenCommitted {
+        self.emit(Output::TokensCommitted {
             request,
-            token,
-            pos: ctx_pos,
+            tokens,
+            pos: new_rec_pos,
             after_loss,
         });
         proof {
+            assert(toks_seq.subrange(0, k_len as int) =~= toks_seq);
             RecordMap::lemma_update_at_preserves_map(&old(self).records, &self.records, pos as int);
-            assert(spec_record_commit_token(*old(self), *self, request, token));
+            assert(spec_record_commit_tokens(*old(self), *self, request, toks_seq));
             lemma_requests_next_preserves_inv(*old(self), *self);
+            assert forall|i: int| 0 <= i < self.records.entries_spec().len() implies {
+                let r = (#[trigger] self.records.entries_spec()[i]).1;
+                &&& r.named_outputs.wf()
+                &&& forall|k: int| 0 <= k < r.origins@.len() ==> r.origins@[k].ranks.wf()
+                &&& forall|k: int| 0 <= k < r.steps@.len() ==> r.steps@[k].ranks_done.wf()
+            } by {
+                if i == pos as int {
+                    assert forall|k: int| 0 <= k < self.records.entries@[pos as int].1.origins@.len()
+                        implies self.records.entries@[pos as int].1.origins@[k].ranks.wf()
+                    by {
+                        if k < orig_orig_len {
+                            assert(self.records.entries@[pos as int].1.origins@[k]
+                                == old(self).records.entries@[pos as int].1.origins@[k]);
+                        }
+                    };
+                    assert forall|k: int| 0 <= k < self.records.entries@[pos as int].1.steps@.len()
+                        implies self.records.entries@[pos as int].1.steps@[k].ranks_done.wf()
+                    by {
+                        assert(self.records.entries@[pos as int].1.steps@[k]
+                            == old(self).records.entries@[pos as int].1.steps@[k + 1]);
+                    };
+                }
+            };
             assert(self.wf());
         }
     }
@@ -2340,37 +2910,83 @@ impl Requests {
             });
             return;
         }
-        let step_committed = match &self.records.entries[pos].1.step {
-            Some(s) => s.context_committed,
-            None => false,
-        };
-        let total = self.records.entries[pos].1.total_len();
-        let ctx_pos = self.records.entries[pos].1.ctx_committed;
         if !matches!(self.records.entries[pos].1.state, RecordState::Running)
             || !self.records.entries[pos].1.mounted
-            || !step_committed
+            || self.records.entries[pos].1.steps.is_empty()
+            || !self.records.entries[pos].1.steps[0].context_committed
             || self.records.entries[pos].1.generated.is_empty()
-            || ctx_pos != total
         {
             self.emit(Output::Rejected {
                 reason: "cannot finish request before committing final step",
             });
             return;
         }
-        self.records.entries[pos].1.rec_pos = ctx_pos;
+        let total = self.records.entries[pos].1.total_len();
+        let old_rec_pos = self.records.entries[pos].1.rec_pos;
+        let head_committed = self.records.entries[pos].1.steps[0].committed;
+        proof {
+            lemma_in_flight_sum_tail(self.records.entries@[pos as int].1.steps@);
+            assert(old_rec_pos as nat + head_committed as nat <= usize::MAX as nat);
+        }
+        let new_rec_pos = old_rec_pos + head_committed;
+        if new_rec_pos != total {
+            self.emit(Output::Rejected {
+                reason: "final step committed position does not match total_len",
+            });
+            return;
+        }
+        self.records.entries[pos].1.rec_pos = new_rec_pos;
         self.records.entries[pos].1.state = RecordState::Done;
-        self.records.entries[pos].1.step = None;
+        self.records.entries[pos].1.steps = Vec::new();
         self.records.entries[pos].1.mounted = false;
+        self.records.entries[pos].1.ctx_committed = 0;
         self.records.entries[pos].1.named_outputs.extend_from_btree(&named_outputs);
         let after_loss = self.loss_count > 0;
         self.emit(Output::Finished {
             request,
-            pos: ctx_pos,
+            pos: new_rec_pos,
             after_loss,
         });
         proof {
             RecordMap::lemma_update_at_preserves_map(&old(self).records, &self.records, pos as int);
             assert(spec_record_finish(*old(self), *self, request));
+            lemma_requests_next_preserves_inv(*old(self), *self);
+            assert(self.wf());
+        }
+    }
+
+    fn take_discard(&mut self, request: RequestId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            spec_next(*old(self), *final(self)) || spec_stutter(*old(self), *final(self)),
+    {
+        let (pos, found) = self.records.find_pos(request);
+        if !found {
+            self.emit(Output::Rejected {
+                reason: "unknown request",
+            });
+            return;
+        }
+        if !matches!(self.records.entries[pos].1.state, RecordState::Running) {
+            self.emit(Output::Rejected {
+                reason: "request is not running",
+            });
+            return;
+        }
+        let rec_pos = self.records.entries[pos].1.rec_pos;
+        self.records.entries[pos].1.state = RecordState::Done;
+        self.records.entries[pos].1.mounted = false;
+        self.records.entries[pos].1.ctx_committed = 0;
+        self.records.entries[pos].1.steps = Vec::new();
+        self.emit(Output::Discarded {
+            request,
+            pos: rec_pos,
+        });
+        proof {
+            RecordMap::lemma_update_at_preserves_map(&old(self).records, &self.records, pos as int);
+            assert(spec_discard(*old(self), *self, request));
             lemma_requests_next_preserves_inv(*old(self), *self);
             assert(self.wf());
         }
@@ -2400,6 +3016,7 @@ impl Requests {
                 n == old(self).records.entries@.len(),
                 self.records.entries@.len() == n,
                 self.ranks == old(self).ranks,
+                self.max_in_flight == old(self).max_in_flight,
                 self.outputs == old(self).outputs,
                 !self.engine_alive,
                 self.loss_count == old(self).loss_count + 1,
@@ -2421,14 +3038,14 @@ impl Requests {
                     &&& new_r.named_outputs == old_r.named_outputs
                     &&& !new_r.mounted
                     &&& new_r.ctx_committed == 0
-                    &&& new_r.step.is_none()
+                    &&& new_r.steps@.len() == 0
                 },
             decreases n - i,
         {
             let id = self.records.entries[i].0;
             self.records.entries[i].1.mounted = false;
             self.records.entries[i].1.ctx_committed = 0;
-            self.records.entries[i].1.step = None;
+            self.records.entries[i].1.steps = Vec::new();
             if matches!(self.records.entries[i].1.state, RecordState::Running) {
                 resumable.push(id);
             }
@@ -2471,7 +3088,7 @@ impl Requests {
                 &&& new_r.origins@ == old_r.origins@
                 &&& !new_r.mounted
                 &&& new_r.ctx_committed == 0
-                &&& new_r.step.is_none()
+                &&& new_r.steps@.len() == 0
             } by {
                 let k = choose|k: int| 0 <= k < n && old(self).records.entries@[k].0 == q;
                 assert(self.records.entries@[k].0 == q);
@@ -2533,19 +3150,21 @@ impl Machine for Requests {
                 seed,
             } => self.take_admit(request, prompt, seed),
             Input::Mount { request } => self.take_mount(request),
-            Input::Launch { request, count } => self.take_launch(request, count),
+            Input::Launch { request, bound } => self.take_launch(request, bound),
             Input::RankFinish { request, rank } => self.take_rank_finish(request, rank),
-            Input::ContextCommit { request } => self.take_context_commit(request),
-            Input::RecordCommitPosOnly { request } => self.take_record_commit_pos_only(request),
-            Input::RecordCommitToken {
+            Input::ContextCommit { request, committed } => {
+                self.take_context_commit(request, committed)
+            }
+            Input::RecordCommitTokens {
                 request,
-                token,
+                tokens,
                 named_outputs,
-            } => self.take_record_commit_token(request, token, named_outputs),
+            } => self.take_record_commit_tokens(request, tokens, named_outputs),
             Input::RecordFinish {
                 request,
                 named_outputs,
             } => self.take_record_finish(request, named_outputs),
+            Input::Discard { request } => self.take_discard(request),
             Input::LoseEngine => self.take_lose_engine(),
             Input::RestartEngine => self.take_restart_engine(),
         }
@@ -2571,25 +3190,25 @@ impl Clone for Input {
                 seed: *seed,
             },
             Self::Mount { request } => Self::Mount { request: *request },
-            Self::Launch { request, count } => Self::Launch {
+            Self::Launch { request, bound } => Self::Launch {
                 request: *request,
-                count: *count,
+                bound: *bound,
             },
             Self::RankFinish { request, rank } => Self::RankFinish {
                 request: *request,
                 rank: *rank,
             },
-            Self::ContextCommit { request } => Self::ContextCommit { request: *request },
-            Self::RecordCommitPosOnly { request } => {
-                Self::RecordCommitPosOnly { request: *request }
-            }
-            Self::RecordCommitToken {
-                request,
-                token,
-                named_outputs,
-            } => Self::RecordCommitToken {
+            Self::ContextCommit { request, committed } => Self::ContextCommit {
                 request: *request,
-                token: *token,
+                committed: *committed,
+            },
+            Self::RecordCommitTokens {
+                request,
+                tokens,
+                named_outputs,
+            } => Self::RecordCommitTokens {
+                request: *request,
+                tokens: tokens.clone(),
                 named_outputs: named_outputs.clone(),
             },
             Self::RecordFinish {
@@ -2599,6 +3218,7 @@ impl Clone for Input {
                 request: *request,
                 named_outputs: named_outputs.clone(),
             },
+            Self::Discard { request } => Self::Discard { request: *request },
             Self::LoseEngine => Self::LoseEngine,
             Self::RestartEngine => Self::RestartEngine,
         }
@@ -2624,11 +3244,11 @@ impl Clone for Output {
             Self::Launched {
                 request,
                 engine_gen,
-                count,
+                bound,
             } => Self::Launched {
                 request: *request,
                 engine_gen: *engine_gen,
-                count: *count,
+                bound: *bound,
             },
             Self::ContextCommitted { request, pos } => Self::ContextCommitted {
                 request: *request,
@@ -2638,14 +3258,14 @@ impl Clone for Output {
                 request: *request,
                 pos: *pos,
             },
-            Self::TokenCommitted {
+            Self::TokensCommitted {
                 request,
-                token,
+                tokens,
                 pos,
                 after_loss,
-            } => Self::TokenCommitted {
+            } => Self::TokensCommitted {
                 request: *request,
-                token: *token,
+                tokens: tokens.clone(),
                 pos: *pos,
                 after_loss: *after_loss,
             },
@@ -2657,6 +3277,10 @@ impl Clone for Output {
                 request: *request,
                 pos: *pos,
                 after_loss: *after_loss,
+            },
+            Self::Discarded { request, pos } => Self::Discarded {
+                request: *request,
+                pos: *pos,
             },
             Self::EngineLost { resumable } => Self::EngineLost {
                 resumable: resumable.clone(),
@@ -2715,23 +3339,28 @@ impl core::ops::Index<&RequestId> for RecordMap {
 }
 
 impl Requests {
-    /// Creates a request-records machine for a worker group with the given `ranks` (non-empty).
+    /// Creates a request-records machine for a worker group with the given `ranks` (non-empty) and
+    /// `max_in_flight` (`>= 1`).
     ///
     /// # Panics
     ///
-    /// Panics if `ranks` is empty.
-    pub fn new(ranks: impl IntoIterator<Item = RankId>) -> Self {
+    /// Panics if `ranks` is empty or `max_in_flight == 0`.
+    pub fn new(ranks: impl IntoIterator<Item = RankId>, max_in_flight: usize) -> Self {
         let ranks_vec: Vec<RankId> = ranks.into_iter().collect();
         assert!(!ranks_vec.is_empty(), "at least one rank is required");
-        Self::from_ranks(ranks_vec)
+        assert!(max_in_flight >= 1, "max_in_flight must be at least 1");
+        Self::from_ranks(ranks_vec, max_in_flight)
     }
 
-    /// Verifies invariants Q1–Q4 on the current state.
+    /// Verifies invariants Q1–Q4 and multi-in-flight step queue invariants on the current state.
     ///
     /// # Errors
     ///
     /// Describes the first invariant violation detected.
     pub fn check(&self) -> Result<(), String> {
+        if self.max_in_flight == 0 {
+            return Err("max_in_flight must be at least 1".to_owned());
+        }
         for (id, rec) in &self.records.entries {
             let id = *id;
             if rec.prompt.is_empty() {
@@ -2760,16 +3389,63 @@ impl Requests {
                     rec.total_len()
                 ));
             }
-            if !self.engine_alive && (rec.mounted || rec.step.is_some() || rec.ctx_committed != 0) {
+            if !self.engine_alive
+                && (rec.mounted || !rec.steps.is_empty() || rec.ctx_committed != 0)
+            {
                 return Err(format!(
                     "request {id} retains volatile engine state while engine dead (Q4)"
                 ));
             }
-            if rec.mounted && rec.rec_pos > rec.ctx_committed {
+            if rec.steps.len() > self.max_in_flight {
                 return Err(format!(
-                    "request {id} rec_pos {} > ctx_committed {} (Q3)",
-                    rec.rec_pos, rec.ctx_committed
+                    "request {id} steps len {} > max_in_flight {}",
+                    rec.steps.len(),
+                    self.max_in_flight
                 ));
+            }
+            let mut seen_uncommitted = false;
+            let mut committed_sum: usize = 0;
+            for (idx, st) in rec.steps.iter().enumerate() {
+                if st.bound == 0 {
+                    return Err(format!("request {id} step {idx} has bound 0"));
+                }
+                if st.context_committed {
+                    if seen_uncommitted {
+                        return Err(format!(
+                            "request {id} step {idx} context_committed out of FIFO order"
+                        ));
+                    }
+                    if st.ranks_done != self.ranks || st.committed == 0 || st.committed > st.bound {
+                        return Err(format!(
+                            "request {id} step {idx} invalid committed state {st:?} (Q1/Q3)"
+                        ));
+                    }
+                    committed_sum = committed_sum.saturating_add(st.committed);
+                } else {
+                    seen_uncommitted = true;
+                    if st.committed != 0 {
+                        return Err(format!(
+                            "request {id} uncommitted step {idx} has non-zero committed {}",
+                            st.committed
+                        ));
+                    }
+                }
+            }
+            if rec.mounted {
+                if rec.rec_pos > rec.ctx_committed || rec.ctx_committed > rec.durable_pos {
+                    return Err(format!(
+                        "request {id} ctx_committed {} out of [rec_pos={}, durable_pos={}] (Q3)",
+                        rec.ctx_committed, rec.rec_pos, rec.durable_pos
+                    ));
+                }
+                if rec.ctx_committed != rec.rec_pos.saturating_add(committed_sum) {
+                    return Err(format!(
+                        "request {id} ctx_committed {} != rec_pos {} + committed_sum {} (Q3)",
+                        rec.ctx_committed, rec.rec_pos, committed_sum
+                    ));
+                }
+            } else if !rec.steps.is_empty() {
+                return Err(format!("unmounted request {id} has in-flight steps"));
             }
         }
         Ok(())
@@ -2784,7 +3460,7 @@ mod tests {
 
     #[test]
     fn engine_loss_preserves_running_record_and_resumes_cleanly() {
-        let mut reqs = Requests::new([0, 1]);
+        let mut reqs = Requests::new([0, 1], 2);
         reqs.take(Input::Admit {
             request: 1,
             prompt: vec![10, 20, 30],
@@ -2793,7 +3469,7 @@ mod tests {
         reqs.take(Input::Mount { request: 1 });
         reqs.take(Input::Launch {
             request: 1,
-            count: 3,
+            bound: 3,
         });
         reqs.take(Input::RankFinish {
             request: 1,
@@ -2801,20 +3477,26 @@ mod tests {
         });
         // Attempting context commit before rank 1 finishes is refused (Q1/Q3).
         let _ = drain(&mut reqs);
-        reqs.take(Input::ContextCommit { request: 1 });
+        reqs.take(Input::ContextCommit {
+            request: 1,
+            committed: 3,
+        });
         assert!(matches!(
             drain(&mut reqs).as_slice(),
-            [Output::Rejected {.. }]
+            [Output::Rejected { .. }]
         ));
 
         reqs.take(Input::RankFinish {
             request: 1,
             rank: 1,
         });
-        reqs.take(Input::ContextCommit { request: 1 });
-        reqs.take(Input::RecordCommitToken {
+        reqs.take(Input::ContextCommit {
             request: 1,
-            token: 99,
+            committed: 3,
+        });
+        reqs.take(Input::RecordCommitTokens {
+            request: 1,
+            tokens: vec![99],
             named_outputs: BTreeMap::from([("logprob".to_owned(), vec![1, 2, 3, 4])]),
         });
         let _ = drain(&mut reqs);
@@ -2823,7 +3505,7 @@ mod tests {
         // Start a decode step, then lose engine mid-step before commit!
         reqs.take(Input::Launch {
             request: 1,
-            count: 1,
+            bound: 1,
         });
         reqs.take(Input::RankFinish {
             request: 1,
@@ -2851,7 +3533,7 @@ mod tests {
         ));
         reqs.take(Input::Launch {
             request: 1,
-            count: 1,
+            bound: 1,
         });
         reqs.take(Input::RankFinish {
             request: 1,
@@ -2861,7 +3543,10 @@ mod tests {
             request: 1,
             rank: 1,
         });
-        reqs.take(Input::ContextCommit { request: 1 });
+        reqs.take(Input::ContextCommit {
+            request: 1,
+            committed: 1,
+        });
         reqs.take(Input::RecordFinish {
             request: 1,
             named_outputs: BTreeMap::new(),
@@ -2879,8 +3564,105 @@ mod tests {
     }
 
     #[test]
+    fn multi_in_flight_speculative_and_discard() {
+        let mut reqs = Requests::new([0, 1], 2);
+        reqs.take(Input::Admit {
+            request: 1,
+            prompt: vec![1, 2, 3],
+            seed: 7,
+        });
+        reqs.take(Input::Mount { request: 1 });
+        // Pipeline two steps: prefill chunk (bound 2) + speculative tail/verify (bound 3).
+        reqs.take(Input::Launch {
+            request: 1,
+            bound: 2,
+        });
+        reqs.take(Input::Launch {
+            request: 1,
+            bound: 3,
+        });
+        assert_eq!(reqs.get(1).unwrap().computed(), 0);
+        assert_eq!(reqs.get(1).unwrap().in_flight(), 5);
+        // Third launch exceeds max_in_flight = 2.
+        let _ = drain(&mut reqs);
+        reqs.take(Input::Launch {
+            request: 1,
+            bound: 1,
+        });
+        assert!(matches!(
+            drain(&mut reqs).as_slice(),
+            [Output::Rejected { .. }]
+        ));
+
+        // Ranks finish step 0 and rank 0 finishes step 1 before rank 1 finishes step 0.
+        reqs.take(Input::RankFinish { request: 1, rank: 0 });
+        reqs.take(Input::RankFinish { request: 1, rank: 0 });
+        reqs.take(Input::RankFinish { request: 1, rank: 1 });
+        reqs.take(Input::ContextCommit {
+            request: 1,
+            committed: 2,
+        });
+        reqs.take(Input::RankFinish { request: 1, rank: 1 });
+        reqs.take(Input::ContextCommit {
+            request: 1,
+            committed: 3,
+        });
+        assert_eq!(reqs.get(1).unwrap().ctx_committed, 5);
+        assert!(reqs.check().is_ok());
+
+        // Commit step 0 (prefill chunk 0..2 < total_len 3 -> 0 tokens).
+        let _ = drain(&mut reqs);
+        reqs.take(Input::RecordCommitTokens {
+            request: 1,
+            tokens: vec![],
+            named_outputs: BTreeMap::new(),
+        });
+        assert!(matches!(
+            drain(&mut reqs).as_slice(),
+            [Output::PosCommitted { request: 1, pos: 2 }]
+        ));
+        assert_eq!(reqs.get(1).unwrap().computed(), 2);
+        assert_eq!(reqs.get(1).unwrap().in_flight(), 3);
+
+        // Commit step 1 (new_rec_pos = 5 >= total_len 3 -> 3 new tokens!).
+        reqs.take(Input::RecordCommitTokens {
+            request: 1,
+            tokens: vec![100, 101, 102],
+            named_outputs: BTreeMap::new(),
+        });
+        assert!(matches!(
+            drain(&mut reqs).as_slice(),
+            [Output::TokensCommitted {
+                request: 1,
+                tokens,
+                pos: 5,
+                after_loss: false,
+            }] if tokens == &[100, 101, 102]
+        ));
+        assert_eq!(reqs.get(1).unwrap().computed(), 5);
+        assert_eq!(reqs.get(1).unwrap().in_flight(), 0);
+        assert_eq!(reqs.get(1).unwrap().generated, vec![100, 101, 102]);
+        assert!(reqs.check().is_ok());
+
+        // Launch another step and discard mid-flight.
+        reqs.take(Input::Launch {
+            request: 1,
+            bound: 2,
+        });
+        let _ = drain(&mut reqs);
+        reqs.take(Input::Discard { request: 1 });
+        assert!(matches!(
+            drain(&mut reqs).as_slice(),
+            [Output::Discarded { request: 1, pos: 5 }]
+        ));
+        assert_eq!(reqs.get(1).unwrap().state, RecordState::Done);
+        assert_eq!(reqs.get(1).unwrap().in_flight(), 0);
+        assert!(reqs.check().is_ok());
+    }
+
+    #[test]
     fn shared_harness_enumerates_requests_preserving_q1_to_q4() {
-        let mut start = Requests::new([0, 1]);
+        let mut start = Requests::new([0, 1], 2);
         start.take(Input::Admit {
             request: 1,
             prompt: vec![7, 8],
@@ -2892,11 +3674,11 @@ mod tests {
             Input::Mount { request: 1 },
             Input::Launch {
                 request: 1,
-                count: 1,
+                bound: 1,
             },
             Input::Launch {
                 request: 1,
-                count: 2,
+                bound: 2,
             },
             Input::RankFinish {
                 request: 1,
@@ -2906,28 +3688,50 @@ mod tests {
                 request: 1,
                 rank: 1,
             },
-            Input::ContextCommit { request: 1 },
-            Input::RecordCommitPosOnly { request: 1 },
-            Input::RecordCommitToken {
+            Input::ContextCommit {
                 request: 1,
-                token: 11,
+                committed: 1,
+            },
+            Input::ContextCommit {
+                request: 1,
+                committed: 2,
+            },
+            Input::RecordCommitTokens {
+                request: 1,
+                tokens: vec![],
+                named_outputs: BTreeMap::new(),
+            },
+            Input::RecordCommitTokens {
+                request: 1,
+                tokens: vec![11],
+                named_outputs: BTreeMap::new(),
+            },
+            Input::RecordCommitTokens {
+                request: 1,
+                tokens: vec![11, 12],
                 named_outputs: BTreeMap::new(),
             },
             Input::RecordFinish {
                 request: 1,
                 named_outputs: BTreeMap::new(),
             },
+            Input::Discard { request: 1 },
             Input::LoseEngine,
             Input::RestartEngine,
         ];
 
         let report = harness::enumerate(
             start,
-            8,
+            6,
             Clone::clone,
             |s, _| s.clone(),
             |s| {
                 let r = &s.records[&1];
+                let steps_sig: Vec<(usize, usize, bool, usize)> = r
+                    .steps
+                    .iter()
+                    .map(|st| (st.bound, st.ranks_done.len(), st.context_committed, st.committed))
+                    .collect();
                 format!(
                     "{:?}|{}|{}|{}|{}|{}|{}|{:?}",
                     r.state,
@@ -2937,9 +3741,7 @@ mod tests {
                     r.mounted,
                     r.ctx_committed,
                     s.engine_alive,
-                    r.step
-.as_ref()
-.map(|st| (st.count, &st.ranks_done, st.context_committed))
+                    steps_sig,
                 )
             },
             |_| alphabet.clone(),
