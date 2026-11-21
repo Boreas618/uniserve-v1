@@ -519,6 +519,30 @@ fn a_crossing_whose_peer_disconnects_mid_copy_keeps_its_destination_held() {
     assert_eq!(writer.ask(crossing(0, written)), refused);
 }
 
+/// A crossing whose copy that host's Transfer Server reports lost (it did not see the copy's
+/// READs or WRITEs end) fails at once, and the units it writes stay held: the copy may still
+/// write them. No NIXL: the other host is the test's.
+#[test]
+fn a_crossing_whose_copy_the_peer_reports_lost_keeps_its_destination_held() {
+    let here = Running::start();
+    let peer = Peer::new();
+    let (mut writer, written, receiving, _held) = writing_for(&here, &peer.endpoint());
+
+    let lost = writer.submit(crossing(0, written));
+    let mut first = peer.accept(1);
+    let unseen = TaskStatus::Lost {
+        message: "a WRITE was not seen to end".into(),
+    };
+    report_end(&mut first, 1, unseen);
+    assert_eq!(writer.next(), (lost, Completion::Failed));
+    assert!(copying(&here, lost), "the lost crossing's copy was let go");
+
+    let next = writer.submit(crossing(1, written));
+    let mut second = peer.accept(2);
+    report_end(&mut second, 2, TaskStatus::Complete);
+    assert_eq!(writer.next(), (next, replicated(receiving, 2)));
+}
+
 /// A crossing into a main process of another host whose copy has not ended by its deadline
 /// fails then and is cancelled there, but the units it writes stay held until that host reports
 /// the copy's end, and only then are given to another crossing. No NIXL: the other host is the

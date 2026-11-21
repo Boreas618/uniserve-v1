@@ -292,6 +292,25 @@ impl Client {
         self.wait_event(interrupt, deadline, VecDeque::pop_front)
     }
 
+    /// Blocks until request `id` has its response, `interrupt` (when given) becomes readable or
+    /// reaches its end, or `deadline` (when given) passes. Unlike [`Self::wait`], the protocol's
+    /// bound of the request on another host's server ([`Request::remote_deadline`]) does not end
+    /// the wait: a request that may have taken effect there, such as a task's submission, is
+    /// waited for as long as the connection stands. Events received meanwhile stay queued.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the connection fails.
+    pub fn wait_response(
+        &mut self,
+        id: u64,
+        interrupt: Option<BorrowedFd<'_>>,
+        deadline: Option<Instant>,
+    ) -> Result<Wait<(Response, Vec<OwnedFd>)>> {
+        self.deadlines.remove(&id);
+        self.wait_for(interrupt, deadline, |client| client.responses.remove(&id))
+    }
+
     /// Blocks until `found` takes an event from those received, `interrupt` becomes readable,
     /// or `deadline` passes.
     fn wait_event<T>(
@@ -300,9 +319,20 @@ impl Client {
         deadline: Option<Instant>,
         mut found: impl FnMut(&mut VecDeque<(Event, Vec<OwnedFd>)>) -> Option<T>,
     ) -> Result<Wait<T>> {
+        self.wait_for(interrupt, deadline, |client| found(&mut client.events))
+    }
+
+    /// Blocks until `found` takes what it waits for from what the client received, `interrupt`
+    /// becomes readable, or `deadline` passes.
+    fn wait_for<T>(
+        &mut self,
+        interrupt: Option<BorrowedFd<'_>>,
+        deadline: Option<Instant>,
+        mut found: impl FnMut(&mut Self) -> Option<T>,
+    ) -> Result<Wait<T>> {
         loop {
             let routed = self.route();
-            if let Some(event) = found(&mut self.events) {
+            if let Some(event) = found(self) {
                 return Ok(Wait::Done(event));
             }
             routed?;

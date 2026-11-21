@@ -2,7 +2,6 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use super::capi::{self, Api, BatchId, Handle, SegmentId};
@@ -277,6 +276,7 @@ impl Engine {
             id,
             ended: vec![false; requests.len()],
             submitted: false,
+            freed: false,
         };
         // SAFETY: a live engine, a batch it allocated for this many requests, and requests the
         // call copies; their addresses lie in registered storage the caller keeps mapped.
@@ -364,6 +364,8 @@ pub(crate) struct Batch {
     /// Whether the batch's transfers were submitted: a batch whose submission failed holds
     /// none, and is freed at once.
     submitted: bool,
+    /// Whether the engine freed the batch ([`Batch::settle`]).
+    freed: bool,
 }
 
 impl Batch {
@@ -401,7 +403,7 @@ impl Batch {
 
     /// Waits until every transfer of the batch completed, as the host observes it: until
     /// `expected`, when the batch's bytes are due at its path's rate, and then until its status
-    /// reports it complete, bounded by `timeout` past `expected` and interruptible via `cancelled`.
+    /// reports it complete, bounded by `timeout` past `expected`.
     ///
     /// The C API offers no blocking wait and no descriptor that becomes readable when a batch
     /// completes: its status call ([`Batch::poll`]) is the only observation, so the wait polls
@@ -410,29 +412,27 @@ impl Batch {
     ///
     /// # Errors
     ///
-    /// Returns an error from [`Batch::poll`], [`Error::TransferTimeout`], or
-    /// [`Error::TransferCancelled`].
-    pub(crate) fn wait(
-        mut self,
-        expected: Instant,
-        timeout: Duration,
-        cancelled: Option<&AtomicBool>,
-    ) -> Result<()> {
-        crate::transfer::transport::wait_poll(expected, timeout, cancelled, || self.poll())
+    /// Returns an error from [`Batch::poll`], or [`Error::TransferTimeout`]; a transfer of the
+    /// batch may still run then.
+    pub(crate) fn wait(&mut self, expected: Instant, timeout: Duration) -> Result<()> {
+        crate::transfer::transport::wait_poll(expected, timeout, || self.poll())
     }
-}
 
-impl Drop for Batch {
-    fn drop(&mut self) {
+    /// Frees the batch once every transfer of it ended, waiting [`DROP_FREE_TIMEOUT`] at most;
+    /// returns whether it did. The engine frees a batch only after each of its transfers ended,
+    /// so a freed batch reads and writes its regions no more.
+    pub(crate) fn settle(&mut self) -> bool {
+        if self.freed {
+            return true;
+        }
         let api = self.shared.api;
         let now = Instant::now();
-        let deadline = now + DROP_FREE_TIMEOUT;
         let freed = crate::timer::poll_until(
             now,
-            deadline,
+            now + DROP_FREE_TIMEOUT,
             None,
             || -> std::result::Result<bool, ()> {
-                // SAFETY: a live engine and a batch it allocated.
+                // SAFETY: a live engine and a batch it allocated and has not freed.
                 let code = unsafe { (api.free_batch)(self.shared.handle, self.id) };
                 if code != capi::ERR_BATCH_BUSY || !self.submitted {
                     return Ok(true);
@@ -443,7 +443,16 @@ impl Drop for Batch {
                 Ok(false)
             },
         );
-        if matches!(freed, Err(crate::timer::PollError::TimedOut)) {
+        self.freed = freed.is_ok();
+        self.freed
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        // The copy threads keep the batch of a chunk not seen to end while the process runs
+        // (`Copied::Lost`), so a batch dropped busy is a calibration's.
+        if !self.settle() {
             tracing::error!(
                 batch = self.id,
                 timeout = ?DROP_FREE_TIMEOUT,

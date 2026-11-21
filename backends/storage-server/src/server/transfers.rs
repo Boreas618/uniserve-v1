@@ -21,7 +21,11 @@
 //!    ([`Event::TaskProgress`], [`Event::TaskEnded`]).
 //! 3. A cancellation, by task or by update, and a submitter whose connection
 //!    closes cancel tasks ([`Event::Cancel`]); each still ends with its
-//!    report, since bytes may be in flight until then.
+//!    report, since bytes may be in flight until then. A task whose copy with
+//!    another host the Transfer Server did not see end ends lost
+//!    ([`TaskStatus::Lost`]): that copy may still write its destinations, so
+//!    the submitter, or the buffer pool for its own task, keeps them out of
+//!    use.
 //!
 //! The server submits tasks of its own too: an epoch's weights moving
 //! between its GPUs and host storage ([`crate::moves`]) copy whole storages,

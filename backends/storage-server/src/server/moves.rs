@@ -276,6 +276,9 @@ impl Server {
             TaskStatus::Complete => None,
             TaskStatus::Cancelled => Some("the copy was cancelled".to_owned()),
             TaskStatus::Failed { message, .. } => Some(message.clone()),
+            // A move copies between this host's storages alone, which no copy leaves unseen: only
+            // a copy with another host is lost.
+            TaskStatus::Lost { message } => Some(message.clone()),
         };
         self.item_ended(number, index, failure);
     }

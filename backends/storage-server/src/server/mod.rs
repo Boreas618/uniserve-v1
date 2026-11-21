@@ -1388,8 +1388,7 @@ impl Server {
                 if let TaskStatus::Failed { failure, message } = &status {
                     tracing::warn!(task, ?failure, %message, "a buffer pool's transfer task failed");
                 }
-                self.sessions
-                    .end_pool_task(number, status == TaskStatus::Complete);
+                self.sessions.transfer_ended(number, &status);
             }
             (transfers::Owner::Move { .. } | transfers::Owner::Pool { .. }, None) => {}
         }

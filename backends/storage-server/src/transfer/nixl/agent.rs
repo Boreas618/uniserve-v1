@@ -735,8 +735,7 @@ impl Transfer {
 
     /// Waits until every byte of the transfer has arrived, as the host observes it: until
     /// `expected`, when the transfer's bytes are due at its path's rate, and then until its
-    /// status reports it complete, bounded by `timeout` past `expected` and interruptible via
-    /// `cancelled`.
+    /// status reports it complete, bounded by `timeout` past `expected`.
     ///
     /// NIXL 1.5.1's C API offers no blocking wait for a transfer and no descriptor that becomes
     /// readable when one completes: its status call ([`Transfer::poll`]) is the only observation,
@@ -745,15 +744,14 @@ impl Transfer {
     ///
     /// # Errors
     ///
-    /// Returns an error from [`Transfer::poll`], [`Error::TransferTimeout`], or
-    /// [`Error::TransferCancelled`].
+    /// Returns an error from [`Transfer::poll`], or [`Error::TransferTimeout`]; the transfer may
+    /// still run then.
     pub(crate) fn wait(
-        mut self,
+        &mut self,
         expected: std::time::Instant,
         timeout: std::time::Duration,
-        cancelled: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
-        crate::transfer::transport::wait_poll(expected, timeout, cancelled, || self.poll())
+        crate::transfer::transport::wait_poll(expected, timeout, || self.poll())
     }
 }
 
