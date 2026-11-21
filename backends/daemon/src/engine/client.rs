@@ -6,8 +6,13 @@
 //! sends: a request's acceptance and events go to the request's
 //! [`EventStream`], an artifact's descriptor is mapped into its event, each
 //! scheduler's statistics go to the client's statistics sink, and the
-//! engine's state changes to the client's state. When the connection closes,
-//! every request still in flight ends with an error event.
+//! engine's state changes to the client's state.
+//!
+//! The link ending proves nothing of the engine: an engine whose link closed, failed or broke
+//! the request interface may still run, computing its requests. Its client then stops the
+//! engine's process through the daemon's supervision, and the requests still in flight migrate
+//! only once the stop reported the process gone, or once the engine itself reported that it
+//! stopped before its link closed.
 
 use std::collections::HashMap;
 use std::os::fd::BorrowedFd;
@@ -20,6 +25,8 @@ use proto::request::{ArtifactMedia as _, Event, GenerationLimits, Request, Reque
 use proto::{MappedMedia, MediaReceiver};
 use service::{Connection, lock};
 use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::engine::control::{ENGINE_GROUP, ProcessSocket};
 
 /// One engine process on a node, by the engine number its process link is
 /// registered under, which a command names and a report carries.
@@ -278,8 +285,8 @@ impl TryFrom<wire::EngineInfo> for EngineInfo {
 }
 
 /// Where an engine is in its life, as its client knows it: the lifecycle
-/// the engine announces on its request link, and `Stopped` once its
-/// connection closed.
+/// the engine announces on its request link, and `Failed` once the link ended
+/// without the engine's report that it stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineState {
     /// It loads its ranks, resolves its modules and captures its graphs.
@@ -293,10 +300,26 @@ pub enum EngineState {
     /// It admits nothing more; its requests end as migratable at their step
     /// boundaries.
     Draining,
-    /// It shut down, or its connection closed.
+    /// It reported that it shut down, every request it held having ended before the report, or
+    /// its client let go of its link ([`EngineClient::detach`]).
     Stopped,
-    /// It serves nothing more: its start failed or its ranks are lost.
+    /// It serves nothing more: its start failed, its ranks are lost, or its request link ended
+    /// without its report that it stopped, a fault of the engine whose process the client then
+    /// stops.
     Failed(String),
+}
+
+/// The process of the engine a client serves, as this daemon's supervision knows it.
+pub struct EngineProcess {
+    /// The launch number the process is supervised under in the engine group, which its hello
+    /// states, a command names and its exit report carries.
+    pub(crate) engine: u64,
+    /// The daemon's process socket, which stops the process when its request link ends without
+    /// its report that it stopped.
+    pub(crate) processes: ProcessSocket,
+    /// The daemon connection the process lives under, when this daemon's engine control started
+    /// it or the previous image passed it on: the process ends with it.
+    pub(crate) control: Option<Connection>,
 }
 
 /// The device storage a resize of the engine's KV cache makes room for
@@ -388,6 +411,9 @@ struct Shared {
     /// The epoch the engine executes, which its statistics are recorded
     /// under.
     epoch: u64,
+    /// Set once the client let go of the link without shutting the engine down
+    /// ([`EngineClient::detach`]): the link's close is then the client's, not the engine's.
+    detached: std::sync::atomic::AtomicBool,
 }
 
 /// Where an engine command's response goes: each worker's result, or why the
@@ -481,15 +507,12 @@ pub struct EngineClient {
     info: EngineInfo,
     reader: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// The daemon connection the engine's process lives under, which reports
-    /// its exit; `None` for an engine whose process this client did not
-    /// start, or once passed to a daemon's next image ([`Self::take_control`]).
+    /// its exit; `None` for an engine whose process another connection
+    /// supervises (an update's target), or once passed to a daemon's next image
+    /// ([`Self::take_control`]).
     control: Mutex<Option<Connection>>,
-    /// Set once the client let go of the engine without shutting it down
-    /// ([`Self::detach`]).
-    detached: std::sync::atomic::AtomicBool,
-    /// The identity this daemon's engine control gave the engine; `None`
-    /// for an engine it did not start.
-    engine: Option<u64>,
+    /// The launch number the engine's process is supervised under.
+    engine: u64,
     /// The host the engine runs on, when this daemon's engine
     /// control started it.
     host: Option<String>,
@@ -506,13 +529,11 @@ pub struct EngineClient {
 }
 
 impl EngineClient {
-    /// A client of the engine of epoch `epoch`, read through `reader` and
-    /// written through `writer`, two ends of one connection, over which the
-    /// engine reported itself in `state` (ready or standing by) with `info`;
-    /// frames `reader` already holds are filed first. `stats` receives the
-    /// schedulers' statistics. `control` is the daemon connection the
-    /// engine's process lives under, which the client keeps; the process ends
-    /// with it.
+    /// A client of the engine of epoch `epoch` that runs as `process`, read through `reader` and
+    /// written through `writer`, two ends of one connection, over which the engine reported
+    /// itself in `state` (ready or standing by) with `info`; frames `reader` already holds are
+    /// filed first. `stats` receives the schedulers' statistics. The client keeps the control
+    /// connection the process lives under, if it has one; the process ends with it.
     ///
     /// # Errors
     ///
@@ -524,8 +545,13 @@ impl EngineClient {
         info: EngineInfo,
         state: EngineState,
         stats: StatsSink,
-        control: Option<Connection>,
+        process: EngineProcess,
     ) -> anyhow::Result<Self> {
+        let EngineProcess {
+            engine,
+            processes,
+            control,
+        } = process;
         let (state, _) = watch::channel(state);
         let shared = Arc::new(Shared {
             writer: Mutex::new(writer),
@@ -535,33 +561,25 @@ impl EngineClient {
             next_id: AtomicU64::new(1),
             responses: Mutex::default(),
             epoch,
+            detached: std::sync::atomic::AtomicBool::new(false),
         });
         let thread = {
             let shared = Arc::clone(&shared);
             std::thread::Builder::new()
                 .name("engine-reader".into())
-                .spawn(move || read_frames(reader, &shared, &stats))?
+                .spawn(move || read_frames(reader, &shared, &stats, &processes, engine))?
         };
         Ok(Self {
             shared,
             info,
             reader: Mutex::new(Some(thread)),
             control: Mutex::new(control),
-            detached: std::sync::atomic::AtomicBool::new(false),
-            engine: None,
+            engine,
             host: None,
             peers: Vec::new(),
             interface: None,
             build: None,
         })
-    }
-
-    /// The client of engine `engine`, as this daemon's engine control
-    /// numbers its engines.
-    #[must_use]
-    pub(super) fn numbered(mut self, engine: u64) -> Self {
-        self.engine = Some(engine);
-        self
     }
 
     /// The client of an engine that runs on `host`.
@@ -613,23 +631,22 @@ impl EngineClient {
     }
 
     /// Every engine process as the updater commands it, the scheduler node's
-    /// first: its host and its number. Empty for an engine this daemon did not start.
+    /// first: its host and its number. Empty for an engine whose host this client was not told.
     pub fn processes(&self) -> Vec<EpochProcess> {
         std::iter::once(self)
             .chain(&self.peers)
             .filter_map(|client| {
                 Some(EpochProcess {
                     host: client.host.clone()?,
-                    engine: client.engine?,
+                    engine: client.engine,
                 })
             })
             .collect()
     }
 
-    /// The engine's identity, when this daemon's engine control started or
-    /// adopted it.
+    /// The launch number the engine's process is supervised under.
     pub fn engine(&self) -> Option<u64> {
-        self.engine
+        Some(self.engine)
     }
 
     /// The epoch the engine executes.
@@ -1360,12 +1377,12 @@ impl EngineClient {
         });
         match self.shared.write(command) {
             Ok(()) => tracing::info!(
-                engine = ?self.engine,
+                engine = self.engine,
                 daemon = requests,
                 "asked the engine to dial the request socket again"
             ),
             Err(error) => tracing::warn!(
-                engine = ?self.engine,
+                engine = self.engine,
                 daemon = requests,
                 %error,
                 "the engine was not asked to dial the request socket again: the request \
@@ -1385,7 +1402,7 @@ impl EngineClient {
     /// process another connection supervises does when it is dropped. Waits until the reader
     /// ended.
     pub fn detach(&self) {
-        self.detached.store(true, Ordering::Release);
+        self.shared.detached.store(true, Ordering::Release);
         lock(&self.shared.writer).shutdown();
         let reader = lock(&self.reader).take();
         if let Some(reader) = reader
@@ -1398,7 +1415,7 @@ impl EngineClient {
     /// Commands the engine to shut down, finishing every request in flight
     /// as aborted, and waits until its connection closes.
     pub fn shutdown(&self) {
-        if self.detached.load(Ordering::Acquire) {
+        if self.shared.detached.load(Ordering::Acquire) {
             return;
         }
         self.shared
@@ -1432,43 +1449,58 @@ fn unexpected(command: &str, reports: Response) -> String {
     format!("the engine responded {command} with {reports:?}")
 }
 
-/// Files the engine's frames until its connection closes, then ends every
-/// request still in flight.
+/// Files the engine's frames until its request link ends, then ends what the link carried
+/// ([`end_link`]): `processes` stops the engine's process `engine` when the link ended without
+/// the engine's report that it stopped.
 ///
-/// The read blocks: it ends with the connection, when the engine closes it or
-/// when the client shuts its socket down ([`EngineClient::detach`]).
-fn read_frames(mut reader: Connection, shared: &Shared, stats: &StatsSink) {
+/// The read blocks: it ends with the link, when the engine closes it, when it breaks the request
+/// interface, or when the client shuts its socket down ([`EngineClient::detach`]).
+fn read_frames(
+    mut reader: Connection,
+    shared: &Shared,
+    stats: &StatsSink,
+    processes: &ProcessSocket,
+    engine: u64,
+) {
     let mut artifact_transfer: Option<MediaReceiver> = None;
-    loop {
+    let ended = loop {
         let (message, descriptors) = match reader.recv_next_with::<wire::FromEngine>() {
             Ok(received) => received,
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(error) => {
-                tracing::error!(%error, "the engine's connection failed");
-                break;
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                break "the engine's request link closed".to_owned();
             }
+            Err(error) => break format!("the engine's request link failed: {error}"),
         };
-        if !handle_frame(
+        if let Err(refused) = handle_frame(
             message.kind,
             descriptors,
             &mut artifact_transfer,
             shared,
             stats,
         ) {
-            break;
+            break format!("the engine broke the request interface: {refused}");
         }
-    }
-    fail_pending_requests(shared);
+    };
+    // The link is read no more, whatever ended it: shut both of its directions, so an engine
+    // that still runs reads its front closed and its writes fail rather than wait on a link
+    // nobody reads, and a write of this client's that waits on a full socket returns.
+    reader.shutdown();
+    end_link(shared, &ended, processes, engine);
 }
 
-/// Processes one frame from the engine; returns `false` when the connection must close.
+/// Processes one frame from the engine.
+///
+/// # Errors
+///
+/// Fails, with what the frame broke, when the frame breaks the request interface: the link then
+/// ends, and the engine with it.
 fn handle_frame(
     kind: Option<from_engine::Kind>,
     descriptors: Vec<std::os::fd::OwnedFd>,
     artifact_transfer: &mut Option<MediaReceiver>,
     shared: &Shared,
     stats: &StatsSink,
-) -> bool {
+) -> Result<(), String> {
     match kind {
         Some(from_engine::Kind::ArtifactPart(part)) => {
             append_artifact_part(artifact_transfer, &part)
@@ -1478,30 +1510,34 @@ fn handle_frame(
         }
         Some(from_engine::Kind::Accepted(accepted)) => {
             file_accepted(shared, accepted);
-            true
+            Ok(())
         }
         Some(from_engine::Kind::Metrics(metrics)) => {
             stats(Stats::Memory(metrics.memory));
-            true
+            Ok(())
         }
         Some(from_engine::Kind::Stats(report)) => {
             forward_scheduler_stats(shared, stats, report);
-            true
+            Ok(())
         }
         Some(from_engine::Kind::State(state)) => apply_announced_state(shared, state),
         Some(from_engine::Kind::Operated(operated)) => {
             deliver_operated(shared, operated);
-            true
+            Ok(())
         }
-        None => true,
+        None => Ok(()),
     }
 }
 
-/// Appends one chunk of a remote artifact transfer; returns `false` on I/O failure.
+/// Appends one chunk of a remote artifact transfer.
+///
+/// # Errors
+///
+/// Fails when the chunk cannot be received.
 fn append_artifact_part(
     artifact_transfer: &mut Option<MediaReceiver>,
     part: &wire::MediaPart,
-) -> bool {
+) -> Result<(), String> {
     let received = (|| -> std::io::Result<()> {
         let transfer = match artifact_transfer.as_mut() {
             Some(transfer) => transfer,
@@ -1509,28 +1545,25 @@ fn append_artifact_part(
         };
         transfer.append(part.size, &part.data)
     })();
-    if let Err(error) = received {
-        tracing::error!(%error, "receiving an artifact failed");
-        return false;
-    }
-    true
+    received.map_err(|error| format!("receiving an artifact failed: {error}"))
 }
 
 /// Resolves any local or remote artifact media attached to `event` and files it.
+///
+/// # Errors
+///
+/// Fails when the parts of a remote artifact do not make it, or are not followed by its event.
 fn file_event_frame(
     shared: &Shared,
     event: wire::Event,
     mut descriptors: Vec<std::os::fd::OwnedFd>,
     artifact_transfer: &mut Option<MediaReceiver>,
-) -> bool {
+) -> Result<(), String> {
     let media = match (&event.kind, artifact_transfer.take()) {
         (Some(wire::event::Kind::Artifact(artifact)), Some(transfer)) => {
             match transfer.finish(artifact.bytes) {
                 Ok(media) => Some(Arc::new(media) as Arc<dyn proto::request::ArtifactMedia>),
-                Err(error) => {
-                    tracing::error!(%error, "receiving an artifact failed");
-                    return false;
-                }
+                Err(error) => return Err(format!("receiving an artifact failed: {error}")),
             }
         }
         (Some(wire::event::Kind::Artifact(artifact)), None) => descriptors
@@ -1543,17 +1576,14 @@ fn file_event_frame(
                     .ok()
             })
             .map(|media| Arc::new(media) as Arc<dyn proto::request::ArtifactMedia>),
-        (_, Some(_)) => {
-            tracing::error!("artifact parts were not followed by their event");
-            return false;
-        }
+        (_, Some(_)) => return Err("artifact parts were not followed by their event".to_owned()),
         (_, None) => None,
     };
     match Event::from_wire(event, media) {
         Ok((id, event)) => file(shared, id, event),
         Err(error) => tracing::error!(%error, "the engine sent an unreadable event"),
     }
-    true
+    Ok(())
 }
 
 /// Records the engine's acceptance of a submitted request.
@@ -1583,8 +1613,12 @@ fn forward_scheduler_stats(shared: &Shared, stats: &StatsSink, report: wire::Sta
     }
 }
 
-/// Applies an engine lifecycle announcement; returns `false` on an unknown state value.
-fn apply_announced_state(shared: &Shared, state: wire::State) -> bool {
+/// Applies an engine lifecycle announcement.
+///
+/// # Errors
+///
+/// Fails on a state value the request interface does not define.
+fn apply_announced_state(shared: &Shared, state: wire::State) -> Result<(), String> {
     let announced = match wire::EngineState::try_from(state.state) {
         Ok(wire::EngineState::Starting) => EngineState::Starting,
         Ok(wire::EngineState::Parked) => EngineState::Parked,
@@ -1596,13 +1630,10 @@ fn apply_announced_state(shared: &Shared, state: wire::State) -> bool {
             EngineState::Failed(state.error)
         }
         Ok(wire::EngineState::Unspecified) | Err(_) => {
-            let reason = format!(
+            return Err(format!(
                 "the engine announced the state {}, which the request interface does not define",
                 state.state
-            );
-            tracing::error!(%reason, "the engine broke the request interface");
-            shared.state.send_replace(EngineState::Failed(reason));
-            return false;
+            ));
         }
     };
     shared.state.send_if_modified(|current| {
@@ -1612,7 +1643,7 @@ fn apply_announced_state(shared: &Shared, state: wire::State) -> bool {
         }
         changes
     });
-    true
+    Ok(())
 }
 
 /// Completes the waiter for a command-response operation.
@@ -1626,31 +1657,125 @@ fn deliver_operated(shared: &Shared, operated: wire::Operated) {
     }
 }
 
-/// Marks the engine stopped (unless already failed) and finishes every in-flight request
-/// as migratable after the connection ends.
-fn fail_pending_requests(shared: &Shared) {
-    if !matches!(*shared.state.borrow(), EngineState::Failed(_)) {
-        shared.state.send_replace(EngineState::Stopped);
-    }
-    lock(&shared.responses).clear();
-    // Closed and drained under one lock: a registration lands before this and is answered
-    // below, or after it and is refused.
-    let pending: Vec<(RequestId, Pending)> = {
-        let mut requests = lock(&shared.requests);
-        requests.closed = Some("the engine's request link closed".to_owned());
-        requests.pending.drain().collect()
-    };
-    shared.drained.notify_waiters();
-    for (_, mut request) in pending {
-        if let Some(responder) = request.accepted.take() {
-            let _ = responder.send(None);
-        }
-        let _ = request.events.send(Event::Migratable {
-            cause: proto::request::MigrationCause::Loss,
-            denoised_steps: 0,
-            stored_layout: Vec::new(),
-            lend: None,
+/// Ends what the engine's request link carried once the link ended for the reason `ended`.
+///
+/// A link's end says only that the link went: an engine whose link closed, failed or broke the
+/// request interface may still run and compute its requests. Two facts prove that it computes
+/// nothing more: its own report that it stopped, stated before its link closed, and the end of
+/// its process, which the daemon's supervision reports as it responds to the stop this asks for
+/// through `processes` ([`ProcessSocket::stop`]). Only on one of them do the requests still in
+/// flight migrate, as lost (`MigrationCause::Loss`); a stop that fails leaves the end unproven,
+/// and each request ends with an error instead, answered once and computed nowhere else. A
+/// client that let go of the link itself ([`EngineClient::detach`]) leaves the engine running
+/// under the connection that supervises it, and its requests end with an error too.
+///
+/// The engine's state reads its end before the stop, so the hold sends the engine nothing more
+/// and whoever watches it begins to replace it meanwhile; the requests stay in flight until
+/// they are answered, so [`EngineClient::drained`] waits for their answer.
+fn end_link(shared: &Shared, ended: &str, processes: &ProcessSocket, engine: u64) {
+    let reported = *shared.state.borrow() == EngineState::Stopped;
+    let detached = shared.detached.load(Ordering::Acquire);
+    if !reported {
+        let state = if detached {
+            EngineState::Stopped
+        } else {
+            EngineState::Failed(ended.to_owned())
+        };
+        shared.state.send_if_modified(|current| {
+            // An engine that stated its failure keeps the reason it stated.
+            if matches!(current, EngineState::Failed(_)) {
+                return false;
+            }
+            *current = state;
+            true
         });
+    }
+
+    // The table closes under the lock every registration takes: a request registered before
+    // this is answered below, and a later one is refused. A submission still awaiting its
+    // acceptance has it answered at once, with none.
+    {
+        let mut requests = lock(&shared.requests);
+        requests.closed = Some(ended.to_owned());
+        for pending in requests.pending.values_mut() {
+            if let Some(responder) = pending.accepted.take() {
+                let _ = responder.send(None);
+            }
+        }
+    }
+    // The state reads the end already, so a command registering its responder after this
+    // finds it there ([`EngineClient::ask`]).
+    lock(&shared.responses).clear();
+
+    let gone = if reported {
+        Ok(())
+    } else if detached {
+        Err(
+            "this daemon let go of the engine's link, and the engine runs on under the connection \
+             that supervises it"
+                .to_owned(),
+        )
+    } else {
+        stop_process(processes, engine, ended)
+    };
+
+    let pending: Vec<Pending> = lock(&shared.requests)
+        .pending
+        .drain()
+        .map(|(_, pending)| pending)
+        .collect();
+    shared.drained.notify_waiters();
+    for request in pending {
+        let event = match &gone {
+            Ok(()) => Event::Migratable {
+                cause: proto::request::MigrationCause::Loss,
+                denoised_steps: 0,
+                stored_layout: Vec::new(),
+                lend: None,
+            },
+            Err(unproven) => Event::Error {
+                message: format!(
+                    "the request's engine faulted and its end is not proven, so the request does \
+                     not migrate: {unproven}"
+                ),
+            },
+        };
+        let _ = request.events.send(event);
+    }
+}
+
+/// Stops engine process `engine`, whose request link ended for the reason `ended` without the
+/// engine's report that it stopped, through the daemon's supervision at `processes`, and returns
+/// once the supervision reported it gone.
+///
+/// # Errors
+///
+/// Fails, with why, when the stop does not report the process gone.
+fn stop_process(processes: &ProcessSocket, engine: u64, ended: &str) -> Result<(), String> {
+    tracing::warn!(
+        engine,
+        reason = ended,
+        "the engine's request link ended without its report that it stopped; stopping its process"
+    );
+    match processes.stop(ENGINE_GROUP, engine) {
+        Ok(()) => {
+            tracing::info!(
+                engine,
+                "the daemon stopped the engine's process; its requests migrate"
+            );
+            Ok(())
+        }
+        Err(error) => {
+            let error = format!("{error:#}");
+            tracing::error!(
+                engine,
+                %error,
+                "the engine's process was not stopped; its requests end without migrating"
+            );
+            Err(format!(
+                "its request link ended ({ended}) and its process was not stopped: {error}"
+            ))
+        }
     }
 }
 
@@ -1876,7 +2001,7 @@ mod tests {
     use proto::request::{FinishReason, GenerationRequest, SamplingParams};
 
     use super::*;
-    use crate::test_support::{Arrival, ScriptedEngine, engine_info, scripted_client};
+    use crate::test_support::{Arrival, ScriptedEngine, Supervision, engine_info, scripted_client};
 
     /// A text request that generates `max_tokens` tokens.
     fn request(max_tokens: usize) -> Request {
@@ -2010,8 +2135,9 @@ mod tests {
         assert_ne!(submitted.id(), stream.id());
     }
 
-    /// A client of a serving engine over a socket pair, and the engine's end of the request link.
-    fn linked() -> (EngineClient, Connection) {
+    /// A client of serving engine process `process` over a socket pair, and the engine's end of
+    /// the request link.
+    fn linked(process: EngineProcess) -> (EngineClient, Connection) {
         let (daemon, engine) = std::os::unix::net::UnixStream::pair().unwrap();
         let reader = Connection::new(daemon).unwrap();
         let writer = reader.writer().unwrap();
@@ -2022,17 +2148,165 @@ mod tests {
             engine_info(),
             EngineState::Serving,
             Box::new(|_| {}),
-            None,
+            process,
         )
         .unwrap();
         (client, Connection::new(engine).unwrap())
+    }
+
+    /// Engine process `engine` under `supervision`.
+    fn supervised(engine: u64, supervision: &Supervision) -> EngineProcess {
+        EngineProcess {
+            engine,
+            processes: supervision.processes.clone(),
+            control: None,
+        }
+    }
+
+    /// Plays an engine on `link` that accepts the first request submitted, sends one token of
+    /// it, then sends `refused`, a frame the request interface does not define, and goes on
+    /// running with its link open until its process is stopped (`stopped` fires). Returns the
+    /// engine's process: joining it reaps it.
+    fn faulting(
+        mut link: Connection,
+        refused: wire::from_engine::Kind,
+        stopped: std::sync::mpsc::Receiver<()>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let (frame, _) = link.recv_next_with::<wire::ToEngine>().unwrap();
+            let Some(wire::to_engine::Kind::Submit(submit)) = frame.kind else {
+                panic!("the daemon submits first");
+            };
+            let id = submit.requests[0].id;
+            let token = Event::TextToken {
+                id: u32::from(b'a'),
+                logprob: None,
+            };
+            for kind in [
+                wire::from_engine::Kind::Accepted(wire::Accepted {
+                    request: id,
+                    scheduler: 0,
+                    engine_request: id,
+                }),
+                wire::from_engine::Kind::Event(token.to_wire(RequestId(id)).0),
+                refused,
+            ] {
+                link.deliver(&wire::FromEngine { kind: Some(kind) })
+                    .unwrap();
+            }
+            // The process runs until it is stopped, whatever its link does meanwhile.
+            let _ = stopped.recv();
+        })
+    }
+
+    /// A lifecycle state value the request interface does not define.
+    fn undefined_state() -> wire::from_engine::Kind {
+        wire::from_engine::Kind::State(wire::State {
+            state: 99,
+            info: None,
+            error: String::new(),
+        })
+    }
+
+    /// The events of `stream` up to and including the first that ends it here.
+    async fn until_end(stream: &mut EventStream) -> Vec<Event> {
+        let mut events = Vec::new();
+        while let Some(event) = stream.recv().await {
+            let ends = event.is_terminal() || matches!(event, Event::Migratable { .. });
+            events.push(event);
+            if ends {
+                break;
+            }
+        }
+        events
+    }
+
+    /// A frame the client refuses is a fault of the engine that sent it, which may still run and
+    /// compute its requests: the client stops the engine's process through the daemon's
+    /// supervision, and the requests in flight migrate as lost only once the stop reported the
+    /// process gone.
+    #[tokio::test]
+    async fn a_refused_frame_stops_the_engine_before_its_requests_migrate() {
+        let (stopping, stopped) = std::sync::mpsc::channel();
+        let process: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+        let reaped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stops = Arc::new(Mutex::new(Vec::new()));
+        let supervision = {
+            let (process, reaped, stops) = (
+                Arc::clone(&process),
+                Arc::clone(&reaped),
+                Arc::clone(&stops),
+            );
+            Supervision::serve(move |engine| {
+                lock(&stops).push(engine);
+                // The daemon signals the process and responds once it reaped it.
+                let _ = stopping.send(());
+                if let Some(process) = lock(&process).take() {
+                    process.join().unwrap();
+                }
+                reaped.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        };
+        let (client, link) = linked(supervised(7, &supervision));
+        *lock(&process) = Some(faulting(link, undefined_state(), stopped));
+
+        let (mut stream, _) = client.submit(request(8), None).await.unwrap();
+        let events = until_end(&mut stream).await;
+        assert!(
+            reaped.load(Ordering::SeqCst),
+            "the requests migrated before the engine's process was reaped"
+        );
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    Event::TextToken { .. },
+                    Event::Migratable {
+                        cause: proto::request::MigrationCause::Loss,
+                        ..
+                    }
+                ]
+            ),
+            "{events:?}"
+        );
+        assert_eq!(*lock(&stops), [7], "the engine's process was stopped once");
+        assert!(
+            matches!(client.state(), EngineState::Failed(reason) if reason.contains("99")),
+            "{:?}",
+            client.state()
+        );
+        assert_eq!(client.in_flight(), 0);
+    }
+
+    /// An engine whose stop fails is not proven gone, so its requests do not migrate, which
+    /// could compute them twice: each ends with an error.
+    #[tokio::test]
+    async fn the_requests_of_an_engine_whose_stop_failed_end_without_migrating() {
+        let supervision = Supervision::serve(|_| Err("the node is unreachable".to_owned()));
+        let (client, link) = linked(supervised(7, &supervision));
+        let (_stopping, stopped) = std::sync::mpsc::channel();
+        let _process = faulting(link, undefined_state(), stopped);
+
+        let (mut stream, _) = client.submit(request(8), None).await.unwrap();
+        let events = until_end(&mut stream).await;
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::TextToken { .. }, Event::Error { message }]
+                    if message.contains("the node is unreachable")
+            ),
+            "{events:?}"
+        );
+        assert_eq!(client.in_flight(), 0);
     }
 
     /// Once the engine's link ended, the client takes no request: a submission and a takeover
     /// are refused, and nothing is left in flight.
     #[tokio::test]
     async fn a_client_whose_link_ended_refuses_every_request() {
-        let (client, engine) = linked();
+        let supervision = Supervision::serve(|_| Ok(()));
+        let (client, engine) = linked(supervised(7, &supervision));
         drop(engine);
         let mut states = client.states();
         states
