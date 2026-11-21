@@ -10,6 +10,7 @@
 //! explicit `dtype`, the reference computes the kernel grid in float64 and
 //! caches it as float32; the waveform and the convolution are float32.
 
+use super::elements;
 use crate::{Error, Result};
 
 /// torchaudio's default low-pass filter width in zero crossings.
@@ -38,8 +39,9 @@ const ROLLOFF: f64 = 0.99;
 ///
 /// # Errors
 ///
-/// Returns [`Error::Invalid`] when a rate is zero, a channel count is zero, or
-/// the input is not `channels * length` samples.
+/// Returns [`Error::Invalid`] when a rate is zero, a channel count is zero, the
+/// input is not `channels * length` samples, or the filter bank or the result
+/// overflows or exceeds [`crate::limits::OUTPUT_BYTES`].
 pub(super) fn sinc_resample(
     input: &[f32],
     channels: usize,
@@ -57,10 +59,10 @@ pub(super) fn sinc_resample(
             "audio resampling rates must be positive".to_owned(),
         ));
     }
-    if input.len() != channels * length {
+    let given = elements::<f32>("a waveform", &[channels, length])?;
+    if input.len() != given {
         return Err(Error::Invalid(format!(
-            "a {channels}-channel waveform of {length} samples needs {}, {} were given",
-            channels * length,
+            "a {channels}-channel waveform of {length} samples needs {given}, {} were given",
             input.len()
         )));
     }
@@ -74,6 +76,8 @@ pub(super) fn sinc_resample(
     let base_freq = orig.min(new) as f64 * ROLLOFF;
     let width = (LOWPASS_FILTER_WIDTH * orig as f64 / base_freq).ceil() as usize;
     let taps = 2 * width + orig;
+    // Rates with a small common divisor make a bank of many long filters.
+    elements::<f32>("a sinc filter bank", &[new, taps])?;
 
     let kernel = kernel(width, taps, orig, new, base_freq);
     // `new * length` is exact in integers; the reference's `ceil` on the same
@@ -86,12 +90,7 @@ pub(super) fn sinc_resample(
                  exceeds the host's address space"
             ))
         })?;
-    let samples = channels.checked_mul(target).ok_or_else(|| {
-        Error::Invalid(format!(
-            "a resampled waveform of {channels} channels and {target} samples \
-             exceeds the host's address space"
-        ))
-    })?;
+    let samples = elements::<f32>("a resampled waveform", &[channels, target])?;
 
     let mut output = vec![0.0f32; samples];
     for channel in 0..channels {

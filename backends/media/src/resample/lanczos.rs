@@ -9,6 +9,7 @@
 //! module keeps that structure: the same coefficient grid, the same
 //! quantization of the weights, the same accumulation bias and the same clip.
 
+use super::elements;
 use crate::{Error, Result};
 
 /// Fixed-point bits of a weight. Pillow's `PRECISION_BITS = 32 - 8 - 2`:
@@ -55,15 +56,23 @@ struct Filter {
 
 /// Pillow's `precompute_coeffs` and `normalize_coeffs_8bpc` for the whole
 /// image (`in0 = 0`, `in1 = input`).
-fn filter(input: usize, output: usize) -> Filter {
+///
+/// # Errors
+///
+/// [`Error::Invalid`] when the filter bank exceeds what one resample may hold.
+fn filter(input: usize, output: usize) -> Result<Filter> {
     let scale = input as f64 / output as f64;
     let filter_scale = scale.max(1.0);
     let support = LANCZOS_SUPPORT * filter_scale;
-    let width = support.ceil() as usize * 2 + 1;
+    // The support of a downscale by `input / output` stays below `input`, so the cast is exact.
+    let width = (support.ceil() as usize)
+        .checked_mul(2)
+        .and_then(|taps| taps.checked_add(1))
+        .ok_or_else(|| Error::invalid("a LANCZOS filter's support overflows"))?;
 
     let mut starts = Vec::with_capacity(output);
     let mut counts = Vec::with_capacity(output);
-    let mut weights = vec![0i32; output * width];
+    let mut weights = vec![0i32; elements::<i32>("a LANCZOS filter bank", &[output, width])?];
     let inverse_scale = 1.0 / filter_scale;
     let mut raw = Vec::with_capacity(width);
     for out in 0..output {
@@ -96,12 +105,12 @@ fn filter(input: usize, output: usize) -> Filter {
         starts.push(start);
         counts.push(count);
     }
-    Filter {
+    Ok(Filter {
         starts,
         counts,
         weights,
         width,
-    }
+    })
 }
 
 /// Pillow's fixed-point quantization: a C cast of `±0.5 + w << 22`, which
@@ -213,8 +222,9 @@ fn clip8(sum: i64) -> u8 {
 ///
 /// # Errors
 ///
-/// Returns [`Error::Invalid`] when a dimension is zero or the input is not
-/// `width * height * 3` bytes.
+/// Returns [`Error::Invalid`] when a dimension is zero, the input is not
+/// `width * height * 3` bytes, or a raster or filter bank the resize holds
+/// overflows or exceeds [`crate::limits::OUTPUT_BYTES`].
 pub(super) fn lanczos_resize(
     source: &[u8],
     width: u32,
@@ -233,22 +243,25 @@ pub(super) fn lanczos_resize(
             "an image raster must be positive".to_owned(),
         ));
     }
-    if source.len() != width * height * 3 {
+    let input = elements::<u8>("an RGB24 image", &[width, height, 3])?;
+    if source.len() != input {
         return Err(Error::Invalid(format!(
-            "an RGB24 image of {width}x{height} needs {} bytes, {} were given",
-            width * height * 3,
+            "an RGB24 image of {width}x{height} needs {input} bytes, {} were given",
             source.len()
         )));
     }
     if (width, height) == (out_width, out_height) {
         return Ok(source.to_vec());
     }
+    // Both rasters the resize allocates: the horizontal pass's and the result.
+    elements::<u8>("a resized RGB24 image", &[out_width, height, 3])?;
+    elements::<u8>("a resized RGB24 image", &[out_width, out_height, 3])?;
 
     // Pillow resamples horizontally first and clips the intermediate image to
     // 8 bits before the vertical pass.
     let horizontal = if out_width != width {
         pass(
-            &filter(width, out_width),
+            &filter(width, out_width)?,
             source,
             width,
             height,
@@ -262,7 +275,7 @@ pub(super) fn lanczos_resize(
     };
     if out_height != height {
         Ok(pass(
-            &filter(height, out_height),
+            &filter(height, out_height)?,
             &horizontal,
             out_width,
             height,

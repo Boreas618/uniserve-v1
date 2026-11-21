@@ -5,11 +5,40 @@
 //! Each reproduces its reference's arithmetic, not merely a similar filter, so
 //! the results agree with the reference on the media check set.
 
+//!
+//! Every buffer a resample allocates (its output, its intermediate pass, its filter bank) is
+//! sized from its caller's extents with checked arithmetic and refused with
+//! [`crate::Error::Invalid`] when it overflows or exceeds [`crate::limits::OUTPUT_BYTES`], before
+//! anything is allocated.
+
 mod bicubic;
 mod lanczos;
 mod sinc;
 
-use crate::Result;
+use crate::limits::OUTPUT_BYTES;
+use crate::{Error, Result};
+
+/// The number of `T` elements of the buffer `what` whose extents are `factors`.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] when the product overflows or the buffer exceeds [`OUTPUT_BYTES`].
+fn elements<T>(what: &str, factors: &[usize]) -> Result<usize> {
+    factors
+        .iter()
+        .try_fold(1usize, |product, &factor| product.checked_mul(factor))
+        .filter(|&count| {
+            count
+                .checked_mul(size_of::<T>())
+                .is_some_and(|bytes| bytes <= OUTPUT_BYTES)
+        })
+        .ok_or_else(|| {
+            Error::Invalid(format!(
+                "{what} of extents {factors:?} exceeds the {OUTPUT_BYTES} bytes one resample may \
+                 hold"
+            ))
+        })
+}
 
 /// Resizes an RGB24 image with Pillow's LANCZOS filter.
 ///

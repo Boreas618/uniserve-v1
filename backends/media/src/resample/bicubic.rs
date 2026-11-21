@@ -13,6 +13,7 @@
 //! The reference uses Keys' cubic convolution with `a = -0.5` for the
 //! antialiased path.
 
+use super::elements;
 use crate::{Error, Result};
 
 /// The filter's radius in output pixels, before downscaling widens it.
@@ -50,7 +51,11 @@ fn cubic(x: f64) -> f64 {
 
 /// The reference's `_compute_indices_min_size_weights_aa` and the int16 weight
 /// conversion of `_compute_index_ranges_int16_weights`.
-fn filter(input: usize, output: usize) -> Filter {
+///
+/// # Errors
+///
+/// [`Error::Invalid`] when the filter bank exceeds what one resample may hold.
+fn filter(input: usize, output: usize) -> Result<Filter> {
     let scale = input as f64 / output as f64;
     // A downscaling filter widens with the scale, so it averages every source
     // pixel the output pixel covers.
@@ -59,7 +64,12 @@ fn filter(input: usize, output: usize) -> Filter {
     } else {
         SUPPORT
     };
-    let width = support.ceil() as usize * 2 + 1;
+    let width = (support.ceil() as usize)
+        .checked_mul(2)
+        .and_then(|taps| taps.checked_add(1))
+        .ok_or_else(|| Error::invalid("a bicubic filter's support overflows"))?;
+    // The float weights of every output position are held before they are quantized.
+    let bank = elements::<f64>("a bicubic filter bank", &[output, width])?;
     let inverse_scale = if scale >= 1.0 { 1.0 / scale } else { 1.0 };
 
     let mut starts = Vec::with_capacity(output);
@@ -100,7 +110,7 @@ fn filter(input: usize, output: usize) -> Filter {
             break;
         }
     }
-    let mut quantized = vec![0i16; output * width];
+    let mut quantized = vec![0i16; bank];
     for (out, weights) in raw.iter().enumerate() {
         for (index, weight) in weights.iter().enumerate() {
             let value = weight * 2f64.powi(precision as i32);
@@ -111,13 +121,13 @@ fn filter(input: usize, output: usize) -> Filter {
             };
         }
     }
-    Filter {
+    Ok(Filter {
         starts,
         counts,
         weights: quantized,
         width,
         precision,
-    }
+    })
 }
 
 /// Applies the filter along one axis of a planar 8-bit image.
@@ -199,8 +209,9 @@ fn pass(
 ///
 /// # Errors
 ///
-/// Returns [`Error::Invalid`] when a dimension or channel count is zero, or the
-/// input is not `channels * width * height` bytes.
+/// Returns [`Error::Invalid`] when a dimension or channel count is zero, the
+/// input is not `channels * width * height` bytes, or a raster or filter bank
+/// the resize holds overflows or exceeds [`crate::limits::OUTPUT_BYTES`].
 pub(super) fn bicubic_antialias_u8(
     source: &[u8],
     channels: usize,
@@ -220,19 +231,22 @@ pub(super) fn bicubic_antialias_u8(
             "an image raster and its channel count must be positive".to_owned(),
         ));
     }
-    if source.len() != channels * width * height {
+    let input = elements::<u8>("a planar image", &[channels, width, height])?;
+    if source.len() != input {
         return Err(Error::Invalid(format!(
-            "a {channels}-channel image of {width}x{height} needs {} bytes, {} were given",
-            channels * width * height,
+            "a {channels}-channel image of {width}x{height} needs {input} bytes, {} were given",
             source.len()
         )));
     }
     if (width, height) == (out_width, out_height) {
         return Ok(source.to_vec());
     }
+    // Both rasters the resize allocates: the horizontal pass's and the result.
+    elements::<u8>("a resized planar image", &[channels, out_width, height])?;
+    elements::<u8>("a resized planar image", &[channels, out_width, out_height])?;
     let horizontal = if out_width != width {
         pass(
-            &filter(width, out_width),
+            &filter(width, out_width)?,
             source,
             width,
             height,
@@ -246,7 +260,7 @@ pub(super) fn bicubic_antialias_u8(
     };
     if out_height != height {
         Ok(pass(
-            &filter(height, out_height),
+            &filter(height, out_height)?,
             &horizontal,
             out_width,
             height,
@@ -288,19 +302,26 @@ fn cubic32(x: f32) -> f32 {
 }
 
 /// The reference's `_compute_index_ranges_weights<float>` for antialiasing.
-fn filter32(input: usize, output: usize) -> Filter32 {
+///
+/// # Errors
+///
+/// [`Error::Invalid`] when the filter bank exceeds what one resample may hold.
+fn filter32(input: usize, output: usize) -> Result<Filter32> {
     let scale = input as f32 / output as f32;
     let support = if scale >= 1.0 {
         SUPPORT as f32 * scale
     } else {
         SUPPORT as f32
     };
-    let width = support.ceil() as usize * 2 + 1;
+    let width = (support.ceil() as usize)
+        .checked_mul(2)
+        .and_then(|taps| taps.checked_add(1))
+        .ok_or_else(|| Error::invalid("a bicubic filter's support overflows"))?;
     let inverse_scale = if scale >= 1.0 { 1.0f32 / scale } else { 1.0 };
 
     let mut starts = Vec::with_capacity(output);
     let mut counts = Vec::with_capacity(output);
-    let mut weights = vec![0.0f32; output * width];
+    let mut weights = vec![0.0f32; elements::<f32>("a bicubic filter bank", &[output, width])?];
     let mut raw = Vec::with_capacity(width);
     for out in 0..output {
         let center = scale * (out as f32 + 0.5);
@@ -324,12 +345,12 @@ fn filter32(input: usize, output: usize) -> Filter32 {
         starts.push(start);
         counts.push(count);
     }
-    Filter32 {
+    Ok(Filter32 {
         starts,
         counts,
         weights,
         width,
-    }
+    })
 }
 
 /// Applies a float32 filter along one axis of a planar image.
@@ -407,8 +428,9 @@ fn pass32(
 ///
 /// # Errors
 ///
-/// Returns [`Error::Invalid`] when a dimension or channel count is zero, or the
-/// input is not `channels * width * height` samples.
+/// Returns [`Error::Invalid`] when a dimension or channel count is zero, the
+/// input is not `channels * width * height` samples, or a raster or filter
+/// bank the resize holds overflows or exceeds [`crate::limits::OUTPUT_BYTES`].
 pub(super) fn bicubic_antialias_f32(
     source: &[f32],
     channels: usize,
@@ -428,19 +450,22 @@ pub(super) fn bicubic_antialias_f32(
             "an image raster and its channel count must be positive".to_owned(),
         ));
     }
-    if source.len() != channels * width * height {
+    let input = elements::<f32>("a planar image", &[channels, width, height])?;
+    if source.len() != input {
         return Err(Error::Invalid(format!(
-            "a {channels}-channel image of {width}x{height} needs {} samples, {} were given",
-            channels * width * height,
+            "a {channels}-channel image of {width}x{height} needs {input} samples, {} were given",
             source.len()
         )));
     }
     if (width, height) == (out_width, out_height) {
         return Ok(source.to_vec());
     }
+    // Both rasters the resize allocates: the horizontal pass's and the result.
+    elements::<f32>("a resized planar image", &[channels, out_width, height])?;
+    elements::<f32>("a resized planar image", &[channels, out_width, out_height])?;
     let horizontal = if out_width != width {
         pass32(
-            &filter32(width, out_width),
+            &filter32(width, out_width)?,
             source,
             width,
             height,
@@ -454,7 +479,7 @@ pub(super) fn bicubic_antialias_f32(
     };
     if out_height != height {
         Ok(pass32(
-            &filter32(height, out_height),
+            &filter32(height, out_height)?,
             &horizontal,
             out_width,
             height,

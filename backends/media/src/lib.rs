@@ -53,6 +53,7 @@ pub mod codec;
 pub mod error;
 #[cfg(feature = "ffmpeg")]
 mod ffi;
+pub mod limits;
 pub mod mux;
 pub mod probe;
 pub mod read;
