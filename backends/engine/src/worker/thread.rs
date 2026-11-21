@@ -763,11 +763,21 @@ impl Thread {
         }
     }
 
-    /// Hands every runner the tables' changes since the last batch, each change once, and
-    /// applies V1 read-only/read-write VMM protection transitions for published/private blocks.
+    /// Hands every runner the tables' changes since they were last written and applies V1
+    /// read-only/read-write VMM protection transitions for published/private blocks.
+    ///
+    /// The changes leave the tables only once every runner wrote them ([`BlockTables::written`]).
+    /// A write that fails fails the job that called it, and the changes stay stated whole: the
+    /// next batch writes them again before it runs, or fails with the same refusal, which the
+    /// scheduler, whose completions the tables hold, stops on. No batch reads a device table
+    /// that misses a change, whichever job's write failed first.
+    ///
+    /// # Errors
+    ///
+    /// What a runner's protection update or table write fails with.
     fn write_tables(&mut self) -> Result<()> {
-        let changes = self.tables.take_changes();
-        let mut protections = self.tables.take_protections();
+        let changes = self.tables.changes();
+        let mut protections = self.tables.protections().to_vec();
         for change in &changes {
             if change.reset
                 && let Some(run) = change.run
@@ -801,6 +811,7 @@ impl Thread {
                 runner.write_tables(&changes)?;
             }
         }
+        self.tables.written();
         Ok(())
     }
 

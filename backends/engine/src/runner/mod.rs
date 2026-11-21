@@ -22,9 +22,10 @@
 //! batch, the worker calls in this order:
 //!
 //! 1. [`Runner::write_tables`] on every runner of the rank, with the positions whose entries
-//!    changed since the last call ([`BlockTables::take_changes`]), each change once. A runner
-//!    that keeps a device block table writes them into it before its next forward reads it, and
-//!    resets the per-unit state of the units a change marks `reset`.
+//!    changed since the tables were last written ([`BlockTables::changes`]), each change until
+//!    every runner wrote it ([`BlockTables::written`]): a write that failed is stated again to
+//!    the next batch. A runner that keeps a device block table writes them into it before its
+//!    next forward reads it, and resets the per-unit state of the units a change marks `reset`.
 //! 2. [`Runner::copy`] on the runners whose memory holds the copies that start with the batch
 //!    ([`BlockTables::start_copy`]), when there are any, each runner once with its copies in the
 //!    order they were queued. Copies start only with a batch the engine numbered and that every
@@ -585,7 +586,9 @@ pub trait Runner: Forward {
     /// and position order: each states the run a position holds now, or none, and whether the
     /// run's units are new to their owner and must be reset before a forward reads them. Called
     /// on every runner of the rank before the forward of every batch and every shadow turn,
-    /// with every change exactly once.
+    /// with every change until every runner wrote it: after a failed write the same changes, and
+    /// those made since, are passed again, so writing a change twice must leave what writing it
+    /// once does.
     ///
     /// # Errors
     ///
@@ -605,7 +608,7 @@ pub trait Runner: Forward {
     }
 
     /// Applies V1 device memory protection transitions (`(run, writable)`) produced by
-    /// [`BlockTables::take_protections`]: read-write upgrades are applied immediately; when
+    /// [`BlockTables::protections`]: read-write upgrades are applied immediately; when
     /// `apply_readonly` is `false`, `ReadWrite -> ReadOnly` downgrades are deferred until
     /// [`Runner::flush_readonly_protections`].
     fn protect_blocks(
