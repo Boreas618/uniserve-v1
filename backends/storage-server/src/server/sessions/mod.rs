@@ -38,6 +38,25 @@
 //!   head states it for a rank of another host, and a task reaches a host
 //!   part only where such a place states it. With them a task's runs turn
 //!   into the Transfer Server's spans and the connector's pages.
+//!
+//!   A part is mapped writable by every process that takes it: each rank of
+//!   its index, in every epoch that names the region, stores the blocks the
+//!   pool hands it device to host into its part and loads them back through
+//!   one registration of the whole part with its device, and the Transfer
+//!   Server and the connector fill and drain it. A unit that holds a
+//!   published block's host copy is therefore writable by each of those
+//!   processes as far as memory protection goes; what keeps it unwritten is
+//!   the pool's accounting, which hands a rank a unit to store into only
+//!   while the unit's block is that rank's private block. Protection does not
+//!   reach finer than a registration: a device's copies write a registered
+//!   range whatever the process's own mapping allows, so making published
+//!   units read-only takes a registration per unit (a unit is one group's page,
+//!   no multiple of the huge page the part may lie on) whose protection
+//!   follows its block's state in every process that maps the part, on
+//!   devices that register host memory read-only at all (GB200 does not), or
+//!   stores that only the server's Transfer Server writes. Neither exists. The
+//!   whole storages that hold published content alone, the host copies of an
+//!   epoch's weights, are sealed read-only ([`super::moves`]).
 //! - **Segments.** The head grants a device region's memory space each
 //!   segment the engine's ranks created ([`Request::Grant`]), and withdraws
 //!   one before they release it ([`Request::Withdraw`]); `Open`'s response
