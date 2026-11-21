@@ -211,7 +211,15 @@ use self::capture::{Capturer, Key, Readiness};
 /// The copies one batch started: the request of each, in the order they were queued, with
 /// whether it was issued; and the runners, by index, that were passed copies, whose copies the
 /// batch's end waits for.
-pub(super) type Started = (Vec<(RequestId, bool)>, Vec<usize>);
+/// What starting the copies of a batch returned: each copy's request and whether its runner
+/// issued it, the runners that still require synchronous [`Runner::wait_copies`] at batch end,
+/// and the asynchronous per-batch [`CopyWait`] handles that an overlapping batch hands to its
+/// lander thread.
+pub(super) type Started = (
+    Vec<(RequestId, bool)>,
+    Vec<usize>,
+    Vec<Arc<crate::runner::CopyWait>>,
+);
 
 /// How often a rank states with a batch result what its serving forwards accumulated beside the
 /// batches: their operator launches (`ForwardStats::kernel_launches`) and the tokens their routed

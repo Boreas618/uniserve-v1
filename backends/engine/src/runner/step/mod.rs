@@ -222,7 +222,7 @@ use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::graphs::Graphs;
 use crate::runner::model::{Sampling, Scores, StateViews};
 use crate::runner::policy::{self, Decision, Policy};
-use crate::runner::{Forward, GraphOptions, Measure, Runner};
+use crate::runner::{CopyWait, Forward, GraphOptions, Measure, Runner};
 use service::lock;
 
 /// The tokens one chunk of a scoring bucket's prompt projection holds: a chunk's logits and
@@ -270,21 +270,23 @@ pub struct StepConfig {
 }
 
 /// Which part of a batch's page work the rank's cache issues, with what that part reads.
-#[derive(Clone, Copy)]
 pub enum PageWork<'a> {
     /// The rank's device block table changed at these positions since the last batch
     /// ([`BlockTables::take_changes`]): the units the buffer pool allocated are reset and the
     /// pooled page tables' rows that changed are written, before the next forward reads them.
     Tables(&'a [Change]),
-    /// Queries whether applying these V1 transitions would change the hardware VMM protection
-    /// (`ReadWrite <-> ReadOnly`) of any currently-mapped segment, without mutating protections.
-    WillChangeProtection(&'a [(storage::runtime::Run, bool)], &'a Cell<bool>),
+    /// Queries whether applying these V1 transitions requires upgrading at least one `ReadOnly`
+    /// mapped segment back to `ReadWrite`, without mutating protections.
+    NeedsWritableProtection(&'a [(storage::runtime::Run, bool)], &'a Cell<bool>),
     /// Per-run writability transitions `(run, writable)` for V1 read-only VMM enforcement on
-    /// published shared blocks.
-    Protect(&'a [(storage::runtime::Run, bool)]),
+    /// published shared blocks, with `apply_readonly` controlling whether `ReadOnly` downgrades
+    /// run now or are deferred to [`PageWork::FlushReadOnly`].
+    Protect(&'a [(storage::runtime::Run, bool)], bool),
+    /// Flushes deferred `ReadWrite -> ReadOnly` VMM downgrades at a settled/idle boundary.
+    FlushReadOnly,
     /// The copies of blocks that start with the next batch ([`BlockTables::start_copy`]): each
-    /// from its first run to its second, ended before the batch is.
-    Copies(&'a [BlockCopy]),
+    /// from its first run to its second, returning this batch's [`CopyWait`] handles.
+    Copies(&'a [BlockCopy], &'a mut Vec<Arc<CopyWait>>),
     /// What the forward of the batch reads: its state copies are resolved through the tables,
     /// each a checkpoint's block and the live block of the request that continues from it, and
     /// refused where an entry is missing or the live block is read-only; each checkpoint is
@@ -373,6 +375,9 @@ pub struct StepRunner {
     /// The thread that wakes the worker once a step in `flights` completed on the device,
     /// started with the runner's first such step.
     lander: Option<Lander>,
+    /// Per-batch asynchronous copy wait handles from the immediately preceding [`Runner::copy`]
+    /// call, awaiting handoff via [`Runner::take_copy_waits`] to an overlapping batch's lander.
+    pending_copy_waits: Option<Vec<Arc<CopyWait>>>,
     /// The shape a kernel generation of other options prepared beside the serving one, with
     /// the generation's number ([`Runner::reshape`]).
     prepared: Option<(u64, Form)>,
@@ -441,21 +446,37 @@ struct Landing {
     batch: Arc<Batch>,
     /// The event behind the copy of the step's outputs to the host.
     event: Arc<platform::Event>,
+    /// Asynchronous copy waits issued with this batch alone, awaited here on the lander thread
+    /// rather than on the device worker thread.
+    copy_waits: Vec<Arc<CopyWait>>,
     readback: Arc<Mutex<Readback>>,
     landed: Arc<Landed>,
     resume: Waker,
 }
 
 impl Landing {
-    /// Waits until the device completed the step and its outputs reached the host, assembles
-    /// the batch's output from them, leaves it for the settling turn and wakes the worker. The
-    /// wait holds nothing the worker takes: it issues the next steps' reads meanwhile, and the
-    /// read takes the readback once the outputs are there.
+    /// Waits until the device completed the step, its outputs reached the host, and this batch's
+    /// own copies completed; assembles the batch's output, leaves it for the settling turn, and
+    /// wakes the worker. The wait holds nothing the worker takes: it issues the next steps' reads
+    /// meanwhile, and the read takes the readback once the outputs are there.
     fn land(self) {
         // A failed wait is the read's to report: it waits on the same event, and the device's
         // failure fails the batch there.
         let _ = self.event.synchronize();
-        let output = land(&mut lock(&self.readback), &self.batch, self.flight);
+        let mut copy_error: Option<Error> = None;
+        for wait in &self.copy_waits {
+            if let Err(error) = wait.wait()
+                && copy_error.is_none()
+            {
+                copy_error = Some(error);
+            }
+        }
+        let landed_output = land(&mut lock(&self.readback), &self.batch, self.flight);
+        let output = match (landed_output, copy_error) {
+            (Err(error), _) => Err(error),
+            (Ok(_), Some(error)) => Err(error),
+            (Ok(output), None) => Ok(output),
+        };
         *lock(&self.landed.0) = Some(output);
         (self.resume)();
     }
@@ -817,6 +838,7 @@ impl StepRunner {
             readback,
             flights: VecDeque::new(),
             lander: None,
+            pending_copy_waits: None,
             prepared: None,
             kept: None,
             next_model: None,
@@ -1223,6 +1245,7 @@ impl StepRunner {
             readback: None,
             flights: VecDeque::new(),
             lander: None,
+            pending_copy_waits: None,
             prepared: None,
             kept: None,
             next_model: None,

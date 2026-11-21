@@ -166,8 +166,17 @@ struct DevicePlanes {
     /// that segment is shared, and restores `Protection::ReadWrite` before any unit in the
     /// segment is allocated or reset as private.
     unit_private: Vec<bool>,
+    /// Starting unit index of each segment (`len == segment_count`), for `O(log S)` unit lookup.
+    segment_starts: Vec<u32>,
+    /// Number of private (`unit_private == true`) units currently in each segment.
+    segment_private_count: Vec<u32>,
     /// Current hardware protection applied to each mapped segment (`true` = ReadOnly).
     segment_readonly: Vec<bool>,
+    /// Mapped segments whose `segment_private_count` reached zero during active work and await a
+    /// settled idle/control boundary to apply `Protection::ReadOnly` without draining `queue_depth`.
+    pending_readonly: Vec<bool>,
+    /// Fast-path flag indicating whether any entry in `pending_readonly` is set.
+    has_pending_readonly: bool,
     /// Where the Storage Server retains every unit's bytes, run by run.
     runs: Vec<crate::memory::pool::info::CachePlaneRun>,
 }
@@ -342,6 +351,17 @@ impl Planes {
         };
 
         let segment_count = segmented.as_ref().map_or(0, |s| s.count() as usize);
+        let mut segment_starts = Vec::with_capacity(segment_count);
+        let mut segment_private_count = Vec::with_capacity(segment_count);
+        if let Some(segments) = segmented.as_ref() {
+            let mut cursor = 0u32;
+            for info in &segments.segments {
+                let end = cursor.saturating_add(info.units).min(units);
+                segment_starts.push(cursor);
+                segment_private_count.push(end.saturating_sub(cursor));
+                cursor = end;
+            }
+        }
         let planes = Self {
             layout,
             units,
@@ -354,7 +374,11 @@ impl Planes {
                 index_keys,
                 segments: segmented,
                 unit_private: vec![true; units as usize],
+                segment_starts,
+                segment_private_count,
                 segment_readonly: vec![false; segment_count],
+                pending_readonly: vec![false; segment_count],
+                has_pending_readonly: false,
                 runs,
             }),
         };
@@ -692,86 +716,165 @@ impl Planes {
             .iter()
             .map(|&(first, count)| (first, count, private))
             .collect();
-        self.apply_unit_protections(&ordered)
+        self.apply_unit_protections(&ordered, !private)
     }
 
-    /// Reports whether applying ordered `(first, count, private)` transitions would change the
-    /// hardware VMM protection (`cuMemSetAccess`) of at least one currently-mapped segment in
-    /// either direction (`ReadWrite -> ReadOnly` or `ReadOnly -> ReadWrite`), so the caller can
-    /// drain in-flight device work before mutating GPU page-table entries.
-    pub(crate) fn will_change_protections(&self, transitions: &[(u32, u32, bool)]) -> bool {
+    /// Reports whether applying ordered `(first, count, private)` transitions requires upgrading
+    /// at least one currently `ReadOnly` mapped segment back to `ReadWrite` via `cuMemSetAccess`,
+    /// so the caller must drain in-flight device work before mutating GPU page-table entries.
+    ///
+    /// Runs in `O(transitions)` with zero allocation on the common path where no touched segment
+    /// is currently `ReadOnly`.
+    pub(crate) fn needs_writable_protections(&self, transitions: &[(u32, u32, bool)]) -> bool {
         let Some(device) = self.device.as_ref() else {
             return false;
         };
         let Some(segments) = device.segments.as_ref() else {
             return false;
         };
-        let seg_units: Vec<u32> = segments.segments.iter().map(|s| s.units).collect();
-        segment_protection_changes(
+        segment_needs_writable(
             &device.unit_private,
+            &device.segment_starts,
             &device.segment_readonly,
-            &seg_units,
             segments.released_from as usize,
             transitions,
         )
     }
 
-    /// Applies ordered `(first, count, private)` writability transitions to `unit_private` and
-    /// reconciles each mapped VMM segment's hardware protection in a single pass.
+    /// Applies ordered `(first, count, private)` writability transitions to `unit_private` in
+    /// `O(units_in_transitions)`.
+    ///
+    /// Any currently `ReadOnly` mapped segment that gains a private unit is immediately upgraded
+    /// to `Protection::ReadWrite` (caller must have settled in-flight work if
+    /// [`Self::needs_writable_protections`] returned `true`). Mapped segments whose private count
+    /// drops to zero are marked in `pending_readonly` and downgraded to `Protection::ReadOnly`
+    /// immediately when `apply_readonly` is `true`, or deferred until
+    /// [`Self::flush_readonly_protections`] at a settled boundary so active pipelined decode does
+    /// not drain `queue_depth = 2`.
     pub(crate) fn apply_unit_protections(
         &mut self,
         transitions: &[(u32, u32, bool)],
+        apply_readonly: bool,
     ) -> Result<()> {
         if transitions.is_empty() {
+            if apply_readonly {
+                self.flush_readonly_protections()?;
+            }
             return Ok(());
         }
         let Some(device) = self.device.as_mut() else {
             return Ok(());
         };
         let total = device.unit_private.len();
-        for &(first, count, private) in transitions {
-            let start = first as usize;
-            let end = start.saturating_add(count as usize).min(total);
-            for slot in &mut device.unit_private[start..end] {
-                *slot = private;
-            }
-        }
         let Some(segments) = device.segments.as_ref() else {
+            for &(first, count, private) in transitions {
+                let start = first as usize;
+                let end = start.saturating_add(count as usize).min(total);
+                device.unit_private[start..end].fill(private);
+            }
             return Ok(());
         };
         let seg_count = segments.count() as usize;
         let held = segments.released_from as usize;
-        let mut cursor = 0usize;
-        for seg in 0..seg_count {
-            let seg_units = segments.segments[seg].units as usize;
-            let seg_end = cursor.saturating_add(seg_units).min(total);
-            if seg < held {
-                let any_private = device.unit_private[cursor..seg_end].iter().any(|&p| p);
-                let want_readonly = !any_private;
-                if device.segment_readonly[seg] != want_readonly {
+        let mut touched: Vec<usize> = Vec::new();
+        for &(first, count, private) in transitions {
+            let start = first as usize;
+            let end = start.saturating_add(count as usize).min(total);
+            if start >= end {
+                continue;
+            }
+            let mut unit = start;
+            let mut seg = segment_of(&device.segment_starts, unit);
+            while unit < end && seg < seg_count {
+                let seg_end = device
+                    .segment_starts
+                    .get(seg + 1)
+                    .map_or(total, |&s| s as usize)
+                    .min(total);
+                let run_end = end.min(seg_end);
+                let mut delta: i64 = 0;
+                for slot in &mut device.unit_private[unit..run_end] {
+                    if *slot != private {
+                        *slot = private;
+                        delta += if private { 1 } else { -1 };
+                    }
+                }
+                if delta != 0 {
+                    let count_ref = &mut device.segment_private_count[seg];
+                    if delta > 0 {
+                        *count_ref = count_ref.saturating_add(delta as u32);
+                    } else {
+                        *count_ref = count_ref.saturating_sub((-delta) as u32);
+                    }
+                    if seg < held && !touched.contains(&seg) {
+                        touched.push(seg);
+                    }
+                }
+                unit = run_end;
+                seg += 1;
+            }
+        }
+        for seg in touched {
+            if device.segment_private_count[seg] > 0 {
+                device.pending_readonly[seg] = false;
+                if device.segment_readonly[seg] {
                     tracing::debug!(
                         seg,
-                        units_start = cursor,
-                        units_end = seg_end,
-                        want_readonly,
+                        want_readonly = false,
                         "V1 segment protection transition"
                     );
-                    let protection = if want_readonly {
-                        Protection::ReadOnly
-                    } else {
-                        Protection::ReadWrite
-                    };
                     for col in 0..segments.columns as usize {
                         let part_index = col * seg_count + seg;
                         for storage in &device.values {
-                            storage.protect_segment(part_index, protection)?;
+                            storage.protect_segment(part_index, Protection::ReadWrite)?;
                         }
                     }
-                    device.segment_readonly[seg] = want_readonly;
+                    device.segment_readonly[seg] = false;
                 }
+            } else if !device.segment_readonly[seg] {
+                device.pending_readonly[seg] = true;
+                device.has_pending_readonly = true;
             }
-            cursor = seg_end;
         }
+        if apply_readonly {
+            self.flush_readonly_protections()?;
+        }
+        Ok(())
+    }
+
+    /// Downgrades every mapped segment marked in `pending_readonly` whose `segment_private_count`
+    /// is still zero to `Protection::ReadOnly` via `cuMemSetAccess`. Caller must ensure no device
+    /// kernel is accessing these segments (e.g. worker is settled/idle).
+    pub(crate) fn flush_readonly_protections(&mut self) -> Result<()> {
+        let Some(device) = self.device.as_mut() else {
+            return Ok(());
+        };
+        if !device.has_pending_readonly {
+            return Ok(());
+        }
+        let Some(segments) = device.segments.as_ref() else {
+            device.has_pending_readonly = false;
+            return Ok(());
+        };
+        let seg_count = segments.count() as usize;
+        let held = segments.released_from as usize;
+        for seg in 0..held.min(seg_count) {
+            if !device.pending_readonly[seg] {
+                continue;
+            }
+            device.pending_readonly[seg] = false;
+            if !device.segment_readonly[seg] && device.segment_private_count[seg] == 0 {
+                tracing::debug!(seg, want_readonly = true, "V1 segment protection transition");
+                for col in 0..segments.columns as usize {
+                    let part_index = col * seg_count + seg;
+                    for storage in &device.values {
+                        storage.protect_segment(part_index, Protection::ReadOnly)?;
+                    }
+                }
+                device.segment_readonly[seg] = true;
+            }
+        }
+        device.has_pending_readonly = false;
         Ok(())
     }
 
@@ -1079,9 +1182,9 @@ impl Planes {
                         .min(device.unit_private.len());
                     if seg >= old_held && seg < new_held {
                         device.segment_readonly[seg] = false;
-                        for slot in &mut device.unit_private[cursor..seg_end] {
-                            *slot = true;
-                        }
+                        device.pending_readonly[seg] = false;
+                        device.unit_private[cursor..seg_end].fill(true);
+                        device.segment_private_count[seg] = (seg_end - cursor) as u32;
                     }
                     cursor = seg_end;
                 }
@@ -1091,42 +1194,78 @@ impl Planes {
     }
 }
 
-/// Computes whether applying `transitions` in chronological order to `unit_private` would change
-/// the hardware VMM protection (`ReadWrite <-> ReadOnly`) of any mapped (`seg < held`) segment.
-///
-/// CUDA `cuMemSetAccess` modifies GPU MMU page-table entries and performs synchronous TLB
-/// invalidation without stream ordering in both directions, so any transition requires draining
-/// in-flight device kernels first.
-fn segment_protection_changes(
+/// Returns the segment index containing `unit` given ascending segment start offsets.
+fn segment_of(segment_starts: &[u32], unit: usize) -> usize {
+    segment_starts
+        .partition_point(|&start| (start as usize) <= unit)
+        .saturating_sub(1)
+}
+
+/// Evaluates whether applying `transitions` in chronological order leaves at least one unit in
+/// `[seg_start, seg_end)` private (`true`), without heap-allocating a segment copy.
+fn segment_becomes_private(
     unit_private: &[bool],
+    seg_start: usize,
+    seg_end: usize,
+    transitions: &[(u32, u32, bool)],
+) -> bool {
+    for unit in seg_start..seg_end {
+        let mut private = unit_private[unit];
+        for &(first, count, next) in transitions {
+            let start = first as usize;
+            let end = start.saturating_add(count as usize);
+            if unit >= start && unit < end {
+                private = next;
+            }
+        }
+        if private {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reports whether applying `transitions` in chronological order requires upgrading any mapped
+/// (`seg < held`) `ReadOnly` segment back to `ReadWrite` via `cuMemSetAccess`.
+///
+/// Evaluates only segments that are both currently `ReadOnly` and touched by at least one
+/// `private == true` transition, with zero heap allocation.
+fn segment_needs_writable(
+    unit_private: &[bool],
+    segment_starts: &[u32],
     segment_readonly: &[bool],
-    segment_units: &[u32],
     held: usize,
     transitions: &[(u32, u32, bool)],
 ) -> bool {
-    if transitions.is_empty() || held == 0 {
+    if transitions.is_empty() || held == 0 || segment_starts.is_empty() {
         return false;
     }
     let total = unit_private.len();
-    let mut updated = unit_private.to_vec();
+    let seg_count = segment_starts.len();
+
     for &(first, count, private) in transitions {
+        if !private || count == 0 {
+            continue;
+        }
         let start = first as usize;
         let end = start.saturating_add(count as usize).min(total);
-        for slot in &mut updated[start..end] {
-            *slot = private;
+        if start >= end {
+            continue;
         }
-    }
-    let mut cursor = 0usize;
-    for (seg, &units) in segment_units.iter().enumerate() {
-        let seg_end = cursor.saturating_add(units as usize).min(total);
-        if seg < held {
-            let any_private = updated[cursor..seg_end].iter().any(|&p| p);
-            let want_readonly = !any_private;
-            if segment_readonly[seg] != want_readonly {
-                return true;
+        let mut seg = segment_of(segment_starts, start);
+        while seg < held && seg < seg_count && (segment_starts[seg] as usize) < end {
+            if segment_readonly[seg] {
+                let seg_start = segment_starts[seg] as usize;
+                let seg_end = segment_starts
+                    .get(seg + 1)
+                    .map_or(total, |&s| s as usize)
+                    .min(total);
+                if segment_becomes_private(unit_private, seg_start, seg_end, transitions) {
+                    return true;
+                }
             }
+            seg += 1;
         }
-        cursor = seg_end;
     }
     false
 }
@@ -1672,69 +1811,49 @@ mod tests {
         assert!(Planes::meta(Arc::new(layout), 1).is_err());
     }
 
-    /// Chronological transitions (`commit` followed by private reallocation of the same unit)
-    /// must not report a segment protection change, whereas flipping a mapped segment in either
-    /// direction (`ReadWrite -> ReadOnly` or `ReadOnly -> ReadWrite`) must report a change so the
-    /// worker settles in-flight batches before calling `cuMemSetAccess`.
+    /// Chronological transitions (`commit` followed by private reallocation of the same unit, or
+    /// allocation followed by commit in a `ReadOnly` segment) must report writable upgrades only
+    /// when a currently-`ReadOnly` mapped segment actually finishes with a private unit.
     #[test]
-    fn segment_protection_changes_respects_chronological_order() {
-        // Two segments of 4 units each: segment 0 holds padding unit 0 (stays private),
-        // segment 1 holds units 4..8.
+    fn segment_needs_writable_respects_chronological_order() {
+        // Two segments of 4 units each: segment 0 holds units 0..4, segment 1 holds units 4..8.
         let mut unit_private = vec![true; 8];
-        let segment_readonly = vec![false, false];
-        let seg_units = [4, 4];
+        let seg_starts = [0u32, 4u32];
 
-        // Committing units 4..7 leaves unit 7 private: no hardware protection change.
-        assert!(!segment_protection_changes(
+        // Committing units in a ReadWrite segment never requires a writable upgrade.
+        assert!(!segment_needs_writable(
             &unit_private,
-            &segment_readonly,
-            &seg_units,
+            &seg_starts,
+            &[false, false],
             2,
-            &[(4, 3, false)],
+            &[(4, 4, false)],
         ));
 
-        // Committing unit 7 then reallocating unit 7 in the same batch keeps segment 1 writable.
-        unit_private[4..7].fill(false);
-        assert!(!segment_protection_changes(
+        // Reallocating any unit in a mapped ReadOnly segment requires upgrading it to ReadWrite.
+        unit_private[4..8].fill(false);
+        assert!(segment_needs_writable(
             &unit_private,
-            &segment_readonly,
-            &seg_units,
-            2,
-            &[(7, 1, false), (7, 1, true)],
-        ));
-
-        // Committing unit 7 without reallocating downgrades mapped segment 1 to ReadOnly.
-        assert!(segment_protection_changes(
-            &unit_private,
-            &segment_readonly,
-            &seg_units,
-            2,
-            &[(7, 1, false)],
-        ));
-
-        // Reallocating any unit in a mapped ReadOnly segment upgrades it back to ReadWrite.
-        unit_private[7] = false;
-        assert!(segment_protection_changes(
-            &unit_private,
+            &seg_starts,
             &[false, true],
-            &seg_units,
             2,
             &[(5, 1, true)],
         ));
 
-        // If segment 1 already matches the target protection or is withdrawn (`held == 1`), no
-        // hardware protection change occurs.
-        assert!(!segment_protection_changes(
+        // Reallocating then committing the same unit within one transition batch leaves the
+        // ReadOnly segment shared: no writable upgrade required.
+        assert!(!segment_needs_writable(
             &unit_private,
+            &seg_starts,
             &[false, true],
-            &seg_units,
             2,
-            &[(7, 1, false)],
+            &[(5, 1, true), (5, 1, false)],
         ));
-        assert!(!segment_protection_changes(
+
+        // Reallocating a unit in a withdrawn segment (`held == 1`) requires no hardware upgrade.
+        assert!(!segment_needs_writable(
             &unit_private,
+            &seg_starts,
             &[false, true],
-            &seg_units,
             1,
             &[(5, 1, true)],
         ));

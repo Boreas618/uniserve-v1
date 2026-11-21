@@ -813,6 +813,21 @@ impl Scheduler {
         };
 
         self.trace_starved(id, now);
+        // A running request that has already reached its generation limit with no calls in flight
+        // (e.g. orphaned past its output boundary across an engine migration) can neither receive
+        // another completion nor be scheduled by any policy; terminate it with `FinishReason::Error`
+        // to release its KV blocks and slot rather than rolling back the schedule forever.
+        if starved_running == Some(id) {
+            let unschedulable = self
+                .requests
+                .get(&id)
+                .is_some_and(|req| req.idle() && req.reaches_limit(&self.groups));
+            if unschedulable {
+                let finished = self.finished(id, FinishReason::Error, None);
+                self.finish(id, finished);
+                return true;
+            }
+        }
         // Reset progress clocks for every active request so the fallback `arrival` schedule gets a
         // full clean window to make progress on all requests inherited from the faulted schedule
         // (including ones that were nearly at `starvation_timeout`).

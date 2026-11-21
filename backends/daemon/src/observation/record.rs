@@ -47,7 +47,10 @@ fn record_samples(
     revision: u64,
     samples: &[Sample],
 ) {
-    if !samples.is_empty() {
+    if samples.is_empty() {
+        return;
+    }
+    {
         let mut names = service::lock(probed);
         for sample in samples {
             if !names.contains(&sample.name) {
@@ -55,25 +58,39 @@ fn record_samples(
             }
         }
     }
-    for sample in samples {
+    let entries = samples.iter().filter_map(|sample| {
+        if !sample.value.is_finite() {
+            return None;
+        }
         let mut at = labels.clone();
         at.extend(sample.labels.clone());
         match sample.kind {
-            0 if sample.value > 0.0 => written(
-                &sample.name,
-                store.add(&sample.name, &at, revision, sample.value),
-            ),
-            0 => {}
-            1 => written(
-                &sample.name,
-                store.set(&sample.name, &at, revision, sample.value),
-            ),
-            _ => written(
-                &sample.name,
-                store.observe(&sample.name, &at, revision, sample.value),
-            ),
+            0 if sample.value > 0.0 => Some((
+                sample.name.as_str(),
+                at,
+                super::Instrument::Counter,
+                super::stats::Value::Number(sample.value),
+            )),
+            0 => None,
+            1 => Some((
+                sample.name.as_str(),
+                at,
+                super::Instrument::Gauge,
+                super::stats::Value::Number(sample.value),
+            )),
+            _ => {
+                let mut histogram = proto::histogram::Histogram::new();
+                histogram.observe(sample.value);
+                Some((
+                    sample.name.as_str(),
+                    at,
+                    super::Instrument::Histogram,
+                    super::stats::Value::Histogram(histogram),
+                ))
+            }
         }
-    }
+    });
+    written("probe_samples", store.record_batch(revision, entries));
 }
 
 /// Where in the deployment a scheduler's report was measured.
@@ -513,15 +530,28 @@ impl Recorder {
                 count as f64,
             );
         }
-        for (layer, tokens) in &worker.expert_tokens {
-            let at = with(labels, "layer", layer);
-            for (expert, &count) in tokens.iter().enumerate() {
-                self.add(
-                    "uniserve_expert_tokens_total",
-                    &with(&at, "expert", &expert.to_string()),
-                    revision,
-                    count as f64,
-                );
+        if !worker.expert_tokens.is_empty() {
+            let mut batch: Vec<(Labels, f64)> = Vec::new();
+            for (layer, tokens) in &worker.expert_tokens {
+                let at = with(labels, "layer", layer);
+                for (expert, &count) in tokens.iter().enumerate() {
+                    if count == 0 {
+                        continue;
+                    }
+                    batch.push((with(&at, "expert", &expert.to_string()), count as f64));
+                }
+            }
+            if !batch.is_empty() {
+                if let Err(error) =
+                    self.store()
+                        .record_counters_batch("uniserve_expert_tokens_total", revision, &batch)
+                {
+                    tracing::warn!(
+                        metric = "uniserve_expert_tokens_total",
+                        %error,
+                        "a batch of expert token observations was refused"
+                    );
+                }
             }
         }
         for (call, &count) in &worker.blocking_calls {

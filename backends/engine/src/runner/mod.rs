@@ -96,6 +96,9 @@ pub(crate) mod policy;
 pub mod step;
 pub(crate) mod thread_pool;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use platform::Stream;
 use tensor::Tensor;
 
@@ -111,6 +114,42 @@ use crate::memory::tables::{BlockCopy, BlockTables, Change};
 pub use crate::error::RunnerId;
 
 pub use self::graphs::Forward;
+
+/// An asynchronous completion handle for device/host copies started with a batch.
+///
+/// Wrapped in an `Arc` and shared between the runner's in-flight set (for `settle()` barriers)
+/// and an overlapping batch's lander thread so the device worker thread never blocks on
+/// `cuEventSynchronize` and never drains a later pipelined batch's copy events.
+pub struct CopyWait {
+    event: platform::Event,
+    done: AtomicBool,
+}
+
+impl CopyWait {
+    /// Creates a new wait handle around a recorded CUDA `event`.
+    pub fn new(event: platform::Event) -> Self {
+        Self {
+            event,
+            done: AtomicBool::new(false),
+        }
+    }
+
+    /// Blocks until the recorded event completes on the device, returning immediately if an
+    /// earlier caller already observed completion.
+    pub fn wait(&self) -> Result<()> {
+        if self.done.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.event.synchronize()?;
+        self.done.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Reports whether this wait has already completed.
+    pub fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+}
 
 /// A runner's two forward instances on its worker's capture thread: the capture instance over
 /// graphs beside the runner's and the rehearsal instance over a rehearsal's graphs
@@ -525,9 +564,10 @@ pub trait Runner: Forward {
         &mut self,
         batch: &std::sync::Arc<Batch>,
         tables: &BlockTables,
+        copy_waits: &mut Vec<Arc<CopyWait>>,
         resume: Waker,
     ) -> Result<bool> {
-        let _ = (batch, tables, resume);
+        let _ = (batch, tables, copy_waits, resume);
         Ok(false)
     }
 
@@ -556,19 +596,29 @@ pub trait Runner: Forward {
         Ok(())
     }
 
-    /// Reports whether applying `transitions` would change the hardware VMM protection
-    /// (`ReadWrite <-> ReadOnly`) of any mapped segment (`cuMemSetAccess`), requiring the worker
-    /// to settle in-flight device batches before mutating GPU page tables.
-    fn will_change_protection(&mut self, transitions: &[(storage::runtime::Run, bool)]) -> bool {
+    /// Reports whether applying `transitions` requires upgrading at least one currently-`ReadOnly`
+    /// mapped segment back to `ReadWrite` (`cuMemSetAccess`), requiring the worker to settle
+    /// in-flight device batches before mutating GPU page tables.
+    fn needs_writable_protection(&mut self, transitions: &[(storage::runtime::Run, bool)]) -> bool {
         let _ = transitions;
         false
     }
 
     /// Applies V1 device memory protection transitions (`(run, writable)`) produced by
-    /// [`BlockTables::take_protections`]: read-only on shared publish (`Commit`, `Pin`, `Loaded`),
-    /// read-write before private reuse (`Allocated`, `Cloned`, `Imported`).
-    fn protect_blocks(&mut self, transitions: &[(storage::runtime::Run, bool)]) -> Result<()> {
-        let _ = transitions;
+    /// [`BlockTables::take_protections`]: read-write upgrades are applied immediately; when
+    /// `apply_readonly` is `false`, `ReadWrite -> ReadOnly` downgrades are deferred until
+    /// [`Runner::flush_readonly_protections`].
+    fn protect_blocks(
+        &mut self,
+        transitions: &[(storage::runtime::Run, bool)],
+        apply_readonly: bool,
+    ) -> Result<()> {
+        let _ = (transitions, apply_readonly);
+        Ok(())
+    }
+
+    /// Applies deferred V1 `ReadWrite -> ReadOnly` downgrades at a settled/idle device boundary.
+    fn flush_readonly_protections(&mut self) -> Result<()> {
         Ok(())
     }
 
@@ -600,6 +650,14 @@ pub trait Runner: Forward {
             ))),
             None => Ok(()),
         }
+    }
+
+    /// Takes the per-batch asynchronous copy wait handles produced by the immediately preceding
+    /// [`Runner::copy`] call, when every copy it issued is covered by those handles alone.
+    ///
+    /// Returns `None` for runners that require synchronous [`Runner::wait_copies`] at batch end.
+    fn take_copy_waits(&mut self) -> Option<Vec<Arc<CopyWait>>> {
+        None
     }
 
     /// Returns once the device has completed every copy [`Runner::copy`] issued, also when

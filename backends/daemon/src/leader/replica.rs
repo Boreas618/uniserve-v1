@@ -1419,16 +1419,25 @@ impl Replica {
 
     /// Starts a fresh engine on a closed/lost replica using newly submitted `target` config and
     /// `args`, then re-arms engine supervision so live updates recover a lost replica in place.
+    /// Restores the prior config and served arguments if launch fails.
     pub(crate) async fn recover_with(
         self: &Arc<Self>,
         target: Config,
         args: proto::config::EngineArgs,
     ) -> anyhow::Result<Arc<EngineClient>> {
-        *service::lock(&self.config) = target;
-        *service::lock(&self.served) = Some(args);
-        let client = self.recover().await?;
-        self.monitor();
-        Ok(client)
+        let prev_config = std::mem::replace(&mut *service::lock(&self.config), target);
+        let prev_served = std::mem::replace(&mut *service::lock(&self.served), Some(args));
+        match self.recover().await {
+            Ok(client) => {
+                self.monitor();
+                Ok(client)
+            }
+            Err(error) => {
+                *service::lock(&self.config) = prev_config;
+                *service::lock(&self.served) = prev_served;
+                Err(error)
+            }
+        }
     }
 
     /// What an exec hands the next image of this replica's engine. When the replica has no

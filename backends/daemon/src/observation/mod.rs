@@ -26,6 +26,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use serde::Serialize;
+
 pub use self::core::{Clock, SUBMITTER, System, WRITER};
 pub use self::events::{Event, Fields, Kind};
 pub use self::stats::{Error, Instrument, Labels, Retention, Tier};
@@ -143,6 +145,25 @@ impl Store {
         )
     }
 
+    /// Records a batch of counter observations under a single store lock acquisition.
+    pub fn record_counters_batch(
+        &self,
+        name: &str,
+        revision: u64,
+        entries: &[(Labels, f64)],
+    ) -> Result<(), Error> {
+        self.core.record_counters_batch(name, revision, entries)
+    }
+
+    /// Records a batch of mixed-instrument observations under a single store lock acquisition.
+    pub(crate) fn record_batch<'a>(
+        &self,
+        revision: u64,
+        entries: impl IntoIterator<Item = (&'a str, Labels, Instrument, stats::Value)>,
+    ) -> Result<(), Error> {
+        self.core.record_batch(revision, entries)
+    }
+
     /// Appends an event recorded now and returns its id.
     pub fn append(&self, kind: Kind, labels: Labels, fields: Fields, revision: u64) -> u64 {
         self.core.append(kind, labels, fields, revision)
@@ -191,50 +212,16 @@ impl Store {
     /// `(name, labels)` series in O(series) time, avoiding scanning historical time buckets
     /// on `/metrics` scrapes while matching `packages/telemetry`'s JSON schema identically.
     pub fn prometheus_snapshot_json(&self) -> Vec<u8> {
-        let now = nanos(self.now());
-        let mut rows = Vec::new();
-        self.core.read_stats(now, |table| {
+        let mut out = Vec::with_capacity(64 * 1024);
+        out.push(b'[');
+        let mut first = true;
+        self.core.read_stats_current(|table| {
             table.prometheus_rows(|name, inst, labels, revision, bucket| {
-                let instrument = match inst {
-                    Instrument::Counter => "counter",
-                    Instrument::Gauge => "gauge",
-                    Instrument::Histogram => "histogram",
-                };
-                let histogram = bucket.value.histogram().map(|h| {
-                    let exp = h.exponential();
-                    let buckets: Vec<serde_json::Value> = h
-                        .buckets()
-                        .map(|(lower, upper, count)| {
-                            serde_json::json!({ "lower": lower, "upper": upper, "count": count })
-                        })
-                        .collect();
-                    serde_json::json!({
-                        "count": h.count(),
-                        "sum": h.sum(),
-                        "min": h.min(),
-                        "max": h.max(),
-                        "scale": proto::histogram::EXPONENTIAL_SCALE,
-                        "zero_count": exp.zero_count,
-                        "positive_offset": exp.positive.0,
-                        "positive_counts": exp.positive.1,
-                        "negative_offset": exp.negative.0,
-                        "negative_counts": exp.negative.1,
-                        "buckets": buckets,
-                    })
-                });
-                rows.push(serde_json::json!({
-                    "time": bucket.start,
-                    "end_ns": bucket.start.saturating_add(1_000_000_000),
-                    "name": name,
-                    "instrument": instrument,
-                    "labels": labels,
-                    "value": bucket.value.number(),
-                    "histogram": histogram,
-                    "revision": revision,
-                }));
+                write_stat_row_json(&mut out, &mut first, name, inst, labels, revision, bucket);
             });
         });
-        serde_json::to_vec(&rows).unwrap_or_else(|_| b"[]".to_vec())
+        out.push(b']');
+        out
     }
 
     /// Serializes a JSON array snapshot of `stats` rows (optionally filtered by metric `names`)
@@ -242,51 +229,25 @@ impl Store {
     pub fn stats_snapshot_json(&self, names: &[String]) -> Vec<u8> {
         let now = nanos(self.now());
         let filter = (!names.is_empty()).then_some(names);
-        let mut rows = Vec::new();
-        self.core.read_stats(now, |table| {
+        let mut out = Vec::with_capacity(64 * 1024);
+        out.push(b'[');
+        let mut first = true;
+        self.core.read_stats_named(filter, now, |table| {
             table.rows(filter, now, |row| {
-                let instrument = table
-                    .instrument(row.name)
-                    .map_or("gauge", |inst| match inst {
-                        Instrument::Counter => "counter",
-                        Instrument::Gauge => "gauge",
-                        Instrument::Histogram => "histogram",
-                    });
-                let histogram = row.bucket.value.histogram().map(|h| {
-                    let exp = h.exponential();
-                    let buckets: Vec<serde_json::Value> = h
-                        .buckets()
-                        .map(|(lower, upper, count)| {
-                            serde_json::json!({ "lower": lower, "upper": upper, "count": count })
-                        })
-                        .collect();
-                    serde_json::json!({
-                        "count": h.count(),
-                        "sum": h.sum(),
-                        "min": h.min(),
-                        "max": h.max(),
-                        "scale": proto::histogram::EXPONENTIAL_SCALE,
-                        "zero_count": exp.zero_count,
-                        "positive_offset": exp.positive.0,
-                        "positive_counts": exp.positive.1,
-                        "negative_offset": exp.negative.0,
-                        "negative_counts": exp.negative.1,
-                        "buckets": buckets,
-                    })
-                });
-                rows.push(serde_json::json!({
-                    "time": row.bucket.start,
-                    "end_ns": row.bucket.start.saturating_add(1_000_000_000),
-                    "name": row.name,
-                    "instrument": instrument,
-                    "labels": row.labels,
-                    "value": row.bucket.value.number(),
-                    "histogram": histogram,
-                    "revision": row.revision,
-                }));
+                let inst = table.instrument(row.name).unwrap_or(Instrument::Gauge);
+                write_stat_row_json(
+                    &mut out,
+                    &mut first,
+                    row.name,
+                    inst,
+                    row.labels,
+                    row.revision,
+                    row.bucket,
+                );
             });
         });
-        serde_json::to_vec(&rows).unwrap_or_else(|_| b"[]".to_vec())
+        out.push(b']');
+        out
     }
 
     /// Serializes a JSON array snapshot of `events` appended after `after` (optionally filtered
@@ -344,4 +305,95 @@ impl Store {
             .collect();
         serde_json::to_vec(&rows).unwrap_or_else(|_| b"[]".to_vec())
     }
+}
+
+#[derive(Serialize)]
+struct StatBucketJson {
+    lower: f64,
+    upper: f64,
+    count: u64,
+}
+
+#[derive(Serialize)]
+struct StatHistogramJson {
+    count: u64,
+    sum: f64,
+    min: Option<f64>,
+    max: Option<f64>,
+    scale: i32,
+    zero_count: u64,
+    positive_offset: i32,
+    positive_counts: Vec<u64>,
+    negative_offset: i32,
+    negative_counts: Vec<u64>,
+    buckets: Vec<StatBucketJson>,
+}
+
+#[derive(Serialize)]
+struct StatRowJson<'a> {
+    time: i64,
+    end_ns: i64,
+    name: &'a str,
+    instrument: &'static str,
+    labels: &'a Labels,
+    value: f64,
+    histogram: Option<StatHistogramJson>,
+    revision: u64,
+}
+
+/// Streams one observation stat row directly as JSON without building intermediate
+/// `serde_json::Value` trees while holding the stats table lock.
+fn write_stat_row_json(
+    out: &mut Vec<u8>,
+    first: &mut bool,
+    name: &str,
+    inst: Instrument,
+    labels: &Labels,
+    revision: u64,
+    bucket: &stats::Bucket,
+) {
+    let instrument = match inst {
+        Instrument::Counter => "counter",
+        Instrument::Gauge => "gauge",
+        Instrument::Histogram => "histogram",
+    };
+    let histogram = bucket.value.histogram().map(|h| {
+        let exp = h.exponential();
+        let buckets = h
+            .buckets()
+            .map(|(lower, upper, count)| StatBucketJson {
+                lower,
+                upper,
+                count,
+            })
+            .collect();
+        StatHistogramJson {
+            count: h.count(),
+            sum: h.sum(),
+            min: h.min(),
+            max: h.max(),
+            scale: proto::histogram::EXPONENTIAL_SCALE,
+            zero_count: exp.zero_count,
+            positive_offset: exp.positive.0,
+            positive_counts: exp.positive.1,
+            negative_offset: exp.negative.0,
+            negative_counts: exp.negative.1,
+            buckets,
+        }
+    });
+    let row = StatRowJson {
+        time: bucket.start,
+        end_ns: bucket.start.saturating_add(1_000_000_000),
+        name,
+        instrument,
+        labels,
+        value: bucket.value.number(),
+        histogram,
+        revision,
+    };
+    if !*first {
+        out.push(b',');
+    }
+    *first = false;
+    let _ = serde_json::to_writer(out, &row);
 }

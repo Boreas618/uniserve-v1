@@ -283,6 +283,66 @@ impl Leader {
         }
         let options = target.update_config.clone();
         if form == Effect::Epoch {
+            // Probe each serving replica's operations thread with a 1-byte room check (`<1 ms` and
+            // zero KV shrink on a healthy engine, while bypassing the `room == 0` control-thread
+            // fast path). If a predecessor engine's operations thread is unresponsive (cannot
+            // yield KV segments or complete `MakeRoom`), stop that wedged launch and recover into
+            // the target epoch via `recover_closed_replicas`, retaining all shared model weights
+            // zero-copy in VRAM via `NodeOp::KeepWeights`.
+            let mut wedged = false;
+            for replica in &replicas {
+                if let Some(client) = replica.client() {
+                    let probe = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        client.operate(EngineOp::ReserveStorage(Room::Each(1))),
+                    )
+                    .await;
+                    if probe.is_err() {
+                        warn!(
+                            replica = replica.ordinal(),
+                            engine = ?client.engine(),
+                            "serving engine operations thread unresponsive; stopping wedged \
+                             engine and recovering into target epoch with retained weights"
+                        );
+                        replica.close_hold(
+                            "recovering unresponsive serving engine into target epoch".to_owned(),
+                        );
+                        let mut states = client.states();
+                        if let Some(launch) = client.engine() {
+                            self.updates
+                                .stop_launch(crate::engine::control::ENGINE_GROUP, launch);
+                        }
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(15),
+                            states.wait_for(|state| {
+                                matches!(
+                                    state,
+                                    crate::engine::client::EngineState::Stopped
+                                        | crate::engine::client::EngineState::Failed(_)
+                                )
+                            }),
+                        )
+                        .await;
+                        wedged = true;
+                    }
+                }
+            }
+            if wedged {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if self
+                    .recover_closed_replicas(&replicas, &current, &target, &stated, revision)
+                    .await?
+                {
+                    return Ok(Convergence::InPlace);
+                }
+            }
+            if current.flush != target.flush {
+                for replica in self.replicas() {
+                    if let Some(client) = replica.client() {
+                        replica.flush_cache(&client);
+                    }
+                }
+            }
             Box::pin(self.epoch_update(number, &target, next, serving, &options, revision)).await
         } else {
             let mut lighter = target.clone();
@@ -299,7 +359,7 @@ impl Leader {
             {
                 return Ok(Convergence::Program);
             }
-            self.generation_update(number, next, serving, &options)
+            self.generation_update(number, next, serving, &options, revision)
                 .await
         }
     }
@@ -465,14 +525,59 @@ impl Leader {
         let control = replicas[0].control().ok_or(UpdateError::NoEngine)?;
         let engine_config = prepare_engine(target, stated).map_err(refused)?;
         let hosts = epoch_hosts(&engine_config).map_err(refused)?;
-        let target_epoch = self
+
+        // Release private KV/state caches of epochs that no live replica serves anymore while
+        // retaining their shared weights on the GPUs, so the recovering epoch starts with full
+        // device quota without asking an absent epoch update for room or reloading weights.
+        // Also inspect Storage Server quotas so epochs retained across a prior daemon exec or
+        // failed recovery are included.
+        let mut live_epochs = std::collections::BTreeSet::new();
+        let mut dead_epochs = std::collections::BTreeSet::new();
+        for replica in replicas {
+            if let Some(served) = replica.served() {
+                if replica.client().is_some() {
+                    live_epochs.insert(served.epoch);
+                } else {
+                    dead_epochs.insert(served.epoch);
+                }
+            }
+        }
+        for &epoch in self.epochs.records().keys() {
+            if !live_epochs.contains(&epoch) {
+                dead_epochs.insert(epoch);
+            }
+        }
+        {
+            let querying = Arc::clone(&control);
+            if let Ok(Ok(crate::engine::control::NodeReply::StorageReports(reports))) =
+                tokio::task::spawn_blocking(move || querying.node_op(NodeOp::StorageReports)).await
+            {
+                for report in reports {
+                    for quota in report.quotas {
+                        for reservation in quota.reservations {
+                            for epoch in reservation.epochs {
+                                if !live_epochs.contains(&epoch) {
+                                    dead_epochs.insert(epoch);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for epoch in &live_epochs {
+            dead_epochs.remove(epoch);
+        }
+        let max_known_epoch = self
             .epochs
             .records()
             .keys()
+            .chain(live_epochs.iter())
+            .chain(dead_epochs.iter())
             .copied()
             .max()
-            .unwrap_or(0)
-            + 1;
+            .unwrap_or(0);
+        let target_epoch = max_known_epoch + 1;
         let launches = epoch_launches(&engine_config, target_epoch, revision).map_err(refused)?;
         if launches.len() != replicas.len() {
             return Err(UpdateError::Refused(format!(
@@ -485,6 +590,27 @@ impl Leader {
             || (stated.contains("device_config.device")
                 && target.device_config.device != proto::config::DeviceKind::Cuda)
             || !target.device_config.devices.is_empty();
+        if !dead_epochs.is_empty() {
+            let dead: Vec<u64> = dead_epochs.into_iter().collect();
+            let keeping = Arc::clone(&control);
+            let keep_hosts = hosts.clone();
+            let keep_result = tokio::task::spawn_blocking(move || {
+                keeping
+                    .node_op(NodeOp::KeepWeights {
+                        epochs: &dead,
+                        hosts: &keep_hosts,
+                    })
+                    .map(drop)
+            })
+            .await
+            .map_err(|error| UpdateError::Failed(anyhow::anyhow!("{error}")))?;
+            if let Err(error) = keep_result {
+                warn!(
+                    "retaining weights alone for closed epochs before recovery failed: {error:#}"
+                );
+            }
+        }
+
         let mut recovered = Vec::new();
         for (replica, mut args) in replicas.iter().zip(launches) {
             if replica.client().is_some() {
@@ -577,6 +703,7 @@ impl Leader {
         next: Epoch,
         serving: crate::epoch::EpochId,
         options: &crate::config::UpdateConfig,
+        revision: u64,
     ) -> Result<Convergence, UpdateError> {
         let nodes = self.serving_nodes()?;
         if nodes.is_empty() {
@@ -598,7 +725,7 @@ impl Leader {
             let (config, kept) = (next.config.clone(), options.clone());
             tokio::spawn(async move {
                 follower
-                    .follow_generation(&updater, number, &kept, config)
+                    .follow_generation(&updater, number, &kept, config, revision)
                     .await;
             });
         }
@@ -1233,6 +1360,7 @@ impl Replica {
         number: u64,
         options: &crate::config::UpdateConfig,
         config: Config,
+        revision: u64,
     ) {
         let mut phases = updater.watch();
         let mut trial = Vec::new();
@@ -1327,6 +1455,7 @@ impl Replica {
                         && let Ok(target) = &target
                     {
                         args.engine_config.take_generation(target);
+                        args.revision = revision;
                     }
                     self.restart_standby();
                     return;

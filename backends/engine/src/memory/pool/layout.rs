@@ -150,6 +150,12 @@ pub struct CacheLayout {
     /// The cells of each field of each recurrent layer in a block of the state group, in the
     /// model's order of the layers and of each layer's fields; empty without a state group.
     state: Vec<Vec<StateCells>>,
+    /// The field names corresponding to `state`, hashed into the state group's cache digests so
+    /// incompatible in-place state encodings (such as `KeyValue` vs `ValueKey` layouts of equal
+    /// byte size) never alias retained prefix cache blocks.
+    state_names: Vec<Vec<String>>,
+    /// Distinct element types stored inside the state group's fields; empty without a state group.
+    state_dtypes: Vec<DType>,
 }
 
 impl CacheLayout {
@@ -224,6 +230,8 @@ impl CacheLayout {
                 index_keys: None,
             }],
             state: Vec::new(),
+            state_names: Vec::new(),
+            state_dtypes: Vec::new(),
         }
     }
 
@@ -554,8 +562,11 @@ impl CacheLayout {
 
         // The cells each field fills, in the model's order of the layers and their fields.
         let mut cells: Vec<Vec<u64>> = Vec::with_capacity(state.len());
+        let mut names: Vec<Vec<String>> = Vec::with_capacity(state.len());
+        let mut dtypes: Vec<DType> = Vec::new();
         for fields in state {
             let mut held = Vec::with_capacity(fields.len());
+            let mut layer_names = Vec::with_capacity(fields.len());
             for field in fields {
                 let bytes = field.bytes()?;
                 if bytes == 0 {
@@ -565,8 +576,13 @@ impl CacheLayout {
                     )));
                 }
                 held.push(bytes);
+                layer_names.push(field.name.clone());
+                if !dtypes.contains(&field.dtype) {
+                    dtypes.push(field.dtype);
+                }
             }
             cells.push(held);
+            names.push(layer_names);
         }
 
         // The fewest units a block of which holds every field: at least the widest field's
@@ -594,6 +610,8 @@ impl CacheLayout {
             Error::Invalid("a state block of more units than a pool numbers".into())
         })?;
         layout.state = placed;
+        layout.state_names = names;
+        layout.state_dtypes = dtypes;
 
         layout.groups.push(GroupLayout {
             policy: ContextPolicy::overwrite(),
@@ -696,6 +714,28 @@ impl CacheLayout {
         self.groups.iter().position(GroupLayout::state)
     }
 
+    /// Whether raw bytes written by any recurrent state field could decode as non-finite values
+    /// (such as NaN) when a recycled pool unit is reused as an attention KV page.
+    ///
+    /// When every recurrent state field shares the same floating-point element type as every
+    /// attention group (for example, BF16 GDN/conv state with a BF16 KV cache), finite state
+    /// tensors already consist solely of finite values in the attention cache's element type, so
+    /// recycling a unit does not require zeroing its value planes.
+    pub(crate) fn state_may_poison_attention(&self) -> bool {
+        if self.state_group().is_none() {
+            return false;
+        }
+        !self
+            .groups
+            .iter()
+            .filter(|group| group.attention())
+            .all(|group| {
+                self.state_dtypes
+                    .iter()
+                    .all(|&state_dtype| state_dtype == group.dtype)
+            })
+    }
+
     /// How many attention groups the layout holds, which the model's attention layers index:
     /// they come first, before the optional state group.
     pub fn attention_groups(&self) -> usize {
@@ -780,7 +820,7 @@ impl CacheLayout {
             .ok_or_else(|| Error::Invalid(format!("the cache has no attention group {group}")))
     }
 
-    /// Appends the state group's block shape and field cell locations to `digest`.
+    /// Appends the state group's block shape, field cell locations, and field names to `digest`.
     pub(crate) fn hash_state(&self, digest: &mut ::storage::key::Digest, group: &GroupLayout) {
         if group.state() {
             digest.text("state-cells");
@@ -792,6 +832,12 @@ impl CacheLayout {
                     u64::from(cells.unit),
                     cells.bytes,
                 ]);
+            }
+            if !self.state_names.is_empty() {
+                digest.text("state-names");
+                for name in self.state_names.iter().flatten() {
+                    digest.text(name);
+                }
             }
         }
     }
@@ -941,6 +987,41 @@ mod tests {
             ];
             30
         ]
+    }
+
+    /// A hybrid cache whose recurrent fields share the attention cache's BF16 element type
+    /// cannot leave non-finite bit patterns when units are recycled, while F32 state beside a
+    /// BF16 attention cache can.
+    #[test]
+    fn state_may_poison_attention_tracks_element_type_mismatch() {
+        let dense = CacheLayout::dense(128, 12, 2, 256, PrefixCacheDtype::BFloat16)
+            .validated()
+            .expect("dense layout");
+        assert!(!dense.state_may_poison_attention());
+
+        let f32_hybrid = CacheLayout::hybrid(128, 12, 2, 256, PrefixCacheDtype::BFloat16, &state())
+            .expect("f32 hybrid layout");
+        assert!(f32_hybrid.state_may_poison_attention());
+
+        let bf16_state = vec![
+            vec![
+                StateField {
+                    name: "conv".to_owned(),
+                    dtype: DType::BF16,
+                    dims: vec![3, 2048],
+                },
+                StateField {
+                    name: "recurrent".to_owned(),
+                    dtype: DType::BF16,
+                    dims: vec![8, 128, 128],
+                },
+            ];
+            30
+        ];
+        let bf16_hybrid =
+            CacheLayout::hybrid(128, 12, 2, 256, PrefixCacheDtype::BFloat16, &bf16_state)
+                .expect("bf16 hybrid layout");
+        assert!(!bf16_hybrid.state_may_poison_attention());
     }
 
     /// A hybrid cache of ten attention layers and thirty recurrent ones lays one state of every

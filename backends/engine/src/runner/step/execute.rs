@@ -289,7 +289,9 @@ impl Forward for StepRunner {
             if !scratch_verify
                 && let Some(views) = self.state.as_ref()
             {
-                self.copy_paired_state((views, views), rows)?;
+                ops::comparison::without_comparison(|| {
+                    self.copy_paired_state((views, views), rows)
+                })?;
             }
             if scratch_verify {
                 self.scratch_state.as_ref()
@@ -298,7 +300,9 @@ impl Forward for StepRunner {
             }
         } else if paired_nonverify {
             if let (Some(live), Some(scratch)) = (&self.state, &self.scratch_state) {
-                self.copy_paired_state((live, scratch), rows)?;
+                ops::comparison::without_comparison(|| {
+                    self.copy_paired_state((live, scratch), rows)
+                })?;
             }
             self.scratch_state.as_ref()
         } else {
@@ -320,8 +324,9 @@ impl Forward for StepRunner {
         let seq_lens = prepared.seq_lens.clone();
         let slots = self.column(Column::Slots, sampled)?;
 
-        // For verification, build the per-token draft and penalty-extra views from `ids`.
-        let verify_drafts = if verify {
+        // For non-greedy verification, build the per-token draft and penalty-extra views from
+        // `ids`. Pure-greedy verification runs `greedy_argmax` directly and reads neither view.
+        let verify_drafts = if verify && !bucket.mode.greedy {
             let drafted = ids
                 .reshape((rows, drafts + 1))?
                 .narrow(1, 1, drafts)?
@@ -332,7 +337,7 @@ impl Forward for StepRunner {
             let extras = cells
                 .index_select(&self.column(Column::Extras, tokens * drafts)?, 0)?
                 .reshape((tokens, drafts))?;
-            Some((drafted, verified, extras))
+            Some((verified, extras))
         } else {
             None
         };
@@ -424,7 +429,7 @@ impl Forward for StepRunner {
                 .transpose()?,
             scores: draws.as_ref().map(|_| self.scores(sampled)).transpose()?,
             drafts: match (&draws, &verify_drafts) {
-                (Some(_), Some((_, verified, _))) => Some([
+                (Some(_), Some((verified, _))) => Some([
                     verified.clone(),
                     ops::empty(tokens, DType::F32)?,
                     ops::empty(tokens, DType::I32)?,
@@ -432,7 +437,7 @@ impl Forward for StepRunner {
                 _ => None,
             },
             draws,
-            extras: verify_drafts.as_ref().map(|(_, _, extras)| extras.clone()),
+            extras: verify_drafts.as_ref().map(|(_, extras)| extras.clone()),
         };
 
         let sampling_param = match record.draws {
@@ -453,32 +458,21 @@ impl Forward for StepRunner {
         let valid = record.valid;
 
         if verify {
-            let (drafted, _, _) = verify_drafts.ok_or_else(|| {
-                Error::Invariant("verification step without draft tensors".into())
-            })?;
             let commit_mask = step_out.commit.ok_or_else(|| {
                 Error::Invariant("verification forward returned no commit mask".into())
             })?;
             let committed = step_out.tokens;
 
-            // `commit_mask` is `[tokens]` U32 (1 for standing positions, 0 for rejected): columns
-            // `1..drafts + 1` of `[rows, drafts + 1]` tell which draft offsets stand.
-            let standing_u32 = commit_mask
-                .reshape((rows, drafts + 1))?
-                .narrow(1, 1, drafts)?
-                .contiguous()?;
-            let standing_t = standing_u32.transpose(0, 1)?.contiguous()?;
-            let mut agreed = standing_t.narrow(0, 0, 1)?.squeeze(0)?;
-            for d in 1..drafts {
-                agreed = agreed.add(&standing_t.narrow(0, d, 1)?.squeeze(0)?)?;
-            }
-            let last = self.column(Column::Firsts, rows)?.add(&agreed)?;
-
             let scores = match (record.scores, record.drafts) {
                 (Some(scores), Some([_, logprobs, ranks])) => {
+                    let standing_u32 = commit_mask
+                        .reshape((rows, drafts + 1))?
+                        .narrow(1, 1, drafts)?
+                        .contiguous()?;
                     let zeros_d = Tensor::zeros((rows, drafts), DType::U32, standing_u32.device())?;
                     let standing_bool = standing_u32.ne(&zeros_d)?;
-                    let past = Tensor::zeros((rows, 1), standing_bool.dtype(), standing_bool.device())?;
+                    let past =
+                        Tensor::zeros((rows, 1), standing_bool.dtype(), standing_bool.device())?;
                     let stands = Tensor::cat(&[&standing_bool, &past], 1)?.flatten_all()?;
                     let mut outputs = scores.into_outputs();
                     outputs[0] = stands.where_cond(&logprobs, &outputs[0])?;
@@ -488,15 +482,110 @@ impl Forward for StepRunner {
                 _ => Vec::new(),
             };
 
+            let copy_state = self.state.is_some() && !paired_verify;
+            let frames = if copy_state {
+                self.config.state_frames as usize
+            } else {
+                0
+            };
+
+            let write_proposal = step_out.propose.is_some()
+                && !self.paired.get()
+                && !self.verification.get();
+            let empty_u32_2d = ops::empty((0, 0), DType::U32)?;
+            let empty_i32_2d = ops::empty((0, 0), DType::I32)?;
+            let empty_i32_1d = ops::empty(0, DType::I32)?;
+
+            let (prop_tokens_ref, prop_parents_ref) = match &step_out.propose {
+                Some((prop_tokens, prop_parents)) if write_proposal => {
+                    if prop_tokens.dims() != [rows, drafts] || prop_parents.dims() != [rows, drafts]
+                    {
+                        return Err(Error::Invariant(format!(
+                            "proposal {:?}/{:?} does not match {rows} rows of {drafts} drafts",
+                            prop_tokens.dims(),
+                            prop_parents.dims(),
+                        )));
+                    }
+                    (prop_tokens, prop_parents)
+                }
+                _ => (&empty_u32_2d, &empty_i32_2d),
+            };
+
+            let (token_frames, state_frames) = if frames > 0 {
+                (
+                    self.column(Column::TokenFrames, (tokens, frames))?,
+                    self.column(Column::StateFrames, (rows, frames))?,
+                )
+            } else {
+                (empty_u32_2d.clone(), empty_u32_2d.clone())
+            };
+
+            let agreed = ops::empty(rows, DType::U32)?;
+            let last = ops::empty(rows, DType::U32)?;
+            let logical = ops::empty(rows, DType::I32)?;
+            let sampling = ops::empty(rows, DType::I32)?;
+            let from_frames = if frames > 0 {
+                ops::empty(rows * frames, DType::I32)?
+            } else {
+                empty_i32_1d.clone()
+            };
+            let from_first = if frames > 0 {
+                ops::empty(rows, DType::I32)?
+            } else {
+                empty_i32_1d.clone()
+            };
+            let into_first = if frames > 0 {
+                ops::empty(rows, DType::I32)?
+            } else {
+                empty_i32_1d.clone()
+            };
+
+            let table = self
+                .column(Column::Commit, (COMMIT_FIELDS, self.layout.rows()))?
+                .narrow(1, 0, tokens)?;
+            let call_slots = self.column(Column::CallSlots, rows)?;
+            let valid_arg = valid.as_ref().unwrap_or(&empty_i32_1d);
+
+            // Single-launch fused verification epilogue: computes `agreed`/`last`, builds state
+            // copy indices, commits verified + accepted-draft rows into slot state, writes
+            // proposal columns `1..drafts+1`, and gathers updated `logical`/`sampling` outputs.
+            ops::call::<ops::commit::VerifyCommit>(ops::commit::VerifyCommitArgs {
+                columns: ops::operand(&table)?,
+                commit_mask: ops::operand(&commit_mask)?,
+                firsts: ops::operand(&self.column(Column::Firsts, rows)?)?,
+                committed: ops::operand(&committed)?,
+                ids: ops::operand(&ids)?,
+                valid: ops::operand(valid_arg)?,
+                active: ops::operand(&self.column(Column::Active, rows)?)?,
+                continuation: ops::operand(&self.column(Column::Continuation, tokens)?)?,
+                points: ops::operand(&self.column(Column::Points, rows * drafts)?)?,
+                call_slots: ops::operand(&call_slots)?,
+                prop_tokens: ops::operand(prop_tokens_ref)?,
+                prop_parents: ops::operand(prop_parents_ref)?,
+                token_frames: ops::operand(&token_frames)?,
+                state_frames: ops::operand(&state_frames)?,
+                future: ops::operand(self.slots.future())?,
+                future_parents: ops::operand(self.slots.parents())?,
+                predicates: ops::operand(self.slots.predicates())?,
+                logical: ops::operand(self.slots.logical())?,
+                sampling: ops::operand(self.slots.sampling())?,
+                verified: ops::operand(self.slots.verified())?,
+                penalties: ops::operand(self.slots.counts())?,
+                agreed_out: ops::operand(&agreed)?,
+                last_out: ops::operand(&last)?,
+                logical_out: ops::operand(&logical)?,
+                sampling_out: ops::operand(&sampling)?,
+                from_frames: ops::operand(&from_frames)?,
+                from_first: ops::operand(&from_first)?,
+                into_first: ops::operand(&into_first)?,
+                rows: rows as u64,
+                drafts: drafts as u64,
+                frames: frames as u64,
+                write_proposal: u64::from(write_proposal),
+            })?;
+
             if let Some(views) = self.state.as_ref().filter(|_| !paired_verify) {
-                let frames = self.config.state_frames as usize;
-                let read = self
-                    .column(Column::TokenFrames, (tokens, frames))?
-                    .index_select(&last, 0)?;
-                let written = self.column(Column::StateFrames, (rows, frames))?;
                 let fields = crate::memory::context::state_layers(&self.model.contexts());
-                let mut indices: std::collections::BTreeMap<usize, (Tensor, Tensor)> =
-                    std::collections::BTreeMap::new();
                 let mut groups: std::collections::BTreeMap<(usize, usize), Vec<&Tensor>> =
                     std::collections::BTreeMap::new();
                 for (view, field) in views.iter().flatten().zip(fields.iter().flatten()) {
@@ -504,66 +593,35 @@ impl Forward for StepRunner {
                     let row_bytes = view.dims()[1] * view.dtype().size_in_bytes().unwrap_or(0);
                     groups.entry((held, row_bytes)).or_default().push(view);
                 }
+                let into_all = state_frames.flatten_all()?.view(DType::I32)?;
+                let mut extra_indices: std::collections::BTreeMap<usize, (Tensor, Tensor)> =
+                    std::collections::BTreeMap::new();
                 for ((held, _), group_views) in groups {
-                    let (from, into) = match indices.entry(held) {
-                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                        std::collections::btree_map::Entry::Vacant(entry) => {
-                            let from = read
-                                .narrow(1, 0, held)?
-                                .contiguous()?
-                                .flatten_all()?
-                                .view(DType::I32)?;
-                            let into = written
-                                .narrow(1, 0, held)?
-                                .contiguous()?
-                                .flatten_all()?
-                                .view(DType::I32)?;
-                            entry.insert((from, into))
-                        }
-                    };
-                    columns::copy_rows(&group_views, &[], into, from)?;
+                    if held == 1 {
+                        columns::copy_rows(&group_views, &[], &into_first, &from_first)?;
+                    } else if held == frames {
+                        columns::copy_rows(&group_views, &[], &into_all, &from_frames)?;
+                    } else {
+                        let (from, into) = match extra_indices.entry(held) {
+                            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                let from = from_frames
+                                    .reshape((rows, frames))?
+                                    .narrow(1, 0, held)?
+                                    .contiguous()?
+                                    .flatten_all()?;
+                                let into = state_frames
+                                    .narrow(1, 0, held)?
+                                    .contiguous()?
+                                    .flatten_all()?
+                                    .view(DType::I32)?;
+                                entry.insert((from, into))
+                            }
+                        };
+                        columns::copy_rows(&group_views, &[], into, from)?;
+                    }
                 }
             }
-
-            let counts = rows * drafts;
-            let ones = self.column(Column::Valid, tokens)?;
-            let tasks = Tensor::cat(
-                &[&committed.index_select(&last, 0)?, &drafted.flatten_all()?],
-                0,
-            )?;
-            let counted = match &valid {
-                Some(valid) => Tensor::cat(
-                    &[&valid.index_select(&last, 0)?, &ones.narrow(0, 0, counts)?],
-                    0,
-                )?,
-                None => ones.clone(),
-            };
-            let accepted = standing_u32.flatten_all()?.view(DType::I32)?;
-            let active = Tensor::cat(&[&self.column(Column::Active, rows)?, &accepted], 0)?;
-            let span = agreed.view(DType::I32)?.add(&ones.narrow(0, 0, rows)?)?;
-            let points = Tensor::cat(&[&span, &self.column(Column::Points, counts)?], 0)?;
-
-            let table = self
-                .column(Column::Commit, (COMMIT_FIELDS, self.layout.rows()))?
-                .narrow(1, 0, tokens)?;
-            let [future, predicates, logical, sampling, verified_len] = self.slots.committed()?;
-            self.commit_tokens(
-                &table,
-                &tasks,
-                &counted,
-                &active,
-                &self.column(Column::Continuation, tokens)?,
-                &points,
-                &future,
-                &predicates,
-                &logical,
-                &sampling,
-                &verified_len,
-            )?;
-
-            let call_slots = self.column(Column::CallSlots, rows)?;
-            let logical = self.slots.logical().index_select(&call_slots, 0)?;
-            let sampling = self.slots.sampling().index_select(&call_slots, 0)?;
 
             let state_slots = self.column(Column::StateSlots, rows)?;
             if let (Some(table), Some(contexts), false) =
@@ -572,13 +630,7 @@ impl Forward for StepRunner {
                 write_rows(table, &state_slots, &columns::continued(contexts, &ids, &last)?)?;
             }
 
-            let proposed = match step_out.propose {
-                Some((prop_tokens, prop_parents)) => {
-                    self.propose((&prop_tokens, &prop_parents), rows)?;
-                    Some(prop_tokens)
-                }
-                None => None,
-            };
+            let proposed = step_out.propose.map(|(prop_tokens, _)| prop_tokens);
 
             let mut scores = scores.into_iter();
             let mut outputs = vec![committed];
@@ -1219,7 +1271,13 @@ impl Runner for StepRunner {
     /// which may be the next step, issued on the stream behind this one; [`Runner::execute`] of
     /// the batch then settles it with the outputs the lander assembled. A batch that does not
     /// overlap starts nothing.
-    fn start(&mut self, batch: &Arc<Batch>, tables: &BlockTables, resume: Waker) -> Result<bool> {
+    fn start(
+        &mut self,
+        batch: &Arc<Batch>,
+        tables: &BlockTables,
+        copy_waits: &mut Vec<Arc<CopyWait>>,
+        resume: Waker,
+    ) -> Result<bool> {
         if !self.overlaps(batch) {
             return Ok(false);
         }
@@ -1233,10 +1291,12 @@ impl Runner for StepRunner {
         ))?);
         let landed = Arc::new(Landed::default());
         let event = lock(&readback).event(&flight.pending);
+        let batch_copy_waits = std::mem::take(copy_waits);
         let landing = Landing {
             flight,
             batch: Arc::clone(batch),
             event,
+            copy_waits: batch_copy_waits,
             readback,
             landed: Arc::clone(&landed),
             resume,
@@ -1266,15 +1326,23 @@ impl Runner for StepRunner {
             .iter()
             .position(|(id, _)| *id == batch.id)
             .and_then(|at| self.flights.remove(at));
-        let served = match launched {
-            Some((_, landed)) => lock(&landed.0).take().unwrap_or(Err(Error::State(
+        if let Some((_, landed)) = launched {
+            // Overlapping batches already awaited both their readback and their own `copy_waits`
+            // on the lander thread; do not call `wait_copies()` on the device worker thread, which
+            // would block on a later pipelined batch's copies.
+            return lock(&landed.0).take().unwrap_or(Err(Error::State(
                 "a step's settling turn came before its lander landed it",
-            ))),
-            None => self.serve(batch, tables),
-        };
+            )));
+        }
 
-        // The copies the batch took end with it, also when it failed.
-        let ended = self.wait_copies();
+        let served = self.serve(batch, tables);
+        let needs_local_wait = self.pending_copy_waits.is_some()
+            || self.content.as_ref().is_some_and(ContentState::has_pending);
+        let ended = if needs_local_wait {
+            self.wait_copies()
+        } else {
+            Ok(())
+        };
         let output = served?;
         ended?;
         Ok(output)
@@ -1299,25 +1367,36 @@ impl Runner for StepRunner {
         }
     }
 
-    fn will_change_protection(&mut self, transitions: &[(storage::runtime::Run, bool)]) -> bool {
+    fn needs_writable_protection(&mut self, transitions: &[(storage::runtime::Run, bool)]) -> bool {
         if transitions.is_empty() {
             return false;
         }
         let changes = Cell::new(false);
         if let Some(hook) = self.page_work.as_mut()
-            && let Err(error) = hook(PageWork::WillChangeProtection(transitions, &changes))
+            && let Err(error) = hook(PageWork::NeedsWritableProtection(transitions, &changes))
         {
             tracing::warn!(%error, "the page-work hook did not report V1 protection change");
         }
         changes.get()
     }
 
-    fn protect_blocks(&mut self, transitions: &[(storage::runtime::Run, bool)]) -> Result<()> {
-        if transitions.is_empty() {
+    fn protect_blocks(
+        &mut self,
+        transitions: &[(storage::runtime::Run, bool)],
+        apply_readonly: bool,
+    ) -> Result<()> {
+        if transitions.is_empty() && !apply_readonly {
             return Ok(());
         }
         match self.page_work.as_mut() {
-            Some(hook) => hook(PageWork::Protect(transitions)),
+            Some(hook) => hook(PageWork::Protect(transitions, apply_readonly)),
+            None => Ok(()),
+        }
+    }
+
+    fn flush_readonly_protections(&mut self) -> Result<()> {
+        match self.page_work.as_mut() {
+            Some(hook) => hook(PageWork::FlushReadOnly),
             None => Ok(()),
         }
     }
@@ -1340,26 +1419,38 @@ impl Runner for StepRunner {
     }
 
     fn copy(&mut self, copies: &[BlockCopy]) -> Result<()> {
+        self.pending_copy_waits = None;
         let copies = match self.content.as_mut() {
             Some(content) => content.copy(copies, self.stream.as_ref())?,
             None => copies.to_vec(),
         };
         let copies = copies.as_slice();
+        let mut waits = Vec::new();
 
         match self.page_work.as_mut() {
-            Some(hook) => hook(PageWork::Copies(copies)),
-            None => match copies.iter().find(|copy| !copy.runs.is_empty()) {
-                Some(copy) => Err(Error::Unsupported(format!(
-                    "the copies of request {} reach a runner that was given nothing that \
-                     issues them",
-                    copy.request.0
-                ))),
-                None => Ok(()),
-            },
+            Some(hook) => hook(PageWork::Copies(copies, &mut waits))?,
+            None => {
+                if let Some(copy) = copies.iter().find(|copy| !copy.runs.is_empty()) {
+                    return Err(Error::Unsupported(format!(
+                        "the copies of request {} reach a runner that was given nothing that \
+                         issues them",
+                        copy.request.0
+                    )));
+                }
+            }
         }
+        if !self.content.as_ref().is_some_and(ContentState::has_pending) {
+            self.pending_copy_waits = Some(waits);
+        }
+        Ok(())
+    }
+
+    fn take_copy_waits(&mut self) -> Option<Vec<Arc<CopyWait>>> {
+        self.pending_copy_waits.take()
     }
 
     fn wait_copies(&mut self) -> Result<()> {
+        self.pending_copy_waits = None;
         let ended = match self.page_work.as_mut() {
             Some(hook) => hook(PageWork::Ended),
             None => Ok(()),

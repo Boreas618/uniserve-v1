@@ -80,6 +80,10 @@ pub(super) struct Thread {
     /// Gates for earlier subset-dispatched local jobs (such as `encode_image` on a sibling TP
     /// rank) that this worker passed; drained before entering any subsequent collective batch.
     pending_passes: Vec<PassGate>,
+    /// Last instant a device batch was active; deferred `ReadWrite -> ReadOnly` VMM downgrades
+    /// flush only after a sustained idle window or at a `Job::Control` barrier so brief
+    /// inter-batch gaps never trigger `ReadOnly -> ReadWrite` `settle()` bubbles.
+    last_active: Instant,
 }
 
 impl Thread {
@@ -127,6 +131,7 @@ impl Thread {
             launched: 0,
             open: BTreeSet::new(),
             pending_passes: Vec::new(),
+            last_active: Instant::now(),
         }
     }
 
@@ -237,6 +242,24 @@ impl Thread {
                         "a worker's job failed"
                     );
                     self.queue.complete(submission, Err(error));
+                }
+            }
+
+            // Flush deferred V1 `ReadWrite -> ReadOnly` VMM downgrades only once the worker has
+            // remained genuinely idle past a sustained window, so active traffic and back-to-back
+            // bursts never trigger mid-decode `settle()` + `cuMemSetAccess(ReadWrite)` stalls.
+            if !self.open.is_empty() || !self.queue.is_idle() {
+                self.last_active = Instant::now();
+            } else if self.sticky.is_none()
+                && self.last_active.elapsed() >= Duration::from_secs(300)
+            {
+                if let Err(error) = self.flush_readonly_protections() {
+                    tracing::warn!(
+                        device = ?self.device,
+                        %error,
+                        "flushing deferred V1 read-only segment protections failed"
+                    );
+                    self.check_sticky();
                 }
             }
         }
@@ -525,10 +548,10 @@ impl Thread {
         }
 
         self.write_tables()?;
-        let copies = if sequence.is_some() && !is_alone {
+        let mut copies = if sequence.is_some() && !is_alone {
             self.start_copies(index, batch.copy_budget)
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new())
         };
 
         // The step's range markers are launched by the graphs, around the forward itself, which
@@ -549,7 +572,7 @@ impl Thread {
             let queue = Arc::clone(&self.queue);
             let resume: Waker = Arc::new(move || queue.resume(sequence));
 
-            match self.runners[index].start(&batch, &self.tables, resume) {
+            match self.runners[index].start(&batch, &self.tables, &mut copies.2, resume) {
                 Ok(false) => {}
                 Ok(true) => {
                     return Ok(ControlFlow::Continue(Job::Resume {
@@ -590,12 +613,16 @@ impl Thread {
         batch: &Batch,
         sequence: u64,
         output: Result<BatchOutput>,
-        (copies, issuers): Started,
+        (copies, sync_issuers, copy_waits): Started,
         (queued, started): (Duration, Instant),
     ) -> Result<(BatchOutput, Vec<Request>)> {
-        // The batch ends with its copies, whichever runners issued them.
+        // Wait for any per-batch copy events that were not handed off to a lander thread, and
+        // for runners that still require a synchronous `wait_copies` barrier.
         let output = output.and_then(|output| {
-            for &index in &issuers {
+            for wait in &copy_waits {
+                wait.wait()?;
+            }
+            for &index in &sync_issuers {
                 self.runners[index].wait_copies()?;
             }
             Ok(output)
@@ -753,25 +780,35 @@ impl Thread {
         }
 
         // `cuMemSetAccess` modifies GPU MMU page-table entries synchronously without stream
-        // ordering in both directions (`ReadWrite -> ReadOnly` and `ReadOnly -> ReadWrite`). When
-        // any mapped segment will flip protection, drain all in-flight pipelined batches and
-        // copies first so no running kernel accesses a segment during TLB invalidation.
-        if !protections.is_empty()
+        // ordering. Only `ReadOnly -> ReadWrite` upgrades must run before this batch launches,
+        // draining in-flight work first; `ReadWrite -> ReadOnly` downgrades are recorded in O(1)
+        // and flushed once the worker goes idle or settles at a control barrier, keeping active
+        // `queue_depth = 2` decode free of pipeline-drain bubbles.
+        let needs_writable = !protections.is_empty()
             && self
                 .runners
                 .iter_mut()
-                .any(|runner| runner.will_change_protection(&protections))
-        {
+                .any(|runner| runner.needs_writable_protection(&protections));
+        if needs_writable {
             self.settle()?;
         }
 
         for runner in &mut self.runners {
             if !protections.is_empty() {
-                runner.protect_blocks(&protections)?;
+                runner.protect_blocks(&protections, false)?;
             }
             if !changes.is_empty() {
                 runner.write_tables(&changes)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Flushes deferred V1 `ReadWrite -> ReadOnly` VMM protections across all runners when the
+    /// device is settled/idle.
+    fn flush_readonly_protections(&mut self) -> Result<()> {
+        for runner in &mut self.runners {
+            runner.flush_readonly_protections()?;
         }
         Ok(())
     }
@@ -836,7 +873,7 @@ impl Thread {
             && self
                 .runners
                 .iter_mut()
-                .any(|runner| runner.will_change_protection(&dest_protections))
+                .any(|runner| runner.needs_writable_protection(&dest_protections))
             && let Err(error) = self.settle()
         {
             tracing::warn!(
@@ -846,18 +883,28 @@ impl Thread {
             );
         }
 
-        // Each runner issues its copies in one call, in the order they were queued.
+        // Each runner issues its copies in one call, in the order they were queued. Runners that
+        // return async `CopyWait` handles cover their copies without blocking `thread="device"`.
         let mut issued = BTreeMap::new();
+        let mut sync_issuers = Vec::new();
+        let mut copy_waits = Vec::new();
         for (&runner, copies) in &given {
             let result = self.runners[runner].copy(copies);
-            if let Err(error) = &result {
-                tracing::warn!(
-                    device = ?self.device,
-                    runner,
-                    %error,
-                    copies = copies.len(),
-                    "the copies a runner was passed were not issued and are reported failed"
-                );
+            match &result {
+                Ok(()) => match self.runners[runner].take_copy_waits() {
+                    Some(waits) => copy_waits.extend(waits),
+                    None => sync_issuers.push(runner),
+                },
+                Err(error) => {
+                    tracing::warn!(
+                        device = ?self.device,
+                        runner,
+                        %error,
+                        copies = copies.len(),
+                        "the copies a runner was passed were not issued and are reported failed"
+                    );
+                    sync_issuers.push(runner);
+                }
             }
             issued.insert(runner, result.is_ok());
         }
@@ -869,7 +916,7 @@ impl Thread {
                 (request, ok)
             })
             .collect();
-        (started, given.into_keys().collect())
+        (started, sync_issuers, copy_waits)
     }
 
     /// The runner that runs a copy whose runs lie in `regions`, those of both runs of each of its

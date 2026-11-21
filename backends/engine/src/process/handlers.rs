@@ -122,6 +122,16 @@ pub(crate) fn close_respond_span_sync(span: RespondSpan) -> Vec<wire::ProbeSampl
         .collect()
 }
 
+/// Closes one `Handler::respond` probe span asynchronously on the engine's probe thread so
+/// steady-state intermediate decode steps do not block `FormatEvents` on a synchronous probe
+/// round-trip; samples flush to the daemon on the next metrics tick.
+pub(crate) fn close_respond_span_async(span: RespondSpan) {
+    if !crate::probes::attached("Handler::respond") {
+        return;
+    }
+    crate::probes::close(build_respond_closed(span));
+}
+
 fn build_respond_closed(span: RespondSpan) -> registry::Closed {
     let mut closed = registry::Closed::new(
         uniserve::probe::Function::new("Handler::respond", false),

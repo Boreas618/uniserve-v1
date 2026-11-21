@@ -185,6 +185,161 @@ impl Op for SlotCommit {
     }
 }
 
+/// Fused verification epilogue: computes per-row accepted draft counts and last standing
+/// indices, prepares recurrent-state frame copy indices, commits verified and accepted-draft
+/// rows into request-slot state, installs the next step's speculative proposal columns, and
+/// gathers updated per-call `logical` and `sampling` positions in a single launch.
+pub struct VerifyCommit;
+
+/// The arguments of [`VerifyCommit`].
+pub struct VerifyCommitArgs<'a> {
+    pub columns: &'a Tensor,
+    pub commit_mask: &'a Tensor,
+    pub firsts: &'a Tensor,
+    pub committed: &'a Tensor,
+    pub ids: &'a Tensor,
+    pub valid: &'a Tensor,
+    pub active: &'a Tensor,
+    pub continuation: &'a Tensor,
+    pub points: &'a Tensor,
+    pub call_slots: &'a Tensor,
+    pub prop_tokens: &'a Tensor,
+    pub prop_parents: &'a Tensor,
+    pub token_frames: &'a Tensor,
+    pub state_frames: &'a Tensor,
+    pub future: &'a mut Tensor,
+    pub future_parents: &'a mut Tensor,
+    pub predicates: &'a mut Tensor,
+    pub logical: &'a mut Tensor,
+    pub sampling: &'a mut Tensor,
+    pub verified: &'a mut Tensor,
+    pub penalties: &'a mut Tensor,
+    pub agreed_out: &'a mut Tensor,
+    pub last_out: &'a mut Tensor,
+    pub logical_out: &'a mut Tensor,
+    pub sampling_out: &'a mut Tensor,
+    pub from_frames: &'a mut Tensor,
+    pub from_first: &'a mut Tensor,
+    pub into_first: &'a mut Tensor,
+    pub rows: usize,
+    pub drafts: usize,
+    pub frames: usize,
+    pub write_proposal: usize,
+}
+
+impl Op for VerifyCommit {
+    const NAME: &'static str = "verify_commit";
+    type Args<'a> = VerifyCommitArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut VerifyCommitArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.columns),
+            Arg::Read(arguments.commit_mask),
+            Arg::Read(arguments.firsts),
+            Arg::Read(arguments.committed),
+            Arg::Read(arguments.ids),
+            Arg::Read(arguments.valid),
+            Arg::Read(arguments.active),
+            Arg::Read(arguments.continuation),
+            Arg::Read(arguments.points),
+            Arg::Read(arguments.call_slots),
+            Arg::Read(arguments.prop_tokens),
+            Arg::Read(arguments.prop_parents),
+            Arg::Read(arguments.token_frames),
+            Arg::Read(arguments.state_frames),
+            Arg::Write(arguments.future),
+            Arg::Write(arguments.future_parents),
+            Arg::Write(arguments.predicates),
+            Arg::Write(arguments.logical),
+            Arg::Write(arguments.sampling),
+            Arg::Write(arguments.verified),
+            Arg::Write(arguments.penalties),
+            Arg::Write(arguments.agreed_out),
+            Arg::Write(arguments.last_out),
+            Arg::Write(arguments.logical_out),
+            Arg::Write(arguments.sampling_out),
+            Arg::Write(arguments.from_frames),
+            Arg::Write(arguments.from_first),
+            Arg::Write(arguments.into_first),
+            Arg::from(arguments.rows),
+            Arg::from(arguments.drafts),
+            Arg::from(arguments.frames),
+            Arg::from(arguments.write_proposal),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<VerifyCommitArgs<'a>> {
+        let [
+            columns,
+            commit_mask,
+            firsts,
+            committed,
+            ids,
+            valid,
+            active,
+            continuation,
+            points,
+            call_slots,
+            prop_tokens,
+            prop_parents,
+            token_frames,
+            state_frames,
+            future,
+            future_parents,
+            predicates,
+            logical,
+            sampling,
+            verified,
+            penalties,
+            agreed_out,
+            last_out,
+            logical_out,
+            sampling_out,
+            from_frames,
+            from_first,
+            into_first,
+            rows,
+            drafts,
+            frames,
+            write_proposal,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(VerifyCommitArgs {
+            columns: columns.read()?,
+            commit_mask: commit_mask.read()?,
+            firsts: firsts.read()?,
+            committed: committed.read()?,
+            ids: ids.read()?,
+            valid: valid.read()?,
+            active: active.read()?,
+            continuation: continuation.read()?,
+            points: points.read()?,
+            call_slots: call_slots.read()?,
+            prop_tokens: prop_tokens.read()?,
+            prop_parents: prop_parents.read()?,
+            token_frames: token_frames.read()?,
+            state_frames: state_frames.read()?,
+            future: future.write()?,
+            future_parents: future_parents.write()?,
+            predicates: predicates.write()?,
+            logical: logical.write()?,
+            sampling: sampling.write()?,
+            verified: verified.write()?,
+            penalties: penalties.write()?,
+            agreed_out: agreed_out.write()?,
+            last_out: last_out.write()?,
+            logical_out: logical_out.write()?,
+            sampling_out: sampling_out.write()?,
+            from_frames: from_frames.write()?,
+            from_first: from_first.write()?,
+            into_first: into_first.write()?,
+            rows: rows.integer()?,
+            drafts: drafts.integer()?,
+            frames: frames.integer()?,
+            write_proposal: write_proposal.integer()?,
+        })
+    }
+}
+
 /// What the base lends the `sample` operator's kernel of the rows of a step: every row's
 /// sampling parameters and the state of the slot it continues, which shape its logits, and the
 /// draws a sampled step takes its tokens by.

@@ -1097,9 +1097,19 @@ pub(crate) fn fill_state(
             let stride_q = bucket_tokens / bucket_rows.max(1);
             let slot_base = index * stride_q;
             let (first, last) = (offset(row), offset(row + 1).min(rows.tokens()));
-            for ahead in 0..last.saturating_sub(first).min(stride_q) {
-                let position = crate::batch::cache::LIVE + 1 + ahead as u32;
-                token_blocks[slot_base + ahead] = writable(slot, position, "verification's block")?;
+            let count = last.saturating_sub(first).min(stride_q);
+            for ahead in 0..count {
+                token_blocks[slot_base + ahead] = if ahead + 1 == count {
+                    // Alias the final verification token's checkpoint onto `live[index]`:
+                    // recurrent kernels (`gdn_cuda`, `causal_conv1d_cuda`) write directly to
+                    // `live` once and skip the redundant trailing write, and when all drafts
+                    // stand (`agreed == drafts`), `copy_rows_batch` sees `dst == src` and skips
+                    // copying this row altogether.
+                    live[index]
+                } else {
+                    let position = crate::batch::cache::LIVE + 1 + ahead as u32;
+                    writable(slot, position, "verification's block")?
+                };
             }
         }
     }

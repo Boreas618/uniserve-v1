@@ -197,7 +197,13 @@ impl Runner for LoggingRunner {
 
     /// A runner with steps in flight launches every batch with rows and returns: the test ends
     /// its device work.
-    fn start(&mut self, batch: &Arc<Batch>, tables: &BlockTables, resume: Waker) -> Result<bool> {
+    fn start(
+        &mut self,
+        batch: &Arc<Batch>,
+        tables: &BlockTables,
+        _copy_waits: &mut Vec<Arc<crate::runner::CopyWait>>,
+        resume: Waker,
+    ) -> Result<bool> {
         let _ = tables;
         let Some(in_flight) = &self.in_flight else {
             return Ok(false);

@@ -1452,7 +1452,7 @@ impl Scheduler {
     /// it has a device copy and no host copy (SD §4.4 "The write policy"). A step whose values
     /// switch the host tier off offloads nothing (`kv_cache_config.host_tier`).
     pub(super) fn offload(&mut self, pages: &[u64]) {
-        if !self.budget.host_tier {
+        if !self.budget.host_tier || (pages.is_empty() && !self.kv.has_offload_retries()) {
             return;
         }
         let storing = self.host_stores();

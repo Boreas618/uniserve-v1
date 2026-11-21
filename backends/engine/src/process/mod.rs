@@ -167,6 +167,135 @@ enum Completed {
     Noop,
 }
 
+/// Number of persistent worker threads handling concurrent `HandleBytes` and `FormatEvents` RPCs.
+const WORK_POOL_THREADS: usize = 16;
+
+/// Pool of engine-hosted wasm protocol `HandlerHost` instances, split into:
+/// - a pooled set for concurrent inference `HandleBytes` / `FormatEvents` calls, and
+/// - a dedicated `admin` slot for `/metrics` and `/admin*` scrapes carrying large snapshots so
+///   observability traffic never serializes or stalls token streaming.
+struct HandlerPool {
+    pool: std::sync::Mutex<Vec<handlers::HandlerHost>>,
+    admin: std::sync::Mutex<Option<handlers::HandlerHost>>,
+    epoch: AtomicU64,
+}
+
+impl HandlerPool {
+    fn new() -> Self {
+        Self {
+            pool: std::sync::Mutex::new(Vec::new()),
+            admin: std::sync::Mutex::new(None),
+            epoch: AtomicU64::new(0),
+        }
+    }
+
+    /// Invalidates all cached handler instances after a package or generation change.
+    fn reset(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        service::lock(&self.pool).clear();
+        *service::lock(&self.admin) = None;
+    }
+
+    fn build(
+        builtins: &proto::config::Package,
+        package: Option<&proto::config::Package>,
+        context: handlers::HandlerContext,
+    ) -> Result<handlers::HandlerHost> {
+        let built = crate::package::module(builtins).map_err(|err| anyhow::anyhow!("{err}"))?;
+        let module = package
+            .map(crate::package::module)
+            .transpose()
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        handlers::HandlerHost::new(&built, module.as_ref(), "/", context)
+            .map_err(|err| anyhow::anyhow!("{err}"))
+    }
+
+    /// Checks out a pooled inference `HandlerHost` (creating one on demand if none are idle).
+    fn checkout(
+        &self,
+        builtins: &proto::config::Package,
+        package: Option<&proto::config::Package>,
+        context: handlers::HandlerContext,
+    ) -> Result<PooledHandler<'_>> {
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let existing = service::lock(&self.pool).pop();
+        let host = match existing {
+            Some(host) => {
+                host.set_context(context);
+                host
+            }
+            None => Self::build(builtins, package, context)?,
+        };
+        Ok(PooledHandler {
+            pool: self,
+            epoch,
+            host: Some(host),
+        })
+    }
+
+    /// Runs `f` on the dedicated observability/admin `HandlerHost` without contending on the
+    /// inference pool.
+    fn with_admin<T>(
+        &self,
+        builtins: &proto::config::Package,
+        package: Option<&proto::config::Package>,
+        context: handlers::HandlerContext,
+        f: impl FnOnce(&mut handlers::HandlerHost) -> std::result::Result<T, registry::Error>,
+    ) -> Result<T> {
+        let mut guard = service::lock(&self.admin);
+        if let Some(host) = guard.as_ref() {
+            host.set_context(context);
+        } else {
+            *guard = Some(Self::build(builtins, package, context)?);
+        }
+        let host = guard
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("admin handler host missing"))?;
+        match f(host) {
+            Ok(value) => Ok(value),
+            Err(err) => {
+                if matches!(err, registry::Error::Fault(_) | registry::Error::Ended(_)) {
+                    *guard = None;
+                }
+                Err(anyhow::anyhow!("{err}"))
+            }
+        }
+    }
+}
+
+/// RAII checkout guard returning a healthy `HandlerHost` to [`HandlerPool`] on drop unless
+/// discarded after a wasm fault or invalidated by a generation change.
+struct PooledHandler<'a> {
+    pool: &'a HandlerPool,
+    epoch: u64,
+    host: Option<handlers::HandlerHost>,
+}
+
+impl PooledHandler<'_> {
+    fn get_mut(&mut self) -> &mut handlers::HandlerHost {
+        self.host.as_mut().expect("pooled handler present")
+    }
+
+    fn discard(&mut self) {
+        self.host = None;
+    }
+}
+
+impl Drop for PooledHandler<'_> {
+    fn drop(&mut self) {
+        let Some(host) = self.host.take() else {
+            return;
+        };
+        if self.pool.epoch.load(Ordering::Acquire) != self.epoch {
+            return;
+        }
+        let mut pool = service::lock(&self.pool.pool);
+        if self.pool.epoch.load(Ordering::Acquire) == self.epoch && pool.len() < WORK_POOL_THREADS {
+            pool.push(host);
+        }
+    }
+}
+
 /// A job: work off the control thread, which returns what the control thread applies when it
 /// ends.
 type Job = Box<dyn FnOnce() -> Completed + Send>;
@@ -559,6 +688,12 @@ pub(crate) struct MainProcess {
     /// serve.
     grow: bool,
     operations: Sender<Job>,
+    /// Persistent worker thread pool for high-frequency `HandleBytes` and `FormatEvents` RPCs,
+    /// avoiding per-RPC OS thread creation and stack mmap/munmap overhead.
+    work_pool: Sender<Job>,
+    /// Dedicated persistent worker for observability `/metrics` and `/admin*` `HandleBytes` RPCs
+    /// so scrapes never queue behind high-rate token-streaming `FormatEvents` traffic.
+    admin_pool: Sender<Job>,
     watchdog: Watchdog,
     /// The metrics' running sums since the start, and each scheduler's lifetime counts as its
     /// last statistics stated them (steps, batches, schedule calls).
@@ -574,9 +709,9 @@ pub(crate) struct MainProcess {
     /// states, each with where its response goes; and the id the next ask takes.
     rooms: BTreeMap<u64, Sender<std::result::Result<(), String>>>,
     next_room: u64,
-    /// Engine-hosted wasm protocol `Handler`, lazily opened over
-    /// `uniserve-builtins` and the deployment's module when `HandleBytes` first arrives.
-    handler: Arc<std::sync::Mutex<Option<handlers::HandlerHost>>>,
+    /// Engine-hosted wasm protocol `Handler` pool (inference pool + isolated `/metrics`/`/admin`
+    /// host), lazily instantiated over `uniserve-builtins` and the deployment's module.
+    handlers: Arc<HandlerPool>,
     /// Engine-hosted wasm `Controller` runtime, lazily opened over
     /// `uniserve-builtins` and the deployment's module when `TuneControllers` arrives.
     controller: Arc<std::sync::Mutex<Option<controllers::ControllerHost>>>,
@@ -623,6 +758,37 @@ impl MainProcess {
             })
             .context("starting the operations thread")?;
 
+        let (work_pool, pool_jobs) = crossbeam_channel::unbounded::<Job>();
+        for worker_idx in 0..WORK_POOL_THREADS {
+            let rx = pool_jobs.clone();
+            let done = completed.0.clone();
+            std::thread::Builder::new()
+                .name(format!("work-pool-{worker_idx}"))
+                .spawn(move || {
+                    for job in rx {
+                        if done.send(job()).is_err() {
+                            return;
+                        }
+                    }
+                })
+                .context("starting the engine work pool")?;
+        }
+
+        let (admin_pool, admin_jobs) = crossbeam_channel::unbounded::<Job>();
+        {
+            let done = completed.0.clone();
+            std::thread::Builder::new()
+                .name("admin-pool".to_owned())
+                .spawn(move || {
+                    for job in admin_jobs {
+                        if done.send(job()).is_err() {
+                            return;
+                        }
+                    }
+                })
+                .context("starting the engine admin pool")?;
+        }
+
         let report_period = launch.engine_config.worker.report_period;
         let options = launch.engine_config.graph_options();
         Ok(Self {
@@ -657,6 +823,8 @@ impl MainProcess {
             warmed: false,
             grow: false,
             operations,
+            work_pool,
+            admin_pool,
             metrics: wire::Metrics::default(),
             lifetime: Vec::new(),
             next_metrics: Instant::now() + report_period,
@@ -664,7 +832,7 @@ impl MainProcess {
             announced: None,
             rooms: BTreeMap::new(),
             next_room: 1,
-            handler: Arc::new(std::sync::Mutex::new(None)),
+            handlers: Arc::new(HandlerPool::new()),
             controller: Arc::new(std::sync::Mutex::new(None)),
             router: Arc::new(std::sync::Mutex::new(router::Router::default())),
             chat: None,
@@ -712,7 +880,7 @@ impl MainProcess {
     /// compute requests via `ChatEngine`, routes them through the deployment's wasm `Schedule`,
     /// and returns either an immediate wire reply or a [`wire::ComputeTask`] for `Leader::submit`.
     fn handle_bytes(&mut self, front: usize, req: wire::HandleBytes) {
-        let slot = Arc::clone(&self.handler);
+        let handlers = Arc::clone(&self.handlers);
         let router_slot = Arc::clone(&self.router);
         let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
         // The generation whose processor renders the request's prompt and parses its
@@ -726,9 +894,10 @@ impl MainProcess {
         let agreed = self.agreed;
         let arrived_at = crate::probes::now();
 
-        self.work(Box::new(move || {
+        let is_observability =
+            req.is_admin || !req.stats_json.is_empty() || !req.events_json.is_empty();
+        let job: Job = Box::new(move || {
             let result = (|| -> Result<Option<wire::operated::Reports>> {
-                let mut guard = service::lock(&slot);
                 let context = handlers::HandlerContext {
                     models: req.models,
                     capabilities: req.capabilities,
@@ -736,38 +905,33 @@ impl MainProcess {
                     events_json: req.events_json,
                     generation_config: chat.generation_config().to_vec(),
                 };
-                if let Some(host) = guard.as_ref() {
-                    host.set_context(context);
-                } else {
-                    let built = crate::package::module(&builtins)
-                        .map_err(|err| anyhow::anyhow!("{err}"))?;
-                    let module = package
-                        .as_ref()
-                        .map(crate::package::module)
-                        .transpose()
-                        .map_err(|err| anyhow::anyhow!("{err}"))?;
-                    let host = handlers::HandlerHost::new(&built, module.as_ref(), "/", context)
-                        .map_err(|err| anyhow::anyhow!("{err}"))?;
-                    *guard = Some(host);
-                }
-                let host = guard
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("handler host missing"))?;
                 let policy = handlers::RequestPolicy {
                     is_admin: req.is_admin,
                     api_key: req.api_key,
                     max_request_body: usize::try_from(req.max_request_body).unwrap_or(0),
                     max_request_head: usize::try_from(req.max_request_head).unwrap_or(0),
                 };
-                let accepted = match host.accept_with(&req.input, &policy) {
-                    Ok(frame) => frame,
-                    Err(err) => {
-                        if matches!(err, registry::Error::Fault(_) | registry::Error::Ended(_)) {
-                            // Reset a poisoned wasm handler store so subsequent connections
-                            // instantiate a clean `HandlerHost` instead of failing permanently.
-                            *guard = None;
+                let mut pooled_host: Option<PooledHandler<'_>> = None;
+                let accepted = if is_observability {
+                    handlers.with_admin(&builtins, package.as_ref(), context, |host| {
+                        host.accept_with(&req.input, &policy)
+                    })?
+                } else {
+                    let mut pooled = handlers.checkout(&builtins, package.as_ref(), context)?;
+                    match pooled.get_mut().accept_with(&req.input, &policy) {
+                        Ok(frame) => {
+                            pooled_host = Some(pooled);
+                            frame
                         }
-                        return Err(anyhow::anyhow!("{err}"));
+                        Err(err) => {
+                            if matches!(
+                                err,
+                                registry::Error::Fault(_) | registry::Error::Ended(_)
+                            ) {
+                                pooled.discard();
+                            }
+                            return Err(anyhow::anyhow!("{err}"));
+                        }
                     }
                 };
                 let handled = match accepted {
@@ -797,6 +961,15 @@ impl MainProcess {
                         key,
                         request,
                     } => {
+                        let mut pooled = match pooled_host.take() {
+                            Some(pooled) => pooled,
+                            None => handlers.checkout(
+                                &builtins,
+                                package.as_ref(),
+                                handlers::HandlerContext::default(),
+                            )?,
+                        };
+                        let host = pooled.get_mut();
                         let respond_failed =
                             |host: &mut handlers::HandlerHost,
                              key: &str,
@@ -971,20 +1144,31 @@ impl MainProcess {
                 id: req.id,
                 result,
             }
-        }));
+        });
+        if is_observability {
+            if self.admin_pool.send(job).is_err() {
+                let reason = "the engine admin pool ended".to_owned();
+                self.fail(
+                    reason.clone(),
+                    lifecycle::fault(proto::process::FaultKind::Work, reason, None),
+                );
+            }
+        } else {
+            self.work_pooled(job);
+        }
     }
 
     /// `FormatEvents`: applies timestamped scheduler events to an opaque [`chat::ChatFormatSession`],
     /// runs `Handler::respond` probes synchronously, and formats outbound wire bytes through the
     /// engine-hosted wasm `HandlerHost`.
     fn format_events(&mut self, front: usize, req: wire::FormatEvents) {
-        let slot = Arc::clone(&self.handler);
+        let handlers = Arc::clone(&self.handlers);
         let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
         let fallback_modules =
             crate::package::processor::Modules::of(&builtins, package.as_ref());
         let chat = self.chat_engine();
 
-        self.work(Box::new(move || {
+        self.work_pooled(Box::new(move || {
             let result = (|| -> Result<Option<wire::operated::Reports>> {
                 let mut session: chat::ChatFormatSession =
                     service::msgpack::decode(&req.session)
@@ -1002,31 +1186,30 @@ impl MainProcess {
                                   request: &uniserve::request::Request,
                                   outputs: &[uniserve::handler::Output]|
                  -> std::result::Result<uniserve::handler::Response, String> {
-                    // Lock `HandlerHost` only around the short wasm `respond` call so tokenization
-                    // and reasoning/tool parsing run concurrently across worker threads.
-                    let mut guard = service::lock(&slot);
-                    if guard.is_none() {
-                        let built =
-                            crate::package::module(&builtins).map_err(|err| err.to_string())?;
-                        let module = package
-                            .as_ref()
-                            .map(crate::package::module)
-                            .transpose()
-                            .map_err(|err| err.to_string())?;
-                        let host = handlers::HandlerHost::new(
-                            &built,
-                            module.as_ref(),
-                            "/",
+                    // Check out a pooled `HandlerHost` so concurrent `FormatEvents` RPCs format
+                    // tokens in parallel and never contend with `/metrics` scrapes.
+                    let mut pooled = handlers
+                        .checkout(
+                            &builtins,
+                            package.as_ref(),
                             handlers::HandlerContext::default(),
                         )
                         .map_err(|err| err.to_string())?;
-                        *guard = Some(host);
+                    match pooled
+                        .get_mut()
+                        .respond_without_probe(key, request, outputs)
+                    {
+                        Ok(resp) => Ok(resp),
+                        Err(err) => {
+                            if matches!(
+                                err,
+                                registry::Error::Fault(_) | registry::Error::Ended(_)
+                            ) {
+                                pooled.discard();
+                            }
+                            Err(err.to_string())
+                        }
                     }
-                    let host = guard
-                        .as_mut()
-                        .ok_or_else(|| "handler host missing".to_owned())?;
-                    host.respond_without_probe(key, request, outputs)
-                        .map_err(|err| err.to_string())
                 };
                 let formatted = chat
                     .format_events(&mut session, Some(&fallback_modules), respond_fn, decoded)
@@ -1366,6 +1549,18 @@ impl MainProcess {
             self.fail(
                 reason.clone(),
                 lifecycle::fault(proto::process::FaultKind::Operations, reason, None),
+            );
+        }
+    }
+
+    /// Dispatches a high-frequency RPC (`HandleBytes`, `FormatEvents`) onto the persistent worker
+    /// pool so the hot serving path pays zero OS thread creation overhead.
+    fn work_pooled(&mut self, job: Job) {
+        if self.work_pool.send(job).is_err() {
+            let reason = "the engine work pool ended".to_owned();
+            self.fail(
+                reason.clone(),
+                lifecycle::fault(proto::process::FaultKind::Work, reason, None),
             );
         }
     }
@@ -1978,7 +2173,7 @@ impl MainProcess {
         self.launch.engine_config.builtins = builtins;
         self.launch.engine_config.package = package;
         crate::probes::serve(&self.options.builtins, self.options.package.as_ref());
-        *service::lock(&self.handler) = None;
+        self.handlers.reset();
         *service::lock(&self.controller) = None;
         service::lock(&self.router).clear();
         self.operated(front, id, Ok(Some(reports::program_applied(true, built))));
@@ -2223,7 +2418,7 @@ impl MainProcess {
             self.announce(true);
             // The probes, handlers, and routing schedule of the packages that serve from now on.
             crate::probes::serve(&self.options.builtins, self.options.package.as_ref());
-            *service::lock(&self.handler) = None;
+            self.handlers.reset();
             service::lock(&self.router).clear();
         }
         self.report(lifecycle::report(proto::process::report::Kind::Switched(
@@ -2443,7 +2638,7 @@ impl MainProcess {
             engine.set_bounds(kept.bounds);
             self.announce(true);
             crate::probes::serve(&self.options.builtins, self.options.package.as_ref());
-            *service::lock(&self.handler) = None;
+            self.handlers.reset();
             service::lock(&self.router).clear();
         }
         self.grow_after_update();
