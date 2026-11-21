@@ -985,6 +985,11 @@ impl PackageModel {
             .into_objects();
         let mut registry =
             Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
+        // A kernel the trapped registry took down after its fault stays down in the one that
+        // replaces it.
+        for (interface, key) in loaded.registry.taken_down().to_vec() {
+            registry.take_down(&interface, &key);
+        }
         // Isolate `Model::open` from any enclosing `examine` / `capture` context so reopening
         // over cached tensors never records `open`'s weight-loading operator calls into the
         // caller's launch table or touches a capture stream.
@@ -1012,20 +1017,26 @@ impl PackageModel {
     /// model's already-cached device weights (zero checkpoint I/O), enabling parallel CUDA graph
     /// capture across threads on the same device without contending on a single Wasm store mutex.
     pub fn clone_instance(&self) -> nn::Result<Arc<Self>> {
-        let (objects, host, checkpoint) = {
+        let ((objects, host, checkpoint), taken_down) = {
             let loaded = lock(&self.instance.0);
             let host = lock(&loaded.host);
-            host.cloned_from(
-                self.files.clone(),
-                self.bracketed.clone(),
-                self.mesh,
-                self.order.clone(),
-            )
-            .into_objects()
+            let cloned = host
+                .cloned_from(
+                    self.files.clone(),
+                    self.bracketed.clone(),
+                    self.mesh,
+                    self.order.clone(),
+                )
+                .into_objects();
+            (cloned, loaded.registry.taken_down().to_vec())
         };
         let mut registry =
             Registry::with_builtins(&self.builtins, self.module.as_ref(), objects, Budget::MODEL)
                 .map_err(refused)?;
+        // The clone serves what this instance serves: what its registry took down stays down.
+        for (interface, key) in taken_down {
+            registry.take_down(&interface, &key);
+        }
         let open_ctx = ops::Context::meta(None);
         open_ctx.set_kernels(Arc::new(crate::modules::kernels::generation(0)));
         let open_guard = open_ctx.enter();

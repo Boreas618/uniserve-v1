@@ -1,0 +1,163 @@
+//! A fault of the deployment's module after commit: the registration at
+//! fault is taken down, and the key resolves to what it covered; a registration that covered
+//! nothing is served again by a fresh instance of the module, under the same table.
+//!
+//! The two modules are written in WebAssembly text against the module boundary itself: the
+//! built-in packages' module registers a model `m`, whose call launches the kernel `k`, and the
+//! kernel `k` itself; the deployment's module registers its own `k` over the built-in one and a
+//! kernel `trap` that covers nothing, and both of its kernels trap.
+
+#![cfg(test)]
+
+use registry::{Argument, Budget, Error, Module, Objects, Registry};
+
+/// The data both modules hold: the names they register at, and the replies they give.
+const DATA: &str = r#"
+    (data (i32.const 0) "Model")
+    (data (i32.const 8) "m")
+    (data (i32.const 16) "Kernel")
+    (data (i32.const 24) "k")
+    (data (i32.const 32) "trap")
+    ;; `Ok(())`, and `Ok` of no tensors.
+    (data (i32.const 48) "\00")
+    (data (i32.const 56) "\00\00")
+"#;
+
+/// A module of this base's ABI whose `main` is `main` and whose `uniserve_invoke` is `invoke`.
+fn module(main: &str, invoke: &str) -> Module {
+    let text = format!(
+        r#"(module
+            (@custom "uniserve_abi" "{identity}")
+            (import "uniserve" "register"
+                (func $register (param i32 i32 i32 i32 i32 i32) (result i32)))
+            (import "uniserve" "call"
+                (func $call (param i32 i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            {DATA}
+            (func (export "uniserve_alloc") (param i32) (result i32) i32.const 1024)
+            (func (export "uniserve_free") (param i32 i32))
+            (func (export "uniserve_invoke")
+                (param $dispatch i32) (param $entry i32) (param $method i32)
+                (param $input i32) (param $len i32) (result i64)
+                {invoke})
+            (func (export "main") (param i32 i32) (result i32)
+                {main}
+                i32.const 0))"#,
+        identity = uniserve::abi::IDENTITY
+    );
+    Module::new(&wat::parse_str(text).expect("the module parses")).expect("the module compiles")
+}
+
+/// The reply at `pointer` of `len` bytes, packed as `uniserve_invoke` returns it.
+fn reply(pointer: u32, len: u32) -> String {
+    format!("i64.const {}", uniserve::abi::pack(pointer, len))
+}
+
+/// The built-in packages' module: the model `m` (entry 1), which launches `k`, and the kernel `k`
+/// (entry 2).
+fn builtins() -> Module {
+    let main = "(drop (call $register (i32.const 0) (i32.const 5) (i32.const 8) (i32.const 1) \
+                    (i32.const 1) (i32.const 0)))
+                (drop (call $register (i32.const 16) (i32.const 6) (i32.const 24) (i32.const 1) \
+                    (i32.const 2) (i32.const 0)))";
+    let invoke = format!(
+        "(if (i32.eq (local.get $entry) (i32.const 1))
+            (then
+                (drop (call $call (i32.const 24) (i32.const 1) (i32.const 0) (i32.const 0) \
+                    (i32.const 0)))
+                (return ({ok}))))
+         (if (i32.eq (local.get $method) (i32.const 1)) (then (return ({none}))))
+         {ok}",
+        ok = reply(48, 1),
+        none = reply(56, 2),
+    );
+    module(main, &invoke)
+}
+
+/// The deployment's module: the kernel `k` (entry 1) over the built-in one, and the kernel
+/// `trap` (entry 2), which covers nothing; both trap.
+fn deployment() -> Module {
+    let main = "(drop (call $register (i32.const 16) (i32.const 6) (i32.const 24) (i32.const 1) \
+                    (i32.const 1) (i32.const 0)))
+                (drop (call $register (i32.const 16) (i32.const 6) (i32.const 32) (i32.const 4) \
+                    (i32.const 2) (i32.const 0)))";
+    module(main, "unreachable")
+}
+
+fn registry() -> Registry {
+    Registry::new(
+        Some(&builtins()),
+        Some(&deployment()),
+        Objects::new(),
+        Budget::MODEL,
+    )
+    .expect("both modules load")
+}
+
+/// Launches the kernel at `key` from the base, over no arguments.
+fn launch(registry: &mut Registry, key: &str) -> registry::Result<Vec<u32>> {
+    registry.call("Kernel", key, 1, &Vec::<Argument>::new())
+}
+
+/// A kernel of the deployment's module that traps inside a built-in model's call is the
+/// registration at fault: it is taken down, and the model's next call runs the built-in kernel it
+/// covered.
+#[test]
+fn a_deployment_kernel_that_faults_in_a_built_in_models_call_is_taken_down() {
+    let mut registry = registry();
+    assert!(registry.resolves_in_deployment("Kernel", "k"));
+
+    let faulted = registry
+        .invoke("Model", "m", 0, &[])
+        .expect_err("the deployment's kernel traps in the model's call");
+    assert!(matches!(faulted, Error::Ended(_)), "{faulted:?}");
+    assert!(registry.resolves("Kernel", "k"));
+    assert!(!registry.resolves_in_deployment("Kernel", "k"));
+    assert_eq!(
+        registry.taken_down(),
+        [("Kernel".to_owned(), "k".to_owned())]
+    );
+
+    registry
+        .invoke("Model", "m", 0, &[])
+        .expect("the built-in kernel serves the model's call");
+}
+
+/// A kernel of the deployment's module that the base launches and that traps is taken down; it
+/// stays down when the module's instance is loaded again.
+#[test]
+fn a_faulted_deployment_kernel_stays_down_when_its_instance_is_loaded_again() {
+    let mut registry = registry();
+    launch(&mut registry, "k").expect_err("the deployment's kernel traps");
+    assert!(!registry.resolves_in_deployment("Kernel", "k"));
+    assert!(registry.deployment_ended().is_some());
+
+    registry
+        .reinstantiate_deployment()
+        .expect("the module loads again");
+    assert!(registry.deployment_ended().is_none());
+    assert!(registry.resolves("Kernel", "k"));
+    assert!(!registry.resolves_in_deployment("Kernel", "k"));
+    assert_eq!(launch(&mut registry, "k"), Ok(Vec::new()));
+}
+
+/// A kernel that covered nothing stays registered when it faults, and the module's instance
+/// loaded again serves it; the built-in registration the deployment's `k` covers is still beneath
+/// it, so unregistering `k` falls back to the built-in kernel.
+#[test]
+fn a_reloaded_deployment_keeps_every_registration_it_covers() {
+    let mut registry = registry();
+    launch(&mut registry, "trap").expect_err("the kernel traps");
+    assert!(registry.resolves_in_deployment("Kernel", "trap"));
+    assert!(registry.taken_down().is_empty());
+
+    registry
+        .reinstantiate_deployment()
+        .expect("the module loads again");
+    assert!(registry.resolves_in_deployment("Kernel", "trap"));
+    assert!(registry.resolves_in_deployment("Kernel", "k"));
+
+    assert!(registry.unregister("Kernel", "k"));
+    assert!(!registry.resolves_in_deployment("Kernel", "k"));
+    assert_eq!(launch(&mut registry, "k"), Ok(Vec::new()));
+}

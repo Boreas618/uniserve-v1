@@ -435,6 +435,13 @@ pub(crate) struct StoreState {
     pub(crate) wasm_entered_epoch: Option<u64>,
     pub(crate) limits: StoreLimits,
     pub(crate) observer: Option<Observer>,
+    /// Every registration the modules' `main`s made, in order: what an instance of a module
+    /// loaded again must register again (`crate::Registry::reinstantiate_deployment`).
+    pub(crate) registered: Vec<(String, String, Entry)>,
+    /// The key of the innermost kernel of the deployment's module whose call a trap unwound in
+    /// the call in progress: the registration the trap is the fault of, whatever registration
+    /// the base called.
+    pub(crate) unwound: Option<String>,
 }
 
 impl StoreState {
@@ -477,6 +484,8 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<StoreS
             .instances(16)
             .build(),
         observer: None,
+        registered: Vec::new(),
+        unwound: None,
     };
     let mut store = Store::new(engine, state);
     store.limiter(|state| &mut state.limits);
@@ -1332,19 +1341,18 @@ pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
                 let (data, state) = memory.data_and_store_mut(&mut caller);
                 let interface = std::str::from_utf8(memory_slice(data, interface, interface_len)?)?;
                 let key = std::str::from_utf8(memory_slice(data, key, key_len)?)?;
-                let origin = state.active_origin;
-                state
-                    .table
-                    .register(
-                        interface,
-                        key,
-                        Entry {
-                            origin,
-                            entry,
-                            dispatch,
-                        },
-                    )
-                    .err()
+                let registered = Entry {
+                    origin: state.active_origin,
+                    entry,
+                    dispatch,
+                };
+                let fault = state.table.register(interface, key, registered).err();
+                if fault.is_none() {
+                    state
+                        .registered
+                        .push((interface.to_owned(), key.to_owned(), registered));
+                }
+                fault
             };
             if let Some(fault) = fault {
                 return Err(fault_trap(&mut caller, fault));
@@ -1456,7 +1464,9 @@ pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
                             .operators_mut()
                             .is_some_and(|operators| operators.compares(key));
 
-                    let result = if compares {
+                    // A trap out of the kernel's call is the fault of the innermost kernel of the
+                    // deployment's module it unwound, which the registry takes down.
+                    let launched = if compares {
                         let (arguments, outputs) =
                             decode_arguments(&mut caller, &memory, entries, count)?;
                         compared_module(
@@ -1468,14 +1478,27 @@ pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
                             typed,
                             &arguments,
                             &outputs,
-                        )?
+                        )
                     } else if same_instance {
-                        launch_same_instance(&mut caller, entry, typed)?
+                        launch_same_instance(&mut caller, entry, typed)
                     } else {
                         let (arguments, outputs) =
                             decode_arguments(&mut caller, &memory, entries, count)?;
-                        launch_cross_instance(&mut caller, &memory, entry, &arguments, &outputs, key)?
+                        launch_cross_instance(
+                            &mut caller,
+                            &memory,
+                            entry,
+                            &arguments,
+                            &outputs,
+                            key,
+                        )
                     };
+                    let result = launched.inspect_err(|_| {
+                        let state = caller.data_mut();
+                        if entry.origin == Origin::Deployment && state.unwound.is_none() {
+                            state.unwound = Some(key.to_owned());
+                        }
+                    })?;
 
                     let ended = if has_operators {
                         let path_str = path.as_deref().unwrap_or("");
