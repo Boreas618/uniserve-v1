@@ -446,7 +446,7 @@ fn writing_for(here: &Running, peer: &str) -> (Scheduler, u8, u8, Vec<Box<dyn st
             None,
         )
         .unwrap();
-    let mut engine = engine_head(&here.socket, 0);
+    let mut engine = engine_head(&here.socket, 0, claim);
     let (opened, descriptors) = engine.open_pool(processes()).unwrap();
     engine
         .place_remote(
