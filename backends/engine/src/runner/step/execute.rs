@@ -153,11 +153,19 @@ impl StepRunner {
 
         let launched = Instant::now();
         span::begin(Stage::Launch, id);
-        let outputs = self.graphs.bracket_step(|| match self.eager.get() {
+        let mut outputs = self.graphs.bracket_step(|| match self.eager.get() {
             true => self.graphs.eager(&*self, &bucket),
             false => self.graphs.replay(&bucket),
         })?;
         span::end(Stage::Launch, id);
+
+        // The forward's last output is each row's write refusal (`prepare_inputs`); the step's
+        // own outputs are those before it, which it is read back behind.
+        let refusals = outputs.pop().ok_or_else(|| {
+            Error::Invariant(format!(
+                "the forward of bucket {bucket} returned no write refusals"
+            ))
+        })?;
 
         // Determine whether the model appended a trailing `[rows, drafts]` proposal tensor:
         // scored vs unscored output counts always differ by 2 or 4 (even), so an appended
@@ -184,6 +192,7 @@ impl StepRunner {
         };
         // The device-to-host stage lasts until the host holds the outputs (`land`).
         span::begin(Stage::CopyOut, id);
+        outputs.push(refusals);
         let pending = lock(readback).issue(&outputs, stream)?;
 
         Ok(Flight {
@@ -335,7 +344,12 @@ impl Forward for StepRunner {
         };
 
         // ---- Prepare inputs from each slot's progress on device ----
-        let prepared = self.prepare((rows, tokens), &pages[0].tables)?;
+        let scratch = match verify {
+            true => scratch_verify,
+            false => paired_nonverify,
+        };
+        let prepared = self.prepare((rows, tokens), (&pages[0].tables, scratch))?;
+        let refused = prepared.refused.clone();
         let ids = prepared.ids.clone();
         let positions = prepared.positions.clone();
         let seq_lens = prepared.seq_lens.clone();
@@ -658,6 +672,7 @@ impl Forward for StepRunner {
             outputs.extend(valid);
             outputs.push(agreed);
             outputs.extend(proposed);
+            outputs.push(refused);
             return Ok(outputs);
         }
 
@@ -725,6 +740,7 @@ impl Forward for StepRunner {
         outputs.extend(valid);
         outputs.extend(prompt);
         outputs.extend(proposed);
+        outputs.push(refused);
         Ok(outputs)
     }
 

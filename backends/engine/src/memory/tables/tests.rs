@@ -698,7 +698,8 @@ fn the_changes_are_taken_once_and_state_what_the_table_holds() {
     );
     assert_eq!(written(&mut tables), []);
 
-    // A commit changes no address; a release leaves the position without one.
+    // A commit changes no address and makes the entry read-only; a release leaves the position
+    // without one.
     let commit = Request::Commit {
         owner: OwnerId(1),
         class: 0,
@@ -707,6 +708,11 @@ fn the_changes_are_taken_once_and_state_what_the_table_holds() {
         tokens: 64,
         after: vec![],
     };
+    tables.apply(&commit).unwrap();
+    assert_eq!(
+        written(&mut tables),
+        [change(0, Some((DEVICE, 7, 1)), false, false)]
+    );
     tables.apply(&commit).unwrap();
     assert_eq!(written(&mut tables), []);
 

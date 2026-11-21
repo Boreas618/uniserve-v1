@@ -157,6 +157,7 @@ def test_rows_take_their_staged_tokens_or_their_progress(
     seq_lens = u32([9] * 3)
     checkpoints = u32([9] * 3)
     checkpoint_blocks = u32([9] * 3)
+    refused = u32([9] * 3)
 
     kernel.prepare_inputs[(3,)](
         lengths,
@@ -169,6 +170,7 @@ def test_rows_take_their_staged_tokens_or_their_progress(
         staged_positions,
         staged_slots,
         tables,
+        tables,
         seeds,
         tables,
         ids,
@@ -179,6 +181,7 @@ def test_rows_take_their_staged_tokens_or_their_progress(
         seq_lens,
         checkpoints,
         checkpoint_blocks,
+        refused,
         tokens,
         pages,
         pages,
@@ -195,6 +198,9 @@ def test_rows_take_their_staged_tokens_or_their_progress(
     # none): entries 7·4 + 1 and on; 0..2 of slot 1 in its unit 3.
     assert as_int(slots) == [29, 30, 31, NONE, 12, 13, 14, NONE, NONE, NONE]
     assert as_int(seq_lens) == [13, 3, 0]
+    # Slot 0's position 12 names a page without a unit: the row is refused.
+    # The prompt's slots are the host's, and the padding row places nothing.
+    assert as_int(refused) == [1, 0, 0]
 
     expected = [
         [uniform(keys[0], position + 1, stage) for position in (9, 10, 11, 12)]
@@ -235,6 +241,7 @@ def test_a_tree_of_proposals_takes_positions_by_depth(
     seq_lens = u32([0])
     checkpoints = u32([0])
     checkpoint_blocks = u32([0])
+    refused = u32([9])
 
     kernel.prepare_inputs[(1,)](
         lengths,
@@ -247,6 +254,7 @@ def test_a_tree_of_proposals_takes_positions_by_depth(
         staged_positions,
         staged_slots,
         tables,
+        tables,
         seeds,
         tables,
         ids,
@@ -257,6 +265,7 @@ def test_a_tree_of_proposals_takes_positions_by_depth(
         seq_lens,
         checkpoints,
         checkpoint_blocks,
+        refused,
         4,
         4,
         4,
@@ -271,6 +280,7 @@ def test_a_tree_of_proposals_takes_positions_by_depth(
     assert as_int(positions) == [20, 21, 21, 22]
     # Cache positions 4..7 take the slot's second page, unit 2, in order.
     assert as_int(slots) == [8, 9, 10, 11]
+    assert as_int(refused) == [0]
 
 
 def test_a_slot_without_proposals_still_reserves_its_positions(
@@ -301,8 +311,9 @@ def test_a_slot_without_proposals_still_reserves_its_positions(
         u32([0]),
         u32([0]),
         u32([0]),
+        u32([9]),
     ]
-    ids, parents, positions, slots, _, seq_lens, _, _ = outputs
+    ids, parents, positions, slots, _, seq_lens, _, _, refused = outputs
 
     kernel.prepare_inputs[(1,)](
         lengths,
@@ -314,6 +325,7 @@ def test_a_slot_without_proposals_still_reserves_its_positions(
         staged,
         torch.zeros(5, dtype=torch.int32).cuda(),
         u32([NONE] * 5),
+        tables,
         tables,
         u32([3, 0]).reshape(1, 2),
         tables,
@@ -333,3 +345,61 @@ def test_a_slot_without_proposals_still_reserves_its_positions(
     # Cache positions 6..10: unit 2's offsets 2, 3, then unit 3's 0..2.
     assert as_int(slots) == [10, 11, 12, 13, 14]
     assert as_int(seq_lens) == [11]
+    assert as_int(refused) == [0]
+
+
+def test_a_page_whose_writable_bit_is_clear_takes_no_slot_and_refuses_its_row(
+    kernel: ModuleType,
+) -> None:
+    width, page = 1, 4
+    # Two decode rows of one token: slot 0's position 5 lies in its writable
+    # unit 7, slot 1's position 6 in unit 8, a shared block whose bit is clear.
+    lengths = torch.tensor([5, 6, 0], dtype=torch.int32).cuda()
+    positions_of = torch.tensor([5, 6, 0], dtype=torch.int32).cuda()
+    future = u32([11, 12, 0]).reshape(3, width)
+    future_parents = torch.full((3, width), -1, dtype=torch.int32).cuda()
+    tables = u32([0, 7, 0, 8]).reshape(2, 2)
+    writable = u32([0, 1, 0, 0]).reshape(2, 2)
+    rows = u32(
+        [
+            0, 0, 1, 1, 0, NONE, 0, 0,
+            1, 1, 1, 1, 0, NONE, 0, 0,
+        ]
+    ).reshape(2, 8)
+    slots = u32([9, 9])
+    refused = u32([9, 9])
+
+    kernel.prepare_inputs[(2,)](
+        lengths,
+        future,
+        future_parents,
+        positions_of,
+        positions_of,
+        rows,
+        u32([NONE, NONE]),
+        torch.zeros(2, dtype=torch.int32).cuda(),
+        u32([NONE, NONE]),
+        tables,
+        writable,
+        u32([1, 0, 1, 0]).reshape(2, 2),
+        tables,
+        u32([0, 0]),
+        torch.zeros(2, dtype=torch.int32).cuda(),
+        torch.zeros(2, dtype=torch.int32).cuda(),
+        slots,
+        torch.zeros((2, 2), dtype=torch.float32).cuda(),
+        u32([0, 0]),
+        u32([0, 0]),
+        u32([0, 0]),
+        refused,
+        2,
+        2,
+        2,
+        0,
+        width=width,
+        page_tokens=page,
+        block=4,
+    )
+
+    assert as_int(slots) == [7 * 4 + 1, NONE]
+    assert as_int(refused) == [0, 1]

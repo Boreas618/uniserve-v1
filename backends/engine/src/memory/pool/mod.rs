@@ -317,6 +317,18 @@ impl KvCacheMemory {
         self.tables.table(group)
     }
 
+    /// The writable bits of attention group `group`'s pooled page table, `[slots + 1, width]`
+    /// U32 (`PageTables::writable_table`): what a kernel that computes write positions on the
+    /// device from the table reads before it writes an entry's block.
+    ///
+    /// # Errors
+    ///
+    /// A group that is no attention group of the cache.
+    pub(crate) fn writable_table(&self, group: usize) -> Result<Tensor> {
+        self.attention(group)?;
+        self.tables.writable_table(group)
+    }
+
     /// The pooled page table of attention group `group` as the host holds it,
     /// `[slots + 1, width]` row-major: what the device's table holds once the changes applied
     /// so far completed.
@@ -1512,11 +1524,12 @@ mod tests {
         assert!(KvCacheMemory::meta(config).is_err());
     }
 
-    /// The fixed bytes are the tables and the workspace.
+    /// The fixed bytes are the tables, each attention group's with its writable bits, and the
+    /// workspace.
     #[test]
     fn the_fixed_bytes_are_the_tables_and_the_workspace() {
         let config = two_groups();
-        assert_eq!(config.fixed_bytes(), 2 * 3 * 4 * 4 + (1 << 10));
+        assert_eq!(config.fixed_bytes(), 2 * (2 * 3 * 4 * 4) + (1 << 10));
     }
 
     /// A cache on a device takes its planes from the owner, lends tensors on its GPU, copies a
