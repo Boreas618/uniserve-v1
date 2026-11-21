@@ -1204,12 +1204,19 @@ impl TensorHost {
             } else {
                 self.resolve_tensor(handles, handle)?
             };
-            if matches!(tensor.device(), Device::Cpu)
-                && let Some(device) = &active_device
-            {
-                return tensor
-                    .to_device(device)
-                    .map_err(|error| format!("moving host operand {handle} to device: {error}"));
+            if matches!(tensor.device(), Device::Cpu) {
+                // A kernel reads a host tensor from a device copy of it; what it wrote into
+                // such a copy would be lost, so a host tensor is no written argument.
+                if written {
+                    return Err(format!(
+                        "tensor {handle} is on the host, which a kernel cannot write in place"
+                    ));
+                }
+                if let Some(device) = &active_device {
+                    return tensor.to_device(device).map_err(|error| {
+                        format!("moving host operand {handle} to device: {error}")
+                    });
+                }
             }
             Ok(tensor)
         })
