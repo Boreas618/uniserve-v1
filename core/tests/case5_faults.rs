@@ -339,6 +339,7 @@ fn case5_fault_injection_preserves_contexts_requests_connections_and_executor() 
 
     // 3. Connections survive daemon exec + engine loss, rejecting stale engine commits.
     let mut conns = Connections::new([1]);
+    conns.take(ConnInput::Take { listener: 1 });
     conns.take(ConnInput::Accept {
         listener: 1,
         connection: 1,
@@ -351,6 +352,7 @@ fn case5_fault_injection_preserves_contexts_requests_connections_and_executor() 
         connection: 1,
         len: 13,
     });
+    conns.take(ConnInput::StopIntake);
     conns.take(ConnInput::DaemonExecStart);
     conns.take(ConnInput::DaemonExecFinish);
     conns.take(ConnInput::LoseEngine);

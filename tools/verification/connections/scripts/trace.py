@@ -82,6 +82,8 @@ def format_view(conns, st):
         "txOff": Fn((c, int(st["tx_off"][str(c)])) for c in conns),
         "execing": bool(st["execing"]),
         "execCount": int(st["exec_count"]),
+        "intakeOpen": bool(st["intake_open"]),
+        "taking": int(st["taking"]),
         "engineAlive": bool(st["engine_alive"]),
         "engineGen": int(st["engine_gen"]),
         "lossCount": int(st["loss_count"]),
@@ -98,7 +100,11 @@ def expand_step(rec, view):
     args = rec.get("args", {})
     refused = bool(rec.get("refused", False))
 
-    if act == "Accept":
+    if act in ("Take", "Untake"):
+        acts = [{"act": act + "Refused" if refused else act, "l": args["l"]}]
+    elif act in ("StopIntake", "ResumeIntake"):
+        acts = [{"act": act + "Refused" if refused else act}]
+    elif act == "Accept":
         acts = [
             {
                 "act": "AcceptRefused" if refused else "Accept",

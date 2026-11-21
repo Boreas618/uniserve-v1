@@ -8,6 +8,7 @@
 (*   most once (liveness gives exactly once or connection closed).         *)
 (* - C3: daemon exec and engine loss preserve every listener, every open   *)
 (*   connection, and every already-received or queued byte.                *)
+(* - C4: an exec holds every connection the backend took from a backlog.   *)
 (***************************************************************************)
 EXTENDS Connections
 
@@ -20,6 +21,8 @@ TypeOK ==
     /\ txOff \in [Conns -> Nat]
     /\ execing \in BOOLEAN
     /\ execCount \in Nat
+    /\ intakeOpen \in BOOLEAN
+    /\ taking \in Nat
     /\ engineAlive \in BOOLEAN
     /\ engineGen \in Nat
     /\ lossCount \in Nat
@@ -44,7 +47,11 @@ C2_OutboundOrder ==
 \* C3 (state): listeners are never dropped.
 C3_ListenersKept == listeners = Listeners
 
-Safety == C1_InboundOrder /\ C2_OutboundOrder /\ C3_ListenersKept
+\* C4 (state): while an exec hands the machine over, no take from a listener's backlog is
+\* granted or outstanding: every connection the backend took is a connection of the handover.
+C4_HandoverHoldsTaken == execing => (~intakeOpen /\ taking = 0)
+
+Safety == C1_InboundOrder /\ C2_OutboundOrder /\ C3_ListenersKept /\ C4_HandoverHoldsTaken
 
 \* Prefix relation over sequences.
 IsPrefix(s, t) ==

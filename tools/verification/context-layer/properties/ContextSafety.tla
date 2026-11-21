@@ -19,6 +19,15 @@
 (*                  it holds: it computes nothing again                    *)
 (*   C8 FaultKeeps  a lost step costs a request nothing but its own        *)
 (*                  positions, unless it overwrote a value in place        *)
+(*   C9 Reserved    every step in flight has private blocks of its own     *)
+(*                  request for every position it computes when all its   *)
+(*                  proposals stand                                        *)
+(*   C10 Published  a shared block holds committed positions only          *)
+(*   C11 Recorded   a request's record grows by committed tokens only:     *)
+(*                  each the token the model samples after the ones       *)
+(*                  before it                                              *)
+(*   C12 Released   a request that ends or loses its steps in flight keeps *)
+(*                  no reservation                                         *)
 (***************************************************************************)
 EXTENDS Contexts
 
@@ -35,18 +44,23 @@ Running == {r \in Requests : phase[r] = "running"}
 \* Whether the window of context c still reads position i of request r.
 Reads(r, c, i) == Window[c] = 0 \/ i > n[r] - Window[c]
 
+\* Every position through the device's progress holds what the device's record
+\* names, which extends the request's own by the steps that ran and have not
+\* landed; an overwritten value is the value after the device's progress: the
+\* state after the last position that stood, never one a rejected proposal
+\* left.
 Coherent ==
     \A r \in Running :
-        /\ \A c \in Appended, i \in 1 .. n[r] :
+        /\ Prefix(DevRec(r), Len(rec[r])) = rec[r]
+        /\ n[r] <= DevN(r)
+        /\ \A c \in Appended, i \in 1 .. DevN(r) :
               (Reads(r, c, i) /\ tab[r][c][BlockOf(i)] # None)
-                  => /\ i <= Len(rec[r])
-                     /\ bval[tab[r][c][BlockOf(i)]][SlotOf(i)] = PosContent(ver, c, rec[r], i)
+                  => /\ i <= Len(DevRec(r))
+                     /\ bval[tab[r][c][BlockOf(i)]][SlotOf(i)] = PosContent(ver, c, DevRec(r), i)
         /\ \A c \in Overwritten :
               /\ live[r][c] # None
-              /\ IF step[r].on /\ step[r].fwd
-                 THEN bval[live[r][c]][1] = StateAt(ver, c, step[r].inputs, step[r].top)
-                 ELSE /\ n[r] <= Len(rec[r])
-                      /\ bval[live[r][c]][1] = StateAt(ver, c, rec[r], n[r])
+              /\ DevN(r) <= Len(DevRec(r))
+              /\ bval[live[r][c]][1] = StateAt(ver, c, DevRec(r), DevN(r))
 
 Retained ==
     \A r \in Running : \A c \in Appended, i \in 1 .. n[r] :
@@ -61,16 +75,52 @@ Snapshotted ==
     \A b \in Blocks :
         (bstate[b] = "shared" /\ bkey[b][3] = "snapshot") => bkey[b][4] \in ever
 
+\* The blocks of every position past a running request's committed ones
+\* through the bound of its steps in flight are private blocks of its own:
+\* each step's positions whatever the steps before it commit, all its
+\* proposals standing included.
+Reserved ==
+    \A r \in Running :
+        \A c \in Appended, k \in StepIndices(n[r], Upper(r)) :
+            LET b == tab[r][c][k] IN
+            b # None /\ bstate[b] = "private" /\ HoldersOf(b) = {r}
+
 Isolated ==
     /\ \A b \in Blocks : bstate[b] = "private" => Cardinality(HoldersOf(b)) <= 1
     /\ \A r \in Requests : \A b \in Held(r) : bstate[b] # "free" /\ bgrp[b] = grp[r]
-    /\ \A r \in Requests :
-          step[r].on =>
-              \A c \in Appended, k \in StepIndices(step[r].base, step[r].top) :
-                  LET b == step[r].blk[c][k] IN
-                  b # None /\ bstate[b] = "private" /\ HoldersOf(b) = {r}
+    /\ Reserved
+    \* A step in flight writes only private blocks of its own request: each
+    \* position it may compute, past the committed ones through its bound and
+    \* the bounds of the steps before it.
+    /\ \A r \in Requests : \A j \in 1 .. Len(steps[r]) :
+          \A c \in Appended, k \in StepIndices(n[r], n[r] + SumBounds(SubSeq(steps[r], 1, j))) :
+              LET b == steps[r][j].blk[c][k] IN
+              b # None => (bstate[b] = "private" /\ HoldersOf(b) = {r})
 
 Bounded == \A g \in Groups : Used(g) <= Cap[g]
+
+\* A shared block of a prefix or a snapshot holds positions some request
+\* committed: a step in flight publishes nothing.
+Published ==
+    \A b \in Blocks :
+        (bstate[b] = "shared" /\ bkey[b][3] \in {"prefix", "snapshot"}) => bkey[b][4] \in ever
+
+\* A request's record only grows, by tokens the model samples.
+Recorded ==
+    [][\A r \in Requests :
+          /\ Len(rec'[r]) >= Len(rec[r])
+          /\ Prefix(rec'[r], Len(rec[r])) = rec[r]
+          /\ \A i \in (Len(rec[r]) + 1) .. Len(rec'[r]) :
+                 rec'[r][i] = NextToken(Prefix(rec'[r], i - 1))]_vars
+
+\* A request that ends, is preempted or loses its steps in flight holds no
+\* step in flight and no block past its committed positions.
+Released ==
+    \A r \in Requests :
+        phase[r] # "running" =>
+            /\ steps[r] = <<>> \/ "PreemptStep" \in Hazards
+            /\ \A c \in Contexts, k \in Indices :
+                   tab[r][c][k] # None => bstate[tab[r][c][k]] = "shared"
 
 HandoffKeeps ==
     [][\A r \in Requests :
@@ -80,7 +130,7 @@ HandoffKeeps ==
 FaultKeeps ==
     [][faults' > faults =>
           \A r \in Requests :
-              (phase[r] = "running" /\ (~step[r].on \/ ~step[r].fwd \/ Overwritten = {}))
+              (phase[r] = "running" /\ (Ran(r) = {} \/ Overwritten = {}))
                   => (phase'[r] = "running" /\ n'[r] = n[r])]_vars
 
 =============================================================================

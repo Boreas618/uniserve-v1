@@ -1400,6 +1400,8 @@ impl ConnectionsDriver {
             ("tx_off", Json::Obj(tx_off)),
             ("execing", Json::Bool(self.machine.execing())),
             ("exec_count", Json::Uint(self.machine.exec_count())),
+            ("intake_open", Json::Bool(self.machine.intake_open())),
+            ("taking", Json::Uint(self.machine.taking())),
             ("engine_alive", Json::Bool(self.machine.engine_alive())),
             ("engine_gen", Json::Uint(self.machine.engine_gen())),
             ("loss_count", Json::Uint(self.machine.loss_count())),
@@ -1439,6 +1441,16 @@ impl ConnectionsDriver {
             _ => None,
         };
         let (action, args) = match &input {
+            ConnInput::Take { listener } => (
+                "Take",
+                Json::obj(vec![("l", Json::Uint(u64::from(*listener)))]),
+            ),
+            ConnInput::Untake { listener } => (
+                "Untake",
+                Json::obj(vec![("l", Json::Uint(u64::from(*listener)))]),
+            ),
+            ConnInput::StopIntake => ("StopIntake", Json::obj(vec![])),
+            ConnInput::ResumeIntake => ("ResumeIntake", Json::obj(vec![])),
             ConnInput::Accept {
                 listener,
                 connection,
@@ -1573,6 +1585,8 @@ impl ConnectionsDriver {
     }
 
     fn exec_with_snapshot_restore(&mut self) {
+        let stopped = self.apply(ConnInput::StopIntake);
+        assert!(stopped.is_empty());
         let out = self.apply(ConnInput::DaemonExecStart);
         assert!(matches!(out.as_slice(), [ConnOutput::ExecStarted {.. }]));
         let snap = self.machine.snapshot();
@@ -1595,6 +1609,7 @@ fn export_connections_traces() {
         });
         assert!(matches!(out.as_slice(), [ConnOutput::Fault(_)]));
 
+        drv.apply(ConnInput::Take { listener: 1 });
         drv.apply(ConnInput::Accept {
             listener: 1,
             connection: 1,
@@ -1744,10 +1759,12 @@ fn export_connections_traces() {
     // loss/restart with stale generation commit/respond refusals.
     let recovery_trace = {
         let mut drv = ConnectionsDriver::new("pos_exec_and_engine_loss", vec![1, 2], vec![1, 2]);
+        drv.apply(ConnInput::Take { listener: 1 });
         drv.apply(ConnInput::Accept {
             listener: 1,
             connection: 1,
         });
+        drv.apply(ConnInput::Take { listener: 2 });
         drv.apply(ConnInput::Accept {
             listener: 2,
             connection: 2,
@@ -1767,6 +1784,17 @@ fn export_connections_traces() {
         });
 
         // Exec #1 while AcceptStart is in flight: mid-exec mutations refused, flight survives.
+        // An exec that starts with the intake open is refused (C4); its first transition stops
+        // the intake, after which no take is granted.
+        assert!(matches!(
+            drv.apply(ConnInput::DaemonExecStart).as_slice(),
+            [ConnOutput::Fault(_)]
+        ));
+        drv.apply(ConnInput::StopIntake);
+        assert!(matches!(
+            drv.apply(ConnInput::Take { listener: 1 }).as_slice(),
+            [ConnOutput::Fault(_)]
+        ));
         drv.apply(ConnInput::DaemonExecStart);
         assert!(matches!(
             drv.apply(ConnInput::DaemonExecStart).as_slice(),
@@ -1912,10 +1940,12 @@ fn export_connections_traces() {
     // Positive 3: 3 interleaved connections across exec, loss, and isolated write error.
     let multi_trace = {
         let mut drv = ConnectionsDriver::new("pos_multi_conn_interleaved", vec![1, 2], vec![1, 2, 3]);
+        drv.apply(ConnInput::Take { listener: 1 });
         drv.apply(ConnInput::Accept {
             listener: 1,
             connection: 1,
         });
+        drv.apply(ConnInput::Take { listener: 2 });
         drv.apply(ConnInput::Accept {
             listener: 2,
             connection: 2,
@@ -1944,6 +1974,7 @@ fn export_connections_traces() {
             connection: 2,
             len: 2,
         });
+        drv.apply(ConnInput::StopIntake);
         drv.apply(ConnInput::DaemonExecStart);
         drv.apply(ConnInput::DaemonExecFinish);
         drv.apply(ConnInput::AcceptCommit {

@@ -76,6 +76,8 @@ fn assert_state_matches_tla(
 
     assert_eq!(m.execing(), st.get("execing").as_bool(), "{ctx}: execing");
     assert_eq!(m.exec_count(), st.get("execCount").as_u64(), "{ctx}: exec_count");
+    assert_eq!(m.intake_open(), st.get("intakeOpen").as_bool(), "{ctx}: intake_open");
+    assert_eq!(m.taking(), st.get("taking").as_u64(), "{ctx}: taking");
     assert_eq!(m.engine_alive(), st.get("engineAlive").as_bool(), "{ctx}: engine_alive");
     assert_eq!(m.engine_gen(), st.get("engineGen").as_u64(), "{ctx}: engine_gen");
     assert_eq!(m.loss_count(), st.get("lossCount").as_u64(), "{ctx}: loss_count");
@@ -240,6 +242,24 @@ fn main() {
             total_steps += 1;
 
             let expected_out: Vec<Output> = match act {
+                "Take" => {
+                    let listener = *listener_ids.get(args[0].as_str()).unwrap();
+                    m.take(Input::Take { listener });
+                    vec![]
+                }
+                "Untake" => {
+                    let listener = *listener_ids.get(args[0].as_str()).unwrap();
+                    m.take(Input::Untake { listener });
+                    vec![]
+                }
+                "StopIntake" => {
+                    m.take(Input::StopIntake);
+                    vec![]
+                }
+                "ResumeIntake" => {
+                    m.take(Input::ResumeIntake);
+                    vec![]
+                }
                 "Accept" => {
                     let listener = *listener_ids.get(args[0].as_str()).unwrap();
                     let connection = *conn_ids.get(args[1].as_str()).unwrap();

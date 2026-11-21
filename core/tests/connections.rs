@@ -9,6 +9,7 @@ use uniserve_core::machine::{Machine as _, drain, replay};
 #[test]
 fn c1_inbound_bytes_delivered_in_order_once() {
     let mut machine = Connections::new([1]);
+    machine.take(Input::Take { listener: 1 });
     machine.take(Input::Accept {
         listener: 1,
         connection: 10,
@@ -104,6 +105,7 @@ fn c2_outbound_order_and_write_error_closes_connection() {
 #[test]
 fn c3_daemon_exec_and_engine_loss_preserve_state_and_reject_stale_generation() {
     let mut machine = Connections::new([1, 2]);
+    machine.take(Input::Take { listener: 1 });
     machine.take(Input::Accept {
         listener: 1,
         connection: 9,
@@ -128,6 +130,7 @@ fn c3_daemon_exec_and_engine_loss_preserve_state_and_reject_stale_generation() {
     let _ = drain(&mut machine);
 
     // Daemon exec preserves listeners, open connections, and unread/unwritten rx/tx buffers.
+    machine.take(Input::StopIntake);
     machine.take(Input::DaemonExecStart);
     assert_eq!(
         drain(&mut machine),
@@ -219,6 +222,7 @@ fn c1_c2_c3_replay_trace_holds_invariants_at_every_step() {
     let mut trace = Vec::new();
 
     let inputs = vec![
+        Input::Take { listener: 1 },
         Input::Accept {
             listener: 1,
             connection: 1,
@@ -247,6 +251,7 @@ fn c1_c2_c3_replay_trace_holds_invariants_at_every_step() {
             generation: 1,
             bytes: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
         },
+        Input::StopIntake,
         Input::DaemonExecStart,
         Input::DaemonExecFinish,
         Input::Written {
@@ -328,6 +333,7 @@ fn opening_transferring_and_closing_1000_connections_stays_bounded() {
 
     // Interleave 10 live connections with 1,000 short-lived connections closed in varied orders.
     for live_id in 1u64..=10 {
+        machine.take(Input::Take { listener: 1 });
         machine.take(Input::Accept {
             listener: 1,
             connection: live_id,
@@ -340,6 +346,7 @@ fn opening_transferring_and_closing_1000_connections_stays_bounded() {
     }
 
     for cid in 11u64..=1010 {
+        machine.take(Input::Take { listener: 1 });
         machine.take(Input::Accept {
             listener: 1,
             connection: cid,
@@ -404,4 +411,39 @@ fn opening_transferring_and_closing_1000_connections_stays_bounded() {
     assert!(machine.open_connections().is_empty());
     assert!(machine.snapshot().connections.is_empty());
     assert!(machine.invariants_hold());
+}
+
+/// C4: an exec starts only once the intake is stopped and every take it granted is settled, and
+/// no take is granted while the intake is stopped; a take granted before the stop is settled by
+/// its connection's `Accept`, which the handover then holds.
+#[test]
+fn an_exec_holds_every_connection_taken_before_its_intake_stopped() {
+    let mut machine = Connections::new([1]);
+    machine.take(Input::Take { listener: 1 });
+    machine.take(Input::StopIntake);
+    assert!(!machine.intake_open());
+    assert_eq!(machine.taking(), 1);
+
+    // A take outstanding refuses the exec, and the stopped intake refuses a new take.
+    machine.take(Input::DaemonExecStart);
+    assert!(matches!(drain(&mut machine).as_slice(), [Output::Fault(_)]));
+    machine.take(Input::Take { listener: 1 });
+    assert!(matches!(drain(&mut machine).as_slice(), [Output::Fault(_)]));
+
+    // The connection taken before the stop is accepted, and the exec then holds it.
+    machine.take(Input::Accept {
+        listener: 1,
+        connection: 7,
+    });
+    let _ = drain(&mut machine);
+    assert_eq!(machine.taking(), 0);
+    machine.take(Input::DaemonExecStart);
+    assert_eq!(drain(&mut machine), vec![Output::ExecStarted { exec_count: 1 }]);
+    assert!(machine.snapshot().connections.contains_key(&7));
+
+    // The image that goes on with the deployment opens the intake again.
+    let mut resumed = Connections::restore(machine.snapshot());
+    resumed.take(Input::DaemonExecFinish);
+    let _ = drain(&mut resumed);
+    assert!(resumed.intake_open());
 }

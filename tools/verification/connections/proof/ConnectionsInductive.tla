@@ -29,5 +29,6 @@ IndInv ==
     /\ C1_InboundOrder
     /\ C2_OutboundOrder
     /\ C3_ListenersKept
+    /\ C4_HandoverHoldsTaken
     /\ FlightInv
 =============================================================================
