@@ -1447,7 +1447,7 @@ pub(super) fn stated(
     config: &StepConfig,
     model: &crate::package::PackageModel,
 ) -> Result<(Buckets, Layout)> {
-    let buckets = config.buckets.with_drafts(config.drafts);
+    let buckets = config.buckets.clone();
     let history = model.token_history().map_or(0, |history| history.width);
     let layout = Layout::of(buckets.iter(), config.drafts, (history, config.state_frames))?;
 

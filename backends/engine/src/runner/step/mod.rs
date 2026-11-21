@@ -855,7 +855,10 @@ impl StepRunner {
                 "the graphs hold fewer than the {input_bytes} bytes of the vision runner's input pixels"
             )));
         }
-        let dummy_buckets = Buckets::for_batch(Some(&[1]), Some(&[1]), 1, 1, false)?;
+        let dummy_buckets = Buckets::new([
+            Bucket::decode(1, true),
+            Bucket::prefill(1, 1, crate::batch::StepMode::PREFILL_WRITE),
+        ]);
         let layout = Layout::of(dummy_buckets.iter(), 0, (0, 0))?;
         let slots = Slots::new(None, 1, model.vocabulary().max(1), 1, 1, None)?;
         let config = StepConfig {
@@ -1020,7 +1023,16 @@ impl StepRunner {
             ));
         }
 
-        self.buckets = experts::classes(&self.config.buckets, member.capacity(), member.beside());
+        self.buckets = Policy::plan_expert_buckets(
+            (self.model.builtins(), self.model.module().as_ref()),
+            &self.config.buckets,
+            member.capacity(),
+            member.beside(),
+        )?;
+        self.policy = Arc::new(Mutex::new(Policy::new(
+            (self.model.builtins(), self.model.module().as_ref()),
+            self.buckets.iter(),
+        )?));
         // A union's members meet in each step's agreement; a capture runs no exchange, and a
         // rehearsal issues none, so no forward meets the members on its own.
         self.graphs.set_exchange(member.transport(), None);
@@ -1131,8 +1143,7 @@ impl StepRunner {
         for bucket in config.buckets.iter() {
             bucket.causal_lm()?;
         }
-        config.functions =
-            Self::served_functions(&config.buckets.with_drafts(config.drafts), model);
+        config.functions = Self::served_functions(&config.buckets, model);
         let (mut buckets, layout) = stated(&config, model)?;
 
         // A member of an expert union captures every bucket at each capacity class, which bound
@@ -1146,7 +1157,12 @@ impl StepRunner {
                     member.capacity()
                 )));
             }
-            buckets = experts::classes(&config.buckets, member.capacity(), member.beside());
+            buckets = Policy::plan_expert_buckets(
+                (model.builtins(), model.module().as_ref()),
+                &config.buckets,
+                member.capacity(),
+                member.beside(),
+            )?;
         }
 
         let stream = if device { self.stream.as_ref() } else { None };
@@ -1470,9 +1486,8 @@ impl StepRunner {
         // now at the smallest prepared shape that holds it. A member of an expert union replays
         // the capacity class its members agree, which is the base's.
         self.eager.set(false);
-        if self.union.is_none()
-            && let Some(function) = policy::function(&shape.function)
-        {
+        if self.union.is_none() && policy::batch_shape(&shape).is_some() {
+            let function = shape.function.as_ref();
             let tokens = columns.tokens() as u32;
             let id = batch.id.0 as u32;
             let decisions = lock(&self.policy).run(function, tokens, &batch.requests, id)?;
@@ -1518,7 +1533,7 @@ impl StepRunner {
         self.graphs
             .select(|bucket| bucket.holds(&shape))
             .ok_or_else(|| {
-                let stated = self.config.buckets.with_drafts(self.config.drafts);
+                let stated = &self.config.buckets;
 
                 match stated.select(&shape) {
                     Some(bucket) if bucket.is_verify() => {
