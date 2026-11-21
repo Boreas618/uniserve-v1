@@ -1,10 +1,12 @@
 //! Verification length of speculative decoding: a schedule that grants each decoding request as
 //! many drafts as are likely to survive verification.
 //!
-//! A decoding request of a model with a drafter has `pending()` tokens waiting: its certain
-//! token and the drafts the drafter proposed. Its work is one plus the drafts it verifies. Draft
-//! `i` (counting from one) is verified when the probability that it survives, that the target
-//! accepts it and every draft before it, is at least `keep`:
+//! A decoding request is one whose prompt positions were all issued to steps (`computed() +
+//! in_flight() >= prompt()`). Of a model with a drafter, its `pending()` is the positions the
+//! model's `next` stated for its next step: its certain token and the drafts the drafter proposes
+//! after it, served while its earlier steps are still on the device. Its work is one plus the
+//! drafts it verifies. Draft `i` (counting from one) is verified when the probability that it
+//! survives, that the target accepts it and every draft before it, is at least `keep`:
 //!
 //! - the model's own estimate, `request.output("survival")[i - 1]`, when its last step stated
 //!   one;
@@ -14,11 +16,17 @@
 //!   draft is then verified whatever its probability: one token more costs a decode step, bound
 //!   by memory, almost nothing, and it keeps the acceptance measured.
 //!
-//! The acceptance is measured from `generated()` between steps: a request granted `d` drafts at
-//! one step that generated `g` tokens by the next had `g - 1` of them accepted (the first is its
-//! certain token), and one rejected unless all `d` were accepted. The measurements are soft
-//! state, kept per request while the request is in the queue; a replaced package measures
-//! again from one half.
+//! The acceptance is measured from the steps that land, which a request's `computed()` and
+//! `in_flight()` state: a step adds its bound to `in_flight()` when the base issues it, and when
+//! it lands it gives its bound back and adds the positions it committed to `computed()`. The
+//! schedule holds the bounds it granted a request in the order it granted them; when one
+//! verification of `d` drafts is all that landed since the request was last seen, the `c`
+//! positions it committed are its certain token and `c - 1` accepted drafts, and one draft was
+//! rejected unless all `d` were accepted. Several steps landing together, or a request whose
+//! steps on the device are not the grants the schedule holds (a grant the base refused, steps
+//! issued before the schedule saw the request), measure nothing: the schedule then holds what
+//! is on the device as one step it does not measure. The measurements are soft state, kept per
+//! request while the request is in the queue; a replaced package measures again from one half.
 //!
 //! Every decoding request's certain token is taken first, then the drafts, in arrival order, in
 //! what the budget leaves. Once the base measured the step time of the verification shapes
@@ -35,21 +43,32 @@
 //! It rejects no request: a waiting request waits until a step admits it.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use evoserve::register;
 use evoserve::request::{Request, RequestId};
 use evoserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
 
-/// What the schedule measured of one decoding request.
-#[derive(Clone, Copy, Debug, Default)]
+/// A step the schedule granted a request and holds to be on the device.
+#[derive(Clone, Copy, Debug)]
+struct Granted {
+    /// The step's bound: the positions it may commit at most.
+    bound: u32,
+    /// Whether it verifies drafts after its certain token, so its landing measures them.
+    verifies: bool,
+}
+
+/// What the schedule measured of one request, and the steps it holds on the device.
+#[derive(Clone, Debug, Default)]
 struct Acceptance {
     /// Drafts the target accepted, and verifications that rejected one.
     accepted: u32,
     rejected: u32,
-    /// The request's `generated()` when it was last granted drafts, and how many.
-    generated: u32,
-    granted: Option<u32>,
+    /// The steps granted and not yet landed, oldest first, whose bounds sum to the request's
+    /// `in_flight()` while the schedule's view of them holds.
+    granted: VecDeque<Granted>,
+    /// The request's `computed()` when it was last seen.
+    computed: u32,
 }
 
 impl Acceptance {
@@ -58,31 +77,66 @@ impl Acceptance {
         f64::from(self.accepted + 1) / f64::from(self.accepted + self.rejected + 2)
     }
 
-    /// Takes in what the step since the last grant generated.
-    fn measure(&mut self, generated: u32) {
-        let Some(drafts) = self.granted else {
-            return;
-        };
-        // No step computed the request since its grant: nothing to measure yet.
-        if generated <= self.generated {
+    /// Takes in the request's `computed` and `in_flight` positions: the oldest granted steps
+    /// whose bounds left `in_flight` landed, committing the positions `computed` gained. A lone
+    /// landed verification is measured. Positions that no landing of the held steps explains
+    /// (a grant the base refused, a step the schedule did not grant) measure nothing, and what
+    /// is on the device is then held as one step that measures nothing.
+    fn observe(&mut self, computed: u32, in_flight: u32) {
+        let committed = computed.saturating_sub(self.computed);
+        self.computed = computed;
+
+        let mut held: u32 = self.granted.iter().map(|step| step.bound).sum();
+        let mut landed = Vec::new();
+        while held > in_flight {
+            let Some(step) = self.granted.pop_front() else {
+                break;
+            };
+            held -= step.bound;
+            landed.push(step);
+        }
+
+        // Each landed step commits at least its certain token and at most its bound.
+        let bounds: u32 = landed.iter().map(|step| step.bound).sum();
+        let explained =
+            held == in_flight && committed >= landed.len() as u32 && committed <= bounds;
+        if !explained {
+            self.granted.clear();
+            if in_flight > 0 {
+                self.granted.push_back(Granted {
+                    bound: in_flight,
+                    verifies: false,
+                });
+            }
             return;
         }
 
-        let accepted = (generated - self.generated - 1).min(drafts);
-        self.accepted += accepted;
-        if accepted < drafts {
-            self.rejected += 1;
+        if let [
+            Granted {
+                bound,
+                verifies: true,
+            },
+        ] = landed[..]
+        {
+            // The certain token and the drafts after it that stood.
+            let accepted = committed - 1;
+            self.accepted += accepted;
+            if committed < bound {
+                self.rejected += 1;
+            }
         }
-        self.granted = None;
     }
 
-    /// Records a step's total granted `work` (one certain token plus any drafts) at `generated`
-    /// tokens, finishing any pending measurement first.
-    fn record_work(&mut self, generated: u32, work: u32) {
-        self.measure(generated);
-        self.generated = generated;
-        self.granted = Some(work.saturating_sub(1));
+    /// Holds a step of `bound` positions the schedule granted, which verifies drafts when
+    /// `verifies`.
+    fn grant(&mut self, bound: u32, verifies: bool) {
+        self.granted.push_back(Granted { bound, verifies });
     }
+}
+
+/// Whether every prompt position of `request` was issued to a step: it decodes from here on.
+fn prompt_issued(request: &Request) -> bool {
+    request.computed().saturating_add(request.in_flight()) >= request.prompt()
 }
 
 /// One plus the drafts likely to survive.
@@ -164,21 +218,22 @@ impl Schedule for Speculation {
         let mut requests = budget.requests;
         let mut free: Vec<u32> = queue.groups().iter().map(Group::free).collect();
 
-        // The measurements of the requests that decode, taking in their last step. A request
-        // whose call is in flight has nothing pending this step and keeps its measurement.
+        // Every running request takes in the steps that landed since it was last seen; the
+        // measurements of the requests no longer running are dropped. A request whose steps are
+        // still on the device states its next step all the same and may be granted it.
         self.measured
             .retain(|id, _| queue.running().any(|request| request.id() == *id));
-        let decoding: Vec<&Request> = queue
-            .running()
-            .filter(|request| request.generated() > 0 && request.pending() > 0)
-            .filter(|request| request.group().is_some_and(|group| group < batches.len()))
-            .collect();
-        for request in &decoding {
+        for request in queue.running() {
             self.measured
                 .entry(request.id())
                 .or_default()
-                .measure(request.generated());
+                .observe(request.computed(), request.in_flight());
         }
+        let decoding: Vec<&Request> = queue
+            .running()
+            .filter(|request| prompt_issued(request) && request.pending() > 0)
+            .filter(|request| request.group().is_some_and(|group| group < batches.len()))
+            .collect();
 
         // Every decode's certain token, then its drafts in what is left.
         let mut granted: Vec<(&Request, u32)> = Vec::new();
@@ -239,10 +294,10 @@ impl Schedule for Speculation {
             self.measured
                 .entry(request.id())
                 .or_default()
-                .record_work(request.generated(), work);
+                .grant(work, work > 1);
         }
 
-        for request in queue.running().filter(|request| request.generated() == 0) {
+        for request in queue.running().filter(|request| !prompt_issued(request)) {
             let Some(group) = request.group().filter(|&group| group < batches.len()) else {
                 continue;
             };
@@ -255,6 +310,11 @@ impl Schedule for Speculation {
             free[group] = free[group].saturating_sub(take);
             tokens -= take;
             requests -= 1;
+
+            self.measured
+                .entry(request.id())
+                .or_default()
+                .grant(take, false);
         }
 
         for request in queue.waiting().filter(|request| request.pending() > 0) {
@@ -275,6 +335,11 @@ impl Schedule for Speculation {
             free[group] -= request.pending();
             tokens -= take;
             requests -= 1;
+
+            self.measured
+                .entry(request.id())
+                .or_default()
+                .grant(take, false);
         }
 
         batches
@@ -320,15 +385,37 @@ mod tests {
 
     use super::*;
 
-    /// A request decoding on group 0 with its certain token and `drafts` drafts waiting.
+    /// The prompt positions of a decoding request of the tests.
+    const PROMPT: u32 = 100;
+
+    /// A request decoding on group 0, its prompt and `generated` tokens computed, with its
+    /// certain token and `drafts` drafts waiting.
     fn decoding(arrived_at: u64, generated: u32, drafts: u32) -> Record {
         Record {
             arrived_at,
             pending: 1 + drafts,
             generated,
+            prompt: PROMPT,
+            computed: PROMPT + generated,
             group: Some(0),
             ..Record::default()
         }
+    }
+
+    /// The base issues the step `batches` granted request `id`: its bound joins the request's
+    /// positions in flight. Returns the bound.
+    fn issue(base: &mut Base, batches: &[Batch], id: u64) -> u32 {
+        let bound = drafts(batches, id) + 1;
+        base.record_mut(id).in_flight += bound;
+        bound
+    }
+
+    /// A step of request `id` of `bound` positions lands, committing `committed` of them.
+    fn land(base: &mut Base, id: u64, bound: u32, committed: u32) {
+        let record = base.record_mut(id);
+        record.in_flight -= bound;
+        record.computed += committed;
+        record.generated += committed;
     }
 
     #[test]
@@ -360,10 +447,13 @@ mod tests {
         let mut batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
         assert_eq!(work(&batches), [(0, 1, 2), (0, 2, 2)]);
 
-        // The target accepts every draft of request 1 and none of request 2.
+        // The target accepts every draft of request 1 and none of request 2: each step is
+        // issued and lands before the next is granted.
         for _ in 0..6 {
-            base.record_mut(1).generated += 1 + drafts(&batches, 1);
-            base.record_mut(2).generated += 1;
+            let one = issue(&mut base, &batches, 1);
+            let two = issue(&mut base, &batches, 2);
+            land(&mut base, 1, one, one);
+            land(&mut base, 2, two, 1);
             let queue = base.queue(&[4096]);
             batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
         }
@@ -372,32 +462,93 @@ mod tests {
         assert_eq!(drafts(&batches, 2), 1, "{:?}", work(&batches));
     }
 
-    /// A request whose verification is in flight at a step has nothing pending there and keeps
-    /// what was measured of it: steps alternating with its calls in flight still raise its grant.
+    /// A request states its next verification while its last one is still on the device, and
+    /// each verification is measured when it lands: two steps overlapping, every draft
+    /// accepted, still raise its grant.
     #[test]
-    fn a_call_in_flight_keeps_the_measured_acceptance() {
+    fn verifications_on_the_device_are_measured_as_they_land() {
         let mut base = Base::default();
         let mut schedule = Speculation::new(0.5);
         base.record(1, decoding(1, 1, 7));
 
+        // A verification is issued, and the next is granted behind it.
+        let queue = base.queue(&[4096]);
+        let batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
+        let mut on_device = VecDeque::from([issue(&mut base, &batches, 1)]);
         let queue = base.queue(&[4096]);
         let mut batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
-        for _ in 0..6 {
-            // The call is in flight: the step computes nothing of the request.
-            let granted = drafts(&batches, 1);
-            base.record_mut(1).pending = 0;
-            let queue = base.queue(&[4096]);
-            base.run(|| schedule.pick(&queue, &budget(8192, 256)));
+        on_device.push_back(issue(&mut base, &batches, 1));
 
-            // Its call returned, every draft accepted.
-            let record = base.record_mut(1);
-            record.pending = 8;
-            record.generated += 1 + granted;
+        // From then on the older lands, every draft accepted, and the next is granted behind
+        // the one still on the device.
+        for _ in 0..8 {
+            let bound = on_device.pop_front().unwrap();
+            land(&mut base, 1, bound, bound);
             let queue = base.queue(&[4096]);
             batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
+            on_device.push_back(issue(&mut base, &batches, 1));
         }
 
         assert!(drafts(&batches, 1) >= 4, "{:?}", work(&batches));
+    }
+
+    /// Steps that the schedule cannot tell apart measure nothing: two verifications landing
+    /// together, or positions on the device it did not grant, leave the acceptance where the
+    /// lone landings put it.
+    #[test]
+    fn landings_the_schedule_cannot_attribute_measure_nothing() {
+        let mut base = Base::default();
+        let mut schedule = Speculation::new(0.5);
+        base.record(1, decoding(1, 1, 7));
+
+        // Two verifications on the device, every draft accepted, landing together: were they
+        // measured as one, the request would be granted more than one draft.
+        let queue = base.queue(&[4096]);
+        let batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
+        let first = issue(&mut base, &batches, 1);
+        let queue = base.queue(&[4096]);
+        let batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
+        let second = issue(&mut base, &batches, 1);
+        land(&mut base, 1, first, first);
+        land(&mut base, 1, second, second);
+        let queue = base.queue(&[4096]);
+        let batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
+        assert_eq!(drafts(&batches, 1), 1, "{:?}", work(&batches));
+
+        // Positions on the device the schedule did not grant: they land unmeasured.
+        let foreign = 6;
+        base.record_mut(1).in_flight += foreign;
+        let queue = base.queue(&[4096]);
+        base.run(|| schedule.pick(&queue, &budget(8192, 256)));
+        land(&mut base, 1, foreign, foreign);
+        let queue = base.queue(&[4096]);
+        let batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
+        assert_eq!(drafts(&batches, 1), 1, "{:?}", work(&batches));
+    }
+
+    /// A request whose prompt's last chunk is still on the device decodes: its verification
+    /// may follow the chunk at once, granted as a verification rather than as a prompt.
+    #[test]
+    fn a_request_decodes_once_its_whole_prompt_is_issued() {
+        let mut base = Base::default();
+        base.record(
+            1,
+            Record {
+                arrived_at: 1,
+                pending: 4,
+                prompt: PROMPT,
+                computed: PROMPT - 40,
+                in_flight: 40,
+                group: Some(0),
+                ..Record::default()
+            },
+        );
+        let queue = base.queue(&[4096]);
+
+        let batches = base.run(|| Speculation::new(0.5).pick(&queue, &budget(8192, 256)));
+
+        // Unmeasured, it verifies its first draft only.
+        assert_eq!(work(&batches), [(0, 1, 2)]);
     }
 
     /// Once the verification shapes' step times are measured, a step verifies the drafts its

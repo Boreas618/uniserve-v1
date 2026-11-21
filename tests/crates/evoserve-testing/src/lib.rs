@@ -32,6 +32,13 @@ pub struct Record {
     pub emitted_at: u64,
     pub generated: u32,
     pub pending: u32,
+    /// The prompt's positions.
+    pub prompt: u32,
+    /// The positions whose results reached the host.
+    pub computed: u32,
+    /// The positions the request's steps still on the device may commit at most: the sum of
+    /// their bounds.
+    pub in_flight: u32,
     /// The group that holds the request's private contexts: `Some` for a running request,
     /// `None` for a waiting one.
     pub group: Option<GroupId>,
@@ -300,7 +307,8 @@ impl RequestStoreObject for Base {
         };
 
         // The fields by their index at the boundary: priority, arrival, last emission,
-        // generated, pending, and (at 9) whether the admission started.
+        // generated, pending, prompt, (at 7 and 8) computed and in flight, and (at 9) whether
+        // the admission started.
         match field {
             0 => record.priority as i64 as u64,
             1 => record.arrived_at,
@@ -308,6 +316,9 @@ impl RequestStoreObject for Base {
             2 => record.emitted_at,
             3 => u64::from(record.generated),
             4 => u64::from(record.pending),
+            5 => u64::from(record.prompt),
+            7 => u64::from(record.computed),
+            8 => u64::from(record.in_flight),
             9 => u64::from(record.admitting),
             _ => 0,
         }
