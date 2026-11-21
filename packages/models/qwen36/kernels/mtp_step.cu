@@ -180,7 +180,7 @@ extern "C" __global__ void __launch_bounds__(128) uniserve_mtp_prepare(
 
       for (int32_t axis = 0; axis < pos_axes; ++axis) {
         const int32_t base = is_real ? positions[static_cast<int64_t>(axis) * tokens + last_tok] : 0;
-        const int64_t dst = (static_cast<int64_t>(s) * pos_axes + axis) * rows + row;
+        const int64_t dst = (static_cast<int64_t>(axis) * chain_steps + s) * rows + row;
         chain_pos[dst] = is_real ? (base + step) : 0;
       }
     }
