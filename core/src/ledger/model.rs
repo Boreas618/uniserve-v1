@@ -1274,6 +1274,7 @@ pub open spec fn close(m: Model, g: Generation) -> Model {
     Model { loans: m.loans.remove(g), ..m }
 }
 
+// NAME-PENDING: settle
 /// After a loan that held a share of mount point `mount` ends: if a decision at it expired the
 /// mount point is faulty, and a faulty mount point falls back to the implementation it covered as
 /// soon as it is whole (the second new transition).
@@ -1515,6 +1516,191 @@ pub proof fn lemma_ended(
     let e = end_all(m, g, fault, picks);
     lemma_close(e, g);
     lemma_settle(close(e, g), m.loans[g].mount, expire);
+}
+
+// ---------------------------------------------------------------------------
+// What a transition changes
+// ---------------------------------------------------------------------------
+
+/// Returning every fragment of loan `g` changes exactly the records of the resources it held
+/// (each by [`end_record`]) and removes exactly its fragments; nothing else.
+pub proof fn lemma_end_all_effect(
+    m: Model,
+    g: Generation,
+    fault: bool,
+    picks: Map<ResourceId, ResourceId>,
+)
+    requires
+        inv(m),
+        m.loans.contains_key(g),
+    ensures
+        ({
+            let e = end_all(m, g, fault, picks);
+            &&& e.resources.dom() == m.resources.dom()
+            &&& forall|r: ResourceId| #[trigger]
+                m.resources.contains_key(r) ==> e.resources[r] == if m.fragments.contains_key(
+                    (g, r),
+                ) {
+                    end_record(m.resources[r], m.fragments[(g, r)], fault, picks)
+                } else {
+                    m.resources[r]
+                }
+            &&& forall|k: (Generation, ResourceId)| #[trigger]
+                e.fragments.contains_key(k) <==> (m.fragments.contains_key(k) && k.0 != g)
+            &&& forall|k: (Generation, ResourceId)| #[trigger]
+                e.fragments.contains_key(k) ==> e.fragments[k] == m.fragments[k]
+            &&& e.loans.dom() == m.loans.dom()
+            &&& forall|h: Generation| #[trigger]
+                m.loans.contains_key(h) && h != g ==> e.loans[h] == m.loans[h]
+            &&& e.loans[g].resources.len() == 0
+            &&& e.quotas == m.quotas
+            &&& e.covered == m.covered
+            &&& e.next == m.next
+        }),
+    decreases m.loans[g].resources.len(),
+{
+    if m.loans[g].resources.len() != 0 {
+        let m2 = end_one(m, g, fault, picks);
+        let l = m.loans[g];
+        let last = l.resources.last();
+        assert(loan_valid(m, g));
+        assert(m.fragments.contains_key((g, last)));
+        lemma_end_one(m, g, fault, picks);
+        lemma_end_all_effect(m2, g, fault, picks);
+        assert(m2.resources.dom() =~= m.resources.dom());
+        assert(m2.loans.dom() =~= m.loans.dom());
+    }
+}
+
+/// Lending changes no resource's content, assignment, kind or quota, keeps every fragment and every
+/// other loan, and adds only fragments of loan `g`.
+pub proof fn lemma_lend_items_frame(
+    m: Model,
+    g: Generation,
+    share: u64,
+    items: Seq<(ResourceId, Access)>,
+)
+    requires
+        m.loans.contains_key(g),
+        forall|i: int| 0 <= i < items.len() ==> m.resources.contains_key((#[trigger] items[i]).0),
+    ensures
+        ({
+            let e = lend_items(m, g, share, items);
+            &&& e.resources.dom() == m.resources.dom()
+            &&& forall|r: ResourceId| #[trigger]
+                m.resources.contains_key(r) ==> e.resources[r].content == m.resources[r].content
+                    && e.resources[r].assignment == m.resources[r].assignment
+                    && e.resources[r].kind == m.resources[r].kind
+            &&& forall|k: (Generation, ResourceId)| #[trigger]
+                m.fragments.contains_key(k) ==> e.fragments.contains_key(k)
+            &&& forall|k: (Generation, ResourceId)| #[trigger]
+                e.fragments.contains_key(k) ==> m.fragments.contains_key(k) || k.0 == g
+            &&& e.loans.dom() == m.loans.dom()
+            &&& forall|h: Generation| #[trigger]
+                m.loans.contains_key(h) && h != g ==> e.loans[h] == m.loans[h]
+            &&& e.quotas == m.quotas
+            &&& e.covered == m.covered
+            &&& e.next == m.next
+        }),
+    decreases items.len(),
+{
+    if items.len() > 0 {
+        let prefix = items.drop_last();
+        assert forall|i: int| 0 <= i < prefix.len() implies m.resources.contains_key(
+            (#[trigger] prefix[i]).0,
+        ) by {
+            assert(prefix[i] == items[i]);
+        }
+        lemma_lend_items_frame(m, g, share, prefix);
+        let mid = lend_items(m, g, share, prefix);
+        assert(items.last() == items[items.len() - 1]);
+        let e = lend_items(m, g, share, items);
+        assert(e.resources.dom() =~= m.resources.dom());
+        assert(e.loans.dom() =~= m.loans.dom());
+    }
+}
+
+/// Lending an accepted loan keeps validity: each fragment is lent from the state its predecessors
+/// left, in which its resource is still lendable.
+pub proof fn lemma_lend_prefix(
+    pre: Model,
+    holder: Holder,
+    term: Term,
+    share: u64,
+    items: Seq<(ResourceId, Access)>,
+    i: int,
+)
+    requires
+        inv(pre),
+        can_lend(pre, share, items),
+        0 <= i <= items.len(),
+    ensures
+        ({
+            let g = pre.next;
+            let cur = lend_items(open(pre, holder, term), g, share, items.take(i));
+            &&& inv(cur)
+            &&& cur.resources.dom() == pre.resources.dom()
+            &&& cur.loans.contains_key(g)
+            &&& cur.loans[g].resources == item_resources(items.take(i))
+            &&& (cur.loans[g].mount is None <==> mount_items(pre, items.take(i)) == 0)
+            &&& forall|j: int|
+                i <= j < items.len() ==> cur.resources[(#[trigger] items[j]).0]
+                    == pre.resources[items[j].0]
+        }),
+    decreases i,
+{
+    let g = pre.next;
+    let m1 = open(pre, holder, term);
+    if i == 0 {
+        lemma_open(pre, holder, term);
+        assert(items.take(0) =~= Seq::<(ResourceId, Access)>::empty());
+        assert(item_resources(items.take(0)) =~= Seq::<ResourceId>::empty());
+    } else {
+        lemma_lend_prefix(pre, holder, term, share, items, i - 1);
+        let prev = lend_items(m1, g, share, items.take(i - 1));
+        let r = items[i - 1].0;
+        let a = items[i - 1].1;
+        let before = item_resources(items.take(i - 1));
+        assert(items.take(i).drop_last() =~= items.take(i - 1));
+        assert(items.take(i).last() == items[i - 1]);
+        assert(item_resources(items.take(i)) =~= before.push(r));
+        assert(lendable(pre, r, a, share));
+        assert(lendable(prev, r, a, share));
+        assert(item_resources(items)[i - 1] == r);
+        if prev.loans[g].resources.contains(r) {
+            let k = choose|k: int| 0 <= k < before.len() && before[k] == r;
+            assert(item_resources(items)[k] == r);
+        }
+        if prev.resources[r].kind == Kind::MountPoint {
+            lemma_mount_items_prefix(pre, items, i);
+        }
+        lemma_lend_one(prev, g, share, r, a);
+        let cur = lend_items(m1, g, share, items.take(i));
+        assert(cur == lend_one(prev, g, share, r, a));
+        assert(cur.resources.dom() =~= pre.resources.dom());
+        assert forall|j: int| i <= j < items.len() implies cur.resources[(#[trigger] items[j]).0]
+            == pre.resources[items[j].0] by {
+            assert(item_resources(items)[j] == items[j].0);
+        }
+    }
+}
+
+/// Lending an accepted loan keeps validity.
+pub proof fn lemma_lend(
+    pre: Model,
+    holder: Holder,
+    term: Term,
+    share: u64,
+    items: Seq<(ResourceId, Access)>,
+)
+    requires
+        inv(pre),
+        can_lend(pre, share, items),
+    ensures
+        inv(lend(pre, holder, term, share, items)),
+{
+    lemma_lend_prefix(pre, holder, term, share, items, items.len() as int);
+    assert(items.take(items.len() as int) =~= items);
 }
 
 } // verus!
