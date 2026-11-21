@@ -597,6 +597,9 @@ impl MainProcess {
         let slot = Arc::clone(&self.handler);
         let router_slot = Arc::clone(&self.router);
         let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
+        // The generation whose processor renders the request's prompt and parses its
+        // completion to its end.
+        let modules = crate::package::processor::Modules::of(&builtins, package.as_ref());
         let chat = self.chat_engine();
         let video = self.video_engine();
         let limits = self.engine.as_ref().map(|e| e.limits.clone());
@@ -721,6 +724,7 @@ impl MainProcess {
                         let lowered = match request.action() {
                             Some(uniserve::request::Action::Chat(body)) => chat
                                 .lower_request(
+                                    &modules,
                                     body,
                                     RequestId(0),
                                     request.is_streamed(),
@@ -730,6 +734,7 @@ impl MainProcess {
                                 .map(|lowered| vec![lowered]),
                             Some(uniserve::request::Action::Completion(body)) => chat
                                 .lower_completion(
+                                    &modules,
                                     body,
                                     RequestId(0),
                                     request.is_streamed(),
@@ -799,13 +804,10 @@ impl MainProcess {
                             };
                             has_stop_strings |= !lowered.stop_strings.is_empty();
                             return_logprobs |= lowered.return_logprobs;
-                            let prompt_tail =
-                                chat.prompt_reasoning_tail(&lowered.generation.prompt_token_ids);
                             let session = chat::ChatFormatSession::new(
                                 key.clone(),
                                 request.clone(),
                                 &lowered,
-                                prompt_tail,
                                 probes.fetch_add(1, Ordering::Relaxed),
                                 arrived_at,
                             );
@@ -863,6 +865,8 @@ impl MainProcess {
     fn format_events(&mut self, front: usize, req: wire::FormatEvents) {
         let slot = Arc::clone(&self.handler);
         let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
+        let fallback_modules =
+            crate::package::processor::Modules::of(&builtins, package.as_ref());
         let chat = self.chat_engine();
 
         self.work(Box::new(move || {
@@ -870,6 +874,7 @@ impl MainProcess {
                 let mut session: chat::ChatFormatSession =
                     service::msgpack::decode(&req.session)
                         .map_err(|err| anyhow::anyhow!("decoding chat session: {err}"))?;
+                session.bind_default_modules(&fallback_modules);
                 let mut decoded = Vec::with_capacity(req.events.len());
                 for timed in req.events {
                     if let Some(ev) = timed.event {
@@ -910,7 +915,7 @@ impl MainProcess {
                         .map_err(|err| err.to_string())
                 };
                 let formatted = chat
-                    .format_events(&mut session, respond_fn, decoded)
+                    .format_events(&mut session, Some(&fallback_modules), respond_fn, decoded)
                     .map_err(|err| anyhow::anyhow!("{err}"))?;
                 let encoded_session = service::msgpack::encode(&session)
                     .map_err(|err| anyhow::anyhow!("encoding chat session: {err}"))?;
@@ -1772,8 +1777,15 @@ impl MainProcess {
             return self.operated(front, id, Err(starting()));
         };
         let schedulers = engine.inboxes();
+        let chat = self.chat_engine();
         self.serial(Box::new(move || {
             let result = generation::swap_schedule(&schedulers, &schedule);
+            if result.is_ok() {
+                chat.adopt_processor(
+                    &crate::package::processor::Modules::of(&target.0, target.1.as_ref()),
+                    schedule,
+                );
+            }
             Completed::ProgramInstalled {
                 front,
                 id,

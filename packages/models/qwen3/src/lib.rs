@@ -17,9 +17,12 @@
 
 mod config;
 mod model;
+mod processor;
 
 pub use config::Config;
 pub use model::{Qwen3, Qwen3State};
+
+pub use processor::Qwen3Processor;
 
 use uniserve::register;
 
@@ -29,8 +32,11 @@ pub const ARCHITECTURE: &str = "Qwen3ForCausalLM";
 /// The architecture of Qwen3 with routed experts, which the same model serves.
 pub const MOE_ARCHITECTURE: &str = "Qwen3MoeForCausalLM";
 
-/// Registers the model for checkpoints of [`ARCHITECTURE`] and [`MOE_ARCHITECTURE`].
+/// Registers the model and its processor for checkpoints of [`ARCHITECTURE`] and
+/// [`MOE_ARCHITECTURE`].
 pub fn register() {
-    register::model::<Qwen3>(ARCHITECTURE);
-    register::model::<Qwen3>(MOE_ARCHITECTURE);
+    for architecture in [ARCHITECTURE, MOE_ARCHITECTURE] {
+        register::model::<Qwen3>(architecture);
+        register::processor::<Qwen3Processor>(architecture);
+    }
 }

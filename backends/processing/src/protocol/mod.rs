@@ -9,16 +9,10 @@
 //! ([`Render`], [`Prompt`]), parses ([`Open`], [`Event`]) and applies a video family's rules
 //! ([`video`]).
 
-pub mod chat;
 pub mod video;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-
-pub use chat::{
-    Content, ContentPart, Event, Function, FunctionCall, ImageBlock, ImageSize, Message, Open,
-    Prompt, Refusal, Render, Segment, Tool, ToolCall,
-};
 
 /// A file at a checkpoint's root that names the checkpoint's class.
 ///
@@ -240,102 +234,6 @@ pub fn resolve<'f, 't, C: Claim>(
             .collect::<Vec<_>>()
             .join(", "),
     })
-}
-
-/// What the daemon binds an instance's family with: the checkpoint's files the family declared
-/// and the deployment's options of request processing. The control tokens a family names (its
-/// EOS, its reasoning delimiters) resolve through the vocabulary's host functions.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Bind {
-    /// The family to bind, by its identity.
-    pub family: String,
-    /// The text of every file the family declared that the checkpoint publishes, by its path:
-    /// a chat family's [`Serving::Chat`] files relative to the checkpoint's root; a video
-    /// family's processor files as `<stage>/<file>` of its pipeline.
-    pub files: std::collections::BTreeMap<String, String>,
-    /// The deployment's chat options.
-    pub chat: ChatOptions,
-    /// The deployment's processor options (`mm_processor_kwargs`), which the family alone reads
-    /// and validates.
-    pub processor_options: Map<String, Value>,
-    /// The deployment's `max_model_len`, when it states one.
-    pub max_model_len: Option<u32>,
-    /// What a video family binds its processor to, once the workers described the placed
-    /// denoiser; `None` for a chat family.
-    pub video: Option<video::Binding>,
-}
-
-/// The deployment's chat options (`chat_config`), as request processing reads them.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ChatOptions {
-    /// The template every request renders with in place of the checkpoint's own, as the
-    /// deployment states it.
-    pub template: Option<String>,
-    /// Keyword arguments bound into every render, which a request's own replace by name.
-    pub template_kwargs: Map<String, Value>,
-    /// The shape message content renders in; detected from the template when unset.
-    pub content_format: Option<ContentFormat>,
-    /// Whether reasoning is responded to apart from content (`chat_config.reasoning_parser`).
-    pub reasoning: bool,
-}
-
-/// The shape a chat template takes message `content` in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ContentFormat {
-    /// Content is one string.
-    String,
-    /// Content is a list of typed parts, as OpenAI states it.
-    OpenAi,
-    /// String content stays a string and a list stays a list.
-    Preserve,
-}
-
-/// What a binding states of the bound checkpoint: the facts the daemon serves the model with.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Bound {
-    /// A chat family's facts.
-    Chat(ChatFacts),
-    /// A video family's facts.
-    Video(video::Facts),
-}
-
-/// The facts of a bound chat checkpoint.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ChatFacts {
-    /// The longest sequence a request may reach, in tokens: the deployment's `max_model_len`,
-    /// else the context length the checkpoint states where its family keeps it.
-    pub max_model_len: u32,
-    /// The tokenizer configuration's `eos_token`, as a vocabulary id.
-    pub primary_eos: Option<u32>,
-    /// Every id that ends generation: the generation defaults' `eos_token_id` and the primary.
-    pub eos: Vec<u32>,
-    /// The checkpoint's generation defaults.
-    pub sampling: SamplingDefaults,
-    /// Whether the family's tool calls are parsed from its output.
-    pub tools: bool,
-    /// Whether the family delimits reasoning in its output.
-    pub reasoning: bool,
-    /// Whether the family takes image parts.
-    pub images: bool,
-}
-
-/// A checkpoint's generation defaults (`generation_config.json`); `None` where it states none.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct SamplingDefaults {
-    /// Temperature; zero selects greedy sampling.
-    pub temperature: Option<f32>,
-    /// Nucleus probability mass.
-    pub top_p: Option<f32>,
-    /// Candidate limit; zero disables top-k filtering.
-    pub top_k: Option<u32>,
-    /// Minimum probability relative to the most likely token.
-    pub min_p: Option<f32>,
-    /// Multiplicative penalty for repeated tokens.
-    pub repetition_penalty: Option<f32>,
-    /// Generation length (`max_new_tokens`), used when a request states none.
-    pub max_output_tokens: Option<u32>,
 }
 
 #[cfg(test)]

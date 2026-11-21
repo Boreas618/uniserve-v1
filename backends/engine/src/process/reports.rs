@@ -543,6 +543,7 @@ impl MainProcess {
             return self.operated(front, id, Err(starting()));
         };
         let binding = Arc::clone(&engine.binding);
+        let chat = self.chat_engine();
         let serving = (self.options.builtins.clone(), self.options.package.clone());
         let target = (
             proto::config::Package {
@@ -591,6 +592,8 @@ impl MainProcess {
                     super::handlers::HandlerContext::default(),
                 )
                 .map_err(|error| anyhow::anyhow!("the program's handler: {error}"))?;
+                chat.check_processor(&builtins, module.as_ref())
+                    .map_err(|error| anyhow::anyhow!("the program's processor: {error}"))?;
                 binding.on_peers(&RankOperation::ServeProbes {
                     builtins: target.0.clone(),
                     package: target.1.clone(),

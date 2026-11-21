@@ -23,18 +23,21 @@ pub mod attention;
 pub mod config;
 pub mod hyper;
 mod model;
+mod processor;
 pub mod ngram;
 pub mod step;
 
 pub use config::{Config, LayerType, TextConfig};
 pub use model::{DecoderLayer, Qwen4Exp, Qwen4ExpState};
+pub use processor::Qwen4ExpProcessor;
 
 use uniserve::register;
 
 /// The architecture the checkpoint's `config.json` names.
 pub const ARCHITECTURE: &str = "Qwen4ExpForConditionalGeneration";
 
-/// Registers the model for checkpoints of [`ARCHITECTURE`].
+/// Registers the model and its processor for checkpoints of [`ARCHITECTURE`].
 pub fn register() {
     register::model::<Qwen4Exp>(ARCHITECTURE);
+    register::processor::<Qwen4ExpProcessor>(ARCHITECTURE);
 }

@@ -1,13 +1,15 @@
 //! Chat request preprocessing and response postprocessing for engine-hosted HTTP `Handler`s.
 //!
-//! [`ChatEngine`] lazily loads a checkpoint's Hugging Face tokenizer (`tokenizer.json` plus any
-//! declared tokens in `tokenizer_config.json`), Jinja chat template (`chat_template.jinja` or
-//! `tokenizer_config.json`), sampling defaults (`generation_config.json`), reasoning/tool-call
-//! profile (`processing::Registry`), and multimodal image processor (`processing::ImageProcessor`).
+//! [`ChatEngine`] holds what the base serves every model's requests with: the checkpoint's Hugging
+//! Face tokenizer (`tokenizer.json` plus any declared tokens in `tokenizer_config.json`), its
+//! sampling defaults and end-of-sequence tokens (`generation_config.json`), and the multimodal
+//! image processor. What depends on the model, how a conversation becomes its prompt and how its
+//! completion becomes a message, is the model package's `Processor`, which a chat request is
+//! rendered by and its response parsed by ([`Processors`]).
 //!
 //! Checkpoints without a `tokenizer.json` (such as synthetic unit-test fixtures) still construct a
 //! [`ChatEngine`]: direct `prompt_token_ids` requests succeed, while requests that require
-//! tokenization or chat template rendering return a 400 [`Failure`].
+//! tokenization return a 400 [`Failure`].
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
@@ -15,18 +17,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
 use indexmap::IndexMap;
-use processing::chat::metadata::{self, GenerationConfig, TokenizerConfig};
-use processing::chat::{GenerationPromptMode, HfChatRenderer, MultimodalRenderInfo};
-use processing::output::{Delimiters, Options as ParserOptions, Parser};
-use processing::protocol::{
-    Content, ContentPart, Event as ParsedEvent, Function, FunctionCall, ImageSize, Message, Render,
-    SamplingDefaults, Tool, ToolCall,
-};
-use processing::{
-    ChatProfile, ChatTemplate, ImageProcessor, Registry as FamilyRegistry, RootFile, ToolCallFormat,
-};
+use processing::{ImageProcessor, Registry as FamilyRegistry};
 use proto::request::{
     CachePolicy, Event, FinishReason, GenerationLimits, GenerationRequest, ImageEncoder,
     ImageEncoderInput, ImageInput, MultimodalInputs, PositionLogprobs, RejectionKind, RequestId,
@@ -36,21 +28,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokenizers::{AddedToken, Tokenizer};
 use uniserve::handler::{Echo, Failure, Logprob, Output, Stop, Usage};
+use uniserve::processor::{Completion, Messages, Prompt};
+
+use crate::package::processor::{Modules, Processors};
 
 /// Fallback context length used only when neither `EngineConfig::model.max_model_len` nor
 /// `config.json` specifies one (e.g. synthetic test checkpoints).
 const FALLBACK_MAX_MODEL_LEN: u32 = 4096;
 
-/// Default maximum size (20 MB, matching OpenAI's image input limit) for decoded `data:` images.
-const MAX_INLINE_IMAGE_BYTES: usize = 20_000_000;
-
 /// Monotonic counter used for request seeds and OpenAI tool-call identifiers (`call_...`).
 static COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Loaded Hugging Face tokenizer paired with its set of special-token IDs.
+/// Loaded Hugging Face tokenizer.
 struct LoadedTokenizer {
     inner: Tokenizer,
-    special_ids: HashSet<u32>,
 }
 
 impl LoadedTokenizer {
@@ -67,13 +58,7 @@ impl LoadedTokenizer {
             register_declared_tokens(&mut inner, declared);
         }
 
-        let special_ids = inner
-            .get_added_tokens_decoder()
-            .into_iter()
-            .filter_map(|(id, token)| token.special.then_some(id))
-            .collect();
-
-        Ok(Self { inner, special_ids })
+        Ok(Self { inner })
     }
 
     fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>, String> {
@@ -98,30 +83,15 @@ impl LoadedTokenizer {
         self.inner.get_vocab(true).into_values().max()
     }
 
-    fn is_special_id(&self, token_id: u32) -> bool {
-        self.special_ids.contains(&token_id)
-    }
-
-    /// Returns the suffix of `prompt` starting at its last special token (or the whole prompt if
-    /// it contains no special token). This decides whether generation begins inside reasoning.
-    fn prompt_tail<'p>(&self, prompt: &'p [u32]) -> &'p [u32] {
-        let start = prompt
-            .iter()
-            .rposition(|id| self.is_special_id(*id))
-            .unwrap_or(0);
-        &prompt[start..]
-    }
 }
 
 /// Checkpoint-bound chat preprocessor and output decoder cached on `MainProcess`.
 pub(super) struct ChatEngine {
     tokenizer: Option<LoadedTokenizer>,
     tokenizer_error: Option<String>,
-    renderer: Option<HfChatRenderer>,
-    renderer_error: Option<String>,
+    /// The model packages' processors of the checkpoint, by the generation that registers them.
+    processors: Processors,
     images: Option<Box<dyn ImageProcessor>>,
-    profile: Option<ChatProfile>,
-    delimiters: Option<Delimiters>,
     sampling_defaults: SamplingDefaults,
     max_model_len: u32,
     primary_eos: Option<u32>,
@@ -145,7 +115,14 @@ pub(super) struct LoweredChatRequest {
     pub(super) return_logprobs: bool,
     pub(super) return_prompt_logprobs: bool,
     pub(super) return_token_ids: bool,
-    pub(super) callable_tools: Option<Vec<Tool>>,
+    /// The tools the model may call, as the JSON array the request states them in; `None` when
+    /// it may call none.
+    pub(super) tools: Option<String>,
+    /// Whether the completion begins inside the message's reasoning, as the processor's render
+    /// stated it.
+    pub(super) reasoning: bool,
+    /// The generation whose processor rendered the prompt, which parses its completion.
+    pub(super) modules: Modules,
     /// Whether the generated text is parsed into a chat message (reasoning, content and tool
     /// calls); a completion's text is responded as it was generated.
     pub(super) message: bool,
@@ -163,10 +140,12 @@ pub(super) struct LoweredChatRequest {
 /// [`ChatEngine::build_outputs`].
 pub(super) struct CompletedChat<'a> {
     pub(super) prompt_ids: &'a [u32],
-    /// Minimal prompt suffix needed to initialize the reasoning parser (`None` falls back to
-    /// `prompt_ids`). Keeping this separate lets `ChatFormatSession` omit 128K `prompt_ids`
-    /// when the caller did not request `return_token_ids`.
-    pub(super) prompt_tail: Option<&'a [u32]>,
+    /// Whether the completion begins inside the message's reasoning
+    /// ([`LoweredChatRequest::reasoning`]).
+    pub(super) reasoning: bool,
+    /// The generation whose processor parses the completion ([`LoweredChatRequest::modules`]),
+    /// which a completion that is no message names none of.
+    pub(super) modules: Option<&'a Modules>,
     pub(super) tokens: &'a [u32],
     pub(super) token_logprobs: &'a [Vec<TokenLogprob>],
     pub(super) prompt_logprobs: &'a [PositionLogprobs],
@@ -175,7 +154,7 @@ pub(super) struct CompletedChat<'a> {
     pub(super) skip_special_tokens: bool,
     pub(super) include_stop_str_in_output: bool,
     pub(super) matched_stop: Option<&'a (String, usize)>,
-    pub(super) callable_tools: Option<&'a [Tool]>,
+    pub(super) tools: Option<&'a str>,
     pub(super) reason: FinishReason,
     pub(super) stop_reason: Option<StopReason>,
     pub(super) prompt_tokens: usize,
@@ -221,15 +200,20 @@ impl From<&StoredLogprob> for TokenLogprob {
 /// per-request state to one engine process.
 ///
 /// The session stays O(1) in prompt size for ordinary requests: `handler_request` is stripped of
-/// its raw HTTP body via `Request::accepted()`, `prompt_tail` stores only the 0–1 delimiter token
-/// needed to initialize the reasoning parser, and `prompt_ids` is populated only when the caller
-/// requested `return_token_ids` (and cleared once streamed `Output::Prompt` has been emitted).
+/// its raw HTTP body via `Request::accepted()`, the processor's statement of the prompt is one flag
+/// (`reasoning`), and `prompt_ids` is populated only when the caller requested `return_token_ids`
+/// (and cleared once streamed `Output::Prompt` has been emitted).
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct ChatFormatSession {
     pub(super) handler_key: String,
     pub(super) handler_request: uniserve::request::Request,
     pub(super) prompt_len: u32,
-    pub(super) prompt_tail: Vec<u32>,
+    /// Whether the completion begins inside the message's reasoning.
+    #[serde(default)]
+    pub(super) reasoning: bool,
+    /// The generation whose processor rendered the prompt and parses the completion.
+    #[serde(default)]
+    pub(super) modules: Option<Modules>,
     pub(super) prompt_ids: Vec<u32>,
     pub(super) tokens: Vec<u32>,
     token_logprobs: Vec<Vec<StoredLogprob>>,
@@ -244,7 +228,9 @@ pub(super) struct ChatFormatSession {
     stop_strings: Vec<String>,
     min_tokens: usize,
     matched_stop: Option<(String, usize)>,
-    callable_tools: Option<Vec<Tool>>,
+    /// The tools the model may call, as a JSON array.
+    #[serde(default)]
+    tools: Option<String>,
     streamed: bool,
     priority: i32,
     probe_request_id: u64,
@@ -305,7 +291,6 @@ impl ChatFormatSession {
         handler_key: String,
         handler_request: uniserve::request::Request,
         lowered: &LoweredChatRequest,
-        prompt_tail: Vec<u32>,
         probe_request_id: u64,
         arrived_at: u64,
     ) -> Self {
@@ -323,7 +308,8 @@ impl ChatFormatSession {
             streamed,
             handler_request: handler_request.accepted(),
             prompt_len,
-            prompt_tail,
+            reasoning: lowered.reasoning,
+            modules: Some(lowered.modules.clone()),
             prompt_ids,
             tokens: Vec::new(),
             token_logprobs: Vec::new(),
@@ -338,7 +324,7 @@ impl ChatFormatSession {
             stop_strings: lowered.stop_strings.clone(),
             min_tokens: lowered.min_tokens,
             matched_stop: None,
-            callable_tools: lowered.callable_tools.clone(),
+            tools: lowered.tools.clone(),
             priority: lowered.generation.priority,
             probe_request_id,
             arrived_at,
@@ -357,6 +343,18 @@ impl ChatFormatSession {
             others: Vec::new(),
         }
     }
+
+    /// Binds `modules` as the processor generation for any choice whose session did not carry one
+    /// (for instance, an in-flight session migrated from an engine build before processor
+    /// generations were serialized on sessions).
+    pub(super) fn bind_default_modules(&mut self, modules: &Modules) {
+        if self.modules.is_none() {
+            self.modules = Some(modules.clone());
+        }
+        for other in &mut self.others {
+            other.bind_default_modules(modules);
+        }
+    }
 }
 
 /// Result of applying a batch of timestamped scheduler events to a [`ChatFormatSession`]:
@@ -373,8 +371,28 @@ pub(super) struct FormattedBatch {
 }
 
 impl ChatEngine {
-    /// Loads tokenizer, chat template, reasoning/tool profile, and multimodal image processor
-    /// assets from `checkpoint_dir`.
+    /// Validates that any processor registered in `(builtins, package)` for this checkpoint opens
+    /// cleanly (used before installing a program swap).
+    pub(super) fn check_processor(
+        &self,
+        builtins: &registry::Module,
+        package: Option<&registry::Module>,
+    ) -> Result<(), String> {
+        self.processors.check(builtins, package)
+    }
+
+    /// Pre-warms the processor pool for `modules` with already-loaded `(builtins, package)`.
+    pub(super) fn adopt_processor(
+        &self,
+        modules: &Modules,
+        loaded: (registry::Module, Option<registry::Module>),
+    ) {
+        self.processors.adopt(modules, loaded);
+    }
+
+    /// Loads the tokenizer, generation defaults and multimodal image processor of the checkpoint
+    /// at `checkpoint_dir`, beside its model packages' processors, which open as their
+    /// generations' requests arrive.
     ///
     /// Missing files degrade gracefully so synthetic/dummy checkpoints without `tokenizer.json`
     /// can still serve direct `prompt_token_ids` requests without failing startup.
@@ -383,12 +401,9 @@ impl ChatEngine {
         configured_max_model_len: u32,
         configured_eos: &[u32],
     ) -> Self {
-        let config_text = read_optional(checkpoint_dir, RootFile::Config.name());
-        let tokenizer_config_text = read_optional(checkpoint_dir, metadata::TOKENIZER_CONFIG);
-        let generation_config_text = read_optional(checkpoint_dir, metadata::GENERATION_CONFIG);
-        let template_file_text = read_optional(checkpoint_dir, "chat_template.jinja");
-
-        let profile = config_text.as_deref().and_then(resolve_chat_profile);
+        let config_text = read_optional(checkpoint_dir, CONFIG);
+        let tokenizer_config_text = read_optional(checkpoint_dir, TOKENIZER_CONFIG);
+        let generation_config_text = read_optional(checkpoint_dir, GENERATION_CONFIG);
 
         // Load tokenizer if `tokenizer.json` is present.
         let (tokenizer, tokenizer_error) = if checkpoint_dir.join("tokenizer.json").exists() {
@@ -405,67 +420,27 @@ impl ChatEngine {
 
         let tokenizer_config: TokenizerConfig = tokenizer_config_text
             .as_deref()
-            .and_then(|text| metadata::parse(metadata::TOKENIZER_CONFIG, text).ok())
+            .and_then(|text| serde_json::from_str(text).ok())
             .unwrap_or_default();
-
         let generation_config: Option<GenerationConfig> = generation_config_text
             .as_deref()
-            .and_then(|text| metadata::parse(metadata::GENERATION_CONFIG, text).ok());
-
+            .and_then(|text| serde_json::from_str(text).ok());
         let sampling_defaults = generation_config
             .as_ref()
             .map(sampling_defaults_of)
             .unwrap_or_default();
 
-        // Bind the checkpoint's multimodal image processor when declared or present on disk.
-        let images = load_image_processor(checkpoint_dir, profile);
-
-        // Resolve chat template source following `transformers` precedence: standalone file first,
-        // then `tokenizer_config.json`'s `chat_template` field.
-        let template_source = match profile.map(|p| p.checkpoint.chat_template) {
-            Some(ChatTemplate::File(name)) => read_optional(checkpoint_dir, name)
-                .or(template_file_text)
-                .or_else(|| tokenizer_config.chat_template.clone()),
-            Some(ChatTemplate::FileOrTokenizerConfig(name)) => read_optional(checkpoint_dir, name)
-                .or(template_file_text)
-                .or_else(|| tokenizer_config.chat_template.clone()),
-            None => template_file_text.or_else(|| tokenizer_config.chat_template.clone()),
-        };
-
-        let special_tokens =
-            Some(tokenizer_config.special_tokens.clone()).filter(|tokens| !tokens.is_empty());
-        let multimodal = images.as_ref().map(|proc| MultimodalRenderInfo {
-            placeholder_token: proc.markup().to_owned(),
-        });
-
-        let (renderer, renderer_error) = match template_source {
-            Some(source) => match HfChatRenderer::new(Some(source), Map::new(), None) {
-                Ok(renderer) => (
-                    Some(
-                        renderer
-                            .with_special_tokens(special_tokens)
-                            .with_multimodal(multimodal),
-                    ),
-                    None,
-                ),
-                Err(err) => {
-                    let message = format!("invalid checkpoint chat template: {err}");
-                    tracing::warn!(error = %message, "failed to compile checkpoint chat template");
-                    (None, Some(message))
-                }
-            },
-            None => (None, None),
-        };
-
-        let delimiters = resolve_delimiters(profile, tokenizer.as_ref());
+        // Bind the checkpoint's multimodal image processor when its files are present.
+        let images = load_image_processor(checkpoint_dir);
 
         // Resolve primary and full EOS token sets.
         let primary_eos = tokenizer
             .as_ref()
             .and_then(|tok| {
                 tokenizer_config
-                    .special_tokens
-                    .resolve_eos(|name| tok.token_to_id(name))
+                    .eos_token
+                    .as_ref()
+                    .and_then(|token| tok.token_to_id(token.text()))
             })
             .or_else(|| configured_eos.first().copied());
         let mut eos_set: BTreeSet<u32> = configured_eos.iter().copied().collect();
@@ -484,7 +459,7 @@ impl ChatEngine {
         } else {
             config_text
                 .as_deref()
-                .and_then(|text| read_context_length(text, profile))
+                .and_then(read_context_length)
                 .unwrap_or(FALLBACK_MAX_MODEL_LEN)
         };
 
@@ -507,11 +482,8 @@ impl ChatEngine {
         Self {
             tokenizer,
             tokenizer_error,
-            renderer,
-            renderer_error,
+            processors: Processors::new(checkpoint_dir),
             images,
-            profile,
-            delimiters,
             sampling_defaults,
             max_model_len,
             primary_eos,
@@ -525,6 +497,7 @@ impl ChatEngine {
     /// [`LoweredChatRequest`].
     pub(super) fn lower_request(
         &self,
+        modules: &Modules,
         body: &[u8],
         request_id: RequestId,
         streamed: bool,
@@ -539,7 +512,7 @@ impl ChatEngine {
         let max_logprobs = limits.map_or(fallback_max_logprobs, |l| l.max_logprobs);
 
         // Validate `tool_choice` and compute callable tools.
-        let callable_tools = resolve_callable_tools(&parsed)?;
+        let tools = resolve_callable_tools(&parsed)?;
 
         // Validate `max_tokens` / `max_completion_tokens`.
         if parsed.max_tokens.is_some() && parsed.max_completion_tokens.is_some() {
@@ -577,9 +550,9 @@ impl ChatEngine {
         )?;
         let cache = cache_policy(&parsed.fields, &sampling);
 
-        // Render the conversation and tokenize it.
-        let (prompt_token_ids, multimodal_inputs) =
-            self.build_prompt(&parsed, callable_tools.clone(), cache.isolation_key)?;
+        // Render the conversation through the model's processor and tokenize it.
+        let (prompt_token_ids, multimodal_inputs, reasoning) =
+            self.build_prompt(modules, &parsed, tools.as_deref(), cache.isolation_key)?;
 
         let image_tokens: u32 = multimodal_inputs
             .images
@@ -598,7 +571,7 @@ impl ChatEngine {
             "messages",
         )? as usize;
 
-        let lowered = self.lower(
+        self.lower(
             Lowering {
                 request_id,
                 prompt_token_ids,
@@ -606,22 +579,15 @@ impl ChatEngine {
                 sampling,
                 max_und_tokens,
                 cache,
-                callable_tools,
+                tools,
+                reasoning,
+                modules: modules.clone(),
                 message: true,
                 echo: None,
             },
             &parsed.fields,
             limits,
-        )?;
-
-        // Verify that tool schemas compile up front if tool calling is enabled.
-        if let (Some(format), Some(tools)) =
-            (self.tool_call_format(), lowered.callable_tools.as_deref())
-        {
-            processing::output::tools::parser(format, tools)
-                .map_err(|err| invalid_request(Some("tools"), err.report()))?;
-        }
-        Ok(lowered)
+        )
     }
 
     /// Parses an OpenAI `/v1/completions` JSON payload into a validated [`LoweredChatRequest`],
@@ -635,6 +601,7 @@ impl ChatEngine {
     /// its `P · n` choices, in index order, `prompt * n + sample`.
     pub(super) fn lower_completion(
         &self,
+        modules: &Modules,
         body: &[u8],
         request_id: RequestId,
         streamed: bool,
@@ -731,7 +698,9 @@ impl ChatEngine {
                         sampling,
                         max_und_tokens,
                         cache: cache.clone(),
-                        callable_tools: None,
+                        tools: None,
+                        reasoning: false,
+                        modules: modules.clone(),
                         message: false,
                         echo: echo.clone(),
                     },
@@ -811,7 +780,9 @@ impl ChatEngine {
             sampling,
             max_und_tokens,
             cache,
-            callable_tools,
+            tools,
+            reasoning,
+            modules,
             message,
             echo,
         } = lowering;
@@ -898,7 +869,9 @@ impl ChatEngine {
             return_logprobs,
             return_prompt_logprobs,
             return_token_ids: fields.return_token_ids.unwrap_or(false),
-            callable_tools,
+            tools,
+            reasoning,
+            modules,
             message,
             echo,
             tokens_by_id: fields.return_tokens_as_token_ids.unwrap_or(false),
@@ -921,32 +894,6 @@ impl ChatEngine {
                 }
             })
             .collect()
-    }
-
-    /// Computes the minimal prompt suffix (0 or 1 token) needed to initialize the reasoning
-    /// parser on subsequent `FormatEvents` calls without retaining the full prompt token vector.
-    pub(super) fn prompt_reasoning_tail(&self, prompt: &[u32]) -> Vec<u32> {
-        let Some(delimiters) = self.delimiters else {
-            return Vec::new();
-        };
-        let tail = self
-            .tokenizer
-            .as_ref()
-            .map_or(prompt, |tok| tok.prompt_tail(prompt));
-        let opens = tail
-            .iter()
-            .rev()
-            .find_map(|&id| match id {
-                id if id == delimiters.open => Some(true),
-                id if id == delimiters.close => Some(false),
-                _ => None,
-            })
-            .unwrap_or(false);
-        if opens {
-            vec![delimiters.open]
-        } else {
-            Vec::new()
-        }
     }
 
     /// Decodes a token sequence into text using the loaded tokenizer, falling back to UTF-8 lossy
@@ -986,7 +933,11 @@ impl ChatEngine {
     /// Builds the ordered `uniserve::handler::Output` list for a completed generation request:
     /// `Prompt`, optional `Reasoning` / `Text` / `ToolCall` / `Arguments`, `Tokens`, and
     /// `Finished`.
-    pub(super) fn build_outputs(&self, completed: CompletedChat<'_>) -> Vec<Output> {
+    pub(super) fn build_outputs(
+        &self,
+        completed: CompletedChat<'_>,
+        fallback: Option<&Modules>,
+    ) -> Vec<Output> {
         if completed.reason == FinishReason::Error {
             return vec![Output::Failed(Failure {
                 status: 500,
@@ -1047,40 +998,36 @@ impl ChatEngine {
         let mut tool_calls: u32 = 0;
         let mut has_reasoning = false;
 
-        let parse_result = self.parse_assistant_output(
-            completed.prompt_tail.unwrap_or(completed.prompt_ids),
+        let parsed = self.parse_message(
+            completed.modules,
+            fallback,
+            (completed.reasoning, completed.tools),
             &decoded_text,
-            completed.callable_tools,
             completed.message,
+            true,
         );
-        match parse_result {
-            Ok(events) => {
-                let mut current_tool: Option<u32> = None;
-                for ev in events {
-                    match ev {
-                        ParsedEvent::Reasoning(text) if !text.is_empty() => {
-                            has_reasoning = true;
-                            outputs.push(Output::Reasoning(text));
-                        }
-                        ParsedEvent::Content(text) if !text.is_empty() => {
-                            outputs.push(Output::Text(text));
-                        }
-                        ParsedEvent::ToolCall { name } => {
-                            let index = tool_calls;
-                            tool_calls = tool_calls.saturating_add(1);
-                            current_tool = Some(index);
-                            outputs.push(Output::ToolCall {
-                                index,
-                                id: next_tool_call_id(),
-                                name,
-                            });
-                        }
-                        ParsedEvent::Arguments(text) => {
-                            if let Some(index) = current_tool {
-                                outputs.push(Output::Arguments { index, text });
-                            }
-                        }
-                        ParsedEvent::Reasoning(_) | ParsedEvent::Content(_) => {}
+        match parsed {
+            Ok(message) => {
+                if !message.reasoning.is_empty() {
+                    has_reasoning = true;
+                    outputs.push(Output::Reasoning(message.reasoning));
+                }
+                if !message.content.is_empty() {
+                    outputs.push(Output::Text(message.content));
+                }
+                for (name, arguments) in message.tool_calls {
+                    let index = tool_calls;
+                    tool_calls = tool_calls.saturating_add(1);
+                    outputs.push(Output::ToolCall {
+                        index,
+                        id: next_tool_call_id(),
+                        name,
+                    });
+                    if !arguments.is_empty() {
+                        outputs.push(Output::Arguments {
+                            index,
+                            text: arguments,
+                        });
                     }
                 }
             }
@@ -1125,10 +1072,6 @@ impl ChatEngine {
         ));
 
         outputs
-    }
-
-    fn tool_call_format(&self) -> Option<ToolCallFormat> {
-        self.profile.and_then(|profile| profile.tool_calls)
     }
 
     fn require_tokenizer(&self) -> Result<&LoadedTokenizer, Failure> {
@@ -1306,132 +1249,110 @@ impl ChatEngine {
         Ok(sampling)
     }
 
+    /// The prompt of the chat request `parsed`, which the processor of the generation `modules`
+    /// renders: its tokens, the image blocks spliced at each image input's placeholder, and
+    /// whether the completion begins inside the message's reasoning. `tools` are the callable
+    /// tools, as a JSON array; an image's digest is scoped by the request's `isolation_key`.
     fn build_prompt(
         &self,
+        modules: &Modules,
         parsed: &ChatBody,
-        callable_tools: Option<Vec<Tool>>,
+        tools: Option<&str>,
         isolation_key: Option<u64>,
-    ) -> Result<(Vec<u32>, MultimodalInputs), Failure> {
-        // A chat request is a conversation, which the chat template renders; a prompt that
-        // takes no template is a completion's (`/v1/completions`).
-        let raw_messages = parsed
+    ) -> Result<(Vec<u32>, MultimodalInputs, bool), Failure> {
+        // A chat request is a conversation, which the processor renders; a prompt that takes no
+        // template is a completion's (`/v1/completions`).
+        let messages = parsed
             .messages
             .as_ref()
             .ok_or_else(|| invalid_request(Some("messages"), "request must specify `messages`"))?;
-        if raw_messages.is_empty() {
+        if messages.is_empty() {
             return Err(invalid_request(
                 Some("messages"),
                 "chat request must contain at least one message",
             ));
         }
-
         let tokenizer = self.require_tokenizer()?;
-        let renderer = self.renderer.as_ref().ok_or_else(|| {
-            let detail = self
-                .renderer_error
-                .as_deref()
-                .unwrap_or("chat template is required but none was found in checkpoint");
-            invalid_request(None, detail)
-        })?;
 
-        let mode = resolve_generation_prompt_mode(
-            parsed.add_generation_prompt,
-            parsed.continue_final_message,
-        )?;
-
-        let mut messages = Vec::with_capacity(raw_messages.len());
-        let mut decoded_images: Vec<DecodedImage> = Vec::new();
-        for raw in raw_messages {
-            messages.push(convert_message(raw, &mut decoded_images)?);
-        }
-
-        let render = Render {
-            messages,
-            tools: callable_tools,
-            template_kwargs: parsed.chat_template_kwargs.clone(),
-            reasoning_effort: parsed.reasoning_effort.clone(),
-            images: decoded_images
-                .iter()
-                .map(|img| ImageSize {
-                    width: img.width,
-                    height: img.height,
-                })
-                .collect(),
-        };
-
-        let rendered = renderer
-            .render(&render, mode)
+        let Prompt {
+            text,
+            inputs,
+            reasoning,
+        } = self
+            .processors
+            .render(modules, &conversation(parsed, messages, tools)?)
+            .map_err(|error| invalid_request(None, error))?
             .map_err(|refusal| invalid_request(refusal.param.as_deref(), refusal.message))?;
 
-        if decoded_images.is_empty() {
+        if inputs.is_empty() {
             let ids = tokenizer
-                .encode(&rendered, false)
+                .encode(&text, false)
                 .map_err(|err| invalid_request(None, err))?;
-            return Ok((ids, MultimodalInputs::default()));
+            return Ok((ids, MultimodalInputs::default(), reasoning));
         }
 
-        // Splice multimodal image blocks at the family's placeholder token (`<|image_pad|>`).
+        // Splice each image's block at its placeholder: the text between placeholders is
+        // tokenized, and the block takes the rows its image encodes to.
         let img_proc = self.images.as_deref().ok_or_else(|| {
             invalid_request(
                 Some("messages"),
                 "unsupported multimodal content: image_url",
             )
         })?;
-
-        let pieces: Vec<&str> = rendered.split(img_proc.placeholder()).collect();
-        let found = pieces.len().saturating_sub(1);
-        if found != decoded_images.len() {
-            return Err(invalid_request(
-                Some("messages"),
-                format!(
-                    "the prompt renders {found} image placeholder(s) for {} image(s)",
-                    decoded_images.len()
-                ),
-            ));
-        }
-
         let mut prompt_token_ids = Vec::new();
-        let mut inputs = Vec::with_capacity(decoded_images.len());
-        let mut images_iter = decoded_images.into_iter();
-        for piece in pieces {
+        let mut images = Vec::with_capacity(inputs.len());
+        let mut rest = text.as_str();
+        for input in inputs {
+            let (piece, after) = rest.split_once(input.placeholder.as_str()).ok_or_else(|| {
+                invalid_request(
+                    Some("messages"),
+                    "the prompt renders fewer image placeholders than the request has images",
+                )
+            })?;
+            rest = after;
             if !piece.is_empty() {
                 let ids = tokenizer
                     .encode(piece, false)
                     .map_err(|err| invalid_request(None, err))?;
                 prompt_token_ids.extend(ids);
             }
-            if let Some(img) = images_iter.next() {
-                let block = img_proc
-                    .block(img.width, img.height)
-                    .map_err(|err| invalid_request(Some("messages"), err))?;
 
-                let mut digest = storage::key::Digest::new(b"chat-image");
-                digest.bytes(&img.digest);
-                match isolation_key {
-                    Some(key) => {
-                        digest.number(1);
-                        digest.number(key);
-                    }
-                    None => digest.number(0),
+            let image = decode_image(input.bytes)?;
+            let block = img_proc
+                .block(image.width, image.height)
+                .map_err(|err| invalid_request(Some("messages"), err))?;
+            let mut digest = storage::key::Digest::new(b"chat-image");
+            digest.bytes(&image.digest);
+            match isolation_key {
+                Some(key) => {
+                    digest.number(1);
+                    digest.number(key);
                 }
-
-                inputs.push(ImageInput {
-                    digest: digest.finish(),
-                    encoded: img.bytes,
-                    position: u32::try_from(prompt_token_ids.len()).unwrap_or(u32::MAX),
-                    num_positions: block.positions,
-                    encoders: vec![ImageEncoderInput {
-                        encoder: ImageEncoder::Vision,
-                        num_cache_tokens: Some(block.tokens),
-                        max_cache_tokens: None,
-                        height: None,
-                        width: None,
-                    }],
-                });
+                None => digest.number(0),
             }
+
+            images.push(ImageInput {
+                digest: digest.finish(),
+                encoded: image.bytes,
+                position: u32::try_from(prompt_token_ids.len()).unwrap_or(u32::MAX),
+                num_positions: block.positions,
+                encoders: vec![ImageEncoderInput {
+                    encoder: ImageEncoder::Vision,
+                    num_cache_tokens: Some(block.tokens),
+                    max_cache_tokens: None,
+                    height: None,
+                    width: None,
+                }],
+            });
+        }
+        if !rest.is_empty() {
+            let ids = tokenizer
+                .encode(rest, false)
+                .map_err(|err| invalid_request(None, err))?;
+            prompt_token_ids.extend(ids);
         }
 
-        Ok((prompt_token_ids, MultimodalInputs { images: inputs }))
+        Ok((prompt_token_ids, MultimodalInputs { images }, reasoning))
     }
 
     /// The name a listed token goes by: `token_id:<id>` when the request names tokens by their
@@ -1512,75 +1433,33 @@ impl ChatEngine {
         }
     }
 
-    /// The events `decoded_text` parses into: a chat message's reasoning, content and tool
-    /// calls, or, for text that is no message (a completion's), its content alone.
-    fn parse_assistant_output(
+    /// The message `text` parses into: for a chat message, the processor of the generation
+    /// `modules` names parses it, from the region the prompt ended in and against the tools
+    /// the model may call (`prompt`); text that is no message (a completion's) is its content
+    /// alone. A text still generating (`finished` false) holds back what a later token may turn
+    /// into a delimiter.
+    fn parse_message(
         &self,
-        prompt_ids: &[u32],
-        decoded_text: &str,
-        callable_tools: Option<&[Tool]>,
-        message: bool,
-    ) -> Result<Vec<ParsedEvent>, String> {
-        let format = self.tool_call_format();
-        let tools = callable_tools.filter(|t| !t.is_empty() && format.is_some());
-
-        if !message || (self.delimiters.is_none() && tools.is_none()) {
-            return Ok(if decoded_text.is_empty() {
-                Vec::new()
-            } else {
-                vec![ParsedEvent::Content(decoded_text.to_owned())]
-            });
-        }
-
-        let tail = self
-            .tokenizer
-            .as_ref()
-            .map_or(prompt_ids, |tok| tok.prompt_tail(prompt_ids));
-        let options = ParserOptions {
-            reasoning: self.delimiters.is_some(),
-            tools: tools.map(<[Tool]>::to_vec),
-        };
-        let mut parser =
-            Parser::new(options, Ok(self.delimiters), format, tail).map_err(|err| err.report())?;
-        let mut events = parser.push(decoded_text).map_err(|err| err.report())?;
-        events.extend(parser.finish().map_err(|err| err.report())?);
-        Ok(events)
-    }
-
-    fn parse_assistant_output_incremental(
-        &self,
-        prompt_ids: &[u32],
-        decoded_text: &str,
-        callable_tools: Option<&[Tool]>,
+        modules: Option<&Modules>,
+        fallback: Option<&Modules>,
+        (reasoning, tools): (bool, Option<&str>),
+        text: &str,
         message: bool,
         finished: bool,
-    ) -> Result<Vec<ParsedEvent>, String> {
-        let format = self.tool_call_format();
-        let tools = callable_tools.filter(|t| !t.is_empty() && format.is_some());
-
-        if !message || (self.delimiters.is_none() && tools.is_none()) {
-            return Ok(if decoded_text.is_empty() {
-                Vec::new()
-            } else {
-                vec![ParsedEvent::Content(decoded_text.to_owned())]
+    ) -> Result<ParsedMessage, String> {
+        if !message {
+            return Ok(ParsedMessage {
+                content: text.to_owned(),
+                ..ParsedMessage::default()
             });
         }
-
-        let tail = self
-            .tokenizer
-            .as_ref()
-            .map_or(prompt_ids, |tok| tok.prompt_tail(prompt_ids));
-        let options = ParserOptions {
-            reasoning: self.delimiters.is_some(),
-            tools: tools.map(<[Tool]>::to_vec),
-        };
-        let mut parser =
-            Parser::new(options, Ok(self.delimiters), format, tail).map_err(|err| err.report())?;
-        let mut events = parser.push(decoded_text).map_err(|err| err.report())?;
-        if finished {
-            events.extend(parser.finish().map_err(|err| err.report())?);
-        }
-        Ok(events)
+        let modules = modules
+            .or(fallback)
+            .ok_or("the request names no processor of its message")?;
+        let completion =
+            Completion::new(text, finished, reasoning).with_tools(tools.map(str::to_owned));
+        let json = self.processors.parse(modules, fallback, &completion)?;
+        ParsedMessage::read(&json)
     }
 
     /// Decodes `session.tokens` into the prefix safe to emit during streaming: holds back any
@@ -1627,31 +1506,22 @@ impl ChatEngine {
     fn diff_streaming_outputs(
         &self,
         session: &mut ChatFormatSession,
+        fallback: Option<&Modules>,
         safe_text: &str,
         finished: bool,
     ) -> Result<(Vec<Output>, bool), String> {
-        let events = self.parse_assistant_output_incremental(
-            &session.prompt_tail,
+        let ParsedMessage {
+            reasoning,
+            content,
+            tool_calls: tools,
+        } = self.parse_message(
+            session.modules.as_ref(),
+            fallback,
+            (session.reasoning, session.tools.as_deref()),
             safe_text,
-            session.callable_tools.as_deref(),
             session.message,
             finished,
         )?;
-        let mut reasoning = String::new();
-        let mut content = String::new();
-        let mut tools: Vec<(String, String)> = Vec::new();
-        for ev in events {
-            match ev {
-                ParsedEvent::Reasoning(s) => reasoning.push_str(&s),
-                ParsedEvent::Content(s) => content.push_str(&s),
-                ParsedEvent::ToolCall { name } => tools.push((name, String::new())),
-                ParsedEvent::Arguments(s) => {
-                    if let Some((_, args)) = tools.last_mut() {
-                        args.push_str(&s);
-                    }
-                }
-            }
-        }
 
         let mut out = Vec::new();
         let mut added_reasoning = false;
@@ -1713,6 +1583,7 @@ impl ChatEngine {
     pub(super) fn format_events<F>(
         &self,
         session: &mut ChatFormatSession,
+        fallback: Option<&Modules>,
         mut respond_fn: F,
         events: Vec<(u32, u64, Event)>,
     ) -> Result<FormattedBatch, String>
@@ -1738,13 +1609,13 @@ impl ChatEngine {
             start += length;
 
             let calls = match choice {
-                0 => self.format_choice(session, run, &mut batch)?,
+                0 => self.format_choice(session, fallback, run, &mut batch)?,
                 choice => {
                     let index = usize::try_from(choice - 1).unwrap_or(usize::MAX);
                     let sub = others
                         .get_mut(index)
                         .ok_or_else(|| format!("the request has no choice {choice}"))?;
-                    self.format_choice(sub, run, &mut batch)?
+                    self.format_choice(sub, fallback, run, &mut batch)?
                 }
             };
 
@@ -1784,7 +1655,7 @@ impl ChatEngine {
                 if several {
                     outputs.push(Output::Choice(sub.choice));
                 }
-                outputs.extend(self.choice_outputs(sub));
+                outputs.extend(self.choice_outputs(sub, fallback));
             }
             outputs.push(Output::Done(usage));
             let bytes = respond_fn(&session.handler_key, &session.handler_request, &outputs)?;
@@ -1804,6 +1675,7 @@ impl ChatEngine {
     fn format_choice(
         &self,
         session: &mut ChatFormatSession,
+        fallback: Option<&Modules>,
         events: Vec<(u64, Event)>,
         batch: &mut FormattedBatch,
     ) -> Result<Vec<Vec<Output>>, String> {
@@ -1937,7 +1809,8 @@ impl ChatEngine {
                     }
 
                     if session.streamed && !run_tokens.is_empty() {
-                        let step_outputs = self.step_outputs(session, run_tokens, logprob_start)?;
+                        let step_outputs =
+                            self.step_outputs(session, fallback, run_tokens, logprob_start)?;
                         let ends = matches!(
                             events.get(i + 1),
                             Some((_, Event::Finished { reason, .. })) if *reason != FinishReason::Error
@@ -2010,7 +1883,8 @@ impl ChatEngine {
                             final_outputs.push(self.prompt_output(session));
                         }
                         let safe = self.safe_streaming_text(session, true);
-                        let (deltas, _) = self.diff_streaming_outputs(session, &safe, true)?;
+                        let (deltas, _) =
+                            self.diff_streaming_outputs(session, fallback, &safe, true)?;
                         final_outputs.extend(deltas);
                         final_outputs.push(self.finished_output(
                             session,
@@ -2046,6 +1920,7 @@ impl ChatEngine {
     fn step_outputs(
         &self,
         session: &mut ChatFormatSession,
+        fallback: Option<&Modules>,
         run: Vec<u32>,
         logprob_start: usize,
     ) -> Result<Vec<Output>, String> {
@@ -2057,7 +1932,8 @@ impl ChatEngine {
             outputs.push(self.prompt_output(session));
         }
         let safe = self.safe_streaming_text(session, false);
-        let (deltas, in_reasoning) = self.diff_streaming_outputs(session, &safe, false)?;
+        let (deltas, in_reasoning) =
+            self.diff_streaming_outputs(session, fallback, &safe, false)?;
         outputs.extend(deltas);
 
         let by_id = session.tokens_by_id;
@@ -2090,7 +1966,11 @@ impl ChatEngine {
 
     /// Every output of a choice that does not stream, once it ended: [`Self::build_outputs`]
     /// over what its session kept.
-    fn choice_outputs(&self, session: &ChatFormatSession) -> Vec<Output> {
+    fn choice_outputs(
+        &self,
+        session: &ChatFormatSession,
+        fallback: Option<&Modules>,
+    ) -> Vec<Output> {
         let Some(ended) = &session.ended else {
             return Vec::new();
         };
@@ -2106,27 +1986,31 @@ impl ChatEngine {
                 entries: entries.iter().map(TokenLogprob::from).collect(),
             })
             .collect();
-        self.build_outputs(CompletedChat {
-            prompt_ids: &session.prompt_ids,
-            prompt_tail: Some(&session.prompt_tail),
-            tokens: &session.tokens,
-            token_logprobs: &token_logprobs,
-            prompt_logprobs: &prompt_logprobs,
-            return_logprobs: session.return_logprobs,
-            return_prompt_logprobs: session.return_prompt_logprobs,
-            skip_special_tokens: session.skip_special_tokens,
-            include_stop_str_in_output: session.include_stop_str_in_output,
-            matched_stop: session.matched_stop.as_ref(),
-            callable_tools: session.callable_tools.as_deref(),
-            reason: ended.reason.clone(),
-            stop_reason: ended.stop_reason.clone(),
-            prompt_tokens: ended.prompt_tokens,
-            completion_tokens: ended.completion_tokens,
-            cached_tokens: session.cached_tokens,
-            message: session.message,
-            echo: session.echo.as_deref(),
-            tokens_by_id: session.tokens_by_id,
-        })
+        self.build_outputs(
+            CompletedChat {
+                prompt_ids: &session.prompt_ids,
+                reasoning: session.reasoning,
+                modules: session.modules.as_ref(),
+                tokens: &session.tokens,
+                token_logprobs: &token_logprobs,
+                prompt_logprobs: &prompt_logprobs,
+                return_logprobs: session.return_logprobs,
+                return_prompt_logprobs: session.return_prompt_logprobs,
+                skip_special_tokens: session.skip_special_tokens,
+                include_stop_str_in_output: session.include_stop_str_in_output,
+                matched_stop: session.matched_stop.as_ref(),
+                tools: session.tools.as_deref(),
+                reason: ended.reason.clone(),
+                stop_reason: ended.stop_reason.clone(),
+                prompt_tokens: ended.prompt_tokens,
+                completion_tokens: ended.completion_tokens,
+                cached_tokens: session.cached_tokens,
+                message: session.message,
+                echo: session.echo.as_deref(),
+                tokens_by_id: session.tokens_by_id,
+            },
+            fallback,
+        )
     }
 
     /// The `Output::Finished` of a choice that ended as `ended`, with `tool_calls` calls: a
@@ -2260,12 +2144,78 @@ fn close_respond_span(
     })
 }
 
-/// Decoded inline image ready for prompt splicing.
+fn load_image_processor(checkpoint_dir: &Path) -> Option<Box<dyn ImageProcessor>> {
+    let config_text = read_optional(checkpoint_dir, "config.json");
+    let profile = config_text
+        .as_deref()
+        .and_then(|text| FamilyRegistry::builtin().resolve_chat_profile(text));
+    FamilyRegistry::builtin()
+        .bind_image_processor(profile, |name| read_optional(checkpoint_dir, name))
+}
+
+fn read_context_length(config_text: &str) -> Option<u32> {
+    let config: Value = serde_json::from_str(config_text).ok()?;
+    config
+        .get("max_position_embeddings")
+        .or_else(|| config.pointer("/text_config/max_position_embeddings"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0)
+}
+
+/// An image input whose container the base decoded: its bytes, its raster's size and the
+/// digest of its bytes.
 struct DecodedImage {
     bytes: Vec<u8>,
     width: u32,
     height: u32,
     digest: [u8; 32],
+}
+
+/// The message a processor parsed a completion into (`uniserve::processor::Processor::parse`):
+/// its reasoning, its visible text, and each tool call's function and arguments.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ParsedMessage {
+    reasoning: String,
+    content: String,
+    tool_calls: Vec<(String, String)>,
+}
+
+impl ParsedMessage {
+    /// The message of the JSON a processor returns: OpenAI's chat completion message, of
+    /// `content`, `reasoning_content` and `tool_calls`, each a `{"function": {"name",
+    /// "arguments"}}`.
+    fn read(json: &[u8]) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Message {
+            content: Option<String>,
+            reasoning_content: Option<String>,
+            #[serde(default)]
+            tool_calls: Vec<Call>,
+        }
+        #[derive(Deserialize)]
+        struct Call {
+            function: Function,
+        }
+        #[derive(Deserialize)]
+        struct Function {
+            name: String,
+            #[serde(default)]
+            arguments: String,
+        }
+
+        let message: Message = serde_json::from_slice(json)
+            .map_err(|error| format!("the processor parsed no message: {error}"))?;
+        Ok(Self {
+            reasoning: message.reasoning_content.unwrap_or_default(),
+            content: message.content.unwrap_or_default(),
+            tool_calls: message
+                .tool_calls
+                .into_iter()
+                .map(|call| (call.function.name, call.function.arguments))
+                .collect(),
+        })
+    }
 }
 
 /// The characters (Unicode scalar values) of `names`, as vLLM's `text_offset` counts a token's
@@ -2313,53 +2263,6 @@ fn read_optional(dir: &Path, name: &str) -> Option<String> {
     std::fs::read_to_string(dir.join(name)).ok()
 }
 
-fn resolve_chat_profile(config_text: &str) -> Option<ChatProfile> {
-    FamilyRegistry::builtin().resolve_chat_profile(config_text)
-}
-
-fn load_image_processor(
-    checkpoint_dir: &Path,
-    profile: Option<ChatProfile>,
-) -> Option<Box<dyn ImageProcessor>> {
-    FamilyRegistry::builtin()
-        .bind_image_processor(profile, |name| read_optional(checkpoint_dir, name))
-}
-
-fn resolve_delimiters(
-    profile: Option<ChatProfile>,
-    tokenizer: Option<&LoadedTokenizer>,
-) -> Option<Delimiters> {
-    let format = profile.and_then(|p| p.reasoning)?;
-    let tokenizer = tokenizer?;
-    let open = tokenizer.token_to_id(format.open)?;
-    let close = tokenizer.token_to_id(format.close)?;
-    Some(Delimiters {
-        format,
-        open,
-        close,
-    })
-}
-
-fn read_context_length(config_text: &str, profile: Option<ChatProfile>) -> Option<u32> {
-    let config: Value = serde_json::from_str(config_text).ok()?;
-    let lookup = |path: &[&str]| -> Option<u32> {
-        path.iter()
-            .try_fold(&config, |value, key| value.get(*key))
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|&n| n > 0)
-    };
-    if let Some(profile) = profile
-        && let Some(len) = lookup(profile.checkpoint.context_length)
-    {
-        return Some(len);
-    }
-    lookup(&["max_position_embeddings"])
-        .or_else(|| lookup(&["text_config", "max_position_embeddings"]))
-}
-
-/// The rows of the model's embedding the configuration states (`vocab_size`, or its language
-/// model's for a checkpoint whose language model is one section of its configuration).
 fn read_vocab_size(config_text: &str) -> Option<u32> {
     let config: Value = serde_json::from_str(config_text).ok()?;
     config
@@ -2424,22 +2327,10 @@ fn resolve_max_tokens(
         .map_or(room, |requested| requested.min(room)))
 }
 
-fn resolve_generation_prompt_mode(
-    add_generation_prompt: Option<bool>,
-    continue_final_message: Option<bool>,
-) -> Result<GenerationPromptMode, Failure> {
-    match (add_generation_prompt, continue_final_message) {
-        (Some(true), Some(true)) => Err(invalid_request(
-            Some("continue_final_message"),
-            "cannot set both `add_generation_prompt` and `continue_final_message` to true",
-        )),
-        (_, Some(true)) => Ok(GenerationPromptMode::ContinueFinalAssistant),
-        (Some(false), _) => Ok(GenerationPromptMode::NoGenerationPrompt),
-        _ => Ok(GenerationPromptMode::StartNewAssistant),
-    }
-}
-
-fn resolve_callable_tools(parsed: &ChatBody) -> Result<Option<Vec<Tool>>, Failure> {
+/// The tools the model of the chat request `parsed` may call, as the JSON array the request
+/// states them in: none when `tool_choice` is `none` or the request states none. A choice that
+/// needs constrained decoding is refused.
+fn resolve_callable_tools(parsed: &ChatBody) -> Result<Option<String>, Failure> {
     let choice = match &parsed.tool_choice {
         Some(RawToolChoice::Mode(mode)) => match mode.as_str() {
             "auto" => Some(ToolChoiceMode::Auto),
@@ -2483,10 +2374,9 @@ fn resolve_callable_tools(parsed: &ChatBody) -> Result<Option<Vec<Tool>>, Failur
 
     let tools = parsed
         .tools
-        .as_deref()
+        .as_ref()
         .filter(|list| !list.is_empty())
-        .map(convert_tools)
-        .transpose()?;
+        .map(|list| Value::Array(list.clone()).to_string());
 
     if matches!(choice, Some(ToolChoiceMode::Auto)) && tools.is_none() {
         return Err(invalid_request(
@@ -2504,209 +2394,32 @@ enum ToolChoiceMode {
     None,
 }
 
-fn convert_tools(raw_tools: &[RawTool]) -> Result<Vec<Tool>, Failure> {
-    raw_tools
-        .iter()
-        .map(|tool| {
-            if tool.kind != "function" {
-                return Err(invalid_request(
-                    Some("tools"),
-                    format!(
-                        "unsupported tool type {:?}; only `function` is supported",
-                        tool.kind
-                    ),
-                ));
-            }
-            Ok(Tool::Function {
-                function: Function {
-                    name: tool.function.name.clone(),
-                    description: tool.function.description.clone(),
-                    parameters: tool
-                        .function
-                        .parameters
-                        .clone()
-                        .unwrap_or_else(|| serde_json::json!({})),
-                    strict: tool.function.strict,
-                },
-            })
-        })
-        .collect()
+/// The conversation of the chat request `parsed` as its processor renders it: its `messages` as
+/// the client sent them, the callable `tools`, its template arguments and reasoning effort, and
+/// how the prompt ends.
+fn conversation(
+    parsed: &ChatBody,
+    messages: &[Value],
+    tools: Option<&str>,
+) -> Result<Messages, Failure> {
+    let mut document = serde_json::json!({
+        "messages": messages,
+        "chat_template_kwargs": parsed.chat_template_kwargs,
+        "reasoning_effort": parsed.reasoning_effort,
+        "add_generation_prompt": parsed.add_generation_prompt,
+        "continue_final_message": parsed.continue_final_message,
+    });
+    if let Some(tools) = tools {
+        let tools: Value = serde_json::from_str(tools)
+            .map_err(|error| invalid_request(Some("tools"), error.to_string()))?;
+        document["tools"] = tools;
+    }
+    Ok(Messages::new(document.to_string().into_bytes()))
 }
 
-fn convert_message(raw: &RawMessage, images: &mut Vec<DecodedImage>) -> Result<Message, Failure> {
-    match raw.role.as_str() {
-        "system" => {
-            let content = raw
-                .content
-                .as_ref()
-                .map(|c| convert_content(c, true, images))
-                .transpose()?
-                .unwrap_or_else(|| Content::Text(String::new()));
-            Ok(Message::System { content })
-        }
-        "developer" => {
-            let content = raw
-                .content
-                .as_ref()
-                .map(|c| convert_content(c, true, images))
-                .transpose()?
-                .unwrap_or_else(|| Content::Text(String::new()));
-            let tools = raw.tools.as_deref().map(convert_tools).transpose()?;
-            Ok(Message::Developer { content, tools })
-        }
-        "user" => {
-            let content = raw
-                .content
-                .as_ref()
-                .map(|c| convert_content(c, true, images))
-                .transpose()?
-                .unwrap_or_else(|| Content::Text(String::new()));
-            Ok(Message::User { content })
-        }
-        "assistant" => {
-            let content = raw
-                .content
-                .as_ref()
-                .map(|c| convert_content(c, false, images))
-                .transpose()?;
-            let reasoning = raw
-                .reasoning
-                .clone()
-                .or_else(|| raw.reasoning_content.clone());
-            let mut tool_calls = Vec::new();
-            for call in raw.tool_calls.as_deref().unwrap_or_default() {
-                if let Some(kind) = &call.kind
-                    && kind != "function"
-                {
-                    return Err(invalid_request(
-                        Some("messages"),
-                        "Only function tool calls are supported.",
-                    ));
-                }
-                tool_calls.push(ToolCall {
-                    id: call.id.clone(),
-                    function: FunctionCall {
-                        name: call.function.name.clone(),
-                        arguments: call.function.arguments.clone(),
-                    },
-                });
-            }
-            Ok(Message::Assistant {
-                content,
-                reasoning,
-                tool_calls,
-            })
-        }
-        "tool" => {
-            let content = raw
-                .content
-                .as_ref()
-                .map(|c| convert_content(c, true, images))
-                .transpose()?
-                .unwrap_or_else(|| Content::Text(String::new()));
-            let tool_call_id = raw.tool_call_id.clone().ok_or_else(|| {
-                invalid_request(Some("messages"), "tool message must specify `tool_call_id`")
-            })?;
-            Ok(Message::Tool {
-                content,
-                tool_call_id,
-            })
-        }
-        other => Err(invalid_request(
-            Some("messages"),
-            format!("unsupported message role {other:?}"),
-        )),
-    }
-}
-
-fn convert_content(
-    raw: &RawContent,
-    allow_images: bool,
-    images: &mut Vec<DecodedImage>,
-) -> Result<Content, Failure> {
-    match raw {
-        RawContent::Text(text) => Ok(Content::Text(text.clone())),
-        RawContent::Parts(parts) => {
-            let mut converted = Vec::with_capacity(parts.len());
-            for part in parts {
-                match part {
-                    RawContentPart::Text { text } => {
-                        converted.push(ContentPart::Text { text: text.clone() });
-                    }
-                    RawContentPart::ImageUrl { image_url } => {
-                        if !allow_images {
-                            return Err(invalid_request(
-                                Some("messages"),
-                                "Assistant message content must be text.",
-                            ));
-                        }
-                        if let Some(detail) = &image_url.detail
-                            && detail != "auto"
-                        {
-                            return Err(invalid_request(
-                                Some("messages"),
-                                format!(
-                                    "unsupported image detail {detail:?}; only `auto` is supported"
-                                ),
-                            ));
-                        }
-                        images.push(decode_image_data_url(&image_url.url)?);
-                        converted.push(ContentPart::Image);
-                    }
-                }
-            }
-            Ok(Content::Parts(converted))
-        }
-    }
-}
-
-/// Decodes an inline `data:image/...;base64,<payload>` URL and probes its pixel dimensions via the
-/// `image` crate (without decoding pixel buffers).
-fn decode_image_data_url(url: &str) -> Result<DecodedImage, Failure> {
-    let rest = strip_prefix_ignore_ascii_case(url, "data:").ok_or_else(|| {
-        invalid_request(
-            Some("messages"),
-            "unsupported image_url scheme; expected a `data:<type>;base64,<payload>` URL",
-        )
-    })?;
-    let (meta, payload) = rest.split_once(',').ok_or_else(|| {
-        invalid_request(
-            Some("messages"),
-            "a data URL must have the form data:[<type>][;<parameter>];base64,<payload>",
-        )
-    })?;
-    let is_base64 = meta
-        .split(';')
-        .skip(1)
-        .any(|param| param.trim().eq_ignore_ascii_case("base64"));
-    if !is_base64 {
-        return Err(invalid_request(
-            Some("messages"),
-            "a data URL image must be base64-encoded (`;base64,`)",
-        ));
-    }
-
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(payload.trim())
-        .map_err(|err| {
-            invalid_request(
-                Some("messages"),
-                format!("the data URL payload is not valid standard base64: {err}"),
-            )
-        })?;
-    if bytes.is_empty() {
-        return Err(invalid_request(
-            Some("messages"),
-            "decoded image payload must not be empty",
-        ));
-    }
-    if bytes.len() > MAX_INLINE_IMAGE_BYTES {
-        return Err(invalid_request(
-            Some("messages"),
-            format!("image exceeds the {MAX_INLINE_IMAGE_BYTES}-byte size limit"),
-        ));
-    }
-
+/// The container of the image input `bytes`, decoded as far as its raster's size, which sizes
+/// its block, and the digest its encoding is kept by.
+fn decode_image(bytes: Vec<u8>) -> Result<DecodedImage, Failure> {
     let reader = image::ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
         .map_err(|err| {
@@ -2732,12 +2445,6 @@ fn decode_image_data_url(url: &str) -> Result<DecodedImage, Failure> {
         height,
         digest,
     })
-}
-
-fn strip_prefix_ignore_ascii_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
-    let head = input.get(..prefix.len())?;
-    head.eq_ignore_ascii_case(prefix)
-        .then(|| &input[prefix.len()..])
 }
 
 /// Registers tokens declared in `tokenizer_config.json` (`added_tokens_decoder`, named special
@@ -2861,6 +2568,84 @@ impl DeclaredToken {
     }
 }
 
+/// The checkpoint's configuration, which states the model's context and vocabulary.
+const CONFIG: &str = "config.json";
+
+/// The tokenizer's metadata beside its definition (`tokenizer.json`).
+const TOKENIZER_CONFIG: &str = "tokenizer_config.json";
+
+/// The generation defaults a checkpoint may publish.
+const GENERATION_CONFIG: &str = "generation_config.json";
+
+/// What the base reads of `tokenizer_config.json` beside the tokens it declares: the
+/// end-of-sequence token generation stops at.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct TokenizerConfig {
+    eos_token: Option<NamedToken>,
+}
+
+/// A named token of `tokenizer_config.json`, stated as its text or as an object of it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum NamedToken {
+    Text(String),
+    WithContent { content: String },
+}
+
+impl NamedToken {
+    /// The token's text.
+    fn text(&self) -> &str {
+        match self {
+            Self::Text(text) | Self::WithContent { content: text } => text,
+        }
+    }
+}
+
+/// The generation defaults of `generation_config.json`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct GenerationConfig {
+    eos_token_id: Option<OneOrManyTokenIds>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<u32>,
+    min_p: Option<f32>,
+    repetition_penalty: Option<f32>,
+    max_new_tokens: Option<u32>,
+}
+
+/// A token-id field stated as one identifier or a list, as `generation_config.json` writes
+/// `eos_token_id`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum OneOrManyTokenIds {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl OneOrManyTokenIds {
+    /// The identifiers, each once, in order.
+    fn into_set(self) -> BTreeSet<u32> {
+        match self {
+            Self::One(id) => BTreeSet::from([id]),
+            Self::Many(ids) => ids.into_iter().collect(),
+        }
+    }
+}
+
+/// The sampling defaults a checkpoint's generation configuration states, which a request's
+/// unstated fields take.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct SamplingDefaults {
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<u32>,
+    min_p: Option<f32>,
+    repetition_penalty: Option<f32>,
+    max_output_tokens: Option<u32>,
+}
+
 // ---------------------------------------------------------------------------
 // OpenAI `/v1/chat/completions` JSON wire schema
 // ---------------------------------------------------------------------------
@@ -2905,14 +2690,16 @@ struct SamplingFields {
 
 #[derive(Debug, Deserialize)]
 struct ChatBody {
-    messages: Option<Vec<RawMessage>>,
+    /// The conversation as the client sent it, which the model's processor reads.
+    messages: Option<Vec<Value>>,
     max_tokens: Option<u32>,
     max_completion_tokens: Option<u32>,
     #[serde(default)]
     logprobs: bool,
     top_logprobs: Option<i32>,
     prompt_logprobs: Option<BoolOrInt>,
-    tools: Option<Vec<RawTool>>,
+    /// The tools as the client sent them, which the model's processor reads.
+    tools: Option<Vec<Value>>,
     tool_choice: Option<RawToolChoice>,
     chat_template_kwargs: Option<Map<String, Value>>,
     reasoning_effort: Option<String>,
@@ -3135,7 +2922,12 @@ struct Lowering {
     sampling: SamplingParams,
     max_und_tokens: usize,
     cache: CachePolicy,
-    callable_tools: Option<Vec<Tool>>,
+    /// The tools the model may call, as a JSON array.
+    tools: Option<String>,
+    /// Whether the completion begins inside the message's reasoning.
+    reasoning: bool,
+    /// The generation whose processor rendered the prompt.
+    modules: Modules,
     message: bool,
     echo: Option<String>,
 }
@@ -3244,66 +3036,6 @@ struct CacheOverride {
 }
 
 #[derive(Debug, Deserialize)]
-struct RawMessage {
-    role: String,
-    content: Option<RawContent>,
-    tool_calls: Option<Vec<RawToolCall>>,
-    tool_call_id: Option<String>,
-    reasoning: Option<String>,
-    reasoning_content: Option<String>,
-    tools: Option<Vec<RawTool>>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum RawContent {
-    Text(String),
-    Parts(Vec<RawContentPart>),
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum RawContentPart {
-    Text { text: String },
-    ImageUrl { image_url: RawImageUrl },
-}
-
-#[derive(Debug, Deserialize)]
-struct RawImageUrl {
-    url: String,
-    detail: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawTool {
-    #[serde(rename = "type")]
-    kind: String,
-    function: RawFunction,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawFunction {
-    name: String,
-    description: Option<String>,
-    parameters: Option<Value>,
-    strict: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawToolCall {
-    id: String,
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    function: RawFunctionCall,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawFunctionCall {
-    name: String,
-    arguments: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum RawToolChoice {
     Mode(String),
@@ -3323,12 +3055,32 @@ struct NamedToolFunction {
 mod tests {
     use std::fs;
 
+    use base64::Engine as _;
     use serde_json::json;
     use tempfile::tempdir;
     use tokenizers::models::bpe::{BPE, Vocab};
     use tokenizers::pre_tokenizers::byte_level::ByteLevel;
 
     use super::*;
+
+    /// The generation the tests' requests are processed by: the tree's built-in packages.
+    fn modules() -> Modules {
+        let builtins = proto::config::Package {
+            directory: "packages/builtins".to_owned(),
+            digest: "tree".to_owned(),
+            kernels: proto::config::Kernels::new(),
+        };
+        Modules::of(&builtins, None)
+    }
+
+    /// The chat engine of the checkpoint at `dir`, its requests processed by the processors the
+    /// tree's built-in packages register.
+    fn engine(dir: &Path, max_model_len: u32) -> ChatEngine {
+        let engine = ChatEngine::load(dir, max_model_len, &[]);
+        let builtins = registry::tree_builtins().expect("the built-in packages build");
+        engine.processors.adopt(&modules(), (builtins.clone(), None));
+        engine
+    }
 
     /// Builds a minimal Qwen3-like checkpoint on disk (BPE tokenizer with ChatML / `<think>` /
     /// `<tool_call>` / `<|image_pad|>` tokens, `config.json`, `tokenizer_config.json`,
@@ -3459,7 +3211,7 @@ mod tests {
     #[test]
     fn sampling_defaults_and_all_parameters_lower_and_validate() {
         let dir = fixture_checkpoint(false, None);
-        let engine = ChatEngine::load(dir.path(), 0, &[]);
+        let engine = engine(dir.path(), 0);
 
         // Unset temperature defaults to 1.0 (OpenAI/vLLM default), max_tokens fills context.
         let default_req = json!({
@@ -3467,7 +3219,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}]
         });
         let lowered = engine
-            .lower_request(
+            .lower_request(&modules(),
                 &default_req.to_string().into_bytes(),
                 RequestId(1),
                 false,
@@ -3518,7 +3270,7 @@ mod tests {
             "cache_salt": "tenant-a"
         });
         let lowered = engine
-            .lower_request(
+            .lower_request(&modules(),
                 &full_req.to_string().into_bytes(),
                 RequestId(2),
                 false,
@@ -3565,7 +3317,7 @@ mod tests {
             json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1, "max_completion_tokens": 2}),
         ] {
             let err = engine
-                .lower_request(&bad.to_string().into_bytes(), RequestId(3), false, None, 20)
+                .lower_request(&modules(), &bad.to_string().into_bytes(), RequestId(3), false, None, 20)
                 .err()
                 .expect("invalid request should fail");
             assert_eq!(err.status, 400, "{bad} -> {err:?}");
@@ -3581,14 +3333,14 @@ mod tests {
                 r#"{"temperature": 0.6, "top_p": 0.95, "top_k": 20, "eos_token_id": [151645, 151643]}"#,
             ),
         );
-        let engine = ChatEngine::load(dir.path(), 0, &[]);
+        let engine = engine(dir.path(), 0);
         let req = json!({
             "messages": [{"role": "user", "content": "hi"}],
             "prompt_logprobs": true,
             "top_logprobs": 3
         });
         let lowered = engine
-            .lower_request(&req.to_string().into_bytes(), RequestId(1), false, None, 20)
+            .lower_request(&modules(), &req.to_string().into_bytes(), RequestId(1), false, None, 20)
             .unwrap();
         assert_eq!(lowered.generation.sampling.temperature, 0.6);
         assert_eq!(lowered.generation.sampling.top_p, 0.95);
@@ -3603,7 +3355,7 @@ mod tests {
     #[test]
     fn vision_data_url_splices_qwen_vl_image_blocks_with_stable_digest() {
         let dir = fixture_checkpoint(true, None);
-        let engine = ChatEngine::load(dir.path(), 0, &[]);
+        let engine = engine(dir.path(), 0);
 
         // 672x448 -> 42x28 patches -> 21x14 = 294 merged tokens, 21 positions (matches test_vision_package_http.py).
         let img_url = png_data_url(672, 448);
@@ -3619,7 +3371,7 @@ mod tests {
             "chat_template_kwargs": {"enable_thinking": false}
         });
         let r1 = engine
-            .lower_request(&req.to_string().into_bytes(), RequestId(1), false, None, 20)
+            .lower_request(&modules(), &req.to_string().into_bytes(), RequestId(1), false, None, 20)
             .expect("lower vision request");
         assert_eq!(r1.generation.multimodal_inputs.images.len(), 1);
         let image = &r1.generation.multimodal_inputs.images[0];
@@ -3638,7 +3390,7 @@ mod tests {
 
         // Sending the identical image again yields the exact same content digest for cache reuse.
         let r2 = engine
-            .lower_request(&req.to_string().into_bytes(), RequestId(2), false, None, 20)
+            .lower_request(&modules(), &req.to_string().into_bytes(), RequestId(2), false, None, 20)
             .expect("lower second vision request");
         assert_eq!(
             r1.generation.multimodal_inputs.images[0].digest,
@@ -3649,7 +3401,7 @@ mod tests {
     #[test]
     fn build_outputs_formats_logprobs_reasoning_tool_calls_and_stop_reason() {
         let dir = fixture_checkpoint(false, None);
-        let engine = ChatEngine::load(dir.path(), 0, &[]);
+        let engine = engine(dir.path(), 0);
         let tok = engine.tokenizer.as_ref().unwrap();
 
         let prompt_ids = tok
@@ -3661,18 +3413,15 @@ mod tests {
         let gen_text = "<think>step</think>hello<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"SF\"}}\n</tool_call>";
         let gen_ids = tok.encode(gen_text, false).unwrap();
 
-        let tools = vec![Tool::Function {
-            function: Function {
-                name: "get_weather".to_owned(),
-                description: None,
-                parameters: json!({
-                    "type": "object",
-                    "properties": {"city": {"type": "string"}},
-                    "required": ["city"]
-                }),
-                strict: None,
-            },
-        }];
+        let tools = json!([{"type": "function", "function": {
+            "name": "get_weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }
+        }}])
+        .to_string();
 
         let prompt_positions: Vec<PositionLogprobs> = prompt_ids[1..]
             .iter()
@@ -3695,27 +3444,31 @@ mod tests {
             })
             .collect();
 
-        let outputs = engine.build_outputs(CompletedChat {
-            prompt_ids: &prompt_ids,
-            prompt_tail: None,
-            tokens: &gen_ids,
-            token_logprobs: &token_positions,
-            prompt_logprobs: &prompt_positions,
-            return_logprobs: true,
-            return_prompt_logprobs: true,
-            skip_special_tokens: true,
-            include_stop_str_in_output: false,
-            matched_stop: None,
-            callable_tools: Some(&tools),
-            reason: FinishReason::Stop,
-            stop_reason: Some(StopReason::Token(151645)),
-            prompt_tokens: prompt_ids.len(),
-            completion_tokens: gen_ids.len(),
-            cached_tokens: 2,
-            message: true,
-            echo: None,
-            tokens_by_id: false,
-        });
+        let outputs = engine.build_outputs(
+            CompletedChat {
+                prompt_ids: &prompt_ids,
+                reasoning: false,
+                modules: Some(&modules()),
+                tokens: &gen_ids,
+                token_logprobs: &token_positions,
+                prompt_logprobs: &prompt_positions,
+                return_logprobs: true,
+                return_prompt_logprobs: true,
+                skip_special_tokens: true,
+                include_stop_str_in_output: false,
+                matched_stop: None,
+                tools: Some(&tools),
+                reason: FinishReason::Stop,
+                stop_reason: Some(StopReason::Token(151645)),
+                prompt_tokens: prompt_ids.len(),
+                completion_tokens: gen_ids.len(),
+                cached_tokens: 2,
+                message: true,
+                echo: None,
+                tokens_by_id: false,
+            },
+            None,
+        );
 
         // Verify Prompt logprobs count matches positions `1..prompt_ids.len()`.
         match &outputs[0] {
@@ -3767,7 +3520,7 @@ mod tests {
     #[test]
     fn missing_tokenizer_allows_token_prompts_and_refuses_messages() {
         let dir = tempdir().unwrap();
-        let engine = ChatEngine::load(dir.path(), 128, &[]);
+        let engine = engine(dir.path(), 128);
 
         // A completion of token identifiers takes no tokenizer.
         let direct = json!({
@@ -3776,7 +3529,7 @@ mod tests {
             "temperature": 0.0
         });
         let lowered = engine
-            .lower_completion(
+            .lower_completion(&modules(),
                 &direct.to_string().into_bytes(),
                 RequestId(1),
                 false,
@@ -3790,7 +3543,7 @@ mod tests {
         // A text prompt and a conversation need the tokenizer.
         let text = json!({"prompt": "hi"});
         let err = engine
-            .lower_completion(
+            .lower_completion(&modules(),
                 &text.to_string().into_bytes(),
                 RequestId(2),
                 false,
@@ -3805,7 +3558,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}]
         });
         let err = engine
-            .lower_request(
+            .lower_request(&modules(),
                 &msgs.to_string().into_bytes(),
                 RequestId(2),
                 false,
@@ -3831,10 +3584,10 @@ mod tests {
 
     #[test]
     fn outputs_round_trip_through_openai_wasm_handler_non_stream_and_stream() {
-        use super::super::handlers::{AcceptedFrame, HandlerContext, HandlerHost};
+        use super::super::handlers::{HandlerContext, HandlerHost};
 
         let dir = fixture_checkpoint(false, None);
-        let engine = ChatEngine::load(dir.path(), 0, &[]);
+        let engine = engine(dir.path(), 0);
         let tok = engine.tokenizer.as_ref().unwrap();
 
         let mut host = HandlerHost::new(
@@ -3867,14 +3620,15 @@ mod tests {
             body.len(),
             body
         );
-        let AcceptedFrame::Compute { key, request, .. } = host.accept(req_wire.as_bytes()).unwrap()
+        let crate::handlers::AcceptedFrame::Compute { key, request, .. } =
+            host.accept(req_wire.as_bytes()).unwrap()
         else {
             panic!("expected Compute frame");
         };
         assert_eq!(key, "/v1/chat/completions");
 
         let lowered = engine
-            .lower_request(body.as_bytes(), RequestId(1), false, None, 20)
+            .lower_request(&modules(), body.as_bytes(), RequestId(1), false, None, 20)
             .unwrap();
         let prompt_ids = &lowered.generation.prompt_token_ids;
         let gen_ids = tok.encode("hello world", false).unwrap();
@@ -3904,27 +3658,31 @@ mod tests {
         let matched = engine
             .find_stop_string(&gen_ids, true, &[" wor".to_owned()])
             .expect("stop string matches");
-        let outputs = engine.build_outputs(CompletedChat {
-            prompt_ids,
-            prompt_tail: None,
-            tokens: &gen_ids,
-            token_logprobs: &token_positions,
-            prompt_logprobs: &prompt_positions,
-            return_logprobs: true,
-            return_prompt_logprobs: true,
-            skip_special_tokens: true,
-            include_stop_str_in_output: false,
-            matched_stop: Some(&matched),
-            callable_tools: None,
-            reason: FinishReason::Stop,
-            stop_reason: None,
-            prompt_tokens: prompt_ids.len(),
-            completion_tokens: gen_ids.len(),
-            cached_tokens: 0,
-            message: true,
-            echo: None,
-            tokens_by_id: false,
-        });
+        let outputs = engine.build_outputs(
+            CompletedChat {
+                prompt_ids,
+                reasoning: false,
+                modules: Some(&modules()),
+                tokens: &gen_ids,
+                token_logprobs: &token_positions,
+                prompt_logprobs: &prompt_positions,
+                return_logprobs: true,
+                return_prompt_logprobs: true,
+                skip_special_tokens: true,
+                include_stop_str_in_output: false,
+                matched_stop: Some(&matched),
+                tools: None,
+                reason: FinishReason::Stop,
+                stop_reason: None,
+                prompt_tokens: prompt_ids.len(),
+                completion_tokens: gen_ids.len(),
+                cached_tokens: 0,
+                message: true,
+                echo: None,
+                tokens_by_id: false,
+            },
+            None,
+        );
         let http_resp = host.respond(&key, &request, &ended(outputs)).unwrap();
         let text = std::str::from_utf8(&http_resp).unwrap();
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
@@ -3961,33 +3719,37 @@ mod tests {
             stream_body.len(),
             stream_body
         );
-        let AcceptedFrame::Compute { key, request, .. } =
+        let crate::handlers::AcceptedFrame::Compute { key, request, .. } =
             host.accept(stream_req.as_bytes()).unwrap()
         else {
             panic!("expected streamed Compute frame");
         };
         assert!(request.is_streamed());
-        let stream_outputs = engine.build_outputs(CompletedChat {
-            prompt_ids,
-            prompt_tail: None,
-            tokens: &gen_ids,
-            token_logprobs: &[],
-            prompt_logprobs: &[],
-            return_logprobs: false,
-            return_prompt_logprobs: false,
-            skip_special_tokens: true,
-            include_stop_str_in_output: false,
-            matched_stop: None,
-            callable_tools: None,
-            reason: FinishReason::Eos,
-            stop_reason: None,
-            prompt_tokens: prompt_ids.len(),
-            completion_tokens: gen_ids.len(),
-            cached_tokens: 0,
-            message: true,
-            echo: None,
-            tokens_by_id: false,
-        });
+        let stream_outputs = engine.build_outputs(
+            CompletedChat {
+                prompt_ids,
+                reasoning: false,
+                modules: Some(&modules()),
+                tokens: &gen_ids,
+                token_logprobs: &[],
+                prompt_logprobs: &[],
+                return_logprobs: false,
+                return_prompt_logprobs: false,
+                skip_special_tokens: true,
+                include_stop_str_in_output: false,
+                matched_stop: None,
+                tools: None,
+                reason: FinishReason::Eos,
+                stop_reason: None,
+                prompt_tokens: prompt_ids.len(),
+                completion_tokens: gen_ids.len(),
+                cached_tokens: 0,
+                message: true,
+                echo: None,
+                tokens_by_id: false,
+            },
+            None,
+        );
         let mut wire = host.respond(&key, &request, &[]).unwrap();
         wire.extend_from_slice(
             &host
@@ -4008,10 +3770,10 @@ mod tests {
 
     #[test]
     fn chat_format_session_stays_small_for_large_prompts_and_coalesces_tokens() {
-        use super::super::handlers::{AcceptedFrame, HandlerContext, HandlerHost};
+        use super::super::handlers::{HandlerContext, HandlerHost};
 
         let dir = fixture_checkpoint(false, None);
-        let engine = ChatEngine::load(dir.path(), 131_072, &[]);
+        let engine = engine(dir.path(), 131_072);
         let tok = engine.tokenizer.as_ref().unwrap();
         let mut host = HandlerHost::new(
             registry::tree_builtins().expect("the built-in packages build"),
@@ -4042,16 +3804,16 @@ mod tests {
             body.len(),
             body
         );
-        let AcceptedFrame::Compute { key, request, .. } = host.accept(req_wire.as_bytes()).unwrap()
+        let crate::handlers::AcceptedFrame::Compute { key, request, .. } =
+            host.accept(req_wire.as_bytes()).unwrap()
         else {
             panic!("expected Compute frame");
         };
         let lowered = engine
-            .lower_completion(body.as_bytes(), RequestId(7), true, None, 20)
+            .lower_completion(&modules(), body.as_bytes(), RequestId(7), true, None, 20)
             .unwrap()
             .remove(0);
-        let tail = engine.prompt_reasoning_tail(&lowered.generation.prompt_token_ids);
-        let mut session = ChatFormatSession::new(key, request, &lowered, tail, 7, 1_000);
+        let mut session = ChatFormatSession::new(key, request, &lowered, 7, 1_000);
 
         // Encoded session must be O(1) — neither the raw HTTP body nor the 65K prompt_ids
         // should be serialized across FormatEvents IPC.
@@ -4086,6 +3848,7 @@ mod tests {
         let formatted = engine
             .format_events(
                 &mut session,
+                None,
                 |k, r, outputs| {
                     respond_calls += 1;
                     host.respond_without_probe(k, r, outputs)
@@ -4137,7 +3900,7 @@ mod tests {
         engine: &ChatEngine,
         body: &Value,
     ) -> Result<Vec<LoweredChatRequest>, Failure> {
-        engine.lower_completion(
+        engine.lower_completion(&modules(),
             body.to_string().as_bytes(),
             RequestId(1),
             body["stream"].as_bool().unwrap_or(false),
@@ -4148,19 +3911,17 @@ mod tests {
 
     /// The session of the response to `choices`.
     fn completion_session(
-        engine: &ChatEngine,
+        _engine: &ChatEngine,
         key: String,
         request: uniserve::request::Request,
         choices: Vec<LoweredChatRequest>,
     ) -> ChatFormatSession {
         let request = request.accepted();
         let mut sessions = choices.iter().enumerate().map(|(index, lowered)| {
-            let tail = engine.prompt_reasoning_tail(&lowered.generation.prompt_token_ids);
             ChatFormatSession::new(
                 key.clone(),
                 request.clone(),
                 lowered,
-                tail,
                 10 + index as u64,
                 1_000,
             )
@@ -4214,6 +3975,7 @@ mod tests {
         engine
             .format_events(
                 session,
+                Some(&modules()),
                 |key, request, outputs| {
                     host.respond_without_probe(key, request, outputs)
                         .map_err(|err| err.to_string())
@@ -4244,7 +4006,7 @@ mod tests {
     #[test]
     fn completion_prompts_lower_without_a_chat_template() {
         let dir = fixture_checkpoint(false, None);
-        let engine = ChatEngine::load(dir.path(), 0, &[]);
+        let engine = engine(dir.path(), 0);
         let tok = engine.tokenizer.as_ref().unwrap();
 
         let text = lower_completion(&engine, &json!({"prompt": "hello world"})).unwrap();
@@ -4304,7 +4066,7 @@ mod tests {
     #[test]
     fn malformed_completion_requests_are_refused() {
         let dir = fixture_checkpoint(false, None);
-        let engine = ChatEngine::load(dir.path(), 0, &[]);
+        let engine = engine(dir.path(), 0);
         let refused = |body: Value| {
             lower_completion(&engine, &body)
                 .err()
@@ -4360,7 +4122,7 @@ mod tests {
     #[test]
     fn completion_document_cuts_at_a_stop_string_and_states_usage() {
         let dir = fixture_checkpoint(false, None);
-        let engine = ChatEngine::load(dir.path(), 0, &[]);
+        let engine = engine(dir.path(), 0);
         let tok = engine.tokenizer.as_ref().unwrap();
         let mut host = openai_host();
 
@@ -4421,7 +4183,7 @@ mod tests {
     #[test]
     fn completion_stream_starts_with_the_first_tokens_and_ends_with_usage() {
         let dir = fixture_checkpoint(false, None);
-        let engine = ChatEngine::load(dir.path(), 0, &[]);
+        let engine = engine(dir.path(), 0);
         let tok = engine.tokenizer.as_ref().unwrap();
         let mut host = openai_host();
 
@@ -4475,7 +4237,7 @@ mod tests {
     #[test]
     fn completion_of_several_prompts_and_samples_merges_its_choices() {
         let dir = fixture_checkpoint(false, None);
-        let engine = ChatEngine::load(dir.path(), 0, &[]);
+        let engine = engine(dir.path(), 0);
         let tok = engine.tokenizer.as_ref().unwrap();
         let mut host = openai_host();
 
@@ -4547,12 +4309,85 @@ mod tests {
         );
     }
 
+    /// An in-flight session migrated from an engine build before processor generations were
+    /// carried on sessions (`modules: None`) binds the serving generation's processor modules
+    /// and formats its remaining chat events cleanly.
+    #[test]
+    fn migrated_session_without_modules_binds_serving_processor() {
+        let dir = fixture_checkpoint(false, None);
+        let engine = engine(dir.path(), 0);
+        let tok = engine.tokenizer.as_ref().unwrap();
+        let mut host = openai_host();
+
+        let body = json!({
+            "model": "qwen3-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 4,
+            "stream": true,
+        })
+        .to_string();
+        let req_wire = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let crate::handlers::AcceptedFrame::Compute { key, request, .. } =
+            host.accept(req_wire.as_bytes()).unwrap()
+        else {
+            panic!("expected Compute frame");
+        };
+        let lowered = engine
+            .lower_request(&modules(), body.as_bytes(), RequestId(1), true, None, 20)
+            .unwrap();
+        let mut session = ChatFormatSession::new(key, request, &lowered, 1, 1_000);
+        session.modules = None;
+        session.bind_default_modules(&modules());
+
+        let ids = tok.encode("hello", false).unwrap();
+        let formatted = format(
+            &engine,
+            &mut host,
+            &mut session,
+            generated(0, 4, &ids, FinishReason::Eos),
+        );
+        assert!(formatted.finished);
+        assert!(!formatted.failed);
+        assert!(String::from_utf8_lossy(&formatted.response).contains("hello"));
+
+        // An in-flight session carrying an earlier SDK ABI's unloadable module digest also falls
+        // back to the serving generation's processor cleanly.
+        let mut stale_session = ChatFormatSession::new(
+            session.handler_key.clone(),
+            session.handler_request.clone(),
+            &lowered,
+            2,
+            2_000,
+        );
+        stale_session.modules = Some(Modules::of(
+            &proto::config::Package {
+                directory: "/nonexistent/earlier-abi".to_owned(),
+                digest: "0000000000000000".to_owned(),
+                kernels: proto::config::Kernels::new(),
+            },
+            None,
+        ));
+        let formatted = format(
+            &engine,
+            &mut host,
+            &mut stale_session,
+            generated(0, 4, &ids, FinishReason::Eos),
+        );
+        assert!(formatted.finished);
+        assert!(!formatted.failed);
+        assert!(String::from_utf8_lossy(&formatted.response).contains("hello"));
+    }
+
     /// A streamed response of several choices states each step under its choice's index, as
     /// the steps come, and ends once the last choice finished.
     #[test]
     fn completion_stream_of_several_choices_interleaves_by_index() {
         let dir = fixture_checkpoint(false, None);
-        let engine = ChatEngine::load(dir.path(), 0, &[]);
+        let engine = engine(dir.path(), 0);
         let tok = engine.tokenizer.as_ref().unwrap();
         let mut host = openai_host();
 

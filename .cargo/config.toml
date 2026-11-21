@@ -4,9 +4,9 @@
 # A wasm32 program reaches nothing but its host functions. The JSON Schema
 # validator a processing program types tool-call values with draws hash seeds
 # through `getrandom`, whose default wasm32 backend imports a JavaScript
-# runtime no program host provides; the `custom` backend is the processing
-# library's (`crates/processing/src/entropy.rs`), which every processing
-# program's module links. The setting is the workspace's, not a program
+# runtime no program host provides; the `custom` backend is the chat
+# library's (`packages/chat/src/entropy.rs`), which every module whose
+# processors type tool calls links. The setting is the workspace's, not a program
 # crate's, since cargo reads the configuration of the directory it runs in and
 # of its parents: a deployment's module is built from its root crate's
 # directory (`registry::Module::build`), and a test builds a program's module

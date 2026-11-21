@@ -91,7 +91,7 @@ impl Files {
 
     /// The file `name`: a file of a component's directory (`transformer/config.json`), or of
     /// the adapter's directory and then the checkpoint's own.
-    pub(super) fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+    pub(in crate::package) fn read(&self, name: &str) -> Result<Vec<u8>, String> {
         let path = std::path::Path::new(name);
         let inside = path
             .components()

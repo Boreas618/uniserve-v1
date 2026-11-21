@@ -331,7 +331,7 @@ impl Model for Qwen36 {
     /// A step of the language model, or the `encode` of an image's rows into the context keyed
     /// by content, which the base calls for each image before the prefill that places it.
     fn forward(&self, batch: &mut Batch<Qwen36State>) -> Result<Outputs> {
-        if batch.function() == "encode" {
+        if batch.function() == qwen3_vl::ENCODE {
             self.visual.encode(batch.requests, &mut batch.contexts.image)?;
             return Ok(Outputs::default());
         }

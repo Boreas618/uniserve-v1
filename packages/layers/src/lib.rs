@@ -5,7 +5,6 @@
 //! of `uniserve`, with every layer constructor declaring its weight shapes and element types so
 //! models can open under both real (`load/safetensors`) and dummy (`load/dummy`) weight loaders.
 
-pub mod chat;
 pub mod nn;
 pub mod ops;
 pub mod prelude;

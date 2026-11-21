@@ -28,6 +28,7 @@ mod compute;
 pub(crate) mod dispatch;
 mod host;
 pub(crate) mod pipeline;
+pub(crate) mod processor;
 #[cfg(test)]
 mod profile;
 mod rules;

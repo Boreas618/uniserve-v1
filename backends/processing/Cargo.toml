@@ -18,34 +18,12 @@ publish = false
 # numerical facts.
 
 [dependencies]
-# The strict push parser a JSON tool call is read with as it streams.
-actson.workspace = true
-# The ordered maps a template's JSON values are, as Python dicts keep their keys.
-indexmap.workspace = true
-# The schemas of a request's tools, which type and check a tag tool call's arguments.
-jsonschema.workspace = true
-# The Jinja engine chat templates render in, with Python's string and dict methods.
-minijinja.workspace = true
-minijinja-contrib.workspace = true
 # A video denoiser's description is the family's own Protobuf message (`minimax_h3::wire`).
 prost.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# `tojson`'s Python `json.dumps` formatting.
-serde-json-fmt.workspace = true
-serde_with.workspace = true
 thiserror.workspace = true
-thiserror-ext.workspace = true
 uniserve.workspace = true
-
-[dev-dependencies]
-criterion.workspace = true
-expect-test.workspace = true
-itertools.workspace = true
-
-[[bench]]
-name = "tool_parsers"
-harness = false
 
 [lints]
 workspace = true

@@ -18,7 +18,7 @@ use base64::Engine as _;
 use proto::request::{Request as EngineRequest, wire};
 use registry::{Access, Budget, Error as RegistryError, Module, Objects, Registry};
 use serde::{Deserialize, Serialize};
-use uniserve::handler::{Completion, Failure, Job, JobStatus, Messages, Output};
+use uniserve::handler::{Failure, Job, JobStatus, Output};
 use uniserve::objects::{HandlerHostObject, ObservationObject};
 use uniserve::request::{Action, Request};
 
@@ -27,16 +27,9 @@ use crate::process::video::{self, VideoEngine};
 /// Interface name of byte-stream protocol handlers.
 const INTERFACE: &str = "Handler";
 
-/// Interface name of architecture-keyed request/response processors.
-const PROCESSOR_INTERFACE: &str = "Processor";
-
 /// Method indices of `#[interface] pub trait Handler` (`uniserve::handler`).
 const ACCEPT: u32 = 0;
 const RESPOND: u32 = 1;
-
-/// Method indices of `#[interface] pub trait Processor` (`uniserve::handler`).
-const PROCESSOR_RENDER: u32 = 0;
-const PROCESSOR_PARSE: u32 = 1;
 
 /// Binary magic prefix distinguishing internal engine-to-daemon video dispatch envelopes from
 /// HTTP/1.1 wire bytes returned by `HandleBytes`.
@@ -704,73 +697,10 @@ impl HandlerHost {
         self.video.store(Arc::new(video));
     }
 
-    /// Number of times a faulting deployment handler or processor was unregistered back to
+    /// Number of times a faulting deployment handler was unregistered back to
     /// `uniserve-builtins`.
     pub fn unregistered_count(&self) -> usize {
         self.unregistered
-    }
-
-    /// Whether a `Processor` implementation is registered for checkpoint `architecture`.
-    pub fn has_processor(&self, architecture: &str) -> bool {
-        self.registry.resolves(PROCESSOR_INTERFACE, architecture)
-    }
-
-    /// Renders chat/prompt `messages` through the wasm `Processor` registered for `architecture`,
-    /// falling back to `uniserve-builtins` if a deployment override faults.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RegistryError`] if no processor is registered or the fallback itself faults.
-    pub fn render_processor(
-        &mut self,
-        architecture: &str,
-        messages: &Messages,
-    ) -> registry::Result<String> {
-        match self.call_processor_render(architecture, messages) {
-            Ok(rendered) => Ok(rendered),
-            Err(err @ (RegistryError::Fault(_) | RegistryError::Ended(_)))
-                if self
-                    .registry
-                    .resolves_in_deployment(PROCESSOR_INTERFACE, architecture) =>
-            {
-                if self.registry.unregister(PROCESSOR_INTERFACE, architecture) {
-                    self.unregistered += 1;
-                    self.call_processor_render(architecture, messages)
-                } else {
-                    Err(err)
-                }
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    /// Parses generated `completion` text through the wasm `Processor` registered for
-    /// `architecture`, falling back to `uniserve-builtins` if a deployment override faults.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RegistryError`] if no processor is registered or the fallback itself faults.
-    pub fn parse_processor(
-        &mut self,
-        architecture: &str,
-        completion: &Completion,
-    ) -> registry::Result<Vec<u8>> {
-        match self.call_processor_parse(architecture, completion) {
-            Ok(parsed) => Ok(parsed),
-            Err(err @ (RegistryError::Fault(_) | RegistryError::Ended(_)))
-                if self
-                    .registry
-                    .resolves_in_deployment(PROCESSOR_INTERFACE, architecture) =>
-            {
-                if self.registry.unregister(PROCESSOR_INTERFACE, architecture) {
-                    self.unregistered += 1;
-                    self.call_processor_parse(architecture, completion)
-                } else {
-                    Err(err)
-                }
-            }
-            Err(err) => Err(err),
-        }
     }
 
     /// Resolves which registered `Handler` key handles `bytes`: if `bytes` begins with a complete
@@ -1389,31 +1319,6 @@ impl HandlerHost {
             .call(INTERFACE, key, RESPOND, &(request, outputs))
     }
 
-    fn call_processor_render(
-        &mut self,
-        architecture: &str,
-        messages: &Messages,
-    ) -> registry::Result<String> {
-        self.registry.call(
-            PROCESSOR_INTERFACE,
-            architecture,
-            PROCESSOR_RENDER,
-            &(messages,),
-        )
-    }
-
-    fn call_processor_parse(
-        &mut self,
-        architecture: &str,
-        completion: &Completion,
-    ) -> registry::Result<Vec<u8>> {
-        self.registry.call(
-            PROCESSOR_INTERFACE,
-            architecture,
-            PROCESSOR_PARSE,
-            &(completion,),
-        )
-    }
 }
 
 #[cfg(test)]
@@ -1777,37 +1682,10 @@ mod tests {
     }
 
     #[test]
-    fn handler_host_dispatches_dynamo_frames_and_builtin_processors() {
+    fn handler_host_dispatches_dynamo_frames() {
         let builtins = registry::tree_builtins().expect("the built-in packages build");
         let mut host = HandlerHost::new(builtins, None, "/", HandlerContext::default())
             .expect("instantiate HandlerHost");
-
-        // Built-in `Processor` registrations are callable by checkpoint architecture.
-        assert!(host.has_processor("Qwen3ForCausalLM"));
-        assert!(host.has_processor("MiniMaxH3ModularPipeline"));
-        let messages = Messages::new(
-            serde_json::json!({
-                "messages": [{"role": "user", "content": "hello"}],
-                "chat_template_kwargs": {"enable_thinking": false}
-            })
-            .to_string()
-            .into_bytes(),
-        );
-        let rendered = host
-            .render_processor("Qwen3ForCausalLM", &messages)
-            .expect("QwenProcessor renders prompt");
-        assert!(
-            rendered.contains("<|im_start|>user\nhello<|im_end|>"),
-            "{rendered}"
-        );
-
-        let completion = Completion::new("<think>step</think>\nworld".to_owned(), true);
-        let parsed_bytes = host
-            .parse_processor("Qwen3ForCausalLM", &completion)
-            .expect("QwenProcessor parses completion");
-        let parsed: serde_json::Value = serde_json::from_slice(&parsed_bytes).unwrap();
-        assert_eq!(parsed["reasoning_content"], "step");
-        assert_eq!(parsed["content"], "world");
 
         // Binary Dynamo request-plane frame routes through `/dynamo` automatically.
         let control = serde_json::json!({

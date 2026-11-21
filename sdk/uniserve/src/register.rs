@@ -3,19 +3,21 @@
 //! A package calls these in its `register` function, which the deployment's `main` calls once
 //! when the base loads the deployment.
 
-use std::any::Any;
 use std::marker::PhantomData;
 
 use crate::checkpoint::Checkpoint;
 use crate::context::Context;
 use crate::controller::Controller;
-use crate::handler::{Handler, Processor};
+use crate::handler::Handler;
 use crate::interface::{self, Interface, output, unknown};
 use crate::kernel::{Kernel, Op};
 use crate::kv::KvPolicy;
 use crate::mesh::DeviceMesh;
 use crate::model::{Batch, Contexts, Forward, Model, Outputs};
 use crate::probe::Probe;
+#[cfg(not(uniserve_slice = "device"))]
+use crate::processor::{self, Processing};
+use crate::processor::Processor;
 use crate::request::Request;
 use crate::runner::Runner;
 use crate::schedule::Schedule;
@@ -25,26 +27,26 @@ use crate::{Error, Result, abi};
 
 /// A model as the loop calls it: its type's functions without its type.
 pub trait Architecture {
-    /// Opens the model on this rank.
-    fn open(&self, checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Box<dyn Any>>;
+    /// Opens the model on this rank and returns an opaque handle kept for the instance's lifetime.
+    fn open(&self, checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<u64>;
 
     /// `Model::contexts` of the opened model: every context of a request with its name.
-    fn contexts(&self, model: &dyn Any) -> Result<Vec<(&'static str, Context)>>;
+    fn contexts(&self, model: u64) -> Result<Vec<(&'static str, Context)>>;
 
     /// `Model::next` of the opened model.
-    fn next(&self, model: &dyn Any, request: &Request) -> Option<Forward>;
+    fn next(&self, model: u64, request: &Request) -> Option<Forward>;
 
     /// `Model::forward` of the opened model, on a batch whose contexts the base lent:
     /// `contexts` holds each context's two halves by its name.
     fn forward(
         &self,
-        model: &dyn Any,
+        model: u64,
         batch: Batch<'_>,
         contexts: Vec<(String, Tensor, Tensor)>,
     ) -> Result<Outputs>;
 
     /// `Model::compute_logits` of the opened model, of the hidden rows the base lent.
-    fn compute_logits(&self, model: &dyn Any, hidden: &Tensor) -> Result<Tensor>;
+    fn compute_logits(&self, model: u64, hidden: &Tensor) -> Result<Tensor>;
 }
 
 impl Interface for dyn Architecture {
@@ -66,13 +68,13 @@ impl Interface for dyn Architecture {
                 let (checkpoint, mesh): (u32, DeviceMesh) = abi::decode(input)?;
                 let model = architecture.open(&Checkpoint { id: checkpoint }, &mesh)?;
 
-                output(&(Box::into_raw(Box::new(model)) as usize as u64))
+                output(&model)
             }
 
             // contexts(model) -> the declaration of each context.
             1 => {
                 let model: u64 = abi::decode(input)?;
-                let contexts = architecture.contexts(opened(model))?;
+                let contexts = architecture.contexts(model)?;
 
                 output(&contexts)
             }
@@ -81,7 +83,7 @@ impl Interface for dyn Architecture {
             2 => {
                 let (model, request): (u64, Request) = abi::decode(input)?;
 
-                output(&architecture.next(opened(model), &request))
+                output(&architecture.next(model, &request))
             }
 
             // forward(model, function, batch, [ids, positions, offsets, logits, sampling],
@@ -109,7 +111,7 @@ impl Interface for dyn Architecture {
                     .collect();
 
                 let outputs = architecture.forward(
-                    opened(model),
+                    model,
                     Batch {
                         ids: &ids,
                         positions: &positions,
@@ -141,7 +143,7 @@ impl Interface for dyn Architecture {
             4 => {
                 let (model, hidden): (u64, u32) = abi::decode(input)?;
                 let hidden = Tensor::from_handle(hidden);
-                let logits = architecture.compute_logits(opened(model), &hidden)?;
+                let logits = architecture.compute_logits(model, &hidden)?;
 
                 // The package's hold of the logits ends without releasing them.
                 let logits = std::mem::ManuallyDrop::new(logits);
@@ -153,29 +155,41 @@ impl Interface for dyn Architecture {
     }
 }
 
-/// The model `open` made, by the handle it returned.
-fn opened(model: u64) -> &'static dyn Any {
-    // SAFETY: the base passes back a handle `open` returned, a leaked `Box<Box<dyn Any>>` that
-    // lives as long as the instance.
-    unsafe { &**(model as usize as *const Box<dyn Any>) }
+/// An opened model tagged by its lexical type name rather than `std::any::TypeId`: `TypeId`
+/// hashes the crate's SVH, which changes on host-only edits to other modules of the same model
+/// crate and would falsely invalidate the module's device slice digest.
+#[repr(C)]
+struct Opened<M> {
+    name: &'static str,
+    model: M,
 }
 
 struct Typed<M>(PhantomData<M>);
 
 impl<M: Model> Typed<M> {
-    fn model(model: &dyn Any) -> Result<&M> {
-        model
-            .downcast_ref::<M>()
-            .ok_or_else(|| Error::new("the model was opened by another architecture"))
+    fn model(handle: u64) -> Result<&'static M> {
+        let ptr = handle as usize as *const &'static str;
+        // SAFETY: `handle` was returned by `Typed::open` as a leaked `Box<Opened<M>>` whose
+        // first `#[repr(C)]` field is `name: &'static str`.
+        let name = unsafe { *ptr };
+        if name != std::any::type_name::<M>() {
+            return Err(Error::new("the model was opened by another architecture"));
+        }
+        // SAFETY: `name` matched `type_name::<M>()`, so `handle` points to `Opened<M>`.
+        Ok(unsafe { &(*(handle as usize as *const Opened<M>)).model })
     }
 }
 
 impl<M: Model> Architecture for Typed<M> {
-    fn open(&self, checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Box<dyn Any>> {
-        Ok(Box::new(M::open(checkpoint, mesh)?))
+    fn open(&self, checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<u64> {
+        let opened = Opened {
+            name: std::any::type_name::<M>(),
+            model: M::open(checkpoint, mesh)?,
+        };
+        Ok(Box::into_raw(Box::new(opened)) as usize as u64)
     }
 
-    fn contexts(&self, model: &dyn Any) -> Result<Vec<(&'static str, Context)>> {
+    fn contexts(&self, model: u64) -> Result<Vec<(&'static str, Context)>> {
         let mut contexts = Self::model(model)?.contexts();
 
         Ok(contexts
@@ -185,13 +199,13 @@ impl<M: Model> Architecture for Typed<M> {
             .collect())
     }
 
-    fn next(&self, model: &dyn Any, request: &Request) -> Option<Forward> {
+    fn next(&self, model: u64, request: &Request) -> Option<Forward> {
         Self::model(model).ok()?.next(request)
     }
 
     fn forward(
         &self,
-        model: &dyn Any,
+        model: u64,
         batch: Batch<'_>,
         mut contexts: Vec<(String, Tensor, Tensor)>,
     ) -> Result<Outputs> {
@@ -224,7 +238,7 @@ impl<M: Model> Architecture for Typed<M> {
         })
     }
 
-    fn compute_logits(&self, model: &dyn Any, hidden: &Tensor) -> Result<Tensor> {
+    fn compute_logits(&self, model: u64, hidden: &Tensor) -> Result<Tensor> {
         Self::model(model)?.compute_logits(hidden)
     }
 }
@@ -285,11 +299,16 @@ pub fn handler(path: &str, handler: impl Handler + 'static) {
     });
 }
 
-/// Registers the processor of the models whose `config.json` states `architecture`.
-pub fn processor(architecture: &str, processor: impl Processor + 'static) {
-    host(processor, |processor| {
-        interface::register::<dyn Processor>(architecture, Box::new(processor));
-    });
+/// Registers the processor `P` of the models whose `config.json` states `architecture`.
+pub fn processor<P: Processor>(architecture: &str) {
+    #[cfg(not(uniserve_slice = "device"))]
+    {
+        interface::register::<dyn Processing>(architecture, Box::new(processor::Typed::<P>::new()));
+    }
+    #[cfg(uniserve_slice = "device")]
+    {
+        let _ = architecture;
+    }
 }
 
 /// Registers the deployment's KV movement policy.
@@ -311,12 +330,14 @@ pub fn kv(policy: impl KvPolicy + 'static) {
 /// reachable, and the linker leaves it out. Two modules whose device slices are equal compute
 /// alike on the devices, which is how the base tells an edit of host code alone
 /// (`proto::reload::Effect::Program`) from one a generation takes.
+#[cfg(uniserve_slice = "device")]
+fn host<T>(implementation: T, _register: impl FnOnce(T)) {
+    let _kept = std::mem::ManuallyDrop::new(implementation);
+}
+
+#[cfg(not(uniserve_slice = "device"))]
 fn host<T>(implementation: T, register: impl FnOnce(T)) {
-    if cfg!(uniserve_slice = "device") {
-        let _kept = std::mem::ManuallyDrop::new(implementation);
-    } else {
-        register(implementation);
-    }
+    register(implementation);
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -371,6 +392,6 @@ mod tests {
         let _outputs: Outputs = abi::decode(&forward_reply[1..]).unwrap();
 
         // Reclaim the leaked model handle created by `open`.
-        let _ = unsafe { Box::from_raw(model as usize as *mut Box<dyn Any>) };
+        let _ = unsafe { Box::from_raw(model as usize as *mut Opened<DummyModel>) };
     }
 }

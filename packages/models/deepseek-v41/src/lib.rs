@@ -30,5 +30,5 @@ pub fn register() {
 pub fn register_for(architecture: &str) {
     kernels::register();
     register::model::<DeepseekV41>(architecture);
-    register::processor(architecture, processor::Encoding);
+    register::processor::<processor::Encoding>(architecture);
 }

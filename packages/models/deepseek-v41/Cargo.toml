@@ -7,6 +7,7 @@ publish = false
 description = "DeepSeek-V4.1 (`DeepseekV41ForCausalLM`) as a package: hyper-connections, engram n-gram lookups, attention of one shared key head over a sliding window and indexer-selected compressed entries shared along the stack, routed FP4 experts, E4M3 block-scaled projections, the checkpoint's chat encoding, and every layer's attention state in the base's paged appended context."
 
 [dependencies]
+chat.workspace = true
 layers.workspace = true
 serde.workspace = true
 serde_json.workspace = true
