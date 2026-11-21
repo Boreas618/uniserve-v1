@@ -1,0 +1,3 @@
+# The images and the reference's patches are raw bytes, compared whole.
+*.in binary
+*.out binary
