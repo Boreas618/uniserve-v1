@@ -38,6 +38,14 @@ const SLAB: [Row; 4] = [
     (732, 25.88, 44, 89, 16_026_206_208, 0.9136376741950986),
 ];
 
+/// The published measures of `bands` on each workload of [`SEEDS`].
+const BANDS: [Row; 4] = [
+    (793, 24.58, 46, 73, 11_858_067_456, 0.9545795290725613),
+    (780, 25.14, 53, 67, 13_545_717_760, 0.9607111965401249),
+    (777, 24.67, 56, 75, 12_765_675_520, 0.9598462277751081),
+    (758, 24.99, 47, 65, 12_388_925_440, 0.9781259010091302),
+];
+
 /// The measures a row states, with no offset refused.
 fn measures(
     (steps, mean_running, peak_running, preempted, moved_bytes, held_at_peak): Row,
@@ -104,6 +112,14 @@ fn slab_serves_every_workload_as_published() {
     let replays = every_seed(|seed| replayed(seed, &mut slab::Slabs::new(INTERVAL)));
 
     assert_eq!(replays, SLAB.map(measures));
+}
+
+/// `bands` serves every workload with the published measures, the core refusing no offset.
+#[test]
+fn bands_serves_every_workload_as_published() {
+    let replays = every_seed(|seed| replayed(seed, &mut bands::Bands::new()));
+
+    assert_eq!(replays, BANDS.map(measures));
 }
 
 /// Asks the indexed allocator and the scanning rule every question of a replay, and requires
