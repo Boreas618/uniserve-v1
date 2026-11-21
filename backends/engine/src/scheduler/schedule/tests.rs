@@ -492,3 +492,165 @@ fn a_block_whose_store_stored_nothing_is_offered_again_once_its_host_region_stor
     assert_eq!(offered(&mut bench), [store]);
     assert!(offered(&mut bench).is_empty(), "it is being stored");
 }
+
+/// Group A of the bench serving prefill and decode, with request 1 running a prefill of 3 prompt
+/// tokens and request 2 running a decode there, each holding the KV blocks its call writes.
+fn prefill_beside_decode(bench: &mut Bench) -> (RequestId, RequestId) {
+    serve(bench, 0, WorkerGroupRole::Model, &["prefill", "decode"]);
+    bench.scheduler.groups[0].capacity.cache_groups = vec![(ContextPolicy::append(), 4)];
+    let first = running(bench);
+    let scheduler = &mut bench.scheduler;
+    let table = |end| Blocks {
+        first: 0,
+        shared: 0,
+        end,
+        asked: end,
+    };
+    {
+        let request = scheduler.requests.get_mut(&first).unwrap();
+        request.blocks[usize::from(KV)] = table(2);
+        request.groups.insert("decode".to_owned(), A);
+    }
+    let mut second = scheduler.requests[&first].clone();
+    let owner = OwnerId(12);
+    second.id = RequestId(2);
+    second.attachments = vec![(A, owner, 5, true)];
+    if let proto::request::Request::Generation(input) = &mut second.input {
+        input.request_id = RequestId(2);
+    }
+    second.token_ids.push(7);
+    second.num_computed_tokens = 3;
+    second.blocks[usize::from(KV)] = table(2);
+    scheduler.owners.insert(owner, second.id);
+    scheduler.requests.insert(second.id, second);
+    scheduler.running.push(RequestId(2));
+    (first, RequestId(2))
+}
+
+/// Forms the step the schedule's `work` names among running requests, as `schedule` does: each
+/// call is judged by the core before it changes anything, the batches are sealed, and the core
+/// launches what it accepted. Returns the step's batches and the first refusal.
+fn form(
+    bench: &mut Bench,
+    work: &[(RequestId, u32)],
+) -> (Vec<crate::batch::Batch>, Option<String>) {
+    let scheduler = &mut bench.scheduler;
+    let mut budget = (scheduler.budget.tokens, scheduler.budget.calls);
+    let mut batches = Vec::new();
+    let mut scheduled = std::collections::HashSet::new();
+    let mut pick = scheduler.core.begin_step();
+    let mut refused = None;
+    for &(id, asked) in work {
+        let mut step = super::Step {
+            budget: &mut budget,
+            batches: &mut batches,
+            scheduled: &mut scheduled,
+            pick: &mut pick,
+            refused: &mut refused,
+        };
+        scheduler.compute(id, asked, &mut step);
+    }
+    for batch in &mut batches {
+        scheduler.seal(batch).unwrap();
+    }
+    scheduler
+        .core
+        .launch(pick, &batches, &scheduler.groups)
+        .unwrap();
+    (batches, refused.map(|fault| fault.to_string()))
+}
+
+/// A request's progress as the scheduler states it: calls scheduled, tokens computed and in
+/// flight.
+fn progress(bench: &Bench, id: RequestId) -> (BTreeMap<String, u32>, u32, u32) {
+    let request = &bench.scheduler.requests[&id];
+    let scheduled = request
+        .scheduled
+        .iter()
+        .map(|(function, &count)| (function.clone(), count))
+        .collect();
+    (
+        scheduled,
+        request.num_computed_tokens,
+        request.num_tokens_in_flight,
+    )
+}
+
+/// A step that names a running prefill and a running decode of one group, as the chunked-prefill
+/// schedule does at every mixed step, launches both calls: the core holds the group's prefill and
+/// decode batches of a step as one batch of the group, so it accepts what the scheduler formed,
+/// and both requests advance by what their calls compute. Once both batches end, the group takes
+/// the next step's calls again.
+#[test]
+fn a_prefill_and_a_decode_of_one_group_launch_in_one_step() {
+    let mut bench = bench(4096);
+    let (prefill, decode) = prefill_beside_decode(&mut bench);
+
+    let (batches, refused) = form(&mut bench, &[(decode, 1), (prefill, 3)]);
+
+    assert_eq!(refused, None);
+    let functions: Vec<_> = batches
+        .iter()
+        .map(|batch| batch.function.to_string())
+        .collect();
+    assert_eq!(functions, ["decode", "prefill"]);
+    assert_eq!(
+        progress(&bench, prefill).1,
+        3,
+        "the prefill computed its 3 prompt tokens"
+    );
+    assert_eq!(
+        progress(&bench, decode).2,
+        1,
+        "the decode's token is in flight"
+    );
+    assert_eq!(bench.scheduler.stats.schedule_refusals, 0);
+
+    // Both batches end; the core frees the group, and the next step's decode launches.
+    for batch in &batches {
+        bench.scheduler.core.on_batch_finished(batch.id);
+        bench.scheduler.groups[0].occupancy.finish_batch();
+    }
+    let request = bench.scheduler.requests.get_mut(&decode).unwrap();
+    request.num_tokens_in_flight = 0;
+    request.completed = request.scheduled.clone();
+    let (next, refused) = form(&mut bench, &[(decode, 1)]);
+    assert_eq!(refused, None);
+    assert_eq!(next.len(), 1);
+}
+
+/// A call the core refuses leaves nothing behind: the request's scheduled calls, computed tokens
+/// and tokens in flight stay as they were, no batch holds its row, and the refusal is counted.
+/// Here the core holds group A's queue as full (two steps it launched there have not ended) while
+/// the scheduler's own record of the group says it has room.
+#[test]
+fn a_call_the_core_refuses_changes_nothing() {
+    let mut bench = bench(4096);
+    let (prefill, decode) = prefill_beside_decode(&mut bench);
+    let before = (progress(&bench, prefill), progress(&bench, decode));
+
+    // Two steps of another request on group A that the core launched and that have not ended.
+    for _ in 0..2 {
+        let core = &mut bench.scheduler.core;
+        let mut pick = core.begin_step();
+        core.admits(&pick, 0, RequestId(9), 1, 1).unwrap();
+        pick.add(0, RequestId(9), 1);
+        core.launch(pick, &[], &bench.scheduler.groups).unwrap();
+    }
+
+    let (batches, refused) = form(&mut bench, &[(decode, 1), (prefill, 3)]);
+
+    assert!(
+        batches.is_empty(),
+        "no batch holds a refused call: {batches:?}"
+    );
+    assert!(refused.is_some_and(|fault| fault.contains("NoGroup")));
+    assert_eq!(
+        (progress(&bench, prefill), progress(&bench, decode)),
+        before
+    );
+    assert_eq!(
+        bench.scheduler.stats.schedule_refusals, 2,
+        "each refused call is counted"
+    );
+}
