@@ -3,9 +3,11 @@
 //! Every event reaching a buffer pool (a queue-pair request, a group's `completed` word, the
 //! monotonic clock, a task progress/end report or the loss of its executor, a session
 //! open/close, an update commit/rollback, a segment grant/withdrawal, a hold/borrow lifecycle
-//! event) is one variant of [`Input`]. Every action the pool asks its backend to perform (a
-//! queue-pair completion, a task start/stop, a handoff span event, or a synchronous control
-//! response) leaves in order via [`Machine::next`].
+//! event, the answer to a revocation) is one variant of [`Input`]. Every action the pool asks its
+//! backend to perform (a queue-pair completion, a task start/stop, a handoff span event, the
+//! revocation of a borrow whose connection closed, or a synchronous control response) leaves in
+//! order via [`Machine::next`]. A revocation is a value only the pool makes ([`Revoke`]), and its
+//! answer only consuming it makes ([`Revoked`]).
 //!
 //! The machine's steps are stated over [`PoolView`], the pool's abstraction: the design model's
 //! state ([`BufferPool::spec_view`]) and every output queued and not yet taken.
@@ -21,7 +23,7 @@ use crate::storage::{Completion, GroupId, Open, OwnerId, Request, RequestId, Run
 #[cfg(verus_keep_ghost)]
 use super::bridge::spec_kv_conserved;
 use super::spec::SpecPoolState;
-use super::{BufferPool, ClientId, LentBlocks, QueueId};
+use super::{BufferPool, ClientId, LentBlocks, QueueId, Revoke, Revoked};
 #[cfg(verus_keep_ghost)]
 use super::{completions_of_others, seq_extends};
 
@@ -95,11 +97,16 @@ pub enum Input {
     },
     /// Return a lend of `(client, owner)`.
     GiveBack { client: ClientId, owner: OwnerId },
-    /// Release peer `peer`'s borrows of one lend or all lends.
+    /// Peer `peer` returned its borrow of one lend on the connection that holds it.
     ReleaseBorrows {
         peer: u64,
-        lend: Option<(ClientId, OwnerId)>,
+        lend: (ClientId, OwnerId),
     },
+    /// The connection of peer `peer` closed: each of its borrows is held by its revocation,
+    /// which [`Output::Revoke`] asks for ([`BufferPool::borrower_gone`]).
+    BorrowerGone { peer: u64 },
+    /// The answer to a revocation the pool asked ([`BufferPool::revoked`]).
+    Revoked(Revoked),
 }
 
 /// Every output [`BufferPool`] produces through [`Machine::next`].
@@ -125,8 +132,11 @@ pub enum Output {
     Held(Vec<(Key, Run)>),
     /// Blocks borrowed by [`Input::Borrow`].
     Borrowed(Option<LentBlocks>),
-    /// Boolean result of [`Input::Tick`], [`Input::ReleaseHolds`], [`Input::GiveBack`], or
-    /// [`Input::ReleaseBorrows`].
+    /// Revoke what may still read the blocks of a borrow whose connection closed, then answer
+    /// with [`Revoke::revoked`] ([`Input::BorrowerGone`]).
+    Revoke(Revoke),
+    /// Boolean result of [`Input::Tick`], [`Input::ReleaseHolds`], [`Input::GiveBack`],
+    /// [`Input::ReleaseBorrows`], or [`Input::Revoked`].
     Changed(bool),
 }
 
@@ -177,14 +187,22 @@ pub open spec fn spec_responds(pre: PoolView, post: PoolView, answers: spec_fn(O
     &&& answers(post.responses.last())
 }
 
+/// The step queues revocations alone after the control responses already queued.
+pub open spec fn spec_revokes(pre: Seq<Output>, post: Seq<Output>) -> bool {
+    &&& seq_extends(pre, post)
+    &&& forall|i: int| pre.len() <= i < post.len() ==> #[trigger] post[i] is Revoke
+}
+
 /// One step of the abstract machine for `input`, from `pre` to `post`.
 ///
 /// - **Outputs.** A step retracts no output: every completion already queued stays queued in
 ///   order with any new ones after it, except that closing a session drops its own undelivered
 ///   completions (its queue pairs are gone); the same holds for the tasks to start and to stop and
 ///   the span events. A control input (`Admit`, `Tick`, `Hold`, `ReleaseHolds`, `GrantSegment`,
-///   `WithdrawSegment`, `Borrow`, `GiveBack`, `ReleaseBorrows`) queues exactly one control response,
-///   of its own kind, after those already queued; every other input queues none.
+///   `WithdrawSegment`, `Borrow`, `GiveBack`, `ReleaseBorrows`, `Revoked`) queues exactly one
+///   control response, of its own kind, after those already queued; `BorrowerGone` queues one
+///   revocation for each borrow of the closed connection, and nothing else; every other input
+///   queues none.
 /// - **Capacity.** After every step the design model's conservation holds of the pool: free and
 ///   held units lie in their regions and are disjoint, each region's free word counts its free
 ///   units, its capacity counts its member units, and its free and held units fit in it.
@@ -206,7 +224,9 @@ pub open spec fn spec_take(pre: PoolView, post: PoolView, input: Input) -> bool 
         Input::Tick(_)
         | Input::ReleaseHolds(_)
         | Input::GiveBack { .. }
-        | Input::ReleaseBorrows { .. } => spec_responds(pre, post, |o: Output| o is Changed),
+        | Input::ReleaseBorrows { .. }
+        | Input::Revoked(_) => spec_responds(pre, post, |o: Output| o is Changed),
+        Input::BorrowerGone { .. } => spec_revokes(pre.responses, post.responses),
         Input::Hold { .. } => spec_responds(pre, post, |o: Output| o is Held),
         Input::GrantSegment { .. } | Input::WithdrawSegment { .. } => spec_responds(
             pre,
@@ -251,6 +271,67 @@ impl BufferPool {
         self.responses_out.push_back(response);
         proof {
             assert(self.responses_out.view().drop_last() =~= queued);
+        }
+    }
+
+    /// Queues the revocations `asked`, in the order the pool asked them, after the outputs
+    /// already queued; nothing else changes.
+    fn ask_revocations(&mut self, asked: Vec<Revoke>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).spec_view() == old(self).spec_view(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+            final(self).completions.view() == old(self).completions.view(),
+            final(self).started.view() == old(self).started.view(),
+            final(self).stopped.view() == old(self).stopped.view(),
+            final(self).spans.view() == old(self).spans.view(),
+            spec_revokes(old(self).responses_out.view(), final(self).responses_out.view()),
+    {
+        let mut asked = asked;
+        let mut reversed: Vec<Revoke> = Vec::new();
+        while asked.len() > 0
+            decreases asked@.len(),
+        {
+            if let Some(revoke) = asked.pop() {
+                reversed.push(revoke);
+            }
+        }
+        while reversed.len() > 0
+            invariant
+                self.inv(),
+                self.spec_view() == old(self).spec_view(),
+                self.num_regions_spec() == old(self).num_regions_spec(),
+                self.completions.view() == old(self).completions.view(),
+                self.started.view() == old(self).started.view(),
+                self.stopped.view() == old(self).stopped.view(),
+                self.spans.view() == old(self).spans.view(),
+                spec_revokes(old(self).responses_out.view(), self.responses_out.view()),
+            decreases reversed@.len(),
+        {
+            if let Some(revoke) = reversed.pop() {
+                let ghost before = self.responses_out.view();
+                self.respond(Output::Revoke(revoke));
+                proof {
+                    let first = old(self).responses_out.view();
+                    let after = self.responses_out.view();
+                    assert forall|i: int| 0 <= i < before.len() implies #[trigger] after[i]
+                        == before[i] by {
+                        assert(after.drop_last()[i] == after[i]);
+                    }
+                    assert forall|i: int| first.len() <= i < after.len() implies #[trigger] after[i]
+                        is Revoke by {
+                        if i < before.len() {
+                            assert(after[i] == before[i]);
+                        }
+                    }
+                    assert forall|i: int| 0 <= i < first.len() implies #[trigger] after[i]
+                        == first[i] by {
+                        assert(after[i] == before[i]);
+                    }
+                }
+            }
         }
     }
 }
@@ -334,6 +415,14 @@ impl Machine for BufferPool {
                 let changed = self.release_borrows(peer, lend);
                 self.respond(Output::Changed(changed));
             }
+            Input::BorrowerGone { peer } => {
+                let asked = self.borrower_gone(peer);
+                self.ask_revocations(asked);
+            }
+            Input::Revoked(answer) => {
+                let released = self.revoked(answer);
+                self.respond(Output::Changed(released));
+            }
         }
         proof {
             // The design model's capacity conservation, from the representation invariant.
@@ -364,117 +453,3 @@ impl Machine for BufferPool {
 }
 
 } // verus!
-
-impl Clone for Input {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Admit { client, open } => Self::Admit {
-                client: *client,
-                open: open.clone(),
-            },
-            Self::Close(c) => Self::Close(*c),
-            Self::Request { queue, id, request } => Self::Request {
-                queue: *queue,
-                id: *id,
-                request: request.clone(),
-            },
-            Self::Advance {
-                client,
-                group,
-                completed,
-            } => Self::Advance {
-                client: *client,
-                group: *group,
-                completed: *completed,
-            },
-            Self::Tick(n) => Self::Tick(*n),
-            Self::Done {
-                queue,
-                request,
-                tokens,
-            } => Self::Done {
-                queue: *queue,
-                request: *request,
-                tokens: *tokens,
-            },
-            Self::Ended { queue, request, ok } => Self::Ended {
-                queue: *queue,
-                request: *request,
-                ok: *ok,
-            },
-            Self::Lost { queue, request } => Self::Lost {
-                queue: *queue,
-                request: *request,
-            },
-            Self::CommitUpdate(e) => Self::CommitUpdate(*e),
-            Self::RollBack(e) => Self::RollBack(*e),
-            Self::Hold { holder, keys } => Self::Hold {
-                holder: *holder,
-                keys: keys.clone(),
-            },
-            Self::ReleaseHolds(h) => Self::ReleaseHolds(*h),
-            Self::GrantSegment {
-                region,
-                segment,
-                first,
-                units,
-            } => Self::GrantSegment {
-                region: *region,
-                segment: *segment,
-                first: *first,
-                units: *units,
-            },
-            Self::WithdrawSegment { region, segment } => Self::WithdrawSegment {
-                region: *region,
-                segment: *segment,
-            },
-            Self::Borrow {
-                peer,
-                client,
-                owner,
-            } => Self::Borrow {
-                peer: *peer,
-                client: *client,
-                owner: *owner,
-            },
-            Self::GiveBack { client, owner } => Self::GiveBack {
-                client: *client,
-                owner: *owner,
-            },
-            Self::ReleaseBorrows { peer, lend } => Self::ReleaseBorrows {
-                peer: *peer,
-                lend: *lend,
-            },
-        }
-    }
-}
-
-impl Clone for Output {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Completion {
-                queue,
-                id,
-                completion,
-            } => Self::Completion {
-                queue: *queue,
-                id: *id,
-                completion: completion.clone(),
-            },
-            Self::StartTask { queue, request } => Self::StartTask {
-                queue: *queue,
-                request: *request,
-            },
-            Self::StopTask { queue, request } => Self::StopTask {
-                queue: *queue,
-                request: *request,
-            },
-            Self::Span(s) => Self::Span(*s),
-            Self::Admitted(r) => Self::Admitted(r.clone()),
-            Self::Segment(r) => Self::Segment(r.clone()),
-            Self::Held(v) => Self::Held(v.clone()),
-            Self::Borrowed(v) => Self::Borrowed(v.clone()),
-            Self::Changed(b) => Self::Changed(*b),
-        }
-    }
-}

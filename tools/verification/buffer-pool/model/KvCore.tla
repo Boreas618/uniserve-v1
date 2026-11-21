@@ -112,8 +112,10 @@ VARIABLES
     ncopy,       \* the copies ever asked for
     \* @type: Set({kind: Str, k: Str, h: Str, expired: Bool, p: Str, o: Str, to: Str, held: Bool, units: Set(Str), writes: Set(Str), places: Set(<<Str, Str>>)});
     tasks,       \* the imports, crossings, prefetches and remote puts in flight, each
-                 \* holding the blocks it copies, and the lends and the borrows of lends
-                 \* that stand
+                 \* holding the blocks it copies, the lends and the borrows of lends that
+                 \* stand (a borrow whose connection closed `expired`, held by its
+                 \* revocation), and the imports whose executor was lost (kind "lost"),
+                 \* which hold their blocks until their end is reported
     \* @type: Str -> Set(Str);
     valid,       \* [Units \cup HostUnits -> SUBSET (memories \cup HostParts)]: the memories
                  \* that hold a device block's content, and the host parts that hold a
@@ -296,7 +298,8 @@ CopyFor(o, p) == \E c \in copies : c.o = o /\ c.p = p
 Lending(o) ==
     \/ \E t \in tasks : t.kind = "lend" /\ t.o = o
     \/ \E d \in deferred : d.kind = "lend" /\ d.o = o
-(* Whether owner o's import runs.                                          *)
+(* Whether owner o's import runs. An import whose executor was lost runs  *)
+(* no more for its owner (`ImportLost`).                                   *)
 Importing(o) == \E t \in tasks : t.kind = "import" /\ t.o = o
 (* R1 refuses every request that names an owner whose lend waits or stands *)
 (* or whose import runs, but its `Detach`.                                 *)
@@ -993,8 +996,8 @@ GiveBack(t) ==
     /\ UNCHANGED <<ogroup, cache, hcache, deferred, copies, ncopy, valid, vis, trial, member, plane>>
 
 (* Another host's Storage Server borrows a lend for its import: it holds   *)
-(* the lent owner's blocks under its connection until it returns them or   *)
-(* the connection closes (R9).                                             *)
+(* the lent owner's blocks under its connection until it returns them, and *)
+(* once the connection closed under its revocation (R9).                   *)
 Borrow(o) ==
     /\ \E t \in tasks : t.kind = "lend" /\ t.o = o
     /\ tasks' = tasks \cup
@@ -1003,12 +1006,44 @@ Borrow(o) ==
     /\ UNCHANGED <<free, ostate, ogroup, oslot, table, cache, hcache, deferred, copies, ncopy, trial,
                    member, valid, vis, plane, alloc, sharedKey>>
 
-(* The borrow ends: what nothing else holds is reclaimed.                  *)
+(* The borrower returns the borrow on the connection that holds it: its    *)
+(* import ended, and what nothing else holds is reclaimed.                 *)
 \* @type: ($task) => Bool;
 ReleaseBorrow(t) ==
-    /\ t \in tasks /\ t.kind = "borrow"
+    /\ t \in tasks /\ t.kind = "borrow" /\ ~t.expired
     /\ tasks' = tasks \ {t}
     /\ DropWith(t.units, table, oslot, cache, hcache, deferred, copies, tasks')
+    /\ UNCHANGED <<ostate, ogroup, oslot, table, cache, hcache, deferred, copies, ncopy, trial,
+                   member, valid, vis, plane>>
+
+(* The borrow's connection closes. Its host's Transfer Server reads the    *)
+(* lent blocks over a path the connection never carried, so the close is  *)
+(* no end of those reads: R9 keeps the blocks, held by the revocation the  *)
+(* pool asks for, until `Revoked`. The borrow still reads them meanwhile.  *)
+(* Without the rule, or with hazard H15 (the lender frees the lent blocks  *)
+(* when the borrower's connection closes), they are let go now.            *)
+\* @type: ($task) => Bool;
+BorrowerGone(t) ==
+    /\ t \in tasks /\ t.kind = "borrow" /\ ~t.expired
+    /\ LET after == [t EXCEPT !.expired = TRUE, !.held = On("R9") /\ "H15" \notin Hazards]
+       IN /\ tasks' = (tasks \ {t}) \cup {after}
+          /\ IF after.held
+             THEN UNCHANGED <<free, alloc, sharedKey>>
+             ELSE DropWith(t.units, table, oslot, cache, hcache, deferred, copies, tasks')
+    /\ UNCHANGED <<ostate, ogroup, oslot, table, cache, hcache, deferred, copies, ncopy, trial,
+                   member, valid, vis, plane>>
+
+(* The backend answers the revocation of a closed connection's borrow:     *)
+(* every exposure that reached its blocks is deregistered and every task   *)
+(* that copied them ended, so nothing reads them any more, and what        *)
+(* nothing else holds is reclaimed.                                        *)
+\* @type: ($task) => Bool;
+Revoked(t) ==
+    /\ t \in tasks /\ t.kind = "borrow" /\ t.expired
+    /\ tasks' = tasks \ {t}
+    /\ IF t.held
+       THEN DropWith(t.units, table, oslot, cache, hcache, deferred, copies, tasks')
+       ELSE UNCHANGED <<free, alloc, sharedKey>>
     /\ UNCHANGED <<ostate, ogroup, oslot, table, cache, hcache, deferred, copies, ncopy, trial,
                    member, valid, vis, plane>>
 
@@ -1074,6 +1109,40 @@ ImportEnd(t, ok) ==
             /\ UNCHANGED <<table, valid, dbt, handoff>>
     /\ UNCHANGED <<ostate, ogroup, oslot, cache, hcache, deferred, copies, ncopy, vis, trial, member,
                    launched, inflight, requests>>
+
+(* `Lost`: the executor of the import `t` was lost before it reported the *)
+(* task's end (the connection to the host whose Transfer Server copies it  *)
+(* failed, or that Transfer Server did not see its copies end), which may  *)
+(* still write the import's blocks and read the lent ones. The import      *)
+(* fails now: its owner takes requests again and the blocks it wrote never *)
+(* enter its table. R9 keeps every block it reads and writes until its end *)
+(* is reported (`LostEnd`), which may never come; without the rule, or     *)
+(* with hazard H16 (a lost import is ended at once), they are let go now.  *)
+(* A lost task of the tiers is `Deadline`'s, and a lost crossing changes   *)
+(* nothing the model states until its end.                                 *)
+\* @type: ($task) => Bool;
+ImportLost(t) ==
+    /\ t \in tasks /\ t.kind = "import"
+    /\ LET after == [t EXCEPT !.kind = "lost", !.held = On("R9") /\ "H16" \notin Hazards]
+       IN /\ tasks' = (tasks \ {t}) \cup {after}
+          /\ IF after.held
+             THEN UNCHANGED <<free, alloc, sharedKey>>
+             ELSE DropWith(t.units, table, oslot, cache, hcache, deferred, copies, tasks')
+    /\ UNCHANGED <<ostate, ogroup, oslot, table, cache, hcache, deferred, copies, ncopy, trial,
+                   member, valid, vis, plane>>
+
+(* A5: the end of a lost import is reported after all (its host reported   *)
+(* it, or the process that ran it exited): what it held is let go, and its *)
+(* blocks retire.                                                          *)
+\* @type: ($task) => Bool;
+LostEnd(t) ==
+    /\ t \in tasks /\ t.kind = "lost"
+    /\ tasks' = tasks \ {t}
+    /\ IF t.held
+       THEN DropWith(t.units, table, oslot, cache, hcache, deferred, copies, tasks')
+       ELSE UNCHANGED <<free, alloc, sharedKey>>
+    /\ UNCHANGED <<ostate, ogroup, oslot, table, cache, hcache, deferred, copies, ncopy, trial,
+                   member, valid, vis, plane>>
 
 (* A crossing (`Replicate`): the block at an owner's position reaches the  *)
 (* memory of a group that reads the owner's class. It is taken holding the *)
@@ -1417,7 +1486,8 @@ Serving ==
          ReleaseDue(d) \/ CommitDue(d) \/ FinishDue(d) \/ LendDue(d) \/ ReplicateDue(d)
     \/ \E o \in Owners, ps \in SUBSET Positions, l \in Owners \cup {NONE} : Import(o, ps, l)
     \/ \E o \in Owners : Borrow(o)
-    \/ \E t \in tasks : GiveBack(t) \/ ReleaseBorrow(t)
+    \/ \E t \in tasks : GiveBack(t) \/ ReleaseBorrow(t) \/ BorrowerGone(t) \/ Revoked(t)
+    \/ \E t \in tasks : ImportLost(t) \/ LostEnd(t)
     \/ \E t \in tasks, ok \in BOOLEAN : ImportEnd(t, ok) \/ ReplicateEnd(t, ok)
     \/ \E g \in Groups, o \in Owners, p \in Positions : MapEarly(g, o, p)
     \/ \E e \in Epochs : CommitUpdate(e) \/ Rollback(e)

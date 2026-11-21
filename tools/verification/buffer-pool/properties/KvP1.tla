@@ -32,8 +32,14 @@ CopyIsolation ==
 TaskIsolation ==
     \A t \in tasks :
         CASE t.kind = "import" -> \A u \in t.writes : u \notin free /\ alloc[u] = t.o
-          \* A lend writes nothing; a borrow reads the lent blocks for another host.
-          [] t.kind \in {"lend", "borrow"} -> t.writes = {}
+          \* A lend writes nothing; a borrow reads the lent blocks for another host,
+          \* which no other request is given while that host may read them: before its
+          \* revocation is answered, also once the borrower's connection closed.
+          [] t.kind = "lend" -> t.writes = {}
+          [] t.kind = "borrow" -> t.writes = {} /\ t.units \cap free = {}
+          \* An import whose executor was lost keeps writing only its owner's blocks for as
+          \* long as that executor may run, which nothing else is given.
+          [] t.kind = "lost" -> \A u \in t.writes : u \notin free /\ alloc[u] = t.o
           \* A prefetch writes a host block that is its own until it ends.
           [] t.kind = "prefetch" -> t.h \notin free /\ alloc[t.h] = "task"
           \* A remote put reads a host block that stays its key's copy.

@@ -558,6 +558,10 @@ ACTS = {"attach": ["Attach"], "allocate": ["Allocate"], "pin": ["Pin"], "clone":
         # An import takes the room it lacks by evicting, in the one step.
         "import": ["Import"], "borrow": ["Borrow"], "give-back": ["GiveBack"],
         "release-borrows": ["ReleaseBorrow"],
+        # A closed connection's borrows stay held until their revocations are answered
+        # ("release-borrows" then): none ends at the close in a server's trace, while the
+        # enumeration answers each at once, in the one step.
+        "borrower-gone": ["BorrowerGone", "Revoked", "ReleaseBorrow"],
         "roll-back": ["Rollback", "Evict", "EvictHost"],
         # A session's end: its engine is lost (every stamp of its groups
         # counts as reached, as `Advance`s of their words), and the device

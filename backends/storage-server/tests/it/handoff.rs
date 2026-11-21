@@ -12,9 +12,10 @@ mod device {
 
     use ::storage::protocol::{Location, UnitLayout};
     use ::storage::runtime::{Completion, Lender, OwnerId, Request};
-    use ::storage::{Sharing, Claim, Claimant};
+    use ::storage::{Claim, Claimant, Sharing};
     use platform::{CopyBatch, DeviceAllocation, DeviceId, PinnedBuffer, SourceOrder, Stream};
 
+    use crate::server::PutWhole as _;
     use crate::server::{Running, engine_head, head, key, memfd, scope, tensor, transfer_child};
     use crate::sessions::{
         HEADS, KV, Scheduler, attach_decode, imported_units, kv_bytes, kv_layout, kv_runs, layout,
@@ -73,7 +74,7 @@ mod device {
         let (allocation, descriptor) = device_storage(gpu, &vec![0; bytes]);
         let name = 40 + number as u8 + if group == "decode" { 10 } else { 0 };
         client
-            .put(
+            .put_whole(
                 vec![tensor(key(name), "kv", 0, 0, Sharing::Private)],
                 &[(record(gpu, bytes), descriptor.as_fd())],
             )

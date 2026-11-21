@@ -269,6 +269,39 @@ pub(crate) fn head(socket: &Path) -> Client {
     .unwrap()
 }
 
+/// A worker's put of tensors that each take the rest of their storage from their offset: what
+/// a transfer case copies from or into reaches the bytes a span names, since a copy reaches its
+/// tensor's own bytes alone ([`tensor`] states four of them).
+pub(crate) trait PutWhole {
+    fn put_whole(
+        &mut self,
+        tensors: Vec<TensorRecord>,
+        storages: &[(StorageRecord, std::os::fd::BorrowedFd<'_>)],
+    ) -> ::storage::Result<()>;
+}
+
+impl PutWhole for Client {
+    fn put_whole(
+        &mut self,
+        tensors: Vec<TensorRecord>,
+        storages: &[(StorageRecord, std::os::fd::BorrowedFd<'_>)],
+    ) -> ::storage::Result<()> {
+        let whole = tensors
+            .into_iter()
+            .map(|tensor| {
+                let bytes = storages[tensor.storage as usize].0.bytes - tensor.offset;
+                TensorRecord {
+                    dtype: "uint8".into(),
+                    shape: vec![bytes],
+                    strides: vec![1],
+                    ..tensor
+                }
+            })
+            .collect();
+        self.put(whole, storages)
+    }
+}
+
 /// A head that claims every epoch of `epochs` of the deployment, as a daemon of engines that
 /// name no scope does: its connection, which the test holds as the claim's holder, and the
 /// claim's token, under which those engines open their sessions ([`engine_head`]).

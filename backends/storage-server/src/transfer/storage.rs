@@ -8,9 +8,10 @@
 //! | Allocation | Mapping | For | Lives |
 //! | --- | --- | --- | --- |
 //! | host storage, a host region's part | the memfd mapped into the process | the CPU's copies | until the server takes it back and no copy holds it |
-//! | the same | that mapping registered with this process's NIXL agent | READs from another host into it, and another host's READs of it | the same |
+//! | the same | that mapping registered with this process's NIXL agent | this host's READs from another host into it and WRITEs from it into another host | the same |
 //! | device storage | its CUDA VMM allocation imported on its GPU, every GPU that can address it granted access | copy engines | while the GPU's context is held ([`super::contexts`]) |
-//! | the same | that mapping registered with the NIXL agent | READs, as above | the same |
+//! | the same | that mapping registered with the NIXL agent | this host's READs and WRITEs, as above | the same |
+//! | a byte range of either, an exposure to another host names | a registration of that range alone, for remote reads alone unless the exposure is written | another host's READs and WRITEs of it | until the server ends the exposure ([`super::network::Exposure`]) |
 //! | host storage, a host region's part | a mapping of the GPU's own, registered in its context (for reads alone where the device supports it) | the GPU's copy engines | the same |
 //! | another host's device allocation | its fabric handle imported on the GPU that runs the copy | copy engines | the task |
 //!
@@ -20,8 +21,10 @@
 //! ([`Mapping`]'s drop). A mapping that fails stays failed for the
 //! allocation, or for the session: the tasks that copy it fail.
 //! Read-only content (a storage of read-only tensors) is mapped read-only,
-//! a guard beside the server's check that no copy writes it; another host
-//! only READs what this host's agent registered.
+//! a guard beside the server's check that no copy writes it. Another host
+//! reaches only the ranges an exposure registered, and writes them only
+//! through an exposure the server checked for writes: the registrations
+//! this host's own copies use are none of an exposure's.
 
 use std::ffi::c_void;
 use std::io;
@@ -236,9 +239,11 @@ impl Mapping {
     }
 
     /// Registers this host allocation with `network` for `transport` on first use and returns its
-    /// [`LocalRegion`]. Host registrations take no CUDA context and live as long as the
-    /// allocation; device allocations register in their GPU's session instead
-    /// ([`Session::device_region`](super::contexts::Session::device_region)).
+    /// [`LocalRegion`], the local end of this host's own READs and WRITEs with another host. Host
+    /// registrations take no CUDA context and live as long as the allocation; device allocations
+    /// register in their GPU's session instead
+    /// ([`Session::device_region`](super::contexts::Session::device_region)). An exposure to
+    /// another host registers its ranges apart ([`super::network::register`]).
     pub(super) fn host_region(
         &self,
         transport: Transport,

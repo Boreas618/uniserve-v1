@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::protocol::{
-    Claim, Claimant, ClientMessage, Event, Hello, Item, Key, KvProgram, Lent, Link, Listing,
-    Location, Mode, Priority, ProgramRecord, ProgramStart, Quota, RESPONSE, Refusal, Region,
+    Claim, Claimant, ClientMessage, Event, Extent, Hello, Item, Key, KvProgram, Lent, Link,
+    Listing, Location, Mode, Priority, ProgramRecord, ProgramStart, Quota, RESPONSE, Refusal,
     Registration, Request, Response, Role, Scope, Segment, ServerMessage, Span, StorageRecord,
     TaskStatus, TensorRecord, Tensors, Throttle, UnitLayout, UnitRun, Usage, VERSIONS, Welcome,
 };
@@ -633,20 +633,21 @@ impl Client {
         }
     }
 
-    /// See [`Request::Expose`]. Returns the exposure, which
-    /// [`Client::unexpose`] ends, the metadata of the agent of `transport` in
-    /// the server's Transfer Server, and each region's registered range, in
-    /// order.
+    /// See [`Request::Expose`]: `ranges` of `deployment`'s regions, read, and written too when
+    /// `write`. Returns the exposure, which [`Client::unexpose`] ends, the metadata of the agent
+    /// of `transport` in the server's Transfer Server, and each range's registration, in order.
     pub fn expose(
         &mut self,
         deployment: String,
-        regions: Vec<Region>,
+        ranges: Vec<Extent>,
         transport: evoserve::kv::Transport,
+        write: bool,
     ) -> Result<(u64, Vec<u8>, Vec<Registration>)> {
         let request = Request::Expose {
             deployment,
-            regions,
+            ranges,
             transport,
+            write,
         };
         match self.request(&request, &[])?.0 {
             Response::Exposed {

@@ -22,9 +22,10 @@ use std::path::Path;
 
 use ::storage::protocol::{ErrorKind, Priority, TaskFailure, TaskStatus};
 use ::storage::settings::Transports;
-use ::storage::{Sharing, Claimant, Client, Role};
+use ::storage::{Claimant, Client, Role, Sharing};
 use storage_server::Children;
 
+use crate::server::PutWhole as _;
 use crate::server::{Running, head, helper, host, key, memfd, scope, tensor, worker};
 use crate::transfer::{
     Gpus, Paths, calibration, end_of, pattern, read, remote_region, serving, span, tensor_region,
@@ -83,7 +84,7 @@ fn a_read_from_another_host_fails_when_that_host_cannot_expose_its_source() {
     let mut worker = worker(&destination_host.socket, scope("text", 0), 1, claim);
     let destination = memfd(&[0; 64]);
     worker
-        .put(
+        .put_whole(
             vec![tensor(key(2), "cache", 0, 0, Sharing::Private)],
             &[(host(64), destination.as_fd())],
         )
@@ -110,7 +111,7 @@ fn a_read_from_another_host_fails_when_that_host_cannot_expose_its_source() {
     let mut bare_worker = crate::server::worker(&bare.socket, scope("text", 0), 1, bare_claim);
     let source = memfd(&pattern(64, 1));
     bare_worker
-        .put(
+        .put_whole(
             vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
             &[(host(64), source.as_fd())],
         )
@@ -164,12 +165,13 @@ mod device {
     use std::time::Instant;
 
     use ::storage::protocol::{
-        FabricExport, FabricHandle, Link, LinkEnd, Priority, Span, TaskStatus,
+        Extent, FabricExport, FabricHandle, Link, LinkEnd, Priority, Span, TaskStatus,
     };
-    use ::storage::{Sharing, Claimant, Client};
+    use ::storage::{Claimant, Client, Sharing};
     use platform::{DeviceAllocation, DeviceId, HandleType, ShareableHandle};
 
     use super::{endpoint, first_difference, rdma_host};
+    use crate::server::PutWhole as _;
     use crate::server::{head, host, key, memfd, scope, tensor, worker};
     use crate::transfer::device::{device_bytes, device_storage, gpus, record};
     use crate::transfer::{end_of, pattern, remote_region, span, tensor_region, transfer_pid};
@@ -202,7 +204,7 @@ mod device {
         let host_source = pattern(host_len, 9);
         let host_fd = memfd(&host_source);
         source_worker
-            .put(
+            .put_whole(
                 vec![
                     tensor(key(1), "weights", 0, 4096, Sharing::Shared),
                     tensor(key(2), "offloaded", 1, 0, Sharing::Private),
@@ -223,7 +225,7 @@ mod device {
         let destination_len = 2 * BYTES + granularity;
         let (destination, destination_fd) = device_storage(last, &vec![0; destination_len]);
         destination_worker
-            .put(
+            .put_whole(
                 vec![tensor(key(3), "cache", 0, 0, Sharing::Private)],
                 &[(record(last, destination_len), destination_fd.as_fd())],
             )
@@ -357,7 +359,7 @@ mod device {
         let source_bytes = pattern(granularity, 3);
         let (_source, source_fd) = device_storage(first, &source_bytes);
         source_worker
-            .put(
+            .put_whole(
                 vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
                 &[(record(first, granularity), source_fd.as_fd())],
             )
@@ -370,7 +372,7 @@ mod device {
         let mut destination_worker = worker(&destination_host.socket, scope("text", 0), 1, claim);
         let (destination, destination_fd) = device_storage(last, &vec![0; 2 * granularity]);
         destination_worker
-            .put(
+            .put_whole(
                 vec![tensor(key(2), "cache", 0, 0, Sharing::Private)],
                 &[(record(last, 2 * granularity), destination_fd.as_fd())],
             )
@@ -467,7 +469,7 @@ mod device {
         let mut nixl_record = record(first, bytes);
         nixl_record.fabric = Some(unknown);
         source_worker
-            .put(
+            .put_whole(
                 vec![
                     tensor(key(1), "weights", 0, at as u64, Sharing::Shared),
                     tensor(key(3), "weights", 1, 0, Sharing::Shared),
@@ -484,8 +486,20 @@ mod device {
         let (exposure, _, registered) = peer
             .expose(
                 "model".into(),
-                vec![tensor_region(1), tensor_region(3)],
+                vec![
+                    Extent {
+                        region: tensor_region(1),
+                        offset: 0,
+                        bytes: read_bytes as u64,
+                    },
+                    Extent {
+                        region: tensor_region(3),
+                        offset: 0,
+                        bytes: bytes as u64,
+                    },
+                ],
                 evoserve::kv::Transport::Nixl,
+                false,
             )
             .unwrap();
         let exported = |handle, offset| FabricExport {
@@ -512,7 +526,7 @@ mod device {
         let mut destination_worker = worker(&destination_host.socket, scope("text", 0), 1, claim);
         let (destination, destination_fd) = device_storage(last, &vec![0; 2 * bytes]);
         destination_worker
-            .put(
+            .put_whole(
                 vec![tensor(key(2), "cache", 0, 0, Sharing::Private)],
                 &[(record(last, 2 * bytes), destination_fd.as_fd())],
             )
@@ -611,7 +625,7 @@ mod device {
         let mut nixl_record = record(first, granularity);
         nixl_record.fabric = Some(FabricHandle([0; 64]));
         source_worker
-            .put(
+            .put_whole(
                 vec![
                     tensor(key(1), "offloaded", 0, 0, Sharing::Shared),
                     tensor(key(3), "weights", 1, 0, Sharing::Shared),
@@ -634,7 +648,7 @@ mod device {
         let mut destination_worker = worker(&destination_host.socket, scope("text", 0), 1, claim);
         let (destination, destination_fd) = device_storage(last, &vec![0; granularity]);
         destination_worker
-            .put(
+            .put_whole(
                 vec![tensor(key(2), "cache", 0, 0, Sharing::Private)],
                 &[(record(last, granularity), destination_fd.as_fd())],
             )
@@ -733,7 +747,7 @@ mod device {
         let source_bytes = pattern(len, 3);
         let (source, source_fd) = device_storage(first, &source_bytes);
         source_worker
-            .put(
+            .put_whole(
                 vec![tensor(key(1), "lent", 0, 0, Sharing::Private)],
                 &[(record(first, len), source_fd.as_fd())],
             )
@@ -746,7 +760,7 @@ mod device {
         let mut destination_worker = worker(&destination_host.socket, scope("text", 0), 1, claim);
         let (destination, destination_fd) = device_storage(last, &vec![0; len]);
         destination_worker
-            .put(
+            .put_whole(
                 vec![tensor(key(3), "imported", 0, 0, Sharing::Private)],
                 &[(record(last, len), destination_fd.as_fd())],
             )

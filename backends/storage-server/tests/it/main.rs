@@ -7,6 +7,7 @@ mod directory;
 mod exec;
 mod handoff;
 mod hosts;
+mod peers;
 mod quotas;
 mod remote;
 mod server;

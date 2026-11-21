@@ -42,6 +42,8 @@ MC_HostSplit NoR11 CopiesPlaced
 # configuration, hazard switched on, the properties one of which is reported.
 hazards="
 MC_Handoff H1 TaskIsolation
+MC_Handoff H15 TaskIsolation
+MC_Handoff H16 TaskIsolation
 MC_Copies H3 CopyIsolation
 MC_Tiers H4 Exactness
 MC_Copies H5 CopyIsolation|FreeUnheld

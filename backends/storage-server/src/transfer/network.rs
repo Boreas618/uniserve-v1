@@ -11,19 +11,27 @@
 //! this host's name and a port of its own, created at its first use too
 //! ([`Network::engine`]). Either serves both ends of a READ:
 //!
-//! - **Source.** The server has the Transfer Server register allocations a
-//!   peer asked it to expose ([`Event::Register`]): host storage with the
-//!   allocation ([`Mapping::host_region`]), device storage in its GPU's
-//!   session, which the exposure holds until the peer ends it
-//!   ([`Event::Deregister`]); the report carries each range and the agent's
-//!   metadata taken after the registrations ([`register`]).
+//! - **Source.** The server has the Transfer Server register the byte ranges
+//!   a peer asked it to expose ([`Event::Register`]), each range on its own and
+//!   for that exposure alone ([`register`]): host storage at its mapping in the
+//!   process, device storage at its mapping in its GPU's session. A range is
+//!   registered for remote reads alone unless the exposure is written, so no
+//!   peer WRITEs storage it was given to read, and a peer's operation that
+//!   reaches past a range fails at the adapter of this host. The exposure
+//!   ([`Exposure`]) holds its registrations, the allocations they lie in and
+//!   the holds on their GPUs until the server ends it ([`Event::Deregister`]):
+//!   its registrations are then undone first, after which no RDMA operation of
+//!   another host reaches the ranges, and the Transfer Server reports so
+//!   ([`Request::Deregistered`]). The report of a registration carries each
+//!   range and the agent's metadata taken after the registrations.
 //! - **Destination.** A task's move from another host names that host's
 //!   Storage Server by its endpoint; so does a move into another host, which
 //!   a WRITE copies, read from this host's storage. Before the task's pieces are queued,
 //!   [`Network::pieces`] asks that server, over this process's connection to
-//!   it as a [`Role::Peer`], to expose the task's regions there
-//!   ([`Request::Expose`]), loads the metadata of the agent that registered
-//!   them, checks each span against its region's range and registers each
+//!   it as a [`Role::Peer`], to expose the byte ranges the task's moves reach
+//!   there ([`Request::Expose`]), the ranges it WRITEs
+//!   apart from those it READs; loads the metadata of the agent that
+//!   registered them, checks each span against its range and registers each
 //!   destination with this agent; network copy threads then post the READs
 //!   ([`super::threads`]). Once the task ended, its exposures end
 //!   ([`Network::unexpose`]), so that the other host releases what it holds
@@ -56,16 +64,17 @@
 //!
 //! [`Event::Register`]: ::storage::protocol::Event::Register
 //! [`Event::Deregister`]: ::storage::protocol::Event::Deregister
+//! [`Request::Deregistered`]: ::storage::protocol::Request::Deregistered
 //! [`Request::Expose`]: ::storage::protocol::Request::Expose
 //! [`Role::Peer`]: ::storage::protocol::Role::Peer
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use ::storage::Client;
-use ::storage::protocol::{FabricExport, LinkEnd, Region, Registration, TaskFailure};
+use ::storage::protocol::{Extent, FabricExport, LinkEnd, Region, Registration, TaskFailure};
 use ::storage::settings::Transports;
 use evoserve::kv::Transport;
 
@@ -289,25 +298,36 @@ struct Host {
     peer_metadata: Option<Vec<u8>>,
 }
 
-/// A region of another host's storage that its Transfer Server registered,
-/// which READs read and WRITEs write.
+/// A byte range of a region of another host's storage that its Transfer Server registered for
+/// one exposure, which READs read and WRITEs write.
 pub(super) struct Source {
     /// The host's Storage Server, which names it in errors.
     pub(super) endpoint: String,
     /// The link end the region is: the host and its GPU or host storage.
     pub(super) end: LinkEnd,
-    /// How this process's transfers reach the region.
+    /// How this process's transfers reach the range: at its first byte.
     pub(super) reach: RemoteEndpoint,
-    /// The bytes from the region's first byte to the end of its allocation,
-    /// as the other host registered them.
+    /// The offset of the range's first byte in its region, as the exposure named it.
+    pub(super) offset: u64,
+    /// The range's bytes, as the other host registered them.
     pub(super) len: u64,
     /// The device allocation's fabric handle, when its creator recorded
-    /// one.
+    /// one, with the offset of the range's first byte in the allocation.
     pub(super) fabric: Option<FabricExport>,
 }
 
+impl Source {
+    /// Whether the range holds `bytes` from `offset` of its region.
+    pub(super) fn holds(&self, offset: u64, bytes: u64) -> bool {
+        offset >= self.offset
+            && offset
+                .checked_add(bytes)
+                .is_some_and(|end| end - self.offset <= self.len)
+    }
+}
+
 /// Which way a move between this host and another host goes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Direction {
     /// From the other host's region into this host's allocation: a READ.
     Read,
@@ -344,8 +364,73 @@ pub(super) struct Lease {
     exposure: u64,
 }
 
-/// Exposed remote regions indexed by `(endpoint, deployment, transport, region)`.
-pub(super) type ExposedSources = HashMap<(String, String, Transport, Region), Arc<Source>>;
+/// The ranges of other hosts' regions a task's exposures registered, by `(endpoint, deployment,
+/// transport, direction, region)`, each region's in the order of their offsets.
+pub(super) type ExposedSources =
+    HashMap<(String, String, Transport, Direction, Region), Vec<Arc<Source>>>;
+
+/// The exposed range that holds the move `copy` of another host's region: from its first row's
+/// start to its last row's end.
+pub(super) fn exposed_source<'a>(
+    sources: &'a ExposedSources,
+    copy: &Inbound,
+) -> Option<&'a Arc<Source>> {
+    let extent = move_extent(copy)?;
+    let key = (
+        copy.endpoint.clone(),
+        copy.deployment.clone(),
+        copy.transport,
+        copy.direction,
+        copy.region.clone(),
+    );
+    sources
+        .get(&key)?
+        .iter()
+        .find(|source| source.holds(copy.remote_offset, extent))
+}
+
+/// The bytes of another host's region a move reaches, from its first row's start to its last
+/// row's end; `None` when they overflow.
+fn move_extent(copy: &Inbound) -> Option<u64> {
+    (copy.rows.max(1) - 1)
+        .checked_mul(copy.remote_pitch)
+        .and_then(|start| start.checked_add(copy.bytes))
+}
+
+/// The byte ranges of each region `moves` reach, each run of ranges that overlap or touch made
+/// one, in the order of their offsets.
+fn coalesced(moves: impl Iterator<Item = (u64, u64)>) -> Vec<(u64, u64)> {
+    let mut spans: Vec<(u64, u64)> = moves.collect();
+    spans.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some((_, last)) if start <= *last => *last = (*last).max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+/// What an exposure to another host holds until the server ends it: its registrations of the
+/// exposed ranges, the allocations they lie in and the holds on the GPUs of the device ones.
+/// The fields drop in their order: the registrations first, so that no operation of another
+/// host reaches a range once its mapping may go, then the allocations, whose last reference
+/// unmaps them, then the holds, whose last one closes a GPU's session.
+pub(super) struct Exposure {
+    registrations: Vec<RemoteRegistration>,
+    mappings: Vec<Arc<Mapping>>,
+    holds: Vec<Hold>,
+}
+
+/// One byte range of an allocation of this host to register for an exposure: the allocation,
+/// the hold on its GPU for device storage, and the range's offset and bytes in it.
+pub(super) struct Exposing {
+    pub(super) mapped: Arc<Mapping>,
+    pub(super) hold: Option<Hold>,
+    pub(super) offset: u64,
+    pub(super) bytes: u64,
+}
 
 /// A failure of this host's part of a READ: a registration, a GPU context, the
 /// agent, a span that does not fit. A failure of a task's sources on other
@@ -612,33 +697,49 @@ impl Network {
         if cancelled.load(Ordering::Acquire) {
             return Err(copy("the task was cancelled while exposing regions".into()));
         }
-        // The regions each host's deployment exposes over each transport, preserving first-seen
-        // order with O(1) deduplication across thousands of spans.
-        type ExposureKey = (String, String, Transport);
-        type RegionSet = (Vec<Region>, HashSet<Region>);
-        let mut wanted: HashMap<ExposureKey, RegionSet> = HashMap::new();
-        for copy in moves {
-            let (regions, seen) = wanted
+        // The byte ranges each move reaches of each region of each host's deployment, by the
+        // transport they cross by and whether they are read or written: one exposure each, of
+        // the ranges its moves reach and no others.
+        type ExposureKey = (String, String, Transport, Direction);
+        let mut wanted: HashMap<ExposureKey, HashMap<Region, Vec<(u64, u64)>>> = HashMap::new();
+        for inbound in moves {
+            let end = move_extent(inbound)
+                .and_then(|extent| inbound.remote_offset.checked_add(extent))
+                .ok_or_else(|| copy("a span's rows overflow".into()))?;
+            wanted
                 .entry((
-                    copy.endpoint.clone(),
-                    copy.deployment.clone(),
-                    copy.transport,
+                    inbound.endpoint.clone(),
+                    inbound.deployment.clone(),
+                    inbound.transport,
+                    inbound.direction,
                 ))
-                .or_default();
-            if seen.insert(copy.region.clone()) {
-                regions.push(copy.region.clone());
-            }
+                .or_default()
+                .entry(inbound.region.clone())
+                .or_default()
+                .push((inbound.remote_offset, end));
         }
 
         let mut sources: ExposedSources = HashMap::new();
-        for ((endpoint, deployment, transport), (regions, _)) in wanted {
+        for ((endpoint, deployment, transport, direction), regions) in wanted {
             if cancelled.load(Ordering::Acquire) {
                 return Err(copy("the task was cancelled while exposing regions".into()));
             }
+            let extents: Vec<Extent> = regions
+                .into_iter()
+                .flat_map(|(region, reached)| {
+                    coalesced(reached.into_iter())
+                        .into_iter()
+                        .map(move |(start, end)| Extent {
+                            region: region.clone(),
+                            offset: start,
+                            bytes: end - start,
+                        })
+                })
+                .collect();
             let (peer, exposure, ranges) = self.expose(
                 &endpoint,
                 &deployment,
-                regions.clone(),
+                (extents.clone(), direction == Direction::Write),
                 transport,
                 cancelled,
             )?;
@@ -646,14 +747,20 @@ impl Network {
                 endpoint: endpoint.clone(),
                 exposure,
             });
-            if ranges.len() != regions.len() {
+            if ranges.len() != extents.len() {
                 return Err(copy(format!(
-                    "{endpoint} exposed {} of {} regions",
+                    "{endpoint} exposed {} of {} ranges",
                     ranges.len(),
-                    regions.len()
+                    extents.len()
                 )));
             }
-            for (region, range) in regions.into_iter().zip(ranges) {
+            for (extent, range) in extents.into_iter().zip(ranges) {
+                if range.bytes != extent.bytes {
+                    return Err(copy(format!(
+                        "{endpoint} exposed {} bytes of a range of {}",
+                        range.bytes, extent.bytes
+                    )));
+                }
                 let reach = match &peer {
                     Peer::Nixl(peer) => RemoteEndpoint::Nixl {
                         peer: peer.clone(),
@@ -673,14 +780,21 @@ impl Network {
                         },
                     },
                     reach,
+                    offset: extent.offset,
                     len: range.bytes,
                     endpoint: endpoint.clone(),
                     fabric: range.fabric,
                 };
-                sources.insert(
-                    (endpoint.clone(), deployment.clone(), transport, region),
-                    Arc::new(source),
-                );
+                sources
+                    .entry((
+                        endpoint.clone(),
+                        deployment.clone(),
+                        transport,
+                        direction,
+                        extent.region,
+                    ))
+                    .or_default()
+                    .push(Arc::new(source));
             }
         }
         Ok(sources)
@@ -764,17 +878,16 @@ impl Network {
         }
     }
 
-    /// Have the Storage Server at `endpoint` expose `regions` of
-    /// `deployment` over `transport`, and load what reaches the agent that
-    /// registered them: returns that agent as this process reaches it, the
-    /// exposure and each region's range. A server that cannot be reached
-    /// fails it as [`TaskFailure::Unreachable`], one that refuses as
-    /// [`TaskFailure::Refused`] with its error's kind.
+    /// Have the Storage Server at `endpoint` expose `ranges` of `deployment`'s regions over
+    /// `transport`, written too when `write`, and load what reaches the agent that registered
+    /// them: returns that agent as this process reaches it, the exposure and each range's
+    /// registration. A server that cannot be reached fails it as [`TaskFailure::Unreachable`],
+    /// one that refuses as [`TaskFailure::Refused`] with its error's kind.
     fn expose(
         &self,
         endpoint: &str,
         deployment: &str,
-        regions: Vec<Region>,
+        (ranges, write): (Vec<Extent>, bool),
         transport: Transport,
         cancelled: &AtomicBool,
     ) -> Result<(Peer, u64, Vec<Registration>), (TaskFailure, String)> {
@@ -789,11 +902,12 @@ impl Network {
             tracing::debug!(
                 endpoint,
                 deployment,
-                regions = regions.len(),
-                "asking another host to expose regions"
+                ranges = ranges.len(),
+                write,
+                "asking another host to expose ranges"
             );
             let (exposure, metadata, ranges) = host
-                .expose(endpoint, deployment, regions, transport)
+                .expose(endpoint, deployment, (ranges, write), transport)
                 .map_err(|error| {
                     let failure = match &error {
                         ::storage::Error::Server { kind, .. } => {
@@ -888,7 +1002,7 @@ impl Host {
         &mut self,
         endpoint: &str,
         deployment: &str,
-        regions: Vec<Region>,
+        (ranges, write): (Vec<Extent>, bool),
         transport: Transport,
     ) -> ::storage::Result<(u64, Vec<u8>, Vec<Registration>)> {
         // A server that ended or restarted since the last task closed the
@@ -902,7 +1016,7 @@ impl Host {
             Some(client) => client,
             None => self.client.insert(Client::connect_peer(endpoint)?),
         };
-        let responded = client.expose(deployment.to_owned(), regions, transport);
+        let responded = client.expose(deployment.to_owned(), ranges, transport, write);
         // The server's response, an exposure or a refusal, leaves the
         // connection usable; a failed connection is not used again.
         if let Err(::storage::Error::Io(_) | ::storage::Error::Protocol(_)) = &responded {
@@ -912,25 +1026,80 @@ impl Host {
     }
 }
 
-/// Register `allocations`, each exposed to other hosts with the hold on its GPU for device
-/// storage, with `network`'s agent of `transport` for other hosts' READs and WRITEs: each one's
-/// range, in order, and the
-/// agent's metadata taken after the registrations, which carries them (a Transfer Engine's
-/// segment name, whose description the other side fetches when it opens it).
+/// Register `ranges` for one exposure to other hosts with `network`'s agent of `transport`,
+/// each range on its own and exactly: for remote reads alone, and for writes too when `write`.
+/// Returns the agent's metadata taken after the registrations, which carries them (a Transfer
+/// Engine's segment name, whose description the other side fetches when it opens it), each
+/// range's registration, in order, and the [`Exposure`] that holds them until the server ends
+/// it. On a failure nothing of it stays registered.
+///
+/// Mooncake Transfer Engine registers storage for remote writes as well, whatever its access: a
+/// range read over it is registered so, and one of read-only storage is refused.
 pub(super) fn register(
     network: &Network,
-    allocations: &[(Arc<Mapping>, Option<Hold>)],
+    ranges: Vec<Exposing>,
     transport: Transport,
-) -> Result<(Vec<u8>, Vec<Registration>), String> {
-    let ranges = allocations
-        .iter()
-        .map(|(mapped, hold)| {
-            let local = network.register_local(transport, mapped, hold.as_ref())?;
-            Ok(local.protocol_registration(mapped.link_end(), mapped.bytes()))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    write: bool,
+) -> Result<(Vec<u8>, Vec<Registration>, Exposure), String> {
+    let mut exposure = Exposure {
+        registrations: Vec::with_capacity(ranges.len()),
+        mappings: Vec::with_capacity(ranges.len()),
+        holds: Vec::new(),
+    };
+    let mut registered = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let Exposing {
+            mapped,
+            hold,
+            offset,
+            bytes,
+        } = range;
+        if offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > mapped.bytes())
+            || bytes == 0
+        {
+            return Err(format!(
+                "an exposed range of {bytes} bytes at {offset} lies outside its allocation of {} \
+                 bytes",
+                mapped.bytes()
+            ));
+        }
+        if write && !mapped.writable() {
+            return Err("a written exposure names read-only storage".into());
+        }
+        let (kind, first) = match &hold {
+            Some(hold) => (MemoryKind::Device, hold.session()?.device_address(&mapped)?),
+            None if mapped.link_end() == LinkEnd::Host => {
+                (MemoryKind::Host, mapped.host_address()?)
+            }
+            None => return Err("an exposed device allocation is held on no GPU".into()),
+        };
+        let len = usize::try_from(bytes)
+            .map_err(|_| "an exposed range exceeds the address space".to_owned())?;
+        let writable = write || (transport == Transport::Mooncake && mapped.writable());
+        // SAFETY: `[first + offset, first + offset + bytes)` lies within the allocation's mapping
+        // in this process (checked above against its bytes): its host mapping lives with
+        // `mapped`, and its device mapping in the GPU's session, which `hold` keeps open and
+        // which drops it only once `mapped` is gone. The exposure drops the registration before
+        // either (`Exposure`'s field order), and the mapping is writable when `writable` is,
+        // since a written range is of writable storage, as is every range the Transfer Engine
+        // registers. No Rust reference to the bytes is held.
+        let registration =
+            unsafe { network.register_memory(transport, kind, first + offset, len, writable) }?;
+        registered.push(
+            registration
+                .region()
+                .protocol_registration(mapped.link_end(), bytes),
+        );
+        exposure.registrations.push(registration);
+        exposure.mappings.push(mapped);
+        if let Some(hold) = hold {
+            exposure.holds.push(hold);
+        }
+    }
     let metadata = network.export_metadata(transport)?;
-    Ok((metadata, ranges))
+    Ok((metadata, registered, exposure))
 }
 
 /// A range another host's agent registered, as this agent's READs name it.
@@ -955,6 +1124,33 @@ fn source_region(range: &Registration) -> Result<nixl::Region, String> {
 mod tests {
     use super::*;
 
+    /// An exposure names the bytes its task's moves reach of each region and no byte between
+    /// them: moves that overlap or touch make one range, and a gap stays out of every range.
+    #[test]
+    fn an_exposure_names_the_bytes_its_moves_reach_and_no_others() {
+        let reached = [(64, 128), (0, 32), (32, 48), (100, 200), (300, 310)];
+        assert_eq!(
+            coalesced(reached.into_iter()),
+            vec![(0, 48), (64, 200), (300, 310)]
+        );
+        let source = Source {
+            endpoint: "peer:1".into(),
+            end: LinkEnd::Host,
+            reach: RemoteEndpoint::Mooncake {
+                segment: 0,
+                address: 0,
+            },
+            offset: 64,
+            len: 136,
+            fabric: None,
+        };
+        assert!(source.holds(64, 136));
+        assert!(source.holds(100, 50));
+        assert!(!source.holds(48, 32), "a move from before the range");
+        assert!(!source.holds(190, 20), "a move past the range's end");
+        assert!(!source.holds(u64::MAX, 2), "a move that overflows");
+    }
+
     /// A task cancelled while queued to expose remote regions returns immediately without
     /// dialing the remote endpoint.
     #[test]
@@ -964,7 +1160,7 @@ mod tests {
         let result = network.expose(
             "127.0.0.1:1",
             "test",
-            Vec::new(),
+            (Vec::new(), false),
             Transport::Nixl,
             &cancelled,
         );
@@ -987,7 +1183,7 @@ mod tests {
             waiter_network.expose(
                 "127.0.0.1:1",
                 "test",
-                Vec::new(),
+                (Vec::new(), false),
                 Transport::Nixl,
                 &waiter_cancelled,
             )
@@ -1018,7 +1214,13 @@ mod tests {
 
         let network = Network::new(Transports::Rdma);
         let cancelled = AtomicBool::new(false);
-        let result = network.expose(&endpoint, "test", Vec::new(), Transport::Nixl, &cancelled);
+        let result = network.expose(
+            &endpoint,
+            "test",
+            (Vec::new(), false),
+            Transport::Nixl,
+            &cancelled,
+        );
         assert!(matches!(result, Err((TaskFailure::Unreachable, _))));
         assert!(
             ::service::lock(&network.hosts).entries.is_empty(),

@@ -24,9 +24,10 @@ use ::storage::protocol::{
     ErrorKind, Event, Link, LinkEnd, Priority, Region, Span, TaskFailure, TaskStatus, TaskTotal,
     Throttle,
 };
-use ::storage::{Sharing, Claimant, Client, Role};
+use ::storage::{Claimant, Client, Role, Sharing};
 use storage_server::transfer::Calibration;
 
+use crate::server::PutWhole as _;
 use crate::server::{
     Running, head, host, key, memfd, scope, server_error, tensor, transfer_child, worker,
 };
@@ -257,19 +258,19 @@ fn a_transfer_copies_host_regions_and_ends_complete() {
     let destination = memfd(&[0; 64]);
     let scratch = memfd(&[0; 64]);
     worker
-        .put(
+        .put_whole(
             vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
             &[(host(64), source.as_fd())],
         )
         .unwrap();
     worker
-        .put(
+        .put_whole(
             vec![tensor(key(2), "cache", 0, 16, Sharing::Private)],
             &[(host(64), destination.as_fd())],
         )
         .unwrap();
     worker
-        .put(
+        .put_whole(
             vec![tensor(key(3), "scratch", 0, 0, Sharing::Private)],
             &[(host(64), scratch.as_fd())],
         )
@@ -404,7 +405,7 @@ fn concurrent_transfers_can_be_collected_in_reverse_order() {
     let source = memfd(&source_bytes);
     let destination = memfd(&[0; 64]);
     worker
-        .put(
+        .put_whole(
             vec![
                 tensor(key(1), "source", 0, 0, Sharing::Shared),
                 tensor(key(2), "destination", 1, 0, Sharing::Private),
@@ -448,7 +449,7 @@ fn a_span_of_rows_copies_each_row_at_its_pitches() {
     let source = memfd(&source_bytes);
     let destination = memfd(&[0; 64]);
     worker
-        .put(
+        .put_whole(
             vec![
                 tensor(key(1), "weights", 0, 0, Sharing::Shared),
                 tensor(key(2), "weights receiving", 1, 0, Sharing::Private),
@@ -497,7 +498,7 @@ fn a_transfer_is_refused_whole_unless_every_span_fits_storage_of_its_deployment(
     let source = memfd(&pattern(32, 1));
     let destination = memfd(&[0; 32]);
     worker
-        .put(
+        .put_whole(
             vec![
                 tensor(key(1), "weights", 0, 0, Sharing::Shared),
                 tensor(key(2), "latents", 1, 0, Sharing::Private),
@@ -588,7 +589,7 @@ fn a_transfer_is_refused_whole_unless_every_span_fits_storage_of_its_deployment(
         .unwrap();
     let mut worker = crate::server::worker(&bare.socket, scope("text", 0), 1, claim);
     worker
-        .put(
+        .put_whole(
             vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
             &[(host(32), source.as_fd())],
         )
@@ -621,7 +622,7 @@ pub(crate) fn slow(server: &Running, bytes: u64) -> Slow {
     let source = memfd(&pattern(bytes as usize, 3));
     let destination = memfd(&vec![0; bytes as usize]);
     worker
-        .put(
+        .put_whole(
             vec![
                 tensor(key(1), "weights", 0, 0, Sharing::Shared),
                 tensor(key(2), "cache", 1, 0, Sharing::Private),
@@ -723,7 +724,7 @@ fn a_throttle_without_links_takes_the_deployments_tasks_links() {
     let source = memfd(&pattern(bytes as usize, 3));
     let destination = memfd(&vec![0; bytes as usize]);
     worker
-        .put(
+        .put_whole(
             vec![
                 tensor(key(1), "weights", 0, 0, Sharing::Shared),
                 tensor(key(2), "cache", 1, 0, Sharing::Private),
@@ -898,6 +899,7 @@ fn a_crashed_transfer_server_fails_its_tasks_once_it_exited_and_the_server_start
 /// reserves the weights.
 #[test]
 fn an_offload_the_host_cannot_hold_is_refused_and_moves_nothing() {
+    use crate::server::PutWhole as _;
     use crate::server::{device, epoch_worker, quota_of, reserved};
 
     let server = serving(Gpus::Hidden);
@@ -910,7 +912,7 @@ fn an_offload_the_host_cannot_hold_is_refused_and_moves_nothing() {
     let bytes = 1 << 60;
     let storage = memfd(&[1; 4]);
     first
-        .put(
+        .put_whole(
             vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
             &[(device(bytes, None), storage.as_fd())],
         )
@@ -946,6 +948,7 @@ pub(crate) mod device {
     };
 
     use super::{Gpus, Paths, calibration, end_of, pattern, read, serving, span, tensor_region};
+    use crate::server::PutWhole as _;
     use crate::server::{
         Running, epoch_worker, head, host, key, memfd, scope, tensor, transfer_child, worker,
     };
@@ -1027,7 +1030,7 @@ pub(crate) mod device {
             .unwrap();
         let mut worker = worker(&server.socket, scope("text", 0), 1, claim);
         worker
-            .put(
+            .put_whole(
                 vec![
                     tensor(key(1), "source", 0, 0, Sharing::Shared),
                     tensor(key(2), "staging", 1, 0, Sharing::Private),
@@ -1205,7 +1208,7 @@ pub(crate) mod device {
         let source = memfd(&source_bytes);
         let (destination, destination_fd) = device_storage(first, &vec![0; bytes]);
         worker
-            .put(
+            .put_whole(
                 vec![
                     tensor(key(1), "offloaded", 0, 0, Sharing::Shared),
                     tensor(key(2), "cache", 1, 0, Sharing::Private),
@@ -1319,7 +1322,7 @@ pub(crate) mod device {
         let source = memfd(&pattern(granularity, 5));
         let (destination, destination_fd) = device_storage(first, &vec![0; granularity]);
         worker
-            .put(
+            .put_whole(
                 vec![
                     tensor(key(1), "offloaded", 0, 0, Sharing::Shared),
                     tensor(key(2), "cache", 1, 0, Sharing::Private),
@@ -1414,7 +1417,7 @@ pub(crate) mod device {
         let (own, own_fd) = device_storage(first, &own_bytes);
         let (shared, shared_fd) = device_storage(first, &shared_bytes);
         previous
-            .put(
+            .put_whole(
                 vec![
                     tensor(key(1), "own", 0, 0, Sharing::Shared),
                     tensor(key(2), "shared", 1, 0, Sharing::Shared),
@@ -1444,7 +1447,7 @@ pub(crate) mod device {
         // host storage of the successor's: a copy retains nothing.
         let copy = memfd(&vec![0; granularity]);
         successor
-            .put(
+            .put_whole(
                 vec![tensor(key(3), "copy", 0, 0, Sharing::Private)],
                 &[(host(size), copy.as_fd())],
             )
@@ -1510,7 +1513,7 @@ pub(crate) mod device {
         let host_source = memfd(&host_source_bytes);
         let host_destination = memfd(&vec![0; half]);
         worker
-            .put(
+            .put_whole(
                 vec![
                     tensor(key(1), "weights", 0, 0, Sharing::Shared),
                     tensor(key(2), "cache", 1, 0, Sharing::Private),
@@ -1590,7 +1593,7 @@ pub(crate) mod device {
         let (_source, source_fd) = device_storage(first, &source_bytes);
         let (peer, peer_fd) = device_storage(second, &vec![0; granularity]);
         worker
-            .put(
+            .put_whole(
                 vec![
                     tensor(key(1), "weights", 0, 0, Sharing::Shared),
                     tensor(key(5), "peer", 1, 0, Sharing::Private),
@@ -1655,7 +1658,7 @@ pub(crate) mod device {
         let granularity = DeviceAllocation::granularity(first).unwrap();
         let (destination, destination_fd) = device_storage(last, &vec![0; granularity]);
         worker
-            .put(
+            .put_whole(
                 vec![tensor(key(2), "cache", 0, 0, Sharing::Private)],
                 &[(record(last, granularity), destination_fd.as_fd())],
             )

@@ -7,7 +7,14 @@
 //!   or its lease passes, and the owner is then released as a `Detach` releases it. A lend's
 //!   end never frees a block something still reads: an import of this pool holds what its
 //!   copies read, and a borrow of another host's server holds the lent blocks under its
-//!   connection ([`BufferPool::borrow`]) until it returns them or its connection closes (R9).
+//!   connection ([`BufferPool::borrow`]) until it returns them (R9).
+//! - **Revocation.** The borrow's connection is not the path that host's reads take: its
+//!   Transfer Server READs the lent blocks over connections and RDMA registrations of its own,
+//!   and this host's Transfer Server may copy them for it. A connection that closes therefore
+//!   proves nothing of those reads, and the borrow it held is not released then: the pool asks
+//!   its backend to revoke whatever may still read the lent blocks ([`Revoke`]), keeps the
+//!   blocks held by that revocation, and releases them only once the backend answers that
+//!   nothing can read them any more ([`BufferPool::revoked`]).
 //! - **`Import`.** The owner's private blocks at the positions named are written by a task of
 //!   the Transfer Server, read from the lender's blocks at the same positions: a lend of this
 //!   pool, whose blocks the task holds, or of another host's pool, which this host's server
@@ -20,10 +27,9 @@ use vstd::prelude::*;
 use crate::key::Key;
 use crate::storage::{Cause, Completion, Lender, OwnerId, RequestId, Stamps, TransportCode};
 
-use super::util::{clone_lender, clone_vec_key, sat_add_u32, sat_add_u64};
+use super::util::{clone_lender, clone_vec_key, sat_add_u32, sat_add_u64, str_eq};
 use super::{
-    BlockId, BufferPool, ClientId, Copy, Deadline, Deferred, Held, QueueId, Taken, Target,
-    Validity,
+    BlockId, BufferPool, ClientId, Copy, Deadline, Deferred, Held, QueueId, Taken, Target, Validity,
 };
 
 verus! {
@@ -68,6 +74,72 @@ pub type LentBlocks = (String, Vec<(u8, u32, Vec<NamedRun>)>);
 
 /// A run of units by the name of its region, its first unit and its count.
 pub type NamedRun = (String, u32, u32);
+
+/// The bit a borrow's holder takes once the connection that held the borrow closed: the borrow
+/// is then held by its revocation, under `(peer + REVOKING, client, owner)`, until the backend
+/// answers the [`Revoke`] the pool asked ([`BufferPool::revoked`]). A peer is the server's number
+/// of a connection, which never reaches this bit; a borrow, a return or a disconnection naming a
+/// peer that does is refused.
+pub const REVOKING: u64 = 0x8000_0000_0000_0000;
+
+/// A borrow whose connection closed, which the pool asks its backend to revoke: whatever may
+/// still read the lent blocks (another host's reads through exposures of this host, this host's
+/// copies for that host) must be made unable to read them and be seen to have stopped before
+/// the blocks are released. Only the pool makes one ([`BufferPool::borrower_gone`]), and the
+/// backend answers it by consuming it ([`Revoke::revoked`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Revoke {
+    peer: u64,
+    client: ClientId,
+    owner: OwnerId,
+    /// The memories that hold the borrowed blocks' content, by name: the lend's group's, and any
+    /// a crossing filled.
+    memories: Vec<String>,
+    /// The runs of every borrowed block, by the names of their regions.
+    runs: Vec<NamedRun>,
+}
+
+impl Revoke {
+    /// The connection that held the borrow.
+    pub fn peer(&self) -> u64 {
+        self.peer
+    }
+
+    /// The lend borrowed: its session and owner.
+    pub fn lend(&self) -> (ClientId, OwnerId) {
+        (self.client, self.owner)
+    }
+
+    /// The memories that hold the borrowed blocks' content, by name.
+    pub fn memories(&self) -> &[String] {
+        self.memories.as_slice()
+    }
+
+    /// The runs of the borrowed blocks, by the names of their regions: what a read of the lend
+    /// reaches, in every memory of [`Self::memories`].
+    pub fn runs(&self) -> &[NamedRun] {
+        self.runs.as_slice()
+    }
+
+    /// The answer to this revocation: nothing reads the borrowed blocks any more, and nothing
+    /// can. The backend makes it only once it saw that, and only from the revocation it answers.
+    pub fn revoked(self) -> Revoked {
+        Revoked {
+            peer: self.peer,
+            client: self.client,
+            owner: self.owner,
+        }
+    }
+}
+
+/// The backend's answer to a [`Revoke`], which only consuming it makes: what could read the
+/// borrowed blocks was revoked and has stopped ([`BufferPool::revoked`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Revoked {
+    peer: u64,
+    client: ClientId,
+    owner: OwnerId,
+}
 
 impl BufferPool {
     /// A block's runs by the names of their regions.
@@ -333,9 +405,11 @@ impl BufferPool {
     }
 
     /// Holds the blocks the lent owner `owner` of `client` holds for `peer`, another host's
-    /// Storage Server that imports them, until it returns the lend or its connection closes
-    /// ([`Self::release_borrows`]); a held block is a holder like any other (R2). Returns the
-    /// blocks and the memory their group addresses; `None` when no such lend stands.
+    /// Storage Server that imports them, until it returns the lend ([`Self::release_borrows`])
+    /// or, once its connection closed ([`Self::borrower_gone`]), until the revocation of what
+    /// may still read them is answered ([`Self::revoked`]); a held block is a holder like any
+    /// other (R2). Returns the blocks and the memory their group addresses; `None` when no such
+    /// lend stands, or for a peer numbered at or above [`REVOKING`].
     pub fn borrow(&mut self, peer: u64, client: ClientId, owner: OwnerId) -> (res: Option<LentBlocks>)
         requires
             old(self).inv(),
@@ -345,6 +419,9 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
+        if peer >= REVOKING {
+            return None;
+        }
         let (memory, blocks) = match self.lent_blocks(client, owner) {
             Some(pair) => pair,
             None => return None,
@@ -404,12 +481,14 @@ impl BufferPool {
         Some((mem_name, stated))
     }
 
-    /// The borrows of `peer` end: of the lend of `client`'s `owner`, or every one of the
-    /// peer's. Returns whether one stood.
+    /// `peer` returned its borrow of the lend of `client`'s `owner` on the connection that holds
+    /// it: its import ended, and its host read the lent blocks for the last time. What nothing
+    /// else holds is reclaimed. Returns whether such a borrow stood; a borrow whose connection
+    /// closed is not returned so, but revoked ([`Self::borrower_gone`]).
     pub fn release_borrows(
         &mut self,
         peer: u64,
-        lend: Option<(ClientId, OwnerId)>,
+        (client, owner): (ClientId, OwnerId),
     ) -> (changed: bool)
         requires
             old(self).inv(),
@@ -419,7 +498,31 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
-        let mut ended: Vec<(u64, ClientId, OwnerId)> = Vec::new();
+        if peer >= REVOKING {
+            return false;
+        }
+        self.release_borrow((peer, client, owner))
+    }
+
+    /// The connection of `peer` closed. Its borrows are not released (R9): another host's
+    /// Transfer Server may still read the lent blocks over a path the connection never carried.
+    /// Each is held from now on by its revocation, which the returned [`Revoke`] asks the
+    /// backend for, one per borrow, and released once the backend answers it
+    /// ([`Self::revoked`]). A peer numbered at or above [`REVOKING`] holds no borrow.
+    pub fn borrower_gone(&mut self, peer: u64) -> (asked: Vec<Revoke>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        let mut asked: Vec<Revoke> = Vec::new();
+        if peer >= REVOKING {
+            return asked;
+        }
+        let mut gone: Vec<(u64, ClientId, OwnerId)> = Vec::new();
         let mut i: usize = 0;
         while i < self.borrows.len()
             invariant
@@ -428,47 +531,180 @@ impl BufferPool {
                 0 <= i <= self.borrows.keys_spec().len(),
             decreases self.borrows.keys_spec().len() - i,
         {
-            let (of, client, owner) = *self.borrows.key_at(i);
-            let matches_lend = match lend {
-                None => true,
-                Some((lc, lo)) => lc == client && lo.0 == owner.0,
-            };
-            if of == peer && matches_lend {
-                ended.push((of, client, owner));
+            let key = *self.borrows.key_at(i);
+            if key.0 == peer {
+                gone.push(key);
             }
             i = i + 1;
         }
         let mut j: usize = 0;
-        while j < ended.len()
+        while j < gone.len()
             invariant
                 self.inv(),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                0 <= j <= ended@.len(),
-            decreases ended@.len() - j,
+                peer < REVOKING,
+                0 <= j <= gone@.len(),
+            decreases gone@.len() - j,
         {
-            let key = ended[j];
-            if let Some(blocks) = self.borrows_remove(key) {
-                let mut k: usize = 0;
-                while k < blocks.len()
+            let (_, client, owner) = gone[j];
+            if let Some(blocks) = self.borrows_remove(gone[j]) {
+                // The same borrow taken again on another connection of the same number cannot
+                // be, but a revocation already asked under this key keeps its blocks as well:
+                // its answer releases both.
+                let held_by = (peer + REVOKING, client, owner);
+                let mut held: Vec<BlockId> = Vec::with_capacity(blocks.len());
+                let mut b: usize = 0;
+                while b < blocks.len()
                     invariant
-                        self.inv(),
-                        super::keeps_outputs(*old(self), *self),
-                        self.now == old(self).now,
-                        self.regions@.len() == old(self).regions@.len(),
-                        0 <= k <= blocks@.len(),
-                    decreases blocks@.len() - k,
+                        0 <= b <= blocks@.len(),
+                    decreases blocks@.len() - b,
                 {
-                    self.reclaim(blocks[k]);
-                    k = k + 1;
+                    held.push(blocks[b]);
+                    b = b + 1;
                 }
+                if let Some(prior) = self.borrows_remove(held_by) {
+                    let mut p: usize = 0;
+                    while p < prior.len()
+                        invariant
+                            0 <= p <= prior@.len(),
+                        decreases prior@.len() - p,
+                    {
+                        held.push(prior[p]);
+                        p = p + 1;
+                    }
+                }
+                let (memories, runs) = self.held_extent(held.as_slice());
+                let _ = self.borrows_insert(held_by, held);
+                asked.push(Revoke {
+                    peer,
+                    client,
+                    owner,
+                    memories,
+                    runs,
+                });
             }
             j = j + 1;
         }
+        asked
+    }
+
+    /// The backend answered a revocation the pool asked ([`Self::borrower_gone`]): nothing can
+    /// read the borrowed blocks any more, and what nothing else holds is reclaimed. Returns
+    /// whether the borrow was still held by its revocation; an answer the pool holds no such
+    /// borrow for changes nothing.
+    pub fn revoked(&mut self, answer: Revoked) -> (released: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        if answer.peer >= REVOKING {
+            return false;
+        }
+        self.release_borrow((answer.peer + REVOKING, answer.client, answer.owner))
+    }
+
+    /// The borrow under `key` ends: what nothing else holds is reclaimed. Returns whether it
+    /// stood.
+    fn release_borrow(&mut self, key: (u64, ClientId, OwnerId)) -> (changed: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let blocks = match self.borrows_remove(key) {
+            Some(blocks) => blocks,
+            None => return false,
+        };
+        let mut k: usize = 0;
+        while k < blocks.len()
+            invariant
+                self.inv(),
+                super::keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= k <= blocks@.len(),
+            decreases blocks@.len() - k,
+        {
+            self.reclaim(blocks[k]);
+            k = k + 1;
+        }
         self.sweep();
         self.settle_counts();
-        ended.len() > 0
+        true
+    }
+
+    /// What a revocation of `blocks` reaches: the memories that hold their content, by name,
+    /// and every block's runs, by the names of their regions.
+    fn held_extent(&self, blocks: &[BlockId]) -> (Vec<String>, Vec<NamedRun>)
+        requires
+            self.inv(),
+    {
+        let mut memories: Vec<String> = Vec::new();
+        let mut runs: Vec<NamedRun> = Vec::new();
+        let mut i: usize = 0;
+        while i < blocks.len()
+            invariant
+                self.inv(),
+                0 <= i <= blocks@.len(),
+            decreases blocks@.len() - i,
+        {
+            let valid = if blocks[i] < self.blocks.len() {
+                match &self.blocks[blocks[i]] {
+                    Some(block) => Some(block.valid),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            if let Some(valid) = valid {
+                let (names, _) = self.memory_names(valid);
+                let mut n: usize = 0;
+                while n < names.len()
+                    invariant
+                        0 <= n <= names@.len(),
+                    decreases names@.len() - n,
+                {
+                    let mut known = false;
+                    let mut m: usize = 0;
+                    while m < memories.len()
+                        invariant
+                            0 <= m <= memories@.len(),
+                            n < names@.len(),
+                        decreases memories@.len() - m,
+                    {
+                        if str_eq(memories[m].as_str(), names[n]) {
+                            known = true;
+                        }
+                        m = m + 1;
+                    }
+                    if !known {
+                        memories.push(names[n].to_owned());
+                    }
+                    n = n + 1;
+                }
+            }
+            let named = self.named_runs(blocks[i]);
+            let mut r: usize = 0;
+            while r < named.len()
+                invariant
+                    0 <= r <= named@.len(),
+                decreases named@.len() - r,
+            {
+                runs.push((named[r].0.as_str().to_owned(), named[r].1, named[r].2));
+                r = r + 1;
+            }
+            i = i + 1;
+        }
+        (memories, runs)
     }
 
     /// Looks up `(class, pos)` in a lent-blocks slice.

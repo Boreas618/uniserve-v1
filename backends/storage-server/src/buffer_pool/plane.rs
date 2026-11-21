@@ -182,6 +182,7 @@ fn real_time(clock: Option<(u64, u64)>, now: u64) -> Option<u64> {
 pub fn observe(inputs: &Path, out: &mut dyn Write) -> Result<u64, String> {
     let bytes = std::fs::read(inputs).map_err(|error| format!("{}: {error}", inputs.display()))?;
     let mut pool = BufferPool::new((0, 0));
+    let mut revoking = Vec::new();
     let mut names = SessionNames::default();
     let mut before: BTreeMap<&'static str, BTreeMap<String, String>> = BTreeMap::new();
     // The real-time clock the last clock record states, against the pool's clock it states.
@@ -213,7 +214,8 @@ pub fn observe(inputs: &Path, out: &mut dyn Write) -> Result<u64, String> {
         let input = Input::decode(kind, body)
             .map_err(|error| format!("the input at byte {at}: {error}"))?;
         let text = stated_input(&pool, &names, &input);
-        apply(&mut pool, &input).map_err(|error| format!("the input at byte {at}: {error}"))?;
+        apply(&mut pool, &mut revoking, &input)
+            .map_err(|error| format!("the input at byte {at}: {error}"))?;
         names.update(&pool.open_sessions());
         replayed += 1;
         // The tasks the pool started and stopped are the Transfer Server's: the view reads the

@@ -593,12 +593,14 @@ impl Process {
 
     /// Ends the child via its pidfd and polls for exit with a bounded timeout
     /// ([`STOP_WAIT_TIMEOUT`]) so a stuck or `D`-state child cannot hang the server loop; none
-    /// starts here again.
-    pub(super) fn stop(&mut self) {
+    /// starts here again. Returns whether no process of it runs any more: none ran, or it was
+    /// reaped within the bound.
+    pub(super) fn stop(&mut self) -> bool {
         self.launch = None;
         self.restart.disarm();
-        if let Some((mut process, pidfd)) = self.running.take() {
-            reap_child(&mut process, Some(&pidfd), STOP_WAIT_TIMEOUT);
+        match self.running.take() {
+            Some((mut process, pidfd)) => reap_child(&mut process, Some(&pidfd), STOP_WAIT_TIMEOUT),
+            None => true,
         }
     }
 

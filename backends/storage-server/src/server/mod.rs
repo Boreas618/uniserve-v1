@@ -24,9 +24,9 @@ use std::sync::{Arc, Mutex};
 use rustix::event::{PollFd, PollFlags, poll};
 
 use ::storage::protocol::{
-    Allocation, Child, Claim, Claimant, ClientMessage, ErrorKind, Event, Hello, Key,
-    Location, Priority, Refusal, Request, Response, Retainer, Role, Scope, ServerMessage, Sharing,
-    StorageRecord, TaskStatus, Usage, VERSIONS, Welcome,
+    Child, Claim, Claimant, ClientMessage, ErrorKind, Event, Hello, Key, Location, Priority,
+    Refusal, Request, Response, Retainer, Role, Scope, ServerMessage, Sharing, StorageRecord,
+    TaskStatus, Usage, VERSIONS, Welcome,
 };
 use service::{Connection, Endpoint, Endpoints, State};
 
@@ -227,13 +227,8 @@ enum Handling {
     /// The request waits for these processes to be shot down.
     Wait(Vec<Holder>),
     /// A peer's exposure, checked and resolved, responded once the Transfer
-    /// Server registered its regions.
-    Exposing {
-        allocations: Vec<Allocation>,
-        regions: Vec<(usize, u64)>,
-        fabric: Vec<Option<(::storage::protocol::FabricHandle, u64)>>,
-        transport: evoserve::kv::Transport,
-    },
+    /// Server registered its ranges.
+    Exposing(transfers::Exposing),
     /// A response whose descriptors travel with it and are not the
     /// server's to keep: the queue pairs of a session.
     Descriptors(Response, Vec<OwnedFd>),
@@ -829,13 +824,8 @@ impl Server {
                     self.respond_with(id, request_id, reply, &borrowed);
                     self.send_events();
                 }
-                Ok(Handling::Exposing {
-                    allocations,
-                    regions,
-                    fabric,
-                    transport,
-                }) => {
-                    self.begin_exposure(id, request_id, allocations, regions, fabric, transport);
+                Ok(Handling::Exposing(exposing)) => {
+                    self.begin_exposure(id, request_id, exposing);
                     self.send_events();
                 }
                 Ok(Handling::Moving {
@@ -934,17 +924,21 @@ impl Server {
                 role,
             ) => self.transfer_request(id, request, &role),
             (
-                Request::Measured { .. } | Request::Copied { .. } | Request::Registered { .. },
+                Request::Measured { .. }
+                | Request::Copied { .. }
+                | Request::Registered { .. }
+                | Request::Deregistered { .. },
                 Role::Transfer,
             ) => self.transfer_report(request),
             (
                 Request::Expose {
                     deployment,
-                    regions,
+                    ranges,
                     transport,
+                    write,
                 },
                 Role::Peer,
-            ) => self.expose(deployment, regions, *transport),
+            ) => self.expose(deployment, ranges, *transport, *write),
             (Request::Unexpose { exposure }, Role::Peer) => Ok(self.unexpose(id, *exposure)),
             (Request::Finished { task, results }, Role::Connector) => {
                 self.finished(*task, results);
@@ -1388,7 +1382,8 @@ impl Server {
                 if let TaskStatus::Failed { failure, message } = &status {
                     tracing::warn!(task, ?failure, %message, "a buffer pool's transfer task failed");
                 }
-                self.sessions.transfer_ended(number, &status);
+                let pid = self.transfers.process.pid();
+                self.sessions.transfer_ended(number, &status, pid);
             }
             (transfers::Owner::Move { .. } | transfers::Owner::Pool { .. }, None) => {}
         }
@@ -1539,7 +1534,12 @@ impl Server {
     /// Handles a closed connection's effect on open buffer pool sessions and peer borrows.
     fn sessions_client_gone(&mut self, id: ClientId, client: &Client) {
         match &client.role {
-            Some(Role::Peer) => self.sessions.peer_gone(id),
+            Some(Role::Peer) => {
+                // Its borrows are released only once what may still read their blocks is
+                // revoked (`transfers`), never on the close alone.
+                let asked = self.sessions.peer_gone(id);
+                self.revoke(asked);
+            }
             Some(Role::Head {
                 deployment,
                 epoch,

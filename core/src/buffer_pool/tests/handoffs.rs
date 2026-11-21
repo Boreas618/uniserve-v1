@@ -1,4 +1,5 @@
 use super::*;
+use crate::buffer_pool::{Input as PoolInput, Output as PoolOutput, REVOKING};
 
 #[test]
 fn a_lend_takes_effect_at_its_stamps_and_its_return_releases_the_owner() {
@@ -481,7 +482,130 @@ fn a_borrow_holds_the_lent_blocks_until_its_peer_releases_them() {
     assert!(fixture.pool.give_back(SERVING, OwnerId(1)));
     fixture.checked();
     assert_eq!(fixture.free(UNITS), before - 2);
-    assert!(fixture.pool.release_borrows(7, None));
+    assert!(!fixture.pool.release_borrows(8, (SERVING, OwnerId(1))));
+    assert!(fixture.pool.release_borrows(7, (SERVING, OwnerId(1))));
+    fixture.checked();
+    assert_eq!(fixture.free(UNITS), before);
+}
+
+/// A borrow whose connection closes while its host may still read the lent blocks (that host's
+/// Transfer Server reads them over a path of its own) keeps them: the pool asks for the
+/// revocation of what may read them, gives them to no other request meanwhile, and releases them
+/// only once the revocation is answered, the lend having ended or not (R9).
+#[test]
+fn a_borrow_whose_connection_closes_keeps_its_blocks_until_its_revocation_is_answered() {
+    let mut fixture = Fixture::new();
+    let before = fixture.free(UNITS);
+    fixture.attach(1, PREFILL);
+    let lent = fixture.allocate(1, 0, 2);
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 1_000,
+        after: Vec::new(),
+    };
+    assert_eq!(fixture.ask(lend), Some(Completion::Done));
+    assert!(fixture.pool.borrow(7, SERVING, OwnerId(1)).is_some());
+    assert!(fixture.pool.give_back(SERVING, OwnerId(1)));
+
+    let mut asked = fixture.pool.borrower_gone(7);
+    fixture.checked();
+    assert_eq!(asked.len(), 1);
+    let revoke = asked.remove(0);
+    let region = fixture.pool.region_name(UNITS).to_owned();
+    assert_eq!(revoke.peer(), 7);
+    assert_eq!(revoke.lend(), (SERVING, OwnerId(1)));
+    assert_eq!(revoke.memories(), ["prefill".to_owned()]);
+    assert_eq!(
+        revoke.runs(),
+        [(region.clone(), lent[0], 1), (region, lent[1], 1)]
+    );
+
+    // Nothing else is given the lent blocks while the revocation is not answered.
+    assert_eq!(fixture.free(UNITS), before - 2);
+    fixture.attach(2, DECODE);
+    let all = Request::Allocate {
+        owner: OwnerId(2),
+        class: KV,
+        at: 0,
+        count: before - 1,
+        units: 0,
+    };
+    assert_eq!(
+        fixture.ask(all),
+        Some(Completion::Full { region: UNITS }),
+        "a borrowed block was given while what reads it may still run"
+    );
+    // A closed connection returns nothing, and closes once.
+    assert!(!fixture.pool.release_borrows(7, (SERVING, OwnerId(1))));
+    assert!(fixture.pool.borrower_gone(7).is_empty());
+    assert_eq!(fixture.free(UNITS), before - 2);
+
+    assert!(fixture.pool.revoked(revoke.revoked()));
+    fixture.checked();
+    assert_eq!(fixture.free(UNITS), before);
+}
+
+/// A peer number at or above `REVOKING` names no connection: it borrows, returns and closes
+/// nothing, so no borrow held by its revocation is reached through one.
+#[test]
+fn a_peer_numbered_as_a_revocation_holds_no_borrow() {
+    let mut fixture = Fixture::new();
+    fixture.attach(1, PREFILL);
+    fixture.allocate(1, 0, 1);
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 1_000,
+        after: Vec::new(),
+    };
+    assert_eq!(fixture.ask(lend), Some(Completion::Done));
+    assert_eq!(fixture.pool.borrow(REVOKING + 7, SERVING, OwnerId(1)), None);
+    assert!(fixture.pool.borrow(7, SERVING, OwnerId(1)).is_some());
+    let asked = fixture.pool.borrower_gone(7);
+    assert_eq!(asked.len(), 1);
+    assert!(
+        !fixture
+            .pool
+            .release_borrows(REVOKING + 7, (SERVING, OwnerId(1)))
+    );
+    assert!(fixture.pool.borrower_gone(REVOKING + 7).is_empty());
+    fixture.checked();
+}
+
+/// Through the machine's interface, a closed connection's borrow is answered by consuming the
+/// revocation the pool gave: the answer releases it once, and the pool says so.
+#[test]
+fn the_machine_asks_a_revocation_and_takes_its_answer() {
+    use crate::machine::{Machine, drain};
+
+    let mut fixture = Fixture::new();
+    let before = fixture.free(UNITS);
+    fixture.attach(1, PREFILL);
+    fixture.allocate(1, 0, 1);
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 1_000,
+        after: Vec::new(),
+    };
+    assert_eq!(fixture.ask(lend), Some(Completion::Done));
+    Machine::take(
+        &mut fixture.pool,
+        PoolInput::Borrow {
+            peer: 3,
+            client: SERVING,
+            owner: OwnerId(1),
+        },
+    );
+    drain(&mut fixture.pool);
+    assert!(fixture.pool.give_back(SERVING, OwnerId(1)));
+    Machine::take(&mut fixture.pool, PoolInput::BorrowerGone { peer: 3 });
+    let mut outputs = drain(&mut fixture.pool);
+    let Some(PoolOutput::Revoke(revoke)) = outputs.pop() else {
+        panic!("the pool asked no revocation: {outputs:?}");
+    };
+    assert!(outputs.is_empty());
+    assert_eq!(fixture.free(UNITS), before - 1);
+    Machine::take(&mut fixture.pool, PoolInput::Revoked(revoke.revoked()));
+    assert_eq!(drain(&mut fixture.pool), [PoolOutput::Changed(true)]);
     fixture.checked();
     assert_eq!(fixture.free(UNITS), before);
 }

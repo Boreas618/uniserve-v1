@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ::storage::protocol::{ErrorKind, Item, Priority, TaskStatus};
-use ::storage::{Sharing, Claimant, Client, Error, Role};
+use ::storage::{Claimant, Client, Error, Role, Sharing};
 use storage_server::Children;
 
+use crate::server::PutWhole as _;
 use crate::server::{
     GPU, Running, device, epoch_worker, head, helper, host, key, memfd, scope, tensor,
 };
@@ -67,7 +68,7 @@ fn an_exec_under_load_hands_everything_over() {
             let destination = memfd(&[0; 64]);
             let segment = memfd(&[0; 4]);
             worker
-                .put(
+                .put_whole(
                     vec![
                         tensor(key(weights), "weights", 0, 0, Sharing::Shared),
                         tensor(key(cache), "cache", 1, 0, Sharing::Private),
