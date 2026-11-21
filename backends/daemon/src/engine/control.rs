@@ -529,6 +529,11 @@ impl EngineControl {
         &self.processes.deployment
     }
 
+    /// The daemon's process socket the engines are supervised through, which stops them.
+    pub(crate) fn processes(&self) -> &ProcessSocket {
+        &self.processes
+    }
+
     /// The request socket's address, which an engine attaches to
     /// (`EngineClient::attach`).
     /// The host this control's engines run on.
