@@ -166,17 +166,22 @@ impl ModelRunner {
             .map_or(self.launch.engine, |world| world.scheduler)
     }
 
-    /// This rank's model runner pointed at `target`'s checkpoint, drafts, and deployment module.
+    /// This rank's model runner pointed at `target`'s checkpoint, drafts, deployment module and
+    /// built-in packages.
     pub(super) fn aimed(&self, target: &crate::process::binding::Target) -> Result<Self> {
         let mut model_runner = self.clone();
         let config = &mut Arc::make_mut(&mut model_runner.launch).engine_config;
         config.model.model = target.checkpoint.to_string_lossy().into_owned();
         config.speculative.num_draft_tokens = target.drafts;
         config.package.clone_from(&target.package);
+        config.builtins.clone_from(&target.builtins);
         if model_runner.is_video()
             && let Some(package) = &target.package
-            && let Some((request, video_family)) =
-                crate::package::pipeline::family(package, model_runner.checkpoint())?
+            && let Some((request, video_family)) = crate::package::pipeline::family(
+                &target.builtins,
+                package,
+                model_runner.checkpoint(),
+            )?
         {
             model_runner.family = Family { request };
             model_runner.video_family = Some(video_family);
@@ -234,14 +239,13 @@ impl ModelRunner {
         if self.union.is_none() {
             return Ok(None);
         }
-        let (shape, mode) = self.transport_shape((device, multiprocessors), model)?;
+        let shape = self.transport_shape((device, multiprocessors), model)?;
         let beside = self.engine_config().moe.beside_rows.get();
-        Ok(Some(Member::new(group, shape, mode, join, beside)?))
+        Ok(Some(Member::new(group, shape, join, beside)?))
     }
 
     /// The shape of the transport a member of an expert union creates on `device`, whose
-    /// `multiprocessors` its exchange is compiled for, and the mode of the module that creates
-    /// it: an encoded block runs in the exchange's one fused launch.
+    /// `multiprocessors` its exchange is compiled for.
     ///
     /// The count is the start's statement of the rank's device (`crate::process::ranks::Backing`):
     /// the device's own on a start that holds it, what a meta start states of the device the rank
@@ -250,7 +254,7 @@ impl ModelRunner {
         &self,
         (device, multiprocessors): (DeviceId, u32),
         model: &crate::package::PackageModel,
-    ) -> Result<(ops::moe::exchange::TransportShape, ops::moe::exchange::Mode)> {
+    ) -> Result<ops::moe::exchange::TransportShape> {
         let experts = model
             .experts()
             .context("an expert union exchanges routed experts, and this model has none")?;
@@ -259,7 +263,6 @@ impl ModelRunner {
             rank: self.mapping.union_rank,
             experts: experts.experts,
             hidden: model.hidden(),
-            intermediate: experts.intermediate,
             max_tokens: u32::try_from(self.exchange_capacity())
                 .context("more rows per rank than the exchange addresses")?,
             top: experts.top,
@@ -268,12 +271,7 @@ impl ModelRunner {
             multiprocessors,
             attention_ranks: self.mapping.attention_ranks,
         };
-        let mode = if experts.encoded {
-            ops::moe::exchange::Mode::Fused
-        } else {
-            ops::moe::exchange::Mode::Dispatch
-        };
-        Ok((shape, mode))
+        Ok(shape)
     }
 
     /// What the expert transport of this member of an expert union takes of `device` of
@@ -285,8 +283,8 @@ impl ModelRunner {
         model: &crate::package::PackageModel,
         kernels: &ops::Generation,
     ) -> Result<u64> {
-        let (shape, mode) = self.transport_shape((device, multiprocessors), model)?;
-        let module = ops::moe::exchange::Transport::module(kernels, &shape, mode)
+        let shape = self.transport_shape((device, multiprocessors), model)?;
+        let module = ops::moe::exchange::Transport::module(kernels, &shape)
             .context("the expert exchange's module")?;
         ops::moe::exchange::Transport::footprint(&module, &shape)
             .context("the expert transport's footprint")
@@ -308,24 +306,28 @@ impl ModelRunner {
         self.devices.first().copied()
     }
 
-    /// Compiles range-marker kernels for every device this runner serves, returning `None` when
-    /// it holds no device.
+    /// Compiles the range markers' stamp and clock modules for every device this runner serves
+    /// from the kernel sources `sources` (`crate::profiling::markers::source`), returning `None`
+    /// when it holds no device.
+    ///
+    /// # Errors
+    ///
+    /// Sources that hold no range markers, a compile job's failure, or a module the device does
+    /// not load.
     pub(crate) fn compile_range_markers(
         &self,
         compiler: &crate::modules::kernels::Compiler,
+        sources: &ops::compute::Sources,
     ) -> Result<Option<Vec<(DeviceId, crate::profiling::markers::Kernels)>>> {
         if self.devices.is_empty() {
             return Ok(None);
         }
+        use crate::profiling::markers::{constants, source};
+
+        let source = source(sources)?;
         let sources = [
-            (
-                kernels::range_marker::SOURCE,
-                kernels::range_marker::stamp(),
-            ),
-            (
-                kernels::range_marker::SOURCE,
-                kernels::range_marker::clock(),
-            ),
+            (source.clone(), constants("stamp")),
+            (source, constants("clock")),
         ];
         let compiled = self
             .devices
@@ -440,9 +442,15 @@ impl ModelRunner {
             &self.engine_config().model.quantization,
         )?;
         let placement = self.mapping.text_placement(drafts)?;
-        let package = self.engine_config().package.as_ref();
+        // The deployment's module and the built-in packages' module of the configuration's
+        // generation, which the model's registries layer one over the other.
+        let (builtins, package) = (
+            &self.engine_config().builtins,
+            self.engine_config().package.as_ref(),
+        );
+        let built = crate::package::module(builtins)?;
         let module = package.map(crate::package::module).transpose()?;
-        if !crate::package::serves(module.as_ref(), &opened, &architecture)? {
+        if !crate::package::serves(&built, module.as_ref(), &opened, &architecture)? {
             bail!("no model package registers a model for {architecture}");
         }
         let loader = if load_format == "dummy" {
@@ -451,7 +459,7 @@ impl ModelRunner {
             crate::package::loader(&opened, weights)?
         };
         Ok(crate::package::load_with_format(
-            module.as_ref(),
+            (&built, module.as_ref()),
             (&architecture, &self.family.request),
             (
                 &opened,
@@ -459,7 +467,7 @@ impl ModelRunner {
                 experts,
             ),
             &loader,
-            &crate::probes::module_functions(package),
+            &crate::probes::module_functions(builtins, package),
             load_format,
         )?)
     }

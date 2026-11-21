@@ -421,11 +421,16 @@ impl Scheduler {
         }
         scheduled_in_step.insert((function, id));
 
-        // Advance when scheduled; `update` corrects only what a verification rejected.
+        // Advance when scheduled; `update` corrects only what a verification rejected. The tokens
+        // of a decode or a verification stay in flight until its output lands, and the calls
+        // scheduled behind it are stated as if every one of them stood.
         if let Some(request) = self.requests.get_mut(&id) {
             *request.scheduled.entry(function.to_owned()).or_insert(0) += 1;
             if matches!(function, "prefill" | "decode" | "verify") {
                 request.num_computed_tokens += tokens;
+            }
+            if matches!(function, "decode" | "verify") {
+                request.num_tokens_in_flight += tokens;
             }
         }
         if let (Some(index), Some(request)) = (self.group_index(group), self.requests.get(&id)) {
@@ -524,12 +529,6 @@ impl Scheduler {
         if budget.1 == 0 {
             return None;
         }
-        let capacity = request
-            .placement
-            .get(function)
-            .and_then(|group| self.group(*group))
-            .map(|group| &group.capacity);
-
         let tokens = match function {
             "prefill" => {
                 let left = request
@@ -572,10 +571,10 @@ impl Scheduler {
                 }
             }
             "decode" => 1,
-            // The token and the drafts the schedule asked to verify, at most those proposed.
+            // The token and the drafts the schedule asked to verify, at most the bound its slot's
+            // proposals may reach.
             "verify" => {
-                let eos = capacity.map_or(&[][..], |capacity| &capacity.eos_token_ids[..]);
-                let drafts = request.drafts(eos);
+                let drafts = request.drafts();
                 1 + match asked {
                     0 => drafts,
                     asked => drafts.min(asked - 1),
@@ -917,14 +916,7 @@ impl Scheduler {
             // Match `judge_calls`: a verification charges its token plus drafts, beyond which
             // proposals write (`holds_blocks_for`).
             let tokens = match phase {
-                "verify" => {
-                    let group = request
-                        .placement
-                        .get(phase)
-                        .and_then(|group_id| self.group(*group_id));
-                    let eos = group.map_or(&[][..], |group| &group.capacity.eos_token_ids[..]);
-                    1 + request.drafts(eos)
-                }
+                "verify" => 1 + request.drafts(),
                 _ => end.saturating_sub(start),
             };
             kv::holds_blocks_for(request, (phase, tokens), &self.groups, &self.config)

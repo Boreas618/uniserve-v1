@@ -1096,18 +1096,17 @@ impl StorageClient {
         let storage = Storage::segmented(device, &vec![length; keys.len()], access)?;
         let mut tensors = Vec::new();
         let mut made = Vec::new();
+        // The parts the server holds are mapped together, the rest created.
+        let imported = import_found(&storage, &keys, found)?;
         for (index, (key, name)) in keys.iter().zip(&names).enumerate() {
-            match found.remove(key) {
-                Some(descriptor) => storage.import_segment(index, &descriptor)?,
-                None => {
-                    let mut tensor =
-                        byte_tensor(*key, name.clone(), 0, length as u64, Sharing::Private);
-                    tensor.storage = u32::try_from(made.len())
-                        .map_err(|_| Error::Invalid("a region has too many parts".into()))?;
-                    tensors.push(tensor);
-                    made.push(storage.create_segment(index)?);
-                }
+            if imported[index] {
+                continue;
             }
+            let mut tensor = byte_tensor(*key, name.clone(), 0, length as u64, Sharing::Private);
+            tensor.storage = u32::try_from(made.len())
+                .map_err(|_| Error::Invalid("a region has too many parts".into()))?;
+            tensors.push(tensor);
+            made.push(storage.create_segment(index)?);
         }
 
         if !made.is_empty() {
@@ -1346,16 +1345,15 @@ impl ExclusiveStorage for StorageClient {
         let storage = Storage::segmented(config.device, &config.lengths(), config.access)?;
         let mut created = vec![false; keys.len()];
         let mut made = Vec::new();
+        // The parts the server holds, thousands for a plane of many segments, are mapped
+        // together; a part nobody holds is created, or left unmapped when it was given back.
+        let imported = import_found(&storage, &keys, found)?;
         for (index, key) in keys.iter().enumerate() {
-            match found.remove(key) {
-                Some(descriptor) => storage.import_segment(index, &descriptor)?,
-                // A part nobody holds stays unmapped when it was given back.
-                None if !config.parts[index].create => continue,
-                None => {
-                    made.push((index, *key, storage.create_segment(index)?));
-                    created[index] = true;
-                }
+            if imported[index] || !config.parts[index].create {
+                continue;
             }
+            made.push((index, *key, storage.create_segment(index)?));
+            created[index] = true;
         }
 
         // The parts created here are published together; until then they are this storage's
@@ -1509,6 +1507,36 @@ impl ExclusiveStorage for StorageClient {
         state.taken.extend(keys);
         Ok(())
     }
+}
+
+/// Maps into `storage`, a segmented storage whose part `index` is named by `keys[index]`, every
+/// part `found` holds the descriptor of, all at once (`Storage::import_segments`), and returns
+/// which parts were mapped.
+///
+/// # Errors
+///
+/// What the device refuses of a mapping.
+fn import_found(
+    storage: &Storage,
+    keys: &[Key],
+    mut found: BTreeMap<Key, OwnedFd>,
+) -> Result<Vec<bool>> {
+    let imports: Vec<(usize, OwnedFd)> = keys
+        .iter()
+        .enumerate()
+        .filter_map(|(index, key)| found.remove(key).map(|descriptor| (index, descriptor)))
+        .collect();
+    let lent: Vec<(usize, &OwnedFd)> = imports
+        .iter()
+        .map(|(index, descriptor)| (*index, descriptor))
+        .collect();
+    storage.import_segments(&lent)?;
+
+    let mut imported = vec![false; keys.len()];
+    for (index, _) in &imports {
+        imported[*index] = true;
+    }
+    Ok(imported)
 }
 
 /// The record of the one-dimensional byte tensor of `bytes` bytes at byte `offset` of the

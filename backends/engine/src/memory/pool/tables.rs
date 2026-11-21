@@ -261,7 +261,7 @@ mod tests {
     fn tables() -> PageTables {
         let state = vec![
             vec![StateField {
-                name: "state",
+                name: "state".to_owned(),
                 dtype: DType::U8,
                 dims: vec![40],
             }];

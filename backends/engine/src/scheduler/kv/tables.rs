@@ -139,6 +139,19 @@ pub(crate) fn kept_for(
     })
 }
 
+/// The earliest position the call of `function` the host states at `start` computes from on the
+/// device: a verification behind steps in flight starts where its slot's progress stands when
+/// it is issued, which lies between the tokens that landed and `start`, the bound of the steps
+/// before it. Every other call starts at `start`. A verification states the checkpoint boundary
+/// any of those starts reaches, and keeps it from the start it computes from when its tokens
+/// reach it; the commit counts it only within the tokens that land (`commits::kept_by`).
+pub(crate) fn kept_from(request: &Request, function: &str, start: u32) -> u32 {
+    match function {
+        "verify" => request.landed_tokens().min(start),
+        _ => start,
+    }
+}
+
 /// The tokens of `request`'s lend when it holds the whole prompt and nothing after it: a prompt a
 /// prefill replica computed for a transfer, which kept the state at the prompt's end
 /// ([`kept_for`]). Another migration's lend (an epoch's, of a request that decoded) holds
@@ -651,7 +664,7 @@ pub(crate) fn allocated_draft(request: &Request, groups: &[WorkerGroup]) -> u32 
 /// own tokens: the deployment's draft count while the draft cache covers the request's tokens
 /// (`rows.rs`).
 fn proposals(request: &Request, config: &SchedulerConfig) -> u32 {
-    let complete = request.num_draft_tokens >= request.num_computed_tokens;
+    let complete = request.num_draft_tokens >= request.landed_tokens();
     let drafts = u32::try_from(config.draft_tokens).unwrap_or(u32::MAX);
     if complete { drafts } else { 0 }
 }
@@ -737,7 +750,8 @@ fn holds_state(
     {
         return false;
     }
-    kept_for(request, function, (start, end), block, interval).is_none_or(|at| {
+    let from = kept_from(request, function, start);
+    kept_for(request, function, (from, end), block, interval).is_none_or(|at| {
         let position = state_position(at, block);
         held.contains(&Some(position)) && position >= blocks.shared
     })
@@ -818,9 +832,7 @@ pub(crate) fn next_call(request: &Request, step: &Step) -> Option<(&'static str,
     if step.config.draft_tokens == 0 {
         return Some(("decode", start, start.saturating_add(1)));
     }
-    let eos =
-        kv_worker(request, step.groups).map_or(&[][..], |group| &group.capacity.eos_token_ids[..]);
-    let verified = 1 + request.drafts(eos) + proposals(request, step.config);
+    let verified = 1 + request.drafts() + proposals(request, step.config);
     Some(("verify", start, start.saturating_add(verified)))
 }
 

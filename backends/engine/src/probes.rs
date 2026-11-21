@@ -2,8 +2,9 @@
 //! execution, which run in the engine process.
 //!
 //! The process holds one probe runtime ([`registry::Runtime`]) on a thread of its own: the
-//! built-in step probes (`step-probes`) and the probes of the deployment's module, attached to
-//! the functions the engine calls and launches. A call of an attached function is recorded where
+//! built-in step probes (`step-probes`) of the serving generation's built-in packages
+//! (`proto::config::EngineConfig::builtins`) and the probes of its deployment's module, attached
+//! to the functions the engine calls and launches. A call of an attached function is recorded where
 //! it returns as a [`Closed`] and passed to that thread ([`close`]), so no step waits for a probe;
 //! the metrics the probes wrote leave with the next statistics of a scheduler ([`take`]), which
 //! the daemon keeps as the deployment's time series.
@@ -22,9 +23,10 @@
 //!   (`registry::Module::probed`), and the base launches a stamp there, which a capture of
 //!   `forward` records with the graph.
 //!
-//! Which device functions a generation's graphs carry stamps for is a function of its package
-//! alone ([`device`]): a generation of another package captures every graph again, and one
-//! whose package attaches no probe to a device function captures the graphs with no stamp.
+//! Which device functions a generation's graphs carry stamps for is a function of its built-in
+//! packages and its package alone ([`device`]): a generation of other packages captures every
+//! graph again, and one whose packages attach no probe to a device function captures the graphs
+//! with no stamp.
 
 use std::collections::BTreeSet;
 use std::sync::mpsc::Receiver;
@@ -33,7 +35,7 @@ use std::time::SystemTime;
 
 use arc_swap::ArcSwap;
 use proto::config::Package;
-use registry::{Budget, Closed, Probes, Runtime, Sample, Unread};
+use registry::{Budget, Closed, Module, Probes, Runtime, Sample, Unread};
 use service::lock;
 use uniserve::probe::Function;
 
@@ -50,8 +52,9 @@ struct Probing {
 }
 
 enum Message {
-    /// The deployment's package changed: the runtime is loaded again from it.
-    Load(Option<Package>),
+    /// The serving generation's packages changed: the runtime is loaded again from its built-in
+    /// packages (`.0`) and its deployment's package (`.1`).
+    Load(Package, Option<Package>),
     Close(Box<Closed>),
     /// Closes one span synchronously (used for `Handler::respond` request spans) and returns the
     /// exact samples that span produced so the daemon records them before responding to the client.
@@ -60,12 +63,13 @@ enum Message {
 
 static PROBING: OnceLock<Probing> = OnceLock::new();
 
-/// Starts the process's probe runtime over the deployment's package `package`: the built-in
-/// probes at once, and the module's once it is built, on the probe thread.
-pub(crate) fn start(package: Option<&Package>) {
+/// Starts the process's probe runtime over the first generation's built-in packages `builtins`
+/// and deployment's package `package`: the built-in probes at once, and the deployment module's
+/// once it is built, on the probe thread.
+pub(crate) fn start(builtins: &Package, package: Option<&Package>) {
     let probing = PROBING.get_or_init(|| {
         let (sender, receiver) = std::sync::mpsc::sync_channel(QUEUE);
-        let attached = builtin().map(|runtime| runtime.probes().clone());
+        let attached = loaded(builtins, None).map(|runtime| runtime.probes().clone());
         std::thread::Builder::new()
             .name("probes".to_owned())
             .spawn(move || run(&receiver))
@@ -76,19 +80,19 @@ pub(crate) fn start(package: Option<&Package>) {
             samples: Mutex::new(Vec::new()),
         }
     });
-    load(probing, package);
+    load(probing, builtins, package);
 }
 
-/// Loads the runtime again from `package`, the package of the generation that serves from now
-/// on.
-pub(crate) fn serve(package: Option<&Package>) {
+/// Loads the runtime again from `builtins` and `package`, the built-in packages and the package
+/// of the generation that serves from now on.
+pub(crate) fn serve(builtins: &Package, package: Option<&Package>) {
     if let Some(probing) = PROBING.get() {
-        load(probing, package);
+        load(probing, builtins, package);
     }
 }
 
-fn load(probing: &Probing, package: Option<&Package>) {
-    let _ = lock(&probing.sender).try_send(Message::Load(package.cloned()));
+fn load(probing: &Probing, builtins: &Package, package: Option<&Package>) {
+    let _ = lock(&probing.sender).try_send(Message::Load(builtins.clone(), package.cloned()));
 }
 
 /// Whether a probe of the serving runtime attached to `function`: a caller records a span only
@@ -149,26 +153,18 @@ pub(crate) fn unix(instant: std::time::Instant) -> u64 {
     now().saturating_sub(instant.elapsed().as_nanos() as u64)
 }
 
-/// The probe thread: closes spans, loads the runtime again when the package changes, and
-/// publishes what the probes wrote.
+/// The probe thread: closes spans, loads the runtime again when the serving generation's
+/// packages change, and publishes what the probes wrote. It holds no runtime until the first
+/// [`Message::Load`], which [`start`] sends before any span.
 fn run(receiver: &Receiver<Message>) {
-    let mut runtime = builtin();
+    let mut runtime = None;
 
     while let Ok(message) = receiver.recv() {
         match message {
-            Message::Load(package) => {
-                let loaded = match &package {
-                    None => builtin(),
-                    Some(package) => loaded(package),
-                };
-                if let Some(loaded) = loaded {
+            Message::Load(builtins, package) => {
+                if let Some(loaded) = loaded(&builtins, package.as_ref()) {
                     if let Some(probing) = PROBING.get() {
                         probing.attached.store(Arc::new(loaded.probes().clone()));
-                    }
-                    // Pre-warm `Module::probed` for `uniserve-builtins` whenever a probe attaches
-                    // to a built-in model function so rank loads reuse the rewritten module.
-                    if let Err(error) = probed_builtins(package.as_ref()) {
-                        tracing::warn!("probing built-in model functions failed: {error}");
                     }
                     tracing::info!(
                         probes = ?loaded.probes().probes(),
@@ -217,23 +213,35 @@ fn run(receiver: &Receiver<Message>) {
     }
 }
 
-/// The runtime of the built-in probes alone (`uniserve-builtins`).
-fn builtin() -> Option<Runtime> {
-    let functions = functions(None);
-    Runtime::new(None, &functions, Box::new(Unread), Budget::MODEL)
-        .inspect_err(|error| tracing::warn!("the built-in probes do not attach: {error}"))
-        .ok()
-}
-
-/// The runtime of the built-in probes and of `package`'s module.
-fn loaded(package: &Package) -> Option<Runtime> {
-    let module = crate::modules::module(package)
+/// The runtime of the probes of the built-in packages `builtins` and of `package`'s module, the
+/// built-in probes alone for no package; `None`, logged, when a module does not build or a probe
+/// does not attach.
+fn loaded(builtins: &Package, package: Option<&Package>) -> Option<Runtime> {
+    let builtins = crate::modules::module(builtins)
+        .inspect_err(|error| tracing::warn!("the built-in probes do not load: {error}"))
+        .ok()?;
+    let module = package
+        .map(crate::modules::module)
+        .transpose()
         .inspect_err(|error| tracing::warn!("the deployment's probes do not load: {error}"))
         .ok()?;
-    let functions = functions(Some(package));
-    Runtime::new(Some(&module), &functions, Box::new(Unread), Budget::MODEL)
-        .inspect_err(|error| tracing::warn!("the deployment's probes do not attach: {error}"))
-        .ok()
+    runtime(&builtins, package.zip(module.as_ref()))
+}
+
+/// The runtime of the probes of the built-in packages' module `builtins` and of the deployment's
+/// module `deployment` (its package and its module), attached to every function the engine
+/// knows of them ([`functions`]).
+fn runtime(builtins: &Module, deployment: Option<(&Package, &Module)>) -> Option<Runtime> {
+    let functions = functions(builtins, deployment);
+    Runtime::new(
+        builtins,
+        deployment.map(|(_, module)| module),
+        &functions,
+        Box::new(Unread),
+        Budget::MODEL,
+    )
+    .inspect_err(|error| tracing::warn!("the engine's probes do not attach: {error}"))
+    .ok()
 }
 
 /// The functions of the host/package interfaces that the engine observes directly by clock.
@@ -251,20 +259,19 @@ fn interface_functions() -> Vec<Function> {
 }
 
 /// Every function the engine knows: the functions of the interfaces the loop calls, every
-/// operator's kernel, the functions of `uniserve-builtins` (built-in models), and the functions
-/// of `package`'s module.
-fn functions(package: Option<&Package>) -> Vec<Function> {
+/// operator's kernel, the functions of the built-in packages' module `builtins` (built-in
+/// models), and the functions of the deployment's module `deployment` (its package and its
+/// module).
+fn functions(builtins: &Module, deployment: Option<(&Package, &Module)>) -> Vec<Function> {
     let mut functions = interface_functions();
     let mut seen: BTreeSet<String> = functions
         .iter()
         .map(|function| function.name().to_owned())
         .collect();
 
-    if let Ok(builtins) = registry::builtins() {
-        for name in builtins.functions().unwrap_or_default() {
-            if seen.insert(name.clone()) {
-                functions.push(Function::new(name, false));
-            }
+    for name in builtins.functions().unwrap_or_default() {
+        if seen.insert(name.clone()) {
+            functions.push(Function::new(name, false));
         }
     }
 
@@ -273,9 +280,7 @@ fn functions(package: Option<&Package>) -> Vec<Function> {
         .into_iter()
         .map(|(path, _)| operator(path).to_owned())
         .collect();
-    if let Some(package) = package
-        && let Ok(module) = crate::modules::module(package)
-    {
+    if let Some((package, module)) = deployment {
         let kernels = crate::modules::kernels(Some(package)).unwrap_or_default();
         operators.extend(kernels.iter().map(|path| operator(path).to_owned()));
         for name in module.functions().unwrap_or_default() {
@@ -293,101 +298,53 @@ fn operator(path: &str) -> &str {
     path.split('/').next().unwrap_or(path)
 }
 
-/// The device functions the probes of `package` attach to: the kernels, the built-in module's
-/// functions, and the deployment module's functions whose calls inside `forward` a generation of
-/// that package captures with stamps. Empty for a deployment without a package or whose probes
-/// attach to none.
-pub(crate) fn device(package: Option<&Package>) -> Arc<BTreeSet<String>> {
-    /// The device functions of each package seen, by the package.
-    type Points = std::collections::HashMap<Option<Package>, Arc<BTreeSet<String>>>;
+/// The device functions the probes of the built-in packages `builtins` and of `package` attach
+/// to: the kernels, the built-in module's functions, and the deployment module's functions whose
+/// calls inside `forward` a generation of those packages captures with stamps. Empty when their
+/// probes attach to none.
+pub(crate) fn device(builtins: &Package, package: Option<&Package>) -> Arc<BTreeSet<String>> {
+    /// The device functions of each pair of packages seen, by the pair.
+    type Points = std::collections::HashMap<(Package, Option<Package>), Arc<BTreeSet<String>>>;
     static DEVICE: OnceLock<Mutex<Points>> = OnceLock::new();
 
+    let key = (builtins.clone(), package.cloned());
     let mut known = lock(DEVICE.get_or_init(Mutex::default));
-    if let Some(points) = known.get(&package.cloned()) {
+    if let Some(points) = known.get(&key) {
         return Arc::clone(points);
     }
-    let runtime = match package {
-        None => builtin(),
-        Some(package) => loaded(package),
-    };
+    let points = Arc::new(
+        loaded(builtins, package)
+            .map(|runtime| points(&runtime))
+            .unwrap_or_default(),
+    );
+    known.insert(key, Arc::clone(&points));
+    points
+}
+
+/// The functions `runtime`'s probes attach to that no interface the loop calls by clock holds:
+/// the device functions a capture stamps.
+fn points(runtime: &Runtime) -> BTreeSet<String> {
     let interfaces: BTreeSet<String> = interface_functions()
         .into_iter()
         .map(|function| function.name().to_owned())
         .collect();
-    let points: Arc<BTreeSet<String>> = Arc::new(
-        runtime
-            .map(|runtime| {
-                runtime
-                    .probes()
-                    .functions()
-                    .filter(|function| !interfaces.contains(*function))
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default(),
-    );
-    known.insert(package.cloned(), Arc::clone(&points));
-    points
+    runtime
+        .probes()
+        .functions()
+        .filter(|function| !interfaces.contains(*function))
+        .map(str::to_owned)
+        .collect()
 }
 
-/// The functions of the deployment's module or `uniserve-builtins` that the probes of `package`
-/// attach to, in the order a probed copy numbers them: what a rank's instance runs bracketed.
-pub(crate) fn module_functions(package: Option<&Package>) -> Vec<String> {
-    device(package)
+/// The functions of the deployment's module or of the built-in packages' module that the probes
+/// of `builtins` and `package` attach to, in the order a probed copy numbers them: what a rank's
+/// instance runs bracketed.
+pub(crate) fn module_functions(builtins: &Package, package: Option<&Package>) -> Vec<String> {
+    device(builtins, package)
         .iter()
         .filter(|function| !function.starts_with("kernel::"))
         .cloned()
         .collect()
-}
-
-/// The functions inside `uniserve-builtins` (built-in models) that the probes of `package` attach
-/// to, preserving [`module_functions`] order.
-pub(crate) fn builtin_module_functions(package: Option<&Package>) -> Vec<String> {
-    let attached = module_functions(package);
-    if attached.is_empty() {
-        return Vec::new();
-    }
-    let Ok(builtins) = registry::builtins() else {
-        return Vec::new();
-    };
-    let available: BTreeSet<String> = builtins.functions().unwrap_or_default().into_iter().collect();
-    attached
-        .into_iter()
-        .filter(|name| available.contains(name))
-        .collect()
-}
-
-/// Returns a probed copy of `uniserve-builtins` (`Module::probed`) when probes of `package`
-/// attach to any built-in model function, or `Ok(None)` when no built-in model function is probed.
-///
-/// The rewritten module is cached per `package` so repeated rank loads reuse one compiled binary.
-pub(crate) fn probed_builtins(
-    package: Option<&Package>,
-) -> registry::Result<Option<registry::Module>> {
-    type Cache = std::collections::HashMap<Option<Package>, Option<registry::Module>>;
-    static BUILTINS: OnceLock<Mutex<Cache>> = OnceLock::new();
-
-    let key = package.cloned();
-    if let Some(cached) = lock(BUILTINS.get_or_init(Mutex::default)).get(&key) {
-        return Ok(cached.clone());
-    }
-    let targets = builtin_module_functions(package);
-    let rewritten = if targets.is_empty() {
-        None
-    } else {
-        Some(probed_builtins_for(&targets)?)
-    };
-    lock(BUILTINS.get_or_init(Mutex::default)).insert(key, rewritten.clone());
-    Ok(rewritten)
-}
-
-/// Rewrites `uniserve-builtins` with probe entry/exit stamps around every function in `targets`.
-pub(crate) fn probed_builtins_for(targets: &[String]) -> registry::Result<registry::Module> {
-    let builtins = registry::builtins()?;
-    if targets.is_empty() {
-        return Ok(builtins.clone());
-    }
-    builtins.probed(targets)
 }
 
 #[cfg(test)]
@@ -396,7 +353,8 @@ mod tests {
 
     #[test]
     fn builtin_probes_attach_to_handler_respond_without_device_stamps() {
-        let rt = builtin().expect("built-in probe runtime loads");
+        let builtins = registry::tree_builtins().expect("the built-in packages build");
+        let rt = runtime(builtins, None).expect("built-in probe runtime loads");
         assert!(
             rt.probes().attached("Handler::respond"),
             "request-probes must attach to Handler::respond"
@@ -406,39 +364,28 @@ mod tests {
             "step-probes must attach to Schedule::pick"
         );
         assert!(
-            device(None).is_empty(),
+            points(&rt).is_empty(),
             "built-in probes must not stamp device graphs"
         );
-        assert!(probed_builtins(None).unwrap().is_none());
     }
 
     #[test]
-    fn builtin_model_functions_are_discoverable_and_probed_rewrites_builtins() {
-        let builtins = registry::builtins().expect("uniserve-builtins loads");
+    fn builtin_model_functions_are_discoverable() {
+        let builtins = registry::tree_builtins().expect("the built-in packages build");
         let names = builtins.functions().expect("builtins lists its functions");
         assert!(
             !names.is_empty(),
             "uniserve-builtins should expose named model functions"
         );
 
-        let known: BTreeSet<String> = functions(None)
+        let known: BTreeSet<String> = functions(builtins, None)
             .into_iter()
             .map(|function| function.name().to_owned())
             .collect();
-        let target = names[0].clone();
+        let target = &names[0];
         assert!(
-            known.contains(&target),
-            "probes::functions(None) must include built-in module function {target:?}"
-        );
-
-        let rewritten = probed_builtins_for(std::slice::from_ref(&target))
-            .expect("Module::probed must rewrite uniserve-builtins cleanly");
-        let rewritten_names = rewritten
-            .functions()
-            .expect("rewritten builtins lists its functions");
-        assert!(
-            rewritten_names.contains(&target),
-            "rewritten builtins retains probed function {target:?}"
+            known.contains(target),
+            "the functions the engine knows must include built-in module function {target:?}"
         );
     }
 }

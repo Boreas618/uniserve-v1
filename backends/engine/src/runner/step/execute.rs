@@ -31,19 +31,22 @@ impl StepRunner {
         }
 
         let flight = self.launch(batch, tables, started)?;
-        self.land(batch, flight)
+        let readback = self.readback.as_ref().ok_or(Error::State(
+            "the runner's graphs hold no device to read a step from",
+        ))?;
+        land(&mut lock(readback), batch, flight)
     }
 
     /// Whether the step of `batch` may land after the runner launched the next one
-    /// ([`Runner::start`]): a batch with rows, on a runner whose graphs hold a device, that
-    /// neither speculates (a verification never pipelines, and the drafter's graph reads what
-    /// the step kept), nor is a member of an expert union (whose members agree one step at a
-    /// time), nor was lent a feature buffer (whose image rows each batch places for its own
-    /// step). Every other batch is served by [`Runner::execute`] alone.
+    /// ([`Runner::start`]): a batch with rows, on a runner whose graphs hold a device, that is
+    /// no member of an expert union (whose members agree one step at a time) and was lent no
+    /// feature buffer (whose image rows each batch places for its own step). A verification
+    /// overlaps as any decode does: the drafter's graph behind it reads what it kept, and its
+    /// readback is issued behind the drafter, before any later step. Every other batch is served
+    /// by [`Runner::execute`] alone.
     fn overlaps(&self, batch: &Batch) -> bool {
         self.vision.is_none()
             && self.readback.is_some()
-            && self.speculation.is_none()
             && self.union.is_none()
             && self.features.is_none()
             && !batch.shape.is_expert_join()
@@ -113,8 +116,9 @@ impl StepRunner {
         };
         let images = self.image_copies(batch, tables)?;
 
-        // The slot state's writes, ahead of the replay that reads them. A step launched while
-        // an earlier one's writes may still be read waits for the stream here (`Slots::begin`).
+        // The slot state's writes, ahead of the replay that reads them, from a staging turn no
+        // copy in flight reads (`Slots::begin`): a step launched while earlier ones replay does
+        // not wait for them.
         self.slots.begin()?;
         self.slots
             .start(&batch.columns, &batch.new_slots, base.is_decode())?;
@@ -170,20 +174,20 @@ impl StepRunner {
                 Some((drafter, false)) => {
                     self.paired.set(false);
                     self.verification.set(false);
-                    self.graphs.replay_same_inputs(&*self, drafter)?
+                    self.graphs
+                        .replay_same_inputs(self.writer(drafter), drafter)?
                 }
                 None => Vec::new(),
             };
             Ok((outputs, proposals))
         })?;
-        self.launched += 1;
 
         span::end(Stage::Launch, id);
 
         // The outputs, then the drafter's proposals, are copied to the host behind everything
         // of the step, the state keeps included, before anything of a later step is issued:
         // the next replay of the bucket writes the same memory again.
-        let (Some(readback), Some(stream)) = (self.readback.as_mut(), self.stream.as_ref()) else {
+        let (Some(readback), Some(stream)) = (self.readback.as_ref(), self.stream.as_ref()) else {
             return Err(Error::State(
                 "the runner's graphs hold no device to read a step from",
             ));
@@ -192,101 +196,20 @@ impl StepRunner {
             .into_iter()
             .chain(proposals.iter().cloned())
             .collect();
-        // The device-to-host stage lasts until the host holds the outputs ([`Self::land`]).
+        // The device-to-host stage lasts until the host holds the outputs (`land`).
         span::begin(Stage::CopyOut, id);
-        let pending = readback.issue(&read, stream)?;
+        let pending = lock(readback).issue(&read, stream)?;
 
         Ok(Flight {
-            batch: batch.id,
-            number: self.launched,
             bucket,
             refused,
             pending,
             proposals: proposals.len(),
             speculates: self.speculation.is_some(),
             candidates: self.config.candidates,
+            vocabulary: self.model.vocabulary(),
             started,
             launched,
-        })
-    }
-
-    /// Lands `flight`, the step the runner launched for `batch`: waits until the device completed
-    /// it and its outputs reached the host, and assembles one `CallOutput` per call, in the
-    /// batch's order, a refused call's as a failure (step 8 of the module documentation, but for
-    /// the copies the batch took).
-    fn land(&mut self, batch: &Batch, flight: Flight) -> Result<BatchOutput> {
-        let Flight {
-            number,
-            bucket,
-            refused,
-            pending,
-            proposals,
-            speculates,
-            candidates,
-            started,
-            launched,
-            ..
-        } = flight;
-
-        let vocabulary = self.model.vocabulary();
-        let (landed, mut calls) = self
-            .readback
-            .as_mut()
-            .ok_or(Error::State(
-                "the runner's graphs hold no device to read a step from",
-            ))?
-            .read_with(pending, |all_outputs| {
-                let split = all_outputs.len().saturating_sub(proposals);
-                let (outputs, proposal_slices) = all_outputs.split_at(split);
-
-                let mut calls = if bucket.is_verify() {
-                    output::verification_output_slices(
-                        &batch.columns,
-                        &bucket,
-                        vocabulary,
-                        candidates,
-                        outputs,
-                    )?
-                } else {
-                    output::calls_output_slices(
-                        &batch.columns,
-                        &bucket,
-                        vocabulary,
-                        candidates,
-                        outputs,
-                    )?
-                };
-                if speculates {
-                    let mut steps = Vec::with_capacity(proposal_slices.len());
-                    for step in proposal_slices {
-                        steps.push(step.as_slice::<u32>(DType::U32)?);
-                    }
-                    speculation::propose_slices(batch, vocabulary, &steps, &mut calls)?;
-                }
-                Ok(calls)
-            })?;
-        span::end(Stage::CopyOut, batch.id.0);
-        let _postprocess = span::enter(Stage::Postprocess, batch.id.0);
-
-        // The stream has passed every slot write since `Slots::begin` only when no later step
-        // began writing again.
-        if number == self.launched {
-            self.slots.settled();
-        }
-        output::refuse(&mut calls, &refused);
-
-        let host = launched.duration_since(started) + landed.elapsed();
-        Ok(BatchOutput {
-            calls,
-            timing: TimingCounters {
-                // The worker states the wait it saw before it called the runner.
-                queued_us: 0,
-                device_us: landed.duration_since(launched).as_micros() as u64,
-                // Nothing is transferred for a completion: the scheduler reads it here.
-                copy_us: 0,
-                host_us: host.as_micros() as u64,
-            },
-            forward_stats: None,
         })
     }
 
@@ -364,6 +287,9 @@ impl Forward for StepRunner {
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
+        // The base's calls of operators in this forward resolve in its model's modules, as the
+        // model's own calls do: a forward at a generation's model computes with its kernels.
+        let _packages = ops::packages::enter(self.model.packages());
         if let Some(vision) = &self.vision {
             return vision.forward(&self.model, &self.graphs, bucket);
         }
@@ -382,24 +308,21 @@ impl Forward for StepRunner {
         }
 
         // A member of an expert union is lent the exchange of the bucket's capacity class. Its
-        // join, and every bucket of a member that holds experts alone, is the expert layers
-        // of a step with no tokens of the member's own, and returns no output.
+        // join, and every bucket of a member that holds experts alone, is a step with no token
+        // of the member's own (vLLM's dummy batch): a decode of one row that holds no token,
+        // which writes no page, no slot and no logits, sends no route, and whose routed layers
+        // meet the other members' and compute the rows they route here. It returns no output.
         let exchange = match &self.regions {
             Some(regions) => Some(regions.exchange(bucket.capacity)?),
             None => None,
         };
         let joins =
             bucket.is_expert_join() || self.regions.as_ref().is_some_and(Regions::experts_only);
-        if joins {
-            let exchange = exchange.ok_or_else(|| {
-                Error::Invariant(format!(
-                    "bucket {bucket} joins an expert step in a runner outside an expert union"
-                ))
-            })?;
-
-            self.model.join_expert_step(&exchange)?;
-            return Ok(Vec::new());
-        }
+        let joined = Bucket::decode(1, true);
+        let bucket = match joins {
+            true => &joined,
+            false => bucket,
+        };
         let (rows, tokens) = (bucket.rows as usize, bucket.tokens as usize);
         let decode = bucket.is_decode();
 
@@ -410,16 +333,13 @@ impl Forward for StepRunner {
         // The model's appended context of keys and values, its blocks over the rows' tables.
         let pages = self.gathered_pages(&self.column(Column::TableRows, rows)?)?;
 
-        // A decode row's input token is the one the step before it committed into its slot.
-        let ids = if decode {
-            self.slots
-                .future()
-                .narrow(1, 0, 1)?
-                .index_select(&slot_rows, 0)?
-                .reshape(rows)?
-        } else {
-            self.column(Column::InputIds, tokens)?
-        };
+        // ---- The inputs, from each row's progress ----
+
+        // A decode row's input token is the one the step before it committed into its slot, at
+        // the slot's length; a prompt row's are the host's (`prepare_inputs`). A decode step
+        // reads what the one before it committed without the host waiting for it.
+        let prepared = self.prepare((rows, tokens), &pages.tables)?;
+        let ids = prepared.ids.clone();
 
         // ---- The model ----
 
@@ -431,11 +351,11 @@ impl Forward for StepRunner {
 
         // A prefill of a runner lent a feature buffer takes its image rows from it.
         let images = self.features.as_ref().filter(|_| !decode);
-        let positions = self.column(Column::Positions, tokens)?;
+        let positions = prepared.positions.clone();
 
         // A batch's state rows are its attention rows.
         let query_offsets = self.column(Column::QueryOffsets, rows + 1)?;
-        let seq_lens = self.column(Column::SeqLens, rows)?;
+        let seq_lens = prepared.seq_lens.clone();
         let stateful = self.state.is_some();
         let batch = TokenBatch {
             token_ids: contexts.as_ref().map(|_| ids.clone()),
@@ -449,7 +369,7 @@ impl Forward for StepRunner {
                 None => None,
             },
             positions,
-            slot_mapping: self.column(Column::SlotMapping, tokens)?,
+            slot_mapping: prepared.slots.clone(),
             state_offsets: stateful.then(|| query_offsets.clone()),
             state_lens: stateful.then(|| seq_lens.clone()),
             seq_lens,
@@ -459,7 +379,7 @@ impl Forward for StepRunner {
             page_size: self.config.page_size,
             num_tokens: bucket.tokens,
             max_kv_len: self.config.max_kv_len,
-            draft_lens: None,
+            queries: self.column(Column::Queries, rows)?,
             live_tokens: Some(self.column(Column::LiveTokens, 1)?),
             state_blocks: match stateful {
                 true => Some(self.column(Column::StateBlocks, rows)?),
@@ -495,9 +415,16 @@ impl Forward for StepRunner {
         let parameters = self.column(Column::Parameters, (rows, PARAMETER_COLUMNS as usize))?;
         let adjustments = self.column(Column::Adjustments, (rows, 2))?;
         let bans = self.slots.bans().narrow(0, 0, rows)?;
+        // Each row draws at the position of the token it samples, after its last.
         let draws = match bucket.mode.greedy {
             true => None,
-            false => Some(self.column(Column::Draws, rows)?),
+            false => Some(
+                prepared
+                    .draws
+                    .narrow(0, 0, 1)?
+                    .reshape(tokens)?
+                    .index_select(&self.column(Column::LogitsRows, rows)?, 0)?,
+            ),
         };
 
         // The step chooses each row's token from the logits of its rows alone, whether or not the
@@ -506,85 +433,46 @@ impl Forward for StepRunner {
         // region holds one chunk's logits and never every token's.
         let scored = bucket.mode.scores;
 
-        // A bucket whose rows are all greedy takes each row's largest shaped logit; any other
-        // draws, and serves a greedy row as a draw over its one largest candidate. A greedy
-        // selection reports no validity, and every task of it counts. The selection keeps what
-        // it chose, its validity and the chosen tokens' scores.
-        let mut selection = None;
-        let mut failure = None;
-        let mut select = |logits: &Tensor| -> nn::Result<Tensor> {
-            let chosen = self
-                .select_logits(
-                    logits,
-                    &slots,
-                    &parameters,
-                    draws.as_ref(),
-                    &adjustments,
-                    &bans,
-                    None,
-                )
-                .and_then(|(chosen, valid)| {
-                    let scores = self.score_logits(logits, &chosen)?;
-                    Ok((chosen, valid, scores))
-                });
-
-            // The model's forward gets the chosen tokens, or the selection's failure as the
-            // model library states one; the runner reports the failure itself.
-            match chosen {
-                Ok((chosen, valid, scores)) => {
-                    selection = Some((chosen.clone(), valid, scores));
-                    Ok(chosen)
-                }
-                Err(error) => {
-                    let refusal = nn::Error::Unsupported(format!("selecting tokens: {error}"));
-                    failure = Some(error);
-                    Err(refusal)
-                }
-            }
+        // The record the model's `sample` operator chooses each row's token under: a bucket whose
+        // rows are all greedy takes each row's largest shaped logit; any other draws, serves a
+        // greedy row as a draw over its one largest candidate, writes each row's validity (every
+        // row valid unless its kernel states otherwise) and reports the chosen tokens' scores.
+        let record = Sampling {
+            parameters: parameters.clone(),
+            slots: slots.clone(),
+            counts: self.slots.counts().clone(),
+            bias: self.slots.bias().clone(),
+            adjustments,
+            bans,
+            valid: draws
+                .as_ref()
+                .map(|_| Tensor::ones(rows, DType::I32, parameters.device()))
+                .transpose()?,
+            scores: draws.as_ref().map(|_| self.scores(rows)).transpose()?,
+            draws,
+            extras: None,
+            drafts: None,
         };
 
         // A model that computes its step whole chooses its rows' tokens in its own forward,
-        // through the selection (or directly via distributed greedy argmax when `sampling_param`
-        // has width 0), and places a prefill's image rows itself; any other runs its layers and
-        // its head here, over embeddings with the image rows placed.
-        let sampling_param = if draws.is_none() {
-            parameters.narrow(1, 0, 0)?
-        } else {
-            parameters.clone()
+        // through its `sample` operator over the record (or directly by a distributed greedy
+        // argmax when the sampling parameters it is lent have width 0), and places a prefill's
+        // image rows itself.
+        let sampling_param = match record.draws {
+            None => parameters.narrow(1, 0, 0)?,
+            Some(_) => parameters.clone(),
         };
-        let (hidden, direct) = match self.model.step(
+        let (hidden, chosen) = self.model.step(
             &batch,
             (&ids, &batch.logits_rows, &sampling_param),
             (&pages, state, exchange.as_ref()),
-            &mut select,
-        ) {
-            Ok((hidden, chosen)) => (Ok(hidden), Some(chosen)),
-            Err(error) => (Err(error), None),
-        };
-        // A failed selection is the step's failure as the runner states it, whatever the
-        // model made of it.
-        if let Some(error) = failure {
-            return Err(error);
+            Some(&record),
+        )?;
+        if joins {
+            return Ok(Vec::new());
         }
-        let hidden = hidden?;
-        let (chosen, valid, scores) = match (selection, direct) {
-            (Some(selected), _) => selected,
-            // A registered `sample` operator (e.g. `packages/mock::Fixed` or distributed greedy
-            // argmax) computes `chosen` directly on device without calling the runner's built-in
-            // `select` hook; sampled buckets mark every row valid via `Column::Valid`.
-            (None, Some(chosen)) => {
-                let valid = draws
-                    .as_ref()
-                    .map(|_| self.column(Column::Valid, rows))
-                    .transpose()?;
-                (chosen, valid, Vec::new())
-            }
-            _ => {
-                return Err(Error::Invariant(format!(
-                    "bucket {bucket}'s forward chose no tokens"
-                )));
-            }
-        };
+        let valid = record.valid;
+        let scores = record.scores.map_or_else(Vec::new, Scores::into_outputs);
 
         // The model's head projects every prompt token's hidden state, a chunk at a time.
         let prompt = match scored {
@@ -684,9 +572,9 @@ impl Forward for StepRunner {
             )));
         }
 
-        // A join reads no input tensor.
-        if bucket.is_expert_join() {
-            return Ok(());
+        // A join's inputs are an idle decode of one row whose row holds no token (`forward`).
+        if bucket.is_expert_join() || self.regions.as_ref().is_some_and(Regions::experts_only) {
+            return self.join_inputs(columns);
         }
 
         // An idle step is a serving step's forward: what a capture records.
@@ -706,7 +594,7 @@ impl Forward for StepRunner {
                 &idle,
                 &speculation::token_rows(&idle, self.layout.drafts()),
                 bucket,
-                &[],
+                (&[], None),
                 columns,
             )?;
             return self.idle_state(bucket, columns);
@@ -727,7 +615,7 @@ impl Forward for StepRunner {
                 &idle,
                 &speculation::token_rows(&idle, self.layout.drafts()),
                 &verify_bucket,
-                &[],
+                (&[], None),
                 columns,
             )?;
             if let Some(speculation) = &self.speculation {
@@ -802,7 +690,9 @@ impl Runner for StepRunner {
     }
 
     fn has_retired(&self) -> bool {
-        self.readback.as_ref().is_some_and(Readback::has_retired)
+        self.readback
+            .as_ref()
+            .is_some_and(|readback| lock(readback).has_retired())
             || self.slots.has_retired()
             || self.graphs.has_retired()
             || self
@@ -816,7 +706,10 @@ impl Runner for StepRunner {
     }
 
     fn drain_retired(&mut self) -> usize {
-        let mut drained = self.readback.as_mut().map_or(0, Readback::drain_retired)
+        let mut drained = self
+            .readback
+            .as_ref()
+            .map_or(0, |readback| lock(readback).drain_retired())
             + self.slots.drain_retired()
             + self.graphs.drain_retired();
         if let Some((_, shape)) = self.prepared.as_mut() {
@@ -864,6 +757,7 @@ impl Runner for StepRunner {
         &self,
         options: &GraphOptions,
         model: Option<&crate::runner::model::Model>,
+        kernels: &Arc<ops::Generation>,
     ) -> Result<Option<Measure>> {
         // Vision runners keep their own fixed encoder buckets rather than causal graph options.
         if self.vision.is_some() {
@@ -874,7 +768,7 @@ impl Runner for StepRunner {
         };
 
         let shape = self.shape(options, model, false, |inputs| {
-            self.graphs.measuring(self.graphs.kernels(), inputs)
+            self.graphs.measuring(Arc::clone(kernels), inputs)
         })?;
         let storage = self.shape_bytes(&shape)?;
 
@@ -972,25 +866,116 @@ impl Runner for StepRunner {
     }
 
     fn kept(&self, graphs: Graphs) -> Result<Option<Box<dyn Forward>>> {
-        let Some((_, kept)) = &self.kept else {
-            return Ok(None);
+        let kept = match (&self.kept, &self.kept_model) {
+            (Some((_, kept)), _) => &kept.model,
+            (None, Some((_, kept))) => &kept.model,
+            (None, None) => return Ok(None),
         };
-        if Arc::ptr_eq(&kept.model, &self.model) {
+        if Arc::ptr_eq(kept, &self.model) {
             return Ok(None);
         }
-        Ok(Some(self.paired(Arc::clone(&kept.model), graphs)?))
+        Ok(Some(self.paired(Arc::clone(kept), graphs)?))
+    }
+
+    fn packages(&self) -> Option<Arc<dyn ops::Packages>> {
+        Some(self.model.packages())
     }
 
     fn compared(&self, graphs: Graphs) -> Result<Option<Box<dyn Forward>>> {
-        let Some((_, prepared)) = &self.prepared else {
-            return Ok(None);
+        let prepared = match (&self.prepared, &self.next_model) {
+            (Some((_, prepared)), _) => &prepared.model,
+            (None, Some((_, next))) => &next.model,
+            (None, None) => return Ok(None),
         };
-        if Arc::ptr_eq(&prepared.model, &self.model) {
+        if Arc::ptr_eq(prepared, &self.model) {
             return Ok(None);
         }
         // The prepared model's compared calls take their references from the serving model.
-        prepared.model.replaces(&self.model);
-        Ok(Some(self.paired(Arc::clone(&prepared.model), graphs)?))
+        prepared.replaces(&self.model);
+        Ok(Some(self.paired(Arc::clone(prepared), graphs)?))
+    }
+
+    /// The capture and rehearsal instances of the serving shape computing with `model`, each
+    /// with the runner policy of `model`'s modules: the buckets the capture instance states are
+    /// those that policy captures, or a vision runner's own fixed encoder buckets.
+    fn instances(
+        &self,
+        model: &crate::runner::model::Model,
+    ) -> Result<Option<crate::runner::Pair>> {
+        let Some(model) = model.text() else {
+            return Ok(None);
+        };
+
+        let capture: Box<dyn Forward> = self.remodeled(model, self.graphs.beside()?)?;
+        let rehearsal: Box<dyn Forward> = self.remodeled(model, self.graphs.rehearsal()?)?;
+        Ok(Some((capture, rehearsal)))
+    }
+
+    /// Holds the instance of the serving shape computing with `model` over graphs beside the
+    /// runner's ([`StepRunner::next_model`]): the runner's own graphs prepare the generation's
+    /// buckets, and the instance writes the host values of the steps that compute at it.
+    fn prepare_model(&mut self, number: u64, model: &crate::runner::model::Model) -> Result<bool> {
+        let Some(model) = model.text() else {
+            return Ok(false);
+        };
+        if self.next_model.is_some() || self.kept_model.is_some() || self.prepared.is_some() {
+            return Err(Error::State(
+                "a runner computes with one other model at a time: a generation's model is held",
+            ));
+        }
+
+        let next = self.remodeled(model, self.graphs.beside()?)?;
+        self.next_model = Some((number, next));
+        Ok(true)
+    }
+
+    /// The runner serves the prepared model and its policy, and the instance that held them
+    /// holds what served ([`StepRunner::kept_model`]).
+    fn switch_model(&mut self, number: u64) -> Result<bool> {
+        let Some((prepared, mut next)) = self.next_model.take() else {
+            return Ok(false);
+        };
+        if prepared != number {
+            self.next_model = Some((prepared, next));
+            return Err(Error::Invariant(format!(
+                "generation {number} switches, and the runner prepared the model of generation \
+                 {prepared}"
+            )));
+        }
+
+        self.exchange_model(&mut next);
+        self.kept_model = Some((number, next));
+        Ok(true)
+    }
+
+    fn commit_model(&mut self, number: u64) -> bool {
+        match self.kept_model.take() {
+            // The kept model's last step ended: the worker committed behind every batch that
+            // computed at the kept generation.
+            Some((kept, _)) if kept == number => true,
+            other => {
+                self.kept_model = other;
+                false
+            }
+        }
+    }
+
+    fn rollback_model(&mut self, number: u64) {
+        if self
+            .next_model
+            .as_ref()
+            .is_some_and(|(prepared, _)| *prepared == number)
+        {
+            self.next_model = None;
+            return;
+        }
+        match self.kept_model.take() {
+            Some((kept, mut instance)) if kept == number => {
+                // The kept model and its policy serve again from the next step on.
+                self.exchange_model(&mut instance);
+            }
+            other => self.kept_model = other,
+        }
     }
 
     fn reference(&self, graphs: Graphs) -> Result<Option<Box<dyn Forward>>> {
@@ -1101,6 +1086,11 @@ impl Runner for StepRunner {
     /// reads each row's state from its live block, which the forward copies into the row's
     /// block of the set and advances there (`columns::scratch_state`), and keeps no checkpoint.
     ///
+    /// A batch whose rows name no request slot is one the engine formed (`synthetic`): its rows
+    /// read and write the scratch page set alone, their history and their states being what the
+    /// paired forwards before them left in it. A verification of such rows computes over the set
+    /// too ([`StepRunner::prepare_scratch_verification`]).
+    ///
     /// # Errors
     ///
     /// As [`Runner::prepare_inputs`]; [`Error::Unsupported`] for a member of an expert union,
@@ -1115,7 +1105,8 @@ impl Runner for StepRunner {
             ));
         }
         let bucket = self.choose(batch)?;
-        if bucket.is_verify() {
+        let served = batch.columns.slots.iter().any(|slot| *slot >= 0);
+        if bucket.is_verify() && served {
             return self.prepare_paired_verification(batch, bucket, tables);
         }
         if self.scratch.is_empty() {
@@ -1133,27 +1124,15 @@ impl Runner for StepRunner {
 
         let rows = &batch.columns.rows;
         let spans = columns::scratch_spans(rows, self.config.page_size)?;
-        let needed = spans.last().map_or(0, |span| span.end);
-
-        // A model that keeps a recurrent state advances each of the bucket's rows' states in a
-        // block of the set's pages after those the contexts take.
-        let blocks = self.scratch_blocks(needed, bucket.rows);
-        let taken = needed + bucket.rows * self.config.state_units;
-        if taken > self.config.scratch_pages {
+        if let Some(reason) = self.outgrows_scratch(batch, &spans) {
             self.paired.set(false);
-            self.graphs.unpaired(
-                &bucket,
-                format!(
-                    "batch {}: its {} rows' contexts and states take {taken} scratch pages of {} \
-                     tokens and the scratch page set holds {}",
-                    batch.id.0,
-                    spans.len(),
-                    self.config.page_size,
-                    self.config.scratch_pages
-                ),
-            );
+            self.verification.set(false);
+            self.graphs.unpaired(&bucket, reason);
             return Ok(bucket);
         }
+        // A model that keeps a recurrent state advances each state row's state in its block of
+        // the set's pages after those the contexts take.
+        let blocks = self.scratch_blocks(bucket.rows);
 
         let mapping = columns::scratch_column(
             &rows.cache_positions,
@@ -1162,12 +1141,13 @@ impl Runner for StepRunner {
             &spans,
             self.config.page_size,
         )?;
-        self.fill(batch, &bucket, tables, &mapping, Some(&spans))?;
-        // No row an earlier batch's image marked stays marked.
-        self.place_images(batch, &[])?;
+        if bucket.is_verify() {
+            return self.prepare_scratch_verification(batch, bucket, tables, (&mapping, &spans));
+        }
 
-        // A recurrent state is read from each row's live block and advanced in the row's block
-        // of the set; no checkpoint is kept.
+        // The state columns join the batch's own before the input block is written, so the
+        // forward reads the scratch blocks they name and no live block or checkpoint.
+        self.fill_inputs(batch, &bucket, tables, &mapping, Some(&spans))?;
         if let Some(class) = self.config.state_class {
             columns::scratch_state(
                 &self.layout,
@@ -1178,6 +1158,9 @@ impl Runner for StepRunner {
                 &mut self.inputs,
             )?;
         }
+        self.write_inputs(&bucket)?;
+        // No row an earlier batch's image marked stays marked.
+        self.place_images(batch, &[])?;
 
         // The rows' cached history reaches their scratch pages ahead of the forward.
         let first: Vec<u32> = spans.iter().map(|span| span.start).collect();
@@ -1188,13 +1171,43 @@ impl Runner for StepRunner {
         Ok(bucket)
     }
 
+    /// The synthetic sequences of the generation being prepared (`synthetic`): one for each kind
+    /// of step among the buckets it examines, or among every captured bucket when it examines
+    /// none of these graphs' (a generation that reshapes the runner, whose paired forwards
+    /// compare over the serving shape). None for a runner that computes no paired forward of its
+    /// own: a member of an expert union, or one lent no scratch page set.
+    fn synthetic(&self) -> Result<Vec<Vec<Batch>>> {
+        if self.union.is_some() || self.scratch.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let examined = self.graphs.examined();
+        let compared = match examined.is_empty() {
+            true => self.graphs.buckets(),
+            false => examined,
+        };
+        let runner = synthetic::Runner {
+            served: &self.buckets,
+            page_size: self.config.page_size,
+            max_kv_len: self.config.max_kv_len,
+            drafts: self
+                .speculation
+                .as_ref()
+                .map_or(0, |speculation| speculation.drafts),
+            slots: self.config.slots,
+            vocabulary: self.model.vocabulary(),
+        };
+        synthetic::sequences(&runner, &compared)
+    }
+
     /// Launches the step of `batch` without waiting for it, when the batch overlaps
     /// ([`StepRunner::overlaps`]): steps 1 to 7 of the module documentation and the copy of
-    /// its outputs to the host are issued, and `resume` is called from the runner's lander thread
-    /// once the device has completed them. The worker meanwhile takes its next job, which may
-    /// be the next step, issued on the stream behind this one; [`Runner::execute`] of the batch
-    /// then lands it. A batch that does not overlap starts nothing.
-    fn start(&mut self, batch: &Batch, tables: &BlockTables, resume: Waker) -> Result<bool> {
+    /// its outputs to the host are issued, and the runner's lander thread lands the step once the
+    /// device has completed it, then calls `resume`. The worker meanwhile takes its next job,
+    /// which may be the next step, issued on the stream behind this one; [`Runner::execute`] of
+    /// the batch then settles it with the outputs the lander assembled. A batch that does not
+    /// overlap starts nothing.
+    fn start(&mut self, batch: &Arc<Batch>, tables: &BlockTables, resume: Waker) -> Result<bool> {
         if !self.overlaps(batch) {
             return Ok(false);
         }
@@ -1203,40 +1216,48 @@ impl Runner for StepRunner {
         }
 
         let flight = self.launch(batch, tables, Instant::now())?;
-        let event = self
-            .readback
-            .as_ref()
-            .map(|readback| readback.event(&flight.pending))
-            .ok_or(Error::State(
-                "the runner's graphs hold no device to read a step from",
-            ))?;
-        let watched = self
-            .lander
-            .as_ref()
-            .ok_or(Error::State("a runner's lander thread has stopped"))
-            .and_then(|lander| lander.watch(event, resume));
+        let readback = Arc::clone(self.readback.as_ref().ok_or(Error::State(
+            "the runner's graphs hold no device to read a step from",
+        ))?);
+        let landed = Arc::new(Landed::default());
+        let event = lock(&readback).event(&flight.pending);
+        let landing = Landing {
+            flight,
+            batch: Arc::clone(batch),
+            event,
+            readback,
+            landed: Arc::clone(&landed),
+            resume,
+        };
+        let watched = match &self.lander {
+            Some(lander) => lander.watch(landing),
+            None => Err(landing),
+        };
 
-        // A step no thread waits for would never land: it is read here, which frees its turn,
+        // A step no thread lands would never be read: it is read here, which frees its turn,
         // and the batch fails.
-        if let Err(error) = watched {
-            let _ = self.land(batch, flight);
-            return Err(error);
+        if let Err(landing) = watched {
+            let _ = land(&mut lock(&landing.readback), batch, landing.flight);
+            return Err(Error::State("a runner's lander thread has stopped"));
         }
-        self.flights.push_back(flight);
+        self.flights.push_back((batch.id, landed));
         Ok(true)
     }
 
-    /// One step of `batch` over `tables` (module documentation), or the landing of the step
-    /// [`Runner::start`] launched for it. It returns once the device completed the step and the
-    /// copies [`Runner::copy`] issued for it, whether the step was served or failed.
+    /// One step of `batch` over `tables` (module documentation), or the settling of the step
+    /// [`Runner::start`] launched for it, whose outputs its lander thread landed. It returns once
+    /// the device completed the step and the copies [`Runner::copy`] issued for it, whether the
+    /// step was served or failed.
     fn execute(&mut self, batch: &Batch, tables: &BlockTables) -> Result<BatchOutput> {
         let launched = self
             .flights
             .iter()
-            .position(|flight| flight.batch == batch.id)
+            .position(|(id, _)| *id == batch.id)
             .and_then(|at| self.flights.remove(at));
         let served = match launched {
-            Some(flight) => self.land(batch, flight),
+            Some((_, landed)) => lock(&landed.0).take().unwrap_or(Err(Error::State(
+                "a step's settling turn came before its lander landed it",
+            ))),
             None => self.serve(batch, tables),
         };
 

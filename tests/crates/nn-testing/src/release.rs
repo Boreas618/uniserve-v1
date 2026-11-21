@@ -1,15 +1,14 @@
-//! Released checkpoints by identifier: a Hugging Face model repository at a pinned commit,
-//! resolved through the standard Hugging Face cache.
+//! Released checkpoints by Hugging Face repository identifier, resolved from a local models
+//! directory (`UNISERVE_MODELS_DIR`) or through the standard Hugging Face cache.
 //!
 //! The cache is the one every Hugging Face client shares, configured by the standard
 //! environment: `HF_HUB_CACHE`, or `HF_HOME/hub`, or `~/.cache/huggingface/hub`; `HF_ENDPOINT`
 //! for a mirror; `HF_TOKEN`, or the token file under `HF_HOME`, for a gated repository; and
-//! `HF_HUB_OFFLINE` for a host that reads the cache alone, which its operator populated
-//! beforehand (`hf download <repository> --revision <commit>`). Online, the files of the pinned
-//! commit the cache lacks are fetched into it first.
+//! `HF_HUB_OFFLINE` for a host that reads the cache alone. Online, files the cache lacks are
+//! fetched into it first.
 //!
-//! A release that cannot be resolved fails the test, naming the repository and the commit: a
-//! test that reads a release never passes without it.
+//! A release that cannot be resolved fails the test, naming the repository: a test that reads a
+//! release never passes without it.
 
 use std::path::PathBuf;
 
@@ -17,94 +16,52 @@ use hf_hub::api::sync::ApiBuilder;
 use hf_hub::{Cache, Repo, RepoType};
 use nn::{Checkpoint, Library, Source, Sources};
 
-/// A released checkpoint: a Hugging Face model repository at a pinned commit.
+/// A released checkpoint identified by its Hugging Face model repository (`owner/name`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Release {
-    /// The repository's id, `owner/name`.
+    /// The repository identifier, `owner/name`.
     pub repository: &'static str,
-    /// The commit the release is pinned at, its full hash: a branch or a tag would let the
-    /// tested files change under the test.
-    pub revision: &'static str,
 }
 
 impl std::fmt::Display for Release {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}@{}", self.repository, self.revision)
+        formatter.write_str(self.repository)
     }
 }
 
 impl Release {
-    /// The release's snapshot directory in the Hugging Face cache: every file of the
-    /// repository at the pinned commit. Online, the files the cache lacks are fetched first;
-    /// with `HF_HUB_OFFLINE` set the cache alone is read.
+    /// Constructs a release handle for `repository` (`owner/name`).
+    pub const fn new(repository: &'static str) -> Self {
+        Self { repository }
+    }
+
+    /// Resolves the release directory from `UNISERVE_MODELS_DIR` (if present locally) or from the
+    /// standard Hugging Face cache, fetching missing files when online.
     ///
     /// # Panics
     ///
-    /// Naming the repository and the commit, when the hub cannot list or serve the commit's
-    /// files, or, offline, when the cache holds no snapshot of the commit.
+    /// Naming the repository when the checkpoint is absent locally and cannot be resolved from
+    /// the cache or hub.
     pub fn snapshot(&self) -> PathBuf {
-        let cache = cache();
-        let repo = Repo::with_revision(
-            self.repository.to_owned(),
-            RepoType::Model,
-            self.revision.to_owned(),
-        );
-        let snapshot = cache.repo(repo.clone()).pointer_path(self.revision);
-
-        if offline() {
-            assert!(
-                snapshot.is_dir(),
-                "{self} is not in the Hugging Face cache at {}, and HF_HUB_OFFLINE forbids \
-                 fetching it",
-                cache.path().display()
-            );
-            return snapshot;
-        }
-
-        let mut builder = ApiBuilder::from_cache(cache).with_token(token());
-        if let Some(endpoint) = std::env::var_os("HF_ENDPOINT") {
-            builder = builder.with_endpoint(endpoint.to_string_lossy().into_owned());
-        }
-        let api = builder
-            .build()
-            .unwrap_or_else(|error| panic!("{self}: a Hugging Face client: {error}"));
-        let remote = api.repo(repo);
-
-        // The listing at the pinned commit is the release's file set, and the commit it
-        // resolves to is the pin itself.
-        let listing = remote
-            .info()
-            .unwrap_or_else(|error| panic!("{self}: the hub's listing of the commit: {error}"));
-        assert_eq!(
-            listing.sha, self.revision,
-            "{self}: the pin names commit {}, not a commit hash",
-            listing.sha
-        );
-
-        for sibling in &listing.siblings {
-            if !snapshot.join(&sibling.rfilename).exists() {
-                remote.download(&sibling.rfilename).unwrap_or_else(|error| {
-                    panic!("{self}: fetching {}: {error}", sibling.rfilename)
-                });
-            }
-        }
-        snapshot
+        self.resolve().directory
     }
 
-    /// The release's snapshot ([`Release::snapshot`]) as the source a loader keys its files by:
-    /// the repository's files at the pinned commit.
+    /// The release as a checkpoint [`Source`] keyed by its resolved directory or hub snapshot.
     pub fn source(&self) -> Source {
-        Source::snapshot(self.repository, self.revision, self.snapshot())
+        let resolved = self.resolve();
+        match resolved.revision {
+            Some(revision) => Source::snapshot(self.repository, revision, resolved.directory),
+            None => Source::Local(resolved.directory),
+        }
     }
 
-    /// The transformers checkpoint of the release's snapshot, opened by the shard set it
-    /// declares.
+    /// The transformers checkpoint of the release, opened by the shard set it declares.
     pub fn checkpoint(&self) -> Checkpoint {
         Checkpoint::shards(&self.source(), Library::Transformers)
             .unwrap_or_else(|error| panic!("{self}: {error}"))
     }
 
-    /// The release as a deployment names it alone: its snapshot, with no base release and no
+    /// The release as a deployment names it alone: its checkpoint, with no base release and no
     /// adapter.
     pub fn sources(&self) -> Sources {
         Sources {
@@ -113,6 +70,90 @@ impl Release {
             adapter: None,
         }
     }
+
+    fn resolve(&self) -> Resolved {
+        if let Some(directory) = self.local_directory() {
+            return Resolved {
+                directory,
+                revision: None,
+            };
+        }
+
+        let cache = cache();
+        let repo = Repo::new(self.repository.to_owned(), RepoType::Model);
+        if let Some(resolved) = cached_snapshot(&cache, &repo) {
+            return resolved;
+        }
+
+        assert!(
+            !offline(),
+            "{self} is not in the Hugging Face cache at {}, and HF_HUB_OFFLINE forbids \
+             fetching it",
+            cache.path().display()
+        );
+
+        let mut builder = ApiBuilder::from_cache(cache.clone()).with_token(token());
+        if let Some(endpoint) = std::env::var_os("HF_ENDPOINT") {
+            builder = builder.with_endpoint(endpoint.to_string_lossy().into_owned());
+        }
+        let api = builder
+            .build()
+            .unwrap_or_else(|error| panic!("{self}: a Hugging Face client: {error}"));
+        let remote = api.repo(repo.clone());
+        let listing = remote
+            .info()
+            .unwrap_or_else(|error| panic!("{self}: the hub's listing: {error}"));
+        let repo_cache = cache.repo(repo);
+        let snapshot = repo_cache.pointer_path(&listing.sha);
+
+        for sibling in &listing.siblings {
+            if !snapshot.join(&sibling.rfilename).exists() {
+                remote.download(&sibling.rfilename).unwrap_or_else(|error| {
+                    panic!("{self}: fetching {}: {error}", sibling.rfilename)
+                });
+            }
+        }
+        let _ = repo_cache.create_ref(&listing.sha);
+        Resolved {
+            directory: snapshot,
+            revision: Some(listing.sha),
+        }
+    }
+
+    fn local_directory(&self) -> Option<PathBuf> {
+        let root = std::env::var_os("UNISERVE_MODELS_DIR")?;
+        let name = self
+            .repository
+            .split_once('/')
+            .map_or(self.repository, |(_, name)| name);
+        let candidate = PathBuf::from(root).join(name);
+        candidate.is_dir().then_some(candidate)
+    }
+}
+
+struct Resolved {
+    directory: PathBuf,
+    revision: Option<String>,
+}
+
+/// Looks up an existing cached snapshot for `repo` via its default ref pointer without hitting
+/// the network.
+fn cached_snapshot(cache: &Cache, repo: &Repo) -> Option<Resolved> {
+    let ref_path = cache
+        .path()
+        .join(repo.folder_name())
+        .join("refs")
+        .join(repo.revision());
+    let revision = std::fs::read_to_string(ref_path).ok()?;
+    let revision = revision.trim();
+    if revision.is_empty() {
+        return None;
+    }
+    let directory = cache.repo(repo.clone()).pointer_path(revision);
+    directory.is_dir().then(|| Resolved {
+        directory,
+        revision: Some(revision.to_owned()),
+    })
 }
 
 /// The Hugging Face cache the environment configures: `HF_HUB_CACHE`, or `HF_HOME/hub`, or

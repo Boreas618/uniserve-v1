@@ -1346,14 +1346,18 @@ impl Scheduler {
     }
 
     /// Submits the `Commit`s of the blocks the output of request `id`'s call in `batch`'s row
-    /// `row` showed full ([`Kv::commit_filled`]).
-    pub(super) fn commit_filled(&mut self, id: RequestId, batch: &Batch, row: usize) {
+    /// `row`, which started at cache position `start`, showed full ([`Kv::commit_filled`]).
+    pub(super) fn commit_filled(
+        &mut self,
+        id: RequestId,
+        (batch, row, start): (&Batch, usize, u32),
+    ) {
         let Some(request) = self.requests.get_mut(&id) else {
             return;
         };
-        let commits = self
-            .kv
-            .commit_filled(request, (batch, row), &self.groups, &self.budget);
+        let commits =
+            self.kv
+                .commit_filled(request, (batch, row, start), &self.groups, &self.budget);
         for commit in commits {
             self.submit(commit);
         }
@@ -1383,13 +1387,19 @@ impl Scheduler {
     }
 
     /// Submits the `Release`s of what no later call of request `id` reads after its call in
-    /// `batch`'s row `row` ([`Kv::give_up_behind`]).
-    pub(super) fn give_up_behind(&mut self, id: RequestId, batch: &Batch, row: usize) {
+    /// `batch`'s row `row`, which started at cache position `start` ([`Kv::give_up_behind`]).
+    pub(super) fn give_up_behind(
+        &mut self,
+        id: RequestId,
+        (batch, row, start): (&Batch, usize, u32),
+    ) {
         let Some(request) = self.requests.get_mut(&id) else {
             return;
         };
         let context = (&self.groups[..], &self.config);
-        let releases = self.kv.give_up_behind(request, (batch, row), context);
+        let releases = self
+            .kv
+            .give_up_behind(request, (batch, row, start), context);
         for release in releases {
             self.submit(release);
         }

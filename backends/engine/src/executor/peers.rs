@@ -212,7 +212,7 @@ pub fn accept(
                     registration.rank,
                     registration.engine,
                     registration.version,
-                    proto::BUILD
+                    proto::ENGINE_BUILD
                 )));
             }
             if accepted.iter().any(|(rank, _)| *rank == registration.rank) {
@@ -288,7 +288,7 @@ pub fn register(address: &str, rank: u32, engine: u64, timeout: Duration) -> Res
         .send(&PeerRegistration {
             rank,
             engine,
-            version: proto::BUILD.to_owned(),
+            version: proto::ENGINE_BUILD.to_owned(),
         })
         .map_err(|error| Error::transport_source("sending this process's registration", error))?;
 

@@ -437,10 +437,9 @@ fn a_shrinking_drain_gives_the_device_memory_back_as_requests_end() {
 }
 
 /// A request running when a drain to an epoch of another layout begins steps on to its end, as
-/// the shrink gives back only what no live request holds (SD §3.8: the serving scheduler keeps
-/// stepping its running requests until they end or the deadline; §10 E9, E10 and E12: no request
-/// fails for the shrink, and one that needs units waits for the capacity words). The drain is
-/// responded once it ended.
+/// the shrink gives back only what no live request holds: the serving scheduler keeps stepping its
+/// running requests until they end or the deadline, no request fails for the shrink, and one that
+/// needs units waits for capacity. The drain is responded once it ended.
 #[test]
 fn a_request_running_through_a_shrinking_drain_steps_on_to_its_end() {
     let mut harness = Deployment::tokens().build();

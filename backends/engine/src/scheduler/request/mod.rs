@@ -87,6 +87,11 @@ pub(crate) struct Request {
     pub num_prompt_tokens: u32,
     /// Tokens written or scheduled to be.
     pub num_computed_tokens: u32,
+    /// Of `num_computed_tokens`, the tokens of the decodes and verifications in flight: a call
+    /// adds its tokens when it is scheduled, a verification as if each of its drafts stood, and
+    /// takes them off when its output is applied, which takes back the drafts it rejected
+    /// (vLLM's `num_output_placeholders`).
+    pub num_tokens_in_flight: u32,
     /// The tokens of its prefix hit, over all tiers.
     pub num_cached_tokens: u32,
     /// Of `num_cached_tokens`, the tokens its admission loaded from the host tier: the hit
@@ -254,6 +259,7 @@ impl Request {
             token_ids,
             num_prompt_tokens,
             num_computed_tokens: 0,
+            num_tokens_in_flight: 0,
             num_cached_tokens: 0,
             num_host_tokens: 0,
             listing: 0,
@@ -313,6 +319,14 @@ impl Request {
         let scheduled = self.scheduled.get(function).copied().unwrap_or(0);
         let completed = self.completed.get(function).copied().unwrap_or(0);
         scheduled.saturating_sub(completed)
+    }
+
+    /// The tokens the calls whose outputs were applied computed: `num_computed_tokens` without
+    /// those of the decodes and verifications in flight, whose outputs may still take back a
+    /// verification's rejected drafts. The keys of every cache position before it are written.
+    pub(crate) fn landed_tokens(&self) -> u32 {
+        self.num_computed_tokens
+            .saturating_sub(self.num_tokens_in_flight)
     }
 
     /// Whether no call of the request is in flight.
@@ -399,7 +413,7 @@ impl Request {
             "encode_image" => self.idle() && self.encodes_next(ImageEncoder::Vision, groups),
             "encode_latent" => self.idle() && self.encodes_next(ImageEncoder::Latent, groups),
             "decode" => acknowledged && generates && !speculates && self.pipelines(request, window),
-            "verify" => acknowledged && generates && speculates && self.idle(),
+            "verify" => acknowledged && generates && speculates && self.pipelines(request, window),
             "refill" => {
                 acknowledged
                     && computed
@@ -486,65 +500,56 @@ impl Request {
         self.event_credit >= needed
     }
 
-    /// How many drafts the request's next verification carries, `spec_token_ids[..drafts]`.
-    pub(crate) fn drafts(&self, eos: &[u32]) -> u32 {
+    /// How many drafts the request's next verification computes at most: the proposals its
+    /// slot's progress holds on the device after its steps in flight, which the host learns only
+    /// when they land, so the verification is the bound and the device commits what stands
+    /// (`Forward::positions`). The bound is the deployment's drafts, held to the tokens the
+    /// request may still generate after its steps in flight at their bounds, and to the positions
+    /// whose banned tokens the host states alike: the end-of-sequence floor of `min_tokens` holds
+    /// at every one or at none, and a request that bans words, which the device's drafts would
+    /// complete, verifies none. A draft cache behind the request's landed tokens has proposed
+    /// nothing: the request refills it first.
+    pub(crate) fn drafts(&self) -> u32 {
         let Some(request) = self.generation() else {
             return 0;
         };
-        if self.num_draft_tokens < self.num_computed_tokens {
+        if self.num_draft_tokens < self.landed_tokens()
+            || !request.sampling.bad_words_ids.is_empty()
+        {
             return 0;
         }
 
+        let generated = u64::from(self.generated()) + u64::from(self.num_tokens_in_flight);
         let limit = u64::try_from(request.max_und_tokens).unwrap_or(u64::MAX);
-        let remaining = limit
-            .saturating_sub(u64::from(self.generated()))
-            .saturating_sub(1);
-        let most = self
-            .spec_token_ids
-            .len()
-            .min(self.draft_limit as usize)
-            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
-        let proposals = self.spec_token_ids.get(..most).unwrap_or_default();
+        let remaining = limit.saturating_sub(generated).saturating_sub(1);
+        let floor = u64::try_from(request.sampling.min_tokens).unwrap_or(u64::MAX);
+        let banned = match u64::from(self.generated()) >= floor {
+            true => u64::MAX,
+            false => floor.saturating_sub(1).saturating_sub(generated),
+        };
 
-        let first = self.banned(eos, 0, &[]);
-        let uniform = (1..=most)
-            .take_while(|&ahead| {
-                self.banned(eos, 0, proposals.get(..ahead).unwrap_or_default()) == first
-            })
-            .count();
-        len32(uniform)
+        let most = u64::from(self.draft_limit).min(remaining).min(banned);
+        u32::try_from(most).unwrap_or(u32::MAX)
     }
 
-    /// The tokens a token request may not sample at the position after its generated tokens.
-    pub(crate) fn banned(&self, eos: &[u32], ahead: u32, drafts: &[u32]) -> Vec<u32> {
+    /// Whether the banned tokens of the request's next row depend on the outcome of its steps in
+    /// flight: under the `min_tokens` floor that a verification in flight may or may not have
+    /// reached, or with words it bans, which tokens still on the device may complete. The host
+    /// states a row's bans, so such a row waits until the steps land (`uniserve::progress`: a row
+    /// whose inputs the host computes is issued once they are known).
+    pub(crate) fn bans_await_landing(&self) -> bool {
         let Some(request) = self.generation() else {
-            return Vec::new();
+            return false;
         };
+        if self.num_tokens_in_flight == 0 || self.in_flight("verify") == 0 {
+            return false;
+        }
         let sampling = &request.sampling;
-        let generated = self.generated_ids();
+        let landed = self.generated() as usize;
+        let reached = landed + self.num_tokens_in_flight as usize;
 
-        let mut banned = Vec::new();
-        let count = usize::try_from(self.generated().saturating_add(ahead)).unwrap_or(usize::MAX);
-        if count.saturating_add(drafts.len()) < sampling.min_tokens {
-            banned.extend_from_slice(eos);
-        }
-        for word in &sampling.bad_words_ids {
-            let Some((&last, prefix)) = word.split_last() else {
-                continue;
-            };
-            let matches = if prefix.len() <= drafts.len() {
-                drafts.ends_with(prefix)
-            } else {
-                let (head, tail) = prefix.split_at(prefix.len() - drafts.len());
-                tail == drafts && generated.ends_with(head)
-            };
-            if matches {
-                banned.push(last);
-            }
-        }
-        banned.sort_unstable();
-        banned.dedup();
-        banned
+        !sampling.bad_words_ids.is_empty()
+            || (landed < sampling.min_tokens && reached >= sampling.min_tokens)
     }
 
     /// The first token a refill of the request's draft cache evaluates.
@@ -716,11 +721,17 @@ impl Request {
         position.saturating_sub(rows)
     }
 
-    /// Whether a decode may join behind the request's calls in flight.
+    /// Whether a decode or a verification may join behind the request's calls in flight: it
+    /// continues its slot's progress on the device, so it waits for no step before it, unless a
+    /// call that writes no token step is in flight, the request's window is full, the steps in
+    /// flight may reach its limit, or its bans depend on what they commit
+    /// ([`Request::bans_await_landing`]; a word of more than one token is completed by tokens
+    /// still on the device).
     fn pipelines(&self, request: &GenerationRequest, window: u32) -> bool {
-        let ahead = self
-            .in_flight("prefill")
-            .saturating_add(self.in_flight("decode"));
+        let ahead = ["prefill", "decode", "verify"]
+            .into_iter()
+            .map(|function| self.in_flight(function))
+            .fold(0, u32::saturating_add);
         if ahead == 0 {
             return true;
         }
@@ -728,14 +739,18 @@ impl Request {
         let others = self
             .scheduled
             .keys()
-            .filter(|function| !matches!(function.as_str(), "prefill" | "decode"))
+            .filter(|function| !matches!(function.as_str(), "prefill" | "decode" | "verify"))
             .any(|function| self.in_flight(function) > 0);
         let single = request
             .sampling
             .bad_words_ids
             .iter()
             .all(|word| word.len() <= 1);
-        !others && single && ahead < window && !self.reaches_limit()
+        !others
+            && single
+            && ahead < window
+            && !self.reaches_limit()
+            && !self.bans_await_landing()
     }
 
     /// Whether the token calls of the request in flight may sample the last token its limit allows.

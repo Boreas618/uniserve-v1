@@ -120,10 +120,13 @@ fn running(request: GenerationRequest) -> Request {
 }
 
 /// Schedules `calls` calls of `function` without completing them; a prefill or decode computes
-/// its tokens when scheduled.
+/// its tokens when scheduled, and a decode's or a verification's stay in flight.
 fn schedule(request: &mut Request, function: &str, calls: u32, tokens: u32) {
     *request.scheduled.entry(function.to_owned()).or_default() += calls;
     request.num_computed_tokens += tokens;
+    if matches!(function, "decode" | "verify") {
+        request.num_tokens_in_flight += tokens;
+    }
 }
 
 /// Commits `generated` output tokens.
@@ -340,11 +343,11 @@ fn a_request_that_transfers_decodes_nothing() {
     assert!(request.ready("decode", &groups));
 }
 
-/// A speculating deployment verifies instead of decoding, never behind another call, and
-/// refills a draft cache that does not cover the computed tokens; a refill is never the
-/// request's named function.
+/// A speculating deployment verifies instead of decoding, behind the verifications in flight up
+/// to the request's window, and refills a draft cache that does not cover the computed tokens; a
+/// refill is never the request's named function.
 #[test]
-fn a_speculating_request_verifies_alone_and_refills_its_drafts() {
+fn a_speculating_request_pipelines_its_verifications_and_refills_its_drafts() {
     let functions = ["prefill", "decode", "verify", "refill"];
     let groups = [group(0, &functions, 2, 64)];
     let mut request = running(tokens(&[1, 2, 3], 8));
@@ -361,34 +364,74 @@ fn a_speculating_request_verifies_alone_and_refills_its_drafts() {
     request.num_draft_tokens = 3;
     assert!(!request.ready("refill", &groups));
     schedule(&mut request, "verify", 1, 2);
-    assert!(!request.ready("verify", &groups));
+    assert!(request.ready("verify", &groups), "one in flight of a window of 2");
+    schedule(&mut request, "verify", 1, 2);
+    assert!(!request.ready("verify", &groups), "the window is full");
 }
 
-/// A verification carries the proposals while the draft cache covers the computed tokens,
-/// one fewer than the tokens left, cut where the banned tokens change.
+/// A verification computes the deployment's drafts while the draft cache covers the landed
+/// tokens, held to one fewer than the tokens left after the steps in flight at their bound and
+/// to the positions the `min_tokens` floor bans alike; a request that bans words verifies none.
 #[test]
-fn drafts_stop_where_the_banned_tokens_change() {
+fn drafts_are_bounded_by_the_tokens_left_and_the_floor() {
     let mut input = tokens(&[1], 8);
-    input.sampling.min_tokens = 3;
+    input.sampling.min_tokens = 4;
+    let mut request = running(input);
+    generate(&mut request, &[4]);
+
+    request.num_draft_tokens = 0;
+    assert_eq!(request.drafts(), 0, "the draft cache is behind");
+    request.num_draft_tokens = request.num_computed_tokens;
+    // One generated of a floor of 4: positions 2 and 3 are banned alike, 4 is not.
+    assert_eq!(request.drafts(), 2);
+
+    generate(&mut request, &[4, 4, 4]);
+    request.num_draft_tokens = request.num_computed_tokens;
+    assert_eq!(
+        request.drafts(),
+        request.draft_limit.min(3),
+        "4 generated of 8"
+    );
+
+    // A verification in flight at its bound leaves fewer tokens to generate.
+    request.num_tokens_in_flight = 2;
+    request.num_computed_tokens += 2;
+    assert_eq!(request.drafts(), 1, "4 generated and 2 in flight of 8");
+
+    let mut input = tokens(&[1], 8);
     input.sampling.bad_words_ids = vec![vec![6, 9]];
     let mut request = running(input);
     generate(&mut request, &[4]);
-    request.spec_token_ids = vec![5, 6, 7, 8];
+    request.num_draft_tokens = request.num_computed_tokens;
+    assert_eq!(
+        request.drafts(),
+        0,
+        "the device's drafts may complete a banned word"
+    );
+}
 
-    assert_eq!(request.drafts(&[EOS]), 0, "the draft cache is behind");
-    request.num_draft_tokens = request.num_computed_tokens;
-    // The floor of 3 bans the end-of-sequence token after 1 + 1 generated, not after 1 + 2.
-    assert_eq!(request.banned(&[EOS], 0, &[5]), [EOS]);
-    assert_eq!(request.banned(&[EOS], 0, &[5, 6]), [9]);
-    assert_eq!(request.drafts(&[EOS]), 1);
+/// A row waits for a verification in flight only when the bans it states depend on how many
+/// tokens that verification commits: across the `min_tokens` floor, or with banned words.
+#[test]
+fn bans_wait_for_a_verification_that_may_cross_the_floor() {
+    let mut input = tokens(&[1], 16);
+    input.sampling.min_tokens = 3;
+    let mut request = running(input);
+    generate(&mut request, &[4]);
+    assert!(!request.bans_await_landing(), "nothing in flight");
 
-    request.spec_token_ids = vec![5, 5, 5, 5];
-    generate(&mut request, &[4, 4]);
-    request.num_draft_tokens = request.num_computed_tokens;
-    assert_eq!(request.drafts(&[EOS]), 4);
-    generate(&mut request, &[4, 4, 4]);
-    request.num_draft_tokens = request.num_computed_tokens;
-    assert_eq!(request.drafts(&[EOS]), 1, "6 generated of 8");
+    schedule(&mut request, "verify", 1, 4);
+    assert!(
+        request.bans_await_landing(),
+        "1 generated, up to 5 in flight, floor 3"
+    );
+
+    let mut input = tokens(&[1], 16);
+    input.sampling.min_tokens = 1;
+    let mut request = running(input);
+    generate(&mut request, &[4]);
+    schedule(&mut request, "verify", 1, 4);
+    assert!(!request.bans_await_landing(), "the floor is reached");
 }
 
 /// A refill starts where the draft cache ends when the state checkpoint there is kept, from

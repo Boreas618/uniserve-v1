@@ -6,28 +6,33 @@
 //! generation's buckets in order ([`Work`]) at warm-up and when a generation update is prepared,
 //! and for each bucket in turn:
 //!
-//! 1. examines it: a profile run of its forward, which states whether it keeps its graph or is
-//!    captured under the generation's kernels, and whether it launches a native kernel the
-//!    serving generation does not hold ([`Graphs::examine`]);
-//! 2. rehearses it when it does: its forward runs once over idle inputs on a stream of its own,
-//!    in memory of its own, so the kernel's first use happens outside any capture
-//!    ([`Graphs::rehearse`]);
+//! 1. examines it: a meta forward over the runner's region, whose launches state whether it
+//!    keeps its graph or is captured under the generation's kernels ([`Graphs::examine`]); a
+//!    bucket of a warm-up, whose launches the start's one profile pass states, and one a
+//!    generation of another model examined before handing it over ([`Work::buckets`]), is
+//!    captured without an examination;
+//! 2. rehearses it when it launches a native kernel whose first use has not run on the device
+//!    ([`Graphs::first_uses`]): its forward runs once over idle inputs on a stream of its own, in
+//!    memory of its own, so the kernel's first use happens outside any capture
+//!    ([`Graphs::rehearse`]); the thread records the kernels it rehearsed, so each native kernel
+//!    is rehearsed once on the device, by the first bucket that launches it;
 //! 3. captures it on the capture stream ([`Graphs::capture`]);
 //! 4. hands the result to its worker as a job (`Job::Captured`), which installs it in the
 //!    runner's graphs between two batches ([`Graphs::install`]) and states the bucket ready
 //!    ([`Readiness`]).
 //!
 //! A generation of other graph options hands, with its buckets, forward instances of the shapes
-//! it prepared (`Runner::reshaped_capturer`), which capture them in place of the runners' own for
-//! that work; once the shapes committed, the worker gives the thread instances of them, which
-//! capture every later generation ([`Capturer::renew`]).
+//! it prepared (`Runner::reshaped_capturer`), and a generation of another model forward
+//! instances of the serving shapes computing with it (`Runner::instances`), which capture them
+//! in place of the runners' own for that work; once the generation committed, the worker gives
+//! the thread instances of what serves, which capture every later generation
+//! ([`Capturer::renew`]).
 //!
 //! The thread touches nothing of the runners' graphs, which the worker thread alone does: it
 //! captures over its own instances, and a graph reaches the runner only through the worker's
 //! queue. Its device work is a rehearsal's, on streams no serving forward uses. A capture records
 //! and runs nothing.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,7 +47,7 @@ use service::lock;
 use crate::batch::BatchOutput;
 use crate::runner::Forward;
 use crate::runner::buckets::Bucket;
-use crate::runner::graphs::Graph;
+use crate::runner::graphs::{FirstUses, Graph, Launches};
 use crate::worker::completion::{Fault, Status, Submission, SubmissionId, SubmissionState};
 use crate::worker::queue::Queue;
 use crate::worker::{Error, Job, Result};
@@ -52,15 +57,16 @@ use crate::worker::{Error, Job, Result};
 /// so a key names one bucket on every rank.
 pub(crate) type Key = (usize, Bucket);
 
-/// A runner's two forward instances on the capture thread: the capture instance and the
-/// rehearsal instance (`Runner::capturer`).
-pub(crate) type Pair = (Box<dyn Forward>, Box<dyn Forward>);
+pub(crate) use crate::runner::Pair;
 
 /// Forward instances of runners, by each runner's index among its worker's.
 pub(crate) type Instances = BTreeMap<usize, Pair>;
 
-/// A launch table, as a graph's serving table is passed to the capture thread.
-pub(crate) type Table = Vec<(Cow<'static, str>, String, String)>;
+/// One bucket a generation hands the capture thread: its key, the launches of the graph it
+/// serves from (`None` at warm-up, for a bucket of a shape the generation prepared, and for one
+/// the generation captures first), and whether the generation examined it already, so it is
+/// captured without another examination.
+pub(crate) type Handed = (Key, Option<Launches>, bool);
 
 /// A generation's buckets passed to the capture thread.
 pub(crate) struct Work {
@@ -68,9 +74,8 @@ pub(crate) struct Work {
     pub(crate) kernels: Arc<Generation>,
     /// The generation that serves beside it, `None` at warm-up, when no bucket has a graph.
     pub(crate) serving: Option<Arc<Generation>>,
-    /// The buckets in the order they are examined, each with the launch table of the graph it
-    /// serves from (`None` at warm-up, and for a bucket of a shape the generation prepared).
-    pub(crate) buckets: Vec<(Key, Option<Table>)>,
+    /// The buckets in the order they are examined.
+    pub(crate) buckets: Vec<Handed>,
     /// The forward instances of the shapes the generation prepared, which capture their
     /// runners' buckets in place of the thread's own for this work.
     pub(crate) instances: Instances,
@@ -128,9 +133,14 @@ impl Capturer {
                     _ => None,
                 };
 
+                // The native kernels whose first use ran on the device, over every generation
+                // the thread captures: each is rehearsed once.
+                let mut used = FirstUses::new();
                 for job in jobs {
                     match job {
-                        CaptureJob::Work(work) => capture(device, &instances, &queue, &work),
+                        CaptureJob::Work(work) => {
+                            capture(device, &instances, &queue, &work, &mut used);
+                        }
                         CaptureJob::Renew(runner, pair, done) => {
                             let previous = instances.insert(runner, pair);
                             drop(previous);
@@ -192,10 +202,16 @@ impl Drop for Capturer {
 /// Examines, rehearses and captures each bucket of `work` in order, and hands each result to
 /// the worker. The first failure is passed too, and ends the work: no later bucket of the
 /// generation is examined.
-fn capture(device: Option<DeviceId>, instances: &Instances, queue: &Queue, work: &Work) {
+fn capture(
+    device: Option<DeviceId>,
+    instances: &Instances,
+    queue: &Queue,
+    work: &Work,
+    used: &mut FirstUses,
+) {
     let generation = work.kernels.number();
 
-    for ((runner, bucket), held) in &work.buckets {
+    for ((runner, bucket), held, examined) in &work.buckets {
         if work.cancelled.load(Ordering::Acquire) {
             break;
         }
@@ -204,10 +220,9 @@ fn capture(device: Option<DeviceId>, instances: &Instances, queue: &Queue, work:
             Some((capture, rehearsal)) => capture_bucket(
                 device,
                 (&**capture, &**rehearsal),
-                *runner,
-                bucket,
-                held,
-                work,
+                (*runner, bucket),
+                (held.as_ref(), *examined),
+                (work, used),
             ),
             None => Err(Error::Invariant(format!(
                 "generation {generation} names runner {runner}, and the worker holds {}",
@@ -233,38 +248,44 @@ fn capture(device: Option<DeviceId>, instances: &Instances, queue: &Queue, work:
 }
 
 /// The result of one bucket: its graph under `work`'s generation, or `None` when it keeps the
-/// graph it serves from.
+/// graph it serves from. A bucket the generation `examined` already (every bucket of a warm-up,
+/// whose launches the start's profile pass states, and one a generation of another model
+/// profiled) is captured without another examination. A bucket that launches a native kernel
+/// whose first use has not run on the device (`used`) is rehearsed first, and the kernels it
+/// rehearsed are recorded there.
 fn capture_bucket(
     device: Option<DeviceId>,
     (capture, rehearsal): (&dyn Forward, &dyn Forward),
-    runner: usize,
-    bucket: &Bucket,
-    held: &Option<Table>,
-    work: &Work,
+    (runner, bucket): (usize, &Bucket),
+    (held, examined): (Option<&Launches>, bool),
+    (work, used): (&Work, &mut FirstUses),
 ) -> Result<Option<Graph>> {
     let generation = work.kernels.number();
     let began = Instant::now();
 
-    let (captured, rehearsed_first) = capture.graphs().examine(
-        capture,
-        bucket,
-        held.as_deref(),
-        work.serving.as_deref(),
-        &work.kernels,
-    )?;
+    let graphs = capture.graphs();
+    let serving = work.serving.as_deref();
+    let captured = examined || graphs.examine(capture, bucket, held, serving, &work.kernels)?;
     let examined = began.elapsed();
     if !captured && !work.recapture {
         return Ok(None);
     }
 
     let began = Instant::now();
-    if rehearsed_first {
+    let first = graphs.first_uses(bucket, serving, &work.kernels, used)?;
+    if !first.is_empty() {
         // At warm-up nothing serves beside the rehearsal, which then runs in the runner's own
         // region rather than in a second one outside the quota.
         let alone = work.serving.is_none();
         rehearsal
             .graphs()
             .rehearse(rehearsal, bucket, &work.kernels, alone)?;
+        for kernel in &first {
+            used.insert(
+                crate::runner::graphs::FirstUseKey::new(kernel, bucket),
+                Arc::downgrade(kernel),
+            );
+        }
     }
     let rehearsed = began.elapsed();
 
@@ -282,6 +303,7 @@ fn capture_bucket(
         generation,
         examine_ms = examined.as_secs_f64() * 1e3,
         rehearse_ms = rehearsed.as_secs_f64() * 1e3,
+        first_uses = first.len(),
         capture_ms = costs.capture.as_secs_f64() * 1e3,
         segments = costs.segments,
         kernel_nodes = costs.kernel_nodes,
@@ -304,6 +326,9 @@ pub(crate) struct Readiness {
 struct Progress {
     /// Every bucket the generation examines, in order, once its preparation began.
     order: Option<Vec<Key>>,
+    /// How many of the first buckets of `order` have no graph the serving generation serves
+    /// them from: they switch before the generation serves whole.
+    fresh: usize,
     /// The buckets whose result the worker installed.
     ready: BTreeSet<Key>,
     /// Why the generation will not be ready: a capture that failed, or a rollback.
@@ -349,9 +374,12 @@ impl Progress {
 
 impl Readiness {
     /// The preparation of generation `generation` began: it examines the buckets of `order`, in
-    /// that order.
-    pub(crate) fn begin(&self, generation: u64, order: Vec<Key>) {
-        self.change(generation, |progress| progress.order = Some(order));
+    /// that order, the first `fresh` of which have no graph that serves them.
+    pub(crate) fn begin(&self, generation: u64, order: Vec<Key>, fresh: usize) {
+        self.change(generation, |progress| {
+            progress.order = Some(order);
+            progress.fresh = fresh;
+        });
     }
 
     /// The worker installed the result of `key` for generation `generation`.
@@ -374,12 +402,12 @@ impl Readiness {
         lock(&self.generations).retain(|held, _| *held > generation);
     }
 
-    /// The buckets generation `generation` examines, in order; `None` before its preparation
-    /// began.
-    pub(crate) fn order(&self, generation: u64) -> Option<Vec<Key>> {
+    /// The buckets generation `generation` examines, in order, and how many of the first of
+    /// them no serving graph serves; `None` before its preparation began.
+    pub(crate) fn order(&self, generation: u64) -> Option<(Vec<Key>, usize)> {
         lock(&self.generations)
             .get(&generation)
-            .and_then(|progress| progress.order.clone())
+            .and_then(|progress| Some((progress.order.clone()?, progress.fresh)))
     }
 
     /// A submission that completes once the worker installed the result of every bucket of

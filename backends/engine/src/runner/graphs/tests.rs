@@ -3,24 +3,23 @@
 //! bucket, over a small causal language model of `nn` modules on meta weights.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::batch::{Batch, BatchId, BatchOutput, Columns, Shape as BatchShape};
-use nn::functional::{WeightOrder, embedding, linear, rms_norm};
+use nn::functional::{WeightOrder, linear};
 use nn::{ExpertExchange, TokenBatch};
 
 use crate::memory::pool::Blocks;
 use crate::runner::model::StateViews;
 use ops::fill;
-use ops::norm::{RmsNorm, RmsNormArgs};
 use ops::{Generation, Image};
 use tensor::{DType, Device, Tensor};
 
 use storage::runtime::GroupId;
 
-use super::{Graphs, Prepared};
+use super::{FirstUses, Graphs, Prepared};
 use crate::error::{Error, Result};
 use crate::memory::tables::BlockTables;
 use crate::runner::buckets::Bucket;
@@ -42,6 +41,27 @@ const OFFSETS: u64 = 4 * COLUMN;
 const INPUTS: u64 = 5 * COLUMN;
 
 /// A meta weight: a shape and an element type at an address nothing reads.
+/// The packages the tests' forwards resolve the base's operators in: the tree's built-in
+/// packages, instantiated once for every test of the process.
+pub(crate) fn packages() -> Arc<dyn ops::Packages> {
+    static TREE: std::sync::OnceLock<Arc<dyn ops::Packages>> = std::sync::OnceLock::new();
+    Arc::clone(TREE.get_or_init(|| {
+        let builtins = registry::tree_builtins().expect("the tree's built-in packages build");
+        crate::modules::packages(&builtins, None).expect("the built-in packages instantiate")
+    }))
+}
+
+/// The tests' normalization: `x` scaled by `gain`, one `elementwise_binary` launch, whose
+/// weight a model regains.
+pub(crate) fn scaled(x: &Tensor, gain: &Tensor) -> nn::Result<Tensor> {
+    Ok(x.broadcast_mul(gain)?)
+}
+
+/// The tests' embedding: the rows of `table` the ids name, one `index` launch.
+pub(crate) fn embedded(ids: &Tensor, table: &Tensor) -> nn::Result<Tensor> {
+    Ok(table.index_select(ids, 0)?)
+}
+
 fn weight(address: u64, dims: &[usize]) -> Tensor {
     ops::retained(address, dims, DType::BF16, &ops::meta()).unwrap()
 }
@@ -50,9 +70,15 @@ fn weight(address: u64, dims: &[usize]) -> Tensor {
 struct Tiny {
     table: Tensor,
     gain: Tensor,
+    /// A gain of the same shape at another address: what a model loaded again reads where a
+    /// table of its own lies elsewhere.
+    regained: Tensor,
     head: Tensor,
     /// Whether the decoder normalizes twice: another launch table for the same bucket.
     deep: AtomicBool,
+    /// Whether the decoder normalizes with `regained`: the same launch table, another
+    /// operand.
+    regain: AtomicBool,
 }
 
 impl Tiny {
@@ -60,8 +86,10 @@ impl Tiny {
         Self {
             table: weight(0x1_0000, &[VOCABULARY, HIDDEN]),
             gain: weight(0x2_0000, &[HIDDEN]),
+            regained: weight(0x4_0000, &[HIDDEN]),
             head: weight(0x3_0000, &[VOCABULARY, HIDDEN]),
             deep: AtomicBool::new(false),
+            regain: AtomicBool::new(false),
         }
     }
 }
@@ -88,7 +116,7 @@ fn unread() -> Blocks {
 
 impl Tiny {
     fn embed_input_ids(&self, ids: &Tensor) -> nn::Result<Tensor> {
-        embedding(ids, &self.table, 0)
+        embedded(ids, &self.table)
     }
 
     fn forward(
@@ -108,9 +136,13 @@ impl Tiny {
                 .to_dtype(hidden.dtype())?;
 
             let shifted = hidden.broadcast_add(&bound)?;
-            let normed = rms_norm(&shifted, &self.gain, 1e-6, false, hidden.dtype())?;
+            let gain = match self.regain.load(Ordering::Relaxed) {
+                true => &self.regained,
+                false => &self.gain,
+            };
+            let normed = scaled(&shifted, gain)?;
             if self.deep.load(Ordering::Relaxed) {
-                return rms_norm(&normed, &self.gain, 1e-6, false, hidden.dtype());
+                return scaled(&normed, &self.gain);
             }
             Ok(normed)
         })
@@ -128,6 +160,9 @@ struct TinyRunner {
     graphs: Graphs,
     /// The key bound of the step being prepared: the plain value the model's host value holds.
     bound: Cell<u32>,
+    /// The native kernels whose first use the runner's captures rehearsed, as the capture thread
+    /// of its device records them.
+    used: RefCell<FirstUses>,
 }
 
 impl TinyRunner {
@@ -137,6 +172,7 @@ impl TinyRunner {
             functions: vec!["decode".to_owned()],
             graphs: Graphs::meta(kernels, INPUTS),
             bound: Cell::new(16),
+            used: RefCell::new(FirstUses::new()),
         }
     }
 
@@ -152,6 +188,7 @@ impl Forward for TinyRunner {
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
+        let _packages = ops::packages::enter(packages());
         let rows = bucket.rows as usize;
         let batch = TokenBatch {
             token_ids: None,
@@ -160,12 +197,12 @@ impl Forward for TinyRunner {
             slot_mapping: self.column(SLOTS, rows, DType::U32)?,
             seq_lens: self.column(LENGTHS, rows, DType::U32)?,
             query_offsets: self.column(OFFSETS, rows + 1, DType::U32)?,
+            queries: nn::spans(&self.column(OFFSETS, rows + 1, DType::U32)?)?,
             logits_rows: self.column(IDS, rows, DType::U32)?,
             decode: true,
             page_size: 16,
             num_tokens: bucket.tokens,
             max_kv_len: self.bound.get(),
-            draft_lens: None,
             rope_positions: None,
             image_rows: None,
             live_tokens: None,
@@ -205,6 +242,7 @@ impl Runner for TinyRunner {
             functions: self.functions.clone(),
             graphs,
             bound: Cell::new(16),
+            used: RefCell::new(FirstUses::new()),
         }))
     }
 
@@ -301,8 +339,10 @@ fn replacing(
 
 /// What the worker's capture thread does for `runner`'s buckets of generation `kernels` beside
 /// `serving` (`None` at warm-up): each is examined over a capture instance of the runner's
-/// forward, captured when it needs it, and installed in the runner's graphs. Returns each
-/// bucket's examination: whether it was captured, and whether a rehearsal preceded the capture.
+/// forward (a warm-up's are captured unexamined, their launches the profile run's), captured when
+/// it needs it, rehearsed first when it launches a native kernel no earlier rehearsal of the
+/// runner ran, and installed in the runner's graphs. Returns, for each bucket, whether it was
+/// captured, and whether a rehearsal preceded the capture.
 fn captured_beside(
     runner: &TinyRunner,
     buckets: &[Bucket],
@@ -313,11 +353,26 @@ fn captured_beside(
 
     let mut examined = Vec::new();
     for bucket in buckets {
-        let held = serving.and_then(|_| runner.graphs.launch_table(bucket));
-        let (capture, rehearse) = instance
-            .graphs()
-            .examine(&*instance, bucket, held.as_deref(), serving, kernels)
-            .unwrap();
+        let held = serving.and_then(|_| runner.graphs.served_launches(bucket));
+        let capture = serving.is_none()
+            || instance
+                .graphs()
+                .examine(&*instance, bucket, held.as_ref(), serving, kernels)
+                .unwrap();
+        let first = match capture {
+            true => instance
+                .graphs()
+                .first_uses(bucket, serving, kernels, &runner.used.borrow())
+                .unwrap(),
+            false => Vec::new(),
+        };
+        let rehearse = !first.is_empty();
+        for kernel in &first {
+            runner.used.borrow_mut().insert(
+                super::FirstUseKey::new(kernel, bucket),
+                Arc::downgrade(kernel),
+            );
+        }
         let graph = capture.then(|| {
             instance
                 .graphs()
@@ -356,7 +411,10 @@ fn prepared(
     serving: &Generation,
     next: &Arc<Generation>,
 ) -> (Vec<Bucket>, Vec<(bool, bool)>) {
-    let buckets = runner.graphs.prepare(runner, Arc::clone(next)).unwrap();
+    let buckets = runner
+        .graphs
+        .prepare(runner.buckets(), Arc::clone(next))
+        .unwrap();
     let examined = captured_beside(runner, &buckets, Some(serving), next);
     (buckets, examined)
 }
@@ -404,24 +462,33 @@ fn a_profile_run_states_keys_the_region_and_the_input_copy_bytes() {
     let large = Bucket::decode(ROWS as u32, true);
     let table = runner.graphs.launch_table(&large).unwrap();
 
-    // The model's operators in the order it launches them: the embedding, the host value's
-    // cast, its addition, the normalization and the head's product.
+    // The operators in the order the forward launches them: the batch's query spans, then the
+    // model's embedding gather, the host value's cast, its addition, the normalization's
+    // product and the head's product.
     let launched = operators(&table);
-    assert_eq!(launched.first(), Some(&"embedding"));
-    assert_eq!(launched.last(), Some(&"gemm"));
     assert_eq!(
-        launched[1..launched.len() - 1],
-        ["cast", "elementwise_binary", "rms_norm"]
+        launched,
+        [
+            "elementwise_binary",
+            "index",
+            "cast",
+            "elementwise_binary",
+            "elementwise_binary",
+            "gemm"
+        ]
     );
 
     // A launch states the profiler range it was issued in.
-    let (_, _, path) = &table[3];
+    let (_, _, path) = &table[4];
     assert_eq!(path, "model.decoder");
     assert_eq!(table[0].2, "");
 
     // Two buckets of one model launch the same operators under keys of their own or shared.
     let keys = runner.graphs.keys();
-    assert!(keys.iter().any(|(operator, _)| *operator == "rms_norm"));
+    assert!(
+        keys.iter()
+            .any(|(operator, _)| *operator == "elementwise_binary")
+    );
     assert!(keys.iter().all(|(_, key)| !key.is_empty()));
 
     // The region holds the input tensors and what the largest forward allocates: at least the
@@ -464,20 +531,13 @@ impl Forward for Writes {
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
+        let _packages = ops::packages::enter(packages());
         let rows = bucket.rows as usize;
         let rows_in = self.graphs.input(0, (rows, 64), DType::BF16)?;
         let mut outputs = Vec::new();
 
         for _ in 0..self.norms {
-            let out = ops::empty((rows, 64), DType::BF16)?;
-            ops::call::<RmsNorm>(RmsNormArgs {
-                x: ops::operand(&rows_in)?,
-                weight: ops::operand(&self.weight)?,
-                out: ops::operand(&out)?,
-                eps: 1e-6,
-                centred: false,
-            })?;
-            outputs.push(out);
+            outputs.push(scaled(&rows_in, &self.weight)?);
         }
 
         let filled = ops::empty((rows, 512), DType::F32)?;
@@ -525,30 +585,28 @@ impl Runner for Writes {
 #[test]
 fn a_forward_s_shadow_region_holds_its_largest_call_s_shadow_outputs() {
     // Four rows' fill writes 8192 bytes and each of their normalizations 512: the region holds
-    // the fill's shadow output, in the bucket of four rows, not everything the forward writes.
+    // the fill's shadow output and its difference's two FP32 numbers, in the bucket of four rows,
+    // not everything the forward writes.
     let writes = Writes::new(2);
     writes.graphs.profile_run(&writes).unwrap();
-    assert_eq!(writes.graphs.shadow_peak(0), 8192);
+    assert_eq!(writes.graphs.shadow_peak(0), 8192 + 8);
 
     // A paired forward compares each call as both kernels ran it, so twenty normalizations of
     // four rows, 10240 bytes in all, take the region no more than one of them does.
     let writes = Writes::new(20);
     writes.graphs.profile_run(&writes).unwrap();
-    assert_eq!(writes.graphs.shadow_peak(0), 8192);
+    assert_eq!(writes.graphs.shadow_peak(0), 8192 + 8);
 
     // What a paired forward's cache writes write in place beyond the profiled forward's is
     // held beside the largest call.
-    assert_eq!(writes.graphs.shadow_peak(12_000), 8192 + 12_000);
+    assert_eq!(writes.graphs.shadow_peak(12_000), 8192 + 8 + 12_000);
 }
 
 #[test]
 fn a_capture_records_the_profile_run_s_launches_and_the_forward_s_input_copies() {
     let (runner, _) = captured();
 
-    for (bucket, bytes) in [
-        (Bucket::decode(4, true), 16),
-        (Bucket::decode(2, true), 8),
-    ] {
+    for (bucket, bytes) in [(Bucket::decode(4, true), 16), (Bucket::decode(2, true), 8)] {
         let copies = runner.graphs.input_copies(&bucket).unwrap();
         assert_eq!(copies.len(), 1);
 
@@ -651,17 +709,20 @@ fn an_unpaired_batch_is_reported_uncompared_and_not_compared() {
     let (runner, serving) = captured();
     runner
         .graphs
-        .prepare(&runner, replacing(&runner, &serving, 2, "rms_norm"))
+        .prepare(
+            runner.buckets(),
+            replacing(&runner, &serving, 2, "elementwise_binary"),
+        )
         .unwrap();
 
     let bucket = runner.buckets()[0].clone();
     runner
         .graphs
         .unpaired(&bucket, "its rows hold no scratch page".to_owned());
-    let changed = ["rms_norm".to_owned()];
+    let changed = ["elementwise_binary".to_owned()];
     let compared = runner
         .graphs
-        .compare(&runner, &bucket, (&changed, 1.6e-2))
+        .compare((&runner, packages()), &bucket, (&changed, 1.6e-2))
         .unwrap();
 
     assert_eq!(compared, None);
@@ -680,17 +741,16 @@ fn an_unpaired_batch_is_reported_uncompared_and_not_compared() {
 #[test]
 fn a_changed_kernel_is_captured_again_beside_the_serving_graph_and_rehearsed_first() {
     let (runner, serving) = captured();
-    let next = replacing(&runner, &serving, 2, "rms_norm");
+    let next = replacing(&runner, &serving, 2, "elementwise_binary");
 
     // Both buckets launch the normalization, whose kernel is another: each is captured again,
-    // and rehearsed first, since the new kernel is a native entry nothing has used.
+    // and the first rehearsed first, since the new kernel is a native entry nothing has used.
     let (buckets, examined) = prepared(&runner, &serving, &next);
     assert_eq!(buckets.len(), 2);
-    assert!(
-        examined
-            .iter()
-            .all(|&(capture, rehearse)| capture && rehearse)
-    );
+    // Every bucket is captured again; the new image is rehearsed before its first capture, and
+    // the buckets after it launch it as one that ran.
+    assert!(examined.iter().all(|&(capture, _)| capture));
+    assert_eq!(examined.first(), Some(&(true, true)));
 
     // The serving generation serves whole until the switch, and the replaced graphs stay
     // beside the new ones until the commit.
@@ -742,13 +802,14 @@ fn a_changed_launch_table_is_captured_again() {
     let bucket = Bucket::decode(4, true);
 
     // The forward itself launches differently for the new generation, under the same kernels:
-    // its native kernels run at shapes no serving graph ran, so the bucket is rehearsed first.
+    // the bucket is captured again, and rehearsed by nothing, since the device ran each of its
+    // native kernels' first use when the warm-up rehearsed them.
     runner.model.deep.store(true, Ordering::Relaxed);
     let (_, examined) = prepared(&runner, &serving, &next);
     assert!(
         examined
             .iter()
-            .all(|&(capture, rehearse)| capture && rehearse)
+            .all(|&(capture, rehearse)| capture && !rehearse)
     );
 
     // The serving graph is untouched until the switch, and the new one serves after it.
@@ -765,24 +826,42 @@ fn a_changed_launch_table_is_captured_again() {
 #[test]
 fn a_bucket_switches_ahead_of_the_others_within_its_batches_stamp() {
     let (mut runner, serving) = captured();
-    let next = replacing(&runner, &serving, 2, "rms_norm");
+    let next = replacing(&runner, &serving, 2, "elementwise_binary");
     let (large, small) = (Bucket::decode(4, true), Bucket::decode(2, true));
 
     // Nothing switches before its capture is installed.
-    let buckets = runner.graphs.prepare(&runner, Arc::clone(&next)).unwrap();
-    assert!(runner.graphs.switch_buckets(2, std::slice::from_ref(&large)).is_err());
+    let buckets = runner
+        .graphs
+        .prepare(runner.buckets(), Arc::clone(&next))
+        .unwrap();
+    assert!(
+        runner
+            .graphs
+            .switch_buckets(2, std::slice::from_ref(&large))
+            .is_err()
+    );
     captured_beside(&runner, &buckets, Some(&serving), &next);
 
     // The large bucket switches; the small one serves its kept graph.
-    runner.graphs.switch_buckets(2, std::slice::from_ref(&large)).unwrap();
+    runner
+        .graphs
+        .switch_buckets(2, std::slice::from_ref(&large))
+        .unwrap();
     assert_eq!(replayed(&mut runner, 3, 2), (large.clone(), Some(2)));
     assert_eq!(replayed(&mut runner, 2, 2), (small.clone(), Some(1)));
 
     // A batch stamped with the kept generation replays the kept graph of a switched bucket.
-    assert_eq!(replayed(&mut runner, 3, 1), (large, Some(1)));
+    assert_eq!(replayed(&mut runner, 3, 1), (large.clone(), Some(1)));
 
-    // Whole, every bucket replays the new generation's graph.
+    // Whole, the bucket switched ahead replays the new generation's graph, and the one no rank
+    // switched yet is held on its kept graph until it switches.
     runner.graphs.switch(2).unwrap();
+    assert_eq!(replayed(&mut runner, 3, 2), (large, Some(2)));
+    assert_eq!(replayed(&mut runner, 2, 2), (small.clone(), Some(1)));
+    runner
+        .graphs
+        .switch_buckets(2, std::slice::from_ref(&small))
+        .unwrap();
     assert_eq!(replayed(&mut runner, 2, 2), (small, Some(2)));
 }
 
@@ -791,7 +870,7 @@ fn a_bucket_switches_ahead_of_the_others_within_its_batches_stamp() {
 #[test]
 fn after_a_rollback_no_step_replays_the_rolled_back_generation() {
     let (mut runner, serving) = captured();
-    let next = replacing(&runner, &serving, 2, "rms_norm");
+    let next = replacing(&runner, &serving, 2, "elementwise_binary");
     let (buckets, _) = prepared(&runner, &serving, &next);
     runner.graphs.switch_buckets(2, &buckets).unwrap();
 
@@ -819,7 +898,7 @@ fn a_rollback_on_trial_serves_the_kept_generation_again() {
     let kept = runner.graphs.launch_table(&bucket).unwrap();
 
     runner.model.deep.store(true, Ordering::Relaxed);
-    let next = replacing(&runner, &serving, 2, "rms_norm");
+    let next = replacing(&runner, &serving, 2, "elementwise_binary");
     prepared(&runner, &serving, &next);
     runner.graphs.switch(2).unwrap();
     assert_ne!(runner.graphs.launch_table(&bucket).unwrap(), kept);
@@ -840,14 +919,21 @@ fn a_rollback_on_trial_serves_the_kept_generation_again() {
 #[test]
 fn a_prepared_generation_is_rolled_back_without_touching_the_serving_one() {
     let (runner, serving) = captured();
-    let next = replacing(&runner, &serving, 2, "rms_norm");
-    let buckets = runner.graphs.prepare(&runner, Arc::clone(&next)).unwrap();
+    let next = replacing(&runner, &serving, 2, "elementwise_binary");
+    let buckets = runner
+        .graphs
+        .prepare(runner.buckets(), Arc::clone(&next))
+        .unwrap();
     captured_beside(&runner, &buckets[..1], Some(&serving), &next);
 
-    // One update at a time, and no switch while a bucket's capture is not installed.
-    assert!(runner.graphs.prepare(&runner, Arc::clone(&next)).is_err());
+    // One update at a time.
+    assert!(
+        runner
+            .graphs
+            .prepare(runner.buckets(), Arc::clone(&next))
+            .is_err()
+    );
     assert_eq!(runner.graphs.pending(), buckets[1..]);
-    assert!(runner.graphs.switch(2).is_err());
 
     runner.graphs.rollback(2).unwrap();
     assert_eq!(runner.graphs.generation(), 1);
@@ -855,31 +941,123 @@ fn a_prepared_generation_is_rolled_back_without_touching_the_serving_one() {
     assert!(runner.graphs.switch(2).is_err());
 
     // The next update starts from the serving generation.
-    let again = replacing(&runner, &serving, 3, "rms_norm");
-    assert_eq!(runner.graphs.prepare(&runner, again).unwrap(), buckets);
+    let again = replacing(&runner, &serving, 3, "elementwise_binary");
+    assert_eq!(
+        runner.graphs.prepare(runner.buckets(), again).unwrap(),
+        buckets
+    );
 }
 
 #[test]
 fn a_generation_missing_a_launched_kernel_is_refused() {
     let (runner, serving) = captured();
     let next = Arc::new(crate::modules::kernels::generation(2));
-    let buckets = runner.graphs.prepare(&runner, Arc::clone(&next)).unwrap();
+    let buckets = runner
+        .graphs
+        .prepare(runner.buckets(), Arc::clone(&next))
+        .unwrap();
 
     // The bucket it is examined at is refused, and the generation cannot be switched to.
     let instance = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
-    let held = runner.graphs.launch_table(&buckets[0]);
+    let held = runner.graphs.served_launches(&buckets[0]);
     let refused = instance
         .graphs()
         .examine(
             &*instance,
             &buckets[0],
-            held.as_deref(),
+            held.as_ref(),
             Some(&serving),
             &next,
         )
+        .and_then(|_| {
+            runner
+                .graphs
+                .first_uses(&buckets[0], Some(&serving), &next, &FirstUses::default())
+        })
         .unwrap_err();
+    // Nothing of the generation is installed.
     assert!(matches!(refused, Error::Interface(_)), "{refused}");
-    assert!(runner.graphs.switch(2).is_err());
+    let mut examined = buckets;
+    examined.sort();
+    assert_eq!(runner.graphs.pending(), examined);
+}
+
+/// A generation switched to whole before every bucket it captures again was installed and
+/// switched serves those from the kept generation's graphs, a batch stamped with it included,
+/// until each is installed and switched; it commits once every capture is installed, switching
+/// the ones still held.
+#[test]
+fn a_switch_holds_the_buckets_still_captured_on_the_kept_generation() {
+    let (mut runner, serving) = captured();
+    let next = replacing(&runner, &serving, 2, "elementwise_binary");
+    let (large, small) = (Bucket::decode(4, true), Bucket::decode(2, true));
+    runner
+        .graphs
+        .prepare(vec![large.clone(), small.clone()], Arc::clone(&next))
+        .unwrap();
+    captured_beside(&runner, std::slice::from_ref(&large), Some(&serving), &next);
+
+    // On trial, the bucket whose capture is not installed and the one not switched ahead both
+    // serve from the kept generation's graphs.
+    runner.graphs.switch(2).unwrap();
+    assert_eq!(runner.graphs.generation(), 2);
+    assert_eq!(runner.graphs.pending(), std::slice::from_ref(&small));
+    assert_eq!(replayed(&mut runner, 3, 2), (large.clone(), Some(1)));
+    assert_eq!(replayed(&mut runner, 2, 2), (small.clone(), Some(1)));
+
+    // The installed bucket switches; the other cannot before its capture is installed, and
+    // neither can the trial commit.
+    runner
+        .graphs
+        .switch_buckets(2, std::slice::from_ref(&large))
+        .unwrap();
+    assert_eq!(replayed(&mut runner, 3, 2), (large.clone(), Some(2)));
+    assert!(
+        runner
+            .graphs
+            .switch_buckets(2, std::slice::from_ref(&small))
+            .is_err()
+    );
+    assert!(runner.graphs.commit(2).is_err());
+
+    // Its capture installed during the trial, the commit switches it.
+    captured_beside(&runner, std::slice::from_ref(&small), Some(&serving), &next);
+    assert_eq!(replayed(&mut runner, 2, 2), (small.clone(), Some(1)));
+    runner.graphs.commit(2).unwrap();
+    assert_eq!(replayed(&mut runner, 2, 2), (small, Some(2)));
+    assert_eq!(replayed(&mut runner, 3, 2), (large, Some(2)));
+}
+
+/// A generation whose forward of a bucket launches the same calls with the same operands keeps
+/// the bucket's graph; one whose call reads another tensor under the same keys captures it again,
+/// though its launch table is the same.
+#[test]
+fn a_bucket_is_captured_again_when_a_launch_reads_another_tensor() {
+    let (runner, serving) = captured();
+    let next = Arc::new(serving.next(2));
+    let instance = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
+    let examine = |bucket: &Bucket| {
+        let held = runner.graphs.served_launches(bucket);
+        instance
+            .graphs()
+            .examine(&*instance, bucket, held.as_ref(), Some(&serving), &next)
+            .unwrap()
+    };
+
+    for bucket in runner.buckets() {
+        assert!(!examine(&bucket), "{bucket}");
+    }
+
+    runner.model.regain.store(true, Ordering::Relaxed);
+    for bucket in runner.buckets() {
+        let table = runner.graphs.served_launches(&bucket).unwrap().table;
+        let (launches, _) = instance
+            .graphs()
+            .forward_launches(&*instance, &bucket, &next)
+            .unwrap();
+        assert_eq!(launches.table, table, "{bucket}");
+        assert!(examine(&bucket), "{bucket}");
+    }
 }
 
 /// The buckets a generation examines come most replayed first: what its switch reaches first.
@@ -895,7 +1073,10 @@ fn a_generation_examines_the_most_replayed_bucket_first() {
 
     let order = runner
         .graphs
-        .prepare(&runner, replacing(&runner, &serving, 2, "rms_norm"))
+        .prepare(
+            runner.buckets(),
+            replacing(&runner, &serving, 2, "elementwise_binary"),
+        )
         .unwrap();
     assert_eq!(order, [Bucket::decode(2, true), Bucket::decode(4, true)]);
 }

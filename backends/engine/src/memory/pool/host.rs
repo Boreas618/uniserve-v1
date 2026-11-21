@@ -542,8 +542,8 @@ mod tests {
     fn a_long_prompt_s_pages_go_to_the_host_tier_and_come_back_whole() -> Result<()> {
         use std::sync::Arc;
 
-        use crate::memory::pool::segments;
         use crate::memory::exclusive::LocalStorage;
+        use crate::memory::pool::segments;
 
         const LOADS: usize = 10;
         let device = DeviceId(0);

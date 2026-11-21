@@ -8,12 +8,12 @@ use crate::batch::{
     Batch, BatchId, Columns, DraftWork, Extent, NewSlot, Row, Shape, StateCopy, StepMode,
     VisionRows,
 };
-use proto::module::commit::{self, COMMIT_FIELDS};
 use proto::request::{
     GenerationRequest, ImageEncoder, ImageEncoderInput, ImageInput, RequestId, SamplingParams,
 };
 use storage::Key;
 use storage::runtime::{GroupId, OwnerId};
+use uniserve::sampling::commit::{self, COMMIT_FIELDS};
 
 use super::super::tests::bench;
 use super::super::{Request, RequestStatus, Scheduler};
@@ -127,6 +127,7 @@ fn row(
         token_ids,
         num_prompt_tokens: prompt_tokens,
         num_computed_tokens: computed,
+        num_tokens_in_flight: 0,
         num_cached_tokens: 0,
         num_host_tokens: 0,
         listing: 0,
@@ -359,6 +360,7 @@ fn a_pipelined_decode_reads_the_token_its_slot_sampled_last() {
 
     let request = scheduler.requests.get_mut(&RequestId(1)).unwrap();
     request.num_computed_tokens = 13;
+    request.num_tokens_in_flight = 1;
     request.scheduled.insert("decode".to_owned(), 1);
     let mut second = batch("decode");
     assert!(scheduler.push_token_rows(&mut second, RequestId(1), "decode", 1));
@@ -418,10 +420,34 @@ fn a_verification_is_one_row_of_its_committed_token_and_its_drafts() {
     scheduler.seal(&mut batch).unwrap();
     assert_eq!(batch.shape, Shape::verify(1, 3, false));
 
-    // A verification of more drafts than the request holds is not stated.
+    // A verification of more drafts than the host read back computes its slot's proposals on
+    // the device: the host stages none past those it holds.
     let mut more = self::batch("verify");
-    assert!(!scheduler.push_token_rows(&mut more, RequestId(1), "verify", 5));
-    assert_eq!(more, self::batch("verify"));
+    assert!(scheduler.push_token_rows(&mut more, RequestId(1), "verify", 5));
+    assert_eq!(more.columns.input_ids, vec![50, 61, 62, 63, -1]);
+    assert_eq!(more.columns.rows.positions, vec![8, 9, 10, 11, 12]);
+}
+
+/// A verification behind one in flight continues its slot's progress on the device: its first
+/// token is still on the device, and its positions are the bound the step before it may reach.
+#[test]
+fn a_verification_behind_one_in_flight_is_stated_at_the_bound() {
+    let mut scheduler = scheduler(&[(ContextPolicy::optional_lookahead(), BLOCK)]);
+    scheduler.config.draft_tokens = 2;
+    let mut verifying = request(1, (1..=8).collect(), 1, 8);
+    verifying.token_ids.push(50);
+    verifying.num_draft_tokens = 9;
+    let first = one(&mut scheduler, verifying, "verify", 3);
+    assert_eq!(first.columns.input_ids, vec![50, -1, -1]);
+
+    let request = scheduler.requests.get_mut(&RequestId(1)).unwrap();
+    request.num_computed_tokens = 11;
+    request.num_tokens_in_flight = 3;
+    request.scheduled.insert("verify".to_owned(), 1);
+    let mut second = batch("verify");
+    assert!(scheduler.push_token_rows(&mut second, RequestId(1), "verify", 3));
+    assert_eq!(second.columns.input_ids, vec![-1, -1, -1]);
+    assert_eq!(second.columns.rows.positions, vec![11, 12, 13]);
 }
 
 #[test]

@@ -59,9 +59,9 @@ pub fn record<T>(
             .iter()
             .map(|axis| {
                 if *axis == Split::WHOLE {
-                    (None, 0, 0)
+                    ops::Member::new(None, 0, 0)
                 } else {
-                    (None, u64::from(axis.rank()), u64::from(axis.size()))
+                    ops::Member::new(None, u64::from(axis.rank()), u64::from(axis.size()))
                 }
             })
             .collect();

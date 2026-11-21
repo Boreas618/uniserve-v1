@@ -198,6 +198,13 @@ impl Scheduler {
             );
             let index = call_index(request, &batch, row, &self.groups);
             complete(request, batch.function.as_ref(), index);
+            // The call's tokens leave those in flight whatever its output: a token call that
+            // computes on is one that follows it.
+            if matches!(batch.function.as_ref(), "decode" | "verify") {
+                request.num_tokens_in_flight = request
+                    .num_tokens_in_flight
+                    .saturating_sub(tokens_of(&batch, row));
+            }
             if let Some(group) = group {
                 request.vacate_group(batch.function.as_ref(), &mut self.groups[group]);
             }
@@ -248,13 +255,15 @@ impl Scheduler {
     /// samples the first token, and a request that transfers then lends its KV once nothing of it
     /// is in flight (`super::handoff`).
     fn update_prefill(&mut self, id: RequestId, batch: &Batch, row: usize, call: CallOutput) {
+        let start = stated_start(batch, row);
         if batch.function.as_ref() == "refill" {
             self.record_refill(id, batch, row);
-            self.commit_filled(id, batch, row);
+            self.commit_filled(id, (batch, row, start));
             return;
         }
 
-        self.record_drafts(id, batch, row, call.tokens.len(), !call.tokens.is_empty());
+        let sampled = !call.tokens.is_empty();
+        self.record_drafts(id, (batch, row, start), call.tokens.len(), sampled);
         // The chunk that samples the prompt's first token asked the drafter for proposals after
         // it, which the first verification carries (SD §7.2 "Speculation").
         if !call.tokens.is_empty()
@@ -262,8 +271,8 @@ impl Scheduler {
         {
             request.spec_token_ids.clone_from(&call.draft_token_ids);
         }
-        self.commit_filled(id, batch, row);
-        self.give_up_behind(id, batch, row);
+        self.commit_filled(id, (batch, row, start));
+        self.give_up_behind(id, (batch, row, start));
         if !self.prompt_scores(id, batch, row, &call) {
             return;
         }
@@ -299,6 +308,11 @@ impl Scheduler {
     /// next verification's, and its committed tokens are appended; then the blocks they filled are
     /// committed and those no later call reads given up. A call that committed no token resolves
     /// as the first end-of-sequence token (`S/output.rs:260`).
+    ///
+    /// The call started where the calls before it left the request: the calls in flight behind
+    /// it, which `num_computed_tokens` counts ahead, are what lies past its own tokens. A
+    /// verification scheduled behind one in flight was stated as if every draft of that one
+    /// stood, and started at the base the output before it left (`Request::lag`).
     fn update_decode(&mut self, id: RequestId, batch: &Batch, row: usize, call: CallOutput) {
         let eos = self.eos_on(batch.group);
         let tokens = match (call.tokens.is_empty(), eos.first()) {
@@ -309,16 +323,18 @@ impl Scheduler {
         let Some(request) = self.requests.get_mut(&id) else {
             return;
         };
-        let rejected = tokens_of(batch, row).saturating_sub(len32(tokens.len()));
+        let scheduled = tokens_of(batch, row);
+        let start = request.landed_tokens().saturating_sub(scheduled);
+        let rejected = scheduled.saturating_sub(len32(tokens.len()));
         request.num_computed_tokens = request.num_computed_tokens.saturating_sub(rejected);
         request.spec_token_ids.clone_from(&call.draft_token_ids);
         self.count_speculation(batch, row, &call);
-        self.record_drafts(id, batch, row, tokens.len(), true);
+        self.record_drafts(id, (batch, row, start), tokens.len(), true);
 
         self.append_tokens(id, &tokens, &call, &eos);
         if self.runs(id) {
-            self.commit_filled(id, batch, row);
-            self.give_up_behind(id, batch, row);
+            self.commit_filled(id, (batch, row, start));
+            self.give_up_behind(id, (batch, row, start));
         }
     }
 
@@ -522,8 +538,8 @@ impl Scheduler {
         true
     }
 
-    /// Advances a speculating request's draft cache over the entries call `row` of `batch` wrote
-    /// (`S/speculation.rs:282-315`). An entry is the drafter's evaluation of the target's hidden
+    /// Advances a speculating request's draft cache over the entries call `row` of `batch`, which
+    /// started at cache position `start`, wrote (`S/speculation.rs:282-315`). An entry is the drafter's evaluation of the target's hidden
     /// state at a position with the token after it, so a call writes those of its positions whose
     /// next token it knows: a prefill chunk without image rows its tokens, but its last when it
     /// neither samples nor knows the token after it; a decode or a verification one per token it
@@ -532,8 +548,7 @@ impl Scheduler {
     fn record_drafts(
         &mut self,
         id: RequestId,
-        batch: &Batch,
-        row: usize,
+        (batch, row, start): (&Batch, usize, u32),
         committed: usize,
         sampled: bool,
     ) {
@@ -541,16 +556,6 @@ impl Scheduler {
             return;
         }
         let span = token_span(batch, row);
-        let Some(start) = batch
-            .columns
-            .rows
-            .cache_positions
-            .get(span.start)
-            .and_then(|position| u32::try_from(*position).ok())
-        else {
-            return;
-        };
-
         let tokens = len32(span.len());
         let written = match batch.function.as_ref() {
             "prefill" => {
@@ -1134,6 +1139,20 @@ fn token_span(batch: &Batch, row: usize) -> Range<usize> {
         .get(row)
         .and_then(|call| Some(offset(call.rows.start)?..offset(call.rows.end)?))
         .unwrap_or(0..0)
+}
+
+/// The cache position call `row` of `batch` was stated to start at: its first token's, or a
+/// refill's start in the draft cache (`DraftWork::refill`), whose tokens write no target entry.
+fn stated_start(batch: &Batch, row: usize) -> u32 {
+    let refill = batch.columns.drafts.get(row).and_then(|draft| draft.refill);
+    let first = token_span(batch, row).start;
+    let stated = batch
+        .columns
+        .rows
+        .cache_positions
+        .get(first)
+        .and_then(|position| u32::try_from(*position).ok());
+    refill.or(stated).unwrap_or(0)
 }
 
 /// The tokens call `row` of `batch` took from its step.

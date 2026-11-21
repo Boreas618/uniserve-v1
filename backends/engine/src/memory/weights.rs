@@ -183,6 +183,16 @@ struct Pack {
     tensors: Vec<TensorRecord>,
 }
 
+/// A table a model writes after its load ([`nn::RetainedWeights::writable`]): device storage of
+/// this process alone, under the key the load asked it by.
+struct Written {
+    key: WeightKey,
+    storage: Arc<Storage>,
+    /// The table's bytes, from the storage's first: the storage is rounded up to the allocation
+    /// granularity.
+    length: usize,
+}
+
 /// What a [`WeightStore`] changes while it serves loads.
 #[derive(Default)]
 struct State {
@@ -191,11 +201,11 @@ struct State {
     /// The shared allocations of the weights packed since the last [`WeightStore::finish`].
     packs: Vec<Pack>,
     /// The tables the serving model writes after its load, released when a replacement commits.
-    serving_tables: Option<Vec<Arc<Storage>>>,
+    serving_tables: Option<Vec<Written>>,
     /// Writable tables allocated during the load currently in progress.
-    loading_tables: Vec<Arc<Storage>>,
+    loading_tables: Vec<Written>,
     /// Writable tables from a completed replacement load awaiting commit or rollback.
-    staged_tables: Option<Vec<Arc<Storage>>>,
+    staged_tables: Option<Vec<Written>>,
     /// The weights the load in progress reached, in its order, each with whether the model
     /// writes it after the load.
     order: Vec<(WeightKey, bool)>,
@@ -346,15 +356,15 @@ impl WeightStore {
     /// Total bytes held in process-owned writable tables (including `load/dummy` weights).
     pub(crate) fn table_bytes(&self) -> u64 {
         let state = lock(&self.state);
-        let serving = state
-            .serving_tables
-            .as_ref()
-            .map_or(0u64, |tables| tables.iter().map(|s| s.bytes() as u64).sum());
-        let loading: u64 = state.loading_tables.iter().map(|s| s.bytes() as u64).sum();
-        let staged = state
-            .staged_tables
-            .as_ref()
-            .map_or(0u64, |tables| tables.iter().map(|s| s.bytes() as u64).sum());
+        let bytes = |tables: &[Written]| -> u64 {
+            tables
+                .iter()
+                .map(|table| table.storage.bytes() as u64)
+                .sum()
+        };
+        let serving = state.serving_tables.as_deref().map_or(0, bytes);
+        let loading = bytes(&state.loading_tables);
+        let staged = state.staged_tables.as_deref().map_or(0, bytes);
         serving.saturating_add(loading).saturating_add(staged)
     }
 
@@ -391,6 +401,7 @@ impl WeightStore {
         }
 
         let loaded_tables = std::mem::take(&mut state.loading_tables);
+        self.equate(&loaded_tables, state.serving_tables.as_deref())?;
         if state.serving_tables.is_none() {
             state.serving_tables = Some(loaded_tables);
         } else {
@@ -409,6 +420,59 @@ impl WeightStore {
         let mut state = lock(&self.state);
         state.loading_tables.clear();
         std::mem::take(&mut state.order)
+    }
+
+    /// States the address ranges of `loaded`, the tables a load just wrote, to the launch
+    /// fingerprints (`ops::fingerprint::equate`): a table of a replacement load whose key, length
+    /// and bytes are a serving table's folds as that table, so a graph captured over the serving
+    /// table fingerprints as one the replacement model would capture; any other table folds as
+    /// itself. Each range is kept by its storage: once a commit or a rollback released a table
+    /// and no graph holds it (`ops::Context::take_referenced`), its addresses fold as plain
+    /// addresses again.
+    ///
+    /// The load's writes have completed: what fills a table is issued on this store's stream or
+    /// copied synchronously while `Model::open` runs, and the stream is waited for first.
+    ///
+    /// # Errors
+    ///
+    /// When the stream cannot be waited for or a table cannot be read.
+    fn equate(&self, loaded: &[Written], serving: Option<&[Written]>) -> Result<()> {
+        if !loaded.is_empty() && serving.is_some() {
+            self.stream.synchronize()?;
+        }
+        for table in loaded {
+            let address = table.storage.address();
+            let earlier = serving
+                .into_iter()
+                .flatten()
+                .find(|held| held.key == table.key && held.length == table.length);
+            let canonical = match earlier {
+                Some(held) if self.read(held)? == self.read(table)? => {
+                    ops::fingerprint::canonical(held.storage.address()).0
+                }
+                _ => address,
+            };
+            let owner: ops::fingerprint::Owner = Arc::clone(&table.storage) as _;
+            ops::fingerprint::equate(address, table.length as u64, canonical, &owner);
+        }
+        Ok(())
+    }
+
+    /// The bytes of `table`, read to the host on this store's stream.
+    fn read(&self, table: &Written) -> Result<Vec<u8>> {
+        let mut bytes = vec![0_u8; table.length];
+        // SAFETY: the source is `length` bytes of the table's storage, which `table` keeps, and
+        // the pageable destination is written before the stream is waited for below.
+        unsafe {
+            platform::memcpy_async(
+                bytes.as_mut_ptr() as u64,
+                table.storage.address(),
+                table.length,
+                &self.stream,
+            )?;
+        }
+        self.stream.synchronize()?;
+        Ok(bytes)
     }
 
     /// Promotes the staged writable tables of a committed replacement model, dropping the
@@ -1070,7 +1134,11 @@ impl WeightStore {
 
         let mut state = lock(&self.state);
         state.order.push((key.clone(), true));
-        state.loading_tables.push(storage);
+        state.loading_tables.push(Written {
+            key: key.clone(),
+            storage,
+            length,
+        });
         Ok(tensor)
     }
 }

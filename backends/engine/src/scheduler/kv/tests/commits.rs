@@ -35,7 +35,9 @@ fn the_pages_it_commits_and_loses_are_recorded_as_kv_events() {
         end: 3,
         asked: 3,
     };
-    session.scheduler.commit_filled(id, &batch("prefill", 0), 0);
+    session
+        .scheduler
+        .commit_filled(id, (&batch("prefill", 0), 0, 0));
     let commits: Vec<runtime::Request> = session
         .stamped()
         .into_iter()
@@ -117,7 +119,9 @@ fn filled_blocks_are_committed_in_order_and_a_migrating_tail_under_its_tail_key(
         tokens,
         after: Vec::new(),
     };
-    session.scheduler.commit_filled(id, &batch("prefill", 0), 0);
+    session
+        .scheduler
+        .commit_filled(id, (&batch("prefill", 0), 0, 0));
     assert_eq!(
         session.stamped(),
         [commit(0, keys[0], 4), commit(1, keys[1], 4)]
@@ -147,7 +151,7 @@ fn filled_blocks_are_committed_in_order_and_a_migrating_tail_under_its_tail_key(
     };
     session
         .scheduler
-        .commit_filled(other, &batch("prefill", 0), 0);
+        .commit_filled(other, (&batch("prefill", 0), 0, 0));
     assert!(session.stamped().is_empty());
 }
 
@@ -275,7 +279,9 @@ fn a_sliding_window_gives_up_what_lies_behind_it() {
     };
 
     // Later calls read from token 12 on: blocks 0 to 2 go, the full-attention class keeps all.
-    session.scheduler.give_up_behind(id, &batch("decode", 0), 0);
+    session
+        .scheduler
+        .give_up_behind(id, (&batch("decode", 0), 0, 0));
     assert_eq!(session.stamped(), [release(1, 1, 0, 3)]);
     assert_eq!(
         session.row(id).blocks[1],
@@ -556,7 +562,7 @@ fn a_recurrent_state_table_keeps_its_base_and_one_checkpoint_ahead() {
     session.row_mut(id).num_computed_tokens = 8;
     session
         .scheduler
-        .give_up_behind(id, &batch("prefill", 8), 0);
+        .give_up_behind(id, (&batch("prefill", 8), 0, 0));
     assert!(session.stamped().is_empty());
     assert_eq!(
         ahead(session.row(id), &session.scheduler.kv_step())[1],
@@ -592,7 +598,7 @@ fn a_recurrent_state_table_keeps_its_base_and_one_checkpoint_ahead() {
     session.row_mut(id).num_computed_tokens = 16;
     session
         .scheduler
-        .give_up_behind(id, &batch("prefill", 16), 0);
+        .give_up_behind(id, (&batch("prefill", 16), 0, 8));
     assert_eq!(session.stamped(), [release(1, 1, 1, 1)]);
     assert_eq!(
         session.row(id).blocks[1],
@@ -647,9 +653,10 @@ fn a_verification_commits_its_checkpoint_once_its_accepted_tokens_reach_the_boun
     // Its live block and the block of the state after its one verified token.
     request.live = 2;
 
+    // It started at position 6, the committed token 7.
     let verified = batch("verify", 8);
-    session.scheduler.commit_filled(id, &verified, 0);
-    session.scheduler.give_up_behind(id, &verified, 0);
+    session.scheduler.commit_filled(id, (&verified, 0, 6));
+    session.scheduler.give_up_behind(id, (&verified, 0, 6));
     assert!(session.stamped().is_empty());
     assert_eq!(session.row(id).blocks[1], table(1, 2));
     assert!(holds_blocks_for(
@@ -665,8 +672,8 @@ fn a_verification_commits_its_checkpoint_once_its_accepted_tokens_reach_the_boun
     let request = session.row_mut(id);
     request.token_ids.extend([10, 11]);
     request.num_computed_tokens = 9;
-    session.scheduler.commit_filled(id, &verified, 0);
-    session.scheduler.give_up_behind(id, &verified, 0);
+    session.scheduler.commit_filled(id, (&verified, 0, 7));
+    session.scheduler.give_up_behind(id, (&verified, 0, 7));
     let keys = session.row(id).keys.clone();
     assert_eq!(
         session.stamped(),
@@ -962,6 +969,7 @@ fn the_kv_decisions_alone_pin_the_hit_and_allocate_the_first_chunk() {
         host_tier: true,
         copy_budget: 0,
         state_blocks: 1,
+        synthetic_conditional_rates: Vec::new(),
     };
     let step = Step {
         groups: &groups,

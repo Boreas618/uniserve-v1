@@ -44,6 +44,7 @@ pub(crate) fn runner_options(
         candidates: options.max_logprobs,
         drafts: options.num_draft_tokens,
         package: options.package.clone(),
+        builtins: options.builtins.clone(),
     })
 }
 

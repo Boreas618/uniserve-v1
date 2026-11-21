@@ -1,8 +1,12 @@
 //! What a main process loads: the built-in kernel package as the base registry and the compile
-//! jobs of the modules its profile runs name ([`kernels`]), and the deployment's compiled wasm
-//! module ([`module`], [`kernels`]).
+//! jobs of the modules its profile runs name ([`kernels`]), and the wasm modules a generation's
+//! configuration names, its deployment's root package and its built-in packages
+//! (`proto::config::EngineConfig::package` and `builtins`), each built from its source
+//! ([`module`], [`kernels`]).
 
 pub(crate) mod kernels;
+
+pub use kernels::generation;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -13,9 +17,9 @@ use std::sync::{Mutex, OnceLock};
 use registry::{Budget, Module};
 use service::lock;
 
-/// The error of a call into the module, as the model library states a refusal.
+/// The error of a call into a package's module, as the model library states a refusal.
 fn refused(error: impl std::fmt::Display) -> nn::Error {
-    nn::Error::Unsupported(format!("the deployment's model package: {error}"))
+    nn::Error::Unsupported(format!("the package's module: {error}"))
 }
 
 fn cache_io(path: impl Into<PathBuf>, source: io::Error) -> nn::Error {
@@ -34,12 +38,43 @@ fn cached_wasm_path(cache: &Path, digest: &str) -> Option<PathBuf> {
     }
 }
 
+/// The file beside a cached `.wasm` artifact `wasm` that records the digest of its module's
+/// device slice (`registry::Module::slice`), which a process that reads the artifact instead of
+/// building it takes the slice from.
+fn slice_path(wasm: &Path) -> PathBuf {
+    wasm.with_extension("slice")
+}
+
+/// `module` with the device slice its build recorded beside the cached artifact `wasm`, when one
+/// is recorded; a slice is only ever recorded by the build that made the module, from the same
+/// sources.
+fn recorded(module: Module, wasm: &Path) -> Module {
+    match fs::read_to_string(slice_path(wasm)) {
+        Ok(slice) => module.with_slice(slice.trim()),
+        Err(_) => module,
+    }
+}
+
+/// Writes `module`'s artifact to the cache path `wasm`, with the digest of its device slice
+/// beside it when it is known; the slice is written first, so an artifact a reader finds has its
+/// slice recorded whenever its build knew it.
+fn keep(wasm: &Path, module: &Module) {
+    if let Some(slice) = module.slice() {
+        let _ = write_atomic(&slice_path(wasm), slice.as_bytes());
+    }
+    let _ = write_atomic(wasm, module.bytes());
+}
+
 /// Writes `bytes` to `destination` atomically via a PID-scoped sibling temp file.
 fn write_atomic(destination: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = destination.with_extension(format!("wasm.tmp.{}", std::process::id()));
+    let extension = destination
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default();
+    let tmp = destination.with_extension(format!("{extension}.tmp.{}", std::process::id()));
     fs::write(&tmp, bytes)?;
     match fs::rename(&tmp, destination) {
         Ok(()) => Ok(()),
@@ -124,40 +159,123 @@ fn sync_staging(src_root: &Path, stage_root: &Path, rel_pkg: &Path) -> io::Resul
     Ok(stage_pkg)
 }
 
-static MODULES: OnceLock<Mutex<HashMap<proto::config::Package, Module>>> = OnceLock::new();
+/// The modules this process built or installed, each by the module it is of: the directory and
+/// the digest of its source ([`proto::config::Package::module`]). The kernel sources a package
+/// records are no part of its module, which never reads them, so packages of one module and other
+/// kernel sources share one module.
+static MODULES: OnceLock<Mutex<HashMap<(String, String), Module>>> = OnceLock::new();
 
-/// Installs precompiled `.wasm` bytecode for `package` into both the in-process module cache and
-/// the digest-keyed on-disk `.wasm` cache, avoiding redundant `cargo build` invocations on sibling
+/// The key `package`'s module is kept under in [`MODULES`].
+fn kept(package: &proto::config::Package) -> (String, String) {
+    let (directory, digest) = package.module();
+    (directory.to_owned(), digest.to_owned())
+}
+
+/// Installs precompiled `.wasm` bytecode for `package`, of the device slice `slice` its build
+/// recorded (`registry::Module::slice`), into both the in-process module cache and the
+/// digest-keyed on-disk `.wasm` cache, avoiding redundant `cargo build` invocations on sibling
 /// replicas and peer nodes.
 ///
 /// # Errors
 ///
 /// Fails if the wasm bytecode does not compile or link.
-pub(crate) fn install_wasm(package: &proto::config::Package, bytes: &[u8]) -> nn::Result<Module> {
+fn install_wasm(
+    package: &proto::config::Package,
+    bytes: &[u8],
+    slice: Option<&str>,
+) -> nn::Result<Module> {
     {
         let modules = lock(MODULES.get_or_init(Mutex::default));
-        if let Some(module) = modules.get(package) {
+        if let Some(module) = modules.get(&kept(package)) {
             return Ok(module.clone());
         }
     }
-    let module = Module::new(bytes).map_err(refused)?;
-    if let Ok(cache_root) = service::cache_directory() {
-        let cache = cache_root.join("packages");
-        if let Some(path) = cached_wasm_path(&cache, &package.digest) {
-            let _ = write_atomic(&path, bytes);
-        }
+    let module = match service::cache_directory() {
+        Ok(cache_root) => Module::cached(bytes, &cache_root.join("packages")).map_err(refused)?,
+        Err(_) => Module::new(bytes).map_err(refused)?,
+    };
+    let module = match slice {
+        Some(slice) => module.with_slice(slice),
+        None => module,
+    };
+    if let Ok(cache_root) = service::cache_directory()
+        && let Some(path) = cached_wasm_path(&cache_root.join("packages"), &package.digest)
+    {
+        keep(&path, &module);
     }
     let mut modules = lock(MODULES.get_or_init(Mutex::default));
-    modules.insert(package.clone(), module.clone());
+    modules.insert(kept(package), module.clone());
     Ok(module)
 }
 
-/// The deployment's module built from the root package `package`, compiled once per process for
-/// each digest of its source, so an edit in the same directory builds and loads again.
+/// A module as one process hands it to another, which installs it rather than building it
+/// ([`installed`]): its `.wasm` bytes and the digest of its device slice
+/// (`registry::Module::slice`), `None` when its build recorded none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Built {
+    #[serde(with = "serde_bytes")]
+    pub wasm: Vec<u8>,
+    pub slice: Option<String>,
+}
+
+impl Built {
+    /// `module` as a process hands it on.
+    pub fn of(module: &Module) -> Self {
+        Self {
+            wasm: module.bytes().to_vec(),
+            slice: module.slice().map(str::to_owned),
+        }
+    }
+}
+
+impl From<proto::request::wire::BuiltModule> for Built {
+    fn from(built: proto::request::wire::BuiltModule) -> Self {
+        Self {
+            wasm: built.wasm,
+            slice: built.slice,
+        }
+    }
+}
+
+impl From<Built> for proto::request::wire::BuiltModule {
+    fn from(built: Built) -> Self {
+        Self {
+            wasm: built.wasm,
+            slice: built.slice,
+        }
+    }
+}
+
+/// The module of `package`: the one `built` hands over, installed ([`install_wasm`]), or the one
+/// this process builds or holds ([`module`]) when none is handed over.
 ///
-/// Compiled `.wasm` binaries are cached by source digest under `$XDG_CACHE_HOME/uniserve/packages/wasm/`
-/// and multi-node source snapshots are synced into a single content-preserving staging root under
-/// a build lock so Cargo compiles only changed crates and sibling engines reuse the cached `.wasm`.
+/// # Errors
+///
+/// A crate that does not build, or a module that does not compile.
+pub(crate) fn installed(
+    package: &proto::config::Package,
+    built: Option<&Built>,
+) -> nn::Result<Module> {
+    match built {
+        Some(built) if !built.wasm.is_empty() => {
+            install_wasm(package, &built.wasm, built.slice.as_deref())
+        }
+        _ => module(package),
+    }
+}
+
+/// The module built from the root package `package`, a deployment's or the built-in packages',
+/// compiled once per process for each digest of its source, so an edit in the same directory
+/// builds and loads again. A generation's built-in packages' module and its deployment's module
+/// are both built here from its configuration, so a registry layers the two of one generation.
+///
+/// Compiled `.wasm` binaries are cached by source digest under `$XDG_CACHE_HOME/uniserve/packages/wasm/`,
+/// each with the digest of its device slice (`registry::Module::slice`, which the build makes
+/// beside the module from the same sources), and their machine code beside them
+/// (`registry::Module::cached`), so a new process neither
+/// builds nor compiles a module an earlier one loaded; multi-node source snapshots are synced into
+/// a single content-preserving staging root under a build lock so Cargo compiles only changed
+/// crates and sibling engines reuse the cached `.wasm`.
 ///
 /// # Errors
 ///
@@ -165,7 +283,7 @@ pub(crate) fn install_wasm(package: &proto::config::Package, bytes: &[u8]) -> nn
 pub(crate) fn module(package: &proto::config::Package) -> nn::Result<Module> {
     {
         let modules = lock(MODULES.get_or_init(Mutex::default));
-        if let Some(module) = modules.get(package) {
+        if let Some(module) = modules.get(&kept(package)) {
             return Ok(module.clone());
         }
     }
@@ -180,9 +298,9 @@ pub(crate) fn module(package: &proto::config::Package) -> nn::Result<Module> {
     if let Some(path) = &wasm_cache
         && let Ok(bytes) = fs::read(path)
     {
-        let module = Module::new(&bytes).map_err(refused)?;
+        let module = recorded(Module::cached(&bytes, &cache).map_err(refused)?, path);
         let mut modules = lock(MODULES.get_or_init(Mutex::default));
-        modules.insert(package.clone(), module.clone());
+        modules.insert(kept(package), module.clone());
         return Ok(module);
     }
 
@@ -204,9 +322,9 @@ pub(crate) fn module(package: &proto::config::Package) -> nn::Result<Module> {
     if let Some(path) = &wasm_cache
         && let Ok(bytes) = fs::read(path)
     {
-        let module = Module::new(&bytes).map_err(refused)?;
+        let module = recorded(Module::cached(&bytes, &cache).map_err(refused)?, path);
         let mut modules = lock(MODULES.get_or_init(Mutex::default));
-        modules.insert(package.clone(), module.clone());
+        modules.insert(kept(package), module.clone());
         return Ok(module);
     }
 
@@ -225,13 +343,69 @@ pub(crate) fn module(package: &proto::config::Package) -> nn::Result<Module> {
 
     let module = Module::build(&directory, &cache).map_err(refused)?;
     if let Some(path) = &wasm_cache {
-        let _ = write_atomic(path, module.bytes());
+        keep(path, &module);
     }
     drop(lock_file);
 
     let mut modules = lock(MODULES.get_or_init(Mutex::default));
-    modules.insert(package.clone(), module.clone());
+    modules.insert(kept(package), module.clone());
     Ok(module)
+}
+
+/// The kernel sources of `builtins` and `package`, the packages a generation's modules are built
+/// from: each path package's kernel sources as either records them, each file's text read by its
+/// digest from this host's kernel sources (`service::kernel_source`), where the daemon that read
+/// the package kept it, or taken from `kept`, the sources a generation already holds, for a file
+/// of the same digest.
+///
+/// # Errors
+///
+/// A path package whose kernel sources the two record otherwise, or a file this host does not
+/// hold or holds of another digest.
+pub(crate) fn sources(
+    builtins: &proto::config::Package,
+    package: Option<&proto::config::Package>,
+    kept: Option<&ops::compute::Sources>,
+) -> nn::Result<ops::compute::Sources> {
+    let mut kernels = builtins.kernels.clone();
+    for (name, files) in package
+        .map(|package| &package.kernels)
+        .into_iter()
+        .flatten()
+    {
+        match kernels.get(name) {
+            Some(held) if held != files => {
+                return Err(refused(format!(
+                    "the path package {name} holds other kernel sources in the deployment's \
+                     package than in the built-in packages"
+                )));
+            }
+            Some(_) => {}
+            None => {
+                kernels.insert(name.clone(), files.clone());
+            }
+        }
+    }
+    ops::compute::Sources::read(&kernels, kept, |digest| {
+        fs::read(service::kernel_source(digest)?)
+    })
+    .map_err(refused)
+}
+
+/// The kernels the base's calls of operators resolve in, of the deployment's `module` over the
+/// built-in packages' `builtins`: what a computation with them enters (`ops::packages::enter`),
+/// as every model the engine loads does with its own generation's modules.
+///
+/// # Errors
+///
+/// A module that does not instantiate.
+pub fn packages(
+    builtins: &Module,
+    module: Option<&Module>,
+) -> nn::Result<std::sync::Arc<dyn ops::Packages>> {
+    Ok(std::sync::Arc::new(crate::package::dispatch::Kernels::new(
+        builtins, module,
+    )?))
 }
 
 /// The paths `package`'s module registers kernels at (the interface `Kernel`), its `main`
@@ -253,22 +427,41 @@ pub(crate) fn kernels(package: Option<&proto::config::Package>) -> nn::Result<BT
         .collect())
 }
 
-/// Whether `package`'s module registers any device-side or graph-shaping interface
-/// (`Model`, `Kernel`, `Runner`, or `Tier`).
+/// The digest of the device slice of `package`'s module (`registry::Module::slice`): the empty
+/// digest for no package, which computes nothing on the devices, and `None` for a module whose
+/// build recorded no slice, which compares as computing otherwise than every module.
 ///
-/// Packages that register only host/CPU interfaces (`Schedule`, `Handler`, `Controller`,
-/// `Processor`, `KvPolicy`, or host-only `Probe`s) do not touch the serving model or its captured
-/// CUDA graphs, so switching between them takes [`proto::reload::Effect::Program`] at the next
-/// step boundary rather than a full [`proto::reload::Effect::Generation`].
-pub(crate) fn affects_device_graphs(package: Option<&proto::config::Package>) -> nn::Result<bool> {
-    let Some(package) = package else {
-        return Ok(false);
+/// # Errors
+///
+/// A crate that does not build, or a module that does not compile.
+pub(crate) fn slice(package: Option<&proto::config::Package>) -> nn::Result<Option<String>> {
+    match package {
+        Some(package) => Ok(module(package)?.slice().map(str::to_owned)),
+        None => Ok(Some(String::new())),
+    }
+}
+
+/// Whether a generation of the packages `target` (the built-in packages and the deployment's)
+/// computes on the devices as one of `serving` does, so that replacing `serving` with `target`
+/// is a program, which changes host code alone: every layer's module has the same device slice
+/// ([`slice`]), and the probes of the two attach to the same device functions, whose stamps a
+/// capture records ([`crate::probes::device`]). The kernel sources the packages record are the
+/// caller's to compare, as the configuration states them.
+///
+/// # Errors
+///
+/// A crate that does not build, or a module that does not compile.
+pub(crate) fn computes_alike(
+    serving: (&proto::config::Package, Option<&proto::config::Package>),
+    target: (&proto::config::Package, Option<&proto::config::Package>),
+) -> nn::Result<bool> {
+    let alike = |serving, target| -> nn::Result<bool> {
+        let serving = slice(serving)?;
+        Ok(serving.is_some() && serving == slice(target)?)
     };
-    let module = module(package)?;
-    let table = module.registrations(Budget::MODEL).map_err(refused)?;
-    Ok(["Model", "Kernel", "Runner", "Tier"]
-        .into_iter()
-        .any(|interface| table.all(interface).next().is_some()))
+    Ok(alike(Some(serving.0), Some(target.0))?
+        && alike(serving.1, target.1)?
+        && crate::probes::device(serving.0, serving.1) == crate::probes::device(target.0, target.1))
 }
 
 #[cfg(test)]

@@ -17,7 +17,8 @@
 //! one ([`Schedule::recover`]).
 //!
 //! The schedule lives in a [`Binding`]: a kernel generation that changes the deployment's module
-//! switches it at a step boundary and keeps the one it replaced until the commit.
+//! or the built-in packages' module switches it at a step boundary and keeps the one it replaced
+//! until the commit.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -25,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use proto::request::RequestId;
 use registry::{Access, Binding, Module, Objects, Registry};
 use service::lock;
-use uniserve::model::Call;
+use uniserve::model::Forward;
 use uniserve::objects::{QueueObject, RequestStoreObject};
 use uniserve::options::Options;
 use uniserve::request::{Request as View, RequestId as ViewId};
@@ -55,7 +56,8 @@ const MEMORY: usize = 256 << 20;
 pub use super::types::Fault;
 
 /// The fields of a request record a schedule reads (`uniserve::base::RequestField`, in its
-/// order): priority, arrival, last output, generated tokens, pending tokens.
+/// order): priority, arrival, last output, generated tokens, pending tokens, and the positions
+/// whose results landed and those its steps on the device may commit.
 #[derive(Clone, Copy, Debug, Default)]
 struct Fields {
     priority: i32,
@@ -63,6 +65,8 @@ struct Fields {
     emitted_at: u64,
     generated: u32,
     pending: u32,
+    computed: u32,
+    in_flight: u32,
 }
 
 /// The inputs the base serves a schedule's calls from during one call: the fields of every request
@@ -93,6 +97,8 @@ impl RequestStoreObject for Records {
             2 => fields.emitted_at,
             3 => u64::from(fields.generated),
             4 => u64::from(fields.pending),
+            7 => u64::from(fields.computed),
+            8 => u64::from(fields.in_flight),
             _ => 0,
         }
     }
@@ -125,10 +131,11 @@ impl QueueObject for Records {
     }
 }
 
-/// One registry (`uniserve-builtins` + optional deployment module) with the model asked for
-/// `Model::next` on the scheduler thread.
+/// One registry (the generation's built-in packages' module + optional deployment module) with
+/// the model asked for `Model::next` on the scheduler thread.
 struct Served {
     registry: Registry,
+    builtins: Module,
     module: Option<Module>,
     model: Option<Next>,
 }
@@ -154,15 +161,16 @@ pub(crate) struct Schedule {
 }
 
 impl Schedule {
-    /// The schedule of `module`, the deployment's, over the built-in package; the built-in
-    /// package's alone without one. Each call into the module runs within `fuel`.
+    /// The schedule of `module`, the deployment's, over `builtins`, the built-in packages'
+    /// module of the same generation; the built-in package's alone without one. Each call into
+    /// the module runs within `fuel`.
     ///
     /// # Errors
     ///
     /// The module's `main` fails or registers what does not link.
-    pub(crate) fn new(module: Option<Module>, fuel: u64) -> Result<Self, Fault> {
+    pub(crate) fn new(builtins: Module, module: Option<Module>, fuel: u64) -> Result<Self, Fault> {
         let records = Records::default();
-        let served = served(module, &records, fuel, None)?;
+        let served = served((builtins, module), &records, fuel, None)?;
 
         Ok(Self {
             binding: Binding::new(served),
@@ -175,14 +183,19 @@ impl Schedule {
         })
     }
 
-    /// The schedule of `module` serves from the next step on; the serving one is kept until
-    /// [`Schedule::commit`] or [`Schedule::rollback`].
+    /// The schedule of `module` over `builtins`, a generation's modules, serves from the next
+    /// step on; the serving one is kept until [`Schedule::commit`] or [`Schedule::rollback`].
     ///
     /// # Errors
     ///
     /// The new registry's fault; the serving schedule is then untouched.
-    pub(crate) fn switch(&mut self, module: Option<Module>) -> Result<(), Fault> {
-        let next = served(module, &self.records, self.fuel, self.checkpoint.as_ref())?;
+    pub(crate) fn switch(&mut self, builtins: Module, module: Option<Module>) -> Result<(), Fault> {
+        let next = served(
+            (builtins, module),
+            &self.records,
+            self.fuel,
+            self.checkpoint.as_ref(),
+        )?;
         self.binding.prepare(next);
         self.binding.switch();
         self.recovering = false;
@@ -256,8 +269,9 @@ impl Schedule {
                         "unregistered faulted schedule; built-in `arrival` takes over seamlessly"
                     );
                 } else {
-                    let module = serving.module.clone();
-                    let fresh = served(module, &self.records, self.fuel, self.checkpoint.as_ref())?;
+                    let modules = (serving.builtins.clone(), serving.module.clone());
+                    let fresh =
+                        served(modules, &self.records, self.fuel, self.checkpoint.as_ref())?;
                     *serving = fresh;
                 }
             }
@@ -274,8 +288,8 @@ impl Schedule {
     ///
     /// The model does not open; the serving registry then asks none.
     pub(crate) fn ask_model(&mut self, checkpoint: Arc<nn::Checkpoint>) -> Result<(), Fault> {
-        let module = self.binding.serving().module.clone();
-        let model = opened(module.as_ref(), &checkpoint)?;
+        let serving = self.binding.serving();
+        let model = opened(&serving.builtins, serving.module.as_ref(), &checkpoint)?;
         self.binding.serving_mut().model = model;
         self.checkpoint = Some(checkpoint);
         Ok(())
@@ -283,7 +297,7 @@ impl Schedule {
 
     /// What the serving module's model says a request computes next (`Model::next`); `None`
     /// when the scheduler asks no model.
-    fn next(&mut self, waiting: Waiting) -> Option<Result<Option<Call>, Fault>> {
+    fn next(&mut self, waiting: Waiting) -> Option<Result<Option<Forward>, Fault>> {
         let model = self.binding.serving_mut().model.as_mut()?;
         Some(
             model
@@ -337,19 +351,22 @@ impl Schedule {
     }
 }
 
-/// The model of `module` for `checkpoint` as [`Next`] opens it, or the
-/// built-in package's; `None` when neither registers one.
+/// The model of `module` for `checkpoint` as [`Next`] opens it, or the one of the built-in
+/// packages' module `builtins`; `None` when neither registers one.
 fn opened(
+    builtins: &Module,
     module: Option<&Module>,
     checkpoint: &Arc<nn::Checkpoint>,
 ) -> Result<Option<Next>, Fault> {
-    Next::open(module, Arc::clone(checkpoint)).map_err(|error| Fault::Model(error.to_string()))
+    Next::open(builtins, module, Arc::clone(checkpoint))
+        .map_err(|error| Fault::Model(error.to_string()))
 }
 
-/// The registry of the built-in package `arrival` and `module`, each side responded from
-/// `records`, and the model of `module` for the checkpoint at `checkpoint` when one is named.
+/// The registry of the built-in packages' module `builtins` (its package `arrival`) and
+/// `module`, a generation's modules, each side responded from `records`, and the model of
+/// `module` for the checkpoint at `checkpoint` when one is named.
 fn served(
-    module: Option<Module>,
+    (builtins, module): (Module, Option<Module>),
     records: &Records,
     fuel: u64,
     checkpoint: Option<&Arc<nn::Checkpoint>>,
@@ -362,15 +379,16 @@ fn served(
     let mut objects = Objects::new();
     objects.register_service::<dyn QueueObject>(Box::new(records.clone()), Access::Read);
     objects.register_service::<dyn RequestStoreObject>(Box::new(records.clone()), Access::Read);
-    let registry =
-        Registry::with_builtins(module.as_ref(), objects, budget).map_err(Fault::Package)?;
+    let registry = Registry::with_builtins(&builtins, module.as_ref(), objects, budget)
+        .map_err(Fault::Package)?;
     let model = match checkpoint {
-        Some(checkpoint) => opened(module.as_ref(), checkpoint)?,
+        Some(checkpoint) => opened(&builtins, module.as_ref(), checkpoint)?,
         None => None,
     };
 
     Ok(Served {
         registry,
+        builtins,
         module,
         model,
     })
@@ -512,15 +530,16 @@ fn victims_checked(
 
 /// The step's queue and budget, and the schedule's calls on them.
 impl Scheduler {
-    /// Whether `module`'s `main` registers what links over the built-in package: what a
-    /// generation checks before its switch, so that a module that fails fails its preparation.
+    /// Whether the `main` of `builtins`, a generation's built-in packages' module, and of
+    /// `module`, its deployment's, register what links: what a generation checks before its
+    /// switch, so that a module that fails fails its preparation.
     ///
     /// # Errors
     ///
-    /// The registry's refusal of the module.
-    pub(crate) fn check_schedule(module: &Module) -> Result<(), Fault> {
+    /// The registry's refusal of either module.
+    pub(crate) fn check_schedule(builtins: &Module, module: Option<&Module>) -> Result<(), Fault> {
         let fuel = proto::config::DEFAULT_SCHEDULE_FUEL.get();
-        Schedule::new(Some(module.clone()), fuel).map(drop)
+        Schedule::new(builtins.clone(), module.cloned(), fuel).map(drop)
     }
 
     /// The groups a schedule sees: those whose workers serve `"prefill"` (falling back to any
@@ -563,15 +582,7 @@ impl Scheduler {
         match request.ready_functions(&self.groups).next() {
             None => 0,
             Some("prefill") => prompt_left.max(1),
-            Some("verify") => {
-                let group = request
-                    .placement
-                    .get("verify")
-                    .copied()
-                    .and_then(|id| self.group(id));
-                let eos = group.map_or(&[][..], |group| &group.capacity.eos_token_ids[..]);
-                1 + request.drafts(eos)
-            }
+            Some("verify") => 1 + request.drafts(),
             // A decode, a refill (which the base sizes), or an image encoding.
             Some(_) => 1,
         }
@@ -581,7 +592,7 @@ impl Scheduler {
     /// of it this step, within those the model's `next` said wait.
     fn fields(&self, request: &Request) -> Fields {
         let pending = match self.next.get(&request.id) {
-            Some((_, Some(call))) => self.pending(request).min(call.tokens()),
+            Some((_, Some(call))) => self.pending(request).min(call.positions()),
             _ => self.pending(request),
         };
         Fields {
@@ -594,6 +605,8 @@ impl Scheduler {
                 request.generated()
             },
             pending,
+            computed: request.landed_tokens(),
+            in_flight: request.num_tokens_in_flight,
         }
     }
 
@@ -745,7 +758,7 @@ impl Scheduler {
             return;
         }
 
-        let call = uniserve::model::Call::new(function, batch.columns.tokens() as u32);
+        let call = uniserve::model::Forward::new(function, batch.columns.tokens() as u32);
         let requests = u32::try_from(batch.requests.len()).unwrap_or(u32::MAX);
         let Some(shape) = Bucket::fit(&self.served_shapes(), &call, requests) else {
             return;
@@ -926,14 +939,14 @@ impl Scheduler {
                 let Some(call) = next? else {
                     break;
                 };
-                let phase = super::request::phase_of(call.name()).ok_or_else(|| {
+                let phase = super::request::phase_of(call.function()).ok_or_else(|| {
                     Fault::Model(format!(
                         "the model's `next` names `{}`, which no phase of a video request \
                          computes",
-                        call.name()
+                        call.function()
                     ))
                 })?;
-                plan[phase.index()] = plan[phase.index()].saturating_add(call.tokens());
+                plan[phase.index()] = plan[phase.index()].saturating_add(call.positions());
             }
             let calls: Vec<String> = super::request::FUNCTIONS
                 .iter()
@@ -962,13 +975,7 @@ impl Scheduler {
             return prompt_left;
         }
 
-        let group = request
-            .placement
-            .get("verify")
-            .copied()
-            .and_then(|id| self.group(id));
-        let eos = group.map_or(&[][..], |group| &group.capacity.eos_token_ids[..]);
-        1 + request.drafts(eos)
+        1 + request.drafts()
     }
 
     /// The step's work: the schedule's `pick` on the step's queue, checked.

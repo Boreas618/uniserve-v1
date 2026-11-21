@@ -184,7 +184,7 @@ impl Node {
             0,
             pairs.remove(0),
             vec![(config, capacity())],
-            None,
+            crate::scheduler::tests::built_in(),
             Box::new(groups),
             output,
             Arc::clone(&served),
@@ -200,7 +200,7 @@ impl Node {
             route,
             binding: Arc::new(WeightBinding::new(
                 Vec::new(),
-                Target::default(),
+                Target::of(&testkit::serving::launch().engine_config, BTreeMap::new()),
                 Vec::new(),
             )),
             head: Mutex::new(head),

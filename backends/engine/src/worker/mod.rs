@@ -61,6 +61,16 @@
 //! replaced until the commit and serves it again after a rollback. Once a shape committed, the
 //! capture thread captures over instances of it.
 //!
+//! A generation of other modules keeps every runner's shape and graphs ([`Change::Model`]): the
+//! worker profiles each runner's buckets with the generation's model over the runner's region
+//! ([`Worker::profile`]), each runner computes the generation with the model beside the serving
+//! one ([`Runner::prepare_model`]), and the capture thread captures again, over instances that
+//! compute with the model, only the buckets whose launches it changes. A switch to the
+//! generation whole holds the buckets whose captures are not installed, or that every rank has
+//! not switched yet, on the kept generation until each switches ([`Worker::switch_buckets`]); the
+//! commit switches the last of them. Once the generation committed, the capture thread captures
+//! over instances of the model that serves.
+//!
 //! ## The device block tables and the sequences
 //!
 //! The worker thread owns the rank's [`BlockTables`]. A completion the scheduler maps and a
@@ -192,7 +202,8 @@ pub(super) type Fault = self::completion::Completion<Waker, (), platform::Error>
 pub(crate) use self::queue::Queue;
 pub use self::sequences::Sequences;
 use crate::memory::tables::BlockTables;
-use crate::runner::graphs::Graph;
+use crate::runner::buckets::Bucket;
+use crate::runner::graphs::{Graph, Launches};
 use crate::runner::{GraphOptions, Runner};
 
 use self::capture::{Capturer, Key, Readiness};
@@ -226,6 +237,106 @@ pub(crate) struct Reshape {
     /// at, and the difference a call of one may show against the function it replaces: what
     /// the generation's paired forwards compute with both sides.
     pub(crate) compared: (Vec<String>, f32),
+}
+
+/// What a kernel generation changes of a worker's runners beside their kernels
+/// ([`Worker::prepare`]).
+pub(crate) enum Change {
+    /// Nothing else: every bucket a runner serves from a graph is examined under the
+    /// generation's kernels, and captured again where they launch other images.
+    Kernels,
+    /// Other graph options, which prepare each runner's shape under them ([`Reshape`]).
+    Shapes(Arc<Reshape>),
+    /// Another model over the serving shapes: the model a generation of other modules loaded
+    /// over the serving weights, with what profiling each runner's buckets with it found
+    /// ([`Replacement`]).
+    Model(Box<Replacement>),
+    /// The serving model, its modules byte for byte, with other kernel sources ([`Sources`]):
+    /// every graph keeps its launches, and those that launch a module compiled from a changed
+    /// source are copied with their kernel nodes launching the new modules.
+    Sources(Arc<Sources>),
+}
+
+/// What a generation of other kernel sources changes of a worker's runners ([`Change::Sources`]):
+/// the key of each serving module compiled from a changed source, mapped to the key the
+/// generation compiles it under (`ops::Generation::replaced`), and the functions whose calls
+/// launch those modules with the update's tolerance, which its paired forwards compare.
+pub(crate) struct Sources {
+    pub(crate) replaced: BTreeMap<compile::Key, compile::Key>,
+    pub(crate) compared: (Vec<String>, f32),
+}
+
+/// What a kernel generation of other modules prepares of a worker's runners ([`Change::Model`]):
+/// the model it loaded, and for each runner, by its index among the worker's, its serving shape
+/// profiled with the model over the runner's region ([`Worker::profile`]). Each runner keeps its
+/// graphs: the buckets whose launches the model changes are captured again beside them, and
+/// every other one keeps its graph.
+pub(crate) struct Replacement {
+    pub(crate) model: crate::runner::model::Model,
+    /// `None` for a runner whose computation no model of the rank concerns.
+    pub(crate) runners: Vec<Option<Profiled>>,
+    /// Whether every bucket is captured again, whatever its launches: CUPTI samples the graphs'
+    /// program counters otherwise than for the serving ones.
+    pub(crate) recapture: bool,
+    /// The functions the model changes and the update's tolerance, as [`Reshape::compared`].
+    pub(crate) compared: (Vec<String>, f32),
+}
+
+/// The generation a profile run of a generation keys its modules under: `serving`, the
+/// generation a runner serves, with `sources`, the kernel sources of the generation's packages,
+/// when they are stated.
+fn keyed(
+    serving: Arc<Generation>,
+    sources: Option<&Arc<ops::compute::Sources>>,
+) -> Arc<Generation> {
+    match sources {
+        Some(sources) => Arc::new(
+            serving
+                .next(serving.number())
+                .with_sources(Arc::clone(sources)),
+        ),
+        None => serving,
+    }
+}
+
+/// One runner's serving shape computing with a generation's model, profiled over the runner's
+/// region ([`Worker::profile`]): what decides which of its buckets are captured again.
+pub(crate) struct Profiled {
+    /// The capture and rehearsal instances computing with the model, whose meta forwards stated
+    /// the launches: the capture thread captures the changed buckets over them.
+    pub(crate) instances: capture::Pair,
+    /// The buckets whose launches differ from those of the graph each serves from (or that have
+    /// none), with the graph's launches, in the order the runner states them: what the capture
+    /// thread captures again.
+    pub(crate) changed: Vec<(Bucket, Option<Launches>)>,
+    /// Every launch-table entry the model's forwards of every bucket, eager ones included,
+    /// launch, as `(operator, entry)`: the modules a generation loads before its captures.
+    pub(crate) keys: BTreeSet<(Cow<'static, str>, String)>,
+    /// The kernel paths of the calls whose launches differ, in a bucket the runner serves from a
+    /// graph: the functions the model changes, which its paired forwards compare.
+    pub(crate) paths: BTreeSet<String>,
+    /// Whether every forward of the model fits the runner's region and the host values of a
+    /// replay fit a slot of its input buffer: a model that does not computes in a shape of its
+    /// own ([`Change::Shapes`]).
+    pub(crate) fits: bool,
+}
+
+/// The graphs a generation update captures again on one worker, for what it takes beside the
+/// serving graphs ([`Worker::update_bytes`]).
+#[derive(Clone, Debug)]
+pub(crate) enum Recaptured {
+    /// Every bucket of every runner.
+    Every,
+    /// These buckets, by the runner's index among the worker's.
+    Buckets(Vec<BTreeSet<Bucket>>),
+    /// The buckets the worker's generation of other kernel sources copies or captures again
+    /// (`Graphs::retarget_bytes`): its generation, and the keys of the serving modules compiled
+    /// from a changed source mapped to the keys it compiles them under.
+    Sources(Arc<Generation>, Arc<BTreeMap<compile::Key, compile::Key>>),
+    /// The buckets whose graphs launch a module of a key `replaced` maps, each copied
+    /// (`Graphs::named_bytes`): what a generation of other kernel sources takes before its
+    /// modules are compiled.
+    Named(Arc<BTreeMap<compile::Key, compile::Key>>),
 }
 
 /// One runner's shape under a generation's graph options, measured by a profile run of its
@@ -362,8 +473,10 @@ pub(crate) enum Job {
     Capture,
     /// Begin preparing a generation beside the serving one on every runner and hand its buckets
     /// to the capture thread, the most replayed first; with a reshape, a generation of other
-    /// graph options, whose runners capture every bucket of their shapes under them.
-    Prepare(Arc<Generation>, Option<Arc<Reshape>>),
+    /// graph options, whose runners capture every bucket of their shapes under them; with a
+    /// replacement, a generation of another model, whose runners capture the buckets whose
+    /// launches it changes.
+    Prepare(Arc<Generation>, Change),
     /// Install what the capture thread made of one bucket for the generation of this number:
     /// its graph, `None` for a bucket that keeps the graph it serves from, or the failure that
     /// ended the generation's captures.
@@ -564,7 +677,7 @@ pub(super) struct Counters {
     steps: AtomicU64,
     /// Nanoseconds the worker spent in jobs that run a runner's forwards.
     forward_ns: AtomicU64,
-    /// Kernels the runners' serving forwards launched ([`Graphs::launches`]), summed over them.
+    /// Kernels the runners' serving forwards launched ([`Graphs::forward_launches`]), summed over them.
     ///
     /// [`Graphs::launches`]: crate::runner::graphs::Graphs::launches
     launches: AtomicU64,
@@ -801,6 +914,38 @@ impl Worker {
         })
     }
 
+    /// The synthetic shadow batches of generation `generation`, which this worker prepares: what
+    /// its runners form for the generation's paired forwards when no running request presents a
+    /// step to shadow ([`Runner::synthetic`]), each sequence's batches in the order they run, on
+    /// this worker's group and stamped with the generation. The batches are numbered from the
+    /// top of the batch numbers down, which no scheduler's batch takes, in the order formed.
+    /// Every rank of the group runs them as shadow batches (`Route::shadow_run`), and their
+    /// paired forwards count among [`Worker::paired`].
+    ///
+    /// # Errors
+    ///
+    /// A runner that cannot form a kind of step the generation compares, or a worker that
+    /// closed.
+    pub(crate) fn synthetic(&self, generation: u64) -> Result<Vec<Vec<Batch>>> {
+        let mut sequences = self.call("forming the generation's synthetic batches", |runners| {
+            let mut sequences = Vec::new();
+            for runner in runners.iter() {
+                sequences.extend(runner.synthetic()?);
+            }
+            Ok(sequences)
+        })?;
+
+        let mut number = u64::MAX;
+        for batch in sequences.iter_mut().flatten() {
+            batch.id = BatchId(number);
+            batch.group = self.group;
+            batch.kernels = generation;
+            batch.schedule = generation;
+            number -= 1;
+        }
+        Ok(sequences)
+    }
+
     /// Submits the paired forwards of the shadow batch `batch`, the group's job number `sequence`
     /// ([`Job::Shadow`]).
     ///
@@ -870,12 +1015,75 @@ impl Worker {
     /// # Errors
     ///
     /// Once the queue is closed.
-    pub(crate) fn prepare(
+    pub(crate) fn prepare(&self, next: Arc<Generation>, change: Change) -> Result<Submission> {
+        self.queue.submit(Job::Prepare(next, change))
+    }
+
+    /// Each runner's serving shape computing with `model`, the model a generation of other
+    /// modules loaded, profiled over the runner's region, in the worker's order ([`Profiled`]):
+    /// the worker thread makes the instances that compute with it (`Runner::instances`) and
+    /// states the launches of every graph its runners serve from (`Graphs::held`); the calling
+    /// thread runs a meta forward of every bucket over each capture instance
+    /// (`Graphs::forward_launches`), so the device serves meanwhile. A bucket is changed when it has no
+    /// graph, its launches differ from its graph's, or `moved` (the generation places other
+    /// probe points). A work thread's call, never the control thread's.
+    ///
+    /// # Errors
+    ///
+    /// A forward the model refuses, instances that cannot be made, or the close of the queue.
+    pub(crate) fn profile(
         &self,
-        next: Arc<Generation>,
-        reshape: Option<Arc<Reshape>>,
-    ) -> Result<Submission> {
-        self.queue.submit(Job::Prepare(next, reshape))
+        model: &crate::runner::model::Model,
+        moved: bool,
+        sources: Option<Arc<ops::compute::Sources>>,
+    ) -> Result<Vec<Option<Profiled>>> {
+        let asked = model.clone();
+        let made = self.call("making the instances of another model", move |runners| {
+            runners
+                .iter()
+                .map(|runner| {
+                    let Some(instances) = runner.instances(&asked)? else {
+                        return Ok(None);
+                    };
+                    let graphs = runner.graphs();
+                    let held: BTreeMap<Bucket, Launches> = graphs
+                        .held()
+                        .into_iter()
+                        .map(|(bucket, launches, _)| (bucket, launches))
+                        .collect();
+                    let room = (graphs.region_bytes(), graphs.values_bytes());
+                    Ok(Some((
+                        instances,
+                        held,
+                        room,
+                        keyed(graphs.kernels(), sources.as_ref()),
+                    )))
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+
+        // The device's context is current on the calling thread while it profiles, as on the
+        // capture thread whose instances these are: a native module reads the device from the
+        // runtime.
+        let context = self
+            .device
+            .map(platform::PrimaryContext::retain)
+            .transpose()
+            .map_err(|error| Error::transport_source("retaining the device's context", error))?;
+        let _current = context
+            .as_ref()
+            .map(platform::PrimaryContext::enter)
+            .transpose()
+            .map_err(|error| Error::transport_source("entering the device's context", error))?;
+
+        made.into_iter()
+            .map(|made| {
+                let Some((instances, held, (region, values), kernels)) = made else {
+                    return Ok(None);
+                };
+                profiled(instances, &held, (region, values), (&kernels, moved)).map(Some)
+            })
+            .collect()
     }
 
     /// Each runner's shape under `options`, in the worker's order, measured by a profile run of
@@ -893,6 +1101,7 @@ impl Worker {
         &self,
         options: &GraphOptions,
         model: Option<crate::runner::model::Model>,
+        sources: Option<Arc<ops::compute::Sources>>,
     ) -> Result<Vec<Option<Measured>>> {
         let asked = options.clone();
         let measures = self.call("measuring the runners' shapes", move |runners| {
@@ -900,14 +1109,17 @@ impl Worker {
                 .iter()
                 .map(|runner| {
                     let graphs = runner.graphs();
-                    Ok(runner.measure(&asked, model.as_ref())?.map(|measure| {
-                        (
-                            measure,
-                            graphs.region_bytes(),
-                            graphs.region_base(),
-                            graphs.graph_bytes(),
-                        )
-                    }))
+                    let kernels = keyed(graphs.kernels(), sources.as_ref());
+                    Ok(runner
+                        .measure(&asked, model.as_ref(), &kernels)?
+                        .map(|measure| {
+                            (
+                                measure,
+                                graphs.region_bytes(),
+                                graphs.region_base(),
+                                graphs.graph_bytes(),
+                            )
+                        }))
                 })
                 .collect::<Result<Vec<_>>>()
         })?;
@@ -952,33 +1164,44 @@ impl Worker {
         self.readiness.wait(number, keys)
     }
 
-    /// The device bytes a generation update that replaces `operators` takes on this worker's
-    /// device beside what serves, summed over its runners (`Graphs::update_bytes`) but those
-    /// `shaped` names by their index, which the generation's graph options shape and whose
+    /// The device bytes a generation update that captures `recaptured` again takes on this
+    /// worker's device beside what serves, summed over its runners (`Graphs::update_bytes`) but
+    /// those `shaped` names by their index, which the generation's graph options shape and whose
     /// measure counts them instead (`Measured::extra`). A work thread's call, never the control
     /// thread's.
     ///
     /// # Errors
     ///
     /// The close of the queue.
-    pub(crate) fn update_bytes(
-        &self,
-        operators: BTreeSet<String>,
-        shaped: Vec<bool>,
-    ) -> Result<u64> {
+    pub(crate) fn update_bytes(&self, recaptured: Recaptured, shaped: Vec<bool>) -> Result<u64> {
         self.call("reading what a generation update takes", move |runners| {
             Ok(runners
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| !shaped.get(*index).copied().unwrap_or(false))
-                .map(|(_, runner)| runner.graphs().update_bytes(&operators))
-                .sum())
+                .map(|(index, runner)| {
+                    let buckets = match &recaptured {
+                        Recaptured::Every => None,
+                        Recaptured::Buckets(buckets) => {
+                            Some(buckets.get(index).cloned().unwrap_or_default())
+                        }
+                        Recaptured::Sources(next, replaced) => {
+                            return runner.graphs().retarget_bytes(next, replaced);
+                        }
+                        Recaptured::Named(replaced) => {
+                            return Ok(runner.graphs().named_bytes(replaced));
+                        }
+                    };
+                    Ok(runner.graphs().update_bytes(buckets.as_ref()))
+                })
+                .sum::<crate::error::Result<u64>>()?)
         })
     }
 
     /// The buckets generation `number` examines on this worker, in the order the capture thread
-    /// takes them; `None` before its preparation began here.
-    pub(crate) fn order(&self, number: u64) -> Option<Vec<Key>> {
+    /// takes them, and how many of the first of them no serving graph serves, which switch
+    /// before the generation serves whole; `None` before its preparation began here.
+    pub(crate) fn order(&self, number: u64) -> Option<(Vec<Key>, usize)> {
         self.readiness.order(number)
     }
 
@@ -1211,6 +1434,124 @@ fn returned<T>(submission: &Submission, receiver: &Receiver<T>) -> Result<T> {
         Status::Failed(fault) => Err(Error::Shared(fault)),
         Status::Cancelled => Err(Error::State("the worker closed before it ran the job")),
     }
+}
+
+/// One runner's [`Profiled`] (`Worker::profile`): every bucket the capture instance of `instances`
+/// states, then every bucket it runs eagerly, profiled over the runner's region under `kernels`,
+/// the serving generation, whose build keys the modules the launches reach; a captured bucket is
+/// changed when `held` holds no launches of its graph, they differ from the profile's, or
+/// `moved`. The model fits when every forward's allocations lie in the runner's region and the
+/// host values of each captured bucket's replay fit `values`, the bytes of a slot of the runner's
+/// input buffer (`region` being its region's, for the record).
+///
+/// # Errors
+///
+/// A forward the model refuses.
+fn profiled(
+    instances: capture::Pair,
+    held: &BTreeMap<Bucket, Launches>,
+    (region, values): (u64, u64),
+    (kernels, moved): (&Arc<Generation>, bool),
+) -> Result<Profiled> {
+    let (capture, _) = &instances;
+    let graphs = capture.graphs();
+    let captured = capture.buckets();
+    let eager = capture.eager_buckets();
+
+    let mut changed = Vec::new();
+    let mut keys = BTreeSet::new();
+    let mut paths = BTreeSet::new();
+    let mut fits = true;
+    for (bucket, replays) in captured
+        .iter()
+        .map(|bucket| (bucket, true))
+        .chain(eager.iter().map(|bucket| (bucket, false)))
+    {
+        let (launches, peak) = graphs.forward_launches(&**capture, bucket, kernels)?;
+        fits &= graphs.holds(peak)?;
+        keys.extend(
+            launches
+                .table
+                .iter()
+                .filter(|(operator, _, _)| operator.as_ref() != ops::breaks::BREAK)
+                .map(|(operator, key, _)| (operator.clone(), key.clone())),
+        );
+        if !replays {
+            continue;
+        }
+
+        fits &= crate::runner::graphs::input_bound(&launches.copies) <= values;
+        let kept = held.get(bucket);
+        if let Some(kept) = kept {
+            paths.extend(changed_paths(kept, &launches));
+        }
+        if moved || kept != Some(&launches) {
+            changed.push((bucket.clone(), kept.cloned()));
+        }
+    }
+
+    tracing::debug!(
+        region,
+        values,
+        buckets = captured.len(),
+        changed = changed.len(),
+        fits,
+        "a runner's buckets were profiled with another model"
+    );
+    Ok(Profiled {
+        instances,
+        changed,
+        keys,
+        paths,
+        fits,
+    })
+}
+
+/// The kernel paths of the calls whose launches differ between `held`, a graph's, and `next`,
+/// the same bucket's forward of another model: where the tables are the same calls, each call
+/// whose fingerprint differs; otherwise each call either side launches that the other does not,
+/// with its fingerprint. A call's path is the first word of its entry (`ops::call`); graph breaks
+/// and modules launched outside an operator name no function.
+fn changed_paths(held: &Launches, next: &Launches) -> BTreeSet<String> {
+    let function = |operator: &str, entry: &str| -> Option<String> {
+        let (path, _) = entry.split_once(' ')?;
+        (operator != "launch" && operator != ops::breaks::BREAK).then(|| path.to_owned())
+    };
+
+    let same_calls =
+        held.table.len() == next.table.len()
+            && held.table.iter().zip(&next.table).all(
+                |((operator, key, _), (other, other_key, _))| operator == other && key == other_key,
+            );
+    if same_calls {
+        return held
+            .table
+            .iter()
+            .zip(held.prints.iter().zip(&next.prints))
+            .filter(|(_, (one, other))| one != other)
+            .filter_map(|((operator, key, _), _)| function(operator, key))
+            .collect();
+    }
+
+    let calls = |launches: &Launches| -> BTreeMap<(String, String, u64), usize> {
+        let mut calls = BTreeMap::new();
+        for ((operator, key, _), print) in launches.table.iter().zip(&launches.prints) {
+            *calls
+                .entry((operator.to_string(), key.clone(), *print))
+                .or_insert(0) += 1;
+        }
+        calls
+    };
+    let (one, other) = (calls(held), calls(next));
+    one.iter()
+        .filter(|(call, count)| other.get(*call) != Some(count))
+        .chain(
+            other
+                .iter()
+                .filter(|(call, count)| one.get(*call) != Some(count)),
+        )
+        .filter_map(|((operator, key, _), _)| function(operator, key))
+        .collect()
 }
 
 #[cfg(test)]

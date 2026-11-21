@@ -17,7 +17,7 @@ use crossbeam_channel::{Receiver, Sender};
 use proto::request::RequestId;
 use service::lock;
 use storage::Key;
-use storage::runtime::{self, Completion, GroupId, OwnerId, Request, Medium};
+use storage::runtime::{self, Completion, GroupId, Medium, OwnerId, Request};
 use tensor::Tensor;
 
 use super::{Shadow, WorkerExecutor};
@@ -36,11 +36,22 @@ const FAILING: u64 = 13;
 
 /// A decode runner that holds no device and no model: every call of a batch samples the batch's
 /// number, a copy is issued with the batch, and the batches it prepares paired forwards for are
-/// recorded.
+/// recorded, with its rank. It refuses the paired forward of a batch of the rows its `behaviour`
+/// names, and forms its `behaviour`'s synthetic sequences.
 struct Stub {
     functions: Vec<String>,
     graphs: Graphs,
+    rank: usize,
     shadowed: Arc<Mutex<Vec<u64>>>,
+    behaviour: Behaviour,
+}
+
+/// What a rank's [`Stub`] does beside serving: the rows of the batches whose paired forward it
+/// refuses, and the synthetic sequences it forms for a generation's paired forwards.
+#[derive(Clone, Default)]
+pub(crate) struct Behaviour {
+    pub(crate) refused_rows: Option<u32>,
+    pub(crate) synthetic: Vec<Vec<Batch>>,
 }
 
 impl Forward for Stub {
@@ -81,8 +92,18 @@ impl Runner for Stub {
         batch: &Batch,
         tables: &BlockTables,
     ) -> crate::worker::Result<Bucket> {
+        if self.behaviour.refused_rows == Some(batch.shape.rows) {
+            return Err(crate::worker::Error::Unsupported(format!(
+                "rank {} computes no paired forward of {} rows",
+                self.rank, batch.shape.rows
+            )));
+        }
         lock(&self.shadowed).push(batch.id.0);
         self.prepare_inputs(batch, tables)
+    }
+
+    fn synthetic(&self) -> crate::worker::Result<Vec<Vec<Batch>>> {
+        Ok(self.behaviour.synthetic.clone())
     }
 
     fn execute(&mut self, batch: &Batch, _: &BlockTables) -> crate::worker::Result<BatchOutput> {
@@ -132,6 +153,15 @@ pub(crate) fn node(
     ranks: usize,
     shadowed: &Arc<Mutex<Vec<u64>>>,
 ) -> (Arc<Route>, Vec<Arc<crate::worker::Worker>>) {
+    behaving(ranks, shadowed, |_| Behaviour::default())
+}
+
+/// [`node`], each rank's runner doing what `behaviour` gives for its rank.
+pub(crate) fn behaving(
+    ranks: usize,
+    shadowed: &Arc<Mutex<Vec<u64>>>,
+    behaviour: impl Fn(usize) -> Behaviour,
+) -> (Arc<Route>, Vec<Arc<crate::worker::Worker>>) {
     let kernels = Arc::new(crate::modules::kernels::generation(1));
     let sequences = Sequences::new(GROUP, ranks, Vec::new());
 
@@ -140,7 +170,9 @@ pub(crate) fn node(
             let runner = Stub {
                 functions: vec!["decode".to_owned()],
                 graphs: Graphs::meta(Arc::clone(&kernels), 0),
+                rank,
                 shadowed: Arc::clone(shadowed),
+                behaviour: behaviour(rank),
             };
             let worker = crate::worker::Worker::spawn(
                 None,
@@ -183,7 +215,7 @@ fn sent(groups: WorkerExecutor, messages: &Receiver<Message>) -> Vec<Message> {
 }
 
 /// Batch `id` of `GROUP`: a greedy decode of `rows` requests.
-fn decode(id: u64, rows: u32) -> Batch {
+pub(crate) fn decode(id: u64, rows: u32) -> Batch {
     Batch {
         id: BatchId(id),
         group: GROUP,
@@ -443,7 +475,10 @@ fn a_shadow_pass_shadows_each_shape_once_and_responds_once_its_shadow_batches_en
 
     // Generation 2 is prepared beside the serving one.
     let prepared = ranks[0]
-        .prepare(Arc::new(crate::modules::kernels::generation(2)), None)
+        .prepare(
+            Arc::new(crate::modules::kernels::generation(2)),
+            crate::worker::Change::Kernels,
+        )
         .unwrap();
     assert!(matches!(
         prepared.wait_timeout(LONG),
@@ -483,6 +518,63 @@ fn a_shadow_pass_shadows_each_shape_once_and_responds_once_its_shadow_batches_en
         .collect();
     assert_eq!(outputs, [1, 2, 3, 4, 5]);
     assert_eq!(*lock(&shadowed), [1, 3]);
+}
+
+/// The paired forward of a shadow batch that one rank of the group fails, as a comparison of an
+/// update that refuses its candidate does, refuses the update alone: the pass responds with that
+/// rank's failure, and the batch it shadows, and every batch after it, is served on every rank
+/// and reaches the scheduler with its output, as if no update were prepared.
+#[test]
+fn a_paired_forward_a_rank_fails_refuses_the_update_and_its_batch_is_served() {
+    let shadowed = Arc::default();
+    let shadow = Arc::default();
+    let (route, ranks) = behaving(2, &shadowed, |rank| Behaviour {
+        refused_rows: (rank == 1).then_some(2),
+        ..Behaviour::default()
+    });
+    let (groups, messages) = groups(&route, &shadow);
+    for rank in &ranks {
+        let prepared = rank
+            .prepare(
+                Arc::new(crate::modules::kernels::generation(2)),
+                crate::worker::Change::Kernels,
+            )
+            .unwrap();
+        assert!(matches!(
+            prepared.wait_timeout(LONG),
+            Some(Status::Success(_))
+        ));
+    }
+
+    // A decode's shadow batch computes before the batch, on the state the batch finds: rank 1
+    // fails it, rank 0 pairs it.
+    let (reply, replied) = crossbeam_channel::bounded(1);
+    lock(&shadow).open(2, reply);
+    groups.submit(decode(1, 2));
+    let failure = replied.recv_timeout(LONG).unwrap().unwrap_err().to_string();
+    assert!(
+        failure.contains("rank 1 computes no paired forward"),
+        "{failure}"
+    );
+    lock(&shadow).end();
+    groups.submit(decode(2, 2));
+
+    // Every call of both batches was served by both ranks, each sampling its batch's number.
+    let outputs: Vec<(u64, Vec<Vec<u32>>)> = sent(groups, &messages)
+        .into_iter()
+        .map(|message| match message {
+            Message::Output(batch, Ok(output)) => (
+                batch.id.0,
+                output.calls.into_iter().map(|call| call.tokens).collect(),
+            ),
+            other => panic!("only outputs are sent: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        outputs,
+        [(1, vec![vec![1], vec![1]]), (2, vec![vec![2], vec![2]])]
+    );
+    assert_eq!(*lock(&shadowed), [1]);
 }
 
 /// A peer's process none of whose ranks serves a video encode round takes the round's number

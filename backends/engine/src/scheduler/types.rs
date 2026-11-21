@@ -171,10 +171,15 @@ pub enum Message {
     /// with `true`, give device memory back by `Resize`. The reply is sent once no request
     /// remains.
     Drain(MigrationCause, Option<Instant>, bool, Sender<()>),
-    /// The schedule of a generation's module (the deployment's, or none for the built-in
-    /// package alone) serves from the next step; the reply is the result of its registration,
-    /// and the serving schedule is untouched on failure.
-    SetSchedule(Option<registry::Module>, Sender<Result<(), Error>>),
+    /// The schedule of a generation's modules serves from the next step: its built-in packages'
+    /// module (`.0`) and its deployment's module (`.1`, none for the built-in package alone);
+    /// the reply is the result of its registration, and the serving schedule is untouched on
+    /// failure.
+    SetSchedule(
+        registry::Module,
+        Option<registry::Module>,
+        Sender<Result<(), Error>>,
+    ),
     /// Serve the schedule the last `SetSchedule` replaced.
     RollbackSchedule(Sender<Result<(), Error>>),
     /// Drop the schedule kept for rollback.
@@ -259,7 +264,7 @@ pub struct GraphLimits {
 
 /// What one step may assemble: the step values of the
 /// snapshot the step began with, lowered to what the groups' workers captured.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Budget {
     /// The configuration revision the values are of, which the step's batches name.
     pub(crate) revision: u64,
@@ -282,6 +287,10 @@ pub(crate) struct Budget {
     /// live block, and in a deployment that speculates a block per token a verification
     /// evaluates (`crate::batch::cache::state_blocks`).
     pub(crate) state_blocks: u32,
+    /// The conditional acceptance rate of each draft offset under synthetic rejection sampling;
+    /// empty under the standard method. The step's token batches carry them to every rank
+    /// ([`crate::batch::Columns::synthetic_conditional_rates`]).
+    pub(crate) synthetic_conditional_rates: Vec<f32>,
 }
 
 impl Budget {
@@ -319,6 +328,7 @@ impl Budget {
             state_blocks: crate::batch::cache::state_blocks(
                 u32::try_from(config.draft_tokens).unwrap_or(u32::MAX),
             ),
+            synthetic_conditional_rates: tuning.synthetic_conditional_rates.clone(),
         }
     }
 }

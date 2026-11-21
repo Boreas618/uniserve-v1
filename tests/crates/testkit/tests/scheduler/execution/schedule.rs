@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use engine::scheduler::{Message, Output};
 use proto::request::RequestId;
 
-use crate::harness::{Deployment, Harness, token};
+use crate::harness::{Deployment, Harness, builtins, token};
 
 /// The priority of a request `Ranked` panics on, and of one it asks a token too many of.
 const TRAP: i32 = -1;
@@ -70,7 +70,7 @@ fn served_first(harness: &mut Harness, ids: (u64, u64, u64)) -> RequestId {
 /// Sends `SetSchedule` with `module`, as a generation's switch does, and returns its reply.
 fn switch(harness: &mut Harness, module: Option<registry::Module>) -> Result<(), String> {
     let (reply, replied) = crossbeam_channel::bounded(1);
-    harness.apply(Message::SetSchedule(module, reply));
+    harness.apply(Message::SetSchedule(builtins().clone(), module, reply));
     replied
         .try_recv()
         .unwrap()

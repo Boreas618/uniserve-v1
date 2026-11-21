@@ -31,6 +31,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use crossbeam_channel::Sender;
 use proto::MappedMedia;
@@ -287,7 +288,7 @@ impl MainProcess {
             return self.reject(front, id, RejectionKind::Overloaded, message);
         };
         // The engine's identity of the request, which its scheduler and caches know it by.
-        let engine = RequestId(self.next_request);
+        let engine = RequestId(self.next_request.fetch_add(1, Ordering::Relaxed));
         match &mut input {
             proto::request::Request::Generation(generation) => generation.request_id = engine,
             proto::request::Request::Diffusion(diffusion) => diffusion.request_id = engine,
@@ -301,7 +302,6 @@ impl MainProcess {
             let message = format!("scheduler {scheduler} is gone");
             return self.reject(front, id, RejectionKind::Overloaded, message);
         }
-        self.next_request += 1;
 
         self.streams
             .insert(engine, RequestStream::new(front, RequestId(id), scheduler));
@@ -833,7 +833,7 @@ mod tests {
             groups: None,
             binding: Arc::new(crate::process::binding::WeightBinding::new(
                 Vec::new(),
-                crate::process::binding::Target::default(),
+                crate::process::binding::Target::of(config, std::collections::BTreeMap::new()),
                 Vec::new(),
             )),
             head: None,

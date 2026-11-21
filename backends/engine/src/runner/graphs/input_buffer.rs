@@ -3,10 +3,13 @@
 //! A replay reads two kinds of host bytes: the batch's columns, which fill the runner's input
 //! tensors, and the host values its forward computes, which the graph's input copies read. Both
 //! are copied to the device asynchronously, so their source must stay unchanged until the stream
-//! has passed the copies. The buffer is therefore a ring of slots of page-locked memory: a
-//! replay takes the next slot, writes it, issues its copies and records the slot's event behind
-//! them; the slot is taken again only once that event has completed. With more slots than
-//! replays in flight the worker thread never waits here.
+//! has passed the copies. The buffer is therefore a pool of slots of page-locked memory, as the
+//! runner's readback and slot staging keep their turns: a replay takes a slot no copy in flight
+//! reads, writes it, issues its copies and records the slot's event behind them; the slot is free
+//! again once that event has completed. A replay that finds every slot still read takes a new
+//! one, so the worker thread never waits here for the steps in flight: the pool holds as many
+//! slots as replays were ever in flight at once, which the scheduler's queue depth and the
+//! graphs each step replays bound, and none is allocated on the step path once it has.
 //!
 //! One slot is `[columns | values]`: the bytes of the runner's input tensors in the layout of
 //! their device block, then the area the forward's host-to-device copies write at the offsets the
@@ -17,7 +20,7 @@ use platform::{CopyBatch, DeviceId, Event, EventFlags, PinnedBuffer, SourceOrder
 use crate::error::{Error, Result};
 use ops::allocator::ALIGNMENT;
 
-/// The memory behind the ring.
+/// The memory behind one slot.
 enum Memory {
     /// Page-locked memory of a device's context, which copies on a stream read.
     Pinned(PinnedBuffer),
@@ -26,23 +29,28 @@ enum Memory {
     Host(Vec<u8>),
 }
 
-/// A ring of slots of host memory, each holding one replay's columns and host values.
-pub(crate) struct InputBuffer {
+/// One slot: its memory, and the event recorded on the stream behind the copies that read it.
+/// A slot whose event was never recorded, or has completed, is free.
+struct Slot {
     memory: Memory,
+    event: Event,
+}
+
+/// A pool of slots of host memory, each holding one replay's columns and host values.
+pub(crate) struct InputBuffer {
+    /// The device a slot of page-locked memory is allocated on; `None` for slots of ordinary
+    /// host memory.
+    device: Option<DeviceId>,
     /// The bytes of the columns area of a slot, a multiple of [`ALIGNMENT`].
     columns: u64,
     /// The bytes of the values area of a slot, a multiple of [`ALIGNMENT`].
     values: u64,
-    /// One event per slot, recorded on the stream behind the slot's copies. A slot whose event
-    /// was never recorded, or has completed, is free.
-    events: Vec<Event>,
-    /// The slot the next replay takes.
-    next: usize,
+    slots: Vec<Slot>,
 }
 
 impl InputBuffer {
-    /// A ring of `slots` slots of page-locked memory on `device`, each of `columns` bytes of
-    /// input tensors and `values` bytes of host values.
+    /// A pool of `slots` slots of page-locked memory on `device` to start with, each of
+    /// `columns` bytes of input tensors and `values` bytes of host values.
     ///
     /// # Errors
     ///
@@ -53,40 +61,51 @@ impl InputBuffer {
         values: u64,
         slots: usize,
     ) -> Result<Self> {
-        let (columns, values) = (aligned(columns), aligned(values));
-        let bytes = ring_bytes(columns, values, slots)?;
-        let memory = Memory::Pinned(PinnedBuffer::new(device, bytes)?);
-
-        Ok(Self::over(memory, columns, values, slots))
+        Self::over(Some(device), columns, values, slots)
     }
 
-    /// A ring of the same layout over ordinary host memory, for graphs that hold no device.
+    /// A pool of the same layout over ordinary host memory, for graphs that hold no device.
     ///
     /// # Errors
     ///
     /// When `slots` is zero.
     pub(crate) fn host(columns: u64, values: u64, slots: usize) -> Result<Self> {
-        let (columns, values) = (aligned(columns), aligned(values));
-        let bytes = ring_bytes(columns, values, slots)?;
-
-        Ok(Self::over(
-            Memory::Host(vec![0; bytes]),
-            columns,
-            values,
-            slots,
-        ))
+        Self::over(None, columns, values, slots)
     }
 
-    fn over(memory: Memory, columns: u64, values: u64, slots: usize) -> Self {
-        Self {
-            memory,
-            columns,
-            values,
-            events: (0..slots)
-                .map(|_| Event::new(EventFlags::default()))
-                .collect(),
-            next: 0,
+    fn over(device: Option<DeviceId>, columns: u64, values: u64, slots: usize) -> Result<Self> {
+        if slots == 0 {
+            return Err(Error::Invalid(
+                "an input buffer holds at least one slot".to_owned(),
+            ));
         }
+
+        let mut buffer = Self {
+            device,
+            columns: aligned(columns),
+            values: aligned(values),
+            slots: Vec::with_capacity(slots),
+        };
+        for _ in 0..slots {
+            buffer.grow()?;
+        }
+        Ok(buffer)
+    }
+
+    /// Adds a slot, of page-locked memory for a pool on a device, and returns its index.
+    fn grow(&mut self) -> Result<usize> {
+        // At least one alignment unit: an allocation of no byte is refused by the driver.
+        let bytes = ((self.columns + self.values) as usize).max(ALIGNMENT as usize);
+        let memory = match self.device {
+            Some(device) => Memory::Pinned(PinnedBuffer::new(device, bytes)?),
+            None => Memory::Host(vec![0; bytes]),
+        };
+
+        self.slots.push(Slot {
+            memory,
+            event: Event::new(EventFlags::default()),
+        });
+        Ok(self.slots.len() - 1)
     }
 
     /// The bytes of the values area of a slot.
@@ -94,42 +113,36 @@ impl InputBuffer {
         self.values
     }
 
-    /// Whether the ring is over ordinary host memory, from which nothing is copied.
+    /// Whether the pool is over ordinary host memory, from which nothing is copied.
     pub(crate) fn is_host(&self) -> bool {
-        matches!(self.memory, Memory::Host(_))
+        self.device.is_none()
     }
 
-    /// Takes the next slot of the ring for one replay and returns it.
-    ///
-    /// Blocks on the slot's event when the stream has not yet passed the copies of the replay
-    /// that used the slot last.
+    /// Takes a slot for one replay and returns it: the first whose copies the stream has passed,
+    /// or a new one when every slot is still read. It never waits for the stream.
     ///
     /// # Errors
     ///
-    /// When the event cannot be waited for.
+    /// When an event cannot be queried, or a new slot cannot be allocated.
     pub(crate) fn acquire(&mut self) -> Result<usize> {
-        let slot = self.next;
-        self.next = (slot + 1) % self.events.len();
-
-        // An event that was never recorded completes at once.
-        self.events[slot].synchronize()?;
-        Ok(slot)
+        for (index, slot) in self.slots.iter().enumerate() {
+            if slot.event.query()? {
+                return Ok(index);
+            }
+        }
+        self.grow()
     }
 
     /// The columns area of `slot`, which the runner fills with the bytes of its input tensors.
     pub(crate) fn columns_mut(&mut self, slot: usize) -> &mut [u8] {
-        let start = self.slot_offset(slot);
-        let end = start + self.columns as usize;
-
-        &mut self.bytes_mut()[start..end]
+        let columns = self.columns as usize;
+        &mut self.bytes_mut(slot)[..columns]
     }
 
     /// The values area of `slot`: its first byte and its length, as a context's input buffer.
     pub(crate) fn values_ptr(&mut self, slot: usize) -> (*mut u8, u64) {
-        let start = self.slot_offset(slot) + self.columns as usize;
-        let values = self.values;
-
-        (self.bytes_mut()[start..].as_mut_ptr(), values)
+        let (columns, values) = (self.columns as usize, self.values);
+        (self.bytes_mut(slot)[columns..].as_mut_ptr(), values)
     }
 
     /// Issues the copies of the replay that filled `slot` on `stream` as one batched copy. The
@@ -141,7 +154,7 @@ impl InputBuffer {
     ///
     /// # Errors
     ///
-    /// When the ring holds no page-locked memory, a copy lies outside its area, or the driver
+    /// When the slot holds no page-locked memory, a copy lies outside its area, or the driver
     /// refuses the copy or the event.
     pub(crate) fn issue(
         &mut self,
@@ -151,7 +164,7 @@ impl InputBuffer {
         column_bytes: u64,
         copies: &[(u64, u64, u64)],
     ) -> Result<()> {
-        let Memory::Pinned(memory) = &self.memory else {
+        let Memory::Pinned(memory) = &self.slots[slot].memory else {
             return Err(Error::State(
                 "an input buffer over ordinary host memory issues no copy",
             ));
@@ -163,7 +176,7 @@ impl InputBuffer {
             )));
         }
 
-        let base = memory.address() + self.slot_offset(slot) as u64;
+        let base = memory.address();
         let values = base + self.columns;
 
         // The destinations are disjoint: the input tensors' block, and one block per input copy
@@ -184,9 +197,10 @@ impl InputBuffer {
         }
 
         if !batch.is_empty() {
-            // SAFETY: the sources are this slot's page-locked bytes, which nothing writes until the
-            // event the caller records behind them has completed (`acquire`); the destinations are the runner's
-            // input tensors and blocks of its region, which its `Graphs` keeps mapped.
+            // SAFETY: the sources are this slot's page-locked bytes, which nothing writes until
+            // the event the caller records behind them has completed (`acquire`); the
+            // destinations are the runner's input tensors and blocks of its region, which its
+            // `Graphs` keeps mapped.
             unsafe { batch.submit(stream) }?;
         }
         Ok(())
@@ -199,18 +213,13 @@ impl InputBuffer {
     ///
     /// When the driver refuses the event.
     pub(crate) fn release(&mut self, slot: usize, stream: &Stream) -> Result<()> {
-        Ok(self.events[slot].record(stream)?)
+        Ok(self.slots[slot].event.record(stream)?)
     }
 
-    /// The first byte of `slot` in the ring's memory.
-    fn slot_offset(&self, slot: usize) -> usize {
-        slot * (self.columns + self.values) as usize
-    }
-
-    fn bytes_mut(&mut self) -> &mut [u8] {
-        match &mut self.memory {
-            // SAFETY: the buffer is this ring's own, borrowed mutably with it; a slot is written
-            // only after `acquire` waited for the copies that read it.
+    fn bytes_mut(&mut self, slot: usize) -> &mut [u8] {
+        match &mut self.slots[slot].memory {
+            // SAFETY: the buffer is this pool's own, borrowed mutably with it; a slot is written
+            // only after `acquire` found the copies that read it completed.
             Memory::Pinned(memory) => unsafe { memory.as_mut_slice() },
             Memory::Host(memory) => memory,
         }
@@ -220,16 +229,4 @@ impl InputBuffer {
 /// `bytes` rounded up to the alignment of a slot's areas.
 fn aligned(bytes: u64) -> u64 {
     bytes.next_multiple_of(ALIGNMENT)
-}
-
-/// The bytes of a ring of `slots` slots; at least one alignment unit, as an allocation of no
-/// byte is refused by the driver.
-fn ring_bytes(columns: u64, values: u64, slots: usize) -> Result<usize> {
-    if slots == 0 {
-        return Err(Error::Invalid(
-            "an input buffer holds at least one slot".to_owned(),
-        ));
-    }
-
-    Ok(((columns + values) as usize * slots).max(ALIGNMENT as usize))
 }

@@ -38,14 +38,14 @@ use crate::batch::{
     Batch, Columns, DraftWork, Extent, MediaRow, NewSlot, Row, Shape, StateCopy, StepMode,
     VisionRows, is_token_function,
 };
-use proto::module::commit::{self, COMMIT_FIELDS};
-use proto::module::sampler::{PARAMETER_COLUMNS, TEMPERATURE};
 use proto::request::{
     DiffusionRequest, GenerationRequest, ImageEncoder, RequestId, SamplingParams,
 };
+use uniserve::sampling::commit::{self, COMMIT_FIELDS};
+use uniserve::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
 use uniserve::video::Phase;
 
-use super::kv::{kept_for, restored};
+use super::kv::{kept_for, kept_from, restored};
 use super::{Capacity, Request, Scheduler};
 
 /// The sampler's parameter columns of one row.
@@ -136,18 +136,25 @@ impl Scheduler {
         let range = start..start.checked_add(context_tokens)?;
         let (mut after, text_end, cut) =
             context(request, range, bos, &mut ids, &mut rotary, &mut vision)?;
+        // A verification's drafts are its slot's proposals on the device, which the step before
+        // it proposed: the host stages those it read back, and none past them.
         let drafts = (tokens - context_tokens) as usize;
-        for &draft in request.spec_token_ids.get(..drafts)? {
-            ids.push(i32::try_from(draft).ok()?);
+        for ahead in 0..drafts {
+            let draft = match request.spec_token_ids.get(ahead) {
+                Some(&draft) => i32::try_from(draft).ok()?,
+                None => -1,
+            };
+            ids.push(draft);
             rotary.push(i32::try_from(after).ok()?);
             after = after.checked_add(1)?;
         }
 
-        // One call writes an image block whole, and a refill reads none. Only a pipelined
-        // decode reads a token in flight, which the runner takes from the slot.
+        // One call writes an image block whole, and a refill reads none. A decode and a
+        // verification continue from their slot's progress on the device, so only they read a
+        // token in flight.
         if cut
             || (function == "refill" && !vision.is_empty())
-            || (function != "decode" && ids.contains(&-1))
+            || (!matches!(function, "decode" | "verify") && ids.contains(&-1))
         {
             return None;
         }
@@ -163,14 +170,15 @@ impl Scheduler {
         let generated = request.generated_ids();
 
         // The tokens the row may not sample: under the `min_tokens` floor counted with the
-        // decodes in flight, the end-of-sequence tokens; and the last token of each bad word.
+        // tokens in flight, the end-of-sequence tokens; and the last token of each bad word.
+        // A row joins behind steps in flight only where its bans are the same at every count
+        // they may reach (`Request::bans_await_landing`).
         let banned = if samples {
-            let in_flight = request.in_flight("decode");
             banned_tokens(
                 &input.sampling,
                 &capacity.eos_token_ids,
                 generated,
-                generated.len() + in_flight as usize,
+                generated.len() + request.num_tokens_in_flight as usize,
                 &[],
             )
         } else {
@@ -230,7 +238,8 @@ impl Scheduler {
         // restores the checkpoint the prefix ends at (a handoff's continuation the one its import
         // brought); a prompt or refill chunk keeps the state at the last block boundary it
         // reaches, the chunk that ends a prompt that transfers its KV at the prompt's end, a
-        // decode or a verification only at a multiple of the state interval.
+        // decode or a verification only at a multiple of the state interval, a verification's
+        // among every position its slot's progress may start it at.
         let (mut restore, mut keep) = (None, None);
         if let (Some(block), Some(interval)) = (
             state_block(capacity),
@@ -239,7 +248,13 @@ impl Scheduler {
             if !seen && start > 0 {
                 restore = Some(restored(request, start, block)?);
             }
-            keep = kept_for(request, function, (start, end), block, interval);
+            keep = kept_for(
+                request,
+                function,
+                (kept_from(request, function, start), end),
+                block,
+                interval,
+            );
         }
 
         // Each row draws at the rotary position of the token it samples, in its request's
@@ -497,8 +512,10 @@ impl Scheduler {
         })
     }
 
-    /// Completes a batch the step formed: stamps the generation it is assembled for, orders its
-    /// new slots, states the shape that selects its bucket, and checks it ([`Batch::check`]).
+    /// Completes a batch the step formed: stamps the generation it is assembled for and the step
+    /// values its ranks read (the copy budget, and a token batch's synthetic acceptance rates),
+    /// orders its new slots, states the shape that selects its bucket, and checks it
+    /// ([`Batch::check`]).
     /// The batch's number is the one it was formed with.
     ///
     /// The shape's rows and tokens are the batch's own. A prefill or refill batch is served by
@@ -520,6 +537,14 @@ impl Scheduler {
         batch.new_slots.sort_unstable_by_key(|new| new.slot);
         if let Some(shape) = self.shape(batch) {
             batch.shape = shape;
+        }
+        if !batch.shape.is_media() {
+            // A token batch carries the acceptance rule of its revision to every rank, which its
+            // verifications read; a media batch states no token columns.
+            batch
+                .columns
+                .synthetic_conditional_rates
+                .clone_from(&self.budget.synthetic_conditional_rates);
         }
         batch.check()
     }
@@ -543,7 +568,7 @@ impl Scheduler {
             if temp != 0.0 {
                 return false;
             }
-            // Offsets 4, 5, 6: repetition, frequency, presence penalties (`proto::module::sampler`).
+            // Offsets 4, 5, 6: repetition, frequency, presence penalties (`uniserve::sampling::parameters`).
             let rep = columns.parameters.get(base + 4).copied().unwrap_or(1.0);
             let freq = columns.parameters.get(base + 5).copied().unwrap_or(0.0);
             let pres = columns.parameters.get(base + 6).copied().unwrap_or(0.0);

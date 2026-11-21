@@ -28,7 +28,10 @@
 //!   token's logical position in the request's sequence (the position its
 //!   token takes: prompt and generated tokens before it), which a migration
 //!   keeps, and the stage and draw index are zero for the one draw of target
-//!   sampling;
+//!   sampling; stage [`ACCEPTANCE_STAGE`] is the acceptance draw a
+//!   verification tests a draft with under synthetic rejection sampling, at
+//!   the address of the token the draft's row samples, independent of that
+//!   token's own draw;
 //! - uniform = `(word0 >> 8) * 2^-24`, a 24-bit dyadic value in `[0, 1)`.
 
 const PHILOX_M0: u32 = 0xD251_1F53;
@@ -39,6 +42,11 @@ const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// The draw space of target sampling, folded as a key's last coordinate.
 const TARGET_DRAW_SPACE: u64 = 0;
+
+/// The processor stage of a verification's acceptance draw: under synthetic rejection sampling a
+/// draft stands when this draw at its row's address is below its offset's conditional rate
+/// (vLLM's `u < rate`), a draw apart from stage zero's, which chooses the row's token.
+pub const ACCEPTANCE_STAGE: u64 = 1;
 
 /// Folds one semantic coordinate into an evolving key with SplitMix64 avalanche.
 fn splitmix_coordinate(seed: u64, coordinate: u64) -> u64 {
@@ -132,6 +140,13 @@ impl DrawAddress {
     /// address, stage and draw index zero.
     pub fn uniform(self) -> f32 {
         sampling_uniform(self.key, self.position, 0, 0)
+    }
+
+    /// The row's acceptance draw in `[0, 1)`: the uniform a verification tests the draft its
+    /// row judges with under synthetic rejection sampling, stage [`ACCEPTANCE_STAGE`] at the
+    /// address, draw index zero.
+    pub fn acceptance(self) -> f32 {
+        sampling_uniform(self.key, self.position, ACCEPTANCE_STAGE, 0)
     }
 }
 

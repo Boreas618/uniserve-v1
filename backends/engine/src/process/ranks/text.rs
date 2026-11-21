@@ -3,9 +3,11 @@
 //!
 //! A rank builds its runner twice from the same config. First over a cache that holds no device
 //! (`KvCacheMemory::meta`) and graphs that hold none (`Graphs::meta`): its
-//! profile run states the region, shadow region and input bytes the division sizes the rank's pools
-//! by, and every kernel the rank launches. Then over the device's owners, in the region of the
-//! graph pool the division mapped, as the runner the rank's worker serves with. Both runners
+//! profile run, the rank's one profile pass, states the region, shadow region and input bytes the
+//! division sizes the rank's pools by, every kernel the rank launches and each bucket's launch
+//! table. Then over the device's owners, in the region of the graph pool the division mapped, as
+//! the runner the rank's worker serves with, which takes the profile pass's tables
+//! (`Graphs::adopt_profiles`) and profiles nothing again. Both runners
 //! are wired alike: the cache issues each batch's page work through the hook of
 //! `crate::runner::step::wiring::page_work`, the worker group's split is set on the graphs,
 //! and a member of an expert union joins it before its buckets are profiled.
@@ -26,7 +28,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::memory::buffers::BufferMemory;
 use crate::memory::pool::{CacheLayout, KvCacheMemory};
-use crate::runner::graphs::Graphs;
+use crate::runner::graphs::{Graphs, Profiles};
 use crate::runner::step::experts::Member;
 use crate::runner::step::{StepConfig, StepRunner, vision};
 use anyhow::{Context as _, Result};
@@ -44,8 +46,8 @@ pub(crate) use crate::modules::kernels::Keys;
 
 impl ModelRunner {
     /// The runner of `model` under `config`, over the rank's `cache` and computing
-    /// in `graphs`, which replay on `stream` (`None` for graphs that hold no device), profiled
-    /// (steps 7 and 22).
+    /// in `graphs`, which replay on `stream` (`None` for graphs that hold no device): the profiled
+    /// runner of step 7 and the serving runner of step 22.
     ///
     /// The runner issues its page work through the cache, its forwards split over its worker
     /// group's communicator `group` at this rank's position, a runner on a device counts its
@@ -56,7 +58,7 @@ impl ModelRunner {
     ///
     /// # Errors
     ///
-    /// What the runner, the graphs, the union or a forward of the profile run refuse.
+    /// What the runner, the graphs or the union refuse.
     #[expect(
         clippy::too_many_arguments,
         reason = "the runner is joined to five owners: the model, its graphs and stream, the cache, \
@@ -191,13 +193,13 @@ pub(crate) fn feature_tensors(model: &crate::package::PackageModel) -> [u8; 32] 
 /// The vision runner of `model` encoding images of at most `rows` rows
 /// ([`ModelRunner::image_rows`]) over `graphs`, which replay on `stream` (`None` for graphs that
 /// hold no device), writing the encoder outputs of class `class` into `memory`, the rank's media
-/// memory, and sharing an image's conversion over `threads` threads, profiled (steps 7 and 22):
-/// the forward of each grid it captures, which states its region and input bytes and the kernels
-/// every grid of at most `rows` rows launches.
+/// memory, and sharing an image's conversion over `threads` threads. The start profiles it once,
+/// over graphs that hold no device ([`profile`], step 7), and the serving one takes that pass
+/// (step 22).
 ///
 /// # Errors
 ///
-/// What the runner refuses of the model or its graphs, or a forward of the profile run.
+/// What the runner refuses of the model or its graphs.
 pub(crate) fn vision_runner(
     model: Arc<crate::package::PackageModel>,
     graphs: Graphs,
@@ -206,25 +208,67 @@ pub(crate) fn vision_runner(
     (class, rows): (u8, u32),
     threads: NonZeroUsize,
 ) -> Result<StepRunner> {
-    let runner = StepRunner::for_vision(model, graphs, stream, memory, (class, rows), threads)
-        .context("building the rank's vision step runner")?;
-    crate::runner::Forward::graphs(&runner)
-        .profile_run(&runner)
-        .context("profiling the rank's vision step runner")?;
-    Ok(runner)
+    StepRunner::for_vision(model, graphs, stream, memory, (class, rows), threads)
+        .context("building the rank's vision step runner")
 }
 
-/// Runs `runner`'s profile run: the forward of every bucket it states under the meta context, which
-/// states its region, shadow and input bytes and the kernels its graphs launch.
+/// Runs the rank's one profile pass over `runner` and the instances `beside` it, each an instance
+/// of the rank's runner computing over a meta model, owners and graphs of its own: every bucket
+/// the runner states, the ones it runs eagerly included, is profiled once, the buckets dealt to
+/// the instances in turn in the runner's order (largest first), each instance on a thread of its
+/// own, so the pass takes the time of one instance's share rather than of every bucket. Every
+/// forward of a bucket is the same on each instance, so the pass's result does not depend on how
+/// the buckets were dealt. `runner`'s graphs take what the others found
+/// ([`crate::runner::graphs::Graphs::adopt_profiles`]), and the pass's result is returned, which
+/// the rank's serving runner takes. The region, shadow and input bytes the rank's pools are
+/// sized by and the kernels its graphs launch are then `runner`'s graphs'.
 ///
 /// # Errors
 ///
-/// What a forward refuses.
-pub(crate) fn profile(runner: &StepRunner) -> Result<()> {
+/// What a forward refuses, or a thread that cannot start or that panicked.
+pub(crate) fn profile(runner: &StepRunner, beside: Vec<StepRunner>) -> Result<Profiles> {
     let graphs = crate::runner::Forward::graphs(runner);
-    graphs
-        .profile_run(runner)
-        .context("profiling the rank's causal runner")
+    let buckets: Vec<crate::runner::buckets::Bucket> = crate::runner::Forward::buckets(runner)
+        .into_iter()
+        .chain(crate::runner::Forward::eager_buckets(runner))
+        .collect();
+    let count = beside.len() + 1;
+    let share = |index: usize| -> Vec<crate::runner::buckets::Bucket> {
+        buckets.iter().skip(index).step_by(count).cloned().collect()
+    };
+
+    let found = std::thread::scope(|scope| -> Result<Vec<Profiles>> {
+        let mut threads = Vec::with_capacity(beside.len());
+        for (index, instance) in beside.into_iter().enumerate() {
+            let share = share(index + 1);
+            let thread = std::thread::Builder::new()
+                .name(format!("rank-profile-{}", index + 1))
+                .spawn_scoped(scope, move || {
+                    let graphs = crate::runner::Forward::graphs(&instance);
+                    graphs.profile_buckets(&instance, &share)?;
+                    Ok::<Profiles, crate::error::Error>(graphs.profiles())
+                })
+                .context("starting a thread of the rank's profile pass")?;
+            threads.push(thread);
+        }
+
+        let own = graphs.profile_buckets(runner, &share(0));
+        let mut found = Vec::with_capacity(threads.len());
+        for thread in threads {
+            let profiles = thread
+                .join()
+                .map_err(|_| anyhow::anyhow!("a thread of the rank's profile pass panicked"))?
+                .context("profiling the rank's runner")?;
+            found.push(profiles);
+        }
+        own.context("profiling the rank's runner")?;
+        Ok(found)
+    })?;
+
+    for profiles in &found {
+        graphs.adopt_profiles(profiles);
+    }
+    Ok(graphs.profiles())
 }
 
 /// Every kernel `runner` launches: its graphs' profiled launches.

@@ -13,20 +13,20 @@
 //!
 //! | Column | Type and extent | Holds | Padding entry |
 //! | --- | --- | --- | --- |
-//! | [`Column::InputIds`] | U32 `[T]` | the token ids a prefill embeds | `0` |
+//! | [`Column::InputIds`] | U32 `[T]` | the token ids a prefill embeds, which it stages ([`Column::StagedIds`]) | `0` |
 //! | [`Column::Positions`] | I32 `[T]` | rotary positions | `0` |
 //! | [`Column::SlotMapping`] | U32 `[T]` | the cache slot each token writes ([`slot_mapping`]) | [`NO_SLOT`] |
 //! | [`Column::Targets`] | U32 `[T]` | the prompt token each token's logits score | [`NO_SLOT`] |
 //! | [`Column::TokenRows`] | U32 `[T]` | each token's own row, `0..T`: the rows a drafter that computes its steps whole proposes from | its row |
 //! | [`Column::SeqLens`] | U32 `[R]` | keys visible to each row's last query | `0` |
-//! | [`Column::QueryOffsets`] | U32 `[R + 1]` | packed query offsets | the batch's token count |
+//! | [`Column::QueryOffsets`] | U32 `[R + 1]` | where each row's span of tokens begins | the batch's token count |
+//! | [`Column::Queries`] | U32 `[R]` | the queries each row holds, the first tokens of its span | `0` |
 //! | [`Column::LogitsRows`] | U32 `[R]` | the hidden row each row's logits are computed from | `0` |
 //! | [`Column::Slots`] | U32 `[R]` | each row's request slot, as the sampler and the recurrent state read it | [`NO_SLOT`] |
 //! | [`Column::TableRows`] | U32 `[R]` | each row's row of the page tables the forward gathers | the padding row |
 //! | [`Column::SlotRows`] | U32 `[R]` | each row's row of the slots' next input tokens | the padding row |
 //! | [`Column::CallSlots`] | U32 `[R]` | each call's row of the slots' positions | the padding row |
 //! | [`Column::Parameters`] | F32 `[R, PARAMETER_COLUMNS]` | sampling parameters | zeros |
-//! | [`Column::Draws`] | F32 `[R]` | each row's uniform draw | `0.0` |
 //! | [`Column::Adjustments`] | U32 `[R, 2]` | each row's bias flag and ban mask index | `0`, [`NO_SLOT`] |
 //! | [`Column::Checkpoints`] | U32 `[R]` | the token count each row's recurrent state is kept after | `0` |
 //! | [`Column::Commit`] | I32 `[COMMIT_FIELDS, R]` | the commit table, one row per call | slot and task `-1` |
@@ -38,6 +38,9 @@
 //! | [`Column::StateBlocks`] | U32 `[R]` | each state row's live block, its first unit (`nn::TokenBatch::state_blocks`) | [`NO_SLOT`] |
 //! | [`Column::CheckpointBlocks`] | U32 `[R]` | the block each state row's checkpoint is kept in | [`NO_SLOT`] |
 //! | [`Column::StateFrames`] | U32 `[R, K]` | the frames of each state row's live block, from its first: the block and the `K − 1` after it | [`NO_SLOT`] |
+//! | [`Column::Progress`] | U32 `[R, 6]` | each row's `prepare_inputs` row: its slot row, first token, tokens, extent, and a staged row's first draw and cache positions ([`progress_row`]) | the padding row, no token |
+//! | [`Column::Seeds`] | U32 `[R, 2]` | each row's random stream, its key's low and high words | `0` |
+//! | [`Column::StagedIds`] | U32 `[T]` | the ids the host stages, a prompt's; [`NOT_STAGED`] for a token its slot's progress supplies | [`NOT_STAGED`] |
 //! | [`Column::LiveFrames`], [`Column::AdvancedFrames`] | U32 `[R, K]` | in a paired forward, the frames of each state row's live block and of the block the forward advances in its place, which it copies the live block into first: a verification's block of its last token's state ([`paired_state`]), a decode's or a prompt's block of the scratch page set ([`scratch_state`]); no other step reads them | [`NO_SLOT`] |
 //!
 //! A runner that speculates lays out the columns of its verifications and of the drafter's
@@ -54,12 +57,12 @@
 //! | [`Column::StateSlots`] | U32 `[R]` | each sequence's request slot, as the slot state reads it | [`NO_SLOT`] |
 //! | [`Column::TokenBlocks`] | U32 `[T]` | the block each token of a verification keeps the state after it in (`nn::TokenBatch::token_blocks`) | [`NO_SLOT`] |
 //! | [`Column::TokenFrames`] | U32 `[T, K]` | the frames of each token's block, from its first | [`NO_SLOT`] |
-//! | [`Column::Drafts`] | U32 `[T]` | the draft each token's sample is compared with: the next token of its row | [`NO_SLOT`] |
-//! | [`Column::Extras`] | U32 `[T, D]` | the drafts before each token in its row, which its penalties count | [`NO_SLOT`] |
+//! | [`Column::DraftCells`] | U32 `[T]` | where the draft each token's sample is compared with, the id embedded after it in its row, lies among the step's drafts `[R, D]` | the cell past them |
+//! | [`Column::Extras`] | U32 `[T, D]` | where the drafts before each token in its row, which its penalties count, lie among the step's drafts `[R, D]` | the cell past them |
 //! | [`Column::Windows`] | U32 `[R, D + 1]` | the token of each row at each offset, its last one past its end | [`NO_SLOT`] |
 //! | [`Column::Firsts`] | U32 `[R]` | each row's first token | `0` |
-//! | [`Column::DraftTokens`] | U32 `[R, D]` | each row's drafts, the tokens its count tasks count | [`NO_SLOT`] |
 //! | [`Column::DraftSteps`] | U32 `[R, D]` | each draft's offset among its row's drafts | the offset |
+//! | [`Column::AcceptRates`] | F32 `[D]` | the conditional rate at which the draft at each offset stands under synthetic rejection sampling; `-1` under the standard method, which accepts a draft its token's sample equals | |
 //! | [`Column::TokenCap`] | U32 `[T]` | the largest token of the vocabulary | the same |
 //! | [`Column::NextIds`] | U32 `[T]` | the token after each entry that the batch states | `0` |
 //! | [`Column::NextRows`] | U32 `[T]` | the sampling row whose token is the token after each entry | [`NO_SLOT`] |
@@ -165,10 +168,10 @@ use std::ops::Range;
 use crate::batch::philox::DrawAddress;
 use crate::batch::{Columns, Row, Rows};
 use nn::NO_SLOT;
-use proto::module::commit::{COMMIT_FIELDS, column};
-use proto::module::sampler::PARAMETER_COLUMNS;
 use std::borrow::Cow;
 use tensor::DType;
+use uniserve::sampling::commit::{COMMIT_FIELDS, column};
+use uniserve::sampling::parameters::PARAMETER_COLUMNS;
 
 use crate::batch::columns;
 use crate::error::{Error, Result};
@@ -189,13 +192,13 @@ pub(crate) enum Column {
     TokenRows,
     SeqLens,
     QueryOffsets,
+    Queries,
     LogitsRows,
     Slots,
     TableRows,
     SlotRows,
     CallSlots,
     Parameters,
-    Draws,
     Adjustments,
     Checkpoints,
     Commit,
@@ -207,12 +210,12 @@ pub(crate) enum Column {
     StateOffsets,
     StateLens,
     StateSlots,
-    Drafts,
+    DraftCells,
     Extras,
     Windows,
     Firsts,
-    DraftTokens,
     DraftSteps,
+    AcceptRates,
     TokenCap,
     NextIds,
     NextRows,
@@ -238,6 +241,9 @@ pub(crate) enum Column {
     TokenContext,
     LiveFrames,
     AdvancedFrames,
+    Progress,
+    Seeds,
+    StagedIds,
     /// Placed last so non-max buckets transfer only their leading `bucket.rows * pages` entries
     /// instead of the full `[layout.rows, pages]` table on every step.
     DraftTables,
@@ -253,7 +259,7 @@ impl Column {
             | Self::Active
             | Self::Points
             | Self::ChainPositions => DType::I32,
-            Self::Parameters | Self::Draws => DType::F32,
+            Self::Parameters | Self::AcceptRates => DType::F32,
             Self::Continuation => DType::U8,
             _ => DType::U32,
         }
@@ -284,7 +290,7 @@ impl Column {
             | Self::SlotMapping
             | Self::Targets
             | Self::TokenRows
-            | Self::Drafts
+            | Self::DraftCells
             | Self::NextIds
             | Self::NextRows
             | Self::EntryRows
@@ -292,6 +298,7 @@ impl Column {
             | Self::DraftSlots
             | Self::NoSlots
             | Self::TokenBlocks
+            | Self::StagedIds
             | Self::TokenCap => tokens,
             Self::QueryOffsets | Self::StateOffsets | Self::ChainOffsets => rows + 1,
             Self::Parameters => rows * PARAMETER_COLUMNS as usize,
@@ -301,16 +308,17 @@ impl Column {
             Self::Commit => rows * COMMIT_FIELDS,
             Self::LiveTokens | Self::LiveRows => 1,
             Self::Extras => tokens * drafts,
+            Self::AcceptRates => drafts,
             Self::Windows => rows * (drafts + 1),
             Self::StateFrames | Self::LiveFrames | Self::AdvancedFrames => rows * frames,
             Self::TokenFrames => tokens * frames,
-            Self::DraftTokens
-            | Self::DraftSteps
-            | Self::ChainPositions
-            | Self::ChainLens
-            | Self::ChainIndex => rows * drafts,
+            Self::DraftSteps | Self::ChainPositions | Self::ChainLens | Self::ChainIndex => {
+                rows * drafts
+            }
             Self::ChainSlots => rows * 3 * drafts,
             Self::DraftTables => rows * pages,
+            Self::Progress => rows * PROGRESS_FIELDS,
+            Self::Seeds => rows * 2,
             _ => rows,
         }
     }
@@ -527,6 +535,29 @@ impl Layout {
 /// a negative one.
 const fn index(value: i32, none: u32) -> u32 {
     if value < 0 { none } else { value as u32 }
+}
+
+/// The fields of a row of [`Column::Progress`], as `uniserve::progress::PrepareArgs::rows`
+/// states them.
+pub(crate) const PROGRESS_FIELDS: usize = 6;
+
+/// A staged id, or a staged cache start, the host leaves to the slot's progress on the device.
+pub(crate) const NOT_STAGED: u32 = u32::MAX;
+
+/// One row of [`Column::Progress`]: the row continues slot row `slot` (the padding row for a row
+/// on no slot), takes `count` tokens from `first` in a span of `extent`, and, when its ids are
+/// staged, `staged` states the draw and cache positions of its first token. A row whose ids its
+/// slot's progress supplies continues at the slot's length.
+pub(crate) const fn progress_row(
+    slot: u32,
+    (first, count, extent): (u32, u32, u32),
+    staged: Option<(u32, u32)>,
+) -> [u32; PROGRESS_FIELDS] {
+    let (draw, start) = match staged {
+        Some(staged) => staged,
+        None => (0, NOT_STAGED),
+    };
+    [slot, first, count, extent, draw, start]
 }
 
 /// The row request slot `slot` owns in every per-slot buffer of a runner of `slots` request
@@ -802,6 +833,79 @@ pub(crate) fn fill(
         }
         let end = offsets[sequences];
         offsets[sequences + 1..].fill(end);
+
+        // A row this fill lays out holds its whole span, packed or one token a row; a
+        // verification states each row's own ([`super::speculation::fill_verification`]).
+        let spans: Vec<u32> = offsets.windows(2).map(|span| span[1] - span[0]).collect();
+        layout
+            .slice_mut::<u32>(block, Column::Queries, bucket_rows)?
+            .copy_from_slice(&spans);
+    }
+
+    // ---- Progress rows (`prepare_inputs`) ----
+
+    // A decode row continues its slot's progress on the device: its id is the token the step
+    // before it committed, at the slot's length. A prompt row's ids are the host's, with their
+    // positions and cache slots, its keys ending at its stated length. Each row draws in its
+    // request's stream at the position of the token it samples, its last.
+    {
+        let decode = bucket.is_decode();
+        let offsets = layout.slice_mut::<u32>(block, Column::QueryOffsets, bucket_rows + 1)?;
+        let spans: Vec<(u32, u32)> = offsets
+            .windows(2)
+            .map(|span| (span[0], span[1] - span[0]))
+            .collect();
+
+        // Every token in `0..bucket_tokens` must lie in some row's `[first, first + extent)` so
+        // `prepare_inputs` writes padding values (`ids = 0`, `slots = NO_SLOT`, ...) into the
+        // uninitialized output buffers past the batch's live tokens. Distribute trailing padding
+        // `[tokens, bucket_tokens)` across unused rows, or extend the last row when all rows are
+        // occupied.
+        let pad_rows = bucket_rows.saturating_sub(sequences);
+        let pad_tokens = bucket_tokens.saturating_sub(tokens);
+
+        let mut progress = Vec::with_capacity(bucket_rows * PROGRESS_FIELDS);
+        let mut seeds = Vec::with_capacity(bucket_rows * 2);
+        for (row, &(first, count)) in spans.iter().enumerate() {
+            let slot = match columns.slots.get(row).copied().map(u32::try_from) {
+                Some(Ok(slot)) if row < sequences => slot_row(slot, slots)?,
+                _ => slots,
+            };
+            let address = columns.draws.get(row).copied().unwrap_or_default();
+            let staged = match decode {
+                true => None,
+                false => {
+                    let length = rows
+                        .seq_lens
+                        .get(row)
+                        .map_or(0, |held| (*held).max(0) as u32);
+                    let draw = (address.position as u32).saturating_sub(count.saturating_sub(1));
+                    Some((draw, length.saturating_sub(count)))
+                }
+            };
+            let (row_first, row_extent) = if row >= sequences && pad_rows > 0 {
+                let pad_index = row - sequences;
+                let start = tokens + (pad_index * pad_tokens) / pad_rows;
+                let end = tokens + ((pad_index + 1) * pad_tokens) / pad_rows;
+                (start as u32, (end - start) as u32)
+            } else if pad_rows == 0 && row + 1 == bucket_rows {
+                (first, (bucket_tokens as u32).saturating_sub(first))
+            } else {
+                (first, count)
+            };
+            progress.extend(progress_row(slot, (row_first, count, row_extent), staged));
+            seeds.extend([address.key as u32, (address.key >> 32) as u32]);
+        }
+        layout.put(block, Column::Progress, &progress)?;
+        layout.put(block, Column::Seeds, &seeds)?;
+
+        let staged = layout.slice_mut::<u32>(block, Column::StagedIds, bucket_tokens)?;
+        staged.fill(NOT_STAGED);
+        if !decode {
+            for (id, held) in staged.iter_mut().zip(&columns.input_ids) {
+                *id = index(*held, 0);
+            }
+        }
     }
 
     let read_u32 = |block: &[u8], off: usize| -> u32 {
@@ -888,11 +992,6 @@ pub(crate) fn fill(
         let width = PARAMETER_COLUMNS as usize;
         let encoded = layout.slice_mut::<f32>(block, Column::Parameters, bucket_rows * width)?;
         columns::write_parameters(&columns.parameters, encoded)?;
-    }
-
-    {
-        let encoded = layout.slice_mut::<f32>(block, Column::Draws, bucket_rows)?;
-        columns::write_draws(&columns.draws, encoded)?;
     }
 
     let masks = {
@@ -1177,6 +1276,14 @@ pub(crate) fn paired_state(
         Column::StateFrames,
         &vec![NO_SLOT; bucket_rows * frames],
     )?;
+    // A paired forward advances `advanced` in place of `live` and compares outputs only, so it
+    // keeps no state after each token, as a scratch forward keeps none (`scratch_state`).
+    layout.put(block, Column::TokenBlocks, &vec![NO_SLOT; bucket_tokens])?;
+    layout.put(
+        block,
+        Column::TokenFrames,
+        &vec![NO_SLOT; bucket_tokens * frames],
+    )?;
     layout.put(block, Column::LiveFrames, &flat(&live))?;
     layout.put(block, Column::AdvancedFrames, &flat(&advanced))
 }
@@ -1187,6 +1294,10 @@ pub(crate) fn paired_state(
 /// ([`Column::StateBlocks`]), which the forward copies the row's live block of the cache into
 /// first ([`Column::LiveFrames`] of the cache's views, [`Column::AdvancedFrames`] of the set's).
 /// It keeps no checkpoint, so no block a serving request reads is written.
+///
+/// A row that names no request slot (an engine-formed row, `synthetic`) owns no live block: it
+/// advances its scratch block in place from the state the forwards before it left there, which
+/// a row that begins its context reads none of, and nothing is copied into it.
 ///
 /// # Errors
 ///
@@ -1208,9 +1319,13 @@ pub(crate) fn scratch_state(
         )));
     }
 
+    // `state` is the block each row's kernels advance; `live` and `advanced` are the copy that
+    // brings a serving row's live state into it before the forward.
+    let mut state = vec![NO_SLOT; bucket_rows];
     let mut live = vec![NO_SLOT; bucket_rows];
     let mut advanced = vec![NO_SLOT; bucket_rows];
     for row in 0..columns.rows.rows().min(bucket_rows) {
+        state[row] = blocks[row];
         let Some(Ok(slot)) = columns.slots.get(row).copied().map(u32::try_from) else {
             continue;
         };
@@ -1229,7 +1344,7 @@ pub(crate) fn scratch_state(
             .flat_map(|&first| frames_of(first, frames))
             .collect()
     };
-    layout.put(block, Column::StateBlocks, &advanced)?;
+    layout.put(block, Column::StateBlocks, &state)?;
     layout.put(block, Column::CheckpointBlocks, &vec![NO_SLOT; bucket_rows])?;
     layout.put(block, Column::Checkpoints, &vec![0_u32; bucket_rows])?;
     layout.put(
@@ -1239,6 +1354,55 @@ pub(crate) fn scratch_state(
     )?;
     layout.put(block, Column::LiveFrames, &flat(&live))?;
     layout.put(block, Column::AdvancedFrames, &flat(&advanced))
+}
+
+/// Writes into `block` the state columns of a paired forward of the verification `columns`
+/// whose rows name no request slot (an engine-formed verification, `synthetic`), over those
+/// [`fill_state`] wrote: verification `i` advances its state in place in `blocks[i]`, a block
+/// of the scratch page set holding the state the prompt before it left there
+/// ([`Column::StateBlocks`]). Nothing is copied into it, no checkpoint is kept and no state is
+/// kept after each token, as a paired verification keeps none ([`paired_state`]), so no block
+/// outside the set is read or written.
+///
+/// # Errors
+///
+/// A batch of more verifications than `blocks` names.
+pub(crate) fn scratch_verification_state(
+    layout: &Layout,
+    frames: usize,
+    columns: &Columns,
+    (bucket, blocks): (&Bucket, &[u32]),
+    block: &mut [u8],
+) -> Result<()> {
+    let (bucket_rows, bucket_tokens) = (bucket.rows as usize, bucket.tokens as usize);
+    let calls = columns.rows.calls.len();
+    if calls > blocks.len() || calls > bucket_rows {
+        return Err(Error::Invalid(format!(
+            "a paired forward of {calls} verifications in bucket {bucket} over a scratch set of \
+             {} state blocks",
+            blocks.len()
+        )));
+    }
+
+    let mut state = vec![NO_SLOT; bucket_rows];
+    state[..calls].copy_from_slice(&blocks[..calls]);
+
+    layout.put(block, Column::StateBlocks, &state)?;
+    layout.put(block, Column::CheckpointBlocks, &vec![NO_SLOT; bucket_rows])?;
+    layout.put(block, Column::Checkpoints, &vec![0_u32; bucket_rows])?;
+    for column in [
+        Column::StateFrames,
+        Column::LiveFrames,
+        Column::AdvancedFrames,
+    ] {
+        layout.put(block, column, &vec![NO_SLOT; bucket_rows * frames])?;
+    }
+    layout.put(block, Column::TokenBlocks, &vec![NO_SLOT; bucket_tokens])?;
+    layout.put(
+        block,
+        Column::TokenFrames,
+        &vec![NO_SLOT; bucket_tokens * frames],
+    )
 }
 
 /// Writes into `block` the state columns of an idle step of `bucket` (a capture's, a
@@ -1500,4 +1664,203 @@ pub(crate) fn scratch_column(
     };
     mapping.resize(tokens, NO_SLOT);
     Ok(mapping)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use storage::runtime::GroupId;
+
+    /// The frames each state field spans in these tests.
+    const FRAMES: usize = 2;
+
+    /// The columns of `rows` decode rows of one token each, none on a request slot.
+    fn on_no_slot(rows: usize) -> Columns {
+        Columns {
+            rows: Rows {
+                calls: (0..rows as u32)
+                    .map(|row| Row {
+                        slot: 9 + row,
+                        function: Cow::Borrowed("decode"),
+                        cache_group: 0,
+                        rows: row..row + 1,
+                    })
+                    .collect(),
+                positions: vec![4; rows],
+                cache_positions: vec![4; rows],
+                seq_lens: vec![5; rows],
+                query_offsets: (0..=rows as i32).collect(),
+                logits_rows: (0..rows as i32).collect(),
+            },
+            slots: vec![-1; rows],
+            ..Columns::default()
+        }
+    }
+
+    fn read(layout: &Layout, block: &mut [u8], column: Column, count: usize) -> Vec<u32> {
+        layout
+            .slice_mut::<u32>(block, column, count)
+            .unwrap()
+            .to_vec()
+    }
+
+    /// A row of a paired forward that names no request slot owns no live block: it advances its
+    /// own block of the scratch set in place, nothing is copied into it, and no checkpoint is
+    /// kept, so its state columns name no block outside the set.
+    #[test]
+    fn a_row_on_no_request_slot_advances_its_scratch_block_and_copies_nothing() {
+        let bucket = Bucket::decode(2, true);
+        let layout = Layout::of([&bucket], 0, (0, 0, FRAMES as u32)).unwrap();
+        let mut block = vec![0xff; layout.bytes() as usize];
+        let tables = BlockTables::new(GroupId(0), &[0], &[(0, 64)]);
+        let columns = on_no_slot(2);
+
+        scratch_state(
+            &layout,
+            &tables,
+            (1, FRAMES),
+            &columns,
+            (&bucket, &[40, 46]),
+            &mut block,
+        )
+        .unwrap();
+
+        assert_eq!(read(&layout, &mut block, Column::StateBlocks, 2), [40, 46]);
+        assert_eq!(
+            read(&layout, &mut block, Column::CheckpointBlocks, 2),
+            [NO_SLOT; 2]
+        );
+        assert_eq!(read(&layout, &mut block, Column::Checkpoints, 2), [0; 2]);
+        for column in [
+            Column::LiveFrames,
+            Column::AdvancedFrames,
+            Column::StateFrames,
+        ] {
+            assert_eq!(
+                read(&layout, &mut block, column, 2 * FRAMES),
+                [NO_SLOT; 2 * FRAMES],
+                "{column:?}"
+            );
+        }
+    }
+
+    /// A verification of rows on no request slot advances verification `i`'s state in block
+    /// `i` of the scratch set in place and keeps no state after each token.
+    #[test]
+    fn a_verification_on_no_request_slot_advances_its_scratch_blocks_in_place() {
+        let bucket = Bucket::verify(2, 3, true);
+        let layout = Layout::of([&bucket], 3, (0, 0, FRAMES as u32)).unwrap();
+        let mut block = vec![0xff; layout.bytes() as usize];
+        let columns = on_no_slot(1);
+
+        scratch_verification_state(&layout, FRAMES, &columns, (&bucket, &[40, 46]), &mut block)
+            .unwrap();
+
+        assert_eq!(
+            read(&layout, &mut block, Column::StateBlocks, 2),
+            [40, NO_SLOT]
+        );
+        assert_eq!(
+            read(&layout, &mut block, Column::TokenBlocks, 8),
+            [NO_SLOT; 8]
+        );
+        for column in [Column::LiveFrames, Column::AdvancedFrames] {
+            assert_eq!(
+                read(&layout, &mut block, column, 2 * FRAMES),
+                [NO_SLOT; 2 * FRAMES]
+            );
+        }
+    }
+
+    /// `Column::Progress` partitions all `0..bucket.tokens` across its rows' `[first, first +
+    /// extent)` intervals even when a batch holds fewer rows or fewer tokens than its bucket, so
+    /// `prepare_inputs` initializes every padding token past the live tokens.
+    #[test]
+    fn progress_rows_partition_every_token_of_a_partial_bucket() {
+        let cases = [
+            // Partial prefill: 1 row / 1 token in an 8 rows / 64 tokens bucket.
+            (
+                Bucket::prefill(8, 64, crate::batch::StepMode::PREFILL_WRITE),
+                1usize,
+                1usize,
+            ),
+            // Full rows, partial tokens prefill: 8 rows / 8 tokens in an 8 rows / 64 tokens bucket.
+            (
+                Bucket::prefill(8, 64, crate::batch::StepMode::PREFILL_WRITE),
+                8usize,
+                8usize,
+            ),
+            // Partial decode: 1 row / 1 token in an 8 rows / 8 tokens bucket.
+            (Bucket::decode(8, true), 1usize, 1usize),
+        ];
+        for (bucket, sequences, tokens) in cases {
+            let layout = Layout::of([&bucket], 0, (0, 0, 0)).unwrap();
+            let mut block = vec![0xff; layout.bytes() as usize];
+            let columns = Columns {
+                rows: Rows {
+                    calls: (0..sequences as u32)
+                        .map(|row| Row {
+                            slot: row + 1,
+                            function: Cow::Borrowed(if bucket.is_decode() {
+                                "decode"
+                            } else {
+                                "prefill"
+                            }),
+                            cache_group: 0,
+                            rows: row..row + 1,
+                        })
+                        .collect(),
+                    positions: vec![0; tokens],
+                    cache_positions: vec![0; tokens],
+                    seq_lens: vec![1; sequences],
+                    query_offsets: (0..=sequences as i32).collect(),
+                    logits_rows: (0..sequences as i32).collect(),
+                },
+                input_ids: vec![42; tokens],
+                slots: (1..=sequences as i32).collect(),
+                parameters: vec![0.0; sequences * PARAMETER_COLUMNS as usize],
+                draws: vec![DrawAddress::default(); sequences],
+                commit: crate::batch::columns::inert_commit(sequences),
+                ..Columns::default()
+            };
+
+            fill(
+                &layout,
+                16,
+                128,
+                &columns,
+                &bucket,
+                &vec![NO_SLOT; tokens],
+                None,
+                &mut block,
+            )
+            .unwrap();
+
+            let progress = read(
+                &layout,
+                &mut block,
+                Column::Progress,
+                bucket.rows as usize * PROGRESS_FIELDS,
+            );
+            let mut covered = vec![false; bucket.tokens as usize];
+            let mut real_tokens = 0_u32;
+            for row in progress.chunks_exact(PROGRESS_FIELDS) {
+                let (first, count, extent) = (row[1], row[2], row[3]);
+                assert!(count <= extent, "bucket {bucket}: count {count} > extent {extent}");
+                real_tokens += count;
+                for idx in first..first + extent {
+                    assert!(
+                        !covered[idx as usize],
+                        "bucket {bucket}: token {idx} covered twice"
+                    );
+                    covered[idx as usize] = true;
+                }
+            }
+            assert_eq!(real_tokens, tokens as u32, "bucket {bucket}");
+            assert!(
+                covered.iter().all(|&c| c),
+                "bucket {bucket}: uncovered tokens in progress"
+            );
+        }
+    }
 }

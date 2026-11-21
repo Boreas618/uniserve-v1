@@ -7,8 +7,8 @@
 //!   device and the record of its streams' device time.
 //! - [`markers`]: the stamps of the device's timer a capture places at either side of the kernels
 //!   and functions the deployment's probes attached to, the process's `ops::Profiler`, whose
-//!   device code the built-in package states (`kernels::range_marker`); their spans go to the
-//!   engine's probes (`crate::probes`).
+//!   device code the built-in package's kernel sources hold (`sequence/range_marker`); their
+//!   spans go to the engine's probes (`crate::probes`).
 //!
 //! ## What a worker and its runners call
 //!

@@ -28,13 +28,14 @@ The packages below state their options the same way, under `[package.metadata.un
 
 Every scheduler keeps its own KV cache and attention, and its worker holds `1 / N` of each layer's routed experts. The schedulers run every expert layer together: before each forward, their workers agree over a host connection on which scheduler's batch runs and on the step's per-scheduler token capacity, and every other worker joins the step without tokens of its own, so its experts serve the tokens routed to them. A worker that is idle keeps joining. Schedulers sharing their experts each run one one-rank worker group.
 
-The token transport is the kernel registered for the `expert_exchange` operator at its key's path (`ops::Registry`):
+At every routed layer each worker dispatches its tokens' rows to the workers that hold their experts, computes its experts over the rows it received with the same kernels that compute experts a rank holds without exchanging, and combines the sums back to the workers the rows came from. The dispatch and the combine are the base's collectives along the expert axis; the expert computation between them is the kernel package's. The base chooses the transport once from the deployment's shape:
 
-| Exchange | Transport | Requirements |
+| Transport | Data flow | Requirements |
 | --- | --- | --- |
-| `alltoall` | FlashInfer's NVLink all-to-all around each rank's grouped experts | NVLink peers (MNNVL fabric or peer storage); no attention ranks |
-| `megamoe` | The fused MegaMoE kernel: one launch exchanges, runs the experts and combines | NVFP4 expert weights, Blackwell GPUs |
-| `deepep` | DeepEP elastic dispatch and combine | Dedicated expert workers |
+| `alltoall` | FlashInfer's NVLink all-to-all: every worker maps every worker's workspace and moves rows with plain stores and loads | NVLink peers (MNNVL fabric or peer storage); no attention ranks |
+| `deepep` | DeepEP's elastic dispatch and combine | Dedicated expert workers |
+
+A worker that joins a step without tokens of its own runs the forward of one row that holds no token: the row writes no cache entry and sends no route, and the worker's experts compute the rows the other workers route to them.
 
 Each step's capacity is the smallest power of two (or the batch token bound) that holds the largest participating batch, so startup captures every graph shape at every capacity that can hold it; this lengthens startup in proportion to the number of capacities. Different peer batches change the expert kernels' batching and can change floating-point rounding.
 
@@ -88,6 +89,6 @@ ranks = ["cuda:1"]
 queue_depth = 2
 ```
 
-Attention ranks hold no routed-expert weights; expert ranks hold every routed expert, partitioned among themselves, and own no request state. Dedicated expert workers require `deepep` or `megamoe`. The package `configs/afd/qwen3_moe` places a tensor-parallel attention group on its first host and two expert workers on its second; its `hosts` name the hosts it serves on.
+Attention ranks hold no routed-expert weights; expert ranks hold every routed expert, partitioned among themselves, and own no request state. Dedicated expert workers run over `deepep`. The package `configs/afd/qwen3_moe` places a tensor-parallel attention group on its first host and two expert workers on its second; its `hosts` name the hosts it serves on.
 
-`moe_config.microbatches` splits each attention batch into microbatches that run on separate streams and host threads and take turns at every expert dispatch, so one microbatch's attention overlaps another's expert computation on the expert ranks. Expert ranks follow the same turns. The split MegaMoE kernel serves at most four microbatches.
+`moe_config.microbatches` splits each attention batch into microbatches that run on separate streams and host threads and take turns at every expert dispatch, so one microbatch's attention overlaps another's expert computation on the expert ranks. Expert ranks follow the same turns.

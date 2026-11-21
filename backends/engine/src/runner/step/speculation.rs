@@ -9,9 +9,10 @@
 //!           verification bucket: each token of a verification is one attention row (the decode
 //!           step at its position) and one sampling row, while one state row per verification
 //!           advances the recurrent state through its tokens and keeps the state after each.
-//!           The graph samples every token, accepts on the device the drafts its own samples
-//!           agree with, makes the state after the last accepted token the slot's, and commits
-//!           (`slot_commit`: the verification's row, then a count row per accepted draft).
+//!           The graph samples every token, accepts on the device the drafts its acceptance
+//!           rule lets stand, makes the state after the last accepted token the slot's, and
+//!           commits (`slot_commit`: the verification's row, then a count row per accepted
+//!           draft).
 //! drafter   the drafter's bucket of the same rows and tokens: its entries over the positions
 //!           whose next token the target left, then the drafts each row proposes, each chained
 //!           step embedding the proposal of the step before it.
@@ -37,18 +38,35 @@
 //! speculated run of a seeded request reproduces itself, and a greedy request's verification takes
 //! the argmax a decode would.
 //!
+//! ## Synthetic rejection sampling
+//!
+//! A deployment that states `speculative_config.rejection_sample_method = "synthetic"` accepts
+//! by vLLM 0.34.0's synthetic rule instead: the draft at offset `j` stands when every earlier
+//! one stood and its token's acceptance draw is below the offset's conditional rate, whatever
+//! the tokens, so a verification commits `synthetic_acceptance_length` tokens on average. The
+//! rates are a column of the batch (`crate::batch::Columns::synthetic_conditional_rates`) and
+//! each token's draw a uniform of its request's stream at its draw address, at a stage of its
+//! own (`crate::batch::philox::ACCEPTANCE_STAGE`), so a run reproduces whatever the batching,
+//! and both are device columns ([`Column::AcceptRates`], [`Column::AcceptDraws`]): the method
+//! and the rates change at a step without a graph.
+//!
 //! ## On the device
 //!
 //! ```text
-//! agrees  [T]      = chosen == Drafts            a row's last token names no draft
-//! run     [R, D+1] = agrees gathered by Windows  offset j of row r, zero from its last token on
-//! agreed  [R]      = argmin(run)                 the first offset that disagrees
-//! last    [R]      = Firsts + agreed             the token whose sample ends the accepted prefix
+//! stands    [T]      = chosen == Drafts             standard (a row's last token names no draft)
+//!                    = AcceptDraws < AcceptRates[j] synthetic, at offset j, of a named draft
+//! run       [R, D+1] = stands gathered by Windows   offset j of row r, zero from its last token
+//! agreed    [R]      = argmin(run)                  the first offset whose draft does not stand
+//! last      [R]      = Firsts + agreed              the token whose sample ends the prefix
+//! committed [T]      = Drafts before agreed, chosen the token that stands after each token
 //! ```
 //!
 //! A verification commits `agreed + 1` tokens: its agreed drafts and the sample after them.
-//! The drafter's entry at offset `j` of a verification is written when `j <= agreed`, reads
-//! the token chosen at that offset, and the row's first proposal reads the entry at `agreed`.
+//! What reads the tokens a verification commits reads `committed`: its output and its scores,
+//! the commit, and the drafter's entries; under the standard rule an accepted draft is the token
+//! chosen at its offset, so `committed` is `chosen`. The drafter's entry at offset `j` of a
+//! verification is written when `j <= agreed`, reads the token committed at that offset, and the
+//! row's first proposal reads the entry at `agreed`.
 //!
 //! ## The recurrent state after a verification
 //!
@@ -89,6 +107,12 @@
 //! writes the served step writes again, and the acceptance (`accept`) is computed by both sides
 //! too, so a changed `accept` is compared on a verification's real inputs.
 //!
+//! A paired verification of rows that name no request slot, which the engine forms when no
+//! running request presents a step (`synthetic`), has no request's blocks to compute over: its
+//! tokens write the scratch page set's pages of their row, its pages are gathered from the set's
+//! table, and each verification advances its state block of the set in place from the state
+//! the prompt before it left there ([`StepRunner::prepare_scratch_verification`]).
+//!
 //! ## What is refused
 //!
 //! A runner that speculates joins no expert union, and refuses a draft cache refill of a model
@@ -99,14 +123,14 @@ use std::sync::Arc;
 
 use crate::batch::philox::DrawAddress;
 use crate::batch::{Batch, CallOutput, CallStatus, Columns, DraftWork, Row, Rows};
-use nn::{NO_SLOT, TokenBatch, functional};
+use nn::{NO_SLOT, TokenBatch};
 use platform::Stream;
-use proto::module::commit::{COMMIT_FIELDS, column, mode};
-use proto::module::sampler::PARAMETER_COLUMNS;
 use std::borrow::Cow;
 use tensor::{DType, Shape, Tensor};
+use uniserve::sampling::commit::{COMMIT_FIELDS, column, mode};
+use uniserve::sampling::parameters::PARAMETER_COLUMNS;
 
-use super::columns::{self, Column, Layout, slot_row};
+use super::columns::{self, Column, Layout, NOT_STAGED, PROGRESS_FIELDS, progress_row, slot_row};
 use super::{StepRunner, history_ids, write_rows};
 use crate::batch::columns as batch_columns;
 use crate::error::{Error, Result};
@@ -114,7 +138,7 @@ use crate::memory::allocation::Storage;
 use crate::memory::pool::CacheLayout;
 use crate::memory::tables::BlockTables;
 use crate::runner::buckets::Bucket;
-use crate::runner::model::StateViews;
+use crate::runner::model::{Sampling, StateViews};
 use ops::allocator::ALIGNMENT;
 use strum::{EnumCount, EnumIter, IntoEnumIterator as _};
 
@@ -718,14 +742,56 @@ pub(crate) fn idle_verification(
     }
 }
 
+/// The rate [`Column::AcceptRates`] holds at every offset under the standard method: a negative
+/// first rate selects the acceptance of a draft its token's sample equals
+/// (`uniserve::speculative::Accept`).
+const STANDARD_RATE: f32 = -1.0;
+
+/// Writes the acceptance rule of the verification batch `columns` into `block`: each draft
+/// offset's conditional rate ([`Column::AcceptRates`]). Each token's acceptance draw is the
+/// device's, at the token's draw position (`prepare_inputs`).
+///
+/// Under the standard method (`columns` states no rate) every rate is [`STANDARD_RATE`], and
+/// the acceptance reads no draw. Under synthetic rejection sampling
+/// offset `i` takes the `i`-th stated rate and an offset past them never stands (rate zero): the
+/// rates are stated for the configuration's drafts, a step value, while the verifications'
+/// drafts change with a kernel generation, and the stated table is prefix-consistent (each
+/// offset's rate is conditional on the ones before it), as vLLM's table states zero past the
+/// drafts it accepts.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for a stated rate outside `[0, 1]`.
+fn write_acceptance(layout: &Layout, columns: &Columns, block: &mut [u8]) -> Result<()> {
+    let stated = &columns.synthetic_conditional_rates;
+    let rates = layout.slice_mut::<f32>(block, Column::AcceptRates, layout.drafts())?;
+    if stated.is_empty() {
+        rates.fill(STANDARD_RATE);
+        return Ok(());
+    }
+    if let Some(rate) = stated.iter().find(|rate| !(0.0..=1.0).contains(*rate)) {
+        return Err(Error::Invalid(format!(
+            "a synthetic acceptance rate {rate} outside [0, 1]: {stated:?}"
+        )));
+    }
+    for (offset, rate) in rates.iter_mut().enumerate() {
+        *rate = stated.get(offset).copied().unwrap_or(0.0);
+    }
+
+    Ok(())
+}
+
 /// Writes into `block` the columns of the verification batch `columns` padded to `bucket`, a
 /// verification bucket (`columns` documents each).
 ///
 /// `expanded` is [`token_rows`] of `columns`: the generic columns are its rows, one per token.
-/// `mapping` is the cache slot each token writes (`columns::slot_mapping`), empty for a step
-/// that writes none. The commit table holds the batch's row per call, whose task is the
-/// call's own, then one count row per draft of each call, which counts when the device
-/// accepted the draft.
+/// `mapping` is the cache slot each token writes (`columns::slot_mapping`, or
+/// `columns::scratch_column` for a paired verification over the scratch set), empty for a step
+/// that writes none. `scratch` is the scratch pages each verification of such a paired forward
+/// takes (`columns::scratch_spans`): it gathers the row of the set's page table that begins at
+/// its first page in place of its slot's row of the pooled tables; `None` for every other step.
+/// The commit table holds the batch's row per call, whose task is the call's own, then one
+/// count row per draft of each call, which counts when the device accepted the draft.
 ///
 /// # Errors
 ///
@@ -743,7 +809,7 @@ pub(crate) fn fill_verification(
     columns: &Columns,
     expanded: &Columns,
     bucket: &Bucket,
-    mapping: &[u32],
+    (mapping, scratch): (&[u32], Option<&[std::ops::Range<u32>]>),
     block: &mut [u8],
 ) -> Result<Vec<u32>> {
     let drafts = layout.drafts();
@@ -807,14 +873,19 @@ pub(crate) fn fill_verification(
         block,
     )?;
 
-    // ---- Write per-sequence attention columns (`TableRows`, `SeqLens`, `QueryOffsets`) ----
-    // Grouped-Q generation FMHA reads `bucket_rows` sequences of `max_q_len = drafts + 1`
-    // contiguous queries each, scanning the KV cache once per sequence instead of `drafts + 1`x.
+    // ---- Write per-sequence attention columns (`TableRows`, `SeqLens`, `QueryOffsets`,
+    // `Queries`) ----
+    // A verification lays each of its `bucket_rows` sequences out at one stride, `drafts + 1`
+    // tokens a span: its committed token and drafts first, as many as it carries (`Queries`),
+    // and the rest of the span no sequence's. Each sequence's length is its real one.
     layout
         .slice_mut::<u32>(block, Column::TableRows, bucket_rows)?
         .fill(slots);
     layout
         .slice_mut::<u32>(block, Column::SeqLens, bucket_rows)?
+        .fill(0);
+    layout
+        .slice_mut::<u32>(block, Column::Queries, bucket_rows)?
         .fill(0);
     {
         let query_offsets =
@@ -842,24 +913,44 @@ pub(crate) fn fill_verification(
     layout
         .slice_mut::<u32>(block, Column::Firsts, bucket_rows)?
         .fill(0);
-    layout
-        .slice_mut::<u32>(block, Column::Drafts, bucket_tokens)?
-        .fill(NO_SLOT);
+    // The drafts before each token, which its penalties count, are the ids the step embedded
+    // after its row's first: each entry is where one lies among the step's drafts, `[rows, D]`
+    // in row order, or the cell past them, which holds none (`StepRunner::forward_verification`).
+    let no_extra = (bucket_rows * drafts) as u32;
     layout
         .slice_mut::<u32>(block, Column::Extras, bucket_tokens * drafts)?
-        .fill(NO_SLOT);
+        .fill(no_extra);
+    layout
+        .slice_mut::<u32>(block, Column::DraftCells, bucket_tokens)?
+        .fill(no_extra);
     layout
         .slice_mut::<u32>(block, Column::Windows, bucket_rows * stride_q)?
         .fill(NO_SLOT);
+
+    // Every row continues its slot's progress on the device: its ids are its slot's future
+    // tokens, its cache positions follow the slot's length (`prepare_inputs`). A row on no
+    // slot continues the padding row with no token.
+    {
+        let progress =
+            layout.slice_mut::<u32>(block, Column::Progress, bucket_rows * PROGRESS_FIELDS)?;
+        for (index, row) in progress.chunks_exact_mut(PROGRESS_FIELDS).enumerate() {
+            let first = (index * stride_q) as u32;
+            row.copy_from_slice(&progress_row(slots, (first, 0, stride_q as u32), None));
+        }
+    }
     layout
-        .slice_mut::<u32>(block, Column::DraftTokens, bucket_rows * drafts)?
-        .fill(NO_SLOT);
+        .slice_mut::<u32>(block, Column::Seeds, bucket_rows * 2)?
+        .fill(0);
+    layout
+        .slice_mut::<u32>(block, Column::StagedIds, bucket_tokens)?
+        .fill(NOT_STAGED);
     {
         let steps = layout.slice_mut::<u32>(block, Column::DraftSteps, bucket_rows * drafts)?;
         for (cell, dst) in steps.iter_mut().enumerate() {
             *dst = (cell % drafts) as u32;
         }
     }
+    write_acceptance(layout, columns, block)?;
     if width > 0 {
         let contexts = layout.slice_mut::<u32>(block, Column::TokenContext, history as usize)?;
         for (i, dst) in contexts.iter_mut().enumerate() {
@@ -892,15 +983,16 @@ pub(crate) fn fill_verification(
     }
 
     let table_rows_off = layout.offset(Column::TableRows) as usize;
-    let seq_lens_off = layout.offset(Column::SeqLens) as usize;
+    let queries_off = layout.offset(Column::Queries) as usize;
     let state_offsets_off = layout.offset(Column::StateOffsets) as usize;
-    let state_lens_off = layout.offset(Column::StateLens) as usize;
     let state_slots_off = layout.offset(Column::StateSlots) as usize;
     let firsts_off = layout.offset(Column::Firsts) as usize;
-    let drafts_off = layout.offset(Column::Drafts) as usize;
     let extras_off = layout.offset(Column::Extras) as usize;
+    let cells_off = layout.offset(Column::DraftCells) as usize;
     let windows_off = layout.offset(Column::Windows) as usize;
-    let draft_tokens_off = layout.offset(Column::DraftTokens) as usize;
+    let progress_off = layout.offset(Column::Progress) as usize;
+    let seeds_off = layout.offset(Column::Seeds) as usize;
+    let staged_off = layout.offset(Column::StagedIds) as usize;
     let contexts_off = layout.offset(Column::TokenContext) as usize;
     let commit_off = layout.offset(Column::Commit) as usize;
 
@@ -921,49 +1013,83 @@ pub(crate) fn fill_verification(
         let row = call.rows.start as usize;
         let (first, last) = span(call);
         let real_len = (last - first).min(stride_q);
-        let pad = stride_q - real_len;
         let slot_base = index * stride_q;
 
         write_u32(block, state_offsets_off, index, slot_base as u32);
-        let seq_len = rows
-            .seq_lens
-            .get(row)
-            .map_or(0, |length| (*length).max(0) as u32);
-        // When `real_len < stride_q`, shifting `seq_len` by `pad` keeps every real query `j <
-        // real_len` attending to exact keys `0 .. seq_len - (real_len - 1 - j)` under uniform
-        // `mMaxSeqLenQ = stride_q`, and keeps `start = padded_len - stride_q = seq_len - real_len`
-        // exact for recurrent state operators.
-        let padded_len = if real_len > 0 {
-            seq_len.saturating_add(pad as u32)
-        } else {
-            0
-        };
-        write_u32(block, seq_lens_off, index, padded_len);
-        write_u32(block, state_lens_off, index, padded_len);
         write_u32(block, firsts_off, index, slot_base as u32);
 
         let own = match columns.slots.get(row).copied().map(u32::try_from) {
             Some(Ok(slot)) => Some(slot_row(slot, slots)?),
             _ => None,
         };
-        write_u32(block, table_rows_off, index, own.unwrap_or(slots));
+
+        // A verification on a slot computes its whole span, the most positions a verification
+        // holds: the device knows how many proposals its slot holds, the host only after the
+        // step before it lands. Its call's `real_len` positions bound what it commits
+        // (`DraftCells`, `Windows`). A verification over the scratch set computes its staged
+        // tokens. Each sequence's lengths are the device's (`prepare_inputs`).
+        let computed = match (own, scratch) {
+            (Some(_), None) => stride_q,
+            _ => real_len,
+        };
+        write_u32(block, queries_off, index, computed as u32);
+        let table_row = match scratch {
+            Some(spans) => spans.get(index).map_or(0, |span| span.start),
+            None => own.unwrap_or(slots),
+        };
+        write_u32(block, table_rows_off, index, table_row);
         write_u32(block, state_slots_off, index, own.unwrap_or(NO_SLOT));
 
-        // The row's drafts are its tokens after its first; read directly without heap Vec.
-        let ids = columns
-            .input_ids
-            .get(first..first + real_len)
-            .unwrap_or_default();
-        let drafted_slice = ids.get(1..).unwrap_or_default();
-        let drafted_len = drafted_slice.len();
+        // The row's `real_len` positions, the most its call commits: its slot's future token
+        // and the proposals after it, which the device holds. A verification over the scratch
+        // set continues a prompt no slot holds: the host stages its tokens, their positions and
+        // its first token's draw and cache positions.
+        let staged = match scratch {
+            Some(_) => {
+                let ids = columns
+                    .input_ids
+                    .get(first..first + real_len)
+                    .unwrap_or_default();
+                for (ahead, id) in ids.iter().enumerate() {
+                    write_u32(block, staged_off, slot_base + ahead, (*id).max(0) as u32);
+                }
+                let draw = expanded
+                    .draws
+                    .get(first)
+                    .map_or(0, |address| address.position);
+                let start = rows.cache_positions.get(first).copied().unwrap_or(0);
+                Some((draw as u32, start.max(0) as u32))
+            }
+            None => None,
+        };
+        let progress = progress_row(
+            own.unwrap_or(slots),
+            (slot_base as u32, computed as u32, stride_q as u32),
+            staged,
+        );
+        for (field, value) in progress.into_iter().enumerate() {
+            write_u32(block, progress_off, index * PROGRESS_FIELDS + field, value);
+        }
+        if let Some(address) = columns.draws.get(row) {
+            write_u32(block, seeds_off, 2 * index, address.key as u32);
+            write_u32(block, seeds_off, 2 * index + 1, (address.key >> 32) as u32);
+        }
+        let drafted_len = real_len.saturating_sub(1);
 
         for ahead in 0..real_len {
             let token = slot_base + ahead;
-            if let Some(&draft_id) = drafted_slice.get(ahead) {
-                write_u32(block, drafts_off, token, draft_id.max(0) as u32);
+            // The token's sample is compared with the draft embedded after it, which only a
+            // token before the row's last has.
+            if ahead + 1 < real_len {
+                write_u32(block, cells_off, token, (index * drafts + ahead) as u32);
             }
-            for (k, &prev_id) in drafted_slice[..ahead].iter().enumerate() {
-                write_u32(block, extras_off, token * drafts + k, prev_id.max(0) as u32);
+            for k in 0..ahead.min(drafts) {
+                write_u32(
+                    block,
+                    extras_off,
+                    token * drafts + k,
+                    (index * drafts + k) as u32,
+                );
             }
 
             if width > 0 {
@@ -984,14 +1110,6 @@ pub(crate) fn fill_verification(
                 windows_off,
                 index * stride_q + offset,
                 (slot_base + offset.min(drafted_len)) as u32,
-            );
-        }
-        for (k, &draft_id) in drafted_slice.iter().enumerate() {
-            write_u32(
-                block,
-                draft_tokens_off,
-                index * drafts + k,
-                draft_id.max(0) as u32,
             );
         }
 
@@ -1173,10 +1291,9 @@ pub(crate) fn fill_drafter(
         let (base, first_pos_token) = if verify {
             let slot_base = row * stride_q;
             let real_len = (last - first).min(stride_q);
-            let pad = stride_q - real_len;
             state_offsets[row] = slot_base as u32;
             if real_len > 0 {
-                lens[row] = position(first + real_len - 1)? + 1 + pad as u32;
+                lens[row] = position(first + real_len - 1)? + 1;
             }
             for ahead in 0..real_len {
                 let dst = slot_base + ahead;
@@ -1445,14 +1562,13 @@ pub(crate) fn fill_drafter_fast(
         let (base, first_pos_token) = if verify {
             let slot_base = row * stride_q;
             let real_len = (last - first).min(stride_q);
-            let pad = stride_q - real_len;
             write_u32(block, state_offsets_off, row, slot_base as u32);
             if real_len > 0 {
                 write_u32(
                     block,
                     draft_lens_off,
                     row,
-                    position(first + real_len - 1)? + 1 + pad as u32,
+                    position(first + real_len - 1)? + 1,
                 );
             }
             for ahead in 0..real_len {
@@ -1651,6 +1767,55 @@ impl StepRunner {
         Ok(bucket)
     }
 
+    /// Prepares the inputs of a paired forward of the verification `batch`, whose rows name no
+    /// request slot (`synthetic`): each verification continues the prompt an earlier paired
+    /// forward of its row left in the scratch page set, so its tokens write their row's scratch
+    /// pages at their cache positions (`mapping`, over the pages `spans` hands each row), each
+    /// verification gathers the row of the set's page table that begins at its first page, and
+    /// advances its state in place in its block of the set, which holds the state after that
+    /// prompt (`columns::scratch_verification_state`). The commit table is inert. Nothing a
+    /// serving request reads or writes is touched: no request slot, page, state block or
+    /// draft-cache entry of the cache is named.
+    ///
+    /// # Errors
+    ///
+    /// As [`Runner::prepare_inputs`].
+    pub(super) fn prepare_scratch_verification(
+        &mut self,
+        batch: &Batch,
+        bucket: Bucket,
+        tables: &BlockTables,
+        (mapping, spans): (&[u32], &[std::ops::Range<u32>]),
+    ) -> Result<Bucket> {
+        self.fill_inputs(batch, &bucket, tables, mapping, Some(spans))?;
+
+        let calls = batch.columns.rows.calls.len();
+        let inert = batch_columns::commit_table(
+            &batch_columns::inert_commit(calls),
+            calls,
+            self.layout.rows(),
+        )?;
+        self.layout.put(&mut self.inputs, Column::Commit, &inert)?;
+
+        if self.config.state_class.is_some() {
+            let blocks = self.scratch_blocks(bucket.rows);
+            columns::scratch_verification_state(
+                &self.layout,
+                self.config.state_frames as usize,
+                &batch.columns,
+                (&bucket, &blocks),
+                &mut self.inputs,
+            )?;
+        }
+        self.write_inputs(&bucket)?;
+
+        // The forward computes over the scratch set (`paired`) as a verification; its rows have
+        // no history outside the set to copy in.
+        self.paired.set(true);
+        self.verification.set(true);
+        Ok(bucket)
+    }
+
     /// Copies the recurrent state of each state row's live block, a block of the views
     /// `views.0`, into the block a paired forward advances in its place, a block of `views.1`
     /// (`columns::paired_state`, `columns::scratch_state`): what each side's forward begins
@@ -1673,10 +1838,20 @@ impl StepRunner {
         let mut indices: std::collections::BTreeMap<usize, (Tensor, Tensor)> =
             std::collections::BTreeMap::new();
         let views = from.iter().flatten().zip(into.iter().flatten());
+        let mut groups: std::collections::BTreeMap<(usize, usize), (Vec<&Tensor>, Vec<&Tensor>)> =
+            std::collections::BTreeMap::new();
         for ((source, target), field) in views.zip(fields.iter().flatten()) {
             let held = field_frames(source, field);
-            let (read, written) = match indices.entry(held) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            let row_bytes = target.dims()[1] * target.dtype().size_in_bytes().unwrap_or(0);
+            let entry = groups.entry((held, row_bytes)).or_default();
+            entry.0.push(target);
+            entry.1.push(source);
+        }
+        let get_indices = |indices: &mut std::collections::BTreeMap<usize, (Tensor, Tensor)>,
+                           held: usize|
+         -> Result<(Tensor, Tensor)> {
+            match indices.entry(held) {
+                std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.get().clone()),
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     let read = live
                         .narrow(1, 0, held)?
@@ -1688,10 +1863,13 @@ impl StepRunner {
                         .contiguous()?
                         .flatten_all()?
                         .view(DType::I32)?;
-                    entry.insert((read, written))
+                    Ok(entry.insert((read, written)).clone())
                 }
-            };
-            functional::copy_rows_(target, written, source, read)?;
+            }
+        };
+        for ((held, _), (dst_views, src_views)) in groups {
+            let (read, written) = get_indices(&mut indices, held)?;
+            copy_rows(&dst_views, &src_views, &written, &read)?;
         }
         Ok(())
     }
@@ -1714,9 +1892,13 @@ impl StepRunner {
 
         // ---- The model: each token an attention row, each verification a state row ----
 
-        // A paired forward begins from the live state, copied into the block it advances.
+        // A paired forward begins from the live state, copied into the block it advances. One
+        // of rows that name no request slot advances its blocks of the scratch set in place,
+        // from the state the prompt before it left there, and reads and writes no block of the
+        // cache (`StepRunner::prepare_scratch_verification`).
         let paired = self.verification.get();
-        if let Some(views) = self.state.as_ref().filter(|_| paired) {
+        let scratch = self.scratch_verification();
+        if let Some(views) = self.state.as_ref().filter(|_| paired && !scratch) {
             self.copy_paired_state((views, views), rows)?;
         }
 
@@ -1724,7 +1906,51 @@ impl StepRunner {
         // One page-table row per sequence (not per token) so grouped-Q trtllm-gen generation FMHA
         // attends all `drafts + 1` query tokens of each sequence in a single KV cache pass.
         let pages = self.verified_pages(&self.column(Column::TableRows, rows)?)?;
-        let ids = self.column(Column::InputIds, tokens)?;
+
+        // ---- The inputs, from each slot's progress on the device ----
+
+        // Each verification's tokens are its slot's future token and the proposals after it, at
+        // the slot's length: the step reads what the step before it committed and proposed
+        // without the host waiting for either (`prepare_inputs`). The drafter behind the step
+        // reads its entries' positions, and its draft cache slots and lengths, from the same
+        // progress before the commit advances it.
+        let prepared = self.prepare((rows, tokens), &pages.tables)?;
+        let ids = prepared.ids.clone();
+        let token_rows = self.column(Column::TokenRows, tokens)?;
+        write_rows(
+            &self.column(Column::Positions, tokens)?,
+            &token_rows,
+            &prepared.positions,
+        )?;
+        if speculation.draft.is_some() {
+            let tables = self.column(Column::DraftTables, (rows, self.layout.pages()))?;
+            let entries = self.prepare_over(
+                (rows, tokens),
+                (self.slots.logical(), &tables, speculation.pool.page),
+            )?;
+            write_rows(
+                &self.column(Column::DraftSlots, tokens)?,
+                &token_rows,
+                &entries.slots,
+            )?;
+            write_rows(
+                &self.column(Column::DraftLens, rows)?,
+                &token_rows.narrow(0, 0, rows)?,
+                &entries.seq_lens,
+            )?;
+        }
+
+        // The draft each token's sample is compared with is the id embedded after it in its
+        // row, none after a row's last token: a draft stands exactly where the token it is
+        // chosen after was computed from it, whatever its slot proposed. `cells` are the step's
+        // drafts, `[rows, D]` in row order, then one cell that holds none.
+        let drafted = ids
+            .reshape((rows, drafts + 1))?
+            .narrow(1, 1, drafts)?
+            .contiguous()?;
+        let none = self.column(Column::NoSlots, tokens)?.narrow(0, 0, 1)?;
+        let cells = Tensor::cat(&[&drafted.flatten_all()?, &none], 0)?;
+        let verified = cells.index_select(&self.column(Column::DraftCells, tokens)?, 0)?;
 
         // A model that reads token ids reads the two ids before each token: its request's
         // context, which the slot keeps and each token row gathers, then its own tokens.
@@ -1753,16 +1979,16 @@ impl StepRunner {
         let batch = TokenBatch {
             token_ids: contexts.as_ref().map(|_| ids.clone()),
             token_history: contexts.clone(),
-            positions: self.column(Column::Positions, tokens)?,
-            slot_mapping: self.column(Column::SlotMapping, tokens)?,
-            seq_lens: self.column(Column::SeqLens, rows)?,
+            positions: prepared.positions.clone(),
+            slot_mapping: prepared.slots.clone(),
+            seq_lens: prepared.seq_lens.clone(),
             query_offsets: self.column(Column::QueryOffsets, rows + 1)?,
+            queries: self.column(Column::Queries, rows)?,
             logits_rows: self.column(Column::LogitsRows, tokens)?,
             decode: true,
             page_size: self.config.page_size,
             num_tokens: bucket.tokens,
             max_kv_len: self.config.max_kv_len,
-            draft_lens: None,
             rope_positions: None,
             image_rows: None,
             live_tokens: Some(self.column(Column::LiveTokens, 1)?),
@@ -1770,10 +1996,8 @@ impl StepRunner {
                 true => Some(self.column(Column::StateOffsets, rows + 1)?),
                 false => None,
             },
-            state_lens: match stateful {
-                true => Some(self.column(Column::StateLens, rows)?),
-                false => None,
-            },
+            // A verification's state rows are its sequences, each seeing its keys.
+            state_lens: stateful.then(|| prepared.seq_lens.clone()),
             state_blocks: state_column(Column::StateBlocks, rows)?,
             checkpoints: state_column(Column::Checkpoints, rows)?,
             checkpoint_blocks: state_column(Column::CheckpointBlocks, rows)?,
@@ -1781,94 +2005,109 @@ impl StepRunner {
         };
         batch.check()?;
 
-        let state = self.state.as_ref();
+        let state = match scratch {
+            true => self.scratch_state.as_ref(),
+            false => self.state.as_ref(),
+        };
 
         // ---- The selection of the token after every token ----
 
         let parameters = self.column(Column::Parameters, (tokens, PARAMETER_COLUMNS as usize))?;
         let adjustments = self.column(Column::Adjustments, (tokens, 2))?;
         let bans = self.slots.bans().narrow(0, 0, tokens)?;
-        let extras = self.column(Column::Extras, (tokens, drafts))?;
+        // The drafts before each token, which its penalties count: where each lies among the
+        // step's drafts, or the cell past them, which holds none.
+        let extras = cells
+            .index_select(&self.column(Column::Extras, tokens * drafts)?, 0)?
+            .reshape((tokens, drafts))?;
+        let draw = |stage: usize| -> Result<Tensor> {
+            Ok(prepared.draws.narrow(0, stage, 1)?.reshape(tokens)?)
+        };
         let draws = match bucket.mode.greedy {
             true => None,
-            false => Some(self.column(Column::Draws, tokens)?),
+            false => Some(draw(0)?),
         };
 
-        // The selection of every token from its logits keeps what it chose, its validity and
-        // the chosen tokens' scores.
-        let choose = |logits: &Tensor| -> Result<(Tensor, Option<Tensor>, Vec<Tensor>)> {
-            let (chosen, valid) = self.select_logits(
-                logits,
-                &slots,
-                &parameters,
-                draws.as_ref(),
-                &adjustments,
-                &bans,
-                Some(&extras),
-            )?;
-            let scores = self.score_logits(logits, &chosen)?;
-            Ok((chosen, valid, scores))
+        // The record the model's `sample` operator chooses every token under. A sampled
+        // verification also has the drafted token at each position scored beside the chosen
+        // one, so the token each position commits, once the acceptance states which stand, has
+        // its score whichever rule accepted it.
+        let record = Sampling {
+            parameters: parameters.clone(),
+            slots: slots.clone(),
+            counts: self.slots.counts().clone(),
+            bias: self.slots.bias().clone(),
+            adjustments,
+            bans,
+            valid: draws
+                .as_ref()
+                .map(|_| Tensor::ones(tokens, DType::I32, parameters.device()))
+                .transpose()?,
+            scores: draws.as_ref().map(|_| self.scores(tokens)).transpose()?,
+            drafts: draws
+                .as_ref()
+                .map(|_| -> Result<[Tensor; 3]> {
+                    Ok([
+                        verified.clone(),
+                        ops::empty(tokens, DType::F32)?,
+                        ops::empty(tokens, DType::I32)?,
+                    ])
+                })
+                .transpose()?,
+            draws,
+            extras: Some(extras),
         };
 
         // A model that computes its step whole chooses every token in its own forward, through
-        // the selection; any other runs its layers and its head here.
-        let mut selection = None;
-        let mut failure = None;
-        let mut select = |logits: &Tensor| -> nn::Result<Tensor> {
-            match choose(logits) {
-                Ok((chosen, valid, scores)) => {
-                    selection = Some((chosen.clone(), valid, scores));
-                    Ok(chosen)
-                }
-                Err(error) => {
-                    let refusal = nn::Error::Unsupported(format!("selecting tokens: {error}"));
-                    failure = Some(error);
-                    Err(refusal)
-                }
-            }
+        // its `sample` operator over the record.
+        let sampling_param = match record.draws {
+            None => parameters.narrow(1, 0, 0)?,
+            Some(_) => parameters.clone(),
         };
-        let sampling_param = if draws.is_none() {
-            parameters.narrow(1, 0, 0)?
-        } else {
-            parameters.clone()
-        };
-        let (hidden, direct) = match self.model.step(
+        let (hidden, chosen) = self.model.step(
             &batch,
             (&ids, &batch.logits_rows, &sampling_param),
             (&pages, state, None),
-            &mut select,
-        ) {
-            Ok((hidden, chosen)) => (Ok(hidden), Some(chosen)),
-            Err(error) => (Err(error), None),
-        };
-        if let Some(error) = failure {
-            return Err(error);
-        }
-        let hidden = hidden?;
-        let (chosen, valid, scores) = match (selection, direct) {
-            (Some(selected), _) => selected,
-            (None, Some(chosen)) => {
-                let valid = draws
-                    .as_ref()
-                    .map(|_| self.column(Column::Valid, tokens))
-                    .transpose()?;
-                (chosen, valid, Vec::new())
-            }
-            _ => {
-                return Err(Error::Invariant(format!(
-                    "bucket {bucket}'s verification chose no tokens"
-                )));
-            }
-        };
+            Some(&record),
+        )?;
+        let valid = record.valid;
 
         // ---- The acceptance, and the recurrent state after the accepted prefix ----
 
         let (agreed, last) = self.model.accept(
             &chosen,
-            &self.column(Column::Drafts, tokens)?,
+            &verified,
             &self.column(Column::Windows, (rows, drafts + 1))?,
             &self.column(Column::Firsts, rows)?,
+            &self.column(Column::AcceptRates, drafts)?,
+            &draw(1)?,
         )?;
+
+        // The token that stands after each token: the draft after it where its row accepted that
+        // draft, the token it chose elsewhere, `[tokens]` U32. A verification commits its agreed
+        // drafts and the token chosen after them, whichever rule accepted them, so its output,
+        // its scores and the drafter's entries read the tokens it commits; under the standard
+        // rule an accepted draft is the token chosen there, and these are the chosen tokens.
+        let standing = self
+            .column(Column::DraftSteps, (rows, drafts))?
+            .broadcast_lt(&agreed.reshape((rows, 1))?)?;
+        let stands = {
+            // A row's last offset, `D`, carries no draft: its token is always the one chosen.
+            let past = Tensor::zeros((rows, 1), standing.dtype(), standing.device())?;
+            Tensor::cat(&[&standing, &past], 1)?.flatten_all()?
+        };
+        let committed = stands.where_cond(&verified, &chosen)?;
+        // Each committed token's score: its draft's where the draft stands, the chosen token's
+        // elsewhere; the candidates are the position's whichever token it commits.
+        let scores = match (record.scores, record.drafts) {
+            (Some(scores), Some([_, logprobs, ranks])) => {
+                let mut outputs = scores.into_outputs();
+                outputs[0] = stands.where_cond(&logprobs, &outputs[0])?;
+                outputs[1] = stands.where_cond(&ranks, &outputs[1])?;
+                outputs
+            }
+            _ => Vec::new(),
+        };
 
         if let Some(views) = self.state.as_ref().filter(|_| !paired) {
             // A request's live block takes the state its verification left after the last
@@ -1888,8 +2127,14 @@ impl StepRunner {
             let fields = crate::memory::context::state_layers(&self.model.contexts());
             let mut indices: std::collections::BTreeMap<usize, (Tensor, Tensor)> =
                 std::collections::BTreeMap::new();
+            let mut groups: std::collections::BTreeMap<(usize, usize), Vec<&Tensor>> =
+                std::collections::BTreeMap::new();
             for (view, field) in views.iter().flatten().zip(fields.iter().flatten()) {
                 let held = field_frames(view, field);
+                let row_bytes = view.dims()[1] * view.dtype().size_in_bytes().unwrap_or(0);
+                groups.entry((held, row_bytes)).or_default().push(view);
+            }
+            for ((held, _), group_views) in groups {
                 let (from, into) = match indices.entry(held) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
@@ -1906,7 +2151,7 @@ impl StepRunner {
                         entry.insert((from, into))
                     }
                 };
-                functional::copy_rows_(view, into, view, from)?;
+                copy_rows(&group_views, &[], into, from)?;
             }
         }
 
@@ -1916,12 +2161,7 @@ impl StepRunner {
         let ones = self.column(Column::Valid, tokens)?;
 
         let tasks = Tensor::cat(
-            &[
-                &chosen.index_select(&last, 0)?,
-                &self
-                    .column(Column::DraftTokens, (rows, drafts))?
-                    .flatten_all()?,
-            ],
+            &[&committed.index_select(&last, 0)?, &drafted.flatten_all()?],
             0,
         )?;
         let counted = match &valid {
@@ -1933,11 +2173,7 @@ impl StepRunner {
         };
 
         // A draft counts when it lies before the length its row agreed.
-        let accepted = self
-            .column(Column::DraftSteps, (rows, drafts))?
-            .broadcast_lt(&agreed.reshape((rows, 1))?)?
-            .flatten_all()?
-            .to_dtype(DType::I32)?;
+        let accepted = standing.flatten_all()?.to_dtype(DType::I32)?;
         let active = Tensor::cat(&[&self.column(Column::Active, rows)?, &accepted], 0)?;
 
         // A verification advances by its agreed drafts and the sample after them.
@@ -1980,7 +2216,7 @@ impl StepRunner {
 
         let kept = &speculation.kept;
         let mut scores = scores.into_iter();
-        let mut outputs = vec![kept.keep(Entry::Chosen, &chosen)?];
+        let mut outputs = vec![kept.keep(Entry::Chosen, &committed)?];
 
         for (entry, score) in [Entry::Logprobs, Entry::Ranks]
             .into_iter()
@@ -2057,13 +2293,15 @@ impl StepRunner {
             positions: self.column(Column::Positions, tokens)?,
             slot_mapping,
             seq_lens: lens.clone(),
+            // The drafter's rows are the verification's or the prompt's sequences: each holds
+            // the queries its sequence holds.
+            queries: self.column(Column::Queries, rows)?,
             query_offsets: self.column(Column::StateOffsets, rows + 1)?,
             logits_rows: lens,
             decode: bucket.is_verify_draft(),
             page_size: speculation.pool.page,
             num_tokens: bucket.tokens,
             max_kv_len: self.config.max_kv_len,
-            draft_lens: None,
             rope_positions: None,
             image_rows: None,
             live_tokens: Some(self.column(Column::LiveTokens, 1)?),
@@ -2086,9 +2324,8 @@ impl StepRunner {
                 Some(rows) => rows.clone(),
                 None => token_rows.narrow(0, 0, batch.rows())?,
             };
-            let mut argmax = |logits: &Tensor| functional::argmax(logits);
-            let (out, proposals) =
-                drafter.draft_step(batch, (ids, hidden, &proposing), &pages, &mut argmax)?;
+            // A draft takes each row's largest logit: its `sample` operator is lent no record.
+            let (out, proposals) = drafter.draft_step(batch, (ids, hidden, &proposing), &pages)?;
             Ok((out.index_select(&proposing, 0)?, proposals))
         };
 
@@ -2122,24 +2359,58 @@ impl StepRunner {
             proposals.push(first);
         }
 
+        // A drafter behind a verification chains from its slot's progress after the commit:
+        // the token the verification emitted last lies at the slot's logical position, and
+        // chained step `s` evaluates the position `s − 1` past it, at the draft cache slot the
+        // slot's draft pages hold there (`prepare_inputs` over the draft cache). A drafter
+        // behind a prompt chains from the positions the host states.
+        let chain = match bucket.is_verify_draft() {
+            true => Some(self.prepare_over(
+                (rows, tokens),
+                (self.slots.logical(), &pages.tables, speculation.pool.page),
+            )?),
+            false => None,
+        };
+        let past = |values: &Tensor, offset: usize| -> Result<Tensor> {
+            Ok(values
+                .reshape((rows, drafts + 1))?
+                .narrow(1, offset, 1)?
+                .contiguous()?
+                .reshape(rows)?)
+        };
+
         for step in 1..drafts {
             let previous = &proposals[step - 1];
-            let lens = step_column(Column::ChainLens, step)?.add(&ahead)?;
-            let index = step_column(Column::ChainIndex, step)?.add(&ahead)?;
+            let (positions, slot_mapping, lens) = match &chain {
+                Some(chain) => (
+                    past(&chain.positions, step - 1)?,
+                    past(&chain.slots, step - 1)?,
+                    past(&chain.positions, step)?.view(DType::U32)?,
+                ),
+                None => {
+                    let index = step_column(Column::ChainIndex, step)?.add(&ahead)?;
+                    (
+                        step_column(Column::ChainPositions, step)?.add(&ahead_positions)?,
+                        slots.index_select(&index, 0)?,
+                        step_column(Column::ChainLens, step)?.add(&ahead)?,
+                    )
+                }
+            };
 
             let batch = TokenBatch {
                 token_ids: None,
                 token_history: None,
-                positions: step_column(Column::ChainPositions, step)?.add(&ahead_positions)?,
-                slot_mapping: slots.index_select(&index, 0)?,
+                positions,
+                slot_mapping,
                 seq_lens: lens.clone(),
+                // A chained step holds one token a row.
+                queries: nn::spans(&self.column(Column::ChainOffsets, rows + 1)?)?,
                 query_offsets: self.column(Column::ChainOffsets, rows + 1)?,
                 logits_rows: lens,
                 decode: true,
                 page_size: speculation.pool.page,
                 num_tokens: bucket.rows,
                 max_kv_len: self.config.max_kv_len,
-                draft_lens: None,
                 rope_positions: None,
                 image_rows: None,
                 live_tokens: Some(self.column(Column::LiveRows, 1)?),
@@ -2158,6 +2429,8 @@ impl StepRunner {
             current = rows_out;
             proposals.push(proposed);
         }
+
+        self.propose(&proposals, rows)?;
         Ok(proposals)
     }
 }
@@ -2170,4 +2443,116 @@ pub(crate) fn field_frames(view: &Tensor, field: &crate::memory::context::StateF
     let stride = view.dims().get(1).copied().unwrap_or(1).max(1);
 
     elements.div_ceil(stride)
+}
+
+/// Copies rows of many fields between blocks in one call of the `copy_rows_batch` operator
+/// (`uniserve::context::CopyRowsBatch`): `views[v][into[j]] = sources[v][from[j]]`, each view
+/// copying within itself when `sources` is empty.
+fn copy_rows(views: &[&Tensor], sources: &[&Tensor], into: &Tensor, from: &Tensor) -> Result<()> {
+    let operands = |tensors: &[&Tensor]| -> Result<Vec<ops::Operand>> {
+        tensors
+            .iter()
+            .map(|tensor| Ok(ops::operand(tensor)?))
+            .collect()
+    };
+    ops::call::<ops::rows::CopyRowsBatch>(ops::rows::BatchArgs {
+        views: operands(views)?,
+        sources: operands(sources)?,
+        dst_indices: ops::operand(into)?,
+        src_indices: ops::operand(from)?,
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::batch::philox::request_sampling_key;
+
+    /// The drafts a verification of these cases holds, as vLLM's MTP baseline verifies.
+    const DRAFTS: u32 = 3;
+
+    /// The verifications of one batch.
+    const ROWS: u32 = 128;
+
+    /// The F32 column `column`'s leading `count` entries of the input block `block`.
+    fn read(layout: &Layout, block: &mut [u8], column: Column, count: usize) -> Vec<f32> {
+        layout
+            .slice_mut::<f32>(block, column, count)
+            .unwrap()
+            .to_vec()
+    }
+
+    /// The input block of batch `number`, `ROWS` verifications of `DRAFTS` drafts each, the
+    /// verification of row `r` drawing from the stream of seed `number · ROWS + r` from the
+    /// position after `start`, under the synthetic `rates` (the standard method when empty).
+    fn filled(number: u32, start: i32, rates: &[f32]) -> (Layout, Columns, Vec<u8>) {
+        let bucket = Bucket::verify(ROWS, DRAFTS, false);
+        let mut columns = idle_verification(&bucket, DRAFTS, 16, 1 << 17);
+        let width = (DRAFTS + 1) as usize;
+        for row in 0..ROWS as usize {
+            columns.rows.positions[row * width] = start;
+        }
+        columns.draws = (0..ROWS)
+            .map(|row| DrawAddress {
+                key: request_sampling_key(Some(u64::from(number * ROWS + row)), 0, 0, 0),
+                position: 0,
+            })
+            .collect();
+        columns.synthetic_conditional_rates = rates.to_vec();
+
+        let layout = Layout::of([&bucket], DRAFTS, (0, 0, 0)).unwrap();
+        let mut block = vec![0; layout.bytes() as usize];
+        let expanded = token_rows(&columns, DRAFTS as usize);
+        fill_verification(
+            &layout,
+            1,
+            32,
+            &columns,
+            &expanded,
+            &bucket,
+            (&[], None),
+            &mut block,
+        )
+        .unwrap();
+        (layout, expanded, block)
+    }
+
+    /// A verification of the standard method states a negative rate at every offset, which the
+    /// acceptance reads as token equality; one of synthetic rates stated for fewer drafts than
+    /// it holds rejects past them, and one of rates outside `[0, 1]` is refused.
+    #[test]
+    fn the_rates_column_states_the_method_and_the_drafts_it_holds() {
+        let (layout, _, mut block) = filled(0, 40, &[]);
+        assert_eq!(
+            read(&layout, &mut block, Column::AcceptRates, 3),
+            [STANDARD_RATE; 3]
+        );
+
+        let (layout, _, mut block) = filled(0, 40, &[1.0, 0.5]);
+        assert_eq!(
+            read(&layout, &mut block, Column::AcceptRates, 3),
+            [1.0, 0.5, 0.0]
+        );
+
+        let bucket = Bucket::verify(ROWS, DRAFTS, false);
+        let mut columns = idle_verification(&bucket, DRAFTS, 16, 1 << 17);
+        columns.synthetic_conditional_rates = vec![1.0, 1.5, 0.0];
+        let layout = Layout::of([&bucket], DRAFTS, (0, 0, 0)).unwrap();
+        let mut block = vec![0; layout.bytes() as usize];
+        let expanded = token_rows(&columns, DRAFTS as usize);
+        assert!(
+            fill_verification(
+                &layout,
+                1,
+                32,
+                &columns,
+                &expanded,
+                &bucket,
+                (&[], None),
+                &mut block
+            )
+            .is_err()
+        );
+    }
 }

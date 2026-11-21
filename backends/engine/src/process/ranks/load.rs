@@ -5,7 +5,7 @@ use std::sync::{Arc, Barrier, Mutex, OnceLock, Weak};
 
 use anyhow::{Context as _, Result, bail};
 use nn::WeightKey;
-use nn::family::Family;
+use nn::family::{ExpertOrder, Family};
 use ops::Generation;
 use ops::collective::Meet;
 use platform::{DeviceId, Stream};
@@ -29,7 +29,7 @@ use crate::memory::weights::WeightStore;
 use crate::package::video_api::VideoFamily;
 use crate::parallel::{HostGroup, Rendezvous};
 use crate::process::binding;
-use crate::runner::graphs::Graphs;
+use crate::runner::graphs::{Graphs, Profiles};
 use crate::runner::step::experts::JoinHook;
 use crate::runner::step::{StepConfig, StepRunner, vision};
 use crate::worker::Worker;
@@ -391,6 +391,11 @@ pub(crate) struct TextRank {
     /// encodes images (`ModelRunner::encodes_images`); `None` on any other. It computes no paired
     /// forward, so it states no shadow region.
     pub(crate) vision: Option<Peaks>,
+    /// What the rank's one profile pass found of each bucket of its runner, which the serving
+    /// runner takes at the rank's opening instead of profiling again ([`open_ranks`]).
+    pub(crate) profiles: Profiles,
+    /// The same of the rank's vision runner, on a rank that encodes images.
+    pub(crate) vision_profiles: Option<Profiles>,
     /// The communicator of the rank's worker group, over the group's one parallel axis (its
     /// tensor, pipeline or sequence ranks); `None` for a group of one and on the meta device.
     pub(crate) group: Option<Arc<ops::Group>>,
@@ -591,6 +596,12 @@ pub(crate) fn load_ranks(
     let targets: Members = Arc::default();
     let meetings = meetings(&model_runners)?;
     let barriers = step_barriers(&model_runners)?;
+    // Each rank's profile pass runs over instances of its runner, the process's host threads
+    // shared among its ranks, which load at once ([`ModelRunner::host_threads`]).
+    let profilers = match model_runners.first() {
+        Some(first) => (first.host_threads()?.get() / count.max(1)).max(1),
+        None => 1,
+    };
 
     let mut ranks = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(count);
@@ -620,7 +631,13 @@ pub(crate) fn load_ranks(
             let handle = std::thread::Builder::new()
                 .name(format!("rank-load-{index}"))
                 .spawn_scoped(scope, move || {
-                    load_rank(model_runner, host, union, meets, step_barrier, backing)
+                    load_rank(
+                        model_runner,
+                        host,
+                        union,
+                        (meets, step_barrier),
+                        (backing, profilers),
+                    )
                 })
                 .context("starting a rank's load")?;
             handles.push(handle);
@@ -688,18 +705,20 @@ fn agree_slots(hosts: &[HostGroup], fewest: &[u32]) -> Result<Vec<u32>> {
 /// Loads one rank onto `backing` to its division over `host`, its member of the deployment's host
 /// group, and in an expert union `union`, its member of the union's host group with the union's
 /// join targets. `meets` holds the host meeting of each of the rank's collective groups that meets
-/// ([`meetings`]).
+/// ([`meetings`]). The rank's profile pass runs over `profilers` instances of its runner at once.
 fn load_rank(
     model_runner: ModelRunner,
     host: HostGroup,
     union: Option<(HostGroup, Members)>,
-    meets: Vec<Option<Meet>>,
-    step_barrier: Option<Arc<ops::collective::StepBarrier>>,
-    backing: Backing<'_>,
+    (meets, step_barrier): (Vec<Option<Meet>>, Option<Arc<ops::collective::StepBarrier>>),
+    (backing, profilers): (Backing<'_>, usize),
 ) -> Result<LoadedRank> {
     let device = model_runner
         .device()
         .context("this rank serves no device")?;
+    // The start's phases are logged with the time since the rank's load began.
+    let began = std::time::Instant::now();
+    let elapsed_ms = || began.elapsed().as_millis() as u64;
 
     // Step 1: the rank's Storage Server client, and the epoch's limit of its GPU: the shares of
     // every rank the deployment places on the GPU, which each of them states alike.
@@ -720,6 +739,11 @@ fn load_rank(
         }
         Backing::Meta { .. } => None,
     };
+    tracing::info!(
+        rank = model_runner.rank(),
+        elapsed_ms = elapsed_ms(),
+        "the rank's storage client is open"
+    );
 
     if model_runner.is_video() {
         return load_video_rank(model_runner, device, client, host, meets, backing);
@@ -740,6 +764,11 @@ fn load_rank(
         .context("forming the worker group's communicator")?,
         None => None,
     };
+    tracing::info!(
+        rank = model_runner.rank(),
+        elapsed_ms = elapsed_ms(),
+        "the rank's storage client and communicator are open"
+    );
 
     // Steps 4-8: the meta load, the cache's layout, the meta owners and the profiled runner.
     let experts = model_runner.experts();
@@ -748,6 +777,11 @@ fn load_rank(
         .context("loading the epoch's model from its checkpoint's headers")?;
     let layout = Arc::new(model_runner.cache_layout(meta.as_ref())?);
     let least = fewest_units(&layout);
+    tracing::info!(
+        rank = model_runner.rank(),
+        elapsed_ms = elapsed_ms(),
+        "the rank's model is loaded from its checkpoint's headers"
+    );
     let (meta_config, meta_cache) = meta_owners(&model_runner, meta.as_ref(), &layout)?;
 
     // A member of the expert union takes its place in the union and the multiprocessors its
@@ -779,7 +813,7 @@ fn load_rank(
         Graphs::meta(Arc::clone(&unserved), inputs),
         None,
         &meta_cache,
-        None,
+        group.clone(),
         meta_member,
         &unserved,
     )?;
@@ -803,7 +837,26 @@ fn load_rank(
     } else {
         None
     };
-    profile(&profiled)?;
+    // The instances beside the profiled runner, each over a meta model and owners of its own; a
+    // member of an expert union profiles alone, its exchange recorded by its one member.
+    let beside = match &union {
+        Some(_) => Vec::new(),
+        None => profile_instances(
+            &model_runner,
+            profilers.saturating_sub(1),
+            (&layout, &experts),
+            (&unserved, inputs),
+            group.as_ref(),
+            media.as_ref().map(|_| class),
+        )?,
+    };
+    let profiles = profile(&profiled, beside)?;
+    tracing::info!(
+        rank = model_runner.rank(),
+        elapsed_ms = elapsed_ms(),
+        instances = profilers,
+        "the rank's causal runner was profiled"
+    );
     let mut keys = keys(&profiled)?;
     keys.extend(meta.open_keys().iter().cloned());
     let graphs = crate::runner::Forward::graphs(&profiled);
@@ -814,25 +867,28 @@ fn load_rank(
     };
     drop(profiled);
 
-    let vision = match media {
+    let (vision, vision_profiles) = match media {
         Some(memory) => {
             let inputs = vision::input_bytes(meta.as_ref(), images)?;
             let graphs = Graphs::meta(Arc::clone(&unserved), inputs);
             let model = Arc::clone(&meta);
             let threads = model_runner.host_threads()?;
             let runner = vision_runner(model, graphs, None, memory, (class, images), threads)?;
+            let profiles = profile(&runner, Vec::new())?;
             let graphs = crate::runner::Forward::graphs(&runner);
             keys.extend(graphs.keys());
-            Some(Peaks {
+            let peaks = Peaks {
                 graph: graphs.peak(),
                 shadow: 0,
                 inputs: graphs.input_peak(),
-            })
+            };
+            (Some(peaks), Some(profiles))
         }
-        None => None,
+        None => (None, None),
     };
     tracing::info!(
         rank = model_runner.rank(),
+        elapsed_ms = elapsed_ms(),
         graph = peaks.graph,
         shadow = peaks.shadow,
         inputs = peaks.inputs,
@@ -872,6 +928,8 @@ fn load_rank(
                     replaces: false,
                     peaks,
                     vision,
+                    profiles,
+                    vision_profiles,
                     group,
                     config: meta_config,
                     cache: meta_cache,
@@ -1001,6 +1059,7 @@ fn load_rank(
 
     tracing::info!(
         rank = model_runner.rank(),
+        elapsed_ms = elapsed_ms(),
         group = model_runner.group(),
         slots,
         units,
@@ -1025,6 +1084,8 @@ fn load_rank(
             replaces,
             peaks,
             vision,
+            profiles,
+            vision_profiles,
             group,
             config: meta_config,
             cache: meta_cache,
@@ -1032,6 +1093,68 @@ fn load_rank(
             vision_runner: None,
             union,
         })),
+    })
+}
+
+/// `count` instances of the profiled runner of `model_runner`'s rank beside the one the rank
+/// profiles with ([`super::text::profile`]), each over a meta model of its own, loaded from the
+/// checkpoint's headers as the rank's is, with `experts` in their order, its own meta owners of
+/// a cache over `layout`, and graphs that hold no device serving `unserved` with `inputs` bytes
+/// of input tensors; on a rank that encodes images (`features` states their class), each lent a
+/// feature buffer of a media memory of its own. The instances load at once, each on a thread of
+/// its own.
+///
+/// # Errors
+///
+/// What a load, an owner or a runner refuses, or a thread that cannot start or that panicked.
+fn profile_instances(
+    model_runner: &ModelRunner,
+    count: usize,
+    (layout, experts): (&Arc<CacheLayout>, &ExpertOrder),
+    (unserved, inputs): (&Arc<Generation>, u64),
+    group: Option<&Arc<ops::Group>>,
+    features: Option<u8>,
+) -> Result<Vec<StepRunner>> {
+    let instance = || -> Result<StepRunner> {
+        let model = model_runner
+            .load_text(&nn::MetaWeights::new(), experts)
+            .context("loading an instance of the epoch's model from its checkpoint's headers")?;
+        let (config, cache) = meta_owners(model_runner, model.as_ref(), layout)?;
+        let mut runner = model_runner.runner(
+            model,
+            config,
+            Graphs::meta(Arc::clone(unserved), inputs),
+            None,
+            &cache,
+            group.cloned(),
+            None,
+            unserved,
+        )?;
+        if let Some(class) = features {
+            let slots = (0, model_runner.slots());
+            let memory = BufferMemory::meta(model_runner.rank(), (1, 1), slots, 0, &[])?;
+            runner.set_features(Arc::new(memory), class)?;
+        }
+        Ok(runner)
+    };
+
+    std::thread::scope(|scope| {
+        let mut threads = Vec::with_capacity(count);
+        for index in 0..count {
+            let thread = std::thread::Builder::new()
+                .name(format!("rank-instance-{}", index + 1))
+                .spawn_scoped(scope, instance)
+                .context("starting a thread of the rank's profile instances")?;
+            threads.push(thread);
+        }
+        threads
+            .into_iter()
+            .map(|thread| {
+                thread
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("loading a profile instance panicked"))?
+            })
+            .collect()
     })
 }
 

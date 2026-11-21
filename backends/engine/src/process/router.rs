@@ -195,7 +195,8 @@ impl registry::InterfaceBackend for RouteSeries {
 }
 
 struct Served {
-    digest: Option<String>,
+    /// The built-in packages and the deployment's package the registry's modules are built from.
+    packages: (Package, Option<Package>),
     registry: Registry,
 }
 
@@ -214,14 +215,19 @@ impl Router {
         self.served = None;
     }
 
-    /// Ensures the registry for `package` is loaded, building the deployment module if needed.
-    fn ensure_loaded(&mut self, package: Option<&Package>) -> Result<&mut Served, String> {
-        let digest = package.map(|p| p.digest.clone());
+    /// Ensures the registry of the serving generation's built-in packages `builtins` and
+    /// deployment's `package` is loaded, building their modules if needed.
+    fn ensure_loaded(
+        &mut self,
+        (builtins, package): (&Package, Option<&Package>),
+    ) -> Result<&mut Served, String> {
+        let packages = (builtins.clone(), package.cloned());
         let needs_load = self
             .served
             .as_ref()
-            .is_none_or(|served| served.digest != digest);
+            .is_none_or(|served| served.packages != packages);
         if needs_load {
+            let built: Module = crate::package::module(builtins).map_err(|err| err.to_string())?;
             let module: Option<Module> = match package {
                 None => None,
                 Some(pkg) => Some(crate::package::module(pkg).map_err(|err| err.to_string())?),
@@ -238,21 +244,23 @@ impl Router {
             );
             objects.register_backend_service(RouteStats, registry::Access::Write);
             objects.register_backend(RouteSeries);
-            let registry = Registry::with_builtins(module.as_ref(), objects, Fuel::DAEMON)
+            let registry = Registry::with_builtins(&built, module.as_ref(), objects, Fuel::DAEMON)
                 .map_err(|err| err.to_string())?;
-            self.served = Some(Served { digest, registry });
+            self.served = Some(Served { packages, registry });
         }
         self.served
             .as_mut()
             .ok_or_else(|| "router registry unavailable".to_owned())
     }
 
-    /// Routes `request` over `slots`, returning `(prefill_slot_index, decode_slot_index)` into
-    /// `slots`, or `None` if `slots` is empty or the schedule faults / declines.
+    /// Routes `request` over `slots` with the schedule of the serving generation's `packages` (its
+    /// built-in packages and its deployment's package), returning `(prefill_slot_index,
+    /// decode_slot_index)` into `slots`, or `None` if `slots` is empty or the schedule faults /
+    /// declines.
     pub(super) fn route(
         &mut self,
         config: &EngineConfig,
-        package: Option<&Package>,
+        packages: (&Package, Option<&Package>),
         request: &GenerationRequest,
         slots: &[Slot],
     ) -> Option<(usize, usize)> {
@@ -271,7 +279,7 @@ impl Router {
             })
             .collect();
 
-        if let Err(err) = self.ensure_loaded(package) {
+        if let Err(err) = self.ensure_loaded(packages) {
             warn!(%err, "loading deployment schedule for routing failed");
             return None;
         }
@@ -541,16 +549,17 @@ mod tests {
     fn builtin_arrival_rotates_equally_loaded_slots_and_prefers_least_loaded() {
         let mut router = Router::default();
         let config = testkit::serving::launch().engine_config;
+        let packages = (&config.builtins, None);
 
         let idle: Vec<Option<(usize, usize)>> = (1..=4)
-            .map(|id| router.route(&config, None, &request(id, 40), &slots(&[0, 0])))
+            .map(|id| router.route(&config, packages, &request(id, 40), &slots(&[0, 0])))
             .collect();
         assert_eq!(
             idle,
             [Some((0, 0)), Some((1, 1)), Some((0, 0)), Some((1, 1))]
         );
 
-        let busy = router.route(&config, None, &request(9, 40), &slots(&[3, 1, 2]));
+        let busy = router.route(&config, packages, &request(9, 40), &slots(&[3, 1, 2]));
         assert_eq!(busy, Some((1, 1)));
     }
 

@@ -580,6 +580,8 @@ impl Forward for EncoderRunner {
     /// columns, with the vision blocks of a prompt encoded eagerly: `[rows, width]`, one output
     /// row per row of the encode's layout.
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
+        // The base's calls of operators in this forward resolve in the pipeline's modules.
+        let _packages = ops::packages::enter(self.model.packages());
         let (rows, tokens) = (bucket.rows as usize, bucket.tokens as usize);
         let [
             _,
@@ -604,6 +606,7 @@ impl Forward for EncoderRunner {
             slot_mapping: self.column(SLOT_MAPPING, slot_mapping, DType::U32)?,
             seq_lens: self.column(SEQ_LENS, seq_lens, DType::U32)?,
             query_offsets: self.column(QUERY_OFFSETS, query_offsets, DType::U32)?,
+            queries: nn::spans(&self.column(QUERY_OFFSETS, query_offsets, DType::U32)?)?,
             logits_rows: self.column(LOGITS_ROWS, logits_rows, DType::U32)?,
             decode: false,
             // An encode reads no cache, and a row attends over its own tokens, which a bucket
@@ -611,7 +614,6 @@ impl Forward for EncoderRunner {
             page_size: 0,
             num_tokens: bucket.tokens,
             max_kv_len: bucket.tokens,
-            draft_lens: None,
             rope_positions: None,
             image_rows: None,
             live_tokens: None,
@@ -684,12 +686,17 @@ impl Runner for EncoderRunner {
         Ok(self.instance(Arc::clone(&self.model), graphs))
     }
 
-    fn measure(&self, _options: &GraphOptions, model: Option<&Model>) -> Result<Option<Measure>> {
+    fn measure(
+        &self,
+        _options: &GraphOptions,
+        model: Option<&Model>,
+        kernels: &Arc<ops::Generation>,
+    ) -> Result<Option<Measure>> {
         let Some(model) = model.and_then(Model::video) else {
             return Ok(None);
         };
         let inputs = Self::input_bytes(&self.config);
-        let graphs = self.graphs.measuring(self.graphs.kernels(), inputs)?;
+        let graphs = self.graphs.measuring(Arc::clone(kernels), inputs)?;
         Ok(Some(Measure {
             storage: 0,
             instance: self.instance(Arc::clone(model), graphs),

@@ -383,7 +383,7 @@ impl Deployment {
             0,
             ends.remove(0),
             groups,
-            self.schedule.clone(),
+            (builtins().clone(), self.schedule.clone()),
             Box::new(fake.clone()),
             output,
             Arc::new(Generations::default()),
@@ -723,8 +723,15 @@ impl Deployment {
             lease: proto::config::DEFAULT_LEASE,
             boundary_interval: proto::config::DEFAULT_BOUNDARY_INTERVAL,
             state_interval: proto::config::DEFAULT_STATE_INTERVAL,
+            synthetic_conditional_rates: Vec::new(),
         }
     }
+}
+
+/// The built-in packages' module of the source tree, which every case's schedule is registered
+/// over.
+pub(crate) fn builtins() -> &'static registry::Module {
+    registry::tree_builtins().expect("the built-in packages build")
 }
 
 /// The generation limits of every deployment: room for the images and scores a case asks for.

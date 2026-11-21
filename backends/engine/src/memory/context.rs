@@ -22,6 +22,31 @@ pub struct AttentionPlanes {
     pub index_keys: Option<IndexKeys>,
 }
 
+/// Where a field an appended context declares lies in the pool. The pool keeps a context's first
+/// two fields as its two planes, which hold an entry of `[kv_heads, head_dim]` at every position
+/// of every layer, in the element type the deployment stores the cache in (a quantized plane
+/// with one scale a block); and a third as its index keys, one entry of `[width]` every `ratio`
+/// positions in the type the layers compute in ([`IndexKeys`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageField {
+    /// Plane `0` or `1`.
+    Plane(usize),
+    /// The index keys.
+    Index,
+}
+
+impl PageField {
+    /// The place of the field declared at `index` among an appended context's fields; `None` for
+    /// a field past the three the pool keeps.
+    pub fn of(index: usize) -> Option<Self> {
+        match index {
+            0 | 1 => Some(Self::Plane(index)),
+            2 => Some(Self::Index),
+            _ => None,
+        }
+    }
+}
+
 /// The index keys an attention layer keeps beside its keys and values: one key of `width`
 /// elements per `ratio` consecutive positions of a block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,8 +61,9 @@ pub struct IndexKeys {
 /// the profile run: its element type and the extents of one request's state of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateField {
-    /// What the field holds, for diagnostics and the pool's field names.
-    pub name: &'static str,
+    /// The field's name as the model declared it: what a kernel asks the base for it by
+    /// (`context::field`), and the pool's name for it.
+    pub name: String,
     /// The element type of its state.
     pub dtype: DType,
     /// The extents of one request's state of the field.
@@ -83,7 +109,8 @@ pub struct ContextLayout {
     pub decl: ContextDecl,
     /// Attention planes derived when attention kernels write this appended context.
     pub planes: Option<AttentionPlanes>,
-    /// Per-layer overwritten state fields when recurrent/overwrite kernels write this context.
+    /// The fields each layer keeps, as the model declared them: a position's entries of an
+    /// appended context's planes, or a request's state of an overwritten context.
     pub fields: Vec<Vec<StateField>>,
     /// Function that writes these planes when restricted to a secondary function (e.g. `"draft"`).
     pub writer: Option<String>,
@@ -92,12 +119,13 @@ pub struct ContextLayout {
 }
 
 impl ContextLayout {
-    /// Appended attention-plane context (optionally restricted to `writer` and/or sliding `window`).
+    /// Appended attention-plane context of `fields` at each position of each of its layers
+    /// (optionally restricted to `writer` and/or sliding `window`).
     pub fn appended_planes(
         name: impl Into<String>,
-        window: usize,
-        bytes_per_position: u64,
+        (window, bytes_per_position): (usize, u64),
         planes: AttentionPlanes,
+        fields: Vec<StateField>,
         writer: Option<String>,
     ) -> Self {
         let name = name.into();
@@ -106,8 +134,8 @@ impl ContextLayout {
         Self {
             name,
             decl,
+            fields: vec![fields; planes.layers as usize],
             planes: Some(planes),
-            fields: Vec::new(),
             writer,
             ephemeral: false,
         }
@@ -233,7 +261,7 @@ mod tests {
     #[test]
     fn a_state_field_states_its_bytes_or_refuses_a_sub_byte_element() {
         let field = |dtype| StateField {
-            name: "conv",
+            name: "conv".to_owned(),
             dtype,
             dims: vec![3, 32],
         };
@@ -247,33 +275,37 @@ mod tests {
         let layouts = vec![
             ContextLayout::appended_planes(
                 "kv_full",
-                0,
-                512,
+                (0, 512),
                 AttentionPlanes {
                     layers: 2,
                     kv_heads: 4,
                     head_dim: 64,
                     index_keys: None,
                 },
+                Vec::new(),
                 None,
             ),
             ContextLayout::appended_planes(
                 "kv_window",
-                128,
-                512,
+                (128, 512),
                 AttentionPlanes {
                     layers: 2,
                     kv_heads: 4,
                     head_dim: 64,
                     index_keys: None,
                 },
+                Vec::new(),
                 None,
             ),
-            ContextLayout::overwritten("video_state", 1024, vec![vec![StateField {
-                name: "latent",
-                dtype: DType::F32,
-                dims: vec![16, 16],
-            }]]),
+            ContextLayout::overwritten(
+                "video_state",
+                1024,
+                vec![vec![StateField {
+                    name: "latent".to_owned(),
+                    dtype: DType::F32,
+                    dims: vec![16, 16],
+                }]],
+            ),
             ContextLayout::content("vision", 256),
         ];
         assert_eq!(pages(&layouts), Some((2, 4, 64, None)));

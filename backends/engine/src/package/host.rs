@@ -2,8 +2,8 @@
 //!
 //! - [`TensorHost`] (`device = "cuda"`): wraps `tensor::Tensor` + `ops::compute` + `Handles`,
 //!   providing strided/offset views via `Handles::derive`, unified `.cubin`/`.so` `Module::launch`,
-//!   `Graph` replay, `Checkpoint` access (`load_format` + safetensors shard reads), and runtime
-//!   step buffer lending (`DeviceObject::step_tensors`).
+//!   `Graph` replay, `Checkpoint` access (`load_format` + safetensors shard reads), and the
+//!   lending of the step's tensors (live rows, expert load, sampling record, token history).
 //! - [`ShapeHost`] (`device = "meta"`): wraps strided [`MetaTensor`] views, makes `Module::launch`
 //!   and `Graph::replay` no-ops, and discovers model context/vocab/expert structure by running
 //!   `uniserve-builtins` wasm kernels directly with zero hardcoded operator switches in `crates/`.
@@ -13,25 +13,22 @@ mod launch;
 mod projection;
 mod shape;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::Range;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
 
 use nn::family::ExpertOrder;
-use nn::functional::{self as f, Activation, StateAxes};
-use nn::quantization::{Declaration, Nvfp4Share, Nvfp4Stack, Scheme, StackShare, WeightOnlyStack};
-use nn::weights::{PartBlock, WeightLayout, WeightSource};
+use nn::quantization::{Declaration, Scheme};
+use nn::weights::WeightLayout;
 use nn::{ExpertExchange, TokenBatch, WeightLoader};
-use ops::moe::ExpertExchange as ExchangeOp;
-use ops::moe::grouped::{GatherGemmNvfp4, RouteGemmNvfp4, WEIGHT_SCALE_LAYOUT, packed_width};
 use registry::{Access, Argument, Fault, Handle, Handles, ObjectEntry, Objects, decode_borrowed};
 use tensor::{DType, Shape, Tensor};
 use uniserve::abi;
 use uniserve::mesh::{Axis, DeviceMesh, Split};
 
+use crate::memory::context::StateField;
 use crate::memory::pool::Blocks;
 use crate::package::video_api::Lend;
-use crate::runner::model::StateViews;
+use crate::runner::model::{Sampling, StateViews};
 
 pub(crate) use files::Files;
 pub(super) use projection::{Projection, Share};
@@ -194,14 +191,7 @@ fn visit_step_tensors_borrows(
         Ok(())
     };
 
-    let tag = kind.split_once(':').map_or(kind, |(tag, _)| tag);
-    match tag {
-        "embedding" => {
-            if let [table] = args {
-                record(*table, Access::Read)?;
-            }
-        }
-        "vocab_unpad" | "experts" | "token_history" => {}
+    match kind {
         "gemm" => {
             if let [x, weight, out] = args {
                 record(*x, Access::Read)?;
@@ -223,135 +213,6 @@ fn visit_step_tensors_borrows(
             if let [x, _, out] = args {
                 record(*x, Access::Read)?;
                 record(*out, Access::Write)?;
-            }
-        }
-        "sample" => {
-            if let [logits, sampling, tokens] = args {
-                record(*logits, Access::Read)?;
-                if *sampling != 0 {
-                    record(*sampling, Access::Read)?;
-                }
-                record(*tokens, Access::Write)?;
-            }
-        }
-        "paged_attention" => {
-            if let [query, key, value, past, present, _, _, _, out] = args {
-                for &arg in [query, key, value, past] {
-                    record(arg, Access::Read)?;
-                }
-                record(*present, Access::Write)?;
-                record(*out, Access::Write)?;
-            }
-        }
-        "kv_write" => {
-            if let [key, value, past, present, _] = args {
-                for &arg in [key, value, past] {
-                    record(arg, Access::Read)?;
-                }
-                record(*present, Access::Write)?;
-            }
-        }
-        "causal_conv1d" => {
-            if let [x, weight, _, _, past, present, _, out] = args {
-                for &arg in [x, weight, past] {
-                    record(arg, Access::Read)?;
-                }
-                record(*present, Access::Write)?;
-                record(*out, Access::Write)?;
-            }
-        }
-        "gated_delta_rule" => {
-            if let [
-                query,
-                key,
-                value,
-                a,
-                b,
-                a_log,
-                dt_bias,
-                _,
-                past,
-                present,
-                _,
-                out,
-            ] = args
-            {
-                for &arg in [query, key, value, a, b, a_log, dt_bias, past] {
-                    record(arg, Access::Read)?;
-                }
-                record(*present, Access::Write)?;
-                record(*out, Access::Write)?;
-            }
-        }
-        "topk_softmax" => {
-            if let [scores, _, _, ids, weights] = args {
-                record(*scores, Access::Read)?;
-                record(*ids, Access::Write)?;
-                record(*weights, Access::Write)?;
-            }
-        }
-        "moe_sort" => {
-            if let [ids, weights, _, _, _] = args {
-                record(*ids, Access::Read)?;
-                record(*weights, Access::Read)?;
-            }
-        }
-        "gather_gemm" => {
-            if let [hidden, up_gate, ids, maps, _] = args {
-                for &arg in [hidden, up_gate, ids, maps] {
-                    record(arg, Access::Read)?;
-                }
-            }
-        }
-        "route_gemm" => {
-            if let [gated, down, ids, maps] = args {
-                for &arg in [gated, down, ids, maps] {
-                    record(arg, Access::Read)?;
-                }
-            }
-        }
-        "moe_unpermute" => {
-            if let [products, maps, weights, out] = args {
-                for &arg in [products, maps, weights] {
-                    record(arg, Access::Read)?;
-                }
-                record(*out, Access::Write)?;
-            }
-        }
-        "expert_exchange" => {
-            if let [hidden, ids, weights, up_gate, down, _, _, out] = args {
-                for &arg in [hidden, ids, weights, up_gate, down] {
-                    record(arg, Access::Read)?;
-                }
-                record(*out, Access::Write)?;
-            }
-        }
-        "index_keys" => {
-            if let [past, present, _, _, _] = args {
-                record(*past, Access::Read)?;
-                record(*present, Access::Write)?;
-            }
-        }
-        "index_scores" => {
-            if let [query, past, present, _, entry, visible] = args {
-                for &arg in [query, past, entry, visible] {
-                    record(arg, Access::Read)?;
-                }
-                record(*present, Access::Write)?;
-            }
-        }
-        "indexed_attention" => {
-            if let [query, past, present, _, entry, selection, _] = args {
-                for &arg in [query, past, entry, selection] {
-                    record(arg, Access::Read)?;
-                }
-                record(*present, Access::Write)?;
-            }
-        }
-        "ring" => {
-            if let [past, present, _, _, _, _, _, _] = args {
-                record(*past, Access::Read)?;
-                record(*present, Access::Write)?;
             }
         }
         _ => {}
@@ -411,28 +272,71 @@ pub(crate) trait Replaced: Send + Sync {
     /// tensor slots from `tensors` and advancing `launched`; returns `Ok(Some("module"))` when
     /// served by the replaced deployment module, `Ok(Some("base"))` when served by
     /// `uniserve-builtins`, or `Ok(None)` when no covering kernel is registered.
+    ///
+    /// The kernel reads what the caller's forward lent for its step (`step`: the batch, the
+    /// pages, the expert exchange and the overwritten contexts) through the replaced model's own
+    /// host for the duration of the call, the contexts' present halves renamed to the handles the
+    /// bridged arguments take in that instance.
     fn launch_reference(
         &self,
         key: &str,
         arguments: &[Argument],
         tensors: &mut Handles<ObjectEntry>,
         launched: &mut u64,
+        step: &LentStep,
     ) -> Result<Option<&'static str>, String>;
+}
+
+/// What a forward lent its host for the step in progress ([`TensorHost::lend_step`]), as a
+/// compared call's reference kernel reads it through the serving model's host: the batch, the
+/// pages of the appended context, the expert exchange, and the overwritten contexts' views and
+/// layout, each present half named by the caller's handle. The pointers stay valid for the
+/// forward that lent them, inside which every reference call runs.
+#[derive(Clone, Default)]
+pub(crate) struct LentStep {
+    batch: Option<*const TokenBatch>,
+    pages: Option<(u32, *const Blocks)>,
+    page_fields: Vec<String>,
+    exchange: Option<*const ExpertExchange>,
+    state: Option<*const StateViews>,
+    overwritten: Vec<Overwritten>,
+    sampling: Option<*const Sampling>,
+}
+
+/// The tensor library's element type of a package's element type.
+pub(crate) fn element(dtype: uniserve::tensor::DType) -> DType {
+    match dtype {
+        uniserve::tensor::DType::Bf16 => DType::BF16,
+        uniserve::tensor::DType::F16 => DType::F16,
+        uniserve::tensor::DType::F32 => DType::F32,
+        uniserve::tensor::DType::Fp8 => DType::F8E4M3,
+        uniserve::tensor::DType::I32 => DType::I32,
+        uniserve::tensor::DType::I64 => DType::I64,
+        uniserve::tensor::DType::U32 => DType::U32,
+        uniserve::tensor::DType::U8 => DType::U8,
+        uniserve::tensor::DType::I16 => DType::I16,
+        uniserve::tensor::DType::F64 => DType::F64,
+    }
 }
 
 /// The element type of a boundary code.
 pub(crate) fn dtype(code: u32) -> Result<DType, String> {
-    match abi::dtype_of(code) {
-        Some(uniserve::tensor::DType::Bf16) => Ok(DType::BF16),
-        Some(uniserve::tensor::DType::F16) => Ok(DType::F16),
-        Some(uniserve::tensor::DType::F32) => Ok(DType::F32),
-        Some(uniserve::tensor::DType::Fp8) => Ok(DType::F8E4M3),
-        Some(uniserve::tensor::DType::I32) => Ok(DType::I32),
-        Some(uniserve::tensor::DType::I64) => Ok(DType::I64),
-        Some(uniserve::tensor::DType::U32) => Ok(DType::U32),
-        Some(uniserve::tensor::DType::U8) => Ok(DType::U8),
-        None => Err(format!("no element type has the code {code}")),
-    }
+    abi::dtype_of(code)
+        .map(element)
+        .ok_or_else(|| format!("no element type has the code {code}"))
+}
+
+/// The fields each layer of `context` keeps, as the model declared them.
+pub(crate) fn declared_fields(context: &uniserve::context::Context) -> Vec<StateField> {
+    context
+        .fields()
+        .iter()
+        .map(|(name, dtype, dims)| StateField {
+            name: name.clone(),
+            dtype: element(*dtype),
+            dims: dims.clone(),
+        })
+        .collect()
 }
 
 /// The boundary code of an element type.
@@ -446,6 +350,8 @@ pub(crate) fn code(dtype: DType) -> Result<u32, String> {
         DType::I64 => uniserve::tensor::DType::I64,
         DType::U32 => uniserve::tensor::DType::U32,
         DType::U8 => uniserve::tensor::DType::U8,
+        DType::I16 => uniserve::tensor::DType::I16,
+        DType::F64 => uniserve::tensor::DType::F64,
         other => {
             return Err(format!(
                 "{other:?} has no element type at the module boundary"
@@ -464,96 +370,7 @@ pub(super) fn contiguous_strides(shape: &[usize]) -> Vec<usize> {
     strides
 }
 
-/// The three `[held]` FP32 tables the expert exchange's fused NVFP4 launch reads.
-pub(super) type FusedTables = [Tensor; 3];
-
-/// The tables of [`FusedTables`], in their order.
-pub(super) const FUSED_TABLES: [&str; 3] = ["up_gate_alpha", "down_alpha", "gated_scale"];
-
-/// Cache key for a fused exchange scale table paired with `up_gate`.
-pub(super) fn fused_key(up_gate: &str, table: &str) -> String {
-    format!("{up_gate}.{table}")
-}
-
-/// The two stacks of a routed block's experts opened on a rank: dense, packed NVFP4, or
-/// weight-only quantized.
-pub(super) enum ExpertStacks {
-    Dense(Tensor, Tensor),
-    Packed(Box<Nvfp4Stack>, Box<Nvfp4Stack>, Option<Box<FusedTables>>),
-    WeightOnly(Box<WeightOnlyStack>, Box<WeightOnlyStack>),
-}
-
-/// Borrowed dense or weight-only expert stacks for two-launch expert exchange.
-#[derive(Clone, Copy)]
-pub(super) enum Stacks<'a> {
-    Dense(&'a Tensor, &'a Tensor),
-    WeightOnly(&'a WeightOnlyStack, &'a WeightOnlyStack),
-}
-
-impl Stacks<'_> {
-    fn extents(&self) -> (usize, usize) {
-        let up_gate = match self {
-            Self::Dense(up_gate, _) => *up_gate,
-            Self::WeightOnly(up_gate, _) => &up_gate.values,
-        };
-        (up_gate.dims()[0], up_gate.dims()[1] / 2)
-    }
-
-    fn gather(
-        &self,
-        x: &Tensor,
-        ids: &Tensor,
-        maps: &Tensor,
-        act: Activation,
-    ) -> nn::Result<Tensor> {
-        match self {
-            Self::Dense(up_gate, _) => f::gather_gemm(x, up_gate, ids, maps, act),
-            Self::WeightOnly(up_gate, _) => {
-                f::gather_dequant_gemm(x, up_gate, maps, act, ids.dims()[1])
-            }
-        }
-    }
-
-    fn route(&self, gated: &Tensor, ids: &Tensor, maps: &Tensor) -> nn::Result<Tensor> {
-        match self {
-            Self::Dense(_, down) => f::route_gemm(gated, down, ids, maps),
-            Self::WeightOnly(_, down) => {
-                f::route_dequant_gemm(gated, down, maps, (ids.dims()[0], ids.dims()[1]))
-            }
-        }
-    }
-}
-
-/// Runs packed NVFP4 experts over an expert group's fused one-launch `exchange`.
-pub(super) fn exchange_fused(
-    (x, ids, weights): (&Tensor, &Tensor, &Tensor),
-    (gated, projected, tables): (&Nvfp4Stack, &Nvfp4Stack, &FusedTables),
-    experts: u32,
-    live_tokens: Option<&Tensor>,
-    exchange: &ExpertExchange,
-) -> nn::Result<Tensor> {
-    if !exchange.fused {
-        return Err(nn::Error::Unsupported(
-            "packed experts run in the exchange's one launch, and the exchange lent is of \
-             two launches"
-                .to_owned(),
-        ));
-    }
-    let [up_gate_alpha, down_alpha, gated_scale] = tables;
-    f::expert_exchange_fused(
-        x,
-        ids,
-        weights,
-        live_tokens,
-        exchange,
-        gated,
-        projected,
-        [up_gate_alpha, down_alpha, gated_scale],
-        experts,
-    )
-}
-
-/// What a package's deferred checkpoint read names ([`Slot::Stored`]).
+/// What a package's checkpoint read names.
 #[derive(Clone, Debug)]
 pub(super) enum StoredRead {
     /// A whole tensor, by name.
@@ -565,46 +382,65 @@ pub(super) enum StoredRead {
 }
 
 impl StoredRead {
-    /// Cache key for this read in [`TensorHost::opened`] and [`TensorHost::extents`], with
-    /// optional converted target dtype `pinned`.
-    pub(super) fn key(&self, pinned: Option<DType>) -> String {
-        let base = match self {
+    /// The name of the read itself, which [`TensorHost::extents`] keeps its stored extents
+    /// under.
+    pub(super) fn name(&self) -> String {
+        match self {
             Self::Whole(name) => name.clone(),
             Self::Shard(name, axis, split) => opened_key(name, *axis, *split),
             Self::Select(parts) => selected_key(parts),
-        };
-        match pinned {
-            Some(dtype) => format!("{base} as {dtype:?}"),
-            None => base,
         }
+    }
+
+    /// Cache key for this read in [`TensorHost::opened`], converted to `pinned` when it states a
+    /// type and arranged in `layout`.
+    pub(super) fn key(
+        &self,
+        pinned: Option<DType>,
+        layout: uniserve::checkpoint::Layout,
+    ) -> String {
+        let mut key = self.name();
+        if let Some(dtype) = pinned {
+            key = format!("{key} as {dtype:?}");
+        }
+        if layout != uniserve::checkpoint::Layout::ROW_MAJOR {
+            key = format!("{key} in {layout:?}");
+        }
+        key
     }
 }
 
 /// What a handle of a [`TensorHost`] names: a bound tensor, a declared temporary whose storage
-/// is allocated on first write, a deferred checkpoint read materialized on cast or at the end
-/// of `Model::open`, or an encoded expert/projection weight.
+/// is allocated on first write, or an encoded projection weight.
 #[derive(Clone, Debug)]
 pub(super) enum Slot {
-    Declared {
-        shape: Vec<usize>,
-        dtype: DType,
-    },
+    Declared { shape: Vec<usize>, dtype: DType },
     Bound(Tensor),
-    /// A checkpoint tensor read during `Model::open` that has not yet been loaded onto the
-    /// device: a cast of it loads the target dtype directly into retained storage without
-    /// loading the unconverted dtype or allocating a process-private writable table; surviving
-    /// uncast handles materialize before `Model::open` ends.
-    Stored {
-        shape: Vec<usize>,
-        dtype: DType,
-        read: StoredRead,
-    },
-    Packed {
-        stack: Box<Nvfp4Stack>,
-        fused: Option<Box<FusedTables>>,
-    },
-    WeightOnly(Box<WeightOnlyStack>),
     Projection(Projection),
+}
+
+/// The loader's arrangement of a read in the package's layout `layout`, named by the layout's
+/// stable spelling (`checkpoint::Layout`'s `Display`), which retained storage keys it by.
+pub(super) fn weight_layout(layout: uniserve::checkpoint::Layout) -> WeightLayout {
+    use uniserve::checkpoint::{Rows, Tiles};
+
+    match (layout.rows, layout.tiles) {
+        (Rows::Stored, Tiles::RowMajor) => WeightLayout::ROW_MAJOR,
+        (Rows::Shuffled { gated: true }, Tiles::BlockMajorK) => WeightLayout::UP_GATE_BLOCK_K,
+        (Rows::Shuffled { gated: false }, Tiles::BlockMajorK) => WeightLayout::DOWN_BLOCK_K,
+        (Rows::Shuffled { gated: true }, Tiles::RowMajor) => {
+            WeightLayout::NVFP4_VALUES_INTERLEAVED_SHUFFLED
+        }
+        (Rows::Shuffled { gated: false }, Tiles::RowMajor) => WeightLayout::NVFP4_VALUES_SHUFFLED,
+        (Rows::Stored, Tiles::Swizzled) => WeightLayout::NVFP4_SCALES_SWIZZLED,
+        (Rows::Shuffled { gated: true }, Tiles::Swizzled) => {
+            WeightLayout::named("up_gate_swizzled_128x4")
+        }
+        (Rows::Shuffled { gated: false }, Tiles::Swizzled) => {
+            WeightLayout::named("down_swizzled_128x4")
+        }
+        (Rows::Stored, Tiles::BlockMajorK) => WeightLayout::named("block_k"),
+    }
 }
 
 /// The view of field `name` (at `index`) in `layer` of the overwritten contexts.
@@ -627,9 +463,6 @@ pub(super) fn field_view<'b>(
 /// A bridged argument list and its `(caller_handle, callee_handle, written)` lending records.
 pub(super) type BridgedArguments = (Vec<Argument>, Vec<(u32, u32, bool)>);
 
-/// The runner's selection of each row's token from its logits.
-pub(crate) type Select<'a> = dyn FnMut(&Tensor) -> nn::Result<Tensor> + 'a;
-
 /// The method of the `Kernel` interface that launches a kernel of a module on an argument list.
 pub(crate) const LAUNCH_ARGUMENTS: u32 = 1;
 
@@ -642,22 +475,6 @@ pub(super) struct PlaneSnapshot {
     pub(super) pre: Tensor,
     pub(super) candidate: Option<Tensor>,
 }
-
-/// The experts held by slots `first..first + held` of `block` in slot order.
-pub(super) fn held_experts(
-    order: &ExpertOrder,
-    block: &str,
-    first: usize,
-    held: usize,
-) -> Vec<u32> {
-    match order.get(block) {
-        Some(order) if !order.is_empty() => order.iter().skip(first).take(held).copied().collect(),
-        _ => (first as u32..(first + held) as u32).collect(),
-    }
-}
-
-/// One routed layer whose experts an expert group exchanges.
-pub(crate) type ExchangedLayer = ((String, Vec<usize>), (String, Vec<usize>), usize, u64);
 
 /// The name `open` keeps a checkpoint tensor's read under.
 pub(super) fn opened_key(name: &str, axis: u32, split: Split) -> String {
@@ -676,67 +493,86 @@ pub(super) fn selected_key(parts: &[uniserve::base::Part]) -> String {
 #[derive(Default)]
 pub(super) struct Read {
     pub(super) tensors: HashMap<String, Tensor>,
-    pub(super) stacks: HashMap<String, Nvfp4Stack>,
-    pub(super) weight_only: HashMap<String, WeightOnlyStack>,
     pub(super) projections: HashMap<String, Projection>,
     pub(super) holds: HashMap<String, bool>,
     pub(super) extents: HashMap<String, (Vec<usize>, DType)>,
 }
 
-/// Joined step key for a per-expert stack.
-pub(super) fn stack_key(list: &str, stack: &str, window: &[u32], columns: &Range<u32>) -> String {
-    format!("{list}.{stack}/{window:?}/{columns:?}")
+/// A context lending's tensors in the order `uniserve::context` reads them, each read-only or
+/// writable: what both hosts lend a kernel, the rank its bound tensors and the meta host tensors
+/// of their shapes, so the two cannot disagree on what a kernel may write.
+pub(crate) struct Lending<const N: usize> {
+    access: [Access; N],
 }
 
-pub(crate) type Keys = BTreeMap<String, BTreeMap<usize, (Vec<usize>, DType)>>;
+impl<const N: usize> Lending<N> {
+    /// Lends `tensors` in the lending's order through `lend`, each with its access; a tensor
+    /// the step does not bind (`None`) is handle zero, the unbound tensor.
+    pub(crate) fn lend<T>(
+        &self,
+        tensors: [Option<T>; N],
+        mut lend: impl FnMut(T, Access) -> u32,
+    ) -> Vec<u32> {
+        tensors
+            .into_iter()
+            .zip(self.access)
+            .map(|(tensor, access)| tensor.map_or(0, |tensor| lend(tensor, access)))
+            .collect()
+    }
+}
+
+/// `uniserve::context::Pages`: the field's entries, its block scales and written flags
+/// (writable), the rows' tables, lengths, span offsets and query counts and the tokens' slots
+/// (read-only), and the kernel workspace (writable).
+pub(crate) const PAGES: Lending<9> = Lending {
+    access: [
+        Access::Write,
+        Access::Write,
+        Access::Write,
+        Access::Read,
+        Access::Read,
+        Access::Read,
+        Access::Read,
+        Access::Read,
+        Access::Write,
+    ],
+};
+
+/// `uniserve::context::Field`: the requests' span offsets, lengths, blocks, checkpoints and
+/// checkpoint blocks (read-only), the field's frames (writable), the block after each token and
+/// the requests' query counts (read-only).
+pub(crate) const FIELD: Lending<8> = Lending {
+    access: [
+        Access::Read,
+        Access::Read,
+        Access::Read,
+        Access::Read,
+        Access::Read,
+        Access::Write,
+        Access::Read,
+        Access::Read,
+    ],
+};
+
+/// Which of a model's functions borrowed fields of an appended context in the profile run
+/// (`uniserve::context::pages`): the forward, whose cache the context then is, or the draft
+/// alone, whose drafter's cache it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Lenders {
+    pub(crate) forward: bool,
+    pub(crate) draft: bool,
+}
+
+/// Each appended context whose fields a kernel borrowed in the profile run, by name.
+pub(crate) type Paged = BTreeMap<String, Lenders>;
 
 /// Where one overwritten context lies in the buffers lent to a forward.
 #[derive(Clone, Debug)]
 pub(crate) struct Overwritten {
     pub(crate) present: u32,
     pub(crate) first: usize,
-    pub(crate) fields: Vec<&'static str>,
+    pub(crate) fields: Vec<String>,
     pub(crate) elements: Vec<usize>,
-}
-
-/// Standard recurrent state field names.
-pub(crate) const WINDOW: &str = "conv";
-pub(crate) const MATRICES: &str = "recurrent";
-pub(super) const RING_KEYS: &str = "index_ring";
-pub(super) const RING_POSITIONS: &str = "index_ring_positions";
-
-/// I32 lanes a ring's coordinate row of `axes` rotary axes takes.
-pub(super) fn ring_lanes(axes: usize) -> usize {
-    axes.max(1).next_power_of_two()
-}
-
-/// Decodes a delta-rule matrix axis layout code.
-pub(super) fn state_axes(code: u64) -> Result<StateAxes, String> {
-    match code as usize {
-        0 => Ok(StateAxes::KeyValue),
-        1 => Ok(StateAxes::ValueKey),
-        other => Err(format!("no order of a matrix's axes has the code {other}")),
-    }
-}
-
-/// Decodes a gated activation code.
-pub(super) fn activation(code: u64) -> Result<Activation, String> {
-    match code as usize {
-        0 => Ok(Activation::Silu),
-        1 => Ok(Activation::Gelu),
-        2 => Ok(Activation::GeluTanh),
-        3 => Ok(Activation::Sigmoid),
-        other => Err(format!("no activation has the code {other}")),
-    }
-}
-
-/// Expert slot-map constant names.
-pub(super) fn expert_slots(experts: usize) -> String {
-    format!("expert_slots/{experts}")
-}
-
-pub(super) fn ordered_slots(block: &str) -> String {
-    format!("expert_slots/{block}")
 }
 
 /// Request record fields read by model packages.
@@ -786,8 +622,6 @@ pub(crate) struct TensorHost {
     files: Files,
     loader: Option<*const WeightLoader<'static>>,
     opened: HashMap<String, Tensor>,
-    opened_stacks: HashMap<String, Nvfp4Stack>,
-    opened_weight_only: HashMap<String, WeightOnlyStack>,
     opened_projections: HashMap<String, Projection>,
     declarations: BTreeMap<String, Declaration>,
     holds: HashMap<String, bool>,
@@ -795,18 +629,20 @@ pub(crate) struct TensorHost {
     opening: bool,
     open_tensors: u32,
     open_tensor_handles: HashMap<u32, String>,
-    stored_handles: HashMap<Handle, u64>,
-    next_stored_seq: u64,
     launched: u64,
     batch: Option<*const TokenBatch>,
     pages: Option<(u32, *const Blocks)>,
-    select: Option<*mut Select<'static>>,
+    /// The names of the fields of the appended context `pages` lends, in the order the model
+    /// declared them, which places each in the pool (`memory::context::PageField`).
+    page_fields: Vec<String>,
+    /// The sampling record the step in progress lends the `sample` operator's kernel.
+    sampling: Option<*const Sampling>,
     requests: Vec<Record>,
     state: Option<*const StateViews>,
     overwritten: Vec<Overwritten>,
     module_handles: HashMap<String, Handle>,
     lent: Vec<(u32, Tensor)>,
-    saved: Vec<(Tensor, Vec<i64>, Tensor)>,
+    saved: Vec<(Tensor, Vec<u32>, Tensor)>,
     index_planes: HashMap<u32, (Tensor, usize)>,
     saved_planes: Vec<PlaneSnapshot>,
     replaced: Option<Weak<dyn Replaced>>,
@@ -831,8 +667,6 @@ impl TensorHost {
             files,
             loader: None,
             opened: HashMap::new(),
-            opened_stacks: HashMap::new(),
-            opened_weight_only: HashMap::new(),
             opened_projections: HashMap::new(),
             declarations: BTreeMap::new(),
             holds: HashMap::new(),
@@ -840,12 +674,11 @@ impl TensorHost {
             opening: false,
             open_tensors: 0,
             open_tensor_handles: HashMap::new(),
-            stored_handles: HashMap::new(),
-            next_stored_seq: 0,
             launched: 0,
             batch: None,
             pages: None,
-            select: None,
+            page_fields: Vec::new(),
+            sampling: None,
             requests: Vec::new(),
             state: None,
             overwritten: Vec::new(),
@@ -907,8 +740,6 @@ impl TensorHost {
     pub(super) fn reopened(files: Files, read: Read) -> Self {
         Self {
             opened: read.tensors,
-            opened_stacks: read.stacks,
-            opened_weight_only: read.weight_only,
             opened_projections: read.projections,
             holds: read.holds,
             extents: read.extents,
@@ -920,8 +751,6 @@ impl TensorHost {
     pub(super) fn take_opened(&mut self) -> Read {
         Read {
             tensors: std::mem::take(&mut self.opened),
-            stacks: std::mem::take(&mut self.opened_stacks),
-            weight_only: std::mem::take(&mut self.opened_weight_only),
             projections: std::mem::take(&mut self.opened_projections),
             holds: std::mem::take(&mut self.holds),
             extents: std::mem::take(&mut self.extents),
@@ -1024,69 +853,34 @@ impl TensorHost {
         Ok(tensor)
     }
 
-    /// Materializes expert slot-map constants for routed models during `open`.
-    ///
-    /// Every routed block declared in `routed_blocks` always materializes its own block-scoped
-    /// constant (`expert_slots/<block>`, identity when unpermuted) so a live `moe_config.expert_order`
-    /// hot-update produces the exact same weight count and 1-to-1 pairing as the served model and
-    /// rebinds the permuted slot map in place at the graph-captured address.
-    pub(crate) fn hold_experts(
-        &mut self,
-        counts: &BTreeSet<usize>,
-        routed_blocks: &BTreeMap<String, u32>,
-    ) -> Result<(), String> {
-        if self.files.load_format() == "dummy" || self.loader.is_none() {
-            return Ok(());
-        }
-        let identity = counts
-            .iter()
-            .map(|&experts| (expert_slots(experts), (0..experts as u32).collect()));
-        let per_block = routed_blocks.iter().map(|(block, &count)| {
-            let slots = if let Some(order) = self.order.get(block) {
-                let mut slots = vec![0u32; order.len()];
-                for (slot, expert) in order.iter().enumerate() {
-                    if let Some(held) = slots.get_mut(*expert as usize) {
-                        *held = slot as u32;
-                    }
-                }
-                slots
-            } else {
-                (0..count).collect()
-            };
-            (ordered_slots(block), slots)
-        });
-        let maps: Vec<(String, Vec<u32>)> = identity.chain(per_block).collect();
-        for (name, slots) in maps {
-            self.opened(name.clone(), |loader| {
-                let order = Tensor::new(slots.as_slice(), &tensor::Device::Cpu)
-                    .map_err(|error| format!("the expert slots: {error}"))?;
-                loader
-                    .root()
-                    .constant_from(&name, &order)
-                    .map_err(|error| format!("the expert slots: {error}"))
-            })?;
-        }
-        Ok(())
-    }
-
     /// Runs `collective` along `axis` of the forward in progress.
     pub(super) fn along(
         &self,
         axis: Axis,
         collective: impl FnOnce() -> nn::Result<()>,
     ) -> Result<(), String> {
+        match self.position(axis)? {
+            None => collective().map_err(|error| error.to_string()),
+            Some(position) => {
+                nn::collective::along(position, collective).map_err(|error| error.to_string())
+            }
+        }
+    }
+
+    /// The place of `axis` among the axes the forward in progress is partitioned along, `None`
+    /// for a forward of one axis, whose collectives go along it.
+    pub(super) fn position(&self, axis: Axis) -> Result<Option<usize>, String> {
         let Some(axes) = &self.axes else {
-            return collective().map_err(|error| error.to_string());
+            return Ok(None);
         };
-        let position = axes
-            .iter()
+        axes.iter()
             .position(|stated| *stated == axis)
+            .map(Some)
             .ok_or_else(|| {
                 format!(
                     "a collective along the {axis:?} axis of a forward partitioned along {axes:?}"
                 )
-            })?;
-        nn::collective::along(position, collective).map_err(|error| error.to_string())
+            })
     }
 
     /// Lends step runtime buffers for one `Model::forward` or `Model::draft` call.
@@ -1097,20 +891,72 @@ impl TensorHost {
     pub(crate) unsafe fn lend_step(
         &mut self,
         batch: &TokenBatch,
-        ((present, pages), exchange): ((u32, &Blocks), Option<&ExpertExchange>),
+        ((present, pages, fields), exchange): (
+            (u32, &Blocks, Vec<String>),
+            Option<&ExpertExchange>,
+        ),
         (state, overwritten): (Option<&StateViews>, Vec<Overwritten>),
-        select: &mut Select<'_>,
+        sampling: Option<&Sampling>,
     ) {
         self.launched = 0;
         self.batch = Some(std::ptr::from_ref(batch));
         self.pages = Some((present, std::ptr::from_ref(pages)));
+        self.page_fields = fields;
         self.exchange = exchange.map(std::ptr::from_ref);
         self.state = state.map(std::ptr::from_ref);
         self.overwritten = overwritten;
-        // SAFETY: lifetime erased for the duration of the step guaranteed by caller.
-        self.select = Some(unsafe {
-            std::mem::transmute::<*mut Select<'_>, *mut Select<'static>>(std::ptr::from_mut(select))
-        });
+        self.sampling = sampling.map(std::ptr::from_ref);
+    }
+
+    /// What this host was lent for the step in progress, which a compared call's reference
+    /// kernel reads ([`Replaced::launch_reference`]).
+    pub(crate) fn lent_step(&self) -> LentStep {
+        LentStep {
+            batch: self.batch,
+            pages: self.pages,
+            page_fields: self.page_fields.clone(),
+            exchange: self.exchange,
+            state: self.state,
+            overwritten: self.overwritten.clone(),
+            sampling: self.sampling,
+        }
+    }
+
+    /// Lends `step`, which another instance's forward was lent, for one reference call: each
+    /// present half the caller named is renamed through `renamed` (`(caller, callee, written)`
+    /// for every bridged handle) to this instance's handle.
+    pub(crate) fn lend_reference(&mut self, step: &LentStep, renamed: &[(u32, u32, bool)]) {
+        let rename = |handle: u32| {
+            renamed
+                .iter()
+                .find(|(caller, _, _)| *caller == handle)
+                .map_or(handle, |(_, callee, _)| *callee)
+        };
+        self.batch = step.batch;
+        self.pages = step.pages.map(|(present, pages)| (rename(present), pages));
+        self.page_fields.clone_from(&step.page_fields);
+        self.exchange = step.exchange;
+        self.state = step.state;
+        self.sampling = step.sampling;
+        self.overwritten = step
+            .overwritten
+            .iter()
+            .cloned()
+            .map(|mut context| {
+                context.present = rename(context.present);
+                context
+            })
+            .collect();
+    }
+
+    /// Ends what [`Self::lend_reference`] lent.
+    pub(crate) fn end_reference(&mut self) {
+        self.batch = None;
+        self.pages = None;
+        self.page_fields.clear();
+        self.exchange = None;
+        self.state = None;
+        self.overwritten.clear();
     }
 
     /// Ends all lent runtime references and lent handles for the completed call.
@@ -1124,13 +970,13 @@ impl TensorHost {
                 }
             }
         }
-        self.stored_handles.clear();
         self.loader = None;
         self.opening = false;
         self.batch = None;
         self.pages = None;
+        self.page_fields.clear();
         self.exchange = None;
-        self.select = None;
+        self.sampling = None;
         self.requests.clear();
         self.state = None;
         self.overwritten.clear();
@@ -1210,11 +1056,62 @@ impl TensorHost {
         Ok((batch, field_view(views, layer, (index, field))?))
     }
 
-    pub(super) fn select(&mut self) -> Result<&mut Select<'static>, String> {
+    /// Lends the step's sampling record (`uniserve::sampling::Sampling`), each field read-only but
+    /// the validity a sampled step writes, handle 0 for a field the step lends none of; `None`
+    /// outside a step that lends one.
+    pub(super) fn sampling(&mut self, handles: &mut Handles<ObjectEntry>) -> Option<Vec<u32>> {
         // SAFETY: set by `lend_step` for the duration of the forward in progress.
-        self.select
-            .map(|select| unsafe { &mut *select })
-            .ok_or_else(|| "no selection is lent outside a forward".to_owned())
+        let record = unsafe { &*self.sampling? };
+        let mut lend = |tensor: Option<&Tensor>, access: Access| {
+            tensor.map_or(0, |tensor| {
+                lend_slot(handles, Slot::Bound(tensor.clone()), access)
+            })
+        };
+        Some(vec![
+            lend(Some(&record.parameters), Access::Read),
+            lend(Some(&record.slots), Access::Read),
+            lend(Some(&record.counts), Access::Read),
+            lend(Some(&record.bias), Access::Read),
+            lend(Some(&record.adjustments), Access::Read),
+            lend(Some(&record.bans), Access::Read),
+            lend(record.draws.as_ref(), Access::Read),
+            lend(record.extras.as_ref(), Access::Read),
+            lend(record.valid.as_ref(), Access::Write),
+            lend(
+                record.scores.as_ref().map(|scores| &scores.logprobs),
+                Access::Write,
+            ),
+            lend(
+                record.scores.as_ref().map(|scores| &scores.ranks),
+                Access::Write,
+            ),
+            lend(
+                record
+                    .scores
+                    .as_ref()
+                    .and_then(|scores| scores.candidates.as_ref().map(|c| &c.0)),
+                Access::Write,
+            ),
+            lend(
+                record
+                    .scores
+                    .as_ref()
+                    .and_then(|scores| scores.candidates.as_ref().map(|c| &c.1)),
+                Access::Write,
+            ),
+            lend(
+                record.drafts.as_ref().map(|drafts| &drafts[0]),
+                Access::Read,
+            ),
+            lend(
+                record.drafts.as_ref().map(|drafts| &drafts[1]),
+                Access::Write,
+            ),
+            lend(
+                record.drafts.as_ref().map(|drafts| &drafts[2]),
+                Access::Write,
+            ),
+        ])
     }
 
     pub(crate) fn tensor<'a>(
@@ -1227,12 +1124,6 @@ impl TensorHost {
             Some(Slot::Declared { .. }) => Err(format!(
                 "tensor {handle} is read before any kernel wrote it"
             )),
-            Some(Slot::Stored { .. }) => Err(format!(
-                "tensor {handle} is a deferred checkpoint read that has not been materialized"
-            )),
-            Some(Slot::Packed { .. } | Slot::WeightOnly(_)) => Err(format!(
-                "tensor {handle} is an encoded expert stack and cannot be read as a dense tensor"
-            )),
             Some(Slot::Projection(_)) => Err(format!(
                 "tensor {handle} is an encoded projection weight and cannot be read as a dense tensor"
             )),
@@ -1240,86 +1131,91 @@ impl TensorHost {
         }
     }
 
-    /// Loads `read` through the weight loader (or cached `opened` map), converted to `pinned`
-    /// when stated, and reshapes to `shape` when the handle recorded a deferred reshape.
-    pub(super) fn load_stored(
+    /// The weight `read` names, through the weight loader or the `opened` map of the host's
+    /// earlier `open`: read converted to `dtype` when both it and its stored type are floating,
+    /// viewed with the extents `shape` when given, and arranged in `layout` (the loader's
+    /// arrangement of the bytes it publishes, which every reader of the same read in the same
+    /// layout maps).
+    pub(super) fn load_read(
         &mut self,
         read: &StoredRead,
-        shape: &[usize],
-        pinned: Option<DType>,
+        (shape, dtype): (Option<&[usize]>, DType),
+        layout: uniserve::checkpoint::Layout,
     ) -> Result<Tensor, String> {
-        let key = read.key(pinned);
-        let tensor = self.opened(key, |loader| match read {
+        let (dims, stored) = self.read_extents(read)?;
+        let floating = |dtype: DType| matches!(dtype, DType::BF16 | DType::F16 | DType::F32);
+        let pinned = (stored != dtype && floating(stored) && floating(dtype)).then_some(dtype);
+        let shape = shape.map_or(dims, <[usize]>::to_vec);
+
+        let arranged = weight_layout(layout);
+        let tensor = self.opened(read.key(pinned, layout), |loader| match read {
+            StoredRead::Whole(name) | StoredRead::Shard(name, ..)
+                if layout != uniserve::checkpoint::Layout::ROW_MAJOR =>
+            {
+                Err(format!(
+                    "`{name}` is read as a tensor, and the layout {layout:?} arranges a \
+                     selection's entries"
+                ))
+            }
             StoredRead::Whole(name) => files::read_tensor(loader, name, pinned),
             StoredRead::Shard(name, axis, split) => {
                 files::read_shard(loader, name, (*axis, *split), pinned)
             }
-            StoredRead::Select(parts) => files::read_select(loader, parts, pinned),
+            StoredRead::Select(parts) => {
+                files::read_select(loader, parts, pinned, (&shape, arranged))
+            }
         })?;
         if tensor.dims() != shape {
-            tensor
-                .reshape(Shape::from(shape.to_vec()))
-                .map_err(|error| format!("reshaping loaded tensor to {shape:?}: {error}"))
-        } else {
-            Ok(tensor)
+            return tensor
+                .reshape(Shape::from(shape.clone()))
+                .map_err(|error| format!("viewing a read as {shape:?}: {error}"));
         }
+        Ok(tensor)
     }
 
-    /// Returns the bound `Tensor` for `handle`, materializing a deferred [`Slot::Stored`] read
-    /// in place on demand.
+    /// The extents and stored element type of what `read` names, as the checkpoint states them:
+    /// kept by name, so a host opened again finds them without its loader.
+    fn read_extents(&mut self, read: &StoredRead) -> Result<(Vec<usize>, DType), String> {
+        let name = read.name();
+        if let Some(found) = self.extents.get(&name) {
+            return Ok(found.clone());
+        }
+        let loader = self.loader()?;
+        let checkpoint = loader.checkpoint();
+        let found = match read {
+            StoredRead::Whole(name) => files::extents(checkpoint, name)
+                .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?,
+            StoredRead::Shard(name, axis, split) => {
+                let (mut dims, dtype) = files::extents(checkpoint, name)
+                    .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
+                let (_, selection) = files::shard(name, &dims, (*axis, *split))?;
+                for (axis, runs) in selection {
+                    dims[axis as usize] = runs.iter().map(|(_, len)| *len as usize).sum();
+                }
+                (dims, dtype)
+            }
+            StoredRead::Select(parts) => {
+                let (stage, staged_parts) = files::staged(checkpoint, parts)?;
+                let (dims, _) = files::concatenated(&staged_parts, |name| {
+                    files::extents(stage, name).map(|(dims, _)| dims)
+                })?;
+                let (first, _) = staged_parts.first().ok_or("a read of no parts")?;
+                let (_, dtype) = files::extents(stage, first)
+                    .ok_or_else(|| format!("the checkpoint holds no tensor `{first}`"))?;
+                (dims, dtype)
+            }
+        };
+        self.extents.insert(name, found.clone());
+        Ok(found)
+    }
+
+    /// Returns the bound `Tensor` for `handle`.
     pub(super) fn resolve_tensor(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         handle: u32,
     ) -> Result<Tensor, String> {
-        if let Some(Slot::Stored { shape, read, .. }) = slot_ref(handles, handle).cloned() {
-            let tensor = self.load_stored(&read, &shape, None)?;
-            self.stored_handles.remove(&handle);
-            handles
-                .replace_object(
-                    handle,
-                    ObjectEntry::Payload(Box::new(Slot::Bound(tensor.clone()))),
-                )
-                .map_err(|fault| fault.to_string())?;
-            return Ok(tensor);
-        }
         self.tensor(handles, handle).cloned()
-    }
-
-    /// Records a newly adopted or derived [`Slot::Stored`] handle in deterministic creation order.
-    pub(super) fn track_stored(&mut self, handle: Handle) {
-        let seq = self.next_stored_seq;
-        self.next_stored_seq += 1;
-        self.stored_handles.insert(handle, seq);
-    }
-
-    /// Removes `handle` from deferred stored tracking when released.
-    pub(super) fn release_stored(&mut self, handle: Handle) {
-        self.stored_handles.remove(&handle);
-    }
-
-    /// Materializes every surviving uncast [`Slot::Stored`] handle in exact creation order
-    /// before `Model::open`'s weight loader lending ends. Handles already dropped after a cast
-    /// are no longer tracked and are never loaded.
-    pub(crate) fn materialize_stored(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-    ) -> Result<(), String> {
-        let mut pending: Vec<(u64, Handle)> = self
-            .stored_handles
-            .drain()
-            .map(|(handle, seq)| (seq, handle))
-            .collect();
-        pending.sort_unstable_by_key(|(seq, _)| *seq);
-        for (_, handle) in pending {
-            if let Some(Slot::Stored { shape, read, .. }) = slot_ref(handles, handle).cloned() {
-                let tensor = self.load_stored(&read, &shape, None)?;
-                handles
-                    .replace_object(handle, ObjectEntry::Payload(Box::new(Slot::Bound(tensor))))
-                    .map_err(|fault| fault.to_string())?;
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn storage(
@@ -1388,14 +1284,9 @@ impl TensorHost {
         handles: &mut Handles<ObjectEntry>,
         handle: u32,
     ) -> Result<Tensor, String> {
-        self.stored_handles.remove(&handle);
         match take_slot(handles, handle)? {
             Slot::Bound(tensor) => Ok(tensor),
-            Slot::Stored { shape, read, .. } => self.load_stored(&read, &shape, None),
             Slot::Declared { .. } => Err(format!("output {handle} was never written")),
-            Slot::Packed { .. } | Slot::WeightOnly(_) => {
-                Err(format!("output {handle} is an encoded expert stack"))
-            }
             Slot::Projection(_) => Err(format!("output {handle} is an encoded projection")),
         }
     }
@@ -1572,403 +1463,6 @@ impl TensorHost {
         }
         Ok(())
     }
-
-    /// Loads or replays cached expert stacks for `window` under checkpoint module `list`
-    /// (`[up, gate, down]`) over intermediate columns `columns`: packed NVFP4 (with fused exchange
-    /// scale tables when `self.mesh.exchanges_experts()`), weight-only quantized, or dense.
-    pub(super) fn opened_experts(
-        &mut self,
-        list: &str,
-        [up, gate, down]: [&str; 3],
-        window: &[u32],
-        (experts, columns): (u32, Range<u32>),
-    ) -> Result<ExpertStacks, String> {
-        let exchanged = self.mesh.exchanges_experts();
-        let key = |stack: &str| stack_key(list, stack, window, &columns);
-        let tables = FUSED_TABLES.map(|table| fused_key(&key("up_gate"), table));
-        if let (Some(up_gate), Some(down)) = (
-            self.opened_stacks.get(&key("up_gate")),
-            self.opened_stacks.get(&key("down")),
-        ) {
-            let fused = match exchanged {
-                true => Some(Box::new(
-                    tables
-                        .iter()
-                        .map(|name| {
-                            self.opened
-                                .get(name)
-                                .cloned()
-                                .ok_or_else(|| format!("the model's open read no table `{name}`"))
-                        })
-                        .collect::<Result<Vec<_>, _>>()?
-                        .try_into()
-                        .map_err(|_| "three tables of the exchange".to_owned())?,
-                )),
-                false => None,
-            };
-            return Ok(ExpertStacks::Packed(
-                Box::new(up_gate.clone()),
-                Box::new(down.clone()),
-                fused,
-            ));
-        }
-        if let (Some(up_gate), Some(down)) = (
-            self.opened_weight_only.get(&key("up_gate")),
-            self.opened_weight_only.get(&key("down")),
-        ) {
-            return Ok(ExpertStacks::WeightOnly(
-                Box::new(up_gate.clone()),
-                Box::new(down.clone()),
-            ));
-        }
-        if let (Some(up_gate), Some(down)) = (
-            self.opened.get(&key("up_gate")),
-            self.opened.get(&key("down")),
-        ) {
-            return Ok(ExpertStacks::Dense(up_gate.clone(), down.clone()));
-        }
-
-        let loader = self.loader()?;
-        let fail = |error: nn::Error| format!("the experts of `{list}`: {error}");
-        let first = window.first().copied().unwrap_or(0);
-        let weight = |expert: u32, module: &str| format!("{list}.{expert}.{module}.weight");
-        let checkpoint = loader.checkpoint();
-        let dims = |name: String| {
-            checkpoint
-                .tensor(&name)
-                .map(|stored| stored.shape.dims().to_vec())
-                .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))
-        };
-
-        let up_dims = dims(weight(first, up))?;
-        let &[intermediate, _] = up_dims.as_slice() else {
-            return Err(format!(
-                "the experts of `{list}`: an up projection of {up_dims:?}"
-            ));
-        };
-        if columns.is_empty() || columns.end as usize > intermediate {
-            return Err(format!(
-                "the experts of `{list}`: columns {columns:?} of an intermediate width of \
-                 {intermediate}"
-            ));
-        }
-        let shared = columns.len() < intermediate;
-        let scheme = loader.scheme(&weight(first, up));
-        let packed = scheme == Scheme::Nvfp4;
-
-        if matches!(scheme, Scheme::Nvfp4WeightOnly | Scheme::Fp8BlockWeightOnly) {
-            let (first_column, count) = (
-                u64::from(columns.start),
-                u64::from(columns.end - columns.start),
-            );
-            let (rows, cols) = match shared {
-                true => (
-                    Some(StackShare::Rows {
-                        first: first_column,
-                        count,
-                    }),
-                    Some(StackShare::Columns {
-                        first: first_column,
-                        count,
-                    }),
-                ),
-                false => (None, None),
-            };
-            let names = loader.names();
-            let stack = |name: &str, projections: &[&str], share| {
-                loader
-                    .weight_only_stack(name, list, projections, window, scheme, names, share)
-                    .map_err(fail)
-            };
-            let up_gate = stack(&key("up_gate"), &[up, gate], rows)?;
-            let down = stack(&key("down"), &[down], cols)?;
-
-            self.opened_weight_only
-                .insert(key("up_gate"), up_gate.clone());
-            self.opened_weight_only.insert(key("down"), down.clone());
-            return Ok(ExpertStacks::WeightOnly(Box::new(up_gate), Box::new(down)));
-        }
-
-        if packed {
-            let representation = loader.names();
-            let count = u64::from(columns.end - columns.start);
-            let padded = u64::from(packed_width(columns.end - columns.start));
-            if shared && (exchanged || !count.is_multiple_of(16)) {
-                return Err(format!(
-                    "the experts of `{list}`: packed experts split into blocks of {count} \
-                     columns hold whole block scales of sixteen, and no expert group beside the \
-                     split exchanges them"
-                ));
-            }
-            let (rows, cols) = match shared {
-                true => (
-                    Some(Nvfp4Share::Rows {
-                        first: u64::from(columns.start),
-                        count,
-                        padded,
-                    }),
-                    Some(Nvfp4Share::Columns {
-                        first: u64::from(columns.start),
-                        count,
-                        padded,
-                    }),
-                ),
-                false => (None, None),
-            };
-            let (gated_layout, down_layout) = match exchanged {
-                true => (
-                    (ExchangeOp::FUSED_UP_GATE_VALUES, ExchangeOp::FUSED_SCALES),
-                    (ExchangeOp::FUSED_DOWN_VALUES, ExchangeOp::FUSED_SCALES),
-                ),
-                false => (
-                    (GatherGemmNvfp4::WEIGHT_VALUES, WEIGHT_SCALE_LAYOUT),
-                    (RouteGemmNvfp4::WEIGHT_VALUES, WEIGHT_SCALE_LAYOUT),
-                ),
-            };
-            let stack = |name: &str, projections: &[&str], layout, share| {
-                loader
-                    .nvfp4_stack_share(
-                        name,
-                        list,
-                        projections,
-                        window,
-                        experts,
-                        representation,
-                        layout,
-                        true,
-                        share,
-                    )
-                    .map_err(fail)
-            };
-            let (up_gate, up_scales) = stack(&key("up_gate"), &[up, gate], gated_layout, rows)?;
-            let (down_stack, down_scales) = stack(&key("down"), &[down], down_layout, cols)?;
-
-            let fused = match exchanged {
-                true => {
-                    let values = [
-                        up_scales
-                            .chunks(2)
-                            .map(|scales| scales[0] * up_gate.activation_scale)
-                            .collect::<Vec<f32>>(),
-                        down_scales
-                            .iter()
-                            .map(|scale| scale * down_stack.activation_scale)
-                            .collect(),
-                        vec![down_stack.activation_scale.recip(); window.len()],
-                    ];
-                    let mut made = Vec::with_capacity(3);
-                    for (name, values) in tables.iter().zip(values) {
-                        let table = loader
-                            .root()
-                            .constant(name, DType::F32, window.len(), &values)
-                            .map_err(fail)?;
-                        made.push(table);
-                    }
-                    for (name, table) in tables.iter().zip(&made) {
-                        self.opened.insert(name.clone(), table.clone());
-                    }
-                    Some(Box::new(
-                        made.try_into()
-                            .map_err(|_| "three tables of the exchange".to_owned())?,
-                    ))
-                }
-                false => None,
-            };
-            self.opened_stacks.insert(key("up_gate"), up_gate.clone());
-            self.opened_stacks.insert(key("down"), down_stack.clone());
-            return Ok(ExpertStacks::Packed(
-                Box::new(up_gate),
-                Box::new(down_stack),
-                fused,
-            ));
-        }
-
-        let down_dims = dims(weight(first, down))?;
-        let (&[hidden, _], count) = (down_dims.as_slice(), window.len()) else {
-            return Err(format!(
-                "the experts of `{list}`: a down projection of {down_dims:?}"
-            ));
-        };
-        let (start, width) = (
-            u64::from(columns.start),
-            u64::from(columns.end - columns.start),
-        );
-        let (hidden_u, intermediate_u) = (hidden as u64, intermediate as u64);
-        let up_gate_shape = Shape::from(vec![count, 2 * width as usize, hidden]);
-        let down_shape = Shape::from(vec![count, hidden, width as usize]);
-        let rows_of = PartBlock {
-            start: start * hidden_u,
-            rows: width,
-            columns: hidden_u,
-            row_stride: hidden_u,
-        };
-        let columns_of = PartBlock {
-            start,
-            rows: hidden_u,
-            columns: width,
-            row_stride: intermediate_u,
-        };
-
-        let up_gate_source = WeightSource::Parts {
-            parts: window
-                .iter()
-                .flat_map(|&expert| [weight(expert, up), weight(expert, gate)])
-                .collect(),
-            shape: up_gate_shape.clone(),
-            block: shared.then_some(rows_of),
-        };
-        let down_source = WeightSource::Parts {
-            parts: window.iter().map(|&expert| weight(expert, down)).collect(),
-            shape: down_shape.clone(),
-            block: shared.then_some(columns_of),
-        };
-        let root = loader.root();
-        let up_gate = root
-            .load(
-                &key("up_gate"),
-                &up_gate_source,
-                WeightLayout::UP_GATE,
-                &up_gate_shape,
-                false,
-            )
-            .map_err(fail)?;
-        let down = root
-            .load(
-                &key("down"),
-                &down_source,
-                WeightLayout::DOWN,
-                &down_shape,
-                false,
-            )
-            .map_err(fail)?;
-
-        self.opened.insert(key("up_gate"), up_gate.clone());
-        self.opened.insert(key("down"), down.clone());
-        Ok(ExpertStacks::Dense(up_gate, down))
-    }
-
-    /// Runs every exchanged layer for an expert-group step with zero local tokens.
-    pub(crate) fn join(
-        &self,
-        layers: &[ExchangedLayer],
-        exchange: &ExpertExchange,
-    ) -> nn::Result<()> {
-        let stack = |(name, dims): &(String, Vec<usize>)| -> nn::Result<Tensor> {
-            let read = self.opened.get(name).ok_or_else(|| {
-                nn::Error::Unsupported(format!("the model's open read no stack `{name}`"))
-            })?;
-            Ok(read.reshape(Shape::from(dims.clone()))?)
-        };
-        let none = |rows: &Tensor| rows.narrow(0, 0, 0);
-        for (up_gate, down, experts, act_code) in layers {
-            if let (Some(gated), Some(projected)) = (
-                self.opened_stacks.get(&up_gate.0),
-                self.opened_stacks.get(&down.0),
-            ) {
-                let table = |table: &str| -> nn::Result<Tensor> {
-                    let name = fused_key(&up_gate.0, table);
-                    self.opened.get(&name).cloned().ok_or_else(|| {
-                        nn::Error::Unsupported(format!("the model's open read no table `{name}`"))
-                    })
-                };
-                let [first, second, third] = FUSED_TABLES;
-                let tables = [table(first)?, table(second)?, table(third)?];
-                exchange_fused(
-                    (
-                        &none(&exchange.states)?,
-                        &none(&exchange.ids)?,
-                        &none(&exchange.weights)?,
-                    ),
-                    (gated, projected, &tables),
-                    *experts as u32,
-                    None,
-                    exchange,
-                )?;
-                continue;
-            }
-            let act = activation(*act_code).map_err(nn::Error::Unsupported)?;
-            let (dense_up_gate, dense_down);
-            let stacks = match (
-                self.opened_weight_only.get(&up_gate.0),
-                self.opened_weight_only.get(&down.0),
-            ) {
-                (Some(gated), Some(projected)) => Stacks::WeightOnly(gated, projected),
-                _ => {
-                    (dense_up_gate, dense_down) = (stack(up_gate)?, stack(down)?);
-                    Stacks::Dense(&dense_up_gate, &dense_down)
-                }
-            };
-            self.exchange_routes(
-                (
-                    &none(&exchange.states)?,
-                    &none(&exchange.ids)?,
-                    &none(&exchange.weights)?,
-                ),
-                stacks,
-                *experts,
-                act,
-                None,
-                exchange,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Dense or weight-only expert-group dispatch, grouped products, and combine over `exchange`.
-    pub(super) fn exchange_routes(
-        &self,
-        (x, ids, weights): (&Tensor, &Tensor, &Tensor),
-        stacks: Stacks<'_>,
-        experts: usize,
-        act: Activation,
-        live_tokens: Option<&Tensor>,
-        exchange: &ExpertExchange,
-    ) -> nn::Result<Tensor> {
-        let (held, intermediate) = stacks.extents();
-        let local = self.mesh.experts.range(experts);
-        if local.len() != held {
-            return Err(nn::Error::shape(
-                "expert_exchange",
-                format!(
-                    "a window of {held} experts on rank {} of {} expert ranks over {experts}",
-                    self.mesh.experts.index, self.mesh.experts.parts
-                ),
-            ));
-        }
-        let local = local.start as u32..local.end as u32;
-        let (experts, intermediate) = (experts as u32, intermediate as u32);
-        f::expert_dispatch(
-            x,
-            ids,
-            weights,
-            live_tokens,
-            exchange,
-            experts,
-            intermediate,
-        )?;
-        if !exchange.source_only {
-            let received = exchange.ranks as usize * exchange.step_rows as usize;
-            let states = exchange.states.narrow(0, 0, received)?;
-            let received_ids = exchange.ids.narrow(0, 0, received)?;
-            let received_weights = exchange.weights.narrow(0, 0, received)?;
-            let maps = f::moe_sort(
-                &received_ids,
-                &received_weights,
-                experts,
-                local,
-                Some(&exchange.live),
-            )?;
-            let gated = stacks.gather(&states, &received_ids, &maps, act)?;
-            let products = stacks.route(&gated, &received_ids, &maps)?;
-            f::moe_unpermute(
-                &products,
-                &maps,
-                &received_weights,
-                Some(&exchange.combined.narrow(0, 0, received)?),
-            )?;
-        }
-        f::expert_combine(x.dims()[0], live_tokens, exchange, experts, intermediate)
-    }
 }
 
 #[cfg(test)]
@@ -1982,17 +1476,20 @@ mod tests {
 
     use super::{Files, Read, TensorHost};
 
+    const ROW_MAJOR: uniserve::checkpoint::Layout = uniserve::checkpoint::Layout::ROW_MAJOR;
+
     /// A model opened again after a trap reads its weights from what its first `open` read: the
     /// new instance's host has no loader, and a weight stored as it is read binds the tensor the
     /// first `open` read.
     #[test]
     fn a_model_opened_again_reads_its_weights_without_a_loader() {
         let weight = Tensor::zeros((2, 3), DType::BF16, &Device::Cpu).unwrap();
-        let opened = HashMap::from([("layers.0.mlp.down_proj.weight".to_owned(), weight)]);
+        let name = "layers.0.mlp.down_proj.weight";
         let mut host = TensorHost::reopened(
             Files::at(PathBuf::from("/nonexistent")),
             Read {
-                tensors: opened,
+                tensors: HashMap::from([(name.to_owned(), weight)]),
+                extents: HashMap::from([(name.to_owned(), (vec![2, 3], DType::BF16))]),
                 ..Read::default()
             },
         );
@@ -2001,9 +1498,10 @@ mod tests {
         let handle = host
             .checkpoint_tensor(
                 &mut handles,
-                "layers.0.mlp.down_proj.weight",
-                0,
-                Split::WHOLE,
+                name,
+                (0, Split::WHOLE),
+                DType::BF16,
+                ROW_MAJOR,
             )
             .expect("a weight the first open read");
         assert_eq!(host.tensor(&handles, handle).unwrap().dims(), [2, 3]);
@@ -2012,23 +1510,24 @@ mod tests {
         let refused = host.checkpoint_tensor(
             &mut handles,
             "layers.1.mlp.down_proj.weight",
-            0,
-            Split::WHOLE,
+            (0, Split::WHOLE),
+            DType::BF16,
+            ROW_MAJOR,
         );
         assert!(refused.is_err());
     }
 
-    /// Casting a deferred checkpoint weight during `open` loads the converted dtype directly
-    /// through the weight store (without loading the unconverted dtype or allocating a writable
-    /// table), including across a `reshape`, while surviving uncast reads materialize on open end.
+    /// A weight read in another floating type than the checkpoint stores loads converted through
+    /// the weight store, without the stored type and without a writable table; a read in the
+    /// stored type loads as stored; and a host opened again without a loader serves both from
+    /// the first open's reads.
     #[test]
-    fn deferred_checkpoint_cast_loads_converted_dtype_without_writable_tables() {
+    fn a_read_in_another_floating_type_publishes_the_converted_weight_alone() {
         use std::collections::BTreeMap;
         use std::sync::{Arc, Mutex};
 
         use nn::{Checkpoint, RetainedWeights, Shape, WeightKey, WeightLoader};
         use safetensors::tensor::{Dtype as SafeDtype, TensorView};
-        use uniserve::abi;
 
         #[derive(Default)]
         struct RecordingStore {
@@ -2091,10 +1590,6 @@ mod tests {
                 TensorView::new(SafeDtype::F32, vec![2, 2], &f32_bytes).unwrap(),
             ),
             (
-                "reshaped.weight".to_owned(),
-                TensorView::new(SafeDtype::F32, vec![2, 2, 1], &f32_bytes).unwrap(),
-            ),
-            (
                 "keep.weight".to_owned(),
                 TensorView::new(SafeDtype::F32, vec![2], &keep_bytes).unwrap(),
             ),
@@ -2110,131 +1605,47 @@ mod tests {
 
         // SAFETY: `loader` outlives all calls before `end_lending`.
         unsafe { host.lend_loader(&loader) };
-
-        let cast_src = host
-            .checkpoint_tensor(&mut handles, "cast.weight", 0, Split::WHOLE)
-            .unwrap();
-        let cast_out = host
-            .tensor_temporary(
-                &mut handles,
-                &[2, 2],
-                abi::dtype_code(uniserve::tensor::DType::F16),
-            )
-            .unwrap();
-        let handled = host
-            .step_tensors(
-                &mut handles,
-                "cast",
-                &[
-                    u64::from(cast_src),
-                    u64::from(abi::dtype_code(uniserve::tensor::DType::F16)),
-                    u64::from(cast_out),
-                ],
-            )
-            .unwrap();
-        assert_eq!(handled, vec![1]);
-        host.release_stored(cast_src);
-        handles.release(cast_src);
-
-        let reshaped_raw = host
-            .checkpoint_tensor(&mut handles, "reshaped.weight", 0, Split::WHOLE)
-            .unwrap();
-        let reshaped = host
-            .tensor_reshape(&mut handles, reshaped_raw, &[2, 2])
-            .unwrap();
-        host.release_stored(reshaped_raw);
-        handles.release(reshaped_raw);
-        let reshaped_out = host
-            .tensor_temporary(
-                &mut handles,
-                &[2, 2],
-                abi::dtype_code(uniserve::tensor::DType::F16),
-            )
-            .unwrap();
-        let handled = host
-            .step_tensors(
-                &mut handles,
-                "cast",
-                &[
-                    u64::from(reshaped),
-                    u64::from(abi::dtype_code(uniserve::tensor::DType::F16)),
-                    u64::from(reshaped_out),
-                ],
-            )
-            .unwrap();
-        assert_eq!(handled, vec![1]);
-        host.release_stored(reshaped);
-        handles.release(reshaped);
-
-        let keep = host
-            .checkpoint_tensor(&mut handles, "keep.weight", 0, Split::WHOLE)
-            .unwrap();
-
-        host.materialize_stored(&mut handles).unwrap();
+        let read = |host: &mut TensorHost, handles: &mut Handles<_>, name: &str, dtype| {
+            host.checkpoint_tensor(handles, name, (0, Split::WHOLE), dtype, ROW_MAJOR)
+                .unwrap()
+        };
+        let cast = read(&mut host, &mut handles, "cast.weight", DType::F16);
+        let keep = read(&mut host, &mut handles, "keep.weight", DType::F32);
         host.end_lending(&mut handles);
 
-        assert_eq!(host.tensor(&handles, cast_out).unwrap().dtype(), DType::F16);
-        assert_eq!(host.tensor(&handles, reshaped_out).unwrap().dims(), [2, 2]);
-        assert_eq!(
-            host.tensor(&handles, reshaped_out).unwrap().dtype(),
-            DType::F16
-        );
+        assert_eq!(host.tensor(&handles, cast).unwrap().dtype(), DType::F16);
         assert_eq!(host.tensor(&handles, keep).unwrap().dtype(), DType::F32);
-
-        // Zero process-private writable tables allocated, and only converted F16 weights
-        // (never unused F32 source copies) were published for the cast tensors.
         assert!(store.writable.lock().unwrap().is_empty());
-        let published = store.published.lock().unwrap().clone();
         assert_eq!(
-            published,
+            store.published.lock().unwrap().clone(),
             vec![
                 ("cast.weight".to_owned(), DType::F16, vec![2, 2]),
-                ("reshaped.weight".to_owned(), DType::F16, vec![2, 2, 1]),
                 ("keep.weight".to_owned(), DType::F32, vec![2]),
             ]
         );
 
-        // Reopen without a loader replays cast and uncast reads from cached extents + opened map.
         let mut reopened =
             TensorHost::reopened(Files::at(PathBuf::from("/nonexistent")), host.take_opened());
         let mut reopen_handles = Handles::new();
-        let r_src = reopened
-            .checkpoint_tensor(&mut reopen_handles, "cast.weight", 0, Split::WHOLE)
-            .unwrap();
-        let r_out = reopened
-            .tensor_temporary(
-                &mut reopen_handles,
-                &[2, 2],
-                abi::dtype_code(uniserve::tensor::DType::F16),
-            )
-            .unwrap();
-        assert_eq!(
-            reopened
-                .step_tensors(
-                    &mut reopen_handles,
-                    "cast",
-                    &[
-                        u64::from(r_src),
-                        u64::from(abi::dtype_code(uniserve::tensor::DType::F16)),
-                        u64::from(r_out),
-                    ],
-                )
-                .unwrap(),
-            vec![1]
+        let cast = read(
+            &mut reopened,
+            &mut reopen_handles,
+            "cast.weight",
+            DType::F16,
         );
-        reopened.release_stored(r_src);
-        reopen_handles.release(r_src);
-        let r_keep = reopened
-            .checkpoint_tensor(&mut reopen_handles, "keep.weight", 0, Split::WHOLE)
-            .unwrap();
-        reopened.materialize_stored(&mut reopen_handles).unwrap();
+        let keep = read(
+            &mut reopened,
+            &mut reopen_handles,
+            "keep.weight",
+            DType::F32,
+        );
         reopened.end_lending(&mut reopen_handles);
         assert_eq!(
-            reopened.tensor(&reopen_handles, r_out).unwrap().dtype(),
+            reopened.tensor(&reopen_handles, cast).unwrap().dtype(),
             DType::F16
         );
         assert_eq!(
-            reopened.tensor(&reopen_handles, r_keep).unwrap().dtype(),
+            reopened.tensor(&reopen_handles, keep).unwrap().dtype(),
             DType::F32
         );
     }

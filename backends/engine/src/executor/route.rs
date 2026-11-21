@@ -201,6 +201,39 @@ impl Route {
         self.numbered(Arc::new(batch), true)
     }
 
+    /// Hands the shadow batches `batches`, all of one group, to every rank of the group under
+    /// the group's next numbers, one after the other with no job of the group between them: a
+    /// synthetic sequence, whose step reads what the prompt before it left in the scratch page
+    /// set (`runner::step::synthetic`). Returns each batch's submission, in their order.
+    ///
+    /// # Errors
+    ///
+    /// Batches of more than one group, and as [`Route::submit`]: a batch the route refuses
+    /// refuses the sequence before any rank took one of them.
+    pub(crate) fn shadow_run(&self, batches: Vec<Batch>) -> Result<Vec<Submission>> {
+        let Some(first) = batches.first() else {
+            return Ok(Vec::new());
+        };
+        if batches.iter().any(|batch| batch.group != first.group) {
+            return Err(Error::Invalid(
+                "a synthetic sequence names more than one worker group".to_owned(),
+            ));
+        }
+        let group = self.group(first.group)?;
+        let mut next = lock(&group.next);
+
+        for batch in &batches {
+            group.check(batch, false, true)?;
+        }
+        batches
+            .into_iter()
+            .map(|batch| {
+                *next += 1;
+                group.hand(*next, Arc::new(batch), false, true)
+            })
+            .collect()
+    }
+
     /// Numbers `batch` for its group and hands it to the group's ranks, as a shadow batch when
     /// `shadow` is set.
     fn numbered(&self, batch: Arc<Batch>, shadow: bool) -> Result<Submission> {

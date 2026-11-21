@@ -40,7 +40,7 @@ use registry::{
 };
 use service::lock;
 use uniserve::interface::Interface;
-use uniserve::model::Call;
+use uniserve::model::Forward;
 use uniserve::objects::{GraphObject, RunnerHostObject};
 use uniserve::request::{Request, RequestId};
 use uniserve::schedule::Bucket as Shape;
@@ -213,9 +213,9 @@ impl InterfaceBackend for RunnerBackend {
             // execute(&mut self, call: &[u8], batch: u32) -> Result<()>
             1 => {
                 let (call_bytes, batch): (Vec<u8>, u32) = uniserve::abi::decode(input)?;
-                let call: Call = uniserve::abi::decode(&call_bytes)?;
+                let call: Forward = uniserve::abi::decode(&call_bytes)?;
                 let mut state = lock(&self.0);
-                reply(state.decide(batch, call.name(), Decision::Execute))
+                reply(state.decide(batch, call.function(), Decision::Execute))
             }
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
@@ -310,16 +310,17 @@ impl std::fmt::Debug for Policy {
 }
 
 impl Policy {
-    /// The runner of `module` (the built-in one when the module registers none, or for a model
-    /// of the engine's own, which `module` is `None` for), warmed up over the prepared
-    /// `buckets`: the runner's captures are what the rank captures.
+    /// The runner of `module` (the one of `builtins`, the built-in packages' module of the same
+    /// generation, when the module registers none, or for a model of the engine's own, which
+    /// `module` is `None` for), warmed up over the prepared `buckets`: the runner's captures are
+    /// what the rank captures.
     ///
     /// # Errors
     ///
-    /// What instantiating the module fails with, and a `warm_up` that fails or captures a shape
+    /// What instantiating the modules fails with, and a `warm_up` that fails or captures a shape
     /// the base did not prepare.
     pub(crate) fn new<'a>(
-        module: Option<&Module>,
+        (builtins, module): (&Module, Option<&Module>),
         buckets: impl IntoIterator<Item = &'a Bucket>,
     ) -> Result<Self> {
         let mut prepared: Vec<Shape> = Vec::new();
@@ -337,7 +338,7 @@ impl Policy {
         objects.register_backend_service(RunnerBackend(Arc::clone(&state)), Access::Write);
         objects.register_backend(GraphBackend(Arc::clone(&state)));
         let mut registry =
-            Registry::with_builtins(module, objects, Budget::MODEL).map_err(refused)?;
+            Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
 
         // The shapes the runner serves are shapes the base prepared, each with the step time
         // the base measures for it; what the runner states of a step time is not read.
@@ -417,7 +418,7 @@ impl Policy {
                 RUNNER,
                 KEY,
                 RUN,
-                &(Call::new(function, tokens), batch, [0u32; 5], requests),
+                &(Forward::new(function, tokens), batch, [0u32; 5], requests),
             )
             .map_err(refused);
 
@@ -437,6 +438,11 @@ fn refused(error: impl std::fmt::Display) -> Error {
 mod tests {
     use super::*;
 
+    /// The built-in packages' module of the source tree, whose runner a case's policy serves.
+    fn builtins() -> &'static Module {
+        registry::tree_builtins().expect("the built-in packages build")
+    }
+
     /// A verification of two rows of eight tokens, its drafter's shape, and a decode of one row.
     fn buckets() -> [Bucket; 3] {
         [
@@ -449,7 +455,7 @@ mod tests {
     #[test]
     fn the_built_in_runner_replays_a_speculating_step_and_then_its_drafter_s_shape() {
         let buckets = buckets();
-        let mut policy = Policy::new(None, buckets.iter()).unwrap();
+        let mut policy = Policy::new((builtins(), None), buckets.iter()).unwrap();
         assert!(buckets.iter().all(|bucket| policy.captures(bucket)));
 
         let requests = [proto::request::RequestId(1), proto::request::RequestId(2)];
@@ -474,7 +480,7 @@ mod tests {
     #[test]
     fn a_deployment_that_prepares_no_drafter_s_shape_computes_each_step_once() {
         let buckets = [Bucket::decode(1, true)];
-        let mut policy = Policy::new(None, buckets.iter()).unwrap();
+        let mut policy = Policy::new((builtins(), None), buckets.iter()).unwrap();
 
         let decisions = policy
             .run("decode", 1, &[proto::request::RequestId(1)], 3)
@@ -487,7 +493,7 @@ mod tests {
     #[test]
     fn the_runner_serves_the_shapes_its_warm_up_returned() {
         let buckets = buckets();
-        let policy = Policy::new(None, buckets.iter()).unwrap();
+        let policy = Policy::new((builtins(), None), buckets.iter()).unwrap();
 
         assert!(buckets.iter().all(|bucket| policy.serves(&bucket.shape())));
     }

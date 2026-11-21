@@ -658,13 +658,15 @@ pub struct HandlerHost {
 }
 
 impl HandlerHost {
-    /// Opens a handler host serving `key` (typically `"/"` for HTTP/1.1) over `uniserve-builtins`
-    /// and an optional deployment `module`.
+    /// Opens a handler host serving `key` (typically `"/"` for HTTP/1.1) over `builtins`, the
+    /// serving generation's built-in packages' module, and an optional deployment `module` of the
+    /// same generation.
     ///
     /// # Errors
     ///
-    /// Returns [`RegistryError`] if `uniserve-builtins` or `module` fails to instantiate.
+    /// Returns [`RegistryError`] if `builtins` or `module` fails to instantiate.
     pub fn new(
+        builtins: &Module,
         module: Option<&Module>,
         key: impl Into<String>,
         context: HandlerContext,
@@ -678,7 +680,7 @@ impl HandlerHost {
         let mut objects = Objects::new();
         objects.register_service::<dyn HandlerHostObject>(Box::new(host_obj.clone()), Access::Read);
         objects.register_service::<dyn ObservationObject>(Box::new(host_obj), Access::Read);
-        let registry = Registry::with_builtins(module, objects, Budget::MODEL)?;
+        let registry = Registry::with_builtins(builtins, module, objects, Budget::MODEL)?;
         let has_root_deployment_override = registry.resolves_in_deployment(INTERFACE, "/");
         Ok(Self {
             registry,
@@ -1444,6 +1446,7 @@ mod tests {
     #[test]
     fn handler_host_dispatches_builtin_routes_by_path_with_root_fallback() {
         let mut host = HandlerHost::new(
+            registry::tree_builtins().expect("the built-in packages build"),
             None,
             "/",
             HandlerContext {
@@ -1557,6 +1560,7 @@ mod tests {
     #[test]
     fn request_policy_isolates_admin_enforces_api_key_limits_and_rejects_malformed_http() {
         let mut host = HandlerHost::new(
+            registry::tree_builtins().expect("the built-in packages build"),
             None,
             "/",
             HandlerContext {
@@ -1721,7 +1725,7 @@ mod tests {
 
     #[test]
     fn handler_host_closes_respond_spans_for_request_probes() {
-        crate::probes::start(None);
+        crate::probes::start(&testkit::builtins::package(), None);
         assert!(
             crate::probes::attached("Handler::respond"),
             "request-probes must attach to Handler::respond"
@@ -1774,7 +1778,8 @@ mod tests {
 
     #[test]
     fn handler_host_dispatches_dynamo_frames_and_builtin_processors() {
-        let mut host = HandlerHost::new(None, "/", HandlerContext::default())
+        let builtins = registry::tree_builtins().expect("the built-in packages build");
+        let mut host = HandlerHost::new(builtins, None, "/", HandlerContext::default())
             .expect("instantiate HandlerHost");
 
         // Built-in `Processor` registrations are callable by checkpoint architecture.
@@ -1842,11 +1847,11 @@ mod tests {
                 assert_eq!(consumed, frame.len());
                 assert_eq!(key, "/dynamo");
                 assert!(request.is_streamed());
-                let Some(Action::Chat(chat_body)) = request.action() else {
-                    panic!("expected Action::Chat from DynamoHandler");
+                let Some(Action::Completion(body)) = request.action() else {
+                    panic!("expected Action::Completion from DynamoHandler");
                 };
-                let doc: serde_json::Value = serde_json::from_slice(chat_body).unwrap();
-                assert_eq!(doc["prompt_token_ids"], serde_json::json!([10, 20, 30]));
+                let doc: serde_json::Value = serde_json::from_slice(body).unwrap();
+                assert_eq!(doc["prompt"], serde_json::json!([10, 20, 30]));
             }
             other => panic!("expected Compute from Dynamo frame, got {other:?}"),
         }
@@ -1889,6 +1894,7 @@ mod tests {
             }
         });
         let mut host = HandlerHost::new(
+            registry::tree_builtins().expect("the built-in packages build"),
             None,
             "/",
             HandlerContext {

@@ -118,7 +118,7 @@ use crate::runner::{Forward, GraphOptions, Measure, Runner};
 use crate::runner::{address, element_bytes, performed, settle};
 
 /// The channels of a decoded raster and of its packed bytes: red, green and blue.
-const CHANNELS: u64 = rgb::CHANNELS as u64;
+const CHANNELS: u64 = uniserve::video::RGB_CHANNELS as u64;
 
 /// The element type a tail travels as between the decoder ranks: bytes, so its element count is
 /// its bytes whatever the decoder's element type.
@@ -1181,6 +1181,8 @@ impl Forward for DecoderRunner {
     /// splice, or of every distinct splice of its timeline when none is staged, and a track
     /// bucket's its PCM.
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
+        // The base's calls of operators in this forward resolve in the pipeline's modules.
+        let _packages = ops::packages::enter(self.model.packages());
         let Extent::Clip {
             frames,
             height,
@@ -1225,11 +1227,16 @@ impl Runner for DecoderRunner {
         self.instance(Arc::clone(&self.model), graphs)
     }
 
-    fn measure(&self, _options: &GraphOptions, model: Option<&Model>) -> Result<Option<Measure>> {
+    fn measure(
+        &self,
+        _options: &GraphOptions,
+        model: Option<&Model>,
+        kernels: &Arc<ops::Generation>,
+    ) -> Result<Option<Measure>> {
         let Some(model) = model.and_then(Model::video) else {
             return Ok(None);
         };
-        let graphs = self.graphs.measuring(self.graphs.kernels(), 0)?;
+        let graphs = self.graphs.measuring(Arc::clone(kernels), 0)?;
         Ok(Some(Measure {
             storage: 0,
             instance: self.instance(Arc::clone(model), graphs)?,

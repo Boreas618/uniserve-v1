@@ -22,7 +22,7 @@ struct Trapping {
 }
 
 impl Model for Trapping {
-    type State = Qwen3State;
+    type Contexts = Qwen3State;
 
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
         Ok(Self {
@@ -31,11 +31,11 @@ impl Model for Trapping {
         })
     }
 
-    fn state(&self) -> Qwen3State {
-        self.model.state()
+    fn contexts(&self) -> Qwen3State {
+        self.model.contexts()
     }
 
-    fn next(&self, request: &Request) -> Option<Call> {
+    fn next(&self, request: &Request) -> Option<Forward> {
         self.model.next(request)
     }
 

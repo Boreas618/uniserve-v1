@@ -1,4 +1,4 @@
-//! End-to-end C6 verification: raw connection bytes managed by `uniserve_core::connections::Connections`
+//! End-to-end verification: raw connection bytes managed by `uniserve_core::connections::Connections`
 //! flow through the engine-hosted wasm32 `Handler` (`uniserve-builtins`: `http-api`, `openai`,
 //! `sql-query`, `telemetry`) with zero HTTP crate or wasm runtime in the daemon.
 
@@ -17,6 +17,7 @@ fn feed(conns: &mut Connections, input: ConnInput) {
 fn http_api_wasm_handler_serves_health_models_chat_metrics_and_sql_over_connections() {
     let mut conns = Connections::new([0]);
     let mut host = HandlerHost::new(
+        registry::tree_builtins().expect("the built-in packages build"),
         None,
         "/",
         HandlerContext {
@@ -29,6 +30,7 @@ fn http_api_wasm_handler_serves_health_models_chat_metrics_and_sql_over_connecti
     .expect("instantiate HandlerHost over uniserve-builtins");
 
     // 1. Accept connection & deliver partial HTTP request -> NeedMore (0 bytes consumed).
+    feed(&mut conns, ConnInput::Take { listener: 0 });
     feed(
         &mut conns,
         ConnInput::Accept {
@@ -108,7 +110,8 @@ fn http_api_wasm_handler_serves_health_models_chat_metrics_and_sql_over_connecti
     }
 
     // 4. `POST /v1/chat/completions` -> Compute request -> `Handler::respond` produces OpenAI JSON.
-    let body = br#"{"model":"qwen3-mock","messages":[{"role":"user","content":"hi"}],"max_tokens":4}"#;
+    let body =
+        br#"{"model":"qwen3-mock","messages":[{"role":"user","content":"hi"}],"max_tokens":4}"#;
     let chat_req = format!(
         "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
         body.len(),
@@ -134,8 +137,15 @@ fn http_api_wasm_handler_serves_health_models_chat_metrics_and_sql_over_connecti
                         cached_tokens: 0,
                     },
                 },
+                Output::Done(Usage {
+                    prompt_tokens: 3,
+                    completion_tokens: 1,
+                    cached_tokens: 0,
+                }),
             ];
-            let wire = host.respond(&key, &request, &outputs).expect("respond chat");
+            let wire = host
+                .respond(&key, &request, &outputs)
+                .expect("respond chat");
             let text = String::from_utf8_lossy(&wire);
             assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
             assert!(text.contains("hello"), "{text}");
@@ -168,7 +178,10 @@ fn http_api_wasm_handler_serves_health_models_chat_metrics_and_sql_over_connecti
         sql_body.len(),
         std::str::from_utf8(sql_body).unwrap()
     );
-    match host.accept(sql_req.as_bytes()).expect("accept /admin/query") {
+    match host
+        .accept(sql_req.as_bytes())
+        .expect("accept /admin/query")
+    {
         AcceptedFrame::Reply { bytes, .. } => {
             let text = String::from_utf8_lossy(&bytes);
             assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");

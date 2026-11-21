@@ -514,14 +514,17 @@ impl MainProcess {
         }));
     }
 
-    /// `ApplyProgram`: classifies and, when host-only, swaps the deployment package's CPU-side
-    /// programs (`Schedule`, `Handler`, `Controller`, `Processor`, `KvPolicy`, host-only `Probe`s)
-    /// at the next step boundary (`Effect::Program`) without touching CUDA graphs or KV storage.
+    /// `ApplyProgram`: replaces the serving generation's packages (the built-in packages and the
+    /// deployment's) with `req`'s at the next step boundary (`Effect::Program`) when their modules
+    /// compute on the devices as the serving ones do (`modules::computes_alike`: every layer's
+    /// device slice and the device probe attachments are the same), so only host code differs;
+    /// the models, kernels, graphs and contexts keep serving untouched.
     ///
-    /// If either the currently serving package or `req`'s target package registers any device-side
-    /// or graph-shaping interface (`Model`, `Kernel`, `Runner`, `Tier`) or changes device probe
-    /// attachments, returns `ProgramApplied { swapped: false, wasm }` with no live state mutated
-    /// (and the compiled `.wasm` cached for the `Effect::Generation` that follows).
+    /// The target's modules are built here, or installed from the bytes a sibling replica built
+    /// (`req.built_builtins`, `req.built`), and validated (its schedule, its handler) before any
+    /// serving state changes. A target that computes otherwise replies
+    /// `ProgramApplied { swapped: false }` with nothing changed, its modules kept for the
+    /// generation that follows. Either reply hands back the target's modules for the siblings.
     pub(super) fn apply_program(&mut self, front: usize, req: wire::ApplyProgram) {
         let id = req.id;
         if let Some(refusal) = self.lifecycle.boundary_refusal() {
@@ -540,76 +543,74 @@ impl MainProcess {
             return self.operated(front, id, Err(starting()));
         };
         let binding = Arc::clone(&engine.binding);
-        let serving = self.options.package.clone();
-        let target = req.directory.map(|directory| proto::config::Package {
-            directory,
-            digest: req.digest,
-        });
-        let incoming_wasm = req.wasm;
+        let serving = (self.options.builtins.clone(), self.options.package.clone());
+        let target = (
+            proto::config::Package {
+                directory: req.builtins,
+                digest: req.builtins_digest,
+                kernels: proto::config::Package::kernels_of(req.builtins_kernels),
+            },
+            req.directory.map(|directory| proto::config::Package {
+                directory,
+                digest: req.digest,
+                kernels: proto::config::Package::kernels_of(req.kernels),
+            }),
+        );
+        let handed = (
+            req.built_builtins.map(crate::modules::Built::from),
+            req.built.map(crate::modules::Built::from),
+        );
 
         self.work(Box::new(move || {
-            let prepared = (|| -> Result<Option<(Option<registry::Module>, Vec<u8>)>> {
-                let (module, wasm) = match target.as_ref() {
-                    Some(pkg) => {
-                        let loaded = if !incoming_wasm.is_empty() {
-                            crate::modules::install_wasm(pkg, &incoming_wasm)?
-                        } else {
-                            crate::modules::module(pkg)?
-                        };
-                        let bytes = loaded.bytes().to_vec();
-                        (Some(loaded), bytes)
-                    }
-                    None => (None, Vec::new()),
-                };
-                let device_changed = crate::modules::affects_device_graphs(serving.as_ref())?
-                    || crate::modules::affects_device_graphs(target.as_ref())?
-                    || crate::probes::device(target.as_ref())
-                        != crate::probes::device(serving.as_ref());
-                if device_changed {
-                    return Ok(None);
+            let prepared = (|| -> Result<Program> {
+                let builtins = crate::modules::installed(&target.0, handed.0.as_ref())?;
+                let module = target
+                    .1
+                    .as_ref()
+                    .map(|package| crate::modules::installed(package, handed.1.as_ref()))
+                    .transpose()?;
+                let built = (
+                    crate::modules::Built::of(&builtins),
+                    module.as_ref().map(crate::modules::Built::of),
+                );
+                let alike = crate::modules::computes_alike(
+                    (&serving.0, serving.1.as_ref()),
+                    (&target.0, target.1.as_ref()),
+                )?;
+                if !alike {
+                    return Ok(Program::Generation(built));
                 }
-                // Validate both Schedule and Handler registration before touching serving state.
-                if let Some(module) = module.as_ref() {
-                    crate::scheduler::Scheduler::check_schedule(module)
-                        .map_err(|fault| anyhow::anyhow!("the program's schedule: {fault}"))?;
-                    super::handlers::HandlerHost::new(
-                        Some(module),
-                        "/",
-                        super::handlers::HandlerContext::default(),
-                    )
-                    .map_err(|error| anyhow::anyhow!("the program's handler: {error}"))?;
-                }
+
+                // The target's host programs are validated before any serving state changes.
+                crate::scheduler::Scheduler::check_schedule(&builtins, module.as_ref())
+                    .map_err(|fault| anyhow::anyhow!("the program's schedule: {fault}"))?;
+                super::handlers::HandlerHost::new(
+                    &builtins,
+                    module.as_ref(),
+                    "/",
+                    super::handlers::HandlerContext::default(),
+                )
+                .map_err(|error| anyhow::anyhow!("the program's handler: {error}"))?;
                 binding.on_peers(&RankOperation::ServeProbes {
-                    package: target.clone(),
-                    wasm: wasm.clone(),
+                    builtins: target.0.clone(),
+                    package: target.1.clone(),
+                    built: Box::new(built.clone()),
                 })?;
-                Ok(Some((module, wasm)))
+                Ok(Program::Swap((builtins, module), built))
             })();
             match prepared {
-                Ok(Some((module, wasm))) => Completed::InstallProgram {
+                Ok(Program::Swap(schedule, built)) => Completed::InstallProgram {
                     front,
                     id,
-                    package: target,
-                    module,
-                    wasm,
+                    target,
+                    schedule,
+                    built,
                 },
-                Ok(None) => {
-                    let wasm = target
-                        .as_ref()
-                        .and_then(|pkg| crate::modules::module(pkg).ok())
-                        .map(|module| module.bytes().to_vec())
-                        .unwrap_or_default();
-                    Completed::Operated {
-                        front,
-                        id,
-                        result: Ok(Some(wire::operated::Reports::ProgramApplied(
-                            wire::ProgramApplied {
-                                swapped: false,
-                                wasm,
-                            },
-                        ))),
-                    }
-                }
+                Ok(Program::Generation(built)) => Completed::Operated {
+                    front,
+                    id,
+                    result: Ok(Some(program_applied(false, built))),
+                },
                 Err(error) => Completed::Operated {
                     front,
                     id,
@@ -640,18 +641,25 @@ impl MainProcess {
             .map_err(|error| anyhow::anyhow!("the generation's graph options: {error}"));
         let options = stated.and_then(|stated| match stated {
             Some(stated) if stated != self.options => {
-                // A generation whose package's probes attach to other device functions captures every
-                // graph again, with the stamps moved.
-                let recapture = crate::probes::device(stated.package.as_ref())
-                    != crate::probes::device(self.options.package.as_ref());
+                // A generation whose packages' probes attach to other device functions captures
+                // every graph again, with the stamps moved.
+                let recapture = crate::probes::device(&stated.builtins, stated.package.as_ref())
+                    != crate::probes::device(&self.options.builtins, self.options.package.as_ref());
                 let runners = shapes::runner_options(&self.launch.engine_config, &stated)?;
-                let compared = compared(&self.options, &stated, &self.launch.engine_config)
-                    .map_err(anyhow::Error::msg)?;
+                // A measure loads no model: what a generation of other modules alone compares is
+                // found when it is prepared.
+                let reshapes = stated.reshapes(&self.options);
+                let compared = (
+                    Vec::new(),
+                    self.launch.engine_config.worker.compare_tolerance,
+                );
                 Ok(Some(generation::Options {
                     stated,
                     runners,
+                    reshapes,
                     recapture,
                     compared,
+                    serving: self.options.clone(),
                 }))
             }
             _ => Ok(None),
@@ -849,6 +857,30 @@ pub(super) fn lowered_shares(
     Ok((lowered, fractions))
 }
 
+/// What a program's modules take, as `MainProcess::apply_program` classifies them: a swap at the
+/// next step boundary of the schedule's modules, or a generation; either with the modules built,
+/// as the reply hands them to the siblings.
+enum Program {
+    Swap(
+        (registry::Module, Option<registry::Module>),
+        (crate::modules::Built, Option<crate::modules::Built>),
+    ),
+    Generation((crate::modules::Built, Option<crate::modules::Built>)),
+}
+
+/// The reply to `ApplyProgram`: whether the program `swapped`, and the modules it was of, the
+/// built-in packages' and the deployment's.
+pub(super) fn program_applied(
+    swapped: bool,
+    (builtins, package): (crate::modules::Built, Option<crate::modules::Built>),
+) -> wire::operated::Reports {
+    wire::operated::Reports::ProgramApplied(wire::ProgramApplied {
+        swapped,
+        builtins: Some(builtins.into()),
+        package: package.map(Into::into),
+    })
+}
+
 /// Why an operation is refused while the engine starts.
 pub(super) fn starting() -> anyhow::Error {
     anyhow::anyhow!("the engine is starting and holds nothing to operate on yet")
@@ -926,27 +958,38 @@ pub(super) fn device_bytes(devices: &[wire::DeviceBytes]) -> Result<BTreeMap<[u8
 }
 
 /// The functions a generation of the graph options `stated` changes against the serving ones,
-/// `serving`: when the deployment module changed, every path either module registers a kernel at.
-/// A path the new module registers is computed by its kernel and compared with what the serving
-/// side computes the call with (the serving module's kernel covering the call, else the base's);
-/// a path only the serving module registers is computed by the base's kernel on the new side and
-/// compared with the serving module's. The second value is the deployment's tolerance of their
-/// difference (`worker_config.compare_tolerance`).
+/// `serving`: for each module that changed, the deployment's or the built-in packages', every
+/// path either side's module registers a kernel at. A path the new module registers is computed
+/// by its kernel and compared with what the serving side computes the call with (the serving
+/// module's kernel covering the call, else the base's); a path only the serving module registers
+/// is computed by the base's kernel on the new side and compared with the serving module's. The
+/// second value is the deployment's tolerance of their difference
+/// (`worker_config.compare_tolerance`).
 ///
 /// # Errors
 ///
-/// A deployment module that does not build or whose `main` fails.
+/// A module that does not build or whose `main` fails.
 pub(super) fn compared(
     serving: &proto::config::GraphOptions,
     stated: &proto::config::GraphOptions,
     config: &proto::config::EngineConfig,
 ) -> std::result::Result<(Vec<String>, f32), String> {
-    if serving.package == stated.package {
+    // Each module's package on the serving side and on the generation's.
+    let modules = [
+        (serving.package.as_ref(), stated.package.as_ref()),
+        (Some(&serving.builtins), Some(&stated.builtins)),
+    ];
+    if modules.iter().all(|(serving, stated)| serving == stated) {
         return Ok((Vec::new(), 0.0));
     }
     let paths = |package| crate::package::kernels(package).map_err(|error| error.to_string());
-    let mut changed = paths(stated.package.as_ref())?;
-    changed.extend(paths(serving.package.as_ref())?);
+    let mut changed = std::collections::BTreeSet::new();
+    for (serving, stated) in modules {
+        if serving != stated {
+            changed.extend(paths(stated)?);
+            changed.extend(paths(serving)?);
+        }
+    }
     Ok((
         changed.into_iter().collect(),
         config.worker.compare_tolerance,

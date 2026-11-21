@@ -122,6 +122,7 @@ pub fn launch(name: &str, schedulers: usize) -> EngineArgs {
         profiling: Default::default(),
         kv_events: Default::default(),
         package: None,
+        builtins: crate::builtins::package(),
     };
     let mut args = EngineArgs::new(config);
     args.deployment = format!("deployment-{}", uuid::Uuid::new_v4().simple());

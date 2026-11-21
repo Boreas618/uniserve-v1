@@ -231,7 +231,13 @@ pub fn paired(
 /// whose file differs is another checkpoint's tensor of the same name, whose bytes the device
 /// does not hold. Any other weight gives `None`: its bytes are the checkpoint's to give.
 fn slots_of(serving: &WeightKey, target: &WeightKey) -> Option<Vec<usize>> {
-    let stack = serving.layout == WeightLayout::UP_GATE || serving.layout == WeightLayout::DOWN;
+    let stack = matches!(
+        serving.layout,
+        WeightLayout::UP_GATE
+            | WeightLayout::DOWN
+            | WeightLayout::UP_GATE_BLOCK_K
+            | WeightLayout::DOWN_BLOCK_K
+    );
     if serving.layout != target.layout || !stack {
         return None;
     }
