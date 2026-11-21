@@ -9,6 +9,13 @@
 //! `UNISERVE_TRACE_OUT` is set for step-by-step TLC checking against `Registry.tla`,
 //! `Connections.tla`, `Requests.tla`, and `Contexts.tla`.
 
+// This test is the machines' harness, not a machine: it reads `UNISERVE_TRACE_OUT` and writes the
+// traces it exports to files, which the core's own code may not do (`core/clippy.toml`).
+#![allow(
+    clippy::disallowed_methods,
+    reason = "the trace exporter writes files and reads its output directory from the environment"
+)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
