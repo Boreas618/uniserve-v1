@@ -258,13 +258,16 @@ pub trait VocabularyObject: Send {
     fn encode(&self, text: &str) -> Result<Vec<u32>>;
 }
 
-/// Model-agnostic media container decoding, resampling, encoding, and MP4 muxing lent by the
-/// base (`backends/media`) to host-side packages (`Processor` and `Handler`).
+/// Model-agnostic media container decoding, probing, resizing, encoding, and MP4 muxing lent by
+/// the base (`backends/media`) to host-side packages (`Processor` and `Handler`).
 #[interface(name = "Media")]
 pub trait MediaObject: Send {
     /// Decodes an image container (EXIF orientation applied) into `(width, height, rgb24)`.
     fn decode_image(&self, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)>;
     /// Probes an `"image"`, `"video"`, or `"audio"` container and returns JSON metadata bytes.
+    /// An image's are `{"kind": "image", "width", "height"}`, its displayed size (EXIF
+    /// orientation applied), the size [`Self::decode_image`] decodes it to; an image the base
+    /// would not decode (an unread format, more pixels than its decoder reads) is refused here.
     fn probe(&self, kind: &str, bytes: &[u8]) -> Result<Vec<u8>>;
     /// Resizes `rgb` (`src = (w, h)`) with LANCZOS to `resized = (w, h)` and keeps
     /// `crop = (left, top, width, height)`.
@@ -274,15 +277,6 @@ pub trait MediaObject: Send {
         src: (u32, u32),
         resized: (u32, u32),
         crop: (u32, u32, u32, u32),
-    ) -> Result<Vec<u8>>;
-    /// Resamples planar u8 channels (`[channels, src_h, src_w]`) to `(dst_w, dst_h)` with
-    /// antialiased bicubic filtering.
-    fn resample_bicubic(
-        &self,
-        planes: &[u8],
-        channels: u32,
-        src: (u32, u32),
-        dst: (u32, u32),
     ) -> Result<Vec<u8>>;
     /// Decodes a video container to RGB24 frames at `fps` scaled to `(width, height)`, keeping
     /// `frames` frames from `start_frame`.

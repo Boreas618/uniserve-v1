@@ -69,22 +69,36 @@ impl Modules {
     }
 }
 
+/// The media backend each processor instance is lent as the base's `Media` object: a service
+/// made per instance. The engine lends its media child's ([`HostMedia`]), the process boundary
+/// where the client's containers are probed and decoded.
+pub(crate) type Media = Arc<dyn Fn() -> Box<dyn MediaObject> + Send + Sync>;
+
 /// The processors of one checkpoint, by the generation whose modules register them.
 pub(crate) struct Processors {
     checkpoint: PathBuf,
     /// The architecture the checkpoint declares, `None` for one that declares none.
     architecture: Option<String>,
+    /// The media backend lent to every instance.
+    media: Media,
     /// The open pools, the most recently used first.
     pools: Mutex<VecDeque<(Modules, Arc<Pool>)>>,
 }
 
 impl Processors {
     /// The processors of the checkpoint at `checkpoint`, opened as their generations' requests
-    /// arrive.
+    /// arrive, lent the engine's media backend.
     pub(crate) fn new(checkpoint: &Path) -> Self {
+        Self::with_media(checkpoint, Arc::new(|| Box::new(HostMedia)))
+    }
+
+    /// The processors of the checkpoint at `checkpoint`, lent `media` as the base's media
+    /// backend.
+    pub(crate) fn with_media(checkpoint: &Path, media: Media) -> Self {
         Self {
             checkpoint: checkpoint.to_path_buf(),
             architecture: super::architecture(checkpoint).ok(),
+            media,
             pools: Mutex::new(VecDeque::new()),
         }
     }
@@ -130,7 +144,7 @@ impl Processors {
             FileBackend(Files::at(self.checkpoint.clone())),
             Access::Read,
         );
-        objects.register_service::<dyn MediaObject>(Box::new(HostMedia), Access::Read);
+        objects.register_service::<dyn MediaObject>((self.media)(), Access::Read);
         // The checkpoint is the store's ambient service, which every module instance reads.
         let checkpoint: Handle = 0;
         let mut registry =
@@ -184,6 +198,7 @@ impl Processors {
             package,
             architecture: self.architecture.clone()?,
             checkpoint: self.checkpoint.clone(),
+            media: Arc::clone(&self.media),
             idle: Mutex::new(Vec::new()),
         }))
     }
@@ -195,6 +210,7 @@ struct Pool {
     package: Option<Module>,
     architecture: String,
     checkpoint: PathBuf,
+    media: Media,
     idle: Mutex<Vec<Instance>>,
 }
 
@@ -242,7 +258,7 @@ impl Pool {
             FileBackend(Files::at(self.checkpoint.clone())),
             Access::Read,
         );
-        objects.register_service::<dyn MediaObject>(Box::new(HostMedia), Access::Read);
+        objects.register_service::<dyn MediaObject>((self.media)(), Access::Read);
         // The checkpoint is the store's ambient service, which every module instance reads.
         let checkpoint: Handle = 0;
         let mut registry =

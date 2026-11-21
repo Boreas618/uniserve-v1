@@ -1,7 +1,9 @@
 //! Model-agnostic `MediaObject` host backend over `backends/media`.
 //!
 //! Exposes pure container decoding, probing, LANCZOS image resizing, H.264/AAC encoding, and MP4
-//! muxing to host-side WebAssembly packages (`Processor`, `Handler`) with zero model knowledge.
+//! muxing to host-side WebAssembly packages (`Processor`, `Handler`) with zero model knowledge,
+//! and decodes the frame of an image a model's content function encodes
+//! (`runner::step::content`).
 //!
 //! The extents a package passes are its own, so every result is sized with checked arithmetic
 //! and refused before the host does the work when it exceeds [`PACKAGE_BYTES`], the most a
@@ -14,7 +16,7 @@ use media::codec::{Rgb24Frames, encode_audio_track, encode_video_unit};
 use media::mux::Container;
 use media::probe::{decoded_track, probe_container, probe_image, readable};
 use media::read::{AudioTransform, ImageTransform, VideoClip, read_audio, read_image, read_video};
-use media::resample::{bicubic_antialias_u8, lanczos_resize};
+use media::resample::lanczos_resize;
 use serde_json::json;
 use uniserve::objects::MediaObject;
 use uniserve::{Error, Result};
@@ -46,6 +48,26 @@ fn result_bytes(what: &str, factors: &[u64]) -> Result<usize> {
         })
 }
 
+/// The facts of an image the reader decodes: its header probed in the media child, and its
+/// displayed size within the readers' pixel bound.
+///
+/// # Errors
+///
+/// An image the child cannot read, or one of more pixels than the reader decodes.
+fn readable_image(bytes: &[u8]) -> Result<media::probe::ImageFacts> {
+    let facts = probe_image(bytes).map_err(|err| Error::new(err.to_string()))?;
+    let pixels = u64::from(facts.width) * u64::from(facts.height);
+    if pixels > readable::IMAGE_PIXELS {
+        return Err(Error::new(format!(
+            "an image of {}x{} pixels exceeds the {} the reader decodes",
+            facts.width,
+            facts.height,
+            readable::IMAGE_PIXELS
+        )));
+    }
+    Ok(facts)
+}
+
 /// Stateless host service implementing [`MediaObject`] over `backends/media`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct HostMedia;
@@ -54,16 +76,8 @@ impl MediaObject for HostMedia {
     fn decode_image(&self, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
         // The header and the pixels are decoded in the media child; the size the header states
         // is checked against the readers' pixel bound before the result is allocated.
-        let facts = probe_image(bytes).map_err(|err| Error::new(err.to_string()))?;
+        let facts = readable_image(bytes)?;
         let pixels = u64::from(facts.width) * u64::from(facts.height);
-        if pixels > readable::IMAGE_PIXELS {
-            return Err(Error::new(format!(
-                "an image of {}x{} pixels exceeds the {} the reader decodes",
-                facts.width,
-                facts.height,
-                readable::IMAGE_PIXELS
-            )));
-        }
         let transform = ImageTransform {
             resized: (facts.width, facts.height),
             window: (0, 0, facts.width, facts.height),
@@ -77,7 +91,9 @@ impl MediaObject for HostMedia {
     fn probe(&self, kind: &str, bytes: &[u8]) -> Result<Vec<u8>> {
         match kind {
             "image" => {
-                let facts = probe_image(bytes).map_err(|err| Error::new(err.to_string()))?;
+                // An image the decoder would refuse is refused when it is probed, so a request
+                // whose image its processor sized decodes it when its content is encoded.
+                let facts = readable_image(bytes)?;
                 serde_json::to_vec(&json!({
                     "kind": "image",
                     "width": facts.width,
@@ -175,21 +191,6 @@ impl MediaObject for HostMedia {
             out.extend_from_slice(&resized[start..start + row_len]);
         }
         Ok(out)
-    }
-
-    fn resample_bicubic(
-        &self,
-        planes: &[u8],
-        channels: u32,
-        (src_w, src_h): (u32, u32),
-        (dst_w, dst_h): (u32, u32),
-    ) -> Result<Vec<u8>> {
-        result_bytes(
-            "a resampled image",
-            &[u64::from(channels), u64::from(dst_w), u64::from(dst_h)],
-        )?;
-        bicubic_antialias_u8(planes, channels as usize, src_h, src_w, dst_h, dst_w)
-            .map_err(|err| Error::new(err.to_string()))
     }
 
     fn decode_video(
@@ -320,17 +321,12 @@ impl MediaObject for HostMedia {
 mod tests {
     use super::*;
 
-    /// A result a package could not receive is refused before the host does its work: an
-    /// enlargement, a resize or a decoded clip or track beyond the package's memory, and extents
-    /// whose byte count overflows.
+    /// A result a package could not receive is refused before the host does its work: a resize
+    /// or a decoded clip or track beyond the package's memory, and extents whose byte count
+    /// overflows.
     #[test]
     fn results_beyond_a_package_memory_are_refused_before_the_work() {
         let media = HostMedia;
-        assert!(
-            media
-                .resample_bicubic(&[0; 3], 3, (1, 1), (65_535, 65_535))
-                .is_err()
-        );
         assert!(
             media
                 .resize_image(&[0; 3], (1, 1), (65_535, 65_535), (0, 0, 65_535, 65_535))

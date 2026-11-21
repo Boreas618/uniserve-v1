@@ -2,11 +2,12 @@
 //!
 //! Replaces separate vision runners and hardcoded feature/coordinate buffers with one
 //! declaration-driven [`ContentState`] derived purely from a model's `Context::content()` fields.
-//! On write steps (`encode`), each declared field is viewed directly inside the rank's
-//! [`BufferMemory`] block and passed to `Model::forward("encode")` alongside the opaque host
-//! payload prepared by `Processor::render`. On read steps (`prefill`), each block's fields are
-//! copied into fixed-address device staging tensors (suitable for CUDA graph replay) alongside a
-//! `[tokens, 1]` U8 validity mask.
+//! On write steps (`encode`), the base decodes the input's container (the client's bytes, as
+//! `Processor::render` stated them) through its media backend into a host frame `[height, width,
+//! 3]` of 8-bit RGB, views each declared field directly inside the rank's [`BufferMemory`] block,
+//! and passes both to `Model::forward("encode")`, whose kernels prepare the frame on the device.
+//! On read steps (`prefill`), each block's fields are copied into fixed-address device staging
+//! tensors (suitable for CUDA graph replay) alongside a `[tokens, 1]` U8 validity mask.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -17,6 +18,7 @@ use nn::ContentBatch;
 use ops::allocator::ALIGNMENT;
 use platform::Stream;
 use tensor::{DType, Device, Tensor};
+use uniserve::objects::MediaObject as _;
 
 use crate::batch::{Batch, BatchOutput, Rows, TimingCounters, VisionRows};
 use crate::error::{Error, Result};
@@ -25,6 +27,7 @@ use crate::memory::buffers::{BufferMemory, UNIT_BYTES};
 use crate::memory::context::StateField;
 use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::package::PackageModel;
+use crate::package::media::HostMedia;
 use crate::runner::{DeviceCopy, address, issue, performed, refused, settle};
 
 /// Default concurrent content entries sized into a rank's content buffer region.
@@ -325,8 +328,10 @@ impl ContentState {
         })
     }
 
-    /// Executes a content-encoding batch by lending each row's opaque host payload and direct
-    /// writable views into its [`BufferMemory`] block to `Model::forward("encode")`.
+    /// Executes a content-encoding batch: decodes each row's container into its frame through
+    /// the base's media backend, and lends the frame and direct writable views into its
+    /// [`BufferMemory`] block to `Model::forward("encode")`. A container the backend cannot
+    /// decode refuses its call alone.
     pub(crate) fn serve_encode(
         &self,
         model: &PackageModel,
@@ -387,9 +392,21 @@ impl ContentState {
                 continue;
             }
 
+            // The frame the model's encode prepares: the image decoded in the media child, within
+            // the readers' pixel bound, as interleaved 8-bit RGB rows.
+            let (width, height, rgb) = match HostMedia.decode_image(bytes) {
+                Ok(decoded) => decoded,
+                Err(error) => {
+                    calls.push(refused(format!("decoding the content input: {error}")));
+                    continue;
+                }
+            };
             launched.get_or_insert_with(Instant::now);
-            let payload = Tensor::from_slice(bytes.as_ref(), bytes.len(), &Device::Cpu)?;
-            let staging_bytes = bytes
+            let payload =
+                Tensor::from_slice(&rgb, (height as usize, width as usize, 3), &Device::Cpu)?;
+            // The staging the eager run moves host tensors through: the frame, and room for the
+            // small tensors the encode computes on the host (filters, coordinates).
+            let staging_bytes = rgb
                 .len()
                 .saturating_mul(2)
                 .saturating_add(4 * 1024 * 1024)

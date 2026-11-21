@@ -7,7 +7,7 @@ use layers::nn::{
 use layers::ops::{Accept, AcceptArgs, DEFAULT_SPAN};
 use layers::prelude::*;
 use layers::quantization::Quantization;
-use qwen3_vl::{VisionConfig, VisionTower};
+use qwen3_vl::{ImageRules, VisionConfig, VisionTower};
 use uniserve::compute;
 
 use crate::attention::{AttentionCoords, GatedAttention};
@@ -333,11 +333,14 @@ impl Model for Qwen36 {
 
         let vision = VisionConfig::read(checkpoint, "config.json")?;
         let image_width = vision.out_hidden;
+        // The tower's `encode` resizes, normalizes and patches each decoded frame by the
+        // checkpoint's image processor; a checkpoint that states none encodes no image.
         let visual = VisionTower::new(
             vision,
             &checkpoint.weights(dtype).at("model").at("visual"),
             &config.quantization,
-        )?;
+        )?
+        .with_images(ImageRules::open(checkpoint).ok())?;
         let (rotary, mrope) = text.rotaries()?;
         let drafts = checkpoint.drafts();
         let mtp = if drafts > 0 {

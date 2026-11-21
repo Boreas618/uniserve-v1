@@ -1196,6 +1196,7 @@ dependencies = [
 name = "qwen3-vl"
 version = "2.0.0"
 dependencies = [
+ "chat",
  "layers",
  "serde",
  "serde_json",

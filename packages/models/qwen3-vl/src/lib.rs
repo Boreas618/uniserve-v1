@@ -18,8 +18,12 @@
 //!
 //! | Call | What it computes | Here |
 //! | --- | --- | --- |
-//! | `encode` | One image's merged rows, from its patch rows, into the context | [`VisionTower::encode`] |
+//! | `encode` | One image's merged rows, from the frame the base decoded, into the context | [`VisionTower::encode`] |
 //! | a prefill | The image rows in place of their placeholders' embeddings | [`place`] |
+//!
+//! Its processor renders the prompt and sizes each image from its probed dimensions
+//! ([`render`]); the frame's resize, normalization and patching are the encode's kernels on the
+//! device (`resize_bicubic`, `patchify`), by the rules the checkpoint's image processor states.
 //!
 //! A model that computes a prompt whole (a text encoder) places its images itself, by the
 //! prompt's coordinates ([`rope_index`]) and image rows ([`vision_rows`]).
@@ -27,17 +31,17 @@
 pub mod processor;
 
 pub use processor::{
-    IMAGE_PAD as PROCESSOR_IMAGE_PAD, ImageRules, ProcessorConfig, SAMPLE_FPS, VIDEO_PAD,
-    VISION_END, VISION_START, VisionError, VisionGrid, block_coordinates, position_span,
-    sample_frames,
+    IMAGE_PAD as PROCESSOR_IMAGE_PAD, ImageBlock, ImageRules, ProcessorConfig, SAMPLE_FPS,
+    VIDEO_PAD, VISION_END, VISION_START, VisionError, VisionGrid, block_coordinates, position_span,
+    render, sample_frames,
 };
 
 use layers::quantization::Quantization;
 use layers::nn::{Linear, Rotary};
 use layers::ops::{
     ApplyRotaryEmb, ApplyRotaryEmbArgs, DenseAttentionVarlen, DenseAttentionVarlenArgs, Gelu,
-    GeluArgs, GeluTanh, GeluTanhArgs, LayerNorm as LayerNormOp, LayerNormArgs,
-    Linear as LinearOp, LinearArgs,
+    GeluArgs, GeluTanh, GeluTanhArgs, LayerNorm as LayerNormOp, LayerNormArgs, Linear as LinearOp,
+    LinearArgs, Patchify, PatchifyArgs, ResizeBicubic, ResizeBicubicArgs,
 };
 use layers::prelude::*;
 use serde_json::Value;
@@ -58,9 +62,8 @@ pub const IMAGE_PAD: &str = "<|image_pad|>";
 /// [`IMAGE_PAD`].
 pub const IMAGE_MARKUP: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
-/// The field of an `encode` call's request record that states the image's patch grid,
-/// `"time,rows,columns"`, as the base writes it.
-pub const GRID: &str = "grid";
+/// The channels of a decoded frame: 8-bit RGB.
+const CHANNELS: usize = 3;
 
 /// A tensor the operator `launch` binds.
 fn made(launch: impl FnOnce(&mut Tensor) -> Result<()>) -> Result<Tensor> {
@@ -400,6 +403,9 @@ pub struct VisionTower {
     merger: PatchMerger,
     deepstack_mergers: Vec<PatchMerger>,
     config: VisionConfig,
+    /// The image processor an `encode` resizes, normalizes and patches a frame by; `None` for a
+    /// tower whose checkpoint states none, which encodes no image.
+    images: Option<ImageRules>,
 }
 
 impl VisionTower {
@@ -487,7 +493,38 @@ impl VisionTower {
             merger: merger(weights.at("merger"), false)?,
             deepstack_mergers,
             config,
+            images: None,
         })
+    }
+
+    /// The tower whose `encode` prepares a frame by `images`, the checkpoint's image processor
+    /// (`ImageRules::open`), or by none when the checkpoint states no image processor.
+    ///
+    /// # Errors
+    ///
+    /// A processor that patches otherwise than the tower embeds: another patch size, temporal
+    /// patch or merge, or a tower of other than three input channels.
+    pub fn with_images(mut self, images: Option<ImageRules>) -> Result<Self> {
+        if let Some(rules) = &images {
+            let processor = &rules.config;
+            let tower = &self.config;
+            let patched = [
+                processor.patch_size,
+                processor.temporal_patch_size,
+                processor.merge_size,
+            ]
+            .map(|extent| extent as usize);
+            let embedded = [tower.patch_size, tower.temporal_patch_size, tower.merge];
+            if patched != embedded || tower.in_channels != CHANNELS {
+                return Err(Error::new(format!(
+                    "the image processor patches by {patched:?} (patch, temporal, merge), the \
+                     tower embeds {embedded:?} of {} channels",
+                    tower.in_channels
+                )));
+            }
+        }
+        self.images = images;
+        Ok(self)
     }
 
     /// The position embedding of a grid: the table's rows at the four corners each patch
@@ -630,58 +667,68 @@ impl VisionTower {
 }
 
 impl VisionTower {
-    /// Encodes one image into the model's content-keyed context: writes both the merged vision
-    /// `"features"` (`[rows, out_hidden]`) and relative M-RoPE `"coordinates"` (`[rows, 3]` I32)
-    /// into the declared content fields.
+    /// Encodes one image into the model's context keyed by content: writes its merged rows
+    /// (`"features"`, `[rows, out_hidden]`) and their M-RoPE coordinates relative to the image's
+    /// start (`"coordinates"`, `[rows, 3]` I32, [`block_coordinates`]).
     ///
-    /// When `context.split().0` is a 1D `U8` payload (produced by `ImageRules::encode_input_image`),
-    /// the leading 12 bytes carry `[t, h, w]` little-endian `u32` and the remainder holds the
-    /// packed patch rows moved asynchronously to device. Otherwise `past` is already a `[patches,
-    /// tubelet]` tensor and `grid` is read from `request.extra("grid")`.
+    /// The context's past half is the frame the base decoded from the client's bytes, a host
+    /// tensor `[height, width, 3]` of 8-bit RGB. On the device, the frame is resized to the grid
+    /// the image processor sizes it to ([`ImageRules::grid`], `resize_bicubic`), normalized and
+    /// cut into the tower's patch rows (`patchify`), and the tower runs over them.
+    ///
+    /// An empty past half is the profile run's, which names the kernels an encode launches: a
+    /// black frame of the smallest grid the lent rows hold is encoded the same way.
+    ///
+    /// # Errors
+    ///
+    /// A call lent other than one request, a frame that is not `[height, width, 3]` U8, a tower
+    /// whose checkpoint states no image processor, and an image whose grid the rules refuse.
     pub fn encode(&self, requests: &[Request], context: &mut Context) -> Result<()> {
-        let [request] = requests else {
+        let [_] = requests else {
             return Err(Error::new(format!(
                 "an encode of one image is lent {} requests",
                 requests.len()
             )));
         };
         let mut fields = context.content_fields()?;
-        let (past, _) = context.split();
-        let dtype = self.pos_embed.dtype();
-        let tubelet = self.config.in_channels
-            * self.config.temporal_patch_size
-            * self.config.patch_size
-            * self.config.patch_size;
+        let (frame, _) = context.split();
+        let rules = self.images.as_ref().ok_or_else(|| {
+            Error::new("an encode of a checkpoint that states no image processor")
+        })?;
 
-        let (grid, pixels) = if past.dtype() == DType::U8 && past.shape().len() == 1 {
-            if past.len() == 0 {
-                let merge = self.config.merge;
-                let rows = fields.first().map(|(_, t)| t.len()).unwrap_or(1).max(1);
-                let grid = [1, merge, rows * merge];
-                let patches = grid[0] * grid[1] * grid[2];
-                let zeros = vec![0u8; patches * tubelet * dtype.size()];
-                let host_pixels = Tensor::host(&zeros, &[zeros.len()])?
-                    .view_as(dtype)?
-                    .reshape(&[patches, tubelet])?;
-                (grid, host_pixels.to_device(&self.pos_embed)?)
-            } else {
-                let header = past.narrow(0, 0, 12)?.read_bytes()?;
-                let t = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
-                let h = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-                let w = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
-                let patches = t * h * w;
-                let payload_bytes = patches * tubelet * dtype.size();
-                let raw = past.narrow(0, 12, payload_bytes)?;
-                let host_pixels = raw.view_as(dtype)?.reshape(&[patches, tubelet])?;
-                ([t, h, w], host_pixels.to_device(&self.pos_embed)?)
-            }
+        // The profile run's frame, held for the call.
+        let black;
+        let (grid, frame) = if frame.is_empty() {
+            // The profile run's black frame, at the grid of the lent rows: one row of merge
+            // blocks.
+            let (merge, patch) = (self.config.merge, self.config.patch_size);
+            let rows = fields.first().map_or(1, |(_, field)| field.len()).max(1);
+            let grid = [1, merge, rows * merge];
+            let (height, width) = (grid[1] * patch, grid[2] * patch);
+            let pixels = vec![0_u8; height * width * CHANNELS];
+            black = Tensor::host(&pixels, &[height, width, CHANNELS])?;
+            (grid, &black)
         } else {
-            let g = grid(request)?;
-            let patches = g[0] * g[1] * g[2];
-            (g, past.reshape(&[patches, tubelet])?)
+            let shape = frame.shape();
+            let (&[height, width, CHANNELS], DType::U8) = (shape.as_slice(), frame.dtype()) else {
+                return Err(Error::new(format!(
+                    "an encode is lent a frame of {shape:?} {}, not [height, width, 3] U8",
+                    frame.dtype().name()
+                )));
+            };
+            let side = |side: usize| {
+                u32::try_from(side).map_err(|_| Error::new("a frame side exceeds a u32"))
+            };
+            let grid = rules.grid(side(width)?, side(height)?)?;
+            (
+                [grid.t, grid.h, grid.w].map(|extent| extent as usize),
+                frame,
+            )
         };
+        let pixels = self.pixels(rules, frame, grid)?;
 
         let features = self.forward(grid, &pixels)?;
+        drop(pixels);
         let merged = features
             .narrow(1, 0, self.config.out_hidden)?
             .contiguous()?;
@@ -691,12 +738,13 @@ impl VisionTower {
             self.config.merge as u32,
         )
         .map_err(Error::new)?;
-        let mut coords_row_major = Vec::with_capacity(rows * 3);
-        for row in 0..rows {
-            coords_row_major.push(axes[0][row]);
-            coords_row_major.push(axes[1][row]);
-            coords_row_major.push(axes[2][row]);
-        }
+        // Each row's `[time, row, column]` together, as the field lays them out.
+        let coords_row_major: Vec<i32> = axes[0]
+            .iter()
+            .zip(&axes[1])
+            .zip(&axes[2])
+            .flat_map(|((time, row), column)| [*time, *row, *column])
+            .collect();
         let coords = Tensor::host(&coords_row_major, &[rows, 3])?.to_device(&merged)?;
 
         for (name, dst) in &mut fields {
@@ -708,25 +756,43 @@ impl VisionTower {
         }
         Ok(())
     }
-}
 
-/// The patch grid `[time, rows, columns]` an encode's request record states ([`GRID`]).
-///
-/// # Errors
-///
-/// A record that states no grid of three extents.
-pub fn grid(request: &Request) -> Result<[usize; 3]> {
-    let stated = request
-        .extra(GRID)
-        .ok_or_else(|| Error::new(format!("the encode's record states no `{GRID}`")))?;
-    let extents: Vec<usize> = stated
-        .split(',')
-        .map(str::parse)
-        .collect::<std::result::Result<_, _>>()
-        .map_err(|_| Error::new(format!("the grid `{stated}` is not three extents")))?;
+    /// The patch rows `[patches, channels · temporal · patch²]` of `frame`, a host `[height,
+    /// width, 3]` U8 frame, in the tower's element type: the frame moved to the device, resized
+    /// to `grid`'s pixels with the antialiased bicubic filter of transformers' torchvision image
+    /// processors, normalized by `rules` on the 0..=255 scale
+    /// ([`ImageRules::pixel_normalization`]) and patched in merge order, each patch repeated over
+    /// the temporal patch, as the processor's `pixel_values` lay them out.
+    fn pixels(&self, rules: &ImageRules, frame: &Tensor, grid: [usize; 3]) -> Result<Tensor> {
+        let patch = self.config.patch_size;
+        let (rows, columns) = (grid[1] * patch, grid[2] * patch);
+        let tubelet = CHANNELS * self.config.temporal_patch_size * patch * patch;
 
-    <[usize; 3]>::try_from(extents)
-        .map_err(|_| Error::new(format!("the grid `{stated}` is not three extents")))
+        // The frame's channels first: a view of its interleaved bytes on the device.
+        let planes = frame.to_device(&self.pos_embed)?.permute(&[2, 0, 1])?;
+        let mut resized = Tensor::temporary(&[CHANNELS, rows, columns], DType::U8);
+        call::<ResizeBicubic>(ResizeBicubicArgs {
+            x: &planes,
+            out: &mut resized,
+        })?;
+        drop(planes);
+
+        let (mean, std) = rules.pixel_normalization();
+        let mean = Tensor::host(&mean, &[CHANNELS])?.to_device(&self.pos_embed)?;
+        let std = Tensor::host(&std, &[CHANNELS])?.to_device(&self.pos_embed)?;
+        let dtype = self.pos_embed.dtype();
+        let mut pixels = Tensor::temporary(&[grid[1] * grid[2], tubelet], dtype);
+        call::<Patchify>(PatchifyArgs {
+            x: &resized,
+            mean: &mean,
+            std: &std,
+            patch,
+            merge: self.config.merge,
+            temporal: self.config.temporal_patch_size,
+            out: &mut pixels,
+        })?;
+        Ok(pixels)
+    }
 }
 
 /// Places cached vision rows into `embedded` (`[tokens, hidden]`) and computes the `[3, tokens]`

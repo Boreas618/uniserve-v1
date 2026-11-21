@@ -8,19 +8,24 @@
 //!
 //! ```text
 //! request body ──(protocol)──▶ Messages ──render──▶ Prompt { text, inputs, reasoning }
-//!                                                     │ the base tokenizes `text` and decodes
-//!                                                     │ each input's container (image, video,
-//!                                                     ▼ audio) through its media backend
-//!                                              the model's steps
+//!                                                     │ the base tokenizes `text`, keys each
+//!                                                     │ input by its bytes, and before the
+//!                                                     │ input's function runs decodes its
+//!                                                     │ container (an image's frame) through
+//!                                                     ▼ its media backend
+//!                                              the model's steps: `input.function` over the
+//!                                                     │ decoded frame, then the prompt
 //!                                                     │ the base detokenizes
 //!                                                     ▼
 //! message JSON ◀──parse── Completion { text, finished, reasoning, tools }
 //! ```
 //!
 //! The base keeps everything common to every model: the protocol, tokenization and
-//! detokenization, stop strings, sampling and the assembly of the response. What depends on the
-//! model is the processor's: its prompt format, where content inputs stand in it, and the
-//! formats its reasoning and tool calls are written in.
+//! detokenization, stop strings, sampling, the decoding of media containers and the assembly of
+//! the response. What depends on the model is the processor's: its prompt format, where content
+//! inputs stand in it, how many context rows each takes, and the formats its reasoning and tool
+//! calls are written in. What the model computes of an input's pixels (resizing, normalizing,
+//! patching) belongs to its `encode` function, on the device.
 
 use std::any::Any;
 use std::marker::PhantomData;
@@ -100,21 +105,31 @@ pub struct Prompt {
 
 /// One content input of a prompt: its bytes as the client sent them, and the model function
 /// that encodes it.
+///
+/// The base keys the input's rows by [`Self::bytes`] (with the request's cache partition), so
+/// two requests that send the same image share one encoding. Before [`Self::function`] runs, the
+/// base decodes the container through its media backend and lends the model the decoded frame,
+/// a host tensor `[height, width, 3]` of 8-bit RGB at the size `uniserve::media::probe` states;
+/// the function writes the input's [`Self::tokens`] rows into the model's context keyed by
+/// content.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Input {
     /// The model function that computes the input's rows (`encode`).
     pub function: String,
     /// The media type of [`Self::bytes`] (`image/png`), as the client stated it.
     pub mime: String,
-    /// The model-prepared input payload (raw container bytes or packed patch tensor bytes).
+    /// The container as the client sent it (a PNG, JPEG or WebP image).
     pub bytes: Vec<u8>,
     /// The text of [`Prompt::text`] that stands where the input's rows stand: the next
     /// occurrence of it after the previous input's.
     pub placeholder: String,
-    /// Context rows (positions) this input occupies in the prompt.
+    /// The context rows the input takes in the prompt, one cache position each: what the
+    /// model's function writes of it, sized by the processor from the probed dimensions.
     #[serde(default)]
     pub tokens: u32,
-    /// Logical rotary positions this input advances past its start.
+    /// The rotary positions the text after the input skips past the input's start, as the
+    /// model places it: a fact of the model the base applies to the prompt's positions (for
+    /// Qwen3-VL, the larger merged side of the image's patch grid, not its row count).
     #[serde(default)]
     pub positions: u32,
 }
@@ -299,5 +314,83 @@ impl<P: Processor> Processing for Typed<P> {
 
     fn parse(&self, processor: &dyn Any, completion: &Completion) -> Result<Vec<u8>> {
         Self::processor(processor)?.parse(completion)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A processor whose prompt stands one image where its placeholder stands: the image is the
+    /// bytes of the conversation it was given, as a processor states the bytes a client sent.
+    struct Placed;
+
+    impl Processor for Placed {
+        fn open(_checkpoint: &Checkpoint) -> Result<Self> {
+            Ok(Self)
+        }
+
+        fn render(&self, messages: &Messages) -> std::result::Result<Prompt, Refusal> {
+            if messages.json().is_empty() {
+                return Err(Refusal::of("messages", "no conversation"));
+            }
+            Ok(Prompt {
+                text: "<image>What is it?".to_owned(),
+                inputs: vec![Input {
+                    function: "encode".to_owned(),
+                    mime: "image/png".to_owned(),
+                    bytes: messages.json().to_vec(),
+                    placeholder: "<image>".to_owned(),
+                    tokens: 294,
+                    positions: 21,
+                }],
+                reasoning: false,
+            })
+        }
+
+        fn parse(&self, _completion: &Completion) -> Result<Vec<u8>> {
+            Ok(b"{}".to_vec())
+        }
+    }
+
+    /// What the base reads back of `render` over `messages`, through the interface's dispatch.
+    fn rendered(messages: &[u8]) -> std::result::Result<Prompt, Refusal> {
+        let mut typed = Typed::<Placed>::new();
+        let processing: &mut dyn Processing = &mut typed;
+        let checkpoint = abi::encode(&0_u32).unwrap();
+        let opened = <dyn Processing as Interface>::dispatch(processing, 0, &checkpoint).unwrap();
+        let handle = abi::decode::<std::result::Result<u64, String>>(&opened)
+            .unwrap()
+            .unwrap();
+
+        let input = abi::encode(&(handle, Messages::new(messages.to_vec()))).unwrap();
+        let reply = <dyn Processing as Interface>::dispatch(processing, 1, &input).unwrap();
+        abi::decode::<std::result::Result<std::result::Result<Prompt, Refusal>, String>>(&reply)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The base receives each content input as the processor stated it: the container's bytes
+    /// as the client sent them, the rows it takes and the positions the text after it skips;
+    /// and a refusal names the field at fault.
+    #[test]
+    fn a_rendered_prompt_reaches_the_base_as_the_processor_states_it() {
+        let png = b"\x89PNG\r\n\x1a\n";
+        let prompt = rendered(png).expect("a prompt");
+        assert_eq!(prompt.text, "<image>What is it?");
+        let [input] = &prompt.inputs[..] else {
+            panic!("one input, not {:?}", prompt.inputs);
+        };
+        let named = (
+            input.function.as_str(),
+            input.mime.as_str(),
+            input.placeholder.as_str(),
+        );
+        assert_eq!(named, ("encode", "image/png", "<image>"));
+        let sized = (input.bytes.as_slice(), input.tokens, input.positions);
+        assert_eq!(sized, (&png[..], 294, 21));
+
+        let refusal = rendered(b"").unwrap_err();
+        assert_eq!(refusal.param.as_deref(), Some("messages"));
     }
 }
