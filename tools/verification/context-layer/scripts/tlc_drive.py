@@ -11,17 +11,19 @@ driver directly against the shipped Verus-verified `core/src/contexts/`
 via `Machine::take` / `drain(&mut m)`, and asserts at EVERY step:
 
   1. Item-for-item identical `Vec<Output>` (`Admitted`, `Picked`, `Forwarded`,
-     `Committed`, `Preempted`, `Reclaimed`, `FaultRecovered`, `Replaced`,
-     `MovedGroup`);
+     `Committed`, `Discarded`, `Preempted`, `Reclaimed`, `FaultRecovered`,
+     `Replaced`, `MovedGroup`);
   2. Full post-state agreement across every `Contexts` field — `version`,
      `committed_prefixes` (`ever`), `free_blocks`, per-group `group_used`,
-     every request's `state`, `rec`, `n`, `group`, `tab`, `live`, `step`
-     (`base`, `top`, `inputs`, `forwarded`, `blocks`), and every block's
-     `state`, `group`, `key`, and exact slot-by-slot content `bval` under the
-     live block-ID bijection (accounting for `Permutations(Blocks)` symmetry);
-  3. `Contexts::check().is_ok()` and all 8 `ContextSafety.tla` properties C1-C8
-     (`Coherent`, `Retained`, `Keyed`, `Snapshotted`, `Isolated`, `Bounded`,
-     `HandoffKeeps`, `FaultKeeps`), with 0 mismatches.
+     every request's `state`, `rec`, `n`, `group`, `tab`, `live`, `steps`
+     (`bound`, `forwarded`, `base`, `top`, `committed_pos`, `out`, `blocks`),
+     and every block's `state`, `group`, `key`, and exact slot-by-slot content
+     `bval` under the live block-ID bijection (accounting for
+     `Permutations(Blocks)` symmetry);
+  3. `Contexts::check().is_ok()` and all 12 `ContextSafety.tla` properties
+     C1-C12 (`Coherent`, `Retained`, `Keyed`, `Snapshotted`, `Isolated`,
+     `Bounded`, `HandoffKeeps`, `FaultKeeps`, `Reserved`, `Published`,
+     `Recorded`, `Released`), with 0 mismatches.
 
 Usage:
     tlc_drive.py [CFG ...] [--num N] [--depth D] [--seed S] [--deps-dir DIR]
@@ -88,6 +90,8 @@ CONFIG_META: dict[str, dict[str, Any]] = {
     "MC_Text": {
         "b": 2,
         "max_len": 5,
+        "max_bound": 2,
+        "max_in_flight": 2,
         "vocab": ["a", "b"],
         "groups": ["g1"],
         "caps": [5],
@@ -103,6 +107,8 @@ CONFIG_META: dict[str, dict[str, Any]] = {
     "MC_Hybrid": {
         "b": 2,
         "max_len": 5,
+        "max_bound": 2,
+        "max_in_flight": 2,
         "vocab": ["a", "b"],
         "groups": ["g1"],
         "caps": [6],
@@ -119,6 +125,8 @@ CONFIG_META: dict[str, dict[str, Any]] = {
     "MC_Window": {
         "b": 2,
         "max_len": 5,
+        "max_bound": 1,
+        "max_in_flight": 2,
         "vocab": ["a", "b"],
         "groups": ["g1"],
         "caps": [6],
@@ -135,6 +143,8 @@ CONFIG_META: dict[str, dict[str, Any]] = {
     "MC_Content": {
         "b": 2,
         "max_len": 5,
+        "max_bound": 1,
+        "max_in_flight": 2,
         "vocab": ["a", "b"],
         "groups": ["g1"],
         "caps": [4],
@@ -150,6 +160,8 @@ CONFIG_META: dict[str, dict[str, Any]] = {
     "MC_Handoff": {
         "b": 2,
         "max_len": 5,
+        "max_bound": 2,
+        "max_in_flight": 2,
         "vocab": ["a", "b"],
         "groups": ["g1", "g2"],
         "caps": [5, 5],
@@ -165,6 +177,8 @@ CONFIG_META: dict[str, dict[str, Any]] = {
     "MC_Groups": {
         "b": 2,
         "max_len": 5,
+        "max_bound": 2,
+        "max_in_flight": 2,
         "vocab": ["a", "b"],
         "groups": ["g1", "g2"],
         "caps": [5, 5],
@@ -254,9 +268,42 @@ CONTEXTS_DRIVER_RS = (
 use std::collections::{BTreeMap, BTreeSet};
 use uniserve_core::contexts::{
     Block, BlockKey, BlockState, ContextDecl, Contexts, Input, KeyForm, Kind, Output, Request,
-    RequestState, Token,
+    RequestState, Step, Token,
 };
 use uniserve_core::machine::{Machine, drain};
+
+fn ran_count(steps: &[Step]) -> usize {
+    steps.iter().take_while(|s| s.forwarded).count()
+}
+
+fn sum_bounds(steps: &[Step]) -> usize {
+    steps.iter().map(|s| s.bound).sum()
+}
+
+fn dev_n(req: &Request) -> usize {
+    let rc = ran_count(&req.steps);
+    if rc == 0 {
+        req.n
+    } else {
+        req.steps[rc - 1].committed_pos
+    }
+}
+
+fn dev_rec(req: &Request) -> &[Token] {
+    let rc = ran_count(&req.steps);
+    if rc == 0 {
+        &req.rec
+    } else {
+        &req.steps[rc - 1].out
+    }
+}
+
+fn written_max(kept: usize, rest: &[Step]) -> usize {
+    rest.iter()
+        .filter(|s| s.forwarded)
+        .map(|s| s.top)
+        .fold(kept, usize::max)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ContentVal {
@@ -512,11 +559,11 @@ struct PreReqSnap {
     state: RequestState,
     n: usize,
     group: usize,
-    step_on: bool,
-    step_fwd: bool,
+    rec: Vec<Token>,
+    ran_count: usize,
 }
 
-fn assert_c1_to_c8(
+fn assert_c1_to_c12(
     m: &Contexts,
     bval: &[Vec<Option<ContentVal>>],
     pre_reqs: Option<&[PreReqSnap]>,
@@ -539,6 +586,14 @@ fn assert_c1_to_c8(
         if req.state != RequestState::Running {
             continue;
         }
+        let dn = dev_n(req);
+        let drec = dev_rec(req);
+        assert_eq!(m.dev_n(r), dn, "{ctx}: dev_n getter mismatch for req {r}");
+        assert_eq!(m.dev_rec(r), Some(drec), "{ctx}: dev_rec getter mismatch for req {r}");
+        assert!(drec.len() >= req.rec.len(), "{ctx}: C1 DevRec shorter than rec");
+        assert_eq!(&drec[..req.rec.len()], req.rec.as_slice(), "{ctx}: C1 DevRec prefix mismatch");
+        assert!(req.n <= dn, "{ctx}: C1 n > DevN");
+
         for (c, decl) in decls.iter().enumerate() {
             match decl.kind {
                 Kind::Append => {
@@ -549,12 +604,23 @@ fn assert_c1_to_c8(
                                 panic!("{ctx}: C2 Retained violated for req {r} ctx {c} pos {i}")
                             });
                             assert_ne!(blocks[b].state, BlockState::Free, "{ctx}: C2 Retained free block");
-                            let slot = bval[b][i % bs].as_ref().unwrap_or_else(|| {
-                                panic!("{ctx}: C2 Retained empty slot for req {r} ctx {c} pos {i}")
-                            });
-                            assert!(i < req.rec.len(), "{ctx}: C1 Coherent i >= rec.len()");
-                            let exp = pos_content(ver, c, decl.by_content, &req.rec, i);
-                            assert_eq!(slot, &exp, "{ctx}: C1 Coherent append mismatch req {r} ctx {c} pos {i}");
+                            assert!(
+                                bval[b][i % bs].is_some(),
+                                "{ctx}: C2 Retained empty slot for req {r} ctx {c} pos {i}"
+                            );
+                        }
+                    }
+                    for i in 0..dn {
+                        let reads = decl.window == 0 || i + decl.window >= req.n;
+                        if reads {
+                            if let Some(b) = req.tab[c][i / bs] {
+                                let slot = bval[b][i % bs].as_ref().unwrap_or_else(|| {
+                                    panic!("{ctx}: C1 Coherent empty slot for req {r} ctx {c} pos {i}")
+                                });
+                                assert!(i < drec.len(), "{ctx}: C1 Coherent i >= drec.len()");
+                                let exp = pos_content(ver, c, decl.by_content, drec, i);
+                                assert_eq!(slot, &exp, "{ctx}: C1 Coherent append mismatch req {r} ctx {c} pos {i}");
+                            }
                         }
                     }
                 }
@@ -565,22 +631,15 @@ fn assert_c1_to_c8(
                     let got = bval[lb][0].as_ref().unwrap_or_else(|| {
                         panic!("{ctx}: C1 Coherent empty live block for req {r} ctx {c}")
                     });
-                    if let Some(ref s) = req.step {
-                        if s.forwarded {
-                            let exp = state_at(ver, c, &s.inputs, s.top);
-                            assert_eq!(got, &exp, "{ctx}: C1 Coherent forwarded live mismatch");
-                            continue;
-                        }
-                    }
-                    assert!(req.n <= req.rec.len(), "{ctx}: C1 Coherent n > rec.len()");
-                    let exp = state_at(ver, c, &req.rec, req.n);
+                    assert!(dn <= drec.len(), "{ctx}: C1 Coherent DevN > DevRec.len()");
+                    let exp = state_at(ver, c, drec, dn);
                     assert_eq!(got, &exp, "{ctx}: C1 Coherent live mismatch req {r} ctx {c}");
                 }
             }
         }
     }
 
-    // C3 Keyed & C4 Snapshotted
+    // C3 Keyed, C4 Snapshotted, C10 Published
     for (b, blk) in blocks.iter().enumerate() {
         if blk.state == BlockState::Shared {
             let key = blk.key.as_ref().expect("shared key");
@@ -592,10 +651,16 @@ fn assert_c1_to_c8(
                     "{ctx}: C4 Snapshotted violated on block {b} key {key:?}"
                 );
             }
+            if matches!(key.form, KeyForm::Prefix | KeyForm::Snapshot) {
+                assert!(
+                    m.committed_prefixes().contains(&key.tokens),
+                    "{ctx}: C10 Published violated on block {b} key {key:?}"
+                );
+            }
         }
     }
 
-    // C5 Isolated
+    // C9 Reserved & C5 Isolated
     for (b, blk) in blocks.iter().enumerate() {
         if blk.state == BlockState::Private {
             let holders: Vec<usize> = (0..reqs.len()).filter(|&r| m.holds(r, b)).collect();
@@ -609,16 +674,51 @@ fn assert_c1_to_c8(
                 assert_eq!(blocks[b].group, Some(req.group), "{ctx}: C5 Isolated wrong group");
             }
         }
-        if let Some(ref s) = req.step {
+        if req.state == RequestState::Running {
+            let upper = req.n + sum_bounds(&req.steps);
+            assert_eq!(m.upper(r), upper, "{ctx}: upper getter mismatch");
             for (c, decl) in decls.iter().enumerate() {
                 if decl.kind == Kind::Append {
                     for k in 0..req.tab[c].len() {
-                        if k * bs < s.top && (k + 1) * bs > s.base {
-                            let b = s.blocks[c][k].expect("C5 step block present");
-                            assert_eq!(blocks[b].state, BlockState::Private, "{ctx}: C5 step block not private");
+                        if k * bs < upper && (k + 1) * bs > req.n {
+                            let b = req.tab[c][k].unwrap_or_else(|| {
+                                panic!("{ctx}: C9 Reserved missing block req {r} ctx {c} k {k}")
+                            });
+                            assert_eq!(blocks[b].state, BlockState::Private, "{ctx}: C9 Reserved not private");
                             let holders: Vec<usize> = (0..reqs.len()).filter(|&rr| m.holds(rr, b)).collect();
-                            assert_eq!(holders, vec![r], "{ctx}: C5 step block wrong holders");
+                            assert_eq!(holders, vec![r], "{ctx}: C9 Reserved wrong holders");
                         }
+                    }
+                }
+            }
+        }
+        for (j, s) in req.steps.iter().enumerate() {
+            let step_upper = req.n + sum_bounds(&req.steps[..=j]);
+            for (c, decl) in decls.iter().enumerate() {
+                if decl.kind == Kind::Append {
+                    for k in 0..s.blocks[c].len() {
+                        if k * bs < step_upper && (k + 1) * bs > req.n {
+                            if let Some(b) = s.blocks[c][k] {
+                                assert_eq!(blocks[b].state, BlockState::Private, "{ctx}: C5 step block not private");
+                                let holders: Vec<usize> = (0..reqs.len()).filter(|&rr| m.holds(rr, b)).collect();
+                                assert_eq!(holders, vec![r], "{ctx}: C5 step block wrong holders");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // C12 Released
+        if req.state != RequestState::Running {
+            assert!(req.steps.is_empty(), "{ctx}: C12 Released non-running request keeps steps");
+            for row in &req.tab {
+                for &cell in row {
+                    if let Some(b) = cell {
+                        assert_eq!(
+                            blocks[b].state,
+                            BlockState::Shared,
+                            "{ctx}: C12 Released non-running request holds private block {b}"
+                        );
                     }
                 }
             }
@@ -629,7 +729,7 @@ fn assert_c1_to_c8(
     let non_free = blocks.iter().filter(|b| b.state != BlockState::Free).count();
     assert_eq!(blocks.len() - non_free, m.free_blocks(), "{ctx}: C6 free_blocks mismatch");
 
-    // C7 HandoffKeeps & C8 FaultKeeps
+    // C7 HandoffKeeps, C8 FaultKeeps, C11 Recorded
     if let Some(prev) = pre_reqs {
         for (r, p) in prev.iter().enumerate() {
             let cur = &reqs[r];
@@ -637,9 +737,18 @@ fn assert_c1_to_c8(
                 assert_eq!(cur.state, RequestState::Running, "{ctx}: C7 HandoffKeeps state");
                 assert_eq!(cur.n, p.n, "{ctx}: C7 HandoffKeeps n");
             }
-            if action == "Fault" && p.state == RequestState::Running && (!p.step_on || !p.step_fwd || !has_ow) {
+            if action == "Fault" && p.state == RequestState::Running && (p.ran_count == 0 || !has_ow) {
                 assert_eq!(cur.state, RequestState::Running, "{ctx}: C8 FaultKeeps state");
                 assert_eq!(cur.n, p.n, "{ctx}: C8 FaultKeeps n");
+            }
+            assert!(cur.rec.len() >= p.rec.len(), "{ctx}: C11 Recorded truncated rec for req {r}");
+            assert_eq!(&cur.rec[..p.rec.len()], p.rec.as_slice(), "{ctx}: C11 Recorded mutated prefix for req {r}");
+            for i in p.rec.len()..cur.rec.len() {
+                assert_eq!(
+                    cur.rec[i],
+                    mc_next_token(&cur.rec[..i]),
+                    "{ctx}: C11 Recorded non-sampled token at pos {i} for req {r}"
+                );
             }
         }
     }
@@ -760,25 +869,36 @@ fn assert_state_matches_tla(
             assert_eq!(got_live.as_str(), exp_live, "{ctx}: live[{r_name}][{c_name}]");
         }
 
-        let step_r = st.get("step").tla_fn_get(r_name);
-        if step_r.get("on").as_bool() {
-            let s = req.step.as_ref().unwrap_or_else(|| panic!("{ctx}: missing Rust step for {r_name}"));
-            assert_eq!(s.base, step_r.get("base").as_usize(), "{ctx}: step[{r_name}].base");
-            assert_eq!(s.top, step_r.get("top").as_usize(), "{ctx}: step[{r_name}].top");
-            assert_eq!(s.inputs, parse_tokens(step_r.get("inputs"), tok_ids), "{ctx}: step[{r_name}].inputs");
-            assert_eq!(s.forwarded, step_r.get("fwd").as_bool(), "{ctx}: step[{r_name}].fwd");
-            let blk_fn = step_r.get("blk");
+        let steps_r = st.get("steps").tla_fn_get(r_name).as_arr();
+        assert_eq!(req.steps.len(), steps_r.len(), "{ctx}: steps[{r_name}] len");
+        for (si, step_tla) in steps_r.iter().enumerate() {
+            let s = &req.steps[si];
+            assert_eq!(s.bound, step_tla.get("bound").as_usize(), "{ctx}: steps[{r_name}][{si}].bound");
+            assert_eq!(s.forwarded, step_tla.get("fwd").as_bool(), "{ctx}: steps[{r_name}][{si}].fwd");
+            assert_eq!(s.base, step_tla.get("base").as_usize(), "{ctx}: steps[{r_name}][{si}].base");
+            assert_eq!(s.top, step_tla.get("top").as_usize(), "{ctx}: steps[{r_name}][{si}].top");
+            assert_eq!(s.committed_pos, step_tla.get("m").as_usize(), "{ctx}: steps[{r_name}][{si}].m");
+            assert_eq!(s.out, parse_tokens(step_tla.get("out"), tok_ids), "{ctx}: steps[{r_name}][{si}].out");
+            let step_upper = req.n + sum_bounds(&req.steps[..=si]);
+            let blk_fn = step_tla.get("blk");
             for (c, c_name) in ctx_names.iter().enumerate() {
                 if m.decls()[c].kind == Kind::Append {
                     let exp_row: Vec<&str> = blk_fn.tla_fn_get(c_name).as_arr().iter().map(|v| v.as_str()).collect();
-                    let got_row: Vec<String> = s.blocks[c].iter().map(|&cell| map_cell(cell)).collect();
-                    for (k, (g_s, e_s)) in got_row.iter().zip(exp_row.iter()).enumerate() {
-                        assert_eq!(g_s.as_str(), *e_s, "{ctx}: step[{r_name}].blk[{c_name}][{k}]");
+                    assert_eq!(s.blocks[c].len(), exp_row.len(), "{ctx}: steps[{r_name}][{si}].blk[{c_name}] len");
+                    for (k, (&cell, &e_s)) in s.blocks[c].iter().zip(exp_row.iter()).enumerate() {
+                        if k * m.block_size() < step_upper && (k + 1) * m.block_size() > req.n {
+                            let g_s = map_cell(cell);
+                            assert_eq!(g_s.as_str(), e_s, "{ctx}: steps[{r_name}][{si}].blk[{c_name}][{k}]");
+                        } else {
+                            assert_eq!(
+                                cell.is_some(),
+                                e_s != "none",
+                                "{ctx}: steps[{r_name}][{si}].blk[{c_name}][{k}] presence mismatch"
+                            );
+                        }
                     }
                 }
             }
-        } else {
-            assert!(req.step.is_none(), "{ctx}: unexpected Rust step for {r_name}");
         }
     }
 }
@@ -793,6 +913,8 @@ fn main() {
 
     let bs = meta.get("b").as_usize();
     let max_len = meta.get("max_len").as_usize();
+    let max_bound = meta.get("max_bound").as_usize();
+    let max_in_flight = meta.get("max_in_flight").as_usize();
     let total_blocks = meta.get("total_blocks").as_usize();
     let ni = (max_len + bs - 1) / bs;
 
@@ -850,7 +972,15 @@ fn main() {
         let steps = tr.as_arr();
         let init_st = steps[0].get("state");
 
-        let mut m = Contexts::new(bs, max_len, decls.clone(), caps.clone(), total_blocks);
+        let mut m = Contexts::new(
+            bs,
+            max_len,
+            max_bound,
+            max_in_flight,
+            decls.clone(),
+            caps.clone(),
+            total_blocks,
+        );
         for (ri, (home, prompt)) in req_inits.iter().enumerate() {
             m.take(Input::AddRequest {
                 home: *home,
@@ -868,7 +998,7 @@ fn main() {
             &m, &bval, init_st, &req_names, &ctx_names, &grp_ids, &ctx_ids, &tok_ids, &tla_to_rs,
             &rs_to_tla, &init_ctx,
         );
-        assert_c1_to_c8(&m, &bval, None, "Init", &init_ctx);
+        assert_c1_to_c12(&m, &bval, None, "Init", &init_ctx);
 
         for si in 1..steps.len() {
             let step = &steps[si];
@@ -889,8 +1019,8 @@ fn main() {
                     state: r.state,
                     n: r.n,
                     group: r.group,
-                    step_on: r.step.is_some(),
-                    step_fwd: r.step.as_ref().is_some_and(|s| s.forwarded),
+                    rec: r.rec.clone(),
+                    ran_count: ran_count(&r.steps),
                 })
                 .collect();
 
@@ -933,19 +1063,17 @@ fn main() {
                 "Pick" => {
                     let r_name = args[0].as_str();
                     let r = *req_ids.get(r_name).unwrap();
-                    let base = pre_reqs_full[r].n;
-                    let post_step = post_st.get("step").tla_fn_get(r_name);
-                    let top = post_step.get("top").as_usize();
-                    let post_inputs = parse_tokens(post_step.get("inputs"), &tok_ids);
-                    let l = pre_reqs_full[r].rec.len();
-                    let drafts = if top > l { post_inputs[l..top].to_vec() } else { Vec::new() };
-                    let tokens = top - base;
+                    let from = pre_reqs_full[r].n + sum_bounds(&pre_reqs_full[r].steps);
+                    let post_steps = post_st.get("steps").tla_fn_get(r_name).as_arr();
+                    let last_step = post_steps.last().expect("post step after Pick");
+                    let bound = last_step.get("bound").as_usize();
+                    let top = from + bound;
 
                     let mut need_slots: Vec<(usize, usize)> = Vec::new();
                     for (c, d) in decls.iter().enumerate() {
                         if d.kind == Kind::Append {
                             for k in 0..ni {
-                                if k * bs < top && (k + 1) * bs > base && pre_reqs_full[r].tab[c][k].is_none() {
+                                if k * bs < top && (k + 1) * bs > from && pre_reqs_full[r].tab[c][k].is_none() {
                                     need_slots.push((c, k));
                                 }
                             }
@@ -958,17 +1086,13 @@ fn main() {
                         .map(|((c, k), b)| (c, k, b))
                         .collect();
 
-                    m.take(Input::Pick {
-                        request: r,
-                        tokens,
-                        drafts,
-                    });
+                    m.take(Input::Pick { request: r, bound });
                     let outs = drain(&mut m);
                     assert_eq!(
                         outs,
                         vec![Output::Picked {
                             request: r,
-                            base,
+                            base: from,
                             top,
                             allocated: exp_alloc.clone(),
                         }],
@@ -984,24 +1108,51 @@ fn main() {
                 "Forward" => {
                     let r_name = args[0].as_str();
                     let r = *req_ids.get(r_name).unwrap();
-                    let s = pre_reqs_full[r].step.as_ref().expect("pre step for Forward");
+                    let rc = ran_count(&pre_reqs_full[r].steps);
+                    let s_pre = &pre_reqs_full[r].steps[rc];
+                    let post_step = &post_st.get("steps").tla_fn_get(r_name).as_arr()[rc];
+                    let base = dev_n(&pre_reqs_full[r]);
+                    let top = base + s_pre.bound;
+                    let drec = dev_rec(&pre_reqs_full[r]);
+                    let l = drec.len();
+                    let post_inputs = parse_tokens(post_step.get("inputs"), &tok_ids);
+                    let post_m = post_step.get("m").as_usize();
+                    let post_out = parse_tokens(post_step.get("out"), &tok_ids);
 
-                    m.take(Input::Forward { request: r });
+                    let tokens = if top < l {
+                        assert_eq!(post_m, top, "{ctx}: prefill forward m mismatch");
+                        assert_eq!(post_out.as_slice(), drec, "{ctx}: prefill forward out mismatch");
+                        Vec::new()
+                    } else {
+                        let mut expected_acc = 0usize;
+                        while l + expected_acc < top
+                            && post_inputs[l + expected_acc] == mc_next_token(&post_inputs[..l + expected_acc])
+                        {
+                            expected_acc += 1;
+                        }
+                        assert_eq!(post_m, l + expected_acc, "{ctx}: accepted draft count mismatch");
+                        let mut exp_out = post_inputs[..post_m].to_vec();
+                        exp_out.push(mc_next_token(&post_inputs[..post_m]));
+                        assert_eq!(post_out, exp_out, "{ctx}: forward out mismatch");
+                        post_out[l..].to_vec()
+                    };
+
+                    m.take(Input::Forward { request: r, tokens });
                     let outs = drain(&mut m);
                     assert_eq!(outs, vec![Output::Forwarded { request: r }], "{ctx}: Output::Forwarded");
 
                     for (c, decl) in decls.iter().enumerate() {
                         match decl.kind {
                             Kind::Append => {
-                                for i in s.base..s.top {
-                                    let b = s.blocks[c][i / bs].expect("forward append block");
-                                    bval[b][i % bs] = Some(pos_content(pre_ver, c, decl.by_content, &s.inputs, i));
+                                for i in base..top {
+                                    let b = s_pre.blocks[c][i / bs].expect("forward append block");
+                                    bval[b][i % bs] = Some(pos_content(pre_ver, c, decl.by_content, &post_inputs, i));
                                 }
                             }
                             Kind::Overwrite => {
                                 if let Some(lb) = pre_reqs_full[r].live[c] {
                                     bval[lb] = vec![None; bs];
-                                    bval[lb][0] = Some(state_at(pre_ver, c, &s.inputs, s.top));
+                                    bval[lb][0] = Some(state_at(pre_ver, c, &post_inputs, post_m));
                                 }
                             }
                         }
@@ -1011,27 +1162,14 @@ fn main() {
                     let r_name = args[0].as_str();
                     let r = *req_ids.get(r_name).unwrap();
                     let g = pre_reqs_full[r].group;
-                    let s = pre_reqs_full[r].step.as_ref().expect("pre step for Commit");
-                    let l = pre_reqs_full[r].rec.len();
+                    let s = &pre_reqs_full[r].steps[0];
+                    let rest = &pre_reqs_full[r].steps[1..];
+                    let m_pos = s.committed_pos;
                     let post_rec = parse_tokens(post_st.get("rec").tla_fn_get(r_name), &tok_ids);
+                    assert_eq!(post_rec, s.out, "{ctx}: post rec != s.out");
 
-                    let (accepted, sampled, m_pos) = if s.top < l {
-                        (0usize, None, s.top)
-                    } else {
-                        let acc = post_rec.len() - 1 - l;
-                        let samp = *post_rec.last().unwrap();
-                        // Independently verify draft acceptance & sampled token against MCNext.
-                        let mut expected_acc = 0usize;
-                        while l + expected_acc < s.top
-                            && s.inputs[l + expected_acc] == mc_next_token(&s.inputs[..l + expected_acc])
-                        {
-                            expected_acc += 1;
-                        }
-                        assert_eq!(acc, expected_acc, "{ctx}: accepted draft count mismatch");
-                        assert_eq!(samp, mc_next_token(&s.inputs[..l + acc]), "{ctx}: sampled token mismatch");
-                        (acc, Some(samp), l + acc)
-                    };
-
+                    let reserved = m_pos + sum_bounds(rest);
+                    let written = written_max(m_pos, rest);
                     let qb = (m_pos / bs) * bs;
                     let boundary = if qb > s.base { qb } else { 0 };
                     let done = post_rec.len() >= max_len;
@@ -1049,7 +1187,7 @@ fn main() {
                                 ver: pre_ver,
                                 ctx: c,
                                 form: KeyForm::Snapshot,
-                                tokens: s.inputs[..boundary].to_vec(),
+                                tokens: post_rec[..boundary].to_vec(),
                             };
                             // Check if TLC allocated a fresh shared block for this snapshot key.
                             let mut found_new_tla: Option<String> = None;
@@ -1086,7 +1224,7 @@ fn main() {
                             ver: pre_ver,
                             ctx: c,
                             form: KeyForm::Snapshot,
-                            tokens: s.inputs[..boundary].to_vec(),
+                            tokens: post_rec[..boundary].to_vec(),
                         };
                         if lookup_shared_local(&sim_blocks, g, &snap_key).is_none() {
                             let b_rs = next_free_indices(&sim_blocks, 1)[0];
@@ -1113,7 +1251,7 @@ fn main() {
                             let end = (k + 1) * bs;
                             let is_priv = sim_blocks[b].state == BlockState::Private;
                             let unheld = win > 0 && win <= m_pos && end <= m_pos - win;
-                            let dropped = is_priv && (start >= m_pos || unheld);
+                            let dropped = is_priv && (start >= reserved || unheld);
                             let full = is_priv && end <= m_pos && !unheld;
                             if dropped || unheld {
                                 if dropped {
@@ -1151,8 +1289,6 @@ fn main() {
 
                     m.take(Input::Commit {
                         request: r,
-                        accepted,
-                        sampled,
                         snapshots: snapshots.clone(),
                     });
                     let outs = drain(&mut m);
@@ -1165,30 +1301,23 @@ fn main() {
                         let b_tla = new_snap_tla.get(c).expect("matching new TLA snap block");
                         pair_block(&mut tla_to_rs, &mut rs_to_tla, b_tla, *b_rs, &ctx);
                         bval[*b_rs] = vec![None; bs];
-                        bval[*b_rs][0] = Some(state_at(pre_ver, *c, &s.inputs, boundary));
+                        bval[*b_rs][0] = Some(state_at(pre_ver, *c, &post_rec, boundary));
                     }
 
-                    // Update shadow `bval`.
+                    // Update shadow `bval`: clear freed blocks and uncommitted slots > written.
                     for &b_rs in &exp_freed {
                         bval[b_rs] = vec![None; bs];
                     }
                     if !done {
                         for (c, decl) in decls.iter().enumerate() {
-                            match decl.kind {
-                                Kind::Overwrite => {
-                                    let lb = m.requests()[r].live[c].unwrap();
-                                    bval[lb] = vec![None; bs];
-                                    bval[lb][0] = Some(state_at(pre_ver, c, &post_rec, m_pos));
-                                }
-                                Kind::Append => {
-                                    for k in 0..ni {
-                                        if let Some(b_rs) = m.requests()[r].tab[c][k] {
-                                            if m.blocks()[b_rs].state == BlockState::Private {
-                                                for j in 0..bs {
-                                                    let pos = k * bs + j;
-                                                    if pos >= m_pos && pos < s.top {
-                                                        bval[b_rs][j] = None;
-                                                    }
+                            if decl.kind == Kind::Append {
+                                for k in 0..ni {
+                                    if let Some(b_rs) = m.requests()[r].tab[c][k] {
+                                        if m.blocks()[b_rs].state == BlockState::Private {
+                                            for j in 0..bs {
+                                                let pos = k * bs + j;
+                                                if pos >= written && pos < s.top {
+                                                    bval[b_rs][j] = None;
                                                 }
                                             }
                                         }
@@ -1196,6 +1325,26 @@ fn main() {
                                 }
                             }
                         }
+                    }
+                }
+                "Discard" => {
+                    let r_name = args[0].as_str();
+                    let r = *req_ids.get(r_name).unwrap();
+                    let exp_freed = collect_priv_blocks_of(&decls, &pre_blocks, &pre_reqs_full[r]);
+
+                    m.take(Input::Discard { request: r });
+                    let outs = drain(&mut m);
+                    assert_eq!(
+                        outs,
+                        vec![Output::Discarded {
+                            request: r,
+                            freed: exp_freed.clone(),
+                        }],
+                        "{ctx}: Output::Discarded mismatch"
+                    );
+                    unpair_tla_freed(prev_st, post_st, &mut tla_to_rs, &mut rs_to_tla, &exp_freed, &ctx);
+                    for &b_rs in &exp_freed {
+                        bval[b_rs] = vec![None; bs];
                     }
                 }
                 "Preempt" => {
@@ -1234,26 +1383,25 @@ fn main() {
                     let mut exp_kept = Vec::new();
                     let mut exp_freed = Vec::new();
                     for (r, req) in pre_reqs_full.iter().enumerate() {
-                        if req.state == RequestState::Running {
-                            if let Some(ref s) = req.step {
-                                if s.forwarded && has_ow {
-                                    exp_freed.extend(collect_priv_blocks_of(&decls, &pre_blocks, req));
-                                    exp_reset.push(r);
-                                } else {
-                                    let base = req.n;
-                                    for (c, decl) in decls.iter().enumerate() {
-                                        if decl.kind == Kind::Append {
-                                            for k in 0..ni {
-                                                if k * bs >= base {
-                                                    if let Some(b) = req.tab[c][k] {
-                                                        exp_freed.push(b);
-                                                    }
+                        if req.state == RequestState::Running && !req.steps.is_empty() {
+                            let is_fwd = req.steps[0].forwarded;
+                            if is_fwd && has_ow {
+                                exp_freed.extend(collect_priv_blocks_of(&decls, &pre_blocks, req));
+                                exp_reset.push(r);
+                            } else {
+                                let base = req.n;
+                                for (c, decl) in decls.iter().enumerate() {
+                                    if decl.kind == Kind::Append {
+                                        for k in 0..ni {
+                                            if k * bs >= base {
+                                                if let Some(b) = req.tab[c][k] {
+                                                    exp_freed.push(b);
                                                 }
                                             }
                                         }
                                     }
-                                    exp_kept.push(r);
                                 }
+                                exp_kept.push(r);
                             }
                         }
                     }
@@ -1409,7 +1557,7 @@ fn main() {
                 &m, &bval, post_st, &req_names, &ctx_names, &grp_ids, &ctx_ids, &tok_ids,
                 &tla_to_rs, &rs_to_tla, &ctx,
             );
-            assert_c1_to_c8(&m, &bval, Some(&pre_snaps), act, &ctx);
+            assert_c1_to_c12(&m, &bval, Some(&pre_snaps), act, &ctx);
         }
     }
 

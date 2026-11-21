@@ -685,23 +685,34 @@ impl Block {
     }
 }
 
-/// In-flight step state for one running request.
-#[derive(Debug, PartialEq, Eq)]
+/// In-flight step state for one running request (`Contexts.tla` `Picked` / `Forward`).
 pub struct Step {
-    /// Committed position before this step began.
-    pub base: usize,
-    /// Exclusive upper position the step computes (`base < top <= max_len`).
-    pub top: usize,
-    /// Prefix tokens through `min(rec.len(), top)` concatenated with any drafted tokens.
-    pub inputs: Vec<Token>,
-    /// Whether `Forward` has written this step's positions and live overwritten values.
-    pub forwarded: bool,
+    /// Maximum position advance reserved at `Pick` time (`1 <= bound <= max_bound`).
+    pub bound: usize,
     /// Snapshot of `tab` at `Pick` time for every context.
     pub blocks: Vec<Vec<Option<usize>>>,
+    /// Whether `Forward` has computed this step on device.
+    pub forwarded: bool,
+    /// Device committed position when this step ran (`0` until `forwarded`).
+    pub base: usize,
+    /// Exclusive upper position computed (`base + bound`, `0` until `forwarded`).
+    pub top: usize,
+    /// Committed position reached by this step (`base < committed_pos <= top`, `0` until `forwarded`).
+    pub committed_pos: usize,
+    /// Device token record left after this step (`empty` until `forwarded`).
+    pub out: Vec<Token>,
+    /// Ghost token sequence of length `top` computed during `Forward` (`Prefix(out, m) == Prefix(inputs, m)`).
+    pub inputs: Ghost<Seq<Token>>,
+}
+
+impl Step {
+    /// Ghost token inputs sequence computed during `Forward`.
+    pub open(super) spec fn spec_inputs(&self) -> Seq<Token> {
+        self.inputs@
+    }
 }
 
 /// Request context record held inside [`Contexts`].
-#[derive(Debug, PartialEq, Eq)]
 pub struct Request {
     pub state: RequestState,
     /// Committed token record (prompt followed by committed generated tokens).
@@ -714,8 +725,8 @@ pub struct Request {
     pub tab: Vec<Vec<Option<usize>>>,
     /// `[ctx] -> block_id`: private live block for each `Kind::Overwrite` context.
     pub live: Vec<Option<usize>>,
-    /// Active step between `Pick` and `Commit`/`Fault`.
-    pub step: Option<Step>,
+    /// FIFO queue of in-flight steps between `Pick` and `Commit`/`Discard`/`Fault`.
+    pub steps: Vec<Step>,
 }
 
 /// Every input reaching [`Contexts`].
@@ -725,24 +736,28 @@ pub enum Input {
     AddRequest { home: usize, prompt: Vec<Token> },
     /// Admit waiting request `request`, mapping the deepest prefix all contexts reach.
     Admit { request: usize },
-    /// Allocate private blocks for `request` to compute `tokens` positions plus optional `drafts`.
+    /// Reserve private blocks for `request` to compute up to `bound` positions past `upper(r)`.
     Pick {
         request: usize,
-        tokens: usize,
-        drafts: Vec<Token>,
+        bound: usize,
     },
-    /// Record that the runner wrote `request`'s active step into its private blocks.
-    Forward { request: usize },
-    /// Commit `request`'s forwarded step: `accepted` drafts stand, `sampled` is the newly sampled
-    /// token (when `step.top >= rec.len()`), and `snapshots` lists which overwritten contexts to
-    /// snapshot at the crossed block boundary (if room allows).
+    /// Record device forward completion for `request`'s oldest unforwarded step, supplying the
+    /// committed tokens emitted past `dev_rec(r)` (empty when `top < dev_rec.len()`, or
+    /// `1..=(top - dev_rec.len() + 1)` tokens when `top >= dev_rec.len()`).
+    Forward {
+        request: usize,
+        tokens: Vec<Token>,
+    },
+    /// Land `request`'s oldest forwarded step (`steps[0]`), publishing filled blocks, taking
+    /// requested `snapshots` at the crossed committed boundary (if room allows), and releasing
+    /// blocks past the remaining in-flight reservation.
     Commit {
         request: usize,
-        accepted: usize,
-        sampled: Option<Token>,
         snapshots: Vec<usize>,
     },
-    /// Preempt running request `request`, releasing private blocks while keeping its token record.
+    /// End running request `request` while steps are in flight, releasing all private blocks.
+    Discard { request: usize },
+    /// Preempt idle running request `request`, releasing private blocks while keeping its token record.
     Preempt { request: usize },
     /// Reclaim unheld shared block `block`.
     Reclaim { block: usize },
@@ -770,7 +785,7 @@ pub enum Output {
         prefix: usize,
         live_blocks: Vec<(usize, usize)>,
     },
-    /// Private blocks were allocated for `request`'s step `[base, top)`.
+    /// Private blocks were allocated for `request`'s reserved range `[base, top)`.
     Picked {
         request: usize,
         base: usize,
@@ -789,6 +804,8 @@ pub enum Output {
         /// Blocks whose protection must become read-only on device (`V1`).
         protect_read_only: Vec<usize>,
     },
+    /// Running request `request` ended with steps in flight and its private blocks were freed.
+    Discarded { request: usize, freed: Vec<usize> },
     /// Request `request` was preempted and its private blocks freed.
     Preempted { request: usize, freed: Vec<usize> },
     /// Unheld shared block `block` was reclaimed.
@@ -818,6 +835,8 @@ pub enum Output {
 pub struct Contexts {
     pub(super) block_size: usize,
     pub(super) max_len: usize,
+    pub(super) max_bound: usize,
+    pub(super) max_in_flight: usize,
     pub(super) num_indices: usize,
     pub(super) decls: Vec<ContextDecl>,
     pub(super) caps: Vec<usize>,
@@ -989,14 +1008,45 @@ impl Eq for Block {}
 impl Clone for Step {
     fn clone(&self) -> Self {
         Self {
+            bound: self.bound,
+            blocks: self.blocks.clone(),
+            forwarded: self.forwarded,
             base: self.base,
             top: self.top,
-            inputs: self.inputs.clone(),
-            forwarded: self.forwarded,
-            blocks: self.blocks.clone(),
+            committed_pos: self.committed_pos,
+            out: self.out.clone(),
+            inputs: self.inputs,
         }
     }
 }
+
+impl core::fmt::Debug for Step {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Step")
+            .field("bound", &self.bound)
+            .field("blocks", &self.blocks)
+            .field("forwarded", &self.forwarded)
+            .field("base", &self.base)
+            .field("top", &self.top)
+            .field("committed_pos", &self.committed_pos)
+            .field("out", &self.out)
+            .finish()
+    }
+}
+
+impl PartialEq for Step {
+    fn eq(&self, other: &Self) -> bool {
+        self.bound == other.bound
+            && self.blocks == other.blocks
+            && self.forwarded == other.forwarded
+            && self.base == other.base
+            && self.top == other.top
+            && self.committed_pos == other.committed_pos
+            && self.out == other.out
+    }
+}
+
+impl Eq for Step {}
 
 impl Clone for Request {
     fn clone(&self) -> Self {
@@ -1007,10 +1057,38 @@ impl Clone for Request {
             group: self.group,
             tab: self.tab.clone(),
             live: self.live.clone(),
-            step: self.step.clone(),
+            steps: self.steps.clone(),
         }
     }
 }
+
+impl core::fmt::Debug for Request {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Request")
+            .field("state", &self.state)
+            .field("rec", &self.rec)
+            .field("n", &self.n)
+            .field("group", &self.group)
+            .field("tab", &self.tab)
+            .field("live", &self.live)
+            .field("steps", &self.steps)
+            .finish()
+    }
+}
+
+impl PartialEq for Request {
+    fn eq(&self, other: &Self) -> bool {
+        self.state == other.state
+            && self.rec == other.rec
+            && self.n == other.n
+            && self.group == other.group
+            && self.tab == other.tab
+            && self.live == other.live
+            && self.steps == other.steps
+    }
+}
+
+impl Eq for Request {}
 
 impl Clone for PrefixSet {
     fn clone(&self) -> Self {
@@ -1067,27 +1145,19 @@ impl Clone for Input {
                 prompt: prompt.clone(),
             },
             Self::Admit { request } => Self::Admit { request: *request },
-            Self::Pick {
-                request,
-                tokens,
-                drafts,
-            } => Self::Pick {
+            Self::Pick { request, bound } => Self::Pick {
                 request: *request,
-                tokens: *tokens,
-                drafts: drafts.clone(),
+                bound: *bound,
             },
-            Self::Forward { request } => Self::Forward { request: *request },
-            Self::Commit {
-                request,
-                accepted,
-                sampled,
-                snapshots,
-            } => Self::Commit {
+            Self::Forward { request, tokens } => Self::Forward {
                 request: *request,
-                accepted: *accepted,
-                sampled: *sampled,
+                tokens: tokens.clone(),
+            },
+            Self::Commit { request, snapshots } => Self::Commit {
+                request: *request,
                 snapshots: snapshots.clone(),
             },
+            Self::Discard { request } => Self::Discard { request: *request },
             Self::Preempt { request } => Self::Preempt { request: *request },
             Self::Reclaim { block } => Self::Reclaim { block: *block },
             Self::Fault => Self::Fault,
@@ -1144,6 +1214,10 @@ impl Clone for Output {
                 freed: freed.clone(),
                 protect_read_only: protect_read_only.clone(),
             },
+            Self::Discarded { request, freed } => Self::Discarded {
+                request: *request,
+                freed: freed.clone(),
+            },
             Self::Preempted { request, freed } => Self::Preempted {
                 request: *request,
                 freed: freed.clone(),
@@ -1181,6 +1255,8 @@ impl Clone for Contexts {
         Self {
             block_size: self.block_size,
             max_len: self.max_len,
+            max_bound: self.max_bound,
+            max_in_flight: self.max_in_flight,
             num_indices: self.num_indices,
             decls: self.decls.clone(),
             caps: self.caps.clone(),
@@ -1200,6 +1276,8 @@ impl core::fmt::Debug for Contexts {
         f.debug_struct("Contexts")
             .field("block_size", &self.block_size)
             .field("max_len", &self.max_len)
+            .field("max_bound", &self.max_bound)
+            .field("max_in_flight", &self.max_in_flight)
             .field("num_indices", &self.num_indices)
             .field("decls", &self.decls)
             .field("caps", &self.caps)
@@ -1218,6 +1296,8 @@ impl PartialEq for Contexts {
     fn eq(&self, other: &Self) -> bool {
         self.block_size == other.block_size
             && self.max_len == other.max_len
+            && self.max_bound == other.max_bound
+            && self.max_in_flight == other.max_in_flight
             && self.num_indices == other.num_indices
             && self.decls == other.decls
             && self.caps == other.caps
@@ -1235,28 +1315,42 @@ impl Eq for Contexts {}
 
 impl Contexts {
     /// Creates a new context machine with `total_blocks` pool blocks, per-group capacities `caps`,
-    /// context declarations `decls`, block size `block_size >= 1`, and maximum length `max_len >= 1`.
+    /// context declarations `decls`, block size `block_size >= 1`, maximum length `max_len >= 1`,
+    /// per-step position bound `max_bound >= 1`, and per-request in-flight step limit
+    /// `max_in_flight >= 1`.
     ///
     /// # Panics
     ///
-    /// Panics if `block_size == 0`, `max_len == 0`, `caps.is_empty()`, or size arithmetic overflows.
+    /// Panics if any dimension is `0`, `caps.is_empty()`, or size arithmetic overflows.
     pub fn new(
         block_size: usize,
         max_len: usize,
+        max_bound: usize,
+        max_in_flight: usize,
         decls: Vec<ContextDecl>,
         caps: Vec<usize>,
         total_blocks: usize,
     ) -> Self {
         assert!(block_size >= 1, "block_size must be >= 1");
         assert!(max_len >= 1, "max_len must be >= 1");
+        assert!(max_bound >= 1, "max_bound must be >= 1");
+        assert!(max_in_flight >= 1, "max_in_flight must be >= 1");
         assert!(!caps.is_empty(), "at least one group is required");
-        match Self::try_new(block_size, max_len, decls, caps, total_blocks) {
+        match Self::try_new(
+            block_size,
+            max_len,
+            max_bound,
+            max_in_flight,
+            decls,
+            caps,
+            total_blocks,
+        ) {
             Some(m) => m,
             None => panic!("invalid Contexts parameters (size arithmetic overflow)"),
         }
     }
 
-    /// Checks all six `Contexts.tla` safety invariants (C1–C6) against the current state.
+    /// Checks all state safety invariants (`C1–C6`, `C9`, `C10`, `C12`) against the current state.
     ///
     /// # Errors
     ///
@@ -1298,6 +1392,9 @@ impl Contexts {
                     if key.form == KeyForm::Snapshot && !self.ever.contains(&key.tokens) {
                         return Err(format!("snapshot block {b} prefix never committed (C4)"));
                     }
+                    if key.form == KeyForm::Prefix && !self.ever.contains(&key.tokens) {
+                        return Err(format!("prefix block {b} prefix never committed (C10)"));
+                    }
                     actual_used[g] += 1;
                 }
             }
@@ -1317,14 +1414,75 @@ impl Contexts {
             }
         }
 
-        // C5 (isolated) and C2 (retained).
+        // C2 (retained), C5 (isolated), C9 (reserved), C12 (released).
         let mut priv_owners: BTreeMap<usize, (usize, usize, Option<usize>)> = BTreeMap::new();
         for (r, req) in self.reqs.iter().enumerate() {
             if req.state != RequestState::Running {
-                if req.n != 0 || req.step.is_some() {
-                    return Err(format!("non-running request {r} retains n or step"));
+                if req.n != 0 || !req.steps.is_empty() {
+                    return Err(format!(
+                        "non-running request {r} retains n or steps (C12)"
+                    ));
+                }
+                for (c, row) in req.tab.iter().enumerate() {
+                    for (k, &cell) in row.iter().enumerate() {
+                        if let Some(b) = cell {
+                            return Err(format!(
+                                "non-running request {r} still holds block {b} at ({c},{k}) (C12)"
+                            ));
+                        }
+                    }
+                }
+                for (c, &cell) in req.live.iter().enumerate() {
+                    if let Some(b) = cell {
+                        return Err(format!(
+                            "non-running request {r} still holds live block {b} at {c} (C12)"
+                        ));
+                    }
                 }
                 continue;
+            }
+            if req.steps.len() > self.max_in_flight {
+                return Err(format!(
+                    "request {r} has {} steps > max_in_flight {}",
+                    req.steps.len(),
+                    self.max_in_flight
+                ));
+            }
+            let mut sum_bounds = 0usize;
+            let mut seen_unforwarded = false;
+            let mut prev_n = req.n;
+            let mut prev_rec: &[Token] = &req.rec;
+            for (j, st) in req.steps.iter().enumerate() {
+                if st.bound == 0 || st.bound > self.max_bound {
+                    return Err(format!("request {r} step {j} invalid bound {}", st.bound));
+                }
+                sum_bounds = sum_bounds.saturating_add(st.bound);
+                if st.forwarded {
+                    if seen_unforwarded {
+                        return Err(format!("request {r} step {j} forwarded out of order"));
+                    }
+                    if st.base != prev_n
+                        || st.top != st.base + st.bound
+                        || st.committed_pos <= st.base
+                        || st.committed_pos > st.top
+                        || st.out.len() <= st.committed_pos
+                        || st.out.len() < prev_rec.len()
+                        || &st.out[..prev_rec.len()] != prev_rec
+                    {
+                        return Err(format!("request {r} step {j} malformed forwarded record"));
+                    }
+                    prev_n = st.committed_pos;
+                    prev_rec = &st.out;
+                } else {
+                    seen_unforwarded = true;
+                }
+            }
+            let upper = req.n.saturating_add(sum_bounds);
+            if upper > self.max_len {
+                return Err(format!(
+                    "request {r} upper {upper} > max_len {}",
+                    self.max_len
+                ));
             }
             for (c, decl) in self.decls.iter().enumerate() {
                 match decl.kind {
@@ -1341,10 +1499,27 @@ impl Contexts {
                             }
                         }
                         for (k, &cell) in req.tab[c].iter().enumerate() {
+                            let in_reserved =
+                                k * self.block_size < upper && (k + 1) * self.block_size > req.n;
+                            if in_reserved {
+                                match cell {
+                                    Some(b) if self.blocks[b].state == BlockState::Private => {}
+                                    _ => {
+                                        return Err(format!(
+                                            "request {r} ctx {c} idx {k} missing private reservation (C9)"
+                                        ));
+                                    }
+                                }
+                            }
                             if let Some(b) = cell {
+                                if k * self.block_size >= upper {
+                                    return Err(format!(
+                                        "request {r} ctx {c} idx {k} holds block {b} past upper {upper} (C12)"
+                                    ));
+                                }
                                 if self.blocks[b].group != Some(req.group) {
                                     return Err(format!(
-                                        "request {r} holds block {b} in wrong group"
+                                        "request {r} holds block {b} in wrong group (C5)"
                                     ));
                                 }
                                 if self.blocks[b].state == BlockState::Private
@@ -1353,6 +1528,29 @@ impl Contexts {
                                     return Err(format!(
                                         "private block {b} held by multiple slots (C5)"
                                     ));
+                                }
+                            }
+                        }
+                        let mut pref_bound = 0usize;
+                        for (j, st) in req.steps.iter().enumerate() {
+                            pref_bound = pref_bound.saturating_add(st.bound);
+                            let step_upper = req.n + pref_bound;
+                            for k in 0..self.num_indices {
+                                if k * self.block_size < step_upper
+                                    && (k + 1) * self.block_size > req.n
+                                {
+                                    if st.blocks[c][k] != req.tab[c][k] {
+                                        return Err(format!(
+                                            "request {r} step {j} ctx {c} idx {k} blocks diverge from tab (C5)"
+                                        ));
+                                    }
+                                    if let Some(b) = st.blocks[c][k] {
+                                        if self.blocks[b].state != BlockState::Private {
+                                            return Err(format!(
+                                                "request {r} step {j} block {b} not private (C5)"
+                                            ));
+                                        }
+                                    }
                                 }
                             }
                         }

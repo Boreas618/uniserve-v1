@@ -9,8 +9,8 @@
 //!
 //! Safety properties proved unbounded in Verus across every transition (`Machine::take`) and
 //! checked at runtime by [`Contexts::check`]:
-//! - C1 (`coherent`): every committed position of a running request's contexts holds the content
-//!   computed from its prefix (or own token for `by_content`) under the current declaration version.
+//! - C1 (`coherent`): every position through `DevN(r)` of a running request's contexts holds the
+//!   content computed from `DevRec(r)` (or own token for `by_content`) under the current version.
 //! - C2 (`retained`): every committed position within a context's `window` remains mapped.
 //! - C3 (`keyed`): every shared block carries a valid key matching its stored content.
 //! - C4 (`snapshotted`): every snapshot key names a prefix some request actually committed.
@@ -19,6 +19,10 @@
 //! - C7 (`spec_handoff_keeps`): moving a running request between groups preserves its state and `n`.
 //! - C8 (`spec_fault_keeps`): a lost step costs a running request only its own positions unless a
 //!   forwarded step overwrote an `Overwrite` context in place.
+//! - C9 (`reserved`): every position in `(n[r], Upper(r)]` maps to a private block owned by `r`.
+//! - C10 (`published`): every shared prefix or snapshot block names a committed prefix in `ever`.
+//! - C11 (`spec_recorded`): a request's token record grows monotonically by appending committed tokens.
+//! - C12 (`released`): every non-running request holds no steps in flight and no private blocks.
 
 #![allow(
     clippy::implicit_saturating_sub,

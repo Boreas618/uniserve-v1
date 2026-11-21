@@ -33,6 +33,123 @@ impl Contexts {
         self.max_len
     }
 
+    /// Maximum position advance per in-flight step (`Contexts.tla` `MaxBound`).
+    pub fn max_bound(&self) -> (res: usize)
+        ensures
+            res == self.spec_max_bound(),
+    {
+        self.max_bound
+    }
+
+    /// Maximum concurrent steps in flight per request (`Contexts.tla` `MaxInFlight`).
+    pub fn max_in_flight(&self) -> (res: usize)
+        ensures
+            res == self.spec_max_in_flight(),
+    {
+        self.max_in_flight
+    }
+
+    /// Number of steps currently in flight for `request` (`0` if out of range).
+    pub fn in_flight(&self, request: usize) -> (res: usize)
+        ensures
+            (request as int) < self.spec_reqs().len() ==>
+                res as nat == self.spec_reqs()[request as int].steps@.len(),
+            (request as int) >= self.spec_reqs().len() ==> res == 0,
+    {
+        if request < self.reqs.len() {
+            self.reqs[request].steps.len()
+        } else {
+            0
+        }
+    }
+
+    /// Total positions reserved by in-flight steps of `request` (`Contexts.tla` `SumBounds`).
+    pub fn in_flight_positions(&self, request: usize) -> (res: usize)
+        requires
+            self.wf(),
+        ensures
+            (request as int) < self.spec_reqs().len()
+                && self.spec_reqs()[request as int].state == RequestState::Running ==>
+                res as nat == spec_sum_bounds(self.spec_reqs()[request as int].steps@),
+            !((request as int) < self.spec_reqs().len()
+                && self.spec_reqs()[request as int].state == RequestState::Running) ==>
+                res == 0,
+    {
+        if request < self.reqs.len() && matches!(self.reqs[request].state, RequestState::Running) {
+            self.req_sum_bounds(request)
+        } else {
+            0
+        }
+    }
+
+    /// Exclusive upper reserved position for running `request` (`Contexts.tla` `Upper`).
+    pub fn upper(&self, request: usize) -> (res: usize)
+        requires
+            self.wf(),
+        ensures
+            (request as int) < self.spec_reqs().len()
+                && self.spec_reqs()[request as int].state == RequestState::Running ==>
+                res as int == spec_upper(self.spec_reqs()[request as int]),
+            !((request as int) < self.spec_reqs().len()
+                && self.spec_reqs()[request as int].state == RequestState::Running) ==>
+                res == 0,
+    {
+        if request < self.reqs.len() && matches!(self.reqs[request].state, RequestState::Running) {
+            let sum = self.req_sum_bounds(request);
+            self.reqs[request].n + sum
+        } else {
+            0
+        }
+    }
+
+    /// Device committed position for running `request` (`Contexts.tla` `DevN`).
+    pub fn dev_n(&self, request: usize) -> (res: usize)
+        requires
+            self.wf(),
+        ensures
+            (request as int) < self.spec_reqs().len()
+                && self.spec_reqs()[request as int].state == RequestState::Running ==>
+                res as int == spec_dev_n(self.spec_reqs()[request as int]),
+            !((request as int) < self.spec_reqs().len()
+                && self.spec_reqs()[request as int].state == RequestState::Running) ==>
+                res == 0,
+    {
+        if request >= self.reqs.len() || !matches!(self.reqs[request].state, RequestState::Running) {
+            return 0;
+        }
+        let rc = self.req_ran_count(request);
+        if rc == 0 {
+            self.reqs[request].n
+        } else {
+            self.reqs[request].steps[rc - 1].committed_pos
+        }
+    }
+
+    /// Device token record for `request` (`Contexts.tla` `DevRec`).
+    pub fn dev_rec(&self, request: usize) -> (res: Option<&[Token]>)
+        requires
+            self.wf(),
+        ensures
+            (request as int) < self.spec_reqs().len() ==> match res {
+                Some(s) => s@ == spec_dev_rec(self.spec_reqs()[request as int]),
+                None => false,
+            },
+            (request as int) >= self.spec_reqs().len() ==> res.is_none(),
+    {
+        if request >= self.reqs.len() {
+            return None;
+        }
+        if !matches!(self.reqs[request].state, RequestState::Running) {
+            return Some(self.reqs[request].rec.as_slice());
+        }
+        let rc = self.req_ran_count(request);
+        if rc == 0 {
+            Some(self.reqs[request].rec.as_slice())
+        } else {
+            Some(self.reqs[request].steps[rc - 1].out.as_slice())
+        }
+    }
+
     /// Current declaration version.
     pub fn version(&self) -> (res: usize)
         ensures
@@ -350,9 +467,9 @@ impl Contexts {
     }
 
     /// Materializes a shared block fetched from an external tier (`"host"`, `"mock"`, or remote
-    /// store) directly into `group` under `key`, preserving C1–C6 invariants. Returns the
-    /// existing block if already cached on device, or `None` if `group` lacks capacity or `key`
-    /// is invalid.
+    /// store) directly into `group` under `key`, preserving C1–C6, C9, C10, C12 invariants.
+    /// Returns the existing block if already cached on device, or `None` if `group` lacks capacity
+    /// or `key` is invalid.
     pub fn load_tier_block(&mut self, group: usize, key: BlockKey) -> (res: Option<usize>)
         requires
             old(self).wf(),
@@ -364,6 +481,9 @@ impl Contexts {
             final(self).snapshotted(),
             final(self).isolated(),
             final(self).bounded(),
+            final(self).reserved(),
+            final(self).published(),
+            final(self).released(),
     {
         if group >= self.caps.len() {
             proof { self.lemma_wf_implies_safety(); }
@@ -381,7 +501,7 @@ impl Contexts {
             proof { self.lemma_wf_implies_safety(); }
             return None;
         }
-        if matches!(key.form, KeyForm::Snapshot) {
+        if matches!(key.form, KeyForm::Prefix | KeyForm::Snapshot) {
             let ghost pre = *self;
             let pref = clone_tokens(&key.tokens);
             self.ever.insert(pref);
@@ -423,6 +543,8 @@ impl Contexts {
             spec_stutter(*old(self), *final(self)),
             final(self).block_size == old(self).block_size,
             final(self).max_len == old(self).max_len,
+            final(self).max_bound == old(self).max_bound,
+            final(self).max_in_flight == old(self).max_in_flight,
             final(self).num_indices == old(self).num_indices,
             final(self).decls@ == old(self).decls@,
             final(self).caps@ == old(self).caps@,
@@ -503,25 +625,30 @@ impl Contexts {
         mid: Contexts,
         post: Contexts,
         r: usize,
-        k: usize,
-        drafts: Seq<Token>,
+        bound: usize,
     )
         requires
-            spec_pick(pre, mid, r, k, drafts),
+            spec_pick(pre, mid, r, bound),
             spec_stutter(mid, post),
         ensures
-            spec_pick(pre, post, r, k, drafts),
+            spec_pick(pre, post, r, bound),
     {
         reveal(spec_pick);
         Self::lemma_stutter_same_sets(pre, mid, post);
     }
 
-    proof fn lemma_stutter_right_forward(pre: Contexts, mid: Contexts, post: Contexts, r: usize)
+    proof fn lemma_stutter_right_forward(
+        pre: Contexts,
+        mid: Contexts,
+        post: Contexts,
+        r: usize,
+        tokens: Seq<Token>,
+    )
         requires
-            spec_forward(pre, mid, r),
+            spec_forward(pre, mid, r, tokens),
             spec_stutter(mid, post),
         ensures
-            spec_forward(pre, post, r),
+            spec_forward(pre, post, r, tokens),
     {
         reveal(spec_forward);
         Self::lemma_stutter_same_sets(pre, mid, post);
@@ -532,17 +659,26 @@ impl Contexts {
         mid: Contexts,
         post: Contexts,
         r: usize,
-        accepted: usize,
-        sampled: Option<Token>,
         take_snaps: Seq<bool>,
     )
         requires
-            spec_commit(pre, mid, r, accepted, sampled, take_snaps),
+            spec_commit(pre, mid, r, take_snaps),
             spec_stutter(mid, post),
         ensures
-            spec_commit(pre, post, r, accepted, sampled, take_snaps),
+            spec_commit(pre, post, r, take_snaps),
     {
         reveal(spec_commit);
+        Self::lemma_stutter_same_sets(pre, mid, post);
+    }
+
+    proof fn lemma_stutter_right_discard(pre: Contexts, mid: Contexts, post: Contexts, r: usize)
+        requires
+            spec_discard(pre, mid, r),
+            spec_stutter(mid, post),
+        ensures
+            spec_discard(pre, post, r),
+    {
+        reveal(spec_discard);
         Self::lemma_stutter_same_sets(pre, mid, post);
     }
 
@@ -695,21 +831,20 @@ impl Contexts {
         }
     }
 
-    fn take_pick(&mut self, request: usize, tokens: usize, drafts: Vec<Token>)
+    fn take_pick(&mut self, request: usize, bound: usize)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            spec_pick(*old(self), *final(self), request, tokens, drafts@) || spec_stutter(*old(self), *final(self)),
+            spec_pick(*old(self), *final(self), request, bound) || spec_stutter(*old(self), *final(self)),
     {
-        let ghost drafts_spec = drafts@;
         if request >= self.reqs.len() {
             self.emit(Output::Rejected {
                 reason: "unknown request",
             });
             return;
         }
-        match self.pick_inner(request, tokens, drafts) {
+        match self.pick_inner(request, bound) {
             Some((base, top, allocated)) => {
                 let ghost mid = *self;
                 self.emit(Output::Picked {
@@ -719,7 +854,7 @@ impl Contexts {
                     allocated,
                 });
                 proof {
-                    Self::lemma_stutter_right_pick(*old(self), mid, *self, request, tokens, drafts_spec);
+                    Self::lemma_stutter_right_pick(*old(self), mid, *self, request, bound);
                 }
             }
             None => {
@@ -730,24 +865,25 @@ impl Contexts {
         }
     }
 
-    fn take_forward(&mut self, request: usize)
+    fn take_forward(&mut self, request: usize, tokens: Vec<Token>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            spec_forward(*old(self), *final(self), request) || spec_stutter(*old(self), *final(self)),
+            spec_forward(*old(self), *final(self), request, tokens@) || spec_stutter(*old(self), *final(self)),
     {
+        let ghost tokens_spec = tokens@;
         if request >= self.reqs.len() {
             self.emit(Output::Rejected {
                 reason: "unknown request",
             });
             return;
         }
-        if self.forward(request) {
+        if self.forward(request, tokens) {
             let ghost mid = *self;
             self.emit(Output::Forwarded { request });
             proof {
-                Self::lemma_stutter_right_forward(*old(self), mid, *self, request);
+                Self::lemma_stutter_right_forward(*old(self), mid, *self, request, tokens_spec);
             }
         } else {
             self.emit(Output::Rejected {
@@ -756,19 +892,13 @@ impl Contexts {
         }
     }
 
-    fn take_commit(
-        &mut self,
-        request: usize,
-        accepted: usize,
-        sampled: Option<Token>,
-        snapshots: Vec<usize>,
-    )
+    fn take_commit(&mut self, request: usize, snapshots: Vec<usize>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             (exists|take_snaps: Seq<bool>|
-                spec_commit(*old(self), *final(self), request, accepted, sampled, take_snaps))
+                spec_commit(*old(self), *final(self), request, take_snaps))
             || spec_stutter(*old(self), *final(self)),
     {
         if request >= self.reqs.len() {
@@ -777,7 +907,7 @@ impl Contexts {
             });
             return;
         }
-        match self.commit_inner(request, accepted, sampled, &snapshots) {
+        match self.commit_inner(request, &snapshots) {
             Some((committed_pos, done, published, freed, protect_read_only)) => {
                 let ghost mid = *self;
                 self.emit(Output::Committed {
@@ -790,15 +920,44 @@ impl Contexts {
                 });
                 proof {
                     let take_snaps = choose|take_snaps: Seq<bool>|
-                        spec_commit(*old(self), mid, request, accepted, sampled, take_snaps);
+                        spec_commit(*old(self), mid, request, take_snaps);
                     Self::lemma_stutter_right_commit(
-                        *old(self), mid, *self, request, accepted, sampled, take_snaps,
+                        *old(self), mid, *self, request, take_snaps,
                     );
                 }
             }
             None => {
                 self.emit(Output::Rejected {
                     reason: "cannot commit step",
+                });
+            }
+        }
+    }
+
+    fn take_discard(&mut self, request: usize)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_discard(*old(self), *final(self), request) || spec_stutter(*old(self), *final(self)),
+    {
+        if request >= self.reqs.len() {
+            self.emit(Output::Rejected {
+                reason: "unknown request",
+            });
+            return;
+        }
+        match self.discard_inner(request) {
+            Some(freed) => {
+                let ghost mid = *self;
+                self.emit(Output::Discarded { request, freed });
+                proof {
+                    Self::lemma_stutter_right_discard(*old(self), mid, *self, request);
+                }
+            }
+            None => {
+                self.emit(Output::Rejected {
+                    reason: "cannot discard request without in-flight steps",
                 });
             }
         }
@@ -978,14 +1137,16 @@ impl Machine for Contexts {
                 spec_add_request(pre, post, home, prompt@) || spec_stutter(pre, post),
             Input::Admit { request } =>
                 spec_admit(pre, post, request) || spec_stutter(pre, post),
-            Input::Pick { request, tokens, drafts } =>
-                spec_pick(pre, post, request, tokens, drafts@) || spec_stutter(pre, post),
-            Input::Forward { request } =>
-                spec_forward(pre, post, request) || spec_stutter(pre, post),
-            Input::Commit { request, accepted, sampled, snapshots: _ } =>
+            Input::Pick { request, bound } =>
+                spec_pick(pre, post, request, bound) || spec_stutter(pre, post),
+            Input::Forward { request, tokens } =>
+                spec_forward(pre, post, request, tokens@) || spec_stutter(pre, post),
+            Input::Commit { request, snapshots: _ } =>
                 (exists|take_snaps: Seq<bool>|
-                    spec_commit(pre, post, request, accepted, sampled, take_snaps))
+                    spec_commit(pre, post, request, take_snaps))
                 || spec_stutter(pre, post),
+            Input::Discard { request } =>
+                spec_discard(pre, post, request) || spec_stutter(pre, post),
             Input::Preempt { request } =>
                 spec_preempt(pre, post, request) || spec_stutter(pre, post),
             Input::Reclaim { block } =>
@@ -1010,18 +1171,10 @@ impl Machine for Contexts {
         match input {
             Input::AddRequest { home, prompt } => self.take_add_request(home, prompt),
             Input::Admit { request } => self.take_admit(request),
-            Input::Pick {
-                request,
-                tokens,
-                drafts,
-            } => self.take_pick(request, tokens, drafts),
-            Input::Forward { request } => self.take_forward(request),
-            Input::Commit {
-                request,
-                accepted,
-                sampled,
-                snapshots,
-            } => self.take_commit(request, accepted, sampled, snapshots),
+            Input::Pick { request, bound } => self.take_pick(request, bound),
+            Input::Forward { request, tokens } => self.take_forward(request, tokens),
+            Input::Commit { request, snapshots } => self.take_commit(request, snapshots),
+            Input::Discard { request } => self.take_discard(request),
             Input::Preempt { request } => self.take_preempt(request),
             Input::Reclaim { block } => self.take_reclaim(block),
             Input::Fault => self.take_fault(),

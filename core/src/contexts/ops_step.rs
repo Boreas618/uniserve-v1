@@ -682,6 +682,8 @@ impl Contexts {
             final(self).ever == old(self).ever,
             final(self).block_size == old(self).block_size,
             final(self).max_len == old(self).max_len,
+            final(self).max_bound == old(self).max_bound,
+            final(self).max_in_flight == old(self).max_in_flight,
             final(self).num_indices == old(self).num_indices,
             final(self).blocks@.len() == old(self).blocks@.len(),
             forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].state != BlockState::Free ==>
@@ -730,6 +732,8 @@ impl Contexts {
                 self.ever == old(self).ever,
                 self.block_size == old(self).block_size,
                 self.max_len == old(self).max_len,
+                self.max_bound == old(self).max_bound,
+                self.max_in_flight == old(self).max_in_flight,
                 self.num_indices == old(self).num_indices,
                 self.blocks@.len() == pre_alloc_blocks.len(),
                 pre_alloc_blocks == old(self).blocks@,
@@ -839,24 +843,34 @@ impl Contexts {
         new_live
     }
 
-    proof fn lemma_admit_step_inv(old_m: &Self, new_m: &Self, r: int)
+    proof fn lemma_admit_step_inv(old_m: &Self, new_m: &Self, r: int, num_k: int)
         requires
             old_m.wf(),
             new_m.config_wf(),
             0 <= r < old_m.reqs@.len(),
             new_m.reqs@.len() == old_m.reqs@.len(),
             forall|r2: int| 0 <= r2 < old_m.reqs@.len() && r2 != r ==> new_m.reqs@[r2] == old_m.reqs@[r2],
-            new_m.reqs@[r].step.is_none(),
+            new_m.reqs@[r].steps@.len() == 0,
+            new_m.reqs@[r].n as int == num_k * (new_m.block_size as int),
             new_m.blocks@ == old_m.blocks@,
             new_m.decls@ == old_m.decls@,
             new_m.ver == old_m.ver,
             new_m.block_size == old_m.block_size,
             new_m.max_len == old_m.max_len,
+            new_m.max_bound == old_m.max_bound,
             new_m.num_indices == old_m.num_indices,
         ensures
             new_m.step_inv(),
     {
         reveal(Contexts::step_inv);
+        let bs = new_m.block_size as int;
+        let d = new_m.reqs@[r].n as int;
+        assert(spec_sum_bounds(new_m.reqs@[r].steps@) == 0);
+        assert(spec_upper(new_m.reqs@[r]) == d);
+        assert forall|k: int| 0 <= k < new_m.num_indices as int implies !step_index(k, d, d, bs) by {
+            assert(!(k * bs < d && (k + 1) * bs > d)) by (nonlinear_arith)
+                requires bs >= 1, d == num_k * bs;
+        };
     }
 
     proof fn lemma_admit_content_inv(
@@ -881,7 +895,7 @@ impl Contexts {
             new_m.num_indices == old_m.num_indices,
             new_m.reqs@[r].state == RequestState::Running,
             new_m.reqs@[r].n as int == d,
-            new_m.reqs@[r].step.is_none(),
+            new_m.reqs@[r].steps@.len() == 0,
             d < new_m.max_len as int,
             pre_alloc_blocks.len() == new_m.blocks@.len(),
             forall|b: int| 0 <= b < pre_alloc_blocks.len() && pre_alloc_blocks[b].state != BlockState::Free ==>
@@ -922,6 +936,9 @@ impl Contexts {
         reveal(Contexts::content_inv);
         let bs = new_m.block_size;
         let ni = new_m.num_indices;
+        assert(spec_ran_count(new_m.reqs@[r].steps@) == 0);
+        assert(spec_dev_n(new_m.reqs@[r]) == d);
+        assert(spec_dev_rec(new_m.reqs@[r]) == new_m.reqs@[r].rec@);
         assert forall|cc: int, i: int|
             0 <= cc < new_m.decls@.len()
             && new_m.decls@[cc].kind == Kind::Append
@@ -1090,7 +1107,7 @@ impl Contexts {
             new_m.wf(),
             (r as int) < old_m.reqs@.len(),
             old_m.reqs@[r as int].state == RequestState::Waiting,
-            old_m.reqs@[r as int].step.is_none(),
+            old_m.reqs@[r as int].steps@.len() == 0,
             spec_same_config(old_m, pre_set),
             spec_same_config(pre_set, new_m),
             pre_set.ver == old_m.ver,
@@ -1122,7 +1139,7 @@ impl Contexts {
                 &&& new_m.reqs@[r as int].rec@ == rec
                 &&& new_m.reqs@[r as int].n == d
                 &&& new_m.reqs@[r as int].group == g
-                &&& new_m.reqs@[r as int].step.is_none()
+                &&& new_m.reqs@[r as int].steps@.len() == 0
                 &&& new_m.reqs@[r as int].tab@.len() == nc
                 &&& new_m.reqs@[r as int].live@.len() == nc
                 &&& forall|c: int| 0 <= c < nc ==> (#[trigger] new_m.reqs@[r as int].tab@[c])@.len() == ni
@@ -1229,7 +1246,7 @@ impl Contexts {
             new_m.reqs@[r].state == RequestState::Running,
             new_m.reqs@[r].n as int == d,
             new_m.reqs@[r].group == g,
-            new_m.reqs@[r].step.is_none(),
+            new_m.reqs@[r].steps@.len() == 0,
             new_m.reqs@[r].rec@ == pre_set.reqs@[r].rec@,
             new_m.reqs@[r].tab@.len() == new_m.decls@.len(),
             new_m.reqs@[r].live@.len() == new_m.decls@.len(),
@@ -1308,6 +1325,8 @@ impl Contexts {
                 new_m.group_used_set(gg) =~= pre_set.group_used_set(gg)
             by {};
         };
+        assert(spec_sum_bounds(new_m.reqs@[r].steps@) == 0);
+        assert(spec_upper(new_m.reqs@[r]) == d);
         assert(new_m.req_inv()) by {
             assert forall|cc: int| 0 <= cc < nc && new_m.decls@[cc].kind == Kind::Append implies {
                 forall|k: int| 0 <= k < ni ==>
@@ -1381,7 +1400,7 @@ impl Contexts {
                 assert(new_m.decls@[cc].kind == Kind::Overwrite);
             }
         };
-        Self::lemma_admit_step_inv(pre_set, new_m, r);
+        Self::lemma_admit_step_inv(pre_set, new_m, r, num_k);
         Self::lemma_admit_content_inv(pre_set, new_m, r, g, d, pre_alloc_blocks);
         Self::lemma_admit_retained_inv(pre_set, new_m, r, num_k, d);
         Self::lemma_admit_priv_unique(pre_set, new_m, r, pre_alloc_blocks);
@@ -1402,7 +1421,7 @@ impl Contexts {
                 &&& final(self).reqs@[r as int].state == RequestState::Running
             },
     {
-        if !matches!(self.reqs[r].state, RequestState::Waiting) || self.reqs[r].step.is_some() {
+        if !matches!(self.reqs[r].state, RequestState::Waiting) || !self.reqs[r].steps.is_empty() {
             return None;
         }
         let g = self.reqs[r].group;
@@ -1426,7 +1445,7 @@ impl Contexts {
             group: g,
             tab: new_tab,
             live: new_live,
-            step: None,
+            steps: Vec::new(),
         });
         proof {
             Self::lemma_admit_req_and_wf(
@@ -1493,9 +1512,116 @@ impl Contexts {
         out
     }
 
+    pub(super) fn req_sum_bounds(&self, r: usize) -> (res: usize)
+        requires
+            self.wf(),
+            (r as int) < self.reqs@.len(),
+            self.reqs@[r as int].state == RequestState::Running,
+        ensures
+            res as nat == spec_sum_bounds(self.reqs@[r as int].steps@),
+            (self.reqs@[r as int].n as int) + (res as int) == spec_upper(self.reqs@[r as int]),
+            (self.reqs@[r as int].n as int) + (res as int) <= self.max_len as int,
+    {
+        let steps = &self.reqs[r].steps;
+        let len = steps.len();
+        let n = self.reqs[r].n;
+        let mut acc: usize = 0;
+        let mut i: usize = 0;
+        proof {
+            assert(steps@.subrange(0, 0) =~= Seq::empty());
+            assert(spec_sum_bounds(steps@.subrange(0, 0)) == 0);
+        }
+        while i < len
+            invariant
+                self.wf(),
+                (r as int) < self.reqs@.len(),
+                self.reqs@[r as int].state == RequestState::Running,
+                steps@ == self.reqs@[r as int].steps@,
+                len == steps@.len(),
+                n == self.reqs@[r as int].n,
+                0 <= i <= len,
+                acc as nat == spec_sum_bounds(steps@.subrange(0, i as int)),
+                (n as int) + (acc as int) <= self.max_len as int,
+            decreases len - i,
+        {
+            let b = steps[i].bound;
+            proof {
+                let sub_next = steps@.subrange(0, (i as int) + 1);
+                assert(sub_next.drop_last() =~= steps@.subrange(0, i as int));
+                assert(sub_next.last() == steps@[i as int]);
+                assert(spec_sum_bounds(sub_next) == acc as nat + b as nat);
+                lemma_sum_bounds_subrange_mono(steps@, (i as int) + 1, len as int);
+                assert(steps@.subrange(0, len as int) =~= steps@);
+                assert((n as int) + (acc as int) + (b as int) <= self.max_len as int);
+            }
+            acc = acc + b;
+            i = i + 1;
+        }
+        proof {
+            assert(steps@.subrange(0, len as int) =~= steps@);
+        }
+        acc
+    }
+
+    pub(super) fn req_ran_count(&self, r: usize) -> (res: usize)
+        requires
+            self.wf(),
+            (r as int) < self.reqs@.len(),
+            self.reqs@[r as int].state == RequestState::Running,
+        ensures
+            res as nat == spec_ran_count(self.reqs@[r as int].steps@),
+            res <= self.reqs@[r as int].steps@.len(),
+    {
+        let steps = &self.reqs[r].steps;
+        let len = steps.len();
+        let mut i: usize = 0;
+        proof {
+            reveal(Contexts::step_inv);
+            lemma_ran_count_props(steps@);
+        }
+        while i < len
+            invariant
+                self.wf(),
+                (r as int) < self.reqs@.len(),
+                self.reqs@[r as int].state == RequestState::Running,
+                steps@ == self.reqs@[r as int].steps@,
+                len == steps@.len(),
+                0 <= i <= len,
+                forall|j: int| 0 <= j < i as int ==> steps@[j].forwarded,
+                forall|j: int| 0 <= j < spec_ran_count(steps@) as int ==> steps@[j].forwarded,
+                forall|j: int| spec_ran_count(steps@) as int <= j < len as int ==> !steps@[j].forwarded,
+                spec_ran_count(steps@) <= len as nat,
+            decreases len - i,
+        {
+            if !steps[i].forwarded {
+                proof {
+                    if (i as int) < spec_ran_count(steps@) as int {
+                        assert(steps@[i as int].forwarded);
+                    }
+                    if (i as int) > spec_ran_count(steps@) as int {
+                        let rc = spec_ran_count(steps@) as int;
+                        assert(0 <= rc < i as int);
+                        assert(steps@[rc].forwarded);
+                        assert(!steps@[rc].forwarded);
+                    }
+                }
+                return i;
+            }
+            i = i + 1;
+        }
+        proof {
+            if (spec_ran_count(steps@) as int) < len as int {
+                let rc = spec_ran_count(steps@) as int;
+                assert(steps@[rc].forwarded);
+                assert(!steps@[rc].forwarded);
+            }
+        }
+        len
+    }
+
     pub open spec fn count_pick_need_row(
         row: Seq<Option<usize>>,
-        base: int,
+        from: int,
         top: int,
         bs: int,
         k: int,
@@ -1505,15 +1631,15 @@ impl Contexts {
         if k < 0 || k >= row.len() {
             0
         } else {
-            let rest = Self::count_pick_need_row(row, base, top, bs, k + 1);
-            if step_index(k, base, top, bs) && row[k].is_none() { rest + 1 } else { rest }
+            let rest = Self::count_pick_need_row(row, from, top, bs, k + 1);
+            if step_index(k, from, top, bs) && row[k].is_none() { rest + 1 } else { rest }
         }
     }
 
     pub open spec fn count_pick_need_from(
         decls: Seq<ContextDecl>,
         tab: Seq<Vec<Option<usize>>>,
-        base: int,
+        from: int,
         top: int,
         bs: int,
         c: int,
@@ -1523,22 +1649,22 @@ impl Contexts {
         if c < 0 || c >= decls.len() {
             0
         } else {
-            let rest = Self::count_pick_need_from(decls, tab, base, top, bs, c + 1);
+            let rest = Self::count_pick_need_from(decls, tab, from, top, bs, c + 1);
             if decls[c].kind == Kind::Append {
-                Self::count_pick_need_row(tab[c]@, base, top, bs, 0) + rest
+                Self::count_pick_need_row(tab[c]@, from, top, bs, 0) + rest
             } else {
                 rest
             }
         }
     }
 
-    fn count_pick_need_capped(&self, r: usize, top: usize, limit: usize) -> (res: Option<usize>)
+    fn count_pick_need_capped(&self, r: usize, from: usize, top: usize, limit: usize) -> (res: Option<usize>)
         requires
             self.wf(),
             (r as int) < self.reqs@.len(),
             self.reqs@[r as int].state == RequestState::Running,
-            self.reqs@[r as int].step.is_none(),
-            (self.reqs@[r as int].n as int) < (top as int) <= (self.max_len as int),
+            from as int == spec_upper(self.reqs@[r as int]),
+            (from as int) < (top as int) <= (self.max_len as int),
         ensures
             match res {
                 Some(cnt) => {
@@ -1546,7 +1672,7 @@ impl Contexts {
                     &&& cnt as nat == Self::count_pick_need_from(
                         self.decls@,
                         self.reqs@[r as int].tab@,
-                        self.reqs@[r as int].n as int,
+                        from as int,
                         top as int,
                         self.block_size as int,
                         0,
@@ -1558,7 +1684,6 @@ impl Contexts {
         let nc = self.decls.len();
         let ni = self.num_indices;
         let bs = self.block_size;
-        let base = self.reqs[r].n;
         let mut total: usize = 0;
         let mut c: usize = nc;
         while c > 0
@@ -1570,13 +1695,11 @@ impl Contexts {
                 bs == self.block_size,
                 (r as int) < self.reqs@.len(),
                 self.reqs@[r as int].state == RequestState::Running,
-                self.reqs@[r as int].step.is_none(),
-                base == self.reqs@[r as int].n,
                 total <= limit,
                 total as nat == Self::count_pick_need_from(
                     self.decls@,
                     self.reqs@[r as int].tab@,
-                    base as int,
+                    from as int,
                     top as int,
                     bs as int,
                     c as int,
@@ -1597,13 +1720,12 @@ impl Contexts {
                         ni == self.num_indices,
                         bs == self.block_size,
                         (r as int) < self.reqs@.len(),
-                        base == self.reqs@[r as int].n,
                         self.decls@[c as int].kind == Kind::Append,
                         total <= limit,
                         row_cnt <= limit - total,
                         row_cnt as nat == Self::count_pick_need_row(
                             self.reqs@[r as int].tab@[c as int]@,
-                            base as int,
+                            from as int,
                             top as int,
                             bs as int,
                             k as int,
@@ -1619,7 +1741,7 @@ impl Contexts {
                     }
                     let start = k * bs;
                     let end = (k + 1) * bs;
-                    if start < top && end > base && self.reqs[r].tab[c][k].is_none() {
+                    if start < top && end > from && self.reqs[r].tab[c][k].is_none() {
                         if row_cnt == limit - total {
                             return None;
                         }
@@ -1635,7 +1757,7 @@ impl Contexts {
         Some(total)
     }
 
-    proof fn lemma_pick_need_ge_n(&self, r: int, c: int, k: int, top: int)
+    proof fn lemma_pick_need_ge_from(&self, r: int, c: int, k: int, from: int, top: int)
         requires
             self.wf(),
             0 <= r < self.reqs@.len(),
@@ -1643,23 +1765,33 @@ impl Contexts {
             0 <= c < self.decls@.len(),
             self.decls@[c].kind == Kind::Append,
             0 <= k < self.num_indices as int,
-            step_index(k, self.reqs@[r].n as int, top, self.block_size as int),
+            from == spec_upper(self.reqs@[r]),
+            step_index(k, from, top, self.block_size as int),
             self.reqs@[r].tab@[c]@[k].is_none(),
         ensures
+            k * (self.block_size as int) >= from,
             k * (self.block_size as int) >= self.reqs@[r].n as int,
     {
         let bs = self.block_size as int;
         let n = self.reqs@[r].n as int;
-        if k * bs < n {
-            let last = n - 1;
-            let j = last - k * bs;
-            assert(0 <= j < bs) by (nonlinear_arith)
-                requires k * bs < n, (k + 1) * bs > n, last == n - 1, j == last - k * bs, bs >= 1;
-            lemma_block_slot_roundtrip(k, j, bs);
-            assert(block_of(last, bs) == k);
-            assert(reads_pos(self.decls@[c].window as nat, n as nat, last as nat));
-            reveal(Contexts::retained_inv);
-            assert(self.reqs@[r].tab@[c]@[k].is_some());
+        if k * bs < from {
+            if k * bs < n {
+                let last = n - 1;
+                let j = last - k * bs;
+                assert(0 <= j < bs) by (nonlinear_arith)
+                    requires k * bs < n, n <= from, (k + 1) * bs > from, last == n - 1, j == last - k * bs, bs >= 1;
+                lemma_block_slot_roundtrip(k, j, bs);
+                assert(block_of(last, bs) == k);
+                assert(reads_pos(self.decls@[c].window as nat, n as nat, last as nat));
+                reveal(Contexts::retained_inv);
+                assert(self.reqs@[r].tab@[c]@[k].is_some());
+            } else {
+                assert((k + 1) * bs > n) by (nonlinear_arith)
+                    requires k * bs >= n, bs >= 1;
+                assert(step_index(k, n, from, bs));
+                reveal(Contexts::step_inv);
+                assert(self.reqs@[r].tab@[c]@[k].is_some());
+            }
         }
     }
 
@@ -1669,21 +1801,22 @@ impl Contexts {
         r: usize,
         c: usize,
         g: usize,
+        from: usize,
         top: usize,
     ) -> (row: Vec<Option<usize>>)
         requires
             old(self).wf(),
             (r as int) < old(self).reqs@.len(),
             old(self).reqs@[r as int].state == RequestState::Running,
-            old(self).reqs@[r as int].step.is_none(),
             g == old(self).reqs@[r as int].group,
             (c as int) < old(self).decls@.len(),
             old(self).decls@[c as int].kind == Kind::Append,
-            (old(self).reqs@[r as int].n as int) < (top as int) <= (old(self).max_len as int),
+            from as int == spec_upper(old(self).reqs@[r as int]),
+            (from as int) < (top as int) <= (old(self).max_len as int),
             old(self).used@[g as int] as nat
                 + Self::count_pick_need_row(
                     old(self).reqs@[r as int].tab@[c as int]@,
-                    old(self).reqs@[r as int].n as int,
+                    from as int,
                     top as int,
                     old(self).block_size as int,
                     0,
@@ -1691,7 +1824,7 @@ impl Contexts {
             old(self).free_count as nat
                 >= Self::count_pick_need_row(
                     old(self).reqs@[r as int].tab@[c as int]@,
-                    old(self).reqs@[r as int].n as int,
+                    from as int,
                     top as int,
                     old(self).block_size as int,
                     0,
@@ -1705,12 +1838,14 @@ impl Contexts {
             final(self).ever == old(self).ever,
             final(self).block_size == old(self).block_size,
             final(self).max_len == old(self).max_len,
+            final(self).max_bound == old(self).max_bound,
+            final(self).max_in_flight == old(self).max_in_flight,
             final(self).num_indices == old(self).num_indices,
             final(self).blocks@.len() == old(self).blocks@.len(),
             final(self).used@[g as int] as nat == old(self).used@[g as int] as nat
                 + Self::count_pick_need_row(
                     old(self).reqs@[r as int].tab@[c as int]@,
-                    old(self).reqs@[r as int].n as int,
+                    from as int,
                     top as int,
                     old(self).block_size as int,
                     0,
@@ -1718,7 +1853,7 @@ impl Contexts {
             final(self).free_count as nat
                 + Self::count_pick_need_row(
                     old(self).reqs@[r as int].tab@[c as int]@,
-                    old(self).reqs@[r as int].n as int,
+                    from as int,
                     top as int,
                     old(self).block_size as int,
                     0,
@@ -1727,14 +1862,14 @@ impl Contexts {
                 final(self).blocks@[b] == old(self).blocks@[b],
             forall|b: int| 0 <= b < old(self).blocks@.len() && (#[trigger] final(self).blocks@[b]) != old(self).blocks@[b] ==>
                 exists|k: int| 0 <= k < final(self).num_indices as int
-                    && step_index(k, old(self).reqs@[r as int].n as int, top as int, final(self).block_size as int)
+                    && step_index(k, from as int, top as int, final(self).block_size as int)
                     && old(self).reqs@[r as int].tab@[c as int]@[k].is_none()
                     && row@[k] == Some(b as usize),
             row@.len() == final(self).num_indices as int,
             forall|k: int| 0 <= k < final(self).num_indices as int ==> {
                 let old_cell = old(self).reqs@[r as int].tab@[c as int]@[k];
                 let new_cell = #[trigger] row@[k];
-                if step_index(k, old(self).reqs@[r as int].n as int, top as int, final(self).block_size as int)
+                if step_index(k, from as int, top as int, final(self).block_size as int)
                     && old_cell.is_none()
                 {
                     match new_cell {
@@ -1745,7 +1880,7 @@ impl Contexts {
                             &&& final(self).blocks@[b as int].group == Some(g)
                             &&& final(self).blocks@[b as int].key == old(self).blocks@[b as int].key
                             &&& final(self).blocks@[b as int].val@ == old(self).blocks@[b as int].val@
-                            &&& k * (final(self).block_size as int) >= old(self).reqs@[r as int].n as int
+                            &&& k * (final(self).block_size as int) >= from as int
                             &&& k * (final(self).block_size as int) < top as int
                             &&& forall|r2: int| 0 <= r2 < final(self).reqs@.len() ==> !final(self).spec_holds(r2, b as int)
                         }
@@ -1764,9 +1899,8 @@ impl Contexts {
     {
         let ni = self.num_indices;
         let bs = self.block_size;
-        let base = self.reqs[r].n;
         let ghost pre_blocks = self.blocks@;
-        let ghost total_row = Self::count_pick_need_row(self.reqs@[r as int].tab@[c as int]@, base as int, top as int, bs as int, 0);
+        let ghost total_row = Self::count_pick_need_row(self.reqs@[r as int].tab@[c as int]@, from as int, top as int, bs as int, 0);
         let mut row: Vec<Option<usize>> = Vec::new();
         let mut k: usize = 0;
         while k < ni
@@ -1779,10 +1913,9 @@ impl Contexts {
                 bs == self.block_size,
                 (r as int) < self.reqs@.len(),
                 self.reqs@[r as int].state == RequestState::Running,
-                self.reqs@[r as int].step.is_none(),
-                base == self.reqs@[r as int].n,
+                from as int == spec_upper(self.reqs@[r as int]),
                 g == self.reqs@[r as int].group,
-                (base as int) < (top as int) <= (self.max_len as int),
+                (from as int) < (top as int) <= (self.max_len as int),
                 self.decls@[c as int].kind == Kind::Append,
                 self.reqs@ == old(self).reqs@,
                 self.decls@ == old(self).decls@,
@@ -1791,31 +1924,33 @@ impl Contexts {
                 self.ever == old(self).ever,
                 self.block_size == old(self).block_size,
                 self.max_len == old(self).max_len,
+                self.max_bound == old(self).max_bound,
+                self.max_in_flight == old(self).max_in_flight,
                 self.num_indices == old(self).num_indices,
                 self.blocks@.len() == pre_blocks.len(),
                 pre_blocks == old(self).blocks@,
-                total_row == Self::count_pick_need_row(self.reqs@[r as int].tab@[c as int]@, base as int, top as int, bs as int, 0),
+                total_row == Self::count_pick_need_row(self.reqs@[r as int].tab@[c as int]@, from as int, top as int, bs as int, 0),
                 self.used@[g as int] as nat
-                    + Self::count_pick_need_row(self.reqs@[r as int].tab@[c as int]@, base as int, top as int, bs as int, k as int)
+                    + Self::count_pick_need_row(self.reqs@[r as int].tab@[c as int]@, from as int, top as int, bs as int, k as int)
                     == old(self).used@[g as int] as nat + total_row,
                 self.free_count as nat
                     + total_row
                     == old(self).free_count as nat
-                    + Self::count_pick_need_row(self.reqs@[r as int].tab@[c as int]@, base as int, top as int, bs as int, k as int),
+                    + Self::count_pick_need_row(self.reqs@[r as int].tab@[c as int]@, from as int, top as int, bs as int, k as int),
                 old(self).used@[g as int] as nat + total_row <= self.caps@[g as int] as nat,
                 old(self).free_count as nat >= total_row,
                 forall|b: int| 0 <= b < pre_blocks.len() && pre_blocks[b].state != BlockState::Free ==>
                     self.blocks@[b] == pre_blocks[b],
                 forall|b: int| 0 <= b < pre_blocks.len() && (#[trigger] self.blocks@[b]) != pre_blocks[b] ==>
                     exists|kk: int| 0 <= kk < k as int
-                        && step_index(kk, base as int, top as int, bs as int)
+                        && step_index(kk, from as int, top as int, bs as int)
                         && self.reqs@[r as int].tab@[c as int]@[kk].is_none()
                         && row@[kk] == Some(b as usize),
                 row@.len() == k as int,
                 forall|kk: int| 0 <= kk < k as int ==> {
                     let old_cell = self.reqs@[r as int].tab@[c as int]@[kk];
                     let new_cell = #[trigger] row@[kk];
-                    if step_index(kk, base as int, top as int, bs as int) && old_cell.is_none() {
+                    if step_index(kk, from as int, top as int, bs as int) && old_cell.is_none() {
                         match new_cell {
                             Some(b) => {
                                 &&& (b as int) < self.blocks@.len()
@@ -1824,7 +1959,7 @@ impl Contexts {
                                 &&& self.blocks@[b as int].group == Some(g)
                                 &&& self.blocks@[b as int].key == pre_blocks[b as int].key
                                 &&& self.blocks@[b as int].val@ == pre_blocks[b as int].val@
-                                &&& kk * (bs as int) >= base as int
+                                &&& kk * (bs as int) >= from as int
                                 &&& kk * (bs as int) < top as int
                                 &&& forall|r2: int| 0 <= r2 < self.reqs@.len() ==> !self.spec_holds(r2, b as int)
                             }
@@ -1850,10 +1985,10 @@ impl Contexts {
             }
             let start = k * bs;
             let end = (k + 1) * bs;
-            if start < top && end > base && self.reqs[r].tab[c][k].is_none() {
+            if start < top && end > from && self.reqs[r].tab[c][k].is_none() {
                 let ghost pre = *self;
                 proof {
-                    self.lemma_pick_need_ge_n(r as int, c as int, k as int, top as int);
+                    self.lemma_pick_need_ge_from(r as int, c as int, k as int, from as int, top as int);
                 }
                 let b = self.alloc_private_block(g, Ghost(blank_val(bs as nat)));
                 proof {
@@ -1871,7 +2006,7 @@ impl Contexts {
                     assert forall|kk: int| 0 <= kk < k as int implies {
                         let old_cell = self.reqs@[r as int].tab@[c as int]@[kk];
                         let new_cell = #[trigger] row@[kk];
-                        if step_index(kk, base as int, top as int, bs as int) && old_cell.is_none() {
+                        if step_index(kk, from as int, top as int, bs as int) && old_cell.is_none() {
                             match new_cell {
                                 Some(b2) => {
                                     &&& (b2 as int) < self.blocks@.len()
@@ -1880,7 +2015,7 @@ impl Contexts {
                                     &&& self.blocks@[b2 as int].group == Some(g)
                                     &&& self.blocks@[b2 as int].key == pre_blocks[b2 as int].key
                                     &&& self.blocks@[b2 as int].val@ == pre_blocks[b2 as int].val@
-                                    &&& kk * (bs as int) >= base as int
+                                    &&& kk * (bs as int) >= from as int
                                     &&& kk * (bs as int) < top as int
                                     &&& forall|r2: int| 0 <= r2 < self.reqs@.len() ==> !self.spec_holds(r2, b2 as int)
                                 }
@@ -1890,7 +2025,7 @@ impl Contexts {
                             new_cell == old_cell
                         }
                     } by {
-                        if step_index(kk, base as int, top as int, bs as int)
+                        if step_index(kk, from as int, top as int, bs as int)
                             && self.reqs@[r as int].tab@[c as int]@[kk].is_none()
                         {
                             let b2 = row@[kk].unwrap();
@@ -1904,7 +2039,7 @@ impl Contexts {
                     };
                     assert forall|kk: int| 0 <= kk < k as int implies row@[kk] != Some(b) by {
                         if let Some(b2) = row@[kk] {
-                            if step_index(kk, base as int, top as int, bs as int)
+                            if step_index(kk, from as int, top as int, bs as int)
                                 && self.reqs@[r as int].tab@[c as int]@[kk].is_none()
                             {
                                 assert(pre.blocks@[b2 as int].state == BlockState::Private);
@@ -1920,7 +2055,7 @@ impl Contexts {
                 proof {
                     assert forall|bb: int| 0 <= bb < pre_blocks.len() && (#[trigger] self.blocks@[bb]) != pre_blocks[bb]
                     implies exists|kk: int| 0 <= kk < (k as int) + 1
-                        && step_index(kk, base as int, top as int, bs as int)
+                        && step_index(kk, from as int, top as int, bs as int)
                         && self.reqs@[r as int].tab@[c as int]@[kk].is_none()
                         && row@[kk] == Some(bb as usize)
                     by {
@@ -1930,7 +2065,7 @@ impl Contexts {
                             assert(self.blocks@[bb] == pre.blocks@[bb]);
                             assert(pre.blocks@[bb] != pre_blocks[bb]);
                             let kk = choose|kk: int| 0 <= kk < k as int
-                                && step_index(kk, base as int, top as int, bs as int)
+                                && step_index(kk, from as int, top as int, bs as int)
                                 && self.reqs@[r as int].tab@[c as int]@[kk].is_none()
                                 && prev_row[kk] == Some(bb as usize);
                             assert(row@[kk] == prev_row[kk]);
@@ -1957,12 +2092,12 @@ impl Contexts {
                 proof {
                     assert forall|bb: int| 0 <= bb < pre_blocks.len() && (#[trigger] self.blocks@[bb]) != pre_blocks[bb]
                     implies exists|kk: int| 0 <= kk < (k as int) + 1
-                        && step_index(kk, base as int, top as int, bs as int)
+                        && step_index(kk, from as int, top as int, bs as int)
                         && self.reqs@[r as int].tab@[c as int]@[kk].is_none()
                         && row@[kk] == Some(bb as usize)
                     by {
                         let kk = choose|kk: int| 0 <= kk < k as int
-                            && step_index(kk, base as int, top as int, bs as int)
+                            && step_index(kk, from as int, top as int, bs as int)
                             && self.reqs@[r as int].tab@[c as int]@[kk].is_none()
                             && prev_row[kk] == Some(bb as usize);
                         assert(row@[kk] == prev_row[kk]);
@@ -2003,6 +2138,7 @@ impl Contexts {
         r: int,
         c: int,
         g: usize,
+        from: int,
         top: int,
         new_tab: Seq<Vec<Option<usize>>>,
         row: Seq<Option<usize>>,
@@ -2036,7 +2172,7 @@ impl Contexts {
                     let old_cell = init_m.reqs@[r].tab@[cc]@[kk];
                     let new_cell = #[trigger] new_tab[cc]@[kk];
                     if init_m.decls@[cc].kind == Kind::Append
-                        && step_index(kk, init_m.reqs@[r].n as int, top, init_m.block_size as int)
+                        && step_index(kk, from, top, init_m.block_size as int)
                         && old_cell.is_none()
                     {
                         match new_cell {
@@ -2047,7 +2183,7 @@ impl Contexts {
                                 &&& pre_m.blocks@[b as int].group == Some(g)
                                 &&& pre_m.blocks@[b as int].key == init_m.blocks@[b as int].key
                                 &&& pre_m.blocks@[b as int].val@ == init_m.blocks@[b as int].val@
-                                &&& kk * (init_m.block_size as int) >= init_m.reqs@[r].n as int
+                                &&& kk * (init_m.block_size as int) >= from
                                 &&& kk * (init_m.block_size as int) < top
                                 &&& forall|r2: int| 0 <= r2 < pre_m.reqs@.len() ==> !pre_m.spec_holds(r2, b as int)
                             }
@@ -2060,7 +2196,7 @@ impl Contexts {
             forall|kk: int| 0 <= kk < init_m.num_indices as int ==> {
                 let old_cell = init_m.reqs@[r].tab@[c]@[kk];
                 let new_cell = #[trigger] row[kk];
-                if step_index(kk, init_m.reqs@[r].n as int, top, init_m.block_size as int) && old_cell.is_none() {
+                if step_index(kk, from, top, init_m.block_size as int) && old_cell.is_none() {
                     match new_cell {
                         Some(b) => {
                             &&& (b as int) < post_m.blocks@.len()
@@ -2069,7 +2205,7 @@ impl Contexts {
                             &&& post_m.blocks@[b as int].group == Some(g)
                             &&& post_m.blocks@[b as int].key == pre_m.blocks@[b as int].key
                             &&& post_m.blocks@[b as int].val@ == pre_m.blocks@[b as int].val@
-                            &&& kk * (init_m.block_size as int) >= init_m.reqs@[r].n as int
+                            &&& kk * (init_m.block_size as int) >= from
                             &&& kk * (init_m.block_size as int) < top
                             &&& forall|r2: int| 0 <= r2 < post_m.reqs@.len() ==> !post_m.spec_holds(r2, b as int)
                         }
@@ -2091,7 +2227,7 @@ impl Contexts {
                     let old_cell = init_m.reqs@[r].tab@[cc]@[kk];
                     let new_cell = #[trigger] new_tab[cc]@[kk];
                     if init_m.decls@[cc].kind == Kind::Append
-                        && step_index(kk, init_m.reqs@[r].n as int, top, init_m.block_size as int)
+                        && step_index(kk, from, top, init_m.block_size as int)
                         && old_cell.is_none()
                     {
                         match new_cell {
@@ -2102,7 +2238,7 @@ impl Contexts {
                                 &&& post_m.blocks@[b2 as int].group == Some(g)
                                 &&& post_m.blocks@[b2 as int].key == init_m.blocks@[b2 as int].key
                                 &&& post_m.blocks@[b2 as int].val@ == init_m.blocks@[b2 as int].val@
-                                &&& kk * (init_m.block_size as int) >= init_m.reqs@[r].n as int
+                                &&& kk * (init_m.block_size as int) >= from
                                 &&& kk * (init_m.block_size as int) < top
                                 &&& forall|r2: int| 0 <= r2 < post_m.reqs@.len() ==> !post_m.spec_holds(r2, b2 as int)
                             }
@@ -2115,7 +2251,7 @@ impl Contexts {
             forall|kk: int| 0 <= kk < init_m.num_indices as int ==> {
                 let old_cell = init_m.reqs@[r].tab@[c]@[kk];
                 let new_cell = #[trigger] row[kk];
-                if step_index(kk, init_m.reqs@[r].n as int, top, init_m.block_size as int) && old_cell.is_none() {
+                if step_index(kk, from, top, init_m.block_size as int) && old_cell.is_none() {
                     match new_cell {
                         Some(b) => {
                             &&& init_m.blocks@[b as int].state == BlockState::Free
@@ -2145,14 +2281,13 @@ impl Contexts {
     {
         let ni = init_m.num_indices as int;
         let bs = init_m.block_size as int;
-        let base = init_m.reqs@[r].n as int;
         assert forall|cc: int, kk: int|
             0 <= cc < c && 0 <= kk < ni
         implies {
             let old_cell = init_m.reqs@[r].tab@[cc]@[kk];
             let new_cell = #[trigger] new_tab[cc]@[kk];
             if init_m.decls@[cc].kind == Kind::Append
-                && step_index(kk, base, top, bs)
+                && step_index(kk, from, top, bs)
                 && old_cell.is_none()
             {
                 match new_cell {
@@ -2163,7 +2298,7 @@ impl Contexts {
                         &&& post_m.blocks@[b2 as int].group == Some(g)
                         &&& post_m.blocks@[b2 as int].key == init_m.blocks@[b2 as int].key
                         &&& post_m.blocks@[b2 as int].val@ == init_m.blocks@[b2 as int].val@
-                        &&& kk * bs >= base
+                        &&& kk * bs >= from
                         &&& kk * bs < top
                         &&& forall|r2: int| 0 <= r2 < post_m.reqs@.len() ==> !post_m.spec_holds(r2, b2 as int)
                     }
@@ -2174,7 +2309,7 @@ impl Contexts {
             }
         } by {
             if init_m.decls@[cc].kind == Kind::Append
-                && step_index(kk, base, top, bs)
+                && step_index(kk, from, top, bs)
                 && init_m.reqs@[r].tab@[cc]@[kk].is_none()
             {
                 let b2 = new_tab[cc]@[kk].unwrap();
@@ -2189,7 +2324,7 @@ impl Contexts {
         assert forall|kk: int| 0 <= kk < ni implies {
             let old_cell = init_m.reqs@[r].tab@[c]@[kk];
             let new_cell = #[trigger] row[kk];
-            if step_index(kk, base, top, bs) && old_cell.is_none() {
+            if step_index(kk, from, top, bs) && old_cell.is_none() {
                 match new_cell {
                     Some(b) => {
                         &&& init_m.blocks@[b as int].state == BlockState::Free
@@ -2202,7 +2337,7 @@ impl Contexts {
                 true
             }
         } by {
-            if step_index(kk, base, top, bs) && init_m.reqs@[r].tab@[c]@[kk].is_none() {
+            if step_index(kk, from, top, bs) && init_m.reqs@[r].tab@[c]@[kk].is_none() {
                 let b = row[kk].unwrap();
                 assert(pre_m.blocks@[b as int].state == BlockState::Free);
                 if init_m.blocks@[b as int].state != BlockState::Free {
@@ -2223,7 +2358,7 @@ impl Contexts {
             if let (Some(b1), Some(b2)) = (new_tab[cc]@[k1], row[k2]) {
                 if init_m.blocks@[b1 as int].state == BlockState::Free {
                     assert(pre_m.blocks@[b1 as int].state == BlockState::Private);
-                    if step_index(k2, base, top, bs) && init_m.reqs@[r].tab@[c]@[k2].is_none() {
+                    if step_index(k2, from, top, bs) && init_m.reqs@[r].tab@[c]@[k2].is_none() {
                         assert(pre_m.blocks@[b2 as int].state == BlockState::Free);
                     } else {
                         assert(init_m.reqs@[r].tab@[c]@[k2] == Some(b2));
@@ -2244,7 +2379,7 @@ impl Contexts {
         } by {
             if let (Some(b1), Some(b2)) = (row[k1], row[k2]) {
                 if init_m.blocks@[b1 as int].state == BlockState::Free {
-                    assert(step_index(k1, base, top, bs) && init_m.reqs@[r].tab@[c]@[k1].is_none());
+                    assert(step_index(k1, from, top, bs) && init_m.reqs@[r].tab@[c]@[k1].is_none());
                     assert(pre_m.blocks@[b1 as int].state == BlockState::Free);
                 }
             }
@@ -2256,17 +2391,18 @@ impl Contexts {
         pre: Contexts,
         post: Contexts,
         r: int,
+        from: int,
         top: int,
         new_tab: Seq<Vec<Option<usize>>>,
     ) -> bool {
         &&& forall|b: int| 0 <= b < pre.blocks@.len() && (#[trigger] post.blocks@[b]) != pre.blocks@[b] ==>
             exists|cc: int, kk: int|
                 0 <= cc < post.decls@.len() && 0 <= kk < post.num_indices as int
-                && spec_pick_need(pre, r, top, cc, kk)
+                && spec_pick_need(pre, r, from, top, cc, kk)
                 && new_tab[cc]@[kk] == Some(b as usize)
         &&& forall|c: int, k: int|
             0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int
-            && spec_pick_need(pre, r, top, c, k) ==>
+            && spec_pick_need(pre, r, from, top, c, k) ==>
             match #[trigger] new_tab[c]@[k] {
                 Some(b) => (b as int) < post.blocks@.len()
                     && post.blocks@[b as int].key == pre.blocks@[b as int].key
@@ -2280,6 +2416,7 @@ impl Contexts {
         init: Contexts,
         cur: Contexts,
         r: int,
+        from: int,
         top: int,
         new_tab: Seq<Vec<Option<usize>>>,
         c_lim: int,
@@ -2289,11 +2426,11 @@ impl Contexts {
         &&& forall|b: int| 0 <= b < init.blocks@.len() && (#[trigger] cur.blocks@[b]) != init.blocks@[b] ==>
             exists|cc: int, kk: int|
                 0 <= cc < c_lim && 0 <= kk < init.num_indices as int
-                && spec_pick_need(init, r, top, cc, kk)
+                && spec_pick_need(init, r, from, top, cc, kk)
                 && new_tab[cc]@[kk] == Some(b as usize)
         &&& forall|cc: int, kk: int|
             0 <= cc < c_lim && 0 <= kk < init.num_indices as int
-            && spec_pick_need(init, r, top, cc, kk) ==>
+            && spec_pick_need(init, r, from, top, cc, kk) ==>
             match #[trigger] new_tab[cc]@[kk] {
                 Some(b) => (b as int) < cur.blocks@.len()
                     && cur.blocks@[b as int].key == init.blocks@[b as int].key
@@ -2307,6 +2444,7 @@ impl Contexts {
         pre: Contexts,
         post: Contexts,
         r: int,
+        from: int,
         top: int,
         c: int,
         prev_tab: Seq<Vec<Option<usize>>>,
@@ -2326,16 +2464,16 @@ impl Contexts {
             post.num_indices == init.num_indices,
             pre.blocks@.len() == init.blocks@.len(),
             post.blocks@.len() == init.blocks@.len(),
-            Self::spec_pick_alloc_prefix(init, pre, r, top, prev_tab, c),
+            Self::spec_pick_alloc_prefix(init, pre, r, from, top, prev_tab, c),
             forall|b: int| 0 <= b < pre.blocks@.len() && pre.blocks@[b].state != BlockState::Free ==>
                 post.blocks@[b] == pre.blocks@[b],
             forall|b: int| 0 <= b < pre.blocks@.len() && (#[trigger] post.blocks@[b]) != pre.blocks@[b] ==>
                 exists|kk: int| 0 <= kk < init.num_indices as int
-                    && step_index(kk, pre.reqs@[r].n as int, top, pre.block_size as int)
+                    && step_index(kk, from, top, pre.block_size as int)
                     && pre.reqs@[r].tab@[c]@[kk].is_none()
                     && row@[kk] == Some(b as usize),
             forall|cc: int, kk: int| 0 <= cc < c && 0 <= kk < init.num_indices as int
-                && spec_pick_need(init, r, top, cc, kk) ==>
+                && spec_pick_need(init, r, from, top, cc, kk) ==>
                 match #[trigger] prev_tab[cc]@[kk] {
                     Some(b2) => (b2 as int) < post.blocks@.len()
                         && post.blocks@[b2 as int].key == init.blocks@[b2 as int].key
@@ -2343,7 +2481,7 @@ impl Contexts {
                     None => false,
                 },
             forall|kk: int| 0 <= kk < init.num_indices as int
-                && step_index(kk, init.reqs@[r].n as int, top, init.block_size as int)
+                && step_index(kk, from, top, init.block_size as int)
                 && init.reqs@[r].tab@[c]@[kk].is_none() ==>
                 match #[trigger] row@[kk] {
                     Some(b) => (b as int) < post.blocks@.len()
@@ -2352,7 +2490,7 @@ impl Contexts {
                     None => false,
                 },
         ensures
-            Self::spec_pick_alloc_prefix(init, post, r, top, prev_tab.push(row), c + 1),
+            Self::spec_pick_alloc_prefix(init, post, r, from, top, prev_tab.push(row), c + 1),
     {
         reveal(Contexts::spec_pick_alloc_prefix);
         let new_tab = prev_tab.push(row);
@@ -2360,28 +2498,28 @@ impl Contexts {
         assert forall|b: int| 0 <= b < init.blocks@.len() && (#[trigger] post.blocks@[b]) != init.blocks@[b]
         implies exists|cc: int, kk: int|
             0 <= cc < c + 1 && 0 <= kk < ni
-            && spec_pick_need(init, r, top, cc, kk)
+            && spec_pick_need(init, r, from, top, cc, kk)
             && new_tab[cc]@[kk] == Some(b as usize)
         by {
             if post.blocks@[b] != pre.blocks@[b] {
                 let kk = choose|kk: int| 0 <= kk < ni
-                    && step_index(kk, pre.reqs@[r].n as int, top, pre.block_size as int)
+                    && step_index(kk, from, top, pre.block_size as int)
                     && pre.reqs@[r].tab@[c]@[kk].is_none()
                     && row@[kk] == Some(b as usize);
-                assert(spec_pick_need(init, r, top, c, kk));
+                assert(spec_pick_need(init, r, from, top, c, kk));
                 assert(new_tab[c]@[kk] == Some(b as usize));
             } else {
                 assert(pre.blocks@[b] != init.blocks@[b]);
                 let (cc, kk) = choose|cc: int, kk: int|
                     0 <= cc < c && 0 <= kk < ni
-                    && spec_pick_need(init, r, top, cc, kk)
+                    && spec_pick_need(init, r, from, top, cc, kk)
                     && prev_tab[cc]@[kk] == Some(b as usize);
                 assert(new_tab[cc] == prev_tab[cc]);
                 assert(0 <= cc < c + 1 && new_tab[cc]@[kk] == Some(b as usize));
             }
         };
         assert forall|cc: int, kk: int|
-            0 <= cc < c + 1 && 0 <= kk < ni && spec_pick_need(init, r, top, cc, kk)
+            0 <= cc < c + 1 && 0 <= kk < ni && spec_pick_need(init, r, from, top, cc, kk)
         implies match #[trigger] new_tab[cc]@[kk] {
             Some(b) => (b as int) < post.blocks@.len()
                 && post.blocks@[b as int].key == init.blocks@[b as int].key
@@ -2401,6 +2539,7 @@ impl Contexts {
         init: Contexts,
         cur: Contexts,
         r: int,
+        from: int,
         top: int,
         c: int,
         prev_tab: Seq<Vec<Option<usize>>>,
@@ -2410,9 +2549,9 @@ impl Contexts {
             0 <= r < init.reqs@.len(),
             0 <= c < init.decls@.len(),
             init.decls@[c].kind != Kind::Append,
-            Self::spec_pick_alloc_prefix(init, cur, r, top, prev_tab, c),
+            Self::spec_pick_alloc_prefix(init, cur, r, from, top, prev_tab, c),
         ensures
-            Self::spec_pick_alloc_prefix(init, cur, r, top, prev_tab.push(row), c + 1),
+            Self::spec_pick_alloc_prefix(init, cur, r, from, top, prev_tab.push(row), c + 1),
     {
         reveal(Contexts::spec_pick_alloc_prefix);
         let new_tab = prev_tab.push(row);
@@ -2420,18 +2559,18 @@ impl Contexts {
         assert forall|b: int| 0 <= b < init.blocks@.len() && (#[trigger] cur.blocks@[b]) != init.blocks@[b]
         implies exists|cc: int, kk: int|
             0 <= cc < c + 1 && 0 <= kk < ni
-            && spec_pick_need(init, r, top, cc, kk)
+            && spec_pick_need(init, r, from, top, cc, kk)
             && new_tab[cc]@[kk] == Some(b as usize)
         by {
             let (cc, kk) = choose|cc: int, kk: int|
                 0 <= cc < c && 0 <= kk < ni
-                && spec_pick_need(init, r, top, cc, kk)
+                && spec_pick_need(init, r, from, top, cc, kk)
                 && prev_tab[cc]@[kk] == Some(b as usize);
             assert(new_tab[cc] == prev_tab[cc]);
             assert(0 <= cc < c + 1 && new_tab[cc]@[kk] == Some(b as usize));
         };
         assert forall|cc: int, kk: int|
-            0 <= cc < c + 1 && 0 <= kk < ni && spec_pick_need(init, r, top, cc, kk)
+            0 <= cc < c + 1 && 0 <= kk < ni && spec_pick_need(init, r, from, top, cc, kk)
         implies match #[trigger] new_tab[cc]@[kk] {
             Some(b) => (b as int) < cur.blocks@.len()
                 && cur.blocks@[b as int].key == init.blocks@[b as int].key
@@ -2447,15 +2586,16 @@ impl Contexts {
         init: Contexts,
         post: Contexts,
         r: int,
+        from: int,
         top: int,
         new_tab: Seq<Vec<Option<usize>>>,
     )
         requires
             post.decls@ == init.decls@,
             post.num_indices == init.num_indices,
-            Self::spec_pick_alloc_prefix(init, post, r, top, new_tab, init.decls@.len() as int),
+            Self::spec_pick_alloc_prefix(init, post, r, from, top, new_tab, init.decls@.len() as int),
         ensures
-            Self::spec_pick_alloc_frame(init, post, r, top, new_tab),
+            Self::spec_pick_alloc_frame(init, post, r, from, top, new_tab),
     {
         reveal(Contexts::spec_pick_alloc_prefix);
         reveal(Contexts::spec_pick_alloc_frame);
@@ -2463,19 +2603,19 @@ impl Contexts {
 
     #[verifier::spinoff_prover]
     #[verifier::rlimit(30)]
-    fn alloc_pick_tab(&mut self, r: usize, g: usize, top: usize) -> (new_tab: Vec<Vec<Option<usize>>>)
+    fn alloc_pick_tab(&mut self, r: usize, g: usize, from: usize, top: usize) -> (new_tab: Vec<Vec<Option<usize>>>)
         requires
             old(self).wf(),
             (r as int) < old(self).reqs@.len(),
             old(self).reqs@[r as int].state == RequestState::Running,
-            old(self).reqs@[r as int].step.is_none(),
             g == old(self).reqs@[r as int].group,
-            (old(self).reqs@[r as int].n as int) < (top as int) <= (old(self).max_len as int),
+            from as int == spec_upper(old(self).reqs@[r as int]),
+            (from as int) < (top as int) <= (old(self).max_len as int),
             old(self).used@[g as int] as nat
                 + Self::count_pick_need_from(
                     old(self).decls@,
                     old(self).reqs@[r as int].tab@,
-                    old(self).reqs@[r as int].n as int,
+                    from as int,
                     top as int,
                     old(self).block_size as int,
                     0,
@@ -2484,7 +2624,7 @@ impl Contexts {
                 >= Self::count_pick_need_from(
                     old(self).decls@,
                     old(self).reqs@[r as int].tab@,
-                    old(self).reqs@[r as int].n as int,
+                    from as int,
                     top as int,
                     old(self).block_size as int,
                     0,
@@ -2498,11 +2638,13 @@ impl Contexts {
             final(self).ever == old(self).ever,
             final(self).block_size == old(self).block_size,
             final(self).max_len == old(self).max_len,
+            final(self).max_bound == old(self).max_bound,
+            final(self).max_in_flight == old(self).max_in_flight,
             final(self).num_indices == old(self).num_indices,
             final(self).blocks@.len() == old(self).blocks@.len(),
             forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].state != BlockState::Free ==>
                 final(self).blocks@[b] == old(self).blocks@[b],
-            Self::spec_pick_alloc_frame(*old(self), *final(self), r as int, top as int, new_tab@),
+            Self::spec_pick_alloc_frame(*old(self), *final(self), r as int, from as int, top as int, new_tab@),
             new_tab@.len() == final(self).decls@.len(),
             forall|c: int| 0 <= c < final(self).decls@.len() ==> (#[trigger] new_tab@[c])@.len() == final(self).num_indices as int,
             forall|c: int, k: int|
@@ -2510,7 +2652,7 @@ impl Contexts {
                     let old_cell = old(self).reqs@[r as int].tab@[c]@[k];
                     let new_cell = #[trigger] new_tab@[c]@[k];
                     if final(self).decls@[c].kind == Kind::Append
-                        && step_index(k, old(self).reqs@[r as int].n as int, top as int, final(self).block_size as int)
+                        && step_index(k, from as int, top as int, final(self).block_size as int)
                         && old_cell.is_none()
                     {
                         match new_cell {
@@ -2519,7 +2661,7 @@ impl Contexts {
                                 &&& old(self).blocks@[b as int].state == BlockState::Free
                                 &&& final(self).blocks@[b as int].state == BlockState::Private
                                 &&& final(self).blocks@[b as int].group == Some(g)
-                                &&& k * (final(self).block_size as int) >= old(self).reqs@[r as int].n as int
+                                &&& k * (final(self).block_size as int) >= from as int
                                 &&& k * (final(self).block_size as int) < top as int
                                 &&& forall|r2: int| 0 <= r2 < final(self).reqs@.len() ==> !final(self).spec_holds(r2, b as int)
                             }
@@ -2542,12 +2684,11 @@ impl Contexts {
         let nc = self.decls.len();
         let ni = self.num_indices;
         let bs = self.block_size;
-        let base = self.reqs[r].n;
         let ghost pre_blocks = self.blocks@;
         let mut new_tab: Vec<Vec<Option<usize>>> = Vec::new();
         let mut c: usize = 0;
         proof {
-            assert(Self::spec_pick_alloc_prefix(*old(self), *self, r as int, top as int, new_tab@, 0)) by {
+            assert(Self::spec_pick_alloc_prefix(*old(self), *self, r as int, from as int, top as int, new_tab@, 0)) by {
                 reveal(Contexts::spec_pick_alloc_prefix);
             };
         }
@@ -2561,10 +2702,9 @@ impl Contexts {
                 bs == self.block_size,
                 (r as int) < self.reqs@.len(),
                 self.reqs@[r as int].state == RequestState::Running,
-                self.reqs@[r as int].step.is_none(),
-                base == self.reqs@[r as int].n,
+                from as int == spec_upper(self.reqs@[r as int]),
                 g == self.reqs@[r as int].group,
-                (base as int) < (top as int) <= (self.max_len as int),
+                (from as int) < (top as int) <= (self.max_len as int),
                 self.reqs@ == old(self).reqs@,
                 self.decls@ == old(self).decls@,
                 self.caps@ == old(self).caps@,
@@ -2572,17 +2712,19 @@ impl Contexts {
                 self.ever == old(self).ever,
                 self.block_size == old(self).block_size,
                 self.max_len == old(self).max_len,
+                self.max_bound == old(self).max_bound,
+                self.max_in_flight == old(self).max_in_flight,
                 self.num_indices == old(self).num_indices,
                 self.blocks@.len() == pre_blocks.len(),
                 pre_blocks == old(self).blocks@,
                 self.used@[g as int] as nat
-                    + Self::count_pick_need_from(self.decls@, self.reqs@[r as int].tab@, base as int, top as int, bs as int, c as int)
+                    + Self::count_pick_need_from(self.decls@, self.reqs@[r as int].tab@, from as int, top as int, bs as int, c as int)
                     <= self.caps@[g as int] as nat,
                 self.free_count as nat
-                    >= Self::count_pick_need_from(self.decls@, self.reqs@[r as int].tab@, base as int, top as int, bs as int, c as int),
+                    >= Self::count_pick_need_from(self.decls@, self.reqs@[r as int].tab@, from as int, top as int, bs as int, c as int),
                 forall|b: int| 0 <= b < pre_blocks.len() && pre_blocks[b].state != BlockState::Free ==>
                     self.blocks@[b] == pre_blocks[b],
-                Self::spec_pick_alloc_prefix(*old(self), *self, r as int, top as int, new_tab@, c as int),
+                Self::spec_pick_alloc_prefix(*old(self), *self, r as int, from as int, top as int, new_tab@, c as int),
                 new_tab@.len() == c as int,
                 forall|cc: int| 0 <= cc < c as int ==> (#[trigger] new_tab@[cc])@.len() == ni as int,
                 forall|cc: int, kk: int|
@@ -2590,7 +2732,7 @@ impl Contexts {
                         let old_cell = self.reqs@[r as int].tab@[cc]@[kk];
                         let new_cell = #[trigger] new_tab@[cc]@[kk];
                         if self.decls@[cc].kind == Kind::Append
-                            && step_index(kk, base as int, top as int, bs as int)
+                            && step_index(kk, from as int, top as int, bs as int)
                             && old_cell.is_none()
                         {
                             match new_cell {
@@ -2601,7 +2743,7 @@ impl Contexts {
                                     &&& self.blocks@[b as int].group == Some(g)
                                     &&& self.blocks@[b as int].key == pre_blocks[b as int].key
                                     &&& self.blocks@[b as int].val@ == pre_blocks[b as int].val@
-                                    &&& kk * (bs as int) >= base as int
+                                    &&& kk * (bs as int) >= from as int
                                     &&& kk * (bs as int) < top as int
                                     &&& forall|r2: int| 0 <= r2 < self.reqs@.len() ==> !self.spec_holds(r2, b as int)
                                 }
@@ -2624,7 +2766,7 @@ impl Contexts {
         {
             if matches!(self.decls[c].kind, Kind::Append) {
                 let ghost pre = *self;
-                let row = self.alloc_pick_append_row(r, c, g, top);
+                let row = self.alloc_pick_append_row(r, c, g, from, top);
                 proof {
                     Self::lemma_alloc_pick_tab_step(
                         old(self),
@@ -2633,6 +2775,7 @@ impl Contexts {
                         r as int,
                         c as int,
                         g,
+                        from as int,
                         top as int,
                         new_tab@,
                         row@,
@@ -2642,6 +2785,7 @@ impl Contexts {
                         pre,
                         *self,
                         r as int,
+                        from as int,
                         top as int,
                         c as int,
                         new_tab@,
@@ -2665,6 +2809,7 @@ impl Contexts {
                         *old(self),
                         *self,
                         r as int,
+                        from as int,
                         top as int,
                         c as int,
                         new_tab@,
@@ -2676,12 +2821,12 @@ impl Contexts {
             c = c + 1;
         }
         proof {
-            Self::lemma_pick_alloc_prefix_finish(*old(self), *self, r as int, top as int, new_tab@);
+            Self::lemma_pick_alloc_prefix_finish(*old(self), *self, r as int, from as int, top as int, new_tab@);
         }
         new_tab
     }
 
-    proof fn lemma_pick_step_inv(old_m: &Self, new_m: &Self, r: int, top: int, pre_blocks: Seq<Block>)
+    proof fn lemma_pick_step_inv(old_m: &Self, new_m: &Self, r: int, from: int, bound: usize, top: int)
         requires
             old_m.wf(),
             new_m.config_wf(),
@@ -2693,23 +2838,23 @@ impl Contexts {
             new_m.ver == old_m.ver,
             new_m.block_size == old_m.block_size,
             new_m.max_len == old_m.max_len,
+            new_m.max_bound == old_m.max_bound,
             new_m.num_indices == old_m.num_indices,
             old_m.reqs@[r].state == RequestState::Running,
-            old_m.reqs@[r].step.is_none(),
+            from == spec_upper(old_m.reqs@[r]),
+            1 <= bound <= new_m.max_bound,
+            top == from + (bound as int),
+            top <= new_m.max_len as int,
             new_m.reqs@[r].state == RequestState::Running,
             new_m.reqs@[r].n == old_m.reqs@[r].n,
             new_m.reqs@[r].rec@ == old_m.reqs@[r].rec@,
-            new_m.reqs@[r].step.is_some(),
+            new_m.reqs@[r].steps@.len() == old_m.reqs@[r].steps@.len() + 1,
+            forall|j: int| 0 <= j < old_m.reqs@[r].steps@.len() ==>
+                new_m.reqs@[r].steps@[j] == old_m.reqs@[r].steps@[j],
             ({
-                let s = new_m.reqs@[r].step.unwrap();
-                let prefix_len: int = if new_m.reqs@[r].rec@.len() < s.top as int { new_m.reqs@[r].rec@.len() as int } else { s.top as int };
-                &&& s.base == new_m.reqs@[r].n
-                &&& s.top as int == top
-                &&& s.base < s.top
-                &&& s.top <= new_m.max_len
+                let s = new_m.reqs@[r].steps@[old_m.reqs@[r].steps@.len() as int];
+                &&& s.bound == bound
                 &&& !s.forwarded
-                &&& s.inputs@.len() == s.top as int
-                &&& s.inputs@.subrange(0, prefix_len) =~= new_m.reqs@[r].rec@.subrange(0, prefix_len)
                 &&& s.blocks@.len() == new_m.decls@.len()
                 &&& forall|c: int| 0 <= c < new_m.decls@.len() ==> (#[trigger] s.blocks@[c])@.len() == new_m.num_indices as int
                 &&& forall|c: int, k: int| 0 <= c < new_m.decls@.len() && 0 <= k < new_m.num_indices as int ==>
@@ -2720,10 +2865,11 @@ impl Contexts {
                 && 0 <= k < new_m.num_indices as int ==> {
                     let old_cell = old_m.reqs@[r].tab@[c]@[k];
                     let new_cell = #[trigger] new_m.reqs@[r].tab@[c]@[k];
-                    if step_index(k, old_m.reqs@[r].n as int, top, new_m.block_size as int) && old_cell.is_none() {
+                    if step_index(k, from, top, new_m.block_size as int) && old_cell.is_none() {
                         match new_cell {
                             Some(b) => (b as int) < new_m.blocks@.len()
                                 && new_m.blocks@[b as int].state == BlockState::Private
+                                && k * (new_m.block_size as int) >= from
                                 && k * (new_m.block_size as int) < top,
                             None => false,
                         }
@@ -2731,14 +2877,97 @@ impl Contexts {
                         new_cell == old_cell
                     }
                 },
-            pre_blocks.len() == new_m.blocks@.len(),
         ensures
             new_m.step_inv(),
+            spec_upper(new_m.reqs@[r]) == top,
     {
         reveal(Contexts::step_inv);
+        let old_req = old_m.reqs@[r];
+        let new_req = new_m.reqs@[r];
+        let bs = new_m.block_size as int;
+        let old_len = old_req.steps@.len() as int;
+        assert(new_req.steps@.drop_last() =~= old_req.steps@);
+        assert(spec_sum_bounds(new_req.steps@) == spec_sum_bounds(old_req.steps@) + bound as nat);
+        assert(spec_upper(new_req) == top);
+
+        assert forall|c: int, k: int|
+            0 <= c < new_m.decls@.len()
+            && new_m.decls@[c].kind == Kind::Append
+            && 0 <= k < new_m.num_indices as int
+            && step_index(k, new_req.n as int, top, bs)
+        implies match #[trigger] new_req.tab@[c]@[k] {
+            Some(b) => (b as int) < new_m.blocks@.len()
+                && new_m.blocks@[b as int].state == BlockState::Private,
+            None => false,
+        } by {
+            if k * bs < from {
+                assert(step_index(k, old_req.n as int, from, bs));
+                assert(old_req.tab@[c]@[k].is_some());
+                assert(new_req.tab@[c]@[k] == old_req.tab@[c]@[k]);
+            } else {
+                assert((k + 1) * bs > from) by (nonlinear_arith)
+                    requires k * bs >= from, bs >= 1;
+                assert(step_index(k, from, top, bs));
+                if old_req.tab@[c]@[k].is_some() {
+                    assert(k * bs < from);
+                }
+            }
+        };
+
+        assert forall|i: int, j: int|
+            0 <= j < i < new_req.steps@.len() && new_req.steps@[i].forwarded
+        implies new_req.steps@[j].forwarded by {
+            assert(i < old_len);
+        };
+
+        assert forall|j: int| 0 <= j < new_req.steps@.len() implies {
+            let s = #[trigger] new_req.steps@[j];
+            let step_top_bound = new_req.n as int + spec_sum_bounds(new_req.steps@.subrange(0, j + 1)) as int;
+            &&& 1 <= s.bound <= new_m.max_bound
+            &&& s.blocks@.len() == new_m.decls@.len()
+            &&& forall|c: int| 0 <= c < new_m.decls@.len() ==>
+                (#[trigger] s.blocks@[c])@.len() == new_m.num_indices as int
+            &&& forall|c: int, k: int|
+                0 <= c < new_m.decls@.len()
+                && new_m.decls@[c].kind == Kind::Append
+                && 0 <= k < new_m.num_indices as int
+                && step_index(k, new_req.n as int, step_top_bound, bs) ==>
+                (#[trigger] s.blocks@[c]@[k]) == new_req.tab@[c]@[k]
+            &&& s.forwarded ==> {
+                let prev_n = if j == 0 { new_req.n as int } else { new_req.steps@[j - 1].committed_pos as int };
+                let prev_rec = if j == 0 { new_req.rec@ } else { new_req.steps@[j - 1].out@ };
+                &&& s.base as int == prev_n
+                &&& s.top as int == s.base as int + s.bound as int
+                &&& s.base < s.committed_pos
+                &&& s.committed_pos <= s.top
+                &&& s.inputs@.len() == s.top as int
+                &&& s.out@.len() >= prev_rec.len()
+                &&& (s.committed_pos as int) < s.out@.len()
+                &&& s.out@.subrange(0, prev_rec.len() as int) =~= prev_rec
+                &&& s.out@.subrange(0, s.committed_pos as int) =~= s.inputs@.subrange(0, s.committed_pos as int)
+            }
+        } by {
+            if j < old_len {
+                assert(new_req.steps@.subrange(0, j + 1) =~= old_req.steps@.subrange(0, j + 1));
+                lemma_sum_bounds_subrange_mono(old_req.steps@, j + 1, old_len);
+                assert(old_req.steps@.subrange(0, old_len) =~= old_req.steps@);
+                let step_top_bound = new_req.n as int + spec_sum_bounds(old_req.steps@.subrange(0, j + 1)) as int;
+                assert(step_top_bound <= from);
+                assert forall|c: int, k: int|
+                    0 <= c < new_m.decls@.len()
+                    && new_m.decls@[c].kind == Kind::Append
+                    && 0 <= k < new_m.num_indices as int
+                    && step_index(k, new_req.n as int, step_top_bound, bs)
+                implies (#[trigger] new_req.steps@[j].blocks@[c]@[k]) == new_req.tab@[c]@[k] by {
+                    assert(step_index(k, old_req.n as int, from, bs));
+                    assert(old_req.tab@[c]@[k].is_some());
+                    assert(new_req.tab@[c]@[k] == old_req.tab@[c]@[k]);
+                };
+            }
+        };
     }
 
-    proof fn lemma_pick_content_inv(old_m: &Self, new_m: &Self, r: int, top: int)
+    proof fn lemma_pick_content_inv(old_m: &Self, new_m: &Self, r: int, from: int)
         requires
             old_m.wf(),
             new_m.config_wf(),
@@ -2752,40 +2981,54 @@ impl Contexts {
             new_m.max_len == old_m.max_len,
             new_m.num_indices == old_m.num_indices,
             old_m.reqs@[r].state == RequestState::Running,
-            old_m.reqs@[r].step.is_none(),
+            from == spec_upper(old_m.reqs@[r]),
             new_m.reqs@[r].state == RequestState::Running,
             new_m.reqs@[r].n == old_m.reqs@[r].n,
             new_m.reqs@[r].rec@ == old_m.reqs@[r].rec@,
             new_m.reqs@[r].live@ == old_m.reqs@[r].live@,
-            new_m.reqs@[r].step.is_some(),
-            !new_m.reqs@[r].step.unwrap().forwarded,
+            new_m.reqs@[r].steps@.len() == old_m.reqs@[r].steps@.len() + 1,
+            forall|j: int| 0 <= j < old_m.reqs@[r].steps@.len() ==>
+                new_m.reqs@[r].steps@[j] == old_m.reqs@[r].steps@[j],
+            !new_m.reqs@[r].steps@[old_m.reqs@[r].steps@.len() as int].forwarded,
             forall|c: int, k: int|
                 0 <= c < new_m.decls@.len() && new_m.decls@[c].kind == Kind::Append
                 && 0 <= k < new_m.num_indices as int ==> {
                     let old_cell = old_m.reqs@[r].tab@[c]@[k];
                     let new_cell = #[trigger] new_m.reqs@[r].tab@[c]@[k];
-                    (new_cell != old_cell) ==> k * (new_m.block_size as int) >= old_m.reqs@[r].n as int
+                    (new_cell != old_cell) ==> k * (new_m.block_size as int) >= from
                 },
         ensures
             new_m.content_inv(),
     {
         reveal(Contexts::content_inv);
+        reveal(Contexts::step_inv);
         let bs = new_m.block_size as int;
         let ni = new_m.num_indices as int;
-        let n = new_m.reqs@[r].n as int;
+        let old_req = old_m.reqs@[r];
+        let new_req = new_m.reqs@[r];
+        let last_s = new_req.steps@[old_req.steps@.len() as int];
+        assert(new_req.steps@ =~= old_req.steps@.push(last_s));
+        lemma_ran_count_push_unfwd(old_req.steps@, last_s);
+        lemma_ran_count_props(old_req.steps@);
+        assert(spec_ran_count(new_req.steps@) == spec_ran_count(old_req.steps@));
+        assert(spec_dev_n(new_req) == spec_dev_n(old_req));
+        assert(spec_dev_rec(new_req) == spec_dev_rec(old_req));
+        lemma_step_chain_bounds(old_req, old_m.max_len as int);
+        let dn = spec_dev_n(old_req);
+        assert(dn <= from);
         assert forall|c: int, i: int|
             0 <= c < new_m.decls@.len()
             && new_m.decls@[c].kind == Kind::Append
-            && 0 <= i < n
-        implies match #[trigger] new_m.reqs@[r].tab@[c]@[block_of(i, bs)] {
+            && 0 <= i < dn
+        implies match #[trigger] new_req.tab@[c]@[block_of(i, bs)] {
             Some(b) => new_m.blocks@[b as int].val@[slot_of(i, bs)]
-                == Some(pos_content(new_m.ver as nat, c as nat, new_m.decls@[c].by_content, new_m.reqs@[r].rec@, i)),
+                == Some(pos_content(new_m.ver as nat, c as nat, new_m.decls@[c].by_content, spec_dev_rec(new_req), i)),
             None => true,
         } by {
             lemma_div_mod_bounds(i, bs, new_m.max_len as int, ni);
             let k = block_of(i, bs);
-            assert(k * bs <= i < n);
-            assert(new_m.reqs@[r].tab@[c]@[k] == old_m.reqs@[r].tab@[c]@[k]);
+            assert(k * bs <= i < dn <= from);
+            assert(new_req.tab@[c]@[k] == old_req.tab@[c]@[k]);
         };
     }
 
@@ -2940,7 +3183,7 @@ impl Contexts {
         };
     }
 
-    proof fn lemma_pick_req_inv(old_m: &Self, new_m: &Self, r: int, top: int)
+    proof fn lemma_pick_req_inv(old_m: &Self, new_m: &Self, r: int, from: int, bound: usize, top: int)
         requires
             old_m.wf(),
             new_m.config_wf(),
@@ -2952,27 +3195,33 @@ impl Contexts {
             new_m.ver == old_m.ver,
             new_m.block_size == old_m.block_size,
             new_m.max_len == old_m.max_len,
+            new_m.max_in_flight == old_m.max_in_flight,
             new_m.num_indices == old_m.num_indices,
             old_m.reqs@[r].state == RequestState::Running,
-            old_m.reqs@[r].step.is_none(),
+            old_m.reqs@[r].steps@.len() < new_m.max_in_flight as nat,
+            from == spec_upper(old_m.reqs@[r]),
+            top == from + (bound as int),
+            top <= new_m.max_len as int,
             new_m.reqs@[r].state == RequestState::Running,
             new_m.reqs@[r].n == old_m.reqs@[r].n,
             new_m.reqs@[r].group == old_m.reqs@[r].group,
             new_m.reqs@[r].rec@ == old_m.reqs@[r].rec@,
             new_m.reqs@[r].live@ == old_m.reqs@[r].live@,
-            new_m.reqs@[r].step.is_some(),
+            new_m.reqs@[r].steps@.len() == old_m.reqs@[r].steps@.len() + 1,
+            spec_upper(new_m.reqs@[r]) == top,
             forall|c: int, k: int|
                 0 <= c < new_m.decls@.len() && 0 <= k < new_m.num_indices as int ==> {
                     let old_cell = old_m.reqs@[r].tab@[c]@[k];
                     let new_cell = #[trigger] new_m.reqs@[r].tab@[c]@[k];
                     if new_m.decls@[c].kind == Kind::Append
-                        && step_index(k, old_m.reqs@[r].n as int, top, new_m.block_size as int)
+                        && step_index(k, from, top, new_m.block_size as int)
                         && old_cell.is_none()
                     {
                         match new_cell {
                             Some(b) => (b as int) < new_m.blocks@.len()
                                 && new_m.blocks@[b as int].state == BlockState::Private
-                                && new_m.blocks@[b as int].group == Some(new_m.reqs@[r].group),
+                                && new_m.blocks@[b as int].group == Some(new_m.reqs@[r].group)
+                                && k * (new_m.block_size as int) < top,
                             None => false,
                         }
                     } else {
@@ -2989,8 +3238,8 @@ impl Contexts {
         pre_set: Contexts,
         new_m: Contexts,
         r: usize,
-        k: usize,
-        drafts: Seq<Token>,
+        from: usize,
+        bound: usize,
     )
         requires
             old_m.wf(),
@@ -2998,7 +3247,9 @@ impl Contexts {
             new_m.wf(),
             (r as int) < old_m.reqs@.len(),
             old_m.reqs@[r as int].state == RequestState::Running,
-            old_m.reqs@[r as int].step.is_none(),
+            old_m.reqs@[r as int].steps@.len() < old_m.max_in_flight as nat,
+            1 <= bound <= old_m.max_bound,
+            from as int == spec_upper(old_m.reqs@[r as int]),
             spec_same_config(old_m, pre_set),
             spec_same_config(pre_set, new_m),
             pre_set.ver == old_m.ver,
@@ -3011,30 +3262,26 @@ impl Contexts {
             forall|rr: int| 0 <= rr < old_m.reqs@.len() && rr != r as int ==>
                 new_m.reqs@[rr] == old_m.reqs@[rr],
             ({
-                let base = old_m.reqs@[r as int].n;
-                let g = old_m.reqs@[r as int].group;
-                let rec = old_m.reqs@[r as int].rec@;
-                let top = (base as int) + (k as int);
-                let plen = if rec.len() < top { rec.len() as int } else { top };
+                let old_req = old_m.reqs@[r as int];
+                let g = old_req.group;
+                let top = (from as int) + (bound as int);
                 let nc = old_m.decls@.len() as int;
                 let ni = old_m.num_indices as int;
                 let bs = old_m.block_size as int;
-                &&& 1 <= k as int
                 &&& top <= old_m.max_len as int
-                &&& if drafts.len() == 0 { top <= rec.len() } else { top == rec.len() + drafts.len() }
-                &&& old_m.used@[g as int] as nat + Self::count_pick_need_from(old_m.decls@, old_m.reqs@[r as int].tab@, base as int, top, bs, 0) <= old_m.caps@[g as int] as nat
-                &&& old_m.free_count as nat >= Self::count_pick_need_from(old_m.decls@, old_m.reqs@[r as int].tab@, base as int, top, bs, 0)
+                &&& old_m.used@[g as int] as nat + Self::count_pick_need_from(old_m.decls@, old_req.tab@, from as int, top, bs, 0) <= old_m.caps@[g as int] as nat
+                &&& old_m.free_count as nat >= Self::count_pick_need_from(old_m.decls@, old_req.tab@, from as int, top, bs, 0)
                 &&& new_m.reqs@[r as int].state == RequestState::Running
-                &&& new_m.reqs@[r as int].rec@ == rec
-                &&& new_m.reqs@[r as int].n == base
+                &&& new_m.reqs@[r as int].rec@ == old_req.rec@
+                &&& new_m.reqs@[r as int].n == old_req.n
                 &&& new_m.reqs@[r as int].group == g
-                &&& new_m.reqs@[r as int].live@ == old_m.reqs@[r as int].live@
+                &&& new_m.reqs@[r as int].live@ == old_req.live@
                 &&& new_m.reqs@[r as int].tab@.len() == nc
                 &&& forall|c: int| 0 <= c < nc ==> (#[trigger] new_m.reqs@[r as int].tab@[c])@.len() == ni
-                &&& Self::spec_pick_alloc_frame(old_m, pre_set, r as int, top, new_m.reqs@[r as int].tab@)
+                &&& Self::spec_pick_alloc_frame(old_m, pre_set, r as int, from as int, top, new_m.reqs@[r as int].tab@)
                 &&& forall|c: int, idx: int| 0 <= c < nc && 0 <= idx < ni ==> {
                     let new_cell = #[trigger] new_m.reqs@[r as int].tab@[c]@[idx];
-                    if spec_pick_need(old_m, r as int, top, c, idx) {
+                    if spec_pick_need(old_m, r as int, from as int, top, c, idx) {
                         match new_cell {
                             Some(b) => {
                                 &&& (b as int) < new_m.blocks@.len()
@@ -3045,7 +3292,7 @@ impl Contexts {
                             None => false,
                         }
                     } else {
-                        new_cell == old_m.reqs@[r as int].tab@[c]@[idx]
+                        new_cell == old_req.tab@[c]@[idx]
                     }
                 }
                 &&& forall|c1: int, c2: int, k1: int, k2: int|
@@ -3056,32 +3303,36 @@ impl Contexts {
                     }
                 &&& forall|b: int| 0 <= b < old_m.blocks@.len() && old_m.blocks@[b].state != BlockState::Free ==>
                     new_m.blocks@[b] == old_m.blocks@[b]
-                &&& match new_m.reqs@[r as int].step {
-                    Some(s) => {
-                        &&& s.base == base
-                        &&& s.top as int == top
-                        &&& !s.forwarded
-                        &&& s.inputs@ =~= rec.subrange(0, plen) + drafts
-                        &&& spec_tab_eq(s.blocks@, new_m.reqs@[r as int].tab@, nc, ni)
-                    }
-                    None => false,
-                }
+                &&& new_m.reqs@[r as int].steps@.len() == old_req.steps@.len() + 1
+                &&& forall|j: int| 0 <= j < old_req.steps@.len() ==>
+                    new_m.reqs@[r as int].steps@[j] == old_req.steps@[j]
+                &&& ({
+                    let s = new_m.reqs@[r as int].steps@[old_req.steps@.len() as int];
+                    &&& s.bound == bound
+                    &&& !s.forwarded
+                    &&& s.base == 0
+                    &&& s.top == 0
+                    &&& s.committed_pos == 0
+                    &&& s.out@.len() == 0
+                    &&& s.spec_inputs().len() == 0
+                    &&& spec_tab_eq(s.blocks@, new_m.reqs@[r as int].tab@, nc, ni)
+                })
             }),
         ensures
-            spec_pick(old_m, new_m, r, k, drafts),
+            spec_pick(old_m, new_m, r, bound),
     {
         reveal(Contexts::spec_pick_alloc_frame);
         let g = old_m.reqs@[r as int].group;
         let nc = old_m.decls@.len() as int;
         let ni = old_m.num_indices as int;
-        let top = (old_m.reqs@[r as int].n as int) + (k as int);
+        let top = (from as int) + (bound as int);
         assert forall|b: int| 0 <= b < old_m.blocks@.len()
             && old_m.blocks@[b].state == BlockState::Free
             && new_m.blocks@[b].state != BlockState::Free
         implies pre_set.blocks@[b].state != BlockState::Free && pre_set.blocks@[b].group == Some(g) by {
             assert(pre_set.blocks@[b] != old_m.blocks@[b]);
             let (cc, kk) = choose|cc: int, kk: int| 0 <= cc < nc && 0 <= kk < ni
-                && spec_pick_need(old_m, r as int, top, cc, kk)
+                && spec_pick_need(old_m, r as int, from as int, top, cc, kk)
                 && new_m.reqs@[r as int].tab@[cc]@[kk] == Some(b as usize);
             assert(new_m.blocks@[b].group == Some(g));
         };
@@ -3094,26 +3345,23 @@ impl Contexts {
     }
 
     #[verifier::spinoff_prover]
-    #[verifier::rlimit(50)]
-    fn finish_pick(&mut self, r: usize, g: usize, n: usize, top: usize, drafts: Vec<Token>) -> (allocated: Vec<(usize, usize, usize)>)
+    #[verifier::rlimit(60)]
+    fn finish_pick(&mut self, r: usize, g: usize, from: usize, bound: usize, top: usize) -> (allocated: Vec<(usize, usize, usize)>)
         requires
             old(self).wf(),
             (r as int) < old(self).reqs@.len(),
             old(self).reqs@[r as int].state == RequestState::Running,
-            old(self).reqs@[r as int].step.is_none(),
+            old(self).reqs@[r as int].steps@.len() < old(self).max_in_flight as nat,
             g == old(self).reqs@[r as int].group,
-            n == old(self).reqs@[r as int].n,
-            (n as int) < (top as int) <= (old(self).max_len as int),
-            if drafts@.len() == 0 {
-                (top as int) <= old(self).reqs@[r as int].rec@.len()
-            } else {
-                (top as int) == old(self).reqs@[r as int].rec@.len() + drafts@.len()
-            },
+            from as int == spec_upper(old(self).reqs@[r as int]),
+            1 <= bound <= old(self).max_bound,
+            top as int == (from as int) + (bound as int),
+            (top as int) <= (old(self).max_len as int),
             old(self).used@[g as int] as nat
                 + Self::count_pick_need_from(
                     old(self).decls@,
                     old(self).reqs@[r as int].tab@,
-                    n as int,
+                    from as int,
                     top as int,
                     old(self).block_size as int,
                     0,
@@ -3122,112 +3370,99 @@ impl Contexts {
                 >= Self::count_pick_need_from(
                     old(self).decls@,
                     old(self).reqs@[r as int].tab@,
-                    n as int,
+                    from as int,
                     top as int,
                     old(self).block_size as int,
                     0,
                 ),
         ensures
             final(self).wf(),
-            spec_pick(*old(self), *final(self), r, (top - n) as usize, drafts@),
+            spec_pick(*old(self), *final(self), r, bound),
             final(self).reqs@[r as int].state == RequestState::Running,
-            final(self).reqs@[r as int].step.is_some(),
-            !final(self).reqs@[r as int].step.unwrap().forwarded,
-            final(self).reqs@[r as int].step.unwrap().base == n,
-            final(self).reqs@[r as int].step.unwrap().top == top,
+            final(self).reqs@[r as int].steps@.len() == old(self).reqs@[r as int].steps@.len() + 1,
     {
-        let ghost drafts_spec = drafts@;
         let ghost pre_blocks = self.blocks@;
-        let new_tab = self.alloc_pick_tab(r, g, top);
+        let new_tab = self.alloc_pick_tab(r, g, from, top);
         let allocated = collect_allocated_triples(&self.reqs[r].tab, &new_tab);
         let nc = self.decls.len();
         let ni = self.num_indices;
-        let l = self.reqs[r].rec.len();
         let blocks = Self::clone_tab(&new_tab, nc, ni);
-        let prefix_len = if l < top { l } else { top };
-        let pref = slice_tokens(&self.reqs[r].rec, 0, prefix_len);
-        let inputs = Self::concat_tokens(&pref, &drafts);
-        let rec_copy = clone_tokens(&self.reqs[r].rec);
-        let live_copy = Self::clone_live(&self.reqs[r].live);
 
         let ghost pre_set = *self;
-        self.reqs.set(r, Request {
-            state: RequestState::Running,
-            rec: rec_copy,
-            n,
-            group: g,
-            tab: new_tab,
-            live: live_copy,
-            step: Some(Step {
-                base: n,
-                top,
-                inputs,
-                forwarded: false,
-                blocks,
-            }),
+        let mut req = Request {
+            state: RequestState::Done,
+            rec: Vec::new(),
+            n: 0,
+            group: 0,
+            tab: Vec::new(),
+            live: Vec::new(),
+            steps: Vec::new(),
+        };
+        self.reqs.set_and_swap(r, &mut req);
+        req.tab = new_tab;
+        req.steps.push(Step {
+            bound,
+            blocks,
+            forwarded: false,
+            base: 0,
+            top: 0,
+            committed_pos: 0,
+            out: Vec::new(),
+            inputs: Ghost(Seq::empty()),
         });
+        self.reqs.set_and_swap(r, &mut req);
+
         proof {
-            assert(self.reqs@[r as int].step.unwrap().inputs@.subrange(0, prefix_len as int)
-                =~= self.reqs@[r as int].rec@.subrange(0, prefix_len as int));
             Self::lemma_same_blocks_preserves_block_count_inv(&pre_set, self);
             assert(self.config_wf()) by {
                 assert(self.state_config_wf());
             };
-            Self::lemma_pick_req_inv(&pre_set, self, r as int, top as int);
-            Self::lemma_pick_step_inv(&pre_set, self, r as int, top as int, pre_blocks);
-            Self::lemma_pick_content_inv(&pre_set, self, r as int, top as int);
+            Self::lemma_pick_step_inv(&pre_set, self, r as int, from as int, bound, top as int);
+            Self::lemma_pick_req_inv(&pre_set, self, r as int, from as int, bound, top as int);
+            Self::lemma_pick_content_inv(&pre_set, self, r as int, from as int);
             Self::lemma_pick_retained_inv(&pre_set, self, r as int);
             Self::lemma_pick_priv_unique(&pre_set, self, r as int, pre_blocks);
-            assert(self.reqs@[r as int].step.unwrap().inputs@
-                =~= old(self).reqs@[r as int].rec@.subrange(0, prefix_len as int) + drafts_spec);
             assert(spec_tab_eq(
-                self.reqs@[r as int].step.unwrap().blocks@,
+                self.reqs@[r as int].steps@[pre_set.reqs@[r as int].steps@.len() as int].blocks@,
                 self.reqs@[r as int].tab@,
                 nc as int,
                 ni as int,
             ));
-            Self::lemma_pick_proves_spec(*old(self), pre_set, *self, r, (top - n) as usize, drafts_spec);
+            Self::lemma_pick_proves_spec(*old(self), pre_set, *self, r, from, bound);
         }
         allocated
     }
 
-    pub(super) fn pick_inner(&mut self, r: usize, k: usize, drafts: Vec<Token>) -> (res: Option<(usize, usize, Vec<(usize, usize, usize)>)>)
+    pub(super) fn pick_inner(&mut self, r: usize, bound: usize) -> (res: Option<(usize, usize, Vec<(usize, usize, usize)>)>)
         requires
             old(self).wf(),
             (r as int) < old(self).reqs@.len(),
         ensures
             final(self).wf(),
-            res.is_some() ==> spec_pick(*old(self), *final(self), r, k, drafts@),
+            res.is_some() ==> spec_pick(*old(self), *final(self), r, bound),
             res.is_none() ==> spec_stutter(*old(self), *final(self)),
             res.is_some() ==> {
                 &&& old(self).reqs@[r as int].state == RequestState::Running
-                &&& old(self).reqs@[r as int].step.is_none()
                 &&& final(self).reqs@[r as int].state == RequestState::Running
-                &&& final(self).reqs@[r as int].step.is_some()
-                &&& !final(self).reqs@[r as int].step.unwrap().forwarded
-                &&& final(self).reqs@[r as int].step.unwrap().base == old(self).reqs@[r as int].n
-                &&& final(self).reqs@[r as int].step.unwrap().top == old(self).reqs@[r as int].n + k
+                &&& final(self).reqs@[r as int].steps@.len() == old(self).reqs@[r as int].steps@.len() + 1
             },
     {
-        if !matches!(self.reqs[r].state, RequestState::Running) || self.reqs[r].step.is_some() {
+        if !matches!(self.reqs[r].state, RequestState::Running) {
+            return None;
+        }
+        if self.reqs[r].steps.len() >= self.max_in_flight {
+            return None;
+        }
+        if bound == 0 || bound > self.max_bound {
             return None;
         }
         let n = self.reqs[r].n;
-        if k == 0 || k > self.max_len - n {
+        let sum_b = self.req_sum_bounds(r);
+        let from = n + sum_b;
+        if bound > self.max_len - from {
             return None;
         }
-        let top = n + k;
-        let l = self.reqs[r].rec.len();
-        let d = drafts.len();
-        if d == 0 {
-            if top > l {
-                return None;
-            }
-        } else {
-            if top <= l || top - l != d {
-                return None;
-            }
-        }
+        let top = from + bound;
 
         let g = self.reqs[r].group;
         if self.caps[g] < self.used[g] {
@@ -3235,30 +3470,27 @@ impl Contexts {
         }
         let grp_avail = self.caps[g] - self.used[g];
         let limit = if grp_avail < self.free_count { grp_avail } else { self.free_count };
-        let need_opt = self.count_pick_need_capped(r, top, limit);
+        let need_opt = self.count_pick_need_capped(r, from, top, limit);
         if need_opt.is_none() {
             return None;
         }
 
-        let allocated = self.finish_pick(r, g, n, top, drafts);
-        Some((n, top, allocated))
+        let allocated = self.finish_pick(r, g, from, bound, top);
+        Some((from, top, allocated))
     }
 
-    proof fn lemma_write_step_block_preserves_step_inv(old_m: &Self, new_m: &Self, r: int, b: int)
+    proof fn lemma_write_step_block_preserves_step_inv(old_m: &Self, new_m: &Self, b: int)
         requires
             old_m.wf(),
             new_m.config_wf(),
-            0 <= r < old_m.reqs@.len(),
             0 <= b < old_m.blocks@.len(),
             old_m.blocks@[b].state == BlockState::Private,
-            old_m.spec_holds(r, b),
-            old_m.reqs@[r].step.is_some(),
-            !old_m.reqs@[r].step.unwrap().forwarded,
             new_m.reqs@ == old_m.reqs@,
             new_m.decls@ == old_m.decls@,
             new_m.ver == old_m.ver,
             new_m.block_size == old_m.block_size,
             new_m.max_len == old_m.max_len,
+            new_m.max_bound == old_m.max_bound,
             new_m.num_indices == old_m.num_indices,
             new_m.blocks@.len() == old_m.blocks@.len(),
             new_m.blocks@[b].state == BlockState::Private,
@@ -3267,46 +3499,6 @@ impl Contexts {
             new_m.step_inv(),
     {
         reveal(Contexts::step_inv);
-        reveal(Contexts::priv_unique);
-        assert forall|r2: int| 0 <= r2 < new_m.reqs@.len() && r2 != r implies !old_m.spec_holds(r2, b) by {};
-        assert forall|r2: int| 0 <= r2 < new_m.reqs@.len() implies match (#[trigger] new_m.reqs@[r2]).step {
-            None => true,
-            Some(s) => s.forwarded ==> (
-                forall|c: int, i: int|
-                    0 <= c < new_m.decls@.len()
-                    && new_m.decls@[c].kind == Kind::Append
-                    && (s.base as int) <= i < (s.top as int) ==>
-                    match #[trigger] new_m.reqs@[r2].tab@[c]@[block_of(i, new_m.block_size as int)] {
-                        Some(bb) => new_m.blocks@[bb as int].val@[slot_of(i, new_m.block_size as int)]
-                            == Some(pos_content(new_m.ver as nat, c as nat, new_m.decls@[c].by_content, s.inputs@, i)),
-                        None => false,
-                    }
-            ),
-        } by {
-            if let Some(s) = new_m.reqs@[r2].step {
-                if s.forwarded {
-                    assert(r2 != r);
-                    assert forall|c: int, i: int|
-                        0 <= c < new_m.decls@.len()
-                        && new_m.decls@[c].kind == Kind::Append
-                        && (s.base as int) <= i < (s.top as int)
-                    implies match #[trigger] new_m.reqs@[r2].tab@[c]@[block_of(i, new_m.block_size as int)] {
-                        Some(bb) => new_m.blocks@[bb as int].val@[slot_of(i, new_m.block_size as int)]
-                            == Some(pos_content(new_m.ver as nat, c as nat, new_m.decls@[c].by_content, s.inputs@, i)),
-                        None => false,
-                    } by {
-                        lemma_div_mod_bounds(i, new_m.block_size as int, new_m.max_len as int, new_m.num_indices as int);
-                        let k = block_of(i, new_m.block_size as int);
-                        assert(new_m.reqs@[r2].tab@[c]@[k] != Some(b as usize)) by {
-                            if new_m.reqs@[r2].tab@[c]@[k] == Some(b as usize) {
-                                assert(old_m.spec_holds_tab(r2, b));
-                                assert(old_m.spec_holds(r2, b));
-                            }
-                        };
-                    };
-                }
-            }
-        };
     }
 
     proof fn lemma_write_step_block_preserves_content_inv(
@@ -3334,12 +3526,15 @@ impl Contexts {
             new_m.num_indices == old_m.num_indices,
             new_m.blocks@.len() == old_m.blocks@.len(),
             forall|i: int| 0 <= i < old_m.blocks@.len() && i != b ==> new_m.blocks@[i] == old_m.blocks@[i],
-            forall|j: int| 0 <= j < new_m.block_size as int && k * (new_m.block_size as int) + j < new_m.reqs@[r].n as int ==>
+            forall|j: int|
+                0 <= j < new_m.block_size as int
+                && k * (new_m.block_size as int) + j < spec_dev_n(new_m.reqs@[r]) ==>
                 new_m.blocks@[b].val@[j] == old_m.blocks@[b].val@[j],
         ensures
             new_m.content_inv(),
     {
         reveal(Contexts::content_inv);
+        reveal(Contexts::step_inv);
         reveal(Contexts::priv_unique);
         assert(old_m.spec_holds_tab(r, b));
         assert(old_m.spec_holds(r, b));
@@ -3348,36 +3543,36 @@ impl Contexts {
         assert forall|r2: int| 0 <= r2 < new_m.reqs@.len() && (#[trigger] new_m.reqs@[r2]).state == RequestState::Running
         implies {
             let req = new_m.reqs@[r2];
+            let dn = spec_dev_n(req);
+            let drec = spec_dev_rec(req);
             &&& forall|cc: int, i: int|
                 0 <= cc < new_m.decls@.len()
                 && new_m.decls@[cc].kind == Kind::Append
-                && 0 <= i < req.n as int ==>
+                && 0 <= i < dn ==>
                 match #[trigger] req.tab@[cc]@[block_of(i, bs)] {
                     Some(bb) => new_m.blocks@[bb as int].val@[slot_of(i, bs)]
-                        == Some(pos_content(new_m.ver as nat, cc as nat, new_m.decls@[cc].by_content, req.rec@, i)),
+                        == Some(pos_content(new_m.ver as nat, cc as nat, new_m.decls@[cc].by_content, drec, i)),
                     None => true,
                 }
             &&& forall|cc: int|
                 0 <= cc < new_m.decls@.len()
                 && new_m.decls@[cc].kind == Kind::Overwrite ==>
                 match req.live@[cc] {
-                    Some(lb) => match req.step {
-                        Some(s) if s.forwarded =>
-                            new_m.blocks@[lb as int].val@[0] == Some(state_at(new_m.ver as nat, cc as nat, s.inputs@, s.top as int)),
-                        _ =>
-                            new_m.blocks@[lb as int].val@[0] == Some(state_at(new_m.ver as nat, cc as nat, req.rec@, req.n as int)),
-                    },
+                    Some(lb) => new_m.blocks@[lb as int].val@[0] == Some(state_at(new_m.ver as nat, cc as nat, drec, dn)),
                     None => false,
                 }
         } by {
             let req = new_m.reqs@[r2];
+            let dn = spec_dev_n(req);
+            let drec = spec_dev_rec(req);
+            lemma_step_chain_bounds(req, new_m.max_len as int);
             assert forall|cc: int, i: int|
                 0 <= cc < new_m.decls@.len()
                 && new_m.decls@[cc].kind == Kind::Append
-                && 0 <= i < req.n as int
+                && 0 <= i < dn
             implies match #[trigger] req.tab@[cc]@[block_of(i, bs)] {
                 Some(bb) => new_m.blocks@[bb as int].val@[slot_of(i, bs)]
-                    == Some(pos_content(new_m.ver as nat, cc as nat, new_m.decls@[cc].by_content, req.rec@, i)),
+                    == Some(pos_content(new_m.ver as nat, cc as nat, new_m.decls@[cc].by_content, drec, i)),
                 None => true,
             } by {
                 lemma_div_mod_bounds(i, bs, new_m.max_len as int, ni);
@@ -3389,19 +3584,14 @@ impl Contexts {
                         assert(old_m.spec_holds(r2, b));
                         assert(r2 == r);
                         assert(cc == c && kk == k);
-                        assert(k * bs + jj == i < req.n as int);
+                        assert(k * bs + jj == i < dn);
                     }
                 }
             };
             assert forall|cc: int|
                 0 <= cc < new_m.decls@.len() && new_m.decls@[cc].kind == Kind::Overwrite
             implies match req.live@[cc] {
-                Some(lb) => match req.step {
-                    Some(s) if s.forwarded =>
-                        new_m.blocks@[lb as int].val@[0] == Some(state_at(new_m.ver as nat, cc as nat, s.inputs@, s.top as int)),
-                    _ =>
-                        new_m.blocks@[lb as int].val@[0] == Some(state_at(new_m.ver as nat, cc as nat, req.rec@, req.n as int)),
-                },
+                Some(lb) => new_m.blocks@[lb as int].val@[0] == Some(state_at(new_m.ver as nat, cc as nat, drec, dn)),
                 None => false,
             } by {
                 if let Some(lb) = req.live@[cc] {
@@ -3462,20 +3652,27 @@ impl Contexts {
         };
     }
 
-    fn write_step_block(&mut self, r: usize, c: usize, k: usize, b: usize)
+    fn write_step_block(
+        &mut self,
+        r: usize,
+        c: usize,
+        k: usize,
+        b: usize,
+        base: usize,
+        top: usize,
+        inputs: Ghost<Seq<Token>>,
+    )
         requires
             old(self).wf(),
             (r as int) < old(self).reqs@.len(),
             old(self).reqs@[r as int].state == RequestState::Running,
-            old(self).reqs@[r as int].step.is_some(),
-            !old(self).reqs@[r as int].step.unwrap().forwarded,
+            base as int == spec_dev_n(old(self).reqs@[r as int]),
+            (base as int) < (top as int) <= spec_upper(old(self).reqs@[r as int]),
+            inputs@.len() == top as int,
             (c as int) < old(self).decls@.len(),
             old(self).decls@[c as int].kind == Kind::Append,
             (k as int) < old(self).num_indices as int,
-            ({
-                let s = old(self).reqs@[r as int].step.unwrap();
-                step_index(k as int, s.base as int, s.top as int, old(self).block_size as int)
-            }),
+            step_index(k as int, base as int, top as int, old(self).block_size as int),
             old(self).reqs@[r as int].tab@[c as int]@[k as int] == Some(b),
         ensures
             final(self).wf(),
@@ -3488,6 +3685,8 @@ impl Contexts {
             final(self).ever == old(self).ever,
             final(self).block_size == old(self).block_size,
             final(self).max_len == old(self).max_len,
+            final(self).max_bound == old(self).max_bound,
+            final(self).max_in_flight == old(self).max_in_flight,
             final(self).num_indices == old(self).num_indices,
             final(self).blocks@.len() == old(self).blocks@.len(),
             forall|i: int| 0 <= i < old(self).blocks@.len() && i != b as int ==>
@@ -3496,17 +3695,16 @@ impl Contexts {
             final(self).blocks@[b as int].group == old(self).blocks@[b as int].group,
             final(self).blocks@[b as int].key == old(self).blocks@[b as int].key,
             ({
-                let s = old(self).reqs@[r as int].step.unwrap();
                 let bs = old(self).block_size as int;
-                &&& forall|j: int| 0 <= j < bs && (s.base as int) <= (k as int) * bs + j < (s.top as int) ==>
+                &&& forall|j: int| 0 <= j < bs && (base as int) <= (k as int) * bs + j < (top as int) ==>
                     (#[trigger] final(self).blocks@[b as int].val@[j]) == Some(pos_content(
                         final(self).ver as nat,
                         c as nat,
                         final(self).decls@[c as int].by_content,
-                        s.inputs@,
+                        inputs@,
                         (k as int) * bs + j,
                     ))
-                &&& forall|j: int| 0 <= j < bs && !((s.base as int) <= (k as int) * bs + j < (s.top as int)) ==>
+                &&& forall|j: int| 0 <= j < bs && !((base as int) <= (k as int) * bs + j < (top as int)) ==>
                     (#[trigger] final(self).blocks@[b as int].val@[j]) == old(self).blocks@[b as int].val@[j]
             }),
     {
@@ -3514,25 +3712,25 @@ impl Contexts {
         let bs = self.block_size;
         let g = self.reqs[r].group;
         proof {
+            reveal(Contexts::step_inv);
+            lemma_step_chain_bounds(self.reqs@[r as int], self.max_len as int);
+            assert(self.reqs@[r as int].n as int <= base as int);
+            assert(step_index(k as int, self.reqs@[r as int].n as int, spec_upper(self.reqs@[r as int]), bs as int));
             assert((b as int) < self.blocks@.len()
-                && self.blocks@[b as int].state == BlockState::Private
-                && self.reqs@[r as int].step.unwrap().base == self.reqs@[r as int].n) by {
-                reveal(Contexts::step_inv);
-            };
+                && self.blocks@[b as int].state == BlockState::Private);
             assert(self.blocks@[b as int].group == Some(g));
             assert(self.spec_holds_tab(r as int, b as int));
             assert(self.spec_holds(r as int, b as int));
         }
-        let ghost s = self.reqs@[r as int].step.unwrap();
         let ghost old_val = self.blocks@[b as int].val@;
         let ghost new_val = Seq::new(
             bs as nat,
-            |j: int| if (s.base as int) <= (k as int) * (bs as int) + j < (s.top as int) {
+            |j: int| if (base as int) <= (k as int) * (bs as int) + j < (top as int) {
                 Some(pos_content(
                     self.ver as nat,
                     c as nat,
                     self.decls@[c as int].by_content,
-                    s.inputs@,
+                    inputs@,
                     (k as int) * (bs as int) + j,
                 ))
             } else {
@@ -3551,7 +3749,7 @@ impl Contexts {
             assert(self.block_inv());
             assert(self.count_inv());
             assert(self.req_inv());
-            Self::lemma_write_step_block_preserves_step_inv(&pre, self, r as int, b as int);
+            Self::lemma_write_step_block_preserves_step_inv(&pre, self, b as int);
             Self::lemma_write_step_block_preserves_content_inv(&pre, self, r as int, c as int, k as int, b as int);
             assert(self.reqs@[r as int].live@ =~= pre.reqs@[r as int].live@);
             Self::lemma_same_holds_preserves_retained_priv(&pre, self);
@@ -3559,7 +3757,7 @@ impl Contexts {
     }
 
     #[verifier::rlimit(30)]
-    proof fn lemma_forward_finish_step_inv(old_m: &Self, new_m: &Self, r: int)
+    proof fn lemma_forward_finish_step_inv(old_m: &Self, new_m: &Self, r: int, rc: int)
         requires
             old_m.wf(),
             new_m.config_wf(),
@@ -3570,118 +3768,193 @@ impl Contexts {
             new_m.ver == old_m.ver,
             new_m.block_size == old_m.block_size,
             new_m.max_len == old_m.max_len,
+            new_m.max_bound == old_m.max_bound,
             new_m.num_indices == old_m.num_indices,
             new_m.blocks@.len() == old_m.blocks@.len(),
+            forall|b: int| 0 <= b < old_m.blocks@.len() ==> new_m.blocks@[b].state == old_m.blocks@[b].state,
             old_m.reqs@[r].state == RequestState::Running,
-            old_m.reqs@[r].step.is_some(),
-            !old_m.reqs@[r].step.unwrap().forwarded,
+            rc == spec_ran_count(old_m.reqs@[r].steps@) as int,
+            0 <= rc < old_m.reqs@[r].steps@.len(),
             new_m.reqs@[r].state == RequestState::Running,
             new_m.reqs@[r].n == old_m.reqs@[r].n,
             new_m.reqs@[r].rec@ == old_m.reqs@[r].rec@,
             forall|c: int, k: int| 0 <= c < new_m.decls@.len() && 0 <= k < new_m.num_indices as int ==>
                 new_m.reqs@[r].tab@[c]@[k] == old_m.reqs@[r].tab@[c]@[k],
             new_m.reqs@[r].live@ == old_m.reqs@[r].live@,
-            new_m.reqs@[r].step.is_some(),
+            new_m.reqs@[r].steps@.len() == old_m.reqs@[r].steps@.len(),
+            forall|j: int| 0 <= j < old_m.reqs@[r].steps@.len() && j != rc ==>
+                new_m.reqs@[r].steps@[j] == old_m.reqs@[r].steps@[j],
             ({
-                let os = old_m.reqs@[r].step.unwrap();
-                let ns = new_m.reqs@[r].step.unwrap();
-                &&& ns.base == os.base
-                &&& ns.top == os.top
-                &&& ns.inputs@ == os.inputs@
+                let os = old_m.reqs@[r].steps@[rc];
+                let ns = new_m.reqs@[r].steps@[rc];
+                let prev_n = spec_dev_n(old_m.reqs@[r]);
+                let prev_rec = spec_dev_rec(old_m.reqs@[r]);
+                &&& ns.bound == os.bound
                 &&& ns.forwarded
+                &&& ns.base as int == prev_n
+                &&& ns.top as int == ns.base as int + ns.bound as int
+                &&& ns.base < ns.committed_pos
+                &&& ns.committed_pos <= ns.top
+                &&& ns.inputs@.len() == ns.top as int
+                &&& ns.out@.len() >= prev_rec.len()
+                &&& (ns.committed_pos as int) < ns.out@.len()
+                &&& ns.out@.subrange(0, prev_rec.len() as int) =~= prev_rec
+                &&& ns.out@.subrange(0, ns.committed_pos as int) =~= ns.inputs@.subrange(0, ns.committed_pos as int)
                 &&& ns.blocks@.len() == os.blocks@.len()
                 &&& forall|c: int| 0 <= c < new_m.decls@.len() ==> (#[trigger] ns.blocks@[c])@ == os.blocks@[c]@
             }),
-            forall|b: int| 0 <= b < old_m.blocks@.len() && !old_m.spec_holds_live(r, b) ==>
-                new_m.blocks@[b] == old_m.blocks@[b],
-            forall|b: int| 0 <= b < old_m.blocks@.len() ==>
-                new_m.blocks@[b].state == old_m.blocks@[b].state,
-            ({
-                let s = new_m.reqs@[r].step.unwrap();
-                let bs = new_m.block_size as int;
-                forall|c: int, k: int|
-                    0 <= c < new_m.decls@.len()
-                    && new_m.decls@[c].kind == Kind::Append
-                    && 0 <= k < new_m.num_indices as int
-                    && step_index(k, s.base as int, s.top as int, bs) ==>
-                    match #[trigger] new_m.reqs@[r].tab@[c]@[k] {
-                        Some(b) => (b as int) < new_m.blocks@.len()
-                            && forall|j: int| 0 <= j < bs && (s.base as int) <= k * bs + j < (s.top as int) ==>
-                                (#[trigger] old_m.blocks@[b as int].val@[j]) == Some(pos_content(
-                                    new_m.ver as nat,
-                                    c as nat,
-                                    new_m.decls@[c].by_content,
-                                    s.inputs@,
-                                    k * bs + j,
-                                )),
-                        None => false,
-                    }
-            }),
         ensures
             new_m.step_inv(),
+            spec_upper(new_m.reqs@[r]) == spec_upper(old_m.reqs@[r]),
+            spec_ran_count(new_m.reqs@[r].steps@) == (rc + 1) as nat,
     {
         reveal(Contexts::step_inv);
-        reveal(Contexts::priv_unique);
-        let bs = new_m.block_size as int;
-        let ni = new_m.num_indices as int;
-        assert forall|r2: int| 0 <= r2 < new_m.reqs@.len() implies match (#[trigger] new_m.reqs@[r2]).step {
-            None => true,
-            Some(s) => s.forwarded ==> (
-                forall|c: int, i: int|
-                    0 <= c < new_m.decls@.len()
-                    && new_m.decls@[c].kind == Kind::Append
-                    && (s.base as int) <= i < (s.top as int) ==>
-                    match #[trigger] new_m.reqs@[r2].tab@[c]@[block_of(i, bs)] {
-                        Some(bb) => new_m.blocks@[bb as int].val@[slot_of(i, bs)]
-                            == Some(pos_content(new_m.ver as nat, c as nat, new_m.decls@[c].by_content, s.inputs@, i)),
-                        None => false,
-                    }
-            ),
+        let old_req = old_m.reqs@[r];
+        let new_req = new_m.reqs@[r];
+        let ns = new_req.steps@[rc];
+        assert(new_req.steps@ =~= old_req.steps@.update(rc, ns));
+        lemma_sum_bounds_update(old_req.steps@, rc, ns);
+        assert(spec_upper(new_req) == spec_upper(old_req));
+        lemma_ran_count_update_fwd(old_req.steps@, rc, ns);
+        assert forall|j: int| 0 <= j < new_req.steps@.len() implies {
+            let s = #[trigger] new_req.steps@[j];
+            let step_top_bound = new_req.n as int + spec_sum_bounds(new_req.steps@.subrange(0, j + 1)) as int;
+            &&& 1 <= s.bound <= new_m.max_bound
+            &&& s.blocks@.len() == new_m.decls@.len()
+            &&& forall|c: int| 0 <= c < new_m.decls@.len() ==>
+                (#[trigger] s.blocks@[c])@.len() == new_m.num_indices as int
+            &&& forall|c: int, k: int|
+                0 <= c < new_m.decls@.len()
+                && new_m.decls@[c].kind == Kind::Append
+                && 0 <= k < new_m.num_indices as int
+                && step_index(k, new_req.n as int, step_top_bound, new_m.block_size as int) ==>
+                (#[trigger] s.blocks@[c]@[k]) == new_req.tab@[c]@[k]
+            &&& s.forwarded ==> {
+                let prev_n = if j == 0 { new_req.n as int } else { new_req.steps@[j - 1].committed_pos as int };
+                let prev_rec = if j == 0 { new_req.rec@ } else { new_req.steps@[j - 1].out@ };
+                &&& s.base as int == prev_n
+                &&& s.top as int == s.base as int + s.bound as int
+                &&& s.base < s.committed_pos
+                &&& s.committed_pos <= s.top
+                &&& s.inputs@.len() == s.top as int
+                &&& s.out@.len() >= prev_rec.len()
+                &&& (s.committed_pos as int) < s.out@.len()
+                &&& s.out@.subrange(0, prev_rec.len() as int) =~= prev_rec
+                &&& s.out@.subrange(0, s.committed_pos as int) =~= s.inputs@.subrange(0, s.committed_pos as int)
+            }
         } by {
-            if let Some(s) = new_m.reqs@[r2].step {
-                if s.forwarded {
-                    assert forall|c: int, i: int|
-                        0 <= c < new_m.decls@.len()
-                        && new_m.decls@[c].kind == Kind::Append
-                        && (s.base as int) <= i < (s.top as int)
-                    implies match #[trigger] new_m.reqs@[r2].tab@[c]@[block_of(i, bs)] {
-                        Some(bb) => new_m.blocks@[bb as int].val@[slot_of(i, bs)]
-                            == Some(pos_content(new_m.ver as nat, c as nat, new_m.decls@[c].by_content, s.inputs@, i)),
-                        None => false,
-                    } by {
-                        lemma_div_mod_bounds(i, bs, new_m.max_len as int, ni);
-                        let k = block_of(i, bs);
-                        let j = slot_of(i, bs);
-                        assert(step_index(k, s.base as int, s.top as int, bs));
-                        let bb = new_m.reqs@[r2].tab@[c]@[k].unwrap();
-                        assert(!old_m.spec_holds_live(r, bb as int)) by {
-                            if old_m.spec_holds_live(r, bb as int) {
-                                assert(old_m.spec_holds(r, bb as int));
-                                let cc = choose|cc: int| 0 <= cc < new_m.decls@.len() && old_m.reqs@[r].live@[cc] == Some(bb);
-                                assert(old_m.blocks@[bb as int].state == BlockState::Private);
-                                assert(old_m.spec_holds_tab(r2, bb as int));
-                                assert(old_m.spec_holds(r2, bb as int));
-                                assert(r2 == r);
-                                assert(old_m.reqs@[r].tab@[c]@[k] != Some(bb));
-                            }
-                        };
-                        assert(new_m.blocks@[bb as int] == old_m.blocks@[bb as int]);
-                        if r2 == r {
-                            assert(k * bs + j == i);
-                        }
-                    };
-                }
+            lemma_sum_bounds_subrange_update(old_req.steps@, rc, ns, j + 1);
+            if j == rc {
+                assert(spec_ran_count(old_req.steps@) as int == rc);
+            } else if j > rc {
+                lemma_ran_count_props(old_req.steps@);
+                assert(!old_req.steps@[j].forwarded);
             }
         };
     }
 
-    proof fn lemma_forward_finish_content_inv(old_m: &Self, new_m: &Self, r: int)
+    #[verifier::spinoff_prover]
+    #[verifier::rlimit(60)]
+    proof fn lemma_forward_finish_content_inv_other(old_m: &Self, new_m: &Self, r: int, r2: int)
         requires
             old_m.wf(),
             new_m.config_wf(),
             0 <= r < old_m.reqs@.len(),
+            0 <= r2 < old_m.reqs@.len(),
+            r2 != r,
             new_m.reqs@.len() == old_m.reqs@.len(),
-            forall|r2: int| 0 <= r2 < old_m.reqs@.len() && r2 != r ==> new_m.reqs@[r2] == old_m.reqs@[r2],
+            new_m.reqs@[r2] == old_m.reqs@[r2],
+            new_m.reqs@[r2].state == RequestState::Running,
+            new_m.decls@ == old_m.decls@,
+            new_m.ver == old_m.ver,
+            new_m.block_size == old_m.block_size,
+            new_m.max_len == old_m.max_len,
+            new_m.num_indices == old_m.num_indices,
+            new_m.blocks@.len() == old_m.blocks@.len(),
+            forall|b: int| 0 <= b < old_m.blocks@.len() && !old_m.spec_holds_live(r, b) ==>
+                new_m.blocks@[b] == old_m.blocks@[b],
+        ensures
+            ({
+                let bs = new_m.block_size as int;
+                let req = new_m.reqs@[r2];
+                let dn = spec_dev_n(req);
+                let drec = spec_dev_rec(req);
+                &&& forall|c: int, i: int|
+                    0 <= c < new_m.decls@.len()
+                    && new_m.decls@[c].kind == Kind::Append
+                    && 0 <= i < dn ==>
+                    match #[trigger] req.tab@[c]@[block_of(i, bs)] {
+                        Some(bb) => new_m.blocks@[bb as int].val@[slot_of(i, bs)]
+                            == Some(pos_content(new_m.ver as nat, c as nat, new_m.decls@[c].by_content, drec, i)),
+                        None => true,
+                    }
+                &&& forall|c: int|
+                    0 <= c < new_m.decls@.len()
+                    && new_m.decls@[c].kind == Kind::Overwrite ==>
+                    match req.live@[c] {
+                        Some(lb) => new_m.blocks@[lb as int].val@[0] == Some(state_at(new_m.ver as nat, c as nat, drec, dn)),
+                        None => false,
+                    }
+            }),
+    {
+        reveal(Contexts::content_inv);
+        reveal(Contexts::step_inv);
+        reveal(Contexts::priv_unique);
+        let bs = new_m.block_size as int;
+        let ni = new_m.num_indices as int;
+        let req = new_m.reqs@[r2];
+        let dn = spec_dev_n(req);
+        let drec = spec_dev_rec(req);
+        lemma_step_chain_bounds(old_m.reqs@[r2], old_m.max_len as int);
+        assert forall|c: int, i: int|
+            0 <= c < new_m.decls@.len()
+            && new_m.decls@[c].kind == Kind::Append
+            && 0 <= i < dn
+        implies match #[trigger] req.tab@[c]@[block_of(i, bs)] {
+            Some(bb) => new_m.blocks@[bb as int].val@[slot_of(i, bs)]
+                == Some(pos_content(new_m.ver as nat, c as nat, new_m.decls@[c].by_content, drec, i)),
+            None => true,
+        } by {
+            lemma_div_mod_bounds(i, bs, new_m.max_len as int, ni);
+            let k = block_of(i, bs);
+            if let Some(bb) = req.tab@[c]@[k] {
+                assert(!old_m.spec_holds_live(r, bb as int)) by {
+                    if old_m.spec_holds_live(r, bb as int) {
+                        let cc = choose|cc: int| 0 <= cc < new_m.decls@.len() && old_m.reqs@[r].live@[cc] == Some(bb);
+                        assert(old_m.blocks@[bb as int].state == BlockState::Private);
+                        assert(old_m.spec_holds(r, bb as int));
+                        assert(old_m.spec_holds_tab(r2, bb as int));
+                        assert(old_m.spec_holds(r2, bb as int));
+                    }
+                };
+            }
+        };
+        assert forall|c: int|
+            0 <= c < new_m.decls@.len() && new_m.decls@[c].kind == Kind::Overwrite
+        implies match req.live@[c] {
+            Some(lb) => new_m.blocks@[lb as int].val@[0] == Some(state_at(new_m.ver as nat, c as nat, drec, dn)),
+            None => false,
+        } by {
+            let lb = req.live@[c].unwrap();
+            assert(!old_m.spec_holds_live(r, lb as int)) by {
+                if old_m.spec_holds_live(r, lb as int) {
+                    assert(old_m.spec_holds(r, lb as int));
+                    assert(old_m.spec_holds_live(r2, lb as int));
+                    assert(old_m.spec_holds(r2, lb as int));
+                }
+            };
+        };
+    }
+
+    #[verifier::spinoff_prover]
+    #[verifier::rlimit(80)]
+    proof fn lemma_forward_finish_content_inv_r(old_m: &Self, new_m: &Self, r: int, rc: int)
+        requires
+            old_m.wf(),
+            new_m.config_wf(),
+            new_m.step_inv(),
+            0 <= r < old_m.reqs@.len(),
+            new_m.reqs@.len() == old_m.reqs@.len(),
             new_m.decls@ == old_m.decls@,
             new_m.ver == old_m.ver,
             new_m.block_size == old_m.block_size,
@@ -3689,115 +3962,287 @@ impl Contexts {
             new_m.num_indices == old_m.num_indices,
             new_m.blocks@.len() == old_m.blocks@.len(),
             old_m.reqs@[r].state == RequestState::Running,
-            old_m.reqs@[r].step.is_some(),
+            rc == spec_ran_count(old_m.reqs@[r].steps@) as int,
+            0 <= rc < old_m.reqs@[r].steps@.len(),
             new_m.reqs@[r].state == RequestState::Running,
             new_m.reqs@[r].n == old_m.reqs@[r].n,
             new_m.reqs@[r].rec@ == old_m.reqs@[r].rec@,
             forall|c: int, k: int| 0 <= c < new_m.decls@.len() && 0 <= k < new_m.num_indices as int ==>
                 new_m.reqs@[r].tab@[c]@[k] == old_m.reqs@[r].tab@[c]@[k],
             new_m.reqs@[r].live@ == old_m.reqs@[r].live@,
-            new_m.reqs@[r].step.is_some(),
-            new_m.reqs@[r].step.unwrap().forwarded,
+            spec_ran_count(new_m.reqs@[r].steps@) == (rc + 1) as nat,
+            new_m.reqs@[r].steps@.len() == old_m.reqs@[r].steps@.len(),
+            forall|j: int| 0 <= j < rc ==> new_m.reqs@[r].steps@[j] == old_m.reqs@[r].steps@[j],
+            new_m.reqs@[r].steps@[rc].inputs@.len() == new_m.reqs@[r].steps@[rc].top as int,
+            new_m.reqs@[r].steps@[rc].out@.subrange(0, new_m.reqs@[r].steps@[rc].committed_pos as int)
+                =~= new_m.reqs@[r].steps@[rc].inputs@.subrange(0, new_m.reqs@[r].steps@[rc].committed_pos as int),
             forall|b: int| 0 <= b < old_m.blocks@.len() && !old_m.spec_holds_live(r, b) ==>
                 new_m.blocks@[b] == old_m.blocks@[b],
-            forall|c: int| 0 <= c < new_m.decls@.len() && new_m.decls@[c].kind == Kind::Overwrite ==>
-                match #[trigger] new_m.reqs@[r].live@[c] {
-                    Some(lb) => (lb as int) < new_m.blocks@.len()
-                        && new_m.blocks@[lb as int].val@[0] == Some(state_at(
-                            new_m.ver as nat,
-                            c as nat,
-                            new_m.reqs@[r].step.unwrap().inputs@,
-                            new_m.reqs@[r].step.unwrap().top as int,
-                        )),
-                    None => false,
-                },
+            ({
+                let ns = new_m.reqs@[r].steps@[rc];
+                let base = spec_dev_n(old_m.reqs@[r]);
+                let bs = new_m.block_size as int;
+                &&& ns.base as int == base
+                &&& ns.top as int <= new_m.max_len as int
+                &&& forall|c: int, k: int|
+                    0 <= c < new_m.decls@.len()
+                    && new_m.decls@[c].kind == Kind::Append
+                    && 0 <= k < new_m.num_indices as int
+                    && step_index(k, base, ns.top as int, bs) ==>
+                    match #[trigger] new_m.reqs@[r].tab@[c]@[k] {
+                        Some(b) => (b as int) < new_m.blocks@.len()
+                            && forall|j: int| 0 <= j < bs && base <= k * bs + j < (ns.top as int) ==>
+                                (#[trigger] old_m.blocks@[b as int].val@[j]) == Some(pos_content(
+                                    new_m.ver as nat,
+                                    c as nat,
+                                    new_m.decls@[c].by_content,
+                                    ns.inputs@,
+                                    k * bs + j,
+                                )),
+                        None => false,
+                    }
+                &&& forall|c: int| 0 <= c < new_m.decls@.len() && new_m.decls@[c].kind == Kind::Overwrite ==>
+                    match #[trigger] new_m.reqs@[r].live@[c] {
+                        Some(lb) => (lb as int) < new_m.blocks@.len()
+                            && new_m.blocks@[lb as int].val@[0] == Some(state_at(
+                                new_m.ver as nat,
+                                c as nat,
+                                ns.inputs@,
+                                ns.committed_pos as int,
+                            )),
+                        None => false,
+                    }
+            }),
         ensures
-            new_m.content_inv(),
+            ({
+                let bs = new_m.block_size as int;
+                let req = new_m.reqs@[r];
+                let dn = spec_dev_n(req);
+                let drec = spec_dev_rec(req);
+                &&& forall|c: int, i: int|
+                    0 <= c < new_m.decls@.len()
+                    && new_m.decls@[c].kind == Kind::Append
+                    && 0 <= i < dn ==>
+                    match #[trigger] req.tab@[c]@[block_of(i, bs)] {
+                        Some(bb) => new_m.blocks@[bb as int].val@[slot_of(i, bs)]
+                            == Some(pos_content(new_m.ver as nat, c as nat, new_m.decls@[c].by_content, drec, i)),
+                        None => true,
+                    }
+                &&& forall|c: int|
+                    0 <= c < new_m.decls@.len()
+                    && new_m.decls@[c].kind == Kind::Overwrite ==>
+                    match req.live@[c] {
+                        Some(lb) => new_m.blocks@[lb as int].val@[0] == Some(state_at(new_m.ver as nat, c as nat, drec, dn)),
+                        None => false,
+                    }
+            }),
     {
         reveal(Contexts::content_inv);
         reveal(Contexts::priv_unique);
         let bs = new_m.block_size as int;
         let ni = new_m.num_indices as int;
+        let old_req = old_m.reqs@[r];
+        let req = new_m.reqs@[r];
+        let ns = req.steps@[rc];
+        let old_dn = spec_dev_n(old_req);
+        let old_drec = spec_dev_rec(old_req);
+        let dn = spec_dev_n(req);
+        let drec = spec_dev_rec(req);
+        assert(
+            old_dn < old_drec.len()
+            && dn == ns.committed_pos as int
+            && drec == ns.out@
+            && old_dn < dn
+            && dn <= ns.top as int
+            && dn < drec.len()
+            && drec.len() >= old_drec.len()
+            && drec.subrange(0, old_drec.len() as int) =~= old_drec
+            && drec.subrange(0, dn) =~= ns.inputs@.subrange(0, dn)
+        ) by {
+            reveal(Contexts::step_inv);
+            lemma_step_chain_bounds(old_req, old_m.max_len as int);
+            lemma_ran_count_props(req.steps@);
+            assert(ns.forwarded);
+            if rc > 0 {
+                assert(req.steps@[rc - 1] == old_req.steps@[rc - 1]);
+            }
+            assert(drec.subrange(0, old_drec.len() as int) =~= old_drec);
+            assert(drec.subrange(0, dn) =~= ns.inputs@.subrange(0, dn));
+        };
+
+        assert forall|c: int, i: int|
+            0 <= c < new_m.decls@.len()
+            && new_m.decls@[c].kind == Kind::Append
+            && 0 <= i < dn
+        implies match #[trigger] req.tab@[c]@[block_of(i, bs)] {
+            Some(bb) => new_m.blocks@[bb as int].val@[slot_of(i, bs)]
+                == Some(pos_content(new_m.ver as nat, c as nat, new_m.decls@[c].by_content, drec, i)),
+            None => true,
+        } by {
+            lemma_div_mod_bounds(i, bs, new_m.max_len as int, ni);
+            let k = block_of(i, bs);
+            let j = slot_of(i, bs);
+            if let Some(bb) = req.tab@[c]@[k] {
+                assert(!old_m.spec_holds_live(r, bb as int)) by {
+                    if old_m.spec_holds_live(r, bb as int) {
+                        let cc = choose|cc: int| 0 <= cc < new_m.decls@.len() && old_m.reqs@[r].live@[cc] == Some(bb);
+                        assert(old_m.reqs@[r].tab@[c]@[k] != Some(bb));
+                    }
+                };
+                assert(new_m.blocks@[bb as int] == old_m.blocks@[bb as int]);
+                if i < old_dn {
+                    assert(old_req.tab@[c]@[block_of(i, bs)] == Some(bb));
+                    assert(old_m.blocks@[bb as int].val@[j]
+                        == Some(pos_content(old_m.ver as nat, c as nat, old_m.decls@[c].by_content, old_drec, i)));
+                    assert(drec.subrange(0, i + 1) =~= old_drec.subrange(0, i + 1)) by {
+                        assert forall|idx: int| 0 <= idx < i + 1 implies drec[idx] == old_drec[idx] by {
+                            assert(drec.subrange(0, old_drec.len() as int)[idx] == old_drec[idx]);
+                        };
+                    };
+                    assert(drec[i] == old_drec[i]);
+                    assert(pos_content(new_m.ver as nat, c as nat, new_m.decls@[c].by_content, drec, i)
+                        == pos_content(new_m.ver as nat, c as nat, new_m.decls@[c].by_content, old_drec, i));
+                } else {
+                    assert(old_dn <= i < ns.top as int);
+                    assert(k * bs + j == i);
+                    assert(step_index(k, old_dn, ns.top as int, bs)) by (nonlinear_arith)
+                        requires bs >= 1, 0 <= j < bs, k * bs + j == i, old_dn <= i < ns.top as int;
+                    assert(new_m.reqs@[r].tab@[c]@[k] == Some(bb));
+                    assert(old_m.blocks@[bb as int].val@[j]
+                        == Some(pos_content(new_m.ver as nat, c as nat, new_m.decls@[c].by_content, ns.inputs@, k * bs + j)));
+                    assert(drec.subrange(0, i + 1) =~= ns.inputs@.subrange(0, i + 1)) by {
+                        assert forall|idx: int| 0 <= idx < i + 1 implies drec[idx] == ns.inputs@[idx] by {
+                            assert(drec.subrange(0, dn)[idx] == ns.inputs@.subrange(0, dn)[idx]);
+                        };
+                    };
+                    assert(drec.subrange(0, i + 1)[i] == ns.inputs@.subrange(0, i + 1)[i]);
+                    assert(drec[i] == ns.inputs@[i]);
+                    assert(pos_content(new_m.ver as nat, c as nat, new_m.decls@[c].by_content, drec, i)
+                        == pos_content(new_m.ver as nat, c as nat, new_m.decls@[c].by_content, ns.inputs@, i));
+                }
+            }
+        };
+        assert forall|c: int|
+            0 <= c < new_m.decls@.len() && new_m.decls@[c].kind == Kind::Overwrite
+        implies match req.live@[c] {
+            Some(lb) => new_m.blocks@[lb as int].val@[0] == Some(state_at(new_m.ver as nat, c as nat, drec, dn)),
+            None => false,
+        } by {
+            assert(state_at(new_m.ver as nat, c as nat, drec, dn)
+                == state_at(new_m.ver as nat, c as nat, ns.inputs@, ns.committed_pos as int));
+        };
+    }
+
+    proof fn lemma_forward_finish_content_inv(old_m: &Self, new_m: &Self, r: int, rc: int)
+        requires
+            old_m.wf(),
+            new_m.config_wf(),
+            new_m.step_inv(),
+            0 <= r < old_m.reqs@.len(),
+            new_m.reqs@.len() == old_m.reqs@.len(),
+            forall|r2: int| 0 <= r2 < old_m.reqs@.len() && r2 != r ==> new_m.reqs@[r2] == old_m.reqs@[r2],
+            new_m.decls@ == old_m.decls@,
+            new_m.ver == old_m.ver,
+            new_m.block_size == old_m.block_size,
+            new_m.max_len == old_m.max_len,
+            new_m.num_indices == old_m.num_indices,
+            new_m.blocks@.len() == old_m.blocks@.len(),
+            old_m.reqs@[r].state == RequestState::Running,
+            rc == spec_ran_count(old_m.reqs@[r].steps@) as int,
+            0 <= rc < old_m.reqs@[r].steps@.len(),
+            new_m.reqs@[r].state == RequestState::Running,
+            new_m.reqs@[r].n == old_m.reqs@[r].n,
+            new_m.reqs@[r].rec@ == old_m.reqs@[r].rec@,
+            forall|c: int, k: int| 0 <= c < new_m.decls@.len() && 0 <= k < new_m.num_indices as int ==>
+                new_m.reqs@[r].tab@[c]@[k] == old_m.reqs@[r].tab@[c]@[k],
+            new_m.reqs@[r].live@ == old_m.reqs@[r].live@,
+            spec_ran_count(new_m.reqs@[r].steps@) == (rc + 1) as nat,
+            new_m.reqs@[r].steps@.len() == old_m.reqs@[r].steps@.len(),
+            forall|j: int| 0 <= j < rc ==> new_m.reqs@[r].steps@[j] == old_m.reqs@[r].steps@[j],
+            new_m.reqs@[r].steps@[rc].inputs@.len() == new_m.reqs@[r].steps@[rc].top as int,
+            new_m.reqs@[r].steps@[rc].out@.subrange(0, new_m.reqs@[r].steps@[rc].committed_pos as int)
+                =~= new_m.reqs@[r].steps@[rc].inputs@.subrange(0, new_m.reqs@[r].steps@[rc].committed_pos as int),
+            forall|b: int| 0 <= b < old_m.blocks@.len() && !old_m.spec_holds_live(r, b) ==>
+                new_m.blocks@[b] == old_m.blocks@[b],
+            ({
+                let ns = new_m.reqs@[r].steps@[rc];
+                let base = spec_dev_n(old_m.reqs@[r]);
+                let bs = new_m.block_size as int;
+                &&& ns.base as int == base
+                &&& ns.top as int <= new_m.max_len as int
+                &&& forall|c: int, k: int|
+                    0 <= c < new_m.decls@.len()
+                    && new_m.decls@[c].kind == Kind::Append
+                    && 0 <= k < new_m.num_indices as int
+                    && step_index(k, base, ns.top as int, bs) ==>
+                    match #[trigger] new_m.reqs@[r].tab@[c]@[k] {
+                        Some(b) => (b as int) < new_m.blocks@.len()
+                            && forall|j: int| 0 <= j < bs && base <= k * bs + j < (ns.top as int) ==>
+                                (#[trigger] old_m.blocks@[b as int].val@[j]) == Some(pos_content(
+                                    new_m.ver as nat,
+                                    c as nat,
+                                    new_m.decls@[c].by_content,
+                                    ns.inputs@,
+                                    k * bs + j,
+                                )),
+                        None => false,
+                    }
+                &&& forall|c: int| 0 <= c < new_m.decls@.len() && new_m.decls@[c].kind == Kind::Overwrite ==>
+                    match #[trigger] new_m.reqs@[r].live@[c] {
+                        Some(lb) => (lb as int) < new_m.blocks@.len()
+                            && new_m.blocks@[lb as int].val@[0] == Some(state_at(
+                                new_m.ver as nat,
+                                c as nat,
+                                ns.inputs@,
+                                ns.committed_pos as int,
+                            )),
+                        None => false,
+                    }
+            }),
+        ensures
+            new_m.content_inv(),
+    {
+        reveal(Contexts::content_inv);
+        let bs = new_m.block_size as int;
         assert forall|r2: int| 0 <= r2 < new_m.reqs@.len() && (#[trigger] new_m.reqs@[r2]).state == RequestState::Running
         implies {
             let req = new_m.reqs@[r2];
+            let dn = spec_dev_n(req);
+            let drec = spec_dev_rec(req);
             &&& forall|c: int, i: int|
                 0 <= c < new_m.decls@.len()
                 && new_m.decls@[c].kind == Kind::Append
-                && 0 <= i < req.n as int ==>
+                && 0 <= i < dn ==>
                 match #[trigger] req.tab@[c]@[block_of(i, bs)] {
                     Some(bb) => new_m.blocks@[bb as int].val@[slot_of(i, bs)]
-                        == Some(pos_content(new_m.ver as nat, c as nat, new_m.decls@[c].by_content, req.rec@, i)),
+                        == Some(pos_content(new_m.ver as nat, c as nat, new_m.decls@[c].by_content, drec, i)),
                     None => true,
                 }
             &&& forall|c: int|
                 0 <= c < new_m.decls@.len()
                 && new_m.decls@[c].kind == Kind::Overwrite ==>
                 match req.live@[c] {
-                    Some(lb) => match req.step {
-                        Some(s) if s.forwarded =>
-                            new_m.blocks@[lb as int].val@[0] == Some(state_at(new_m.ver as nat, c as nat, s.inputs@, s.top as int)),
-                        _ =>
-                            new_m.blocks@[lb as int].val@[0] == Some(state_at(new_m.ver as nat, c as nat, req.rec@, req.n as int)),
-                    },
+                    Some(lb) => new_m.blocks@[lb as int].val@[0] == Some(state_at(new_m.ver as nat, c as nat, drec, dn)),
                     None => false,
                 }
         } by {
-            let req = new_m.reqs@[r2];
-            assert forall|c: int, i: int|
-                0 <= c < new_m.decls@.len()
-                && new_m.decls@[c].kind == Kind::Append
-                && 0 <= i < req.n as int
-            implies match #[trigger] req.tab@[c]@[block_of(i, bs)] {
-                Some(bb) => new_m.blocks@[bb as int].val@[slot_of(i, bs)]
-                    == Some(pos_content(new_m.ver as nat, c as nat, new_m.decls@[c].by_content, req.rec@, i)),
-                None => true,
-            } by {
-                lemma_div_mod_bounds(i, bs, new_m.max_len as int, ni);
-                let k = block_of(i, bs);
-                if let Some(bb) = req.tab@[c]@[k] {
-                    assert(!old_m.spec_holds_live(r, bb as int)) by {
-                        if old_m.spec_holds_live(r, bb as int) {
-                            let cc = choose|cc: int| 0 <= cc < new_m.decls@.len() && old_m.reqs@[r].live@[cc] == Some(bb);
-                            assert(old_m.blocks@[bb as int].state == BlockState::Private);
-                            assert(old_m.spec_holds(r, bb as int));
-                            assert(old_m.spec_holds_tab(r2, bb as int));
-                            assert(old_m.spec_holds(r2, bb as int));
-                            assert(r2 == r);
-                            assert(old_m.reqs@[r].tab@[c]@[k] != Some(bb));
-                        }
-                    };
-                }
-            };
             if r2 != r {
-                assert forall|c: int|
-                    0 <= c < new_m.decls@.len() && new_m.decls@[c].kind == Kind::Overwrite
-                implies match req.live@[c] {
-                    Some(lb) => match req.step {
-                        Some(s) if s.forwarded =>
-                            new_m.blocks@[lb as int].val@[0] == Some(state_at(new_m.ver as nat, c as nat, s.inputs@, s.top as int)),
-                        _ =>
-                            new_m.blocks@[lb as int].val@[0] == Some(state_at(new_m.ver as nat, c as nat, req.rec@, req.n as int)),
-                    },
-                    None => false,
-                } by {
-                    let lb = req.live@[c].unwrap();
-                    assert(!old_m.spec_holds_live(r, lb as int)) by {
-                        if old_m.spec_holds_live(r, lb as int) {
-                            assert(old_m.spec_holds(r, lb as int));
-                            assert(old_m.spec_holds_live(r2, lb as int));
-                            assert(old_m.spec_holds(r2, lb as int));
-                            assert(r2 == r);
-                        }
-                    };
-                };
+                Self::lemma_forward_finish_content_inv_other(old_m, new_m, r, r2);
+            } else {
+                Self::lemma_forward_finish_content_inv_r(old_m, new_m, r, rc);
             }
         };
     }
 
     #[verifier::opaque]
-    spec fn spec_forward_appended_frame(pre: Contexts, mid: Contexts, r: int) -> bool {
-        let s = pre.reqs@[r].step.unwrap();
+    spec fn spec_forward_appended_frame(
+        pre: Contexts,
+        mid: Contexts,
+        r: int,
+        base: int,
+        top: int,
+        inputs: Seq<Token>,
+    ) -> bool {
         let bs = pre.block_size as int;
         &&& spec_same_config(pre, mid)
         &&& mid.ver == pre.ver
@@ -3818,20 +4263,20 @@ impl Contexts {
                 && mid.decls@[cc].kind == Kind::Append
                 && 0 <= kk < mid.num_indices as int
                 && pre.reqs@[r].tab@[cc]@[kk] == Some(b as usize)
-                && (s.base as int) <= kk * bs + j < (s.top as int)
+                && base <= kk * bs + j < top
         &&& forall|cc: int, kk: int|
             0 <= cc < mid.decls@.len()
             && mid.decls@[cc].kind == Kind::Append
             && 0 <= kk < mid.num_indices as int
-            && step_index(kk, s.base as int, s.top as int, bs) ==>
+            && step_index(kk, base, top, bs) ==>
             match #[trigger] pre.reqs@[r].tab@[cc]@[kk] {
                 Some(b) => (b as int) < mid.blocks@.len()
-                    && forall|j: int| 0 <= j < bs && (s.base as int) <= kk * bs + j < (s.top as int) ==>
+                    && forall|j: int| 0 <= j < bs && base <= kk * bs + j < top ==>
                         (#[trigger] mid.blocks@[b as int].val@[j]) == Some(pos_content(
                             pre.ver as nat,
                             cc as nat,
                             pre.decls@[cc].by_content,
-                            s.inputs@,
+                            inputs,
                             kk * bs + j,
                         )),
                 None => false,
@@ -3839,8 +4284,18 @@ impl Contexts {
     }
 
     #[verifier::opaque]
-    spec fn spec_forward_live_frame(mid: Contexts, post: Contexts, r: int) -> bool {
-        let os = mid.reqs@[r].step.unwrap();
+    spec fn spec_forward_live_frame(
+        mid: Contexts,
+        post: Contexts,
+        r: int,
+        rc: int,
+        base: int,
+        top: int,
+        m: int,
+        out: Seq<Token>,
+        inputs: Seq<Token>,
+    ) -> bool {
+        let os = mid.reqs@[r].steps@[rc];
         let nc = mid.decls@.len() as int;
         let ni = mid.num_indices as int;
         &&& spec_same_config(mid, post)
@@ -3857,13 +4312,18 @@ impl Contexts {
         &&& post.reqs@[r].group == mid.reqs@[r].group
         &&& spec_tab_eq(post.reqs@[r].tab@, mid.reqs@[r].tab@, nc, ni)
         &&& post.reqs@[r].live@ == mid.reqs@[r].live@
-        &&& post.reqs@[r].step.is_some()
+        &&& post.reqs@[r].steps@.len() == mid.reqs@[r].steps@.len()
+        &&& forall|j: int| 0 <= j < mid.reqs@[r].steps@.len() && j != rc ==>
+            post.reqs@[r].steps@[j] == mid.reqs@[r].steps@[j]
         &&& ({
-            let ns = post.reqs@[r].step.unwrap();
-            &&& ns.base == os.base
-            &&& ns.top == os.top
-            &&& ns.inputs@ == os.inputs@
+            let ns = post.reqs@[r].steps@[rc];
+            &&& ns.bound == os.bound
             &&& ns.forwarded
+            &&& ns.base as int == base
+            &&& ns.top as int == top
+            &&& ns.committed_pos as int == m
+            &&& ns.out@ =~= out
+            &&& ns.inputs@ == inputs
             &&& spec_tab_eq(ns.blocks@, os.blocks@, nc, ni)
         })
         &&& forall|b: int| 0 <= b < post.blocks@.len() ==> {
@@ -3882,22 +4342,27 @@ impl Contexts {
                     && post.blocks@[lb as int].val@[0] == Some(state_at(
                         mid.ver as nat,
                         cc as nat,
-                        os.inputs@,
-                        os.top as int,
+                        inputs,
+                        m,
                     )),
                 None => false,
             }
     }
 
-    fn forward_write_appended(&mut self, r: usize, base: usize, top: usize)
+    fn forward_write_appended(
+        &mut self,
+        r: usize,
+        base: usize,
+        top: usize,
+        inputs: Ghost<Seq<Token>>,
+    )
         requires
             old(self).wf(),
             (r as int) < old(self).reqs@.len(),
             old(self).reqs@[r as int].state == RequestState::Running,
-            old(self).reqs@[r as int].step.is_some(),
-            !old(self).reqs@[r as int].step.unwrap().forwarded,
-            old(self).reqs@[r as int].step.unwrap().base == base,
-            old(self).reqs@[r as int].step.unwrap().top == top,
+            base as int == spec_dev_n(old(self).reqs@[r as int]),
+            (base as int) < (top as int) <= spec_upper(old(self).reqs@[r as int]),
+            inputs@.len() == top as int,
         ensures
             final(self).wf(),
             final(self).reqs@ == old(self).reqs@,
@@ -3907,8 +4372,10 @@ impl Contexts {
             final(self).ever == old(self).ever,
             final(self).block_size == old(self).block_size,
             final(self).max_len == old(self).max_len,
+            final(self).max_bound == old(self).max_bound,
+            final(self).max_in_flight == old(self).max_in_flight,
             final(self).num_indices == old(self).num_indices,
-            Self::spec_forward_appended_frame(*old(self), *final(self), r as int),
+            Self::spec_forward_appended_frame(*old(self), *final(self), r as int, base as int, top as int, inputs@),
             forall|cc: int, kk: int|
                 0 <= cc < final(self).decls@.len()
                 && final(self).decls@[cc].kind == Kind::Append
@@ -3922,7 +4389,7 @@ impl Contexts {
                                 final(self).ver as nat,
                                 cc as nat,
                                 final(self).decls@[cc].by_content,
-                                final(self).reqs@[r as int].step.unwrap().inputs@,
+                                inputs@,
                                 kk * (final(self).block_size as int) + j,
                             )),
                     None => false,
@@ -3949,13 +4416,14 @@ impl Contexts {
                 self.ever == old(self).ever,
                 self.block_size == old(self).block_size,
                 self.max_len == old(self).max_len,
+                self.max_bound == old(self).max_bound,
+                self.max_in_flight == old(self).max_in_flight,
                 self.num_indices == old(self).num_indices,
                 self.blocks@.len() == old(self).blocks@.len(),
                 self.reqs@[r as int].state == RequestState::Running,
-                self.reqs@[r as int].step.is_some(),
-                !self.reqs@[r as int].step.unwrap().forwarded,
-                self.reqs@[r as int].step.unwrap().base == base,
-                self.reqs@[r as int].step.unwrap().top == top,
+                base as int == spec_dev_n(self.reqs@[r as int]),
+                (base as int) < (top as int) <= spec_upper(self.reqs@[r as int]),
+                inputs@.len() == top as int,
                 forall|b: int| 0 <= b < self.blocks@.len() ==> {
                     &&& self.blocks@[b].state == old(self).blocks@[b].state
                     &&& self.blocks@[b].group == old(self).blocks@[b].group
@@ -3982,7 +4450,7 @@ impl Contexts {
                                     self.ver as nat,
                                     cc as nat,
                                     self.decls@[cc].by_content,
-                                    self.reqs@[r as int].step.unwrap().inputs@,
+                                    inputs@,
                                     kk * (bs as int) + j,
                                 )),
                         None => false,
@@ -4010,13 +4478,14 @@ impl Contexts {
                         self.ever == old(self).ever,
                         self.block_size == old(self).block_size,
                         self.max_len == old(self).max_len,
+                        self.max_bound == old(self).max_bound,
+                        self.max_in_flight == old(self).max_in_flight,
                         self.num_indices == old(self).num_indices,
                         self.blocks@.len() == old(self).blocks@.len(),
                         self.reqs@[r as int].state == RequestState::Running,
-                        self.reqs@[r as int].step.is_some(),
-                        !self.reqs@[r as int].step.unwrap().forwarded,
-                        self.reqs@[r as int].step.unwrap().base == base,
-                        self.reqs@[r as int].step.unwrap().top == top,
+                        base as int == spec_dev_n(self.reqs@[r as int]),
+                        (base as int) < (top as int) <= spec_upper(self.reqs@[r as int]),
+                        inputs@.len() == top as int,
                         forall|b: int| 0 <= b < self.blocks@.len() ==> {
                             &&& self.blocks@[b].state == old(self).blocks@[b].state
                             &&& self.blocks@[b].group == old(self).blocks@[b].group
@@ -4042,7 +4511,7 @@ impl Contexts {
                                             self.ver as nat,
                                             cc as nat,
                                             self.decls@[cc].by_content,
-                                            self.reqs@[r as int].step.unwrap().inputs@,
+                                            inputs@,
                                             kk * (bs as int) + j,
                                         )),
                                 None => false,
@@ -4063,13 +4532,15 @@ impl Contexts {
                             None => {
                                 proof {
                                     reveal(Contexts::step_inv);
+                                    lemma_step_chain_bounds(self.reqs@[r as int], self.max_len as int);
+                                    assert(step_index(k as int, self.reqs@[r as int].n as int, spec_upper(self.reqs@[r as int]), bs as int));
                                     assert(false);
                                 }
                                 0
                             }
                         };
                         let ghost pre_b = *self;
-                        self.write_step_block(r, c, k, b);
+                        self.write_step_block(r, c, k, b, base, top, inputs);
                         proof {
                             assert forall|bb: int, j: int|
                                 0 <= bb < self.blocks@.len() && 0 <= j < bs as int
@@ -4100,7 +4571,7 @@ impl Contexts {
                                             self.ver as nat,
                                             cc as nat,
                                             self.decls@[cc].by_content,
-                                            self.reqs@[r as int].step.unwrap().inputs@,
+                                            inputs@,
                                             kk * (bs as int) + j,
                                         )),
                                 None => false,
@@ -4125,15 +4596,12 @@ impl Contexts {
         }
     }
 
-    fn forward_write_live(&mut self, r: usize, base: usize, top: usize)
+    fn forward_write_live(&mut self, r: usize, m: usize, inputs: Ghost<Seq<Token>>)
         requires
             old(self).wf(),
             (r as int) < old(self).reqs@.len(),
             old(self).reqs@[r as int].state == RequestState::Running,
-            old(self).reqs@[r as int].step.is_some(),
-            !old(self).reqs@[r as int].step.unwrap().forwarded,
-            old(self).reqs@[r as int].step.unwrap().base == base,
-            old(self).reqs@[r as int].step.unwrap().top == top,
+            (m as int) <= inputs@.len(),
         ensures
             final(self).config_wf(),
             final(self).block_inv(),
@@ -4147,6 +4615,8 @@ impl Contexts {
             final(self).ever == old(self).ever,
             final(self).block_size == old(self).block_size,
             final(self).max_len == old(self).max_len,
+            final(self).max_bound == old(self).max_bound,
+            final(self).max_in_flight == old(self).max_in_flight,
             final(self).num_indices == old(self).num_indices,
             final(self).blocks@.len() == old(self).blocks@.len(),
             forall|b: int| 0 <= b < final(self).blocks@.len() ==> {
@@ -4165,8 +4635,8 @@ impl Contexts {
                         && final(self).blocks@[lb as int].val@[0] == Some(state_at(
                             final(self).ver as nat,
                             cc as nat,
-                            old(self).reqs@[r as int].step.unwrap().inputs@,
-                            top as int,
+                            inputs@,
+                            m as int,
                         )),
                     None => false,
                 },
@@ -4175,7 +4645,6 @@ impl Contexts {
         let bs = self.block_size;
         let g = self.reqs[r].group;
         let ghost pre_live = *self;
-        let ghost step_inputs = self.reqs@[r as int].step.unwrap().inputs@;
         let mut c: usize = 0;
         while c < nc
             invariant
@@ -4193,17 +4662,14 @@ impl Contexts {
                 self.ever == pre_live.ever,
                 self.block_size == pre_live.block_size,
                 self.max_len == pre_live.max_len,
+                self.max_bound == pre_live.max_bound,
+                self.max_in_flight == pre_live.max_in_flight,
                 self.num_indices == pre_live.num_indices,
                 self.blocks@.len() == pre_live.blocks@.len(),
                 self.config_wf(),
                 self.block_inv(),
                 self.count_inv(),
                 pre_live.reqs@[r as int].state == RequestState::Running,
-                pre_live.reqs@[r as int].step.is_some(),
-                !pre_live.reqs@[r as int].step.unwrap().forwarded,
-                pre_live.reqs@[r as int].step.unwrap().base == base,
-                pre_live.reqs@[r as int].step.unwrap().top == top,
-                step_inputs == pre_live.reqs@[r as int].step.unwrap().inputs@,
                 g == self.reqs@[r as int].group,
                 forall|b: int| 0 <= b < self.blocks@.len() ==> {
                     &&& self.blocks@[b].state == pre_live.blocks@[b].state
@@ -4221,8 +4687,8 @@ impl Contexts {
                             && self.blocks@[lb as int].val@[0] == Some(state_at(
                                 self.ver as nat,
                                 cc as nat,
-                                step_inputs,
-                                top as int,
+                                inputs@,
+                                m as int,
                             )),
                         None => false,
                     },
@@ -4239,7 +4705,7 @@ impl Contexts {
                 let ghost prev_blocks = self.blocks@;
                 let ghost lval = prev_blocks[lb as int].val@.update(
                     0,
-                    Some(state_at(self.ver as nat, c as nat, step_inputs, top as int)),
+                    Some(state_at(self.ver as nat, c as nat, inputs@, m as int)),
                 );
                 self.blocks.set(lb, Block {
                     state: BlockState::Private,
@@ -4257,8 +4723,8 @@ impl Contexts {
                             && self.blocks@[lb2 as int].val@[0] == Some(state_at(
                                 self.ver as nat,
                                 cc as nat,
-                                step_inputs,
-                                top as int,
+                                inputs@,
+                                m as int,
                             )),
                         None => false,
                     } by {
@@ -4301,16 +4767,16 @@ impl Contexts {
                 &&& pre_set.blocks@[b].key == pre_live.blocks@[b].key
             },
             pre_live.reqs@[r].state == RequestState::Running,
-            pre_live.reqs@[r].step.is_some(),
             post.reqs@[r].state == RequestState::Running,
             post.reqs@[r].rec@ == pre_live.reqs@[r].rec@,
             post.reqs@[r].n == pre_live.reqs@[r].n,
             post.reqs@[r].group == pre_live.reqs@[r].group,
+            post.reqs@[r].steps@.len() == pre_live.reqs@[r].steps@.len(),
+            spec_upper(post.reqs@[r]) == spec_upper(pre_live.reqs@[r]),
             post.reqs@[r].tab@.len() == pre_live.decls@.len(),
             forall|cc: int| 0 <= cc < pre_live.decls@.len() ==>
                 (#[trigger] post.reqs@[r].tab@[cc])@ =~= pre_live.reqs@[r].tab@[cc]@,
             post.reqs@[r].live@ =~= pre_live.reqs@[r].live@,
-            post.reqs@[r].step.is_some(),
         ensures
             post.config_wf(),
             post.block_inv(),
@@ -4328,7 +4794,7 @@ impl Contexts {
                 &&& req.state != RequestState::Done ==> req.rec@.len() < post.max_len as int
                 &&& req.state != RequestState::Running ==> {
                     &&& req.n == 0
-                    &&& req.step.is_none()
+                    &&& req.steps@.len() == 0
                     &&& forall|c: int, k: int|
                         0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int ==>
                             req.tab@[c]@[k].is_none()
@@ -4338,6 +4804,8 @@ impl Contexts {
                 &&& req.state == RequestState::Running ==> {
                     &&& (req.n as int) < req.rec@.len()
                     &&& (req.n as int) < post.max_len as int
+                    &&& req.steps@.len() <= post.max_in_flight as nat
+                    &&& spec_upper(req) <= post.max_len as int
                     &&& forall|c: int| 0 <= c < post.decls@.len() && post.decls@[c].kind == Kind::Append ==> {
                         &&& req.live@[c].is_none()
                         &&& forall|k: int| 0 <= k < post.num_indices as int ==>
@@ -4346,10 +4814,9 @@ impl Contexts {
                                     &&& (b as int) < post.blocks@.len()
                                     &&& post.blocks@[b as int].state != BlockState::Free
                                     &&& post.blocks@[b as int].group == Some(req.group)
+                                    &&& k * (post.block_size as int) < spec_upper(req)
                                     &&& ((k + 1) * (post.block_size as int) > req.n as int ==>
                                         post.blocks@[b as int].state == BlockState::Private)
-                                    &&& (req.step.is_none() ==>
-                                        k * (post.block_size as int) < req.n as int)
                                 }
                                 None => true,
                             }
@@ -4380,7 +4847,6 @@ impl Contexts {
                         (#[trigger] post.reqs@[rr].tab@[cc])@ =~= pre_live.reqs@[rr].tab@[cc]@
                     by {};
                     assert(post.reqs@[rr].live@ =~= pre_live.reqs@[rr].live@);
-                    assert(post.reqs@[rr].step.is_some());
                 } else {
                     assert(post.reqs@[rr] == pre_live.reqs@[rr]);
                 }
@@ -4390,15 +4856,32 @@ impl Contexts {
 
     #[verifier::spinoff_prover]
     #[verifier::rlimit(80)]
-    fn forward_write_live_and_mark(&mut self, r: usize, base: usize, top: usize)
+    fn forward_write_live_and_mark(
+        &mut self,
+        r: usize,
+        rc: usize,
+        base: usize,
+        top: usize,
+        m: usize,
+        out: Vec<Token>,
+        inputs: Ghost<Seq<Token>>,
+    )
         requires
             old(self).wf(),
             (r as int) < old(self).reqs@.len(),
             old(self).reqs@[r as int].state == RequestState::Running,
-            old(self).reqs@[r as int].step.is_some(),
-            !old(self).reqs@[r as int].step.unwrap().forwarded,
-            old(self).reqs@[r as int].step.unwrap().base == base,
-            old(self).reqs@[r as int].step.unwrap().top == top,
+            rc as nat == spec_ran_count(old(self).reqs@[r as int].steps@),
+            (rc as int) < old(self).reqs@[r as int].steps@.len(),
+            base as int == spec_dev_n(old(self).reqs@[r as int]),
+            top as int == (base as int) + (old(self).reqs@[r as int].steps@[rc as int].bound as int),
+            (top as int) <= (old(self).max_len as int),
+            base < m,
+            m <= top,
+            out@.len() >= spec_dev_rec(old(self).reqs@[r as int]).len(),
+            (m as int) < out@.len(),
+            out@.subrange(0, spec_dev_rec(old(self).reqs@[r as int]).len() as int) =~= spec_dev_rec(old(self).reqs@[r as int]),
+            inputs@.len() == top as int,
+            out@.subrange(0, m as int) =~= inputs@.subrange(0, m as int),
             forall|cc: int, kk: int|
                 0 <= cc < old(self).decls@.len()
                 && old(self).decls@[cc].kind == Kind::Append
@@ -4412,81 +4895,83 @@ impl Contexts {
                                 old(self).ver as nat,
                                 cc as nat,
                                 old(self).decls@[cc].by_content,
-                                old(self).reqs@[r as int].step.unwrap().inputs@,
+                                inputs@,
                                 kk * (old(self).block_size as int) + j,
                             )),
                     None => false,
                 },
         ensures
             final(self).wf(),
-            Self::spec_forward_live_frame(*old(self), *final(self), r as int),
+            Self::spec_forward_live_frame(*old(self), *final(self), r as int, rc as int, base as int, top as int, m as int, out@, inputs@),
             final(self).reqs@[r as int].state == RequestState::Running,
-            final(self).reqs@[r as int].step.is_some(),
-            final(self).reqs@[r as int].step.unwrap().forwarded,
             final(self).reqs@[r as int].n == old(self).reqs@[r as int].n,
+            spec_ran_count(final(self).reqs@[r as int].steps@) == (rc as nat) + 1,
     {
-        let nc = self.decls.len();
-        let ni = self.num_indices;
-        let g = self.reqs[r].group;
-        let n = self.reqs[r].n;
-        let rec_copy = clone_tokens(&self.reqs[r].rec);
-        let tab_copy = Self::clone_tab(&self.reqs[r].tab, nc, ni);
-        let live_copy = Self::clone_live(&self.reqs[r].live);
-        proof {
-            assert({
-                let s = self.reqs@[r as int].step.unwrap();
-                &&& s.blocks@.len() == nc as int
-                &&& forall|cc: int| 0 <= cc < nc as int ==> (#[trigger] s.blocks@[cc])@.len() == ni as int
-            }) by {
-                reveal(Contexts::step_inv);
-            };
-        }
-        let (inp_copy, blk_copy) = match &self.reqs[r].step {
-            Some(s) => (clone_tokens(&s.inputs), Self::clone_tab(&s.blocks, nc, ni)),
-            None => {
-                proof { assert(false); }
-                (Vec::new(), Self::empty_tab(nc, ni))
-            }
-        };
+        let ghost out_spec = out@;
         let ghost pre_live = *self;
-        proof {
-            assert forall|cc: int| 0 <= cc < nc as int implies
-                (#[trigger] blk_copy@[cc])@ =~= pre_live.reqs@[r as int].step.unwrap().blocks@[cc]@
-            by {};
-        }
-        self.forward_write_live(r, base, top);
+        self.forward_write_live(r, m, inputs);
         let ghost pre_set = *self;
-        self.reqs.set(r, Request {
-            state: RequestState::Running,
-            rec: rec_copy,
-            n,
-            group: g,
-            tab: tab_copy,
-            live: live_copy,
-            step: Some(Step {
-                base,
-                top,
-                inputs: inp_copy,
-                forwarded: true,
-                blocks: blk_copy,
-            }),
-        });
+
+        let mut req = Request {
+            state: RequestState::Done,
+            rec: Vec::new(),
+            n: 0,
+            group: 0,
+            tab: Vec::new(),
+            live: Vec::new(),
+            steps: Vec::new(),
+        };
+        self.reqs.set_and_swap(r, &mut req);
+        let mut step = Step {
+            bound: 0,
+            blocks: Vec::new(),
+            forwarded: false,
+            base: 0,
+            top: 0,
+            committed_pos: 0,
+            out: Vec::new(),
+            inputs: Ghost(Seq::empty()),
+        };
+        req.steps.set_and_swap(rc, &mut step);
+        step.forwarded = true;
+        step.base = base;
+        step.top = top;
+        step.committed_pos = m;
+        step.out = out;
+        step.inputs = inputs;
+        req.steps.set_and_swap(rc, &mut step);
+        self.reqs.set_and_swap(r, &mut req);
+
         proof {
-            assert forall|cc: int| 0 <= cc < self.decls@.len() implies
-                (#[trigger] self.reqs@[r as int].tab@[cc])@ =~= pre_live.reqs@[r as int].tab@[cc]@
-            by {};
-            assert(self.reqs@[r as int].live@ =~= pre_live.reqs@[r as int].live@);
+            assert(self.reqs@[r as int].tab@ == pre_live.reqs@[r as int].tab@);
+            assert(self.reqs@[r as int].live@ == pre_live.reqs@[r as int].live@);
+            assert(self.config_wf()) by {
+                assert(self.state_config_wf());
+            };
+            Self::lemma_forward_finish_step_inv(&pre_live, self, r as int, rc as int);
             Self::lemma_forward_finish_basic_wf(&pre_live, &pre_set, self, r as int);
-            Self::lemma_forward_finish_step_inv(&pre_live, self, r as int);
-            Self::lemma_forward_finish_content_inv(&pre_live, self, r as int);
+            Self::lemma_forward_finish_content_inv(&pre_live, self, r as int, rc as int);
             Self::lemma_same_holds_preserves_retained_priv(&pre_live, self);
-            Self::lemma_forward_live_frame_pack(&pre_live, &pre_set, self, r as int);
+            Self::lemma_forward_live_frame_pack(&pre_live, &pre_set, self, r as int, rc as int, base as int, top as int, m as int, out_spec, inputs@);
         }
     }
 
-    proof fn lemma_forward_live_frame_pack(pre_live: &Self, pre_set: &Self, post: &Self, r: int)
+    proof fn lemma_forward_live_frame_pack(
+        pre_live: &Self,
+        pre_set: &Self,
+        post: &Self,
+        r: int,
+        rc: int,
+        base: int,
+        top: int,
+        m: int,
+        out: Seq<Token>,
+        inputs: Seq<Token>,
+    )
         requires
+            pre_live.wf(),
             0 <= r < pre_live.reqs@.len(),
+            0 <= rc < pre_live.reqs@[r].steps@.len(),
             spec_same_config(*pre_live, *pre_set),
             spec_same_config(*pre_set, *post),
             pre_set.ver == pre_live.ver,
@@ -4501,22 +4986,26 @@ impl Contexts {
             post.reqs@.len() == pre_set.reqs@.len(),
             forall|rr: int| 0 <= rr < pre_set.reqs@.len() && rr != r ==> post.reqs@[rr] == pre_set.reqs@[rr],
             post.blocks@ == pre_set.blocks@,
-            pre_live.reqs@[r].step.is_some(),
             post.reqs@[r].state == RequestState::Running,
             post.reqs@[r].rec@ == pre_live.reqs@[r].rec@,
             post.reqs@[r].n == pre_live.reqs@[r].n,
             post.reqs@[r].group == pre_live.reqs@[r].group,
-            spec_tab_eq(post.reqs@[r].tab@, pre_live.reqs@[r].tab@, pre_live.decls@.len() as int, pre_live.num_indices as int),
+            post.reqs@[r].tab@ == pre_live.reqs@[r].tab@,
             post.reqs@[r].live@ == pre_live.reqs@[r].live@,
-            post.reqs@[r].step.is_some(),
+            post.reqs@[r].steps@.len() == pre_live.reqs@[r].steps@.len(),
+            forall|j: int| 0 <= j < pre_live.reqs@[r].steps@.len() && j != rc ==>
+                post.reqs@[r].steps@[j] == pre_live.reqs@[r].steps@[j],
             ({
-                let os = pre_live.reqs@[r].step.unwrap();
-                let ns = post.reqs@[r].step.unwrap();
-                &&& ns.base == os.base
-                &&& ns.top == os.top
-                &&& ns.inputs@ == os.inputs@
+                let os = pre_live.reqs@[r].steps@[rc];
+                let ns = post.reqs@[r].steps@[rc];
+                &&& ns.bound == os.bound
                 &&& ns.forwarded
-                &&& spec_tab_eq(ns.blocks@, os.blocks@, pre_live.decls@.len() as int, pre_live.num_indices as int)
+                &&& ns.base as int == base
+                &&& ns.top as int == top
+                &&& ns.committed_pos as int == m
+                &&& ns.out@ =~= out
+                &&& ns.inputs@ == inputs
+                &&& ns.blocks@ == os.blocks@
             }),
             forall|b: int| 0 <= b < pre_live.blocks@.len() ==> {
                 &&& pre_set.blocks@[b].state == pre_live.blocks@[b].state
@@ -4534,15 +5023,18 @@ impl Contexts {
                         && pre_set.blocks@[lb as int].val@[0] == Some(state_at(
                             pre_live.ver as nat,
                             cc as nat,
-                            pre_live.reqs@[r].step.unwrap().inputs@,
-                            pre_live.reqs@[r].step.unwrap().top as int,
+                            inputs,
+                            m,
                         )),
                     None => false,
                 },
         ensures
-            Self::spec_forward_live_frame(*pre_live, *post, r),
+            Self::spec_forward_live_frame(*pre_live, *post, r, rc, base, top, m, out, inputs),
     {
         reveal(Contexts::spec_forward_live_frame);
+        reveal(Contexts::step_inv);
+        assert(spec_tab_eq(post.reqs@[r].tab@, pre_live.reqs@[r].tab@, pre_live.decls@.len() as int, pre_live.num_indices as int));
+        assert(spec_tab_eq(post.reqs@[r].steps@[rc].blocks@, pre_live.reqs@[r].steps@[rc].blocks@, pre_live.decls@.len() as int, pre_live.num_indices as int));
     }
 
     #[verifier::rlimit(30)]
@@ -4551,6 +5043,12 @@ impl Contexts {
         mid: Contexts,
         post: Contexts,
         r: usize,
+        rc: int,
+        base: int,
+        top: int,
+        m: int,
+        out: Seq<Token>,
+        inputs: Seq<Token>,
         b: int,
         j: int,
     )
@@ -4560,10 +5058,12 @@ impl Contexts {
             post.wf(),
             (r as int) < pre.reqs@.len(),
             pre.reqs@[r as int].state == RequestState::Running,
-            pre.reqs@[r as int].step.is_some(),
-            !pre.reqs@[r as int].step.unwrap().forwarded,
-            Self::spec_forward_appended_frame(pre, mid, r as int),
-            Self::spec_forward_live_frame(mid, post, r as int),
+            rc == spec_ran_count(pre.reqs@[r as int].steps@) as int,
+            0 <= rc < pre.reqs@[r as int].steps@.len(),
+            base == spec_dev_n(pre.reqs@[r as int]),
+            top == base + (pre.reqs@[r as int].steps@[rc].bound as int),
+            Self::spec_forward_appended_frame(pre, mid, r as int, base, top, inputs),
+            Self::spec_forward_live_frame(mid, post, r as int, rc, base, top, m, out, inputs),
             0 <= b < pre.blocks@.len(),
             0 <= j < pre.block_size as int,
         ensures
@@ -4575,23 +5075,23 @@ impl Contexts {
                 let nc = pre.decls@.len() as int;
                 let ni = pre.num_indices as int;
                 let bs = pre.block_size as int;
-                let s = pre.reqs@[r as int].step.unwrap();
+                let s = pre.reqs@[r as int].steps@[rc];
                 if exists|c: int, k: int|
                     0 <= c < nc && pre.decls@[c].kind == Kind::Append
                     && 0 <= k < ni
                     && s.blocks@[c]@[k] == Some(b as usize)
-                    && (s.base as int) <= k * bs + j < (s.top as int)
+                    && base <= k * bs + j < top
                 {
                     forall|c: int, k: int|
                         0 <= c < nc && pre.decls@[c].kind == Kind::Append
                         && 0 <= k < ni
                         && s.blocks@[c]@[k] == Some(b as usize)
-                        && (s.base as int) <= k * bs + j < (s.top as int) ==>
+                        && base <= k * bs + j < top ==>
                         post.blocks@[b].val@[j] == Some(pos_content(
                             pre.ver as nat,
                             c as nat,
                             pre.decls@[c].by_content,
-                            s.inputs@,
+                            inputs,
                             k * bs + j,
                         ))
                 } else if j == 0 && exists|c: int|
@@ -4604,8 +5104,8 @@ impl Contexts {
                         post.blocks@[b].val@[0] == Some(state_at(
                             pre.ver as nat,
                             c as nat,
-                            s.inputs@,
-                            s.top as int,
+                            inputs,
+                            m,
                         ))
                 } else {
                     post.blocks@[b].val@[j] == pre.blocks@[b].val@[j]
@@ -4619,41 +5119,58 @@ impl Contexts {
         let nc = pre.decls@.len() as int;
         let ni = pre.num_indices as int;
         let bs = pre.block_size as int;
-        let s = pre.reqs@[r as int].step.unwrap();
+        let req = pre.reqs@[r as int];
+        let s = req.steps@[rc];
+        lemma_step_chain_bounds(req, pre.max_len as int);
+        let step_top_bound = req.n as int + spec_sum_bounds(req.steps@.subrange(0, rc + 1)) as int;
+        assert(req.steps@.subrange(0, rc + 1).drop_last() =~= req.steps@.subrange(0, rc));
+        assert(req.steps@.subrange(0, rc + 1).last() == s);
+        assert(req.n as int <= base);
+        assert(top <= step_top_bound) by {
+            if rc == 0 {
+                assert(req.steps@.subrange(0, 0) =~= Seq::empty());
+                assert(base == req.n as int);
+            } else {
+                assert(req.steps@[rc - 1].committed_pos as int <= req.steps@[rc - 1].top as int);
+                assert(req.steps@[rc - 1].top as int <= req.n as int + spec_sum_bounds(req.steps@.subrange(0, rc)) as int);
+            }
+        };
         if exists|c: int, k: int|
             0 <= c < nc && pre.decls@[c].kind == Kind::Append
             && 0 <= k < ni
             && s.blocks@[c]@[k] == Some(b as usize)
-            && (s.base as int) <= k * bs + j < (s.top as int)
+            && base <= k * bs + j < top
         {
             assert forall|c: int, k: int|
                 0 <= c < nc && pre.decls@[c].kind == Kind::Append
                 && 0 <= k < ni
                 && s.blocks@[c]@[k] == Some(b as usize)
-                && (s.base as int) <= k * bs + j < (s.top as int)
+                && base <= k * bs + j < top
             implies post.blocks@[b].val@[j] == Some(pos_content(
                 pre.ver as nat,
                 c as nat,
                 pre.decls@[c].by_content,
-                s.inputs@,
+                inputs,
                 k * bs + j,
             )) by {
-                assert(pre.reqs@[r as int].tab@[c]@[k] == Some(b as usize));
-                assert(step_index(k, s.base as int, s.top as int, bs)) by {
+                assert(step_index(k, base, top, bs)) by {
                     assert(k * bs <= k * bs + j && k * bs + j < (k + 1) * bs) by (nonlinear_arith)
                         requires 0 <= j < bs;
                 };
+                assert(step_index(k, req.n as int, step_top_bound, bs));
+                assert(req.tab@[c]@[k] == s.blocks@[c]@[k]);
+                assert(req.tab@[c]@[k] == Some(b as usize));
                 assert(!mid.spec_holds_live(r as int, b)) by {
                     if mid.spec_holds_live(r as int, b) {
-                        let lc = choose|lc: int| 0 <= lc < nc && pre.reqs@[r as int].live@[lc] == Some(b as usize);
-                        assert(pre.reqs@[r as int].tab@[c]@[k] != Some(b as usize));
+                        let lc = choose|lc: int| 0 <= lc < nc && req.live@[lc] == Some(b as usize);
+                        assert(req.tab@[c]@[k] != Some(b as usize));
                     }
                 };
                 assert(post.blocks@[b] == mid.blocks@[b]);
             };
         } else if j == 0 && exists|c: int|
             0 <= c < nc && pre.decls@[c].kind == Kind::Overwrite
-            && pre.reqs@[r as int].live@[c] == Some(b as usize)
+            && req.live@[c] == Some(b as usize)
         {
         } else {
             assert(mid.blocks@[b].val@[j] == pre.blocks@[b].val@[j]) by {
@@ -4661,15 +5178,18 @@ impl Contexts {
                     let (cc, kk) = choose|cc: int, kk: int|
                         0 <= cc < nc && pre.decls@[cc].kind == Kind::Append
                         && 0 <= kk < ni
-                        && pre.reqs@[r as int].tab@[cc]@[kk] == Some(b as usize)
-                        && (s.base as int) <= kk * bs + j < (s.top as int);
-                    assert(s.blocks@[cc]@[kk] == Some(b as usize));
+                        && req.tab@[cc]@[kk] == Some(b as usize)
+                        && base <= kk * bs + j < top;
+                    assert(kk * bs <= kk * bs + j && kk * bs + j < (kk + 1) * bs) by (nonlinear_arith)
+                        requires 0 <= j < bs;
+                    assert(step_index(kk, req.n as int, step_top_bound, bs));
+                    assert(s.blocks@[cc]@[kk] == req.tab@[cc]@[kk]);
                 }
             };
             if j == 0 {
                 assert(!mid.spec_holds_live(r as int, b)) by {
                     if mid.spec_holds_live(r as int, b) {
-                        let cc = choose|cc: int| 0 <= cc < nc && pre.reqs@[r as int].live@[cc] == Some(b as usize);
+                        let cc = choose|cc: int| 0 <= cc < nc && req.live@[cc] == Some(b as usize);
                         assert(pre.decls@[cc].kind == Kind::Overwrite);
                     }
                 };
@@ -4680,204 +5200,57 @@ impl Contexts {
         }
     }
 
-    proof fn lemma_forward_frames_meta(pre: Contexts, mid: Contexts, post: Contexts, r: usize)
-        requires
-            (r as int) < pre.reqs@.len(),
-            pre.reqs@[r as int].step.is_some(),
-            Self::spec_forward_appended_frame(pre, mid, r as int),
-            Self::spec_forward_live_frame(mid, post, r as int),
-        ensures
-            spec_same_config(pre, post),
-            post.ver == pre.ver,
-            post.ever == pre.ever,
-            post.used@ == pre.used@,
-            post.free_count == pre.free_count,
-            post.reqs@.len() == pre.reqs@.len(),
-            forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != r as int ==>
-                post.reqs@[rr] == pre.reqs@[rr],
-            post.reqs@[r as int].state == RequestState::Running,
-            post.reqs@[r as int].rec@ == pre.reqs@[r as int].rec@,
-            post.reqs@[r as int].n == pre.reqs@[r as int].n,
-            post.reqs@[r as int].group == pre.reqs@[r as int].group,
-            spec_tab_eq(post.reqs@[r as int].tab@, pre.reqs@[r as int].tab@, pre.decls@.len() as int, pre.num_indices as int),
-            post.reqs@[r as int].live@ == pre.reqs@[r as int].live@,
-            post.reqs@[r as int].step.is_some(),
-            ({
-                let os = pre.reqs@[r as int].step.unwrap();
-                let ns = post.reqs@[r as int].step.unwrap();
-                &&& ns.base == os.base
-                &&& ns.top == os.top
-                &&& ns.inputs@ == os.inputs@
-                &&& ns.forwarded
-                &&& spec_tab_eq(ns.blocks@, os.blocks@, pre.decls@.len() as int, pre.num_indices as int)
-            }),
-    {
-        reveal(Contexts::spec_forward_appended_frame);
-        reveal(Contexts::spec_forward_live_frame);
-    }
-
-    proof fn lemma_forward_assemble_spec(pre: Contexts, post: Contexts, r: usize)
-        requires
-            spec_same_config(pre, post),
-            post.ver == pre.ver,
-            post.ever == pre.ever,
-            post.used@ == pre.used@,
-            post.free_count == pre.free_count,
-            (r as int) < pre.reqs@.len(),
-            post.reqs@.len() == pre.reqs@.len(),
-            pre.reqs@[r as int].state == RequestState::Running,
-            pre.reqs@[r as int].step.is_some(),
-            !pre.reqs@[r as int].step.unwrap().forwarded,
-            forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != r as int ==>
-                post.reqs@[rr] == pre.reqs@[rr],
-            post.reqs@[r as int].state == RequestState::Running,
-            post.reqs@[r as int].rec@ == pre.reqs@[r as int].rec@,
-            post.reqs@[r as int].n == pre.reqs@[r as int].n,
-            post.reqs@[r as int].group == pre.reqs@[r as int].group,
-            spec_tab_eq(post.reqs@[r as int].tab@, pre.reqs@[r as int].tab@, pre.decls@.len() as int, pre.num_indices as int),
-            post.reqs@[r as int].live@ == pre.reqs@[r as int].live@,
-            post.reqs@[r as int].step.is_some(),
-            ({
-                let os = pre.reqs@[r as int].step.unwrap();
-                let ns = post.reqs@[r as int].step.unwrap();
-                &&& ns.base == os.base
-                &&& ns.top == os.top
-                &&& ns.inputs@ == os.inputs@
-                &&& ns.forwarded
-                &&& spec_tab_eq(ns.blocks@, os.blocks@, pre.decls@.len() as int, pre.num_indices as int)
-            }),
-            forall|b: int| 0 <= b < pre.blocks@.len() ==> {
-                let nc = pre.decls@.len() as int;
-                let ni = pre.num_indices as int;
-                let bs = pre.block_size as int;
-                let s = pre.reqs@[r as int].step.unwrap();
-                let ob = pre.blocks@[b];
-                let pb = #[trigger] post.blocks@[b];
-                &&& pb.state == ob.state
-                &&& pb.group == ob.group
-                &&& pb.key == ob.key
-                &&& pb.val@.len() == bs
-                &&& forall|j: int| 0 <= j < bs ==> {
-                    if exists|c: int, k: int|
-                        0 <= c < nc && pre.decls@[c].kind == Kind::Append
-                        && 0 <= k < ni
-                        && s.blocks@[c]@[k] == Some(b as usize)
-                        && (s.base as int) <= k * bs + j < (s.top as int)
-                    {
-                        forall|c: int, k: int|
-                            0 <= c < nc && pre.decls@[c].kind == Kind::Append
-                            && 0 <= k < ni
-                            && s.blocks@[c]@[k] == Some(b as usize)
-                            && (s.base as int) <= k * bs + j < (s.top as int) ==>
-                            pb.val@[j] == Some(pos_content(
-                                pre.ver as nat,
-                                c as nat,
-                                pre.decls@[c].by_content,
-                                s.inputs@,
-                                k * bs + j,
-                            ))
-                    } else if j == 0 && exists|c: int|
-                        0 <= c < nc && pre.decls@[c].kind == Kind::Overwrite
-                        && pre.reqs@[r as int].live@[c] == Some(b as usize)
-                    {
-                        forall|c: int|
-                            0 <= c < nc && pre.decls@[c].kind == Kind::Overwrite
-                            && pre.reqs@[r as int].live@[c] == Some(b as usize) ==>
-                            pb.val@[0] == Some(state_at(
-                                pre.ver as nat,
-                                c as nat,
-                                s.inputs@,
-                                s.top as int,
-                            ))
-                    } else {
-                        pb.val@[j] == ob.val@[j]
-                    }
-                }
-            },
-        ensures
-            spec_forward(pre, post, r),
-    {
-        reveal(spec_forward);
-        assert(pre.spec_decls() == pre.decls@);
-        assert(pre.spec_reqs() == pre.reqs@);
-        assert(pre.spec_blocks() == pre.blocks@);
-        assert(post.spec_reqs() == post.reqs@);
-        assert(post.spec_blocks() == post.blocks@);
-        let nc = pre.spec_decls().len() as int;
-        let ni = pre.spec_num_indices() as int;
-        let bs = pre.spec_block_size() as int;
-        let nb = pre.spec_blocks().len() as int;
-        let s = pre.spec_reqs()[r as int].step.unwrap();
-        assert forall|b: int| 0 <= b < nb implies {
-            let ob = pre.spec_blocks()[b];
-            let pb = #[trigger] post.spec_blocks()[b];
-            &&& pb.spec_state() == ob.spec_state()
-            &&& pb.spec_group() == ob.spec_group()
-            &&& pb.spec_key() == ob.spec_key()
-            &&& pb.spec_val().len() == bs
-            &&& forall|j: int| 0 <= j < bs ==> {
-                if exists|c: int, k: int|
-                    0 <= c < nc && pre.spec_decls()[c].kind == Kind::Append
-                    && 0 <= k < ni
-                    && s.blocks@[c]@[k] == Some(b as usize)
-                    && (s.base as int) <= k * bs + j < (s.top as int)
-                {
-                    forall|c: int, k: int|
-                        0 <= c < nc && pre.spec_decls()[c].kind == Kind::Append
-                        && 0 <= k < ni
-                        && s.blocks@[c]@[k] == Some(b as usize)
-                        && (s.base as int) <= k * bs + j < (s.top as int) ==>
-                        pb.spec_val()[j] == Some(pos_content(
-                            pre.spec_ver() as nat,
-                            c as nat,
-                            pre.spec_decls()[c].by_content,
-                            s.inputs@,
-                            k * bs + j,
-                        ))
-                } else if j == 0 && exists|c: int|
-                    0 <= c < nc && pre.spec_decls()[c].kind == Kind::Overwrite
-                    && pre.spec_reqs()[r as int].live@[c] == Some(b as usize)
-                {
-                    forall|c: int|
-                        0 <= c < nc && pre.spec_decls()[c].kind == Kind::Overwrite
-                        && pre.spec_reqs()[r as int].live@[c] == Some(b as usize) ==>
-                        pb.spec_val()[0] == Some(state_at(
-                            pre.spec_ver() as nat,
-                            c as nat,
-                            s.inputs@,
-                            s.top as int,
-                        ))
-                } else {
-                    pb.spec_val()[j] == ob.spec_val()[j]
-                }
-            }
-        } by {
-            assert(post.spec_blocks()[b] == post.blocks@[b]);
-            assert(pre.spec_blocks()[b] == pre.blocks@[b]);
-        };
-    }
-
-    #[verifier::rlimit(30)]
-    proof fn lemma_forward_proves_spec(pre: Contexts, mid: Contexts, post: Contexts, r: usize)
+    #[verifier::spinoff_prover]
+    #[verifier::rlimit(80)]
+    proof fn lemma_forward_proves_spec(
+        pre: Contexts,
+        mid: Contexts,
+        post: Contexts,
+        r: usize,
+        rc: int,
+        base: int,
+        top: int,
+        m: int,
+        tokens: Seq<Token>,
+        out: Seq<Token>,
+        inputs: Seq<Token>,
+    )
         requires
             pre.wf(),
             mid.wf(),
             post.wf(),
             (r as int) < pre.reqs@.len(),
             pre.reqs@[r as int].state == RequestState::Running,
-            pre.reqs@[r as int].step.is_some(),
-            !pre.reqs@[r as int].step.unwrap().forwarded,
-            Self::spec_forward_appended_frame(pre, mid, r as int),
-            Self::spec_forward_live_frame(mid, post, r as int),
+            rc == spec_ran_count(pre.reqs@[r as int].steps@) as int,
+            0 <= rc < pre.reqs@[r as int].steps@.len(),
+            base == spec_dev_n(pre.reqs@[r as int]),
+            top == base + (pre.reqs@[r as int].steps@[rc].bound as int),
+            ({
+                let dev = spec_dev_rec(pre.reqs@[r as int]);
+                let l = dev.len() as int;
+                &&& if top < l {
+                    tokens.len() == 0 && m == top && out =~= dev
+                } else {
+                    1 <= tokens.len() && (tokens.len() as int) <= top - l + 1
+                        && m == l + (tokens.len() as int) - 1 && out =~= dev + tokens
+                }
+                &&& inputs.len() == top
+                &&& inputs.subrange(0, m) =~= out.subrange(0, m)
+            }),
+            Self::spec_forward_appended_frame(pre, mid, r as int, base, top, inputs),
+            Self::spec_forward_live_frame(mid, post, r as int, rc, base, top, m, out, inputs),
         ensures
-            spec_forward(pre, post, r),
+            spec_forward(pre, post, r, tokens),
     {
-        Self::lemma_forward_frames_meta(pre, mid, post, r);
+        reveal(Contexts::spec_forward_appended_frame);
+        reveal(Contexts::spec_forward_live_frame);
+        reveal(Contexts::step_inv);
+        lemma_ran_count_props(pre.reqs@[r as int].steps@);
         let nc = pre.decls@.len() as int;
         let ni = pre.num_indices as int;
         let bs = pre.block_size as int;
         let nb = pre.blocks@.len() as int;
-        let s = pre.reqs@[r as int].step.unwrap();
+        let s = pre.reqs@[r as int].steps@[rc];
         assert forall|b: int| 0 <= b < nb implies {
             let ob = pre.blocks@[b];
             let pb = #[trigger] post.blocks@[b];
@@ -4890,18 +5263,18 @@ impl Contexts {
                     0 <= c < nc && pre.decls@[c].kind == Kind::Append
                     && 0 <= k < ni
                     && s.blocks@[c]@[k] == Some(b as usize)
-                    && (s.base as int) <= k * bs + j < (s.top as int)
+                    && base <= k * bs + j < top
                 {
                     forall|c: int, k: int|
                         0 <= c < nc && pre.decls@[c].kind == Kind::Append
                         && 0 <= k < ni
                         && s.blocks@[c]@[k] == Some(b as usize)
-                        && (s.base as int) <= k * bs + j < (s.top as int) ==>
+                        && base <= k * bs + j < top ==>
                         pb.val@[j] == Some(pos_content(
                             pre.ver as nat,
                             c as nat,
                             pre.decls@[c].by_content,
-                            s.inputs@,
+                            inputs,
                             k * bs + j,
                         ))
                 } else if j == 0 && exists|c: int|
@@ -4914,32 +5287,32 @@ impl Contexts {
                         pb.val@[0] == Some(state_at(
                             pre.ver as nat,
                             c as nat,
-                            s.inputs@,
-                            s.top as int,
+                            inputs,
+                            m,
                         ))
                 } else {
                     pb.val@[j] == ob.val@[j]
                 }
             }
         } by {
-            Self::lemma_forward_slot(pre, mid, post, r, b, 0);
+            Self::lemma_forward_slot(pre, mid, post, r, rc, base, top, m, out, inputs, b, 0);
             assert forall|j: int| 0 <= j < bs implies {
                 if exists|c: int, k: int|
                     0 <= c < nc && pre.decls@[c].kind == Kind::Append
                     && 0 <= k < ni
                     && s.blocks@[c]@[k] == Some(b as usize)
-                    && (s.base as int) <= k * bs + j < (s.top as int)
+                    && base <= k * bs + j < top
                 {
                     forall|c: int, k: int|
                         0 <= c < nc && pre.decls@[c].kind == Kind::Append
                         && 0 <= k < ni
                         && s.blocks@[c]@[k] == Some(b as usize)
-                        && (s.base as int) <= k * bs + j < (s.top as int) ==>
+                        && base <= k * bs + j < top ==>
                         post.blocks@[b].val@[j] == Some(pos_content(
                             pre.ver as nat,
                             c as nat,
                             pre.decls@[c].by_content,
-                            s.inputs@,
+                            inputs,
                             k * bs + j,
                         ))
                 } else if j == 0 && exists|c: int|
@@ -4952,49 +5325,122 @@ impl Contexts {
                         post.blocks@[b].val@[0] == Some(state_at(
                             pre.ver as nat,
                             c as nat,
-                            s.inputs@,
-                            s.top as int,
+                            inputs,
+                            m,
                         ))
                 } else {
                     post.blocks@[b].val@[j] == pre.blocks@[b].val@[j]
                 }
             } by {
-                Self::lemma_forward_slot(pre, mid, post, r, b, j);
+                Self::lemma_forward_slot(pre, mid, post, r, rc, base, top, m, out, inputs, b, j);
             };
         };
-        Self::lemma_forward_assemble_spec(pre, post, r);
+        reveal(spec_forward);
+        assert(pre.spec_decls() == pre.decls@);
+        assert(pre.spec_reqs() == pre.reqs@);
+        assert(pre.spec_blocks() == pre.blocks@);
+        assert(post.spec_reqs() == post.reqs@);
+        assert(post.spec_blocks() == post.blocks@);
     }
 
-    pub(super) fn forward(&mut self, r: usize) -> (ok: bool)
+    #[verifier::spinoff_prover]
+    #[verifier::rlimit(80)]
+    pub(super) fn forward(&mut self, r: usize, tokens: Vec<Token>) -> (ok: bool)
         requires
             old(self).wf(),
             (r as int) < old(self).reqs@.len(),
         ensures
             final(self).wf(),
-            ok ==> spec_forward(*old(self), *final(self), r),
+            ok ==> spec_forward(*old(self), *final(self), r, tokens@),
             !ok ==> spec_stutter(*old(self), *final(self)),
             ok ==> {
                 &&& old(self).reqs@[r as int].state == RequestState::Running
-                &&& old(self).reqs@[r as int].step.is_some()
-                &&& !old(self).reqs@[r as int].step.unwrap().forwarded
                 &&& final(self).reqs@[r as int].state == RequestState::Running
-                &&& final(self).reqs@[r as int].step.is_some()
-                &&& final(self).reqs@[r as int].step.unwrap().forwarded
                 &&& final(self).reqs@[r as int].n == old(self).reqs@[r as int].n
             },
     {
         if !matches!(self.reqs[r].state, RequestState::Running) {
             return false;
         }
-        let (base, top) = match &self.reqs[r].step {
-            Some(s) if !s.forwarded => (s.base, s.top),
-            _ => return false,
+        let rc = self.req_ran_count(r);
+        if rc >= self.reqs[r].steps.len() {
+            return false;
+        }
+        let base = if rc == 0 {
+            self.reqs[r].n
+        } else {
+            self.reqs[r].steps[rc - 1].committed_pos
         };
-        self.forward_write_appended(r, base, top);
-        let ghost mid = *self;
-        self.forward_write_live_and_mark(r, base, top);
+        let l = if rc == 0 {
+            self.reqs[r].rec.len()
+        } else {
+            self.reqs[r].steps[rc - 1].out.len()
+        };
+        let bound = self.reqs[r].steps[rc].bound;
         proof {
-            Self::lemma_forward_proves_spec(*old(self), mid, *self, r);
+            reveal(Contexts::step_inv);
+            let req = self.reqs@[r as int];
+            lemma_step_chain_bounds(req, self.max_len as int);
+            assert(base as int == spec_dev_n(req));
+            assert(l as int == spec_dev_rec(req).len());
+            assert(base < l);
+            let sub_next = req.steps@.subrange(0, (rc as int) + 1);
+            assert(sub_next.drop_last() =~= req.steps@.subrange(0, rc as int));
+            assert(sub_next.last() == req.steps@[rc as int]);
+            lemma_sum_bounds_subrange_mono(req.steps@, (rc as int) + 1, req.steps@.len() as int);
+            assert(req.steps@.subrange(0, req.steps@.len() as int) =~= req.steps@);
+            if rc == 0 {
+                assert(req.steps@.subrange(0, 0) =~= Seq::empty());
+                assert((base as int) + (bound as int) <= spec_upper(req));
+            } else {
+                assert(req.steps@[rc - 1].committed_pos as int <= req.steps@[rc - 1].top as int);
+                assert(req.steps@[rc - 1].top as int <= req.n as int + spec_sum_bounds(req.steps@.subrange(0, rc as int)) as int);
+                assert((base as int) + (bound as int) <= req.n as int + spec_sum_bounds(sub_next) as int);
+                assert((base as int) + (bound as int) <= spec_upper(req));
+            }
+            assert((base as int) + (bound as int) <= self.max_len as int);
+            assert(1 <= bound);
+        }
+        let top = base + bound;
+        let tlen = tokens.len();
+        let m: usize;
+        let out: Vec<Token>;
+        if top < l {
+            if tlen != 0 {
+                return false;
+            }
+            m = top;
+            out = if rc == 0 {
+                clone_tokens(&self.reqs[r].rec)
+            } else {
+                clone_tokens(&self.reqs[r].steps[rc - 1].out)
+            };
+        } else {
+            if tlen == 0 || tlen > top - l + 1 {
+                return false;
+            }
+            m = l + tlen - 1;
+            out = if rc == 0 {
+                Self::concat_tokens(&self.reqs[r].rec, &tokens)
+            } else {
+                Self::concat_tokens(&self.reqs[r].steps[rc - 1].out, &tokens)
+            };
+        }
+        let ghost tokens_spec = tokens@;
+        let ghost out_spec = out@;
+        let ghost inputs = Seq::new(
+            top as nat,
+            |i: int| if i < m as int { out_spec[i] } else { 0u32 },
+        );
+        proof {
+            assert(out_spec.subrange(0, m as int) =~= inputs.subrange(0, m as int));
+            assert(out_spec.subrange(0, l as int) =~= spec_dev_rec(self.reqs@[r as int]));
+        }
+        self.forward_write_appended(r, base, top, Ghost(inputs));
+        let ghost mid = *self;
+        self.forward_write_live_and_mark(r, rc, base, top, m, out, Ghost(inputs));
+        proof {
+            Self::lemma_forward_proves_spec(*old(self), mid, *self, r, rc as int, base as int, top as int, m as int, tokens_spec, out_spec, inputs);
         }
         true
     }
@@ -5003,12 +5449,20 @@ impl Contexts {
     // 5. Private block tail clearing and Fault (`Fault`, C8 FaultKeeps)
     // -----------------------------------------------------------------------
 
-    pub(super) fn clear_private_block_tail(&mut self, r: usize, c: usize, k: usize, b: usize)
+    pub(super) fn clear_private_block_range(
+        &mut self,
+        r: usize,
+        c: usize,
+        k: usize,
+        b: usize,
+        lo: usize,
+        hi: usize,
+    )
         requires
             old(self).wf(),
             (r as int) < old(self).reqs@.len(),
             old(self).reqs@[r as int].state == RequestState::Running,
-            old(self).reqs@[r as int].step.is_none(),
+            (lo as int) >= spec_dev_n(old(self).reqs@[r as int]),
             (c as int) < old(self).decls@.len(),
             old(self).decls@[c as int].kind == Kind::Append,
             (k as int) < old(self).num_indices as int,
@@ -5024,6 +5478,8 @@ impl Contexts {
             final(self).ever == old(self).ever,
             final(self).block_size == old(self).block_size,
             final(self).max_len == old(self).max_len,
+            final(self).max_bound == old(self).max_bound,
+            final(self).max_in_flight == old(self).max_in_flight,
             final(self).num_indices == old(self).num_indices,
             final(self).blocks@.len() == old(self).blocks@.len(),
             forall|i: int| 0 <= i < old(self).blocks@.len() && i != b as int ==>
@@ -5036,7 +5492,9 @@ impl Contexts {
             final(self).blocks@[b as int].val@.len() == old(self).block_size as int,
             forall|j: int| 0 <= j < old(self).block_size as int ==>
                 final(self).blocks@[b as int].val@[j] == (
-                    if (k as int) * (old(self).block_size as int) + j >= old(self).reqs@[r as int].n as int {
+                    if (lo as int) <= (k as int) * (old(self).block_size as int) + j
+                        && (k as int) * (old(self).block_size as int) + j < (hi as int)
+                    {
                         None
                     } else {
                         old(self).blocks@[b as int].val@[j]
@@ -5046,11 +5504,10 @@ impl Contexts {
         let ghost pre = *self;
         let bs = self.block_size;
         let g = self.reqs[r].group;
-        let n = self.reqs[r].n;
         let ghost old_val = self.blocks@[b as int].val@;
         let ghost new_val = Seq::new(
             bs as nat,
-            |j: int| if (k as int) * (bs as int) + j >= n as int {
+            |j: int| if (lo as int) <= (k as int) * (bs as int) + j && (k as int) * (bs as int) + j < (hi as int) {
                 None
             } else {
                 old_val[j]
@@ -5070,50 +5527,7 @@ impl Contexts {
             assert(self.block_inv());
             assert(self.count_inv());
             assert(self.req_inv());
-            assert(self.step_inv()) by {
-                reveal(Contexts::step_inv);
-                reveal(Contexts::priv_unique);
-                assert forall|r2: int| 0 <= r2 < self.reqs@.len() implies match (#[trigger] self.reqs@[r2]).step {
-                    None => true,
-                    Some(s) => s.forwarded ==> (
-                        forall|cc: int, i: int|
-                            0 <= cc < self.decls@.len()
-                            && self.decls@[cc].kind == Kind::Append
-                            && (s.base as int) <= i < (s.top as int) ==>
-                            match #[trigger] self.reqs@[r2].tab@[cc]@[block_of(i, bs as int)] {
-                                Some(bb) => self.blocks@[bb as int].val@[slot_of(i, bs as int)]
-                                    == Some(pos_content(self.ver as nat, cc as nat, self.decls@[cc].by_content, s.inputs@, i)),
-                                None => false,
-                            }
-                    ),
-                } by {
-                    if let Some(s) = self.reqs@[r2].step {
-                        if s.forwarded {
-                            assert(r2 != r as int);
-                            assert forall|cc: int, i: int|
-                                0 <= cc < self.decls@.len()
-                                && self.decls@[cc].kind == Kind::Append
-                                && (s.base as int) <= i < (s.top as int)
-                            implies match #[trigger] self.reqs@[r2].tab@[cc]@[block_of(i, bs as int)] {
-                                Some(bb) => self.blocks@[bb as int].val@[slot_of(i, bs as int)]
-                                    == Some(pos_content(self.ver as nat, cc as nat, self.decls@[cc].by_content, s.inputs@, i)),
-                                None => false,
-                            } by {
-                                lemma_div_mod_bounds(i, bs as int, self.max_len as int, self.num_indices as int);
-                                let kk = block_of(i, bs as int);
-                                if let Some(bb) = self.reqs@[r2].tab@[cc]@[kk] {
-                                    assert(bb != b) by {
-                                        if bb == b {
-                                            assert(pre.spec_holds_tab(r2, b as int));
-                                            assert(pre.spec_holds(r2, b as int));
-                                        }
-                                    };
-                                }
-                            };
-                        }
-                    }
-                };
-            };
+            Self::lemma_write_step_block_preserves_step_inv(&pre, self, b as int);
             Self::lemma_write_step_block_preserves_content_inv(&pre, self, r as int, c as int, k as int, b as int);
             assert(self.reqs@[r as int].live@ =~= pre.reqs@[r as int].live@);
             Self::lemma_same_holds_preserves_retained_priv(&pre, self);
