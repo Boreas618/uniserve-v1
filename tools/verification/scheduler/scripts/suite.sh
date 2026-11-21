@@ -2,18 +2,19 @@
 # The suite of the scheduler's model: every configuration of the design
 # completes with no violation, every hazard violates the property stated for
 # it, every witness of reachability is violated, S6 holds in every
-# configuration under `FairSpec` (with the watchdog), plus in-place Verus
-# proof, Rust->TLC traces, TLC->Rust bidirectional replay, and Rust-side
+# configuration under `FairSpec` (with the watchdog), the core scheduler's
+# model (`core`: its configurations, hazards and witnesses), plus in-place
+# Verus proof, Rust->TLC traces, TLC->Rust bidirectional replay, and Rust-side
 # hazards. Prints one line per run and exits non-zero when a run differs from
 # what is stated here.
-#   suite.sh [design|hazards|witnesses|finality|executor|verus|trace|bidirectional|rust-hazards]...
+#   suite.sh [design|hazards|witnesses|finality|executor|core|verus|trace|bidirectional|rust-hazards]...
 set -u
 cd "$(dirname "$0")"
 root=$(cd ../../../.. && pwd)
 PYTHON=${PYTHON:-$root/.venv/bin/python}
 export TLC_LOGS=${TLC_LOGS:-$root/artifacts/verification/scheduler/suite}
 export TLC_STATES=${TLC_STATES:-$TLC_LOGS}
-parts=${*:-design hazards witnesses finality executor verus trace bidirectional rust-hazards}
+parts=${*:-design hazards witnesses finality executor core verus trace bidirectional rust-hazards}
 mkdir -p "$TLC_LOGS" "$TLC_STATES"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
@@ -40,6 +41,23 @@ MC_Stale NoStaleFull NoShortPin NoListing
 MC_Short NoPreempt
 MC_Host NoHostCopy
 MC_Starve NoStalled NoTakeoverDone
+"
+
+# The core scheduler (`model/Scheduler.tla`, `properties/SchedulerCore.tla`):
+# its configurations with their TLC workers, each hazard with the property it
+# breaks, and the witnesses each configuration must violate.
+core_design="MC_Core:16 MC_Window:8"
+core_hazards="
+MC_Core NoDepth Depth
+MC_Window NoWindow Window
+MC_Core AnyStep AnsweredAsked
+MC_Core AnyFinish InOrder
+MC_Core KeepPending Stated
+MC_Window NoWatchdog Watchdog
+"
+core_witnesses="
+MC_Core NoLaunch NoRefusedAnswer NoRefusal NoPipelined NoDrop
+MC_Window NoStalled NoFullGroup
 "
 
 # Runs one configuration and records whether it ended as `expected`: "none" for
@@ -104,6 +122,22 @@ for part in $parts; do
                 TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard run "MC_Executor $hazard" MC_Executor "$expected" &
                 TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard ONLY=Isolated run "MC_Executor $hazard Isolated" MC_Executor Isolated &
             done
+            wait ;;
+        core)
+            for entry in $core_design; do
+                config=${entry%:*}; workers=${entry#*:}
+                TLC_WORKERS=$workers TLC_HEAP=$((workers * 2))g run "$config" "$config" none
+            done
+            while read -r config hazard expected; do
+                [ -n "$config" ] && TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard run "$config $hazard" "$config" "$expected" &
+            done <<< "$core_hazards"
+            wait
+            while read -r config names; do
+                [ -z "$config" ] && continue
+                for name in $names; do
+                    TLC_WORKERS=4 TLC_HEAP=8g ONLY="$name" run "$config $name" "$config" "$name" &
+                done
+            done <<< "$core_witnesses"
             wait ;;
         verus)
             out=$(./verus.sh 2>&1)

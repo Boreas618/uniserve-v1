@@ -61,7 +61,8 @@ use uniserve_core::device_storage::{DeviceStorage, Input as DsInput};
 use uniserve_core::registry::Registry as CoreRegistry;
 use uniserve_core::requests::{Input as ReqInput, Requests};
 use uniserve_core::scheduler::{
-    Batch, Budget, Executor, ExecutorInput, Input as SchedInput, Scheduler, Work,
+    Batch, Budget, Executor, ExecutorInput, Input as SchedInput, Output as SchedOutput, Scheduler,
+    Work,
 };
 
 /// Row 1 of §5.4: Device backend has both `cuda` and `meta` registrations.
@@ -209,6 +210,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
             requests: 4,
             tokens: 64,
             queue_depth: 2,
+            call_window: 2,
         },
         4,
     );
@@ -232,21 +234,25 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
     });
     reqs.take(ReqInput::Mount { request: 1 });
     while reqs.next().is_some() {}
-    sched.take(SchedInput::Arrived {
+    sched.take(SchedInput::Demand {
         request: 1,
         pending: 5,
     });
-    while sched.next().is_some() {}
+    let Some(SchedOutput::Pick(pick)) = sched.next() else {
+        panic!("expected the question of step 1");
+    };
 
     // Step 1: prefill all 5 prompt tokens -> emit token 1000.
-    sched.take(SchedInput::Picked(vec![Batch {
+    sched.take(pick.answer(vec![Batch {
         group: 0,
         work: vec![Work {
             request: 1,
             tokens: 5,
         }],
     }]));
-    while sched.next().is_some() {}
+    let Some(SchedOutput::Launch(launch)) = sched.next() else {
+        panic!("expected the launch of step 1");
+    };
     ctxs.take(CtxInput::Pick {
         request: ctx_req,
         bound: 5,
@@ -280,23 +286,29 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
         tokens: vec![1000],
         named_outputs: std::collections::BTreeMap::new(),
     });
-    sched.take(SchedInput::Finished { group: 0 });
+    sched.take(launch.finished());
     while ctxs.next().is_some() {}
     while reqs.next().is_some() {}
-    while sched.next().is_some() {}
+    assert!(sched.next().is_none());
 
     // Step 2: multi-token speculative verification (bound 4, 3 drafts accepted + 1 bonus = 4 tokens).
-    sched.take(SchedInput::Arrived {
+    sched.take(SchedInput::Demand {
         request: 1,
         pending: 4,
     });
-    sched.take(SchedInput::Picked(vec![Batch {
+    let Some(SchedOutput::Pick(pick)) = sched.next() else {
+        panic!("expected the question of step 2");
+    };
+    sched.take(pick.answer(vec![Batch {
         group: 0,
         work: vec![Work {
             request: 1,
             tokens: 4,
         }],
     }]));
+    let Some(SchedOutput::Launch(launch)) = sched.next() else {
+        panic!("expected the launch of step 2");
+    };
     ctxs.take(CtxInput::Pick {
         request: ctx_req,
         bound: 4,
@@ -330,7 +342,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
         tokens: vec![1001, 1002, 1003, 1004],
         named_outputs: std::collections::BTreeMap::new(),
     });
-    sched.take(SchedInput::Finished { group: 0 });
+    sched.take(launch.finished());
     while ctxs.next().is_some() {}
     while reqs.next().is_some() {}
     while sched.next().is_some() {}
@@ -369,6 +381,7 @@ fn os_independent_core_machines_compose_without_platform_handles() {
             requests: 2,
             tokens: 16,
             queue_depth: 2,
+            call_window: 2,
         },
         2,
     );
