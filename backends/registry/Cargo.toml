@@ -36,6 +36,10 @@ wasmtime.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# The standalone probe packages, whose probes the tests close through the base's side
+# (`tests/probes.rs`).
+agreement.workspace = true
+latency.workspace = true
 tempfile.workspace = true
 wat.workspace = true
 

@@ -35,7 +35,7 @@
 //! (`$XDG_STATE_HOME`, else `~/.local/state`), never the runtime directory, which ends with the
 //! user's session.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
@@ -328,8 +328,7 @@ impl Revisions {
     pub fn load(&self, number: u64) -> anyhow::Result<(Package, Record)> {
         let path = self.path(number);
         let record = self.record(number)?;
-        let mut files = BTreeMap::new();
-        super::collect(&path.join(SOURCE), &path.join(SOURCE), &mut files)?;
+        let files = super::files::copied_files(&path.join(SOURCE))?;
         let source = record.source.clone();
         let builtins = record
             .builtins

@@ -15,7 +15,7 @@
 use evoserve::prelude::*;
 
 /// Attached to the handler's `respond`: each write of tokens is one observation.
-struct Latency;
+pub struct Latency;
 
 impl Probe for Latency {
     fn enabled(&self, function: &Function) -> bool {
@@ -41,7 +41,7 @@ impl Probe for Latency {
 }
 
 /// Attached to the schedule's `pick`: the queue it was called with.
-struct QueueLength;
+pub struct QueueLength;
 
 impl Probe for QueueLength {
     fn enabled(&self, function: &Function) -> bool {
@@ -57,7 +57,7 @@ impl Probe for QueueLength {
 }
 
 /// Attached to every kernel: the base recaptures the graphs with a timestamp around each.
-struct KernelTime;
+pub struct KernelTime;
 
 impl Probe for KernelTime {
     fn enabled(&self, function: &Function) -> bool {
@@ -76,44 +76,4 @@ pub fn register() {
     register::probe("latency", Latency);
     register::probe("queue_length", QueueLength);
     register::probe("kernel_time", KernelTime);
-}
-
-#[cfg(test)]
-mod tests {
-    use registry::{Closed, Kind, Sample, close_probe};
-    use evoserve::probe::{Function, Probe};
-
-    use super::{KernelTime, Latency, QueueLength};
-
-    #[test]
-    fn each_kernel_s_device_time_is_a_histogram_labelled_by_the_kernel() {
-        let functions = [
-            Function::new("Handler::respond", false),
-            Function::new("Schedule::pick", false),
-            registry::kernel_function("gemm"),
-        ];
-        assert!(Latency.enabled(&functions[0]));
-        assert!(QueueLength.enabled(&functions[1]));
-        assert!(KernelTime.enabled(&functions[2]));
-        assert!(!KernelTime.enabled(&functions[0]));
-
-        let samples = close_probe(
-            &mut KernelTime,
-            Closed::new(
-                registry::kernel_function("gemm"),
-                1_000,
-                1_000 + 250_000,
-                9,
-            ),
-        );
-        assert_eq!(
-            samples,
-            [Sample {
-                kind: Kind::Histogram,
-                name: "kernel_seconds".to_owned(),
-                labels: vec![("kernel".to_owned(), "kernel::gemm".to_owned())],
-                value: 250e-6,
-            }]
-        );
-    }
 }

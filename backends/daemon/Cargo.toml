@@ -19,6 +19,8 @@ clap.workspace = true
 compile.workspace = true
 futures.workspace = true
 humantime.workspace = true
+# The ignore files that leave a file out of a package's source (`package::files`).
+ignore.workspace = true
 libc.workspace = true
 prost.workspace = true
 proto.workspace = true

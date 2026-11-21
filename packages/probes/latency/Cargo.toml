@@ -9,9 +9,5 @@ description = "Three probes of the request path: time to first token and inter-t
 [dependencies]
 evoserve.workspace = true
 
-[dev-dependencies]
-# The base's side of the probes, which the unit tests close spans through.
-registry.workspace = true
-
 [lints]
 workspace = true
