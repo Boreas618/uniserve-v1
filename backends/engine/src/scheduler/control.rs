@@ -11,7 +11,7 @@ use uniserve::schedule::{BlockId, Victim};
 
 use super::Scheduler;
 use super::kv::{self, Step};
-use super::request::{Request, RequestStatus};
+use super::request::RequestStatus;
 use super::types::{Output, migratable};
 
 impl Scheduler {
@@ -533,17 +533,15 @@ impl Scheduler {
     /// which its `asked` is back at `end` (SD §3.6).
     ///
     /// A request that can never fit ends with `CacheCapacity`, once its calls in flight have
-    /// returned (`finish_outgrown`). Otherwise the units it lacks
-    /// beyond the region's `available`, less the region's retiring units, which come back once
-    /// the batches that may read them end, are relieved in this order until covered: draft
-    /// tables of idle requests, admissions under way, the policy's victims (a running request
-    /// ends as migratable, but `id` itself while it runs alone; a block of the shortage's blocks,
-    /// the region's cached blocks no request holds, is evicted by key until the region has room);
-    /// and when the policy named no request and every running token request is short, the latest
-    /// of the lowest priority is preempted. A recurrent state's blocks lie in the KV region
-    /// beside its pages, so its shortage is the region's. The request then waits for the
-    /// region's `available` word to show the units it needs, and asks again; until its blocks
-    /// arrive it is not scheduled.
+    /// returned (`finish_outgrown`). Otherwise the units it lacks beyond the region's `available`,
+    /// less the region's retiring units, which come back once the batches that may read them end,
+    /// are relieved in this order until covered: admissions under way, then the schedule's victims
+    /// from `Schedule::preempt` (the sole path by which the base reclaims memory from running
+    /// requests or cached blocks: a running request ends as migratable, except `id` itself while
+    /// it runs alone; an unpinned cached block of the region is evicted by key until the region
+    /// has room). A recurrent state's blocks lie in the KV region beside its pages, so its
+    /// shortage is the region's. The request then waits for the region's `available` word to show
+    /// the units it needs, and asks again; until its blocks arrive it is not scheduled.
     pub(super) fn preempt(&mut self, id: RequestId, region: u8) {
         let region = usize::from(region);
 
@@ -588,7 +586,6 @@ impl Scheduler {
         };
         let mut evict = Vec::new();
         let mut freed = 0;
-        let mut named = false;
         // A request running alone gains nothing from giving up its own units: they are all it
         // would free, and it needs them again when it is resubmitted. Named for its own
         // shortage, it waits for the region's units instead, which come back from what was
@@ -611,7 +608,6 @@ impl Scheduler {
                     });
                     if let Some(request) = held {
                         freed += self.units_held(request, region);
-                        named = true;
                         self.count_preempted();
                         self.finish(victim, migratable(MigrationCause::Drain));
                     }
@@ -631,10 +627,6 @@ impl Scheduler {
             self.submit(runtime::Request::Evict { keys: evict });
         }
 
-        // The schedule named no request and every running token request is short.
-        if !named {
-            self.preempt_last_if_all_short();
-        }
         if self.is_running(id) {
             self.wait_for_available(id, region);
         }
@@ -740,45 +732,6 @@ impl Scheduler {
             need = need.saturating_sub(units);
         }
         need
-    }
-}
-
-impl Scheduler {
-    pub(super) fn preempt_last_if_all_short(&mut self) {
-        if self
-            .groups
-            .iter()
-            .any(|group| group.occupancy.in_flight() > 0)
-        {
-            return;
-        }
-        let tokens: Vec<&Request> = self
-            .running
-            .iter()
-            .filter_map(|id| self.requests.get(id))
-            .filter(|request| !request.is_video())
-            .collect();
-        let leaving = self
-            .requests
-            .values()
-            .any(|request| request.status == RequestStatus::Finished);
-        let step = self.kv_step();
-        let short = |request: &&Request| {
-            let ahead = kv::ahead(request, &step);
-            ahead.iter().any(|&(.., needed)| needed > 0)
-        };
-        if tokens.len() < 2 || leaving || !tokens.iter().all(short) {
-            return;
-        }
-
-        let victim = tokens
-            .iter()
-            .max_by_key(|request| (request.input.priority(), request.arrival))
-            .map(|request| request.id);
-        if let Some(victim) = victim {
-            self.count_preempted();
-            self.finish(victim, migratable(MigrationCause::Drain));
-        }
     }
 }
 

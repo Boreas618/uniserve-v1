@@ -1,18 +1,15 @@
-//! What a scheduler knows of the cache, the decision half of
-//! vLLM's block pool (`vllm/v1/core/block_pool.py`): the [`Cached`] row of every cached block it
-//! knows of, in `Kv::cache` by [`Cached::id`] (vLLM's `BlockHashToBlockMap`), and per region the
-//! eviction order of the blocks no request of the scheduler holds, least recently used first, in
-//! `Kv::order` (the free block queue's order: `touch` takes a block out, `free_blocks` puts it
-//! back last).
+//! What a scheduler knows of the cache: the [`Cached`] row of every cached block it knows of,
+//! in `Kv::cache` by [`Cached::id`], and per region the set of cached blocks no request holds
+//! (`Kv::unpinned`). Eviction ordering belongs solely to `Schedule::preempt`: [`Kv`] tracks
+//! reference counts, pins, and unpinned candidate sets without imposing an eviction policy.
 //!
 //! Every completion read from the queue pair is applied here ([`Kv::learn`]), one dropped for a
 //! forgotten owner too, since what it states of the buffer pool's cache holds all the same; a
-//! request gives up the blocks it holds by [`Kv::unpin`]. Before a step's requests are written, [`Kv::victims`] states the
-//! head of each order to install by `Victims`, ahead of the step's allocations, and asks for a
-//! `List` when the buffer pool counts evictable units the scheduler cannot account for. The
-//! table is exact for what this scheduler commits and evicts; a wrong belief costs reuse, never a
-//! wrong block, since every request that names a key is responded to from the buffer pool's own
-//! cache.
+//! request gives up the blocks it holds by [`Kv::unpin`]. Before a step's requests are written,
+//! `Scheduler::install_victims` asks `Schedule::preempt` for a batch of `Victim::Block`s whenever
+//! a region's planned batch needs replenishment, installs the prefix covering the step's reserve
+//! via `Victims`, and asks for a `List` when the buffer pool counts evictable units the scheduler
+//! cannot account for.
 
 use std::collections::HashSet;
 use std::time::Instant;
@@ -37,9 +34,9 @@ const VICTIMS_RECORD: usize = 14;
 /// its variant and the length of its key list.
 const EVICT_RECORD: usize = 13;
 
-/// The fewest blocks a shortage states when its region's order holds as many: the least recently
-/// read, so that the schedule's message stays small however large the cache.
-pub(crate) const SHORTAGE_BLOCKS: usize = 1024;
+/// Maximum blocks stated in a single `Schedule::preempt` call so each Wasm invocation stays
+/// well within `DEFAULT_SCHEDULE_FUEL` regardless of cache size.
+pub(crate) const SHORTAGE_BLOCKS: usize = 512;
 
 /// The most blocks one step offers to the host KV cache: a long context's blocks leave over the
 /// steps after it.
@@ -448,6 +445,10 @@ impl Kv {
             });
         }
         self.listing = false;
+        for planned in &mut self.planned {
+            planned.clear();
+        }
+        self.needs_replan.fill(true);
     }
 
     /// The copy of `key` in `region` (by index) left it: a host copy leaves the host tier, a
@@ -562,21 +563,35 @@ impl Kv {
         change(&mut row);
         let after = (row.tiers != 0).then_some(row);
 
-        for (row, enter) in before
-            .map(|row| (row, false))
-            .into_iter()
-            .chain(after.map(|row| (row, true)))
-        {
-            for (region, units) in self.placed(&row, groups) {
-                let (Some(order), Some(ordered)) =
-                    (self.order.get_mut(region), self.ordered.get_mut(region))
-                else {
-                    continue;
-                };
-                if enter && order.insert((row.last_used, id)) {
-                    *ordered = ordered.saturating_add(units);
-                } else if !enter && order.remove(&(row.last_used, id)) {
-                    *ordered = ordered.saturating_sub(units);
+        let before_regions: Vec<(usize, u32)> = before
+            .map(|row| self.placed(&row, groups))
+            .unwrap_or_default();
+        let after_regions: Vec<(usize, u32)> = after
+            .map(|row| self.placed(&row, groups))
+            .unwrap_or_default();
+        for &(region, units) in &before_regions {
+            if let (Some(unpinned), Some(unpinned_units)) = (
+                self.unpinned.get_mut(region),
+                self.unpinned_units.get_mut(region),
+            ) && unpinned.remove(&id)
+            {
+                *unpinned_units = unpinned_units.saturating_sub(units);
+            }
+        }
+        let last_used_changed = before.map(|row| row.last_used) != after.map(|row| row.last_used);
+        for &(region, units) in &after_regions {
+            if let (Some(unpinned), Some(unpinned_units)) = (
+                self.unpinned.get_mut(region),
+                self.unpinned_units.get_mut(region),
+            ) && unpinned.insert(id)
+            {
+                *unpinned_units = unpinned_units.saturating_add(units);
+                let newly_unpinned = !before_regions.iter().any(|&(r, _)| r == region);
+                if (newly_unpinned || last_used_changed)
+                    && (self.listing || unpinned.len() <= SHORTAGE_BLOCKS)
+                    && let Some(replan) = self.needs_replan.get_mut(region)
+                {
+                    *replan = true;
                 }
             }
         }
@@ -734,17 +749,15 @@ impl Kv {
         lies.then_some((row.key, row.class))
     }
 
-    /// The cached blocks of `region` (an index) no request of this scheduler holds, the ones
-    /// [`Kv::victim`] takes, as a shortage of `need` units there states them to the schedule:
-    /// the least recently read first, at least `need` and
-    /// [`SHORTAGE_BLOCKS`] of them where the region's eviction order holds as many, each with its
-    /// last read and its positions. No record holds them.
-    pub(crate) fn blocks(&self, region: usize, need: u32) -> Vec<Block> {
-        let bound = SHORTAGE_BLOCKS.max(need as usize);
-        let order = self.order.get(region).into_iter().flatten();
-        order
-            .filter_map(|&(_, id)| self.cache.get(&id).map(|row| (id, row)))
-            .take(bound)
+    /// The cached blocks of `region` (an index) no request of this scheduler holds, as a shortage
+    /// there states them to `Schedule::preempt`: at most `SHORTAGE_BLOCKS` candidates, each
+    /// carrying its last read timestamp and token count. Eviction ordering is left entirely to the
+    /// schedule.
+    pub(crate) fn blocks(&self, region: usize, _need: u32) -> Vec<Block> {
+        let unpinned = self.unpinned.get(region).into_iter().flatten();
+        unpinned
+            .filter_map(|&id| self.cache.get(&id).map(|row| (id, row)))
+            .take(SHORTAGE_BLOCKS)
             .map(|(id, row)| {
                 let used_at = Moment::from_nanos(row.last_used);
                 Block::new(BlockId(id), 0, used_at, u32::from(row.tokens))
@@ -793,71 +806,157 @@ impl Kv {
     }
 }
 
+/// One region whose Storage Server `Victims` list is maintained from `Schedule::preempt`.
+pub(crate) struct VictimRegion {
+    /// Buffer-pool protocol number of the region.
+    pub number: u8,
+    /// Local index in `Kv::regions`.
+    pub region: usize,
+    /// Units the installed victim head must cover (`u32::MAX` when installing the whole set).
+    pub reserve: u32,
+    /// Maximum keys that fit in one `Victims` record.
+    pub fits: usize,
+    /// When `true`, the schedule-ordered ids replace `planned[region]`; when `false`, they extend
+    /// `planned[region]` with additional unpinned candidates.
+    pub replace: bool,
+    /// Bounded candidate chunks (each at most [`SHORTAGE_BLOCKS`] blocks) for `Schedule::preempt`
+    /// to order; empty when the existing schedule-ordered batch still covers `reserve` (or no
+    /// unpinned blocks exist).
+    pub batches: Vec<(u32, Vec<Block>)>,
+}
+
 /// What a step asks of the buffer pool for the cache (SD §3.1, §3.4, §4.4, §4.5).
 impl Kv {
-    /// The `Victims` each region of the queue pair needs before the step's requests are written,
-    /// where the head of its order is not the one installed, and whether a `List` is due (SD §3.1,
-    /// §4.5): `Victims { region, keys }` with the leading keys of the order whose units cover what
-    /// one step's allocations can take there and `taking`, per region the units the requests not
-    /// yet written take, a `Load` of an admission's host hit included (the whole order, as far as a
-    /// record holds it, while `shrinking`, while a region holds more units than its bound,
-    /// `resize.rs`, and while its view is stale, [`Kv::judge_view`]). The caller holds them ahead
-    /// of those requests, which `available` lets take those units. `List` is due when a region's
-    /// `evictable` word counts more units than the scheduler can account for, beyond `pending`
-    /// blocks the responses not read yet may have made shared and unpinned (a `Commit`'s block, a
-    /// `Store`'s and a `Prefetch`'s keys), and no `List` is without a response: blocks another queue pair
-    /// or a closed session committed, which this queue pair's allocations evict only once a
-    /// `Victims` names them.
+    /// Identifies the regions that need `Schedule::preempt` victim ordering and whether a `List`
+    /// is due for evictable units outside this scheduler's view.
     ///
-    /// One step's allocations take, per class taken from a region, the blocks of the
-    /// configuration's `max_num_batched_tokens` tokens of the class's own block size and
-    /// [`LOW_WATERMARK`] blocks for each of the `running` requests ([`Kv::reserve`]).
-    pub(crate) fn victims(
+    /// Previously schedule-ordered batches (`planned`) are retained across steps as long as they
+    /// still cover `reserve` and no new candidates require replanning, and every `Schedule::preempt`
+    /// call is bounded to at most [`SHORTAGE_BLOCKS`] blocks so Wasm fuel stays strictly bounded.
+    pub(crate) fn victim_regions(
         &mut self,
         (taking, pending): (&[u32], u32),
         (shrinking, running): (bool, usize),
         config: &SchedulerConfig,
         groups: &[WorkerGroup],
-    ) -> (Vec<runtime::Request>, bool) {
+    ) -> (Vec<VictimRegion>, bool) {
         let fits = self.record.saturating_sub(VICTIMS_RECORD) / size_of::<Key>();
-        let mut installing = Vec::new();
+        let mut regions = Vec::with_capacity(self.used.len());
         for (number, region) in self.used.clone() {
             let taken = taking.get(region).copied().unwrap_or(0);
-            // A region that shrinks may give up every block this scheduler knows to be unpinned;
-            // a region whose view is stale installs its whole order, so that the buffer pool's
-            // word counts every block of it the pool can evict for this queue pair.
             let whole = shrinking || self.excess(region) > 0 || self.stale(region);
-            let reserve =
-                (!whole).then(|| self.reserve(region, running, config, groups).max(taken));
-            let reserve = reserve.unwrap_or(u32::MAX);
-            let (mut head, mut covered) = (Vec::new(), 0u32);
-            for &(_, id) in self.order.get(region).into_iter().flatten() {
-                if covered >= reserve || head.len() == fits {
-                    break;
+            let reserve = (!whole)
+                .then(|| self.reserve(region, running, config, groups).max(taken))
+                .unwrap_or(u32::MAX);
+
+            let empty = self
+                .unpinned
+                .get(region)
+                .is_none_or(std::collections::BTreeSet::is_empty);
+            let (replace, batches) = if empty {
+                if let Some(planned) = self.planned.get_mut(region) {
+                    planned.clear();
                 }
-                let units = self
-                    .cache
-                    .get(&id)
-                    .map_or(0, |row| self.class_units(row.class, region));
-                covered = covered.saturating_add(units.max(1));
-                head.push(id);
-            }
-            if self.installed.get(region) != Some(&head) {
-                let keys = head
-                    .iter()
-                    .filter_map(|id| Some(self.cache.get(id)?.key))
-                    .collect();
-                installing.push(runtime::Request::Victims {
-                    region: number,
-                    keys,
-                });
-                if let Some(installed) = self.installed.get_mut(region) {
-                    *installed = head;
+                if let Some(replan) = self.needs_replan.get_mut(region) {
+                    *replan = false;
                 }
-            }
+                (true, Vec::new())
+            } else {
+                // Prune any blocks from the previous schedule batch that were pinned or evicted.
+                if let (Some(planned), Some(unpinned)) =
+                    (self.planned.get_mut(region), self.unpinned.get(region))
+                {
+                    planned.retain(|id| unpinned.contains(id));
+                }
+                let planned_units: u32 = self
+                    .planned
+                    .get(region)
+                    .into_iter()
+                    .flatten()
+                    .map(|id| {
+                        self.cache
+                            .get(id)
+                            .map_or(0, |row| self.class_units(row.class, region))
+                            .max(1)
+                    })
+                    .fold(0, u32::saturating_add);
+                let planned_len = self.planned.get(region).map_or(0, Vec::len);
+                let unpinned_len = self.unpinned.get(region).map_or(0, |s| s.len());
+                let unpinned_units = self.unpinned_units.get(region).copied().unwrap_or(0);
+                let target = if whole { unpinned_units } else { reserve };
+                let replan = self.needs_replan.get(region).copied().unwrap_or(false);
+                let depleted = planned_units < target && planned_len < unpinned_len.min(fits);
+                if replan || depleted {
+                    if let Some(flag) = self.needs_replan.get_mut(region) {
+                        *flag = false;
+                    }
+                    let unit_per_block = self
+                        .classes_in(region, groups)
+                        .map(|class| self.class_units(class, region))
+                        .filter(|&units| units > 0)
+                        .min()
+                        .unwrap_or(1);
+                    let want_blocks = if whole {
+                        unpinned_len.min(fits)
+                    } else {
+                        (reserve.div_ceil(unit_per_block) as usize)
+                            .max(SHORTAGE_BLOCKS)
+                            .min(unpinned_len)
+                            .min(fits)
+                    };
+                    let existing: HashSet<u64> = if replan {
+                        HashSet::new()
+                    } else {
+                        self.planned
+                            .get(region)
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .collect()
+                    };
+                    let take_count = if replan {
+                        want_blocks
+                    } else {
+                        want_blocks.saturating_sub(planned_len)
+                    };
+                    let need_units = if whole { unpinned_units } else { reserve.max(1) };
+                    let mut chunks = Vec::new();
+                    let mut iter = self
+                        .unpinned
+                        .get(region)
+                        .into_iter()
+                        .flatten()
+                        .filter(|id| !existing.contains(id))
+                        .filter_map(|&id| self.cache.get(&id).map(|row| (id, row)))
+                        .take(take_count)
+                        .map(|(id, row)| {
+                            let used_at = Moment::from_nanos(row.last_used);
+                            Block::new(BlockId(id), 0, used_at, u32::from(row.tokens))
+                        });
+                    loop {
+                        let chunk: Vec<Block> = iter.by_ref().take(SHORTAGE_BLOCKS).collect();
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        chunks.push((need_units, chunk));
+                    }
+                    (replan, chunks)
+                } else {
+                    (false, Vec::new())
+                }
+            };
+
+            regions.push(VictimRegion {
+                number,
+                region,
+                reserve,
+                fits,
+                replace,
+                batches,
+            });
         }
 
-        // The order cannot count the units of blocks that state their own size.
+        // Fixed-size classes can check the pool's `evictable` word against known unpinned units.
         let unknown = self.used.iter().any(|&(_, region)| {
             let largest = self
                 .classes_in(region, groups)
@@ -865,7 +964,7 @@ impl Kv {
                 .max()
                 .unwrap_or(0);
             let known = self
-                .ordered
+                .unpinned_units
                 .get(region)
                 .copied()
                 .unwrap_or(0)
@@ -875,7 +974,63 @@ impl Kv {
                 && self.word(region, 2) > known
         });
         let asked = self.lists_asked > self.lists_responded;
-        (installing, unknown && !asked)
+        (regions, unknown && !asked)
+    }
+
+    /// Applies an optional fresh `Schedule::preempt` block ordering to `region` and returns a
+    /// `Victims` request when the installed head changed.
+    pub(crate) fn apply_victims(
+        &mut self,
+        region: usize,
+        number: u8,
+        reserve: u32,
+        fits: usize,
+        replace: bool,
+        ordered: Option<&[u64]>,
+    ) -> Option<runtime::Request> {
+        if let Some(ids) = ordered
+            && let (Some(planned), Some(unpinned)) =
+                (self.planned.get_mut(region), self.unpinned.get(region))
+        {
+            if replace {
+                planned.clear();
+            }
+            let mut seen: HashSet<u64> = planned.iter().copied().collect();
+            for &id in ids {
+                if unpinned.contains(&id) && seen.insert(id) {
+                    planned.push(id);
+                }
+            }
+        }
+
+        let (mut head, mut covered) = (Vec::new(), 0u32);
+        for &id in self.planned.get(region).into_iter().flatten() {
+            if covered >= reserve || head.len() == fits {
+                break;
+            }
+            let units = self
+                .cache
+                .get(&id)
+                .map_or(0, |row| self.class_units(row.class, region));
+            covered = covered.saturating_add(units.max(1));
+            head.push(id);
+        }
+
+        if self.installed.get(region) != Some(&head) {
+            let keys = head
+                .iter()
+                .filter_map(|id| Some(self.cache.get(id)?.key))
+                .collect();
+            if let Some(installed) = self.installed.get_mut(region) {
+                *installed = head;
+            }
+            Some(runtime::Request::Victims {
+                region: number,
+                keys,
+            })
+        } else {
+            None
+        }
     }
 
     /// The units one step's allocations can take from `region` (by index), SD §4.5: per class
@@ -1119,12 +1274,47 @@ mod tests {
             self.kv.unpin(holder, keys, groups);
         }
 
-        /// The `Victims` a step installs with nothing else not yet written, and whether it asks
-        /// for a `List`.
+        /// The `Victims` a step installs under an LRU schedule (`used_at` ascending, mirroring
+        /// `arrival::preempt`), and whether it asks for a `List`.
         fn victims(&mut self) -> (Vec<runtime::Request>, bool) {
+            self.victims_with(0, |blocks| {
+                blocks.sort_by_key(|block| block.used_at());
+                blocks.iter().map(|block| block.id().0).collect()
+            })
+        }
+
+        /// Runs `victim_regions` + `apply_victims` using a caller-supplied schedule ordering.
+        fn victims_with(
+            &mut self,
+            pending: u32,
+            mut order: impl FnMut(&mut [uniserve::schedule::Block]) -> Vec<u64>,
+        ) -> (Vec<runtime::Request>, bool) {
             let taking = vec![0; self.kv.region_count()];
             let (config, groups) = (&self.config, &self.groups);
-            self.kv.victims((&taking, 0), (false, 0), config, groups)
+            let (regions, list) = self
+                .kv
+                .victim_regions((&taking, pending), (false, 0), config, groups);
+            let mut installing = Vec::new();
+            for mut entry in regions {
+                let planned = (!entry.batches.is_empty()).then(|| {
+                    let mut ids = Vec::new();
+                    for (_, blocks) in &mut entry.batches {
+                        ids.extend(order(blocks));
+                    }
+                    ids
+                });
+                if let Some(req) = self.kv.apply_victims(
+                    entry.region,
+                    entry.number,
+                    entry.reserve,
+                    entry.fits,
+                    entry.replace,
+                    planned.as_deref(),
+                ) {
+                    installing.push(req);
+                }
+            }
+            (installing, list)
         }
     }
 
@@ -1246,6 +1436,21 @@ mod tests {
         assert_eq!(alone.victims(), (vec![victims(&[key(3), key(1)])], false));
     }
 
+    /// The installed victim order comes solely from the schedule rather than a native LRU order:
+    /// a schedule that prefers evicting the most recently used blocks installs them in that order.
+    #[test]
+    fn installed_victims_follow_the_schedules_order_without_native_lru() {
+        let mut alone = alone();
+        alone.config.max_num_batched_tokens = 128;
+        alone.list(&[(key(1), DEVICE), (key(2), DEVICE), (key(3), DEVICE)]);
+
+        let (installed, list) = alone.victims_with(0, |blocks| {
+            blocks.sort_by_key(|block| std::cmp::Reverse(block.used_at()));
+            blocks.iter().map(|block| block.id().0).collect()
+        });
+        assert_eq!((installed, list), (vec![victims(&[key(3), key(2)])], false));
+    }
+
     #[test]
     fn the_order_is_least_recently_used_first_and_available_counts_what_lies_beyond_its_head() {
         let mut alone = alone();
@@ -1365,9 +1570,10 @@ mod tests {
 
         // Three unpinned units in the region, of which the scheduler knows one.
         alone.kv.set_words(0, [0, 0, 3]);
-        let taking = vec![0; alone.kv.region_count()];
-        let (config, groups) = (&alone.config, &alone.groups);
-        let pending = alone.kv.victims((&taking, 2), (false, 0), config, groups);
+        let pending = alone.victims_with(2, |blocks| {
+            blocks.sort_by_key(|block| block.used_at());
+            blocks.iter().map(|block| block.id().0).collect()
+        });
         assert_eq!(
             pending,
             (vec![victims(&[key(1)])], false),

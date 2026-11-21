@@ -24,6 +24,8 @@
 //! later step. In a shortage the shared blocks no record holds go first, the least recently read first,
 //! then the short group's running requests, the lowest priority and the latest arrival first.
 
+use std::cmp::Reverse;
+
 use uniserve::register;
 use uniserve::request::Request;
 use uniserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
@@ -123,17 +125,18 @@ impl Schedule for Arrival {
             .collect();
         blocks.sort_by_key(|block| block.used_at());
 
-        // Lower priorities are served first, so the highest number gives up first.
-        let request = queue.groups().get(shortage.group()).and_then(|group| {
-            group
-                .running()
-                .max_by_key(|request| (request.priority(), request.arrived_at()))
-        });
+        // Lower priorities are served first, so the highest number and latest arrival give up first.
+        let mut requests: Vec<&Request> = queue
+            .groups()
+            .get(shortage.group())
+            .map(|group| group.running().collect())
+            .unwrap_or_default();
+        requests.sort_by_key(|request| Reverse((request.priority(), request.arrived_at())));
 
         blocks
             .into_iter()
             .map(Victim::from)
-            .chain(request.map(Victim::from))
+            .chain(requests.into_iter().map(Victim::from))
             .collect()
     }
 }
@@ -257,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shortage_takes_free_blocks_oldest_first_then_one_lowest_priority_latest_request() {
+    fn a_shortage_takes_free_blocks_oldest_first_then_lowest_priority_latest_requests() {
         let mut base = Base::default();
         base.record(
             1,
@@ -292,6 +295,9 @@ mod tests {
 
         let named = base.run(|| Arrival::default().preempt(&queue, &shortage));
 
-        assert_eq!(victims(&named), ["block 8", "block 7", "request 2"]);
+        assert_eq!(
+            victims(&named),
+            ["block 8", "block 7", "request 2", "request 3", "request 1"]
+        );
     }
 }
