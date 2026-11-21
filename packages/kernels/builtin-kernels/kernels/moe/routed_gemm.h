@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <mutex>
 
 #include "flashinfer/trtllm/fused_moe/runner.h"
 
@@ -123,6 +124,15 @@ int refuse_shape(Call* call) {
   return refuse(call, message);
 }
 
+// `TrtllmGenBatchedGemmRunner::run` reads and inserts into a module-global
+// `globalTrtllmGenBatchedGemmModuleCache` (`std::unordered_map`) without
+// internal locking. Serialize `Product::run` across ranks of the same process
+// so concurrent multi-GPU rehearsal/capture threads cannot corrupt the table.
+std::mutex& runner_mutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
 // The launch itself: every check the entry makes, then the library's product.
 //
 // It returns 0 or a refusal with `call->error` filled, and it may throw: the library's runner
@@ -194,7 +204,10 @@ int launch(Call* call, void* stream) {
   // The GEMM bounds its M by the padded route count the sort wrote on the device, which is the
   // replay's own: a graph captured once reads each step's count.
   auto* padded_routes = const_cast<int32_t*>(call->total_padded_tokens);
-  Product::run(runner, call, problem, padded_routes, call->workspace, device, order, config);
+  {
+    std::lock_guard<std::mutex> held(runner_mutex());
+    Product::run(runner, call, problem, padded_routes, call->workspace, device, order, config);
+  }
   return 0;
 }
 
