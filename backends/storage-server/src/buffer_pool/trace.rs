@@ -10,7 +10,8 @@
 //! word it read and acted on; the clock, when a tick passed a deadline and
 //! before any input that follows a change of the clock, since the clock sets
 //! the deadlines of the tasks that start; each task passed to whoever runs
-//! it, each key a task reports done and each task's end; and what else the
+//! it, each key a task reports done, each task's end and each task whose
+//! executor was lost before its end; and what else the
 //! server tells the pool: an update committed or rolled
 //! back, a KV program move's holds, a segment granted or withdrawn. An `Open`,
 //! a grant and a withdrawal are recorded with the pool's response to them,
@@ -96,6 +97,8 @@ pub(super) const CLOCK: u8 = 24;
 /// plane's model reads it as the node's report of the state its pool is in there.
 #[cfg(feature = "verification")]
 pub(super) const HOLDINGS: u8 = 25;
+#[cfg(feature = "verification")]
+pub(super) const LOST: u8 = 26;
 
 /// An input the buffer pool's thread acts on, as a trace records it.
 #[cfg_attr(
@@ -123,6 +126,8 @@ pub(crate) enum Input {
     /// A task's next key is done, with the tokens its block holds.
     Done(Task, u16),
     Ended(Task, bool),
+    /// A task's executor was lost before it reported the task's end.
+    Lost(Task),
     /// The update of an epoch on trial is committed, or rolled back.
     Publish(u64),
     RollBack(u64),
@@ -198,6 +203,10 @@ mod recording {
                     tasked(&mut body, *task);
                     body.push(u8::from(*ok));
                     ENDED
+                }
+                Self::Lost(task) => {
+                    tasked(&mut body, *task);
+                    LOST
                 }
                 Self::Publish(epoch) | Self::RollBack(epoch) => {
                     body.extend_from_slice(&epoch.to_le_bytes());
@@ -492,6 +501,7 @@ mod recording {
                 Input::Start(task),
                 Input::Done(task, 64),
                 Input::Ended(task, true),
+                Input::Lost(task),
                 Input::Publish(12),
                 Input::RollBack(13),
                 Input::Hold(14, vec![Key([1; 32]), Key([2; 32])]),

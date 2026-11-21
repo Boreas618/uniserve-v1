@@ -398,6 +398,7 @@ impl Event {
                 kind: match kind {
                     RejectionKind::Invalid => wire::RejectionKind::Invalid,
                     RejectionKind::Overloaded => wire::RejectionKind::Overloaded,
+                    RejectionKind::Rejected => wire::RejectionKind::Rejected,
                 } as i32,
                 message: message.clone(),
             }),
@@ -505,6 +506,7 @@ impl Event {
                 kind: match known::<wire::RejectionKind>(rejected.kind, "rejection kind")? {
                     wire::RejectionKind::Invalid => RejectionKind::Invalid,
                     wire::RejectionKind::Overloaded => RejectionKind::Overloaded,
+                    wire::RejectionKind::Rejected => RejectionKind::Rejected,
                 },
                 message: rejected.message,
             },

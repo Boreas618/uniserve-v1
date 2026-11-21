@@ -8,22 +8,30 @@
 //! reach each other only by their endpoints. Each runs the real Transfer
 //! Server, copying on no GPU, which reads another host's storage through
 //! NIXL, so these cases need NIXL; run them with `cargo test -p
-//! storage-server --test it hosts -- --ignored`.
+//! storage-server --test it hosts -- --ignored`. The cases of a copy whose
+//! other host fails to report its end play that host's server on a listener
+//! of the test ([`Peer`]) and need no NIXL.
 
 use std::fs::File;
+use std::net::TcpListener;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
+use std::time::{Duration, Instant};
 
-use ::storage::protocol::UnitRun;
+use ::storage::protocol::{
+    self, ClientMessage, Event, Response, ServerMessage, TaskStatus, UnitRun, Welcome,
+};
 use ::storage::runtime::{
-    Class, Completion, Group, GroupId, Lender, Open, OwnerId, Request, Medium, VERSIONS,
+    Cause, Class, Completion, Group, GroupId, Lender, Medium, Open, OwnerId, Request, RequestId,
+    VERSIONS,
 };
 use ::storage::{Sharing, Claimant, Key, Location};
+use service::Connection;
 
 use crate::server::{Running, engine_head, head, host, key, memfd, scope, tensor, transfer_child};
 use crate::sessions::{
     HEADS, KV, Scheduler, assert_imported, handoff_ranks, imported_units, layout, lend_two_pages,
-    rank, write_pages,
+    listed, rank, write_pages,
 };
 use crate::transfer::{Paths, calibration, pattern, read, transfer_pid};
 
@@ -62,10 +70,10 @@ fn two_hosts(
     let [_, (first, first_storage), (second, second_storage)] =
         handoff_ranks(&importer.socket, importer_claim);
 
-    let mut prefill_engine = engine_head(&lender.socket, 0);
+    let mut prefill_engine = engine_head(&lender.socket, 0, lender_claim);
     let (prefill_opened, descriptors) = prefill_engine.open_pool(layout(0)).unwrap();
     let mut prefill_schedulers = Scheduler::all(&prefill_opened, descriptors);
-    let mut decode_engine = engine_head(&importer.socket, 0);
+    let mut decode_engine = engine_head(&importer.socket, 0, importer_claim);
     let (decode_opened, descriptors) = decode_engine.open_pool(layout(0)).unwrap();
     let mut decode_schedulers = Scheduler::all(&decode_opened, descriptors);
 
@@ -242,6 +250,7 @@ fn a_crossing_copies_a_product_into_a_main_process_of_another_host_through_that_
     // its host's Storage Server; the head states where the reader's lies.
     let buffers = [memfd(&[0; 1024]), memfd(&[0; 1024])];
     let mut ranks = Vec::new();
+    let mut claims = Vec::new();
     for ((server, group, name), buffer) in [(&here, "writer", 10), (&there, "reader", 11)]
         .into_iter()
         .zip(&buffers)
@@ -249,6 +258,7 @@ fn a_crossing_copies_a_product_into_a_main_process_of_another_host_through_that_
         let claim = head(&server.socket)
             .claim(Claimant::Head, 0, vec![scope(group, 0)], Vec::new())
             .unwrap();
+        claims.push(claim);
         let mut worker = rank(&server.socket, group, 0, claim);
         let buffer_tensor = tensor(key(name), "products", 0, 0, Sharing::Private);
         worker
@@ -265,7 +275,7 @@ fn a_crossing_copies_a_product_into_a_main_process_of_another_host_through_that_
             None,
         )
         .unwrap();
-    let mut engine = engine_head(&here.socket, 0);
+    let mut engine = engine_head(&here.socket, 0, claims[0]);
     let (opened, descriptors) = engine.open_pool(processes()).unwrap();
     engine
         .place_remote(
@@ -318,4 +328,275 @@ fn a_crossing_copies_a_product_into_a_main_process_of_another_host_through_that_
     assert_eq!(writer.ask(crossing), replicated);
     assert_eq!(read(&buffers[1], 0, 512), product);
     assert_eq!(read(&buffers[1], 512, 512), [0; 512], "only the run moves");
+}
+
+/// Another host's Storage Server as this host's helpers reach it: a listener on the loopback
+/// address on which the test plays that server's part.
+struct Peer(TcpListener);
+
+impl Peer {
+    fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        Self(listener)
+    }
+
+    fn endpoint(&self) -> String {
+        self.0.local_addr().unwrap().to_string()
+    }
+
+    /// The next helper's connection, within the tests' patience: its hello welcomed, and the
+    /// transfer it submits accepted as the task `task` of that host's Transfer Server.
+    fn accept(&self, task: u64) -> Connection {
+        let deadline = Instant::now() + crate::PATIENCE;
+        let stream = loop {
+            match self.0.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "no helper connected");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("accepting a helper: {error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        let mut connection = Connection::new(stream).unwrap();
+        let hello: ClientMessage = connection.recv(crate::PATIENCE).unwrap().unwrap();
+        assert!(matches!(hello, ClientMessage::Hello(_)));
+        connection
+            .send(&ServerMessage::Welcome(Welcome::Accepted))
+            .unwrap();
+        let ClientMessage::Request {
+            id,
+            request: protocol::Request::Submit { .. },
+        } = connection.recv(crate::PATIENCE).unwrap().unwrap()
+        else {
+            panic!("the helper submitted no transfer");
+        };
+        let submitted = Response::Submitted { task };
+        connection
+            .send(&ServerMessage::Response {
+                id,
+                response: submitted,
+            })
+            .unwrap();
+        connection
+    }
+}
+
+/// That host's report of the end of its task `task`.
+fn report_end(connection: &mut Connection, task: u64, status: TaskStatus) {
+    let ended = Event::TaskEnded {
+        task,
+        bytes: 0,
+        status,
+    };
+    connection.send(&ServerMessage::Event(ended)).unwrap();
+}
+
+/// A crossing of the product at `at` from the writer's region `from` to the reader.
+fn crossing(at: u32, from: u8) -> Request {
+    Request::Replicate {
+        owner: OwnerId(1),
+        class: PRODUCT,
+        at,
+        from,
+        group: READER,
+        after: Vec::new(),
+    }
+}
+
+/// The crossing's reply of the run it filled in the receiving region `receiving` from `first`.
+fn replicated(receiving: u8, first: u32) -> Completion {
+    Completion::Replicated {
+        runs: vec![(receiving, first, 2)],
+        evicted: Vec::new(),
+    }
+}
+
+/// Whether the buffer pool of `server` lists a copy of the request `request` in flight.
+fn copying(server: &Running, request: RequestId) -> bool {
+    listed(&server.socket)
+        .copies
+        .iter()
+        .any(|copy| copy.request == request.0)
+}
+
+/// The writer of [`processes`] on `here`, whose reader's rank lies on the host at `peer`: the
+/// writer's rank holds its product buffer here, and the head states where the reader's lies.
+/// The writer's owner 1 holds a product of two units at positions 0 and 1. Returns the writer's
+/// scheduler, the numbers of the written and the receiving regions, and what the server serves
+/// on while the test holds it.
+fn writing_for(here: &Running, peer: &str) -> (Scheduler, u8, u8, Vec<Box<dyn std::any::Any>>) {
+    let buffer = memfd(&[0; 1024]);
+    let claim = head(&here.socket)
+        .claim(Claimant::Head, 0, vec![scope("writer", 0)], Vec::new())
+        .unwrap();
+    let mut worker = rank(&here.socket, "writer", 0, claim);
+    let products_tensor = tensor(key(10), "products", 0, 0, Sharing::Private);
+    worker
+        .put(vec![products_tensor], &[(host(1024), buffer.as_fd())])
+        .unwrap();
+    worker
+        .place(
+            "products a".into(),
+            "process a".into(),
+            0,
+            products(key(10)),
+            None,
+        )
+        .unwrap();
+    let mut engine = engine_head(&here.socket, 0);
+    let (opened, descriptors) = engine.open_pool(processes()).unwrap();
+    engine
+        .place_remote(
+            "products b".into(),
+            "process b".into(),
+            0,
+            peer.to_owned(),
+            products(key(11)),
+            None,
+        )
+        .unwrap();
+    let (written, receiving) = (opened.regions[WRITTEN].0, opened.regions[RECEIVING].0);
+    let mut schedulers = Scheduler::all(&opened, descriptors);
+    let mut writer = schedulers.remove(0);
+    writer.ask(Request::Attach {
+        owner: OwnerId(1),
+        group: WRITER,
+    });
+    for at in 0..2 {
+        let allocate = Request::Allocate {
+            owner: OwnerId(1),
+            class: PRODUCT,
+            at,
+            count: 1,
+            units: 2,
+        };
+        let allocated = Completion::Allocated {
+            runs: vec![(written, 2 * at, 2)],
+            evicted: Vec::new(),
+        };
+        assert_eq!(writer.ask(allocate), allocated);
+    }
+    let held: Vec<Box<dyn std::any::Any>> = vec![
+        Box::new(buffer),
+        Box::new(worker),
+        Box::new(engine),
+        Box::new(schedulers),
+    ];
+    (writer, written, receiving, held)
+}
+
+/// A crossing into a main process of another host whose server disconnects mid-copy never
+/// reported the copy's end, which that host's Transfer Server may still be writing: the crossing
+/// fails at once, and the units it writes are given to no other crossing, before or after the
+/// server passes itself on across an exec. No NIXL: the other host is the test's.
+#[test]
+fn a_crossing_whose_peer_disconnects_mid_copy_keeps_its_destination_held() {
+    let mut here = Running::start();
+    let peer = Peer::new();
+    let (mut writer, written, receiving, _held) = writing_for(&here, &peer.endpoint());
+
+    let lost = writer.submit(crossing(0, written));
+    drop(peer.accept(1));
+    assert_eq!(writer.next(), (lost, Completion::Failed));
+    assert!(copying(&here, lost), "the lost crossing's copy was let go");
+
+    // The next crossing is given the receiving region's other units, not the lowest ones, which
+    // the lost crossing holds.
+    let next = writer.submit(crossing(1, written));
+    let mut second = peer.accept(2);
+    report_end(&mut second, 2, TaskStatus::Complete);
+    assert_eq!(writer.next(), (next, replicated(receiving, 2)));
+
+    // The server passes itself on with the lost crossing, which its successor still holds.
+    here.exec(None);
+    assert!(copying(&here, lost));
+    let refused = Completion::Refused {
+        cause: Cause::Position,
+    };
+    assert_eq!(writer.ask(crossing(0, written)), refused);
+}
+
+/// A crossing whose copy that host's Transfer Server reports lost (it did not see the copy's
+/// READs or WRITEs end) fails at once, and the units it writes stay held: the copy may still
+/// write them. No NIXL: the other host is the test's.
+#[test]
+fn a_crossing_whose_copy_the_peer_reports_lost_keeps_its_destination_held() {
+    let here = Running::start();
+    let peer = Peer::new();
+    let (mut writer, written, receiving, _held) = writing_for(&here, &peer.endpoint());
+
+    let lost = writer.submit(crossing(0, written));
+    let mut first = peer.accept(1);
+    let unseen = TaskStatus::Lost {
+        message: "a WRITE was not seen to end".into(),
+    };
+    report_end(&mut first, 1, unseen);
+    assert_eq!(writer.next(), (lost, Completion::Failed));
+    assert!(copying(&here, lost), "the lost crossing's copy was let go");
+
+    let next = writer.submit(crossing(1, written));
+    let mut second = peer.accept(2);
+    report_end(&mut second, 2, TaskStatus::Complete);
+    assert_eq!(writer.next(), (next, replicated(receiving, 2)));
+}
+
+/// A crossing into a main process of another host whose copy has not ended by its deadline
+/// fails then and is cancelled there, but the units it writes stay held until that host reports
+/// the copy's end, and only then are given to another crossing. No NIXL: the other host is the
+/// test's.
+#[test]
+fn a_crossing_s_destination_is_given_again_only_after_its_end_is_reported() {
+    let settings = ::storage::Settings {
+        server: ::storage::ServerSettings {
+            host_reserve_gib: 0,
+            transfer_deadline_s: 1,
+            ..::storage::ServerSettings::default()
+        },
+        connector: None,
+    };
+    let here = Running::with_settings(settings);
+    let peer = Peer::new();
+    let (mut writer, written, receiving, _held) = writing_for(&here, &peer.endpoint());
+
+    let late = writer.submit(crossing(0, written));
+    let mut first = peer.accept(1);
+    assert_eq!(writer.next(), (late, Completion::Failed));
+    let cancelled = first.recv::<ClientMessage>(crate::PATIENCE).unwrap();
+    assert!(
+        matches!(
+            cancelled,
+            Some(ClientMessage::Request {
+                request: protocol::Request::Cancel { ref tasks, .. },
+                ..
+            }) if *tasks == [1]
+        ),
+        "{cancelled:?}"
+    );
+
+    let next = writer.submit(crossing(1, written));
+    let mut second = peer.accept(2);
+    report_end(&mut second, 2, TaskStatus::Complete);
+    assert_eq!(writer.next(), (next, replicated(receiving, 2)));
+    assert!(
+        copying(&here, late),
+        "a cancelled crossing's copy was let go"
+    );
+
+    // That host's report of the cancelled copy's end releases its units.
+    report_end(&mut first, 1, TaskStatus::Cancelled);
+    let deadline = Instant::now() + crate::PATIENCE;
+    while copying(&here, late) {
+        assert!(
+            Instant::now() < deadline,
+            "the reported end released nothing"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let again = writer.submit(crossing(0, written));
+    let mut third = peer.accept(3);
+    report_end(&mut third, 3, TaskStatus::Complete);
+    assert_eq!(writer.next(), (again, replicated(receiving, 0)));
 }

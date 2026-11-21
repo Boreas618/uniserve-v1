@@ -24,6 +24,7 @@ use proto::request::{Event, FinishReason, ImageEncoder, RejectionKind, RequestId
 use service::span::{self, Stage};
 use storage::runtime::{self, GroupId, OwnerId};
 
+use super::core_driver;
 use super::kv;
 use super::package;
 use super::types::owner_of;
@@ -35,8 +36,45 @@ const QUEUE_FULL: &str = "scheduler waiting queue is full";
 /// The rejection of a waiting request whose least need exceeds the whole cache (SD §7.2).
 const OVER_CAPACITY: &str = "request exceeds total KV capacity";
 
+/// The rejection of a waiting request the deployment's schedule named in its `reject`.
+const REJECTED: &str = "the deployment's schedule rejected the request while it waited";
+
 /// A step's budgets: the tokens and the calls still to be charged.
 type Budget = (u32, usize);
+
+/// What one step forms while it visits the schedule's work: the budgets left, the native batches,
+/// the calls already placed (by function and request), the work the core accepted, and the first
+/// call the core refused.
+pub(super) struct Step<'a> {
+    pub(super) budget: &'a mut Budget,
+    pub(super) batches: &'a mut Vec<Batch>,
+    pub(super) scheduled: &'a mut HashSet<(String, RequestId)>,
+    pub(super) pick: &'a mut core_driver::StepPick,
+    pub(super) refused: &'a mut Option<package::Fault>,
+}
+
+/// The tokens `request` has waiting for a call of `function`, by its own state: the prompt left
+/// for an ingest call, one and its drafts for a verification, one for a decode. This is the fact
+/// `Model::next` stated, which the core bounds a call's tokens by (`BeyondPending`); a function of
+/// none of these kinds waits for exactly the `charged` tokens.
+fn waiting_tokens(
+    request: &Request,
+    capacity: &crate::batch::Capacity,
+    function: &str,
+    charged: u32,
+) -> u32 {
+    if capacity.is_ingest(function) {
+        request
+            .num_prompt_tokens
+            .saturating_sub(request.num_computed_tokens)
+    } else if capacity.is_verify(function) {
+        1 + request.drafts()
+    } else if capacity.is_progress(function) {
+        1
+    } else {
+        charged
+    }
+}
 
 /// The tracing target of the scheduler's step trace, at debug level: one line per step that asked
 /// the policy or ended an admission ([`Scheduler::trace_step`]), one per admission round started
@@ -162,15 +200,17 @@ impl Scheduler {
     /// its queue holds beside its batches in flight, each sealed with its number, generation and
     /// shape.
     ///
-    /// The policy is told what changed and asked for the step's decision; a fault rolls it back and
-    /// forms nothing. The running requests named in the decision's work are scheduled in its order,
-    /// then the draft refills it names; then every running request whose blocks no longer cover its
-    /// next call and the low watermark asks for more, ahead of the step's admissions; then the
-    /// blocks the policy offloads are stored to the host and the waiting requests it names are
-    /// prefetched for; then, unless the scheduler drains, the waiting requests it rejects leave and
-    /// those it admits start their admission, resumed requests first and in its order otherwise,
-    /// until the first that does not fit. A group with copies its workers have not finished, for
-    /// which the step formed no batch, is sent an empty one, which runs the copies (SD §2.1).
+    /// The policy is told what changed and asked for the step's decision: first the waiting
+    /// requests it rejects, which leave at once, then the step's work over the queue without them;
+    /// a fault rolls it back and forms nothing, and a refused rejection rejects nothing. The
+    /// running requests named in the decision's work are scheduled in its order, then the draft
+    /// refills it names; then every running request whose blocks no longer cover its next call and
+    /// the low watermark asks for more, ahead of the step's admissions; then the blocks the policy
+    /// offloads are stored to the host and the waiting requests it names are prefetched for; then,
+    /// unless the scheduler drains, the waiting requests it admits start their admission, resumed
+    /// requests first and in its order otherwise, until the first that does not fit. A group with
+    /// copies its workers have not finished, for which the step formed no batch, is sent an empty
+    /// one, which runs the copies (SD §2.1).
     ///
     /// Nothing is formed while every group's queue is full, and nothing once the scheduler has
     /// failed (a starved request alone, or a batch the step could not seal).
@@ -206,15 +246,19 @@ impl Scheduler {
         // 1. Running requests first, in the schedule's order (vLLM: "First, schedule the RUNNING
         //    requests"); the waiting requests it names are admitted after them.
         let mut admissions = Vec::new();
+        // The core accepts or refuses each call before anything of the call changes here.
+        let mut pick = self.core.begin_step();
+        let mut refused = None;
         for entry in &work {
             if self.is_running(entry.request) {
-                self.compute(
-                    entry.request,
-                    entry.tokens,
-                    &mut budget,
-                    &mut batches,
-                    &mut scheduled_in_step,
-                );
+                let mut step = Step {
+                    budget: &mut budget,
+                    batches: &mut batches,
+                    scheduled: &mut scheduled_in_step,
+                    pick: &mut pick,
+                    refused: &mut refused,
+                };
+                self.compute(entry.request, entry.tokens, &mut step);
             } else {
                 admissions.push((entry.request, self.groups[entry.group].id()));
             }
@@ -275,9 +319,14 @@ impl Scheduler {
             }
             sealed.push(batch);
         }
-        if let Err(fault) = self.core.on_validate_and_launch(&sealed, &self.groups) {
-            self.schedule_failed(fault);
+        if let Err(defect) = self.core.launch(pick, &sealed, &self.groups) {
+            self.fail(Error::InvalidRequest(defect));
             return Vec::new();
+        }
+        // The refused calls were left out and counted; the schedule's answer is judged once the
+        // step launched what the core accepted of it.
+        if let Some(fault) = refused {
+            self.schedule_refused(fault);
         }
         let empty = self.copy_batches(&sealed);
         sealed.extend(empty);
@@ -288,21 +337,14 @@ impl Scheduler {
     /// Request `id`, which runs, computes in this step what the schedule gave it, `asked` tokens:
     /// its next call, or the refill of its draft cache in place of it while the cache is behind
     /// and can be written (which call runs next is the base's).
-    fn compute(
-        &mut self,
-        id: RequestId,
-        asked: u32,
-        budget: &mut Budget,
-        batches: &mut Vec<Batch>,
-        scheduled_in_step: &mut HashSet<(String, RequestId)>,
-    ) {
+    fn compute(&mut self, id: RequestId, asked: u32, step: &mut Step<'_>) {
         let Some(request) = self.requests.get(&id) else {
             return;
         };
         let Some(function) = request.ready_functions(&self.groups).next().map(str::to_owned) else {
             return;
         };
-        self.schedule_call(id, &function, asked, budget, batches, scheduled_in_step);
+        self.schedule_call(id, &function, asked, step);
     }
 
     /// Why the schedule may not name waiting request `id` first in `group` (by its id): the
@@ -357,10 +399,15 @@ impl Scheduler {
         id: RequestId,
         function: &str,
         asked: u32,
-        budget: &mut Budget,
-        batches: &mut Vec<Batch>,
-        scheduled_in_step: &mut HashSet<(String, RequestId)>,
+        step: &mut Step<'_>,
     ) -> bool {
+        let Step {
+            budget,
+            batches,
+            scheduled: scheduled_in_step,
+            pick,
+            refused,
+        } = step;
         let Some(request) = self.requests.get(&id) else {
             return false;
         };
@@ -407,12 +454,31 @@ impl Scheduler {
             return false;
         }
 
+        // The core judges the call before anything of it changes here: a refused call leaves its
+        // request and the step's batches as they were, and is counted (plugin-interface §1.2).
+        let core_group = self
+            .group_index(group)
+            .and_then(|index| u32::try_from(index).ok());
+        if is_token && let Some(core_group) = core_group {
+            let pending = waiting_tokens(request, &entry.capacity, function, tokens);
+            if let Err(fault) = self.core.admits(pick, core_group, id, pending, tokens) {
+                refund(budget, tokens);
+                self.stats.schedule_refusals = self.stats.schedule_refusals.saturating_add(1);
+                tracing::debug!(target: STEPS, step = self.step, %fault, "the core refused a call");
+                refused.get_or_insert(fault);
+                return false;
+            }
+        }
+
         // The request's row, in the step's batch of its group and function.
         if !self.join_batch(batches, id, group, function, tokens) {
             refund(budget, tokens);
             return false;
         }
         scheduled_in_step.insert((function.to_owned(), id));
+        if is_token && let Some(core_group) = core_group {
+            pick.add(core_group, id, tokens);
+        }
 
         // Advance when scheduled; `update` corrects only what a verification rejected. The tokens
         // of a decode or a verification stay in flight until its output lands, and the calls
@@ -424,6 +490,8 @@ impl Scheduler {
             }
             if is_progress {
                 request.num_tokens_in_flight += tokens;
+            } else if is_token {
+                request.num_ingest_in_flight += tokens;
             }
         }
         if let (Some(index), Some(request)) = (self.group_index(group), self.requests.get(&id)) {
@@ -1323,6 +1391,15 @@ impl Scheduler {
         let owner = OwnerId(self.next_owner);
         self.next_owner += 1;
         owner
+    }
+
+    /// Ends each of `rejected`, the waiting requests the schedule's `reject` named and the
+    /// interface allowed (`package::rejects_checked`), with `RejectionKind::Rejected`: exactly
+    /// these, each of which holds nothing and leaves at once.
+    pub(super) fn reject_named(&mut self, rejected: &[RequestId]) {
+        for &id in rejected {
+            self.reject_waiting(id, RejectionKind::Rejected, REJECTED);
+        }
     }
 
     /// Rejects waiting request `id` with `kind` and `message`, when it waits and has not started

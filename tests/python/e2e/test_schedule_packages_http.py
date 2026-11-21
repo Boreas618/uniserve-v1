@@ -11,6 +11,10 @@ what the HTTP responds and the observation store (``/admin/query``) state:
   shortest first.
 - **priority.** The same, with prompts of one length and the priorities
   ``3, 1, 2, 0`` arriving in that order; they complete in priority order.
+- **deadline.** One request runs alone while requests of the priorities
+  ``1`` (a deadline of half a second), ``2`` (ten minutes) and ``0`` (none)
+  wait behind it: the first is rejected with ``503 request_rejected`` while
+  the running request still generates, and the others complete.
 - **chunked-prefill.** A request decodes while a prompt of several thousand
   tokens arrives, with a chunk of 256 tokens: the decode keeps generating
   through the prompt's prefill, a token for each of its chunks.
@@ -307,6 +311,82 @@ def test_priority_serves_waiting_requests_in_priority_order(
         "observed", json.dumps({"arrived": priorities, "completed": order})
     )
     assert [int(label) for label in order] == sorted(priorities)
+
+
+def test_deadline_rejects_a_waiting_request_past_its_deadline(
+    deployments: Deployments, repository: Path, record_property: Record
+) -> None:
+    """A request that waits behind a running one until its wait and its
+    estimated prefill pass its priority's deadline is rejected with
+    ``503 request_rejected`` while it still waits; the running request and
+    the waiting requests whose priority bounds them by no deadline or by one
+    they meet complete.
+    """  # noqa: D205
+    # `tests/deployments/deadline`: priority 1 within half a second, priority
+    # 2 within ten minutes, priority 0 unbounded.
+    priorities = {"expired": 1, "within": 2, "unbounded": 0}
+    config = deployment(max_running_requests=1)
+    with deployments.serve(
+        config, name="deadline", **crate(repository, "deadline")
+    ) as server:
+        # Several seconds of decoding, which the others wait behind.
+        holder = Stream(
+            server.base_url,
+            "Count from one upwards, one number per line.",
+            1024,
+        )
+        holder.first_token()
+
+        responses: dict[str, tuple[httpx.Response, float]] = {}
+
+        def send(label: str) -> None:
+            request = chat.body(
+                NAME,
+                f"Name a colour. ({label})",
+                8,
+                **chat.GREEDY,
+                **chat.NO_THINKING,
+                ignore_eos=True,
+                priority=priorities[label],
+            )
+            response = httpx.post(
+                f"{server.base_url}/v1/chat/completions",
+                json=request,
+                timeout=chat.COMPLETION_S,
+            )
+            responses[label] = (response, time.monotonic())
+
+        threads = [
+            threading.Thread(target=send, args=(label,), daemon=True)
+            for label in priorities
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(chat.COMPLETION_S)
+        holder.join()
+
+    expired, rejected_at = responses["expired"]
+    record_property(
+        "observed",
+        json.dumps(
+            {
+                label: {"status": response.status_code, "body": response.text}
+                for label, (response, _) in responses.items()
+            }
+            | {"holder": holder.usage}
+        ),
+    )
+    assert expired.status_code == 503, expired.text
+    assert expired.json()["error"]["code"] == "request_rejected", expired.text
+    # Rejected while it waited, not once the running request let it in.
+    assert rejected_at < holder.arrivals[-1]
+    for label in ("within", "unbounded"):
+        response, _ = responses[label]
+        assert response.status_code == 200, (label, response.text)
+        assert response.json()["usage"]["completion_tokens"] == 8, label
+    assert holder.usage is not None
+    assert holder.usage["completion_tokens"] == 1024, holder.usage
 
 
 def decoded_during_prefill(server: Server, records: int) -> dict[str, Any]:
@@ -653,6 +733,7 @@ def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
 #: interface refuses.
 EXCESS_MAIN = """
 use uniserve::register;
+use uniserve::request::RequestId;
 use uniserve::schedule::{Batch, Budget, Queue, Schedule, Shortage, Victim};
 
 struct Excess;
@@ -681,6 +762,10 @@ impl Schedule for Excess {
     fn preempt(&mut self, queue: &Queue, shortage: &Shortage) -> Vec<Victim> {
         let blocks = shortage.blocks().iter().map(Victim::from);
         blocks.chain(queue.running().map(Victim::from)).collect()
+    }
+
+    fn reject(&mut self, _queue: &Queue) -> Vec<RequestId> {
+        Vec::new()
     }
 }
 
@@ -766,6 +851,7 @@ def test_a_value_the_interface_refuses_rolls_the_schedules_trial_back(
 TRAP_MAIN = """
 use arrival::Arrival;
 use uniserve::register;
+use uniserve::request::RequestId;
 use uniserve::schedule::{Batch, Budget, Queue, Schedule, Shortage, Victim};
 
 #[derive(Default)]
@@ -788,6 +874,10 @@ impl Schedule for Trapping {
 
     fn preempt(&mut self, queue: &Queue, shortage: &Shortage) -> Vec<Victim> {
         self.arrival.preempt(queue, shortage)
+    }
+
+    fn reject(&mut self, queue: &Queue) -> Vec<RequestId> {
+        self.arrival.reject(queue)
     }
 }
 

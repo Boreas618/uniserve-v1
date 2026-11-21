@@ -27,7 +27,7 @@ use ::storage::{
 };
 
 use crate::server::{
-    Running, engine_head, head, host, key, memfd, scope, server_error, tensor, worker,
+    Running, claimed, engine_head, head, host, key, memfd, scope, server_error, tensor, worker,
 };
 use crate::transfer::{Gpus, read, serving};
 
@@ -236,7 +236,8 @@ fn an_engine_opens_a_session_and_its_schedulers_are_served_on_their_queue_pairs(
 /// An engine opens a session on `server`, its two schedulers are served on
 /// their queue pairs, and it closes the session.
 pub(crate) fn serve_a_session(server: &Running) {
-    let mut engine = engine_head(&server.socket, 0);
+    let (_daemon, claim) = claimed(&server.socket, &[0]);
+    let mut engine = engine_head(&server.socket, 0, claim);
     let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
     let units: Vec<u32> = opened.regions.iter().map(|(_, units)| *units).collect();
     assert_eq!(units, [8, 2, 2, 4]);
@@ -358,7 +359,8 @@ pub(crate) fn serve_a_session(server: &Running) {
 #[test]
 fn the_operator_s_list_prints_the_buffer_pool_s_blocks_groups_and_copies() {
     let server = Running::with_children(None);
-    let mut engine = engine_head(&server.socket, 0);
+    let (_daemon, claim) = claimed(&server.socket, &[0]);
+    let mut engine = engine_head(&server.socket, 0, claim);
     let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
     let mut schedulers = Scheduler::all(&opened, descriptors);
     let prefill = &mut schedulers[0];
@@ -467,7 +469,8 @@ fn the_operator_s_list_prints_the_buffer_pool_s_blocks_groups_and_copies() {
 #[test]
 fn a_session_is_refused_what_the_server_does_not_serve() {
     let server = Running::with_children(None);
-    let mut engine = engine_head(&server.socket, 0);
+    let (_daemon, claim) = claimed(&server.socket, &[0, 1]);
+    let mut engine = engine_head(&server.socket, 0, claim);
 
     // A window of the interface's versions that shares none with the server's, both named, and
     // another epoch than the head's.
@@ -496,7 +499,7 @@ fn a_session_is_refused_what_the_server_does_not_serve() {
     assert_eq!(server_error(engine.open_pool(layout(0))), ErrorKind::Held);
 
     // A region stated again under its name is that region, of its layout.
-    let mut next = engine_head(&server.socket, 1);
+    let mut next = engine_head(&server.socket, 1, claim);
     let mut restated = layout(1);
     restated.regions[UNITS].unit_bytes = 128;
     assert_eq!(server_error(next.open_pool(restated)), ErrorKind::Invalid);
@@ -530,7 +533,8 @@ fn a_session_is_refused_what_the_server_does_not_serve() {
 #[test]
 fn an_epochs_standby_opens_a_session_of_its_own_beside_its_serving_engines() {
     let server = Running::with_children(None);
-    let mut serving = engine_head(&server.socket, 0);
+    let (_daemon, claim) = claimed(&server.socket, &[0]);
+    let mut serving = engine_head(&server.socket, 0, claim);
     let (opened, _) = serving.open_pool(layout(0)).unwrap();
 
     let mut standby = Client::connect(
@@ -539,6 +543,7 @@ fn an_epochs_standby_opens_a_session_of_its_own_beside_its_serving_engines() {
             deployment: "model".into(),
             epoch: 0,
             generation: 2,
+            claim: Some(claim),
         },
     )
     .unwrap();
@@ -558,6 +563,55 @@ fn an_epochs_standby_opens_a_session_of_its_own_beside_its_serving_engines() {
 
     standby.close_pool().unwrap();
     serving.close_pool().unwrap();
+}
+
+/// A session opens only under its deployment's current claim, for an epoch the claim holds, and
+/// is its opener's connection's: a process of the host that names the deployment in its hello
+/// without the claim's token, with a token the server did not issue, or for an epoch the claim
+/// does not hold opens nothing, and no other connection closes the session, even one that states
+/// the claim and names the same engine, nor once the opener's connection closed while the
+/// engine's processes (here this test's own) live on.
+#[test]
+fn a_session_opens_only_under_its_claim_and_closes_only_on_its_opener_s_connection() {
+    let server = Running::with_children(None);
+    let (_daemon, claim) = claimed(&server.socket, &[0]);
+    let head_of = |epoch, claim| {
+        Client::connect(
+            &server.socket,
+            Role::Head {
+                deployment: "model".into(),
+                epoch,
+                generation: 0,
+                claim,
+            },
+        )
+        .unwrap()
+    };
+
+    for (epoch, stated) in [(0, None), (0, Some(Claim([7; 16]))), (1, Some(claim))] {
+        let mut impostor = head_of(epoch, stated);
+        let refused = impostor.open_pool(layout(epoch));
+        assert_eq!(server_error(refused), ErrorKind::Invalid, "{stated:?}");
+    }
+
+    // The engine opens its session under the claim: none of the refused opens took it.
+    let mut engine = head_of(0, Some(claim));
+    engine.open_pool(layout(0)).unwrap();
+
+    // Another connection naming the same engine closes nothing: the session stays the opener's,
+    // so opening it again is refused as held, until the opener closes it.
+    let mut other = head_of(0, Some(claim));
+    assert_eq!(server_error(other.close_pool()), ErrorKind::Invalid);
+    assert_eq!(server_error(other.open_pool(layout(0))), ErrorKind::Held);
+    engine.close_pool().unwrap();
+
+    // Once its opener's connection closes, the session waits for the engine's processes, and no
+    // connection closes it meanwhile.
+    other.open_pool(layout(0)).unwrap();
+    drop(other);
+    let mut late = head_of(0, Some(claim));
+    assert_eq!(server_error(late.close_pool()), ErrorKind::Invalid);
+    assert_eq!(server_error(late.open_pool(layout(0))), ErrorKind::Held);
 }
 
 /// A worker of `group`'s rank `rank`, of epoch 0.
@@ -793,7 +847,7 @@ pub(crate) fn import_through_the_transfer_server(server: &Running) {
 
     // Two replicas of one engine: the prefill scheduler's owner lends what its rank wrote, and
     // the decode scheduler's owner imports it, each of its two ranks taking its head.
-    let mut engine = engine_head(&server.socket, 0);
+    let mut engine = engine_head(&server.socket, 0, claim);
     let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
     let mut schedulers = Scheduler::all(&opened, descriptors);
     let lender = lend_two_pages(&mut schedulers, &opened, |units| {
@@ -901,7 +955,7 @@ fn an_import_copies_a_lent_recurrent_state_block_unit_by_unit() {
         placed("decode", 2, "gpu1", 1),
     ];
 
-    let mut engine = engine_head(&server.socket, 0);
+    let mut engine = engine_head(&server.socket, 0, claim);
     let (opened, descriptors) = engine.open_pool(hybrid_layout(0)).unwrap();
     let mut schedulers = Scheduler::all(&opened, descriptors);
 
@@ -989,7 +1043,8 @@ fn an_import_copies_a_lent_recurrent_state_block_unit_by_unit() {
 #[test]
 fn an_expired_lend_publishes_reclaimed_slot_capacity_without_further_requests() {
     let server = Running::with_children(None);
-    let mut engine = engine_head(&server.socket, 0);
+    let (_daemon, claim) = claimed(&server.socket, &[0]);
+    let mut engine = engine_head(&server.socket, 0, claim);
     let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
     let slots = opened.regions[1].0;
     let mut prefill = Scheduler::all(&opened, descriptors).remove(0);
@@ -1074,7 +1129,7 @@ pub(crate) fn host_copy(server: &Running) -> (Client, Vec<Scheduler>, Opened, Ve
             Vec::new(),
         )
         .unwrap();
-    let mut engine = engine_head(&server.socket, 0);
+    let mut engine = engine_head(&server.socket, 0, claim);
     let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
     let parts = host_parts(&server.socket, claim);
 
@@ -1152,7 +1207,7 @@ fn the_ranks_of_one_index_in_two_groups_share_a_part_of_a_host_region() {
     let claim = head(&server.socket)
         .claim(Claimant::Head, 0, scopes, Vec::new())
         .unwrap();
-    let mut engine = engine_head(&server.socket, 0);
+    let mut engine = engine_head(&server.socket, 0, claim);
     engine.open_pool(layout(0)).unwrap();
 
     // The prefill group's two ranks take the region's two parts of 16 bytes.
@@ -1191,14 +1246,15 @@ fn the_ranks_of_one_index_in_two_groups_share_a_part_of_a_host_region() {
 #[test]
 fn an_epoch_that_states_a_held_host_region_at_another_size_resizes_it() {
     let server = Running::with_children(None);
-    let mut serving = engine_head(&server.socket, 0);
+    let (_daemon, claim) = claimed(&server.socket, &[0, 1]);
+    let mut serving = engine_head(&server.socket, 0, claim);
     serving.open_pool(layout(0)).unwrap();
 
     // The next epoch's host tier is half the size: two units of the four.
     let mut smaller = layout(1);
     smaller.regions[HOST].units = 2;
     smaller.regions[HOST].limit = 2;
-    let mut target = engine_head(&server.socket, 1);
+    let mut target = engine_head(&server.socket, 1, claim);
     let (opened, descriptors) = target.open_pool(smaller).unwrap();
     assert_eq!(opened.limits[HOST], 4);
     let host = opened.regions[HOST].0;
@@ -1229,7 +1285,7 @@ fn a_host_region_is_admitted_part_by_part_as_its_ranks_take_them() {
         let claim = head(&server.socket)
             .claim(Claimant::Head, 0, vec![scope("prefill", 0)], Vec::new())
             .unwrap();
-        let mut engine = engine_head(&server.socket, 0);
+        let mut engine = engine_head(&server.socket, 0, claim);
         engine.open_pool(layout(0)).unwrap();
 
         let mut part = rank(&server.socket, "prefill", 0, claim);
@@ -1248,6 +1304,7 @@ fn an_engine_s_session_closes_once_its_processes_are_out() {
     let server = Running::with_children(None);
     // An engine process opens the session of epoch 0, attaches an owner, closes its connection
     // once the server acted on its requests, and stays until its standard input ends.
+    let (_daemon, claim) = claimed(&server.socket, &[0]);
     let open_layout = layout(0);
     let open = ::storage::protocol::encode(&open_layout).unwrap();
     let arguments = [
@@ -1255,6 +1312,8 @@ fn an_engine_s_session_closes_once_its_processes_are_out() {
         server.socket.display().to_string(),
         "--epoch".to_owned(),
         "0".to_owned(),
+        "--claim".to_owned(),
+        crate::server::hex(&claim.0),
         "--open".to_owned(),
         crate::server::hex(&open),
     ];
@@ -1285,7 +1344,7 @@ fn an_engine_s_session_closes_once_its_processes_are_out() {
 fn what_an_epoch_on_trial_commits_is_its_own_until_its_head_publishes_it() {
     let server = Running::with_children(None);
     let mut daemon = head(&server.socket);
-    daemon
+    let claim = daemon
         .claim(Claimant::Head, 0, Vec::new(), Vec::new())
         .unwrap();
     daemon.publish(vec![0]).unwrap();
@@ -1294,10 +1353,10 @@ fn what_an_epoch_on_trial_commits_is_its_own_until_its_head_publishes_it() {
         .unwrap();
 
     // The serving epoch and the target on trial, of one layout.
-    let mut serving = engine_head(&server.socket, 0);
+    let mut serving = engine_head(&server.socket, 0, claim);
     let (opened, descriptors) = serving.open_pool(layout(0)).unwrap();
     let mut serving_schedulers = Scheduler::all(&opened, descriptors);
-    let mut target = engine_head(&server.socket, 1);
+    let mut target = engine_head(&server.socket, 1, claim);
     let mut trial = layout(1);
     trial.trial = true;
     let (opened, descriptors) = target.open_pool(trial).unwrap();
@@ -1370,7 +1429,8 @@ fn a_region_grows_into_the_segments_its_ranks_created_and_releases_them_after_a_
 /// unit with another, one withdrawn while its units are in the region), by
 /// four epochs' heads. The trace's test replays it (`super::trace`).
 pub(crate) fn grow_into_segments(server: &Running) {
-    let mut engine = engine_head(&server.socket, 0);
+    let (_daemon, claim) = claimed(&server.socket, &[0, 1, 2, 3]);
+    let mut engine = engine_head(&server.socket, 0, claim);
     let (opened, descriptors) = engine.open_pool(segmented(0)).unwrap();
     assert_eq!(opened.regions[UNITS].1, 3);
     assert_eq!(opened.segments[UNITS], [(segment(0, 0), 0, 4)]);
@@ -1405,7 +1465,7 @@ pub(crate) fn grow_into_segments(server: &Running) {
     assert_eq!(prefill.ask(resize(7)), resized(3));
 
     // The next epoch of the layout maps the segments the serving one created.
-    let mut next = engine_head(&server.socket, 1);
+    let mut next = engine_head(&server.socket, 1, claim);
     let (second, _) = next.open_pool(layout(1)).unwrap();
     assert_eq!(second.regions[UNITS].0, region);
     assert_eq!(second.segments[UNITS], [(segment(0, 0), 0, 4)]);
@@ -1413,7 +1473,9 @@ pub(crate) fn grow_into_segments(server: &Running) {
     // Sleep: the region shrunk to nothing, its last segment withdrawn.
     assert_eq!(prefill.ask(resize(0)), resized(0));
     engine.withdraw("units".into(), segment(0, 0)).unwrap();
-    let (asleep, _) = engine_head(&server.socket, 2).open_pool(layout(2)).unwrap();
+    let (asleep, _) = engine_head(&server.socket, 2, claim)
+        .open_pool(layout(2))
+        .unwrap();
     assert!(asleep.segments[UNITS].is_empty());
 
     // Wake: the ranks of epoch 1 create the segments again, its head
@@ -1421,7 +1483,9 @@ pub(crate) fn grow_into_segments(server: &Running) {
     next.grant("units".into(), segment(1, 0), 0, 4).unwrap();
     next.grant("units".into(), segment(1, 1), 4, 4).unwrap();
     assert_eq!(prefill.ask(resize(7)), resized(7));
-    let (awake, _) = engine_head(&server.socket, 3).open_pool(layout(3)).unwrap();
+    let (awake, _) = engine_head(&server.socket, 3, claim)
+        .open_pool(layout(3))
+        .unwrap();
     assert_eq!(
         awake.segments[UNITS],
         [(segment(1, 0), 0, 4), (segment(1, 1), 4, 4)]

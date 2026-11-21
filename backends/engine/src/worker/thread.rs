@@ -763,11 +763,21 @@ impl Thread {
         }
     }
 
-    /// Hands every runner the tables' changes since the last batch, each change once, and
-    /// applies V1 read-only/read-write VMM protection transitions for published/private blocks.
+    /// Hands every runner the tables' changes since they were last written and applies V1
+    /// read-only/read-write VMM protection transitions for published/private blocks.
+    ///
+    /// The changes leave the tables only once every runner wrote them ([`BlockTables::written`]).
+    /// A write that fails fails the job that called it, and the changes stay stated whole: the
+    /// next batch writes them again before it runs, or fails with the same refusal, which the
+    /// scheduler, whose completions the tables hold, stops on. No batch reads a device table
+    /// that misses a change, whichever job's write failed first.
+    ///
+    /// # Errors
+    ///
+    /// What a runner's protection update or table write fails with.
     fn write_tables(&mut self) -> Result<()> {
-        let changes = self.tables.take_changes();
-        let mut protections = self.tables.take_protections();
+        let changes = self.tables.changes();
+        let mut protections = self.tables.protections().to_vec();
         for change in &changes {
             if change.reset
                 && let Some(run) = change.run
@@ -801,6 +811,7 @@ impl Thread {
                 runner.write_tables(&changes)?;
             }
         }
+        self.tables.written();
         Ok(())
     }
 
@@ -937,6 +948,12 @@ impl Thread {
     /// `Model::forward`; while one is on trial, the step computed whole by the kept side and the
     /// serving one for that probe (`Graphs::agreement`). The paired forwards are counted
     /// ([`Worker::paired`]).
+    ///
+    /// The shadow batch returns, and so ends with the group's `completed` passing it, only once
+    /// the device has passed everything its turn issued on the runner's stream, whichever
+    /// paired forwards ran or failed: its inputs and the history copies into its scratch pages
+    /// read the blocks of the batch's requests, which the buffer pool may hand to another owner
+    /// once `completed` covers the batch.
     fn shadow(&mut self, batch: &Batch) -> Result<()> {
         let index = self.runner_of(&batch.function)?;
         if !self.kernels.contains_key(&batch.kernels) {
@@ -947,6 +964,21 @@ impl Thread {
         }
         self.write_tables()?;
 
+        let paired = self.pair(batch, index);
+        // The runner's graphs issue on the stream the runner's page work does: what the stream
+        // passed covers the inputs, the history copies and the paired forwards alike.
+        let passed = match self.runners[index].graphs().stream() {
+            Some(stream) => stream.synchronize().map_err(Error::from),
+            None => Ok(()),
+        };
+        paired?;
+        passed
+    }
+
+    /// The paired forwards of the shadow batch `batch`, whose function runner `index` serves
+    /// ([`Thread::shadow`]), over tables the turn wrote. Returns once they were issued and read,
+    /// without waiting for the device to pass the rest of what they issued.
+    fn pair(&mut self, batch: &Batch, index: usize) -> Result<()> {
         // A shadow batch of the generation that serves is a trial's, judged against the
         // generation kept before it; any other is of the generation being prepared.
         let serving = self.serving()?;

@@ -1,28 +1,39 @@
 """A speculating deployment's steps through its runner, and its step times.
 
-Qwen3.6-35B-A3B with its multi-token-prediction drafter serves on one GPU as
-the built-in model package ``packages/qwen36-mtp``. Each step of a
-speculating deployment computes two functions, the step's own (a prefill, or
-the verification of each request's certain token and its drafts) and then
-the drafter's, ``draft``: the runner registered at the key ``runner`` decides
-for each whether it replays a captured graph or executes now
-(``uniserve::speculative::SpeculativeRunner``).
+Qwen3.6-35B-A3B serves on one GPU as the built-in model package
+``packages/models/qwen36`` with its multi-token-prediction head (MTP)
+speculating three drafts (``speculative_config.num_draft_tokens``).
+Speculation is the model's, not the base's: a request with no prompt left
+runs the model's function ``verify`` over at most four positions, the token
+its last step chose and the three drafts the MTP head proposed, each
+continued from the request's progress on the device; the model samples every
+position, accepts the standing drafts, runs its MTP head from the last
+standing position, and states the standing positions and the next chain as
+the step's ``commit`` and ``propose``, which the base applies on the device.
+A verification is one function of one step, which the runner registered at
+the key ``runner`` replays from a captured graph or executes now, as it does
+a prompt.
 
-- **A runner that executes both functions computes what the graphs
-  compute.** One deployment is served by the built-in runner, which captures
-  every prepared shape, the drafter's among them, and one whose ``main``
-  registers ``SpeculativeRunner::over(EagerRunner)``, which captures none.
-  The prompts' greedy responses, with the five most likely tokens at every
-  position, are held to each other by vLLM's near-tie rule, both
-  deployments' verifications accept drafts, and the eager one replays no
-  graph.
+- **An eager runner over MTP serves the tokens the graph runner serves.** One
+  deployment is served by the built-in runner
+  (``packages/runners/graph-runner``), which captures every shape the base
+  prepared, the verifications' among them, and one whose ``main`` registers
+  ``uniserve::runner::EagerRunner``, which captures none and executes every
+  step. The prompts' greedy responses, with the five most likely tokens at
+  every position, are held to each other by vLLM's near-tie rule
+  (:func:`uniserve_testing.chat.assert_logprobs_close`): the two runners
+  compute the same functions over the same rows at other shapes. Both
+  deployments' verifications accept drafts, the graph runner's deployment
+  replays graphs and the eager one replays none.
 - **A schedule reads the step time the base measured at each shape the
   runner serves.** A deployment whose schedule is the package
   ``speculation`` serves a closed loop of greedy requests: the base measures
-  the step time of each shape the runner's warm-up returned as batches run at
-  it (one line a shape, ``a served shape's step time is measured``), the
-  schedule bounds the drafts it verifies by those times, every request
-  completes, and the verifications accept drafts.
+  the step time of each shape the runner serves as batches run at it (one
+  line a shape, ``a served shape's step time is measured``), and the
+  schedule bounds the drafts it verifies by those times. Every request
+  completes, the verifications accept drafts, and the base measured both a
+  prompt's shape and a verification's, whose rows each take the request's
+  token and its three drafts (the shape's stride).
 """
 
 from __future__ import annotations
@@ -51,6 +62,10 @@ pytestmark = [
 #: The deployments' served model name.
 SERVED_MODEL = "qwen3.6-speculative"
 
+#: The drafts a verification carries at most, and the prompt shape's tokens.
+DRAFTS = 3
+PROMPT_TOKENS = 1024
+
 #: The options of every deployment of the module: one GPU, three drafts a
 #: verification at most, and the same prepared shapes, so every deployment
 #: computes each request at the same shapes.
@@ -58,22 +73,20 @@ OPTIONS: dict[str, Any] = {
     "model": CHECKPOINTS["qwen3.6"].model,
     "served_model_name": SERVED_MODEL,
     "max_model_len": 4096,
-    "speculative_config": {"num_draft_tokens": 3},
+    "speculative_config": {"num_draft_tokens": DRAFTS},
     "cuda_graph_config": {
-        "prefill_token_sizes": [1024],
+        "prefill_token_sizes": [PROMPT_TOKENS],
         "decode_batch_sizes": [1, 2, 4, 8],
     },
 }
 
-#: The ``main`` of a deployment whose runner executes both functions of every
-#: step: no shape is captured.
+#: The ``main`` of a deployment whose runner executes every step: no shape is
+#: captured. The model is the built-in package's, as the graph runner's
+#: deployment serves it.
 EAGER = (
     "fn main() {\n"
-    "    uniserve::register::runner(\n"
-    "        uniserve::speculative::SpeculativeRunner::over(\n"
-    "            uniserve::runner::EagerRunner,\n"
-    "        ),\n"
-    "    );\n"
+    "    // Every step executes now, verifications and prompts alike.\n"
+    "    uniserve::register::runner(uniserve::runner::EagerRunner);\n"
     "}\n"
 )
 
@@ -102,8 +115,15 @@ ACCEPTED = "uniserve_spec_verify_accepted_tokens_total"
 REPLAYS = "uniserve_graph_replays_total"
 
 #: The line the scheduler writes the first time it measures a served shape's
-#: step time (`crates/engine/src/scheduler/package.rs`).
-MEASURED = "a served shape's step time is measured"
+#: step time (``backends/engine/src/scheduler/package.rs``), with the shape's
+#: tokens and rows.
+MEASURED = re.compile(
+    r"a served shape's step time is measured"
+    r".*?\btokens=(?P<tokens>\d+).*?\brequests=(?P<requests>\d+)"
+)
+
+#: The ANSI escapes of a log's colored fields.
+ESCAPES = re.compile(r"\x1b\[[0-9;]*m")
 
 #: How long the scheduler's report may take to count a verification, in
 #: seconds: thirty report periods.
@@ -176,6 +196,10 @@ def summed(server: Server, name: str) -> float:
 def accepted(server: Server) -> float:
     """The drafts the deployment's verifications accepted, once a report
     counts a verification that carried drafts.
+
+    The scheduler reports its statistics once a report period, and no event
+    announces a report, so the case reads the observation store until one
+    states a verification.
     """  # noqa: D205
     server.wait_until(
         lambda: admin.counter(server, VERIFICATIONS) > 0,
@@ -185,25 +209,7 @@ def accepted(server: Server) -> float:
     return admin.counter(server, ACCEPTED)
 
 
-def assert_close(expected: Ranked, actual: Ranked) -> None:
-    """Each response's tokens agree with the other's up to vLLM's near-tie
-    rule: where two tokens differ, each is among the other's ranked tokens,
-    and the responses are not compared past their first difference.
-    """  # noqa: D205
-    for index, (ours, theirs) in enumerate(zip(expected, actual, strict=True)):
-        for position, ((token, ranks), (other, other_ranks)) in enumerate(
-            zip(ours, theirs, strict=False)
-        ):
-            if token == other:
-                continue
-            assert other in ranks and token in other_ranks, (
-                f"prompt {index} differs at {position}: {token!r} against "
-                f"{other!r}"
-            )
-            break
-
-
-def test_a_runner_that_executes_both_functions_computes_what_the_graphs_compute(
+def test_an_eager_runner_over_mtp_serves_the_tokens_the_graph_runner_serves(
     deployments: Deployments, repository: Path
 ) -> None:
     responses: dict[str, Ranked] = {}
@@ -212,19 +218,16 @@ def test_a_runner_that_executes_both_functions_computes_what_the_graphs_compute(
         packaged = (
             {}
             if main is None
-            else {
-                "dependencies": dependencies(repository),
-                "main": main,
-            }
+            else {"dependencies": dependencies(repository), "main": main}
         )
         with deployments.serve(OPTIONS, name=name, **packaged) as server:
             responses[name] = [
                 ranked(server.base_url, prompt) for prompt in PROMPTS
             ]
-            counted[name] = {
-                "accepted": accepted(server),
-                "replays": summed(server, REPLAYS),
-            }
+            # The replays are read once a report counted the verifications,
+            # so both deployments' counts cover every response.
+            counted[name] = {"accepted": accepted(server)}
+            counted[name]["replays"] = summed(server, REPLAYS)
 
     (deployments.directory / "responses.json").write_text(
         json.dumps(
@@ -233,9 +236,13 @@ def test_a_runner_that_executes_both_functions_computes_what_the_graphs_compute(
             indent=1,
         )
     )
-    assert_close(responses["graphs"], responses["eager"])
+    pairs = zip(responses["graphs"], responses["eager"], strict=True)
+    for index, (graphs, eager) in enumerate(pairs):
+        chat.assert_logprobs_close(graphs, eager, f"prompt {index}")
+    # Both deployments speculated: their verifications accepted drafts.
     assert counted["graphs"]["accepted"] > 0, counted
     assert counted["eager"]["accepted"] > 0, counted
+    # The graph runner replayed its captures; the eager runner captured none.
     assert counted["graphs"]["replays"] > 0, counted
     assert counted["eager"]["replays"] == 0, counted
 
@@ -244,7 +251,9 @@ def test_a_schedule_reads_the_step_time_measured_at_each_served_shape(
     deployments: Deployments, repository: Path
 ) -> None:
     failures: list[str] = []
-    completed: list[int] = []
+    # One entry per request a loop sent: a loop sends its next request once
+    # its last one completed, and stops at the first failure.
+    issued: list[int] = []
     lock = threading.Lock()
 
     with deployments.serve(
@@ -257,9 +266,9 @@ def test_a_schedule_reads_the_step_time_measured_at_each_served_shape(
         def loop(prompt: str) -> None:
             while True:
                 with lock:
-                    if len(completed) >= LOOP_REQUESTS or failures:
+                    if len(issued) >= LOOP_REQUESTS or failures:
                         return
-                    completed.append(0)
+                    issued.append(0)
                 try:
                     ranked(server.base_url, prompt)
                 except httpx.HTTPError as error:
@@ -280,21 +289,29 @@ def test_a_schedule_reads_the_step_time_measured_at_each_served_shape(
         log = Path(server.log_path).read_text(errors="replace")
 
     # The log colours its fields; the lines are read without the escapes.
-    plain = re.sub(r"\x1b\[[0-9;]*m", "", log)
-    measured = [line for line in plain.splitlines() if MEASURED in line]
+    plain = ESCAPES.sub("", log)
+    measured = [
+        (int(match["tokens"]), int(match["requests"]))
+        for match in MEASURED.finditer(plain)
+    ]
     (deployments.directory / "measured.json").write_text(
         json.dumps(
             {
-                "requests": len(completed),
+                "requests": len(issued),
                 "accepted": drafts,
                 "measured": measured,
             },
             indent=1,
         )
     )
+    # Every request the loops sent completed.
     assert not failures, failures
     assert drafts > 0
-    # Every function a step of the deployment computes ran at a shape whose
-    # step time the base measured: prompts and verifications.
-    assert any("function=prefill" in line for line in measured), measured
-    assert any("function=verify" in line for line in measured), measured
+    # Every kind of step the deployment computes ran at a shape whose step
+    # time the base measured: a prompt at the prompt shape, and a
+    # verification at a shape whose rows each take the request's token and
+    # its drafts.
+    assert any(tokens == PROMPT_TOKENS for tokens, _ in measured), measured
+    assert any(
+        tokens == requests * (1 + DRAFTS) for tokens, requests in measured
+    ), measured

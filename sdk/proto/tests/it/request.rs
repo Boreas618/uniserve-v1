@@ -169,6 +169,10 @@ fn events_come_back_from_their_messages_unchanged() {
             kind: RejectionKind::Overloaded,
             message: "full".to_owned(),
         },
+        Event::Rejected {
+            kind: RejectionKind::Rejected,
+            message: "past its deadline".to_owned(),
+        },
         Event::Error {
             message: "lost".to_owned(),
         },

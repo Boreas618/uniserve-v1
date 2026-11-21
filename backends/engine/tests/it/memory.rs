@@ -152,6 +152,7 @@ fn head(server: &StorageServer) -> Client {
             deployment: DEPLOYMENT.into(),
             epoch: EPOCH,
             generation: 0,
+            claim: None,
         },
     )
     .unwrap()

@@ -3,23 +3,30 @@
 //! module from the next step and a rollback the one it replaced, and a schedule that traps is the
 //! package's fault: the scheduler serves the kept or a fresh instance, and a fresh instance that
 //! faults again before it decides a step fails it. A value the interface refuses is counted and
-//! forms nothing; on trial the kept schedule serves again.
+//! forms nothing; on trial the kept schedule serves again. A waiting request the schedule's
+//! `reject` names ends rejected before the step's `pick`, and a rejection the interface refuses
+//! rejects nothing.
 //!
 //! The deployment's module is `tests/deployment` (`Ranked`): requests by priority, faulting on
-//! the priorities its cases name.
+//! and rejecting the priorities its cases name.
 
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
 
 use engine::scheduler::{Message, Output};
-use proto::request::RequestId;
+use proto::request::{Event, RejectionKind, RequestId};
 
 use crate::harness::{Deployment, Harness, builtins, token};
 
 /// The priority of a request `Ranked` panics on, and of one it asks a token too many of.
 const TRAP: i32 = -1;
 const EXCESS: i32 = -2;
+
+/// The priority of a request `Ranked` rejects while it waits, panicking should `pick` be handed
+/// it, and of one whose rejection it names twice.
+const REJECTED: i32 = -3;
+const TWICE: i32 = -4;
 
 /// The suite's deployment module, built once for wasm32 with the cargo that runs the suite.
 fn ranked() -> registry::Module {
@@ -166,6 +173,84 @@ fn an_illegal_value_is_refused_and_the_serving_schedule_is_asked_again() {
     assert!(rolled_back(&harness).is_empty());
     assert_eq!(harness.failure(), None);
     assert!(harness.tokens(id).is_empty());
+}
+
+/// Request `id` of `priority`, a prompt of six tokens that generates three.
+fn ranked_token(id: u64, priority: i32) -> proto::request::GenerationRequest {
+    let mut request = token(id, 6, 3);
+    request.priority = priority;
+    request
+}
+
+/// A waiting request the schedule's `reject` names ends with a rejection of kind `Rejected` and
+/// never reaches `pick`, which would trap on it; the request beside it is served whole, and
+/// nothing is refused or rolled back.
+#[test]
+fn a_request_the_schedule_rejects_ends_rejected_before_any_pick() {
+    let mut harness = Deployment::tokens().schedule(ranked()).build();
+    let served = harness.submit(ranked_token(1, 0));
+    let rejected = harness.submit(ranked_token(2, REJECTED));
+    harness.settle(200);
+
+    let events = harness.events(rejected);
+    let [Event::Rejected { kind, .. }] = &events[..] else {
+        panic!("the rejected request's events: {events:?}");
+    };
+    assert_eq!(*kind, RejectionKind::Rejected);
+    assert_eq!(harness.tokens(served).len(), 3);
+
+    harness.next_report();
+    let refused: u64 = harness
+        .reports()
+        .into_iter()
+        .map(|report| report.schedule_refusals)
+        .sum();
+    assert_eq!(refused, 0);
+    assert!(rolled_back(&harness).is_empty());
+    assert_eq!(harness.failure(), None);
+}
+
+/// A `reject` answer that names a waiting request twice is refused whole: outside a trial it is
+/// counted and the serving schedule is asked again at the next step, so no request is rejected,
+/// not even the one it names once, and the step forms nothing.
+#[test]
+fn a_rejection_the_interface_refuses_rejects_nothing() {
+    let mut harness = Deployment::tokens().schedule(ranked()).build();
+    let twice = harness.submit(ranked_token(1, TWICE));
+    let once = harness.submit(ranked_token(2, REJECTED));
+    for _ in 0..20 {
+        harness.step();
+    }
+
+    harness.next_report();
+    let refused: u64 = harness
+        .reports()
+        .into_iter()
+        .map(|report| report.schedule_refusals)
+        .sum();
+    assert!(refused > 1, "{refused} refusals");
+    for id in [twice, once] {
+        assert!(harness.terminal(id).is_none(), "request {}", id.0);
+        assert!(harness.tokens(id).is_empty(), "request {}", id.0);
+    }
+    assert!(rolled_back(&harness).is_empty());
+    assert_eq!(harness.failure(), None);
+}
+
+/// A refused `reject` answer of a switched schedule on trial serves the schedule the trial kept,
+/// which computes the request the answer named twice.
+#[test]
+fn a_refused_rejection_on_trial_serves_the_kept_schedule() {
+    let mut harness = Deployment::tokens().build();
+    switch(&mut harness, Some(ranked())).unwrap();
+    let id = harness.submit(ranked_token(1, TWICE));
+    harness.settle(200);
+
+    let faults = rolled_back(&harness);
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert!(faults[0].contains("twice"), "{faults:?}");
+    assert_eq!(harness.tokens(id).len(), 3);
+    assert_eq!(harness.failure(), None);
 }
 
 /// Benchmarks the real engine scheduler thread (`engine::scheduler::Scheduler::step`) over

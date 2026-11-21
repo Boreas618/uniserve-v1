@@ -3,13 +3,17 @@
 //! [`registry::Registry`] of the built-in package `arrival` and the deployment's module, which
 //! covers it at the same key when it registers a schedule of its own.
 //!
-//! Every step the scheduler hands the schedule a [`Queue`]: its running requests and the waiting
-//! requests whose admission has not started, each in arrival order, and its worker groups that
-//! serve requests, numbered from zero in the order the scheduler lists them; and a [`Budget`]:
-//! the step's tokens and calls and the captured buckets. A request's fields
-//! (`pending`, `generated`, `priority`, ...) are read back through the registry's host,
-//! [`Records`], which holds them for the duration of the call. `pick` returns each group's batch;
-//! [`checked`] holds it to the interface, and the step forms its batches from what passes.
+//! Every step the scheduler hands the schedule a [`Queue`]: its running requests and its waiting
+//! requests, each in arrival order, and its worker groups that serve requests, numbered from zero
+//! in the order the scheduler lists them; and a [`Budget`]: the step's tokens and calls and the
+//! captured buckets. A request's fields (`pending`, `generated`, `priority`, `admitting`, ...)
+//! are read back through the registry's host, [`Records`], which holds them for the duration of
+//! the call. `reject` is asked first, on the queue alone: [`rejects_checked`] holds its answer to
+//! the interface, and the waiting requests it names end with `RejectionKind::Rejected` before
+//! `pick` is asked on the queue without them. `pick` returns each group's batch; [`checked`]
+//! holds it to the interface, and the step forms its batches from what passes. The base applies
+//! the answers it accepts exactly: it rejects, admits and computes no request a schedule did not
+//! name.
 //!
 //! What a schedule returns is checked before any of it is used, and a value the interface does
 //! not allow is the package's fault, as a trap or exhausted fuel is ([`Fault`]): the step forms
@@ -44,6 +48,7 @@ const KEY: &str = "schedule";
 /// The methods of `Schedule` in their declaration order (`uniserve::schedule`).
 const PICK: u32 = 0;
 const PREEMPT: u32 = 1;
+const REJECT: u32 = 2;
 
 /// The memory a schedule's instance may grow to: a step's queue of a few thousand requests and
 /// the package's own soft state.
@@ -52,8 +57,9 @@ const MEMORY: usize = 256 << 20;
 pub use super::types::Fault;
 
 /// The fields of a request record a schedule reads (`uniserve::base::RequestField`, in its
-/// order): priority, arrival, last output, generated tokens, pending tokens, and the positions
-/// whose results landed and those its steps on the device may commit.
+/// order): priority, arrival, last output, generated tokens, pending tokens, the positions
+/// whose results landed and those its steps on the device may commit, and whether its admission
+/// is under way.
 #[derive(Clone, Copy, Debug, Default)]
 struct Fields {
     priority: i32,
@@ -63,6 +69,7 @@ struct Fields {
     pending: u32,
     computed: u32,
     in_flight: u32,
+    admitting: bool,
 }
 
 /// The inputs the base serves a schedule's calls from during one call: the fields of every request
@@ -95,6 +102,7 @@ impl RequestStoreObject for Records {
             4 => u64::from(fields.pending),
             7 => u64::from(fields.computed),
             8 => u64::from(fields.in_flight),
+            9 => u64::from(fields.admitting),
             _ => 0,
         }
     }
@@ -241,8 +249,9 @@ impl Schedule {
         !self.recovering
     }
 
-    /// Updates the per-call wasmtime instruction fuel budget from the next `pick` / `preempt`
-    /// call onward without re-instantiating the serving schedule (`scheduler_config.schedule_fuel`).
+    /// Updates the per-call wasmtime instruction fuel budget from the next `reject` / `pick` /
+    /// `preempt` call onward without re-instantiating the serving schedule
+    /// (`scheduler_config.schedule_fuel`).
     pub(crate) fn set_fuel(&mut self, fuel: u64) {
         if self.fuel == fuel {
             return;
@@ -341,15 +350,28 @@ impl Schedule {
         )
     }
 
-    /// `pick` of the serving schedule on `queue` and `budget`, its fields responded from
-    /// `inputs`.
-    fn pick(
-        &mut self,
-        inputs: Inputs,
-        queue: &Queue,
-        budget: &Budget,
-    ) -> Result<Vec<Batch>, Fault> {
+    /// Responds the schedule's calls from `inputs`, the fields of the queue they are asked on,
+    /// until the next `serve`: what every `reject`, `pick` and `preempt` reads its requests
+    /// through.
+    fn serve(&mut self, inputs: Inputs) {
         *lock(&self.records.0) = inputs;
+    }
+
+    /// `reject` of the serving schedule on `queue`, its fields responded from the inputs last
+    /// served.
+    fn reject(&mut self, queue: &Queue) -> Result<Vec<ViewId>, Fault> {
+        self.calls += 1;
+
+        self.binding
+            .serving_mut()
+            .registry
+            .call(INTERFACE, KEY, REJECT, &(queue,))
+            .map_err(Fault::Package)
+    }
+
+    /// `pick` of the serving schedule on `queue` and `budget`, its fields responded from the
+    /// inputs last served.
+    fn pick(&mut self, queue: &Queue, budget: &Budget) -> Result<Vec<Batch>, Fault> {
         self.calls += 1;
 
         let batches = self
@@ -368,14 +390,8 @@ impl Schedule {
     }
 
     /// `preempt` of the serving schedule on `queue` and `shortage`, its fields responded from
-    /// `inputs`.
-    fn preempt(
-        &mut self,
-        inputs: Inputs,
-        queue: &Queue,
-        shortage: &Shortage,
-    ) -> Result<Vec<Victim>, Fault> {
-        *lock(&self.records.0) = inputs;
+    /// the inputs last served.
+    fn preempt(&mut self, queue: &Queue, shortage: &Shortage) -> Result<Vec<Victim>, Fault> {
         self.calls += 1;
 
         self.binding
@@ -447,8 +463,11 @@ pub(super) struct Stated {
     groups: Vec<usize>,
     /// The requests that run, with the queue's number of the group that holds each.
     running: HashMap<RequestId, Option<usize>>,
-    /// The requests that wait.
+    /// The requests that wait, those whose admission is under way among them.
     waiting: HashSet<RequestId>,
+    /// The waiting requests whose admission is under way: the step that names them again asks
+    /// their next round, and they are past rejection.
+    admitting: HashSet<RequestId>,
     fields: HashMap<u64, Fields>,
 }
 
@@ -533,6 +552,39 @@ pub(super) fn checked(
     }
     work.sort_by_key(|(place, _)| *place);
     Ok(work.into_iter().map(|(_, work)| work).collect())
+}
+
+/// `rejected`, as a schedule's `reject` returned it for a queue that stated `stated`, held to the
+/// interface: every id one of the queue's waiting requests whose admission has not started, each
+/// named once. The ids in the order the answer names them.
+///
+/// # Errors
+///
+/// [`Fault::Illegal`] naming the first id the interface does not allow; the answer is then
+/// applied in no part.
+pub(super) fn rejects_checked(
+    rejected: Vec<ViewId>,
+    stated: &Stated,
+) -> Result<Vec<RequestId>, Fault> {
+    let illegal = |reason: String| Err(Fault::Illegal(reason));
+    let mut seen = HashSet::with_capacity(rejected.len());
+
+    for id in &rejected {
+        let id = RequestId(id.0);
+        if !stated.waiting.contains(&id) {
+            return illegal(format!("rejected request {}, which does not wait", id.0));
+        }
+        if stated.admitting.contains(&id) {
+            return illegal(format!(
+                "rejected request {}, whose admission is under way",
+                id.0
+            ));
+        }
+        if !seen.insert(id) {
+            return illegal(format!("rejected request {} twice", id.0));
+        }
+    }
+    Ok(rejected.into_iter().map(|id| RequestId(id.0)).collect())
 }
 
 /// `victims`, as a schedule returned them for a shortage of `blocks` on a queue that stated
@@ -644,6 +696,8 @@ impl Scheduler {
             pending,
             computed,
             in_flight,
+            // A waiting request leaves `Waiting` when its admission's first round starts.
+            admitting: request.queued && request.status != RequestStatus::Waiting,
         }
     }
 
@@ -690,6 +744,7 @@ impl Scheduler {
             groups: groups.clone(),
             running: HashMap::new(),
             waiting: HashSet::new(),
+            admitting: HashSet::new(),
             fields: HashMap::new(),
         };
 
@@ -726,8 +781,12 @@ impl Scheduler {
         }
         let mut queued = Vec::with_capacity(waiting.len());
         for request in waiting {
+            let fields = self.fields(request);
             stated.waiting.insert(request.id);
-            stated.fields.insert(request.id.0, self.fields(request));
+            if fields.admitting {
+                stated.admitting.insert(request.id);
+            }
+            stated.fields.insert(request.id.0, fields);
             queued.push(View::new(ViewId(request.id.0), None));
         }
         inputs.fields.clone_from(&stated.fields);
@@ -944,16 +1003,28 @@ impl Scheduler {
         1 + request.drafts()
     }
 
-    /// The step's work: the schedule's `pick` on the step's queue, checked.
+    /// The step's work: the schedule's `reject` on the step's queue, checked, whose requests
+    /// end with `RejectionKind::Rejected`; then its `pick` on the queue without them, checked.
+    /// The queue is formed again only when a request was rejected.
     ///
     /// # Errors
     ///
-    /// The schedule's fault.
+    /// The schedule's fault. A refused `reject` answer ends no request and asks no `pick`.
     pub(super) fn pick(&mut self) -> Result<Vec<Work>, Fault> {
         self.ask_next()?;
-        let (queue, stated, inputs) = self.queue();
+        let (mut queue, mut stated, inputs) = self.queue();
+        self.schedule.serve(inputs);
+
+        let rejected = rejects_checked(self.schedule.reject(&queue)?, &stated)?;
+        if !rejected.is_empty() {
+            self.reject_named(&rejected);
+            let inputs;
+            (queue, stated, inputs) = self.queue();
+            self.schedule.serve(inputs);
+        }
+
         let budget = self.step_budget();
-        let batches = self.schedule.pick(inputs, &queue, &budget)?;
+        let batches = self.schedule.pick(&queue, &budget)?;
         let work = checked(&batches, &stated, &budget)?;
         self.schedule.decided();
         Ok(work)
@@ -980,7 +1051,8 @@ impl Scheduler {
             .unwrap_or(0);
         let offered: HashSet<u64> = blocks.iter().map(|block| block.id().0).collect();
         let shortage = Shortage::new(number, positions, blocks);
-        let victims = self.schedule.preempt(inputs, &queue, &shortage)?;
+        self.schedule.serve(inputs);
+        let victims = self.schedule.preempt(&queue, &shortage)?;
         victims_checked(victims, &stated, &offered)
     }
 
@@ -996,9 +1068,16 @@ impl Scheduler {
         tracing::warn!(scheduler = self.index, %fault, "the schedule faulted");
         if matches!(fault, Fault::Illegal(_)) {
             self.stats.schedule_refusals = self.stats.schedule_refusals.saturating_add(1);
-            if !self.schedule.on_trial() {
-                return;
-            }
+        }
+        self.schedule_refused(fault);
+    }
+
+    /// The tail of [`Self::schedule_failed`] for a fault already counted: a refused value leaves
+    /// the serving schedule in place outside a trial, and on trial the schedule it replaced serves
+    /// again; any other fault recovers the schedule or fails the scheduler.
+    pub(super) fn schedule_refused(&mut self, fault: Fault) {
+        if matches!(fault, Fault::Illegal(_)) && !self.schedule.on_trial() {
+            return;
         }
         if self.schedule.recoverable() && self.schedule.recover().is_ok() {
             return self.emit(super::Output::ScheduleRolledBack(fault.to_string()));
@@ -1013,6 +1092,8 @@ mod tests {
 
     use super::*;
 
+    /// Requests 1 and 2 run on the queue's groups 0 and 1; request 3 waits, and so does request
+    /// 4, whose admission is under way.
     fn stated() -> Stated {
         let fields = |pending| Fields {
             pending,
@@ -1021,8 +1102,14 @@ mod tests {
         Stated {
             groups: vec![0, 2],
             running: HashMap::from([(RequestId(1), Some(0)), (RequestId(2), Some(1))]),
-            waiting: HashSet::from([RequestId(3)]),
-            fields: HashMap::from([(1, fields(1)), (2, fields(5)), (3, fields(100))]),
+            waiting: HashSet::from([RequestId(3), RequestId(4)]),
+            admitting: HashSet::from([RequestId(4)]),
+            fields: HashMap::from([
+                (1, fields(1)),
+                (2, fields(5)),
+                (3, fields(100)),
+                (4, fields(100)),
+            ]),
         }
     }
 
@@ -1101,6 +1188,29 @@ mod tests {
         let batches = [batch(0, &[(1, 1), (3, 1)]), batch(1, &[(2, 1)])];
         let result = checked(&batches, &stated(), &budget(100, 1));
         assert!(matches!(result, Err(Fault::Illegal(_))), "{result:?}");
+    }
+
+    #[test]
+    fn a_rejection_names_waiting_requests_whose_admission_has_not_started_once_each() {
+        assert_eq!(rejects_checked(Vec::new(), &stated()).unwrap(), []);
+        assert_eq!(
+            rejects_checked(vec![ViewId(3)], &stated()).unwrap(),
+            [RequestId(3)]
+        );
+
+        let refused = [
+            ("a running request", vec![ViewId(3), ViewId(1)]),
+            ("a request the queue does not list", vec![ViewId(9)]),
+            ("a request whose admission is under way", vec![ViewId(4)]),
+            ("a waiting request twice", vec![ViewId(3), ViewId(3)]),
+        ];
+        for (what, rejected) in refused {
+            let result = rejects_checked(rejected, &stated());
+            assert!(
+                matches!(result, Err(Fault::Illegal(_))),
+                "{what}: {result:?}"
+            );
+        }
     }
 
     #[test]

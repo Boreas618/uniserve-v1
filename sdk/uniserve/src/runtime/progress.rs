@@ -30,7 +30,9 @@
 //!               drawn[t]     = sampling + depth(t)
 //!               cache[t]     = length + t
 //!               slots[t]     = tables[row, cache[t] / page] · page + cache[t] % page
-//!                              (NO_SLOT where the table holds no page)
+//!                              where writable[row, cache[t] / page] ≠ 0, NO_SLOT elsewhere
+//!                              (past the table, no page, or a page no batch may write)
+//!               refused[r]   = 1 when a token of the row takes NO_SLOT so, 0 otherwise
 //! every row     seq_lens[r]  = start + count                      start: staged, or the slot's length
 //!               draws[s, t]  = Philox(key, drawn[t], stage s)     s = 0 sampling, 1 acceptance
 //! ```
@@ -85,6 +87,9 @@ pub struct PrepareArgs<'a> {
     /// `[rows, pages]` U32: each row's page table, the call's own, the unit of each page of its
     /// keys and values (unit 0 for a page it holds none of).
     pub tables: &'a Tensor,
+    /// `[rows, pages]` U32: each entry's writable bit, nonzero where a batch may write the
+    /// page's block. A token of a row on the device writes only an entry whose bit is set.
+    pub writable: &'a Tensor,
     /// `[rows, 2]` U32: each row's random stream, the low and high words of its key.
     pub seeds: &'a Tensor,
     /// `[rows, state_pages]` U32: each row's writable recurrent-state checkpoint block table
@@ -110,6 +115,10 @@ pub struct PrepareArgs<'a> {
     /// `[rows]` U32: receives the physical block each row writes its recurrent-state checkpoint
     /// into (`u32::MAX` for no block).
     pub checkpoint_blocks: &'a mut Tensor,
+    /// `[rows]` U32: receives 1 for a row a token of which, placed on the device, names an entry
+    /// it may not write (past the table, without a page, or whose writable bit is clear) and so
+    /// writes nothing; 0 for every other row. The base fails the row's call on it.
+    pub refused: &'a mut Tensor,
     /// The tokens of a page of `tables`.
     pub page: usize,
     /// The tokens per recurrent-state checkpoint block of `state_tables`; `0` disables device
@@ -133,6 +142,7 @@ impl Op for PrepareInputs {
             Arg::Read(arguments.staged_positions),
             Arg::Read(arguments.staged_slots),
             Arg::Read(arguments.tables),
+            Arg::Read(arguments.writable),
             Arg::Read(arguments.seeds),
             Arg::Read(arguments.state_tables),
             Arg::Write(arguments.ids),
@@ -143,6 +153,7 @@ impl Op for PrepareInputs {
             Arg::Write(arguments.seq_lens),
             Arg::Write(arguments.checkpoints),
             Arg::Write(arguments.checkpoint_blocks),
+            Arg::Write(arguments.refused),
             Arg::from(arguments.page),
             Arg::from(arguments.state_page),
         ]
@@ -160,6 +171,7 @@ impl Op for PrepareInputs {
             staged_positions,
             staged_slots,
             tables,
+            writable,
             seeds,
             state_tables,
             ids,
@@ -170,6 +182,7 @@ impl Op for PrepareInputs {
             seq_lens,
             checkpoints,
             checkpoint_blocks,
+            refused,
             page,
             state_page,
         ] = listed(Self::NAME, arguments)?;
@@ -184,6 +197,7 @@ impl Op for PrepareInputs {
             staged_positions: staged_positions.read()?,
             staged_slots: staged_slots.read()?,
             tables: tables.read()?,
+            writable: writable.read()?,
             seeds: seeds.read()?,
             state_tables: state_tables.read()?,
             ids: ids.write()?,
@@ -194,6 +208,7 @@ impl Op for PrepareInputs {
             seq_lens: seq_lens.write()?,
             checkpoints: checkpoints.write()?,
             checkpoint_blocks: checkpoint_blocks.write()?,
+            refused: refused.write()?,
             page: page.integer()?,
             state_page: state_page.integer()?,
         })

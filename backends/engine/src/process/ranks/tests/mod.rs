@@ -77,6 +77,19 @@ fn stated(launch: &EngineArgs, ranks: &[LoadedRank]) -> storage::runtime::Open {
     layout(launch, ranks).unwrap()
 }
 
+/// The head of the engine of launch `generation` of `epoch` at `server`, under the deployment's
+/// claim of the epoch, which the test makes as the engine's daemon would.
+fn engine_head(server: &StorageServer, epoch: u64, generation: u64) -> StorageClient {
+    StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        epoch,
+        generation,
+        server.claim(epoch),
+    )
+    .unwrap()
+}
+
 #[test]
 fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_successor_maps_them() {
     let server = StorageServer::start();
@@ -98,9 +111,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     assert!(open.regions.iter().all(|region| region.segments.is_empty()));
     assert_eq!((open.regions[kv].units, open.regions[kv].limit), (0, units));
 
-    let mut client =
-        StorageClient::connect_head(&server.socket, DEPLOYMENT, launch.epoch, launch.engine)
-            .unwrap();
+    let mut client = engine_head(&server, launch.epoch, launch.engine);
     let mut pairs = client.open(open.clone()).unwrap();
     let opened = client.session().unwrap().1.clone();
     assert_eq!(pairs.len(), 1);
@@ -218,7 +229,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     let next_open = stated(&successor, &successors);
     assert_eq!(next_open.regions[kv].name, open.regions[kv].name);
 
-    let mut next_client = StorageClient::connect_head(&server.socket, DEPLOYMENT, 2, 2).unwrap();
+    let mut next_client = engine_head(&server, 2, 2);
     let _next_pairs = next_client.open(next_open.clone()).unwrap();
     let next_opened = next_client.session().unwrap().1.clone();
     assert_eq!(next_opened.regions[kv], (number, units - 1));
@@ -257,7 +268,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     assert_eq!(other_open.regions[kv].name, open.regions[kv].name);
     assert_eq!(other_open.regions[kv].limit, 2 * units);
 
-    let mut other_client = StorageClient::connect_head(&server.socket, DEPLOYMENT, 3, 3).unwrap();
+    let mut other_client = engine_head(&server, 3, 3);
     let _other_pairs = other_client.open(other_open).unwrap();
     let (held, other_opened) = {
         let (held, responded) = other_client.session().unwrap();
@@ -330,9 +341,7 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
     text_rank(&mut ranks).first = HELD;
     let open = stated(&launch, &ranks);
     let kv = usize::from(open.groups[0].regions[0][0]);
-    let mut lost =
-        StorageClient::connect_head(&server.socket, DEPLOYMENT, launch.epoch, launch.engine)
-            .unwrap();
+    let mut lost = engine_head(&server, launch.epoch, launch.engine);
     let _lost_pairs = lost.open(open.clone()).unwrap();
     let opened = lost.session().unwrap().1.clone();
     let created = open_ranks(&mut ranks, &open, &opened).unwrap();
@@ -355,9 +364,7 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
     text_rank(&mut relaunched).first = NUMBERING;
     text_rank(&mut relaunched).replaces = true;
     let relaunch_open = stated(&relaunch, &relaunched);
-    let mut head =
-        StorageClient::connect_head(&server.socket, DEPLOYMENT, relaunch.epoch, relaunch.engine)
-            .unwrap();
+    let mut head = engine_head(&server, relaunch.epoch, relaunch.engine);
     let _pairs = head.open(relaunch_open.clone()).unwrap();
     let relaunch_opened = head.session().unwrap().1.clone();
     assert_eq!(relaunch_opened.segments[kv], segments);
@@ -380,13 +387,7 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
     text_rank(&mut successors).units = NUMBERING;
     text_rank(&mut successors).first = NUMBERING;
     let successor_open = stated(&successor, &successors);
-    let mut next = StorageClient::connect_head(
-        &server.socket,
-        DEPLOYMENT,
-        successor.epoch,
-        successor.engine,
-    )
-    .unwrap();
+    let mut next = engine_head(&server, successor.epoch, successor.engine);
     let _next_pairs = next.open(successor_open.clone()).unwrap();
     let successor_opened = next.session().unwrap().1.clone();
     assert_eq!(successor_opened.segments[kv], segments);

@@ -153,7 +153,7 @@ packages/
   layers/               Reusable neural layers linked by model packages
   models/               Model packages (`deepseek-v41`, `minimax-h3`, `qwen3`, `qwen3-vl`, `qwen36`, `qwen36-mtp`, `qwen4-exp`)
   protocols/            Protocol packages (`dynamo`, `http-api`, `kv-events`, `openai`, `processors`, `sql-query`, `telemetry`)
-  schedules/            Schedule packages (`arrival`, `cache-aware`, `chunked-prefill`, `disaggregation`, `pd-schedule`, `prefill-share`, `priority`, `reclaim`, `shortest-first`, `speculation`)
+  schedules/            Schedule packages (`arrival`, `cache-aware`, `chunked-prefill`, `deadline`, `disaggregation`, `pd-schedule`, `prefill-share`, `priority`, `reclaim`, `shortest-first`, `speculation`)
   runners/              Runner policy packages (`graph-runner`)
   probes/               Built-in and reference probe packages (`latency`, `request-probes`, `step-probes`)
   controllers/          Controller and validation packages (`agreement`, `chunk`, `layout`)

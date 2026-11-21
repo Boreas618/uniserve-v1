@@ -51,8 +51,10 @@
 //!
 //! An exec of the process freezes the thread: it takes no request and reads
 //! no `completed` word, so no work starts, while the tasks run to their end
-//! and their completions are written. Once no task is outstanding the
-//! thread's whole state, every pool's image with its queue pairs, passes to
+//! and their completions are written. Once no task is outstanding, but those
+//! whose end can no longer be heard (a task of another host whose helper's
+//! connection failed, [`BufferPool::lost`]), the thread's whole state, every
+//! pool's image with its queue pairs and the blocks such tasks hold, passes to
 //! the process's next image ([`Pools::hand_over`], [`Thread::start`]); the
 //! queue pairs keep their indices, and requests submitted meanwhile wait in
 //! the rings.
@@ -109,6 +111,13 @@ pub(super) enum Notice {
     TaskEnded {
         number: u64,
         ok: bool,
+    },
+    /// `parts` of the pool task `number` that run on another host were lost: their helper's
+    /// connection to that host failed while they may still copy there, so their end is never
+    /// heard here.
+    PartsLost {
+        number: u64,
+        parts: usize,
     },
     PagesMoved {
         number: u64,
@@ -1121,6 +1130,16 @@ impl Pools {
         }
     }
 
+    /// The executor of a task was lost before it reported the task's end: the task failed, and
+    /// keeps its blocks until its end is reported ([`BufferPool::lost`]).
+    pub(super) fn lost(&mut self, deployment: &str, task: (QueueId, RequestId)) {
+        if let Some(hosted) = self.deployments.get_mut(deployment) {
+            hosted.pool.lost(task);
+            hosted.watch.acted(deployment, || Input::Lost(task));
+            hosted.dirty = true;
+        }
+    }
+
     /// The peer's connection closed: its borrows in every pool end.
     pub(super) fn peer_gone(&mut self, peer: u64) {
         for (deployment, hosted) in &mut self.deployments {
@@ -1216,10 +1235,19 @@ impl Pools {
         self.frozen = true;
     }
 
-    /// Whether the thread is frozen and no task of any pool is outstanding:
-    /// its state may pass to the process's next image.
-    pub(super) fn quiet(&self) -> bool {
-        self.frozen && self.deployments.values().all(|hosted| !hosted.pool.tasks())
+    /// Whether the thread is frozen and no task of any pool is outstanding but those of
+    /// `quarantined` (by deployment), whose end can no longer be heard: its state may pass to
+    /// the process's next image, which keeps the blocks those tasks hold.
+    pub(super) fn quiet(&self, quarantined: &BTreeSet<(String, (QueueId, RequestId))>) -> bool {
+        self.frozen
+            && self.deployments.iter().all(|(deployment, hosted)| {
+                let beside: Vec<(QueueId, RequestId)> = quarantined
+                    .iter()
+                    .filter(|(of, _)| of == deployment)
+                    .map(|(_, task)| *task)
+                    .collect();
+                !hosted.pool.tasks(&beside)
+            })
     }
 
     /// The thread's whole state for the process's next image: the bytes of every

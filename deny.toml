@@ -1,0 +1,29 @@
+# The dependency rule of the base's layers (`specs/core-audit.md` §2.1, `just rules`).
+#
+# `platform` (the device boundary: CUDA, NCCL, NVML, CUPTI) and `wasmtime` (the runtime of a
+# package's module) may be direct dependencies of backend crates only, the native code that
+# carries out the core's outputs. Every other crate, the core, the SDK's contracts, the daemon's
+# control path and every package included, reaches neither; a crate that depends on a backend
+# crate reaches them only through it. A backend crate is listed here by name, as the workspace's
+# `unsafe_code` ban lists the crates exempt from it by their own `[lints]` table.
+[graph]
+all-features = true
+# The rule holds of what a crate ships; a test of the daemon may reach a device to set one up.
+exclude-dev = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+deny = [
+  # The engine and the Storage Server reach devices themselves; `ops` launches and allocates on
+  # them; `uniserve-cli` sets up the process's device environment before it starts either;
+  # `testkit` drives the engine's backends in tests.
+  { crate = "platform", wrappers = ["engine", "ops", "storage-server", "uniserve-cli", "testkit"] },
+  # `registry` is the only runtime of modules; `testkit` instantiates modules in tests.
+  { crate = "wasmtime", wrappers = ["registry", "testkit"] },
+]
+
+# Licenses, advisories and sources are not this file's rule.
+[licenses]
+allow = []
+confidence-threshold = 0.0

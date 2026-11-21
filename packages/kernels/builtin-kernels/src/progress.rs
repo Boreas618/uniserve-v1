@@ -122,6 +122,12 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
             DType::U32,
             &[Some(rows), Some(pages)],
         )?;
+        operand(
+            "the writable bits",
+            args.writable,
+            DType::U32,
+            &[Some(rows), Some(pages)],
+        )?;
         operand("the seeds", args.seeds, DType::U32, &[Some(rows), Some(2)])?;
         operand(
             "the state tables",
@@ -157,6 +163,7 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
             DType::U32,
             &[Some(rows)],
         )?;
+        operand("the refusals", args.refused, DType::U32, &[Some(rows)])?;
         if rows == 0 {
             return Ok(());
         }
@@ -178,6 +185,7 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 ("staged_positions", pointer(DType::I32)),
                 ("staged_slots", pointer(DType::U32)),
                 ("tables", pointer(DType::U32)),
+                ("writable", pointer(DType::U32)),
                 ("seeds", pointer(DType::U32)),
                 ("state_tables", pointer(DType::U32)),
                 ("ids", pointer(DType::U32)),
@@ -188,6 +196,7 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 ("seq_lens", pointer(DType::U32)),
                 ("checkpoints", pointer(DType::U32)),
                 ("checkpoint_blocks", pointer(DType::U32)),
+                ("refused", pointer(DType::U32)),
                 ("tokens", integer.clone()),
                 ("pages", integer.clone()),
                 ("state_pages", integer.clone()),
@@ -212,6 +221,7 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 Arg::Read(args.staged_positions),
                 Arg::Read(args.staged_slots),
                 Arg::Read(args.tables),
+                Arg::Read(args.writable),
                 Arg::Read(args.seeds),
                 Arg::Read(args.state_tables),
                 Arg::Write(args.ids),
@@ -222,6 +232,7 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 Arg::Write(args.seq_lens),
                 Arg::Write(args.checkpoints),
                 Arg::Write(args.checkpoint_blocks),
+                Arg::Write(args.refused),
                 Arg::from(tokens),
                 Arg::from(pages),
                 Arg::from(state_pages),

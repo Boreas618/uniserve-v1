@@ -16,9 +16,12 @@ step:
   depth along the parents; a token past the slot's future tokens embeds id 0
   and continues the chain;
 - a token of a row on the device takes the cache position ``length + t`` and
-  its cache slot through the row's page table (none where the table holds no
-  page); every token up to its row's count takes two draws of its request's
-  stream at its draw position: stage
+  its cache slot through the row's page table, where the entry's writable bit
+  (``writable``) is set: a position past the table, without a page, or whose
+  page a batch may not write takes no cache slot, and its row is refused
+  (``refused``), so the device writes no block the host's ledger does not give
+  the row to write; every token up to its row's count takes two draws of its
+  request's stream at its draw position: stage
   0 chooses the token after it, stage 1 accepts a proposal there. A draw is
   Philox4x32-10 at the counter ``[position, 0, stage, 0]`` under the request's
   key, its first word's high 24 bits as a uniform in ``[0, 1)``: the base's
@@ -31,7 +34,10 @@ row of the slot tables), its first token in the step, its tokens, the tokens it
 takes in the step's layout, and, for a staged row, the draw and cache positions
 of its first token; a row whose ``start`` is ``NONE`` continues at its slot's
 length. A row's ``length + count`` is the keys its last token sees.
-``tables[r]`` is row ``r``'s page table, the call's own.
+``tables[r]`` is row ``r``'s page table, the call's own, and ``writable[r]``
+its writable bits, nonzero where a batch may write the entry. ``refused[r]``
+is 1 when a token of row ``r`` that the device places would write an entry it
+may not, 0 otherwise; the host fails the row's call on it.
 """
 
 import triton
@@ -69,6 +75,7 @@ def prepare_inputs(
     staged_positions,  # *i32 [tokens]
     staged_slots,  # *u32 [tokens]
     tables,  # *u32 [rows, pages]
+    writable,  # *u32 [rows, pages]
     seeds,  # *u32 [rows, 2]
     state_tables,  # *u32 [rows, state_pages]
     ids,  # *u32 [tokens]
@@ -79,6 +86,7 @@ def prepare_inputs(
     seq_lens,  # *u32 [rows]
     checkpoints,  # *u32 [rows]
     checkpoint_blocks,  # *u32 [rows]
+    refused,  # *u32 [rows]
     tokens,  # the step's tokens: the stride between two stages of `draws`
     pages,  # columns per row of `tables`
     state_pages,  # columns per row of `state_tables`
@@ -108,6 +116,7 @@ def prepare_inputs(
     draw_base = tl.load(sampling + slot).to(tl.int64)
     future_row = slot * width
     table = tables + row.to(tl.int64) * pages
+    allowed_row = writable + row.to(tl.int64) * pages
 
     end_pos = length + count
     tl.store(seq_lens + row, end_pos.to(tl.uint32))
@@ -139,6 +148,8 @@ def prepare_inputs(
     tl.store(checkpoints + row, cp.to(tl.uint32))
     tl.store(checkpoint_blocks + row, cb.to(tl.uint32))
 
+    # Whether a token the device places names an entry it may not write.
+    denied_any = tl.zeros([block], dtype=tl.int32)
     for start in range(0, extent, block):
         t = start + tl.arange(0, block)
         inside = t < extent
@@ -196,13 +207,19 @@ def prepare_inputs(
         )
 
         # The cache slot of the token's entry: its page's unit, through the
-        # row's page table, and its offset in the page.
+        # row's page table, and its offset in the page, for an entry whose
+        # writable bit is set. Any other token the device places writes nothing
+        # and refuses its row: a page past the table, a page without a unit, a
+        # page a batch may not write (a shared block).
         cache = length + t
         page = (cache // page_tokens).to(tl.int64)
-        unit = tl.load(table + page, mask=real & (page < pages), other=0)
+        in_table = real & (page < pages)
+        unit = tl.load(table + page, mask=in_table, other=0)
         unit = unit.to(tl.int64)
+        allowed = tl.load(allowed_row + page, mask=in_table, other=0)
+        writes = (unit != 0) & (allowed != 0)
         entry = tl.where(
-            unit != 0,
+            writes,
             unit * page_tokens + (cache % page_tokens).to(tl.int64),
             NONE,
         )
@@ -210,6 +227,8 @@ def prepare_inputs(
             staged_slots + at, mask=real & is_staged, other=NONE
         )
         entry = tl.where(is_staged, held_slot.to(tl.int64), entry)
+        denied = real & (held == NONE) & (~writes)
+        denied_any = tl.maximum(denied_any, denied.to(tl.int32))
 
         sample = _uniform(key0, key1, drawn_at, 0)
         accept = _uniform(key0, key1, drawn_at, 1)
@@ -226,3 +245,5 @@ def prepare_inputs(
         )
         tl.store(draws + at, tl.where(real, sample, 0.0), mask=inside)
         tl.store(draws + tokens + at, tl.where(real, accept, 0.0), mask=inside)
+
+    tl.store(refused + row, tl.max(denied_any, axis=0).to(tl.uint32))

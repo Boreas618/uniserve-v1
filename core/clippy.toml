@@ -1,0 +1,32 @@
+# The core reads no clock, opens nothing and starts nothing: time, bytes and completions arrive as
+# inputs, and every effect leaves as an output that a backend carries out (`specs/core-audit.md`
+# §2.1). Clippy reads only the nearest `clippy.toml`, so this one repeats the workspace's.
+disallowed-methods = [
+  { path = "std::time::Instant::now", reason = "time is an input of the machine" },
+  { path = "std::time::SystemTime::now", reason = "time is an input of the machine" },
+  { path = "std::thread::spawn", reason = "a machine starts nothing" },
+  { path = "std::thread::scope", reason = "a machine starts nothing" },
+  { path = "std::process::Command::new", reason = "a machine starts nothing" },
+  { path = "std::fs::read", reason = "a machine opens nothing" },
+  { path = "std::fs::read_to_string", reason = "a machine opens nothing" },
+  { path = "std::fs::write", reason = "a machine opens nothing" },
+  { path = "std::fs::read_dir", reason = "a machine opens nothing" },
+  { path = "std::fs::create_dir_all", reason = "a machine opens nothing" },
+  { path = "std::fs::remove_file", reason = "a machine opens nothing" },
+  { path = "std::env::var", reason = "a machine's configuration is an input" },
+]
+disallowed-types = [
+  { path = "std::fs::File", reason = "a machine opens nothing" },
+  { path = "std::fs::OpenOptions", reason = "a machine opens nothing" },
+  { path = "std::net::TcpStream", reason = "a machine opens nothing" },
+  { path = "std::net::TcpListener", reason = "a machine opens nothing" },
+  { path = "std::net::UdpSocket", reason = "a machine opens nothing" },
+  { path = "std::os::unix::net::UnixStream", reason = "a machine opens nothing" },
+  { path = "std::os::unix::net::UnixListener", reason = "a machine opens nothing" },
+  { path = "std::time::Instant", reason = "time is an input of the machine" },
+  { path = "std::time::SystemTime", reason = "time is an input of the machine" },
+]
+
+# A failed unwrap in a test is the test's failure report (the workspace's `clippy.toml`).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

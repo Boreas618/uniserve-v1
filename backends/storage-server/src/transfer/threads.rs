@@ -31,7 +31,13 @@
 //!   stream. A task ends when its last chunk completed: complete, cancelled or
 //!   failed. A cancelled or failed task's queued pieces leave at once, and it
 //!   ends once its submitted chunks completed, since only then are its regions
-//!   free of copies.
+//!   free of copies: a cancellation never cuts the wait for a chunk in flight.
+//!   A network chunk the transport neither reports complete nor shows stopped,
+//!   past its bound or after a failure, may still read and write its regions:
+//!   its task ends lost ([`TaskStatus::Lost`]), and the chunk's transfer and
+//!   the mappings and holds of its ends stay with the process for its life
+//!   ([`Copied::Lost`]), so the transport never writes storage released or
+//!   mapped anew.
 //! - **Links from other hosts.** The calibration states the rate of copies from
 //!   another host into each end of this host, over the NVLink fabric and by READ;
 //!   the first copy thread of such a link reports the link at that rate, so the
@@ -171,8 +177,9 @@ impl Piece {
     }
 }
 
-/// Maximum wait time past a network chunk's expected arrival before timing out so a wedged
-/// RDMA operation or hung peer cannot pin copy threads forever.
+/// Maximum wait time past a network chunk's expected arrival, so a wedged RDMA operation or hung
+/// peer cannot pin a copy thread forever: a chunk not seen to end by then is lost
+/// ([`Copied::Lost`]), and its regions stay held.
 const NETWORK_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A task as the copy threads run it.
@@ -182,11 +189,9 @@ struct TaskState {
     /// Chunks submitted, or waiting for their budget, and not completed.
     running: usize,
     copied: u64,
-    /// How the task ends, once a cancellation or a failure decided it.
+    /// How the task ends, once a cancellation, a failure or a lost chunk decided it; a lost
+    /// chunk decides it whatever decided it before.
     end: Option<TaskStatus>,
-    /// Shared cancellation/abort signal observed by network transfer waits so cancelled or failed
-    /// tasks interrupt in-flight RDMA polling immediately.
-    cancelled: Arc<AtomicBool>,
     reported: Instant,
     /// When the task's pieces were queued, and how many there were: the
     /// task's time on the copy threads, which its end reports.
@@ -296,12 +301,15 @@ struct State {
     remote_links: Vec<LinkBandwidth>,
     /// Links from other hosts reported so far.
     reported_links: HashSet<Link>,
+    /// What lost chunks may still use ([`Copied::Lost`]): kept while the process runs, since
+    /// only the process's end shows that the transport stopped using it.
+    stranded: Vec<Box<dyn Send>>,
 }
 
 /// What a copy thread does next.
 enum Next {
-    /// Copy this chunk, observing its task's cancellation flag while waiting for completion.
-    Chunk(Piece, Arc<AtomicBool>),
+    /// Copy this chunk.
+    Chunk(Piece),
     /// Nothing is queued: complete the oldest chunk in flight.
     Busy,
     /// Nothing is queued or in flight: the thread ends.
@@ -310,8 +318,8 @@ enum Next {
 
 impl State {
     /// One chunk of at most `chunk` bytes off the front piece of the
-    /// highest priority `copy thread` has, paired with its task's cancellation flag.
-    fn take(&mut self, thread: &ThreadKey, chunk: u64) -> Option<(Piece, Arc<AtomicBool>)> {
+    /// highest priority `copy thread` has.
+    fn take(&mut self, thread: &ThreadKey, chunk: u64) -> Option<Piece> {
         let queue = self.queues.get_mut(thread)?;
         let level = queue.levels.iter_mut().find(|level| !level.is_empty())?;
         let front = level.front_mut()?;
@@ -336,16 +344,13 @@ impl State {
         if whole {
             level.pop_front();
         }
-        let cancelled = if let Some(task) = self.tasks.get_mut(&taken.task) {
+        if let Some(task) = self.tasks.get_mut(&taken.task) {
             if whole {
                 task.pieces -= 1;
             }
             task.running += 1;
-            Arc::clone(&task.cancelled)
-        } else {
-            Arc::new(AtomicBool::new(true))
-        };
-        Some((taken, cancelled))
+        }
+        Some(taken)
     }
 
     /// Take every queued piece of `task` out of its queue. The caller drops
@@ -405,33 +410,45 @@ impl State {
         false
     }
 
-    /// A chunk of `task` completed, copying `bytes`, or failed. Returns
-    /// whether a report was made, and the pieces a failure dequeued.
+    /// A chunk of `task` completed, copying `bytes`, failed, or was lost. Returns
+    /// whether a report was made, and the pieces a failure or a loss dequeued.
     fn complete(
         &mut self,
         task: u64,
         bytes: u64,
-        failure: Option<String>,
+        copied: Copied,
         now: Instant,
         progress: Duration,
     ) -> (bool, Vec<Piece>) {
+        let (end, held) = match copied {
+            Copied::Whole => (None, None),
+            Copied::Failed(message) => (
+                Some(TaskStatus::Failed {
+                    failure: TaskFailure::Copy,
+                    message,
+                }),
+                None,
+            ),
+            Copied::Lost { message, held } => (Some(TaskStatus::Lost { message }), Some(held)),
+        };
+        // A lost chunk's transfer and ends outlive its task, whatever becomes of the task.
+        self.stranded.extend(held);
         let Some(state) = self.tasks.get_mut(&task) else {
             return (false, Vec::new());
         };
         state.running -= 1;
-        let dequeued = match failure {
+        let dequeued = match end {
             None => {
                 state.copied += bytes;
                 Vec::new()
             }
-            Some(message) => {
-                if state.end.is_none() {
-                    state.end = Some(TaskStatus::Failed {
-                        failure: TaskFailure::Copy,
-                        message,
-                    });
+            Some(end) => {
+                let lost = matches!(end, TaskStatus::Lost { .. });
+                if state.end.is_none()
+                    || (lost && !matches!(state.end, Some(TaskStatus::Lost { .. })))
+                {
+                    state.end = Some(end);
                 }
-                state.cancelled.store(true, Ordering::Release);
                 self.dequeue(task)
             }
         };
@@ -563,8 +580,8 @@ impl Shared {
     /// queue empty, so a piece queued after it starts a new thread.
     fn next(&self, thread: &ThreadKey, chunk: u64, busy: bool) -> Next {
         let mut state = self.lock();
-        if let Some((piece, cancelled)) = state.take(thread, chunk) {
-            return Next::Chunk(piece, cancelled);
+        if let Some(piece) = state.take(thread, chunk) {
+            return Next::Chunk(piece);
         }
         if busy {
             return Next::Busy;
@@ -613,13 +630,13 @@ impl Shared {
         }
     }
 
-    /// `piece`, a chunk, completed or failed; the caller drops it after.
-    fn complete(&self, piece: &Piece, failure: Option<String>) {
-        let failed = failure.is_some();
+    /// `piece`, a chunk, completed, failed or was lost; the caller drops it after.
+    fn complete(&self, piece: &Piece, copied: Copied) {
+        let failed = !matches!(copied, Copied::Whole);
         let (reported, dequeued) = self.lock().complete(
             piece.task,
             piece.copied(),
-            failure,
+            copied,
             Instant::now(),
             self.progress(),
         );
@@ -636,8 +653,8 @@ impl Shared {
     /// Fail every chunk queued for `thread` with `message`, until nothing is
     /// queued: the thread cannot copy. It ends when its queue is idle.
     fn refuse(&self, thread: &ThreadKey, message: &str) {
-        while let Next::Chunk(piece, _) = self.next(thread, u64::MAX, false) {
-            self.complete(&piece, Some(message.to_owned()));
+        while let Next::Chunk(piece) = self.next(thread, u64::MAX, false) {
+            self.complete(&piece, Copied::Failed(message.to_owned()));
         }
     }
 }
@@ -682,6 +699,7 @@ impl CopyThreads {
                     reports: Vec::new(),
                     remote_links: Vec::new(),
                     reported_links: HashSet::new(),
+                    stranded: Vec::new(),
                 }),
                 paced: Condvar::new(),
                 wake,
@@ -716,7 +734,6 @@ impl CopyThreads {
                 running: 0,
                 copied: 0,
                 end: None,
-                cancelled: Arc::new(AtomicBool::new(false)),
                 reported: now,
                 queued: now,
                 queued_pieces: pieces.len(),
@@ -746,8 +763,8 @@ impl CopyThreads {
     }
 
     /// Cancel task `task`: its queued pieces leave, its chunks waiting for
-    /// their budget are abandoned, in-flight network waits are interrupted, and
-    /// it ends once its submitted chunks completed.
+    /// their budget are abandoned, and it ends once its submitted chunks
+    /// completed, or were lost.
     pub(super) fn cancel(&mut self, task: u64) {
         let mut state = self.shared.lock();
         let Some(entry) = state.tasks.get_mut(&task) else {
@@ -756,7 +773,6 @@ impl CopyThreads {
         if entry.end.is_none() {
             entry.end = Some(TaskStatus::Cancelled);
         }
-        entry.cancelled.store(true, Ordering::Release);
         let dequeued = state.dequeue(task);
         let reported = state.report(task, Instant::now(), self.shared.progress());
         drop(state);
@@ -829,11 +845,10 @@ impl CopyThreads {
             let task_ids: Vec<u64> = state.tasks.keys().copied().collect();
             let mut dequeued = Vec::new();
             for task in task_ids {
-                if let Some(entry) = state.tasks.get_mut(&task) {
-                    if entry.end.is_none() {
-                        entry.end = Some(TaskStatus::Cancelled);
-                    }
-                    entry.cancelled.store(true, Ordering::Release);
+                if let Some(entry) = state.tasks.get_mut(&task)
+                    && entry.end.is_none()
+                {
+                    entry.end = Some(TaskStatus::Cancelled);
                 }
                 dequeued.extend(state.dequeue(task));
             }
@@ -923,9 +938,24 @@ trait Copier {
     /// runs.
     fn submit(&mut self, piece: &Piece) -> Result<Self::Flight, String>;
 
-    /// Wait until `flight` completed; returns why it failed. `cancelled` becomes set if the
-    /// owning task is cancelled, fails, or shuts down while `flight` is in flight.
-    fn complete(&mut self, flight: Self::Flight, cancelled: &AtomicBool) -> Option<String>;
+    /// Wait until `flight`, the copy of `piece`, completed, whatever became of its task meanwhile:
+    /// returns how it came out.
+    fn complete(&mut self, piece: &Piece, flight: Self::Flight) -> Copied;
+}
+
+/// How a submitted chunk's copy came out, as its copier saw it.
+enum Copied {
+    /// Every byte arrived.
+    Whole,
+    /// The copy failed, and touches its regions no more.
+    Failed(String),
+    /// The copy was not seen to end: it may still read its source and write its destination.
+    /// `held` is what it may still use, its transfer and its piece with the mappings and holds
+    /// of its ends, which the process keeps for its life.
+    Lost {
+        message: String,
+        held: Box<dyn Send>,
+    },
 }
 
 /// Run `thread`'s chunks with `copier`, sized by the link's `cost`, until
@@ -933,8 +963,7 @@ trait Copier {
 fn run<C: Copier>(shared: &Shared, thread: &ThreadKey, copier: &mut C, cost: Cost) {
     let mut chunk = shared.chunk();
     let mut sizing = Sizing::of(cost, chunk, shared.page, C::ASYNCHRONOUS);
-    let mut flight: VecDeque<(Piece, Arc<AtomicBool>, C::Flight)> =
-        VecDeque::with_capacity(sizing.depth);
+    let mut flight: VecDeque<(Piece, C::Flight)> = VecDeque::with_capacity(sizing.depth);
     loop {
         // A chunk time the server changed sizes the next chunk; the chunks in flight keep theirs.
         let paced = shared.chunk();
@@ -942,14 +971,14 @@ fn run<C: Copier>(shared: &Shared, thread: &ThreadKey, copier: &mut C, cost: Cos
             chunk = paced;
             sizing = Sizing::of(cost, chunk, shared.page, C::ASYNCHRONOUS);
         }
-        let (piece, cancelled) = match shared.next(thread, sizing.bytes, !flight.is_empty()) {
-            Next::Chunk(piece, cancelled) => (piece, cancelled),
+        let piece = match shared.next(thread, sizing.bytes, !flight.is_empty()) {
+            Next::Chunk(piece) => piece,
             Next::Busy => {
                 // Nothing is queued: the oldest chunk in flight completes
                 // first.
-                if let Some((piece, cancelled, submitted)) = flight.pop_front() {
-                    let failure = copier.complete(submitted, &cancelled);
-                    shared.complete(&piece, failure);
+                if let Some((piece, submitted)) = flight.pop_front() {
+                    let copied = copier.complete(&piece, submitted);
+                    shared.complete(&piece, copied);
                 }
                 continue;
             }
@@ -959,17 +988,17 @@ fn run<C: Copier>(shared: &Shared, thread: &ThreadKey, copier: &mut C, cost: Cos
             continue;
         }
         match copier.submit(&piece) {
-            Ok(submitted) => flight.push_back((piece, cancelled, submitted)),
+            Ok(submitted) => flight.push_back((piece, submitted)),
             Err(message) => {
-                shared.complete(&piece, Some(message));
+                shared.complete(&piece, Copied::Failed(message));
                 continue;
             }
         }
         if flight.len() >= sizing.depth
-            && let Some((piece, cancelled, submitted)) = flight.pop_front()
+            && let Some((piece, submitted)) = flight.pop_front()
         {
-            let failure = copier.complete(submitted, &cancelled);
-            shared.complete(&piece, failure);
+            let copied = copier.complete(&piece, submitted);
+            shared.complete(&piece, copied);
         }
     }
 }
@@ -1073,11 +1102,11 @@ impl Copier for DeviceCopier {
         Ok(completion)
     }
 
-    fn complete(&mut self, completion: Event, _cancelled: &AtomicBool) -> Option<String> {
+    fn complete(&mut self, _piece: &Piece, completion: Event) -> Copied {
         if let Err(error) = completion.synchronize() {
             fatal("waiting for a copy", &error);
         }
-        None
+        Copied::Whole
     }
 }
 
@@ -1108,8 +1137,8 @@ impl Copier for HostCopier {
         Ok(())
     }
 
-    fn complete(&mut self, (): (), _cancelled: &AtomicBool) -> Option<String> {
-        None
+    fn complete(&mut self, _piece: &Piece, (): ()) -> Copied {
+        Copied::Whole
     }
 }
 
@@ -1137,19 +1166,32 @@ impl Copier for NetworkCopier<'_> {
         Ok((transfer, self.due))
     }
 
-    fn complete(
-        &mut self,
-        (transfer, due): Self::Flight,
-        cancelled: &AtomicBool,
-    ) -> Option<String> {
-        // A READ that failed (another host or the network failed) fails its
-        // task, not the process: no CUDA context took part in it.
-        let failure = transfer
-            .wait(due, NETWORK_WAIT_TIMEOUT, Some(cancelled))
-            .err()
-            .map(|error| format!("a transfer with another host failed: {error}"));
-        tracing::debug!(failure, "a transfer with another host ended");
-        failure
+    fn complete(&mut self, piece: &Piece, (mut transfer, due): Self::Flight) -> Copied {
+        // A READ or a WRITE that failed (another host or the network failed) fails its task, not
+        // the process: no CUDA context took part in it. It frees its regions only once the
+        // transport saw it end or stop.
+        let Err(error) = transfer.wait(due, NETWORK_WAIT_TIMEOUT) else {
+            tracing::debug!(task = piece.task, "a transfer with another host completed");
+            return Copied::Whole;
+        };
+        let message = format!("a transfer with another host failed: {error}");
+        if transfer.settle() {
+            tracing::debug!(
+                task = piece.task,
+                message,
+                "a transfer with another host ended"
+            );
+            return Copied::Failed(message);
+        }
+        tracing::error!(
+            task = piece.task,
+            message,
+            "a transfer with another host was not seen to end; its regions stay held while this process runs"
+        );
+        Copied::Lost {
+            message,
+            held: Box::new((piece.clone(), transfer)),
+        }
     }
 }
 

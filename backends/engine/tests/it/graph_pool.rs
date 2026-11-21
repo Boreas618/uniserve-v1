@@ -36,6 +36,7 @@ fn rank(server: &StorageServer) -> (Client, Arc<StorageClient>) {
             deployment: DEPLOYMENT.into(),
             epoch: EPOCH,
             generation: 0,
+            claim: None,
         },
     )
     .unwrap();

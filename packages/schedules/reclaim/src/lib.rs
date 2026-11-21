@@ -15,11 +15,13 @@
 //! first among equals, to the group with the most free positions while it holds the whole
 //! prompt. Admission is the mirror of the victims' order, so a request given up for its low
 //! priority also continues after every request of higher priority that waits with it.
+//!
+//! It rejects no request: a waiting request waits until a step admits it.
 
 use std::cmp::Reverse;
 
 use uniserve::register;
-use uniserve::request::Request;
+use uniserve::request::{Request, RequestId};
 use uniserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
 
 /// Shared blocks first, least recently used; then the lowest-priority, latest requests.
@@ -95,6 +97,10 @@ impl Schedule for Reclaim {
             .map(Victim::from)
             .chain(requests.into_iter().map(Victim::from))
             .collect()
+    }
+
+    fn reject(&mut self, _queue: &Queue) -> Vec<RequestId> {
+        Vec::new()
     }
 }
 

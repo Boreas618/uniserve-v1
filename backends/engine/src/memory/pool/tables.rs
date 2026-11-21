@@ -17,6 +17,15 @@
 //! `p` across `span` consecutive entries `p · span + run` mapping to `run · units + unit` (or `0`
 //! on release). The state group's writable checkpoint positions (`< width`) are mirrored in a
 //! dedicated `[slots + 1, width]` table initialized to [`nn::NO_SLOT`].
+//!
+//! Every entry of an attention group's table carries a **writable bit** beside its unit, in a
+//! plane of the same layout, `[slots + 1, width]` of `u32`: `1` where a batch may write the
+//! entry's block (a private block its owner was given by `Allocated`, `Cloned` or `Imported`,
+//! not yet committed or replicated, as the change states it), `0` everywhere else, the padding
+//! row and every position without an entry included. A kernel that computes write positions on
+//! the device from a table (`prepare_inputs`) reads the bit of the entry it would write and
+//! writes nothing where it is clear: the unit plane alone is what a reader addresses, so a shared
+//! block stays readable and is never a write target, whatever the device computed.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -43,12 +52,16 @@ pub(crate) struct PageTables {
     /// Each attention group's pooled table on the host, `[slots + 1, width]` row-major, by the
     /// group's index among the attention groups.
     rows: Vec<Vec<u32>>,
+    /// Each attention group's writable bits on the host, in the layout of `rows`: `1` where a
+    /// batch may write the entry (module documentation).
+    writable: Vec<Vec<u32>>,
     /// The state group's writable checkpoint table on the host, `[slots + 1, width]` row-major,
     /// initialized to [`nn::NO_SLOT`], when `layout` keeps a state group. Read by device
     /// `prepare_inputs` to compute `checkpoint_blocks` without host per-step lookups.
     state_rows: Option<Vec<u32>>,
-    /// The pooled tables on the device, attention groups followed by the optional state table in
-    /// one storage, each `[slots + 1, width]`; `None` for tables that hold no device.
+    /// The pooled tables on the device in one storage, each `[slots + 1, width]`: the attention
+    /// groups' tables, then the optional state table, then the attention groups' writable bits;
+    /// `None` for tables that hold no device.
     device: Option<Arc<Storage>>,
 }
 
@@ -56,7 +69,9 @@ impl PageTables {
     /// The device bytes of the pooled tables of `layout` for `slots` request slots and rows of
     /// `width` pages.
     pub(crate) fn device_bytes(layout: &CacheLayout, slots: u32, width: u32) -> u64 {
-        let count = layout.attention_groups() as u64 + u64::from(layout.state_group().is_some());
+        // Per attention group its table and its writable bits, and the state group's table.
+        let count =
+            2 * layout.attention_groups() as u64 + u64::from(layout.state_group().is_some());
         count * (u64::from(slots) + 1) * u64::from(width) * 4
     }
 
@@ -76,6 +91,7 @@ impl PageTables {
 
         let entries = (slots as usize + 1) * width as usize;
         let rows = vec![vec![0; entries]; layout.attention_groups()];
+        let writable = rows.clone();
         let state_rows = layout
             .state_group()
             .map(|_| vec![nn::NO_SLOT; entries]);
@@ -86,14 +102,16 @@ impl PageTables {
             width,
             units,
             rows,
+            writable,
             state_rows,
             device: None,
         })
     }
 
     /// Tables as [`Self::meta`] makes them, mirrored on `device`: the pooled tables are
-    /// allocated there and initialized on `stream` (zeros for attention tables, [`nn::NO_SLOT`]
-    /// for the optional state checkpoint table), which is synchronized before returning.
+    /// allocated there and initialized on `stream` (zeros for attention tables and their
+    /// writable bits, [`nn::NO_SLOT`] for the optional state checkpoint table), which is
+    /// synchronized before returning.
     pub(crate) fn open(
         layout: Arc<CacheLayout>,
         slots: u32,
@@ -109,14 +127,22 @@ impl PageTables {
         let entries = (slots as usize + 1) * width as usize;
         let attn_words = tables.rows.len() * entries;
 
-        // SAFETY: each fill spans its slice of the newly allocated `storage`; `stream` is
+        // Each fill spans its slice of the newly allocated `storage` (`device_bytes`: the
+        // attention tables, the state table, the attention tables' writable bits); `stream` is
         // synchronized before returning.
         if attn_words > 0 {
+            // SAFETY: the attention tables, the storage's first `attn_words` words.
             unsafe { memset_d32(storage.address(), 0, attn_words, stream) }?;
         }
         if tables.state_rows.is_some() {
             let offset = (attn_words * 4) as u64;
+            // SAFETY: the state table, the `entries` words after the attention tables.
             unsafe { memset_d32(storage.address() + offset, nn::NO_SLOT, entries, stream) }?;
+        }
+        if attn_words > 0 {
+            let offset = tables.writable_offset(0) as u64;
+            // SAFETY: the writable bits, the storage's last `attn_words` words.
+            unsafe { memset_d32(storage.address() + offset, 0, attn_words, stream) }?;
         }
         stream.synchronize()?;
 
@@ -177,6 +203,42 @@ impl PageTables {
             .ok_or_else(|| Error::Invalid(format!("the cache has no attention group {group}")))
     }
 
+    /// The writable bits of attention group `group`'s table as a `[slots + 1, width]` U32 tensor
+    /// (module documentation): on the device, or a meta tensor for tables that hold none.
+    pub(crate) fn writable_table(&self, group: usize) -> Result<Tensor> {
+        if group >= self.writable.len() {
+            return Err(Error::Invalid(format!(
+                "the cache has no attention group {group}"
+            )));
+        }
+        let shape = [self.slots as usize + 1, self.width as usize];
+
+        match &self.device {
+            // SAFETY: as for `table`: the tables own the storage, and only the row writes of
+            // `apply` write it, in stream order.
+            Some(storage) => unsafe {
+                storage.external(self.writable_offset(group), shape.as_slice(), DType::U32)
+            },
+            // SAFETY: a meta tensor has no data and its address is never read.
+            None => unsafe { lend(0, shape.as_slice(), DType::U32, None) },
+        }
+    }
+
+    /// The writable bits of attention group `group`'s table on the host, `[slots + 1, width]`
+    /// row-major: what the device's bits are once the changes applied so far completed.
+    #[cfg(test)]
+    pub(crate) fn host_writable(&self, group: usize) -> &[u32] {
+        &self.writable[group]
+    }
+
+    /// The byte offset of attention group `group`'s writable bits in the device storage, past
+    /// every attention table and the state table.
+    fn writable_offset(&self, group: usize) -> usize {
+        let table_bytes = (self.slots as usize + 1) * self.width as usize * 4;
+        let before = self.rows.len() + usize::from(self.state_rows.is_some()) + group;
+        before * table_bytes
+    }
+
     /// The state group's writable checkpoint table as a `[slots + 1, width]` U32 tensor
     /// (`nn::NO_SLOT` where unmapped or read-only), or `None` for a layout with no state group.
     pub(crate) fn state_table(&self) -> Result<Option<Tensor>> {
@@ -199,7 +261,8 @@ impl PageTables {
 
     /// Writes `changes`, the device block table's changes since the last batch, into the
     /// pooled tables: each change of an attention group's class sets the entry at its position
-    /// of its slot's row to its run's unit (or `0`), and each change of the state group's class
+    /// of its slot's row to its run's unit (or `0`) and the entry's writable bit to whether a
+    /// batch may write it, and each change of the state group's class
     /// at a checkpoint position (`position < width`) sets its writable checkpoint block (or
     /// [`nn::NO_SLOT`] when released or read-only). Every change is checked first, and nothing
     /// changes when one is refused.
@@ -215,8 +278,8 @@ impl PageTables {
             ));
         }
 
-        // Each attention change as `(attention group, row, entry, unit)` and each state
-        // checkpoint change as `(row, entry, block_or_no_slot)`.
+        // Each attention change as `(attention group, row, entry, unit, writable bit)` and each
+        // state checkpoint change as `(row, entry, block_or_no_slot)`.
         let mut entries = Vec::new();
         let mut state_entries = Vec::new();
         let state_group = self.layout.state_group();
@@ -284,6 +347,8 @@ impl PageTables {
                     )));
                 }
             };
+            // A position without a unit is no write target, whatever the change states.
+            let writable = u32::from(unit != 0 && change.writable);
             for run in 0..span {
                 let entry = base + run;
                 if entry < self.width {
@@ -292,15 +357,16 @@ impl PageTables {
                     } else {
                         run * self.units + unit
                     };
-                    entries.push((group, row as usize, entry as usize, mapped));
+                    entries.push((group, row as usize, entry as usize, mapped, writable));
                 }
             }
         }
 
         let width = self.width as usize;
         let mut changed = BTreeSet::new();
-        for &(group, row, entry, unit) in &entries {
+        for &(group, row, entry, unit, writable) in &entries {
             self.rows[group][row * width + entry] = unit;
+            self.writable[group][row * width + entry] = writable;
             changed.insert((group, row));
         }
         let mut changed_state = BTreeSet::new();
@@ -318,6 +384,11 @@ impl PageTables {
                 batch.push(
                     storage.address() + (group * table_bytes + row * width * 4) as u64,
                     self.rows[group][row * width..].as_ptr() as u64,
+                    width * 4,
+                );
+                batch.push(
+                    storage.address() + (self.writable_offset(group) + row * width * 4) as u64,
+                    self.writable[group][row * width..].as_ptr() as u64,
                     width * 4,
                 );
             }
@@ -419,6 +490,41 @@ mod tests {
         Ok(())
     }
 
+    /// An entry's writable bit is set exactly while the change states the entry writable: a
+    /// committed entry keeps its unit and loses its bit, a released one loses both, and a spanned
+    /// group's bit covers every column of the page.
+    #[test]
+    fn an_entrys_writable_bit_follows_whether_a_batch_may_write_it() -> Result<()> {
+        let mut pooled = tables();
+        let read_only = |slot, position, first| Change {
+            writable: false,
+            ..change(slot, 0, position, Some((first, 1)))
+        };
+
+        pooled.apply(&[change(1, 0, 0, Some((5, 1))), read_only(1, 1, 6)], None)?;
+        assert_eq!(pooled.host_table(0)?[..4], [5, 6, 0, 0]);
+        assert_eq!(pooled.host_writable(0)[..4], [1, 0, 0, 0]);
+
+        // The block is committed (read-only from here), then released.
+        pooled.apply(&[read_only(1, 0, 5)], None)?;
+        assert_eq!(pooled.host_table(0)?[..4], [5, 6, 0, 0]);
+        assert_eq!(pooled.host_writable(0)[..4], [0, 0, 0, 0]);
+        pooled.apply(&[change(1, 0, 1, None)], None)?;
+        assert_eq!(pooled.host_writable(0)[..4], [0, 0, 0, 0]);
+        // The padding row is never writable.
+        assert!(pooled.host_writable(0)[8..].iter().all(|bit| *bit == 0));
+
+        let layout = CacheLayout::dense(4, 2, 1, 4, PrefixCacheDtype::BFloat16)
+            .with_appended("mtp", 1, 1, 4, 0)?;
+        let mut spanned = PageTables::meta(Arc::new(layout), 2, 5, 16)?;
+        spanned.apply(
+            &[change(1, 1, 0, Some((3, 1))), change(1, 1, 1, Some((7, 1)))],
+            None,
+        )?;
+        assert_eq!(spanned.host_writable(1)[..5], [1, 1, 1, 1, 0]);
+        Ok(())
+    }
+
     /// A state checkpoint entry writes into the dedicated state table without disturbing attention
     /// tables, maps read-only or released entries to [`nn::NO_SLOT`], and ignores live/verification
     /// positions (`>= width`).
@@ -474,6 +580,7 @@ mod tests {
         assert!(refused(change(2, 0, 0, Some((3, 2)))).contains("2 units"));
 
         assert!(pooled.host_table(0)?.iter().all(|unit| *unit == 0));
+        assert!(pooled.host_writable(0).iter().all(|bit| *bit == 0));
         Ok(())
     }
 

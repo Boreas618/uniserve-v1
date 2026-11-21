@@ -263,9 +263,26 @@ pub(crate) fn head(socket: &Path) -> Client {
             deployment: "model".into(),
             epoch: 0,
             generation: 0,
+            claim: None,
         },
     )
     .unwrap()
+}
+
+/// A head that claims every epoch of `epochs` of the deployment, as a daemon of engines that
+/// name no scope does: its connection, which the test holds as the claim's holder, and the
+/// claim's token, under which those engines open their sessions ([`engine_head`]).
+pub(crate) fn claimed(socket: &Path, epochs: &[u64]) -> (Client, Claim) {
+    let mut daemon = head(socket);
+    let mut claim = None;
+    for &epoch in epochs {
+        claim = Some(
+            daemon
+                .claim(Claimant::Head, epoch, Vec::new(), Vec::new())
+                .unwrap(),
+        );
+    }
+    (daemon, claim.expect("a claim of at least one epoch"))
 }
 
 pub(crate) fn worker(socket: &Path, scope: Scope, generation: u64, claim: Claim) -> Client {
@@ -902,14 +919,15 @@ fn epochs_retain_their_own_storage_and_a_claim_retires_one() {
     );
 }
 
-/// The engine of `epoch` of the deployment: a head of that epoch.
-pub(crate) fn engine_head(socket: &Path, epoch: u64) -> Client {
+/// The engine of `epoch` of the deployment: a head of that epoch, launched under `claim`.
+pub(crate) fn engine_head(socket: &Path, epoch: u64, claim: Claim) -> Client {
     Client::connect(
         socket,
         Role::Head {
             deployment: "model".into(),
             epoch,
             generation: 0,
+            claim: Some(claim),
         },
     )
     .unwrap()
@@ -974,7 +992,7 @@ fn independent_replicas_publish_successors_as_a_group() {
     let mut peer = epoch_worker(&server.socket, scope("text", 0), 8, claim);
     put_read_only(&mut candidate, &[key(3)]);
     put_read_only(&mut peer, &[key(4)]);
-    let mut candidate_head = engine_head(&server.socket, 4);
+    let mut candidate_head = engine_head(&server.socket, 4, claim);
     assert_eq!(
         server_error(candidate_head.publish(vec![4])),
         ErrorKind::Invalid

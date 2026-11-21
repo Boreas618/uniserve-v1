@@ -18,8 +18,8 @@ use storage::runtime::{Completion, GroupId, OwnerId, Request, RequestId, Medium}
 
 use super::trace::{
     BORROW, CLOCK, CLOSE, COMPLETED, COMPLETION, DONE, ENDED, GIVE_BACK, GRANT, HOLD, HOLDINGS,
-    IMAGE, Input, OPEN, PUBLISH, RELEASE_BORROWS, RELEASE_HOLDS, REQUEST, ROLL_BACK, START, TICK,
-    Task, WITHDRAW,
+    IMAGE, Input, LOST, OPEN, PUBLISH, RELEASE_BORROWS, RELEASE_HOLDS, REQUEST, ROLL_BACK, START,
+    TICK, Task, WITHDRAW,
 };
 pub(crate) use uniserve_core::buffer_pool::model::{SessionNames, joined, stated_request};
 use super::{BufferPool, ClientId, QueueId};
@@ -58,6 +58,7 @@ pub(crate) fn apply(
         Input::Start(_) => {}
         Input::Done(task, tokens) => pool.done(*task, *tokens),
         Input::Ended(task, ok) => pool.ended(*task, *ok),
+        Input::Lost(task) => pool.lost(*task),
         Input::Publish(epoch) => pool.commit_update(*epoch),
         Input::RollBack(epoch) => pool.roll_back(*epoch),
         Input::Hold(holder, keys) => {
@@ -483,6 +484,7 @@ pub(crate) fn stated_input(pool: &BufferPool, names: &SessionNames, input: &Inpu
         Input::Start(_) => "start".into(),
         Input::Done(..) => "done".into(),
         Input::Ended(_, ok) => format!("ended ok={}", u8::from(*ok)),
+        Input::Lost(_) => "lost".into(),
         Input::Publish(epoch) => format!("publish e=e{epoch}"),
         Input::RollBack(epoch) => format!("roll-back e=e{epoch}"),
         Input::Hold(..) => "hold".into(),
@@ -523,6 +525,7 @@ impl Input {
             START => Self::Start(task(body)?),
             DONE => Self::Done(task(body)?, u16::from_le_bytes(field(body)?)),
             ENDED => Self::Ended(task(body)?, field::<1>(body)? != [0]),
+            LOST => Self::Lost(task(body)?),
             PUBLISH => Self::Publish(u64::from_le_bytes(field(body)?)),
             ROLL_BACK => Self::RollBack(u64::from_le_bytes(field(body)?)),
             HOLD => {

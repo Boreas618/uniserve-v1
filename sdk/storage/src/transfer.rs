@@ -216,6 +216,11 @@ pub enum TaskStatus {
         failure: TaskFailure,
         message: String,
     },
+    /// The Transfer Server did not see every copy of the task end: a copy with another host (a
+    /// READ or a WRITE) neither completed nor was seen to stop, within its bound or after it
+    /// failed, so it may still read the task's sources and write its destinations at any time.
+    /// Whoever holds them keeps them out of use; `message` tells why.
+    Lost { message: String },
 }
 
 /// Why a transfer task failed.

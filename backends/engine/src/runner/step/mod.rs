@@ -271,8 +271,8 @@ pub struct StepConfig {
 
 /// Which part of a batch's page work the rank's cache issues, with what that part reads.
 pub enum PageWork<'a> {
-    /// The rank's device block table changed at these positions since the last batch
-    /// ([`BlockTables::take_changes`]): the units the buffer pool allocated are reset and the
+    /// The rank's device block table changed at these positions since it was last written
+    /// ([`BlockTables::changes`]): the units the buffer pool allocated are reset and the
     /// pooled page tables' rows that changed are written, before the next forward reads them.
     Tables(&'a [Change]),
     /// Queries whether applying these V1 transitions requires upgrading at least one `ReadOnly`
@@ -327,6 +327,11 @@ pub struct StepRunner {
     /// The state group's pooled writable checkpoint table, `[slots + 1, width]` U32, read by
     /// device `prepare_inputs` to resolve `checkpoint_blocks` without host lookups.
     state_table: Option<Tensor>,
+    /// The writable bits of the first attention group's pooled page table, `[slots + 1, width]`
+    /// U32 (`KvCacheMemory::writable_table`), gathered beside the table rows a serving step's
+    /// `prepare_inputs` computes its device-placed cache slots from. `None` for a runner over no
+    /// cache, which serves no step.
+    writable: Option<Tensor>,
     /// What issues a batch's page work; `None` for a runner that serves no batch with any.
     page_work: Option<PageWorkHook>,
     /// The scratch page set of paired forwards, group for group as `cache`; empty for a
@@ -540,7 +545,17 @@ fn land(readback: &mut Readback, batch: &Batch, flight: Flight) -> Result<BatchO
         launched,
     } = flight;
 
-    let (landed, mut calls) = readback.read_with(pending, |all_outputs| {
+    let (landed, (mut calls, denied)) = readback.read_with(pending, |read| {
+        // The last output read is each row's write refusal (`StepRunner::launch`).
+        let (all_outputs, refusals) = read.split_at(read.len().saturating_sub(1));
+        let denied = match refusals.first() {
+            Some(refusals) => refusals.as_slice::<u32>(DType::U32)?.to_vec(),
+            None => {
+                return Err(Error::Invariant(format!(
+                    "the step of bucket {bucket} read back no write refusals"
+                )));
+            }
+        };
         let split = all_outputs.len().saturating_sub(proposals);
         let (outputs, proposal_slices) = all_outputs.split_at(split);
 
@@ -559,12 +574,13 @@ fn land(readback: &mut Readback, batch: &Batch, flight: Flight) -> Result<BatchO
             let proposals = proposal_slice.as_slice::<u32>(DType::U32)?;
             output::attach_proposals(&batch.columns, vocabulary, drafts, proposals, &mut calls)?;
         }
-        Ok(calls)
+        Ok((calls, denied))
     })?;
     span::end(Stage::CopyOut, batch.id.0);
     let _postprocess = span::enter(Stage::Postprocess, batch.id.0);
 
     output::refuse(&mut calls, &refused);
+    output::deny(&mut calls, &batch.columns, bucket.is_verify(), &denied);
 
     let host = launched.duration_since(started) + landed.elapsed();
     Ok(BatchOutput {
@@ -825,6 +841,7 @@ impl StepRunner {
             cache,
             state,
             state_table: None,
+            writable: None,
             page_work: None,
             scratch: Vec::new(),
             scratch_state: None,
@@ -1229,6 +1246,7 @@ impl StepRunner {
             cache: self.cache.clone(),
             state: self.state.clone(),
             state_table: self.state_table.clone(),
+            writable: self.writable.clone(),
             page_work: None,
             scratch: self.scratch.clone(),
             scratch_state: self.scratch_state.clone(),
@@ -1938,6 +1956,9 @@ pub(super) struct Prepared {
     pub(super) checkpoints: Tensor,
     /// `[rows]` U32: the physical block each row writes its state checkpoint into (`NO_SLOT` for none).
     pub(super) checkpoint_blocks: Tensor,
+    /// `[rows]` U32: 1 for a row one of whose device-placed tokens named an entry it may not
+    /// write, which therefore wrote nothing; the step's last output, which fails the row's call.
+    pub(super) refused: Tensor,
 }
 
 impl StepRunner {
@@ -1947,17 +1968,32 @@ impl StepRunner {
     /// staged ids are the host's columns ([`Column::Progress`], [`Column::Seeds`],
     /// [`Column::StagedIds`], with [`Column::Positions`] and [`Column::SlotMapping`] the staged
     /// rows' positions and cache slots); `tables`
-    /// is each row's page table, `[rows, pages]` U32, the one the step's attention reads.
+    /// is each row's page table, `[rows, pages]` U32, the one the step's attention reads, and
+    /// `scratch` whether it is the scratch page set's, every entry of which a paired forward
+    /// writes. A serving step's rows write only the entries whose writable bit is set: the bits
+    /// of the pooled table gathered by the same table rows.
     ///
     /// # Errors
     ///
-    /// What the operator's kernel refuses of its operands.
+    /// What the operator's kernel refuses of its operands; [`Error::Invariant`] for a serving
+    /// step of a runner lent no writable bits.
     pub(super) fn prepare(
         &self,
         (rows, tokens): (usize, usize),
-        tables: &Tensor,
+        (tables, scratch): (&Tensor, bool),
     ) -> Result<Prepared> {
         let page = self.config.page_size;
+        // A scratch page set's pages are the paired forward's own: an entry that names one is
+        // writable, so the set's table is its own writable bits.
+        let writable = match (scratch, &self.writable) {
+            (true, _) => tables.clone(),
+            (false, Some(bits)) => bits.index_select(&self.column(Column::TableRows, rows)?, 0)?,
+            (false, None) => {
+                return Err(Error::Invariant(
+                    "a step over the cache's tables of a runner lent no writable bits".into(),
+                ));
+            }
+        };
         // Paired/scratch forwards keep no checkpoints so serving state blocks are never touched.
         let state = match (&self.state_table, self.paired.get() || self.verification.get()) {
             (Some(table), false) => {
@@ -1968,21 +2004,21 @@ impl StepRunner {
         };
         self.prepare_over(
             (rows, tokens),
-            (self.slots.verified(), tables, page),
+            (self.slots.verified(), (tables, &writable), page),
             state.as_ref().map(|(t, p)| (t, *p)),
         )
     }
 
     /// [`StepRunner::prepare`] over another context of the rows: `lengths` states the position
     /// each slot's first future token takes in it, `[slots + 1]` I32, and `tables` its pages of
-    /// `page` positions, as that context's attention reads them. When `state` is `Some((state_tables,
+    /// `page` positions, as that context's attention reads them, with their writable bits. When `state` is `Some((state_tables,
     /// state_page))`, device-side recurrent-state checkpoints are computed from `lengths` and
     /// `state_tables`; when `None`, `checkpoints` is zeroed and `checkpoint_blocks` is filled with
     /// `NO_SLOT`.
     pub(super) fn prepare_over(
         &self,
         (rows, tokens): (usize, usize),
-        (lengths, tables, page): (&Tensor, &Tensor, u32),
+        (lengths, (tables, writable), page): (&Tensor, (&Tensor, &Tensor), u32),
         state: Option<(&Tensor, u32)>,
     ) -> Result<Prepared> {
         let ids = ops::empty(tokens, DType::U32)?;
@@ -1993,6 +2029,7 @@ impl StepRunner {
         let seq_lens = ops::empty(rows, DType::U32)?;
         let checkpoints = ops::empty(rows, DType::U32)?;
         let checkpoint_blocks = ops::empty(rows, DType::U32)?;
+        let refused = ops::empty(rows, DType::U32)?;
         let (state_tables, state_page) = match state {
             Some((state_tables, state_page)) => (state_tables, u64::from(state_page)),
             None => (tables, 0),
@@ -2009,6 +2046,7 @@ impl StepRunner {
             staged_positions: ops::operand(&self.column(Column::Positions, tokens)?)?,
             staged_slots: ops::operand(&self.column(Column::SlotMapping, tokens)?)?,
             tables: ops::operand(tables)?,
+            writable: ops::operand(writable)?,
             seeds: ops::operand(&self.column(Column::Seeds, (rows, 2))?)?,
             state_tables: ops::operand(state_tables)?,
             ids: ops::operand(&ids)?,
@@ -2019,6 +2057,7 @@ impl StepRunner {
             seq_lens: ops::operand(&seq_lens)?,
             checkpoints: ops::operand(&checkpoints)?,
             checkpoint_blocks: ops::operand(&checkpoint_blocks)?,
+            refused: ops::operand(&refused)?,
             page: u64::from(page),
             state_page,
         })?;
@@ -2032,6 +2071,7 @@ impl StepRunner {
             seq_lens,
             checkpoints,
             checkpoint_blocks,
+            refused,
         })
     }
 

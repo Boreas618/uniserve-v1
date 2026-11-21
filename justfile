@@ -34,6 +34,15 @@ test-rust *cargo:
 bench-build *cargo:
     cargo bench --workspace --no-run "$@"
 
+# The base's layer rules (`specs/core-audit.md` §2.1): `platform` and `wasmtime` are direct
+# dependencies of backend crates only (`deny.toml`), and the core's machines read no clock, open
+# nothing and start nothing (`core/clippy.toml`). The third rule, no `unsafe` outside backend
+# crates, is the workspace's `unsafe_code = "forbid"`, which every build enforces.
+[doc("Layer rules: dependency bans and the core's disallowed methods")]
+rules:
+    cargo deny check bans
+    cargo clippy -p uniserve-core --lib --no-deps -- -D warnings
+
 [doc("Lint: fmt + clippy + ruff")]
 lint: fmt clippy
     {{ uv_run }} ruff check tests
