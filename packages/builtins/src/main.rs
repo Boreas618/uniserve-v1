@@ -20,4 +20,5 @@ fn main() {
     dynamo::register();
     step_probes::register();
     request_probes::register();
+    trial::register();
 }

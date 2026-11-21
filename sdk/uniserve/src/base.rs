@@ -11,9 +11,10 @@ pub use crate::abi::Part;
 use crate::interface::Proxy;
 use crate::mesh::{Axis, DeviceMesh, Split};
 use crate::objects::{
-    CheckpointObject, ClockObject, ConnectionObject, DeviceObject, GraphObject, HandlerHostObject,
-    LogObject, ModuleObject, ObservationObject, QueueObject, RequestStoreObject, RunnerHostObject,
-    SeriesObject, SpanStoreObject, StatsObject, TensorObject, VocabularyObject,
+    CheckpointObject, ClockObject, ConnectionObject, ControllerHostObject, DeviceObject,
+    GraphObject, HandlerHostObject, LogObject, ModuleObject, ObservationObject, QueueObject,
+    RequestStoreObject, RunnerHostObject, SeriesObject, SpanStoreObject, StatsObject, TensorObject,
+    VocabularyObject,
 };
 use crate::{Error, Result};
 
@@ -706,6 +707,26 @@ pub fn series_quantile(series: u32, window_ns: u64, quantile: f64) -> f64 {
 /// The increase per second of the counter `series` over its last `window_ns` nanoseconds.
 pub fn series_rate(series: u32, window_ns: u64) -> f64 {
     Proxy::<dyn SeriesObject>::new(series).rate(window_ns)
+}
+
+/// The sum of values recorded by `series` over its last `window_ns` nanoseconds.
+pub fn series_sum(series: u32, window_ns: u64) -> f64 {
+    Proxy::<dyn SeriesObject>::new(series).sum(window_ns)
+}
+
+/// The largest value recorded by `series` over its last `window_ns` nanoseconds (`NaN` if empty).
+pub fn series_max(series: u32, window_ns: u64) -> f64 {
+    Proxy::<dyn SeriesObject>::new(series).max(window_ns)
+}
+
+/// The number of observations recorded by `series` over its last `window_ns` nanoseconds.
+pub fn series_count(series: u32, window_ns: u64) -> u64 {
+    Proxy::<dyn SeriesObject>::new(series).count(window_ns)
+}
+
+/// The active update trial, as exposed by the base to controllers (`controller::trial()`).
+pub fn controller_trial() -> Option<crate::controller::Trial> {
+    Proxy::<dyn ControllerHostObject>::new(0).trial()
 }
 
 /// The three kinds of metric a package writes.

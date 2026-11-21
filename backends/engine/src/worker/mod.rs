@@ -234,9 +234,8 @@ pub(crate) struct Reshape {
     /// well: CUPTI samples the graphs' program counters otherwise than for the serving ones.
     pub(crate) recapture: bool,
     /// The functions the generation's model changes, by the paths their kernels are registered
-    /// at, and the difference a call of one may show against the function it replaces: what
-    /// the generation's paired forwards compute with both sides.
-    pub(crate) compared: (Vec<String>, f32),
+    /// at: what the generation's paired forwards compute with both sides.
+    pub(crate) compared: Vec<String>,
 }
 
 /// What a kernel generation changes of a worker's runners beside their kernels
@@ -263,7 +262,7 @@ pub(crate) enum Change {
 /// launch those modules with the update's tolerance, which its paired forwards compare.
 pub(crate) struct Sources {
     pub(crate) replaced: BTreeMap<compile::Key, compile::Key>,
-    pub(crate) compared: (Vec<String>, f32),
+    pub(crate) compared: Vec<String>,
 }
 
 /// What a kernel generation of other modules prepares of a worker's runners ([`Change::Model`]):
@@ -278,8 +277,8 @@ pub(crate) struct Replacement {
     /// Whether every bucket is captured again, whatever its launches: CUPTI samples the graphs'
     /// program counters otherwise than for the serving ones.
     pub(crate) recapture: bool,
-    /// The functions the model changes and the update's tolerance, as [`Reshape::compared`].
-    pub(crate) compared: (Vec<String>, f32),
+    /// The functions the model changes, as [`Reshape::compared`].
+    pub(crate) compared: Vec<String>,
 }
 
 /// The generation a profile run of a generation keys its modules under: `serving`, the
@@ -698,6 +697,8 @@ pub struct Worker {
     counters: Arc<Counters>,
     /// What the generation update in flight has no comparison for; see [`Worker::uncompared`].
     uncompared: Arc<Mutex<Vec<String>>>,
+    /// Largest relative output differences recorded by paired forwards of the current preparation.
+    comparison_diffs: Arc<Mutex<Vec<f64>>>,
     /// What the update in flight's paired forwards computed by both sides; see
     /// [`Worker::paired`].
     paired: Arc<AtomicU64>,
@@ -779,6 +780,7 @@ impl Worker {
         let first = kernels.number();
         let counters = Arc::new(Counters::default());
         let uncompared = Arc::new(Mutex::new(Vec::new()));
+        let comparison_diffs = Arc::new(Mutex::new(Vec::new()));
         let paired = Arc::new(AtomicU64::new(0));
         let fault = Arc::new(Fault::default());
 
@@ -792,6 +794,7 @@ impl Worker {
             Arc::clone(&readiness),
             Arc::clone(&counters),
             Arc::clone(&uncompared),
+            Arc::clone(&comparison_diffs),
             Arc::clone(&paired),
             Arc::clone(&fault),
             tables,
@@ -816,6 +819,7 @@ impl Worker {
             queue,
             counters,
             uncompared,
+            comparison_diffs,
             paired,
             fault,
             thread: Some(thread),
@@ -912,38 +916,6 @@ impl Worker {
             sequence: None,
             guard: None,
         })
-    }
-
-    /// The synthetic shadow batches of generation `generation`, which this worker prepares: what
-    /// its runners form for the generation's paired forwards when no running request presents a
-    /// step to shadow ([`Runner::synthetic`]), each sequence's batches in the order they run, on
-    /// this worker's group and stamped with the generation. The batches are numbered from the
-    /// top of the batch numbers down, which no scheduler's batch takes, in the order formed.
-    /// Every rank of the group runs them as shadow batches (`Route::shadow_run`), and their
-    /// paired forwards count among [`Worker::paired`].
-    ///
-    /// # Errors
-    ///
-    /// A runner that cannot form a kind of step the generation compares, or a worker that
-    /// closed.
-    pub(crate) fn synthetic(&self, generation: u64) -> Result<Vec<Vec<Batch>>> {
-        let mut sequences = self.call("forming the generation's synthetic batches", |runners| {
-            let mut sequences = Vec::new();
-            for runner in runners.iter() {
-                sequences.extend(runner.synthetic()?);
-            }
-            Ok(sequences)
-        })?;
-
-        let mut number = u64::MAX;
-        for batch in sequences.iter_mut().flatten() {
-            batch.id = BatchId(number);
-            batch.group = self.group;
-            batch.kernels = generation;
-            batch.schedule = generation;
-            number -= 1;
-        }
-        Ok(sequences)
     }
 
     /// Submits the paired forwards of the shadow batch `batch`, the group's job number `sequence`
@@ -1381,6 +1353,12 @@ impl Worker {
     /// zero with each preparation.
     pub(crate) fn paired(&self) -> u64 {
         self.paired.load(Ordering::Relaxed)
+    }
+
+    /// Largest relative output differences observed by paired forwards of the generation update
+    /// in flight, cleared when the next preparation begins.
+    pub(crate) fn comparison_diffs(&self) -> Vec<f64> {
+        lock(&self.comparison_diffs).clone()
     }
 
     /// Closes the queue and joins the thread: the job in flight ends, and the jobs still queued

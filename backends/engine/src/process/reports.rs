@@ -660,10 +660,7 @@ impl MainProcess {
                 // A measure loads no model: what a generation of other modules alone compares is
                 // found when it is prepared.
                 let reshapes = stated.reshapes(&self.options);
-                let compared = (
-                    Vec::new(),
-                    self.launch.engine_config.worker.compare_tolerance,
-                );
+                let compared = Vec::new();
                 Ok(Some(generation::Options {
                     stated,
                     runners,
@@ -983,15 +980,14 @@ pub(super) fn device_bytes(devices: &[wire::DeviceBytes]) -> Result<BTreeMap<[u8
 pub(super) fn compared(
     serving: &proto::config::GraphOptions,
     stated: &proto::config::GraphOptions,
-    config: &proto::config::EngineConfig,
-) -> std::result::Result<(Vec<String>, f32), String> {
+) -> std::result::Result<Vec<String>, String> {
     // Each module's package on the serving side and on the generation's.
     let modules = [
         (serving.package.as_ref(), stated.package.as_ref()),
         (Some(&serving.builtins), Some(&stated.builtins)),
     ];
     if modules.iter().all(|(serving, stated)| serving == stated) {
-        return Ok((Vec::new(), 0.0));
+        return Ok(Vec::new());
     }
     let paths = |package| crate::package::kernels(package).map_err(|error| error.to_string());
     let mut changed = std::collections::BTreeSet::new();
@@ -1001,10 +997,7 @@ pub(super) fn compared(
             changed.extend(paths(serving)?);
         }
     }
-    Ok((
-        changed.into_iter().collect(),
-        config.worker.compare_tolerance,
-    ))
+    Ok(changed.into_iter().collect())
 }
 
 #[cfg(test)]

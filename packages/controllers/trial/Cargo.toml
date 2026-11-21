@@ -1,0 +1,16 @@
+[package]
+name = "trial"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Built-in update trial controller judging preparation comparisons and serving trials."
+
+[dependencies]
+uniserve.workspace = true
+
+[dev-dependencies]
+uniserve-testing.workspace = true
+
+[lints]
+workspace = true

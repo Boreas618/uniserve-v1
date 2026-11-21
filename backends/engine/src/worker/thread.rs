@@ -50,10 +50,11 @@ pub(super) struct Thread {
     cancelled: BTreeMap<u64, Arc<std::sync::atomic::AtomicBool>>,
     counters: Arc<Counters>,
     uncompared: Arc<Mutex<Vec<String>>>,
+    comparison_diffs: Arc<Mutex<Vec<f64>>>,
     paired: Arc<AtomicU64>,
-    /// The functions the generation being prepared changes and its tolerance ([`Reshape`]):
-    /// what its paired forwards compare, when it changes the model.
-    compared: (Vec<String>, f32),
+    /// The functions the generation being prepared changes ([`Reshape`]): what its paired
+    /// forwards compare, when it changes the model.
+    compared: Vec<String>,
     /// The context's sticky error, once one was seen: every launch after it fails, so the
     /// worker issues nothing more and fails each job with this error.
     sticky: Option<platform::Error>,
@@ -94,6 +95,7 @@ impl Thread {
         readiness: Arc<Readiness>,
         counters: Arc<Counters>,
         uncompared: Arc<Mutex<Vec<String>>>,
+        comparison_diffs: Arc<Mutex<Vec<f64>>>,
         paired: Arc<AtomicU64>,
         fault: Arc<Fault>,
         tables: BlockTables,
@@ -111,8 +113,9 @@ impl Thread {
             cancelled: BTreeMap::new(),
             counters,
             uncompared,
+            comparison_diffs,
             paired,
-            compared: (Vec::new(), 0.0),
+            compared: Vec::new(),
             sticky: None,
             fault,
             blocking: Calls::default(),
@@ -933,8 +936,7 @@ impl Thread {
         // before each forward: its step advances the state its history left in the scratch set
         // in place, so it is computed by the one paired forward that compares its calls, which
         // reads that state as the history left it.
-        let served = batch.columns.slots.iter().any(|slot| *slot >= 0);
-        if served && crate::probes::attached(MODEL_FORWARD) {
+        if crate::probes::attached(MODEL_FORWARD) {
             let graphs = runner.graphs();
             let serving = runner.reference(graphs.beside()?)?;
             let sides = match trial {
@@ -961,13 +963,13 @@ impl Thread {
                 }
             }
             // The comparison of the changed functions takes inputs of its own.
-            if !trial && !self.compared.0.is_empty() {
+            if !trial && !self.compared.is_empty() {
                 self.runners[index].prepare_shadow_inputs(batch, &self.tables)?;
             }
         }
 
         // A trial compares no function, and a generation that changes none has nothing to.
-        if trial || self.compared.0.is_empty() {
+        if trial || self.compared.is_empty() {
             return Ok(());
         }
 
@@ -984,13 +986,12 @@ impl Thread {
         let judge = runner.packages().ok_or_else(|| {
             Error::Invariant("a runner of a compared forward computes with no packages".to_owned())
         })?;
-        let compared = graphs.compare(
-            (&*forward, judge),
-            &bucket,
-            (&self.compared.0, self.compared.1),
-        )?;
-        if compared.is_some() {
+        let compared = graphs.compare((&*forward, judge), &bucket, &self.compared)?;
+        if let Some((calls, largest)) = compared {
             self.paired.fetch_add(1, Ordering::Relaxed);
+            if calls > 0 {
+                lock(&self.comparison_diffs).push(f64::from(largest));
+            }
         }
         let (calls, largest) = compared.unwrap_or_default();
         tracing::info!(
@@ -1066,7 +1067,7 @@ impl Thread {
         let compared = match (&reshape, &replacement) {
             (Some(reshape), _) => reshape.compared.clone(),
             (None, Some(replacement)) => replacement.compared.clone(),
-            (None, None) => (Vec::new(), 0.0),
+            (None, None) => Vec::new(),
         };
         let recapture = reshape.as_ref().is_some_and(|reshape| reshape.recapture)
             || replacement
@@ -1123,6 +1124,7 @@ impl Thread {
         // The update's evidence starts empty.
         self.compared = compared;
         self.paired.store(0, Ordering::Relaxed);
+        lock(&self.comparison_diffs).clear();
         self.kernels.insert(number, Arc::clone(next));
         self.publish_uncompared();
 
@@ -1222,6 +1224,7 @@ impl Thread {
 
         self.compared = sources.compared.clone();
         self.paired.store(0, Ordering::Relaxed);
+        lock(&self.comparison_diffs).clear();
         self.kernels.insert(number, Arc::clone(next));
         self.publish_uncompared();
 

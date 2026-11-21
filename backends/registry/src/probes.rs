@@ -256,6 +256,15 @@ pub struct Sample {
 pub trait Series: Send + 'static {
     fn quantile(&self, name: &str, window: std::time::Duration, quantile: f64) -> f64;
     fn rate(&self, name: &str, window: std::time::Duration) -> f64;
+    fn sum(&self, _name: &str, _window: std::time::Duration) -> f64 {
+        0.0
+    }
+    fn max(&self, _name: &str, _window: std::time::Duration) -> f64 {
+        f64::NAN
+    }
+    fn count(&self, _name: &str, _window: std::time::Duration) -> u64 {
+        0
+    }
 }
 
 /// A process whose probes read no series: every reading is NaN.
@@ -486,6 +495,24 @@ impl InterfaceBackend for ObserverSeries {
                 let (window_ns,): (u64,) = uniserve::abi::decode(input)?;
                 let window = std::time::Duration::from_nanos(window_ns);
                 let value = name.map_or(f64::NAN, |name| guard.series.rate(&name, window));
+                ok_reply(&value)
+            }
+            2 => {
+                let (window_ns,): (u64,) = uniserve::abi::decode(input)?;
+                let window = std::time::Duration::from_nanos(window_ns);
+                let value = name.map_or(0.0, |name| guard.series.sum(&name, window));
+                ok_reply(&value)
+            }
+            3 => {
+                let (window_ns,): (u64,) = uniserve::abi::decode(input)?;
+                let window = std::time::Duration::from_nanos(window_ns);
+                let value = name.map_or(f64::NAN, |name| guard.series.max(&name, window));
+                ok_reply(&value)
+            }
+            4 => {
+                let (window_ns,): (u64,) = uniserve::abi::decode(input)?;
+                let window = std::time::Duration::from_nanos(window_ns);
+                let value = name.map_or(0, |name| guard.series.count(&name, window));
                 ok_reply(&value)
             }
             other => Err(uniserve::interface::unknown(self.interface(), other)),

@@ -49,22 +49,21 @@ const DIFFERENCE_BYTES: u64 = 8;
 struct Tally {
     /// The paths of the functions the update changed: a call at a path or below one is compared.
     changed: Vec<String>,
-    /// The largest difference a call may show (`worker_config.compare_tolerance`).
-    tolerance: f32,
     /// Whether a call is being compared: between its [`Comparison::lend`] and its
     /// [`Comparison::compare`].
     comparing: bool,
     /// The calls the paired forward in progress compared, and the largest difference among them.
     calls: usize,
     largest: f32,
-    /// First comparison refusal observed during the paired forward in progress.
+    /// First fatal comparison refusal (non-finite output, mismatch, or candidate failure) observed
+    /// during the paired forward in progress. Numeric tolerance thresholds are judged by the
+    /// deployment's `trial` controller over the reported `largest` difference.
     refusal: Option<Error>,
 }
 
 impl Tally {
-    fn begin(&mut self, changed: Vec<String>, tolerance: f32) {
+    fn begin(&mut self, changed: Vec<String>) {
         self.changed = changed;
-        self.tolerance = tolerance;
         self.comparing = false;
         self.calls = 0;
         self.largest = 0.0;
@@ -101,7 +100,6 @@ impl Tally {
             tensors,
             elements,
             difference,
-            tolerance = self.tolerance,
             "a changed function was computed by both sides on the same inputs"
         );
         self.calls += 1;
@@ -111,18 +109,17 @@ impl Tally {
             self.largest.max(difference)
         };
 
-        if difference.is_nan() || difference > self.tolerance {
+        // Non-finite outputs remain a fatal hardware/numerical fault in the base; finite relative
+        // differences are returned to the caller so the `trial` controller judges the threshold.
+        if difference.is_nan() {
             tracing::warn!(
                 function = key,
                 reference,
                 difference,
-                tolerance = self.tolerance,
-                "a changed function exceeded comparison tolerance; deferring refusal until end of forward"
+                "a changed function produced non-finite output; deferring refusal until end of forward"
             );
             self.record_refusal(refused(format!(
-                "`{key}` differs from the function it replaces by {difference} relative to the \
-                 reference's largest magnitude, beyond the update's tolerance {}",
-                self.tolerance
+                "`{key}` produced a non-finite output when compared against `{reference}`"
             )));
         }
     }
@@ -142,8 +139,8 @@ impl Tally {
     fn write_debug_fields(&self, debug: &mut std::fmt::DebugStruct<'_, '_>) {
         debug
             .field("changed", &self.changed)
-            .field("tolerance", &self.tolerance)
-            .field("calls", &self.calls);
+            .field("calls", &self.calls)
+            .field("largest", &self.largest);
     }
 
     fn finish(&mut self) -> Result<(usize, f32)> {
@@ -208,17 +205,16 @@ impl Comparison {
     }
 
     /// Begins a paired forward that compares every call at the paths `changed` or below them,
-    /// within `tolerance`, each call's reference computing under `kept`, the generation the
-    /// paired one would replace ([`keep`]), and each pair measured by the `difference` kernel of
-    /// `judge`, the packages the serving side computes with ([`compare`]).
+    /// each call's reference computing under `kept`, the generation the paired one would replace
+    /// ([`keep`]), and each pair measured by the `difference` kernel of `judge`, the packages the
+    /// serving side computes with ([`compare`]).
     pub fn begin(
         &mut self,
         changed: Vec<String>,
-        tolerance: f32,
         kept: Arc<crate::Generation>,
         judge: Arc<dyn Packages>,
     ) {
-        self.tally.begin(changed, tolerance);
+        self.tally.begin(changed);
         self.kept = Some(kept);
         self.paired = None;
         self.judge = Some(judge);
@@ -770,27 +766,29 @@ mod tests {
         assert_eq!(bytes(std::iter::empty()), 0);
     }
 
-    /// A mismatch during a paired forward is deferred until `finish()` so peer TP ranks finish
-    /// all collectives before the update is rejected, and `begin()` resets any prior refusal.
+    /// A non-finite output refusal is deferred until `finish()` so peer TP ranks finish all
+    /// collectives before rejecting the update, while finite differences are recorded for the
+    /// `trial` controller and `begin()` resets prior state.
     #[test]
     fn defers_comparison_refusal_until_finish_and_resets_on_begin() {
         let mut tally = super::Tally::default();
-        tally.begin(vec!["op_a".into(), "op_b".into()], 0.016);
+        tally.begin(vec!["op_a".into(), "op_b".into()]);
         tally.record_result("op_a", "module", 1, 1024, 0.33);
-        // Continues counting subsequent calls without aborting mid-forward.
         tally.record_result("op_b", "module", 1, 1024, 0.001);
         assert_eq!(tally.compared(), (2, 0.33));
+        assert_eq!(tally.finish().expect("finite diffs pass to controller"), (2, 0.33));
 
+        // Non-finite outputs remain a deferred fatal refusal.
+        tally.begin(vec!["op_a".into(), "op_b".into()]);
+        tally.record_result("op_a", "module", 1, 1024, f32::NAN);
+        tally.record_result("op_b", "module", 1, 1024, 0.001);
         let err = tally
             .finish()
-            .expect_err("finish must return the deferred refusal");
-        assert!(
-            err.to_string().contains("op_a") && err.to_string().contains("0.33"),
-            "unexpected refusal: {err}"
-        );
+            .expect_err("finish must return the deferred non-finite refusal");
+        assert!(err.to_string().contains("op_a"), "unexpected refusal: {err}");
 
-        // Next paired forward resets refusal and succeeds when within tolerance.
-        tally.begin(vec!["op_a".into()], 0.016);
+        // Next paired forward resets refusal.
+        tally.begin(vec!["op_a".into()]);
         tally.record_result("op_a", "module", 1, 1024, 0.002);
         assert_eq!(tally.finish().expect("should pass"), (1, 0.002));
     }

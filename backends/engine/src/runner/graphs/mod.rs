@@ -1667,19 +1667,20 @@ impl Graphs {
     /// the functions at the paths `changed`: `forward`, the serving shape computing with the
     /// prepared model, runs eagerly under the generation being prepared, and each call of a
     /// changed function is computed by both sides over the same inputs, the reference writing the
-    /// tensors the forward goes on with, and compared within `tolerance` ([`ops::comparison`]).
+    /// Computes a paired forward of `bucket` whose step was prepared for it, comparing every call
+    /// of a function in `changed` by both sides ([`ops::comparison`]).
     /// Returns the calls compared and the largest difference among them; `None` for a step
     /// prepared without paired inputs, which is reported uncompared.
     ///
     /// # Errors
     ///
     /// When no generation is being prepared, no step was prepared for `bucket`, these graphs
-    /// hold no device or shadow region, the forward fails, or a call differs beyond `tolerance`.
+    /// hold no device or shadow region, or the forward fails.
     pub(crate) fn compare(
         &self,
         (forward, judge): (&dyn Forward, Arc<dyn ops::Packages>),
         bucket: &Bucket,
-        (changed, tolerance): (&[String], f32),
+        changed: &[String],
     ) -> Result<Option<(usize, f32)>> {
         let (slot, copy_bytes) = match self.take_step(bucket)? {
             Prepared::Inputs(_, slot, _, copy_bytes) => (slot, copy_bytes),
@@ -1704,7 +1705,6 @@ impl Graphs {
         };
         ops::comparison::lock(&comparison).begin(
             changed.to_vec(),
-            tolerance,
             Arc::clone(&serving),
             judge,
         );

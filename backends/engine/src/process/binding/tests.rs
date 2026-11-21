@@ -329,12 +329,11 @@ fn a_preparation_reports_what_peers_ranks_did_not_compare_once_the_shadow_pass_e
             // ended, and each entry is reported once.
             let changed = ["softmax".to_owned()];
             let uncompared =
-                generation::compare(&[], (None, &[]), binding, GENERATION, &changed, LONG).unwrap();
+                generation::compare(&[], &[], binding, GENERATION, &changed, LONG, None).unwrap();
             assert_eq!(uncompared, [entry.as_str()]);
 
             // An update that replaced none compares nothing.
-            let none =
-                generation::compare(&[], (None, &[]), binding, GENERATION, &[], LONG).unwrap();
+            let none = generation::compare(&[], &[], binding, GENERATION, &[], LONG, None).unwrap();
             assert!(none.is_empty());
         },
     );
@@ -368,7 +367,7 @@ fn a_function_a_peer_s_preparation_changed_is_compared() {
 
     let operated = over(vec![peer(1, vec![GroupId(0)], response)], |binding| {
         let uncompared =
-            generation::compare(&[], (None, &[]), binding, GENERATION, &[], LONG).unwrap();
+            generation::compare(&[], &[], binding, GENERATION, &[], LONG, None).unwrap();
         assert_eq!(uncompared, [entry.as_str()]);
     });
 

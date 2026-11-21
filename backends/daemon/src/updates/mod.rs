@@ -8,7 +8,6 @@
 pub(crate) mod change;
 pub(crate) mod interference;
 pub(crate) mod observe;
-pub(crate) mod trial;
 pub(crate) mod update;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,7 +23,7 @@ use uniserve_core::updater as core;
 use crate::epoch::{Epoch, Epochs};
 use crate::package::trace;
 use crate::supervision::processes::{Event, Processes};
-use trial::Trial;
+use observe::{Trial, TrialSample};
 use update::{
     ActivePayload, RoomWanted, Update, active_model_json, command_from_core, epoch_state_to_status,
     epoch_status_to_state, event_to_core, failure_to_core, scope_from_core, snapshot_to_report,
@@ -782,15 +781,31 @@ impl Updater {
         Some(report)
     }
 
-    /// Reads the thresholds of update `number` once, `counts` being the requests counted now: a
-    /// threshold passed rolls the update back, with the threshold as its failure, which this
-    /// returns.
-    pub(crate) fn read_trial(&self, number: u64, counts: (u64, u64)) -> Option<Failure> {
+    /// Samples the active trial's raw observations for update `number` to hand to the engine's
+    /// wasm `ControllerHost`.
+    pub(crate) fn sample_trial(&self, number: u64, counts: (u64, u64)) -> Option<TrialSample> {
         let mut state = self.lock();
         if state.core.in_flight() != Some((number, core::Stage::Trial)) {
             return None;
         }
-        let failure = state.trial.as_mut()?.read(counts)?;
+        state.trial.as_mut()?.sample(counts)
+    }
+
+    /// Rolls back update `number` on trial when a controller returns the kept side's options.
+    pub(crate) fn controller_rollback(
+        &self,
+        number: u64,
+        controller: &str,
+        reason: String,
+    ) -> Option<Failure> {
+        let mut state = self.lock();
+        if state.core.in_flight() != Some((number, core::Stage::Trial)) {
+            return None;
+        }
+        let failure = Failure::new(
+            proto::admin::FailureKind::Decision,
+            format!("controller `{controller}` selected kept options: {reason}"),
+        );
         let now_ns = self.now_ns();
         let driven = self.drive(
             &mut state,

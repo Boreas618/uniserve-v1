@@ -25,6 +25,7 @@ request-probes.workspace = true
 sql-query.workspace = true
 step-probes.workspace = true
 telemetry.workspace = true
+trial.workspace = true
 uniserve.workspace = true
 
 [lints]

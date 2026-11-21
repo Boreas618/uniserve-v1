@@ -406,6 +406,10 @@ message EngineCommand {
     // nor target module alters device code (`Model`, `Kernel`, `Runner`, `Tier`,
     // or device `Probe`s); responded with `ProgramApplied`.
     ApplyProgram apply_program = 34;
+    // Invoke registered wasm `Controller` packages with current options,
+    // optional update trial state, and series snapshot; responded with
+    // `ControllerDecision`.
+    TuneControllers tune_controllers = 35;
   }
 }
 
@@ -683,7 +687,41 @@ message Operated {
     HandledBytes handled_bytes = 13;
     FormattedEvents formatted_events = 14;
     ProgramApplied program_applied = 15;
+    ControllerDecision controller_decision = 16;
   }
+}
+
+// Evaluate registered wasm `Controller` packages with current options, optional
+// active update trial context, and time-series snapshot.
+message TuneControllers {
+  uint64 id = 1;
+  // Postcard-encoded `uniserve::options::Options`.
+  bytes options = 2;
+  // Optional postcard-encoded `uniserve::controller::Trial`.
+  optional bytes trial = 3;
+  // Monotonic base instant (nanoseconds) matching `trial.since`.
+  uint64 now_ns = 4;
+  // Time-series readings visible via `stats(name).window(...)`.
+  repeated SeriesSnapshot series = 5;
+}
+
+// Aggregated readings of one named time series supplied to controllers.
+message SeriesSnapshot {
+  string name = 1;
+  double quantile_p50 = 2;
+  double quantile_p99 = 3;
+  double rate = 4;
+  double sum = 5;
+  double max = 6;
+  uint64 count = 7;
+}
+
+// Decision returned by `TuneControllers`.
+message ControllerDecision {
+  // Key of the controller that proposed options; empty if none proposed a change.
+  string controller = 1;
+  // Postcard-encoded `uniserve::options::Options` proposed by the controller.
+  optional bytes proposed = 2;
 }
 
 

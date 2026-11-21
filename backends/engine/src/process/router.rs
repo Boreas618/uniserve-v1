@@ -189,6 +189,18 @@ impl registry::InterfaceBackend for RouteSeries {
                 let (_window_ns,): (u64,) = uniserve::abi::decode(input)?;
                 registry::ok_reply(&f64::NAN)
             }
+            2 => {
+                let (_window_ns,): (u64,) = uniserve::abi::decode(input)?;
+                registry::ok_reply(&0.0_f64)
+            }
+            3 => {
+                let (_window_ns,): (u64,) = uniserve::abi::decode(input)?;
+                registry::ok_reply(&f64::NAN)
+            }
+            4 => {
+                let (_window_ns,): (u64,) = uniserve::abi::decode(input)?;
+                registry::ok_reply(&0_u64)
+            }
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }
@@ -447,6 +459,7 @@ fn options(config: &EngineConfig) -> Options {
             .map_or(u32::MAX, |size| count(size.get())),
         tensor_parallel_size: count(config.parallel.tensor_parallel_size.get()),
         data_parallel_size: count(config.parallel.data_parallel_size.get()),
+        extra: std::collections::BTreeMap::new(),
     }
 }
 

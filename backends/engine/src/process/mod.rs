@@ -36,6 +36,7 @@
 
 pub(crate) mod binding;
 mod chat;
+pub(crate) mod controllers;
 mod daemon;
 mod epoch;
 mod generation;
@@ -459,6 +460,9 @@ pub(crate) struct MainProcess {
     /// Engine-hosted wasm protocol `Handler`, lazily opened over
     /// `uniserve-builtins` and the deployment's module when `HandleBytes` first arrives.
     handler: Arc<std::sync::Mutex<Option<handlers::HandlerHost>>>,
+    /// Engine-hosted wasm `Controller` runtime, lazily opened over
+    /// `uniserve-builtins` and the deployment's module when `TuneControllers` arrives.
+    controller: Arc<std::sync::Mutex<Option<controllers::ControllerHost>>>,
     /// Engine-hosted wasm `Schedule::pick` replica router.
     router: Arc<std::sync::Mutex<router::Router>>,
     /// Lazily loaded checkpoint tokenizer, chat template renderer, image processor, and output
@@ -547,6 +551,7 @@ impl MainProcess {
             rooms: BTreeMap::new(),
             next_room: 1,
             handler: Arc::new(std::sync::Mutex::new(None)),
+            controller: Arc::new(std::sync::Mutex::new(None)),
             router: Arc::new(std::sync::Mutex::new(router::Router::default())),
             chat: None,
             video: None,
@@ -1536,7 +1541,6 @@ impl MainProcess {
 
         let shadows = engine.shadows();
         let workers = engine.workers.clone();
-        let route = engine.groups.clone();
         let binding = Arc::clone(&engine.binding);
         let peer_modules = engine.peer_modules.clone();
         let control = self.completed.0.clone();
@@ -1608,9 +1612,8 @@ impl MainProcess {
                     );
                     options.recapture = next_probes != serving_probes;
                     if options.reshapes {
-                        options.compared =
-                            compared(&serving_options, &options.stated, &engine_config)
-                                .map_err(anyhow::Error::msg)?;
+                        options.compared = compared(&serving_options, &options.stated)
+                            .map_err(anyhow::Error::msg)?;
                     }
                 }
                 Ok(())
@@ -1635,16 +1638,64 @@ impl MainProcess {
             )
             .and_then(|(changed, sources)| {
                 let schedule = generation::schedule(&builtins, package.as_ref())?;
-                // The functions the generation changes are compared with what serves them now;
-                // every peer prepares the generation from its own daemon's command, and states
-                // the functions it changes on its ranks once its preparation ended.
+                // Judge paired-forward relative differences through the `trial` controller
+                // registered in the serving generation's modules (the kept side judges the
+                // candidate).
+                let judge_builtins = serving_options.builtins.clone();
+                let judge_package = serving_options.package.clone();
+                let judge_config = engine_config.clone();
+                let judge = |diffs: &[f64]| -> Result<()> {
+                    let built = crate::package::module(&judge_builtins)
+                        .map_err(|error| anyhow::anyhow!("building builtins for controller: {error}"))?;
+                    let pkg = judge_package
+                        .as_ref()
+                        .map(crate::package::module)
+                        .transpose()
+                        .map_err(|error| anyhow::anyhow!("building package for controller: {error}"))?;
+                    let mut host = controllers::ControllerHost::open(&built, pkg.as_ref())
+                        .map_err(anyhow::Error::msg)?;
+                    let target_opts = controllers::engine_options(&judge_config, None);
+                    let mut kept_opts = target_opts.clone();
+                    kept_opts
+                        .extra
+                        .insert("trial.side".to_owned(), "kept".to_owned());
+                    let mut series = BTreeMap::new();
+                    series.insert(
+                        "comparison.max_relative_diff".to_owned(),
+                        controllers::SeriesReadings::from_samples(diffs),
+                    );
+                    let ctx = controllers::ControllerContext {
+                        trial: Some(uniserve::controller::Trial {
+                            kept: kept_opts.clone(),
+                            since: uniserve::time::Instant::from_nanos(0),
+                            phase: uniserve::controller::TrialPhase::Preparing,
+                        }),
+                        now_ns: 1_000_000_000,
+                        series,
+                    };
+                    if let Some((name, proposed)) = host
+                        .tune(&target_opts, ctx)
+                        .map_err(anyhow::Error::msg)?
+                        && proposed == kept_opts
+                    {
+                        let max_diff = diffs
+                            .iter()
+                            .copied()
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        anyhow::bail!(
+                            "controller `{name}` abandoned preparation: comparison.max_relative_diff={max_diff}"
+                        );
+                    }
+                    Ok(())
+                };
                 let uncompared = generation::compare(
                     &shadows,
-                    (route.as_deref(), &workers),
+                    &workers,
                     &binding,
                     generation,
                     &changed,
                     bound,
+                    Some(&judge),
                 )?;
                 let prepared = Prepared {
                     schedule,
@@ -1730,14 +1781,13 @@ impl MainProcess {
         let bounds = engine.bounds().under(config, &runners, stated.max_logprobs);
         // `recapture` and `compared` require building/opening wasm modules, so `prepare` populates
         // them on the preparation worker thread instead of stalling the engine's control loop.
-        let tolerance = self.launch.engine_config.worker.compare_tolerance;
         Ok(Some((
             Some(generation::Options {
                 stated: stated.clone(),
                 runners,
                 reshapes,
                 recapture: false,
-                compared: (Vec::new(), tolerance),
+                compared: Vec::new(),
                 serving: self.options.clone(),
             }),
             Shaped {
@@ -1815,8 +1865,83 @@ impl MainProcess {
         self.launch.engine_config.package = package;
         crate::probes::serve(&self.options.builtins, self.options.package.as_ref());
         *service::lock(&self.handler) = None;
+        *service::lock(&self.controller) = None;
         service::lock(&self.router).clear();
         self.operated(front, id, Ok(Some(reports::program_applied(true, built))));
+    }
+
+    /// `TuneControllers`: runs registered wasm `Controller` packages against `req.options`,
+    /// optional `req.trial`, and `req.series`, responding with `ControllerDecision`.
+    fn tune_controllers(&mut self, front: usize, req: wire::TuneControllers) {
+        let id = req.id;
+        let builtins = self.options.builtins.clone();
+        let package = self.options.package.clone();
+        let slot = Arc::clone(&self.controller);
+        self.work(Box::new(move || {
+            let result = (|| -> Result<Option<wire::operated::Reports>> {
+                let options: uniserve::options::Options = uniserve::abi::decode(&req.options)
+                    .map_err(|error| anyhow::anyhow!("decoding controller options: {error}"))?;
+                let trial: Option<uniserve::controller::Trial> = req
+                    .trial
+                    .as_deref()
+                    .map(uniserve::abi::decode)
+                    .transpose()
+                    .map_err(|error| anyhow::anyhow!("decoding controller trial: {error}"))?;
+                let mut series = BTreeMap::new();
+                for entry in req.series {
+                    series.insert(
+                        entry.name,
+                        controllers::SeriesReadings {
+                            p50: entry.quantile_p50,
+                            p99: entry.quantile_p99,
+                            rate: entry.rate,
+                            sum: entry.sum,
+                            max: entry.max,
+                            count: entry.count,
+                        },
+                    );
+                }
+                let ctx = controllers::ControllerContext {
+                    trial,
+                    now_ns: req.now_ns,
+                    series,
+                };
+                let mut guard = service::lock(&slot);
+                if guard.is_none() {
+                    let built = crate::package::module(&builtins)
+                        .map_err(|error| anyhow::anyhow!("building builtins module: {error}"))?;
+                    let pkg = package
+                        .as_ref()
+                        .map(crate::package::module)
+                        .transpose()
+                        .map_err(|error| anyhow::anyhow!("building deployment module: {error}"))?;
+                    let host = controllers::ControllerHost::open(&built, pkg.as_ref())
+                        .map_err(anyhow::Error::msg)?;
+                    *guard = Some(host);
+                }
+                let host = guard
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("controller host unavailable"))?;
+                let decision = host
+                    .tune(&options, ctx)
+                    .map_err(anyhow::Error::msg)?;
+                let (controller, proposed) = match decision {
+                    Some((name, next)) => {
+                        let bytes = uniserve::abi::encode(&next)
+                            .map_err(|error| anyhow::anyhow!("encoding controller options: {error}"))?;
+                        (name, Some(bytes))
+                    }
+                    None => (String::new(), None),
+                };
+                Ok(Some(wire::operated::Reports::ControllerDecision(
+                    wire::ControllerDecision {
+                        controller,
+                        proposed,
+                    },
+                )))
+            })();
+            Completed::Operated { front, id, result }
+        }));
     }
 
     fn prepared(&mut self, generation: u64, prepared: Result<(Prepared, Vec<String>)>) {
@@ -2437,6 +2562,7 @@ impl MainProcess {
             Kind::HandleBytes(handle) => self.handle_bytes(front, handle),
             Kind::FormatEvents(format) => self.format_events(front, format),
             Kind::ApplyProgram(program) => self.apply_program(front, program),
+            Kind::TuneControllers(tune) => self.tune_controllers(front, tune),
             Kind::Tune(tune) => self.tune(front, &tune),
             Kind::MeasureRoom(measure) => self.measure_room(front, measure),
             Kind::ResizeCache(resize) => self.resize_cache(front, &resize),

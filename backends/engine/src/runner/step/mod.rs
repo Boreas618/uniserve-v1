@@ -189,7 +189,6 @@ mod features;
 mod output;
 mod readback;
 mod slots;
-mod synthetic;
 pub(crate) mod vision;
 pub(crate) mod wiring;
 
@@ -1884,42 +1883,6 @@ impl StepRunner {
             )?;
         }
         self.write_inputs(&bucket)?;
-        self.verification.set(true);
-        Ok(bucket)
-    }
-
-    /// Prepares the inputs of a paired verification of rows that name no request slot, computing
-    /// over the scratch page set alone.
-    pub(super) fn prepare_scratch_verification(
-        &mut self,
-        batch: &Batch,
-        bucket: Bucket,
-        tables: &BlockTables,
-        (mapping, spans): (&[u32], &[Range<u32>]),
-    ) -> Result<Bucket> {
-        self.fill_inputs(batch, &bucket, tables, mapping, Some(spans))?;
-
-        let calls = batch.columns.rows.calls.len();
-        let inert = crate::batch::columns::commit_table(
-            &crate::batch::columns::inert_commit(calls),
-            calls,
-            self.layout.rows(),
-        )?;
-        self.layout.put(&mut self.inputs, Column::Commit, &inert)?;
-
-        if self.config.state_class.is_some() {
-            let blocks = self.scratch_blocks(bucket.rows);
-            columns::scratch_verification_state(
-                &self.layout,
-                self.config.state_frames as usize,
-                &batch.columns,
-                (&bucket, &blocks),
-                &mut self.inputs,
-            )?;
-        }
-        self.write_inputs(&bucket)?;
-
-        self.paired.set(true);
         self.verification.set(true);
         Ok(bucket)
     }

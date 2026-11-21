@@ -27,7 +27,7 @@ use crate::package::trace::Trace;
 use crate::supervision::processes::Processes;
 use crate::test_support::Engines;
 use crate::updates::Updater;
-use crate::updates::trial::Trial;
+use crate::updates::observe::Trial;
 use crate::updates::update::{EpochSwitch, Node, RoomWanted, Update};
 
 const SERVING: u64 = 1;
@@ -362,11 +362,25 @@ impl Deployment {
                     failure_rate: Some(0.25),
                     ..Default::default()
                 };
-                self.updater
-                    .begin_trial(|_| Trial::begin(thresholds, Vec::new(), (0, 0)));
+                let opts = uniserve::options::Options {
+                    model: "model".to_owned(),
+                    max_model_len: 1024,
+                    max_num_batched_tokens: 1024,
+                    max_running_requests: 16,
+                    chunked_prefill_size: 1024,
+                    tensor_parallel_size: 1,
+                    data_parallel_size: 1,
+                    extra: Default::default(),
+                };
+                self.updater.begin_trial(|_| {
+                    Trial::begin(thresholds, Vec::new(), (0, 0), opts.clone(), opts)
+                });
             }
             Input::Threshold => {
-                self.updater.read_trial(1, (10, 10));
+                let _ = self.updater.sample_trial(1, (10, 10));
+                let _ = self
+                    .updater
+                    .controller_rollback(1, "trial", "failure_rate breached".to_owned());
             }
             Input::Relaunched(previous, launch) => {
                 self.engines.started(host_of(*previous), *launch);
