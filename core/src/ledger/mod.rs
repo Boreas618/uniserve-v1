@@ -1,6 +1,137 @@
 //! The ledger: the authoritative record of every resource and of every fragment lent out of it
 //! (`specs/ownership.md` §4.2 and Part II §II.4).
+//!
+//! The core holds, for every resource, an authoritative element of the resource algebra
+//! ([`algebra`]): `Excl(c)` while the resource is whole, `Frac(WHOLE, Named(n))` while it is
+//! published as shares of agreed content. Every other party holds fragments: a share (reading),
+//! the whole (writing, freeing, reusing) or the right to rearrange its assignment (a decision),
+//! each with its holder, its term and the generation of the loan that lent it ([`Fragment`]).
+//! The ledger's invariant ([`model::inv`]) is validity: the fragments of every resource combine to
+//! something included in its authoritative element, at most one decision holds the right to
+//! rearrange it, and the resources drawn from every quota stay within it (Rule 1).
+//!
+//! Every interaction is a loan ([`Input::Lend`]): what (share, whole, right to rearrange), to whom
+//! ([`Holder`]), until when ([`Term`]). A loan ends only by its borrower's return
+//! ([`Loan::returned`], or [`Loan::rearranged`] for a decision's answer). The core's own actions
+//! on what it holds whole are draw and free (Rule 1), commit (written content becomes readable),
+//! publish (the whole becomes shares of agreed content), reclaim (every share back to the whole),
+//! and mounting and unmounting an implementation at a mount point, which needs the whole of it:
+//! every decision in progress holds a share of its mount point.
+//!
+//! Every transition is proved in place with Verus to keep the invariant and to perform exactly the
+//! step of [`machine::step`], whose closed forms are in [`model`]; each single-fragment step is a
+//! frame-preserving update (Definition 3).
+//!
+//! # Only the ledger permits a loan's effects
+//!
+//! A [`Loan`] is a value only the ledger constructs (its fields are private and it has no public
+//! constructor) and is not `Clone`. A borrower acts only under a loan it was handed
+//! ([`Loan::act`]) and answers it only by consuming it, so it cannot report the end of a loan it
+//! was not handed, nor end one twice. The ledger still checks every answer against its tables (a
+//! replayed trace may present one out of order, or after the loan ended) and refuses what answers
+//! nothing ([`Refusal`]).
+//!
+//! A backend that forges a loan does not compile:
+//!
+//! ```compile_fail,E0451
+//! use evoserve_core::ledger::{Holder, Loan, Term};
+//! let forged = Loan { generation: 0, holder: Holder::Backend(0), term: Term::Completion, items: Vec::new() };
+//! ```
+//!
+//! Nor does one that reports the return of a loan it was not handed:
+//!
+//! ```compile_fail,E0451
+//! use evoserve_core::ledger::{Input, Return};
+//! let reported = Input::Return(Return { generation: 0 });
+//! ```
+//!
+//! Nor one that returns a loan twice:
+//!
+//! ```compile_fail,E0382
+//! use evoserve_core::Machine;
+//! use evoserve_core::ledger::{Access, Holder, Input, Kind, Ledger, Output, Term};
+//!
+//! let mut ledger = Ledger::new(vec![(0, 1)]);
+//! ledger.take(Input::Draw { quota: 0, resource: 1, kind: Kind::Page, amount: 1 });
+//! ledger.take(Input::Lend {
+//!     holder: Holder::Backend(0),
+//!     term: Term::Completion,
+//!     share: 1,
+//!     items: vec![(1, Access::Whole)],
+//! });
+//! while let Some(output) = ledger.next() {
+//!     if let Output::Lent(loan) = output {
+//!         ledger.take(loan.returned());
+//!         ledger.take(loan.returned());
+//!     }
+//! }
+//! ```
+//!
+//! What the types allow, through the one loop that joins a machine and its backend
+//! ([`crate::machine::run`]): a device backend is lent the pages of a batch to write, has each
+//! write checked against the fragment it goes through, and reports the batch's completion by
+//! returning the loan; the pages come back written, ready to be committed.
+//!
+//! ```
+//! use std::collections::VecDeque;
+//! use evoserve_core::ledger::{
+//!     Access, Content, Element, Holder, Input, Kind, Ledger, Output, Term,
+//! };
+//! use evoserve_core::machine::{Backend, run};
+//!
+//! struct Device {
+//!     events: VecDeque<Input>,
+//!     wrote: Vec<u64>,
+//! }
+//!
+//! impl Backend<Ledger> for Device {
+//!     fn perform(&mut self, output: Output) {
+//!         match output {
+//!             Output::Lent(loan) => {
+//!                 for &(page, _) in loan.items() {
+//!                     self.events.push_back(loan.act(page, Access::Whole));
+//!                 }
+//!                 // The batch completed: its loan returns.
+//!                 self.events.push_back(loan.returned());
+//!             }
+//!             Output::Allowed(action) => self.wrote.push(action.resource()),
+//!             Output::Refused(why) => panic!("{why:?}"),
+//!             _ => {}
+//!         }
+//!     }
+//!
+//!     fn wait(&mut self) -> Option<Input> {
+//!         self.events.pop_front()
+//!     }
+//! }
+//!
+//! let mut ledger = Ledger::new(vec![(0, 8)]);
+//! let mut device = Device {
+//!     events: VecDeque::from([
+//!         Input::Draw { quota: 0, resource: 1, kind: Kind::Page, amount: 1 },
+//!         Input::Draw { quota: 0, resource: 2, kind: Kind::Page, amount: 1 },
+//!         Input::Lend {
+//!             holder: Holder::Backend(0),
+//!             term: Term::Completion,
+//!             share: 1,
+//!             items: vec![(1, Access::Whole), (2, Access::Whole)],
+//!         },
+//!     ]),
+//!     wrote: Vec::new(),
+//! };
+//! run(&mut ledger, &mut device);
+//!
+//! assert_eq!(device.wrote, [1, 2]);
+//! assert_eq!(ledger.record(1).map(|r| r.content), Some(Element::Excl(Content::Written)));
+//! assert_eq!(ledger.refusals(), 0);
+//! ```
 
 pub mod algebra;
+pub mod machine;
+pub mod model;
 
 pub use algebra::{Element, WHOLE};
+pub use machine::{Action, Input, Ledger, Loan, Output, Rearrangement, Refusal, Return};
+pub use model::{
+    Access, Content, Fragment, Generation, Holder, Kind, Quota, QuotaId, Record, ResourceId, Term,
+};
