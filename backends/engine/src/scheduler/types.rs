@@ -145,11 +145,8 @@ pub enum Message {
     /// served like a request from the daemon, under an id the scheduler gives it, with its events
     /// dropped ([`Scheduler::warm_up`]).
     WarmUp(Box<proto::request::GenerationRequest>, std::num::NonZeroU32),
-    /// End a request: `Cancelled`, `Aborted`, or `Stop` when the daemon's decoder matched a stop
-    /// string.
+    /// End a request: `Cancelled`, `Aborted`, or `Stop` when a handler ended the response early.
     Cancel(RequestId, FinishReason),
-    /// The output tokens of a request that the daemon's decoder has passed.
-    Acknowledge(RequestId, u32),
     /// The events of a request its consumer took: credit returned.
     Consumed(RequestId, u32),
     /// A submitted batch's output, from the executor, exactly once per batch.

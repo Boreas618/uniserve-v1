@@ -112,8 +112,6 @@ impl From<&GenerationRequest> for wire::GenerationRequest {
                 .collect(),
             sampling: Some((&request.sampling).into()),
             max_und_tokens: request.max_und_tokens as u64,
-            stop_strings: request.stop_strings.clone(),
-            stop_token_ids: request.stop_token_ids.clone(),
             cache: Some(wire::CachePolicy {
                 read: request.cache.read,
                 write: request.cache.write,
@@ -130,7 +128,6 @@ impl From<&GenerationRequest> for wire::GenerationRequest {
                     num_computed_tokens: resume.num_computed_tokens,
                 }),
             }),
-            include_stop_token: request.include_stop_token,
             generated_token_ids: request.generated_token_ids.clone(),
             adapter: request.adapter,
             transfer: request.transfer,
@@ -159,8 +156,6 @@ impl TryFrom<wire::GenerationRequest> for GenerationRequest {
             },
             sampling: present(request.sampling, "sampling parameters")?.try_into()?,
             max_und_tokens: count(request.max_und_tokens, "max_und_tokens")?,
-            stop_strings: request.stop_strings,
-            stop_token_ids: request.stop_token_ids,
             priority: 0,
             cache: CachePolicy {
                 read: cache.read,
@@ -178,7 +173,6 @@ impl TryFrom<wire::GenerationRequest> for GenerationRequest {
                     num_computed_tokens: resume.num_computed_tokens,
                 }),
             },
-            include_stop_token: request.include_stop_token,
             generated_token_ids: request.generated_token_ids,
             adapter: request.adapter,
             transfer: request.transfer,

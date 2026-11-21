@@ -121,8 +121,6 @@ pub(crate) struct Request {
     /// group, the region (by its number) of the run its writer writes it in, and where the
     /// crossing is: `None` until asked, `Some(false)` while asked, `Some(true)` once `Replicated`.
     pub crossings: Vec<(u32, GroupId, u8, Option<bool>)>,
-    /// Output tokens the daemon's decoder has passed.
-    pub num_acknowledged_tokens: u32,
 
     // Output and clocks.
     /// The terminal event, held until the calls in flight return when it is `Migratable`.
@@ -269,7 +267,6 @@ impl Request {
             encodings: Vec::new(),
             unpinned: Vec::new(),
             crossings: Vec::new(),
-            num_acknowledged_tokens: 0,
             terminal: None,
             event_credit: window.get(),
             event_window: window.get(),
@@ -397,20 +394,13 @@ impl Request {
         let computed = self.num_computed_tokens >= self.num_prompt_tokens;
         let speculates = groups.iter().any(|group| group.serves("verify"));
         let window = group.capacity.call_window.max(1);
-        let acknowledged = request.stop_strings.is_empty() || self.unacknowledged() < window;
         let generates = (computed || resumes_decode) && !request.transfer;
         match function {
-            "prefill" => {
-                acknowledged
-                    && !computed
-                    && !resumes_decode
-                    && self.idle()
-                    && !self.awaits_encoding()
-            }
+            "prefill" => !computed && !resumes_decode && self.idle() && !self.awaits_encoding(),
             "encode_image" => self.idle() && self.encodes_next(ImageEncoder::Vision, groups),
             "encode_latent" => self.idle() && self.encodes_next(ImageEncoder::Latent, groups),
-            "decode" => acknowledged && generates && !speculates && self.pipelines(request, window),
-            "verify" => acknowledged && generates && speculates && self.pipelines(request, window),
+            "decode" => generates && !speculates && self.pipelines(request, window),
+            "verify" => generates && speculates && self.pipelines(request, window),
             _ => false,
         }
     }
@@ -448,9 +438,7 @@ impl Request {
         let generated = usize::try_from(self.generated()).unwrap_or(usize::MAX);
         let floor = generated <= request.sampling.min_tokens;
 
-        if !floor && request.stop_token_ids.contains(&token) {
-            Some((FinishReason::Stop, Some(StopReason::Token(token))))
-        } else if generated >= request.max_und_tokens {
+        if generated >= request.max_und_tokens {
             Some((FinishReason::MaxTokens, None))
         } else if !floor && !request.sampling.ignore_eos && eos.contains(&token) {
             Some((FinishReason::Eos, None))
@@ -467,12 +455,8 @@ impl Request {
         eos: &[u32],
     ) -> bool {
         match stop {
-            None => true,
-            Some((_, Some(StopReason::Token(_)))) => self
-                .generation()
-                .is_some_and(|request| request.include_stop_token),
             Some((FinishReason::Eos, _)) => !eos.contains(&token),
-            Some(_) => true,
+            _ => true,
         }
     }
 
@@ -578,12 +562,6 @@ impl Request {
             .map_or(0, |request| request.generated_token_ids.len());
         let start = (self.num_prompt_tokens as usize).saturating_sub(resumed);
         self.token_ids.get(start..).unwrap_or_default()
-    }
-
-    /// The output tokens sent that the daemon's decoder has not passed yet.
-    fn unacknowledged(&self) -> u32 {
-        self.output_tokens()
-            .saturating_sub(self.num_acknowledged_tokens)
     }
 
     /// The group placed for `function`, if any.

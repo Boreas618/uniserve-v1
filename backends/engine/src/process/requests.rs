@@ -358,32 +358,22 @@ impl MainProcess {
                 Kind::Cancel(_) => FinishReason::Cancelled,
                 Kind::Stop(_) => FinishReason::Stop,
                 Kind::Abort(_) => FinishReason::Aborted,
-                Kind::Consumed(_) | Kind::Acknowledge(_) | Kind::Takeover(_) => return,
+                Kind::Consumed(_) | Kind::Takeover(_) => return,
             };
             return self.finish_held(front, local, reason);
         };
-        let (scheduler, message) = match kind {
+        match kind {
             Kind::Consumed(consumed) => {
                 let Some(stream) = self.streams.get_mut(&id) else {
                     return;
                 };
                 let (scheduler, taken) = (stream.scheduler(), stream.consume(consumed.events));
-                return self.return_credit(id, scheduler, taken);
+                self.return_credit(id, scheduler, taken);
             }
-            Kind::Takeover(_) => return,
-            Kind::Acknowledge(acknowledge) => {
-                let Some(stream) = self.streams.get(&id) else {
-                    return;
-                };
-                let tokens = u32::try_from(acknowledge.output_tokens).unwrap_or(u32::MAX);
-                (stream.scheduler(), Message::Acknowledge(id, tokens))
-            }
-            Kind::Cancel(_) => return self.finish(id, FinishReason::Cancelled),
-            Kind::Stop(_) => return self.finish(id, FinishReason::Stop),
-            Kind::Abort(_) => return self.finish(id, FinishReason::Aborted),
-        };
-        if let Some(inbox) = self.inbox_of(scheduler) {
-            let _ = inbox.send(message);
+            Kind::Takeover(_) => {}
+            Kind::Cancel(_) => self.finish(id, FinishReason::Cancelled),
+            Kind::Stop(_) => self.finish(id, FinishReason::Stop),
+            Kind::Abort(_) => self.finish(id, FinishReason::Aborted),
         }
     }
 
@@ -667,15 +657,12 @@ impl MainProcess {
                     ..SamplingParams::default()
                 },
                 max_und_tokens: 2,
-                stop_strings: Vec::new(),
-                stop_token_ids: Vec::new(),
                 priority: 0,
                 cache: CachePolicy {
                     read: false,
                     write: false,
                     ..CachePolicy::default()
                 },
-                include_stop_token: false,
                 generated_token_ids: Vec::new(),
                 adapter: 0,
                 transfer: false,

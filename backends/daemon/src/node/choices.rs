@@ -13,7 +13,6 @@ use std::task::{Context, Poll};
 use proto::request::Event;
 use serde::{Deserialize, Serialize};
 
-use super::handoff::AcknowledgementHandoff;
 use crate::leader::migration::{RequestEvents, Step};
 
 /// The engine streams of one response, in choice order.
@@ -38,8 +37,6 @@ pub(crate) struct ChoiceHandoff {
     pub(crate) replica: usize,
     pub(crate) engine_request: u64,
     pub(crate) consumed: u64,
-    #[serde(default)]
-    pub(crate) acknowledgement: Option<AcknowledgementHandoff>,
     pub(crate) record: Option<Vec<u8>>,
     pub(crate) ended: bool,
 }
@@ -101,20 +98,6 @@ impl Choices {
         Some(self.deliver(index, event).1)
     }
 
-    /// Acknowledges the tokens choice `choice` consumed as completing no stop string.
-    pub(crate) fn acknowledge_consumed_prefix(&mut self, choice: u32) {
-        if let Some(events) = self.events_of(choice) {
-            events.acknowledge_consumed_prefix();
-        }
-    }
-
-    /// Stops choice `choice` after the tokens it consumed: a stop string matched.
-    pub(crate) fn stop_at_consumed_prefix(&mut self, choice: u32) {
-        if let Some(events) = self.events_of(choice) {
-            events.stop_at_consumed_prefix();
-        }
-    }
-
     /// Cancels every open choice: the client is gone or the response ended.
     pub(crate) fn cancel(&mut self) {
         for choice in &mut self.choices {
@@ -153,7 +136,6 @@ impl Choices {
                     replica: choice.replica,
                     engine_request: engine_request.0,
                     consumed,
-                    acknowledgement: events.acknowledgement().map(AcknowledgementHandoff::from),
                     record: events.record(),
                     ended: false,
                 };
@@ -162,13 +144,6 @@ impl Choices {
             })
             .collect();
         open.then_some(handoffs)
-    }
-
-    fn events_of(&mut self, choice: u32) -> Option<&mut RequestEvents> {
-        self.choices
-            .get_mut(usize::try_from(choice).ok()?)?
-            .events
-            .as_mut()
     }
 
     /// `event` of choice `index` as the response reads it, the choice ended by a terminal one.
@@ -222,9 +197,6 @@ mod tests {
             multimodal_inputs: Default::default(),
             sampling: Default::default(),
             max_und_tokens: tokens,
-            include_stop_token: false,
-            stop_strings: Vec::new(),
-            stop_token_ids: Vec::new(),
             priority: 0,
             cache: Default::default(),
             generated_token_ids: Vec::new(),

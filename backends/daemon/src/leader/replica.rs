@@ -821,13 +821,12 @@ impl Replica {
         &self,
         engine_request: proto::request::RequestId,
         consumed: u64,
-        acknowledgement: Option<&proto::handoff::Acknowledgement>,
         record: Option<Request>,
     ) -> Result<RequestEvents, SubmitError> {
         let client = self.hold.client().ok_or_else(|| {
             SubmitError::Unavailable("adopted replica has no engine client".to_owned())
         })?;
-        let stream = client.take_over(engine_request, consumed, acknowledgement)?;
+        let stream = client.take_over(engine_request, consumed)?;
         Ok(self.migrator.take_over(stream, consumed, record))
     }
 

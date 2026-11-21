@@ -2011,8 +2011,6 @@ fn now_unix_ns() -> u64 {
 
 struct FormatResult {
     session: Vec<u8>,
-    stop_matched: bool,
-    ack_tokens: Option<u32>,
     finished: bool,
     failed: bool,
     live: bool,
@@ -2047,21 +2045,11 @@ async fn send_format(
             Ok(crate::engine::client::EngineReply::FormattedEvents {
                 session,
                 response,
-                stop_matched,
-                ack_tokens,
                 finished,
                 failed,
                 samples,
             }) => {
-                break (
-                    session,
-                    response,
-                    stop_matched,
-                    ack_tokens,
-                    finished,
-                    failed,
-                    samples,
-                );
+                break (session, response, finished, failed, samples);
             }
             Err(error)
                 if attempt < 8
@@ -2084,7 +2072,7 @@ async fn send_format(
             }
         }
     };
-    let (next_session, response, stop_matched, ack_tokens, finished, failed, samples) = reply;
+    let (next_session, response, finished, failed, samples) = reply;
     if !samples.is_empty() {
         recorder.samples(
             &crate::observation::Labels::new(),
@@ -2099,8 +2087,6 @@ async fn send_format(
     };
     Some(FormatResult {
         session: next_session,
-        stop_matched,
-        ack_tokens,
         finished,
         failed,
         live,
@@ -3320,7 +3306,6 @@ async fn drive_compute_request(
         request,
         session,
         streamed,
-        has_stop_strings,
         return_logprobs,
         choices: further,
         ..
@@ -3402,7 +3387,6 @@ async fn drive_compute_request(
         Choices::new(streams),
         session,
         streamed,
-        has_stop_strings,
         return_logprobs,
         Vec::new(),
         head_deadline,
@@ -3434,7 +3418,6 @@ async fn resume_compute_request(
             replica: stream.replica,
             engine_request: stream.engine_request,
             consumed: stream.consumed,
-            acknowledgement: stream.acknowledgement,
             record: stream.record.clone(),
             ended: false,
         }]
@@ -3451,12 +3434,10 @@ async fn resume_compute_request(
             let wire_req: wire::Request = prost::Message::decode(bytes).ok()?;
             EngineRequest::from_wire(wire_req).ok()
         });
-        let ack: Option<proto::handoff::Acknowledgement> = handoff.acknowledgement.map(Into::into);
         match leader.take_over(
             handoff.replica,
             RequestId(handoff.engine_request),
             handoff.consumed,
-            ack.as_ref(),
             record,
         ) {
             Ok(events) => streams.push((Some(events), handoff.replica)),
@@ -3491,7 +3472,6 @@ async fn resume_compute_request(
         Choices::new(streams),
         stream.session,
         stream.streamed,
-        stream.has_stop_strings,
         stream.return_logprobs,
         buffered,
         head_deadline,
@@ -3501,9 +3481,8 @@ async fn resume_compute_request(
 }
 
 /// Formats a compute response's `choices`' events onto `conn_id` until the response ends: each
-/// batch of events of one choice as it comes when the response streams or matches stop
-/// strings, every choice's events at once otherwise; and hands the response over at an exec's
-/// pause.
+/// batch of events of one choice as it comes when the response streams, every choice's events at
+/// once otherwise; and hands the response over at an exec's pause.
 #[expect(
     clippy::too_many_arguments,
     reason = "drives both fresh and resumed compute event loops with exec-pause handoff support"
@@ -3516,7 +3495,6 @@ async fn run_compute_loop(
     mut choices: Choices,
     mut session: Vec<u8>,
     streamed: bool,
-    has_stop_strings: bool,
     return_logprobs: bool,
     mut buffered: Vec<proto::request::wire::TimedEvent>,
     head_deadline: Option<tokio::time::Instant>,
@@ -3563,19 +3541,16 @@ async fn run_compute_loop(
             replica: first.replica,
             engine_request: first.engine_request,
             consumed: first.consumed,
-            acknowledgement: first.acknowledgement,
             record: first.record,
             session,
             streamed,
-            has_stop_strings,
             return_logprobs,
             buffered_events,
             choices: handoffs,
         })
     };
 
-    let incremental = streamed || has_stop_strings;
-    if incremental {
+    if streamed {
         let mut lookahead: Option<(u32, u64, Event)> =
             buffered.drain(..).next().and_then(|timed| {
                 let choice = timed.choice;
@@ -3677,13 +3652,9 @@ async fn run_compute_loop(
                 return;
             };
             session = formatted.session;
-            if formatted.stop_matched {
-                choices.stop_at_consumed_prefix(choice);
-            } else if formatted.ack_tokens.is_some() && has_stop_strings {
-                choices.acknowledge_consumed_prefix(choice);
-            }
             if formatted.finished {
-                // A failed choice ends the response, and the choices still computing with it.
+                // End every open choice when the handler finishes the response (whether normally,
+                // early on a protocol stop condition, or on failure).
                 choices.cancel();
                 crate::observation::record::REQUESTS.record_completed(formatted.failed);
                 if formatted.live {

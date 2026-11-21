@@ -122,13 +122,13 @@ impl Handler for DynamoHandler {
         Ok(Some((consumed, req)))
     }
 
-    fn respond(&self, request: &Request, outputs: &[Output]) -> Vec<u8> {
+    fn respond(&self, request: &Request, outputs: &[Output]) -> uniserve::handler::Response {
         if let Some(Action::Reply(bytes)) = request.action() {
-            return bytes.clone();
+            return uniserve::handler::Response::finished(bytes.clone());
         }
         // First response on the request-plane socket acknowledges receipt (`0u32`).
         if outputs.is_empty() {
-            return plane::encode_ack(None);
+            return uniserve::handler::Response::more(plane::encode_ack(None));
         }
         let mut wire_bytes = Vec::new();
         let mut finished = false;
@@ -174,7 +174,10 @@ impl Handler for DynamoHandler {
                 wire_bytes.extend_from_slice(&plane::encode_two_part(&sentinel, &[]));
             }
         }
-        wire_bytes
+        uniserve::handler::Response {
+            bytes: wire_bytes,
+            finished,
+        }
     }
 }
 
@@ -378,7 +381,9 @@ mod tests {
         assert_eq!(lowered["max_tokens"], json!(8));
 
         // Initial respond emits 4-byte zero ACK.
-        assert_eq!(DynamoHandler.respond(&req, &[]), 0u32.to_be_bytes());
+        let ack = DynamoHandler.respond(&req, &[]);
+        assert!(!ack.finished);
+        assert_eq!(ack.bytes, 0u32.to_be_bytes());
 
         // Token + Finished respond emits two-part frames ending in sentinel.
         let out = DynamoHandler.respond(
@@ -407,7 +412,8 @@ mod tests {
                 }),
             ],
         );
-        assert!(out.windows(b"sentinel".len()).any(|w| w == b"sentinel"));
+        assert!(out.finished);
+        assert!(out.bytes.windows(b"sentinel".len()).any(|w| w == b"sentinel"));
     }
 
     #[test]

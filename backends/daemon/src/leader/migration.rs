@@ -689,17 +689,7 @@ impl RequestEvents {
         }
     }
 
-    /// Acknowledges all prefix events consumed so far.
-    pub fn acknowledge_consumed_prefix(&mut self) {
-        self.stream.acknowledge_consumed_prefix();
-    }
-
-    /// Stops generation at the consumed prefix because a stop string matched.
-    pub fn stop_at_consumed_prefix(&mut self) {
-        self.close(StreamCancelCause::StopStringMatched);
-    }
-
-    /// Cancels the stream on consumer disconnect.
+    /// Cancels the stream on consumer disconnect or early handler completion.
     pub fn cancel(&mut self) {
         self.close(StreamCancelCause::DroppedStream);
     }
@@ -723,11 +713,6 @@ impl RequestEvents {
             Some(Request::Diffusion(_)) | None => 0,
         };
         (self.stream.consumed(), tokens)
-    }
-
-    /// Returns the acknowledgement state for handoff.
-    pub fn acknowledgement(&self) -> Option<proto::handoff::Acknowledgement> {
-        self.stream.acknowledgement()
     }
 
     /// Encodes the resumable request record for handoff.
@@ -770,9 +755,6 @@ mod tests {
             multimodal_inputs: Default::default(),
             sampling: SamplingParams::default(),
             max_und_tokens: max_tokens,
-            include_stop_token: false,
-            stop_strings: Vec::new(),
-            stop_token_ids: Vec::new(),
             priority: 0,
             cache: Default::default(),
             generated_token_ids: Vec::new(),
@@ -1280,7 +1262,7 @@ mod tests {
             Arrival::TakenOver(RequestId(5)) => vec![migratable(MigrationCause::Drain, 0, &[])],
             Arrival::TakenOver(_) | Arrival::Submitted(_) => Vec::new(),
         });
-        let stream = client.take_over(RequestId(5), 0, None).unwrap();
+        let stream = client.take_over(RequestId(5), 0).unwrap();
         let migrator = Migrator::new(Arc::new(RequestHold::new()), 0);
         let mut events = migrator.take_over(stream, 0, None);
         assert!(matches!(events.recv().await, Some(Event::Error { .. })));
@@ -1372,7 +1354,7 @@ mod tests {
             ],
             Arrival::TakenOver(_) | Arrival::Submitted(_) => Vec::new(),
         });
-        let stream = client.take_over(RequestId(5), 1, None).unwrap();
+        let stream = client.take_over(RequestId(5), 1).unwrap();
         let mut record = request(8);
         record.generated_token_ids = vec![u32::from(b'x')];
         record.cache.resume = Some(CacheResume {

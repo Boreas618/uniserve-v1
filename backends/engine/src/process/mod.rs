@@ -617,6 +617,7 @@ impl MainProcess {
                     capabilities: req.capabilities,
                     stats_json: req.stats_json,
                     events_json: req.events_json,
+                    generation_config: chat.generation_config().to_vec(),
                 };
                 if let Some(host) = guard.as_ref() {
                     host.set_context(context);
@@ -690,14 +691,16 @@ impl MainProcess {
                                 let response = if request.is_streamed() {
                                     let mut wire = host
                                         .respond(key, request, &[])
-                                        .map_err(|err| anyhow::anyhow!("{err}"))?;
+                                        .map_err(|err| anyhow::anyhow!("{err}"))?
+                                        .bytes;
                                     let body = host
                                         .respond(
                                             key,
                                             request,
                                             &[uniserve::handler::Output::Failed(failure)],
                                         )
-                                        .map_err(|err| anyhow::anyhow!("{err}"))?;
+                                        .map_err(|err| anyhow::anyhow!("{err}"))?
+                                        .bytes;
                                     wire.extend_from_slice(&body);
                                     wire
                                 } else {
@@ -707,6 +710,7 @@ impl MainProcess {
                                         &[uniserve::handler::Output::Failed(failure)],
                                     )
                                     .map_err(|err| anyhow::anyhow!("{err}"))?
+                                    .bytes
                                 };
                                 Ok(wire::HandledBytes {
                                     need_more: false,
@@ -727,7 +731,6 @@ impl MainProcess {
                                     &modules,
                                     body,
                                     RequestId(0),
-                                    request.is_streamed(),
                                     limits.as_ref(),
                                     fallback_max_logprobs,
                                 )
@@ -737,7 +740,6 @@ impl MainProcess {
                                     &modules,
                                     body,
                                     RequestId(0),
-                                    request.is_streamed(),
                                     limits.as_ref(),
                                     fallback_max_logprobs,
                                 ),
@@ -779,6 +781,7 @@ impl MainProcess {
                         let initial = if streamed {
                             host.respond(&key, &request, &[])
                                 .map_err(|err| anyhow::anyhow!("{err}"))?
+                                .bytes
                         } else {
                             Vec::new()
                         };
@@ -787,7 +790,6 @@ impl MainProcess {
                         // wasm `Schedule`, and its probe spans name a request of its own.
                         let slots: Vec<router::Slot> =
                             req.slots.iter().map(router::Slot::from).collect();
-                        let mut has_stop_strings = false;
                         let mut return_logprobs = false;
                         let mut prepare = |lowered: chat::LoweredChatRequest| {
                             let route = service::lock(&router_slot).route(
@@ -802,7 +804,6 @@ impl MainProcess {
                                 }
                                 None => (None, None),
                             };
-                            has_stop_strings |= !lowered.stop_strings.is_empty();
                             return_logprobs |= lowered.return_logprobs;
                             let session = chat::ChatFormatSession::new(
                                 key.clone(),
@@ -840,7 +841,6 @@ impl MainProcess {
                                 request: first_task.request,
                                 session: encoded_session,
                                 streamed,
-                                has_stop_strings,
                                 return_logprobs,
                                 prefill_slot: first_task.prefill_slot,
                                 decode_slot: first_task.decode_slot,
@@ -886,10 +886,9 @@ impl MainProcess {
                 let respond_fn = |key: &str,
                                   request: &uniserve::request::Request,
                                   outputs: &[uniserve::handler::Output]|
-                 -> std::result::Result<Vec<u8>, String> {
-                    // Lock `HandlerHost` only around the short wasm `respond` call so tokenization,
-                    // stop-string matching, and reasoning/tool parsing run concurrently across
-                    // worker threads.
+                 -> std::result::Result<uniserve::handler::Response, String> {
+                    // Lock `HandlerHost` only around the short wasm `respond` call so tokenization
+                    // and reasoning/tool parsing run concurrently across worker threads.
                     let mut guard = service::lock(&slot);
                     if guard.is_none() {
                         let built =
@@ -923,8 +922,6 @@ impl MainProcess {
                     wire::FormattedEvents {
                         session: encoded_session,
                         response: formatted.response,
-                        stop_matched: formatted.stop_matched,
-                        ack_tokens: formatted.ack_tokens,
                         finished: formatted.finished,
                         failed: formatted.failed,
                         samples: formatted.samples,

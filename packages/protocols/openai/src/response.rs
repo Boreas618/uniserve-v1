@@ -116,19 +116,23 @@ pub(crate) fn stream_head() -> http::Response {
 /// HTTP/1.1 document for a response that does not stream; for a streamed one its head (no
 /// outputs yet), then each step's events as one chunk, and the terminal chunk once the request
 /// ended (every choice finished) or failed.
-pub(crate) fn wire(request: &Request, outputs: &[Output], response: &http::Response) -> Vec<u8> {
+pub(crate) fn wire(
+    request: &Request,
+    outputs: &[Output],
+    response: &http::Response,
+) -> uniserve::handler::Response {
     if !request.is_streamed() {
-        return response.to_http1_bytes();
+        return uniserve::handler::Response::finished(response.to_http1_bytes());
     }
     if outputs.is_empty() {
-        return response.to_http1_stream_head();
+        return uniserve::handler::Response::more(response.to_http1_stream_head());
     }
-    let mut wire = http::encode_chunk(response.bytes());
-    let done = outputs
+    let mut bytes = http::encode_chunk(response.bytes());
+    let finished = outputs
         .iter()
         .any(|output| matches!(output, Output::Done(_) | Output::Failed(_)));
-    if done {
-        wire.extend_from_slice(http::FINAL_CHUNK);
+    if finished {
+        bytes.extend_from_slice(http::FINAL_CHUNK);
     }
-    wire
+    uniserve::handler::Response { bytes, finished }
 }

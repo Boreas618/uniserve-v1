@@ -810,19 +810,6 @@ impl Scheduler {
             .map(|group| group.capacity.eos_token_ids.clone())
             .unwrap_or_default()
     }
-
-    /// The end-of-sequence tokens of the group that decodes `request`, or that prefilled it.
-    pub(super) fn eos_of(&self, request: &Request) -> Vec<u32> {
-        let placed = request
-            .placement
-            .get("decode")
-            .or_else(|| request.placement.get("prefill"))
-            .copied();
-        match placed {
-            Some(group) => self.eos_on(group),
-            None => Vec::new(),
-        }
-    }
 }
 
 impl Scheduler {

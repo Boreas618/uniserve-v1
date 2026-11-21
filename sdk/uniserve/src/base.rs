@@ -668,6 +668,11 @@ pub fn capabilities() -> Vec<u8> {
     Proxy::<dyn HandlerHostObject>::new(0).capabilities()
 }
 
+/// The checkpoint's `generation_config.json` bytes, or empty when absent.
+pub fn generation_config() -> Vec<u8> {
+    Proxy::<dyn HandlerHostObject>::new(0).generation_config()
+}
+
 /// The base's clock now: nanoseconds since the UNIX epoch.
 pub fn now() -> u64 {
     Proxy::<dyn ClockObject>::new(0).now()

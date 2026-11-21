@@ -191,11 +191,12 @@ pub trait SpanStoreObject: Send {
     fn field(&self, span: u64, field: u32) -> Vec<u8>;
 }
 
-/// Served model names and video capabilities read by API handlers.
+/// Served model names, video capabilities, and checkpoint generation defaults read by API handlers.
 #[interface(name = "HandlerHost")]
 pub trait HandlerHostObject: Send {
     fn models(&self) -> Vec<String>;
     fn capabilities(&self) -> Vec<u8>;
+    fn generation_config(&self) -> Vec<u8>;
 }
 
 /// Structured logging sink.

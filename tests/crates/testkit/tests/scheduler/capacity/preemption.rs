@@ -271,9 +271,7 @@ fn a_shortage_waits_for_what_was_given_back_then_and_not_for_later_give_backs() 
     harness.settle(100);
 
     let growing = harness.submit(token(10, 5, 30));
-    let mut ending = token(11, 6, 2);
-    ending.stop_strings = vec!["end".to_owned()];
-    let ending = harness.submit(ending);
+    let ending = harness.submit(token(11, 6, 4));
     harness.run_until(40, |harness| {
         harness.tokens(growing).len() >= 2 && !harness.tokens(ending).is_empty()
     });
@@ -287,11 +285,7 @@ fn a_shortage_waits_for_what_was_given_back_then_and_not_for_later_give_backs() 
     harness.pool.delay(30);
     harness.pool.set_capacity(kv, Some((0, 0, 0)));
     harness.run_until(40, |harness| evicted(harness));
-    harness.run_until(40, |harness| {
-        let published = harness.tokens(ending).len() as u32;
-        harness.apply(Message::Acknowledge(ending, published));
-        harness.terminal(ending).is_some()
-    });
+    harness.run_until(40, |harness| harness.terminal(ending).is_some());
     let detached = harness
         .taken()
         .iter()

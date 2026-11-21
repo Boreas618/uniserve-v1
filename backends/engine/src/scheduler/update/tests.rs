@@ -11,7 +11,7 @@ use crate::batch::{
 };
 use crossbeam_channel::Receiver;
 use proto::request::{
-    Event, FinishReason, MigrationCause, RejectionKind, RequestId, StopReason, TokenLogprob,
+    Event, FinishReason, MigrationCause, RejectionKind, RequestId, TokenLogprob,
 };
 use storage::runtime::{self, Cause, Completion, OwnerId};
 
@@ -506,51 +506,6 @@ fn an_output_of_other_calls_than_its_batch_stops_the_scheduler() {
     );
 }
 
-/// Under stop strings a request's `Finished` waits until the daemon's decoder passed every
-/// token it published, the unpublished end-of-sequence token aside; a stop string the decoder
-/// matched meanwhile turns it into a `Stop`.
-#[test]
-fn stop_strings_hold_the_finish_for_the_decoder() {
-    let finish = || {
-        let (mut bench, outputs) = scheduler();
-        running(&mut bench, &["prefill", "decode"]);
-        input(&mut bench).stop_strings = vec!["end".to_owned()];
-        schedule(&mut bench, "decode", 1, 1);
-        apply(&mut bench, batch("decode", 3, 1), output(&[7]));
-        schedule(&mut bench, "decode", 1, 1);
-        apply(&mut bench, batch("decode", 4, 1), output(&[EOS]));
-        assert!(matches!(
-            events(&outputs)[..],
-            [Event::TextToken { id: 7, .. }]
-        ));
-        assert!(bench.scheduler.requests.contains_key(&ID));
-        (bench, outputs)
-    };
-
-    let (mut bench, outputs) = finish();
-    bench.scheduler.acknowledge(ID, 1);
-    assert!(matches!(
-        events(&outputs)[..],
-        [Event::Finished {
-            reason: FinishReason::Eos,
-            ..
-        }]
-    ));
-    assert!(bench.scheduler.requests.is_empty());
-
-    let (mut bench, outputs) = finish();
-    bench.scheduler.cancel(ID, FinishReason::Stop);
-    assert!(matches!(
-        events(&outputs)[..],
-        [Event::Finished {
-            reason: FinishReason::Stop,
-            stop_reason: None,
-            ..
-        }]
-    ));
-    assert!(bench.scheduler.requests.is_empty());
-}
-
 /// A cancelled waiting request is gone at once and generated nothing here; a cancelled
 /// running request's `Finished` is sent at once and its blocks wait for its call in flight.
 #[test]
@@ -1012,23 +967,4 @@ fn a_duplicate_is_given_up_without_unpinning_the_cached_block() {
             .any(|request| matches!(request, runtime::Request::Victims { .. })),
         "the block is still held: {written:?}"
     );
-}
-
-/// A stop token ends the request with `Stop`, unpublished without `include_stop_token`.
-#[test]
-fn a_stop_token_ends_the_request_unpublished() {
-    let (mut bench, outputs) = scheduler();
-    running(&mut bench, &["prefill", "decode"]);
-    input(&mut bench).stop_token_ids = vec![9];
-    schedule(&mut bench, "decode", 1, 1);
-    apply(&mut bench, batch("decode", 3, 1), output(&[9]));
-    assert!(matches!(
-        events(&outputs)[..],
-        [Event::Finished {
-            reason: FinishReason::Stop,
-            stop_reason: Some(StopReason::Token(9)),
-            completion_tokens: 1,
-            ..
-        }]
-    ));
 }

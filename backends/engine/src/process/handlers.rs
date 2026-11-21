@@ -17,7 +17,7 @@ use arc_swap::ArcSwap;
 use proto::request::{Request as EngineRequest, wire};
 use registry::{Access, Budget, Error as RegistryError, Module, Objects, Registry};
 use serde::{Deserialize, Serialize};
-use uniserve::handler::{Failure, Job, JobStatus, Output};
+use uniserve::handler::{Failure, Job, JobStatus, Output, Response};
 use uniserve::objects::{HandlerHostObject, ObservationObject};
 use uniserve::request::{Action, Request};
 
@@ -45,6 +45,7 @@ pub struct HandlerContext {
     pub capabilities: Vec<u8>,
     pub stats_json: Vec<u8>,
     pub events_json: Vec<u8>,
+    pub generation_config: Vec<u8>,
 }
 
 /// Lock-free snapshot container shared between [`HandlerHost`] and its wasm host objects.
@@ -63,6 +64,10 @@ impl HandlerHostObject for SharedContext {
         let ctx = self.context.load();
         let video = self.video.load();
         effective_capabilities_bytes(&ctx.capabilities, video.as_ref().as_ref())
+    }
+
+    fn generation_config(&self) -> Vec<u8> {
+        self.context.load().generation_config.clone()
     }
 }
 
@@ -1029,16 +1034,18 @@ impl HandlerHost {
         };
 
         if !bridge.serves_video {
-            let wire = self.respond_without_probe(
-                key,
-                request,
-                &[Output::Failed(Failure {
-                    status: 404,
-                    code: "route_not_found".to_owned(),
-                    message: "this deployment does not serve video generation".to_owned(),
-                    param: None,
-                })],
-            )?;
+            let wire = self
+                .respond_without_probe(
+                    key,
+                    request,
+                    &[Output::Failed(Failure {
+                        status: 404,
+                        code: "route_not_found".to_owned(),
+                        message: "this deployment does not serve video generation".to_owned(),
+                        param: None,
+                    })],
+                )?
+                .bytes;
             return Ok(reply_frame(wire));
         }
 
@@ -1049,7 +1056,7 @@ impl HandlerHost {
                     .iter()
                     .map(|entry| Output::Job(Box::new(entry.job.clone())))
                     .collect();
-                let wire = self.respond_without_probe(key, request, &outputs)?;
+                let wire = self.respond_without_probe(key, request, &outputs)?.bytes;
                 Ok(reply_frame(wire))
             }
             Some(Action::Retrieve(id)) => {
@@ -1062,28 +1069,32 @@ impl HandlerHost {
                         param: Some("video_id".to_owned()),
                     })],
                 };
-                let wire = self.respond_without_probe(key, request, &outputs)?;
+                let wire = self.respond_without_probe(key, request, &outputs)?.bytes;
                 Ok(reply_frame(wire))
             }
             Some(Action::Cancel(id)) => {
                 let Some(entry) = bridge.jobs.iter().find(|entry| entry.job.id == *id) else {
-                    let wire = self.respond_without_probe(
-                        key,
-                        request,
-                        &[Output::Failed(Failure {
-                            status: 404,
-                            code: "video_not_found".to_owned(),
-                            message: format!("video job {id:?} was not found"),
-                            param: Some("video_id".to_owned()),
-                        })],
-                    )?;
+                    let wire = self
+                        .respond_without_probe(
+                            key,
+                            request,
+                            &[Output::Failed(Failure {
+                                status: 404,
+                                code: "video_not_found".to_owned(),
+                                message: format!("video job {id:?} was not found"),
+                                param: Some("video_id".to_owned()),
+                            })],
+                        )?
+                        .bytes;
                     return Ok(reply_frame(wire));
                 };
-                let response = self.respond_without_probe(
-                    key,
-                    request,
-                    &[Output::Job(Box::new(entry.job.clone()))],
-                )?;
+                let response = self
+                    .respond_without_probe(
+                        key,
+                        request,
+                        &[Output::Job(Box::new(entry.job.clone()))],
+                    )?
+                    .bytes;
                 let close_after = client_close || response_requests_close(&response);
                 Ok(AcceptedFrame::Reply {
                     consumed,
@@ -1096,16 +1107,18 @@ impl HandlerHost {
             }
             Some(Action::Content(id)) => {
                 let Some(entry) = bridge.jobs.iter().find(|entry| entry.job.id == *id) else {
-                    let wire = self.respond_without_probe(
-                        key,
-                        request,
-                        &[Output::Failed(Failure {
-                            status: 404,
-                            code: "video_not_found".to_owned(),
-                            message: format!("video job {id:?} was not found"),
-                            param: Some("video_id".to_owned()),
-                        })],
-                    )?;
+                    let wire = self
+                        .respond_without_probe(
+                            key,
+                            request,
+                            &[Output::Failed(Failure {
+                                status: 404,
+                                code: "video_not_found".to_owned(),
+                                message: format!("video job {id:?} was not found"),
+                                param: Some("video_id".to_owned()),
+                            })],
+                        )?
+                        .bytes;
                     return Ok(reply_frame(wire));
                 };
                 let (Some(content_type), Some(length)) =
@@ -1126,29 +1139,33 @@ impl HandlerHost {
                             format!("video job {id:?} is not completed yet"),
                         ),
                     };
-                    let wire = self.respond_without_probe(
-                        key,
-                        request,
-                        &[Output::Failed(Failure {
-                            status,
-                            code: code.to_owned(),
-                            message,
-                            param: Some("video_id".to_owned()),
-                        })],
-                    )?;
+                    let wire = self
+                        .respond_without_probe(
+                            key,
+                            request,
+                            &[Output::Failed(Failure {
+                                status,
+                                code: code.to_owned(),
+                                message,
+                                param: Some("video_id".to_owned()),
+                            })],
+                        )?
+                        .bytes;
                     return Ok(reply_frame(wire));
                 };
-                let head = self.respond_without_probe(
-                    key,
-                    request,
-                    &[
-                        Output::Job(Box::new(entry.job.clone())),
-                        Output::Media {
-                            content_type: content_type.clone(),
-                            length,
-                        },
-                    ],
-                )?;
+                let head = self
+                    .respond_without_probe(
+                        key,
+                        request,
+                        &[
+                            Output::Job(Box::new(entry.job.clone())),
+                            Output::Media {
+                                content_type: content_type.clone(),
+                                length,
+                            },
+                        ],
+                    )?
+                    .bytes;
                 let close_after = client_close || response_requests_close(&head);
                 Ok(AcceptedFrame::Reply {
                     consumed,
@@ -1186,6 +1203,7 @@ impl HandlerHost {
                                 &accepted_req,
                                 &[Output::Job(Box::new(job.clone()))],
                             )?
+                            .bytes
                         } else {
                             Vec::new()
                         };
@@ -1205,8 +1223,9 @@ impl HandlerHost {
                         })
                     }
                     Err(failure) => {
-                        let wire =
-                            self.respond_without_probe(key, request, &[Output::Failed(failure)])?;
+                        let wire = self
+                            .respond_without_probe(key, request, &[Output::Failed(failure)])?
+                            .bytes;
                         Ok(reply_frame(wire))
                     }
                 }
@@ -1231,10 +1250,10 @@ impl HandlerHost {
         key: &str,
         request: &Request,
         outputs: &[Output],
-    ) -> registry::Result<Vec<u8>> {
-        let bytes = self.respond_without_probe(key, request, outputs)?;
+    ) -> registry::Result<Response> {
+        let response = self.respond_without_probe(key, request, outputs)?;
         emit_respond_spans_for_outputs(request, outputs);
-        Ok(bytes)
+        Ok(response)
     }
 
     /// Formats `outputs` for `request` without emitting an automatic `Handler::respond` probe
@@ -1249,10 +1268,10 @@ impl HandlerHost {
         key: &str,
         request: &Request,
         outputs: &[Output],
-    ) -> registry::Result<Vec<u8>> {
+    ) -> registry::Result<Response> {
         let result = self.call_respond(key, request, outputs);
         match result {
-            Ok(bytes) => Ok(bytes),
+            Ok(response) => Ok(response),
             Err(err @ (RegistryError::Fault(_) | RegistryError::Ended(_)))
                 if self.registry.resolves_in_deployment(INTERFACE, key) =>
             {
@@ -1284,7 +1303,7 @@ impl HandlerHost {
         key: &str,
         request: &Request,
         outputs: &[Output],
-    ) -> registry::Result<Vec<u8>> {
+    ) -> registry::Result<Response> {
         self.registry
             .call(INTERFACE, key, RESPOND, &(request, outputs))
     }
@@ -1329,6 +1348,7 @@ mod tests {
                 capabilities: br#"{"video":{},"video_jobs":{}}"#.to_vec(),
                 stats_json: br#"[]"#.to_vec(),
                 events_json: br#"[]"#.to_vec(),
+                ..HandlerContext::default()
             },
         )
         .expect("instantiate HandlerHost");
@@ -1443,6 +1463,7 @@ mod tests {
                 capabilities: br#"{"video":{},"video_jobs":{}}"#.to_vec(),
                 stats_json: br#"[{"time":1,"name":"request_success_total","instrument":"counter","labels":{},"value":7.0,"histogram":null,"revision":1}]"#.to_vec(),
                 events_json: br#"[{"id":1,"time":10,"kind":"step","labels":{},"fields":{},"revision":1}]"#.to_vec(),
+                ..HandlerContext::default()
             },
         )
         .expect("instantiate HandlerHost");
@@ -1750,6 +1771,7 @@ mod tests {
                 capabilities: serde_json::to_vec(&video_caps).unwrap(),
                 stats_json: Vec::new(),
                 events_json: Vec::new(),
+                ..HandlerContext::default()
             },
         )
         .expect("instantiate HandlerHost");

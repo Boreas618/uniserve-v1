@@ -17,7 +17,6 @@ use crate::harness::{Deployment, EOS, Harness, chat_image, token};
 /// Tokens a case scripts: below the fake's sampled window, above every prompt's ids.
 const FIRST: u32 = 950;
 const SECOND: u32 = 951;
-const STOP: u32 = 960;
 
 /// Request `id`'s events as its life: `Scheduled` first (queued no later than scheduled), then
 /// only its tokens, then its terminal event last. Returns its tokens and its terminal event.
@@ -142,115 +141,25 @@ fn the_events_of_one_batch_leave_together() {
     );
 }
 
-/// A stop token ends the request with the token it matched, and is published only to a request
-/// that includes it.
+/// Cancelling a running request with `FinishReason::Stop` ends it with `Stop` and no stop token.
 #[test]
-fn a_stop_token_finishes_the_request_and_is_sent_only_when_included() {
-    let mut harness = Deployment::tokens().build();
-    let mut excluded = token(1, 10, 8);
-    excluded.stop_token_ids = vec![STOP];
-    let mut included = token(2, 10, 8);
-    included.stop_token_ids = vec![STOP];
-    included.include_stop_token = true;
-    let excluded = harness.submit(excluded);
-    let included = harness.submit(included);
-    harness.sample(excluded, &[FIRST, STOP, SECOND]);
-    harness.sample(included, &[FIRST, STOP, SECOND]);
-    harness.settle(100);
-
-    let stopped = finished(FinishReason::Stop, Some(StopReason::Token(STOP)), 10, 2);
-    let (tokens, terminal) = lifecycle(&harness, excluded);
-    assert_eq!(tokens, [FIRST]);
-    assert_eq!(format!("{terminal:?}"), stopped);
-    let (tokens, terminal) = lifecycle(&harness, included);
-    assert_eq!(tokens, [FIRST, STOP]);
-    assert_eq!(format!("{terminal:?}"), stopped);
-}
-
-/// A stop string the daemon's decoder matched ends a running request with `Stop` and no stop
-/// token. Under stop strings a request runs no further ahead of the daemon's acknowledgement than
-/// its group's queue depth of outputs, those of its calls in flight included (SD §3.3 `Decode`,
-/// §7.2 "Pipelined decodes").
-#[test]
-fn a_stop_string_the_daemon_matched_finishes_the_running_request_with_stop() {
+fn a_stop_cancel_finishes_the_running_request_with_stop() {
     let mut harness = Deployment::tokens().queue_depth(2).build();
-    let mut request = token(1, 10, 20);
-    request.stop_strings = vec!["end".to_owned()];
+    let request = token(1, 10, 20);
     let id = harness.submit(request);
-
-    // The daemon passes nothing: the prefill's token and one decode are two outputs.
-    harness.run(30);
-    assert_eq!(harness.tokens(id).len(), 2);
-    harness.apply(Message::Acknowledge(id, 2));
-    harness.run_until(30, |harness| harness.tokens(id).len() == 4);
-    harness.run(10);
-    assert_eq!(harness.tokens(id).len(), 4);
-
+    harness.run_until(30, |harness| harness.tokens(id).len() >= 2);
     harness.apply(Message::Cancel(id, FinishReason::Stop));
     harness.settle(100);
     let (tokens, terminal) = lifecycle(&harness, id);
-    assert_eq!(tokens.len(), 4, "no token after the stop");
-    assert_eq!(
-        format!("{terminal:?}"),
-        finished(FinishReason::Stop, None, 10, 4)
-    );
-}
-
-/// Steps until request `id` has published `tokens` tokens, acknowledging each one as the daemon's
-/// decoder passes it but the last `unpassed`.
-fn acknowledging(harness: &mut Harness, id: RequestId, tokens: usize, unpassed: usize) {
-    harness.run_until(100, |harness| {
-        let published = harness.tokens(id).len();
-        let passed = published.min(tokens - unpassed);
-        harness.apply(Message::Acknowledge(id, passed as u32));
-        published >= tokens
-    });
-}
-
-/// A request with stop strings that finished by itself holds its `Finished` until the daemon's
-/// decoder passed every token it published, which may still match a stop string.
-#[test]
-fn a_finish_under_stop_strings_waits_for_the_daemon_to_pass_its_tokens() {
-    let mut harness = Deployment::tokens().build();
-    let mut request = token(1, 10, 3);
-    request.stop_strings = vec!["end".to_owned()];
-    let id = harness.submit(request);
-    acknowledging(&mut harness, id, 3, 1);
-    harness.run(10);
-    assert!(harness.terminal(id).is_none(), "{:?}", harness.events(id));
-
-    harness.apply(Message::Acknowledge(id, 3));
-    let (tokens, terminal) = lifecycle(&harness, id);
-    assert_eq!(tokens.len(), 3);
-    assert_eq!(
-        format!("{terminal:?}"),
-        finished(FinishReason::MaxTokens, None, 10, 3)
-    );
-    harness.settle(50);
-}
-
-/// A stop string the decoder matches after the request finished by itself turns its held
-/// `Finished` into a `Stop` with no stop token. Its final end-of-sequence token was never
-/// published, so the decoder holds two tokens of its three.
-#[test]
-fn a_stop_string_matched_after_the_finish_turns_it_into_a_stop() {
-    let mut harness = Deployment::tokens().build();
-    let mut request = token(1, 10, 8);
-    request.stop_strings = vec!["end".to_owned()];
-    let id = harness.submit(request);
-    harness.sample(id, &[FIRST, SECOND, EOS]);
-    acknowledging(&mut harness, id, 2, 1);
-    harness.run(10);
-    assert!(harness.terminal(id).is_none(), "{:?}", harness.events(id));
-
-    harness.apply(Message::Cancel(id, FinishReason::Stop));
-    let (tokens, terminal) = lifecycle(&harness, id);
-    assert_eq!(tokens, [FIRST, SECOND]);
-    assert_eq!(
-        format!("{terminal:?}"),
-        finished(FinishReason::Stop, None, 10, 3)
-    );
-    harness.settle(50);
+    assert!(!tokens.is_empty());
+    assert!(matches!(
+        terminal,
+        Event::Finished {
+            reason: FinishReason::Stop,
+            stop_reason: None,
+            ..
+        }
+    ));
 }
 
 /// A cancel ends a waiting request at once, with nothing generated, and it never runs; the

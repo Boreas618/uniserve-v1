@@ -64,8 +64,6 @@ fn generation() -> GenerationRequest {
             forced_token_ids: vec![8],
         },
         max_und_tokens: 128,
-        stop_strings: vec!["end".to_owned()],
-        stop_token_ids: vec![2],
         priority: -3,
         cache: CachePolicy {
             read: false,
@@ -78,7 +76,6 @@ fn generation() -> GenerationRequest {
                 num_computed_tokens: 9,
             }),
         },
-        include_stop_token: true,
         generated_token_ids: vec![40, 41, 42],
         adapter: 0,
         transfer: true,

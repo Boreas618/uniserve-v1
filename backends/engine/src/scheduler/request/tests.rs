@@ -5,7 +5,7 @@ use crate::batch::{Shape, StepMode};
 use proto::config::{KvCacheConfig, WorkerGroupConfig};
 use proto::request::{
     CacheResume, FinishReason, GenerationFeatures, GenerationLimits, GenerationRequest,
-    ImageEncoder, ImageEncoderInput, ImageInput, RequestId, SamplingParams, StopReason,
+    ImageEncoder, ImageEncoderInput, ImageInput, RequestId, SamplingParams,
 };
 use storage::Key;
 use storage::runtime::{self, GroupId};
@@ -31,11 +31,8 @@ fn tokens(prompt: &[u32], max: usize) -> GenerationRequest {
         multimodal_inputs: Default::default(),
         sampling: SamplingParams::default(),
         max_und_tokens: max,
-        stop_strings: Vec::new(),
-        stop_token_ids: Vec::new(),
         priority: 0,
         cache: Default::default(),
-        include_stop_token: false,
         generated_token_ids: Vec::new(),
         adapter: 0,
         transfer: false,
@@ -193,23 +190,18 @@ fn image_blocks_take_their_rows_in_the_context() {
     assert_eq!(spans, [(2, 3), (5, 2)]);
 }
 
-/// The stop rules in order: a stop token over the `min_tokens` floor, the token limit
-/// whatever the floor, an end-of-sequence token over the floor unless ignored; what of them
-/// is published.
+/// The stop rules in order: the token limit whatever the floor, an end-of-sequence token over
+/// the `min_tokens` floor unless ignored; what of them is published.
 #[test]
 fn stop_conditions_follow_their_order_and_the_floor() {
     let mut input = tokens(&[1], 4);
-    input.stop_token_ids = vec![9];
     input.sampling.min_tokens = 2;
     let mut request = running(input);
 
     generate(&mut request, &[9]);
-    assert_eq!(request.check_stop(9, &[EOS]), None, "under the floor");
     assert_eq!(request.check_stop(EOS, &[EOS]), None, "under the floor");
 
     generate(&mut request, &[5, 6]);
-    let stop = Some((FinishReason::Stop, Some(StopReason::Token(9))));
-    assert_eq!(request.check_stop(9, &[EOS]), stop);
     assert_eq!(
         request.check_stop(EOS, &[EOS]),
         Some((FinishReason::Eos, None))
@@ -217,28 +209,19 @@ fn stop_conditions_follow_their_order_and_the_floor() {
     assert_eq!(request.check_stop(5, &[EOS]), None);
 
     generate(&mut request, &[5]);
-    assert_eq!(
-        request.check_stop(9, &[EOS]),
-        stop,
-        "a stop token comes first"
-    );
     let limit = Some((FinishReason::MaxTokens, None));
     assert_eq!(request.check_stop(5, &[EOS]), limit);
     assert_eq!(request.check_stop(EOS, &[EOS]), limit);
 
     assert!(request.publishes(5, None, &[EOS]));
-    assert!(!request.publishes(9, stop.as_ref(), &[EOS]));
     assert!(request.publishes(5, limit.as_ref(), &[EOS]));
     assert!(request.publishes(EOS, limit.as_ref(), &[EOS]));
     assert!(!request.publishes(EOS, Some(&(FinishReason::Eos, None)), &[EOS]));
 
     let mut input = tokens(&[1], 4);
-    input.stop_token_ids = vec![9];
-    input.include_stop_token = true;
     input.sampling.ignore_eos = true;
     let mut request = running(input);
     generate(&mut request, &[9]);
-    assert!(request.publishes(9, stop.as_ref(), &[EOS]));
     assert_eq!(request.check_stop(EOS, &[EOS]), None, "ignored");
 }
 
@@ -262,13 +245,11 @@ fn the_window_reserves_the_bounds_of_calls_in_flight_and_the_terminal() {
 }
 
 /// A decode pipelines behind its prompt's last chunk and its decodes within the group's call
-/// window, and not with a multi-token bad word, near its token limit, behind another call, or
-/// under stop strings with a window of unacknowledged outputs.
+/// window, and not with a multi-token bad word, near its token limit, or behind another call.
 #[test]
 fn a_decode_pipelines_within_the_call_window() {
     let groups = [group(0, &["prefill", "decode"], 2, 64)];
-    let mut input = tokens(&[1, 2, 3], 8);
-    input.stop_strings = vec!["end".to_owned()];
+    let input = tokens(&[1, 2, 3], 8);
     let mut request = running(input);
     assert!(request.ready("prefill", &groups));
     assert!(
@@ -286,19 +267,12 @@ fn a_decode_pipelines_within_the_call_window() {
     );
     request.completed.insert("prefill".to_owned(), 1);
     assert!(request.ready("decode", &groups));
-
-    // Two outputs the daemon's decoder has not passed fill the window of a request with stop
-    // strings.
-    request.completed.insert("decode".to_owned(), 1);
-    generate(&mut request, &[5, 6]);
-    assert!(!request.ready("decode", &groups));
-    request.num_acknowledged_tokens = 1;
-    assert!(request.ready("decode", &groups));
     assert_eq!(request.ready_functions(&groups).next(), Some("decode"));
 
     // The calls in flight would reach the limit of 8 with the 2 generated tokens.
+    request.completed.insert("decode".to_owned(), 1);
+    generate(&mut request, &[5, 6]);
     schedule(&mut request, "decode", 5, 5);
-    request.num_acknowledged_tokens = 2;
     assert!(!request.ready("decode", &groups));
 
     let mut input = tokens(&[1], 8);
