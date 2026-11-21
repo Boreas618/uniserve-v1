@@ -9,7 +9,7 @@ use crate::base;
 use crate::interface;
 use crate::options::Options;
 pub use crate::request::GroupId;
-use crate::request::{Call, Request, RequestId};
+use crate::request::{Forward, Request, RequestId};
 use crate::stats::Series;
 use crate::time::Instant;
 
@@ -107,22 +107,22 @@ pub struct Bucket {
 }
 
 impl Bucket {
-    /// The call that fills the bucket.
-    pub fn call(&self) -> Call {
+    /// The forward that fills the bucket.
+    pub fn forward(&self) -> Forward {
         match &self.function {
-            Cow::Borrowed(function) => Call::new(function, self.tokens),
-            Cow::Owned(function) => Call::named(function.clone(), self.tokens),
+            Cow::Borrowed(function) => Forward::new(function, self.tokens),
+            Cow::Owned(function) => Forward::named(function.clone(), self.tokens),
         }
     }
 
-    /// The smallest of `buckets` that holds `call` over `requests` requests: of the call's
-    /// function, with at least its tokens and its requests; `None` when none is that large.
-    pub fn fit(buckets: &[Self], call: &Call, requests: u32) -> Option<Self> {
+    /// The smallest of `buckets` that holds `forward` over `requests` requests: of its function,
+    /// with at least its positions and its requests; `None` when none is that large.
+    pub fn fit(buckets: &[Self], forward: &Forward, requests: u32) -> Option<Self> {
         buckets
             .iter()
             .filter(|bucket| {
-                bucket.function == call.name()
-                    && bucket.tokens >= call.tokens()
+                bucket.function == forward.function()
+                    && bucket.tokens >= forward.positions()
                     && bucket.requests >= requests
             })
             .min_by_key(|bucket| (bucket.tokens, bucket.requests))
@@ -359,15 +359,15 @@ mod tests {
         ];
 
         // Five decoding requests take the decode bucket of eight rows.
-        let fit = Bucket::fit(&buckets, &Call::new("decode", 5), 5);
+        let fit = Bucket::fit(&buckets, &Forward::new("decode", 5), 5);
         assert_eq!(fit, Some(bucket("decode", 8, 8)));
 
         // A prompt of five tokens is a prefill, which no decode bucket holds.
-        let fit = Bucket::fit(&buckets, &Call::new("prefill", 5), 1);
+        let fit = Bucket::fit(&buckets, &Forward::new("prefill", 5), 1);
         assert_eq!(fit, Some(bucket("prefill", 512, 4)));
 
         // More requests than any bucket of the function holds fit none.
-        assert_eq!(Bucket::fit(&buckets, &Call::new("prefill", 600), 5), None);
-        assert_eq!(Bucket::fit(&buckets, &Call::new("decode", 33), 33), None);
+        assert_eq!(Bucket::fit(&buckets, &Forward::new("prefill", 600), 5), None);
+        assert_eq!(Bucket::fit(&buckets, &Forward::new("decode", 33), 33), None);
     }
 }

@@ -301,6 +301,119 @@ pub struct SpeculativeConfig {
     /// cache is laid out whatever the drafts.
     #[reload(generation)]
     pub num_draft_tokens: u32,
+    /// How a verification decides which drafts stand (vLLM's
+    /// `rejection_sample_method`). The rule is a device column of every
+    /// verification, so a change takes effect at each scheduler's next step
+    /// without capturing a graph.
+    #[reload(step)]
+    pub rejection_sample_method: RejectionSampleMethod,
+    /// The mean tokens a verification commits under synthetic rejection
+    /// sampling, in `[1, num_draft_tokens + 1]` (vLLM's
+    /// `synthetic_acceptance_length`): resolved to vLLM's minimum-variance
+    /// per-offset acceptance rates ([`SpeculativeConfig::synthetic_conditional_rates`]).
+    /// Stated exactly when `rejection_sample_method` is `"synthetic"`.
+    #[reload(step)]
+    pub synthetic_acceptance_length: Option<f32>,
+}
+
+/// How a verification decides which of a request's drafts stand
+/// (`speculative_config.rejection_sample_method`, vLLM 0.34.0's names).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectionSampleMethod {
+    /// A draft stands when the token the target samples at its position is the draft itself:
+    /// the rejection rule of a drafter that proposes its argmax, which keeps the target's
+    /// distribution.
+    #[default]
+    Standard,
+    /// The draft at offset `i` stands when every earlier one stood and the request's acceptance
+    /// draw at its position is below the offset's conditional rate, whatever the tokens: a
+    /// verification commits as many tokens on average as `synthetic_acceptance_length` states,
+    /// the measurement setting of vLLM's `"synthetic"` method. The committed tokens are the
+    /// drafts that stand and the target's token after them, as under the standard rule.
+    Synthetic,
+}
+
+impl SpeculativeConfig {
+    /// Checks the rejection sampling options against each other and the drafts, as vLLM 0.34.0's
+    /// `SpeculativeConfig` does: the synthetic method states its acceptance length, in
+    /// `[1, num_draft_tokens + 1]`; the standard method states none.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the broken rule.
+    pub fn check(&self) -> Result<(), String> {
+        let drafts = self.num_draft_tokens;
+        match (
+            self.rejection_sample_method,
+            self.synthetic_acceptance_length,
+        ) {
+            (RejectionSampleMethod::Synthetic, None) => Err(
+                "`speculative_config.rejection_sample_method = \"synthetic\"` requires \
+                 `speculative_config.synthetic_acceptance_length`"
+                    .to_owned(),
+            ),
+            (RejectionSampleMethod::Synthetic, Some(length)) => {
+                // A NaN length fails both comparisons and is refused with the range.
+                let ceiling = f64::from(drafts) + 1.0;
+                if (1.0..=ceiling).contains(&f64::from(length)) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "`speculative_config.synthetic_acceptance_length` must be in \
+                         [1, {ceiling}] (`num_draft_tokens + 1`), got {length}"
+                    ))
+                }
+            }
+            (RejectionSampleMethod::Standard, Some(_)) => Err(
+                "`speculative_config.synthetic_acceptance_length` is only valid with \
+                 `speculative_config.rejection_sample_method = \"synthetic\"`"
+                    .to_owned(),
+            ),
+            (RejectionSampleMethod::Standard, None) => Ok(()),
+        }
+    }
+
+    /// The conditional acceptance rate of each draft offset, `num_draft_tokens` of them, under
+    /// synthetic rejection sampling; empty under the standard method.
+    ///
+    /// The length resolves to vLLM's minimum-variance unconditional rates
+    /// (`SpeculativeConfig._acceptance_length_to_rates`): with `a = length − 1` drafts expected
+    /// to stand, the first `⌊a⌋` offsets stand always, the next with probability `a − ⌊a⌋`, the
+    /// rest never. Offset `i`'s conditional rate is its unconditional rate over the one before it
+    /// (`unconditional_to_conditional_rates`, zero after an offset that never stands), the
+    /// probability a verification's rule tests once every earlier draft stood. A configuration
+    /// [`SpeculativeConfig::check`] refuses resolves as the standard method.
+    pub fn synthetic_conditional_rates(&self) -> Vec<f32> {
+        let (RejectionSampleMethod::Synthetic, Some(length)) = (
+            self.rejection_sample_method,
+            self.synthetic_acceptance_length,
+        ) else {
+            return Vec::new();
+        };
+
+        // The unconditional rates, in f64 as vLLM's Python floats, of the drafts to stand.
+        let drafts = self.num_draft_tokens as usize;
+        let standing = f64::from(length) - 1.0;
+        let whole = standing.floor().max(0.0) as usize;
+        let unconditional: Vec<f64> = (0..drafts)
+            .map(|offset| match offset.cmp(&whole) {
+                std::cmp::Ordering::Less => 1.0,
+                std::cmp::Ordering::Equal => standing - whole as f64,
+                std::cmp::Ordering::Greater => 0.0,
+            })
+            .collect();
+
+        let mut before = 1.0;
+        unconditional
+            .iter()
+            .map(|&rate| {
+                let conditional = if before > 0.0 { rate / before } else { 0.0 };
+                before = rate;
+                conditional as f32
+            })
+            .collect()
+    }
 }
 
 /// What the server logs about its serving (`logging_config`). A process's
@@ -445,5 +558,77 @@ impl Default for MigrationConfig {
         Self {
             max_migrations: DEFAULT_MAX_MIGRATIONS,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A speculating configuration of `drafts` drafts under `method`, stating `length`.
+    fn speculative(
+        drafts: u32,
+        method: RejectionSampleMethod,
+        length: Option<f32>,
+    ) -> SpeculativeConfig {
+        SpeculativeConfig {
+            num_draft_tokens: drafts,
+            rejection_sample_method: method,
+            synthetic_acceptance_length: length,
+        }
+    }
+
+    /// The synthetic length resolves to the conditional rates vLLM 0.34.0's
+    /// `unconditional_to_conditional_rates(_acceptance_length_to_rates(length, n))` gives, and
+    /// the standard method to none.
+    #[test]
+    fn a_synthetic_length_resolves_to_vllms_minimum_variance_rates() {
+        let synthetic = RejectionSampleMethod::Synthetic;
+        for (drafts, length, rates) in [
+            (3, 3.25, vec![1.0, 1.0, 0.25]),
+            (3, 2.5, vec![1.0, 0.5, 0.0]),
+            (3, 4.0, vec![1.0, 1.0, 1.0]),
+            (3, 1.0, vec![0.0, 0.0, 0.0]),
+            (4, 1.75, vec![0.75, 0.0, 0.0, 0.0]),
+            (3, 2.0, vec![1.0, 0.0, 0.0]),
+        ] {
+            let config = speculative(drafts, synthetic, Some(length));
+            assert_eq!(config.check(), Ok(()));
+            assert_eq!(
+                config.synthetic_conditional_rates(),
+                rates,
+                "{length} over {drafts}"
+            );
+        }
+
+        let standard = speculative(3, RejectionSampleMethod::Standard, None);
+        assert_eq!(standard.check(), Ok(()));
+        assert!(standard.synthetic_conditional_rates().is_empty());
+    }
+
+    /// vLLM's rules: the synthetic method states a length within `[1, drafts + 1]`, the standard
+    /// method none.
+    #[test]
+    fn the_rejection_sampling_options_are_checked_as_vllm_checks_them() {
+        let synthetic = RejectionSampleMethod::Synthetic;
+        for length in [0.5, 4.5, f32::NAN] {
+            let refused = speculative(3, synthetic, Some(length)).check();
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|message| message.contains("must be in [1, 4]")),
+                "{length}: {refused:?}"
+            );
+        }
+        assert!(
+            speculative(3, synthetic, None)
+                .check()
+                .is_err_and(|message| message.contains("requires"))
+        );
+        assert!(
+            speculative(3, RejectionSampleMethod::Standard, Some(3.25))
+                .check()
+                .is_err_and(|message| message.contains("only valid"))
+        );
     }
 }

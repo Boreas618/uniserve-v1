@@ -17,7 +17,8 @@ use proto::admin::Phase;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use super::handoff::{self, AcknowledgementHandoff, Change, ExecContext, Resumed, StreamHandoff};
+use super::choices::{ChoiceHandoff, Choices};
+use super::handoff::{self, Change, ExecContext, Next, Resumed, StreamHandoff, Submitted};
 use super::status::{self, NodeState};
 use crate::config::{AdminConfig, Config, ServerConfig, Stated};
 use crate::connections::ConnectionManager;
@@ -134,10 +135,10 @@ pub(crate) struct Deployment {
     pub(crate) daemon: Option<Daemon>,
     pub(crate) streams: Vec<StreamHandoff>,
     pub(crate) token: CancellationToken,
-    pub(crate) change: Option<Change>,
+    pub(crate) next: Next,
     pub(crate) refused: Option<String>,
     pub(crate) commanded: Option<OwnedFd>,
-    pub(crate) previous: Option<OwnedFd>,
+    pub(crate) previous: Option<handoff::Previous>,
 }
 
 /// What a node serves first.
@@ -200,24 +201,22 @@ impl ChangeError {
     }
 }
 
+/// A change a command submitted: what interrupts it, the command's connection, which an exec
+/// hands to the next image, and whether this image was executed for it.
 struct Submission {
     held: CancellationToken,
-    image: Option<PathBuf>,
     connection: Option<OwnedFd>,
     executed: bool,
 }
 
-impl Submission {
-    fn other_image(&self) -> Option<&PathBuf> {
-        let image = self.image.as_ref()?;
-        let digest = match crate::package::image_digest(image) {
-            Ok(digest) => digest,
-            Err(error) => {
-                warn!("reading the command's executable failed: {error:#}");
-                return None;
-            }
-        };
-        (digest != crate::package::own_image()).then_some(image)
+/// Whether `image`, the executable a command ran, is another image than this daemon's.
+fn other_image(image: &std::path::Path) -> bool {
+    match crate::package::image_digest(image) {
+        Ok(digest) => digest != crate::package::own_image(),
+        Err(error) => {
+            warn!("reading the command's executable failed: {error:#}");
+            false
+        }
     }
 }
 
@@ -351,7 +350,7 @@ pub(crate) async fn run_resumed(resumed: Resumed, shutdown: CancellationToken) -
         listener,
         admin,
         command,
-        change,
+        next,
         refused,
         commanded,
         previous,
@@ -374,7 +373,7 @@ pub(crate) async fn run_resumed(resumed: Resumed, shutdown: CancellationToken) -
         daemon: Some(daemon),
         streams,
         token,
-        change,
+        next,
         refused,
         commanded,
         previous,
@@ -618,12 +617,36 @@ impl Node {
         )
     }
 
+    /// Applies the package at `address`, which a command running `image` submitted. When `image`
+    /// is another executable than this daemon's, the package is that image's to read: this daemon
+    /// hands the address to it through an exec ([`Next::Apply`]), and the image reads, validates
+    /// and applies it, so an option it adds is never interpreted by a configuration that lacks
+    /// it. Otherwise this daemon reads and applies it.
     async fn submit_package(
         &self,
         address: String,
         image: PathBuf,
         held: CancellationToken,
         connection: Option<OwnedFd>,
+    ) -> Result<Record, String> {
+        if other_image(&image) {
+            return Err(self.hand_submission(address, image, connection).await);
+        }
+        let submission = Submission {
+            held,
+            connection,
+            executed: false,
+        };
+        self.apply_address(address, true, &submission).await
+    }
+
+    /// Reads the package at `address` with this image's configuration, checks it names this
+    /// daemon's deployment and validates it, and applies it for `submission`.
+    async fn apply_address(
+        &self,
+        address: String,
+        force: bool,
+        submission: &Submission,
     ) -> Result<Record, String> {
         let package = tokio::task::spawn_blocking(move || Package::read_and_keep(&address))
             .await
@@ -637,15 +660,55 @@ impl Node {
         }
         crate::config::validate(&package.config, &package.stated)
             .map_err(|error| format!("{error:#}"))?;
-        let submission = Submission {
-            held,
-            image: Some(image),
-            connection,
-            executed: false,
-        };
-        Box::pin(self.apply(package, OPERATOR, None, true, Some(&submission)))
+        Box::pin(self.apply(package, OPERATOR, None, force, Some(submission)))
             .await
             .map_err(|refused| refused.message)
+    }
+
+    /// Executes `image` with the deployment handed over and the submission of the package at
+    /// `address` for it to apply ([`Next::Apply`]), this daemon's own image kept for the next
+    /// one to execute again if the change does not converge, and the command's `connection`
+    /// handed over with it. Returns only why the exec did not happen.
+    async fn hand_submission(
+        &self,
+        address: String,
+        image: PathBuf,
+        connection: Option<OwnedFd>,
+    ) -> String {
+        let _turn = self.applying.lock().await;
+        let Some(live) = self.live() else {
+            return "the deployment does not serve: no change applies until it does".to_owned();
+        };
+        let prepared = std::fs::File::open(&image)
+            .with_context(|| format!("opening the image {}", image.display()))
+            .and_then(|image| {
+                let own = std::fs::File::open(crate::supervision::RUNNING_IMAGE)
+                    .context("opening this daemon's own image")?;
+                let ctx = self.exec_context(&live)?;
+                Ok((ctx, OwnedFd::from(image), OwnedFd::from(own)))
+            });
+        let executed = match prepared {
+            Ok((ctx, image, own)) => {
+                let submitted = Submitted {
+                    address,
+                    force: true,
+                };
+                Box::pin(handoff::exec(
+                    ctx,
+                    None,
+                    Next::Apply(submitted),
+                    image,
+                    Some(own),
+                    connection,
+                ))
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        match executed {
+            Ok(never) => match never {},
+            Err(error) => format!("the daemon could not execute the submitted image: {error:#}"),
+        }
     }
 
     fn live(&self) -> Option<Arc<LiveDeployment>> {
@@ -874,7 +937,7 @@ impl Node {
             daemon: Some(daemon),
             streams: Vec::new(),
             token,
-            change: None,
+            next: Next::Serve,
             refused: None,
             commanded: None,
             previous: None,
@@ -893,7 +956,7 @@ impl Node {
             daemon,
             streams,
             token,
-            change,
+            next,
             refused,
             commanded,
             previous,
@@ -966,8 +1029,7 @@ impl Node {
                         }
                         let target_path = request_path_prefix(&bytes);
                         let is_admin_route = is_admin && target_path.is_some_and(is_admin_target);
-                        let needs_stats =
-                            is_admin_route || target_path.is_some_and(is_metrics_target);
+                        let is_metrics_route = target_path.is_some_and(is_metrics_target);
                         let needs_events = is_admin_route;
                         let is_video_route =
                             target_path.is_some_and(is_video_or_capabilities_target);
@@ -995,8 +1057,10 @@ impl Node {
                             } else {
                                 Vec::new()
                             };
-                            let stats_json = if needs_stats {
+                            let stats_json = if is_admin_route {
                                 bridge_recorder.store().stats_snapshot_json(&[])
+                            } else if is_metrics_route {
+                                bridge_recorder.store().prometheus_snapshot_json()
                             } else {
                                 Vec::new()
                             };
@@ -1233,12 +1297,17 @@ impl Node {
                                         close_after: false,
                                     };
                                 };
-                                let prefill_target = task
-                                    .prefill_slot
-                                    .and_then(|idx| slot_coords.get(idx as usize).copied());
-                                let decode_target = task
-                                    .decode_slot
-                                    .and_then(|idx| slot_coords.get(idx as usize).copied());
+                                // Each choice's route, from the slots `HandleBytes` stated.
+                                let target = |slot: Option<u32>| {
+                                    slot.and_then(|idx| slot_coords.get(idx as usize).copied())
+                                };
+                                let routes =
+                                    std::iter::once((task.prefill_slot, task.decode_slot))
+                                        .chain(task.choices.iter().map(|choice| {
+                                            (choice.prefill_slot, choice.decode_slot)
+                                        }))
+                                        .map(|(prefill, decode)| (target(prefill), target(decode)))
+                                        .collect();
                                 if let Some(conns) = conns_opt {
                                     let commit_seq = conns.commit_seq(conn_id).unwrap_or(0);
                                     let task_leader = Arc::clone(&bridge_leader);
@@ -1252,8 +1321,7 @@ impl Node {
                                         conns,
                                         task_streams,
                                         task,
-                                        prefill_target,
-                                        decode_target,
+                                        routes,
                                         permit,
                                         server_cfg.request_timeout,
                                     ));
@@ -1396,11 +1464,20 @@ impl Node {
                 }
             })
         };
-        if let Some(change) = change {
-            let node = Arc::clone(&self);
-            tokio::spawn(async move {
-                Box::pin(node.resume(change, refused, commanded, previous)).await;
-            });
+        match next {
+            Next::Serve => {}
+            Next::Converge(change) => {
+                let node = Arc::clone(&self);
+                tokio::spawn(async move {
+                    Box::pin(node.resume(change, refused, commanded, previous)).await;
+                });
+            }
+            Next::Apply(submitted) => {
+                let node = Arc::clone(&self);
+                tokio::spawn(async move {
+                    Box::pin(node.apply_submitted(submitted, refused, commanded, previous)).await;
+                });
+            }
         }
 
         token.cancelled().await;
@@ -1468,10 +1545,8 @@ impl Node {
             .map(|number| self.revisions.load(number))
             .transpose()
             .map_err(ChangeError::state)?;
-        let image = submission.and_then(Submission::other_image).cloned();
         if let Some((serving, record)) = &stored
             && crate::package::same(serving, &package)
-            && image.is_none()
             && !live.leader.runs_other_build()
         {
             return Ok(record.clone());
@@ -1479,11 +1554,13 @@ impl Node {
         let previous = stored.as_ref().map(|(previous, _)| previous);
         let changes =
             proto::reload::changes(previous.map(|previous| &previous.config), &package.config);
+        // A submission this image was executed for changed the daemon's image with it.
+        let executed = submission.is_some_and(|submission| submission.executed);
         let number = self
             .revisions
-            .begin(&package, submitter, previous, &changes, image.is_some())
+            .begin(&package, submitter, previous, &changes, executed)
             .map_err(ChangeError::state)?;
-        Box::pin(self.converge(&live, number, package, force, submission, image)).await
+        Box::pin(self.converge(&live, number, package, force, submission)).await
     }
 
     async fn converge(
@@ -1493,7 +1570,6 @@ impl Node {
         package: Package,
         force: bool,
         submission: Option<&Submission>,
-        image: Option<PathBuf>,
     ) -> Result<Record, ChangeError> {
         let began = Instant::now();
         let id = number;
@@ -1510,7 +1586,7 @@ impl Node {
             Ok(())
         };
         let applied = match configured {
-            Ok(()) if image.is_some() || storage_execs => {
+            Ok(()) if storage_execs => {
                 let mut next = leader.serving_config();
                 proto::reload::Reload::take(
                     &mut next,
@@ -1578,8 +1654,9 @@ impl Node {
                 }
             },
             Ok(Convergence::Daemon { config }) => {
-                let image =
-                    image.unwrap_or_else(|| PathBuf::from(crate::supervision::RUNNING_IMAGE));
+                // The storage servers restart with the daemon's own image, which converges the
+                // revision once it goes on with the deployment.
+                let image = PathBuf::from(crate::supervision::RUNNING_IMAGE);
                 let connection = submission
                     .and_then(|submission| submission.connection.as_ref())
                     .map(OwnedFd::try_clone)
@@ -1599,7 +1676,7 @@ impl Node {
                                 Box::pin(handoff::exec(
                                     ctx,
                                     Some(*config),
-                                    Some(Change {
+                                    Next::Converge(Change {
                                         revision: number,
                                         force,
                                     }),
@@ -1681,7 +1758,7 @@ impl Node {
         change: Change,
         refused: Option<String>,
         commanded: Option<OwnedFd>,
-        previous: Option<OwnedFd>,
+        previous: Option<handoff::Previous>,
     ) {
         let Change {
             revision: number,
@@ -1729,30 +1806,101 @@ impl Node {
                 .ended(ended.map_err(|refused| refused.message))
                 .await;
         }
-        let (true, Some(previous)) = (rolled_back, previous) else {
-            return;
+        if let (true, Some(previous)) = (rolled_back, previous) {
+            self.execute_previous(previous).await;
+        }
+    }
+
+    /// Goes on with a submission an image executed this one for ([`Next::Apply`]): reads the
+    /// package at its address with this image's configuration, validates it and applies it, as
+    /// [`Node::submit_package`] does for a submission of this image's own executable, the
+    /// command's connection resumed from `commanded` hearing how the change ended. `refused`
+    /// states why this image did not take the deployment over, when the exec failed and the image
+    /// that executed it goes on instead. A change that does not converge here has the image
+    /// `previous` executed again, which serves the current revision.
+    async fn apply_submitted(
+        self: Arc<Self>,
+        submitted: Submitted,
+        refused: Option<String>,
+        commanded: Option<OwnedFd>,
+        previous: Option<handoff::Previous>,
+    ) {
+        let mut command = commanded.and_then(|descriptor| {
+            command::Connection::resume(descriptor, self.phases())
+                .inspect_err(|error| warn!("the command's connection does not go on: {error:#}"))
+                .ok()
+        });
+        let ended = match refused {
+            Some(reason) => Err(format!(
+                "the submitted image refused the deployment: {reason}"
+            )),
+            None => {
+                // The standby the handed-over epoch keeps starts as the change begins, as after
+                // the exec of a change this image's predecessor began.
+                if let Some(live) = self.live() {
+                    live.leader.replicas()[0].start_standby();
+                }
+                let held = command
+                    .as_ref()
+                    .map_or_else(CancellationToken::new, command::Connection::held);
+                let submission = Submission {
+                    held,
+                    connection: None,
+                    executed: true,
+                };
+                let applied = self.apply_address(submitted.address, submitted.force, &submission);
+                Box::pin(applied).await
+            }
         };
+        match &ended {
+            Ok(record) => info!(
+                revision = record.revision,
+                result = ?record.result,
+                "the submission this image was executed for ended"
+            ),
+            Err(reason) => {
+                warn!("the submission this image was executed for did not converge: {reason}")
+            }
+        }
+        let rolled_back = ended.is_err();
+        if let Some(command) = command.take() {
+            command.ended(ended).await;
+        }
+        if let (true, Some(previous)) = (rolled_back, previous) {
+            self.execute_previous(previous).await;
+        }
+    }
+
+    /// Executes `previous`, the image that executed this one, again with the current revision's
+    /// configuration, after a change this image was executed for did not converge. This image is
+    /// the one the handoff goes back to should `previous` refuse it, so the deployment goes on
+    /// either way.
+    async fn execute_previous(&self, previous: handoff::Previous) {
+        let (previous, _within) = previous.into_parts();
         let current = self
             .revisions
             .current()
             .and_then(|current| current.context("the deployment has no current revision"))
             .and_then(|current| self.revisions.load(current));
-        let (Some(live), Ok((current, _))) = (self.live(), current) else {
+        let (Some(live), Ok((current, record))) = (self.live(), current) else {
             warn!("the previous image cannot be executed again: the deployment does not serve");
             return;
         };
         info!(
-            revision = number,
+            revision = record.revision,
             "the change rolled back: the daemon executes its previous image again"
         );
-        let executed = match self.exec_context(&live) {
-            Ok(ctx) => {
+        let prepared = std::fs::File::open(crate::supervision::RUNNING_IMAGE)
+            .context("opening this daemon's own image")
+            .and_then(|own| Ok((self.exec_context(&live)?, OwnedFd::from(own))));
+        let executed = match prepared {
+            Ok((ctx, own)) => {
                 Box::pin(handoff::exec(
                     ctx,
                     Some(current.config),
-                    None,
+                    Next::Serve,
                     previous,
-                    None,
+                    Some(own),
                     None,
                 ))
                 .await
@@ -1775,15 +1923,15 @@ impl Node {
             .live()
             .ok_or_else(|| ChangeError::new("the deployment does not serve"))?;
         live.leader.replicas()[0].start_standby();
+        // The revision is served with this image's built-in packages (`Revisions::load`).
         let (stored, _) = self.revisions.load(number).map_err(ChangeError::state)?;
         let held = command.map_or_else(CancellationToken::new, command::Connection::held);
         let submission = Submission {
             held,
-            image: None,
             connection: None,
             executed: true,
         };
-        Box::pin(self.converge(&live, number, stored, force, Some(&submission), None)).await
+        Box::pin(self.converge(&live, number, stored, force, Some(&submission))).await
     }
 
     fn observe_revision(&self, number: u64) {
@@ -3106,12 +3254,20 @@ fn http_error_response(
     .into_bytes()
 }
 
+/// Where one choice of a compute response is computed: the prefill and decode schedulers its
+/// route names, as `(replica, scheduler)` coordinates; none for the least loaded.
+type ChoiceRoute = (Option<(u32, u32)>, Option<(u32, u32)>);
+
 /// Executes one lowered compute request through `Leader::submit_routed` (preserving multi-replica
 /// routing, prefill/decode KV handoff, and mid-stream epoch migration) and streams formatted wire
 /// chunks back to `conn_id` via `EngineOp::FormatEvents`.
+///
+/// Each choice of the response (`ComputeTask::request`, then `ComputeTask::choices`) is an
+/// engine request of its own, submitted in index order on its route (`routes`); a choice that is
+/// refused refuses the response.
 #[expect(
     clippy::too_many_arguments,
-    reason = "carries connection, commit sequence, leader, recorder, streams registry, task, routing targets, concurrency permit, and timeout"
+    reason = "carries connection, commit sequence, leader, recorder, streams registry, task, routes, concurrency permit, and timeout"
 )]
 async fn drive_compute_request(
     conn_id: uniserve_core::connections::ConnId,
@@ -3121,8 +3277,7 @@ async fn drive_compute_request(
     conns: Arc<ConnectionManager>,
     active_streams: Arc<ActiveStreams>,
     task: proto::request::wire::ComputeTask,
-    prefill_target: Option<(u32, u32)>,
-    decode_target: Option<(u32, u32)>,
+    routes: Vec<ChoiceRoute>,
     _permit: InFlightGuard,
     request_timeout: Option<Duration>,
 ) {
@@ -3153,24 +3308,23 @@ async fn drive_compute_request(
         crate::observation::record::REQUESTS.record_completed(true);
     };
 
-    let session = task.session;
-    let wire_request: wire::Request = match prost::Message::decode(&task.request[..]) {
-        Ok(req) => req,
-        Err(error) => {
-            warn!(%error, "decoding ComputeTask wire request failed");
-            conns.close_connection(conn_id);
-            crate::observation::record::REQUESTS.record_completed(true);
-            return;
-        }
-    };
-    let request = match EngineRequest::from_wire(wire_request) {
-        Ok(request) => request,
-        Err(error) => {
-            let (ev, _) = Event::Rejected {
-                kind: RejectionKind::Invalid,
-                message: error.to_string(),
-            }
-            .to_wire(RequestId(0));
+    let wire::ComputeTask {
+        request,
+        session,
+        streamed,
+        has_stop_strings,
+        return_logprobs,
+        choices: further,
+        ..
+    } = task;
+    // A refusal fails the response as its first choice's event: the engine formats it as the
+    // request's failure.
+    let refuse = |session: Vec<u8>, kind: RejectionKind, message: String| {
+        let (ev, _) = Event::Rejected { kind, message }.to_wire(RequestId(0));
+        let leader = Arc::clone(&leader);
+        let recorder = recorder.clone();
+        let conns = Arc::clone(&conns);
+        async move {
             let _ = send_format(
                 &leader,
                 &recorder,
@@ -3180,70 +3334,68 @@ async fn drive_compute_request(
                 vec![wire::TimedEvent {
                     at_ns: now_unix_ns(),
                     event: Some(ev),
+                    choice: 0,
                 }],
             )
             .await;
             crate::observation::record::REQUESTS.record_completed(true);
-            return;
         }
     };
 
-    let submitted = match head_deadline {
-        Some(deadline) => match tokio::time::timeout_at(
-            deadline,
-            leader.submit_routed(request, prefill_target, decode_target),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => {
-                send_timeout_504(&conns);
+    let mut streams = Vec::with_capacity(1 + further.len());
+    let requests = std::iter::once(request).chain(further.into_iter().map(|choice| choice.request));
+    for (bytes, (prefill_target, decode_target)) in requests.zip(routes) {
+        let wire_request: wire::Request = match prost::Message::decode(&bytes[..]) {
+            Ok(req) => req,
+            Err(error) => {
+                warn!(%error, "decoding ComputeTask wire request failed");
+                conns.close_connection(conn_id);
+                crate::observation::record::REQUESTS.record_completed(true);
                 return;
             }
-        },
-        None => {
-            leader
-                .submit_routed(request, prefill_target, decode_target)
-                .await
-        }
-    };
-    let events = match submitted {
-        Ok((events, _served)) => events,
-        Err(error) => {
-            let (ev, _) = Event::Rejected {
-                kind: RejectionKind::Overloaded,
-                message: error.to_string(),
+        };
+        let request = match EngineRequest::from_wire(wire_request) {
+            Ok(request) => request,
+            Err(error) => {
+                refuse(session, RejectionKind::Invalid, error.to_string()).await;
+                return;
             }
-            .to_wire(RequestId(0));
-            let _ = send_format(
-                &leader,
-                &recorder,
-                &conns,
-                conn_id,
-                session,
-                vec![wire::TimedEvent {
-                    at_ns: now_unix_ns(),
-                    event: Some(ev),
-                }],
-            )
-            .await;
-            crate::observation::record::REQUESTS.record_completed(true);
-            return;
-        }
-    };
+        };
 
-    let replica = prefill_target.map_or(0, |(r, _)| r as usize);
+        let submit = leader.submit_routed(request, prefill_target, decode_target);
+        let submitted = match head_deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, submit).await {
+                Ok(result) => result,
+                Err(_) => {
+                    send_timeout_504(&conns);
+                    return;
+                }
+            },
+            None => submit.await,
+        };
+        match submitted {
+            Ok((events, _served)) => {
+                let replica = prefill_target.map_or(0, |(r, _)| r as usize);
+                streams.push((Some(events), replica));
+            }
+            Err(error) => {
+                // The choices submitted before it are cancelled as their streams drop.
+                refuse(session, RejectionKind::Overloaded, error.to_string()).await;
+                return;
+            }
+        }
+    }
+
     run_compute_loop(
         conn_id,
-        replica,
         leader,
         recorder,
         conns,
-        events,
+        Choices::new(streams),
         session,
-        task.streamed,
-        task.has_stop_strings,
-        task.return_logprobs,
+        streamed,
+        has_stop_strings,
+        return_logprobs,
         Vec::new(),
         head_deadline,
         pause_rx,
@@ -3251,8 +3403,9 @@ async fn drive_compute_request(
     .await;
 }
 
-/// Resumes an in-flight compute response handed across daemon `exec` by taking over the
-/// engine's event stream at `stream.consumed` and continuing formatting onto `stream.conn_id`.
+/// Resumes an in-flight compute response handed across daemon `exec` by taking over each of its
+/// choices' engine streams at the position the response consumed, and continuing formatting
+/// onto `stream.conn_id`.
 async fn resume_compute_request(
     stream: StreamHandoff,
     leader: Arc<Leader>,
@@ -3266,31 +3419,52 @@ async fn resume_compute_request(
 
     let conn_id = stream.conn_id;
     let (pause_rx, _guard) = active_streams.register(conn_id);
-    let record = stream.record.as_deref().and_then(|bytes| {
-        let wire_req: wire::Request = prost::Message::decode(bytes).ok()?;
-        EngineRequest::from_wire(wire_req).ok()
-    });
-    let ack: Option<proto::handoff::Acknowledgement> = stream.acknowledgement.map(Into::into);
-    let events = match leader.take_over(
-        stream.replica,
-        RequestId(stream.engine_request),
-        stream.consumed,
-        ack.as_ref(),
-        record,
-    ) {
-        Ok(events) => events,
-        Err(error) => {
-            warn!(
-                conn_id,
-                engine_request = stream.engine_request,
-                %error,
-                "taking over in-flight compute stream after exec failed"
-            );
-            conns.close_connection(conn_id);
-            crate::observation::record::REQUESTS.record_completed(true);
-            return;
-        }
+
+    // A response of one choice states its stream in the handoff's own fields.
+    let handoffs = if stream.choices.is_empty() {
+        vec![ChoiceHandoff {
+            replica: stream.replica,
+            engine_request: stream.engine_request,
+            consumed: stream.consumed,
+            acknowledgement: stream.acknowledgement,
+            record: stream.record.clone(),
+            ended: false,
+        }]
+    } else {
+        stream.choices.clone()
     };
+    let mut streams = Vec::with_capacity(handoffs.len());
+    for handoff in handoffs {
+        if handoff.ended {
+            streams.push((None, handoff.replica));
+            continue;
+        }
+        let record = handoff.record.as_deref().and_then(|bytes| {
+            let wire_req: wire::Request = prost::Message::decode(bytes).ok()?;
+            EngineRequest::from_wire(wire_req).ok()
+        });
+        let ack: Option<proto::handoff::Acknowledgement> = handoff.acknowledgement.map(Into::into);
+        match leader.take_over(
+            handoff.replica,
+            RequestId(handoff.engine_request),
+            handoff.consumed,
+            ack.as_ref(),
+            record,
+        ) {
+            Ok(events) => streams.push((Some(events), handoff.replica)),
+            Err(error) => {
+                warn!(
+                    conn_id,
+                    engine_request = handoff.engine_request,
+                    %error,
+                    "taking over in-flight compute stream after exec failed"
+                );
+                conns.close_connection(conn_id);
+                crate::observation::record::REQUESTS.record_completed(true);
+                return;
+            }
+        }
+    }
     let buffered: Vec<wire::TimedEvent> = stream
         .buffered_events
         .iter()
@@ -3303,11 +3477,10 @@ async fn resume_compute_request(
 
     run_compute_loop(
         conn_id,
-        stream.replica,
         leader,
         recorder,
         conns,
-        events,
+        Choices::new(streams),
         stream.session,
         stream.streamed,
         stream.has_stop_strings,
@@ -3319,17 +3492,20 @@ async fn resume_compute_request(
     .await;
 }
 
+/// Formats a compute response's `choices`' events onto `conn_id` until the response ends: each
+/// batch of events of one choice as it comes when the response streams or matches stop
+/// strings, every choice's events at once otherwise; and hands the response over at an exec's
+/// pause.
 #[expect(
     clippy::too_many_arguments,
     reason = "drives both fresh and resumed compute event loops with exec-pause handoff support"
 )]
 async fn run_compute_loop(
     conn_id: uniserve_core::connections::ConnId,
-    replica: usize,
     leader: Arc<Leader>,
     recorder: Recorder,
     conns: Arc<ConnectionManager>,
-    mut events: crate::leader::migration::RequestEvents,
+    mut choices: Choices,
     mut session: Vec<u8>,
     streamed: bool,
     has_stop_strings: bool,
@@ -3355,70 +3531,79 @@ async fn run_compute_loop(
         conns.close_connection(conn_id);
         crate::observation::record::REQUESTS.record_completed(true);
     };
-    let build_handoff = |events: &mut crate::leader::migration::RequestEvents,
+    let timed = |choice: u32, at_ns: u64, ev: Event| wire::TimedEvent {
+        at_ns,
+        event: Some(ev.to_wire(RequestId(0)).0),
+        choice,
+    };
+    // The handoff of the response at an exec's pause: its choices' streams, its session, and the
+    // events read but not formatted yet. A response of several choices states every choice; one
+    // of one states its stream in the handoff's own fields.
+    let build_handoff = |choices: &mut Choices,
                          session: Vec<u8>,
                          pending: Vec<wire::TimedEvent>|
      -> Option<StreamHandoff> {
-        let engine_request = events.engine_request_id()?;
-        let (consumed, _) = events.progress();
-        let acknowledgement = events.acknowledgement().map(AcknowledgementHandoff::from);
-        let record = events.record();
-        events.hand_over();
+        let mut handoffs = choices.hand_over()?;
         let buffered_events = pending.iter().map(prost::Message::encode_to_vec).collect();
+        let first = if handoffs.len() == 1 {
+            handoffs.pop().unwrap_or_default()
+        } else {
+            ChoiceHandoff::default()
+        };
         Some(StreamHandoff {
             conn_id,
-            replica,
-            engine_request: engine_request.0,
-            consumed,
-            acknowledgement,
-            record,
+            replica: first.replica,
+            engine_request: first.engine_request,
+            consumed: first.consumed,
+            acknowledgement: first.acknowledgement,
+            record: first.record,
             session,
             streamed,
             has_stop_strings,
             return_logprobs,
             buffered_events,
+            choices: handoffs,
         })
     };
 
     let incremental = streamed || has_stop_strings;
     if incremental {
-        let mut lookahead: Option<(u64, Event)> = buffered.drain(..).next().and_then(|timed| {
-            let (_, ev) = timed.event.and_then(|ev| Event::from_wire(ev, None).ok())?;
-            Some((timed.at_ns, ev))
-        });
+        let mut lookahead: Option<(u32, u64, Event)> =
+            buffered.drain(..).next().and_then(|timed| {
+                let choice = timed.choice;
+                let (_, ev) = timed.event.and_then(|ev| Event::from_wire(ev, None).ok())?;
+                Some((choice, timed.at_ns, ev))
+            });
         loop {
             if !conns.is_live(conn_id) {
-                events.cancel();
+                choices.cancel();
                 return;
             }
             // Check whether a daemon `exec` requested a clean boundary before pulling more events.
             if let Ok(reply_tx) = pause_rx.try_recv() {
                 let pending = lookahead
                     .take()
-                    .map(|(at_ns, ev)| wire::TimedEvent {
-                        at_ns,
-                        event: Some(ev.to_wire(RequestId(0)).0),
-                    })
+                    .map(|(choice, at_ns, ev)| timed(choice, at_ns, ev))
                     .into_iter()
                     .collect();
-                let _ = reply_tx.send(build_handoff(&mut events, session, pending));
+                let _ = reply_tx.send(build_handoff(&mut choices, session, pending));
                 return;
             }
-            let (at_ns, ev) = match lookahead.take() {
-                Some(pair) => pair,
+            let (choice, at_ns, ev) = match lookahead.take() {
+                Some(next) => next,
                 None => {
                     let next = match head_deadline {
                         Some(deadline) => {
                             tokio::select! {
                                 biased;
                                 Ok(reply_tx) = &mut pause_rx => {
-                                    let _ = reply_tx.send(build_handoff(&mut events, session, Vec::new()));
+                                    let _ = reply_tx.send(build_handoff(&mut choices, session, Vec::new()));
                                     return;
                                 }
-                                timed = tokio::time::timeout_at(deadline, events.recv()) => match timed {
-                                    Ok(ev) => ev,
+                                next = tokio::time::timeout_at(deadline, choices.recv()) => match next {
+                                    Ok(next) => next,
                                     Err(_) => {
-                                        events.cancel();
+                                        choices.cancel();
                                         send_timeout_504(&conns);
                                         return;
                                     }
@@ -3429,27 +3614,29 @@ async fn run_compute_loop(
                             tokio::select! {
                                 biased;
                                 Ok(reply_tx) = &mut pause_rx => {
-                                    let _ = reply_tx.send(build_handoff(&mut events, session, Vec::new()));
+                                    let _ = reply_tx.send(build_handoff(&mut choices, session, Vec::new()));
                                     return;
                                 }
-                                ev = events.recv() => ev,
+                                next = choices.recv() => next,
                             }
                         }
                     };
                     match next {
-                        Some(ev) => (now_unix_ns(), ev),
+                        Some((choice, ev)) => (choice, now_unix_ns(), ev),
                         None => return,
                     }
                 }
             };
+            // A batch holds events of one choice, which a stop string or an acknowledgement then
+            // concerns.
             let mut terminal = ev.is_terminal();
             let mut batch = vec![(at_ns, ev)];
-            // Drain any additional events already buffered in the channel (e.g. all accepted
-            // tokens emitted together by one speculative verification step) so they share a
-            // single `EngineOp::FormatEvents` IPC round-trip.
+            // Drain any additional events of the choice already buffered in its channel (e.g.
+            // all accepted tokens emitted together by one speculative verification step) so they
+            // share a single `EngineOp::FormatEvents` IPC round-trip.
             const MAX_COALESCED_EVENTS: usize = 64;
             while !terminal && batch.len() < MAX_COALESCED_EVENTS {
-                if let Some(next_ev) = events.try_recv() {
+                if let Some(next_ev) = choices.try_recv(choice) {
                     terminal = next_ev.is_terminal();
                     batch.push((now_unix_ns(), next_ev));
                 } else {
@@ -3460,37 +3647,36 @@ async fn run_compute_loop(
             // streamed OpenAI chunks include both `delta` and `logprobs` in one SSE event.
             if return_logprobs && let Some((_, Event::TextToken { id, .. })) = batch.last() {
                 let id = *id;
-                if let Some(next_ev) = events.recv().await {
+                if let Some(next_ev) = choices.recv_from(choice).await {
                     let next_ns = now_unix_ns();
                     if matches!(&next_ev, Event::TokenLogprobs { id: lid, .. } if *lid == id) {
                         batch.push((next_ns, next_ev));
                     } else {
-                        lookahead = Some((next_ns, next_ev));
+                        lookahead = Some((choice, next_ns, next_ev));
                     }
                 }
             }
             let wire_events: Vec<wire::TimedEvent> = batch
                 .into_iter()
-                .map(|(at_ns, ev)| wire::TimedEvent {
-                    at_ns,
-                    event: Some(ev.to_wire(RequestId(0)).0),
-                })
+                .map(|(at_ns, ev)| timed(choice, at_ns, ev))
                 .collect();
             let Some(formatted) =
                 send_format(&leader, &recorder, &conns, conn_id, session, wire_events).await
             else {
-                events.cancel();
+                choices.cancel();
                 conns.close_connection(conn_id);
                 crate::observation::record::REQUESTS.record_completed(true);
                 return;
             };
             session = formatted.session;
             if formatted.stop_matched {
-                events.stop_at_consumed_prefix();
+                choices.stop_at_consumed_prefix(choice);
             } else if formatted.ack_tokens.is_some() && has_stop_strings {
-                events.acknowledge_consumed_prefix();
+                choices.acknowledge_consumed_prefix(choice);
             }
             if formatted.finished {
+                // A failed choice ends the response, and the choices still computing with it.
+                choices.cancel();
                 crate::observation::record::REQUESTS.record_completed(formatted.failed);
                 if formatted.live {
                     conns.drive_if_pending(conn_id);
@@ -3498,11 +3684,12 @@ async fn run_compute_loop(
                 return;
             }
             if !formatted.live {
-                events.cancel();
+                choices.cancel();
                 return;
             }
         }
     } else {
+        // Every choice's events, until every choice ended or one failed.
         let mut collected = buffered;
         loop {
             let next = match head_deadline {
@@ -3510,13 +3697,13 @@ async fn run_compute_loop(
                     tokio::select! {
                         biased;
                         Ok(reply_tx) = &mut pause_rx => {
-                            let _ = reply_tx.send(build_handoff(&mut events, session, collected));
+                            let _ = reply_tx.send(build_handoff(&mut choices, session, collected));
                             return;
                         }
-                        timed = tokio::time::timeout_at(deadline, events.recv()) => match timed {
-                            Ok(ev) => ev,
+                        next = tokio::time::timeout_at(deadline, choices.recv()) => match next {
+                            Ok(next) => next,
                             Err(_) => {
-                                events.cancel();
+                                choices.cancel();
                                 send_timeout_504(&conns);
                                 return;
                             }
@@ -3527,26 +3714,32 @@ async fn run_compute_loop(
                     tokio::select! {
                         biased;
                         Ok(reply_tx) = &mut pause_rx => {
-                            let _ = reply_tx.send(build_handoff(&mut events, session, collected));
+                            let _ = reply_tx.send(build_handoff(&mut choices, session, collected));
                             return;
                         }
-                        ev = events.recv() => ev,
+                        next = choices.recv() => next,
                     }
                 }
             };
-            let Some(ev) = next else {
+            let Some((choice, ev)) = next else {
                 break;
             };
             if !conns.is_live(conn_id) {
-                events.cancel();
+                choices.cancel();
                 return;
             }
-            let terminal = ev.is_terminal();
-            collected.push(wire::TimedEvent {
-                at_ns: now_unix_ns(),
-                event: Some(ev.to_wire(RequestId(0)).0),
-            });
-            if terminal {
+            let failed = matches!(
+                ev,
+                Event::Rejected { .. }
+                    | Event::Error { .. }
+                    | Event::Finished {
+                        reason: proto::request::FinishReason::Error,
+                        ..
+                    }
+            );
+            collected.push(timed(choice, now_unix_ns(), ev));
+            if failed {
+                choices.cancel();
                 break;
             }
         }

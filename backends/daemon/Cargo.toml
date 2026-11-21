@@ -34,6 +34,7 @@ tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-futures.workspace = true
+uniserve.workspace = true
 uniserve-core = { workspace = true, features = ["serde"] }
 uuid.workspace = true
 

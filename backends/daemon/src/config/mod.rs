@@ -91,6 +91,7 @@ fn scoped_options() -> impl Iterator<Item = (&'static str, Scope)> {
         quantization: Every,
         mm_processor_kwargs: Every,
         package: Every,
+        builtins: Every,
         max_running_requests: Every,
         max_num_batched_tokens: Of(Kind::Chat),
         max_logprobs: Every,
@@ -257,6 +258,16 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[reload(generation)]
     pub package: Option<proto::config::Package>,
+    /// The built-in packages the engines serve beside the deployment's
+    /// (`proto::config::EngineConfig::builtins`), set by the base when it reads the package and
+    /// never stated: `packages/builtins` of the UniServe source tree the executable was built
+    /// from, and the digest of its source. Another digest, an edit of a built-in model, layer or
+    /// kernel, is a kernel generation, as another digest of the deployment's package is. None
+    /// for a configuration no package was read for: its engines run the built-in packages their
+    /// executable compiled in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[reload(generation)]
+    pub builtins: Option<proto::config::Package>,
     /// Concurrently running requests, clamped to what the workers hold.
     #[reload(epoch)]
     pub max_running_requests: NonZeroUsize,
@@ -398,6 +409,7 @@ impl Default for Config {
             quantization: proto::config::Quantization::default(),
             mm_processor_kwargs: serde_json::Map::new(),
             package: None,
+            builtins: None,
             max_running_requests: positive(128),
             max_num_batched_tokens: None,
             // The most the OpenAI API admits per position (`top_logprobs` lies in 0..=20), so
@@ -556,7 +568,7 @@ impl Default for UpdateConfig {
 
 /// The configuration this deployment's epoch engines are built from.
 ///
-/// The engines' build is this daemon's own, [`proto::BUILD`]: a daemon starts every engine
+/// The engines' build is the one this daemon's image starts, [`proto::ENGINE_BUILD`]: a daemon starts every engine
 /// from its own image. An epoch a daemon of another image started states the build its
 /// engines reported, so a configuration of this build differs from it (`epoch::change`).
 pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineConfig> {
@@ -575,7 +587,7 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
         )?,
     };
     Ok(proto::config::EngineConfig {
-        executable: proto::BUILD.to_owned(),
+        executable: proto::ENGINE_BUILD.to_owned(),
         model: proto::config::ModelConfig {
             // The stated sources; the leader resolves each to the directory its engines
             // open when it reads the checkpoint (`Leader::prepare`).
@@ -620,6 +632,10 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
         profiling: config.profiling_config.clone(),
         kv_events: config.kv_events_config.clone(),
         package: config.package.clone(),
+        // A configuration no package was read for (one an earlier executable handed over, whose
+        // engines run the built-in packages it compiled in, or a test's) names no built-in
+        // packages: the empty package, which differs from every package read from a source tree.
+        builtins: config.builtins.clone().unwrap_or_default(),
     })
 }
 
@@ -843,6 +859,10 @@ pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
         "`moe_config.expert_parallel` cannot be combined with `speculative_config.num_draft_tokens > 0`: \
          expert-parallel transport buffers do not yet support speculative verification and drafting"
     );
+    config
+        .speculative_config
+        .check()
+        .map_err(anyhow::Error::msg)?;
     // Each rank grants itself this share of every device's total
     // storage, so any finite value in (0, 1] is meaningful.
     anyhow::ensure!(

@@ -46,10 +46,6 @@ pub const METADATA: &str = "uniserve";
 /// so it has a module the engines build and load.
 const INTERFACE: &str = "uniserve";
 
-/// Directories of a package's tree that hold no source: build products and the repository's
-/// own database.
-const SKIPPED: [&str; 2] = ["target", ".git"];
-
 /// Where a package was read from and what its module is built from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
@@ -64,8 +60,13 @@ pub struct Source {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     /// The lowercase hexadecimal SHA-256 digest of what the deployment's module is built from:
-    /// the lockfile, then every file of every path package the root package depends on.
+    /// the lockfile, then every file of every path package the root package depends on but the
+    /// files of their `kernels` directories.
     pub digest: String,
+    /// The kernel sources of those path packages: each file of a package's `kernels`
+    /// directory by its digest ([`proto::config::Package::kernels`]).
+    #[serde(default, skip_serializing_if = "proto::config::Kernels::is_empty")]
+    pub kernels: proto::config::Kernels,
 }
 
 /// A deployment's package: its name, its options and the root package's files.
@@ -153,7 +154,11 @@ impl Package {
     ) -> anyhow::Result<(Self, BTreeMap<PathBuf, Vec<u8>>)> {
         let (address, directory, commit) = checkout(cache, address)?;
         // Resolving writes the lockfile of a package that has none, which the files then hold.
-        let (digest, source_files) = source(&directory)
+        let Read {
+            digest,
+            files: source_files,
+            kernels,
+        } = source(&directory)
             .with_context(|| format!("resolving the package in {}", directory.display()))?;
         let mut files = BTreeMap::new();
         collect(&directory, &directory, &mut files)?;
@@ -163,8 +168,12 @@ impl Package {
             directory,
             commit,
             digest,
+            kernels,
         };
-        let package = Self::from_files(files, source)?;
+        let mut package = Self::from_files(files, source)?;
+        // A package read from its directory is served with the built-in packages of this
+        // executable's source tree as they are now; a revision restores the ones it recorded.
+        package.config.builtins = Some(builtins()?);
         Ok((package, source_files))
     }
 
@@ -207,6 +216,11 @@ impl Package {
             !options.contains_key("package"),
             "`package.metadata.{METADATA}.package` is no option: the package is the one served"
         );
+        ensure!(
+            !options.contains_key("builtins"),
+            "`package.metadata.{METADATA}.builtins` is no option: the built-in packages are the \
+             ones of the executable's source tree"
+        );
         let (mut config, stated) = crate::config::parse_table(options)
             .with_context(|| format!("in `package.metadata.{METADATA}` of {name}"))?;
         // A package that depends on the interface crate registers implementations: the engines
@@ -218,6 +232,7 @@ impl Package {
         config.package = interface.then(|| proto::config::Package {
             directory: source.directory.to_string_lossy().into_owned(),
             digest: source.digest.clone(),
+            kernels: source.kernels.clone(),
         });
         Ok(Self {
             name,
@@ -242,9 +257,14 @@ impl Package {
             directory: PathBuf::new(),
             commit: None,
             digest: String::new(),
+            kernels: proto::config::Kernels::new(),
         };
         let mut package = Self::from_files(files, source)?;
         package.config.package = config.package;
+        package.config.builtins = match config.builtins {
+            Some(builtins) => Some(builtins),
+            None => Some(builtins()?),
+        };
         Ok(package)
     }
 }
@@ -289,6 +309,38 @@ pub fn with_config(package: &Package, config: Config) -> anyhow::Result<Package>
     Ok(updated)
 }
 
+/// The built-in packages the engines serve (`uniserve-builtins`): `packages/builtins` of the
+/// UniServe source tree this executable was built from, and the digest of what its module is
+/// built from, every path package it depends on, as a deployment's root package's digest covers
+/// its own.
+///
+/// # Errors
+///
+/// Fails when the tree holds no built-in packages or a file of them cannot be read.
+pub fn builtins() -> anyhow::Result<proto::config::Package> {
+    let directory = Path::new(proto::WORKSPACE).join("packages/builtins");
+    let Read {
+        digest,
+        files,
+        kernels,
+    } = source(&directory)
+        .with_context(|| format!("reading the built-in packages at {}", directory.display()))?;
+    // Every engine builds the built-in packages' module from the copy of what was digested here,
+    // as it builds a deployment's.
+    if !copy::held(&digest, &directory)? {
+        let files = files
+            .into_iter()
+            .map(|(path, contents)| (path.to_string_lossy().into_owned(), contents))
+            .collect();
+        copy::write(&digest, &files).context("keeping the source of the built-in packages")?;
+    }
+    Ok(proto::config::Package {
+        directory: directory.to_string_lossy().into_owned(),
+        digest,
+        kernels,
+    })
+}
+
 /// Whether `left` and `right` are the same package as a deployment serves it: the same name,
 /// options, files, address and digest of its module's source. The commit of the repository a
 /// local directory lies in is a record and no part of it: another commit of that repository
@@ -305,6 +357,7 @@ pub fn same(left: &Package, right: &Package) -> bool {
         && source.address == right.source.address
         && source.directory == right.source.directory
         && source.digest == right.source.digest
+        && source.kernels == right.source.kernels
         && *config == right.config
         && *stated == right.stated
         && *files == right.files
@@ -319,6 +372,7 @@ pub fn same(left: &Package, right: &Package) -> bool {
 pub fn text(package: &Package) -> anyhow::Result<String> {
     let mut config = package.config.clone();
     config.package = None;
+    config.builtins = None;
     crate::config::printed(&config)
 }
 
@@ -353,10 +407,11 @@ fn manifest(name: &str, config: &Config) -> anyhow::Result<String> {
     toml::to_string_pretty(&manifest).context("printing the manifest")
 }
 
-/// `config`'s non-default options as a TOML table, without the module the base sets.
+/// `config`'s non-default options as a TOML table, without the modules the base sets.
 fn options_table(config: &Config) -> anyhow::Result<toml::Table> {
     let mut config = config.clone();
     config.package = None;
+    config.builtins = None;
     crate::config::printed(&config)?
         .parse::<toml::Table>()
         .context("reading the printed options")
@@ -450,7 +505,7 @@ fn head_commit(directory: &Path) -> Option<String> {
 }
 
 /// The lowercase hexadecimal form of `bytes`.
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -606,7 +661,8 @@ fn file_hash_or_empty(path: &Path) -> [u8; 32] {
 /// Packages that do not depend on the `uniserve` interface crate build no wasm module and skip
 /// `cargo metadata` completely. Packages that depend on `uniserve` validate and reuse the cached
 /// path-dependency graph when `Cargo.lock` and every resolved `Cargo.toml` (ignoring
-/// `[package.metadata.uniserve]` on the root) are unchanged.
+/// `[package.metadata.uniserve]` on the root) are unchanged, and are resolved offline otherwise,
+/// their lockfile seeded with the versions the UniServe tree's build holds ([`seed_lock`]).
 fn resolve_path_graph(directory: &Path, base: &Path) -> anyhow::Result<(PathBuf, Vec<PathBuf>)> {
     #[derive(Deserialize)]
     struct Metadata {
@@ -647,10 +703,7 @@ fn resolve_path_graph(directory: &Path, base: &Path) -> anyhow::Result<(PathBuf,
         .and_then(toml::Value::as_table)
         .is_some_and(|dependencies| dependencies.contains_key(INTERFACE));
     if !depends_on_interface {
-        let workspace_root = workspace_manifest(base)
-            .and_then(|path| path.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| base.to_path_buf());
-        return Ok((workspace_root, vec![base.to_path_buf()]));
+        return Ok((workspace_root(base), vec![base.to_path_buf()]));
     }
 
     let root_hash = sha256(&without_options(&root_manifest_bytes)?);
@@ -678,6 +731,7 @@ fn resolve_path_graph(directory: &Path, base: &Path) -> anyhow::Result<(PathBuf,
         return Ok(hit);
     }
 
+    seed_lock(&workspace_root(base))?;
     let output = Command::new(cargo())
         .current_dir(directory)
         .args([
@@ -758,15 +812,183 @@ fn resolve_path_graph(directory: &Path, base: &Path) -> anyhow::Result<(PathBuf,
     Ok((metadata.workspace_root, directories))
 }
 
-/// What the module of the package in `directory` is built from, and its digest: the lowercase
-/// hexadecimal SHA-256 over its workspace's lockfile, then, for every path package the root
-/// package depends on transitively (itself included), each file of its directory by its path,
-/// in order, then the manifest of each workspace those packages belong to that is no package of
-/// them, and the toolchain and cargo configuration files cargo and rustup read in the root
-/// package's directory and its parents. The files are returned by their absolute paths, the root
-/// package's under `directory`: a node of the deployment writes them at those paths under its
-/// copy of the source (`service::source_copy`) and builds the module there.
-fn source(directory: &Path) -> anyhow::Result<(String, BTreeMap<PathBuf, Vec<u8>>)> {
+/// The root of the workspace the package in `base` belongs to: the directory of the nearest
+/// manifest at or above it that declares a workspace, else the package's own directory.
+fn workspace_root(base: &Path) -> PathBuf {
+    workspace_manifest(base)
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| base.to_path_buf())
+}
+
+/// Seeds the lockfile of the workspace rooted at `root` with the registry packages the UniServe
+/// tree's own lockfile holds (`proto::WORKSPACE`), before cargo resolves the package offline.
+///
+/// A dependency a base crate gains (the interface crate's, say) is new to the lockfile of every
+/// deployment package that depends on that crate. Cargo keeps a version a lockfile lists when it
+/// meets the requirement and resolves only the rest; offline, it restricts each crate apart to
+/// the versions downloaded locally, so it can choose a crate some other build downloaded without
+/// the optional dependencies this one enables, whose download then fails. The tree's lockfile
+/// names a whole graph its own build downloaded: listing its versions locks every dependency the
+/// package's lockfile does not yet hold to that graph, so no package needs a network fetch for
+/// what the base already builds with. The package's own entries come first and win where both
+/// lockfiles hold a name and version; cargo writes the lockfile back with only the packages the
+/// resolution uses, so a resolution that needs nothing new leaves it as it was.
+///
+/// Every dependency is written by name, version and source, which keeps two versions of one name
+/// from the two lockfiles apart. A package of the tree's own workspace has the tree's lockfile and
+/// is left as it is.
+fn seed_lock(root: &Path) -> anyhow::Result<()> {
+    let tree = Path::new(proto::WORKSPACE);
+    if root.canonicalize().ok() == tree.canonicalize().ok() {
+        return Ok(());
+    }
+
+    let held_path = tree.join(LOCKFILE);
+    let held =
+        read_lock(&held_path)?.with_context(|| format!("{} is missing", held_path.display()))?;
+    let lock_path = root.join(LOCKFILE);
+    let mut lock = read_lock(&lock_path)?.unwrap_or_default();
+
+    // The package's entries, then each registry entry of the tree's it lacks. Path entries of
+    // the tree name its own crates, which the package's resolution reads from their manifests.
+    let mut packages =
+        qualified_packages(&lock).with_context(|| format!("reading {}", lock_path.display()))?;
+    let mut listed: BTreeSet<(String, String, String)> =
+        packages.iter().map(lock_identity).collect();
+    for package in
+        qualified_packages(&held).with_context(|| format!("reading {}", held_path.display()))?
+    {
+        if package.contains_key("source") && listed.insert(lock_identity(&package)) {
+            packages.push(package);
+        }
+    }
+
+    if !lock.contains_key("version") {
+        if let Some(version) = held.get("version") {
+            lock.insert("version".to_owned(), version.clone());
+        }
+    }
+    lock.insert(
+        "package".to_owned(),
+        toml::Value::Array(packages.into_iter().map(toml::Value::Table).collect()),
+    );
+    let text = toml::to_string(&lock).context("writing the seeded lockfile")?;
+    std::fs::write(&lock_path, text).with_context(|| format!("writing {}", lock_path.display()))
+}
+
+/// The lockfile at `path` as a TOML table, `None` when there is none.
+fn read_lock(path: &Path) -> anyhow::Result<Option<toml::Table>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let table = toml::from_str(&text).with_context(|| format!("{} is not TOML", path.display()))?;
+    Ok(Some(table))
+}
+
+/// A lockfile entry's name, version and source (empty for a path package), which identify it.
+fn lock_identity(package: &toml::Table) -> (String, String, String) {
+    let field = |key: &str| {
+        package
+            .get(key)
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    (field("name"), field("version"), field("source"))
+}
+
+/// The `[[package]]` entries of the lockfile `lock`, each dependency written in cargo's full form,
+/// `name version (source)` (`name version` for a path package). Cargo writes a dependency by its
+/// name alone when the lockfile holds one package of that name, and adds the version and then the
+/// source as more packages share it: each written form names exactly one entry of `lock`.
+fn qualified_packages(lock: &toml::Table) -> anyhow::Result<Vec<toml::Table>> {
+    let mut packages: Vec<toml::Table> = match lock.get("package") {
+        None => Vec::new(),
+        Some(value) => value
+            .as_array()
+            .context("`package` is no array")?
+            .iter()
+            .map(|entry| {
+                entry
+                    .as_table()
+                    .cloned()
+                    .context("a `package` entry is no table")
+            })
+            .collect::<anyhow::Result<_>>()?,
+    };
+    let identities: Vec<(String, String, String)> = packages.iter().map(lock_identity).collect();
+
+    for package in &mut packages {
+        let Some(dependencies) = package.get_mut("dependencies") else {
+            continue;
+        };
+        let dependencies = dependencies
+            .as_array_mut()
+            .context("`dependencies` is no array")?;
+        for dependency in dependencies {
+            let written = dependency.as_str().context("a dependency is no string")?;
+            let mut parts = written.split_whitespace();
+            let name = parts.next().context("a dependency is empty")?;
+            let version = parts.next();
+            let source = parts
+                .next()
+                .map(|source| source.trim_start_matches('(').trim_end_matches(')'));
+            let mut named =
+                identities
+                    .iter()
+                    .filter(|(entry_name, entry_version, entry_source)| {
+                        entry_name == name
+                            && version.is_none_or(|version| entry_version == version)
+                            && source.is_none_or(|source| entry_source == source)
+                    });
+            let (Some((name, version, source)), None) = (named.next(), named.next()) else {
+                bail!("the lockfile names no single package by `{written}`");
+            };
+            *dependency = toml::Value::String(if source.is_empty() {
+                format!("{name} {version}")
+            } else {
+                format!("{name} {version} ({source})")
+            });
+        }
+    }
+    Ok(packages)
+}
+
+/// The directory of a package that holds its kernel sources: data of the package that the base
+/// reads and compiles, which its module names by path and never reads as it is built.
+pub const KERNELS: &str = "kernels";
+
+/// What [`source`] read of a package: what its module is built from, its digest, and the kernel
+/// sources of the path packages it depends on.
+pub(crate) struct Read {
+    /// The lowercase hexadecimal SHA-256 digest of what the module is built from.
+    pub(crate) digest: String,
+    /// The files the module is built from, by their absolute paths.
+    pub(crate) files: BTreeMap<PathBuf, Vec<u8>>,
+    /// Each path package's kernel sources by its name, each file of its `kernels` directory by
+    /// its path there to its digest.
+    pub(crate) kernels: proto::config::Kernels,
+}
+
+/// What the module of the package in `directory` is built from, its digest and the kernel sources
+/// of its path packages: the lowercase hexadecimal SHA-256 over its workspace's lockfile, then, for
+/// every path package the root package depends on transitively (itself included), each file of its
+/// directory by its path, in order, but the files of its `kernels` directory, then the manifest of
+/// each workspace those packages belong to that is no package of them, and the toolchain and cargo
+/// configuration files cargo and rustup read in the root package's directory and its parents. The
+/// files are returned by their absolute paths, the root package's under `directory`: a node of the
+/// deployment writes them at those paths under its copy of the source (`service::source_copy`) and
+/// builds the module there.
+///
+/// A file of a package's `kernels` directory is a kernel source: it is digested apart, recorded
+/// under the package's name and its path there, and kept by its digest on this host
+/// (`service::kernel_source`), so an edit of a kernel source leaves the module's digest as it is
+/// and every engine compiles the bytes read here. The base refuses a module whose build reads a
+/// kernel source (`registry::Module::build`), so the module's digest covers everything it is built
+/// from.
+fn source(directory: &Path) -> anyhow::Result<Read> {
     // Cargo states canonical manifest paths. The root package's files are named by their place
     // in it, so copies of one source at two places have one digest, and returned under
     // `directory` as the deployment names it; a file outside it by its own path.
@@ -780,6 +1002,7 @@ fn source(directory: &Path) -> anyhow::Result<(String, BTreeMap<PathBuf, Vec<u8>
     };
     let mut hasher = sha2::Sha256::new();
     let mut source = BTreeMap::new();
+    let mut kernels = proto::config::Kernels::new();
     let lockfile = workspace_root.join(LOCKFILE);
     if let Ok(lock) = std::fs::read(&lockfile) {
         hasher.update(&lock);
@@ -789,7 +1012,14 @@ fn source(directory: &Path) -> anyhow::Result<(String, BTreeMap<PathBuf, Vec<u8>
         let mut files = BTreeMap::new();
         collect(root, root, &mut files)?;
         let named = root.strip_prefix(&base).unwrap_or(root);
+        let mut held = BTreeMap::new();
         for (path, contents) in files {
+            if let Ok(kernel) = path.strip_prefix(KERNELS) {
+                let digest = hex(&sha2::Sha256::digest(&contents));
+                keep_kernel(&digest, &contents)?;
+                held.insert(kernel.to_string_lossy().into_owned(), digest);
+                continue;
+            }
             let mut hashed = contents.clone();
             if path == Path::new(MANIFEST) {
                 hashed = without_options(&contents)
@@ -799,6 +1029,13 @@ fn source(directory: &Path) -> anyhow::Result<(String, BTreeMap<PathBuf, Vec<u8>
             hasher.update((hashed.len() as u64).to_le_bytes());
             hasher.update(&hashed);
             source.insert(placed(&root.join(&path)), contents);
+        }
+        if !held.is_empty() {
+            let name = package_name(root)?;
+            ensure!(
+                kernels.insert(name.clone(), held).is_none(),
+                "two path packages named {name} hold kernel sources"
+            );
         }
     }
 
@@ -827,17 +1064,82 @@ fn source(directory: &Path) -> anyhow::Result<(String, BTreeMap<PathBuf, Vec<u8>
         let contents =
             std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
         let mut hashed = contents.clone();
+        let mut copied = contents.clone();
         if file.file_name() == Some(MANIFEST.as_ref()) {
             hashed = without_options(&contents)
+                .with_context(|| format!("reading {}", file.display()))?;
+            copied = workspace_of(&contents, &file, &directories)
                 .with_context(|| format!("reading {}", file.display()))?;
         }
         let named = file.strip_prefix(&base).unwrap_or(&file);
         hasher.update(named.to_string_lossy().as_bytes());
         hasher.update((hashed.len() as u64).to_le_bytes());
         hasher.update(&hashed);
-        source.insert(placed(&file), contents);
+        source.insert(placed(&file), copied);
     }
-    Ok((hex(&hasher.finalize()), source))
+    Ok(Read {
+        digest: hex(&hasher.finalize()),
+        files: source,
+        kernels,
+    })
+}
+
+/// The workspace manifest `manifest`, of the file `file`, as the copy of a module's source holds
+/// it: a workspace of the path packages `directories` that lie in it alone, every other manifest
+/// field as it is. The copy holds the packages a module is built from and no other member of
+/// their workspace, whose manifests cargo would load; which packages a workspace holds is no
+/// input of any member's build, so the copy builds what the workspace builds. A manifest that
+/// states no workspace is copied as it is.
+fn workspace_of(manifest: &[u8], file: &Path, directories: &[PathBuf]) -> anyhow::Result<Vec<u8>> {
+    let text = std::str::from_utf8(manifest).context("the manifest is not UTF-8")?;
+    let mut table: toml::Table = toml::from_str(text).context("the manifest is not TOML")?;
+    let Some(workspace) = table
+        .get_mut("workspace")
+        .and_then(toml::Value::as_table_mut)
+    else {
+        return Ok(manifest.to_vec());
+    };
+    let root = file.parent().context("a manifest lies in a directory")?;
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let members: Vec<toml::Value> = directories
+        .iter()
+        .filter_map(|directory| directory.strip_prefix(&root).ok())
+        .filter(|member| !member.as_os_str().is_empty())
+        .map(|member| toml::Value::String(member.to_string_lossy().into_owned()))
+        .collect();
+    workspace.insert("members".to_owned(), toml::Value::Array(members));
+    workspace.remove("default-members");
+    workspace.remove("exclude");
+    Ok(toml::to_string(&table)
+        .context("writing the manifest as TOML")?
+        .into_bytes())
+}
+
+/// The name the manifest of the package in `directory` states (`[package].name`).
+fn package_name(directory: &Path) -> anyhow::Result<String> {
+    let manifest = directory.join(MANIFEST);
+    let text = std::fs::read_to_string(&manifest)
+        .with_context(|| format!("reading {}", manifest.display()))?;
+    let table: toml::Table =
+        toml::from_str(&text).with_context(|| format!("parsing {}", manifest.display()))?;
+    table
+        .get("package")
+        .and_then(toml::Value::as_table)
+        .and_then(|package| package.get("name"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
+        .with_context(|| format!("{} states no package name", manifest.display()))
+}
+
+/// Keeps the kernel source `contents`, of digest `digest`, on this host
+/// (`service::keep_kernel_source`), where every engine of the host reads it by its digest.
+///
+/// # Errors
+///
+/// Fails when the cache directory is not stated or the file cannot be written.
+pub(crate) fn keep_kernel(digest: &str, contents: &[u8]) -> anyhow::Result<()> {
+    service::keep_kernel_source(digest, contents)
+        .with_context(|| format!("keeping the kernel source {digest}"))
 }
 
 /// The manifest of the workspace the package in `directory` belongs to, as cargo finds it for a
@@ -895,7 +1197,7 @@ fn collect(
             let skipped = entry
                 .file_name()
                 .to_str()
-                .is_some_and(|name| SKIPPED.contains(&name));
+                .is_some_and(|name| uniserve::compute::UNSOURCED.contains(&name));
             if !skipped {
                 collect(root, &path, files)?;
             }
@@ -979,6 +1281,61 @@ mod tests {
         );
     }
 
+    /// The copy of the built-in packages' source, which every engine builds their module from,
+    /// is a workspace cargo loads on its own: its workspace manifest names the packages the copy
+    /// holds, and every one of them resolves offline.
+    #[test]
+    fn the_copy_of_the_built_in_packages_loads_as_a_workspace() {
+        let builtins = builtins().unwrap();
+        let copy =
+            service::module_source(&builtins.digest, Path::new(&builtins.directory)).unwrap();
+        assert_ne!(copy, Path::new(&builtins.directory));
+        let loaded = Command::new(cargo())
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--offline",
+                "--manifest-path",
+            ])
+            .arg(copy.join(MANIFEST))
+            .output()
+            .unwrap();
+        assert!(
+            loaded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&loaded.stderr)
+        );
+    }
+
+    /// A file of a package's `kernels` directory is a kernel source: digested apart, under the
+    /// package's name and its path there, and no part of what the module is built from, so an
+    /// edit of it changes the kernel source's digest and leaves the module's.
+    #[test]
+    fn a_kernel_source_is_digested_apart_from_the_module() {
+        let directory = tempfile::tempdir().unwrap();
+        write_package(
+            directory.path(),
+            "k",
+            "model = \"m\"",
+            &[("kernels/recurrent/rule.cu", "one")],
+        );
+        let address = directory.path().to_string_lossy().into_owned();
+        let first = Package::read(&address).unwrap();
+        let digest = &first.source.kernels["k"]["recurrent/rule.cu"];
+        assert_eq!(digest, &hex(&sha2::Sha256::digest(b"one")));
+        assert_eq!(
+            std::fs::read(service::kernel_source(digest).unwrap()).unwrap(),
+            b"one"
+        );
+
+        std::fs::write(directory.path().join("kernels/recurrent/rule.cu"), "two").unwrap();
+        let edited = Package::read(&address).unwrap();
+        assert_eq!(edited.source.digest, first.source.digest);
+        assert_ne!(edited.source.kernels, first.source.kernels);
+        assert!(!same(&edited, &first));
+    }
+
     /// Copies of one source at two places, as the nodes of one deployment serve it, have one
     /// digest: the root package's files are named by their place in it.
     #[test]
@@ -1047,6 +1404,50 @@ mod tests {
         assert_ne!(
             Package::read(&address).unwrap().source.digest,
             served.source.digest
+        );
+    }
+
+    /// A package outside the tree resolves offline to the registry versions the tree's own build
+    /// holds: its lockfile, written by the resolution, lists only packages of the tree's
+    /// lockfile, at the tree's versions, however newer the versions the local index names.
+    #[test]
+    fn a_package_resolves_to_the_versions_the_tree_holds() {
+        let directory = tempfile::tempdir().unwrap();
+        let interface = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/uniserve");
+        write_package(
+            directory.path(),
+            "d",
+            &format!(
+                "model = \"m\"\n[dependencies]\nuniserve = {{ path = \"{}\" }}\nhalf = \"2\"\n",
+                interface.display()
+            ),
+            &[],
+        );
+        Package::read(&directory.path().to_string_lossy()).unwrap();
+
+        let registry = |lock: &toml::Table| -> BTreeSet<(String, String, String)> {
+            qualified_packages(lock)
+                .unwrap()
+                .iter()
+                .map(lock_identity)
+                .filter(|(_, _, source)| !source.is_empty())
+                .collect()
+        };
+        let tree = registry(
+            &read_lock(&Path::new(proto::WORKSPACE).join(LOCKFILE))
+                .unwrap()
+                .unwrap(),
+        );
+        let resolved = registry(
+            &read_lock(&directory.path().join(LOCKFILE))
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(resolved.iter().any(|(name, _, _)| name == "half"));
+        assert!(
+            resolved.is_subset(&tree),
+            "{:?}",
+            resolved.difference(&tree).collect::<Vec<_>>()
         );
     }
 

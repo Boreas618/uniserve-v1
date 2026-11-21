@@ -14,6 +14,7 @@
 
 use crate::Result;
 use crate::abi::{Argument, Part};
+use crate::checkpoint::Layout;
 use crate::interface;
 use crate::mesh::{DeviceMesh, Split};
 
@@ -22,8 +23,14 @@ use crate::mesh::{DeviceMesh, Split};
 pub trait CheckpointObject: Send {
     fn file(&self, name: &str) -> Result<Vec<u8>>;
     fn holds(&self, name: &str) -> Result<bool>;
-    fn tensor(&self, name: &str, axis: u32, split: Split) -> Result<u32>;
-    fn select(&self, parts: &[Part]) -> Result<u32>;
+    /// The tensor `name`, whole or the part `split` of axis `axis`, read in element type
+    /// `dtype` (a floating tensor stored in another floating type converted, any other read as
+    /// stored) and laid out as `layout` states.
+    fn tensor(&self, name: &str, axis: u32, split: Split, dtype: u32, layout: Layout)
+    -> Result<u32>;
+    /// The entries `parts` names, concatenated along their first axis and viewed with the
+    /// extents `shape`, read in element type `dtype` and laid out as `layout` states.
+    fn select(&self, parts: &[Part], shape: &[u64], dtype: u32, layout: Layout) -> Result<u32>;
     fn mesh(&self, component: &str) -> Result<DeviceMesh>;
     /// The deployment's weight load format (`load_format`, such as `"safetensors"` or `"dummy"`).
     fn format(&self) -> String;
@@ -47,7 +54,9 @@ pub trait TensorObject: Send {
     fn start_all_to_all_into(&mut self, axis: u32, send: u32) -> Result<u32>;
     fn start_gather_rows(&mut self, axis: u32, own: u64, first: u64, count: u64) -> Result<u32>;
     fn broadcast(&self, axis: u32, root: u32) -> Result<u32>;
-    fn context_field(&mut self, layer: u64, operator: &str) -> Result<Vec<u32>>;
+    /// The field `name` of layer `layer` of the overwritten context whose present half this
+    /// is: its eight lent tensors (`context::Field`), and its page and span.
+    fn context_field(&mut self, layer: u64, name: &str) -> Result<(Vec<u32>, Vec<u64>)>;
     /// Element strides along each axis of this tensor view.
     fn strides(&self) -> Result<Vec<u64>>;
     /// Element offset into the underlying storage where this tensor view starts.
@@ -62,10 +71,22 @@ pub trait TensorObject: Send {
     fn view_as(&self, dtype: u32) -> Result<u32>;
     /// Raw little-endian element bytes of a host-resident tensor.
     fn read_bytes(&self) -> Result<Vec<u8>>;
+    /// The field `name` of layer `layer` of the appended context whose present half this is:
+    /// its nine lent tensors (`context::Pages`), and the positions one block holds and the
+    /// step's span.
+    fn context_pages(&mut self, layer: u64, name: &str) -> Result<(Vec<u32>, Vec<u64>)>;
+    /// Dispatches this tensor's rows, `[tokens, hidden]`, with their routes `ids` and `weights`
+    /// (`[tokens, top]` U32 slots and F32 weights) along axis `axis`, and returns the rows the
+    /// rank received (`collective::Dispatched`): its rows, ids, weights and live count lent
+    /// read-only, and the sums its experts write, lent writable.
+    fn dispatch(&self, axis: u32, ids: u32, weights: u32) -> Result<Vec<u32>>;
+    /// Combines into this tensor, `[tokens, hidden]`, written whole, the sums every rank of axis
+    /// `axis` computed of this rank's rows, which they wrote into the `sums` of their dispatch.
+    fn combine_into(&mut self, axis: u32, sums: u32) -> Result<()>;
 }
 
-/// A rank's device capability: allocating tensors, compiling kernel modules, reading expert
-/// order, querying step metadata handles, and waiting on asynchronous collectives. Held only by
+/// A rank's device capability: allocating tensors, compiling kernel modules, declaring routed
+/// blocks, querying step metadata handles, and waiting on asynchronous collectives. Held only by
 /// rank/model instances.
 #[interface(name = "Device")]
 pub trait DeviceObject: Send {
@@ -73,19 +94,48 @@ pub trait DeviceObject: Send {
     fn tensor_new(&mut self, shape: &[u64], dtype: u32) -> Result<u32>;
     fn tensor_host(&mut self, shape: &[u64], dtype: u32, bytes: &[u8]) -> Result<u32>;
     fn compile_module(&mut self, source: &[u8]) -> Result<u32>;
-    fn expert_order(&self, block: &str) -> Vec<u32>;
+    /// Declares the routed block `block` (`experts` experts, `top` taken by each token, each
+    /// `intermediate` columns wide on this rank) and returns the experts its slots hold on this
+    /// rank's window, in slot order: the deployment's expert order of the block, or none for
+    /// the checkpoint's own.
+    fn routed(&mut self, block: &str, experts: u32, top: u32, intermediate: u32)
+    -> Result<Vec<u32>>;
     fn wait(&mut self, axis: u32, work: u32) -> Result<()>;
-    /// Step-scoped metadata or runtime-backed tensors lent to built-in kernels (such as token
-    /// history, paged-attention tables, or expert-exchange buffers).
+    /// The products of an encoded projection weight the base computes for built-in kernels
+    /// (`gemm`, `linear`, `cast` over a projection handle): one handled count, none where the
+    /// weight is a plain tensor the kernel computes with itself.
     fn step_tensors(&mut self, kind: &str, args: &[u64]) -> Result<Vec<u32>>;
-    /// Backend kind for this device (`"cuda"` or `"meta"`).
-    fn device_kind(&self) -> String;
+    /// The properties of the rank's GPU (`compute::Properties`), the same under the meta device
+    /// as under the GPU itself.
+    fn properties(&self) -> Result<crate::compute::Properties>;
+    /// The step's `[1]` u32 count of the leading token rows that hold a token, lent read-only;
+    /// handle 0 where every row holds one.
+    fn live_rows(&mut self) -> Result<u32>;
+    /// The `[experts]` I64 counters of routed block `block`'s expert load the step lends,
+    /// writable; handle 0 where the step counts none.
+    fn expert_load(&mut self, block: &str) -> Result<u32>;
+    /// The multicast memory of the ranks of axis `axis`: its unicast and multicast views and
+    /// the rank's own zeroed memory, lent writable, with this rank's place `(rank, ranks)`;
+    /// `None` when the axis's communicator has none.
+    fn multicast(&mut self, axis: u32) -> Result<Option<(Vec<u32>, u64, u64)>>;
+    /// The step's sampling record (`sampling::Sampling`), each tensor lent for the step, in the
+    /// record's field order, handle 0 for a field the step lends none of; `None` where the step
+    /// lends no record.
+    fn sampling(&mut self) -> Result<Option<Vec<u32>>>;
+    /// Declares that the model's layers read the `width` token ids before each row, positions
+    /// before a sequence's start holding `fill`, and returns the step's token history, `[tokens,
+    /// width]` U32, the oldest id first, lent read-only. The base keeps each request's ids for
+    /// the history the model's forward over extents declares (`Model::state`'s trace).
+    fn token_history(&mut self, width: u32, fill: u32) -> Result<u32>;
 }
 
 /// A compiled kernel module (`compute::module`), launched over tensor handles.
 #[interface(name = "Module")]
 pub trait ModuleObject: Send {
     fn launch(&self, grid: [u64; 3], arguments: &[Argument]) -> Result<()>;
+    /// Launches the module as a collective of the ranks of axis `axis`: every rank launches it
+    /// in the same order, and the base issues it where it issues the axis's collectives.
+    fn launch_along(&self, axis: u32, grid: [u64; 3], arguments: &[Argument]) -> Result<()>;
 }
 
 /// The runner backend: capturing prepared shapes into graphs and executing steps.

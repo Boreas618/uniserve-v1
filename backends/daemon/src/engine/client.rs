@@ -99,13 +99,51 @@ pub enum EngineOp {
         session: Vec<u8>,
         events: Vec<wire::TimedEvent>,
     },
-    /// Replaces host-only package programs (`Schedule`, `Handler`, `Controller`, `Processor`,
-    /// host-only `Probe`s) at the next step boundary (`Effect::Program`), or reports that device
-    /// code / device probes changed (`swapped = false`) so a full `Effect::Generation` runs.
-    ApplyProgram {
-        package: Option<proto::config::Package>,
-        wasm: Vec<u8>,
-    },
+    /// Replaces the serving generation's packages with the program's at the next step boundary
+    /// (`Effect::Program`) when their modules differ in host code alone, or reports that a
+    /// module's device slice or the device probes differ (`swapped = false`), a generation's
+    /// change.
+    ApplyProgram(Program),
+}
+
+/// A generation's packages as a program replaces them ([`EngineOp::ApplyProgram`]): the
+/// built-in packages and the deployment's package.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program {
+    pub builtins: proto::config::Package,
+    pub package: Option<proto::config::Package>,
+    /// The modules a replica built of the packages, the built-in packages' and the deployment's,
+    /// which the receiving engine installs instead of building them; `None` for an engine that
+    /// builds or holds them itself.
+    pub built: Option<Built>,
+}
+
+/// The modules a replica's engine built of a program's packages, the built-in packages' and the
+/// deployment's (none for a deployment the built-in packages serve alone).
+pub type Built = (wire::BuiltModule, Option<wire::BuiltModule>);
+
+impl Program {
+    /// The packages `config` serves with, to be built by the engine that receives them.
+    pub fn of(config: &proto::config::EngineConfig) -> Self {
+        Self {
+            builtins: config.builtins.clone(),
+            package: config.package.clone(),
+            built: None,
+        }
+    }
+
+    /// This program with the modules `built` a replica's engine made of it.
+    pub fn built(self, built: Built) -> Self {
+        Self {
+            built: Some(built),
+            ..self
+        }
+    }
+
+    /// Whether `config` serves with this program's packages.
+    pub fn serves(&self, config: &proto::config::EngineConfig) -> bool {
+        self.builtins == config.builtins && self.package == config.package
+    }
 }
 
 /// The payload returned by [`EngineClient::operate`].
@@ -138,7 +176,7 @@ pub enum EngineReply {
     },
     ProgramApplied {
         swapped: bool,
-        wasm: Vec<u8>,
+        built: Built,
     },
 }
 
@@ -969,7 +1007,7 @@ impl EngineClient {
                 .await
             }
             EngineOp::FormatEvents { session, events } => self.format_events(session, events).await,
-            EngineOp::ApplyProgram { package, wasm } => self.apply_program(package, wasm).await,
+            EngineOp::ApplyProgram(program) => self.apply_program(program).await,
         }
     }
 
@@ -1112,22 +1150,36 @@ impl EngineClient {
         }
     }
 
-    async fn apply_program(
-        &self,
-        package: Option<proto::config::Package>,
-        wasm: Vec<u8>,
-    ) -> Result<EngineReply, String> {
-        let (directory, digest) = match package {
-            Some(pkg) => (Some(pkg.directory), pkg.digest),
-            None => (None, String::new()),
+    async fn apply_program(&self, program: Program) -> Result<EngineReply, String> {
+        let Program {
+            builtins,
+            package,
+            built,
+        } = program;
+        let (built_builtins, built) = match built {
+            Some((builtins, package)) => (Some(builtins), package),
+            None => (None, None),
         };
+        let (directory, digest, kernels) = match package {
+            Some(package) => {
+                let kernels = package.wire_kernels();
+                (Some(package.directory), package.digest, kernels)
+            }
+            None => (None, String::new(), Vec::new()),
+        };
+        let builtins_kernels = builtins.wire_kernels();
         match self
             .ask(move |id| {
                 wire::engine_command::Kind::ApplyProgram(wire::ApplyProgram {
                     id,
                     directory,
                     digest,
-                    wasm,
+                    kernels,
+                    builtins: builtins.directory,
+                    builtins_digest: builtins.digest,
+                    builtins_kernels,
+                    built_builtins,
+                    built,
                 })
             })
             .await?
@@ -1135,7 +1187,7 @@ impl EngineClient {
             Some(wire::operated::Reports::ProgramApplied(applied)) => {
                 Ok(EngineReply::ProgramApplied {
                     swapped: applied.swapped,
-                    wasm: applied.wasm,
+                    built: (applied.builtins.unwrap_or_default(), applied.package),
                 })
             }
             other => Err(unexpected("apply_program", other)),

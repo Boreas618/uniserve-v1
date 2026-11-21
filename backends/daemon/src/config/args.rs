@@ -483,6 +483,44 @@ mod tests {
         assert_eq!(tuning.queue_depths["model"].get(), 4);
     }
 
+    /// Moving a speculating deployment between the standard and the synthetic rejection sampling
+    /// methods takes effect at the next step, the engines' step values carrying the synthetic
+    /// length's conditional rates (vLLM's `[1, 1, 0.25]` for 3.25 over three drafts) and none
+    /// under the standard method; a length the synthetic method does not state is refused.
+    #[test]
+    fn the_rejection_sampling_method_takes_effect_at_the_next_step() {
+        let speculating = |options: &str| {
+            package(&format!(
+                "[speculative_config]\nnum_draft_tokens = 3\n{options}"
+            ))
+        };
+        let (standard, engine) = lowered(&speculating("")).unwrap();
+        let (synthetic, switched) = lowered(&speculating(
+            "rejection_sample_method = \"synthetic\"\nsynthetic_acceptance_length = 3.25\n",
+        ))
+        .unwrap();
+
+        for (from, to) in [(&standard, &synthetic), (&synthetic, &standard)] {
+            let changes = proto::reload::changes(Some(from), to);
+            assert_eq!(
+                proto::reload::Effects::of(&changes).heaviest(),
+                Some(proto::reload::Effect::Step)
+            );
+        }
+        assert!(
+            proto::config::Tuning::of(&engine, 1)
+                .synthetic_conditional_rates
+                .is_empty()
+        );
+        assert_eq!(
+            proto::config::Tuning::of(&switched, 2).synthetic_conditional_rates,
+            [1.0, 1.0, 0.25]
+        );
+
+        let unstated = lowered(&speculating("rejection_sample_method = \"synthetic\"\n"));
+        assert!(unstated.is_err());
+    }
+
     /// The precision policy, expert parallelism, prefix caching and the scheduler budgets reach
     /// the engine configuration as stated, and unstated budgets stay unstated for the engine to
     /// default.

@@ -13,7 +13,9 @@
 //!   [`schedule::Schedule`], [`runner::Runner`], [`controller::Controller`], [`probe::Probe`],
 //!   [`kv::KvPolicy`], and [`speculative::Accept`];
 //! - the calls a package makes to the base: [`checkpoint`], [`compute`], [`stats`], [`tensor`],
-//!   and [`mesh`].
+//!   and [`mesh`];
+//! - the operators the base calls a package's kernels for: the tensor primitives its tensor
+//!   library computes with, [`primitives`].
 //!
 //! Numerical operators and neural network layers live in the independent `layers` crate.
 
@@ -29,6 +31,7 @@ pub mod kernel;
 pub mod mesh;
 pub mod objects;
 pub mod prelude;
+pub mod primitives;
 pub mod register;
 pub mod request;
 mod runtime;
@@ -127,9 +130,10 @@ pub mod time {
 }
 
 pub use runtime::{
-    checkpoint, compute, context, controller, handler, kv, model, probe, runner, speculative, tier,
+    checkpoint, compute, context, controller, handler, kv, model, probe, progress, runner,
+    sampling, speculative, tier,
 };
 pub use wire::{interface, options, phase};
 
 pub use error::{Error, Result};
-pub use uniserve_macros::{State, interface};
+pub use uniserve_macros::{Contexts, interface};

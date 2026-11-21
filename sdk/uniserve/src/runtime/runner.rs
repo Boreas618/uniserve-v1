@@ -2,7 +2,7 @@
 
 use crate::compute::{Graph, capture, execute, replay};
 use crate::interface::{Interface, output, unknown};
-use crate::model::{Batch, Call};
+use crate::model::{Batch, Forward};
 use crate::request::Request;
 use crate::schedule::Bucket;
 use crate::tensor::Tensor;
@@ -19,9 +19,9 @@ pub trait Runner {
     /// reads in its budget.
     fn warm_up(&mut self, prepared: &[Bucket]) -> Result<Vec<Bucket>>;
 
-    /// Every step: executes `call` on `batch`, by replaying a captured graph or executing the
-    /// function now.
-    fn run(&mut self, call: &Call, batch: &mut Batch<'_>) -> Result<()>;
+    /// Every step: runs the batch's function, by replaying a captured graph or executing it
+    /// now.
+    fn run(&mut self, batch: &mut Batch<'_>) -> Result<()>;
 }
 
 impl Interface for dyn Runner {
@@ -39,15 +39,14 @@ impl Interface for dyn Runner {
                 output(&runner.warm_up(&prepared)?)
             }
 
-            // run(call, batch, [ids, positions, offsets, logits, sampling], requests): the
-            // batch's inputs are lent for the call.
+            // run(forward, batch, [ids, positions, offsets, logits, sampling], requests): the
+            // step's function and tokens, and the batch's inputs lent for the call.
             1 => {
-                type Lent = (Call, u32, [u32; 5], Vec<Request>);
-                let (call, id, inputs, requests): Lent = abi::decode(input)?;
+                type Lent = (Forward, u32, [u32; 5], Vec<Request>);
+                let (forward, id, inputs, requests): Lent = abi::decode(input)?;
                 let [ids, positions, offsets, logits, sampling] = inputs.map(Tensor::from_handle);
 
                 runner.run(
-                    &call,
                     &mut Batch {
                         ids: &ids,
                         positions: &positions,
@@ -55,8 +54,9 @@ impl Interface for dyn Runner {
                         logits: &logits,
                         sampling: &sampling,
                         requests: &requests,
-                        state: &mut (),
-                        function: call.name(),
+                        contexts: &mut (),
+                        function: forward.function(),
+                        tokens: forward.positions(),
                         id,
                     },
                 )?;
@@ -120,7 +120,7 @@ impl Runner for GraphRunner {
         Ok(prepared.to_vec())
     }
 
-    fn run(&mut self, call: &Call, batch: &mut Batch<'_>) -> Result<()> {
+    fn run(&mut self, batch: &mut Batch<'_>) -> Result<()> {
         // A batch runs at the smallest captured shape that holds it, and is executed when none
         // does. Scan `self.captured` directly without cloning buckets on every step.
         let requests = u32::try_from(batch.requests.len()).unwrap_or(u32::MAX);
@@ -128,13 +128,13 @@ impl Runner for GraphRunner {
             .captured
             .iter()
             .filter(|(bucket, _)| {
-                bucket.function == call.name()
-                    && bucket.tokens >= call.tokens()
+                bucket.function == batch.function()
+                    && bucket.tokens >= batch.tokens()
                     && bucket.requests >= requests
             })
             .min_by_key(|(bucket, _)| (bucket.tokens, bucket.requests))
         else {
-            return execute(call, batch);
+            return execute(batch);
         };
 
         replay(graph, batch)
@@ -151,7 +151,7 @@ impl Runner for EagerRunner {
         Ok(prepared.to_vec())
     }
 
-    fn run(&mut self, call: &Call, batch: &mut Batch<'_>) -> Result<()> {
-        execute(call, batch)
+    fn run(&mut self, batch: &mut Batch<'_>) -> Result<()> {
+        execute(batch)
     }
 }

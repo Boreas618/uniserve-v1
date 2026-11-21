@@ -43,6 +43,8 @@ impl From<&SchedulerStats> for wire::SchedulerStats {
             steps: stats.steps,
             schedule_calls: stats.schedule_calls,
             queued_tokens: stats.queued_tokens,
+            batches_in_flight: stats.batches_in_flight,
+            peak_batches_in_flight: stats.peak_batches_in_flight,
             device_pages: Some(stats.device_pages.into()),
             host_pages: Some(stats.host_pages.into()),
             samples: stats
@@ -113,6 +115,8 @@ impl From<wire::SchedulerStats> for SchedulerStats {
             steps: stats.steps,
             schedule_calls: stats.schedule_calls,
             queued_tokens: stats.queued_tokens,
+            batches_in_flight: stats.batches_in_flight,
+            peak_batches_in_flight: stats.peak_batches_in_flight,
             // An absent message states no page, as Protobuf states every absent scalar as zero.
             device_pages: stats.device_pages.unwrap_or_default().into(),
             host_pages: stats.host_pages.unwrap_or_default().into(),

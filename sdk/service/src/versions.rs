@@ -78,6 +78,13 @@ impl Versions {
         self.oldest <= version && version <= self.newest
     }
 
+    /// The versions both `self` and `other` hold, `None` when they share none.
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        let oldest = self.oldest.max(other.oldest);
+        let newest = self.newest.min(other.newest);
+        (oldest <= newest).then_some(Self { oldest, newest })
+    }
+
     /// The version two peers of the windows `self` and `other` agree on: the newest both speak,
     /// or `None` when the windows share no version.
     pub fn agree(self, other: Self) -> Option<u32> {

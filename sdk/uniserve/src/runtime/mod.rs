@@ -1,5 +1,6 @@
 //! Execution and serving interfaces: checkpoints, collectives, contexts, models, graph compute,
-//! runners, speculation, tiers, handlers, controllers, and probes.
+//! a request's progress on the device, runners, speculation, tiers, handlers, controllers, and
+//! probes.
 
 pub mod checkpoint;
 pub mod collective;
@@ -10,6 +11,8 @@ pub mod handler;
 pub mod kv;
 pub mod model;
 pub mod probe;
+pub mod progress;
 pub mod runner;
+pub mod sampling;
 pub mod speculative;
 pub mod tier;

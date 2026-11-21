@@ -1,6 +1,7 @@
 //! Communication between the ranks of a group: each collective runs along one axis of the mesh
 //! ([`crate::mesh::Axis`]), among the ranks that share this rank's place on every other axis.
 
+use crate::compute::{Arg, Grid, Module};
 use crate::mesh::Axis;
 use crate::tensor::Tensor;
 use crate::{Result, base};
@@ -20,6 +21,76 @@ pub fn all_gather(axis: Axis, send: &Tensor, receive: &mut Tensor) -> Result<()>
 /// axis, with every rank of `axis` into `receive`: block `j` to and from rank `j`.
 pub fn all_to_all(axis: Axis, send: &Tensor, receive: &mut Tensor) -> Result<()> {
     base::all_to_all(axis, send.id, receive.id)
+}
+
+/// The rows a [`dispatch`] delivered to this rank of its axis: every rank's rows routed to an
+/// expert this rank holds, rank by rank, each with all of its token's routes (DeepEP's and
+/// FlashInfer's dispatch). The rank's experts compute them like the rows of its own step
+/// (`layers::ops::FusedMoe` over `hidden`, `ids` and `weights`, the leading `live` rows) into
+/// `sums`, which [`combine`] returns to the ranks the rows came from.
+///
+/// The tensors are the axis's exchange transport, which the base owns and lends for the step:
+/// the views keep the extents of the step's capacity, every rank's block of them as many rows
+/// as the most any rank sends in the step. A row of a block past what its rank sent routes to no
+/// expert (its ids name no slot). A rank of the axis that holds no experts receives no row.
+#[derive(Debug)]
+#[must_use = "dispatched rows are combined back"]
+pub struct Dispatched {
+    /// `[rows, hidden]`: the rows received, in the dispatched rows' element type.
+    pub hidden: Tensor,
+    /// `[rows, top]` U32: each received row's routes, by slot.
+    pub ids: Tensor,
+    /// `[rows, top]` F32: their weights.
+    pub weights: Tensor,
+    /// `[1]` U32: the leading rows the step holds; the rows after it pad the views.
+    pub live: Tensor,
+    /// `[rows, hidden]`, writable: where this rank's experts leave each received row's weighted
+    /// sum over the routes it holds, which [`combine`] reads.
+    pub sums: Tensor,
+    axis: Axis,
+}
+
+/// Sends each of this rank's rows of `hidden`, `[tokens, hidden]`, once to every rank of `axis`
+/// that holds an expert of its routes, `ids` (`[tokens, top]` U32 slots over the axis's experts)
+/// with their `weights` (`[tokens, top]` F32), and returns the rows every rank sent here.
+///
+/// The rows past the step's live rows (`compute::live_rows`) are not sent. Every rank of the
+/// axis dispatches each of its routed layers in the same order, a rank with no row of its own
+/// too, so its experts serve the rows routed to them.
+///
+/// # Errors
+///
+/// The base's refusal: an axis that exchanges no routes, rows beyond the transport's capacity.
+pub fn dispatch(axis: Axis, hidden: &Tensor, ids: &Tensor, weights: &Tensor) -> Result<Dispatched> {
+    let handles = base::dispatch(axis, hidden.id, ids.id, weights.id)?;
+    let [received, ids, weights, live, sums] =
+        handles.try_into().map_err(|handles: Vec<u32>| {
+            crate::Error::new(format!(
+                "a dispatch lends five tensors, and the base lent {}",
+                handles.len()
+            ))
+        })?;
+
+    Ok(Dispatched {
+        hidden: Tensor::from_handle(received),
+        ids: Tensor::from_handle(ids),
+        weights: Tensor::from_handle(weights),
+        live: Tensor::from_handle(live),
+        sums: Tensor::from_handle(sums),
+        axis,
+    })
+}
+
+/// Returns to every rank of `dispatched`'s axis the sums this rank's experts wrote into
+/// `dispatched.sums`, and writes into `out`, `[tokens, hidden]` like the dispatched rows, the
+/// sum of what every rank returned for each of this rank's rows, in FP32 and rounded once.
+/// `out` is written whole; a row past the step's live rows holds no row's sum.
+///
+/// # Errors
+///
+/// The base's refusal.
+pub fn combine(dispatched: Dispatched, out: &mut Tensor) -> Result<()> {
+    base::combine(dispatched.axis, dispatched.sums.id, out.id)
 }
 
 /// A collective started beside the forward, which goes on computing
@@ -66,4 +137,78 @@ pub fn start_gather_rows(
 /// pipeline stage hands its rows to the stages after it.
 pub fn broadcast(axis: Axis, tensor: &Tensor, root: usize) -> Result<Tensor> {
     base::broadcast(axis, tensor.id, root).map(Tensor::from_handle)
+}
+
+/// The multicast memory of the ranks of an axis (NVSwitch multicast: one CUDA multicast object
+/// every rank of the axis's communicator binds its own device memory to), lent to the kernels
+/// that meet the axis's ranks through it ([`launch`]).
+///
+/// The base creates it with the communicator and decides there, once, whether the axis has
+/// one; it keeps it for the communicator's life and lends it to every step. It is the kernels'
+/// alone: the base's own collectives keep memory of their own, so a kernel owns how it divides
+/// this memory and the protocol of its barriers, and a model generation that changes the kernel
+/// changes no collective of the base.
+#[derive(Debug)]
+pub struct Multicast {
+    /// `[bytes]` U8: this rank's own memory bound to the object, which loads and stores of the
+    /// rank alone reach.
+    pub unicast: Tensor,
+    /// `[bytes]` U8: the object's multicast address range on this rank. A `multimem` store or
+    /// reduction through it reaches the same offset of every rank's unicast memory, a
+    /// `multimem` load reduction reads them all; ordinary loads and stores do not address it.
+    pub multicast: Tensor,
+    /// `[bytes]` U8 of this rank alone, zeroed when the communicator was created and never by
+    /// the base again: the counters a kernel's barriers keep across its launches.
+    pub local: Tensor,
+    /// This rank's index among the axis's ranks.
+    pub rank: usize,
+    /// The ranks of the axis.
+    pub ranks: usize,
+}
+
+/// The multicast memory of `axis`'s ranks, or `None` when the axis's communicator has none (a
+/// device without NVSwitch multicast, ranks on several hosts, an axis of one rank). The answer
+/// is the communicator's, fixed when it was created, and every forward of a model, profiled or
+/// launched, reads the same one.
+///
+/// # Errors
+///
+/// The base's refusal of the lending.
+pub fn multicast(axis: Axis) -> Result<Option<Multicast>> {
+    let Some((handles, rank, ranks)) = base::multicast(axis)? else {
+        return Ok(None);
+    };
+    let [unicast, multicast, local] = handles.try_into().map_err(|handles: Vec<u32>| {
+        crate::Error::new(format!(
+            "an axis's multicast memory is three tensors, and the base lent {}",
+            handles.len()
+        ))
+    })?;
+
+    Ok(Some(Multicast {
+        unicast: Tensor::from_handle(unicast),
+        multicast: Tensor::from_handle(multicast),
+        local: Tensor::from_handle(local),
+        rank: rank as usize,
+        ranks: ranks as usize,
+    }))
+}
+
+/// Launches `module` over `grid` as a collective of the ranks of `axis`: a kernel that meets
+/// the other ranks on the device, through the axis's [`Multicast`] memory, and waits there for
+/// their launch of it. Every rank launches it in the same order as the axis's other
+/// collectives, and the base issues it as it issues them: where it lets each collective of the
+/// axis meet the other ranks, and not at all where it issues none (a profile run records it, a
+/// rehearsal skips it).
+///
+/// # Errors
+///
+/// As [`crate::compute::launch`].
+pub fn launch(axis: Axis, module: &Module, grid: Grid, arguments: &mut [Arg<'_>]) -> Result<()> {
+    base::launch_along(
+        axis,
+        module.id,
+        grid.extents(),
+        &crate::compute::listed(arguments),
+    )
 }

@@ -338,6 +338,7 @@ fn step_values_come_back_from_their_command() {
         lease: Duration::from_secs(20),
         boundary_interval: NonZeroU32::new(32).unwrap(),
         state_interval: NonZeroU32::new(128).unwrap(),
+        synthetic_conditional_rates: vec![1.0, 1.0, 0.25],
     };
     let unstated = Tuning {
         revision: 1,
@@ -363,6 +364,7 @@ fn step_values_come_back_from_their_command() {
         lease: proto::config::DEFAULT_LEASE,
         boundary_interval: proto::config::DEFAULT_BOUNDARY_INTERVAL,
         state_interval: proto::config::DEFAULT_STATE_INTERVAL,
+        synthetic_conditional_rates: Vec::new(),
     };
     let mut no_depth = stated.command(3);
     no_depth.queue_depths.insert("model".to_owned(), 0);

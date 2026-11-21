@@ -14,43 +14,17 @@
 //! and a document with reasoning carries no token metadata at all.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use uniserve::handler::{Failure, Handler, Logprob, Output, Stop, Usage, http, models};
+use uniserve::handler::{Failure, Handler, Logprob, Output, http, models};
 use uniserve::request::Request;
-#[cfg(target_arch = "wasm32")]
-use uniserve::time::Instant;
 
 use crate::error::{document, failure, refusal};
-
-/// Monotonic per-instance sequence mixed with the wall-clock timestamp so generated completion IDs
-/// stay unique even when multiple requests arrive within the same nanosecond.
-static COMPLETION_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn now_nanos() -> u64 {
-    #[cfg(target_arch = "wasm32")]
-    {
-        Instant::now().as_nanos()
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
-    }
-}
-
-/// Builds the OpenAI `chatcmpl-...` identifier from a non-empty `x-request-id` header or, when
-/// absent/empty, generates a unique non-empty wasm32-safe identifier.
-fn completion_id(header: Option<&str>, now_ns: u64) -> String {
-    if let Some(req_id) = header.map(str::trim).filter(|id| !id.is_empty()) {
-        return format!("chatcmpl-{req_id}");
-    }
-    let seq = COMPLETION_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("chatcmpl-{now_ns:016x}{seq:08x}")
-}
+use crate::response::{
+    CompletionUsage, DONE, UNLIKELY_LOGPROB, event, now_nanos, response_id, stop_reason,
+    stream_head, wire,
+};
 
 /// The chat completion endpoint.
 pub struct ChatCompletions;
@@ -76,9 +50,8 @@ struct Fields {
     prompt_logprobs: bool,
     /// Whether the message's reasoning is shown.
     include_reasoning: bool,
-    /// Whether token identifiers are listed, and whether a token is written as its identifier.
+    /// Whether token identifiers are listed.
     return_token_ids: bool,
-    return_tokens_as_token_ids: bool,
 }
 
 impl Fields {
@@ -108,7 +81,6 @@ impl Fields {
                 .is_some_and(|value| !value.is_null()),
             include_reasoning: flag("include_reasoning").unwrap_or(true),
             return_token_ids: flag("return_token_ids").unwrap_or(false),
-            return_tokens_as_token_ids: flag("return_tokens_as_token_ids").unwrap_or(false),
         }
     }
 
@@ -164,7 +136,7 @@ impl ChatCompletions {
             }));
         }
 
-        let id = completion_id(http.header("x-request-id"), now_ns);
+        let id = response_id("chatcmpl", &[http.header("x-request-id")], now_ns);
         let created = now_ns / 1_000_000_000;
         let fields = Fields::of(&body, id, created);
         let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
@@ -185,10 +157,7 @@ impl ChatCompletions {
 
         // A streamed response's head goes out before any output.
         if outputs.is_empty() {
-            return http::Response::new(200)
-                .header("content-type", "text/event-stream")
-                .header("cache-control", "no-cache")
-                .header("connection", "keep-alive");
+            return stream_head();
         }
 
         let mut body = Vec::new();
@@ -199,9 +168,9 @@ impl ChatCompletions {
                 }
                 Event::Failed(failed) => {
                     event(&mut body, &document(&failed));
-                    body.extend_from_slice(b"data: [DONE]\n\n");
+                    body.extend_from_slice(DONE);
                 }
-                Event::Done => body.extend_from_slice(b"data: [DONE]\n\n"),
+                Event::Done => body.extend_from_slice(DONE),
             }
         }
         http::Response::new(200).body(body)
@@ -224,21 +193,7 @@ impl Handler for ChatCompletions {
         if let Some(uniserve::request::Action::Reply(bytes)) = request.action() {
             return bytes.clone();
         }
-        let response = self.respond_http(request, outputs);
-        if !request.is_streamed() {
-            return response.to_http1_bytes();
-        }
-        if outputs.is_empty() {
-            return response.to_http1_stream_head();
-        }
-        let mut wire = http::encode_chunk(response.bytes());
-        let done = outputs
-            .iter()
-            .any(|output| matches!(output, Output::Finished { .. } | Output::Failed(_)));
-        if done {
-            wire.extend_from_slice(http::FINAL_CHUNK);
-        }
-        wire
+        wire(request, outputs, &self.respond_http(request, outputs))
     }
 }
 
@@ -249,20 +204,6 @@ enum Event {
     Failed(Failure),
     /// The terminal `[DONE]`.
     Done,
-}
-
-/// Appends `payload` as a server-sent `data:` event. A JSON payload holds no raw line break,
-/// but one is escaped all the same, so a payload is always one event.
-fn event(body: &mut Vec<u8>, payload: &[u8]) {
-    body.extend_from_slice(b"data: ");
-    for &byte in payload {
-        match byte {
-            b'\n' => body.extend_from_slice(b"\\n"),
-            b'\r' => body.extend_from_slice(b"\\r"),
-            other => body.push(other),
-        }
-    }
-    body.extend_from_slice(b"\n\n");
 }
 
 /// The chunks one step's `outputs` make.
@@ -349,6 +290,7 @@ fn chunks(fields: &Fields, outputs: &[Output]) -> Vec<Event> {
                 ids,
                 logprobs,
                 reasoning,
+                ..
             } => {
                 // The metadata of hidden reasoning is hidden with it.
                 let shown = fields.include_reasoning || !reasoning;
@@ -386,7 +328,7 @@ fn chunks(fields: &Fields, outputs: &[Output]) -> Vec<Event> {
                 reason,
                 stop,
                 tool_calls,
-                usage,
+                ..
             } => {
                 // What the end flushed after the last tokens goes before the finish.
                 let delta = std::mem::take(&mut pending);
@@ -401,6 +343,9 @@ fn chunks(fields: &Fields, outputs: &[Output]) -> Vec<Event> {
                         ..ChunkChoice::default()
                     }],
                 )));
+            }
+            // The request's end: its usage (`stream_options.include_usage`), then `[DONE]`.
+            Output::Done(usage) => {
                 if fields.include_usage {
                     let mut chunk = ChatCompletionChunk::new(fields, Vec::new());
                     chunk.usage = Some(CompletionUsage::of(usage));
@@ -409,8 +354,13 @@ fn chunks(fields: &Fields, outputs: &[Output]) -> Vec<Event> {
                 events.push(Event::Done);
             }
             Output::Failed(failed) => events.push(Event::Failed(failed.clone())),
-            // A chat completion has no record or media; text left empty adds nothing.
-            Output::Text(_) | Output::Reasoning(_) | Output::Job(_) | Output::Media { .. } => {}
+            // A chat completion is one choice and has no record or media; text left empty adds
+            // nothing.
+            Output::Choice(_)
+            | Output::Text(_)
+            | Output::Reasoning(_)
+            | Output::Job(_)
+            | Output::Media { .. } => {}
         }
     }
     events
@@ -426,12 +376,14 @@ fn completion(fields: &Fields, outputs: &[Output]) -> http::Response {
     let mut token_ids = Vec::new();
     let mut positions: Option<Vec<Vec<Logprob>>> = None;
     let mut finished = None;
+    let mut usage = None;
 
     for output in outputs {
         match output {
             Output::Prompt {
                 token_ids,
                 logprobs,
+                ..
             } => {
                 prompt_token_ids.clone_from(token_ids);
                 prompt_logprobs.clone_from(logprobs);
@@ -467,14 +419,15 @@ fn completion(fields: &Fields, outputs: &[Output]) -> http::Response {
                 reason,
                 stop,
                 tool_calls,
-                usage,
-            } => finished = Some((reason, stop, *tool_calls, usage)),
+                ..
+            } => finished = Some((reason, stop, *tool_calls)),
+            Output::Done(total) => usage = Some(total),
             Output::Failed(failed) => return failure(failed),
-            Output::Job(_) | Output::Media { .. } => {}
+            Output::Choice(_) | Output::Job(_) | Output::Media { .. } => {}
         }
     }
 
-    let Some((reason, stop, tool_calls, usage)) = finished else {
+    let (Some((reason, stop, tool_calls)), Some(usage)) = (finished, usage) else {
         return failure(&refusal(
             500,
             "server_error",
@@ -498,7 +451,7 @@ fn completion(fields: &Fields, outputs: &[Output]) -> http::Response {
     };
     let prompt_logprobs = match (fields.prompt_logprobs, prompt_logprobs) {
         (false, _) => None,
-        (true, Some(positions)) => Some(prompt_maps(&positions, fields)),
+        (true, Some(positions)) => Some(prompt_maps(&positions)),
         (true, None) => {
             return failure(&refusal(
                 500,
@@ -550,27 +503,6 @@ fn finish_reason(reason: &str, tool_calls: u32) -> &'static str {
     }
 }
 
-/// The `stop_reason` of a choice: the stop token's identifier or the stop string.
-fn stop_reason(stop: &Stop) -> Value {
-    match stop {
-        Stop::Token(id) => Value::from(*id),
-        Stop::Text(text) => Value::from(text.clone()),
-    }
-}
-
-/// The log probability a response states for a token too unlikely to state: JSON has no
-/// `-inf`, and OpenAI's chat completions document `-9999.0` for a very unlikely token.
-const UNLIKELY_LOGPROB: f32 = -9999.0;
-
-/// A token as a logprob lists it: its text, or `token_id:<id>` when the request asks.
-fn token(candidate: &Logprob, fields: &Fields) -> String {
-    if fields.return_tokens_as_token_ids {
-        format!("token_id:{}", candidate.token_id)
-    } else {
-        candidate.token.clone()
-    }
-}
-
 /// The `logprobs` of generated positions: each the sampled token (its first candidate) and the
 /// first `top_logprobs` candidates, the sampled token first, as vLLM's chat response lists them.
 fn content(positions: &[Vec<Logprob>], fields: &Fields) -> ChoiceLogprobs {
@@ -579,7 +511,7 @@ fn content(positions: &[Vec<Logprob>], fields: &Fields) -> ChoiceLogprobs {
         .iter()
         .filter_map(|candidates| {
             let sampled = candidates.first()?;
-            let text = token(sampled, fields);
+            let text = sampled.token.clone();
             Some(ChatCompletionTokenLogprob {
                 bytes: Some(text.as_bytes().to_vec()),
                 token: text,
@@ -588,7 +520,7 @@ fn content(positions: &[Vec<Logprob>], fields: &Fields) -> ChoiceLogprobs {
                     .iter()
                     .take(limit)
                     .map(|candidate| {
-                        let text = token(candidate, fields);
+                        let text = candidate.token.clone();
                         TopLogprob {
                             bytes: Some(text.as_bytes().to_vec()),
                             token: text,
@@ -607,7 +539,7 @@ fn content(positions: &[Vec<Logprob>], fields: &Fields) -> ChoiceLogprobs {
 
 /// The `prompt_logprobs` of a document: `null` for the first prompt token, which nothing
 /// precedes, then each scored position's candidates by token.
-fn prompt_maps(positions: &[Vec<Logprob>], fields: &Fields) -> Vec<Option<HashMap<String, f32>>> {
+fn prompt_maps(positions: &[Vec<Logprob>]) -> Vec<Option<HashMap<String, f32>>> {
     std::iter::once(None)
         .chain(positions.iter().map(|candidates| {
             Some(
@@ -615,7 +547,7 @@ fn prompt_maps(positions: &[Vec<Logprob>], fields: &Fields) -> Vec<Option<HashMa
                     .iter()
                     .map(|candidate| {
                         (
-                            token(candidate, fields),
+                            candidate.token.clone(),
                             candidate.logprob.max(UNLIKELY_LOGPROB),
                         )
                     })
@@ -826,36 +758,10 @@ struct TopLogprob {
     bytes: Option<Vec<u8>>,
 }
 
-/// OpenAI's `usage`.
-#[derive(Serialize)]
-struct CompletionUsage {
-    prompt_tokens: u32,
-    total_tokens: u32,
-    completion_tokens: u32,
-    prompt_tokens_details: PromptTokensDetails,
-}
-
-#[derive(Serialize)]
-struct PromptTokensDetails {
-    cached_tokens: u32,
-}
-
-impl CompletionUsage {
-    fn of(usage: &Usage) -> Self {
-        Self {
-            prompt_tokens: usage.prompt_tokens,
-            // The sum of two counts can exceed a `u32`.
-            total_tokens: usage.prompt_tokens.saturating_add(usage.completion_tokens),
-            completion_tokens: usage.completion_tokens,
-            prompt_tokens_details: PromptTokensDetails {
-                cached_tokens: usage.cached_tokens,
-            },
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use uniserve::handler::Usage;
+
     use super::*;
 
     fn chat_http_request(headers: Vec<(String, String)>, stream: bool) -> http::Request {
@@ -870,18 +776,20 @@ mod tests {
     }
 
     fn finished_outputs(text: &str) -> Vec<Output> {
+        let usage = Usage {
+            prompt_tokens: 3,
+            completion_tokens: 2,
+            cached_tokens: 0,
+        };
         vec![
             Output::Text(text.to_owned()),
             Output::Finished {
                 reason: "stop".to_owned(),
                 stop: None,
                 tool_calls: 0,
-                usage: Usage {
-                    prompt_tokens: 3,
-                    completion_tokens: 2,
-                    cached_tokens: 0,
-                },
+                usage: usage.clone(),
             },
+            Output::Done(usage),
         ]
     }
 
@@ -898,7 +806,11 @@ mod tests {
         let served = vec!["qwen3-test".to_owned()];
 
         let req1 = ChatCompletions
-            .accept_http_with(&chat_http_request(Vec::new(), false), &served, 1_700_000_000_000_000_000)
+            .accept_http_with(
+                &chat_http_request(Vec::new(), false),
+                &served,
+                1_700_000_000_000_000_000,
+            )
             .expect("accept without x-request-id");
         let req2 = ChatCompletions
             .accept_http_with(
@@ -913,8 +825,14 @@ mod tests {
 
         let id1 = body1["id"].as_str().expect("string completion id");
         let id2 = body2["id"].as_str().expect("string completion id");
-        assert!(id1.starts_with("chatcmpl-") && id1.len() > "chatcmpl-".len(), "{id1}");
-        assert!(id2.starts_with("chatcmpl-") && id2.len() > "chatcmpl-".len(), "{id2}");
+        assert!(
+            id1.starts_with("chatcmpl-") && id1.len() > "chatcmpl-".len(),
+            "{id1}"
+        );
+        assert!(
+            id2.starts_with("chatcmpl-") && id2.len() > "chatcmpl-".len(),
+            "{id2}"
+        );
         assert_ne!(id1, id2, "consecutive generated IDs must be unique");
     }
 
@@ -924,13 +842,21 @@ mod tests {
         let headers = vec![("x-request-id".to_owned(), "req-42".to_owned())];
 
         let doc_req = ChatCompletions
-            .accept_http_with(&chat_http_request(headers.clone(), false), &served, 1_700_000_000_000_000_000)
+            .accept_http_with(
+                &chat_http_request(headers.clone(), false),
+                &served,
+                1_700_000_000_000_000_000,
+            )
             .expect("accept document");
         let doc_body = http_json_body(&ChatCompletions.respond(&doc_req, &finished_outputs("ok")));
         assert_eq!(doc_body["id"], "chatcmpl-req-42");
 
         let stream_req = ChatCompletions
-            .accept_http_with(&chat_http_request(headers, true), &served, 1_700_000_000_000_000_000)
+            .accept_http_with(
+                &chat_http_request(headers, true),
+                &served,
+                1_700_000_000_000_000_000,
+            )
             .expect("accept stream");
         let chunk_wire = ChatCompletions.respond(&stream_req, &finished_outputs("ok"));
         let chunk_text = String::from_utf8(chunk_wire).expect("UTF-8 SSE stream");

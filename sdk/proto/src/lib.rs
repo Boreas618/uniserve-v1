@@ -95,7 +95,7 @@ pub mod handoff {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::one(IMAGE);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(IMAGE, CHOICES);
 
 /// The version of the engine interface whose records name no engine package: a daemon starts
 /// every engine from its own image, so an epoch's module set, its launch and the configuration it
@@ -103,6 +103,12 @@ pub const ENGINE_INTERFACE: service::Versions = service::Versions::one(IMAGE);
 /// change removed fields a receiver of an earlier version's record refuses, so this version is the
 /// window's oldest as well as its newest.
 pub const IMAGE: u32 = 16;
+
+/// The version of the engine interface in which a compute response has several choices, each an
+/// engine request of its own (`ComputeTask::choices`, `TimedEvent::choice`): a completion of
+/// several prompts or samples. An engine whose connection agreed on an earlier version computes
+/// one choice per response.
+pub const CHOICES: u32 = 17;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the
@@ -342,11 +348,23 @@ pub const LAUNCH_OPTION: &str = "--launch";
 
 /// The build this crate is compiled in: the package version, then `+` and a
 /// digest of the workspace sources every artifact of the build is compiled
-/// from, as the engine interface's registration states it.
+/// from, as a daemon's registration states it.
 pub const BUILD: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "+",
     env!("UNISERVE_SOURCE_DIGEST")
+);
+
+/// The build of the engine processes this crate's executable starts: the package version, then
+/// `+` and a digest of the sources an engine runs, the workspace's crates but the daemon's, the
+/// command line's and the packages, which the engines build into modules from their sources. An
+/// engine states it at its hello and an epoch records it (`config::EngineConfig::executable`):
+/// an executable whose engine code is unchanged starts engines of the serving epoch's build, so
+/// a change of the daemon alone, or of a package alone, starts no epoch.
+pub const ENGINE_BUILD: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+",
+    env!("UNISERVE_ENGINE_DIGEST")
 );
 
 /// The workspace this crate is compiled in, as Cargo locates it: the root the

@@ -193,6 +193,52 @@ pub trait OperatorBackend: Send + 'static {
     ) -> std::result::Result<(), String> {
         Err("this host does not compare updates".to_owned())
     }
+
+    /// Whether the reference of a compared call at `key` is the call's own kernel launched again
+    /// over the real tensors under the kept generation ([`OperatorBackend::keep`]): the compared
+    /// generation keeps the model and replaces the modules its kernels compile. Otherwise the
+    /// reference is the replaced model's kernel, which [`OperatorBackend::compare`] runs.
+    fn reruns(&mut self, _key: &str) -> bool {
+        false
+    }
+
+    /// Makes the launches from now on compute under the kept generation (`true`), or under the
+    /// compared generation again (`false`): what a reference the instance runs again is
+    /// launched within.
+    fn keep(&mut self, _kept: bool) -> std::result::Result<(), String> {
+        Err("this host does not compare updates".to_owned())
+    }
+
+    /// Ends the compared call at `key` whose reference the instance ran again
+    /// ([`OperatorBackend::reruns`]): `sides` are what its candidate and its reference returned.
+    /// A candidate that failed is recorded as the paired forward's refusal, and one that ran is
+    /// compared with what the reference wrote at `written`.
+    fn rerun(
+        &mut self,
+        _handles: &mut Handles<ObjectEntry>,
+        _key: &str,
+        _written: &[u32],
+        _sides: (
+            std::result::Result<(), String>,
+            std::result::Result<(), String>,
+        ),
+    ) -> std::result::Result<(), String> {
+        Err("this host does not compare updates".to_owned())
+    }
+
+    /// Runs the reference side for `key` after its candidate failed with `reason` (its lend, its
+    /// launch or the restore of the tensors lent to it), and records the failure as the paired
+    /// forward's refusal: the forward goes on with the reference's tensors, so it makes the same
+    /// launches on every rank and the update is refused once it ended.
+    fn refuse(
+        &mut self,
+        _handles: &mut Handles<ObjectEntry>,
+        _key: &str,
+        _arguments: &[Argument],
+        _reason: &str,
+    ) -> std::result::Result<(), String> {
+        Err("this host does not compare updates".to_owned())
+    }
 }
 
 /// Default wall-clock implementation of `ClockObject`.
@@ -233,6 +279,28 @@ pub fn tensor_extra_borrows(
                 vec![(handle, Access::Write), (send, Access::Read)],
             )])
         }
+        // dispatch(&self, axis: u32, ids: u32, weights: u32)
+        21 => {
+            let (_axis, ids, weights): (u32, u32, u32) =
+                uniserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+            Ok(vec![(
+                <dyn TensorObject as Interface>::NAME,
+                vec![
+                    (handle, Access::Read),
+                    (ids, Access::Read),
+                    (weights, Access::Read),
+                ],
+            )])
+        }
+        // combine_into(&mut self, axis: u32, sums: u32)
+        22 => {
+            let (_axis, sums): (u32, u32) =
+                uniserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+            Ok(vec![(
+                <dyn TensorObject as Interface>::NAME,
+                vec![(handle, Access::Write), (sums, Access::Read)],
+            )])
+        }
         _ => Ok(Vec::new()),
     }
 }
@@ -243,11 +311,20 @@ pub fn module_extra_borrows(
     method: u32,
     input: &[u8],
 ) -> std::result::Result<HandleBorrows, Fault> {
-    if method != 0 {
-        return Ok(Vec::new());
-    }
-    let (_grid, arguments): ([u64; 3], Vec<Argument>) =
-        uniserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+    // `launch` (0) takes `(grid, arguments)`, `launch_along` (1) `(axis, grid, arguments)`.
+    let arguments: Vec<Argument> = match method {
+        0 => {
+            let (_grid, arguments): ([u64; 3], Vec<Argument>) =
+                uniserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+            arguments
+        }
+        1 => {
+            let (_axis, _grid, arguments): (u32, [u64; 3], Vec<Argument>) =
+                uniserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+            arguments
+        }
+        _ => return Ok(Vec::new()),
+    };
     let borrows: Vec<(Handle, Access)> = arguments
         .iter()
         .filter_map(|arg| match arg {

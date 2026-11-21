@@ -220,6 +220,7 @@ impl Deployment {
         target.engine.package = Some(proto::config::Package {
             directory: "/deployment".to_owned(),
             digest: "next".to_owned(),
+            kernels: proto::config::Kernels::new(),
         });
         let layout = target.engine.layout();
         let node = |engine: &Engine| {

@@ -15,12 +15,17 @@ use crate::{Result, abi, base};
 /// A tensor the kernel writes is passed by `&mut`, so the base enforces `Access::Write` on
 /// writable handles and refuses writes to read-only tensors (weights, `past` contexts,
 /// published tensors).
+///
+/// A number is an integer or a floating value, each wide enough for every value of its kind (any
+/// `u64` and any `i64`, any `f64`): a launch converts it to the type the kernel's parameter
+/// declares, refusing an integer the parameter's range does not hold, and rounding a floating
+/// value to a single-precision parameter.
 #[derive(Debug)]
 pub enum Arg<'a> {
     Read(&'a Tensor),
     Write(&'a mut Tensor),
-    Float(f32),
-    Integer(usize),
+    Float(f64),
+    Integer(i128),
     /// A tensor the kernel creates and binds into this unbound handle.
     Output(&'a mut Tensor),
     /// A UTF-8 string parameter (for example a block name or shape specification).
@@ -39,20 +44,82 @@ impl<'a> From<&'a mut Tensor> for Arg<'a> {
     }
 }
 
-impl From<f32> for Arg<'_> {
-    fn from(value: f32) -> Self {
-        Self::Float(value)
+/// A floating value is an argument of its value.
+macro_rules! floating_arguments {
+    ($($floating:ty),*) => {
+        $(impl From<$floating> for Arg<'_> {
+            fn from(value: $floating) -> Self {
+                Self::Float(f64::from(value))
+            }
+        })*
+    };
+}
+
+floating_arguments!(f32, f64);
+
+/// An integer is an argument of its value; a `usize` and an `isize` are at most 64 bits wide.
+macro_rules! integer_arguments {
+    ($($integer:ty),*) => {
+        $(impl From<$integer> for Arg<'_> {
+            fn from(value: $integer) -> Self {
+                Self::Integer(value as i128)
+            }
+        })*
+    };
+}
+
+integer_arguments!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
+
+impl From<bool> for Arg<'_> {
+    fn from(value: bool) -> Self {
+        Self::Integer(i128::from(value))
     }
 }
 
-impl From<usize> for Arg<'_> {
-    fn from(value: usize) -> Self {
-        Self::Integer(value)
+/// A floating type an [`Arg::Float`] reads as ([`Arg::float`]).
+pub trait Floating: Sized {
+    /// `value` in this type, rounded to nearest where it is narrower.
+    fn of(value: f64) -> Self;
+}
+
+impl Floating for f32 {
+    fn of(value: f64) -> Self {
+        value as f32
     }
 }
+
+impl Floating for f64 {
+    fn of(value: f64) -> Self {
+        value
+    }
+}
+
+impl<'a> Arg<'a> {
+    /// A tensor read that may be unbound ([`Tensor::unbound`], such as a field the base lends
+    /// none of): the tensor, or the integer 0 for an unbound one, which names no handle the base
+    /// could borrow. [`Arg::bound`] reads it back.
+    pub fn read_bound(tensor: &'a Tensor) -> Self {
+        match tensor.handle() {
+            0 => Self::Integer(0),
+            _ => Self::Read(tensor),
+        }
+    }
+}
+
+/// The unbound tensor an [`Arg::read_bound`] of an unbound one reads back as.
+static UNBOUND: std::sync::LazyLock<Tensor> = std::sync::LazyLock::new(Tensor::unbound);
 
 /// Typed extraction from a cross-instance [`Arg`] list (`Op::from_arguments`).
 impl<'a> Arg<'a> {
+    /// The tensor an [`Arg::read_bound`] names: the tensor read, or an unbound one for the
+    /// integer 0.
+    pub fn bound(self) -> Result<&'a Tensor> {
+        match self {
+            Self::Integer(0) => Ok(&UNBOUND),
+            other => other.read(),
+        }
+    }
+
     /// The tensor an [`Arg::Read`] names.
     pub fn read(self) -> Result<&'a Tensor> {
         match self {
@@ -77,18 +144,28 @@ impl<'a> Arg<'a> {
         }
     }
 
-    /// The value of an [`Arg::Float`].
-    pub fn float(self) -> Result<f32> {
+    /// The value of an [`Arg::Float`] in the floating type `T` takes it in.
+    pub fn float<T: Floating>(self) -> Result<T> {
         match self {
-            Self::Float(value) => Ok(value),
+            Self::Float(value) => Ok(T::of(value)),
             other => Err(expected_arg("a float", &other)),
         }
     }
 
-    /// The value of an [`Arg::Integer`].
-    pub fn integer(self) -> Result<usize> {
+    /// The value of an [`Arg::Integer`] in the integer type `T` takes it in.
+    ///
+    /// # Errors
+    ///
+    /// Another argument, or an integer `T`'s range does not hold.
+    pub fn integer<T: TryFrom<i128>>(self) -> Result<T> {
         match self {
-            Self::Integer(value) => Ok(value),
+            Self::Integer(value) => T::try_from(value).map_err(|_| {
+                crate::Error::new(format!(
+                    "an operator's argument list holds the integer {value}, beyond the range of \
+                     the {} its arguments take",
+                    std::any::type_name::<T>()
+                ))
+            }),
             other => Err(expected_arg("an integer", &other)),
         }
     }
@@ -116,8 +193,7 @@ macro_rules! args {
     };
 }
 
-/// Encodes an argument slice into the 16-byte [`crate::abi::ArgEntry`] wire layout used by
-/// `base::call`.
+/// Encodes an argument slice into the [`crate::abi::ArgEntry`] wire layout used by `base::call`.
 pub fn entries(arguments: &mut [Arg<'_>]) -> (Vec<u8>, usize) {
     use crate::abi::ArgKind;
     #[cfg(target_arch = "wasm32")]
@@ -125,20 +201,22 @@ pub fn entries(arguments: &mut [Arg<'_>]) -> (Vec<u8>, usize) {
 
     let mut bytes = Vec::with_capacity(arguments.len() * crate::abi::ARG_ENTRY);
     for argument in arguments.iter_mut() {
-        let (kind, value) = match argument {
-            Arg::Read(tensor) => (ArgKind::Read, u64::from(tensor.id)),
-            Arg::Write(tensor) => (ArgKind::Write, u64::from(tensor.id)),
-            Arg::Float(value) => (ArgKind::Float, u64::from(value.to_bits())),
-            Arg::Integer(value) => (ArgKind::Integer, *value as u64),
+        // An entry's value is 128 bits wide: an integer's two's complement, or the low word alone
+        // for every other kind.
+        let (kind, value): (ArgKind, u128) = match argument {
+            Arg::Read(tensor) => (ArgKind::Read, u128::from(tensor.id)),
+            Arg::Write(tensor) => (ArgKind::Write, u128::from(tensor.id)),
+            Arg::Float(value) => (ArgKind::Float, u128::from(value.to_bits())),
+            Arg::Integer(value) => (ArgKind::Integer, *value as u128),
             // The base writes the created handle directly into the unbound tensor's handle slot.
-            Arg::Output(tensor) => (ArgKind::Output, (&raw mut tensor.id) as usize as u64),
+            Arg::Output(tensor) => (ArgKind::Output, (&raw mut tensor.id) as usize as u128),
             #[cfg(target_arch = "wasm32")]
             Arg::Text(text) => (
                 ArgKind::Text,
-                pack(text.as_ptr() as usize as u32, text.len() as u32),
+                u128::from(pack(text.as_ptr() as usize as u32, text.len() as u32)),
             ),
             #[cfg(not(target_arch = "wasm32"))]
-            Arg::Text(text) => (ArgKind::Text, text.as_ptr() as usize as u64),
+            Arg::Text(text) => (ArgKind::Text, text.as_ptr() as usize as u128),
         };
         let second: u32 = match argument {
             #[cfg(not(target_arch = "wasm32"))]
@@ -276,7 +354,7 @@ fn default_launch_listed<O: Op>(kernel: &dyn Kernel<O>, listed: &[Argument]) -> 
         for argument in listed {
             arguments.push(match argument {
                 Argument::Float(value) => Arg::Float(*value),
-                Argument::Integer(value) => Arg::Integer(*value as usize),
+                Argument::Integer(value) => Arg::Integer(*value),
                 Argument::Text(text) => Arg::Text(text),
                 tensor => {
                     let held = held

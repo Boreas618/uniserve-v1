@@ -162,7 +162,7 @@ impl Module {
             .parse_core_module(&mut encoded, Parser::new(0), self.bytes())
             .map_err(|error| Error::Load(format!("rewriting the module: {error:?}")))?;
 
-        Module::new(&encoded.finish())
+        self.alike(&encoded.finish())
     }
 }
 

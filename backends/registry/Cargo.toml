@@ -11,6 +11,8 @@ postcard.workspace = true
 serde.workspace = true
 # cargo's messages, which name the binary a build of a deployment's root crate made.
 serde_json.workspace = true
+# The digest of a module's device slice (`Module::slice`).
+sha2.workspace = true
 # The interface crate: the byte layout at the module boundary (`uniserve::abi`) and the
 # base-object `#[interface]` traits (`uniserve::objects`).
 uniserve.workspace = true
@@ -25,6 +27,8 @@ wasmparser.workspace = true
 # The runtime of package modules: compiles them, meters fuel and epoch deadlines, bounds
 # memory, links only the `uniserve` imports (no WASI).
 wasmtime.workspace = true
+# The warning that a module's compiled code could not be kept for the next process.
+tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

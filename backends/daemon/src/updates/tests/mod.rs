@@ -88,6 +88,7 @@ impl Deployment {
         target.engine.package = Some(proto::config::Package {
             directory: "/deployment".to_owned(),
             digest: "next".to_owned(),
+            kernels: proto::config::Kernels::new(),
         });
         Self {
             epochs,

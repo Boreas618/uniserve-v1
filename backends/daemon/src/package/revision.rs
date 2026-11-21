@@ -111,6 +111,11 @@ pub struct Record {
     /// Face snapshot; absent for a directory that is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<String>,
+    /// The built-in packages the revision is served with: their directory and the digest of
+    /// their source as the package was read. Absent for a revision an executable that compiled
+    /// its built-in packages in recorded, which differs from every built-in package read since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtins: Option<proto::config::Package>,
     /// The version of `uniserve` that converged it, with the digest of its executable.
     pub uniserve: String,
     /// The heaviest effect of the change; absent for a change of nothing.
@@ -323,8 +328,31 @@ impl Revisions {
         let record = self.record(number)?;
         let mut files = BTreeMap::new();
         super::collect(&path.join(SOURCE), &path.join(SOURCE), &mut files)?;
-        let package = Package::from_files(files, record.source.clone())
+        let mut source = record.source.clone();
+        // What a revision serves is its own package with the base's built-in packages, and a
+        // package's kernel sources are data apart from its module. The revision's own package
+        // keeps its source and digest; a revision an image began whose modules held their kernel
+        // sources names none, and is served with those its package's directories hold. The
+        // built-in packages are this image's, whatever image recorded the revision: the ones of
+        // this image's tree, digested and kept as a read keeps them (`package::builtins`), which
+        // its record then names, so no engine builds an earlier image's built-in packages
+        // against this image's base.
+        // A package of no source (no directory) holds no kernel sources.
+        if source.kernels.is_empty()
+            && !source.directory.as_os_str().is_empty()
+            && source.directory.join(super::MANIFEST).is_file()
+        {
+            source.kernels = super::source(&source.directory)
+                .with_context(|| format!("reading revision {number}'s kernel sources"))?
+                .kernels;
+        }
+        let builtins = super::builtins().context("reading this image's built-in packages")?;
+        if record.builtins.as_ref() != Some(&builtins) {
+            self.serve_with(number, &builtins)?;
+        }
+        let mut package = Package::from_files(files, source)
             .with_context(|| format!("reading revision {number}'s package"))?;
+        package.config.builtins = Some(builtins);
         Ok((package, record))
     }
 
@@ -365,6 +393,7 @@ impl Revisions {
                 .model
                 .as_deref()
                 .and_then(super::checkpoint_revision),
+            builtins: package.config.builtins.clone(),
             uniserve: super::uniserve_version(),
             effect: if image {
                 Some(Effect::Daemon)
@@ -474,9 +503,11 @@ impl Revisions {
         )
     }
 
-    /// Reclassifies the `"package"` change of revision `number` from [`Effect::Generation`] to
+    /// Reclassifies the changes of the modules of revision `number`, the deployment's package
+    /// (`"package"`) and the built-in packages (`"builtins"`), from [`Effect::Generation`] to
     /// [`Effect::Program`] and recomputes the revision's heaviest effect once the serving engines
-    /// confirmed the package only swapped host programs at the step boundary.
+    /// swapped them as a program at the step boundary, their modules differing in host code
+    /// alone.
     ///
     /// # Errors
     ///
@@ -485,7 +516,9 @@ impl Revisions {
         let mut record = self.record(number)?;
         let mut updated = false;
         for diff in &mut record.changes {
-            if diff.path == "package" && diff.effect == Effect::Generation {
+            if matches!(diff.path.as_str(), "package" | "builtins")
+                && diff.effect == Effect::Generation
+            {
                 diff.effect = Effect::Program;
                 updated = true;
             }
@@ -532,6 +565,18 @@ impl Revisions {
         self.prune(kept)?;
         self.traced(serde_json::json!({"k": "converged", "rev": number}));
         Ok(())
+    }
+
+    /// Names `builtins` as the built-in packages revision `number` is served with: what an image
+    /// records of a revision an earlier image began with its own built-in packages.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the record cannot be read or written.
+    fn serve_with(&self, number: u64, builtins: &proto::config::Package) -> anyhow::Result<()> {
+        let mut record = self.record(number)?;
+        record.builtins = Some(builtins.clone());
+        self.write_record(&record)
     }
 
     /// Records that revision `number`'s change ended as `status` after `seconds`, for
@@ -739,8 +784,9 @@ mod tests {
         assert_eq!(record.uniserve, super::super::uniserve_version());
     }
 
-    /// Reclassifying a host-only package update promotes `"package"` from `Effect::Generation` to
-    /// `Effect::Program` and updates the revision's heaviest effect accordingly.
+    /// Reclassifying a program promotes the changes of both modules, the deployment's package
+    /// and the built-in packages, from `Effect::Generation` to `Effect::Program` and updates the
+    /// revision's heaviest effect accordingly.
     #[test]
     fn mark_program_effect_reclassifies_host_only_package_change() {
         let state = tempfile::tempdir().unwrap();
@@ -749,6 +795,7 @@ mod tests {
         first.config.package = Some(proto::config::Package {
             directory: "/srv/qwen3".to_owned(),
             digest: "1111111111111111".to_owned(),
+            kernels: proto::config::Kernels::new(),
         });
         let one = revisions.begin(&first, "start", None, &[], false).unwrap();
         revisions.converged(one, 0.1, KEPT).unwrap();
@@ -757,6 +804,12 @@ mod tests {
         second.config.package = Some(proto::config::Package {
             directory: "/srv/qwen3".to_owned(),
             digest: "2222222222222222".to_owned(),
+            kernels: proto::config::Kernels::new(),
+        });
+        second.config.builtins = Some(proto::config::Package {
+            directory: "/srv/uniserve/packages/builtins".to_owned(),
+            digest: "3333333333333333".to_owned(),
+            kernels: proto::config::Kernels::new(),
         });
         let changes = proto::reload::changes(Some(&first.config), &second.config);
         let two = revisions
@@ -771,9 +824,15 @@ mod tests {
         revisions.converged(two, 0.05, KEPT).unwrap();
         let record = revisions.record(two).unwrap();
         assert_eq!(record.effect, Some(Effect::Program));
-        assert_eq!(record.changes.len(), 1);
-        assert_eq!(record.changes[0].path, "package");
-        assert_eq!(record.changes[0].effect, Effect::Program);
+        let changed: Vec<(&str, Effect)> = record
+            .changes
+            .iter()
+            .map(|change| (change.path.as_str(), change.effect))
+            .collect();
+        assert_eq!(
+            changed,
+            [("package", Effect::Program), ("builtins", Effect::Program)]
+        );
     }
 
     /// A revision that was converging when its leader ended is recorded abandoned when a leader

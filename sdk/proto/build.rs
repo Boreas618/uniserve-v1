@@ -61,18 +61,15 @@ fn workspace_root() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("the workspace manifest has no directory"))
 }
 
-/// Emits `UNISERVE_SOURCE_DIGEST`, the digest of the workspace sources every
-/// artifact of the build is compiled from, and `UNISERVE_WORKSPACE`, the
-/// workspace root it was computed over.
+/// Emits `UNISERVE_SOURCE_DIGEST`, the digest of the workspace sources every artifact of the
+/// build is compiled from; `UNISERVE_ENGINE_DIGEST`, the digest of the sources an engine process
+/// runs (every member under `core`, `sdk` and `backends` but the daemon's crate: no package,
+/// which the engines build into modules from their source, and no command-line or daemon code);
+/// and `UNISERVE_WORKSPACE`, the workspace root they were computed over.
 fn emit_source_digest() -> io::Result<()> {
     let root = workspace_root()?;
     println!("cargo:rustc-env=UNISERVE_WORKSPACE={}", root.display());
 
-    // Every input as a path relative to the root, and the paths whose change
-    // reruns this script: each existing input file and each member's `src/`
-    // directory, which Cargo scans recursively, so an added source file
-    // counts too.
-    let mut inputs: Vec<PathBuf> = ROOT_FILES.iter().map(PathBuf::from).collect();
     let mut members = Vec::new();
     for root_dir in ["cli", "core", "sdk", "backends", "packages"] {
         let dir = Path::new(root_dir);
@@ -80,22 +77,53 @@ fn emit_source_digest() -> io::Result<()> {
             find_members(&root, dir, &mut members)?;
         }
     }
+    let engine: Vec<PathBuf> = members
+        .iter()
+        .filter(|member| {
+            !member.starts_with("cli")
+                && !member.starts_with("packages")
+                && !member.starts_with("backends/daemon")
+        })
+        .cloned()
+        .collect();
+
     let mut watched = Vec::new();
-    for member in &members {
+    let whole = digest_members(&root, &members, &mut watched)?;
+    let engine = digest_members(&root, &engine, &mut watched)?;
+    watched.sort();
+    watched.dedup();
+    for path in &watched {
+        println!("cargo:rerun-if-changed={}", root.join(path).display());
+    }
+    println!("cargo:rustc-env=UNISERVE_SOURCE_DIGEST={whole}");
+    println!("cargo:rustc-env=UNISERVE_ENGINE_DIGEST={engine}");
+    Ok(())
+}
+
+/// The leading [`DIGEST_HEX_DIGITS`] hex digits of the digest of the root files and of
+/// `members`' manifests, build scripts and `src/` files, each entering with its path relative to
+/// the root and its length; every input that exists, and each member's `src/`, which Cargo scans
+/// recursively so an added source file counts too, is added to `watched`.
+fn digest_members(
+    root: &Path,
+    members: &[PathBuf],
+    watched: &mut Vec<PathBuf>,
+) -> io::Result<String> {
+    let mut inputs: Vec<PathBuf> = ROOT_FILES.iter().map(PathBuf::from).collect();
+    for member in members {
         inputs.push(member.join("Cargo.toml"));
         inputs.push(member.join("build.rs"));
         let sources = member.join("src");
         watched.push(sources.clone());
-        list_files(&root, &sources, &mut inputs)?;
+        list_files(root, &sources, &mut inputs)?;
     }
     inputs.sort();
     inputs.dedup();
 
     let mut digest = Sha256::new();
     for input in &inputs {
-        // An optional input that is absent (a member without a build
-        // script) is skipped; a path Cargo is told to watch must exist, or
-        // Cargo reruns the script on every build.
+        // An optional input that is absent (a member without a build script) is skipped; a path
+        // Cargo is told to watch must exist, or Cargo reruns the script on every build.
         let contents = match std::fs::read(root.join(input)) {
             Ok(contents) => contents,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -107,19 +135,12 @@ fn emit_source_digest() -> io::Result<()> {
         digest.update((contents.len() as u64).to_le_bytes());
         digest.update(&contents);
     }
-    for path in &watched {
-        println!("cargo:rerun-if-changed={}", root.join(path).display());
-    }
     let hex: String = digest
         .finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    println!(
-        "cargo:rustc-env=UNISERVE_SOURCE_DIGEST={}",
-        &hex[..DIGEST_HEX_DIGITS]
-    );
-    Ok(())
+    Ok(hex[..DIGEST_HEX_DIGITS].to_owned())
 }
 
 /// Adds every member crate below `directory` (relative to `root`): each

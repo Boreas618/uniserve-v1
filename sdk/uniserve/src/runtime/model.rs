@@ -8,51 +8,54 @@ use crate::Result;
 use crate::checkpoint::Checkpoint;
 use crate::context::Context;
 use crate::mesh::DeviceMesh;
-pub use crate::request::Call;
+pub use crate::request::Forward;
 use crate::request::Request;
 use crate::tensor::Tensor;
 
-/// The contexts one request keeps on the device, as a struct of them. `#[derive(State)]`
-/// implements this for a struct whose fields are [`Context`]s.
-pub trait State {
-    /// Every context of the state with its field's name.
-    fn contexts(&mut self) -> Vec<(&'static str, &mut Context)>;
+/// The contexts one request keeps on the device between its steps, as a struct of them, which
+/// the base owns and lends each forward. `#[derive(Contexts)]` implements this for a struct whose
+/// fields are [`Context`]s.
+pub trait Contexts {
+    /// Every context with its field's name.
+    fn named(&mut self) -> Vec<(&'static str, &mut Context)>;
 }
 
-impl<A: State, B: State> State for (A, B) {
-    fn contexts(&mut self) -> Vec<(&'static str, &mut Context)> {
-        let mut contexts = self.0.contexts();
-        contexts.extend(self.1.contexts());
+impl<A: Contexts, B: Contexts> Contexts for (A, B) {
+    fn named(&mut self) -> Vec<(&'static str, &mut Context)> {
+        let mut contexts = self.0.named();
+        contexts.extend(self.1.named());
 
         contexts
     }
 }
 
-impl State for () {
-    fn contexts(&mut self) -> Vec<(&'static str, &mut Context)> {
+impl Contexts for () {
+    fn named(&mut self) -> Vec<(&'static str, &mut Context)> {
         Vec::new()
     }
 }
 
-/// A model: it opens from a checkpoint, declares what a request keeps on the device, says what
-/// each request computes next, and computes one step of a batch.
+/// A model: it opens from a checkpoint, declares the contexts a request keeps on the device, says
+/// what each request runs next, and computes one step of a batch. It holds only the weights and
+/// the configuration it opened with: every method takes `&self`, and what a request keeps
+/// between steps is its contexts, which the base owns and lends each forward.
 pub trait Model: Sized + 'static {
     /// The contexts of one request.
-    type State: State;
+    type Contexts: Contexts;
 
     /// Opens the model on one rank, from the checkpoint and the rank's place in the mesh.
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self>;
 
     /// Declares the contexts of a request. The base does every memory operation from this.
-    fn state(&self) -> Self::State;
+    fn contexts(&self) -> Self::Contexts;
 
-    /// What the request computes next: which function, and how many tokens wait for it.
+    /// What the request runs next: which function, and the most positions it may commit.
     /// `None` ends the request.
-    fn next(&self, request: &Request) -> Option<Call>;
+    fn next(&self, request: &Request) -> Option<Forward>;
 
     /// One step of a batch. It depends on the batch's shape only, so a runner may capture it
     /// once and replay it.
-    fn forward(&self, batch: &mut Batch<Self::State>) -> Result<Outputs>;
+    fn forward(&self, batch: &mut Batch<Self::Contexts>) -> Result<Outputs>;
 
     /// The logits of `hidden`, rows of the last hidden states a step returned
     /// ([`Outputs::hidden`]): `[rows, vocabulary]` FP32, each row the distribution of the token
@@ -94,13 +97,15 @@ pub struct Batch<'step, S = ()> {
     /// client stated ([`Request::extra`]).
     pub requests: &'step [Request],
     /// The requests' contexts: what earlier steps wrote and what this step writes.
-    pub state: &'step mut S,
+    pub contexts: &'step mut S,
     pub(crate) function: &'step str,
+    /// The tokens of the step, which pick the shape it runs at.
+    pub(crate) tokens: u32,
     pub(crate) id: u32,
 }
 
 impl<S> Batch<'_, S> {
-    /// The same batch with one part of its state, for a model that wraps another.
+    /// The same batch with one part of its contexts, for a model that wraps another.
     pub fn part<T>(&mut self, part: impl FnOnce(&mut S) -> &mut T) -> Batch<'_, T> {
         Batch {
             ids: self.ids,
@@ -109,8 +114,9 @@ impl<S> Batch<'_, S> {
             logits: self.logits,
             sampling: self.sampling,
             requests: self.requests,
-            state: part(self.state),
+            contexts: part(self.contexts),
             function: self.function,
+            tokens: self.tokens,
             id: self.id,
         }
     }
@@ -119,15 +125,37 @@ impl<S> Batch<'_, S> {
     pub fn function(&self) -> &str {
         self.function
     }
+
+    /// The tokens of the step.
+    pub fn tokens(&self) -> u32 {
+        self.tokens
+    }
 }
 
 /// What a step produced. In a message its tensors are their handles.
+///
+/// `commit` and `propose` are the two facts of a request's progress a function states
+/// ([`crate::progress`]): the base applies them on the device before the next step prepares its
+/// inputs, and records them on the host once the step's results arrive.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Outputs {
     pub(crate) tokens: Option<Tensor>,
     pub(crate) commit: Option<Tensor>,
+    #[serde(default)]
+    pub(crate) propose: Option<Proposal>,
     pub(crate) hidden: Option<Tensor>,
     pub(crate) named: Vec<(Cow<'static, str>, Tensor)>,
+}
+
+/// The tokens a function proposes for each row's next step, which that step takes after the
+/// row's next token: `tokens`, `[rows, width]` U32, and `parents`, `[rows, width]` I32, each
+/// token's parent among them (−1 for one that follows the next token, `j` for one that follows
+/// token `j`): a chain when token `j` follows `j − 1`, a tree otherwise. A row proposes its
+/// tokens up to the first past the vocabulary.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Proposal {
+    pub tokens: Tensor,
+    pub parents: Tensor,
 }
 
 impl Outputs {
@@ -147,6 +175,19 @@ impl Outputs {
     pub fn commit(mut self, positions: Tensor) -> Self {
         self.commit = Some(positions);
         self
+    }
+
+    /// States the tokens the requests' next steps take after their next tokens ([`Proposal`]):
+    /// a verification's drafter proposes the next drafts, a prompt lookup the continuation it
+    /// matched. Without it a request's next step takes its next token alone.
+    pub fn propose(mut self, proposal: Proposal) -> Self {
+        self.propose = Some(proposal);
+        self
+    }
+
+    /// The proposal, when the function stated one.
+    pub fn proposal(&self) -> Option<&Proposal> {
+        self.propose.as_ref()
     }
 
     /// The chosen tokens, when the function stated them.

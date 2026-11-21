@@ -79,7 +79,7 @@ impl Kernel<Double> for Concatenating {
     }
 }
 
-#[derive(State)]
+#[derive(Contexts)]
 struct ToyState {
     kv: Context,
 }
@@ -90,7 +90,7 @@ struct Toy {
 }
 
 impl Model for Toy {
-    type State = ToyState;
+    type Contexts = ToyState;
 
     fn open(checkpoint: &Checkpoint, _mesh: &DeviceMesh) -> Result<Self> {
         let config: serde_json::Value = checkpoint.config()?;
@@ -105,16 +105,17 @@ impl Model for Toy {
         Ok(Self { width, weight })
     }
 
-    fn state(&self) -> ToyState {
+    fn contexts(&self) -> ToyState {
         ToyState {
-            kv: Context::append(self.width * 4),
+            // One layer keeping `4 · width` bytes at every position.
+            kv: Context::append(1, &[("kv", DType::U8, &[self.width * 4])]),
         }
     }
 
-    fn next(&self, request: &Request) -> Option<Call> {
+    fn next(&self, request: &Request) -> Option<Forward> {
         match request.pending() {
             0 => None,
-            tokens => Some(Call::new("forward", tokens)),
+            tokens => Some(Forward::new("forward", tokens)),
         }
     }
 
@@ -133,7 +134,7 @@ impl Model for Toy {
                 unreachable!("writing a weight must fault at the handle boundary");
             }
             "write_past" => {
-                let (past, _) = batch.state.kv.split();
+                let (past, _) = batch.contexts.kv.split();
                 uniserve::base::copy(past.handle(), batch.ids.handle())?;
                 unreachable!("writing past must fault at the handle boundary");
             }
@@ -145,7 +146,7 @@ impl Model for Toy {
         }
 
         let fast = batch.function() == "fast";
-        let (past, present) = batch.state.kv.split();
+        let (past, present) = batch.contexts.kv.split();
         let mut doubled = past.like();
         call::<Double>(DoubleArgs {
             x: past,

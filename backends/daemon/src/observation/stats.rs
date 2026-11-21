@@ -210,6 +210,11 @@ struct Data {
     /// The fold of every coarse bucket past its retention, starting at the
     /// first of them.
     retired: Option<Bucket>,
+
+    /// Running fold of every write still held by this series (counters summed,
+    /// gauges holding their latest reading, histograms merged), kept in O(1)
+    /// so `/metrics` scrapes never scan historical fine buckets.
+    total: Option<Bucket>,
 }
 
 impl Data {
@@ -226,6 +231,25 @@ impl Data {
             value,
             instrument,
         );
+        match &mut self.total {
+            Some(total) => {
+                if instrument == Instrument::Gauge {
+                    if now >= total.start {
+                        total.start = now;
+                        total.value = value.clone();
+                    }
+                } else {
+                    total.start = total.start.max(now);
+                    total.value.fold(value, instrument);
+                }
+            }
+            None => {
+                self.total = Some(Bucket {
+                    start: now,
+                    value: value.clone(),
+                });
+            }
+        }
     }
 
     fn prune(&mut self, now: i64, instrument: Instrument, limits: &Limits) {
@@ -252,8 +276,20 @@ impl Data {
     }
 
     /// Drops the retired summary and returns whether any buckets remain.
-    fn forget_retired(&mut self) -> bool {
+    fn forget_retired(&mut self, instrument: Instrument) -> bool {
         self.retired = None;
+        // Recompute running total from remaining coarse buckets (`coarse` covers `fine`).
+        let mut rebuilt: Option<Bucket> = None;
+        for bucket in &self.coarse {
+            match &mut rebuilt {
+                Some(acc) => {
+                    acc.start = acc.start.max(bucket.start);
+                    acc.value.fold(&bucket.value, instrument);
+                }
+                None => rebuilt = Some(bucket.clone()),
+            }
+        }
+        self.total = rebuilt;
         !self.is_empty()
     }
 
@@ -447,9 +483,10 @@ impl Table {
     /// without rows.
     pub(crate) fn forget(&mut self, revision: u64) {
         self.metrics.retain(|_, metric| {
+            let instrument = metric.instrument;
             metric.series.retain(|_, revisions| {
                 if let Some(data) = revisions.get_mut(&revision)
-                    && !data.forget_retired()
+                    && !data.forget_retired(instrument)
                 {
                     revisions.remove(&revision);
                 }
@@ -525,6 +562,44 @@ impl Table {
             None => {
                 for (name, entry) in &self.metrics {
                     each(name, entry);
+                }
+            }
+        }
+    }
+
+    /// Visits one already-folded bucket per `(name, labels)` series across all
+    /// held revisions, matching `telemetry::prometheus::exposition` in O(series)
+    /// time without scanning historical time buckets.
+    pub(crate) fn prometheus_rows<'a>(
+        &'a self,
+        mut visit: impl FnMut(&'a str, Instrument, &'a Labels, u64, &Bucket),
+    ) {
+        for (name, entry) in &self.metrics {
+            let instrument = entry.instrument;
+            for (labels, revisions) in &entry.series {
+                let mut combined: Option<(u64, Bucket)> = None;
+                for (&revision, data) in revisions {
+                    let Some(total) = &data.total else {
+                        continue;
+                    };
+                    match &mut combined {
+                        None => combined = Some((revision, total.clone())),
+                        Some((best_rev, acc)) => {
+                            if instrument == Instrument::Gauge {
+                                if (total.start, revision) >= (acc.start, *best_rev) {
+                                    *best_rev = revision;
+                                    *acc = total.clone();
+                                }
+                            } else {
+                                *best_rev = (*best_rev).max(revision);
+                                acc.start = acc.start.max(total.start);
+                                acc.value.fold(&total.value, instrument);
+                            }
+                        }
+                    }
+                }
+                if let Some((revision, bucket)) = combined {
+                    visit(name.as_str(), instrument, labels, revision, &bucket);
                 }
             }
         }

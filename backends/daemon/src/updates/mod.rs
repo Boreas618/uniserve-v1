@@ -276,12 +276,10 @@ impl Updater {
                     state.processes.adopt(&host, &group, rank, launch);
                 }
                 core::Output::CopySource { host } => {
-                    let reply = match state
-                        .payload
-                        .as_ref()
-                        .and_then(|p| p.target.engine.package.as_ref())
+                    let target = state.payload.as_ref().map(|p| &p.target.engine);
+                    let reply = match target.map(|engine| (engine.package.as_ref(), &engine.builtins))
                     {
-                        Some(package) => match state.processes.copy_source(&host, package) {
+                        Some(packages) => match state.processes.copy_source(&host, packages) {
                             Ok(()) => core::EffectReply::SourceCopied {
                                 ok: true,
                                 reason: String::new(),

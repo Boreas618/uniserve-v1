@@ -69,6 +69,7 @@ impl Checkpoint {
             path: String::new(),
             dtype,
             selection: None,
+            layout: Layout::ROW_MAJOR,
         }
     }
 }
@@ -77,6 +78,104 @@ impl Checkpoint {
 /// axis in their order, every other axis whole.
 pub type Selection<'a> = &'a [(usize, &'a [Range<usize>])];
 
+/// How the base lays out a weight it reads: the arrangement the kernel that reads the weight is
+/// written for. The base arranges the weight once, at the load boundary, so the weight is a
+/// plain tensor in that arrangement for the whole life of the model, and the arrangement is a
+/// function of the checkpoint's bytes alone: every rank, start and model generation that reads
+/// the same entries in the same layout maps one copy of them.
+///
+/// A layout is two transforms of each matrix of the read (its last two axes, every leading axis
+/// a stack of them, such as experts), applied in order: the order its rows are stored in
+/// ([`Rows`]), then how the elements of the rows are stored ([`Tiles`]). The kernels a layout
+/// serves are trtllm-gen's and CUTLASS's, and each transform is a step of FlashInfer's weight
+/// preparation for them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Layout {
+    pub rows: Rows,
+    pub tiles: Tiles,
+}
+
+/// The order a matrix's rows are stored in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Rows {
+    /// The checkpoint's own order.
+    #[default]
+    Stored,
+    /// Permuted for trtllm-gen's 128-row epilogue tile (`shuffle_matrix_a`): within each block
+    /// of 32 rows, row `r` moves to `(r mod 4) · 8 + r / 4`. `gated` states a gated activation's
+    /// first product, whose two halves of rows (the up rows, then the gate rows) are first
+    /// interleaved row by row so the epilogue meets each output's pair
+    /// (`reorder_rows_for_gated_act_gemm`): row `i` of the first half at `2i`, of the second at
+    /// `2i + 1`. Rows are a multiple of 32.
+    Shuffled { gated: bool },
+}
+
+/// How the elements of a matrix's rows are stored, in its row order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Tiles {
+    /// Row after row.
+    #[default]
+    RowMajor,
+    /// The contraction (the columns) in blocks of 64 elements stored block after block
+    /// (`convert_to_block_layout`, trtllm-gen's `MatrixLayout::BlockMajorK`): `[rows, columns]`
+    /// is held as `[columns / 64, rows, 64]`. Columns are a multiple of 64.
+    BlockMajorK,
+    /// The 128x4 scale-factor atom block-scaled tensor cores read a matrix of E4M3 block scales
+    /// in (CUTLASS's and trtllm-gen's `SfLayout::R128c4`, `block_scale_interleave`): rows
+    /// padded to 128 and columns to 4 with zeros, entry `(r, c)` stored at
+    /// `c mod 4 + (c / 4) · 512 + (r mod 32) · 16 + ((r mod 128) / 32) · 4 + (r / 128) · 128 ·
+    /// padded columns`. Its extents are the padded ones ([`Layout::extents`]).
+    Swizzled,
+}
+
+impl Layout {
+    /// The checkpoint's own arrangement.
+    pub const ROW_MAJOR: Self = Self {
+        rows: Rows::Stored,
+        tiles: Tiles::RowMajor,
+    };
+
+    /// The layout of `tiles` over rows in `rows`.
+    pub const fn new(rows: Rows, tiles: Tiles) -> Self {
+        Self { rows, tiles }
+    }
+
+    /// The extents a read of logical extents `dims` is held in: the 128x4 scale tiles pad the
+    /// last two axes, every other layout keeps them.
+    pub fn extents(self, dims: &[usize]) -> Vec<usize> {
+        let mut held = dims.to_vec();
+        if self.tiles == Tiles::Swizzled
+            && let [.., rows, columns] = held.as_mut_slice()
+        {
+            *rows = rows.div_ceil(128) * 128;
+            *columns = columns.div_ceil(4) * 4;
+        }
+        held
+    }
+}
+
+impl std::fmt::Display for Layout {
+    /// The layout's stable name, which retained storage keeps a weight's bytes under: the
+    /// checkpoint's arrangement is `row_major`, trtllm-gen's BF16 expert stacks are
+    /// `up_gate_block_k` and `down_block_k`, and every other layout names its two transforms.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let rows = match self.rows {
+            Rows::Stored => "",
+            Rows::Shuffled { gated: true } => "up_gate",
+            Rows::Shuffled { gated: false } => "down",
+        };
+        let tiles = match self.tiles {
+            Tiles::RowMajor => "row_major",
+            Tiles::BlockMajorK => "block_k",
+            Tiles::Swizzled => "swizzled_128x4",
+        };
+        match rows {
+            "" => formatter.write_str(tiles),
+            rows => write!(formatter, "{rows}_{tiles}"),
+        }
+    }
+}
+
 /// A position in a checkpoint's tree of tensor names (`model.layers.3.self_attn`).
 #[derive(Clone, Debug)]
 pub struct Weights<'checkpoint> {
@@ -84,6 +183,7 @@ pub struct Weights<'checkpoint> {
     path: String,
     dtype: DType,
     selection: Option<Vec<crate::abi::Part>>,
+    layout: Layout,
 }
 
 impl<'checkpoint> Weights<'checkpoint> {
@@ -99,6 +199,7 @@ impl<'checkpoint> Weights<'checkpoint> {
             path,
             dtype: self.dtype,
             selection: None,
+            layout: Layout::ROW_MAJOR,
         }
     }
 
@@ -106,10 +207,17 @@ impl<'checkpoint> Weights<'checkpoint> {
     /// such as `DType::F32` inside a `DType::Bf16` model).
     pub fn with_dtype(&self, dtype: DType) -> Self {
         Self {
-            checkpoint: self.checkpoint,
-            path: self.path.clone(),
             dtype,
-            selection: self.selection.clone(),
+            ..self.clone()
+        }
+    }
+
+    /// The same position read in the layout `layout` ([`Layout`]): what a load from it states
+    /// the base arranges the weight in.
+    pub fn layout(&self, layout: Layout) -> Self {
+        Self {
+            layout,
+            ..self.clone()
         }
     }
 
@@ -138,14 +246,27 @@ impl<'checkpoint> Weights<'checkpoint> {
         &self.path
     }
 
-    /// Reads the raw stored shard directly from checkpoint files.
+    /// Reads this rank's shard `parallel` of the stored tensor from the checkpoint's files, in
+    /// element type `dtype` and in this position's [`Layout`]: a floating tensor stored in
+    /// another floating type is converted by the base as it reads it (each element rounded to
+    /// nearest even), so the stored type is never held beside it; any other tensor is read in
+    /// its stored type, which the caller views or refuses. A selection's entries are viewed with
+    /// the extents `shape`, which hold as many elements as they do.
     ///
     /// Called by `load/safetensors` kernels; `load/dummy` kernels never invoke this method so
     /// dummy deployments never touch checkpoint weight files.
-    pub fn stored(&self, parallel: Parallel) -> Result<Tensor> {
+    pub fn stored(&self, parallel: Parallel, shape: &[usize], dtype: DType) -> Result<Tensor> {
         let handle = match &self.selection {
-            Some(parts) => base::checkpoint_select(self.checkpoint.id, parts)?,
-            None => base::checkpoint_tensor(self.checkpoint.id, &self.path, parallel.shard())?,
+            Some(parts) => {
+                base::checkpoint_select(self.checkpoint.id, parts, (shape, dtype), self.layout)?
+            }
+            None => base::checkpoint_tensor(
+                self.checkpoint.id,
+                &self.path,
+                parallel.shard(),
+                dtype,
+                self.layout,
+            )?,
         };
         Ok(Tensor::from_handle(handle))
     }
@@ -164,16 +285,14 @@ impl<'checkpoint> Weights<'checkpoint> {
     /// Loads a selection of this tensor of resulting shape `shape` through the [`Load`] operator.
     pub fn select(&self, shape: &[usize], selection: Selection<'_>) -> Result<Tensor> {
         let selected = Self {
-            checkpoint: self.checkpoint,
-            path: self.path.clone(),
-            dtype: self.dtype,
             selection: Some(vec![self.part(selection)]),
+            ..self.clone()
         };
         selected.load(Parallel::None, shape)
     }
 
-    /// Loads the concatenation of `parts` along axis 0 of resulting shape `shape` through the
-    /// [`Load`] operator.
+    /// Loads the concatenation of `parts` along axis 0 viewed with the extents `shape` through
+    /// the [`Load`] operator, in the element type and the layout of the first part's position.
     pub fn concat(shape: &[usize], parts: &[(Weights<'_>, Selection<'_>)]) -> Result<Tensor> {
         let Some((first, _)) = parts.first() else {
             return Err(Error::new("a concatenation of no tensors"));
@@ -183,10 +302,8 @@ impl<'checkpoint> Weights<'checkpoint> {
             .map(|(weights, selection)| weights.part(selection))
             .collect();
         let combined = Weights {
-            checkpoint: first.checkpoint,
-            path: first.path.clone(),
-            dtype: first.dtype,
             selection: Some(named),
+            ..first.clone()
         };
         combined.load(Parallel::None, shape)
     }
@@ -251,6 +368,7 @@ struct LoadWire {
     path: String,
     dtype: DType,
     selection: Option<Vec<crate::abi::Part>>,
+    layout: Layout,
     parallel_kind: u8,
     parallel_parts: u32,
     parallel_index: u32,
@@ -285,6 +403,7 @@ impl Op for Load {
             path: arguments.weights.path.clone(),
             dtype: arguments.weights.dtype,
             selection: arguments.weights.selection.clone(),
+            layout: arguments.weights.layout,
             parallel_kind,
             parallel_parts: split.parts,
             parallel_index: split.index,
@@ -326,6 +445,7 @@ impl Op for Load {
             path: wire.path,
             dtype: wire.dtype,
             selection: wire.selection,
+            layout: wire.layout,
         };
         let split = Split {
             parts: wire.parallel_parts,

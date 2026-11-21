@@ -557,3 +557,96 @@ pub struct Description {
     pub denoise_steps: u32,
     pub details: Vec<u8>,
 }
+
+/// The packing of a decoded clip's frames into the 8-bit RGB the base muxes: each element of the
+/// normalized raster de-normalized by its channel's mean and deviation, scaled to a byte, clamped
+/// and rounded half to even.
+///
+/// ```text
+/// out[f, r, c, ch] = rint(clamp((input[ch, f, r, c] · std[ch] + mean[ch]) · 255, 0, 255))
+/// ```
+pub struct RgbBytes;
+
+/// The channels of a packed frame, the de-normalization's constants.
+pub const RGB_CHANNELS: usize = 3;
+
+/// The arguments of [`RgbBytes`].
+pub struct RgbBytesArgs<'a> {
+    /// `[channels, frames, rows, columns]` F16, BF16 or F32: the normalized raster, unit-strided
+    /// along a row.
+    pub input: &'a crate::tensor::Tensor,
+    /// `[channels]` F32: each channel's mean, the addend.
+    pub mean: &'a crate::tensor::Tensor,
+    /// `[channels]` F32: each channel's deviation, the multiplier.
+    pub std: &'a crate::tensor::Tensor,
+    /// `[frames, rows, columns, channels]` U8, written: the packed bytes.
+    pub out: &'a mut crate::tensor::Tensor,
+}
+
+impl crate::kernel::Op for RgbBytes {
+    const NAME: &'static str = "rgb_bytes";
+    type Args<'a> = RgbBytesArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut RgbBytesArgs<'_>) -> Vec<crate::kernel::Arg<'a>> {
+        use crate::kernel::Arg;
+        vec![
+            Arg::Read(arguments.input),
+            Arg::Read(arguments.mean),
+            Arg::Read(arguments.std),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<crate::kernel::Arg<'a>>) -> Result<RgbBytesArgs<'a>> {
+        let [input, mean, std, out] = crate::kernel::listed(Self::NAME, arguments)?;
+        Ok(RgbBytesArgs {
+            input: input.read()?,
+            mean: mean.read()?,
+            std: std.read()?,
+            out: out.write()?,
+        })
+    }
+}
+
+/// The quantization of a decoded clip's two F32 channels into the interleaved 16-bit PCM the
+/// base muxes: `rint(clamp(x, -1, 1) · 32767)`, each tie rounded to even.
+pub struct PcmInterleave;
+
+/// The arguments of [`PcmInterleave`].
+pub struct PcmInterleaveArgs<'a> {
+    /// `[samples]` F32: the left channel.
+    pub left: &'a crate::tensor::Tensor,
+    /// `[samples]` F32: the right channel.
+    pub right: &'a crate::tensor::Tensor,
+    /// `[samples, 2]` I16, written: the interleaved samples.
+    pub out: &'a mut crate::tensor::Tensor,
+    /// The samples of each channel.
+    pub samples: usize,
+}
+
+impl crate::kernel::Op for PcmInterleave {
+    const NAME: &'static str = "pcm_interleave";
+    type Args<'a> = PcmInterleaveArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut PcmInterleaveArgs<'_>) -> Vec<crate::kernel::Arg<'a>> {
+        use crate::kernel::Arg;
+        vec![
+            Arg::Read(arguments.left),
+            Arg::Read(arguments.right),
+            Arg::Write(arguments.out),
+            Arg::from(arguments.samples),
+        ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::kernel::Arg<'a>>,
+    ) -> Result<PcmInterleaveArgs<'a>> {
+        let [left, right, out, samples] = crate::kernel::listed(Self::NAME, arguments)?;
+        Ok(PcmInterleaveArgs {
+            left: left.read()?,
+            right: right.read()?,
+            out: out.write()?,
+            samples: samples.integer()?,
+        })
+    }
+}
