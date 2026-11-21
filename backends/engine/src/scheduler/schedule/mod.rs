@@ -477,10 +477,10 @@ impl Scheduler {
             batch.media.truncate(rows);
         }
 
-        // A new batch, which the group's queue must hold.
+        // A new batch, which both the group's queue and `CoreScheduler`'s active depth must hold.
         let formed = batches.iter().filter(|batch| batch.group == group).count();
-        let room = (entry.occupancy.in_flight() as usize).saturating_add(formed)
-            < entry.config.queue_depth;
+        let depth = entry.config.queue_depth.min(self.core.queue_depth());
+        let room = (entry.occupancy.in_flight() as usize).saturating_add(formed) < depth;
         if (full && is_token) || !room {
             return false;
         }
