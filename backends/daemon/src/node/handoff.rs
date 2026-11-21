@@ -303,11 +303,14 @@ pub(crate) async fn exec(
     status_stop.cancel();
     let _quiet = leader.quiesce().await;
     leader.end_standbys().await;
+    // From here on a client that connects waits in a listener's backlog for the next image, and
+    // no new `drive_accept` cycles begin while in-flight `HandleBytes` calls finish so
+    // `Connections::accept_flight` is empty and every accepted compute request is registered.
+    let _accepting = connections.stop_accepting().await;
+    let _driving = connections.stop_driving_accepts().await;
     // Pause in-flight compute streams at clean event boundaries while engines and sockets are
     // still live, then flush any outbound socket writes before freezing `Connections`.
-    let streams = active_streams.pause_all().await;
-    // From here on a client that connects waits in a listener's backlog for the next image.
-    let _accepting = connections.stop_accepting().await;
+    let (streams, _streams_paused) = active_streams.pause_all().await;
     connections.flush_outbound().await;
     let engines = leader.engine_handoff()?;
     let serving = engines[0].config.clone();

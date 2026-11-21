@@ -497,18 +497,54 @@ impl Supervisor {
         self.children.values().map(Child::exit_descriptor)
     }
 
-    /// Kills the processes of `keys`, then reaps each one; returns each key with how its process
-    /// ended.
+    /// Stops the processes of `keys` gracefully with `SIGTERM` first so each engine can close its
+    /// workers and destroy NCCL communicators (releasing `/dev/shm/nccl-*` segments), escalating to
+    /// `SIGKILL` only for processes still alive after the grace window, then reaps each one.
     fn terminate(&mut self, keys: Vec<Key>) -> Vec<(Key, String)> {
+        const TERMINATE_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+        const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
         let mut ending = Vec::with_capacity(keys.len());
         for key in keys {
             if let Some(mut child) = self.children.remove(&key) {
-                if let Err(error) = child.kill() {
-                    tracing::warn!(group = %key.group, rank = key.rank, %error, "a process could not be stopped");
+                if let Err(error) = child.signal(libc::SIGTERM) {
+                    tracing::warn!(group = %key.group, rank = key.rank, %error, "a process could not be signaled");
                 }
                 ending.push((key, child));
             }
         }
+        if ending.is_empty() {
+            return Vec::new();
+        }
+
+        let deadline = std::time::Instant::now() + TERMINATE_GRACE;
+        loop {
+            let mut alive = false;
+            for (_, child) in &mut ending {
+                if matches!(child.try_wait(), Ok(None)) {
+                    alive = true;
+                }
+            }
+            if !alive || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+
+        for (key, child) in &mut ending {
+            if matches!(child.try_wait(), Ok(None)) {
+                tracing::warn!(
+                    group = %key.group,
+                    rank = key.rank,
+                    pid = child.id(),
+                    "a process did not exit after SIGTERM; escalating to SIGKILL"
+                );
+                if let Err(error) = child.kill() {
+                    tracing::warn!(group = %key.group, rank = key.rank, %error, "a process could not be stopped");
+                }
+            }
+        }
+
         ending
             .into_iter()
             .map(|(key, mut child)| {
@@ -856,8 +892,8 @@ impl Child {
         self.pidfd.try_clone()
     }
 
-    /// Sends the rank SIGKILL, unless it already ended.
-    pub(crate) fn kill(&mut self) -> std::io::Result<()> {
+    /// Sends signal `signal` to the rank through its pidfd, unless it already ended.
+    pub(crate) fn signal(&mut self, signal: libc::c_int) -> std::io::Result<()> {
         if self.exited.is_some() {
             return Ok(());
         }
@@ -866,7 +902,7 @@ impl Child {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
                 self.pidfd.as_raw_fd(),
-                libc::SIGKILL,
+                signal,
                 std::ptr::null::<libc::siginfo_t>(),
                 0,
             )
@@ -879,6 +915,11 @@ impl Child {
             }
         }
         Ok(())
+    }
+
+    /// Sends the rank SIGKILL, unless it already ended.
+    pub(crate) fn kill(&mut self) -> std::io::Result<()> {
+        self.signal(libc::SIGKILL)
     }
 
     /// Returns how the rank ended if it has, reaping it, and `None` while it runs.
