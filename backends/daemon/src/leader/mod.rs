@@ -241,7 +241,7 @@ impl Leader {
         &self,
         ordinal: usize,
         options: &Config,
-        client: EngineClient,
+        client: Option<EngineClient>,
         control: Arc<EngineControl>,
         served: proto::config::EngineArgs,
         observer: Arc<Observer>,
@@ -250,9 +250,10 @@ impl Leader {
         sleep_paused: bool,
         unavailable: Vec<Unavailable>,
     ) {
-        let replica = self.replicas.create_replica(
+        let has_client = client.is_some();
+        let replica = self.replicas.create_replica_optional(
             options,
-            Arc::new(client),
+            client.map(Arc::new),
             observer,
             self.recorder.clone(),
             ordinal,
@@ -261,7 +262,9 @@ impl Leader {
         replica.set_served(served);
         replica.adopt_pause(paused, asleep, sleep_paused);
         self.updates.adopt_unavailable(unavailable);
-        replica.monitor();
+        if has_client {
+            replica.monitor();
+        }
         self.replicas.push(replica);
     }
 
@@ -457,10 +460,10 @@ impl Leader {
         let (client, served, observer) = clients
             .next()
             .context("the engine configuration starts no replicas")?;
-        let leader = Self::finish(
+        let leader = Self::finish_optional(
             config,
             Arc::clone(&control),
-            client,
+            Some(client),
             served,
             observer,
             updates,
@@ -519,23 +522,24 @@ impl Leader {
         Ok(leader)
     }
 
-    /// Completes construction of a leader over the first engine `client`.
+    /// Completes construction of a leader over an optional first engine `client` (`None` when the
+    /// replica's engine was lost before a daemon exec, so the incoming update can recover it).
     #[expect(
         clippy::too_many_arguments,
         reason = "options, engine control, client, served arguments, observer, updater, epoch table and recorder"
     )]
-    pub(crate) fn finish(
+    pub(crate) fn finish_optional(
         config: &Config,
         control: Arc<EngineControl>,
-        client: EngineClient,
+        client: Option<EngineClient>,
         served: proto::config::EngineArgs,
         observer: Arc<Observer>,
         updates: Arc<Updater>,
         epochs: Arc<Epochs>,
         recorder: Recorder,
     ) -> anyhow::Result<Self> {
-        let engine = Self::new(
-            vec![Arc::new(client)],
+        let engine = Self::new_optional(
+            vec![client.map(Arc::new)],
             config,
             observer,
             recorder,
@@ -557,6 +561,25 @@ impl Leader {
         updates: Arc<Updater>,
         epochs: Arc<Epochs>,
     ) -> anyhow::Result<Self> {
+        Self::new_optional(
+            clients.into_iter().map(Some).collect(),
+            options,
+            observer,
+            recorder,
+            updates,
+            epochs,
+        )
+    }
+
+    /// Serves over optional independent engine clients (supporting exec recovery of lost engines).
+    pub(crate) fn new_optional(
+        clients: Vec<Option<Arc<EngineClient>>>,
+        options: &Config,
+        observer: Arc<Observer>,
+        recorder: Recorder,
+        updates: Arc<Updater>,
+        epochs: Arc<Epochs>,
+    ) -> anyhow::Result<Self> {
         let served_model_name = crate::config::served_model_name(options).to_owned();
         let model_kind = detect_model_kind(options);
         let logging = &options.logging_config;
@@ -567,7 +590,7 @@ impl Leader {
             served_model_name: Some(served_model_name.clone()),
             ..options.clone()
         };
-        let replicas = Replicas::new(
+        let replicas = Replicas::new_optional(
             clients,
             &replica_options,
             observer,

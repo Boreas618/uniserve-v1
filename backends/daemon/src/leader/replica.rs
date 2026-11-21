@@ -92,8 +92,10 @@ pub(crate) struct Standby {
 }
 
 /// A replica's engine as an exec hands it over (`Leader::engine_handoff`).
+/// `client` is `None` (`engine == 0`) when the replica's engine was lost and closed before exec,
+/// so an exec to a fixed binary can still proceed and recover the replica in place.
 pub(crate) struct EngineHandoff {
-    pub(crate) client: Arc<EngineClient>,
+    pub(crate) client: Option<Arc<EngineClient>>,
     pub(crate) engine: u64,
     pub(crate) next_engine: u64,
     pub(crate) served: proto::config::EngineArgs,
@@ -260,9 +262,10 @@ pub(crate) struct Replicas {
 }
 
 impl Replicas {
-    /// Builds the shared replica registry and monitors each initial replica.
-    pub(super) fn new(
-        clients: Vec<Arc<EngineClient>>,
+    /// Builds the shared replica registry over optional initial engine clients (`None` for a
+    /// closed/lost replica handed across daemon exec so an incoming update can recover it).
+    pub(super) fn new_optional(
+        clients: Vec<Option<Arc<EngineClient>>>,
         options: &Config,
         observer: Arc<Observer>,
         recorder: Recorder,
@@ -275,7 +278,7 @@ impl Replicas {
             .into_iter()
             .enumerate()
             .map(|(index, client)| {
-                Replica::new(
+                Replica::new_optional(
                     options,
                     client,
                     Arc::clone(&observer),
@@ -288,7 +291,9 @@ impl Replicas {
             })
             .collect();
         for replica in &initial {
-            replica.monitor();
+            if replica.client().is_some() {
+                replica.monitor();
+            }
         }
         Arc::new(Self {
             serving: watch::Sender::new(initial),
@@ -328,15 +333,15 @@ impl Replicas {
     }
 
     /// Creates a new replica wired into this registry's shared epoch table, updater and adapters.
-    pub(super) fn create_replica(
+    pub(super) fn create_replica_optional(
         &self,
         options: &Config,
-        client: Arc<EngineClient>,
+        client: Option<Arc<EngineClient>>,
         observer: Arc<Observer>,
         recorder: Recorder,
         ordinal: usize,
     ) -> Arc<Replica> {
-        Replica::new(
+        Replica::new_optional(
             options,
             client,
             observer,
@@ -346,6 +351,17 @@ impl Replicas {
             std::sync::Weak::clone(&self.updates),
             Arc::clone(&self.adapters),
         )
+    }
+
+    pub(super) fn create_replica(
+        &self,
+        options: &Config,
+        client: Arc<EngineClient>,
+        observer: Arc<Observer>,
+        recorder: Recorder,
+        ordinal: usize,
+    ) -> Arc<Replica> {
+        self.create_replica_optional(options, Some(client), observer, recorder, ordinal)
     }
 
     /// The shared epoch records.
@@ -605,14 +621,15 @@ pub(crate) struct Replica {
 }
 
 impl Replica {
-    /// Creates a new replica serving `client`.
+    /// Creates a new replica with an optional serving `client`; when `None`, the hold starts
+    /// closed so a subsequent live update can recover the replica in place.
     #[expect(
         clippy::too_many_arguments,
         reason = "the replica's options, engine client, observer, recorder, ordinal, epoch table, updater and adapters"
     )]
-    pub(crate) fn new(
+    pub(crate) fn new_optional(
         options: &Config,
-        client: Arc<EngineClient>,
+        client: Option<Arc<EngineClient>>,
         observer: Arc<Observer>,
         recorder: Recorder,
         ordinal: usize,
@@ -642,7 +659,12 @@ impl Replica {
             standby_starting: tokio::sync::Mutex::new(()),
             following: AtomicBool::new(false),
         });
-        hold.set_target(HoldTarget::Engine(client));
+        match client {
+            Some(client) => hold.set_target(HoldTarget::Engine(client)),
+            None => hold.set_target(HoldTarget::Closed(
+                "no engine serves the deployment; awaiting live update recovery".to_owned(),
+            )),
+        }
         replica
     }
 
@@ -1395,15 +1417,31 @@ impl Replica {
             .context("engine shutdown did not complete")
     }
 
-    /// What an exec hands the next image of this replica's engine.
+    /// Starts a fresh engine on a closed/lost replica using newly submitted `target` config and
+    /// `args`, then re-arms engine supervision so live updates recover a lost replica in place.
+    pub(crate) async fn recover_with(
+        self: &Arc<Self>,
+        target: Config,
+        args: proto::config::EngineArgs,
+    ) -> anyhow::Result<Arc<EngineClient>> {
+        *service::lock(&self.config) = target;
+        *service::lock(&self.served) = Some(args);
+        let client = self.recover().await?;
+        self.monitor();
+        Ok(client)
+    }
+
+    /// What an exec hands the next image of this replica's engine. When the replica has no
+    /// serving engine (e.g. closed after repeated crashes), hands over `client: None` (`engine: 0`)
+    /// so `uniserve serve` can still exec to a fixed binary and recover the deployment in place.
     pub(crate) fn engine_handoff(&self) -> anyhow::Result<EngineHandoff> {
-        let client = self
-            .hold
-            .client()
-            .context("no engine serves the deployment")?;
-        let engine = client
-            .engine()
-            .context("the serving engine is not one this daemon started")?;
+        let client = self.hold.client();
+        let engine = match &client {
+            Some(client) => client
+                .engine()
+                .context("the serving engine is not one this daemon started")?,
+            None => 0,
+        };
         let control = self
             .control
             .get()

@@ -328,11 +328,13 @@ pub(crate) async fn exec(
         .engine
         .iter()
         .copied()
-        .chain(
-            engines
-                .iter()
-                .flat_map(|replica| replica.client.interfaces().collect::<Vec<_>>()),
-        )
+        .chain(engines.iter().flat_map(|replica| {
+            replica
+                .client
+                .as_ref()
+                .into_iter()
+                .flat_map(|client| client.interfaces().collect::<Vec<_>>())
+        }))
         .collect();
     let control = leader
         .control()
@@ -368,7 +370,7 @@ pub(crate) async fn exec(
     let service_descriptors = descriptors.extend(service_descriptors);
     let mut replicas = Vec::new();
     for replica in &engines {
-        let control = match replica.client.take_control() {
+        let control = match replica.client.as_ref().and_then(|client| client.take_control()) {
             Some(control) => {
                 let control = control
                     .hand_over()
@@ -409,7 +411,9 @@ pub(crate) async fn exec(
         at: descriptors.push(control.duplicate_requests()?),
     };
     for replica in &engines {
-        replica.client.attach(&requests.value);
+        if let Some(client) = &replica.client {
+            client.attach(&requests.value);
+        }
     }
     let previous = previous.map(|previous| descriptors.push(previous));
     let handoff = Handoff {
@@ -822,14 +826,18 @@ async fn restore(
                         let served = replica.served.clone();
                         let observer = Arc::new(Observer::new(observe_span(&options.update_config)));
                         let sink = stats_sink(Arc::clone(&observer), reporting.clone(), index);
-                        let client = adopting.adopt(
-                            replica.engine,
-                            replica.next_engine,
-                            served.epoch,
-                            connection,
-                            sink,
-                            None,
-                        )?;
+                        let client = if replica.engine == 0 {
+                            None
+                        } else {
+                            Some(adopting.adopt(
+                                replica.engine,
+                                replica.next_engine,
+                                served.epoch,
+                                connection,
+                                sink,
+                                None,
+                            )?)
+                        };
                         Ok((replica, options, served, observer, client))
                     })
                 })
@@ -850,10 +858,11 @@ async fn restore(
     let (first_handoff, options, served, observer, client) =
         adopted.next().context("the handoff names no replicas")?;
     let served_epoch = served.epoch;
-    let interface = client.interface();
-    let build = client.build().map(str::to_owned);
+    let first_meta = client
+        .as_ref()
+        .map(|c| (c.interface(), c.build().map(str::to_owned)));
     let leader = Arc::new(
-        Leader::finish(
+        Leader::finish_optional(
             &config,
             Arc::clone(&control),
             client,
@@ -865,7 +874,7 @@ async fn restore(
         )
         .context("finishing the deployment the handoff names")?,
     );
-    {
+    if let Some((interface, build)) = first_meta {
         let (record, process) = adopted_epoch(
             served_epoch,
             (first_handoff.engine, interface, build.as_deref()),
@@ -889,18 +898,20 @@ async fn restore(
         next == Next::Serve || refused.is_some(),
     );
     for (index, (handoff, options, served, observer, client)) in adopted.enumerate() {
-        let interface = client.interface();
-        let build = client.build().map(str::to_owned);
-        if epoch_records.recorded(served.epoch).is_none() {
-            let (record, process) = adopted_epoch(
-                served.epoch,
-                (handoff.engine, interface, build.as_deref()),
-                adopted_pids.get(&handoff.engine).copied(),
-                &options,
-            )?;
-            epoch_records.record(served.epoch, record);
-            recorder.process(&crate::config::leader_host(&options), &process);
-            epoch_records.adopt_process(process);
+        if let Some(ref c) = client {
+            let interface = c.interface();
+            let build = c.build().map(str::to_owned);
+            if epoch_records.recorded(served.epoch).is_none() {
+                let (record, process) = adopted_epoch(
+                    served.epoch,
+                    (handoff.engine, interface, build.as_deref()),
+                    adopted_pids.get(&handoff.engine).copied(),
+                    &options,
+                )?;
+                epoch_records.record(served.epoch, record);
+                recorder.process(&crate::config::leader_host(&options), &process);
+                epoch_records.adopt_process(process);
+            }
         }
         leader.adopt_replica(
             index + 1,

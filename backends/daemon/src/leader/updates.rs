@@ -29,12 +29,13 @@ use tracing::{info, warn};
 use super::Leader;
 use super::experts;
 use super::prepare::{
-    deployment, epoch_launches, prepare_engine, replica_configs, request_counts, stats_sink,
+    deployment, epoch_hosts, epoch_launches, prepare_engine, replica_configs, request_counts,
+    stats_sink,
 };
 use super::replica::{ControlThrottle, EpochTarget, Replica, Replicas};
 use crate::config::{Config, Stated};
 use crate::engine::client::{EngineClient, EngineOp, EngineReply, Program, Room};
-use crate::engine::control::{EngineControl, LaunchNumbers};
+use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp};
 use crate::epoch::{Change, Epoch};
 use crate::updates::UpdateError;
 use crate::updates::change::{Convergence, Serving, Sides};
@@ -243,6 +244,22 @@ impl Leader {
             return Err(UpdateError::InProgress);
         }
         let current = replicas[0].config();
+        let changes = proto::reload::changes(Some(&current), &target);
+        if replicas.iter().any(|replica| replica.client().is_none()) {
+            if Effects::of(&changes).daemon {
+                let mut next = current;
+                next.take(&target, Effect::Daemon);
+                return Ok(Convergence::Daemon {
+                    config: Box::new(next),
+                });
+            }
+            if self
+                .recover_closed_replicas(&replicas, &current, &target, &stated, revision)
+                .await?
+            {
+                return Ok(Convergence::InPlace);
+            }
+        }
         let named = crate::epoch::change(&deployment(&current)?, &deployment(&target)?);
         if named == Change::Host {
             return self.apply_in_place(target, stated, revision).await;
@@ -251,7 +268,6 @@ impl Leader {
         let Some((serving, record)) = self.epochs.serving() else {
             return self.apply_in_place(target, stated, revision).await;
         };
-        let changes = proto::reload::changes(Some(&current), &target);
         let form = if named == Change::Epoch || record.config.executable != next.engine.executable {
             Effect::Epoch
         } else if takes_generation(&changes) || graphs_move(&record.config, &next.engine) {
@@ -431,6 +447,127 @@ impl Leader {
         } else {
             Convergence::Unchanged
         })
+    }
+
+    /// Launches fresh engines on any closed/lost replicas using `target` so a live update can
+    /// recover a deployment whose engine exited instead of deadlocking on `NoEngine`.
+    ///
+    /// Returns `Ok(true)` when every replica was closed and has now started directly on `target`.
+    async fn recover_closed_replicas(
+        &self,
+        replicas: &[Arc<Replica>],
+        current: &Config,
+        target: &Config,
+        stated: &Stated,
+        revision: u64,
+    ) -> Result<bool, UpdateError> {
+        let refused = |error: anyhow::Error| UpdateError::Refused(format!("{error:#}"));
+        let control = replicas[0].control().ok_or(UpdateError::NoEngine)?;
+        let engine_config = prepare_engine(target, stated).map_err(refused)?;
+        let hosts = epoch_hosts(&engine_config).map_err(refused)?;
+        let target_epoch = self
+            .epochs
+            .records()
+            .keys()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let launches = epoch_launches(&engine_config, target_epoch, revision).map_err(refused)?;
+        if launches.len() != replicas.len() {
+            return Err(UpdateError::Refused(format!(
+                "cannot recover {} closed replica(s) into {} target replica(s)",
+                replicas.len(),
+                launches.len()
+            )));
+        }
+        let explicit_devices = target.worker_groups.is_some()
+            || (stated.contains("device_config.device")
+                && target.device_config.device != proto::config::DeviceKind::Cuda)
+            || !target.device_config.devices.is_empty();
+        let mut recovered = Vec::new();
+        for (replica, mut args) in replicas.iter().zip(launches) {
+            if replica.client().is_some() {
+                continue;
+            }
+            if !explicit_devices
+                && target.tensor_parallel_size == current.tensor_parallel_size
+                && target.data_parallel_size == current.data_parallel_size
+                && target.device_config.worker_hosts == current.device_config.worker_hosts
+                && let Some(served) = replica.served()
+                && args.engine_config.parallel.engine_host
+                    == served.engine_config.parallel.engine_host
+            {
+                retain_devices(&served.engine_config, &mut args.engine_config);
+            }
+            let client = replica
+                .recover_with(target.clone(), args)
+                .await
+                .map_err(UpdateError::Failed)?;
+            recovered.push(client);
+        }
+        if recovered.is_empty() {
+            return Ok(false);
+        }
+        let next = deployment(target)?;
+        self.epochs.install(target_epoch, &next, &[]);
+        let mut processes = self.epochs.processes();
+        for client in &recovered {
+            if let Some(engine) = client.engine() {
+                processes.retain(|process| process.generation != engine);
+                processes.push(proto::admin::ManagedProcess {
+                    group: crate::engine::control::ENGINE_GROUP.to_owned(),
+                    rank: 0,
+                    pid: None,
+                    epoch: Some(target_epoch),
+                    build: next.engine.executable.clone(),
+                    generation: engine,
+                    state: proto::admin::ProcessState::Serving,
+                    interface: client.interface(),
+                });
+            }
+        }
+        self.epochs.set_processes(processes);
+        let mut published = vec![target_epoch];
+        for replica in replicas {
+            if let Some(served) = replica.served()
+                && !published.contains(&served.epoch)
+            {
+                published.push(served.epoch);
+            }
+        }
+        let publishing = Arc::clone(&control);
+        tokio::task::spawn_blocking(move || {
+            publishing
+                .node_op(NodeOp::PublishEpochs {
+                    epochs: &published,
+                    hosts: &hosts,
+                })
+                .map(drop)
+        })
+        .await
+        .map_err(|error| UpdateError::Failed(anyhow::anyhow!("{error}")))?
+        .map_err(UpdateError::Failed)?;
+        info!(
+            epoch = target_epoch,
+            recovered = recovered.len(),
+            "recovered closed replica(s) via live update"
+        );
+        if recovered.len() == replicas.len() {
+            if target.update_config != current.update_config {
+                self.replicas
+                    .retain_observer_span(observe_span(&target.update_config));
+            }
+            let target_name = crate::config::served_model_name(target);
+            if target_name != crate::config::served_model_name(current) {
+                self.rename(target_name);
+            }
+            if target.adapters != current.adapters {
+                self.hold_adapters(&target.adapters).await?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Starts an update in its generation form.
