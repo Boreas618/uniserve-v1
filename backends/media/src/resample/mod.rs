@@ -15,30 +15,9 @@ mod bicubic;
 mod lanczos;
 mod sinc;
 
-use crate::limits::OUTPUT_BYTES;
-use crate::{Error, Result};
-
-/// The number of `T` elements of the buffer `what` whose extents are `factors`.
-///
-/// # Errors
-///
-/// [`Error::Invalid`] when the product overflows or the buffer exceeds [`OUTPUT_BYTES`].
-fn elements<T>(what: &str, factors: &[usize]) -> Result<usize> {
-    factors
-        .iter()
-        .try_fold(1usize, |product, &factor| product.checked_mul(factor))
-        .filter(|&count| {
-            count
-                .checked_mul(size_of::<T>())
-                .is_some_and(|bytes| bytes <= OUTPUT_BYTES)
-        })
-        .ok_or_else(|| {
-            Error::Invalid(format!(
-                "{what} of extents {factors:?} exceeds the {OUTPUT_BYTES} bytes one resample may \
-                 hold"
-            ))
-        })
-}
+use crate::Result;
+// The resamplers size every buffer with it.
+use crate::limits::elements;
 
 /// Resizes an RGB24 image with Pillow's LANCZOS filter.
 ///

@@ -55,6 +55,12 @@ pub mod readable {
     /// The most channels an audio track the reader decodes may have: it reads mono and stereo
     /// ([`crate::read::read_audio`] duplicates mono to stereo).
     pub const AUDIO_CHANNELS: u32 = 2;
+
+    /// The most samples per channel an audio track decodes to ([`crate::read::read_audio`],
+    /// [`crate::probe::decoded_track`]): ten minutes at 48 kHz, far past any condition or
+    /// soundtrack a request carries. A longer track is refused while it decodes, before its
+    /// samples outgrow the bound.
+    pub const AUDIO_SAMPLES: u64 = 10 * 60 * 48_000;
 }
 
 /// An image as its decoder reads it.
@@ -241,7 +247,7 @@ pub fn probe_container(encoded: &[u8], formats: &[&str], timeout: Duration) -> R
     #[cfg(feature = "ffmpeg")]
     {
         let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
-        let probed = ffi::probe_media(encoded, &formats.join(","), timeout_ms)?;
+        let probed = ffi::probe_media(encoded, formats, timeout_ms)?;
         let ratio = |(numerator, denominator): (i32, i32)| {
             let numerator = u32::try_from(numerator).ok().filter(|&value| value > 0)?;
             let denominator = u32::try_from(denominator).ok().filter(|&value| value > 0)?;
@@ -306,12 +312,16 @@ pub struct DecodedTrack {
 }
 
 /// Decodes the first audio track of `encoded` as the reader does and reports
-/// its extent.
+/// its extent. The track is read through the demuxers audio conditions and
+/// reference videos are read through ([`readable::AUDIO_DEMUXERS`],
+/// [`readable::VIDEO_DEMUXERS`]).
 ///
 /// # Errors
 ///
-/// [`Error::Invalid`] when the media has no audio stream or one with more than
-/// two channels; [`Error::Codec`] when decoding fails.
+/// [`Error::Invalid`] when the media has no audio stream, one with more than
+/// two channels, or one longer than [`readable::AUDIO_SAMPLES`];
+/// [`Error::Codec`] when it cannot be demuxed through those demuxers or
+/// decoding fails.
 pub fn decoded_track(encoded: &[u8]) -> Result<DecodedTrack> {
     #[cfg(feature = "ffmpeg")]
     {
