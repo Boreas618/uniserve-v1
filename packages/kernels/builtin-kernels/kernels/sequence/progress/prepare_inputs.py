@@ -43,7 +43,7 @@ from triton.language.random import philox_impl
 NONE = tl.constexpr(0xFFFFFFFF)
 
 # The fields of a row of `rows`.
-FIELDS = tl.constexpr(6)
+FIELDS = tl.constexpr(8)
 
 
 @triton.jit
@@ -70,16 +70,21 @@ def prepare_inputs(
     staged_slots,  # *u32 [tokens]
     tables,  # *u32 [rows, pages]
     seeds,  # *u32 [rows, 2]
+    state_tables,  # *u32 [rows, state_pages]
     ids,  # *u32 [tokens]
     parents,  # *i32 [tokens]
     positions,  # *i32 [tokens]
     slots,  # *u32 [tokens]
     draws,  # *f32 [2, tokens]
     seq_lens,  # *u32 [rows]
+    checkpoints,  # *u32 [rows]
+    checkpoint_blocks,  # *u32 [rows]
     tokens,  # the step's tokens: the stride between two stages of `draws`
     width: tl.constexpr,
     pages: tl.constexpr,
     page_tokens: tl.constexpr,
+    state_pages: tl.constexpr,
+    state_page: tl.constexpr,
     block: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -90,6 +95,8 @@ def prepare_inputs(
     extent = tl.load(fields + 3).to(tl.int32)
     staged_draw = tl.load(fields + 4).to(tl.int64)
     staged_start = tl.load(fields + 5)
+    state_flags = tl.load(fields + 6)
+    state_interval = tl.load(fields + 7).to(tl.int32)
     key0 = tl.load(seeds + row * 2)
     key1 = tl.load(seeds + row * 2 + 1)
     length = tl.where(
@@ -102,7 +109,36 @@ def prepare_inputs(
     future_row = slot * width
     table = tables + row.to(tl.int64) * pages
 
-    tl.store(seq_lens + row, (length + count).to(tl.uint32))
+    end_pos = length + count
+    tl.store(seq_lens + row, end_pos.to(tl.uint32))
+
+    # Recurrent-state checkpoint calculation directly on the device from `length` and `state_tables`.
+    if state_page > 0:
+        boundary = (end_pos // state_page) * state_page
+        keep_every = (state_flags & 1) != 0
+        keep_exact = (state_flags & 2) != 0
+        safe_interval = tl.where(state_interval > 0, state_interval, 1)
+        interval_hit = (state_interval == 0) | ((boundary % safe_interval) == 0)
+        cp = tl.where(
+            (count > 0) & (boundary > length) & (keep_every | interval_hit),
+            boundary,
+            0,
+        )
+        cp = tl.where((count > 0) & (cp == 0) & keep_exact, end_pos, cp)
+        safe_cp = tl.maximum(cp, 1)
+        state_idx = (safe_cp - 1) // state_page
+        state_table = state_tables + row.to(tl.int64) * state_pages
+        cb = tl.load(
+            state_table + state_idx,
+            mask=(cp > 0) & (state_idx < state_pages),
+            other=NONE,
+        )
+        cp = tl.where(cb != NONE, cp, 0)
+        tl.store(checkpoints + row, cp.to(tl.uint32))
+        tl.store(checkpoint_blocks + row, cb.to(tl.uint32))
+    else:
+        tl.store(checkpoints + row, tl.zeros((), dtype=tl.uint32))
+        tl.store(checkpoint_blocks + row, tl.full((), NONE, dtype=tl.uint32))
 
     for start in range(0, extent, block):
         t = start + tl.arange(0, block)

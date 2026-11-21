@@ -75,9 +75,11 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
         let tokens = args.ids.len();
         let width = args.future.shape().get(1).copied().unwrap_or(0);
         let pages = args.tables.shape().get(1).copied().unwrap_or(0);
-        if args.page == 0 || width == 0 || pages == 0 {
+        let state_pages = args.state_tables.shape().get(1).copied().unwrap_or(0);
+        if args.page == 0 || width == 0 || pages == 0 || state_pages == 0 {
             return Err(refused(format!(
-                "pages of {} tokens, futures {width} wide and tables of {pages} pages",
+                "pages of {} tokens, futures {width} wide, tables of {pages} pages and state \
+                 tables of {state_pages} pages",
                 args.page
             )));
         }
@@ -99,7 +101,7 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
         operand("the future tokens", args.future, DType::U32, &future)?;
         let parents = args.future_parents;
         operand("the future tokens' parents", parents, DType::I32, &future)?;
-        operand("the rows", args.rows, DType::U32, &[Some(rows), Some(6)])?;
+        operand("the rows", args.rows, DType::U32, &[Some(rows), Some(8)])?;
         operand("the staged ids", args.staged, DType::U32, &[Some(tokens)])?;
         let positions = args.staged_positions;
         operand(
@@ -121,6 +123,12 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
             &[Some(rows), Some(pages)],
         )?;
         operand("the seeds", args.seeds, DType::U32, &[Some(rows), Some(2)])?;
+        operand(
+            "the state tables",
+            args.state_tables,
+            DType::U32,
+            &[Some(rows), Some(state_pages)],
+        )?;
         operand("the ids", args.ids, DType::U32, &[Some(tokens)])?;
         operand("the parents", args.parents, DType::I32, &[Some(tokens)])?;
         operand("the positions", args.positions, DType::I32, &[Some(tokens)])?;
@@ -134,6 +142,18 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
         operand(
             "the sequence lengths",
             args.seq_lens,
+            DType::U32,
+            &[Some(rows)],
+        )?;
+        operand(
+            "the checkpoints",
+            args.checkpoints,
+            DType::U32,
+            &[Some(rows)],
+        )?;
+        operand(
+            "the checkpoint blocks",
+            args.checkpoint_blocks,
             DType::U32,
             &[Some(rows)],
         )?;
@@ -159,16 +179,21 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 ("staged_slots", pointer(DType::U32)),
                 ("tables", pointer(DType::U32)),
                 ("seeds", pointer(DType::U32)),
+                ("state_tables", pointer(DType::U32)),
                 ("ids", pointer(DType::U32)),
                 ("parents", pointer(DType::I32)),
                 ("positions", pointer(DType::I32)),
                 ("slots", pointer(DType::U32)),
                 ("draws", pointer(DType::F32)),
                 ("seq_lens", pointer(DType::U32)),
+                ("checkpoints", pointer(DType::U32)),
+                ("checkpoint_blocks", pointer(DType::U32)),
                 ("tokens", integer),
                 ("width", Value::from(width)),
                 ("pages", Value::from(pages)),
                 ("page_tokens", Value::from(args.page)),
+                ("state_pages", Value::from(state_pages)),
+                ("state_page", Value::from(args.state_page)),
                 ("block", Value::from(BLOCK)),
                 ("num_warps", Value::Integer(2)),
             ],
@@ -188,12 +213,15 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 Arg::Read(args.staged_slots),
                 Arg::Read(args.tables),
                 Arg::Read(args.seeds),
+                Arg::Read(args.state_tables),
                 Arg::Write(args.ids),
                 Arg::Write(args.parents),
                 Arg::Write(args.positions),
                 Arg::Write(args.slots),
                 Arg::Write(args.draws),
                 Arg::Write(args.seq_lens),
+                Arg::Write(args.checkpoints),
+                Arg::Write(args.checkpoint_blocks),
                 Arg::from(tokens),
             ],
         )

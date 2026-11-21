@@ -200,7 +200,6 @@ pub(crate) enum Column {
     CallSlots,
     Parameters,
     Adjustments,
-    Checkpoints,
     Commit,
     Valid,
     Active,
@@ -234,7 +233,6 @@ pub(crate) enum Column {
     LiveRows,
     NextContext,
     StateBlocks,
-    CheckpointBlocks,
     StateFrames,
     TokenBlocks,
     TokenFrames,
@@ -539,25 +537,35 @@ const fn index(value: i32, none: u32) -> u32 {
 
 /// The fields of a row of [`Column::Progress`], as `uniserve::progress::PrepareArgs::rows`
 /// states them.
-pub(crate) const PROGRESS_FIELDS: usize = 6;
+pub(crate) const PROGRESS_FIELDS: usize = 8;
 
 /// A staged id, or a staged cache start, the host leaves to the slot's progress on the device.
 pub(crate) const NOT_STAGED: u32 = u32::MAX;
 
 /// One row of [`Column::Progress`]: the row continues slot row `slot` (the padding row for a row
-/// on no slot), takes `count` tokens from `first` in a span of `extent`, and, when its ids are
-/// staged, `staged` states the draw and cache positions of its first token. A row whose ids its
-/// slot's progress supplies continues at the slot's length.
+/// on no slot), takes `count` tokens from `first` in a span of `extent`, when its ids are staged
+/// `staged` states the draw and cache positions of its first token, and `(state_flags,
+/// state_interval)` governs device-side recurrent-state checkpoint calculation.
 pub(crate) const fn progress_row(
     slot: u32,
     (first, count, extent): (u32, u32, u32),
     staged: Option<(u32, u32)>,
+    (state_flags, state_interval): (u32, u32),
 ) -> [u32; PROGRESS_FIELDS] {
     let (draw, start) = match staged {
         Some(staged) => staged,
         None => (0, NOT_STAGED),
     };
-    [slot, first, count, extent, draw, start]
+    [
+        slot,
+        first,
+        count,
+        extent,
+        draw,
+        start,
+        state_flags,
+        state_interval,
+    ]
 }
 
 /// The row request slot `slot` owns in every per-slot buffer of a runner of `slots` request
@@ -893,7 +901,20 @@ pub(crate) fn fill(
             } else {
                 (first, count)
             };
-            progress.extend(progress_row(slot, (row_first, count, row_extent), staged));
+            let (state_flags, state_interval) = if row < sequences && scratch.is_none() {
+                (
+                    u32::from(columns.state_flags.get(row).copied().unwrap_or(0)),
+                    columns.state_interval,
+                )
+            } else {
+                (0, 0)
+            };
+            progress.extend(progress_row(
+                slot,
+                (row_first, count, row_extent),
+                staged,
+                (state_flags, state_interval),
+            ));
             seeds.extend([address.key as u32, (address.key >> 32) as u32]);
         }
         layout.put(block, Column::Progress, &progress)?;
@@ -998,15 +1019,6 @@ pub(crate) fn fill(
         let adj = layout.slice_mut::<u32>(block, Column::Adjustments, 2 * bucket_rows)?;
         columns::write_adjustments(&columns.biased, &columns.banned, vocabulary, adj)?
     };
-
-    {
-        let checkpoints = layout.slice_mut::<u32>(block, Column::Checkpoints, bucket_rows)?;
-        let n = columns.checkpoints.len().min(bucket_rows);
-        for (checkpoint, held) in checkpoints[..n].iter_mut().zip(&columns.checkpoints) {
-            *checkpoint = count("state checkpoint", *held)?;
-        }
-        checkpoints[n..].fill(0);
-    }
 
     // ---- What a row's slot continues from: its token ids ----
 
@@ -1119,7 +1131,7 @@ fn frames_of(first: u32, frames: usize) -> impl Iterator<Item = u32> {
 pub(crate) fn fill_state(
     layout: &Layout,
     tables: &BlockTables,
-    (class, page, frames): (u8, u32, usize),
+    (class, frames): (u8, usize),
     columns: &Columns,
     verify: bool,
     bucket: &Bucket,
@@ -1142,7 +1154,6 @@ pub(crate) fn fill_state(
     };
 
     let mut live = vec![NO_SLOT; bucket_rows];
-    let mut kept = vec![NO_SLOT; bucket_rows];
     let mut token_blocks = vec![NO_SLOT; bucket_tokens];
 
     // A verification's state rows are its calls, each over its row's tokens; any other batch's
@@ -1161,13 +1172,6 @@ pub(crate) fn fill_state(
             continue;
         };
         live[index] = writable(slot, crate::batch::cache::LIVE, "live block")?;
-
-        let checkpoint = columns.checkpoints.get(index).copied().unwrap_or(0);
-        if checkpoint > 0 {
-            // The block that holds the row's token `checkpoint − 1`.
-            let position = (checkpoint as u32 - 1) / page.max(1);
-            kept[index] = writable(slot, position, "checkpoint")?;
-        }
 
         if verify {
             let offset = |at: usize| {
@@ -1190,7 +1194,6 @@ pub(crate) fn fill_state(
         .flat_map(|&first| frames_of(first, frames))
         .collect();
     layout.put(block, Column::StateBlocks, &live)?;
-    layout.put(block, Column::CheckpointBlocks, &kept)?;
     layout.put(block, Column::StateFrames, &state_frames)?;
     if verify {
         let token_frames: Vec<u32> = token_blocks
@@ -1269,8 +1272,6 @@ pub(crate) fn paired_state(
             .collect()
     };
     layout.put(block, Column::StateBlocks, &advanced)?;
-    layout.put(block, Column::CheckpointBlocks, &vec![NO_SLOT; bucket_rows])?;
-    layout.put(block, Column::Checkpoints, &vec![0_u32; bucket_rows])?;
     layout.put(
         block,
         Column::StateFrames,
@@ -1345,8 +1346,6 @@ pub(crate) fn scratch_state(
             .collect()
     };
     layout.put(block, Column::StateBlocks, &state)?;
-    layout.put(block, Column::CheckpointBlocks, &vec![NO_SLOT; bucket_rows])?;
-    layout.put(block, Column::Checkpoints, &vec![0_u32; bucket_rows])?;
     layout.put(
         block,
         Column::StateFrames,
@@ -1388,8 +1387,6 @@ pub(crate) fn scratch_verification_state(
     state[..calls].copy_from_slice(&blocks[..calls]);
 
     layout.put(block, Column::StateBlocks, &state)?;
-    layout.put(block, Column::CheckpointBlocks, &vec![NO_SLOT; bucket_rows])?;
-    layout.put(block, Column::Checkpoints, &vec![0_u32; bucket_rows])?;
     for column in [
         Column::StateFrames,
         Column::LiveFrames,
@@ -1422,7 +1419,6 @@ pub(crate) fn idle_state(
 ) -> Result<()> {
     let (rows, tokens) = (bucket.rows as usize, bucket.tokens as usize);
     layout.put(block, Column::StateBlocks, &vec![NO_SLOT; rows])?;
-    layout.put(block, Column::CheckpointBlocks, &vec![NO_SLOT; rows])?;
     layout.put(block, Column::StateFrames, &vec![NO_SLOT; rows * frames])?;
     if verify {
         layout.put(block, Column::TokenBlocks, &vec![NO_SLOT; tokens])?;
@@ -1726,11 +1722,6 @@ mod tests {
         .unwrap();
 
         assert_eq!(read(&layout, &mut block, Column::StateBlocks, 2), [40, 46]);
-        assert_eq!(
-            read(&layout, &mut block, Column::CheckpointBlocks, 2),
-            [NO_SLOT; 2]
-        );
-        assert_eq!(read(&layout, &mut block, Column::Checkpoints, 2), [0; 2]);
         for column in [
             Column::LiveFrames,
             Column::AdvancedFrames,

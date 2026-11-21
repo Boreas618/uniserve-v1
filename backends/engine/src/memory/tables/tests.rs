@@ -402,7 +402,8 @@ fn a_crossing_freezes_its_entry_and_maps_only_the_runs_of_each_process() {
             class: 5,
             position: 0,
             run: Some((RECEIVING, 9, 3)),
-            reset: false
+            reset: false,
+            writable: false,
         }]
     );
 
@@ -671,20 +672,21 @@ fn a_copy_is_queued_by_its_completion_and_dropped_by_a_give_up_before_it_starts(
 fn the_changes_are_taken_once_and_state_what_the_table_holds() {
     let mut tables = tables();
     attach(&mut tables, 1, 2);
-    let change = |position, run, reset| Change {
+    let change = |position, run: Option<Run>, reset, writable| Change {
         slot: 2,
         class: 0,
         position,
         run,
         reset,
+        writable,
     };
 
     allocate(&mut tables, 1, 0, 0, &[(DEVICE, 7, 1), (DEVICE, 8, 1)]).unwrap();
     assert_eq!(
         tables.take_changes(),
         [
-            change(0, Some((DEVICE, 7, 1)), true),
-            change(1, Some((DEVICE, 8, 1)), true)
+            change(0, Some((DEVICE, 7, 1)), true, true),
+            change(1, Some((DEVICE, 8, 1)), true, true)
         ]
     );
     assert_eq!(tables.take_changes(), []);
@@ -709,7 +711,7 @@ fn the_changes_are_taken_once_and_state_what_the_table_holds() {
         after: vec![],
     };
     tables.apply(&release(1)).unwrap();
-    assert_eq!(tables.take_changes(), [change(1, None, false)]);
+    assert_eq!(tables.take_changes(), [change(1, None, false, false)]);
 
     // A block that was allocated and released between two batches is not reset: its
     // units are no longer the owner's. A pinned block that took a released position is
@@ -732,8 +734,8 @@ fn the_changes_are_taken_once_and_state_what_the_table_holds() {
     assert_eq!(
         tables.take_changes(),
         [
-            change(1, None, false),
-            change(2, Some((DEVICE, 20, 1)), false)
+            change(1, None, false, false),
+            change(2, Some((DEVICE, 20, 1)), false, false)
         ]
     );
     assert_eq!(tables.take_changes(), []);
@@ -757,16 +759,17 @@ fn an_allocated_entry_a_commit_marked_before_the_next_batch_is_not_reset() {
     };
     tables.apply(&commit).unwrap();
 
-    let change = |position, unit, reset| Change {
+    let change = |position, unit, reset, writable| Change {
         slot: 2,
         class: 0,
         position,
         run: Some((DEVICE, unit, 1)),
         reset,
+        writable,
     };
     assert_eq!(
         tables.take_changes(),
-        [change(0, 7, false), change(1, 8, true)]
+        [change(0, 7, false, false), change(1, 8, true, true)]
     );
 }
 
@@ -1042,7 +1045,8 @@ fn a_rank_keeps_every_run_its_process_maps_and_runs_the_copies_of_its_own_memory
             class: 6,
             position: 0,
             run: None,
-            reset: false
+            reset: false,
+            writable: false,
         }]
     );
 

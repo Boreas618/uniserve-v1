@@ -240,11 +240,23 @@ impl Scheduler {
         // reaches, the chunk that ends a prompt that transfers its KV at the prompt's end, a
         // decode or a verification only at a multiple of the state interval, a verification's
         // among every position its slot's progress may start it at.
-        let (mut restore, mut keep) = (None, None);
+        let (mut restore, mut keep, mut state_flag, mut state_interval_tokens) =
+            (None, None, 0_u8, 0_u32);
         if let (Some(block), Some(interval)) = (
             state_block(capacity),
             super::group::state_interval(capacity),
         ) {
+            state_interval_tokens = interval;
+            if matches!(function, "prefill" | "refill") {
+                state_flag |= 1;
+            }
+            if function == "prefill"
+                && start < end
+                && end == request.num_prompt_tokens
+                && request.generation().is_some_and(|input| input.transfer)
+            {
+                state_flag |= 2;
+            }
             if !seen && start > 0 {
                 restore = Some(restored(request, start, block)?);
             }
@@ -389,9 +401,11 @@ impl Scheduler {
         push_commit(&mut columns.commit, calls, cells);
         columns.page_size = page_size(capacity);
         columns.max_kv_len = capacity.max_model_len;
+        columns.state_interval = state_interval_tokens;
 
         // The optional columns: each stays empty until a row needs it.
         put(&mut columns.checkpoints, calls, vec![checkpoint], 0);
+        put(&mut columns.state_flags, calls, vec![state_flag], 0);
         // A restore copies the checkpoint into the request's live block before the forward; a
         // kept boundary is written by the forward itself into its block, which the row's
         // `checkpoints` entry names.

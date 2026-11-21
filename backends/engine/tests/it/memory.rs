@@ -498,6 +498,7 @@ fn two_epochs_of_one_region_address_the_same_flags_and_scales() {
         position: 0,
         run: Some((0, 6, 1)),
         reset: true,
+        writable: true,
     };
     second.apply(&[allocated], Some(&stream)).unwrap();
     stream.synchronize().unwrap();

@@ -104,6 +104,9 @@ pub struct Change {
     /// position without an entry, for a block that holds content, nor for an entry a batch may
     /// not write, since a reset writes the units.
     pub reset: bool,
+    /// Whether a batch may write this entry (`Allocated`, `Cloned`, or `Imported` and not yet
+    /// `Commit`ted or `Replicate`d). False when `run` is `None`.
+    pub writable: bool,
 }
 
 /// The copies the rank runs for one request: a `Load`, `Clone`, `Store`, `Save` or `Restore`.
@@ -360,6 +363,7 @@ impl BlockTables {
                     position,
                     run,
                     reset: allocated && run.is_some() && writable,
+                    writable: run.is_some() && writable,
                 }
             })
             .collect()

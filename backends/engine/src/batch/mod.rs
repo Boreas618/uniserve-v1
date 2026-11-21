@@ -477,9 +477,17 @@ pub struct Columns {
     pub max_kv_len: u32,
     /// `[rows]` the absolute token count after which each row's recurrent state is kept for the
     /// prefix cache, zero for a row that keeps none; empty for a model that keeps no recurrent
-    /// state. The model's recurrent layers write that state into the block of the request's
-    /// state table at `(checkpoint − 1) / page_size`, the block that holds its last token, which the runner finds through its tables.
+    /// state. Used by the scheduler to publish completed checkpoints after the batch lands.
     pub checkpoints: Vec<i32>,
+    /// `[rows]` per-row recurrent-state checkpoint flags passed to device `prepare_inputs`:
+    /// `bit 0` keeps every block boundary (prefill/refill), `bit 1` keeps the exact chunk end
+    /// when no block boundary falls in the chunk (KV transfer tail). Empty when no row sets flags.
+    #[serde(default)]
+    pub state_flags: Vec<u8>,
+    /// Recurrent-state checkpoint interval in tokens (`0` keeps every block boundary), read by
+    /// device `prepare_inputs`.
+    #[serde(default)]
+    pub state_interval: u32,
     /// The restores of recurrent state this batch needs before its forward: each copies a
     /// checkpoint of a request's state table into the request's live block
     /// (`crate::batch::cache::LIVE`), from which its row continues.
@@ -1230,6 +1238,7 @@ impl Columns {
         for (name, actual, expected) in [
             ("targets", self.targets.len(), tokens),
             ("checkpoints", self.checkpoints.len(), rows),
+            ("state_flags", self.state_flags.len(), rows),
             ("drafts", self.drafts.len(), calls),
             ("biased", self.biased.len(), rows),
             ("banned", self.banned.len(), rows),

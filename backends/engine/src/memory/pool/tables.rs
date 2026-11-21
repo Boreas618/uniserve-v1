@@ -29,7 +29,8 @@ use crate::memory::allocation::Storage;
 use crate::memory::lend;
 use crate::memory::tables::Change;
 
-/// The pooled tables of the attention groups.
+/// The pooled tables of the attention groups and, for a hybrid cache, the writable recurrent-state
+/// checkpoint table.
 pub(crate) struct PageTables {
     layout: Arc<CacheLayout>,
     /// Request slots: slots `1..=slots` own rows.
@@ -41,8 +42,12 @@ pub(crate) struct PageTables {
     /// Each attention group's pooled table on the host, `[slots + 1, width]` row-major, by the
     /// group's index among the attention groups.
     rows: Vec<Vec<u32>>,
-    /// The pooled tables on the device, group after group in one storage, each
-    /// `[slots + 1, width]`; `None` for tables that hold no device.
+    /// The state group's writable checkpoint table on the host, `[slots + 1, width]` row-major,
+    /// initialized to [`nn::NO_SLOT`], when `layout` keeps a state group. Read by device
+    /// `prepare_inputs` to compute `checkpoint_blocks` without host per-step lookups.
+    state_rows: Option<Vec<u32>>,
+    /// The pooled tables on the device, attention groups followed by the optional state table in
+    /// one storage, each `[slots + 1, width]`; `None` for tables that hold no device.
     device: Option<Arc<Storage>>,
 }
 
@@ -50,7 +55,8 @@ impl PageTables {
     /// The device bytes of the pooled tables of `layout` for `slots` request slots and rows of
     /// `width` pages.
     pub(crate) fn device_bytes(layout: &CacheLayout, slots: u32, width: u32) -> u64 {
-        layout.attention_groups() as u64 * (u64::from(slots) + 1) * u64::from(width) * 4
+        let count = layout.attention_groups() as u64 + u64::from(layout.state_group().is_some());
+        count * (u64::from(slots) + 1) * u64::from(width) * 4
     }
 
     /// Tables for `slots` request slots and rows of `width` pages over a pool of `units` units,
@@ -69,6 +75,9 @@ impl PageTables {
 
         let entries = (slots as usize + 1) * width as usize;
         let rows = vec![vec![0; entries]; layout.attention_groups()];
+        let state_rows = layout
+            .state_group()
+            .map(|_| vec![nn::NO_SLOT; entries]);
 
         Ok(Self {
             layout,
@@ -76,12 +85,14 @@ impl PageTables {
             width,
             units,
             rows,
+            state_rows,
             device: None,
         })
     }
 
     /// Tables as [`Self::meta`] makes them, mirrored on `device`: the pooled tables are
-    /// allocated there and zeroed on `stream`, which is synchronized before returning.
+    /// allocated there and initialized on `stream` (zeros for attention tables, [`nn::NO_SLOT`]
+    /// for the optional state checkpoint table), which is synchronized before returning.
     pub(crate) fn open(
         layout: Arc<CacheLayout>,
         slots: u32,
@@ -94,10 +105,18 @@ impl PageTables {
 
         let bytes = Self::device_bytes(&tables.layout, slots, width) as usize;
         let storage = Storage::linear(device, bytes)?;
+        let entries = (slots as usize + 1) * width as usize;
+        let attn_words = tables.rows.len() * entries;
 
-        // SAFETY: the fill spans exactly the new allocation, which the tables keep; the stream
-        // is drained before anything reads it.
-        unsafe { memset_d32(storage.address(), 0, bytes / 4, stream) }?;
+        // SAFETY: each fill spans its slice of the newly allocated `storage`; `stream` is
+        // synchronized before returning.
+        if attn_words > 0 {
+            unsafe { memset_d32(storage.address(), 0, attn_words, stream) }?;
+        }
+        if tables.state_rows.is_some() {
+            let offset = (attn_words * 4) as u64;
+            unsafe { memset_d32(storage.address() + offset, nn::NO_SLOT, entries, stream) }?;
+        }
         stream.synchronize()?;
 
         tables.device = Some(storage);
@@ -157,20 +176,37 @@ impl PageTables {
             .ok_or_else(|| Error::Invalid(format!("the cache has no attention group {group}")))
     }
 
+    /// The state group's writable checkpoint table as a `[slots + 1, width]` U32 tensor
+    /// (`nn::NO_SLOT` where unmapped or read-only), or `None` for a layout with no state group.
+    pub(crate) fn state_table(&self) -> Result<Option<Tensor>> {
+        if self.state_rows.is_none() {
+            return Ok(None);
+        }
+        let shape = [self.slots as usize + 1, self.width as usize];
+        let tensor = match &self.device {
+            Some(storage) => {
+                let offset = self.rows.len() * shape[0] * shape[1] * 4;
+                // SAFETY: the tables own `storage` for their lifetime and write it only in stream
+                // order through `apply`.
+                unsafe { storage.external(offset, shape.as_slice(), DType::U32) }?
+            }
+            // SAFETY: a meta tensor has no backing storage and is never dereferenced.
+            None => unsafe { lend(0, shape.as_slice(), DType::U32, None) }?,
+        };
+        Ok(Some(tensor))
+    }
+
     /// Writes `changes`, the device block table's changes since the last batch, into the
     /// pooled tables: each change of an attention group's class sets the entry at its position
-    /// of its slot's row to its run's unit, or to the padding unit where the position holds no
-    /// entry; a change of any other class has no pooled table and is skipped. The class of
-    /// cache group `g` is class `g`. Every change is checked first, and nothing changes when one
-    /// is refused. The rows that changed are written at full width, on the host and, for
-    /// tables on a device, in one batched copy on `stream`, whose host source is read during
-    /// the call.
+    /// of its slot's row to its run's unit (or `0`), and each change of the state group's class
+    /// at a checkpoint position (`position < width`) sets its writable checkpoint block (or
+    /// [`nn::NO_SLOT`] when released or read-only). Every change is checked first, and nothing
+    /// changes when one is refused.
     ///
     /// # Errors
     ///
     /// A change of a slot outside the tables' slots, of a position past a row's pages, or of a
-    /// run that is not one unit of the pool; tables on a device written without a stream, or
-    /// the reverse.
+    /// run outside the pool; tables on a device written without a stream, or the reverse.
     pub(crate) fn apply(&mut self, changes: &[Change], stream: Option<&Stream>) -> Result<()> {
         if self.device.is_some() != stream.is_some() {
             return Err(Error::Invalid(
@@ -178,18 +214,50 @@ impl PageTables {
             ));
         }
 
-        // Each attention change as `(attention group, row, entry, unit)`.
+        // Each attention change as `(attention group, row, entry, unit)` and each state
+        // checkpoint change as `(row, entry, block_or_no_slot)`.
         let mut entries = Vec::new();
+        let mut state_entries = Vec::new();
+        let state_group = self.layout.state_group();
         for change in changes {
-            let Some(group) = self.attention_index(change.class) else {
-                continue;
-            };
             let refusal = |reason: String| {
                 Error::Invalid(format!(
                     "the change of position {} of class {} of request slot {} is refused: \
                      {reason}",
                     change.position, change.class, change.slot
                 ))
+            };
+
+            if Some(usize::from(change.class)) == state_group {
+                // Positions `>= self.width` are the live block (`LIVE`) and verification token
+                // blocks (`LIVE + 1 + ahead`), not checkpoint positions.
+                if change.position >= self.width {
+                    continue;
+                }
+                let row = self
+                    .row(change.slot)
+                    .map_err(|error| refusal(error.to_string()))?;
+                let block = match change.run {
+                    Some((_, first, count)) if change.writable => {
+                        if first == 0
+                            || u64::from(first) + u64::from(count) > u64::from(self.units)
+                        {
+                            return Err(refusal(format!(
+                                "its state block of {count} units from unit {first} lies outside \
+                                 the pool's units 1..{}",
+                                self.units
+                            )));
+                        }
+                        first
+                    }
+                    _ => nn::NO_SLOT,
+                };
+                state_entries.push((row as usize, change.position as usize, block));
+                continue;
+            }
+
+            let Some(group) = self.attention_index(change.class) else {
+                continue;
             };
 
             let row = self
@@ -218,6 +286,13 @@ impl PageTables {
             self.rows[group][row * width + entry] = unit;
             changed.insert((group, row));
         }
+        let mut changed_state = BTreeSet::new();
+        if let Some(state_rows) = self.state_rows.as_mut() {
+            for &(row, entry, block) in &state_entries {
+                state_rows[row * width + entry] = block;
+                changed_state.insert(row);
+            }
+        }
 
         if let (Some(storage), Some(stream)) = (&self.device, stream) {
             let table_bytes = (self.slots as usize + 1) * width * 4;
@@ -229,9 +304,19 @@ impl PageTables {
                     width * 4,
                 );
             }
+            if let Some(state_rows) = self.state_rows.as_ref() {
+                let state_offset = self.rows.len() * table_bytes;
+                for &row in &changed_state {
+                    batch.push(
+                        storage.address() + (state_offset + row * width * 4) as u64,
+                        state_rows[row * width..].as_ptr() as u64,
+                        width * 4,
+                    );
+                }
+            }
 
             // SAFETY: the destinations are distinct rows of the storage the tables own (one
-            // per slot and group), and the host rows are read during the call.
+            // per slot and table), and the host rows are read during the call.
             unsafe { batch.submit(stream) }?;
         }
         Ok(())
@@ -284,6 +369,7 @@ mod tests {
             position,
             run: block.map(|(first, units)| (UNITS, first, units)),
             reset: false,
+            writable: block.is_some(),
         }
     }
 
@@ -316,15 +402,33 @@ mod tests {
         Ok(())
     }
 
-    /// A state block is a run of the pool's units and has no pooled table: its entries change
-    /// no row.
+    /// A state checkpoint entry writes into the dedicated state table without disturbing attention
+    /// tables, maps read-only or released entries to [`nn::NO_SLOT`], and ignores live/verification
+    /// positions (`>= width`).
     #[test]
-    fn a_state_entry_has_no_pooled_row() -> Result<()> {
+    fn state_entries_populate_only_the_writable_state_checkpoint_table() -> Result<()> {
         let mut pooled = tables();
+        assert_eq!(pooled.state_table()?.expect("state table").dims(), [3, 4]);
 
-        pooled.apply(&[change(1, 1, 1, Some((8, 2)))], None)?;
+        pooled.apply(
+            &[
+                change(1, 1, 1, Some((8, 2))),
+                Change {
+                    slot: 1,
+                    class: 1,
+                    position: 2,
+                    run: Some((UNITS, 10, 2)),
+                    reset: false,
+                    writable: false,
+                },
+                change(1, 1, crate::batch::cache::LIVE, Some((12, 2))),
+            ],
+            None,
+        )?;
         assert!(pooled.host_table(0)?.iter().all(|unit| *unit == 0));
         assert!(pooled.table(1).is_err());
+        let state_rows = pooled.state_rows.as_deref().expect("state rows");
+        assert_eq!(state_rows[0..4], [nn::NO_SLOT, 8, nn::NO_SLOT, nn::NO_SLOT]);
         Ok(())
     }
 

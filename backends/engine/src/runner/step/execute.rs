@@ -385,14 +385,8 @@ impl Forward for StepRunner {
                 true => Some(self.column(Column::StateBlocks, rows)?),
                 false => None,
             },
-            checkpoints: match stateful {
-                true => Some(self.column(Column::Checkpoints, rows)?),
-                false => None,
-            },
-            checkpoint_blocks: match stateful {
-                true => Some(self.column(Column::CheckpointBlocks, rows)?),
-                false => None,
-            },
+            checkpoints: stateful.then(|| prepared.checkpoints.clone()),
+            checkpoint_blocks: stateful.then(|| prepared.checkpoint_blocks.clone()),
             token_blocks: None,
         };
         batch.check()?;
