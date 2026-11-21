@@ -7,11 +7,14 @@
 //! <｜User｜>{user}<｜Assistant｜><think>                     thinking: the model reasons first
 //! ```
 //!
-//! Reuses [`layers::chat`] for OpenAI-compatible conversation decoding, thinking flags, reasoning
-//! effort budgets, and completion serialization.
+//! The conversation is read and validated by the chat library (`chat::conversation`), and a
+//! completion is parsed as `<think>` reasoning from the region the prompt ends in.
 
-use layers::chat::{Conversation, Message, content_completion};
-use uniserve::handler::{Completion, Messages, Processor};
+use chat::conversation::{Content, ContentPart, Conversation, Message};
+use chat::{Formats, output::THINK as REASONING};
+use serde_json::Value;
+use uniserve::checkpoint::Checkpoint;
+use uniserve::processor::{Completion, Messages, Processor, Prompt, Refusal};
 
 const BOS: &str = "<｜begin▁of▁sentence｜>";
 const EOS: &str = "<｜end▁of▁sentence｜>";
@@ -21,20 +24,36 @@ const ASSISTANT: &str = "<｜Assistant｜>";
 const THINK: &str = "<think>";
 const THOUGHT: &str = "</think>";
 
-/// Default reasoning effort budget (`high`) for thinking conversations without an explicit effort.
+/// The reasoning effort budget (`high`) of a thinking conversation that states none.
 const DEFAULT_REASONING_EFFORT: u64 = 75;
+
+/// What DeepSeek-V4.1 writes: `<think>` reasoning, and no tool call its encoding states.
+const FORMATS: Formats = Formats {
+    reasoning: Some(REASONING),
+    tool_calls: None,
+    images: None,
+};
 
 /// DeepSeek-V4.1's processor.
 pub struct Encoding;
 
 impl Processor for Encoding {
-    fn render(&self, messages: &Messages) -> String {
-        let Some(conversation) = Conversation::parse(messages) else {
-            return String::new();
-        };
-        let thinking = conversation.thinking_enabled();
-        let turns = &conversation.messages;
-        let asks = |turn: &Message| matches!(turn.role.as_str(), "user" | "system");
+    fn open(_checkpoint: &Checkpoint) -> uniserve::Result<Self> {
+        Ok(Self)
+    }
+
+    fn render(&self, messages: &Messages) -> Result<Prompt, Refusal> {
+        let conversation = Conversation::read(messages)?;
+        if !conversation.images.is_empty() {
+            return Err(Refusal::of(
+                "messages",
+                "unsupported multimodal content: image_url",
+            ));
+        }
+        let render = &conversation.render;
+        let thinking = thinking(render.template_kwargs.as_ref());
+        let turns: Vec<Turn<'_>> = render.messages.iter().map(Turn::of).collect();
+        let asks = |turn: &Turn<'_>| matches!(turn.role, "user" | "system");
         let last_user = turns.iter().rposition(|turn| turn.role == "user");
 
         let mut prompt = String::from(BOS);
@@ -44,31 +63,30 @@ impl Processor for Encoding {
             prompt.push_str(&format!(
                 "Reasoning Effort: {} (range 1-100, the higher the value, the more thorough \
                  the reasoning)\n\n",
-                conversation.reasoning_effort(DEFAULT_REASONING_EFFORT)
+                reasoning_effort(render.reasoning_effort.as_deref())
             ));
         }
         for (index, turn) in turns.iter().enumerate() {
-            let content = turn.content.text();
-            match turn.role.as_str() {
+            match turn.role {
                 "system" => {
                     if !(thinking && index == 0) {
                         prompt.push_str(SYSTEM);
                     }
-                    prompt.push_str(&content);
+                    prompt.push_str(&turn.content);
                 }
                 "user" => {
                     prompt.push_str(USER);
-                    prompt.push_str(&content);
+                    prompt.push_str(&turn.content);
                 }
                 "assistant" => {
                     if thinking && last_user.is_none_or(|last| index > last) {
-                        prompt.push_str(turn.reasoning_content.as_deref().unwrap_or(""));
+                        prompt.push_str(turn.reasoning.unwrap_or(""));
                         prompt.push_str(THOUGHT);
                     }
-                    prompt.push_str(&content);
+                    prompt.push_str(&turn.content);
                     prompt.push_str(EOS);
                 }
-                _ => prompt.push_str(&content),
+                _ => prompt.push_str(&turn.content),
             }
 
             // A user turn the assistant responds to next opens the assistant's turn, as does a
@@ -83,17 +101,83 @@ impl Processor for Encoding {
                 prompt.push_str(if reasons { THINK } else { THOUGHT });
             }
         }
-        prompt
+
+        // The prompt ends opening the reasoning when its last turn opened with `<think>`.
+        Ok(Prompt {
+            reasoning: prompt.ends_with(THINK),
+            text: prompt,
+            inputs: Vec::new(),
+        })
     }
 
-    /// The completion is the message's content. A thinking request's reasoning precedes a
-    /// `</think>` the model writes, but `parse` is not told whether the request thinks, and
-    /// until the delimiter arrives the text streamed so far is reasoning or content alike: so
-    /// the content is the text as generated, delimiter included.
-    fn parse(&self, completion: &Completion) -> Vec<u8> {
+    /// The completion's reasoning up to the `</think>` the model writes, when the prompt opened
+    /// it, and its content after it, without the end-of-sentence token.
+    fn parse(&self, completion: &Completion) -> uniserve::Result<Vec<u8>> {
         let text = completion.text().trim_end_matches(EOS);
+        let trimmed = Completion::new(text, completion.finished(), completion.reasoning());
 
-        content_completion(text)
+        chat::parse(&FORMATS, &trimmed)
+    }
+}
+
+/// One turn of a conversation as the encoding writes it: its role, its text, and an assistant
+/// turn's reasoning.
+struct Turn<'a> {
+    role: &'static str,
+    content: String,
+    reasoning: Option<&'a str>,
+}
+
+impl<'a> Turn<'a> {
+    fn of(message: &'a Message) -> Self {
+        let text = |content: Option<&Content>| match content {
+            None => String::new(),
+            Some(Content::Text(text)) => text.clone(),
+            Some(Content::Parts(parts)) => parts
+                .iter()
+                .filter_map(|part| match part {
+                    ContentPart::Text { text } => Some(text.as_str()),
+                    ContentPart::Image => None,
+                })
+                .collect(),
+        };
+        let (role, content, reasoning) = match message {
+            Message::System { content } => ("system", text(Some(content)), None),
+            Message::Developer { content, .. } => ("developer", text(Some(content)), None),
+            Message::User { content } => ("user", text(Some(content)), None),
+            Message::Assistant {
+                content, reasoning, ..
+            } => ("assistant", text(content.as_ref()), reasoning.as_deref()),
+            Message::Tool { content, .. } => ("tool", text(Some(content)), None),
+        };
+        Self {
+            role,
+            content,
+            reasoning,
+        }
+    }
+}
+
+/// Whether the template arguments turn thinking on, by `thinking` or `enable_thinking`.
+fn thinking(kwargs: Option<&serde_json::Map<String, Value>>) -> bool {
+    ["thinking", "enable_thinking"].iter().any(|key| {
+        kwargs
+            .and_then(|kwargs| kwargs.get(*key))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    })
+}
+
+/// The reasoning effort budget in `1..=100` a request's `reasoning_effort` names: `low` 50,
+/// `max` 100, a number itself, and anything else the default budget.
+fn reasoning_effort(effort: Option<&str>) -> u64 {
+    match effort {
+        Some("low") => 50,
+        Some("max") => 100,
+        Some(budget) => budget
+            .parse::<u64>()
+            .map_or(DEFAULT_REASONING_EFFORT, |budget| budget.clamp(1, 100)),
+        None => DEFAULT_REASONING_EFFORT,
     }
 }
 
@@ -103,36 +187,36 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn renders_chat_and_thinking_prompts_and_trims_eos_on_parse() {
-        let chat = Messages::new(
-            json!({
-                "messages": [{"role": "user", "content": "hi"}]
-            })
-            .to_string()
-            .into_bytes(),
-        );
-        assert_eq!(
-            Encoding.render(&chat),
-            format!("{BOS}{USER}hi{ASSISTANT}{THOUGHT}")
-        );
+    fn messages(document: serde_json::Value) -> Messages {
+        Messages::new(document.to_string().into_bytes())
+    }
 
-        let thinking = Messages::new(
-            json!({
+    #[test]
+    fn renders_chat_and_thinking_prompts_and_parses_their_completions() {
+        let chat = Encoding
+            .render(&messages(json!({"messages": [{"role": "user", "content": "hi"}]})))
+            .unwrap();
+        assert_eq!(chat.text, format!("{BOS}{USER}hi{ASSISTANT}{THOUGHT}"));
+        assert!(!chat.reasoning);
+
+        let thinking = Encoding
+            .render(&messages(json!({
                 "messages": [{"role": "user", "content": "solve"}],
                 "chat_template_kwargs": {"thinking": true},
                 "reasoning_effort": "low"
-            })
-            .to_string()
-            .into_bytes(),
-        );
-        let rendered = Encoding.render(&thinking);
-        assert!(rendered.contains("Reasoning Effort: 50"));
-        assert!(rendered.ends_with(&format!("{USER}solve{ASSISTANT}{THINK}")));
+            })))
+            .unwrap();
+        assert!(thinking.text.contains("Reasoning Effort: 50"));
+        assert!(thinking.text.ends_with(&format!("{USER}solve{ASSISTANT}{THINK}")));
+        assert!(thinking.reasoning);
 
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&Encoding.parse(&Completion::new(format!("ok{EOS}"), true)))
-                .unwrap();
-        assert_eq!(parsed["content"], "ok");
+        let parse = |text: String, reasoning: bool| -> serde_json::Value {
+            let completion = Completion::new(text, true, reasoning);
+            serde_json::from_slice(&Encoding.parse(&completion).unwrap()).unwrap()
+        };
+        assert_eq!(parse(format!("ok{EOS}"), false)["content"], "ok");
+        let reasoned = parse(format!("plan{THOUGHT}ok{EOS}"), true);
+        assert_eq!(reasoned["reasoning_content"], "plan");
+        assert_eq!(reasoned["content"], "ok");
     }
 }

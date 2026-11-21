@@ -31,18 +31,13 @@
 //! rules) and [`minimax_h3`] (MiniMax-H3's request rules, conditioner prompt and processor). The
 //! model crates read those facts from here.
 
-pub mod chat;
 mod family;
 mod image;
 pub mod minimax_h3;
-pub mod output;
-pub mod processor;
 pub mod protocol;
 pub mod qwen;
 pub mod qwen_vl;
 mod serving;
-#[cfg(test)]
-mod testing;
 mod video;
 mod vocabulary;
 

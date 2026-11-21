@@ -45,6 +45,7 @@ members = [
 
     # Layer 3: WebAssembly packages
     "packages/layers",
+    "packages/chat",
     "packages/builtins",
     "packages/kernels/builtin-kernels",
     "packages/kernels/accept",
@@ -59,7 +60,6 @@ members = [
     "packages/protocols/http-api",
     "packages/protocols/kv-events",
     "packages/protocols/openai",
-    "packages/protocols/processors",
     "packages/protocols/sql-query",
     "packages/protocols/telemetry",
     "packages/schedules/arrival",
@@ -134,6 +134,7 @@ processing = { path = "backends/processing" }
 
 # ---- Layer 3: WebAssembly packages ----
 layers = { path = "packages/layers" }
+chat = { path = "packages/chat" }
 builtin-kernels = { path = "packages/kernels/builtin-kernels" }
 qwen3 = { path = "packages/models/qwen3" }
 qwen36-mtp = { path = "packages/models/qwen36-mtp" }
@@ -142,7 +143,6 @@ dynamo = { path = "packages/protocols/dynamo" }
 http-api = { path = "packages/protocols/http-api" }
 kv-events = { path = "packages/protocols/kv-events" }
 openai = { path = "packages/protocols/openai" }
-processors = { path = "packages/protocols/processors" }
 sql-query = { path = "packages/protocols/sql-query" }
 telemetry = { path = "packages/protocols/telemetry" }
 arrival = { path = "packages/schedules/arrival" }
@@ -175,6 +175,7 @@ crossbeam-utils = "0.8"
 expect-test = "1.5.1"
 float8 = "0.7.0"
 futures = "0.3.31"
+getrandom = "0.3.4"
 half = "2.5.0"
 hf-hub = { version = "0.5.0", default-features = false, features = ["tokio", "ureq", "rustls-tls"] }
 http-body-util = "0.1.3"

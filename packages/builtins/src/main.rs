@@ -12,7 +12,6 @@ fn main() {
     qwen3::register();
     qwen36_mtp::register();
     qwen4_exp::register();
-    processors::register();
     http_api::register();
     openai::register();
     sql_query::register();

@@ -24,16 +24,19 @@ pub mod attention;
 pub mod config;
 mod model;
 pub mod moe;
+mod processor;
 
 pub use config::{Config, LayerType, TextConfig};
 pub use model::{DecoderLayer, Qwen36, Qwen36State};
+pub use processor::Qwen36Processor;
 
 use uniserve::register;
 
 /// The architecture the checkpoint's `config.json` names.
 pub const ARCHITECTURE: &str = "Qwen3_5MoeForConditionalGeneration";
 
-/// Registers the model for checkpoints of [`ARCHITECTURE`].
+/// Registers the model and its processor for checkpoints of [`ARCHITECTURE`].
 pub fn register() {
     register::model::<Qwen36>(ARCHITECTURE);
+    register::processor::<Qwen36Processor>(ARCHITECTURE);
 }
