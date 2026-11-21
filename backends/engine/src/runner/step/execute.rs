@@ -132,15 +132,17 @@ impl StepRunner {
         }
 
         // A member of an expert union agrees the step with the other members, which blocks
-        // until each has entered it, and runs the capacity class that holds it.
+        // until each has entered it, and runs the capacity class that holds it, cut into the
+        // parts the members agreed.
         let bucket = match self.union.as_mut() {
             Some(member) => {
                 let tokens = batch.columns.tokens() as u32;
-                let capacity = member.enter(tokens, batch)?;
+                let asked = experts::asked_parts(&self.buckets, &base);
+                let agreed = member.enter(tokens, asked, batch)?;
 
-                let bucket = at_capacity(&self.graphs, &base, capacity)?;
+                let bucket = at_capacity(&self.graphs, &base, agreed)?;
                 if let Some(stream) = &self.stream {
-                    member.write(capacity, stream)?;
+                    member.write(agreed.capacity, stream)?;
                 }
                 bucket
             }
@@ -295,6 +297,9 @@ impl Forward for StepRunner {
             .or_else(|| self.buckets.iter().find(|b| b.is_prefill()))
             .map_or_else(|| bucket.function.clone(), |b| b.function.clone());
         let joined = Bucket::step(joined_fn, crate::batch::StepMode::DECODE_GREEDY, 1, 1);
+        // The parts the model's step is cut into are the stated bucket's: a join's forward runs
+        // once for each part of the step it joins (`parts`).
+        let parts = bucket.microbatches;
         let bucket = match joins {
             true => &joined,
             false => bucket,
@@ -476,14 +481,18 @@ impl Forward for StepRunner {
             None => parameters.narrow(1, 0, 0)?,
             Some(_) => parameters.clone(),
         };
-        let function = bucket.function.as_ref();
-        let step_out = self.model.step(
-            function,
-            &batch,
-            (&ids, &batch.logits_rows, &sampling_param),
-            (&pages, state, exchange.as_ref()),
-            Some(&record),
-        )?;
+        // The model's step, cut into the bucket's microbatches (`parts`); everything before it
+        // and after it computes over the step's whole rows.
+        let step = Step {
+            function: bucket.function.as_ref(),
+            batch: &batch,
+            inputs: (&ids, &batch.logits_rows, &sampling_param),
+            pages: &pages,
+            state,
+            exchange: exchange.as_ref(),
+            record: &record,
+        };
+        let step_out = self.step_model(&step, parts, joins)?;
         if joins {
             return Ok(Vec::new());
         }
@@ -1512,17 +1521,18 @@ pub(super) fn stated(
     Ok((buckets, layout))
 }
 
-/// The smallest captured capacity class of `bucket` that holds a step of `capacity` rows a
-/// member.
-pub(super) fn at_capacity(graphs: &Graphs, bucket: &Bucket, capacity: u32) -> Result<Bucket> {
-    let stated = bucket.at_capacity(0);
+/// The captured graph of `bucket`'s shape that serves the expert step `agreed`: the smallest
+/// capacity class that holds its rows a member, cut into its parts.
+pub(super) fn at_capacity(graphs: &Graphs, bucket: &Bucket, agreed: Agreed) -> Result<Bucket> {
+    let stated = bucket.at_capacity(0).in_parts(agreed.parts);
 
     graphs
-        .select(|held| held.at_capacity(0) == stated && held.capacity >= capacity)
+        .select(|held| held.at_capacity(0) == stated && held.capacity >= agreed.capacity)
         .ok_or_else(|| {
             Error::Invariant(format!(
-                "no captured graph of bucket {bucket} holds an expert step of {capacity} rows a \
-                 member"
+                "no captured graph of bucket {bucket} holds an expert step of {} rows a member \
+                 in {} parts",
+                agreed.capacity, agreed.parts
             ))
         })
 }

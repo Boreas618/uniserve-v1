@@ -525,12 +525,18 @@ impl Drop for Capture {
 
 /// The stream's capture status and the graph being captured
 /// (`cuStreamGetCaptureInfo_v3`).
-///
-/// The dependency and edge-data arrays are asked for, though unread: the
-/// driver refuses a query that asks for a capture's dependencies without their
-/// edge data when one of them carries non-default data
-/// (`CUDA_ERROR_LOSSY_QUERY`), as a programmatic dependent launch's does.
 fn capture_info(stream: &Stream) -> Result<(sys::CUstreamCaptureStatus, Handle)> {
+    let (status, graph, _) = capture_state(stream)?;
+    Ok((status, graph))
+}
+
+/// The stream's capture status, the graph being captured and the nodes the next operation
+/// captured on the stream depends on (`cuStreamGetCaptureInfo_v3`).
+///
+/// The edge-data array is asked for, though unread: the driver refuses a query that asks for a
+/// capture's dependencies without their edge data when one of them carries non-default data
+/// (`CUDA_ERROR_LOSSY_QUERY`), as a programmatic dependent launch's does.
+fn capture_state(stream: &Stream) -> Result<(sys::CUstreamCaptureStatus, Handle, Vec<Handle>)> {
     let driver = driver::driver()?;
     let mut status = 0;
     let mut id = 0u64;
@@ -555,5 +561,171 @@ fn capture_info(stream: &Stream) -> Result<(sys::CUstreamCaptureStatus, Handle)>
         },
         "cuStreamGetCaptureInfo_v3",
     )?;
-    Ok((status, graph))
+
+    let nodes = if dependencies.is_null() || count == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: the driver states `count` node handles at `dependencies`, valid until the
+        // next capture call on the stream, and they are copied here before any.
+        unsafe { std::slice::from_raw_parts(dependencies, count) }.to_vec()
+    };
+    Ok((status, graph, nodes))
+}
+
+/// `CU_STREAM_SET_CAPTURE_DEPENDENCIES`: a capture dependency update that replaces the stream's
+/// dependencies rather than adding to them.
+const SET_CAPTURE_DEPENDENCIES: u32 = 1;
+
+/// A node of a graph that streams are being captured into: a point of the capture that work
+/// captured later, on any stream of the same capture, is ordered after ([`fence`]), or that an
+/// earlier point is ordered before ([`CaptureNode::precede`]).
+///
+/// It names an empty node, which orders its dependencies and does no work. The handle is valid
+/// while the capture is in progress and in the template the capture ends with; it is used only
+/// during the capture, on the capturing thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureNode {
+    graph: Handle,
+    node: Handle,
+}
+
+// SAFETY: the node is an immutable pair of driver handles, passed only to graph calls that the
+// driver accepts from any thread.
+unsafe impl Send for CaptureNode {}
+// SAFETY: as for Send above.
+unsafe impl Sync for CaptureNode {}
+
+/// Ends what `stream` captured so far at one point: adds an empty node to the graph the stream
+/// is being captured into, depending on every node the stream's next operation would depend on
+/// and on `after`, and makes it the stream's only dependency, so every operation captured on the
+/// stream from here on follows it (`cuGraphAddEmptyNode`, `cuStreamUpdateCaptureDependencies`).
+///
+/// Its edges are full dependencies: a programmatic dependent launch's early start does not reach
+/// across a fence.
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] for a stream that is not being captured or a node of `after` that
+/// belongs to another capture's graph; the driver's refusal.
+pub fn fence(stream: &Stream, after: &[CaptureNode]) -> Result<CaptureNode> {
+    let (status, graph, mut dependencies) = capture_state(stream)?;
+    if status != sys::CU_STREAM_CAPTURE_STATUS_ACTIVE {
+        return Err(Error::invalid(format!(
+            "a fence on a stream whose capture is in status {status}"
+        )));
+    }
+    for earlier in after {
+        if earlier.graph != graph {
+            return Err(Error::invalid(
+                "a fence after a node of another capture's graph",
+            ));
+        }
+        if !dependencies.contains(&earlier.node) {
+            dependencies.push(earlier.node);
+        }
+    }
+
+    let driver = driver::driver()?;
+    let mut node: Handle = std::ptr::null_mut();
+    driver.check(
+        // SAFETY: the graph is the one being captured, to which the driver allows adding nodes
+        // during the capture; the dependency array holds `len` nodes of it, and the driver
+        // writes the new node's handle to the local `node`.
+        unsafe {
+            (driver.graph_add_empty_node)(
+                &mut node,
+                graph,
+                dependencies.as_ptr(),
+                dependencies.len(),
+            )
+        },
+        "cuGraphAddEmptyNode",
+    )?;
+    driver.check(
+        // SAFETY: the stream is being captured into `graph`, of which `node` is a node; a null
+        // edge-data array gives the edge default data.
+        unsafe {
+            (driver.stream_update_capture_dependencies)(
+                stream.handle(),
+                &mut node,
+                std::ptr::null(),
+                1,
+                SET_CAPTURE_DEPENDENCIES,
+            )
+        },
+        "cuStreamUpdateCaptureDependencies_v2",
+    )?;
+    Ok(CaptureNode { graph, node })
+}
+
+/// Resumes `stream`'s capture from `nodes`: the next operation captured on the stream depends on
+/// exactly those nodes, whatever it captured since (`cuStreamUpdateCaptureDependencies`). Work
+/// captured on one stream from two such points forms two branches of the graph, which only the
+/// nodes between them order.
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] for a stream that is not being captured, no node, or a node of
+/// another capture's graph; the driver's refusal.
+pub fn resume(stream: &Stream, nodes: &[CaptureNode]) -> Result<()> {
+    let (status, graph, _) = capture_state(stream)?;
+    if status != sys::CU_STREAM_CAPTURE_STATUS_ACTIVE {
+        return Err(Error::invalid(format!(
+            "a capture resumed on a stream whose capture is in status {status}"
+        )));
+    }
+    if nodes.is_empty() || nodes.iter().any(|node| node.graph != graph) {
+        return Err(Error::invalid(
+            "a capture resumes from nodes of its own graph",
+        ));
+    }
+
+    let mut handles: Vec<Handle> = nodes.iter().map(|node| node.node).collect();
+    let driver = driver::driver()?;
+    driver.check(
+        // SAFETY: the stream is being captured into `graph`, of which every handle is a node; a
+        // null edge-data array gives every edge default data.
+        unsafe {
+            (driver.stream_update_capture_dependencies)(
+                stream.handle(),
+                handles.as_mut_ptr(),
+                std::ptr::null(),
+                handles.len(),
+                SET_CAPTURE_DEPENDENCIES,
+            )
+        },
+        "cuStreamUpdateCaptureDependencies_v2",
+    )
+}
+
+impl CaptureNode {
+    /// Orders `later` after this node (`cuGraphAddDependencies`), whichever of the two was
+    /// captured first: what a capture's streams can order only once both points exist.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for nodes of two graphs; the driver's refusal. An edge that
+    /// closes a cycle is refused at the latest when the graph is instantiated.
+    pub fn precede(&self, later: &CaptureNode) -> Result<()> {
+        if self.graph != later.graph {
+            return Err(Error::invalid("an order between nodes of two graphs"));
+        }
+
+        let driver = driver::driver()?;
+        driver.check(
+            // SAFETY: both nodes belong to the live graph under capture, to which the driver
+            // allows adding edges during the capture; a null edge-data array gives the edge
+            // default data.
+            unsafe {
+                (driver.graph_add_dependencies)(
+                    self.graph,
+                    &self.node,
+                    &later.node,
+                    std::ptr::null(),
+                    1,
+                )
+            },
+            "cuGraphAddDependencies_v2",
+        )
+    }
 }

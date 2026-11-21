@@ -331,6 +331,125 @@ impl TokenBatch {
         Ok(())
     }
 
+    /// The batch of rows `rows` of this one, a batch laid out at one stride (a decode or a
+    /// verification, [`Self::span`]): what one part of a step cut into microbatches computes.
+    ///
+    /// The part's columns are views of this batch's, its tokens `rows.start · span ..
+    /// rows.end · span`. What addresses tokens by their place in the batch is made the part's own:
+    /// the query and state offsets begin at zero and end at the part's live tokens, the logits
+    /// rows name the part's hidden rows (a row that names none, or a padding row's zero, names
+    /// the part's first), and `live_tokens` holds the batch's live tokens that fall in the part.
+    /// These are computed on the device, so a captured step derives them from each replay's
+    /// columns.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Shape`] for a batch that is not laid out at one stride, rows outside it or none,
+    /// or one that lends content; the device's refusal.
+    pub fn part(&self, rows: std::ops::Range<usize>) -> Result<Self> {
+        const OWNER: &str = "TokenBatch";
+
+        let span = self.span();
+        if span == 0 || rows.is_empty() || rows.end > self.rows() {
+            return Err(Error::shape(
+                OWNER,
+                format!(
+                    "rows {rows:?} of a batch of {} rows at a stride of {span} tokens",
+                    self.rows()
+                ),
+            ));
+        }
+        if self.content.is_some() {
+            return Err(Error::shape(
+                OWNER,
+                "a batch that lends content is not cut into parts".to_owned(),
+            ));
+        }
+
+        let (first, count) = (rows.start, rows.len());
+        let (start, tokens) = (first * span, count * span);
+        let device = self.seq_lens.device();
+        let at = |value: usize| -> Result<Tensor> {
+            let value = u32::try_from(value)
+                .map_err(|_| Error::shape(OWNER, format!("token {value} past u32")))?;
+            Ok(Tensor::full(value, 1, device)?)
+        };
+        let (begin, end) = (at(start)?, at(start + tokens)?);
+
+        // Offsets begin at the part's first row's: the rows before it hold every token before
+        // the part's first row, or the batch's live tokens when it lies past them.
+        let offsets = |offsets: &Tensor| -> Result<Tensor> {
+            let part = offsets.narrow(0, first, count + 1)?;
+            Ok(part.broadcast_sub(&part.narrow(0, 0, 1)?)?)
+        };
+
+        // A hidden row of the batch at or past the part's first token, or the part's first for
+        // one before it: the zero a padding row names, which its discarded sample reads.
+        let hidden = |rows: &Tensor| -> Result<Tensor> {
+            Ok(rows.broadcast_maximum(&begin)?.broadcast_sub(&begin)?)
+        };
+        let logits_rows = match self.logits_rows.elem_count() {
+            per_token if per_token == self.tokens() => {
+                hidden(&self.logits_rows.narrow(0, start, tokens)?)?
+            }
+            _ => hidden(&self.logits_rows.narrow(0, first, count)?)?,
+        };
+
+        let by_row = |column: &Option<Tensor>| -> Result<Option<Tensor>> {
+            Ok(column
+                .as_ref()
+                .map(|column| column.narrow(0, first, count))
+                .transpose()?)
+        };
+        let by_token = |column: &Option<Tensor>| -> Result<Option<Tensor>> {
+            Ok(column
+                .as_ref()
+                .map(|column| column.narrow(0, start, tokens))
+                .transpose()?)
+        };
+
+        Ok(Self {
+            positions: self.positions.narrow(0, start, tokens)?,
+            slot_mapping: self.slot_mapping.narrow(0, start, tokens)?,
+            seq_lens: self.seq_lens.narrow(0, first, count)?,
+            query_offsets: offsets(&self.query_offsets)?,
+            queries: self.queries.narrow(0, first, count)?,
+            logits_rows,
+            decode: self.decode,
+            page_size: self.page_size,
+            num_tokens: u32::try_from(tokens)
+                .map_err(|_| Error::shape(OWNER, format!("{tokens} tokens past u32")))?,
+            max_kv_len: self.max_kv_len,
+            content: None,
+            live_tokens: self
+                .live_tokens
+                .as_ref()
+                .map(|live| -> Result<Tensor> {
+                    Ok(live
+                        .broadcast_maximum(&begin)?
+                        .broadcast_minimum(&end)?
+                        .broadcast_sub(&begin)?)
+                })
+                .transpose()?,
+            token_ids: by_token(&self.token_ids)?,
+            token_history: by_row(&self.token_history)?,
+            state_offsets: self.state_offsets.as_ref().map(offsets).transpose()?,
+            state_lens: by_row(&self.state_lens)?,
+            state_blocks: by_row(&self.state_blocks)?,
+            checkpoints: by_row(&self.checkpoints)?,
+            checkpoint_blocks: by_row(&self.checkpoint_blocks)?,
+            token_blocks: by_token(&self.token_blocks)?,
+            parents: by_token(&self.parents)?,
+            // `[2, tokens]`: each draw's row, its part's tokens laid out whole.
+            draws: self
+                .draws
+                .as_ref()
+                .map(|draws| draws.narrow(1, start, tokens)?.contiguous())
+                .transpose()?,
+            accept_rates: self.accept_rates.clone(),
+        })
+    }
+
     /// Checks the state columns against each other: the five of the state rows present together,
     /// one U32 entry per state row each and the offsets one more, and the token blocks, when
     /// present, one per token of the state rows.

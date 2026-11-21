@@ -17,6 +17,7 @@ pub mod fingerprint;
 pub mod kernel;
 mod linear;
 mod media;
+pub mod microbatch;
 pub mod moe;
 mod sequence;
 mod sources;

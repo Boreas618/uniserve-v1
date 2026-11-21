@@ -59,6 +59,51 @@ pub struct Scores {
     pub candidates: Option<(Tensor, Tensor)>,
 }
 
+impl Sampling {
+    /// The record of the sampled rows `rows` of this one: what one part of a step cut into
+    /// microbatches samples under. Every per-row column is a view of its rows, so what the part's
+    /// step writes (its validity, its scores) lands in this record's rows; the slots' penalty
+    /// counts, the bias rows and the ban masks are the step's whole, which the rows address by
+    /// slot and by mask.
+    ///
+    /// # Errors
+    ///
+    /// Rows the record does not hold.
+    pub fn part(&self, rows: std::ops::Range<usize>) -> tensor::Result<Self> {
+        let (first, count) = (rows.start, rows.len());
+        let narrow = |column: &Tensor| column.narrow(0, first, count);
+        let optional = |column: &Option<Tensor>| column.as_ref().map(narrow).transpose();
+
+        Ok(Self {
+            parameters: narrow(&self.parameters)?,
+            slots: narrow(&self.slots)?,
+            counts: self.counts.clone(),
+            bias: self.bias.clone(),
+            adjustments: narrow(&self.adjustments)?,
+            bans: self.bans.clone(),
+            draws: optional(&self.draws)?,
+            extras: optional(&self.extras)?,
+            valid: optional(&self.valid)?,
+            scores: self
+                .scores
+                .as_ref()
+                .map(|scores| scores.part(first, count))
+                .transpose()?,
+            drafts: self
+                .drafts
+                .as_ref()
+                .map(|drafts| -> tensor::Result<[Tensor; 3]> {
+                    Ok([
+                        narrow(&drafts[0])?,
+                        narrow(&drafts[1])?,
+                        narrow(&drafts[2])?,
+                    ])
+                })
+                .transpose()?,
+        })
+    }
+}
+
 impl Scores {
     /// The scores in the order a step's outputs state them: the log-probabilities and the ranks,
     /// then the candidates' values and tokens when the step reports any.
@@ -68,6 +113,23 @@ impl Scores {
             outputs.extend([values, ids]);
         }
         outputs
+    }
+
+    /// The scores of the `count` rows from `first`, views of these.
+    fn part(&self, first: usize, count: usize) -> tensor::Result<Self> {
+        let narrow = |column: &Tensor| column.narrow(0, first, count);
+
+        Ok(Self {
+            logprobs: narrow(&self.logprobs)?,
+            ranks: narrow(&self.ranks)?,
+            candidates: self
+                .candidates
+                .as_ref()
+                .map(|(values, ids)| -> tensor::Result<(Tensor, Tensor)> {
+                    Ok((narrow(values)?, narrow(ids)?))
+                })
+                .transpose()?,
+        })
     }
 }
 
