@@ -1509,3 +1509,72 @@ fn step_tuning_applies_immediately_on_retune() {
     assert_eq!(kv.boundary_interval, NonZeroU32::new(4).unwrap());
     assert_eq!(kv.state_interval, NonZeroU32::new(8).unwrap());
 }
+
+/// A `Lend` takes every entry of its owner away from the device block tables before it is
+/// stamped, as a `Release` takes the entries it names: an allocation of the owner written before
+/// the lend and responded to after its stamp is not mapped, so the slot the owner leaves holds
+/// none of its entries and the next owner attached there maps the same positions.
+#[test]
+fn an_allocation_responded_after_its_owners_lend_is_stamped_is_not_mapped() {
+    let mut bench = bench(1024);
+    bench.attach(&[(A, OWNER_A, 3)]);
+    bench.scheduler.submit(allocate(OWNER_A, KV, 0, 1));
+    bench.scheduler.post().unwrap();
+    let taken = bench.take();
+    let [(allocation, _)] = taken[..] else {
+        panic!("one request was written: {taken:?}");
+    };
+
+    let lend = runtime::Request::Lend {
+        owner: OWNER_A,
+        lease: 1,
+        after: Vec::new(),
+    };
+    bench.scheduler.submit(lend.clone());
+    let stamps = bench.stamps();
+    assert_eq!(stamps, [(A, lend)]);
+
+    let allocated = Completion::Allocated {
+        runs: vec![(4, 9, 1)],
+        evicted: Vec::new(),
+    };
+    bench.complete(allocation, &allocated);
+    assert!(bench.responses().is_empty());
+    let maps = bench.maps();
+    assert!(maps.is_empty(), "{maps:?}");
+
+    // The rank's tables of group A, fed what its executor was passed in order: the owner's
+    // attachment, the lend's stamp and every map. Owner 12, attached in the slot next, maps the
+    // position the lent owner's allocation named.
+    let mut tables = crate::memory::tables::BlockTables::new(A, &[4, 7], &[(4, 1 << 20)]);
+    let attach = |owner| runtime::Request::Attach { owner, group: A };
+    let attached = Completion::Attached { slot: 3 };
+    tables
+        .map(3, runtime::RequestId(1), &attach(OWNER_A), &attached)
+        .unwrap();
+    for (_, stamped) in &stamps {
+        tables.apply(stamped).unwrap();
+    }
+    for (_, slot, id, request, completion) in &maps {
+        tables.map(*slot, *id, request, completion).unwrap();
+    }
+
+    let next = OwnerId(12);
+    tables
+        .map(3, runtime::RequestId(2), &attach(next), &attached)
+        .unwrap();
+    let reallocated = Completion::Allocated {
+        runs: vec![(4, 11, 1)],
+        evicted: Vec::new(),
+    };
+    tables
+        .map(
+            3,
+            runtime::RequestId(3),
+            &allocate(next, KV, 0, 1),
+            &reallocated,
+        )
+        .unwrap();
+    assert_eq!(tables.run(3, KV, 0), Some((4, 11, 1)));
+    assert_eq!(tables.slot(OWNER_A), None);
+}
