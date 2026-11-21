@@ -105,7 +105,8 @@ class Kernel:
 
     ``signature`` maps each parameter the kernel takes at a launch, in its
     parameter order, to its type as a module's signature spells one (``*bf16``,
-    ``i32``); ``shared`` is a block's dynamic shared memory in bytes.
+    ``i32``); ``shared`` is a block's dynamic shared memory in bytes;
+    ``num_ctas`` is the 1-D thread-block cluster size (1 when unclustered).
     """
 
     name: str
@@ -113,6 +114,7 @@ class Kernel:
     signature: Mapping[str, str]
     shared: int = 0
     pdl: bool = False
+    num_ctas: int = 1
 
 
 @dataclasses.dataclass(frozen=True)
@@ -389,7 +391,7 @@ def cubin(request: Request, unit: Unit, kernel: Kernel) -> None:
     metadata = {
         "name": kernel.name,
         "num_warps": kernel.warps,
-        "num_ctas": 1,
+        "num_ctas": kernel.num_ctas,
         "shared": kernel.shared,
         "launch_pdl": bool(kernel.pdl and request.target.dependent_launch),
         "launch_cooperative_grid": False,
