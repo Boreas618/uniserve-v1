@@ -17,6 +17,10 @@ pub struct Blocks {
     /// `[rows, width]` U32: the blocks each row holds in position order, block `0` where it
     /// holds none (the padding block no position is written to).
     pub tables: Tensor,
+    /// `[rows, width]` U32, entry for entry of `tables`: non-zero where the step may write the
+    /// entry's block (a private block of the row's), zero where it only reads it (a shared
+    /// block, one committed or replicated) and on the padding.
+    pub writable: Tensor,
     /// Positions of one block.
     pub block_size: u32,
     /// The keys and the values, `[layers, blocks, block_size, kv_heads, head_dim]` each, in the
@@ -52,6 +56,7 @@ impl Blocks {
     pub fn gathered(&self, rows: &Tensor) -> nn::Result<Self> {
         Ok(Self {
             tables: self.tables.index_select(rows, 0)?,
+            writable: self.writable.index_select(rows, 0)?,
             ..self.clone()
         })
     }

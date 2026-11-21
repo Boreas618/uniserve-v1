@@ -141,6 +141,7 @@ fn meta_blocks(
 
     Blocks {
         tables: meta((rows, row_pages), DType::U32),
+        writable: meta((rows, row_pages), DType::U32),
         block_size: PAGE_TOKENS,
         planes: [plane(), plane()],
         flags: [flags(DType::U8), flags(DType::U8)],

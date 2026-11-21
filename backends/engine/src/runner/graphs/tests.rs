@@ -99,6 +99,7 @@ fn unread() -> Blocks {
     let meta = |dims: &[usize], dtype| ops::meta_tensor(dims, dtype).unwrap();
     Blocks {
         tables: meta(&[1, 1], DType::U32),
+        writable: meta(&[1, 1], DType::U32),
         block_size: 1,
         planes: [
             meta(&[1, 1, 1, 1, 1], DType::BF16),

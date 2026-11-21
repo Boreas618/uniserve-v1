@@ -241,11 +241,18 @@ impl Mtp {
         let pos_shape = positions.shape();
         let pos_axes = if pos_shape.len() == 2 { pos_shape[0] } else { 1 };
 
-        // Read the lent MTP page metadata (`tables`, `lengths`, `queries`, `page`).
-        let (tables, lengths, queries, page) = {
+        // Read the lent MTP page metadata (`tables` and their `writable` bits, `lengths`,
+        // `queries`, `page`): a draft writes only the blocks the step may write.
+        let (tables, writable, lengths, queries, page) = {
             let (_, present) = context.split();
             let pages = context::pages(present, 0, KEYS)?;
-            (pages.tables, pages.lengths, pages.queries, pages.page)
+            (
+                pages.tables,
+                pages.writable,
+                pages.lengths,
+                pages.queries,
+                pages.page,
+            )
         };
         let max_pages = tables.shape().get(1).copied().unwrap_or(1);
         let vocab_cap = self.vocab_size.saturating_sub(1);
@@ -284,6 +291,7 @@ impl Mtp {
                 Arg::Read(&lengths),
                 Arg::Read(&queries),
                 Arg::Read(&tables),
+                Arg::Read(&writable),
                 Arg::Read(chosen_or_committed),
                 Arg::Read(commit_arg),
                 Arg::Read(next),
@@ -305,7 +313,7 @@ impl Mtp {
                 Arg::from(usize::from(is_verify)),
             ],
         )?;
-        drop((lengths, queries, tables));
+        drop((lengths, queries, tables, writable));
 
         // 2. Entry pass over all tokens of the step, reusing the target model's RoPE factors.
         let unbound = Tensor::unbound();

@@ -546,11 +546,12 @@ impl Planes {
     /// columns of every unit, `[layers, span · units, block_size / span, kv_heads, head_dim]`
     /// keys and values, the flags and scales of the same cells as `[layers, span · units, 1, 1,
     /// 1]`, and the index keys of a group that keeps them as `[layers, span · units, (block_size /
-    /// span) / ratio, width]`, with `tables` and `workspace` as the caller lends them.
+    /// span) / ratio, width]`, with `tables`, their `writable` bits and `workspace` as the
+    /// caller lends them.
     pub(crate) fn blocks(
         &self,
         group: &GroupLayout,
-        tables: Tensor,
+        (tables, writable): (Tensor, Tensor),
         workspace: Tensor,
     ) -> Result<Blocks> {
         let span = self.layout.group_span(group);
@@ -563,7 +564,7 @@ impl Planes {
             )));
         }
 
-        self.column_blocks(group, span, tokens, (tables, workspace))
+        self.column_blocks(group, span, tokens, (tables, writable, workspace))
     }
 
     /// The state group's fields as a forward is lent them: per recurrent layer, per field of
@@ -599,7 +600,7 @@ impl Planes {
         group: &GroupLayout,
         span: u32,
         tokens: u32,
-        (tables, workspace): (Tensor, Tensor),
+        (tables, writable, workspace): (Tensor, Tensor, Tensor),
     ) -> Result<Blocks> {
         if u64::from(tokens) * group.row_bytes() != self.layout.plane_bytes {
             return Err(Error::Invariant(format!(
@@ -638,6 +639,7 @@ impl Planes {
 
         Ok(Blocks {
             tables,
+            writable,
             block_size: tokens,
             planes: [value(0)?, value(1)?],
             flags: [flags(0)?, flags(1)?],
@@ -1703,7 +1705,11 @@ mod tests {
         let group = dense.layout.group(0).unwrap().clone();
         let none = |dims: &[usize], dtype| ops::meta_tensor(dims, dtype).unwrap();
         let lent = |planes: &Planes, group: &GroupLayout| {
-            planes.blocks(group, none(&[1, 1], DType::U32), none(&[64], DType::U8))
+            planes.blocks(
+                group,
+                (none(&[1, 1], DType::U32), none(&[1, 1], DType::U32)),
+                none(&[64], DType::U8),
+            )
         };
 
         let blocks = lent(&dense, &group)?;
@@ -1741,8 +1747,11 @@ mod tests {
             let group = layout.group(0).unwrap().clone();
             let planes = Planes::meta(Arc::new(layout), 8)?;
 
-            let blocks =
-                planes.blocks(&group, none(&[1, 1], DType::U32), none(&[64], DType::U8))?;
+            let blocks = planes.blocks(
+                &group,
+                (none(&[1, 1], DType::U32), none(&[1, 1], DType::U32)),
+                none(&[64], DType::U8),
+            )?;
             let index_keys = blocks.index_keys(1)?.expect("the layer keeps index keys");
             assert_eq!(
                 (index_keys.dims(), index_keys.dtype()),
@@ -1758,8 +1767,11 @@ mod tests {
         assert_eq!(layout.group_span(&spanned), 4);
         let planes = Planes::meta(Arc::new(layout), 8)?;
 
-        let blocks =
-            planes.blocks(&spanned, none(&[1, 1], DType::U32), none(&[64], DType::U8))?;
+        let blocks = planes.blocks(
+            &spanned,
+            (none(&[1, 1], DType::U32), none(&[1, 1], DType::U32)),
+            none(&[64], DType::U8),
+        )?;
         assert_eq!(blocks.planes(0)?.0.dims(), [32, 16, 1, 8]);
         assert_eq!(
             blocks

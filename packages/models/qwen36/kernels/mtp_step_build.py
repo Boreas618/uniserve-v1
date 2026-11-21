@@ -17,6 +17,7 @@ def compile(request):
             "lengths": "*u32",
             "queries": "*u32",
             "tables": "*u32",
+            "writable": "*u32",
             "chosen": "*u32",
             "commit": "*u32",
             "next": "*u32",
