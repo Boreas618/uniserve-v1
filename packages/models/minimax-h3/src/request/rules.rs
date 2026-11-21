@@ -26,19 +26,19 @@
 
 use std::num::NonZeroU32;
 
-use qwen3_vl::{ProcessorConfig, sample_frames};
+use qwen3_vl::{ProcessorConfig, VisionGrid, sample_frames};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use uniserve::video::{
-    ConditionMedia, ConditionRole, ConditionVision, ImageFit, Resolution, VisionGrid,
-};
 
 use super::video::frames::requested_frames;
 use super::video::media::{
     AudioMetadata, ImageMetadata, MediaMetadata, VideoMetadata, resampled_len,
 };
 use super::video::resolution::{CoverCrop, cover_crop};
-use super::video::{ConditionInput, InputError, Length, Reference, ReferenceKind, VideoSpec};
+use super::video::{
+    ConditionInput, ConditionMedia, ConditionRole, ConditionVision, ImageFit, InputError, Length,
+    Reference, ReferenceKind, Resolution, VideoSpec,
+};
 use super::{
     AUDIO_SAMPLE_RATE, ConditionPacking, FPS, FRAMES, MIN_SECONDS, PATCH_PIXELS, RESOLUTION_RULE,
     ReferenceLimits, VideoTask, audio_latents, patch_rows, track_rows,
@@ -196,8 +196,8 @@ impl AudioClip {
     }
 
     /// What the media reader decodes.
-    const fn media(&self) -> uniserve::video::AudioClip {
-        uniserve::video::AudioClip {
+    const fn media(&self) -> super::video::AudioClip {
+        super::video::AudioClip {
             sample_rate: self.sample_rate,
             start_sample: self.start_sample,
             source_samples: self.source_samples,
@@ -358,7 +358,7 @@ impl PreparedCondition {
             Preparation::Video(clip) => (
                 ConditionRole::Reference,
                 ConditionMedia::Video {
-                    clip: uniserve::video::VideoClip {
+                    clip: super::video::VideoClip {
                         resolution: clip.resolution,
                         start_frame: clip.start_frame,
                         frames: clip.frames,

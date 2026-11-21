@@ -75,8 +75,7 @@ use storage::runtime::{GroupId, Open, Opened, Segments};
 
 use super::ranks::{
     Backing, FIRST_GENERATION, Keys, LoadedRank, Meeting, ModelRunner, Place, Resolved, bind,
-    capacities, group_numbers, keep_warm_slots, kept_regions, layout, load_ranks, open_ranks,
-    served, spawn, standby,
+    capacities, group_numbers, layout, load_ranks, open_ranks, served, spawn, standby,
 };
 use super::shapes::{lowered, step_budget};
 use super::{epoch, operations};
@@ -140,10 +139,6 @@ pub struct Engine {
     pub(crate) counters: Arc<Mutex<Option<Counters>>>,
     /// The streams the counters record, by the name they state (`device`, `copy`).
     pub(crate) streams: Arc<Vec<(&'static str, platform::Stream)>>,
-    /// The video denoiser of a denoising rank of this process as its family describes it to
-    /// request processing (`nn::family::Description::details`), which the daemon binds the video
-    /// processor with; empty for an engine that generates no video.
-    pub(crate) video: Vec<u8>,
     /// On the scheduler node, whether the device regions the start opened map segments another
     /// epoch created: the engine names the serving epoch's regions (one of its layout and page
     /// shapes), which keep their memory through a switch, rather than regions of its own
@@ -375,7 +370,6 @@ impl Engine {
             liveness: None,
             counters: Arc::new(Mutex::new(None)),
             streams: Arc::new(Vec::new()),
-            video: Vec::new(),
             shares_regions: None,
         })
     }
@@ -436,7 +430,6 @@ impl Engine {
             tuning: _,
             max_running_requests: _,
             served: _,
-            video: _,
             shares_regions: _,
         } = self;
         let mut result: Result<()> = Ok(());
@@ -561,14 +554,7 @@ pub(crate) fn start(
     // kernel sources the launch records.
     crate::modules::kernels::serve(launch)?;
 
-    // Resolve packaged video families when a deployment package registers one for this checkpoint.
-    let checkpoint = Path::new(&launch.engine_config.model.model);
-    let builtins = &launch.engine_config.builtins;
-    let video_family = match &launch.engine_config.package {
-        Some(package) => crate::package::pipeline::family(builtins, package, checkpoint)?,
-        None => None,
-    };
-    let model_runner = ModelRunner::of_with_video(launch, video_family)?;
+    let model_runner = ModelRunner::of(launch)?;
     let meta = launch.engine_config.device.device == DeviceKind::Meta;
 
     // The built-in kernels as the base every generation resolves its calls in, keyed for the
@@ -701,7 +687,6 @@ pub(crate) fn start(
     // before it responded.
     let binding = weight_binding(launch, &model_runner, &ranks, &workers, remotes.clone())?;
     if !standby(launch) {
-        keep_warm_slots(&mut ranks)?;
         // Beside a serving epoch that holds the quota, the warm processes may pass it by more
         // than this start's own segments give back: the serving epoch gives the rest first.
         epoch::ask_warm_room(&head, &binding, room.as_ref())?;
@@ -734,20 +719,10 @@ pub(crate) fn start(
     let mut capacities = capacities(&ranks, &open, (&peers, stated_by_peers))?;
     served(&mut capacities, (&ranks, &workers), &open)?;
 
-    for (region, units) in kept_regions(launch, &ranks, &open, &capacities)? {
-        head.keep_units(region, units)?;
-    }
     let (open, opened) = head
         .session()
         .map(|(open, opened)| (open.clone(), opened.clone()))
         .context("the session with the buffer pool is not open")?;
-    let video = ranks
-        .iter()
-        .filter_map(|rank| rank.video().ok())
-        .map(|video| &video.description)
-        .find(|description| !description.is_empty())
-        .cloned()
-        .unwrap_or_default();
     drop(ranks);
 
     let head = Arc::new(Mutex::new(head));
@@ -792,7 +767,6 @@ pub(crate) fn start(
     engine.counters = Arc::new(Mutex::new(counters));
     engine.streams = Arc::new(streams);
     engine.head = Some(head);
-    engine.video = video;
     engine.shares_regions = shares_regions;
     if !remotes.is_empty() {
         engine.liveness = Some(liveness);
@@ -928,10 +902,6 @@ fn start_peer(
     )?;
     warm_up(&workers)?;
 
-    if !standby(launch) {
-        keep_warm_slots(&mut ranks)?;
-    }
-
     let streams: Vec<(&'static str, platform::Stream)> = ranks
         .iter()
         .flat_map(|rank| rank.streams.iter().cloned())
@@ -1012,7 +982,6 @@ fn start_peer(
         groups: Some(route),
         binding,
         head: None,
-        video: Vec::new(),
         shares_regions: None,
         remotes: Vec::new(),
         upstream: Some(upstream),

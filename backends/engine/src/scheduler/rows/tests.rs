@@ -114,7 +114,6 @@ fn row(
         attachments: vec![(A, OwnerId(id), slot, true)],
         scheduled: BTreeMap::new(),
         completed: BTreeMap::new(),
-        plan: None,
         early: Vec::new(),
         blocks: Vec::new(),
         queued: false,
@@ -133,7 +132,6 @@ fn row(
         num_encoded_inputs: 0,
         encodings: Vec::new(),
         unpinned: Vec::new(),
-        crossings: Vec::new(),
         terminal: None,
         event_credit: 64,
         event_window: 64,
@@ -146,10 +144,8 @@ fn row(
 
 /// The token request a test changes.
 fn input(request: &mut Request) -> &mut GenerationRequest {
-    match &mut request.input {
-        proto::request::Request::Generation(input) => input,
-        proto::request::Request::Diffusion(_) => unreachable!("a token request"),
-    }
+    let proto::request::Request::Generation(input) = &mut request.input;
+    input
 }
 
 /// An image at prompt position `position` whose one encoder writes `rows` rows and which

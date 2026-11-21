@@ -1,11 +1,11 @@
-//! The packing of a decoded clip into the bytes the base muxes (`uniserve::video`): a raster's
-//! frames into 8-bit RGB (`rgb_bytes`) and its two audio channels into interleaved 16-bit PCM
-//! (`pcm_interleave`).
+//! The packing of a decoded clip into the bytes the base muxes (`uniserve::primitives`): a
+//! raster's frames into 8-bit RGB (`rgb_bytes`) and its two audio channels into interleaved 16-bit
+//! PCM (`pcm_interleave`).
 
 use uniserve::compute::{self, Arg, Grid, Source, Value};
 use uniserve::kernel::Kernel;
+use uniserve::primitives::{PcmInterleave, PcmInterleaveArgs, RGB_CHANNELS, RgbBytes, RgbBytesArgs};
 use uniserve::tensor::{DType, Tensor};
-use uniserve::video::{PcmInterleave, PcmInterleaveArgs, RGB_CHANNELS, RgbBytes, RgbBytesArgs};
 use uniserve::{Error, Result, kernel_file, register};
 
 const RGB_BYTES: Source = Source::Triton {

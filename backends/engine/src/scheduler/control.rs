@@ -54,22 +54,14 @@ impl Scheduler {
             return;
         };
 
-        // A queued video request leaves with no stored step, even one its admission restored.
         let queued: Vec<_> = self.waiting.iter().copied().collect();
         for id in queued {
-            if let Some(request) = self.requests.get_mut(&id) {
-                request.scheduled.remove("denoise");
-                request.completed.remove("denoise");
-            }
             self.finish(id, migratable(cause));
         }
 
         if now >= deadline {
             for id in self.running.clone() {
-                let Some(request) = self.requests.get(&id) else {
-                    continue;
-                };
-                if !request.runs_to_end(&self.groups) {
+                if self.requests.contains_key(&id) {
                     self.finish(id, migratable(cause));
                 }
             }
@@ -602,9 +594,7 @@ impl Scheduler {
                 Victim::Request(victim) => {
                     let victim = RequestId(victim.0);
                     let held = self.requests.get(&victim).filter(|request| {
-                        !(alone && victim == id)
-                            && request.status == RequestStatus::Running
-                            && !request.runs_to_end(&self.groups)
+                        !(alone && victim == id) && request.status == RequestStatus::Running
                     });
                     if let Some(request) = held {
                         freed += self.units_held(request, region);
@@ -667,17 +657,10 @@ impl Scheduler {
         let Some(request) = self.requests.get(&id) else {
             return 0;
         };
-        let crossings = request
-            .crossings
-            .iter()
-            .filter(|(.., state)| state.is_none())
-            .flat_map(|&(at, group, from, _)| self.receiving(request, (at, group, from)))
-            .filter(|&(taken, _)| taken == region)
-            .fold(0u32, |units, (_, taken)| units.saturating_add(taken));
         let Some(owner) = kv::kv_owner(request) else {
-            return crossings;
+            return 0;
         };
-        let mut short = crossings;
+        let mut short: u32 = 0;
         for (class, _, _, needed) in kv::ahead(request, &self.kv_step()) {
             let there = self
                 .class_regions(owner, class)

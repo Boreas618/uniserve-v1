@@ -38,7 +38,6 @@ mod runtime;
 pub mod schedule;
 pub mod stats;
 pub mod tensor;
-pub mod video;
 mod wire;
 
 pub mod error {
@@ -130,10 +129,10 @@ pub mod time {
 }
 
 pub use runtime::{
-    checkpoint, compute, context, controller, handler, image, kv, model, probe, processor,
-    progress, runner, sampling, tier, video_processor,
+    checkpoint, compute, context, controller, handler, image, kv, media, model, probe, processor,
+    progress, runner, sampling, tier,
 };
-pub use wire::{interface, options, phase};
+pub use wire::{interface, options};
 
 pub use error::{Error, Result};
 pub use uniserve_macros::{Contexts, interface};

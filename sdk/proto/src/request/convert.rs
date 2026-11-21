@@ -11,11 +11,10 @@ use std::sync::Arc;
 
 use super::wire;
 use super::{
-    ArtifactEvent, ArtifactMedia, CachePolicy, CacheResume, ConditionExtent, DiffusionRequest,
-    DiffusionSamplingParams, EncoderInputs, Event, FinishReason, GenerationFeatures,
-    GenerationLimits, GenerationRequest, ImageEncoder, ImageEncoderInput, ImageInput, Lend,
-    MediaKind, MigrationCause, MultimodalInputs, PositionLogprobs, RejectionKind, Request,
-    RequestId, SamplingParams, StopReason, TokenLogprob, Trajectory,
+    ArtifactEvent, ArtifactMedia, CachePolicy, CacheResume, Event, FinishReason,
+    GenerationFeatures, GenerationLimits, GenerationRequest, ImageEncoder, ImageEncoderInput,
+    ImageInput, Lend, MediaKind, MigrationCause, MultimodalInputs, PositionLogprobs, RejectionKind,
+    Request, RequestId, SamplingParams, StopReason, TokenLogprob,
 };
 
 /// A message that states no valid value.
@@ -58,13 +57,6 @@ impl Request {
                 scheduler: None,
                 trace: request.trace,
             },
-            Self::Diffusion(request) => wire::Request {
-                id: request.request_id.0,
-                priority: request.priority,
-                kind: Some(wire::request::Kind::Diffusion(request.as_ref().into())),
-                scheduler: None,
-                trace: request.trace,
-            },
         }
     }
 
@@ -88,13 +80,6 @@ impl Request {
                 generation.priority = request.priority;
                 generation.trace = request.trace;
                 Ok(Self::Generation(Box::new(generation)))
-            }
-            wire::request::Kind::Diffusion(diffusion) => {
-                let mut diffusion = DiffusionRequest::try_from(diffusion)?;
-                diffusion.request_id = id;
-                diffusion.priority = request.priority;
-                diffusion.trace = request.trace;
-                Ok(Self::Diffusion(Box::new(diffusion)))
             }
         }
     }
@@ -321,125 +306,11 @@ impl TryFrom<wire::SamplingParams> for SamplingParams {
     }
 }
 
-impl From<&DiffusionRequest> for wire::DiffusionRequest {
-    fn from(request: &DiffusionRequest) -> Self {
-        let sampling = &request.sampling;
-        Self {
-            prompt_token_ids: request.prompt_token_ids.clone(),
-            conditioning: request.conditioning.clone(),
-            conditions: request
-                .conditions
-                .iter()
-                .map(|condition| wire::ConditionExtent {
-                    pixel_bytes: condition.pixel_bytes,
-                    audio_samples: condition.audio_samples,
-                    vision_patches: condition.vision_patches,
-                    vision_tokens: condition.vision_tokens,
-                    latent_units: condition.latent_units.clone(),
-                    audio_rows: condition.audio_rows,
-                })
-                .collect(),
-            sampling: Some(wire::DiffusionSamplingParams {
-                num_frames: sampling.num_frames,
-                video_units: sampling.video_units,
-                seed: sampling.seed,
-                width: sampling.width,
-                height: sampling.height,
-                condition_rows: sampling.condition_rows,
-            }),
-            // Zero states no identity on the wire.
-            trajectory: request.trajectory.id.map_or(0, std::num::NonZeroU64::get),
-            denoised_steps: request.trajectory.denoised_steps,
-            state_seed: request.trajectory.state_seed,
-            stored_layout: request.trajectory.stored_layout.clone(),
-            encoder_inputs: request
-                .encoder_inputs
-                .as_ref()
-                .map(|inputs| wire::EncoderInputs {
-                    text: inputs.text.to_vec(),
-                    vision: inputs.vision.map(|digest| digest.to_vec()),
-                    video_units: inputs
-                        .video_units
-                        .iter()
-                        .map(|digest| digest.to_vec())
-                        .collect(),
-                    audio: inputs.audio.map(|digest| digest.to_vec()),
-                }),
-        }
-    }
-}
-
 /// A SHA-256 digest from its wire bytes.
 fn digest(bytes: &[u8], field: &str) -> Result<[u8; 32], WireError> {
     bytes
         .try_into()
         .map_err(|_| WireError::new(format!("{field} is not a SHA-256 digest")))
-}
-
-impl TryFrom<wire::DiffusionRequest> for DiffusionRequest {
-    type Error = WireError;
-
-    /// The request without its identity and priority, which the enclosing
-    /// [`wire::Request`] states, and without its condition media, which travel beside the frame
-    /// and which its receiver attaches ([`DiffusionRequest::media`]).
-    fn try_from(request: wire::DiffusionRequest) -> Result<Self, WireError> {
-        let sampling = present(request.sampling, "diffusion sampling")?;
-        Ok(Self {
-            request_id: RequestId::default(),
-            trace: 0,
-            prompt_token_ids: request.prompt_token_ids,
-            conditioning: request.conditioning,
-            conditions: request
-                .conditions
-                .into_iter()
-                .map(|condition| ConditionExtent {
-                    pixel_bytes: condition.pixel_bytes,
-                    audio_samples: condition.audio_samples,
-                    vision_patches: condition.vision_patches,
-                    vision_tokens: condition.vision_tokens,
-                    latent_units: condition.latent_units,
-                    audio_rows: condition.audio_rows,
-                })
-                .collect(),
-            priority: 0,
-            sampling: DiffusionSamplingParams {
-                num_frames: sampling.num_frames,
-                video_units: sampling.video_units,
-                seed: sampling.seed,
-                width: sampling.width,
-                height: sampling.height,
-                condition_rows: sampling.condition_rows,
-            },
-            trajectory: Trajectory {
-                id: std::num::NonZeroU64::new(request.trajectory),
-                denoised_steps: request.denoised_steps,
-                state_seed: request.state_seed,
-                stored_layout: request.stored_layout,
-            },
-            encoder_inputs: request
-                .encoder_inputs
-                .map(|inputs| -> Result<Box<EncoderInputs>, WireError> {
-                    Ok(Box::new(EncoderInputs {
-                        text: digest(&inputs.text, "the text encoding's inputs")?,
-                        vision: inputs
-                            .vision
-                            .map(|bytes| digest(&bytes, "the vision encoding's inputs"))
-                            .transpose()?,
-                        video_units: inputs
-                            .video_units
-                            .iter()
-                            .map(|bytes| digest(bytes, "a condition unit's inputs"))
-                            .collect::<Result<_, _>>()?,
-                        audio: inputs
-                            .audio
-                            .map(|bytes| digest(&bytes, "the audio encoding's inputs"))
-                            .transpose()?,
-                    }))
-                })
-                .transpose()?,
-            media: Vec::new(),
-        })
-    }
 }
 
 // ------------------------------------------------------------------- events

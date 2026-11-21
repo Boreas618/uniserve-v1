@@ -67,6 +67,7 @@ thiserror.workspace = true
 time.workspace = true
 # Hugging Face `tokenizer.json` loading for chat request tokenization and decoding (`process::chat`).
 tokenizers.workspace = true
+tempfile.workspace = true
 tracing.workspace = true
 # The interface crate: the messages and the byte layout a model package's calls cross the module
 # boundary with.
@@ -89,7 +90,6 @@ safetensors.workspace = true
 # The policy host's tests assemble their fault modules from the `.wat` files beside
 # `scheduler::policy`; the engine's own wasmtime compiles binary modules only.
 wat.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true

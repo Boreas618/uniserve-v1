@@ -15,10 +15,6 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
-/// How a block's work divides over its ranks, as the block's owner declares it: a model for the
-/// blocks of its pipeline (`crate::video::Block`). A deployment's block states a form it admits
-/// ([`BlockConfig::admits`]).
-pub use crate::video::Partition;
 
 /// Invalid block membership or parallel degrees.
 #[derive(Debug, thiserror::Error)]
@@ -135,32 +131,6 @@ pub enum BlockDistribution {
     /// consecutive units each; a video decoder deals every other round of
     /// its timeline in the reverse order.
     TemporalUnits,
-}
-
-impl BlockConfig {
-    /// Checks that the block states a form `partition` admits: a group takes no distribution,
-    /// and a block of units takes the temporal-unit distribution with one unit per rank.
-    ///
-    /// # Errors
-    ///
-    /// [`BlockConfigError`] naming the form the partition requires.
-    pub fn admits(&self, partition: Partition) -> Result<(), BlockConfigError> {
-        match partition {
-            Partition::Group if self.distribution.is_some() => Err(BlockConfigError(
-                "the block runs as one model-parallel group and takes no distribution",
-            )),
-            Partition::Units { .. }
-                if self.distribution != Some(BlockDistribution::TemporalUnits)
-                    || self.units_per_rank != 1 =>
-            {
-                Err(BlockConfigError(
-                    "the block deals one temporal unit per rank: distribution = \"temporal_units\" \
-                     and units_per_rank = 1",
-                ))
-            }
-            _ => Ok(()),
-        }
-    }
 }
 
 /// Where a block keeps its weights while it serves.
@@ -327,30 +297,6 @@ mod tests {
         let mut distributed = BlockConfig::parallel(vec![0, 1, 2, 3]);
         distributed.distribution = Some(BlockDistribution::TemporalUnits);
         assert!(distributed.publishes_on_every_rank());
-    }
-
-    /// A block states a form its owner's partition admits: a group no distribution, units
-    /// the temporal-unit distribution at one unit per rank, and the other partitions either.
-    #[test]
-    fn a_partition_admits_the_forms_it_declares() {
-        let mut distributed = BlockConfig::parallel(vec![0, 1]);
-        distributed.distribution = Some(BlockDistribution::TemporalUnits);
-        let mut doubled = distributed.clone();
-        doubled.units_per_rank = 2;
-        let grouped = BlockConfig::parallel(vec![0]);
-
-        assert!(grouped.admits(Partition::Group).is_ok());
-        assert!(distributed.admits(Partition::Group).is_err());
-        let units = Partition::Units { carries: true };
-        assert!(distributed.admits(units).is_ok());
-        assert!(doubled.admits(units).is_err());
-        assert!(grouped.admits(units).is_err());
-        for open in [
-            Partition::First,
-            Partition::With(crate::module::Phase::LatentPrepare),
-        ] {
-            assert!(grouped.admits(open).is_ok() && distributed.admits(open).is_ok());
-        }
     }
 
     #[test]

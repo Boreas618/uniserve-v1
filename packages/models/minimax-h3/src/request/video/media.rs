@@ -2,9 +2,7 @@
 //! processing interface's types (`crate::protocol::video`), and the length of a resampled
 //! track.
 
-pub use uniserve::video_processor::{
-    AudioMetadata, FrameRate, ImageMetadata, MediaMetadata, VideoMetadata,
-};
+pub use super::{AudioMetadata, FrameRate, ImageMetadata, MediaMetadata, VideoMetadata};
 
 /// Samples a track of `samples` samples at `from` Hz holds once resampled to `to` Hz.
 ///

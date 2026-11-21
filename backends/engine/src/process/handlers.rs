@@ -14,14 +14,13 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use proto::request::{Request as EngineRequest, wire};
+use proto::request::wire;
 use registry::{Access, Budget, Error as RegistryError, Module, Objects, Registry};
-use serde::{Deserialize, Serialize};
-use uniserve::handler::{Failure, Job, JobStatus, Output, Response};
-use uniserve::objects::{HandlerHostObject, ObservationObject};
+use uniserve::handler::{Output, Response};
+use uniserve::objects::{HandlerHostObject, MediaObject, ObservationObject};
 use uniserve::request::{Action, Request};
 
-use crate::process::video::VideoEngine;
+use crate::package::media::HostMedia;
 
 /// Interface name of byte-stream protocol handlers.
 const INTERFACE: &str = "Handler";
@@ -29,13 +28,6 @@ const INTERFACE: &str = "Handler";
 /// Method indices of `#[interface] pub trait Handler` (`uniserve::handler`).
 const ACCEPT: u32 = 0;
 const RESPOND: u32 = 1;
-
-/// Binary magic prefix distinguishing internal engine-to-daemon video dispatch envelopes from
-/// HTTP/1.1 wire bytes returned by `HandleBytes`.
-pub(crate) const VIDEO_DISPATCH_MAGIC: &[u8] = b"\0UNISERVE_VIDEO_OP\0";
-
-/// Optional checkpoint-bound video processor shared lock-free with [`HandlerHost`].
-type VideoEngineSlot = Option<Result<Arc<VideoEngine>, String>>;
 
 /// Shared metadata served to wasm `Handler` packages via `HandlerHostObject` and
 /// `ObservationObject`.
@@ -52,7 +44,6 @@ pub struct HandlerContext {
 #[derive(Clone)]
 struct SharedContext {
     context: Arc<ArcSwap<HandlerContext>>,
-    video: Arc<ArcSwap<VideoEngineSlot>>,
 }
 
 impl HandlerHostObject for SharedContext {
@@ -61,9 +52,7 @@ impl HandlerHostObject for SharedContext {
     }
 
     fn capabilities(&self) -> Vec<u8> {
-        let ctx = self.context.load();
-        let video = self.video.load();
-        effective_capabilities_bytes(&ctx.capabilities, video.as_ref().as_ref())
+        self.context.load().capabilities.clone()
     }
 
     fn generation_config(&self) -> Vec<u8> {
@@ -98,120 +87,6 @@ impl ObservationObject for SharedContext {
         }
         Ok(filter_events_json(&ctx.events_json, kinds, after_id, limit))
     }
-}
-
-/// Metadata snapshot of one tracked video job passed from the daemon bridge inside
-/// `HandlerContext.capabilities` so wasm `openai::Videos` can format list/retrieve/cancel/content
-/// responses directly inside `HandleBytes`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct BridgeVideoJob {
-    job: Job,
-    #[serde(default)]
-    content_type: Option<String>,
-    #[serde(default)]
-    content_length: Option<u64>,
-}
-
-/// Daemon video bridge payload optionally embedded in `HandlerContext.capabilities` under
-/// `"video_bridge"` on `/v1/videos*` and `/v1/capabilities` traffic.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct VideoBridgeContext {
-    serves_video: bool,
-    #[serde(default)]
-    model: String,
-    #[serde(default)]
-    sizes: Vec<String>,
-    #[serde(default)]
-    max_seconds: Option<f64>,
-    #[serde(default)]
-    fps: Option<u32>,
-    #[serde(default)]
-    denoise_steps: Option<u32>,
-    #[serde(default)]
-    video_denoiser_b64: Option<String>,
-    #[serde(default)]
-    jobs: Vec<BridgeVideoJob>,
-}
-
-/// Internal engine-to-daemon action envelope produced when `HandlerHost` accepts a `/v1/videos*`
-/// operation on behalf of the daemon bridge (`serve.rs`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-enum VideoDispatch {
-    /// Submit a lowered `DiffusionRequest` (sync or background video job).
-    Submit {
-        background: bool,
-        job: Box<Job>,
-        diffusion_request: Vec<u8>,
-        queued_response: Vec<u8>,
-        close_after: bool,
-    },
-    /// Cancel/delete an existing background video job and reply with `response`.
-    Cancel {
-        id: String,
-        response: Vec<u8>,
-        close_after: bool,
-    },
-    /// Stream a completed job's `MappedMedia` after writing the wasm-formatted HTTP `head`.
-    Content {
-        id: String,
-        head: Vec<u8>,
-        close_after: bool,
-    },
-}
-
-/// Resolves the public `capabilities()` bytes seen by `openai::Capabilities`:
-/// - When no `video_bridge` envelope is present, returns `raw` unchanged (preserving direct unit
-///   test fixtures and custom deployment capabilities).
-/// - When `video_bridge.serves_video == false`, returns empty bytes so `GET /v1/capabilities`
-///   responds with 404 on chat deployments.
-/// - When `video_bridge.serves_video == true`, populates `"video"` from the denoiser description
-///   (if present) or serving config alongside `"video_jobs"`.
-fn effective_capabilities_bytes(
-    raw: &[u8],
-    video: Option<&Result<Arc<VideoEngine>, String>>,
-) -> Vec<u8> {
-    if raw.is_empty() {
-        return Vec::new();
-    }
-    let Ok(mut doc) = serde_json::from_slice::<serde_json::Value>(raw) else {
-        return raw.to_vec();
-    };
-    let Some(obj) = doc.as_object_mut() else {
-        return raw.to_vec();
-    };
-    let Some(bridge_val) = obj.remove("video_bridge") else {
-        return raw.to_vec();
-    };
-    let Ok(bridge) = serde_json::from_value::<VideoBridgeContext>(bridge_val) else {
-        return Vec::new();
-    };
-    if !bridge.serves_video {
-        return Vec::new();
-    }
-    if !obj.contains_key("video")
-        && let Some(Ok(engine)) = video
-    {
-        obj.insert("video".to_owned(), engine.capabilities());
-    }
-    serde_json::to_vec(&doc).unwrap_or_default()
-}
-
-fn extract_video_bridge(raw: &[u8]) -> Option<VideoBridgeContext> {
-    if raw.is_empty() {
-        return None;
-    }
-    let doc = serde_json::from_slice::<serde_json::Value>(raw).ok()?;
-    let bridge = doc.get("video_bridge")?.clone();
-    serde_json::from_value::<VideoBridgeContext>(bridge).ok()
-}
-
-fn encode_video_dispatch(dispatch: &VideoDispatch) -> Vec<u8> {
-    let mut out = Vec::from(VIDEO_DISPATCH_MAGIC);
-    if let Ok(payload) = serde_json::to_vec(dispatch) {
-        out.extend_from_slice(&payload);
-    }
-    out
 }
 
 /// Request timing and token record closed as a `Handler::respond` probe span.
@@ -625,7 +500,6 @@ fn extract_http_path(bytes: &[u8]) -> Option<&str> {
 pub struct HandlerHost {
     registry: Registry,
     context: Arc<ArcSwap<HandlerContext>>,
-    video: Arc<ArcSwap<VideoEngineSlot>>,
     key: String,
     has_root_deployment_override: bool,
     unregistered: usize,
@@ -646,20 +520,18 @@ impl HandlerHost {
         context: HandlerContext,
     ) -> registry::Result<Self> {
         let shared = Arc::new(ArcSwap::from_pointee(context));
-        let video = Arc::new(ArcSwap::from_pointee(None));
         let host_obj = SharedContext {
             context: Arc::clone(&shared),
-            video: Arc::clone(&video),
         };
         let mut objects = Objects::new();
         objects.register_service::<dyn HandlerHostObject>(Box::new(host_obj.clone()), Access::Read);
         objects.register_service::<dyn ObservationObject>(Box::new(host_obj), Access::Read);
+        objects.register_service::<dyn MediaObject>(Box::new(HostMedia), Access::Read);
         let registry = Registry::with_builtins(builtins, module, objects, Budget::MODEL)?;
         let has_root_deployment_override = registry.resolves_in_deployment(INTERFACE, "/");
         Ok(Self {
             registry,
             context: shared,
-            video,
             key: key.into(),
             has_root_deployment_override,
             unregistered: 0,
@@ -670,12 +542,6 @@ impl HandlerHost {
     /// without acquiring any lock on the host-object read path.
     pub fn set_context(&self, context: HandlerContext) {
         self.context.store(Arc::new(context));
-    }
-
-    /// Updates the checkpoint-bound video request processor visible to `/v1/videos*` and
-    /// `/v1/capabilities`.
-    pub(crate) fn set_video_engine(&self, video: VideoEngineSlot) {
-        self.video.store(Arc::new(video));
     }
 
     /// Number of times a faulting deployment handler was unregistered back to
@@ -991,251 +857,11 @@ impl HandlerHost {
             });
         }
 
-        // When invoked via the daemon's video bridge, resolve `/v1/videos*` actions directly
-        // through wasm `openai::Videos::respond` (or emit a `VideoDispatch` envelope for `serve.rs`
-        // to submit `Request::Diffusion`, cancel a running job, or stream `MappedMedia`).
-        if matches!(
-            request.action(),
-            Some(
-                Action::Video { .. }
-                    | Action::List
-                    | Action::Retrieve(_)
-                    | Action::Cancel(_)
-                    | Action::Content(_)
-            )
-        ) {
-            let ctx = self.context.load();
-            if let Some(bridge) = extract_video_bridge(&ctx.capabilities) {
-                return self.handle_video_action(key, consumed, &request, &bridge, client_close);
-            }
-        }
-
         Ok(AcceptedFrame::Compute {
             consumed,
             key: key.to_owned(),
             request,
         })
-    }
-
-    fn handle_video_action(
-        &mut self,
-        key: &str,
-        consumed: usize,
-        request: &Request,
-        bridge: &VideoBridgeContext,
-        client_close: bool,
-    ) -> registry::Result<AcceptedFrame> {
-        let reply_frame = |bytes: Vec<u8>| {
-            if client_close || response_requests_close(&bytes) {
-                AcceptedFrame::Close { consumed, bytes }
-            } else {
-                AcceptedFrame::Reply { consumed, bytes }
-            }
-        };
-
-        if !bridge.serves_video {
-            let wire = self
-                .respond_without_probe(
-                    key,
-                    request,
-                    &[Output::Failed(Failure {
-                        status: 404,
-                        code: "route_not_found".to_owned(),
-                        message: "this deployment does not serve video generation".to_owned(),
-                        param: None,
-                    })],
-                )?
-                .bytes;
-            return Ok(reply_frame(wire));
-        }
-
-        match request.action() {
-            Some(Action::List) => {
-                let outputs: Vec<Output> = bridge
-                    .jobs
-                    .iter()
-                    .map(|entry| Output::Job(Box::new(entry.job.clone())))
-                    .collect();
-                let wire = self.respond_without_probe(key, request, &outputs)?.bytes;
-                Ok(reply_frame(wire))
-            }
-            Some(Action::Retrieve(id)) => {
-                let outputs = match bridge.jobs.iter().find(|entry| entry.job.id == *id) {
-                    Some(entry) => vec![Output::Job(Box::new(entry.job.clone()))],
-                    None => vec![Output::Failed(Failure {
-                        status: 404,
-                        code: "video_not_found".to_owned(),
-                        message: format!("video job {id:?} was not found"),
-                        param: Some("video_id".to_owned()),
-                    })],
-                };
-                let wire = self.respond_without_probe(key, request, &outputs)?.bytes;
-                Ok(reply_frame(wire))
-            }
-            Some(Action::Cancel(id)) => {
-                let Some(entry) = bridge.jobs.iter().find(|entry| entry.job.id == *id) else {
-                    let wire = self
-                        .respond_without_probe(
-                            key,
-                            request,
-                            &[Output::Failed(Failure {
-                                status: 404,
-                                code: "video_not_found".to_owned(),
-                                message: format!("video job {id:?} was not found"),
-                                param: Some("video_id".to_owned()),
-                            })],
-                        )?
-                        .bytes;
-                    return Ok(reply_frame(wire));
-                };
-                let response = self
-                    .respond_without_probe(
-                        key,
-                        request,
-                        &[Output::Job(Box::new(entry.job.clone()))],
-                    )?
-                    .bytes;
-                let close_after = client_close || response_requests_close(&response);
-                Ok(AcceptedFrame::Reply {
-                    consumed,
-                    bytes: encode_video_dispatch(&VideoDispatch::Cancel {
-                        id: id.clone(),
-                        response,
-                        close_after,
-                    }),
-                })
-            }
-            Some(Action::Content(id)) => {
-                let Some(entry) = bridge.jobs.iter().find(|entry| entry.job.id == *id) else {
-                    let wire = self
-                        .respond_without_probe(
-                            key,
-                            request,
-                            &[Output::Failed(Failure {
-                                status: 404,
-                                code: "video_not_found".to_owned(),
-                                message: format!("video job {id:?} was not found"),
-                                param: Some("video_id".to_owned()),
-                            })],
-                        )?
-                        .bytes;
-                    return Ok(reply_frame(wire));
-                };
-                let (Some(content_type), Some(length)) =
-                    (entry.content_type.as_ref(), entry.content_length)
-                else {
-                    let (status, code, message) = match entry.job.status {
-                        JobStatus::Failed => (
-                            409,
-                            "video_failed",
-                            entry.job.error.as_ref().map_or_else(
-                                || format!("video job {id:?} failed"),
-                                |err| err.message.clone(),
-                            ),
-                        ),
-                        _ => (
-                            409,
-                            "video_not_ready",
-                            format!("video job {id:?} is not completed yet"),
-                        ),
-                    };
-                    let wire = self
-                        .respond_without_probe(
-                            key,
-                            request,
-                            &[Output::Failed(Failure {
-                                status,
-                                code: code.to_owned(),
-                                message,
-                                param: Some("video_id".to_owned()),
-                            })],
-                        )?
-                        .bytes;
-                    return Ok(reply_frame(wire));
-                };
-                let head = self
-                    .respond_without_probe(
-                        key,
-                        request,
-                        &[
-                            Output::Job(Box::new(entry.job.clone())),
-                            Output::Media {
-                                content_type: content_type.clone(),
-                                length,
-                            },
-                        ],
-                    )?
-                    .bytes;
-                let close_after = client_close || response_requests_close(&head);
-                Ok(AcceptedFrame::Reply {
-                    consumed,
-                    bytes: encode_video_dispatch(&VideoDispatch::Content {
-                        id: id.clone(),
-                        head,
-                        close_after,
-                    }),
-                })
-            }
-            Some(Action::Video { content_type, body }) => {
-                let video_slot = self.video.load();
-                let lowered = match video_slot.as_ref() {
-                    Some(Ok(engine)) => engine.lower_request(content_type, body, &bridge.model),
-                    Some(Err(err)) => Err(Failure {
-                        status: 500,
-                        code: "server_error".to_owned(),
-                        message: format!("video request processor failed to initialize: {err}"),
-                        param: None,
-                    }),
-                    None => Err(Failure {
-                        status: 503,
-                        code: "service_unavailable".to_owned(),
-                        message: "no video request processor is bound for this deployment"
-                            .to_owned(),
-                        param: None,
-                    }),
-                };
-                match lowered {
-                    Ok((job, diffusion)) => {
-                        let accepted_req = request.clone().accepted();
-                        let queued_response = if request.is_background() {
-                            self.respond_without_probe(
-                                key,
-                                &accepted_req,
-                                &[Output::Job(Box::new(job.clone()))],
-                            )?
-                            .bytes
-                        } else {
-                            Vec::new()
-                        };
-                        let wire_req = EngineRequest::Diffusion(Box::new(diffusion)).encode_wire();
-                        let close_after = client_close
-                            || (!queued_response.is_empty()
-                                && response_requests_close(&queued_response));
-                        Ok(AcceptedFrame::Reply {
-                            consumed,
-                            bytes: encode_video_dispatch(&VideoDispatch::Submit {
-                                background: request.is_background(),
-                                job: Box::new(job),
-                                diffusion_request: wire_req,
-                                queued_response,
-                                close_after,
-                            }),
-                        })
-                    }
-                    Err(failure) => {
-                        let wire = self
-                            .respond_without_probe(key, request, &[Output::Failed(failure)])?
-                            .bytes;
-                        Ok(reply_frame(wire))
-                    }
-                }
-            }
-            _ => Ok(AcceptedFrame::Compute {
-                consumed,
-                key: key.to_owned(),
-                request: request.clone(),
-            }),
-        }
     }
 
     /// Formats `outputs` for `request` into outbound wire bytes via `Handler::respond` at `key`
@@ -1312,7 +938,7 @@ impl HandlerHost {
 
 #[cfg(test)]
 mod tests {
-    use proto::request::{DiffusionRequest, DiffusionSamplingParams, RequestId, Trajectory};
+    use proto::request::RequestId;
 
     use super::*;
 
@@ -1723,316 +1349,6 @@ mod tests {
                 assert_eq!(doc["prompt"], serde_json::json!([10, 20, 30]));
             }
             other => panic!("expected Compute from Dynamo frame, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn handler_host_wires_video_endpoints_and_capabilities_through_openai_wasm() {
-        let existing_job = Job {
-            id: "video_job_1".to_owned(),
-            model: "minimax-h3".to_owned(),
-            created_at: 1_700_000_000,
-            completed_at: Some(1_700_000_012),
-            expires_at: Some(1_700_003_612),
-            seconds: "5.17".to_owned(),
-            num_frames: 124,
-            fps: 24,
-            size: "1344x768".to_owned(),
-            status: JobStatus::Completed,
-            phase: None,
-            completed_steps: 8,
-            total_steps: 8,
-            inference_time_s: Some(11.2),
-            stage_durations: None,
-            error: None,
-        };
-        let video_caps = serde_json::json!({
-            "video_jobs": {"retention_seconds": 3600, "max_bytes": 1_073_741_824u64},
-            "video_bridge": {
-                "serves_video": true,
-                "model": "minimax-h3",
-                "sizes": ["1344x768", "768x1344"],
-                "max_seconds": 15.0,
-                "fps": 24,
-                "denoise_steps": 8,
-                "jobs": [{
-                    "job": existing_job,
-                    "content_type": "video/mp4",
-                    "content_length": 4096
-                }]
-            }
-        });
-        let mut host = HandlerHost::new(
-            registry::tree_builtins().expect("the built-in packages build"),
-            None,
-            "/",
-            HandlerContext {
-                models: vec!["minimax-h3".to_owned()],
-                capabilities: serde_json::to_vec(&video_caps).unwrap(),
-                stats_json: Vec::new(),
-                events_json: Vec::new(),
-                ..HandlerContext::default()
-            },
-        )
-        .expect("instantiate HandlerHost");
-
-        // Bind a real wasm `VideoProcessor` from the `minimax-h3` deployment package over a
-        // minimal fixture checkpoint (no fallback path).
-        fn put_varint(out: &mut Vec<u8>, mut value: u64) {
-            loop {
-                let byte = (value & 0x7f) as u8;
-                value >>= 7;
-                if value == 0 {
-                    out.push(byte);
-                    break;
-                }
-                out.push(byte | 0x80);
-            }
-        }
-        fn put_len(out: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
-            out.push(tag);
-            put_varint(out, bytes.len() as u64);
-            out.extend_from_slice(bytes);
-        }
-        let served_res = |short_edge: u32, ratio: &str, width: u32, height: u32| -> Vec<u8> {
-            let mut res = Vec::new();
-            res.push(0x08);
-            put_varint(&mut res, u64::from(width));
-            res.push(0x10);
-            put_varint(&mut res, u64::from(height));
-            let mut msg = Vec::new();
-            msg.push(0x08);
-            put_varint(&mut msg, u64::from(short_edge));
-            put_len(&mut msg, 0x12, ratio.as_bytes());
-            put_len(&mut msg, 0x1a, &res);
-            msg
-        };
-        let mut denoiser_bytes = Vec::new();
-        put_len(&mut denoiser_bytes, 0x0a, b"t2va");
-        denoiser_bytes.push(0x10);
-        put_varint(&mut denoiser_bytes, 9);
-        denoiser_bytes.push(0x19);
-        denoiser_bytes.extend_from_slice(&12.0_f64.to_le_bytes());
-        denoiser_bytes.push(0x21);
-        denoiser_bytes.extend_from_slice(&3.0_f64.to_le_bytes());
-        put_len(&mut denoiser_bytes, 0x2a, &served_res(768, "16:9", 1344, 768));
-        put_len(&mut denoiser_bytes, 0x2a, &served_res(768, "9:16", 768, 1344));
-        put_len(&mut denoiser_bytes, 0x32, &[]);
-        put_len(&mut denoiser_bytes, 0x3a, &[0x10, 1, 0x1a, 3, 1, 1, 1]);
-
-        let ckpt = tempfile::tempdir().unwrap();
-        std::fs::write(
-            ckpt.path().join("modular_model_index.json"),
-            r#"{"_class_name":"MiniMaxH3ModularPipeline"}"#,
-        )
-        .unwrap();
-        let proc_dir = ckpt.path().join("processor");
-        std::fs::create_dir_all(&proc_dir).unwrap();
-        let proc_cfg = r#"{"patch_size":16,"temporal_patch_size":2,"merge_size":2,"size":{"shortest_edge":65536,"longest_edge":16777216}}"#;
-        std::fs::write(proc_dir.join("preprocessor_config.json"), proc_cfg).unwrap();
-        std::fs::write(proc_dir.join("video_preprocessor_config.json"), proc_cfg).unwrap();
-
-        let tok_dir = ckpt.path().join("tokenizer");
-        std::fs::create_dir_all(&tok_dir).unwrap();
-        let mut vocab = tokenizers::models::bpe::Vocab::new();
-        let mut next_id = 0_u32;
-        vocab.insert("<unk>".to_owned(), next_id);
-        next_id += 1;
-        for byte in 32_u8..=126_u8 {
-            let ch = if byte == b' ' {
-                "Ġ".to_owned()
-            } else {
-                (byte as char).to_string()
-            };
-            vocab.insert(ch, next_id);
-            next_id += 1;
-        }
-        let bpe = tokenizers::models::bpe::BPE::builder()
-            .vocab_and_merges(vocab, Vec::new())
-            .unk_token("<unk>".to_owned())
-            .build()
-            .unwrap();
-        let mut tok = tokenizers::Tokenizer::new(bpe);
-        tok.with_pre_tokenizer(Some(
-            tokenizers::pre_tokenizers::byte_level::ByteLevel::new(false, true, false),
-        ));
-        tok.save(tok_dir.join("tokenizer.json"), false).unwrap();
-        let expected_tokens = tok
-            .encode("ocean waves at sunset", false)
-            .unwrap()
-            .get_ids()
-            .to_vec();
-
-        let minimax_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/deployments/minimax-h3");
-        let minimax_pkg = proto::config::Package {
-            directory: minimax_dir.to_string_lossy().into_owned(),
-            digest: String::new(),
-            kernels: proto::config::Kernels::new(),
-        };
-        let minimax_mod = crate::package::module(&minimax_pkg).expect("minimax-h3 package builds");
-        let video_engine = VideoEngine::load(
-            registry::tree_builtins().expect("the built-in packages build"),
-            Some(&minimax_mod),
-            ckpt.path(),
-            &denoiser_bytes,
-            Some(15.0),
-            2048,
-            &serde_json::Map::new(),
-        )
-        .expect("bind wasm VideoEngine");
-        host.set_video_engine(Some(Ok(Arc::new(video_engine))));
-
-        // 1. GET /v1/capabilities returns 200 with model + video + video_jobs.
-        match host
-            .accept(b"GET /v1/capabilities HTTP/1.1\r\nHost: local\r\n\r\n")
-            .unwrap()
-        {
-            AcceptedFrame::Reply { bytes, .. } => {
-                let text = String::from_utf8(bytes).unwrap();
-                assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
-                assert!(text.contains("\"minimax-h3\""), "{text}");
-                assert!(text.contains("\"video_jobs\""), "{text}");
-            }
-            other => panic!("expected 200 capabilities, got {other:?}"),
-        }
-
-        // 2. GET /v1/videos and GET /v1/videos/video_job_1 format directly via wasm Videos.
-        match host
-            .accept(b"GET /v1/videos HTTP/1.1\r\nHost: local\r\n\r\n")
-            .unwrap()
-        {
-            AcceptedFrame::Reply { bytes, .. } => {
-                let text = String::from_utf8(bytes).unwrap();
-                assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
-                assert!(text.contains("\"video_job_1\""), "{text}");
-            }
-            other => panic!("expected 200 list, got {other:?}"),
-        }
-
-        match host
-            .accept(b"GET /v1/videos/video_job_1 HTTP/1.1\r\nHost: local\r\n\r\n")
-            .unwrap()
-        {
-            AcceptedFrame::Reply { bytes, .. } => {
-                let text = String::from_utf8(bytes).unwrap();
-                assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
-                assert!(text.contains("\"completed\""), "{text}");
-            }
-            other => panic!("expected 200 retrieve, got {other:?}"),
-        }
-
-        // 3. POST /v1/videos/video_job_1/cancel emits VideoDispatch::Cancel with deleted JSON.
-        match host
-            .accept(b"POST /v1/videos/video_job_1/cancel HTTP/1.1\r\nHost: local\r\n\r\n")
-            .unwrap()
-        {
-            AcceptedFrame::Reply { bytes, .. } => {
-                let payload = bytes
-                    .strip_prefix(VIDEO_DISPATCH_MAGIC)
-                    .expect("expected VideoDispatch envelope");
-                let dispatch: VideoDispatch = serde_json::from_slice(payload).unwrap();
-                match dispatch {
-                    VideoDispatch::Cancel { id, response, .. } => {
-                        assert_eq!(id, "video_job_1");
-                        let text = String::from_utf8(response).unwrap();
-                        assert!(text.contains("\"deleted\":true"), "{text}");
-                    }
-                    other => panic!("expected Cancel dispatch, got {other:?}"),
-                }
-            }
-            other => panic!("expected Reply cancel dispatch, got {other:?}"),
-        }
-
-        // 4. GET /v1/videos/video_job_1/content emits VideoDispatch::Content with exact Content-Length.
-        match host
-            .accept(b"GET /v1/videos/video_job_1/content HTTP/1.1\r\nHost: local\r\n\r\n")
-            .unwrap()
-        {
-            AcceptedFrame::Reply { bytes, .. } => {
-                let payload = bytes
-                    .strip_prefix(VIDEO_DISPATCH_MAGIC)
-                    .expect("expected VideoDispatch envelope");
-                let dispatch: VideoDispatch = serde_json::from_slice(payload).unwrap();
-                match dispatch {
-                    VideoDispatch::Content { id, head, .. } => {
-                        assert_eq!(id, "video_job_1");
-                        let text = String::from_utf8(head).unwrap();
-                        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
-                        assert!(text.contains("content-type: video/mp4\r\n"), "{text}");
-                        assert!(text.contains("content-length: 4096\r\n"), "{text}");
-                    }
-                    other => panic!("expected Content dispatch, got {other:?}"),
-                }
-            }
-            other => panic!("expected Reply content dispatch, got {other:?}"),
-        }
-
-        // 5. POST /v1/videos and POST /v1/videos/sync lower to valid DiffusionRequest dispatches.
-        let body = br#"{"prompt":"ocean waves at sunset","seconds":5,"size":"1344x768","seed":42}"#;
-        let expected_conditions = proto::video::Conditions {
-            conditions: Vec::new(),
-            prompt_tokens: u32::try_from(expected_tokens.len()).unwrap(),
-            vision_spans: Vec::new(),
-        };
-        let expected_enc =
-            crate::process::video::encoder_inputs(&expected_conditions, &expected_tokens, &[])
-                .unwrap();
-        let expected_wire = EngineRequest::Diffusion(Box::new(DiffusionRequest {
-            request_id: RequestId(0),
-            trace: 0,
-            conditioning: expected_conditions.encode(),
-            prompt_token_ids: expected_tokens,
-            conditions: Vec::new(),
-            media: Vec::new(),
-            priority: 0,
-            sampling: DiffusionSamplingParams {
-                num_frames: 124,
-                video_units: 7,
-                seed: 42,
-                width: 1344,
-                height: 768,
-                condition_rows: 0,
-            },
-            trajectory: Trajectory::default(),
-            encoder_inputs: Some(Box::new(expected_enc)),
-        }))
-        .encode_wire();
-        for (path, expect_bg) in [("/v1/videos", true), ("/v1/videos/sync", false)] {
-            let req = format!(
-                "POST {path} HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                body.len(),
-                std::str::from_utf8(body).unwrap()
-            );
-            match host.accept(req.as_bytes()).unwrap() {
-                AcceptedFrame::Reply { bytes, .. } => {
-                    let payload = bytes
-                        .strip_prefix(VIDEO_DISPATCH_MAGIC)
-                        .expect("expected VideoDispatch envelope");
-                    let dispatch: VideoDispatch = serde_json::from_slice(payload).unwrap();
-                    match dispatch {
-                        VideoDispatch::Submit {
-                            background,
-                            job,
-                            diffusion_request,
-                            queued_response,
-                            ..
-                        } => {
-                            assert_eq!(background, expect_bg);
-                            assert_eq!(job.size, "1344x768");
-                            assert_eq!(job.num_frames, 124);
-                            assert_eq!(diffusion_request, expected_wire);
-                            if expect_bg {
-                                let text = String::from_utf8(queued_response).unwrap();
-                                assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
-                                assert!(text.contains("\"queued\""), "{text}");
-                            }
-                        }
-                        other => panic!("expected Submit dispatch, got {other:?}"),
-                    }
-                }
-                other => panic!("expected Reply submit dispatch for {path}, got {other:?}"),
-            }
         }
     }
 }

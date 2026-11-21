@@ -5,7 +5,8 @@
 //! requested or a keyframe's aspect with it, and the family names the resolutions it serves by it.
 
 use serde::{Deserialize, Serialize};
-use uniserve::video::Resolution;
+
+use super::Resolution;
 
 /// How a display aspect resolves to a resolution.
 ///

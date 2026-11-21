@@ -37,10 +37,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use proto::config::SchedulerConfig;
 use storage::Key;
 use storage::runtime::{self, Completion, Medium};
-use uniserve::video::{Phase, Product};
 
-use super::group::{pipeline, products};
-use super::request::Request;
 use super::{Budget, ENCODER_IDENTITIES, Error, WorkerGroup, agreed, differ};
 use proto::config::KvEventsConfig;
 
@@ -329,9 +326,6 @@ pub(crate) struct Kv {
     /// (`encoder_output`): what its encoding groups state (`Capacity::encoder_identity`), empty
     /// when none does.
     encoder_identity: String,
-    /// The seed of the keys of stored trajectories (`latent_content`): what its denoising groups
-    /// state (`Capacity::latent_seed`), 0 when none does.
-    latent_seed: u64,
 
     /// The KV events recorded of the cached blocks the scheduler commits (`kv_events_config`).
     events: KvEventLog,
@@ -362,8 +356,6 @@ impl Kv {
             .ok_or_else(|| differ("page seeds for their cache groups"))?;
         let encoder_identity = agreed(stated().map(|capacity| &capacity.encoder_identity))
             .ok_or_else(|| differ(ENCODER_IDENTITIES))?;
-        let latent_seed = agreed(stated().map(|capacity| &capacity.latent_seed))
-            .ok_or_else(|| differ("latent seeds for their stored trajectories"))?;
 
         let regions: Vec<(u8, runtime::Region)> = opened
             .regions
@@ -423,7 +415,6 @@ impl Kv {
             lists_responded: 0,
             seeds,
             encoder_identity,
-            latent_seed,
             events: KvEventLog::new(rank),
         })
     }
@@ -488,11 +479,6 @@ impl Kv {
     /// The class of stored trajectories.
     pub(crate) fn trajectory(&self) -> u8 {
         self.trajectory
-    }
-
-    /// The seed of the keys of stored trajectories.
-    pub(crate) fn latent_seed(&self) -> u64 {
-        self.latent_seed
     }
 
     /// Number of regions in the session.
@@ -895,57 +881,6 @@ impl Kv {
             .zip(&self.classes)
             .filter(move |&(class, stated)| host(stated) || device(class))
             .map(|(class, _)| class)
-    }
-}
-
-/// Where a video request's products lie in the session's classes.
-impl Kv {
-    /// Per declared result of a video request, in position order: the phase whose call writes
-    /// it, its product class, and the units of its block.
-    pub(super) fn declared_results(
-        &self,
-        request: &Request,
-        groups: &[WorkerGroup],
-    ) -> Option<Vec<(Phase, u8, u32)>> {
-        let (_, _, bytes) = request.media_shape(groups)?;
-        request
-            .declared(groups)
-            .into_iter()
-            .map(|(phase, kind)| {
-                let class = self.product_class(kind, groups)?;
-                let group = request.serving(phase, groups)?;
-                let region = *group.regions(class).first()?;
-                let units = self.units_in(region, *bytes.get(kind)?)?;
-                Some((phase, class, units))
-            })
-            .collect()
-    }
-
-    /// A video request's trajectory's size in units of the host latent region.
-    pub(super) fn trajectory_units(
-        &self,
-        request: &Request,
-        groups: &[WorkerGroup],
-    ) -> Option<u32> {
-        let (_, bytes, _) = request.media_shape(groups)?;
-        let (region, units) = self.classes.get(usize::from(self.trajectory))?.host?;
-        if units > 0 {
-            return Some(units);
-        }
-        self.units_in(region, *bytes)
-    }
-
-    /// The class of a video request's conditioning, the product class of its kind.
-    pub(super) fn conditioning_class(&self, groups: &[WorkerGroup]) -> Option<u8> {
-        let kind = pipeline(groups)?.kind(Product::Conditioning)?;
-        self.product_class(kind, groups)
-    }
-
-    /// The class of product kind `kind`: the `kind`-th of the classes just before the class of
-    /// stored trajectories, one per product of the pipeline `groups` serve.
-    pub(super) fn product_class(&self, kind: usize, groups: &[WorkerGroup]) -> Option<u8> {
-        let first = usize::from(self.trajectory()).checked_sub(products(groups).len())?;
-        u8::try_from(first.checked_add(kind)?).ok()
     }
 }
 

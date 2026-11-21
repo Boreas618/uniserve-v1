@@ -9,65 +9,25 @@ use nn::family::ExpertOrder;
 use ops::Generation;
 use ops::collective::Meet;
 use platform::{DeviceId, Stream};
-use proto::config::{DEFAULT_BLOCK, EngineArgs, Partition, WorkerGroupConfig};
-use uniserve::video::{Phase, Pipeline};
+use proto::config::EngineArgs;
 
-use super::memory::{Peaks, fewest_units, granularity, replaces};
+use super::memory::{Peaks, fewest_units, replaces};
 use super::model::{Collective, Mapping, ModelRunner, graph_buckets, placed_ranks};
 use super::text::{Keys, encoder_class, keys, profile, vision_runner};
-use super::video::{DenoiserGroups, VideoRank, held_kinds, product_ranks};
 use crate::batch::Batch;
-use crate::batch::capacity::HostBlock;
 use crate::memory::buffers::{BufferMemory, UNIT_BYTES};
 use crate::memory::client::StorageClient;
-use crate::memory::division;
 use crate::memory::graph_pool::GraphPool;
 use crate::memory::pool::{CacheLayout, KvCacheMemory};
 use crate::memory::reload::MetaWeights;
 use crate::memory::room::RoomAsk;
 use crate::memory::weights::WeightStore;
-use crate::package::video_api::VideoFamily;
 use crate::parallel::{HostGroup, Rendezvous};
 use crate::process::binding;
 use crate::runner::graphs::{Graphs, Profiles};
 use crate::runner::step::experts::JoinHook;
 use crate::runner::step::{StepConfig, StepRunner, vision};
 use crate::worker::Worker;
-
-/// Checks the blocks every media group of `groups` places against their owners' declarations.
-pub(crate) fn check_blocks(pipeline: &Pipeline, groups: &[WorkerGroupConfig]) -> Result<()> {
-    for group in groups {
-        for (name, block) in &group.blocks {
-            let partition = if name == DEFAULT_BLOCK {
-                Partition::Group
-            } else if let Some(host) = HostBlock::of(name) {
-                host.partition()
-            } else {
-                pipeline
-                    .block(name)
-                    .with_context(|| {
-                        let declared: Vec<&str> = pipeline
-                            .blocks
-                            .iter()
-                            .map(|block| block.name.as_str())
-                            .chain(HostBlock::ALL.iter().map(|host| host.name()))
-                            .collect();
-                        format!(
-                            "worker group {}: block {name} is no part of the pipeline the model \
-                             family declares (blocks {})",
-                            group.id,
-                            declared.join(", ")
-                        )
-                    })?
-                    .partition
-            };
-            block.admits(partition).map_err(|refusal| {
-                anyhow::anyhow!("block {name} of worker group {}: {refusal}", group.id)
-            })?;
-        }
-    }
-    Ok(())
-}
 
 /// How the weight binding loads this rank's model again: the rank's model runner, pointed at the
 /// target.
@@ -103,16 +63,10 @@ impl crate::process::binding::ModelLoad for RankModel {
         weights: &dyn nn::RetainedWeights,
     ) -> std::result::Result<crate::runner::model::Model, String> {
         let model_runner = self.aimed(target).map_err(|error| format!("{error:#}"))?;
-        let loaded = if model_runner.is_video() {
-            model_runner
-                .load_video(weights)
-                .map(crate::runner::model::Model::from_video)
-        } else {
-            model_runner
-                .load_text(weights, &target.experts)
-                .map(crate::runner::model::Model::from_text)
-        };
-        loaded.map_err(|error| format!("{error:#}"))
+        model_runner
+            .load_text(weights, &target.experts)
+            .map(crate::runner::model::Model::from_text)
+            .map_err(|error| format!("{error:#}"))
     }
 
     fn expert_layers(&self) -> BTreeMap<String, u32> {
@@ -122,16 +76,7 @@ impl crate::process::binding::ModelLoad for RankModel {
 
 impl ModelRunner {
     /// The epoch `launch` builds, with this node's arguments resolved against it.
-    #[cfg(test)]
     pub(crate) fn of(launch: &EngineArgs) -> Result<Self> {
-        Self::of_with_video(launch, None)
-    }
-
-    /// The epoch `launch` builds, with an optional packaged video pipeline family.
-    pub(crate) fn of_with_video(
-        launch: &EngineArgs,
-        video_family: Option<Arc<dyn VideoFamily>>,
-    ) -> Result<Self> {
         let build = &launch.engine_config;
         let mapping = Mapping::of(launch, build)?;
         if launch.devices.is_empty() {
@@ -158,7 +103,7 @@ impl ModelRunner {
         )?;
         let rows_bound = u32::try_from(build.max_running_requests.get())
             .context("more request slots than the protocol addresses")?;
-        let mut runner = Self {
+        Ok(Self {
             launch: Arc::new(launch.clone()),
             devices,
             slots: rows_bound,
@@ -168,29 +113,13 @@ impl ModelRunner {
             world_size: launch.world_size as usize,
             mapping,
             union: None,
-            video_family,
-            pipeline: None,
-            condition_rows: None,
-        };
-        if runner.is_video() {
-            let (_, opened) = runner.open_video_checkpoint()?;
-            let pipeline = opened.pipeline();
-            pipeline
-                .check()
-                .context("the model family declares a pipeline execution cannot run")?;
-            check_blocks(&pipeline, &build.parallel.worker_groups)
-                .context("the deployment places a block its pipeline does not admit")?;
-            runner.pipeline = Some(Arc::new(pipeline));
-            runner.condition_rows = Some(runner.condition_capacity(opened.as_ref())?);
-        }
-        Ok(runner)
+        })
     }
 
     /// One model runner per rank this process serves (one main process drives every device of its
     /// node, one worker each), in rank order, each numbered and placed as the deployment places it
     /// on this process's host ([`placed_ranks`]).
     pub(crate) fn ranks(&self) -> Result<Vec<Self>> {
-        let text = !self.is_video();
         let attention = self.attention_ranks()?;
         // Dedicated expert ranks hold the experts between them, whatever the schedulers number.
         let expert_ranks = match attention {
@@ -199,20 +128,18 @@ impl ModelRunner {
         };
         let union_ranks = expert_ranks + attention;
         let tensor = self.mapping.tensor_parallel;
-        if text && tensor > 1 && union_ranks > 1 {
+        if tensor > 1 && union_ranks > 1 {
             bail!(
                 "a deployment of {tensor} tensor ranks and {union_ranks} expert ranks in one \
                  process: a tensor group and an expert union of one process's devices are not \
                  served together"
             );
         }
-        if text {
-            self.check_text_groups(union_ranks)?;
-        }
+        self.check_text_groups(union_ranks)?;
         // This process's ranks, each on the device that places it ([`placed_ranks`]).
         let placed = placed_ranks(&self.launch)?;
         let count = placed.len();
-        if text && union_ranks == 1 {
+        if union_ranks == 1 {
             return placed
                 .into_iter()
                 .map(|(rank, _, _, device)| {
@@ -221,9 +148,6 @@ impl ModelRunner {
                     Ok(rank_runner)
                 })
                 .collect();
-        }
-        if !text {
-            return self.media_ranks();
         }
         if count != union_ranks as usize {
             bail!(
@@ -266,11 +190,6 @@ pub(crate) type Resolved = Vec<(compile::Key, Arc<ops::Image>)>;
 /// The workers of the members of the node's expert union, in member order, once they are
 /// spawned.
 pub(super) type Members = Arc<OnceLock<Vec<Weak<Worker>>>>;
-
-/// What the layout states of a sample a trajectory holds on a rank of a denoising group: the
-/// whole video and audio latents on every rank, since a step gathers the velocity to every rank
-/// of its sequence group before the solver's update.
-pub(super) const WHOLE_SAMPLES: &str = "video and audio latents, whole on every rank";
 
 /// What the ranks of a start load onto.
 #[derive(Clone, Copy)]
@@ -356,12 +275,10 @@ pub(crate) struct LoadedRank {
     pub(crate) loaded: Loaded,
 }
 
-/// What a rank computes with, by the kind of model its deployment serves.
+/// What a rank computes with.
 pub(crate) enum Loaded {
     /// A rank's unified step runner over its cache.
     Text(Box<TextRank>),
-    /// A rank of a media deployment: its media runners over its media memory.
-    Video(Box<VideoRank>),
 }
 
 /// A rank of a text deployment as its start holds it.
@@ -448,7 +365,6 @@ impl LoadedRank {
                 };
                 (Some(Arc::clone(&text.cache)), min_units)
             }
-            Loaded::Video(_) => (None, 0),
         };
 
         let (_, fraction) = self.model_runner.fractions()?;
@@ -472,36 +388,17 @@ impl LoadedRank {
         }))
     }
 
-    /// The bytes this media rank's share of its GPU leaves for its request slots once its weights
-    /// are mapped (`ModelRunner::media_left`); `None` for a rank backed by nothing.
-    pub(crate) fn media_left(&self) -> Result<Option<u64>> {
-        let Some(client) = &self.client else {
-            return Ok(None);
-        };
-        let video = self.video()?;
-        let tables = self.store.as_deref().map_or(0, WeightStore::table_bytes);
-        self.model_runner
-            .media_left(client, self.device()?, &video.peaks, video.buffers, tables)
-            .map(Some)
-    }
-
     /// Whether the rank computes encoder outputs: it serves an image or text encoding whose
     /// outputs the encoder identity of its group keys (`Capacity::encoder_identity`).
     pub(crate) fn encodes(&self) -> bool {
-        match &self.loaded {
-            Loaded::Text(text) => {
-                let serves = |function: &str| {
-                    let images = function == "encode_image" && text.vision.is_some();
-                    images || text.config.functions.iter().any(|f| f == function)
-                };
-                ["encode", "encode_image", "encode_latent"]
-                    .into_iter()
-                    .any(serves)
-            }
-            Loaded::Video(video) => [Phase::TextEncode, Phase::VisionEncode, Phase::LatentEncode]
-                .into_iter()
-                .any(|phase| video.capacity.serves_phase(phase)),
-        }
+        let Loaded::Text(text) = &self.loaded;
+        let serves = |function: &str| {
+            let images = function == "encode_image" && text.vision.is_some();
+            images || text.config.functions.iter().any(|f| f == function)
+        };
+        ["encode", "encode_image", "encode_latent"]
+            .into_iter()
+            .any(serves)
     }
 
     /// The rank's one device.
@@ -511,20 +408,10 @@ impl LoadedRank {
             .context("this rank serves no device")
     }
 
-    /// The rank of a text deployment this rank is.
+    /// The rank's loaded state.
     pub(crate) fn text(&self) -> Result<&TextRank> {
-        match &self.loaded {
-            Loaded::Text(text) => Ok(text.as_ref()),
-            Loaded::Video(_) => bail!("rank {} is a media rank", self.model_runner.rank()),
-        }
-    }
-
-    /// The rank of a media deployment this rank is.
-    pub(crate) fn video(&self) -> Result<&VideoRank> {
-        match &self.loaded {
-            Loaded::Video(video) => Ok(video.as_ref()),
-            Loaded::Text(_) => bail!("rank {} is a text rank", self.model_runner.rank()),
-        }
+        let Loaded::Text(text) = &self.loaded;
+        Ok(text.as_ref())
     }
 }
 
@@ -604,8 +491,7 @@ pub(crate) fn load_ranks(
     // profile passes across all ranks.
     let symmetric_tp = count > 1
         && model_runners.iter().all(|r| {
-            !r.is_video()
-                && r.union().is_none()
+            r.union().is_none()
                 && r.pipeline_stages() == 1
                 && r.group() == model_runners[0].group()
                 && r.world_size() == model_runners[0].world_size()
@@ -614,9 +500,7 @@ pub(crate) fn load_ranks(
         });
     let shared_profile = symmetric_tp.then(|| Arc::new(ProfileShare::new()));
     let room_batcher = match backing {
-        Backing::Serving { room, .. }
-            if count > 1 && !model_runners.iter().any(ModelRunner::is_video) =>
-        {
+        Backing::Serving { room, .. } if count > 1 => {
             Some(Arc::new(RoomBatcher::new(count, Arc::clone(room))))
         }
         _ => None,
@@ -630,7 +514,7 @@ pub(crate) fn load_ranks(
         None => 1,
     };
 
-    let mut ranks = std::thread::scope(|scope| {
+    let ranks = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(count);
         for (index, ((model_runner, meets), step_barrier)) in model_runners
             .into_iter()
@@ -687,54 +571,7 @@ pub(crate) fn load_ranks(
             .collect::<Result<Vec<LoadedRank>>>()
     })?;
 
-    if ranks.iter().any(|rank| rank.video().is_ok()) {
-        let hosts: Vec<HostGroup> = ranks
-            .iter_mut()
-            .filter_map(|rank| match &mut rank.loaded {
-                Loaded::Video(video) => video.host.take(),
-                Loaded::Text(_) => None,
-            })
-            .collect();
-        fit_media_slots(&mut ranks, LoadedRank::media_left, |fewest| {
-            agree_slots(&hosts, fewest)
-        })?;
-    }
     Ok(ranks)
-}
-
-/// Agrees `fewest`, this process's request slots of each of the deployment's worker groups, with
-/// every other process of the deployment, over `hosts`.
-fn agree_slots(hosts: &[HostGroup], fewest: &[u32]) -> Result<Vec<u32>> {
-    let values: Vec<i64> = fewest.iter().map(|slots| i64::from(*slots)).collect();
-    let agreed = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(hosts.len());
-        for (index, host) in hosts.iter().enumerate() {
-            let values = &values;
-            let handle = std::thread::Builder::new()
-                .name(format!("rank-slots-{index}"))
-                .spawn_scoped(scope, move || host.all_reduce_min(values))
-                .context("starting a rank's agreement of request slots")?;
-            handles.push(handle);
-        }
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("a rank's agreement of request slots panicked"))?
-                    .context("agreeing the request slots of the media groups")
-            })
-            .collect::<Result<Vec<Vec<i64>>>>()
-    })?;
-
-    let agreed = agreed
-        .into_iter()
-        .next()
-        .context("this process holds no member of the ranks' host group")?;
-    agreed
-        .into_iter()
-        .map(|slots| u32::try_from(slots).context("a negative count of request slots was agreed"))
-        .collect()
 }
 
 /// Profile output published by rank 0 of a symmetric local tensor-parallel group and adopted by
@@ -972,10 +809,6 @@ fn load_rank(
         elapsed_ms = elapsed_ms(),
         "the rank's storage client is open"
     );
-
-    if model_runner.is_video() {
-        return load_video_rank(model_runner, device, client, host, meets, backing);
-    }
 
     // Step 3 + 4 overlapped: open the worker group's communicator (primary context + NCCL +
     // multicast) concurrently with loading the rank's meta model from checkpoint headers.
@@ -1497,139 +1330,6 @@ pub(super) fn encoder_bytes(model: &crate::package::PackageModel, rows: u32) -> 
     Ok(BufferMemory::device_bytes(units, 0, 0, UNIT_BYTES))
 }
 
-/// Loads a rank of a media deployment onto `backing`, over `client` (`None` on the meta device).
-fn load_video_rank(
-    model_runner: ModelRunner,
-    device: DeviceId,
-    client: Option<Arc<StorageClient>>,
-    host: HostGroup,
-    meets: Vec<Option<Meet>>,
-    backing: Backing<'_>,
-) -> Result<LoadedRank> {
-    let pipeline = model_runner.pipeline()?;
-    let serves = |block: &str, phase: Phase| {
-        pipeline
-            .block(block)
-            .is_some_and(|declared| declared.phases.contains(&phase))
-    };
-    let communicates = client.is_some();
-    let mut tensor = None;
-    let mut denoiser: DenoiserGroups = Default::default();
-    let mut decoder = None;
-    for (kind, formed) in model_runner.media_collectives()?.iter().enumerate() {
-        let what = || {
-            format!(
-                "forming block {}'s group along {:?}",
-                formed.block, formed.axis
-            )
-        };
-        match formed.axis {
-            Some(axis) => {
-                let meet = meets.get(kind).cloned().flatten();
-                let group = group_over(&host, device, &formed.collective, communicates, meet, None)
-                    .with_context(what)?;
-                if serves(&formed.block, Phase::Denoise) && group.is_some() {
-                    denoiser[axis] = group;
-                } else if serves(&formed.block, Phase::TextEncode)
-                    && axis == crate::package::video_api::TENSOR_AXIS
-                    && group.is_some()
-                {
-                    tensor = group;
-                }
-            }
-            None => {
-                let group = group_over(&host, device, &formed.collective, communicates, None, None)
-                    .with_context(what)?;
-                if serves(&formed.block, Phase::VideoDecode) && group.is_some() {
-                    decoder = group;
-                }
-            }
-        }
-    }
-
-    let meta = model_runner
-        .load_profiled()
-        .context("loading the epoch's pipeline from its checkpoint's headers")?;
-    let open_keys = meta.open_keys().clone();
-    let tasks = u32::try_from(model_runner.media_tasks()?).unwrap_or(u32::MAX);
-    let (mut video, mut keys) = model_runner.profile_media(meta, (tensor, denoiser), tasks)?;
-    keys.extend(open_keys.iter().cloned());
-    video.host = Some(host);
-    video.decoder = decoder;
-
-    let (storage, resolve, room) = match backing {
-        Backing::Serving {
-            storage,
-            kernels,
-            room,
-        } => (storage, kernels, room),
-        Backing::Meta { .. } => {
-            return Ok(LoadedRank {
-                model_runner,
-                client: None,
-                store: None,
-                weights: Vec::new(),
-                pool: None,
-                streams: Vec::new(),
-                keys,
-                kernels: Arc::new(crate::modules::kernels::generation(FIRST_GENERATION)),
-                loaded: Loaded::Video(Box::new(video)),
-            });
-        }
-    };
-    let client = client.context("a served rank holds its Storage Server client")?;
-
-    let modules = resolve(device, &keys).context("resolving the rank's kernels")?;
-    let kernels =
-        Arc::new(crate::modules::kernels::generation(FIRST_GENERATION).with_modules(modules));
-    video.granularity = granularity(device)?;
-
-    let store =
-        Arc::new(WeightStore::new(Arc::clone(&client), device)?.with_room(Arc::clone(room)));
-    video.model = if !open_keys.is_empty() {
-        let load_stream = Stream::new(device).context("creating weight-load stream")?;
-        let load_ctx = ops::Context::new(
-            device.0 as usize,
-            load_stream.clone(),
-            Arc::clone(&kernels),
-            platform::DeviceRange::new(platform::DevicePtr::from_address(0), 0),
-        );
-        let _load_guard = load_ctx.enter();
-        let loaded = model_runner
-            .load_video(store.as_ref())
-            .context("loading the epoch's pipeline")?;
-        load_stream
-            .synchronize()
-            .context("synchronizing device weight initialization")?;
-        loaded
-    } else {
-        model_runner
-            .load_video(store.as_ref())
-            .context("loading the epoch's pipeline")?
-    };
-    let weights = store.finish().context(
-        "publishing the multiples of the allocation granularity of the epoch's packed weights",
-    )?;
-
-    tracing::info!(
-        rank = model_runner.rank(),
-        group = model_runner.group(),
-        storage = %storage.socket,
-        "the media rank loaded its pipeline"
-    );
-    Ok(LoadedRank {
-        model_runner,
-        client: Some(client),
-        store: Some(store),
-        weights,
-        pool: None,
-        streams: Vec::new(),
-        keys,
-        kernels,
-        loaded: Loaded::Video(Box::new(video)),
-    })
-}
-
 /// The hook through which union member `place` asks every other member to join its step: a
 /// join batch to each one's worker, of the group that worker serves, once [`spawn`] set the
 /// members' workers in `targets`.
@@ -1780,19 +1480,6 @@ fn meetings(model_runners: &[ModelRunner]) -> Result<Vec<Vec<Option<Meet>>>> {
 ///
 /// A deployment whose groups the rank cannot place itself in.
 fn meeting_groups(model_runner: &ModelRunner) -> Result<Vec<Option<usize>>> {
-    if model_runner.is_video() {
-        return Ok(model_runner
-            .media_collectives()?
-            .into_iter()
-            .map(|formed| {
-                formed
-                    .axis
-                    .and(formed.collective.member)
-                    .map(|(group, _)| group)
-            })
-            .collect());
-    }
-
     let pipeline = match model_runner.pipeline_stages() > 1 {
         true => model_runner.parallel_groups()?,
         false => None,
@@ -1904,164 +1591,4 @@ fn process_token() -> [u8; 16] {
         out[8..].copy_from_slice(&hi);
         out
     })
-}
-
-/// The rank of `ranks` that sizes a media deployment's products and trajectories, the first that
-/// denoises, with its model runner.
-pub(super) fn sizing(ranks: &[LoadedRank]) -> Result<(&ModelRunner, &VideoRank)> {
-    ranks
-        .iter()
-        .find_map(|rank| match &rank.loaded {
-            Loaded::Video(video) if video.trajectory.is_some() => {
-                Some((&rank.model_runner, &**video))
-            }
-            _ => None,
-        })
-        .context(
-            "no rank of this process denoises, and a media deployment's products and \
-             trajectories are sized by the group that does",
-        )
-}
-
-/// The bytes of the largest block of product kind `kind` that the denoising rank `sizing` states.
-pub(super) fn largest_block(sizing: &VideoRank, kind: usize) -> u64 {
-    sizing
-        .capacity
-        .media_bytes
-        .iter()
-        .filter_map(|(_, _, bytes)| bytes.get(kind).copied())
-        .max()
-        .unwrap_or(0)
-}
-
-/// The product buffer units one request's blocks of each kind of `pipeline` take.
-pub(super) fn request_units(pipeline: &uniserve::video::Pipeline, sizing: &VideoRank) -> Vec<u64> {
-    pipeline
-        .products
-        .iter()
-        .enumerate()
-        .map(|(kind, spec)| {
-            let blocks = match spec.extent {
-                uniserve::video::Extent::Unit => u64::from(sizing.units),
-                uniserve::video::Extent::Request => 1,
-            };
-            largest_block(sizing, kind).div_ceil(UNIT_BYTES).max(1) * blocks
-        })
-        .collect()
-}
-
-/// The units of a rank's product buffer that one request slot's part takes.
-pub(super) fn slot_units(request_units: &[u64], held: &[usize], granularity: u64) -> u64 {
-    let request: u64 = held.iter().map(|kind| request_units[*kind]).sum();
-    match request {
-        0 => 0,
-        request => BufferMemory::slot_units(request, granularity),
-    }
-}
-
-/// Decides the request slots of every media group of the deployment of `ranks`.
-pub(super) fn fit_media_slots(
-    ranks: &mut [LoadedRank],
-    left: impl Fn(&LoadedRank) -> Result<Option<u64>>,
-    agree: impl FnOnce(&[u32]) -> Result<Vec<u32>>,
-) -> Result<()> {
-    let Some(first) = ranks.first() else {
-        return Ok(());
-    };
-    let config = first.model_runner.engine_config().clone();
-    let stated = u32::try_from(config.max_running_requests.get())
-        .context("more request slots than the protocol addresses")?;
-    let groups = &config.parallel.worker_groups;
-    let (sizer, sized) = sizing(ranks)?;
-    let pipeline = sizer.pipeline()?;
-    let request_units = request_units(pipeline, sized);
-    let places = product_ranks(pipeline, groups, config.parallel.data_parallel_size.get())?;
-
-    let indices = ranks
-        .iter()
-        .map(|rank| {
-            let runner = &rank.model_runner;
-            groups
-                .iter()
-                .position(|group| group.id.0 == runner.group())
-                .with_context(|| {
-                    format!("the deployment states no worker group {}", runner.group())
-                })
-        })
-        .collect::<Result<Vec<usize>>>()?;
-
-    for (rank, &index) in ranks.iter_mut().zip(&indices) {
-        let position = rank.model_runner.position()?;
-        let Loaded::Video(video) = &mut rank.loaded else {
-            bail!("rank {} is a text rank", rank.model_runner.rank());
-        };
-        let held = held_kinds(&places, (index, position));
-        video.slot_units = slot_units(&request_units, &held, video.granularity);
-    }
-
-    let mut fewest = vec![stated; groups.len()];
-    for (rank, &index) in ranks.iter().zip(&indices) {
-        let Some(left) = left(rank)? else {
-            continue;
-        };
-        let video = rank.video()?;
-        let runner = &rank.model_runner;
-        let storage = |slots: u32| -> Result<u64> {
-            Ok(BufferMemory::device_bytes(
-                video.product_units(slots)?,
-                slots,
-                video.row,
-                video.granularity,
-            ))
-        };
-        let slots = division::request_slots(stated, left, storage)
-            .with_context(|| format!("sizing the request slots of rank {}", runner.rank()))?;
-        tracing::info!(
-            rank = runner.rank(),
-            left,
-            buffers = video.buffers,
-            slot = storage(1)?,
-            slots,
-            "the media rank's share holds its request slots"
-        );
-        fewest[index] = fewest[index].min(slots);
-    }
-
-    let count = groups.len();
-    let agreed = agree(&fewest)?;
-    if agreed.len() != count {
-        bail!(
-            "the ranks agreed the request slots of {} worker groups, and the deployment states \
-             {count}",
-            agreed.len()
-        );
-    }
-    for (rank, index) in ranks.iter_mut().zip(indices) {
-        let slots = agreed[index];
-        if slots != rank.model_runner.slots() {
-            reslot(rank, slots)?;
-        }
-        let Loaded::Video(video) = &mut rank.loaded else {
-            bail!("rank {} is a text rank", rank.model_runner.rank());
-        };
-        video.group_slots.clone_from(&agreed);
-    }
-    Ok(())
-}
-
-/// Makes media rank `rank` hold `slots` request slots.
-pub(super) fn reslot(rank: &mut LoadedRank, slots: u32) -> Result<()> {
-    let Loaded::Video(video) = &mut rank.loaded else {
-        bail!("rank {} is a text rank", rank.model_runner.rank());
-    };
-    video.hold(slots);
-    rank.model_runner = rank.model_runner.with_slots(slots);
-
-    tracing::info!(
-        rank = rank.model_runner.rank(),
-        group = rank.model_runner.group(),
-        slots,
-        "the media rank holds fewer request slots than the deployment runs"
-    );
-    Ok(())
 }

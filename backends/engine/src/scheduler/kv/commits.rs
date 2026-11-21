@@ -120,17 +120,8 @@ impl Kv {
         let held = count(held);
 
         // An encoder output is one block at its position. One the response did not hold is
-        // allocated, of its declared result's size for a video request's conditioning and of its
-        // rows of features for a chat image's. A video request's conditioning a `Pin` found is
-        // read from the cached block's one run when it crosses to another process.
+        // allocated, of its rows of features for a chat image.
         if let Some((index, _)) = self.encoding_at(request, class, at, groups) {
-            let pinned = match completion {
-                Completion::Pinned { blocks, .. } => blocks
-                    .first()
-                    .and_then(|runs| runs.first())
-                    .map(|run| run.0),
-                _ => None,
-            };
             if held == 0 {
                 let units = self
                     .encoding_size(request, (class, at), group, groups)
@@ -139,10 +130,6 @@ impl Kv {
             } else {
                 if let Some(entry) = request.encodings.get_mut(index) {
                     entry.1 = Some(at);
-                }
-                let crossings = request.crossings.iter_mut();
-                for crossing in crossings.filter(|(position, ..)| *position == at) {
-                    crossing.2 = pinned.unwrap_or(crossing.2);
                 }
                 raise_end(request, class, at.saturating_add(1));
             }
@@ -746,14 +733,9 @@ impl Kv {
         let (Some(&at), Some(owner)) = (written, request.owner_on(batch.function.as_ref())) else {
             return None;
         };
-        let class = if request.is_video() {
-            self.conditioning_class(groups)
-        } else {
-            self.encoder_class(request, groups)
-        }?;
+        let class = self.encoder_class(request, groups)?;
         let (index, rows) = self.encoding_at(request, class, at, groups)?;
         let &(key, _) = request.encodings.get(index)?;
-        // A video request names the digests that key its conditioning to have it found and kept.
         let writes = request.generation().is_none_or(|input| input.cache.write);
         if let Some(table) = request.blocks.get_mut(usize::from(class))
             && writes

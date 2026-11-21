@@ -1,5 +1,4 @@
-//! Package interface dispatch, policy options, and lifecycle phases.
+//! Package interface dispatch and policy options.
 
 pub mod interface;
 pub mod options;
-pub mod phase;

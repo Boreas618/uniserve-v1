@@ -4,11 +4,10 @@
 use std::sync::Arc;
 
 use proto::request::{
-    ArtifactEvent, ArtifactMedia, CachePolicy, ConditionExtent, DiffusionRequest,
-    DiffusionSamplingParams, EncoderInputs, Event, FinishReason, GenerationFeatures,
+    ArtifactEvent, ArtifactMedia, CachePolicy, Event, FinishReason, GenerationFeatures,
     GenerationLimits, GenerationRequest, ImageEncoder, ImageEncoderInput, ImageInput, MediaKind,
     MigrationCause, MultimodalInputs, PositionLogprobs, RejectionKind, Request, RequestId,
-    SamplingParams, StopReason, TokenLogprob, Trajectory, wire,
+    SamplingParams, StopReason, TokenLogprob, wire,
 };
 
 /// A generation request with every field away from its default.
@@ -91,59 +90,9 @@ fn generation() -> GenerationRequest {
 
 #[test]
 fn requests_come_back_from_their_messages_unchanged() {
-    let requests = [
-        Request::from(generation()),
-        Request::Diffusion(Box::new(DiffusionRequest {
-            trace: 7,
-            request_id: RequestId(42),
-            prompt_token_ids: vec![5, 6],
-            conditioning: proto::video::Conditions {
-                prompt_tokens: 2,
-                ..proto::video::Conditions::default()
-            }
-            .encode(),
-            conditions: vec![ConditionExtent {
-                pixel_bytes: 3 * 64 * 32,
-                audio_samples: 100,
-                vision_patches: 8,
-                vision_tokens: 2,
-                latent_units: vec![2, 1],
-                audio_rows: 4,
-            }],
-            priority: 5,
-            sampling: DiffusionSamplingParams {
-                num_frames: 22,
-                video_units: 2,
-                seed: 3,
-                width: 64,
-                height: 32,
-                condition_rows: 7,
-            },
-            // A resumed request names its trajectory, the steps an engine
-            // stored, the latent seed it continues with and where the pages
-            // lie.
-            trajectory: Trajectory {
-                id: std::num::NonZeroU64::new(11),
-                denoised_steps: 4,
-                state_seed: Some(13),
-                stored_layout: b"{\"version\":1}".to_vec(),
-            },
-            // The digests of what its encoders read, one per condition
-            // unit, a vision and an audio digest.
-            encoder_inputs: Some(Box::new(EncoderInputs {
-                text: [1; 32],
-                vision: Some([2; 32]),
-                video_units: vec![[3; 32], [4; 32]],
-                audio: Some([5; 32]),
-            })),
-            // The media travel beside the request's frame, not in it.
-            media: Vec::new(),
-        })),
-    ];
-    for request in requests {
-        let message = request.to_wire();
-        assert_eq!(Request::from_wire(message).unwrap(), request);
-    }
+    let request = Request::from(generation());
+    let message = request.to_wire();
+    assert_eq!(Request::from_wire(message).unwrap(), request);
 }
 
 #[test]

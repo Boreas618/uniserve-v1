@@ -21,24 +21,6 @@ pub struct TokenLogprob {
     pub rank: u32,
 }
 
-/// Effective diffusion controls, resolved once by model preprocessing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DiffusionSamplingParams {
-    /// Number of output frames after model-specific alignment.
-    pub num_frames: u32,
-    /// Video media units the decoder reconstructs, independent of GPU rank count.
-    pub video_units: u32,
-    /// Deterministic request-level noise seed.
-    pub seed: u64,
-    /// Output raster width in pixels: the request's resolution.
-    pub width: u32,
-    /// Output raster height in pixels: the request's resolution.
-    pub height: u32,
-    /// Denoiser rows the request's conditions take, as the denoiser packs them; zero without
-    /// conditions. A denoising step's layout holds them, so this is what selects its graph.
-    pub condition_rows: u32,
-}
-
 /// The encoder that adds an image to a request's context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -37,8 +37,6 @@ pub struct EpochProcess {
 pub struct EngineCapabilities {
     /// The limits every request is checked against.
     pub limits: GenerationLimits,
-    /// The video denoiser description; empty when the engine generates no video.
-    pub video_denoiser: Vec<u8>,
     /// The engine's schedulers, one per DP rank.
     pub schedulers: u32,
     /// The largest KV cache segment unit count across worker groups, if reported.
@@ -196,30 +194,22 @@ pub enum EngineReply {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StateSeeds {
     pub epoch: u64,
-    /// The prefix seeds of the pages a token request continues with
+    /// The prefix seeds of the pages a request continues with
     /// (`CachePolicy::state_seeds`), when the epochs' pages differ.
     pub prefix_seeds: Option<Vec<[u8; 32]>>,
-    /// The latent seed of the trajectories a request continues with
-    /// (`Trajectory::state_seed`: a video request's, or the image a token
-    /// request had begun), when the epochs' trajectories differ.
-    pub latent_seed: Option<u64>,
 }
 
 impl StateSeeds {
     /// What the requests leaving `previous`'s engine keep when `next`'s
     /// engine serves them on: the state they reached, keyed by what
     /// `previous` computes wherever `next` computes otherwise. `None` when the
-    /// two compute the same pages and trajectories, whose state `next` reads
-    /// as its own.
+    /// two compute the same pages, whose state `next` reads as its own.
     pub fn between(previous: &EngineClient, next: &EngineClient) -> Option<Self> {
         let prefix_seeds = (previous.info.prefix_seeds != next.info.prefix_seeds)
             .then(|| previous.info.prefix_seeds.clone());
-        let latent_seed = (previous.info.latent_seed != next.info.latent_seed)
-            .then_some(previous.info.latent_seed);
-        (prefix_seeds.is_some() || latent_seed.is_some()).then_some(Self {
+        prefix_seeds.map(|seeds| Self {
             epoch: previous.epoch(),
-            prefix_seeds,
-            latent_seed,
+            prefix_seeds: Some(seeds),
         })
     }
 }
@@ -229,10 +219,6 @@ impl StateSeeds {
 pub struct EngineInfo {
     /// The limits every request is checked against.
     pub limits: GenerationLimits,
-    /// The video denoiser as its model package describes it to its request
-    /// processor (`uniserve::video_processor::VideoBinding::description`); empty when the
-    /// engine generates no video.
-    pub video_denoiser: Vec<u8>,
     /// The engine's schedulers, one per DP rank.
     pub schedulers: u32,
     /// Each worker group's KV cache segments as the engine started with
@@ -245,11 +231,6 @@ pub struct EngineInfo {
     /// (`storage::key::page_seed`): equal between epochs whose models,
     /// numerics and page layouts agree.
     pub prefix_seeds: Vec<[u8; 32]>,
-    /// The seed of the keys of the trajectories the engine stores at
-    /// preemption (a video request's, or an image's): equal between epochs
-    /// whose denoising computes the same; zero without a denoiser or host
-    /// latent pools.
-    pub latent_seed: u64,
     /// How often each scheduler reports its statistics: the period whose
     /// interval each report covers, which the readers of the reports (the
     /// metrics, an epoch's observer and trial) take as the reports' cadence.
@@ -287,12 +268,10 @@ impl TryFrom<wire::EngineInfo> for EngineInfo {
                 .limits
                 .map(GenerationLimits::from)
                 .ok_or(InfoError::Limits)?,
-            video_denoiser: info.video_denoiser,
             schedulers: info.schedulers,
             segments: info.segments,
             capacity: info.capacity.ok_or(InfoError::Capacity)?,
             prefix_seeds,
-            latent_seed: info.latent_seed,
             stats_period: std::time::Duration::from_millis(u64::from(info.stats_period_ms)),
         })
     }
@@ -437,10 +416,7 @@ impl Shared {
     /// is never held twice. `scheduler` is the engine's scheduler the request
     /// names, the one the leader's routing program chose.
     fn submit(&self, request: &Request, scheduler: Option<u32>) {
-        let media = match request {
-            Request::Diffusion(diffusion) => diffusion.media.as_slice(),
-            Request::Generation(_) => &[],
-        };
+        let media: &[Arc<proto::MappedMedia>] = &[];
         let frame = wire::ToEngine {
             kind: Some(to_engine::Kind::Submit(wire::Submit {
                 requests: vec![wire::Request {
@@ -653,7 +629,6 @@ impl EngineClient {
     pub fn capabilities(&self) -> EngineCapabilities {
         EngineCapabilities {
             limits: self.info.limits.clone(),
-            video_denoiser: self.info.video_denoiser.clone(),
             schedulers: self.info.schedulers,
             max_segment_units: self.info.segments.iter().map(|group| group.units).max(),
         }
@@ -703,10 +678,8 @@ impl EngineClient {
             return Err(SubmitError::Unavailable("its process ended".to_owned()));
         }
         let id = RequestId(self.shared.next_id.fetch_add(1, Ordering::Relaxed));
-        match &mut request {
-            Request::Generation(generation) => generation.request_id = id,
-            Request::Diffusion(diffusion) => diffusion.request_id = id,
-        }
+        let Request::Generation(generation) = &mut request;
+        generation.request_id = id;
         let (events, receiver) = mpsc::unbounded_channel();
         let (accepted, acceptance) = oneshot::channel();
         lock(&self.shared.requests).insert(
@@ -1907,7 +1880,7 @@ mod tests {
                     }])
                     .collect()
             }
-            Arrival::Submitted(Request::Diffusion(_)) | Arrival::TakenOver(_) => Vec::new(),
+            Arrival::TakenOver(_) => Vec::new(),
         })
     }
 

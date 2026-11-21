@@ -193,17 +193,11 @@ enum EngineState {
 
 // What a ready engine serves.
 message EngineInfo {
+  reserved 2, 3, 9, 10;
+  reserved "video_denoiser", "latent_encoding_units", "latent_seed";
   // The limits every request is checked against, resolved against the
   // workers' capacities.
   GenerationLimits limits = 1;
-  // The video denoiser as its model family describes it to its request
-  // processing (`nn::family::Description::details`): the encoding of the
-  // family's own description message (MiniMax-H3's `VideoDenoiser`,
-  // `processing::minimax_h3::wire`), which the engine carries without reading
-  // it; empty when the engine generates no video.
-  bytes video_denoiser = 2;
-  reserved 3;
-  reserved "latent_encoding_units";
   // The engine's schedulers, one per DP rank.
   uint32 schedulers = 4;
   // The largest scheduling limits the workers were started for: the
@@ -217,12 +211,6 @@ message EngineInfo {
   // the engine's workers compute: equal between epochs whose models,
   // numerics and page layouts agree, whose pages a successor reuses.
   repeated bytes prefix_seeds = 11;
-  reserved 10;
-  // The seed of the keys of the latent trajectories the engine's denoiser
-  // (a video model's) stores at preemption: equal
-  // between epochs whose denoising computes the same, which continue each
-  // other's trajectories exactly; zero for an engine that stores none.
-  uint64 latent_seed = 9;
   // How often each scheduler reports its statistics (`Stats`), in
   // milliseconds: the period whose interval each report covers. Positive.
   uint32 stats_period_ms = 12;
@@ -283,6 +271,8 @@ message Accepted {
 }
 
 message Request {
+  reserved 4;
+  reserved "diffusion";
   // The identity this connection gives the request, which its events and
   // commands carry on this connection. Each connection numbers its own
   // requests: the engine keeps two connections' requests apart however they
@@ -291,7 +281,6 @@ message Request {
   int32 priority = 2;
   oneof kind {
     GenerationRequest generation = 3;
-    DiffusionRequest diffusion = 4;
   }
   // The engine's scheduler that serves the request, by its index: the one
   // the leader's routing program chose among the deployment's replicas. Absent,
@@ -1199,152 +1188,6 @@ message CacheResume {
   uint64 epoch = 1;
   uint64 request_id = 2;
   uint32 num_computed_tokens = 3;
-}
-
-message DiffusionRequest {
-  reserved 1;
-  repeated uint32 prompt_token_ids = 2;
-  // The request's conditions as its model's request processing prepared
-  // them: the encoding of a `VideoConditions` message, which the engine
-  // carries to its workers without reading and the workers decode.
-  bytes conditioning = 3;
-  repeated ConditionExtent conditions = 4;
-  DiffusionSamplingParams sampling = 5;
-  // The request's trajectory identity, preserved across engine migrations;
-  // zero for a request no engine stores a trajectory of.
-  uint64 trajectory = 6;
-  // The stored denoising step; zero starts the trajectory from noise.
-  uint32 denoised_steps = 7;
-  // The source epoch's latent seed for in_flight=keep across numerics.
-  optional uint64 state_seed = 8;
-  // The digests of what each encoder computation reads, which key its
-  // outputs in the host tier; absent, the engine stores and finds none.
-  optional EncoderInputs encoder_inputs = 9;
-  // The stored ranks' page locations and numerical layouts, read by engines.
-  bytes stored_layout = 10;
-}
-
-// The conditions of a video request (`proto::video::Conditions`): each
-// condition in request order, the prompt tokens the text encoder encodes and
-// the prompt rows each block of vision content occupies.
-message VideoConditions {
-  repeated VideoCondition conditions = 1;
-  uint32 prompt_tokens = 2;
-  repeated VisionSpan vision_spans = 3;
-}
-
-// The prompt rows `[first, first + rows)` one block of vision content
-// occupies.
-message VisionSpan {
-  uint32 first = 1;
-  uint32 rows = 2;
-}
-
-// One condition of a video request, as its model prepared it.
-message VideoCondition {
-  ConditionRole role = 1;
-  reserved 2;
-  // The length of the condition's fetched media, which travel beside the
-  // request (`ToEngine.submit`).
-  uint64 bytes = 9;
-  // What the media reader decodes them into.
-  oneof media {
-    ImageFit image = 3;
-    VideoReference video = 4;
-    AudioClip audio = 5;
-  }
-  // What the conditioner reads, for a condition it reads.
-  optional ConditionVision vision = 6;
-  // Denoiser rows each temporal unit of the condition's pixels encodes to.
-  repeated uint32 latent_units = 7;
-  // Denoiser audio rows of the condition's audio track.
-  uint32 audio_rows = 8;
-}
-
-enum ConditionRole {
-  // States no role: refused.
-  CONDITION_ROLE_UNSPECIFIED = 0;
-  CONDITION_ROLE_FIRST_FRAME = 1;
-  CONDITION_ROLE_LAST_FRAME = 2;
-  CONDITION_ROLE_REFERENCE = 3;
-}
-
-
-message Resolution {
-  uint32 width = 1;
-  uint32 height = 2;
-}
-
-// A still image resized to `resized`, then the `size` window at
-// (`left`, `top`) kept.
-message ImageFit {
-  Resolution resized = 1;
-  uint32 left = 2;
-  uint32 top = 3;
-  Resolution size = 4;
-}
-
-message VideoClip {
-  Resolution resolution = 1;
-  uint32 start_frame = 2;
-  uint32 frames = 3;
-  uint32 vae_frames = 4;
-}
-
-message AudioClip {
-  uint32 sample_rate = 1;
-  uint64 start_sample = 2;
-  uint64 source_samples = 3;
-  uint64 samples = 4;
-}
-
-// A reference video and, when the request conditions on it, its soundtrack.
-message VideoReference {
-  VideoClip clip = 1;
-  optional AudioClip soundtrack = 2;
-}
-
-message ConditionVision {
-  VisionGrid grid = 1;
-  uint32 tokens = 2;
-  repeated uint32 frame_indices = 3;
-}
-
-message VisionGrid {
-  uint32 t = 1;
-  uint32 h = 2;
-  uint32 w = 3;
-}
-
-// The SHA-256 digests of what each encoder computation of a video request
-// reads, which the daemon computes from the request's facts.
-message EncoderInputs {
-  // The text encoding's.
-  bytes text = 1;
-  // The vision encoding's; absent without a vision block.
-  optional bytes vision = 2;
-  // Each visual condition unit's, in encoding order.
-  repeated bytes video_units = 3;
-  // The audio encoding's; absent without an audio track.
-  optional bytes audio = 4;
-}
-
-message ConditionExtent {
-  uint64 pixel_bytes = 1;
-  uint64 audio_samples = 2;
-  uint64 vision_patches = 3;
-  uint32 vision_tokens = 4;
-  repeated uint32 latent_units = 5;
-  uint32 audio_rows = 6;
-}
-
-message DiffusionSamplingParams {
-  uint32 num_frames = 1;
-  uint32 video_units = 2;
-  uint64 seed = 3;
-  uint32 width = 4;
-  uint32 height = 5;
-  uint32 condition_rows = 6;
 }
 
 // ------------------------------------------------------------------ events

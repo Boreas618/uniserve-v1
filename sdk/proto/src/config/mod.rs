@@ -14,7 +14,7 @@ pub mod values;
 pub mod worker_group;
 
 pub use block::{
-    BlockConfig, BlockConfigError, BlockDistribution, BlockWeights, HeadProjection, Partition,
+    BlockConfig, BlockConfigError, BlockDistribution, BlockWeights, HeadProjection,
     SequenceParallel,
 };
 pub use device::{

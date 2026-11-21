@@ -122,98 +122,6 @@ impl Bucket {
         }
     }
 
-    /// A video prompt text-encoding bucket of `rows` rows holding `tokens` tokens.
-    pub(crate) const fn encode(rows: u32, tokens: u32) -> Self {
-        Self {
-            function: Cow::Borrowed("text_encoding"),
-            mode: StepMode::DEFAULT,
-            rows,
-            tokens,
-            extent: Extent::None,
-            serves: None,
-            capacity: 0,
-        }
-    }
-
-    /// An eager vision-conditioned text-encoding bucket of `rows` rows holding `tokens` tokens.
-    pub(crate) const fn condition_encode(rows: u32, tokens: u32) -> Self {
-        Self {
-            function: Cow::Borrowed("condition_encoding"),
-            mode: StepMode::DEFAULT,
-            rows,
-            tokens,
-            extent: Extent::None,
-            serves: None,
-            capacity: 0,
-        }
-    }
-
-    /// A denoising bucket: one step over `rows` requests of `layout`.
-    pub(crate) const fn denoise(rows: u32, layout: proto::video::Layout) -> Self {
-        Self {
-            function: Cow::Borrowed("denoise"),
-            mode: StepMode::DEFAULT,
-            rows,
-            tokens: 0,
-            extent: Extent::Latents(layout),
-            serves: None,
-            capacity: 0,
-        }
-    }
-
-    /// An audio decode bucket: one track of `layout`'s audio, decoded to interleaved PCM.
-    pub(crate) const fn audio(rows: u32, layout: proto::video::Layout) -> Self {
-        Self {
-            function: Cow::Borrowed("audio_decode"),
-            mode: StepMode::DEFAULT,
-            rows,
-            tokens: 0,
-            extent: Extent::Latents(layout),
-            serves: None,
-            capacity: 0,
-        }
-    }
-
-    /// A video clip decode bucket: one clip of `frames` raster frames at `height` by `width`.
-    pub(crate) const fn clip(frames: u32, height: u32, width: u32) -> Self {
-        Self {
-            function: Cow::Borrowed("video_decode"),
-            mode: StepMode::DEFAULT,
-            rows: 1,
-            tokens: 0,
-            extent: Extent::Clip {
-                frames,
-                height,
-                width,
-            },
-            serves: None,
-            capacity: 0,
-        }
-    }
-
-    /// A host call's bucket for `function`, without a captured graph.
-    pub(crate) const fn host(function: &'static str, dealt: bool) -> Self {
-        Self {
-            function: Cow::Borrowed(function),
-            mode: if dealt {
-                StepMode::HOST_DEALT
-            } else {
-                StepMode::HOST
-            },
-            rows: 1,
-            tokens: 0,
-            extent: Extent::None,
-            serves: None,
-            capacity: 0,
-        }
-    }
-
-    /// The same bucket, stating the request `(frames, width, height)` it serves.
-    pub(crate) const fn serving(mut self, frames: u32, width: u32, height: u32) -> Self {
-        self.serves = Some((frames, width, height));
-        self
-    }
-
     /// Whether this bucket is a decode bucket.
     pub fn is_decode(&self) -> bool {
         self.function == "decode"
@@ -244,9 +152,8 @@ impl Bucket {
         self.mode.label(&self.function)
     }
 
-    /// Whether a forward of `shape` is served by this bucket: the same function and mode, room
-    /// for its rows and tokens, and, for a media computation, the extent the bucket was captured
-    /// for.
+    /// Whether a forward of `shape` is served by this bucket: the same function and mode, and room
+    /// for its rows and tokens.
     pub fn holds(&self, shape: &Shape) -> bool {
         if self.function != shape.function || self.mode != shape.mode {
             return false;
@@ -254,51 +161,7 @@ impl Bucket {
         if self.mode.host {
             return true;
         }
-        self.rows >= shape.rows
-            && self.tokens >= shape.tokens
-            && match shape.extent {
-                Extent::None => true,
-                Extent::Request {
-                    frames,
-                    width,
-                    height,
-                    text_rows,
-                    condition_rows,
-                } => self.serves_request(frames, width, height, text_rows, condition_rows),
-                stated => self.extent == stated,
-            }
-    }
-
-    /// Whether this bucket serves a request of `frames` frames at `width` by `height`.
-    fn serves_request(
-        &self,
-        frames: u32,
-        width: u32,
-        height: u32,
-        text_rows: u32,
-        condition_rows: u32,
-    ) -> bool {
-        let same = |served: (u32, u32, u32)| served == (frames, width, height);
-        match (self.function.as_ref(), self.extent) {
-            (
-                "video_decode" | "decode_video",
-                Extent::Clip {
-                    width: columns,
-                    height: rows,
-                    ..
-                },
-            ) => (columns, rows) == (width, height),
-            ("audio_decode" | "decode_audio", _) => {
-                self.serves.is_none_or(|served| served.0 == frames)
-            }
-            (_, Extent::Latents(layout)) => {
-                self.serves.is_none_or(same)
-                    && layout.text_rows >= text_rows
-                    && layout.condition_rows >= condition_rows
-                    && (layout.condition_rows > 0) == (condition_rows > 0)
-            }
-            _ => self.serves.is_none_or(same),
-        }
+        self.rows >= shape.rows && self.tokens >= shape.tokens && self.extent == shape.extent
     }
 
     /// Whether this bucket is a causal-LM forward, and the refusal when it is not.
@@ -333,43 +196,6 @@ impl fmt::Display for Bucket {
                 write!(formatter, "{}/{} expert rows", self.shape(), self.capacity)
             }
             Extent::None => self.shape().fmt(formatter),
-            Extent::Request {
-                frames,
-                width,
-                height,
-                ..
-            } => write!(
-                formatter,
-                "{}/{} rows/a request of {frames} frames at {width}x{height}",
-                self.label(),
-                self.rows
-            ),
-            Extent::Latents(layout) => write!(
-                formatter,
-                "{}/{} rows/{} latents {}x{}x{}{} and {} condition rows",
-                self.label(),
-                self.rows,
-                layout.video.frames,
-                layout.video.height,
-                layout.video.width,
-                layout.video.channels,
-                if layout.audio.is_some() {
-                    " with audio"
-                } else {
-                    ""
-                },
-                layout.condition_rows
-            ),
-            Extent::Clip {
-                frames,
-                height,
-                width,
-            } => write!(
-                formatter,
-                "{}/{} clip {frames}x{height}x{width}",
-                self.label(),
-                self.rows
-            ),
         }
     }
 }

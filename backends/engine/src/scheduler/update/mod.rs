@@ -40,16 +40,14 @@ use std::fmt;
 use std::ops::Range;
 use std::time::Instant;
 
-use crate::batch::{Batch, BatchId, BatchOutput, CallOutput, CallStatus, ErrorCode, MediaOutput};
+use crate::batch::{Batch, BatchId, BatchOutput, CallOutput, CallStatus, ErrorCode};
 use proto::request::{
-    ArtifactEvent, Event, FinishReason, MediaKind, MigrationCause, PositionLogprobs, RejectionKind,
-    RequestId, TokenLogprob,
+    Event, FinishReason, PositionLogprobs, RejectionKind, RequestId, TokenLogprob,
 };
 use storage::runtime::{self, Cause, Completion, GroupId, OwnerId};
-use uniserve::video::Phase;
 
-use super::types::{Error, Output, migratable};
-use super::{Request, RequestStatus, Scheduler, WorkerGroup};
+use super::types::{Error, Output};
+use super::{Request, RequestStatus, Scheduler};
 
 /// Why a request fails once its execution began (SD §7.2 "A call's failure"): the message of its
 /// `Error` event is this failure's statement.
@@ -65,15 +63,6 @@ enum Failure {
         code: Option<ErrorCode>,
         message: Option<String>,
     },
-    /// Call `row` of batch `batch`, of `function`, returned an output a call of its function
-    /// cannot return at the request's progress.
-    Output {
-        batch: BatchId,
-        row: usize,
-        function: String,
-    },
-    /// The request's final muxing call, call `row` of batch `batch`, published no artifact.
-    Unpublished { batch: BatchId, row: usize },
 }
 
 impl fmt::Display for Failure {
@@ -95,20 +84,6 @@ impl fmt::Display for Failure {
                 }
                 Ok(())
             }
-            Self::Output {
-                batch,
-                row,
-                function,
-            } => write!(
-                formatter,
-                "call {}.{row} ({function}) returned an output its call cannot return",
-                batch.0
-            ),
-            Self::Unpublished { batch, row } => write!(
-                formatter,
-                "the final muxing call {}.{row} published no artifact",
-                batch.0
-            ),
         }
     }
 }
@@ -181,21 +156,12 @@ impl Scheduler {
             };
 
             // The call is counted in index order, and the stage it held is given up once no
-            // call of its function remains in flight. A video call's output is judged on the
-            // counts before it.
-            let before = request
+            // call of its function remains in flight.
+            let index = request
                 .completed
                 .get(batch.function.as_ref())
                 .copied()
                 .unwrap_or(0);
-            let valid = media_valid(
-                request,
-                batch.function.as_ref(),
-                before,
-                &call,
-                &self.groups,
-            );
-            let index = call_index(request, &batch, row, &self.groups);
             complete(request, batch.function.as_ref(), index);
             // The call's tokens leave those in flight whatever its output: a token call that
             // computes on is one that follows it.
@@ -222,15 +188,6 @@ impl Scheduler {
                 if self.stopped {
                     return;
                 }
-                continue;
-            }
-            if !valid {
-                let output = Failure::Output {
-                    batch: batch.id,
-                    row,
-                    function: batch.function.to_string(),
-                };
-                self.fail_request(id, &output);
                 continue;
             }
 
@@ -327,57 +284,18 @@ impl Scheduler {
         }
     }
 
-    /// A media call's output. A token request's image encoding holds the encoder output it
-    /// computed, which is committed under its key, and so does a video request's text encoding,
-    /// whose output is its conditioning. A video request reports its progress after every applied
-    /// call, and its final muxing call sends the artifact, then the request's end.
-    fn update_media(&mut self, id: RequestId, batch: &Batch, row: usize, call: CallOutput) {
-        let Some(request) = self.requests.get(&id) else {
-            return;
-        };
-        if !request.is_video() {
-            if matches!(batch.function.as_ref(), "encode_image" | "encode_latent") {
-                self.commit_encoding(id, batch, row);
-                // The request holds the output now; its next encoding is of the next it lacks.
-                if let Some(request) = self.requests.get_mut(&id) {
-                    skip_held_encodings(request);
-                }
-            }
+    /// A media call's output: commits a token request's computed image encoder output.
+    fn update_media(&mut self, id: RequestId, batch: &Batch, row: usize, _call: CallOutput) {
+        if !self.requests.contains_key(&id) {
             return;
         }
-        if batch.function.as_ref() == "text_encoding" {
+        if matches!(batch.function.as_ref(), "encode_image" | "encode_latent") {
             self.commit_encoding(id, batch, row);
+            // The request holds the output now; its next encoding is of the next it lacks.
+            if let Some(request) = self.requests.get_mut(&id) {
+                skip_held_encodings(request);
+            }
         }
-
-        let Some(request) = self.requests.get(&id) else {
-            return;
-        };
-        let phase = Phase::named(batch.function.as_ref());
-        let progress = phase.and_then(|phase| request.progress(phase, &self.groups));
-        let last = phase == Some(Phase::Mux)
-            && request.completed.get("mux").copied().unwrap_or(0)
-                == request.video_needed(Phase::Mux, &self.groups);
-        if let Some(event) = progress {
-            self.send(id, event);
-        }
-        if !last {
-            return;
-        }
-
-        let Some(MediaOutput(medium)) = call.media_output else {
-            let unpublished = Failure::Unpublished {
-                batch: batch.id,
-                row,
-            };
-            return self.fail_request(id, &unpublished);
-        };
-        let artifact = ArtifactEvent {
-            media_kind: MediaKind::Video,
-            content_type: "video/mp4".to_owned(),
-            media: medium,
-        };
-        self.send(id, Event::Artifact(artifact));
-        self.finish(id, self.finished(id, FinishReason::Completed, None));
     }
 
     /// Appends the tokens a call committed, in order, and sends each one the request publishes;
@@ -443,7 +361,6 @@ impl Scheduler {
             )));
         }
 
-        let video = self.requests.get(&id).is_some_and(Request::is_video);
         let failure = Failure::Call {
             batch: batch.id,
             row,
@@ -452,12 +369,10 @@ impl Scheduler {
             message: call.error_message.clone(),
         };
         if call.error_code == Some(ErrorCode::InputError) {
-            // A video request whose rank states no reason fails as any other failed call does.
-            let message = match (&call.error_message, video) {
-                (Some(message), _) => message.clone(),
-                (None, false) => "the worker refused the request's inputs".to_owned(),
-                (None, true) => return self.fail_request(id, &failure),
-            };
+            let message = call
+                .error_message
+                .clone()
+                .unwrap_or_else(|| "the worker refused the request's inputs".to_owned());
             let rejection = Event::Rejected {
                 kind: RejectionKind::Invalid,
                 message,
@@ -467,13 +382,9 @@ impl Scheduler {
         self.fail_request(id, &failure);
     }
 
-    /// Fails a request for `failure`, which its `Error` event states: a token request is sent
-    /// `Error` at once and ends with `Finished { Error }`, a video request ends with the `Error`.
+    /// Fails a request for `failure`, sending `Error` and ending with `Finished { Error }`.
     fn fail_request(&mut self, id: RequestId, failure: &Failure) {
         let message = failure.to_string();
-        if self.requests.get(&id).is_some_and(Request::is_video) {
-            return self.finish(id, Event::Error { message });
-        }
         self.send(id, Event::Error { message });
         self.finish(id, self.finished(id, FinishReason::Error, None));
     }
@@ -604,11 +515,6 @@ impl Scheduler {
             skip_held_encodings(row);
         }
 
-        // A crossing's response is the reading calls' to wait for, whatever the request is doing.
-        if let runtime::Request::Replicate { .. } = request {
-            return self.crossing_responded(id, &request, &completion);
-        }
-
         let Some(row) = self.requests.get(&id) else {
             return;
         };
@@ -657,14 +563,6 @@ impl Scheduler {
             }
             (runtime::Request::Load { keys, .. }, Completion::Duplicate) => {
                 row.unpinned.extend_from_slice(keys);
-            }
-            // The slot holds the stored trajectory: denoising continues at its step.
-            (runtime::Request::Restore { .. }, Completion::Restored) => {
-                let steps = row
-                    .video()
-                    .map_or(0, |video| video.trajectory.denoised_steps);
-                row.scheduled.insert("denoise".to_owned(), steps);
-                row.completed.insert("denoise".to_owned(), steps);
             }
             _ => {}
         }
@@ -738,8 +636,6 @@ impl Scheduler {
                 }
             }
             (R::Allocate { .. }, Completion::Allocated { .. }) => {}
-            (R::Save { .. }, Completion::Saved) => self.saved(id, true),
-            (R::Save { .. }, Completion::Done | Completion::Full { .. }) => self.saved(id, false),
             _ => {}
         }
     }
@@ -812,101 +708,6 @@ impl Scheduler {
     }
 }
 
-impl Scheduler {
-    pub(super) fn crossing_responded(
-        &mut self,
-        id: RequestId,
-        request: &runtime::Request,
-        completion: &Completion,
-    ) {
-        let runtime::Request::Replicate {
-            owner,
-            class,
-            at,
-            group,
-            ..
-        } = *request
-        else {
-            return;
-        };
-        let replicated = matches!(completion, Completion::Replicated { .. });
-        let crossing = self.requests.get_mut(&id).and_then(|row| {
-            row.crossings
-                .iter_mut()
-                .find(|(position, into, ..)| *position == at && *into == group)
-        });
-        if let Some(crossing) = crossing {
-            crossing.3 = replicated.then_some(true);
-        }
-
-        match completion {
-            Completion::Replicated { .. } => {}
-            Completion::Full { region } => {
-                let index = self
-                    .kv
-                    .region_index(*region)
-                    .and_then(|index| u8::try_from(index).ok());
-                if let (true, Some(index)) = (self.is_running(id), index) {
-                    self.preempt(id, index);
-                }
-            }
-            Completion::Failed => self.finish(id, migratable(MigrationCause::Transfer)),
-            Completion::Refused { cause: Cause::Key } => self.encode_again(id, owner, class, at),
-            _ => {}
-        }
-    }
-
-    /// Gives up request `id`'s cached conditioning and allocates a fresh block for text encoding.
-    fn encode_again(&mut self, id: RequestId, owner: OwnerId, class: u8, at: u32) {
-        let Some(request) = self.requests.get(&id) else {
-            return;
-        };
-        let kind = request
-            .declared(&self.groups)
-            .get(at as usize)
-            .map(|&(_, kind)| kind);
-        let from = kind.and_then(|kind| self.writer_region(request, at, kind));
-        let from = from.and_then(|from| self.kv.region_number(from));
-        let results = self
-            .kv
-            .declared_results(request, &self.groups)
-            .unwrap_or_default();
-        let (Some(number), Some(&(_, _, units)), Some(&(key, _))) =
-            (from, results.get(at as usize), request.encodings.first())
-        else {
-            return;
-        };
-
-        if let Some(row) = self.requests.get_mut(&id) {
-            if let Some(encoding) = row.encodings.first_mut() {
-                encoding.1 = None;
-            }
-            let crossing = row
-                .crossings
-                .iter_mut()
-                .find(|(position, ..)| *position == at);
-            if let Some(crossing) = crossing {
-                crossing.2 = number;
-            }
-        }
-        self.unpin(id, &[key]);
-        self.submit(runtime::Request::Release {
-            owner,
-            class,
-            at,
-            count: 1,
-            after: Vec::new(),
-        });
-        self.submit(runtime::Request::Allocate {
-            owner,
-            class,
-            at,
-            count: 1,
-            units,
-        });
-    }
-}
-
 /// Counts the applied output of call `index` of `function` (SD §3.3): `completed` counts calls in
 /// index order, so an output ahead of the next uncounted call waits in `early` until every call
 /// before it is counted. An index already counted changes nothing.
@@ -961,40 +762,6 @@ fn skip_held_encodings(request: &mut Request) {
         .position(|(_, position)| position.is_none())
         .unwrap_or(request.encodings.len());
     request.num_encoded_inputs = len32(next);
-}
-
-/// The index of call `row` of `batch` among its request's calls of the batch's function.
-fn call_index(request: &Request, batch: &Batch, row: usize, groups: &[WorkerGroup]) -> u32 {
-    match (batch.function.as_ref(), batch.media.get(row)) {
-        ("video_decode" | "video_encode", Some(media)) => request.round_of(media.unit, groups),
-        ("denoise", Some(media)) => media.step,
-        (function, _) => request.completed.get(function).copied().unwrap_or(0),
-    }
-}
-
-/// Whether the output of a video request's call of `function` is one its call can return.
-fn media_valid(
-    request: &Request,
-    function: &str,
-    completed: u32,
-    call: &CallOutput,
-    groups: &[WorkerGroup],
-) -> bool {
-    if !request.is_video() || call.status != CallStatus::Ok {
-        return true;
-    }
-    let last = function == "mux"
-        && completed.saturating_add(1) >= request.video_needed(Phase::Mux, groups);
-    if call.media_output.is_some() && !last {
-        return false;
-    }
-    match function {
-        "denoise" => call.step_index > completed,
-        "latent_prepare" => {
-            call.step_index == request.completed.get("denoise").copied().unwrap_or(0)
-        }
-        _ => true,
-    }
 }
 
 /// The token rows of call `row` of a token batch, as indices into its token columns: from the

@@ -129,7 +129,6 @@ use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::client::StorageClient;
 use crate::memory::division;
-use crate::memory::latent::restore::{self, Stored};
 use crate::memory::lend;
 use crate::memory::tables::{BlockCopy, BlockTables};
 use service::lock;
@@ -529,18 +528,6 @@ impl BufferMemory {
         self.map_part(client, region, super::encoders::PAGE_BYTES, None)
     }
 
-    /// Maps the rank's part of the host latent region `region` into this memory, on the host NUMA
-    /// node closest to this memory's device.
-    pub(crate) fn map_latent_part(
-        &mut self,
-        client: &StorageClient,
-        region: (u8, &str),
-        pages: &super::latent::host::BufferPages,
-    ) -> Result<u32> {
-        let numa_node = self.device().and_then(super::host_pages::numa_node);
-        self.map_part(client, region, pages.page_bytes()?, numa_node)
-    }
-
     pub(crate) fn map_part(
         &mut self,
         client: &StorageClient,
@@ -821,103 +808,6 @@ impl BufferMemory {
     /// reverse; the driver's refusal, after which the copies issued before it may still run.
     pub(crate) fn copy(&self, copies: &[BlockCopy], stream: Option<&Stream>) -> Result<()> {
         let moved = self.byte_copies(copies)?;
-        self.issue(&moved, stream)
-    }
-
-    /// The bytes the restore `copy` moves into a slot's row from a trajectory saved in another
-    /// encoding: the copies of the copy manifest from `sources`, each saving rank's part by its
-    /// rank index with how its pages hold its share of the samples, to `target`, how this rank's
-    /// row holds its own (`crate::memory::latent::restore`). A saved page this rank lays out as
-    /// a saving rank did is copied whole; every other region of its samples from the saved page
-    /// that holds it. The layouts are the request's, which the runner that restores it computes
-    /// from the two encodings the copy names.
-    ///
-    /// # Errors
-    ///
-    /// A copy that is not one restore of a block written in another encoding; layouts the
-    /// manifest refuses, or saving ranks that do not hold every value the rank holds; a saving
-    /// rank whose part this rank does not reach, or whose pages are not its part's units; a copy
-    /// that reaches past the host block, a part or the trajectory.
-    pub(crate) fn restored(
-        &self,
-        copy: &BlockCopy,
-        sources: &[(u32, Stored)],
-        target: &Stored,
-    ) -> Result<Vec<ByteCopy>> {
-        let ([(host, row)], Some(_)) = (copy.runs.as_slice(), copy.encodings) else {
-            return Err(Error::Invalid(format!(
-                "request {} is no restore of a trajectory written in another encoding",
-                copy.request.0
-            )));
-        };
-        if row.0 != self.slots.0 {
-            return Err(Error::Invalid(format!(
-                "request {} restores into region {}, which holds no trajectory row",
-                copy.request.0, row.0
-            )));
-        }
-        let (written, length) = self.extent(*row)?;
-
-        // Each saving rank's pages are its part's units of the host block, back to back.
-        for (rank, stored) in sources {
-            let part = self.part(host.0, *rank).ok_or_else(|| {
-                Error::Invalid(format!(
-                    "rank {rank}'s part of host region {}, which the restore reads, is not \
-                     reached by rank {}",
-                    host.0, self.rank
-                ))
-            })?;
-            if part.2 != stored.page_bytes {
-                return Err(Error::Invalid(format!(
-                    "rank {rank} states pages of {} bytes and its part units of {}",
-                    stored.page_bytes, part.2
-                )));
-            }
-        }
-        let layouts: Vec<Stored> = sources.iter().map(|(_, stored)| stored.clone()).collect();
-
-        let mut moved = Vec::new();
-        for page in restore::copies(&layouts, target)? {
-            let (rank, stored) = &sources[page.source];
-            let (first, bytes) = self.part_extent(*host, *rank)?;
-            let from = page
-                .page
-                .checked_mul(stored.page_bytes)
-                .and_then(|start| start.checked_add(page.offset));
-            let to = page.target.checked_add(page.bytes);
-
-            match (from, to) {
-                (Some(from), Some(to)) if from + page.bytes <= bytes && to <= length => {
-                    let read = (host.0, *rank, first + from);
-                    let wrote = (row.0, self.rank, written + page.target);
-                    moved.push((read, wrote, page.bytes));
-                }
-                _ => {
-                    return Err(Error::Invalid(format!(
-                        "request {} copies {} bytes from byte {} of page {} of rank {rank}'s \
-                         pages to byte {} of a row of {length}, past the host block or the row",
-                        copy.request.0, page.bytes, page.offset, page.page, page.target
-                    )));
-                }
-            }
-        }
-        Ok(moved)
-    }
-
-    /// Issues the restore `copy` of a trajectory saved in another encoding on `stream`, ahead of
-    /// the batch whose end covers it, as [`BufferMemory::restored`] states its copies, and with
-    /// `None` for memory that holds none, whose copies are checked and issue nothing.
-    ///
-    /// # Errors
-    ///
-    /// As [`BufferMemory::restored`] and [`BufferMemory::copy`].
-    pub(crate) fn restore(
-        &self,
-        copy: &BlockCopy,
-        (sources, target): (&[(u32, Stored)], &Stored),
-        stream: Option<&Stream>,
-    ) -> Result<()> {
-        let moved = self.restored(copy, sources, target)?;
         self.issue(&moved, stream)
     }
 
@@ -1256,7 +1146,6 @@ mod tests {
     use storage::runtime::{Completion, GroupId, OwnerId, Request};
 
     use super::*;
-    use crate::memory::latent::restore::tests::{holds_its_samples, pages, share};
 
     const GROUP: GroupId = GroupId(0);
 
@@ -1627,68 +1516,6 @@ mod tests {
             };
             assert!(memory.byte_copies(&[copy]).is_err());
         }
-    }
-
-    #[test]
-    fn a_trajectory_saved_by_two_ranks_is_restored_by_one_through_the_manifest() {
-        // Saved under Ulysses 2: each rank's share of the samples in its own part of units 5
-        // and 6. Restored by one rank of the same process, which holds every sample.
-        let sources = [
-            (RANK, share((0, 22), (0, 5))),
-            (OTHER, share((22, 18), (5, 7))),
-        ];
-        let target = share((0, 40), (0, 12));
-        let row = 3 * PAGE;
-        let memories = process(row);
-        let mut mirrors = HashMap::from([((SLOTS, RANK), vec![0; (3 * row) as usize])]);
-        for (rank, stored) in &sources {
-            let mut part = vec![0; (32 * PAGE) as usize];
-            let saved = pages(stored);
-            part[(5 * PAGE) as usize..(5 * PAGE) as usize + saved.len()].copy_from_slice(&saved);
-            mirrors.insert((LATENTS, *rank), part);
-        }
-
-        let mut tables = BlockTables::new(GROUP, &[SLOTS, PRODUCTS, LATENTS], &UNIT_SIZES);
-        attach(&mut tables, 1, 2);
-        let restore = Request::Restore {
-            owner: OwnerId(1),
-            key: Key([1; 32]),
-        };
-        let copy = started(
-            &mut tables,
-            (2, &restore),
-            ((LATENTS, 5, 2), (SLOTS, 2, 1)),
-            Some(([1; 32], [2; 32])),
-        );
-
-        // A copy of bytes as they are does not lay another encoding out.
-        assert!(
-            memories[0]
-                .byte_copies(std::slice::from_ref(&copy))
-                .is_err()
-        );
-
-        let moved = memories[0].restored(&copy, &sources, &target).unwrap();
-        assert!(moved.iter().any(|(from, ..)| from.1 == OTHER));
-        apply(&mut mirrors, &moved);
-        let restored = &mirrors[&(SLOTS, RANK)][row as usize..(2 * row) as usize];
-        assert!(holds_its_samples(&target, restored));
-        assert!(
-            memories[0]
-                .restore(&copy, (&sources, &target), None)
-                .is_ok()
-        );
-
-        // A rank that reaches no other rank's part cannot read its share.
-        let alone = BufferMemory::meta(
-            RANK,
-            (PRODUCTS, 16),
-            (SLOTS, 3),
-            row,
-            &[(LATENTS, PAGE, 32)],
-        )
-        .unwrap();
-        assert!(alone.restored(&copy, &sources, &target).is_err());
     }
 
     #[test]
