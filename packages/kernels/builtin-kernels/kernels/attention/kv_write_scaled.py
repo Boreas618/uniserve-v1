@@ -64,6 +64,7 @@ def _page_hits(slots_ptr, start, end, page, page_of, SCAN: tl.constexpr):
         "tokens",
         "source_row_stride",
         "page",
+        "pages",
         "heads",
         "head_dim",
     ]
@@ -77,6 +78,7 @@ def _kv_write_scaled_kernel(
     tokens,
     source_row_stride,
     page,
+    pages,
     heads,
     head_dim,
     BLOCK: tl.constexpr,
@@ -88,8 +90,9 @@ def _kv_write_scaled_kernel(
     ``source`` is ``[tokens, heads · head_dim]`` in full precision, the cache
     ``[pages, page, heads, head_dim]`` E4M3, ``scales`` and ``initialized`` the
     page's f32 scale and u8 flag at ``[pages, 1, 1, 1]``, and ``slots`` the flat
-    ``page · page_size + offset`` of each token (``-1`` skips it). A row is
-    traversed ``BLOCK`` columns at a time and the slots ``SCAN`` at a time.
+    ``page · page_size + offset`` of each token (``-1`` skips it, and so does a
+    slot past the layer's ``pages`` pages, which lies in another layer). A row
+    is traversed ``BLOCK`` columns at a time and the slots ``SCAN`` at a time.
     Grid: ``[max(tokens, 1), 1, 1]``, one program per token.
     """
     dependent_launch.prologue(PDL)
@@ -98,6 +101,9 @@ def _kv_write_scaled_kernel(
     slot = tl.load(slots_ptr + token, mask=token < tokens, other=-1).to(
         tl.int64
     )
+    # A slot past the layer's pages writes nothing: its token owns no page. No
+    # other token's slot past them names this token's page either.
+    slot = tl.where(slot < pages.to(tl.int64) * page, slot, -1)
     page_of = slot // page
 
     # 0. Whether this token's program writes its page: the token is written, and

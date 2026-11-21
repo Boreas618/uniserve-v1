@@ -438,7 +438,10 @@ fn flags(operator: &str, name: &str, pages: &Pages) -> Result<()> {
 
 /// Writes the step's `key` and `value`, `[tokens, kv_heads, head_dim]` each, into the layer's
 /// `keys` and `values`, in place: token `t` into slot `slots[t]` of both planes, raising the
-/// written flag of every block that receives a row. A slot of `u32::MAX` writes nothing.
+/// written flag of every block that receives a row. A slot of `u32::MAX` writes nothing, and
+/// neither does a slot past the planes' blocks: the programs bound every slot by the plane's
+/// `blocks · block_size`, since the layers' planes lie in one storage and a slot past one
+/// layer's would write the next layer's.
 ///
 /// The planes' element type decides the write. Dense planes, BF16, F16 or F32 in both, receive
 /// the rows rounded once into their type, to nearest even, both planes in one launch. E4M3
@@ -497,6 +500,8 @@ fn write(
         }
         (cache, other) if cache == other && dense(cache) && dense(dtype) => {
             let tile = write_tile(head_dim);
+            // The blocks both planes hold, which bound every slot the program writes.
+            let pages = keys.blocks.shape()[0].min(values.blocks.shape()[0]);
             let module = compute::module(
                 KV_WRITE,
                 &[
@@ -511,6 +516,7 @@ fn write(
                     ("key_row_stride", I64_ARG),
                     ("value_row_stride", I64_ARG),
                     ("page", I32_ARG),
+                    ("pages", I64_ARG),
                     ("heads", I32_ARG),
                     ("head_dim", I32_ARG),
                     ("TILE", Value::from(tile)),
@@ -533,6 +539,7 @@ fn write(
                     Arg::from(key.strides()[0]),
                     Arg::from(value.strides()[0]),
                     Arg::from(word(operator, "a page", page)?),
+                    Arg::from(pages),
                     Arg::from(word(operator, "a head count", heads)?),
                     Arg::from(word(operator, "a head", head_dim)?),
                 ],
@@ -578,6 +585,7 @@ fn write_scaled(
             ("tokens", I64_ARG),
             ("source_row_stride", I64_ARG),
             ("page", I32_ARG),
+            ("pages", I64_ARG),
             ("heads", I32_ARG),
             ("head_dim", I32_ARG),
             ("BLOCK", Value::from(write_tile(head_dim))),
@@ -590,6 +598,7 @@ fn write_scaled(
     // One program per token: a page's maximum is over every row the launch brings to it, so one
     // program writes each page, the program of the page's first token in the launch, and every
     // other token's returns at once.
+    let pages = plane.blocks.shape()[0];
     let Pages {
         blocks,
         scales,
@@ -608,6 +617,7 @@ fn write_scaled(
             Arg::from(tokens),
             Arg::from(source.strides()[0]),
             Arg::from(word(operator, "a page", page)?),
+            Arg::from(pages),
             Arg::from(word(operator, "a head count", heads)?),
             Arg::from(word(operator, "a head", head_dim)?),
         ],
