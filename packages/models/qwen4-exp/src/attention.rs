@@ -30,14 +30,15 @@
 //! heads read: its share of them, or, when the split exceeds them, the one head its consecutive
 //! ranks share (`Split::over`). The indexer is replicated: every rank selects the same tokens.
 
-use layers::nn::{Linear, Rotary, centred_rms_norm as norm};
+use layers::quantization::Quantization;
+use layers::nn::{Linear, Partial, Rotary, RowLinear, centred_rms_norm as norm};
 use layers::ops::{
-    ActAndMul, ActAndMulArgs, ApplyRotaryEmb, ApplyRotaryEmbArgs, IndexKeys, IndexKeysArgs,
-    IndexPut, IndexPutArgs, IndexScores, IndexScoresArgs, IndexedAttention, IndexedAttentionArgs,
-    KvWrite, KvWriteArgs, QkNormRope, QkNormRopeArgs, Ring, RingArgs, TopK, TopKArgs, activation,
-    binary,
+    ActAndMul, ActAndMulArgs, ApplyRotaryEmb, ApplyRotaryEmbArgs, INDEX_KEYS, IndexPut,
+    IndexPutArgs, IndexScores, IndexScoresArgs, IndexedAttention, IndexedAttentionArgs, KvWrite,
+    KvWriteArgs, QkNormRope, QkNormRopeArgs, RING_KEYS, RING_POSITIONS, TopK, TopKArgs, activation,
 };
 use layers::prelude::*;
+use uniserve::context;
 
 use crate::config::TextConfig;
 use crate::step::{Columns, int};
@@ -48,7 +49,7 @@ pub struct Attention {
     q_proj: Linear,
     k_proj: Linear,
     v_proj: Linear,
-    o_proj: Linear,
+    o_proj: RowLinear,
     /// `[head_dim]` each: the zero-centred gains of the query and key norms.
     q_norm: Tensor,
     k_norm: Tensor,
@@ -81,7 +82,12 @@ impl Attention {
     ///
     /// A tensor split that does not divide the query heads, or neither divides nor replicates
     /// the key/value heads evenly.
-    pub fn new(config: &TextConfig, weights: Weights<'_>, mesh: &DeviceMesh) -> Result<Self> {
+    pub fn new(
+        config: &TextConfig,
+        weights: Weights<'_>,
+        quantization: &Quantization,
+        mesh: &DeviceMesh,
+    ) -> Result<Self> {
         let index = weights.at("indexer");
         let gain = |weights: Weights<'_>, width: usize| {
             weights.at("weight").tensor(&[width], Parallel::None)
@@ -100,10 +106,6 @@ impl Attention {
             1 => Parallel::None,
             _ => Parallel::Column(split),
         };
-        let row = match parts {
-            1 => Parallel::None,
-            _ => Parallel::Row(tensor),
-        };
         let hidden = config.hidden_size;
         let full_q = config.num_attention_heads * config.head_dim;
         let full_kv = config.num_key_value_heads * config.head_dim;
@@ -111,14 +113,14 @@ impl Attention {
 
         Ok(Self {
             // A head's query rows and its gate's are adjacent, so a rank's rows are its heads'.
-            q_proj: Linear::new(weights.at("q_proj"), hidden, 2 * full_q, column(tensor))?,
-            k_proj: Linear::new(weights.at("k_proj"), hidden, full_kv, column(kv))?,
-            v_proj: Linear::new(weights.at("v_proj"), hidden, full_kv, column(kv))?,
-            o_proj: Linear::new(weights.at("o_proj"), full_q, hidden, row)?,
+            q_proj: Linear::new(weights.at("q_proj"), quantization, hidden, 2 * full_q, column(tensor))?,
+            k_proj: Linear::new(weights.at("k_proj"), quantization, hidden, full_kv, column(kv))?,
+            v_proj: Linear::new(weights.at("v_proj"), quantization, hidden, full_kv, column(kv))?,
+            o_proj: RowLinear::new(weights.at("o_proj"), quantization, full_q, hidden, tensor)?,
             q_norm: gain(weights.at("q_norm"), config.head_dim)?,
             k_norm: gain(weights.at("k_norm"), config.head_dim)?,
             index_qk_proj: Linear::new(
-                index.at("index_qk_proj"),
+                index.at("index_qk_proj"), quantization,
                 hidden,
                 index_qk_out,
                 Parallel::None,
@@ -160,7 +162,7 @@ impl Attention {
         kv: &mut Context,
         ring: &mut Context,
         layer: usize,
-    ) -> Result<Tensor> {
+    ) -> Result<Partial> {
         let tokens = hidden.len();
         let (heads, kv_heads, head_dim) = (self.heads, self.kv_heads, self.head_dim);
 
@@ -251,48 +253,36 @@ impl Attention {
         ring: &mut Context,
         layer: usize,
     ) -> Result<Tensor> {
-        use binary::{ADD, DIV, EQ, GE, LT, MAXIMUM, MINIMUM, MUL, REMAINDER, SUB};
+        use uniserve::primitives::Binary::{
+            Add, Div, Eq, Ge, Lt, Maximum, Minimum, Mul, Remainder, Sub,
+        };
 
         let tokens = hidden.len();
         let dtype = hidden.dtype();
         let (index_heads, width, ratio) = (self.index_heads, self.index_dim, self.ratio);
         let axes = coordinates.shape()[0];
 
-        // The layer's index keys and ring.
-        let (past, present) = kv.split();
-        let (mut plane, mut tables, mut slots) =
-            (Tensor::unbound(), Tensor::unbound(), Tensor::unbound());
-        call::<IndexKeys>(IndexKeysArgs {
-            past,
-            present,
-            layer,
-            width,
-            ratio,
-            keys: &mut plane,
-            tables: &mut tables,
-            slots: &mut slots,
-        })?;
+        // The layer's index keys, `[blocks, page / ratio, width]`, with the blocks each row holds
+        // and the slot each token writes.
+        let (_, present) = kv.split();
+        let lent = context::pages(present, layer, INDEX_KEYS)?;
+        let (plane, tables, slots) = (lent.blocks, lent.tables, lent.slots);
         let (pages, groups) = (plane.shape()[0], plane.shape()[1]);
         let (table_entries, max_pages) = (tables.shape()[0], tables.shape()[1]);
 
-        let (past, present) = ring.split();
-        let (mut ring_keys, mut ring_positions) = (Tensor::unbound(), Tensor::unbound());
-        call::<Ring>(RingArgs {
-            past,
-            present,
-            layer,
-            capacity: self.capacity,
-            group: ratio,
-            width,
-            dtype: uniserve::abi::dtype_code(dtype) as usize,
-            axes,
-            keys: &mut ring_keys,
-            positions: &mut ring_positions,
-        })?;
-        // The rings lie over the base's frames, `[frames, rows a frame holds, row]`: a request's
-        // ring starts at row `block · rows a frame holds` of the flattened rows, and a coordinate
-        // row holds the axes padded to the lanes the base keeps. Each field's view has frames
-        // of its own: it runs from the field's first cell to the pool's end.
+        // The rings lie over the base's frames, `[frames, frame_elements]`, viewed here as
+        // `[frames, rows a frame holds, row]`: a request's ring starts at row `block · rows a
+        // frame holds` of the flattened rows, and a coordinate row holds the axes padded to the
+        // lanes the base keeps. Each field's view has frames of its own: it runs from the
+        // field's first cell to the pool's end.
+        let (_, present) = ring.split();
+        let rows_of = |name: &str, row: usize| -> Result<Tensor> {
+            let frames = context::field(present, layer, name)?.frames;
+            let (count, elements) = (frames.shape()[0], frames.shape()[1]);
+            frames.reshape(&[count, elements / row, row])
+        };
+        let ring_keys = rows_of(RING_KEYS, width)?;
+        let ring_positions = rows_of(RING_POSITIONS, axes.max(1).next_power_of_two())?;
         let capacity = self.capacity;
         let (key_frames, key_rows) = (ring_keys.shape()[0], ring_keys.shape()[1]);
         let (coordinate_frames, coordinate_rows, lanes) = (
@@ -309,7 +299,7 @@ impl Attention {
         let (position, block) = (&columns.position, &columns.block);
         let token = position.constant(&(0..tokens as i32).collect::<Vec<_>>(), &[tokens])?;
         let constant = |value: usize| int(value as i64, position);
-        let safe_block = block.scalar(MAXIMUM, 0.0)?;
+        let safe_block = block.scalar(Maximum, 0.0)?;
 
         // The index queries of every head and the token's raw index key.
         let projected = self.index_qk_proj.forward(hidden)?;
@@ -337,21 +327,21 @@ impl Attention {
         let ring_capacity = constant(capacity)?;
         let member = |step: &Tensor, ring: &Tensor, back: usize, rows: usize| -> Result<Tensor> {
             let back = constant(back)?;
-            let earlier = position.binary(&back, SUB)?.scalar(MAXIMUM, 0.0)?;
+            let earlier = position.binary(&back, Sub)?.scalar(Maximum, 0.0)?;
             let in_ring = safe_block
-                .binary(&constant(rows)?, MUL)?
-                .binary(&earlier.binary(&ring_capacity, REMAINDER)?, ADD)?
+                .binary(&constant(rows)?, Mul)?
+                .binary(&earlier.binary(&ring_capacity, Remainder)?, Add)?
                 .to_dtype(DType::U32)?;
             let in_step = token
-                .binary(&back, SUB)?
-                .scalar(MAXIMUM, 0.0)?
+                .binary(&back, Sub)?
+                .scalar(Maximum, 0.0)?
                 .to_dtype(DType::U32)?;
             let (from_step, from_ring) = (step.take(&in_step, 0)?, ring.take(&in_ring, 0)?);
             let width = from_step.shape()[1];
 
             columns
                 .leading
-                .binary(&back, GE)?
+                .binary(&back, Ge)?
                 .reshape(&[tokens, 1])?
                 .broadcast_as(&[tokens, width])?
                 .where_cond(&from_step, &from_ring)
@@ -362,7 +352,7 @@ impl Attention {
         let mut pooled = member(&raw_key, &ring_keys, 0, key_rows)?.to_dtype(DType::F32)?;
         for back in 1..ratio {
             let earlier = member(&raw_key, &ring_keys, back, key_rows)?.to_dtype(DType::F32)?;
-            pooled = pooled.binary(&earlier, ADD)?;
+            pooled = pooled.binary(&earlier, Add)?;
         }
         let pooled = pooled.affine(1.0 / ratio as f32, 0.0)?.to_dtype(dtype)?;
 
@@ -391,36 +381,36 @@ impl Attention {
         // A token whose position ends a group stores the group's key on the token's page; a
         // padding token stores nothing.
         let ratio_i = constant(ratio)?;
-        let next = position.binary(&constant(1)?, ADD)?;
-        let visible = next.binary(&ratio_i, DIV)?;
-        let partial = next.binary(&ratio_i, REMAINDER)?;
-        let group = position.binary(&ratio_i, DIV)?;
+        let next = position.binary(&constant(1)?, Add)?;
+        let visible = next.binary(&ratio_i, Div)?;
+        let partial = next.binary(&ratio_i, Remainder)?;
+        let group = position.binary(&ratio_i, Div)?;
         let groups_i = constant(groups)?;
 
         let entry = columns
             .entry
             .to_dtype(DType::I32)?
-            .binary(&constant(max_pages)?, MUL)?
+            .binary(&constant(max_pages)?, Mul)?
             .binary(
                 &group
-                    .binary(&groups_i, DIV)?
-                    .binary(&constant(max_pages - 1)?, MINIMUM)?,
-                ADD,
+                    .binary(&groups_i, Div)?
+                    .binary(&constant(max_pages - 1)?, Minimum)?,
+                Add,
             )?
-            .binary(&constant(table_entries * max_pages - 1)?, MINIMUM)?
+            .binary(&constant(table_entries * max_pages - 1)?, Minimum)?
             .to_dtype(DType::U32)?;
         let page = tables
             .reshape(&[table_entries * max_pages])?
             .take(&entry, 0)?
             .to_dtype(DType::I32)?;
         let stored_at = page
-            .binary(&groups_i, MUL)?
-            .binary(&group.binary(&groups_i, REMAINDER)?, ADD)?;
-        let written = slots.view_as(DType::I32)?.scalar(GE, 0.0)?;
+            .binary(&groups_i, Mul)?
+            .binary(&group.binary(&groups_i, Remainder)?, Add)?;
+        let written = slots.view_as(DType::I32)?.scalar(Ge, 0.0)?;
         let none = int(-1, position)?.broadcast_as(&[tokens])?;
         let stored_at = partial
-            .scalar(EQ, 0.0)?
-            .binary(&written, MUL)?
+            .scalar(Eq, 0.0)?
+            .binary(&written, Mul)?
             .where_cond(&stored_at, &none)?;
         call::<IndexPut>(IndexPutArgs {
             into: &mut plane.reshape(&[pages * groups, width])?,
@@ -431,16 +421,16 @@ impl Attention {
 
         // The ring takes the request's last `capacity` tokens of this step, after the
         // compression has read it.
-        let ring_slot = position.binary(&ring_capacity, REMAINDER)?;
+        let ring_slot = position.binary(&ring_capacity, Remainder)?;
         let ring_row = safe_block
-            .binary(&constant(key_rows)?, MUL)?
-            .binary(&ring_slot, ADD)?;
+            .binary(&constant(key_rows)?, Mul)?
+            .binary(&ring_slot, Add)?;
         let coordinate_row = safe_block
-            .binary(&constant(coordinate_rows)?, MUL)?
-            .binary(&ring_slot, ADD)?;
+            .binary(&constant(coordinate_rows)?, Mul)?
+            .binary(&ring_slot, Add)?;
         let kept = block
-            .scalar(GE, 0.0)?
-            .binary(&columns.trailing.binary(&ring_capacity, LT)?, MUL)?;
+            .scalar(Ge, 0.0)?
+            .binary(&columns.trailing.binary(&ring_capacity, Lt)?, Mul)?;
         let ring_row = kept.where_cond(&ring_row, &none)?;
         let coordinate_row = kept.where_cond(&coordinate_row, &none)?;
         call::<IndexPut>(IndexPutArgs {
@@ -488,15 +478,15 @@ impl Attention {
         let member_of =
             position.constant(&(0..ratio as i32).collect::<Vec<_>>(), &[1, 1, ratio])?;
         let selected = visible
-            .scalar(MINIMUM, kept_groups as f32)?
+            .scalar(Minimum, kept_groups as f32)?
             .reshape(&[tokens, 1, 1])?;
         let named = rank
-            .binary(&selected, LT)?
+            .binary(&selected, Lt)?
             .broadcast_as(&[tokens, kept_groups, ratio])?;
         let group_tokens = best
             .reshape(&[tokens, kept_groups, 1])?
-            .binary(&ratio_i.reshape(&[1, 1, 1])?, MUL)?
-            .binary(&member_of, ADD)?;
+            .binary(&ratio_i.reshape(&[1, 1, 1])?, Mul)?
+            .binary(&member_of, Add)?;
         let nothing = none.reshape(&[tokens, 1, 1])?;
         let group_tokens = named
             .where_cond(
@@ -513,11 +503,11 @@ impl Attention {
             )?
             .reshape(&[1, ratio - 1])?;
         let tail_tokens = visible
-            .binary(&ratio_i, MUL)?
+            .binary(&ratio_i, Mul)?
             .reshape(&[tokens, 1])?
-            .binary(&tail, ADD)?;
+            .binary(&tail, Add)?;
         let tail_tokens = tail
-            .binary(&partial.reshape(&[tokens, 1])?, LT)?
+            .binary(&partial.reshape(&[tokens, 1])?, Lt)?
             .where_cond(
                 &tail_tokens,
                 &int(-1, position)?.broadcast_as(&[tokens, ratio - 1])?,

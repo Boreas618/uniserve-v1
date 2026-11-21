@@ -1,13 +1,13 @@
 //! The drafter and the composition.
 
-use layers::nn::{Linear, RmsNorm};
+use layers::nn::{Linear, Partial, RmsNorm, attention_context};
 use layers::ops::{Cat, CatArgs};
 use layers::prelude::*;
 use qwen36::{Config, DecoderLayer, LayerType, Qwen36, Qwen36State};
 
 /// What the drafter keeps for a request: the target's last hidden states, which each
 /// verification keeps for the draft after it, and the keys and values of its own layer.
-#[derive(State)]
+#[derive(Contexts)]
 pub struct MtpState {
     pub hidden: Context,
     pub drafter: Context,
@@ -20,8 +20,10 @@ pub struct Mtp {
     fc: Linear,
     layer: DecoderLayer,
     norm: RmsNorm,
-    hidden_bytes: usize,
-    kv_bytes: usize,
+    /// The width of the target's hidden states and their element type.
+    hidden: (usize, DType),
+    /// The key/value heads the drafter's layer keeps on this rank and their width.
+    kv: (usize, usize),
 }
 
 impl Mtp {
@@ -44,7 +46,6 @@ impl Mtp {
         let dtype = text.dtype();
         let mtp = checkpoint.weights(dtype).at("mtp");
         let eps = text.rms_norm_eps;
-        let element = dtype.size();
         let kv_heads = text.kv_heads(mesh);
 
         Ok(Self {
@@ -60,6 +61,7 @@ impl Mtp {
             )?,
             fc: Linear::new(
                 mtp.at("fc"),
+                &config.quantization,
                 2 * text.hidden_size,
                 text.hidden_size,
                 Parallel::None,
@@ -67,29 +69,36 @@ impl Mtp {
             layer: DecoderLayer::new(
                 text,
                 mtp.at("layers").at(0),
+                &config.quantization,
                 mesh,
                 LayerType::FullAttention,
                 0,
                 String::new(),
             )?,
             norm: RmsNorm::centred(mtp.at("norm"), text.hidden_size, eps)?,
-            hidden_bytes: text.hidden_size * element,
-            kv_bytes: 2 * kv_heads * text.head_dim * element,
+            hidden: (text.hidden_size, dtype),
+            kv: (kv_heads, text.head_dim),
         })
     }
 
     /// The drafter's contexts: the target's hidden state at each position, a position a token,
     /// and its layer's keys and values.
-    pub fn state(&self) -> MtpState {
+    pub fn contexts(&self) -> MtpState {
         MtpState {
-            hidden: Context::append(self.hidden_bytes),
-            drafter: Context::append(self.kv_bytes),
+            hidden: {
+                let (width, dtype) = self.hidden;
+                Context::append(1, &[("hidden", dtype, &[width])])
+            },
+            drafter: {
+                let ((kv_heads, head_dim), (_, dtype)) = (self.kv, self.hidden);
+                attention_context(1, kv_heads, head_dim, dtype)
+            },
         }
     }
 
     /// Keeps the target's last hidden states of the step, what the next draft reads.
     fn condition(&self, hidden: &Tensor, batch: &mut Batch<MtpState>) -> Result<()> {
-        let (_, kept) = batch.state.hidden.split();
+        let (_, kept) = batch.contexts.hidden.split();
 
         compute::copy(kept, hidden)
     }
@@ -98,7 +107,7 @@ impl Mtp {
     /// chooses from it.
     fn draft(&self, target: &Qwen36, batch: &mut Batch<MtpState>) -> Result<Outputs> {
         let embedded = target.embed_input_ids(batch.ids)?;
-        let (hidden, _) = batch.state.hidden.split();
+        let (hidden, _) = batch.contexts.hidden.split();
 
         // The two normalized inputs side by side: the embedding's in the first half of `fc`'s
         // input and the hidden state's in the second.
@@ -120,14 +129,14 @@ impl Mtp {
         let (cos, sin) = target.rope(batch.positions)?;
         let mut residual = None;
         let output = self.layer.forward(
-            stream,
+            Partial::from(stream),
             &mut residual,
             (&cos, &sin),
-            &mut batch.state.drafter,
+            &mut batch.contexts.drafter,
         )?;
         let mut residual =
             residual.ok_or_else(|| Error::new("the drafter's layer opens its residual stream"))?;
-        let normalized = self.norm.add(&output, &mut residual)?;
+        let normalized = self.norm.add(output, &mut residual)?;
 
         // The drafter always proposes deterministic argmax tokens, so use distributed greedy
         // argmax directly instead of full-vocabulary all-gather + unpad + FP32 sample.
@@ -143,7 +152,7 @@ pub struct Qwen36Mtp {
 }
 
 impl Model for Qwen36Mtp {
-    type State = (Qwen36State, MtpState);
+    type Contexts = (Qwen36State, MtpState);
 
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
         Ok(Self {
@@ -152,18 +161,18 @@ impl Model for Qwen36Mtp {
         })
     }
 
-    fn state(&self) -> Self::State {
-        (self.target.state(), self.mtp.state())
+    fn contexts(&self) -> Self::Contexts {
+        (self.target.contexts(), self.mtp.contexts())
     }
 
-    fn next(&self, request: &Request) -> Option<Call> {
+    fn next(&self, request: &Request) -> Option<Forward> {
         // The target decides whether the request goes on; a step begins by verifying.
         let call = self.target.next(request)?;
 
-        Some(call.function("verify"))
+        Some(Forward::new("verify", call.positions()))
     }
 
-    fn forward(&self, batch: &mut Batch<Self::State>) -> Result<Outputs> {
+    fn forward(&self, batch: &mut Batch<Self::Contexts>) -> Result<Outputs> {
         match batch.function() {
             "draft" => {
                 let target = &self.target;

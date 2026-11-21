@@ -64,6 +64,16 @@ impl WeightLayout {
     /// A routed expert's second projection: `[experts, hidden, intermediate]`.
     pub const DOWN: Self = Self("down");
 
+    /// A routed BF16 expert's first projection packed for `trtllm-gen`: `[experts, 2·intermediate,
+    /// hidden]` stored physically as `[experts, hidden/64, 2·intermediate, 64]` with rows in
+    /// [`GatherGemmBf16::WEIGHT_VALUES`] (`InterleavedShuffled(128)`).
+    pub const UP_GATE_BLOCK_K: Self = Self("up_gate_block_k");
+
+    /// A routed BF16 expert's second projection packed for `trtllm-gen`: `[experts, hidden,
+    /// intermediate]` stored physically as `[experts, intermediate/64, hidden, 64]` with rows in
+    /// [`RouteGemmBf16::WEIGHT_VALUES`] (`Shuffled(128)`).
+    pub const DOWN_BLOCK_K: Self = Self("down_block_k");
+
     /// A calibrated NVFP4 matrix's packed E2M1 values: `[rows, columns / 2]` U8, one byte per
     /// pair.
     pub const NVFP4_VALUES: Self = Self("nvfp4_values");

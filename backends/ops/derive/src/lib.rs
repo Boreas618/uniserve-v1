@@ -69,12 +69,26 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         .filter_map(|field| field.ident.as_ref())
         .collect();
 
+    // A structure's values fold field by field into a launch's fingerprint
+    // (`ops::abi::Fields`), so a native entry's call states every value the entry reads.
     Ok(quote! {
         impl ::ops::abi::Layout for #name {
             const NAME: &'static str = ::core::stringify!(#name);
             const FIELDS: &'static [(&'static str, usize)] = &[
                 #( (::core::stringify!(#fields), ::core::mem::offset_of!(#name, #fields)) ),*
             ];
+        }
+
+        impl ::ops::abi::Fields for #name {
+            fn fold(&self, fold: &mut dyn FnMut(::ops::abi::Word)) {
+                #( ::ops::abi::Field::fold(&self.#fields, fold); )*
+            }
+        }
+
+        impl ::ops::abi::Field for #name {
+            fn fold(&self, fold: &mut dyn FnMut(::ops::abi::Word)) {
+                ::ops::abi::Fields::fold(self, fold);
+            }
         }
     })
 }
@@ -83,7 +97,11 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 /// `#[written]` is a tensor the call writes, an output or an operand it updates in place, and
 /// `written` lends them in field order. A field is an `Operand`, an `Option` of one, or a `Vec` or
 /// an array of them.
-#[proc_macro_derive(Args, attributes(written))]
+///
+/// The arguments of an operator a package's kernel computes are marked `#[listed]`: `list` states
+/// every field in declaration order as the kernel takes it (`ops::Listed`), the tensors marked
+/// `#[written]` as tensors the call writes.
+#[proc_macro_derive(Args, attributes(written, listed))]
 pub fn args(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match expand_args(&input) {
@@ -104,12 +122,16 @@ fn expand_args(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         ));
     };
 
+    let listed = input.attrs.iter().any(|attribute| attribute.path().is_ident("listed"));
+    let mut lists = Vec::new();
     let mut lends = Vec::new();
     for field in &fields.named {
-        if !field.attrs.iter().any(|attribute| attribute.path().is_ident("written")) {
+        let ident = field.ident.as_ref();
+        let written = field.attrs.iter().any(|attribute| attribute.path().is_ident("written"));
+        lists.push(quote! { ::ops::Listed::list(&self.#ident, #written, &mut listed); });
+        if !written {
             continue;
         }
-        let ident = field.ident.as_ref();
         let outer = match &field.ty {
             syn::Type::Path(path) => path.path.segments.last().map(|segment| segment.ident.to_string()),
             syn::Type::Array(_) => Some("array".to_owned()),
@@ -122,6 +144,17 @@ fn expand_args(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         });
     }
 
+    // The arguments of an operator no package computes keep the trait's `list`, which states none.
+    let list = listed.then(|| {
+        quote! {
+            fn list(&self) -> ::core::option::Option<::std::vec::Vec<::ops::Argument<'_>>> {
+                let mut listed = ::std::vec::Vec::new();
+                #( #lists )*
+                ::core::option::Option::Some(listed)
+            }
+        }
+    });
+
     let (implementation, types, clause) = input.generics.split_for_impl();
     Ok(quote! {
         impl #implementation ::ops::Args for #name #types #clause {
@@ -130,6 +163,8 @@ fn expand_args(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 #( #lends )*
                 written
             }
+
+            #list
         }
     })
 }

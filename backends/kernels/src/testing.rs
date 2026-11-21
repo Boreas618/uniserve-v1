@@ -269,12 +269,6 @@ mod headers {
             )
             .structure::<kernel::LoadCall>("uniserve_load_call"),
             Header::new(
-                committed!("uniserve_conv.h"),
-                "src/conv/mod.rs",
-                "The call structure of `conv`'s cuDNN kernel",
-            )
-            .structure::<crate::conv::Call>("uniserve_conv_call"),
-            Header::new(
                 committed!("uniserve_gemm.h"),
                 "src/gemm/mod.rs",
                 "The call structure of `gemm`'s cuBLASLt kernel",
@@ -293,27 +287,6 @@ mod headers {
             )
             .structure::<crate::fp4::Call>("uniserve_nvfp4_gemm_call"),
             Header::new(
-                committed!("uniserve_frame_moments.h"),
-                "src/frame/mod.rs",
-                "The call structure of `frame_moments`'s native kernel",
-            )
-            .structure::<crate::frame::FrameMomentsCall>("uniserve_frame_moments_call"),
-            Header::new(
-                committed!("uniserve_frame_norm_pad.h"),
-                "src/frame/mod.rs",
-                "The call structure of `frame_norm_pad`'s native kernel, and the normalizations it \
-                 numbers",
-            )
-            .structure::<crate::frame::FrameNormPadCall>("uniserve_frame_norm_pad_call")
-            .item("Normalization", "uniserve_normalization"),
-            Header::new(
-                committed!("uniserve_paged_attention.h"),
-                "src/attention/paged.rs",
-                "The call structure of `paged_attention`'s trtllm-gen kernel, and the phases it numbers",
-            )
-            .structure::<crate::attention::Call>("uniserve_paged_attention_call")
-            .item("Phase", "uniserve_phase"),
-            Header::new(
                 committed!("uniserve_dense_attention.h"),
                 "src/attention/dense.rs",
                 "The call structure of `dense_attention`'s native kernels, and the masks a module is \
@@ -328,53 +301,16 @@ mod headers {
             )
             .structure::<crate::attention::SparseCall>("uniserve_sparse_attention_call"),
             Header::new(
-                committed!("uniserve_moe_sort.h"),
-                "src/moe/sort/mod.rs",
-                "The call structure of `moe_sort`'s trtllm-gen kernel",
-            )
-            .structure::<crate::moe::sort::Call>("uniserve_moe_sort_call"),
-            Header::new(
-                committed!("uniserve_moe_unpermute.h"),
-                "src/moe/combine/mod.rs",
-                "The call structure of `moe_unpermute`'s trtllm-gen kernel",
-            )
-            .structure::<crate::moe::combine::Call>("uniserve_unpermute_call"),
-            Header::new(
                 committed!("uniserve_expert_exchange.h"),
-                "../ops/src/moe/exchange.rs",
-                "The structures of `expert_exchange`'s packages: the launch, the fused layer it may \
-                 read, the transport's lifecycle and views, and the group channel they are passed",
+                "../ops/src/moe/exchange/mod.rs",
+                "The structures of the expert exchange's transports: the launch, the transport's \
+                 lifecycle and views, and the group channel they are passed",
             )
-            .structure::<moe::exchange::FusedLayer>("uniserve_fused_layer")
             .structure::<moe::exchange::Call>("uniserve_exchange_call")
             .structure::<moe::exchange::HostGroup>("UniserveGroup")
             .structure::<moe::exchange::Lifecycle>("uniserve_exchange_lifecycle")
             .structure::<moe::exchange::Info>("uniserve_exchange_info")
             .item("Mode", "uniserve_exchange"),
-            Header::new(
-                committed!("uniserve_gather_gemm.h"),
-                "src/moe/grouped/mod.rs",
-                "The call structure of `gather_gemm`'s CuTe DSL kernel",
-            )
-            .structure::<crate::moe::grouped::GatherCall>("uniserve_gather_call"),
-            Header::new(
-                committed!("uniserve_route_gemm.h"),
-                "src/moe/grouped/mod.rs",
-                "The call structure of `route_gemm`'s CuTe DSL kernel",
-            )
-            .structure::<crate::moe::grouped::RouteCall>("uniserve_route_call"),
-            Header::new(
-                committed!("uniserve_gather_gemm_nvfp4.h"),
-                "src/moe/grouped/mod.rs",
-                "The call structure of `gather_gemm_nvfp4`'s trtllm-gen kernel",
-            )
-            .structure::<crate::moe::grouped::GatherNvfp4Call>("uniserve_gather_gemm_nvfp4_call"),
-            Header::new(
-                committed!("uniserve_route_gemm_nvfp4.h"),
-                "src/moe/grouped/mod.rs",
-                "The call structure of `route_gemm_nvfp4`'s trtllm-gen kernel",
-            )
-            .structure::<crate::moe::grouped::RouteNvfp4Call>("uniserve_route_gemm_nvfp4_call"),
         ]
     }
 
@@ -402,10 +338,6 @@ mod headers {
             crate::attention::Mask::Causal,
             crate::attention::Mask::Dense,
         ]);
-        spelled(&[
-            moe::exchange::Mode::Dispatch,
-            moe::exchange::Mode::Combine,
-            moe::exchange::Mode::Fused,
-        ]);
+        spelled(&[moe::exchange::Mode::Dispatch, moe::exchange::Mode::Combine]);
     }
 }

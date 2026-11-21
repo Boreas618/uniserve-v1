@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use layers::nn::{GatedDeltaConfig, Rotary};
+use layers::quantization::Quantization;
 use layers::ops::axes;
 use serde::Deserialize;
 use uniserve::mesh::DeviceMesh;
@@ -13,6 +14,9 @@ use uniserve::prelude::{DType, Error, Result};
 #[derive(Clone, Debug, Deserialize)]
 pub struct Config {
     pub text_config: TextConfig,
+    /// How the checkpoint stores its projections (`quantization_config`), normalized as read.
+    #[serde(default, rename = "quantization_config")]
+    pub quantization: Quantization,
 }
 
 /// What a layer mixes its tokens with (`layer_types`).
@@ -166,34 +170,34 @@ impl TextConfig {
             .map_or(0, |kv| self.num_key_value_heads / kv.parts as usize)
     }
 
-    /// The bytes one token's keys and values take over the attention layers among `layers` on
-    /// the rank `mesh` places, in elements of `element` bytes.
-    pub fn attention_bytes(
+    /// The attention layers among `layers` on the rank `mesh` places, the key/value heads the
+    /// rank keeps of each and their width: what the appended context of their keys and values
+    /// is declared by (`layers::nn::attention_context`).
+    pub fn attention_heads(
         &self,
         layers: Range<usize>,
         mesh: &DeviceMesh,
-        element: usize,
-    ) -> usize {
-        self.layers_of(layers, LayerType::FullAttention)
-            * 2
-            * self.kv_heads(mesh)
-            * self.head_dim
-            * element
+    ) -> (usize, usize, usize) {
+        (
+            self.layers_of(layers, LayerType::FullAttention),
+            self.kv_heads(mesh),
+            self.head_dim,
+        )
     }
 
-    /// The bytes one request's state takes over the gated delta layers among `layers` on the
-    /// rank `mesh` places: each layer's window of the convolution's last inputs, in elements of
-    /// `element` bytes, and its FP32 matrices, one a value head.
-    pub fn gated_delta_bytes(
+    /// The gated delta layers among `layers` on the rank `mesh` places: their config, their
+    /// count, and the tensor parts each splits its heads over, from which the model declares
+    /// their overwritten context ([`GatedDeltaConfig::context`]).
+    pub fn gated_delta_layers(
         &self,
         layers: Range<usize>,
         mesh: &DeviceMesh,
-        element: usize,
-    ) -> usize {
-        let parts = mesh.tensor.parts as usize;
-
-        self.layers_of(layers, LayerType::LinearAttention)
-            * self.gated_delta().layer_bytes(parts, element)
+    ) -> (GatedDeltaConfig, usize, usize) {
+        (
+            self.gated_delta(),
+            self.layers_of(layers, LayerType::LinearAttention),
+            mesh.tensor.parts as usize,
+        )
     }
 
     pub fn dtype(&self) -> DType {

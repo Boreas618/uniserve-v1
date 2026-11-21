@@ -1,271 +1,214 @@
-//! Tensor operators and the [`TensorExt`] convenience trait over [`uniserve::tensor::Tensor`].
+//! The tensor operations of the layer library over [`uniserve::tensor::Tensor`] ([`TensorExt`]).
 //!
 //! Zero-copy view operations (`reshape`, `narrow`, `transpose`, `permute`, `broadcast_as`,
 //! `view_as`, `flatten_from`) live directly on [`Tensor`] via the device backend's strided view
-//! interface. Operations that allocate or launch device compute live here as operators.
+//! interface. Every operation that computes is one call of a tensor primitive
+//! (`uniserve::primitives`) into a tensor it allocates: an elementwise function reads its operands
+//! as broadcast views (NumPy's rule), a reduction folds an axis, a gather or scatter indexes one,
+//! and a copy moves elements. A product is the one operator of its own ([`Matmul`]).
 
-use uniserve::Result;
-use uniserve::abi;
-use uniserve::kernel::{Arg, Op, call, listed};
+use uniserve::kernel::call;
+use uniserve::primitives::{
+    Binary, Cast, CastArgs, CopyStrided, CopyStridedArgs, ElementwiseBinary, ElementwiseBinaryArgs,
+    ElementwiseUnary, ElementwiseUnaryArgs, ElementwiseWhere, ElementwiseWhereArgs, Fill, FillArgs,
+    Index, IndexArgs, Indexing, Reduce, ReduceArgs, Reduction, Unary,
+};
 use uniserve::tensor::{DType, Element, Tensor};
+use uniserve::{Error, Result, base};
 
-use super::core::{Contiguous, ContiguousArgs};
 use super::functional::{Affine, AffineArgs};
-
-operator! {
-    /// `out = x` in another element type, each element rounded to nearest even.
-    Cast, CastArgs = "cast" {
-        x: read,
-        dtype: integer,
-        out: output,
-    }
-}
-
-operator! {
-    /// `out[..., i, ...] = x[..., indices[i], ...]` along `axis`.
-    Take, TakeArgs = "take" {
-        x: read,
-        indices: read,
-        axis: integer,
-        out: output,
-    }
-}
-
-operator! {
-    /// `into[..., offset .. offset + n, ...] = src` along `axis`, in place.
-    SliceSet, SliceSetArgs = "slice_set" {
-        into: write,
-        src: read,
-        axis: integer,
-        offset: integer,
-    }
-}
-
-operator! {
-    /// `out = lhs + rhs`, broadcast.
-    BroadcastAdd, BroadcastAddArgs = "broadcast_add" { lhs: read, rhs: read, out: output }
-}
-
-operator! {
-    /// `out = mask ? on_true : on_false` elementwise.
-    WhereCond, WhereCondArgs = "where_cond" {
-        mask: read,
-        on_true: read,
-        on_false: read,
-        out: output,
-    }
-}
-
-operator! {
-    /// `out = lhs - rhs`, broadcast.
-    BroadcastSub, BroadcastSubArgs = "broadcast_sub" { lhs: read, rhs: read, out: output }
-}
-
-operator! {
-    /// `out = lhs · rhs`, broadcast.
-    BroadcastMul, BroadcastMulArgs = "broadcast_mul" { lhs: read, rhs: read, out: output }
-}
-
-operator! {
-    /// `out = lhs / rhs`, broadcast.
-    BroadcastDiv, BroadcastDivArgs = "broadcast_div" { lhs: read, rhs: read, out: output }
-}
-
-operator! {
-    /// `out = Σ x` along `axis`, the axis removed.
-    Sum, SumArgs = "sum" { x: read, axis: integer, out: output }
-}
-
-operator! {
-    /// `out = x` with `out[..., indices[i], ...] = src[..., i, ...]` along `axis`.
-    Scatter, ScatterArgs = "scatter" {
-        x: read,
-        indices: read,
-        src: read,
-        axis: integer,
-        out: output,
-    }
-}
-
-operator! {
-    /// `out = x` with `src`'s entries added at `indices` along `axis`.
-    IndexAdd, IndexAddArgs = "index_add" {
-        x: read,
-        indices: read,
-        src: read,
-        axis: integer,
-        out: output,
-    }
-}
 
 operator! {
     /// `out = lhs @ rhs`.
     Matmul, MatmulArgs = "matmul" { lhs: read, rhs: read, out: output }
 }
 
-operator! {
-    /// Moves host tensor `x` onto the device `like` resides on.
-    ToDevice, ToDeviceArgs = "to_device" { x: read, like: read, out: output }
-}
-
-/// Unary function codes for [`Unary`].
-pub mod unary {
-    pub const SIGMOID: usize = 0;
-    pub const SILU: usize = 1;
-    pub const ABS: usize = 2;
-    pub const SQRT: usize = 3;
-    pub const SIGN: usize = 4;
-}
-
-operator! {
-    /// `out = f(x)` elementwise for a function of [`unary`].
-    Unary, UnaryArgs = "unary" { x: read, function: integer, out: output }
-}
-
-/// Binary function codes for [`Binary`] and [`Scalar`].
-pub mod binary {
-    pub const ADD: usize = 0;
-    pub const SUB: usize = 1;
-    pub const MUL: usize = 2;
-    pub const DIV: usize = 3;
-    pub const MAXIMUM: usize = 4;
-    pub const MINIMUM: usize = 5;
-    pub const REMAINDER: usize = 6;
-    pub const XOR: usize = 7;
-    pub const GE: usize = 8;
-    pub const LT: usize = 9;
-    pub const EQ: usize = 10;
-}
-
-operator! {
-    /// `out = f(lhs, rhs)` elementwise, broadcast.
-    Binary, BinaryArgs = "binary" { lhs: read, rhs: read, function: integer, out: output }
-}
-
-operator! {
-    /// `out = f(x, value)` elementwise.
-    Scalar, ScalarArgs = "scalar" { x: read, function: integer, value: float, out: output }
-}
-
-operator! {
-    /// `out = mean(x)` along `axis`, the axis removed.
-    Mean, MeanArgs = "mean" { x: read, axis: integer, out: output }
-}
-
-/// A tensor of zeros of `shape` and `dtype` on `like`'s device.
-pub struct Zeros;
-
-pub struct ZerosArgs<'a> {
-    pub like: &'a Tensor,
-    pub shape: &'a str,
-    pub dtype: usize,
-    pub out: &'a mut Tensor,
-}
-
-impl Op for Zeros {
-    const NAME: &'static str = "zeros";
-    type Args<'a> = ZerosArgs<'a>;
-
-    fn arguments<'a>(arguments: &'a mut ZerosArgs<'_>) -> Vec<Arg<'a>> {
-        vec![
-            Arg::Read(arguments.like),
-            Arg::Text(arguments.shape),
-            Arg::Integer(arguments.dtype),
-            Arg::Output(arguments.out),
-        ]
-    }
-
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<ZerosArgs<'a>> {
-        let [like, shape, dtype, out] = listed(Self::NAME, arguments)?;
-        Ok(ZerosArgs {
-            like: like.read()?,
-            shape: shape.text()?,
-            dtype: dtype.integer()?,
-            out: out.output()?,
+/// The shape `left` and `right` broadcast to: aligned at their last axes, each extent the pair's
+/// equal extent or the other where one is 1 (NumPy's rule).
+fn broadcast(left: &[usize], right: &[usize]) -> Result<Vec<usize>> {
+    let rank = left.len().max(right.len());
+    let extent = |shape: &[usize], axis: usize| {
+        (axis + shape.len())
+            .checked_sub(rank)
+            .map_or(1, |inner| shape[inner])
+    };
+    (0..rank)
+        .map(|axis| match (extent(left, axis), extent(right, axis)) {
+            (a, b) if a == b || b == 1 => Ok(a),
+            (1, b) => Ok(b),
+            _ => Err(Error::new(format!(
+                "shapes {left:?} and {right:?} do not broadcast"
+            ))),
         })
+        .collect()
+}
+
+/// `tensor` read as `shape`: a view repeating it along the axes it broadcasts over, or `None`
+/// where it has that shape and is read as it is.
+fn viewed(tensor: &Tensor, shape: &[usize]) -> Result<Option<Tensor>> {
+    match tensor.shape() == shape {
+        true => Ok(None),
+        false => tensor.broadcast_as(shape).map(Some),
     }
 }
 
-fn extents(shape: &[usize]) -> String {
-    shape
-        .iter()
-        .map(usize::to_string)
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-/// `out = [inputs[0], inputs[1], ...]` along `axis`.
-pub struct Concat;
-
-pub struct ConcatArgs<'a> {
-    pub inputs: &'a [&'a Tensor],
-    pub axis: usize,
-    pub out: &'a mut Tensor,
-}
-
-impl Op for Concat {
-    const NAME: &'static str = "concat";
-    type Args<'a> = ConcatArgs<'a>;
-
-    fn arguments<'a>(arguments: &'a mut ConcatArgs<'_>) -> Vec<Arg<'a>> {
-        let mut list = vec![Arg::Integer(arguments.axis)];
-        list.extend(arguments.inputs.iter().map(|tensor| Arg::Read(tensor)));
-        list.push(Arg::Output(arguments.out));
-        list
+/// `indices`, `[n]`, read along `axis` of `shape` (whose extent there is `n`): repeated over
+/// every other axis, as an indexing primitive reads an index per element it traverses. Indices of
+/// `shape` itself are read as they are.
+fn along(indices: &Tensor, axis: usize, shape: &[usize]) -> Result<Option<Tensor>> {
+    if indices.shape() == shape {
+        return Ok(None);
     }
+    let mut column = vec![1; shape.len()];
+    column[axis] = indices.len();
+    indices.reshape(&column)?.broadcast_as(shape).map(Some)
+}
 
-    fn launch_listed(
-        kernel: &dyn uniserve::kernel::Kernel<Self>,
-        listed: &[abi::Argument],
-    ) -> Result<Vec<u32>> {
-        let (first, rest) = listed
-            .split_first()
-            .ok_or_else(|| uniserve::Error::new("`concat` expects [axis, inputs..., out]"))?;
-        let abi::Argument::Integer(axis) = *first else {
-            return Err(uniserve::Error::new("`concat`: first argument is axis"));
-        };
-        let (last, mid) = rest
-            .split_last()
-            .ok_or_else(|| uniserve::Error::new("`concat`: missing output argument"))?;
-        if !matches!(last, abi::Argument::Output) {
-            return Err(uniserve::Error::new("`concat`: last argument is output"));
-        }
-
-        // Borrow handles without dropping them when returning across the boundary.
-        let owned: Vec<std::mem::ManuallyDrop<Tensor>> = mid
-            .iter()
-            .map(|arg| match arg {
-                abi::Argument::Read(handle) => {
-                    Ok(std::mem::ManuallyDrop::new(Tensor::from_handle_raw(*handle)))
-                }
-                _ => Err(uniserve::Error::new("`concat`: inputs must be read tensors")),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let refs: Vec<&Tensor> = owned.iter().map(|t| &**t).collect();
-        let mut out = Tensor::unbound();
-        kernel.launch(ConcatArgs {
-            inputs: &refs,
-            axis: axis as usize,
+/// `out[i] = x[i] ∘ rhs[i]` over the broadcast of both: `u8` for a comparison.
+fn elementwise(lhs: &Tensor, rhs: &Tensor, function: Binary) -> Result<Tensor> {
+    let shape = broadcast(&lhs.shape(), &rhs.shape())?;
+    let dtype = match function.compares() {
+        true => DType::U8,
+        false => lhs.dtype(),
+    };
+    let mut out = Tensor::temporary(&shape, dtype);
+    if !shape.contains(&0) {
+        let (left, right) = (viewed(lhs, &shape)?, viewed(rhs, &shape)?);
+        call::<ElementwiseBinary>(ElementwiseBinaryArgs {
+            lhs: left.as_ref().unwrap_or(lhs),
+            rhs: right.as_ref().unwrap_or(rhs),
             out: &mut out,
+            function,
         })?;
-        let out_handle = std::mem::ManuallyDrop::new(out).handle();
-        Ok(vec![out_handle])
     }
+    Ok(out)
 }
 
-/// Helper invoking an output-creating operator and returning its bound tensor.
+/// `out[i] = f(x[i])` with the function's scalars `a` and `b`.
+fn mapped(x: &Tensor, function: Unary, (a, b): (f64, f64)) -> Result<Tensor> {
+    let mut out = Tensor::temporary(&x.shape(), x.dtype());
+    if !x.shape().contains(&0) {
+        call::<ElementwiseUnary>(ElementwiseUnaryArgs {
+            x,
+            out: &mut out,
+            function,
+            a,
+            b,
+        })?;
+    }
+    Ok(out)
+}
+
+/// The elements of `x` copied into `destination`, a row-major window of `x`'s shape.
+fn copied(x: &Tensor, destination: &mut Tensor) -> Result<()> {
+    if x.shape().contains(&0) {
+        return Ok(());
+    }
+    call::<CopyStrided>(CopyStridedArgs {
+        source: x,
+        destination,
+    })
+}
+
+/// `x` folded along `axis` by `function`, the axis removed.
+fn folded(x: &Tensor, axis: usize, function: Reduction) -> Result<Tensor> {
+    let shape = x.shape();
+    if axis >= shape.len() {
+        return Err(Error::new(format!(
+            "axis {axis} is none of the axes of a tensor of shape {shape:?}"
+        )));
+    }
+    let mut kept = shape.clone();
+    kept[axis] = 1;
+    let mut out = Tensor::temporary(&kept, x.dtype());
+    if kept.contains(&0) {
+        // No output element.
+    } else if shape[axis] == 0 {
+        // A sum over no element is zero.
+        call::<Fill>(FillArgs {
+            destination: &mut out,
+            bits: 0,
+        })?;
+    } else {
+        call::<Reduce>(ReduceArgs {
+            x,
+            out: &mut out,
+            axes: vec![axis],
+            function,
+        })?;
+    }
+    kept.remove(axis);
+    out.reshape(&kept)
+}
+
+/// `x` with `src` stored (`ScatterSet`) or added (`ScatterAdd`) at `indices` along `axis`, into a
+/// copy of `x`.
+fn scattered(
+    x: &Tensor,
+    (indices, src): (&Tensor, &Tensor),
+    axis: usize,
+    function: Indexing,
+) -> Result<Tensor> {
+    let mut out = x.contiguous()?;
+    if !src.shape().contains(&0) {
+        let repeated = along(indices, axis, &src.shape())?;
+        call::<Index>(IndexArgs {
+            source: src,
+            indices: repeated.as_ref().unwrap_or(indices),
+            destination: &mut out,
+            axis,
+            function,
+        })?;
+    }
+    Ok(out)
+}
+
+/// A tensor a kernel binds: the output `launch` leaves in a tensor that names none yet.
 pub fn made(launch: impl FnOnce(&mut Tensor) -> Result<()>) -> Result<Tensor> {
     let mut out = Tensor::unbound();
     launch(&mut out)?;
     Ok(out)
 }
 
-/// Joins `inputs` along `axis`.
+/// `inputs` joined along `axis`, every other extent equal: each input copied into its window of
+/// the joined tensor.
 pub fn concat(inputs: &[&Tensor], axis: usize) -> Result<Tensor> {
-    made(|out| call::<Concat>(ConcatArgs { inputs, axis, out }))
+    let Some(first) = inputs.first() else {
+        return Err(Error::new("concat joins at least one tensor"));
+    };
+    let mut shape = first.shape();
+    if axis >= shape.len() {
+        return Err(Error::new(format!(
+            "concat along axis {axis} of tensors of shape {shape:?}"
+        )));
+    }
+    shape[axis] = 0;
+    for input in inputs {
+        let extents = input.shape();
+        let agree = extents.len() == shape.len()
+            && (0..shape.len()).all(|other| other == axis || extents[other] == shape[other]);
+        if !agree {
+            return Err(Error::new(format!(
+                "concat along axis {axis} of tensors of shapes {:?} and {extents:?}",
+                first.shape()
+            )));
+        }
+        shape[axis] += extents[axis];
+    }
+    let out = Tensor::temporary(&shape, first.dtype());
+    let mut offset = 0;
+    for input in inputs {
+        let extent = input.shape()[axis];
+        if extent > 0 {
+            copied(input, &mut out.narrow(axis, offset, extent)?)?;
+            offset += extent;
+        }
+    }
+    Ok(out)
 }
 
-/// Numerical tensor operations layered over [`Tensor`].
+/// The tensor operations of the layer library, each one primitive call into a tensor it
+/// allocates (or, for [`TensorExt::slice_set`], into the tensor it is called on).
 pub trait TensorExt {
     fn to_dtype(&self, dtype: DType) -> Result<Tensor>;
     fn contiguous(&self) -> Result<Tensor>;
@@ -282,9 +225,9 @@ pub trait TensorExt {
     fn matmul(&self, rhs: &Tensor) -> Result<Tensor>;
     fn to_device(&self, like: &Tensor) -> Result<Tensor>;
     fn zeros_on(&self, shape: &[usize], dtype: DType) -> Result<Tensor>;
-    fn unary(&self, function: usize) -> Result<Tensor>;
-    fn binary(&self, rhs: &Tensor, function: usize) -> Result<Tensor>;
-    fn scalar(&self, function: usize, value: f32) -> Result<Tensor>;
+    fn unary(&self, function: Unary) -> Result<Tensor>;
+    fn binary(&self, rhs: &Tensor, function: Binary) -> Result<Tensor>;
+    fn scalar(&self, function: Binary, value: f32) -> Result<Tensor>;
     fn mean(&self, axis: usize) -> Result<Tensor>;
     fn affine(&self, mul: f32, add: f32) -> Result<Tensor>;
     fn constant<T: Element>(&self, values: &[T], shape: &[usize]) -> Result<Tensor>;
@@ -292,189 +235,191 @@ pub trait TensorExt {
 
 impl TensorExt for Tensor {
     fn to_dtype(&self, dtype: DType) -> Result<Tensor> {
-        made(|out| {
+        // A conversion to the element type the tensor holds moves its elements, as a contiguous
+        // copy does; any other is the `cast` primitive into a tensor of the target type.
+        if self.dtype() == dtype {
+            return self.contiguous();
+        }
+        let mut out = Tensor::temporary(&self.shape(), dtype);
+        if !self.shape().contains(&0) {
             call::<Cast>(CastArgs {
                 x: self,
-                dtype: abi::dtype_code(dtype) as usize,
-                out,
-            })
-        })
+                out: &mut out,
+            })?;
+        }
+        Ok(out)
     }
 
     fn contiguous(&self) -> Result<Tensor> {
-        made(|out| call::<Contiguous>(ContiguousArgs { x: self, out }))
+        let mut out = Tensor::temporary(&self.shape(), self.dtype());
+        copied(self, &mut out)?;
+        Ok(out)
     }
 
+    /// `out[..., i, ...] = x[..., indices[i], ...]` along `axis`, `indices` `[n]`.
     fn take(&self, indices: &Tensor, axis: usize) -> Result<Tensor> {
-        made(|out| {
-            call::<Take>(TakeArgs {
-                x: self,
-                indices,
+        let mut shape = self.shape();
+        if axis >= shape.len() {
+            return Err(Error::new(format!(
+                "take along axis {axis} of a tensor of shape {shape:?}"
+            )));
+        }
+        shape[axis] = indices.len();
+        let mut out = Tensor::temporary(&shape, self.dtype());
+        if !shape.contains(&0) {
+            let repeated = along(indices, axis, &shape)?;
+            call::<Index>(IndexArgs {
+                source: self,
+                indices: repeated.as_ref().unwrap_or(indices),
+                destination: &mut out,
                 axis,
-                out,
-            })
-        })
+                function: Indexing::Gather,
+            })?;
+        }
+        Ok(out)
     }
 
+    /// `self[..., offset .. offset + n, ...] = src` along `axis`, in place.
     fn slice_set(&mut self, src: &Tensor, axis: usize, offset: usize) -> Result<()> {
-        call::<SliceSet>(SliceSetArgs {
-            into: self,
-            src,
-            axis,
-            offset,
-        })
+        let extent = src.shape().get(axis).copied().ok_or_else(|| {
+            Error::new(format!(
+                "slice_set along axis {axis} of a source of shape {:?}",
+                src.shape()
+            ))
+        })?;
+        copied(src, &mut self.narrow(axis, offset, extent)?)
     }
 
     fn broadcast_add(&self, rhs: &Tensor) -> Result<Tensor> {
-        made(|out| {
-            call::<BroadcastAdd>(BroadcastAddArgs {
-                lhs: self,
-                rhs,
-                out,
-            })
-        })
+        elementwise(self, rhs, Binary::Add)
     }
 
     fn broadcast_sub(&self, rhs: &Tensor) -> Result<Tensor> {
-        made(|out| {
-            call::<BroadcastSub>(BroadcastSubArgs {
-                lhs: self,
-                rhs,
-                out,
-            })
-        })
+        elementwise(self, rhs, Binary::Sub)
     }
 
     fn broadcast_mul(&self, rhs: &Tensor) -> Result<Tensor> {
-        made(|out| {
-            call::<BroadcastMul>(BroadcastMulArgs {
-                lhs: self,
-                rhs,
-                out,
-            })
-        })
+        elementwise(self, rhs, Binary::Mul)
     }
 
     fn broadcast_div(&self, rhs: &Tensor) -> Result<Tensor> {
-        made(|out| {
-            call::<BroadcastDiv>(BroadcastDivArgs {
-                lhs: self,
-                rhs,
-                out,
-            })
-        })
+        elementwise(self, rhs, Binary::Div)
     }
 
+    /// `out = self ≠ 0 ? on_true : on_false` over the broadcast of the three, of `on_false`'s
+    /// element type.
     fn where_cond(&self, on_true: &Tensor, on_false: &Tensor) -> Result<Tensor> {
-        made(|out| {
-            call::<WhereCond>(WhereCondArgs {
-                mask: self,
-                on_true,
-                on_false,
-                out,
-            })
-        })
+        let shape = broadcast(
+            &broadcast(&self.shape(), &on_true.shape())?,
+            &on_false.shape(),
+        )?;
+        let mut out = Tensor::temporary(&shape, on_false.dtype());
+        if !shape.contains(&0) {
+            let views = [
+                viewed(self, &shape)?,
+                viewed(on_true, &shape)?,
+                viewed(on_false, &shape)?,
+            ];
+            call::<ElementwiseWhere>(ElementwiseWhereArgs {
+                condition: views[0].as_ref().unwrap_or(self),
+                on_true: views[1].as_ref().unwrap_or(on_true),
+                on_false: views[2].as_ref().unwrap_or(on_false),
+                out: &mut out,
+            })?;
+        }
+        Ok(out)
     }
 
     fn sum(&self, axis: usize) -> Result<Tensor> {
-        made(|out| call::<Sum>(SumArgs { x: self, axis, out }))
+        folded(self, axis, Reduction::Sum)
     }
 
+    /// `self` with `src` stored at `indices` along `axis`.
     fn scatter(&self, indices: &Tensor, src: &Tensor, axis: usize) -> Result<Tensor> {
-        made(|out| {
-            call::<Scatter>(ScatterArgs {
-                x: self,
-                indices,
-                src,
-                axis,
-                out,
-            })
-        })
+        scattered(self, (indices, src), axis, Indexing::ScatterSet)
     }
 
+    /// `self` with `src` added at `indices` along `axis`.
     fn index_add(&self, indices: &Tensor, src: &Tensor, axis: usize) -> Result<Tensor> {
-        made(|out| {
-            call::<IndexAdd>(IndexAddArgs {
-                x: self,
-                indices,
-                src,
-                axis,
-                out,
-            })
-        })
+        scattered(self, (indices, src), axis, Indexing::ScatterAdd)
     }
 
     fn matmul(&self, rhs: &Tensor) -> Result<Tensor> {
-        made(|out| {
-            call::<Matmul>(MatmulArgs {
-                lhs: self,
-                rhs,
-                out,
-            })
-        })
+        let mut out = Tensor::unbound();
+        call::<Matmul>(MatmulArgs {
+            lhs: self,
+            rhs,
+            out: &mut out,
+        })?;
+        Ok(out)
     }
 
+    /// The host tensor `self` moved onto the device `like` resides on: a transfer of the base.
     fn to_device(&self, like: &Tensor) -> Result<Tensor> {
-        made(|out| call::<ToDevice>(ToDeviceArgs { x: self, like, out }))
+        let _ = like;
+        let out = Tensor::temporary(&self.shape(), self.dtype());
+        base::copy(out.handle(), self.handle())?;
+        Ok(out)
     }
 
     fn zeros_on(&self, shape: &[usize], dtype: DType) -> Result<Tensor> {
-        let shape = extents(shape);
-        made(|out| {
-            call::<Zeros>(ZerosArgs {
-                like: self,
-                shape: &shape,
-                dtype: abi::dtype_code(dtype) as usize,
-                out,
-            })
-        })
+        let mut out = Tensor::temporary(shape, dtype);
+        if !shape.contains(&0) {
+            call::<Fill>(FillArgs {
+                destination: &mut out,
+                bits: 0,
+            })?;
+        }
+        Ok(out)
     }
 
-    fn unary(&self, function: usize) -> Result<Tensor> {
-        made(|out| {
-            call::<Unary>(UnaryArgs {
-                x: self,
-                function,
-                out,
-            })
-        })
+    fn unary(&self, function: Unary) -> Result<Tensor> {
+        mapped(self, function, (0.0, 0.0))
     }
 
-    fn binary(&self, rhs: &Tensor, function: usize) -> Result<Tensor> {
-        made(|out| {
-            call::<Binary>(BinaryArgs {
-                lhs: self,
-                rhs,
-                function,
-                out,
-            })
-        })
+    fn binary(&self, rhs: &Tensor, function: Binary) -> Result<Tensor> {
+        elementwise(self, rhs, function)
     }
 
-    fn scalar(&self, function: usize, value: f32) -> Result<Tensor> {
-        made(|out| {
-            call::<Scalar>(ScalarArgs {
-                x: self,
-                function,
-                value,
-                out,
-            })
-        })
+    /// `self ∘ value`: an addition, subtraction, product or quotient is the affine map it is;
+    /// any other function reads `value` as a one-element tensor broadcast over `self`.
+    fn scalar(&self, function: Binary, value: f32) -> Result<Tensor> {
+        let value = f64::from(value);
+        match function {
+            Binary::Add => mapped(self, Unary::Affine, (1.0, value)),
+            Binary::Sub => mapped(self, Unary::Affine, (1.0, -value)),
+            Binary::Mul => mapped(self, Unary::Affine, (value, 0.0)),
+            Binary::Div => mapped(self, Unary::Affine, (1.0 / value, 0.0)),
+            other => {
+                let mut rhs = Tensor::temporary(&[1], self.dtype());
+                call::<Fill>(FillArgs {
+                    destination: &mut rhs,
+                    bits: self.dtype().bits(value),
+                })?;
+                elementwise(self, &rhs, other)
+            }
+        }
     }
 
+    /// The mean along `axis`, the axis removed: the sum scaled by the reciprocal of its length.
     fn mean(&self, axis: usize) -> Result<Tensor> {
-        made(|out| call::<Mean>(MeanArgs { x: self, axis, out }))
+        let length = self.shape().get(axis).copied().unwrap_or(1);
+        let sum = folded(self, axis, Reduction::Sum)?;
+        match length {
+            0 | 1 => Ok(sum),
+            length => mapped(&sum, Unary::Affine, (1.0 / length as f64, 0.0)),
+        }
     }
 
     fn affine(&self, mul: f32, add: f32) -> Result<Tensor> {
-        made(|out| {
-            call::<Affine>(AffineArgs {
-                x: self,
-                mul,
-                add,
-                out,
-            })
-        })
+        let mut out = Tensor::unbound();
+        call::<Affine>(AffineArgs {
+            x: self,
+            mul,
+            add,
+            out: &mut out,
+        })?;
+        Ok(out)
     }
 
     fn constant<T: Element>(&self, values: &[T], shape: &[usize]) -> Result<Tensor> {

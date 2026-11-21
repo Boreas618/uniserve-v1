@@ -1,5 +1,4 @@
-"""Weight-only products: the Triton source of ``dequant_gemm``, ``gather_dequant_gemm`` and
-``route_dequant_gemm``.
+"""Weight-only products: the Triton source of ``dequant_gemm``.
 
 A weight-only export keeps the activations in 16 bits and stores only the weight encoded. Every
 program here loads a tile of the stored weight, decodes it in registers into the activation's
@@ -17,14 +16,6 @@ never exists in memory. Two packings are read, a compile-time parameter of each 
   matrix. An E4M3 code is exact in BF16 and FP16, so the program multiplies codes and applies
   each block's scale to that block's partial sum in FP32: ``BLOCK_K`` is the block's columns and
   ``BLOCK_N`` divides its rows.
-
-The grouped forms read the expert sort's maps: tiles of ``TILE`` permuted rows, each owned by one
-expert of the stack (``tile_to_expert``), its live rows ending at ``tile_to_limit``. A program
-covers ``BLOCK_M`` rows of one tile; a program past the live tiles or past its tile's rows
-returns at once, so the grid is the bucket's worst case and every replay launches the same
-programs. The gathered form reads token rows through ``permuted_to_token`` and computes the
-gated product ``act(gate) · up`` of an ``[up; gate]`` stack (each expert ``2 · width`` rows, the
-up rows first); the routed form reads the permuted rows themselves.
 
 The kernel bodies import nothing but Triton: operand checks and launch constants stay with the
 operators' Rust side.
@@ -49,17 +40,6 @@ def _e2m1(codes):
     normal = ((exponent + 126) << 23) | (mantissa << 22)
     magnitude = tl.where(exponent == 0, mantissa * (126 << 23), normal)
     return (magnitude | ((codes & 8) << 28)).to(tl.float32, bitcast=True)
-
-
-@triton.jit
-def _activate(gate, ACTIVATION: tl.constexpr):  # noqa: N803
-    """The gated product's activation of an FP32 tile: SiLU or tanh-approximated GELU."""
-    if ACTIVATION == "silu":
-        return gate / (1.0 + tl.exp(-gate))
-    else:
-        # 0.5 · x · (1 + tanh(u)) is x · sigmoid(2u), u = sqrt(2 / pi) · (x + 0.044715 x³).
-        inner = 1.5957691216057308 * (gate + 0.044715 * gate * gate * gate)
-        return gate / (1.0 + tl.exp(-inner))
 
 
 @triton.jit
@@ -240,122 +220,4 @@ def _dequant_gemm_kernel(
         out_ptr + x_rows[:, None].to(tl.int64) * n + rows[None, :],
         accumulator,
         mask=x_mask[:, None] & row_mask[None, :],
-    )
-
-
-@triton.jit
-def _grouped_dequant_gemm_kernel(
-    x_ptr,
-    values_ptr,
-    scales_ptr,
-    tensor_scales_ptr,
-    tile_to_expert_ptr,
-    tile_to_limit_ptr,
-    permuted_to_token_ptr,
-    live_tiles_ptr,
-    out_ptr,
-    width,
-    k,
-    x_row_stride,
-    experts,
-    PACKING: tl.constexpr,  # noqa: N803
-    GATHER: tl.constexpr,  # noqa: N803
-    GATED: tl.constexpr,  # noqa: N803
-    ACTIVATION: tl.constexpr,  # noqa: N803
-    TILE: tl.constexpr,  # noqa: N803
-    BLOCK_M: tl.constexpr,  # noqa: N803
-    BLOCK_N: tl.constexpr,  # noqa: N803
-    BLOCK_K: tl.constexpr,  # noqa: N803
-    BLOCK_ROWS: tl.constexpr,  # noqa: N803
-):
-    """``BLOCK_M`` rows of one sorted tile by ``BLOCK_N`` output columns of a grouped product;
-    grid ``(tiles · TILE / BLOCK_M, cdiv(width, BLOCK_N))``.
-
-    Each expert's matrix has ``2 · width`` rows when ``GATED`` (its up rows, then its gate rows)
-    and ``width`` otherwise, over ``k`` elements. ``out`` is ``[permuted rows, width]``
-    contiguous in the rows' type; only live rows are written. With ``GATHER``, permuted row
-    ``p`` reads token row ``permuted_to_token[p]`` of ``x``, otherwise row ``p``.
-    ``tensor_scales`` is an NVFP4 stack's FP32 tensor scales, ``[2, experts]`` (up, then gate)
-    when ``GATED`` and ``[1, experts]`` otherwise; FP8 blocks read none.
-    """
-    dtype = out_ptr.dtype.element_ty
-    per_tile: tl.constexpr = TILE // BLOCK_M
-
-    program = tl.program_id(0)
-    tile = program // per_tile
-    if tile >= tl.load(live_tiles_ptr):
-        return
-    first = tile * TILE + (program % per_tile) * BLOCK_M
-    limit = tl.load(tile_to_limit_ptr + tile)
-    if first >= limit:
-        return
-    expert = tl.load(tile_to_expert_ptr + tile).to(tl.int64)
-
-    permuted = first + tl.arange(0, BLOCK_M)
-    live = permuted < limit
-    if GATHER:
-        x_rows = tl.load(permuted_to_token_ptr + permuted, mask=live, other=0)
-    else:
-        x_rows = permuted
-
-    rows = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
-    row_mask = rows < width
-    stack_rows = 2 * width if GATED else width
-    if PACKING == "nvfp4":
-        values = values_ptr + expert * stack_rows * (k // 2)
-        scales = scales_ptr + expert * stack_rows * (k // 16)
-    else:
-        values = values_ptr + expert * stack_rows * k
-        scales = scales_ptr + expert * tl.cdiv(
-            stack_rows, BLOCK_ROWS
-        ) * tl.cdiv(k, BLOCK_K)
-
-    accumulator = _product(
-        x_ptr,
-        x_rows,
-        live,
-        x_row_stride,
-        values,
-        scales,
-        rows,
-        row_mask,
-        stack_rows,
-        k,
-        dtype,
-        PACKING,
-        BLOCK_M,
-        BLOCK_N,
-        BLOCK_K,
-        BLOCK_ROWS,
-    )
-    if PACKING == "nvfp4":
-        accumulator = accumulator * tl.load(tensor_scales_ptr + expert)
-
-    if GATED:
-        gate = _product(
-            x_ptr,
-            x_rows,
-            live,
-            x_row_stride,
-            values,
-            scales,
-            width + rows,
-            row_mask,
-            stack_rows,
-            k,
-            dtype,
-            PACKING,
-            BLOCK_M,
-            BLOCK_N,
-            BLOCK_K,
-            BLOCK_ROWS,
-        )
-        if PACKING == "nvfp4":
-            gate = gate * tl.load(tensor_scales_ptr + experts + expert)
-        accumulator = _activate(gate, ACTIVATION) * accumulator
-
-    tl.store(
-        out_ptr + permuted[:, None].to(tl.int64) * width + rows[None, :],
-        accumulator,
-        mask=live[:, None] & row_mask[None, :],
     )

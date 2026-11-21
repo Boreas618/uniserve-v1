@@ -71,7 +71,7 @@ const MAX_SECONDS: u32 = 15;
 const MAX_LATENT_CELLS: u32 = (768 / LATENT_COMPRESSION) * (1344 / LATENT_COMPRESSION);
 
 /// What one request keeps on the device.
-#[derive(State)]
+#[derive(Contexts)]
 pub struct H3State {
     /// The prompt's features as the text encoder wrote them: a position a prompt token, a
     /// function of the prompt alone.
@@ -327,7 +327,7 @@ impl MinimaxH3 {
     fn noise(&self, batch: &mut Batch<'_, H3State>) -> Result<Outputs> {
         let seed: u64 = field(Self::request(batch)?, "seed")?;
 
-        for latent in [&mut batch.state.video, &mut batch.state.audio] {
+        for latent in [&mut batch.contexts.video, &mut batch.contexts.audio] {
             let (_, latent) = latent.split();
             let shape = latent.shape();
             let draws = Mt19937::new(seed).normal(shape.iter().product())?;
@@ -347,8 +347,8 @@ impl MinimaxH3 {
         };
 
         for (latent, sigma) in [
-            (&mut batch.state.video, video_sigma),
-            (&mut batch.state.audio, audio_sigma),
+            (&mut batch.contexts.video, video_sigma),
+            (&mut batch.contexts.audio, audio_sigma),
         ] {
             let (_, latent) = latent.split();
             if sigma == 1.0 || latent.handle() == 0 {
@@ -370,7 +370,7 @@ impl MinimaxH3 {
     fn condition(&self, batch: &mut Batch<'_, H3State>) -> Result<Outputs> {
         let (request, capacity) = video_request(Self::request(batch)?)?;
 
-        let (source, _) = batch.state.text.split();
+        let (source, _) = batch.contexts.text.split();
         let features = source
             .narrow(0, 0, capacity.text_rows as usize)?
             .to_dtype(self.network()?.refiner.dtype())?;
@@ -380,7 +380,7 @@ impl MinimaxH3 {
             .forward(&features, request.text_tokens)?;
         drop(features);
 
-        let (_, conditioning) = batch.state.conditioning.split();
+        let (_, conditioning) = batch.contexts.conditioning.split();
         let dtype = conditioning.dtype();
         conditioning.slice_set(&refined.to_dtype(dtype)?, 0, 0)?;
         Ok(Outputs::default())
@@ -405,7 +405,7 @@ impl MinimaxH3 {
             .filter(|condition| packing::condition_rows(condition).1 > 0)
             .count();
 
-        let (_, draw) = batch.state.video.split();
+        let (_, draw) = batch.contexts.video.split();
         let &[channels, frames, height, width] = draw.shape().as_slice() else {
             return Err(Error::new(format!(
                 "a condition's draw is [channels, frames, height, width], not {:?}",
@@ -433,7 +433,7 @@ impl MinimaxH3 {
     fn condition_media(&self, batch: &mut Batch<'_, H3State>) -> Result<Outputs> {
         let start: usize = field(Self::request(batch)?, "start")?;
 
-        let (pixels, draw) = batch.state.video.split();
+        let (pixels, draw) = batch.contexts.video.split();
         let latent = part(&self.video_encoder, "video encoder")?.encode(pixels)?;
         let clean = Transformer::patchify(&latent)?;
         let anchor = Transformer::patchify(draw)?;
@@ -447,7 +447,7 @@ impl MinimaxH3 {
         })?;
         let rows = self.network()?.transformer.project_video(&anchored)?;
 
-        let (_, conditioning) = batch.state.conditioning.split();
+        let (_, conditioning) = batch.contexts.conditioning.split();
         let dtype = conditioning.dtype();
         conditioning.slice_set(&rows.to_dtype(dtype)?, 0, start)?;
         Ok(Outputs::default())
@@ -460,12 +460,12 @@ impl MinimaxH3 {
     fn condition_audio(&self, batch: &mut Batch<'_, H3State>) -> Result<Outputs> {
         let start: usize = field(Self::request(batch)?, "start")?;
 
-        let (samples, _) = batch.state.audio.split();
+        let (samples, _) = batch.contexts.audio.split();
         let rows = part(&self.audio_encoder, "audio encoder")?.encode(samples)?;
         let projected = self.network()?.transformer.project_audio(&rows)?;
         drop(rows);
 
-        let (_, conditioning) = batch.state.conditioning.split();
+        let (_, conditioning) = batch.contexts.conditioning.split();
         let dtype = conditioning.dtype();
         conditioning.slice_set(&projected.to_dtype(dtype)?, 0, start)?;
         Ok(Outputs::default())
@@ -508,8 +508,8 @@ impl MinimaxH3 {
             )));
         }
 
-        let (conditioning, _) = batch.state.conditioning.split();
-        let (_, video) = batch.state.video.split();
+        let (conditioning, _) = batch.contexts.conditioning.split();
+        let (_, video) = batch.contexts.video.split();
         let video_dims = video.shape();
         let video_rows = video_dims.iter().product::<usize>() / transformer.patch_width() as usize;
         let audio_rows = layout.audio.elements() / transformer.audio_channels as usize;
@@ -582,7 +582,7 @@ impl MinimaxH3 {
             .transformer
             .project_video(&Transformer::patchify(video)?)?
             .to_dtype(stack)?;
-        let (_, audio) = batch.state.audio.split();
+        let (_, audio) = batch.contexts.audio.split();
         let audio_shape = audio.shape();
         let audio_latent = audio.reshape(&[audio_rows, transformer.audio_channels as usize])?;
         let audio_hidden = network
@@ -596,7 +596,7 @@ impl MinimaxH3 {
 
         // The stack, modulated by the step's levels, over the sequence's rotary factors.
         let (cos, sin) = network.transformer.rotary_factors(&positions)?;
-        let (_, video) = batch.state.video.split();
+        let (_, video) = batch.contexts.video.split();
         let entries = network.modulation.entries(step, video)?;
         let hidden = network.transformer.forward(
             &network.modulation,
@@ -634,14 +634,14 @@ impl MinimaxH3 {
         // Each modality's velocity rows in its own order, and the Euler step of its latents.
         let velocity =
             Transformer::unpatchify(&video_velocity.take(&video_places, 0)?, &video_dims)?;
-        let (_, video) = batch.state.video.split();
+        let (_, video) = batch.contexts.video.split();
         let advanced = euler_step(video, &velocity, schedule.video_step(step))?;
         video.slice_set(&advanced, 0, 0)?;
 
         let velocity = audio_velocity
             .take(&audio_places, 0)?
             .reshape(&audio_shape)?;
-        let (_, audio) = batch.state.audio.split();
+        let (_, audio) = batch.contexts.audio.split();
         let advanced = euler_step(audio, &velocity, schedule.audio_step(step))?;
         audio.slice_set(&advanced, 0, 0)?;
 
@@ -683,7 +683,7 @@ fn functions(steps: u32, units: u32) -> [(&'static str, u32); 5] {
 /// What `request` computes next on a schedule of `steps` steps: the first function of
 /// [`functions`] whose calls its record's `computed` (`encode:1,condition:1,...`) does not yet
 /// count in full, with the calls that wait; `None` once it computed every one.
-fn next_call(steps: u32, request: &Request) -> Option<Call> {
+fn next_call(steps: u32, request: &Request) -> Option<Forward> {
     let computed = request.extra("computed").unwrap_or_default();
     let given = |function: &str| -> u32 {
         computed
@@ -703,13 +703,13 @@ fn next_call(steps: u32, request: &Request) -> Option<Call> {
         .find_map(
             |(function, calls)| match calls.saturating_sub(given(function)) {
                 0 => None,
-                pending => Some(Call::new(function, pending)),
+                pending => Some(Forward::new(function, pending)),
             },
         )
 }
 
 impl Model for MinimaxH3 {
-    type State = H3State;
+    type Contexts = H3State;
 
     /// The pipeline as `mesh` places this rank's network (its sequence, gather, tensor and layer
     /// splits) and the text encoder's block places its text encoder (a tensor split); the VAEs
@@ -783,28 +783,35 @@ impl Model for MinimaxH3 {
         })
     }
 
-    fn state(&self) -> H3State {
+    fn contexts(&self) -> H3State {
         let transformer = &self.config.transformer;
         let frames = FRAMES.latent_frames(FRAMES.align_up(MAX_SECONDS * config::FPS)) as usize;
         let steps = (MAX_SECONDS * config::AUDIO_LATENTS_PER_SECOND) as usize + 1;
-        let latents = |channels: usize, cells: usize| channels * cells * DType::F32.size();
+        // A request's latents of each modality: one F32 value a channel and a latent cell.
+        let latents = |channels: usize, cells: usize| {
+            Context::overwrite(1, &[("latents", DType::F32, &[channels, cells])])
+        };
 
         H3State {
-            text: Context::append(transformer.text_dim as usize * DType::Bf16.size()).content(),
-            conditioning: Context::append(transformer.hidden_size as usize * DType::Bf16.size())
-                .content(),
-            video: Context::overwrite(latents(
+            text: Context::append(
+                1,
+                &[("features", DType::Bf16, &[transformer.text_dim as usize])],
+            )
+            .content(),
+            conditioning: Context::append(
+                1,
+                &[("features", DType::Bf16, &[transformer.hidden_size as usize])],
+            )
+            .content(),
+            video: latents(
                 transformer.video_channels as usize,
                 frames * MAX_LATENT_CELLS as usize,
-            )),
-            audio: Context::overwrite(latents(
-                (AUDIO_CHANNELS * transformer.audio_channels) as usize,
-                steps,
-            )),
+            ),
+            audio: latents((AUDIO_CHANNELS * transformer.audio_channels) as usize, steps),
         }
     }
 
-    fn next(&self, request: &Request) -> Option<Call> {
+    fn next(&self, request: &Request) -> Option<Forward> {
         next_call(self.config.schedule.num_steps() as u32, request)
     }
 
@@ -829,7 +836,7 @@ impl Model for MinimaxH3 {
                     })
                     .collect::<Result<_>>()?;
 
-                let (images, features) = batch.state.text.split();
+                let (images, features) = batch.contexts.text.split();
                 part(&self.text_encoder, "text encoder")?.encode(
                     (&prompt, batch.ids, batch.offsets),
                     (&grids, images),
@@ -853,20 +860,20 @@ impl Model for MinimaxH3 {
             "gather_video" => {
                 let record = Self::request(batch)?;
                 let (clip, first) = (latent_clip(record)?, field(record, "first")?);
-                let (trajectory, block) = batch.state.video.split();
+                let (trajectory, block) = batch.contexts.video.split();
                 part(&self.video_decoder, "video decoder")?
                     .gather(clip, trajectory, first, block)?;
                 Ok(Outputs::default())
             }
             "decode_audio" => {
                 let frames = field(Self::request(batch)?, "latent_frames")?;
-                let (latents, waveform) = batch.state.audio.split();
+                let (latents, waveform) = batch.contexts.audio.split();
                 part(&self.audio_decoder, "audio decoder")?.decode(frames, latents, waveform)?;
                 Ok(Outputs::default())
             }
             "splice" => {
                 let keep: usize = field(Self::request(batch)?, "keep")?;
-                let (previous, clip) = batch.state.video.split();
+                let (previous, clip) = batch.contexts.video.split();
                 let previous = (previous.handle() != 0).then_some(previous);
                 let runs = splice::splice(previous, clip, keep)?;
 
@@ -881,7 +888,7 @@ impl Model for MinimaxH3 {
             }
             "decode_video" => {
                 let clip = latent_clip(Self::request(batch)?)?;
-                let (latents, raster) = batch.state.video.split();
+                let (latents, raster) = batch.contexts.video.split();
                 part(&self.video_decoder, "video decoder")?.decode(clip, latents, raster)?;
                 Ok(Outputs::default())
             }
@@ -914,7 +921,7 @@ mod tests {
             },
         );
         let call = base.run(|| next_call(8, &Request::new(RequestId(1), None)));
-        call.map(|call| (call.name().to_owned(), call.tokens()))
+        call.map(|call| (call.function().to_owned(), call.positions()))
     }
 
     #[test]

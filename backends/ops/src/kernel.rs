@@ -56,7 +56,7 @@ pub type Entry = unsafe extern "C" fn(call: *const c_void, stream: *mut c_void) 
 /// The default implementation returns `None`, for an entry that reports nothing beyond its status;
 /// a structure with an `error` field ([`crate::abi::MESSAGE`] bytes) returns the message it finds
 /// there ([`crate::abi::message`]).
-pub trait NativeCall {
+pub trait NativeCall: crate::abi::Fields {
     /// The NUL-terminated message the entry wrote, or `None` when it wrote none.
     fn message(&self) -> Option<&str> {
         None
@@ -133,6 +133,26 @@ pub struct CubinMetadata {
     pub definitions: BTreeMap<String, serde_json::Value>,
 }
 
+/// How a kernel node that launches one module launches another compiled from another source of
+/// the same call ([`CubinMetadata::replacement`], [`Image::replacement`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replacement {
+    /// The other module takes the launch as it stands: its function, with its own block and
+    /// dynamic shared memory, takes the node's place over the node's grid and arguments.
+    Function,
+    /// The call may launch the other module otherwise: a capture of it states how.
+    Capture,
+}
+
+/// A signature as text, for a refusal: each parameter's name and type, in order.
+fn signature(parameters: &[Parameter]) -> String {
+    parameters
+        .iter()
+        .map(|parameter| format!("{}: {}", parameter.name, parameter.ty))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// One parameter of a kernel's runtime signature.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Parameter {
@@ -202,6 +222,48 @@ impl CubinMetadata {
     /// The thread block's shape: `num_warps` warps of 32 threads.
     pub const fn threads(&self) -> u32 {
         self.num_warps * 32
+    }
+
+    /// How a launch of this module's kernel is a launch of `other`'s, a module compiled from
+    /// another source of the same call ([`Replacement`]).
+    ///
+    /// A call computes one grid and one list of arguments for whichever module it launches, and
+    /// reads of a module only its metadata: the parameters its words are packed for, the scratch
+    /// it is lent, the definitions a grid is counted in, and its cluster and launch modes. When
+    /// all of them are equal, `other` takes the launch as it stands, with its own block and
+    /// dynamic shared memory ([`Replacement::Function`]). When a definition, the scratch, the
+    /// cluster or a launch mode differs, the call may launch `other` otherwise, and a capture of
+    /// the call states how ([`Replacement::Capture`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Signature`] when `other` takes other parameters than this module: the call's
+    /// words were packed for these, so no launch of the call fits it.
+    pub fn replacement(&self, other: &Self) -> Result<Replacement> {
+        if self.signature != other.signature {
+            return Err(Error::Signature {
+                operator: "launch",
+                kernel: other.name.clone(),
+                problem: format!(
+                    "the kernel compiled from the changed source takes ({}) where the call's \
+                     launch packs ({})",
+                    signature(&other.signature),
+                    signature(&self.signature)
+                ),
+            });
+        }
+        let same = self.global_scratch_size == other.global_scratch_size
+            && self.global_scratch_align == other.global_scratch_align
+            && self.profile_scratch_size == other.profile_scratch_size
+            && self.profile_scratch_align == other.profile_scratch_align
+            && self.num_ctas == other.num_ctas
+            && self.launch_pdl == other.launch_pdl
+            && self.launch_cooperative_grid == other.launch_cooperative_grid
+            && self.definitions == other.definitions;
+        Ok(match same {
+            true => Replacement::Function,
+            false => Replacement::Capture,
+        })
     }
 
     /// The kernel's declared parameters, in parameter order.
@@ -412,8 +474,12 @@ impl Reads {
             (Self::Integer { min, max }, Value::Integer(value)) => {
                 (min..=max).contains(&value).then_some(value as u64)
             }
+            // A floating value converts to the parameter's floating type, rounding to nearest
+            // into a single-precision one.
             (Self::F32, Value::F32(value)) => Some(u64::from(value.to_bits())),
+            (Self::F32, Value::F64(value)) => Some(u64::from((value as f32).to_bits())),
             (Self::F64, Value::F64(value)) => Some(value.to_bits()),
+            (Self::F64, Value::F32(value)) => Some(f64::from(value).to_bits()),
             _ => None,
         }
     }
@@ -765,10 +831,7 @@ impl NativeMetadata {
                 return Err(Error::Signature {
                     operator: "launch",
                     kernel: self.name.clone(),
-                    problem: format!(
-                        "missing argument for field {position} `{}`",
-                        parameter.name
-                    ),
+                    problem: format!("missing argument for field {position} `{}`", parameter.name),
                 });
             };
             let Some(reads) = Reads::of(&parameter.ty) else {
@@ -955,6 +1018,42 @@ impl Image {
         })
     }
 
+    /// How a kernel node that launches this module launches `other`, a module compiled from
+    /// another source of the same call: as [`CubinMetadata::replacement`] states for two cubins.
+    /// A native module's launches are its host code's, which only a capture of the call
+    /// records, so a native module on either side is [`Replacement::Capture`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Signature`] for a cubin that takes other parameters than this one.
+    pub fn replacement(&self, other: &Self) -> Result<Replacement> {
+        match (self, other) {
+            (Self::Cubin { metadata, .. }, Self::Cubin { metadata: next, .. }) => {
+                metadata.replacement(next)
+            }
+            _ => Ok(Replacement::Capture),
+        }
+    }
+
+    /// The function a kernel node of this cubin launches, and what a node launching another
+    /// module's function in its place takes of this module ([`platform::Retarget`]): the
+    /// function, its block and its dynamic shared memory. `None` for a native module.
+    pub fn retarget(&self) -> Option<(&Function, platform::Retarget<'_>)> {
+        match self {
+            Self::Cubin {
+                function, metadata, ..
+            } => Some((
+                function,
+                platform::Retarget {
+                    function,
+                    block: [metadata.threads(), 1, 1],
+                    shared_memory: metadata.shared,
+                },
+            )),
+            Self::Native { .. } => None,
+        }
+    }
+
     /// Open nothing and wrap a native library with the entry the package declares.
     ///
     /// The library is opened by whoever resolved the module ([`NativeLibrary::open`]); this
@@ -1113,8 +1212,7 @@ impl Image {
         // SAFETY: `arguments.parameters(metadata)` validated every parameter count, name, and
         // value against the cubin's declared signature and owns the backing word slots whose
         // pointers are passed in `parameters`; `stream` is live for the duration of the launch.
-        unsafe { function.launch_ex(stream, &config, parameters) }
-            .map_err(Error::Platform)
+        unsafe { function.launch_ex(stream, &config, parameters) }.map_err(Error::Platform)
     }
 
     /// Call this native kernel's entry with `call` on `stream`.
@@ -1277,7 +1375,7 @@ impl std::fmt::Debug for Image {
 
 #[cfg(test)]
 mod kernel_tests {
-    use super::{Arguments, CubinMetadata, DevicePtr, Image, NativeLibrary};
+    use super::{Arguments, CubinMetadata, DevicePtr, Image, NativeLibrary, Replacement};
     use crate::Error;
 
     /// A metadata record of `_kernel` taking `signature` (a JSON object, in parameter order) and
@@ -1301,6 +1399,43 @@ mod kernel_tests {
             "definitions": {"BLOCK": 1024, "PDL": false},
         });
         CubinMetadata::parse(record.to_string().as_bytes()).expect("the metadata parses")
+    }
+
+    /// A module compiled from another source of the same call takes the call's launch when it
+    /// states the launch interface the call reads (its parameters, scratch, definitions, cluster
+    /// and launch modes), with its own block and dynamic shared memory; other definitions make the
+    /// call's launch another, which a capture states; other parameters fit no launch of the call.
+    #[test]
+    fn a_module_of_the_same_launch_interface_takes_the_launch() {
+        let kept = metadata(r#"{"x_ptr": "*bf16", "n": "i32"}"#, 0);
+        let mut other_block = kept.clone();
+        other_block.num_warps = 8;
+        other_block.shared = 4096;
+        assert_eq!(
+            kept.replacement(&other_block).unwrap(),
+            Replacement::Function
+        );
+
+        let mut other_definitions = kept.clone();
+        other_definitions
+            .definitions
+            .insert("BLOCK".to_owned(), serde_json::json!(2048));
+        assert_eq!(
+            kept.replacement(&other_definitions).unwrap(),
+            Replacement::Capture
+        );
+        let mut other_cluster = kept.clone();
+        other_cluster.num_ctas = 2;
+        assert_eq!(
+            kept.replacement(&other_cluster).unwrap(),
+            Replacement::Capture
+        );
+
+        let other_parameters = metadata(r#"{"x_ptr": "*bf16", "n": "i32", "m": "i32"}"#, 0);
+        assert!(matches!(
+            kept.replacement(&other_parameters),
+            Err(Error::Signature { .. })
+        ));
     }
 
     /// The words the driver reads at each of `parameters`' addresses.
@@ -1475,11 +1610,12 @@ mod kernel_tests {
         let (_, _, problem) = refusal(&mut float, &module);
         assert!(problem.contains("the f32 7 for `rows`"), "{problem}");
 
-        // An `f64` is no `fp32`: the program would read half of it.
+        // A float of either width fills a floating parameter as the parameter's type: the
+        // `f64` reaches the `fp32` parameter as the FP32 number nearest it.
         let mut double = Arguments::new("operator");
         double.f64("eps", 1e-6).u32("rows", 7);
-        let (_, _, problem) = refusal(&mut double, &module);
-        assert!(problem.contains("the f64"), "{problem}");
+        let words = read(double.parameters(&module).unwrap());
+        assert_eq!(words[..2], [u64::from(1e-6_f32.to_bits()), 7]);
     }
 
     #[test]
@@ -1946,6 +2082,223 @@ pub trait Op: 'static {
 pub trait Args: Clone {
     /// Every tensor the call writes, in field order.
     fn written(&mut self) -> Vec<&mut crate::Operand>;
+
+    /// The call's arguments as a package's kernel takes them ([`Packages::launch`]), in field
+    /// order; `None` for an operator only a kernel of the process's base computes.
+    ///
+    /// Derived for the arguments of an operator marked `#[listed]`.
+    fn list(&self) -> Option<Vec<Argument<'_>>> {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The packages a call resolves in
+// ---------------------------------------------------------------------------
+
+/// One argument of a call as a package's kernel takes it: a tensor by its view, or a value.
+///
+/// A call's arguments are listed in the order its operator's arguments declare them
+/// ([`Args::list`]), the order the package's declaration of the operator reads them in
+/// (`uniserve::kernel::Op::from_arguments`).
+#[derive(Clone, Debug)]
+pub enum Argument<'a> {
+    /// A tensor the call reads.
+    Read(&'a crate::Operand),
+    /// A tensor the call writes in place: an output the caller allocated, or an operand it
+    /// updates.
+    Write(&'a crate::Operand),
+    /// An integer: a count, an extent, a flag, an enumerator's number, an element type's ABI
+    /// number, or an element's bit pattern; wide enough for any `u64` and any `i64`.
+    Integer(i128),
+    /// A floating value, which the kernel converts to the type it computes in.
+    Float(f64),
+    /// A text, as a package names a block or states extents.
+    Text(String),
+}
+
+/// A field of an operator's arguments as the package's kernel takes it ([`Argument`]).
+pub trait Listed {
+    /// Appends the field's arguments to `into`: a tensor the call writes when `written`
+    /// (`#[written]`).
+    fn list<'a>(&'a self, written: bool, into: &mut Vec<Argument<'a>>);
+}
+
+impl Listed for crate::Operand {
+    fn list<'a>(&'a self, written: bool, into: &mut Vec<Argument<'a>>) {
+        into.push(match written {
+            true => Argument::Write(self),
+            false => Argument::Read(self),
+        });
+    }
+}
+
+impl Listed for Vec<crate::Operand> {
+    fn list<'a>(&'a self, written: bool, into: &mut Vec<Argument<'a>>) {
+        self.as_slice().list(written, into);
+    }
+}
+
+impl<const N: usize> Listed for [crate::Operand; N] {
+    fn list<'a>(&'a self, written: bool, into: &mut Vec<Argument<'a>>) {
+        self.as_slice().list(written, into);
+    }
+}
+
+/// An optional tensor crosses as a list of none or one ([`Listed for [Operand]`](Listed)).
+impl Listed for Option<crate::Operand> {
+    fn list<'a>(&'a self, written: bool, into: &mut Vec<Argument<'a>>) {
+        self.as_slice().list(written, into);
+    }
+}
+
+/// A list of tensors crosses as its length and then each tensor, so the kernel takes as many as
+/// the call passes.
+impl Listed for [crate::Operand] {
+    fn list<'a>(&'a self, written: bool, into: &mut Vec<Argument<'a>>) {
+        into.push(Argument::Integer(self.len() as i128));
+        for operand in self {
+            operand.list(written, into);
+        }
+    }
+}
+
+/// An integer crosses as its value.
+macro_rules! listed_integers {
+    ($($integer:ty),*) => {
+        $(impl Listed for $integer {
+            fn list<'a>(&'a self, _: bool, into: &mut Vec<Argument<'a>>) {
+                into.push(Argument::Integer(*self as i128));
+            }
+        })*
+    };
+}
+
+listed_integers!(u8, u16, u32, u64, usize, i32, i64);
+
+impl Listed for bool {
+    fn list<'a>(&'a self, _: bool, into: &mut Vec<Argument<'a>>) {
+        into.push(Argument::Integer(i128::from(*self)));
+    }
+}
+
+impl Listed for f32 {
+    fn list<'a>(&'a self, _: bool, into: &mut Vec<Argument<'a>>) {
+        into.push(Argument::Float(f64::from(*self)));
+    }
+}
+
+impl Listed for f64 {
+    fn list<'a>(&'a self, _: bool, into: &mut Vec<Argument<'a>>) {
+        into.push(Argument::Float(*self));
+    }
+}
+
+/// A fixed number of values crosses as each value.
+macro_rules! listed_arrays {
+    ($($value:ty),*) => {
+        $(impl<const N: usize> Listed for [$value; N] {
+            fn list<'a>(&'a self, written: bool, into: &mut Vec<Argument<'a>>) {
+                for value in self {
+                    value.list(written, into);
+                }
+            }
+        })*
+    };
+}
+
+listed_arrays!(u32, u64, f32, f64);
+
+/// A set of axes crosses as one word, bit `k` set for axis `k` (`uniserve::primitives`).
+impl Listed for &[usize] {
+    fn list<'a>(&'a self, _: bool, into: &mut Vec<Argument<'a>>) {
+        let word = self
+            .iter()
+            .filter(|&&axis| axis < u64::BITS as usize)
+            .fold(0_u64, |word, &axis| word | (1 << axis));
+        into.push(Argument::Integer(i128::from(word)));
+    }
+}
+
+/// An element type crosses as its ABI number ([`crate::abi::ElementType`]).
+impl Listed for tensor::DType {
+    fn list<'a>(&'a self, _: bool, into: &mut Vec<Argument<'a>>) {
+        // An element type the ABI numbers none of crosses as a number no element type has, which
+        // the kernel refuses.
+        let number = crate::abi::ElementType::try_from(*self).map_or(-1, |element| element as i128);
+        into.push(Argument::Integer(number));
+    }
+}
+
+/// Implements [`Listed`] for fieldless enumerations: an enumerator crosses as its number, its
+/// position in the enumeration's declaration, which the package's declaration of the operator
+/// numbers alike.
+#[macro_export]
+macro_rules! listed_enumerations {
+    ($($enumeration:ty),* $(,)?) => {
+        $(impl $crate::Listed for $enumeration {
+            fn list<'a>(&'a self, _: bool, into: &mut Vec<$crate::Argument<'a>>) {
+                into.push($crate::Argument::Integer(*self as i128));
+            }
+        })*
+    };
+}
+
+/// The kernels of the packages a computation in progress computes with, in which a call of the
+/// base resolves its kernel ([`crate::call`]): the module registry of a generation's deployment
+/// module over its built-in packages' module, the registry the computation's model resolves its
+/// own calls in.
+///
+/// The base computes every operator through it, so a kernel is a package's and an edit of it is a
+/// change of module, whichever side of the module boundary calls it.
+pub trait Packages: Send + Sync {
+    /// Launches the kernel registered at the most specific path that covers `key` over
+    /// `arguments`, the tensors lent to the kernel for the call alone, and returns the path the
+    /// kernel is registered at.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] when no kernel covers `key`, or the kernel's refusal.
+    fn launch(&self, key: &str, arguments: &[Argument<'_>]) -> Result<String>;
+}
+
+thread_local! {
+    /// The packages the computation in progress on this thread computes with, innermost last.
+    static PACKAGES: std::cell::RefCell<Vec<Arc<dyn Packages>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps the packages [`enter`] entered current on this thread; dropping it returns the ones
+/// current before.
+#[must_use = "the packages are current only until the guard drops"]
+pub struct Entered {
+    /// The guard stays on the thread whose stack it pops (a raw pointer is neither `Send` nor
+    /// `Sync`).
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        PACKAGES.with(|entered| {
+            entered.borrow_mut().pop();
+        });
+    }
+}
+
+/// Makes `packages` the packages the calls on this thread resolve in until the guard drops: what a
+/// computation (a model's forward, its loading) enters for the calls it and the base make on its
+/// behalf. Guards nest as scopes do, so a computation inside another (the reference side of a
+/// compared call) resolves in its own packages and returns the outer one's.
+pub fn enter(packages: Arc<dyn Packages>) -> Entered {
+    PACKAGES.with(|entered| entered.borrow_mut().push(packages));
+    Entered {
+        _thread: std::marker::PhantomData,
+    }
+}
+
+/// The packages calls on this thread resolve in, innermost first entered last ([`enter`]).
+pub(crate) fn current_packages() -> Option<Arc<dyn Packages>> {
+    PACKAGES.with(|entered| entered.borrow().last().cloned())
 }
 
 /// An implementation of the operator `O` on a device.
@@ -2155,8 +2508,8 @@ int32_t uniserve_launch(TestCall* call, void* stream) {
         // 3. Missing metadata must return an explicit Metadata error rather than blindly casting
         // raw 8-byte words into a C struct (UB).
         let library_no_meta = platform::NativeLibrary::open(&so_path).expect("reopen native so");
-        let image_no_meta =
-            Image::load_native(library_no_meta, "uniserve_launch").expect("load native without meta");
+        let image_no_meta = Image::load_native(library_no_meta, "uniserve_launch")
+            .expect("load native without meta");
         let no_meta_err = image_no_meta
             .native_positional(&args, None)
             .expect_err("missing metadata must be refused");

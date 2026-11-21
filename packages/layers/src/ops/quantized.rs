@@ -1,0 +1,404 @@
+//! Products over quantized weights: the operators a projection or a routed expert block computes
+//! with when its checkpoint stores its weights encoded, or when a model encodes them at load.
+//!
+//! An encoded operand is its codes and the factors that decode them, ModelOpt's convention for
+//! every field it exports: the real value of an element is
+//!
+//! ```text
+//! value = code · block scale · scale
+//! ```
+//!
+//! where `code` is an E2M1 (NVFP4) or E4M3 (FP8) code, `block scale` the E4M3 factor of its
+//! sixteen-element block (NVFP4 only) and `scale` the FP32 tensor scale of the whole operand
+//! (`weight_scale_2` of an NVFP4 weight, `weight_scale` of an FP8 one, `input_scale` of an
+//! activation). Every scale an operator reads is such a multiplier, `[1]` F32 on the device: a
+//! calibrated checkpoint's own tensor, or one [`DynamicScale`] measured. A product's kernel derives
+//! what it multiplies by from them (an encoder's `1 / scale`, a product's `x_scale · scale`).
+//!
+//! Encoded activations are internal to a product: [`Nvfp4Gemm`] and [`Fp8Gemm`] read the 16-bit
+//! activation and its scale and encode it themselves, so the encoding's layouts and row classes
+//! are their kernels' concern. [`Nvfp4Quantize`] and [`Fp8Quantize`] encode a weight a model
+//! converts at load. Weight-only products ([`DequantGemm`], [`DequantFusedMoe`]) decode the stored
+//! weight tile by tile inside the product and multiply the 16-bit activation as it is.
+//!
+//! The layouts the weights are read in are the checkpoint read's (`checkpoint::Layout`), stated
+//! by each operator's constants and arranged once by the base at load.
+
+use uniserve::checkpoint::{Layout, Rows, Tiles};
+use uniserve::kernel::{Arg, Op, listed};
+use uniserve::tensor::Tensor;
+
+/// Elements one NVFP4 block scale covers.
+pub const NVFP4_BLOCK: usize = 16;
+
+/// The largest finite magnitude of E4M3: the range of a per-tensor FP8 encoding.
+pub const FP8_RANGE: f32 = 448.0;
+
+/// The largest E2M1 code (6) under the largest E4M3 block scale (448): the range of an NVFP4
+/// encoding's tensor scale.
+pub const NVFP4_RANGE: f32 = 6.0 * 448.0;
+
+operator! {
+    /// The tensor scale of `x` measured from its values:
+    ///
+    /// ```text
+    /// scale[0] = max(max_i |x_i|, 1e-12) / range
+    /// ```
+    ///
+    /// `x` is any contiguous tensor of BF16, FP16 or FP32 elements; `scale` is `[1]` F32. With
+    /// `range` an encoding's ([`FP8_RANGE`], [`NVFP4_RANGE`]), `x / scale` spans the encoding
+    /// exactly; with `range = 1` it is the largest magnitude itself. The floor keeps the scale
+    /// positive for a tensor of zeros, whose codes are zeros at any scale.
+    DynamicScale, DynamicScaleArgs = "dynamic_scale" {
+        x: read,
+        range: float,
+        scale: write,
+    }
+}
+
+operator! {
+    /// The per-tensor FP8 encoding of `x` under the tensor scale `scale`:
+    ///
+    /// ```text
+    /// out = e4m3(clamp(x / scale[0], -448, 448))        rounded to nearest even
+    /// ```
+    ///
+    /// `x` is `[rows, columns]` BF16 or FP16, `scale` `[1]` F32, `out` `[rows, columns]` FP8.
+    Fp8Quantize, Fp8QuantizeArgs = "fp8_quantize" {
+        x: read,
+        scale: read,
+        out: write,
+    }
+}
+
+operator! {
+    /// The NVFP4 encoding of `x` under the tensor scale `scale`, as ModelOpt and FlashInfer
+    /// encode it: for each block `b` of sixteen elements of a row,
+    ///
+    /// ```text
+    /// block[b] = e4m3(max_{i in b} |x_i| / 6 / scale[0])
+    /// code_i   = e2m1(x_i / (block[b] · scale[0]))      0 for a block whose scale is zero
+    /// ```
+    ///
+    /// `x` is `[rows, columns]` BF16 or FP16 with `columns` whole blocks; `values` is
+    /// `[rows, columns / 2]` U8, two codes a byte, the even element in the low nibble; `scales`
+    /// is the E4M3 block scales (U8 or FP8 bytes) in [`Nvfp4Quantize::SCALES`]: the extents
+    /// `Nvfp4Gemm::SCALES.extents(&[rows, columns / 16])`, every padding entry zero.
+    Nvfp4Quantize, Nvfp4QuantizeArgs = "nvfp4_quantize" {
+        x: read,
+        scale: read,
+        values: write,
+        scales: write,
+    }
+}
+
+impl Nvfp4Quantize {
+    /// The layout the encoder writes its block scales in: the one [`Nvfp4Gemm`] reads.
+    pub const SCALES: Layout = Layout::new(Rows::Stored, Tiles::Swizzled);
+}
+
+operator! {
+    /// `out = x · Wᵀ + bias` over an NVFP4 weight with NVFP4-encoded activations (ModelOpt
+    /// `NVFP4`, vLLM's `cutlass_scaled_fp4_mm`): the kernel encodes `x` under its tensor scale
+    /// `x_scale` as [`Nvfp4Quantize`] does and multiplies the two encodings, accumulating in FP32
+    /// and rounding once into `out`:
+    ///
+    /// ```text
+    /// out = decode(encode(x, x_scale)) · decode(values, scales, scale)ᵀ + bias
+    /// ```
+    ///
+    /// `x` is `[rows, k]` BF16 or FP16; `values` `[n, k / 2]` U8 in the checkpoint's row order;
+    /// `scales` its E4M3 block scales in [`Nvfp4Gemm::SCALES`] (extents
+    /// `Nvfp4Gemm::SCALES.extents(&[n, k / 16])`); `scale` and `x_scale` `[1]` F32; `bias` `[n]`
+    /// in `x`'s type, or unbound for none; `out` `[rows, n]` in `x`'s type. `n` and `k` are
+    /// whole multiples of [`Nvfp4Gemm::TILE`]; any row count is served.
+    Nvfp4Gemm, Nvfp4GemmArgs = "nvfp4_gemm" {
+        x: read,
+        x_scale: read,
+        values: read,
+        scales: read,
+        scale: read,
+        bias: read,
+        out: write,
+    }
+}
+
+impl Nvfp4Gemm {
+    /// The layout the product reads the weight's block scales in.
+    pub const SCALES: Layout = Layout::new(Rows::Stored, Tiles::Swizzled);
+
+    /// The output columns and the contraction elements the product's tiles cover: `n` and `k`
+    /// are whole multiples of it.
+    pub const TILE: usize = 256;
+}
+
+operator! {
+    /// `out = x · Wᵀ + bias` over a per-tensor FP8 weight with FP8-encoded activations (ModelOpt
+    /// `FP8`, vLLM's `cutlass_scaled_mm`): the kernel encodes `x` under `x_scale` as
+    /// [`Fp8Quantize`] does and multiplies the encodings in FP32, rounding once:
+    ///
+    /// ```text
+    /// out = (e4m3(x / x_scale) · x_scale) · (weight · scale)ᵀ + bias
+    /// ```
+    ///
+    /// `x` is `[rows, k]` BF16 or FP16, `weight` `[n, k]` FP8 row-major, `scale` and `x_scale`
+    /// `[1]` F32, `bias` `[n]` or unbound, `out` `[rows, n]` in `x`'s type.
+    Fp8Gemm, Fp8GemmArgs = "fp8_gemm" {
+        x: read,
+        x_scale: read,
+        weight: read,
+        scale: read,
+        bias: read,
+        out: write,
+    }
+}
+
+operator! {
+    /// `out = x · decode(W)ᵀ + bias` over a weight-only encoded weight with 16-bit activations,
+    /// the weight decoded tile by tile inside the product and accumulated in FP32:
+    ///
+    /// - NVFP4 (ModelOpt `W4A16_NVFP4`): `values` `[n, k / 2]` U8, `scales` its linear E4M3 block
+    ///   scales `[n, k / 16]`, `scale` its `[1]` F32 tensor scale (`weight_scale_2`), and
+    ///   `block_rows = 1`, `block_columns = 16`;
+    /// - FP8 scaled by blocks (ModelOpt `FP8_PB_WO`): `values` `[n, k]` FP8, `scales` the F32
+    ///   table `[⌈n / block_rows⌉, ⌈k / block_columns⌉]`, one factor per block of
+    ///   `block_rows × block_columns` elements, and `scale` unbound.
+    ///
+    /// The encoding is the element type of `values`. `x` is `[rows, k]` BF16 or FP16, `bias` `[n]`
+    /// or unbound, `out` `[rows, n]` in `x`'s type.
+    DequantGemm, DequantGemmArgs = "dequant_gemm" {
+        x: read,
+        values: read,
+        scales: read,
+        scale: read,
+        block_rows: integer,
+        block_columns: integer,
+        bias: read,
+        out: write,
+    }
+}
+
+/// The routed experts' sum ([`super::FusedMoe`]) over NVFP4 stacks with NVFP4-encoded activations
+/// (ModelOpt `NVFP4` experts, FlashInfer's trtllm-gen FP4 MoE): every token's hidden row is encoded
+/// once under `hidden_scale`, each route's gated row under `gated_scale`, and each product is
+/// dequantized by its expert's tensor scales:
+///
+/// ```text
+/// h       = decode(encode(hidden[t], hidden_scale))
+/// gated   = act(gate_e · h · s_gate[e]) ⊙ (up_e · h · s_up[e])
+/// out[t] += weights[t, k] · down_e · decode(encode(gated, gated_scale)) · s_down[e]
+/// ```
+///
+/// over the routes `k` of token `t` whose slot `e + first` this rank holds. The stacks are the
+/// held experts' in slot order: `up_gate` `[held, 2 · width, hidden / 2]` U8 (each expert's up
+/// rows, then its gate rows) in [`Nvfp4FusedMoe::UP_GATE`], its block scales in
+/// [`Nvfp4FusedMoe::UP_GATE_SCALES`], and `up_gate_scale` `[2, held]` F32, the up rows' tensor
+/// scales then the gate rows'; `down` `[held, hidden, width / 2]` U8 in [`Nvfp4FusedMoe::DOWN`],
+/// its block scales in [`Nvfp4FusedMoe::DOWN_SCALES`], and `down_scale` `[held]` F32.
+/// `hidden_scale` and `gated_scale` are `[1]` F32: the two products' activation scales, one for
+/// every expert. `hidden`, `ids`, `weights`, `live`, `experts`, `first`, `activation` and `out`
+/// are [`super::FusedMoe`]'s.
+pub struct Nvfp4FusedMoe;
+
+impl Nvfp4FusedMoe {
+    /// The arrangement of the `up_gate` stack's packed rows: trtllm-gen's gated first product.
+    pub const UP_GATE: Layout = Layout::new(Rows::Shuffled { gated: true }, Tiles::RowMajor);
+
+    /// The arrangement of the `up_gate` stack's block scales.
+    pub const UP_GATE_SCALES: Layout = Layout::new(Rows::Shuffled { gated: true }, Tiles::Swizzled);
+
+    /// The arrangement of the `down` stack's packed rows.
+    pub const DOWN: Layout = Layout::new(Rows::Shuffled { gated: false }, Tiles::RowMajor);
+
+    /// The arrangement of the `down` stack's block scales.
+    pub const DOWN_SCALES: Layout = Layout::new(Rows::Shuffled { gated: false }, Tiles::Swizzled);
+}
+
+/// The arguments of [`Nvfp4FusedMoe`].
+pub struct Nvfp4FusedMoeArgs<'a> {
+    pub hidden: &'a Tensor,
+    pub hidden_scale: &'a Tensor,
+    pub up_gate: &'a Tensor,
+    pub up_gate_scales: &'a Tensor,
+    pub up_gate_scale: &'a Tensor,
+    pub gated_scale: &'a Tensor,
+    pub down: &'a Tensor,
+    pub down_scales: &'a Tensor,
+    pub down_scale: &'a Tensor,
+    pub ids: &'a Tensor,
+    pub weights: &'a Tensor,
+    pub live: &'a Tensor,
+    pub experts: usize,
+    pub first: usize,
+    pub activation: usize,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for Nvfp4FusedMoe {
+    const NAME: &'static str = "nvfp4_fused_moe";
+    type Args<'a> = Nvfp4FusedMoeArgs<'a>;
+
+    fn arguments<'a>(a: &'a mut Nvfp4FusedMoeArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(a.hidden),
+            Arg::Read(a.hidden_scale),
+            Arg::Read(a.up_gate),
+            Arg::Read(a.up_gate_scales),
+            Arg::Read(a.up_gate_scale),
+            Arg::Read(a.gated_scale),
+            Arg::Read(a.down),
+            Arg::Read(a.down_scales),
+            Arg::Read(a.down_scale),
+            Arg::Read(a.ids),
+            Arg::Read(a.weights),
+            Arg::read_bound(a.live),
+            Arg::from(a.experts),
+            Arg::from(a.first),
+            Arg::from(a.activation),
+            Arg::Write(a.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<Nvfp4FusedMoeArgs<'a>> {
+        let [
+            hidden,
+            hidden_scale,
+            up_gate,
+            up_gate_scales,
+            up_gate_scale,
+            gated_scale,
+            down,
+            down_scales,
+            down_scale,
+            ids,
+            weights,
+            live,
+            experts,
+            first,
+            activation,
+            out,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(Nvfp4FusedMoeArgs {
+            hidden: hidden.read()?,
+            hidden_scale: hidden_scale.read()?,
+            up_gate: up_gate.read()?,
+            up_gate_scales: up_gate_scales.read()?,
+            up_gate_scale: up_gate_scale.read()?,
+            gated_scale: gated_scale.read()?,
+            down: down.read()?,
+            down_scales: down_scales.read()?,
+            down_scale: down_scale.read()?,
+            ids: ids.read()?,
+            weights: weights.read()?,
+            live: live.bound()?,
+            experts: experts.integer()?,
+            first: first.integer()?,
+            activation: activation.integer()?,
+            out: out.write()?,
+        })
+    }
+}
+
+/// The routed experts' sum ([`super::FusedMoe`]) over weight-only stacks with 16-bit
+/// activations, each stack decoded tile by tile inside its product as [`DequantGemm`] decodes a
+/// matrix:
+///
+/// ```text
+/// gated   = act(decode(gate_e) · hidden[t]) ⊙ (decode(up_e) · hidden[t])
+/// out[t] += weights[t, k] · decode(down_e) · gated
+/// ```
+///
+/// over the routes `k` of token `t` whose slot `e + first` this rank holds, accumulated in FP32.
+/// The stacks are the held experts' in slot order and the checkpoint's row-major layout:
+/// `up_gate` `[held, 2 · width, …]` (each expert's up rows, then its gate rows) and `down`
+/// `[held, hidden, …]`, each with its block scales (`up_gate_scales`, `down_scales`) and, for
+/// NVFP4, its tensor scales: `up_gate_scale` `[2, held]` F32 (the up rows' then the gate rows')
+/// and `down_scale` `[held]` F32, unbound for FP8 blocks. The encoding of a stack, its values and
+/// its block extents are [`DequantGemm`]'s, per expert. `hidden`, `ids`, `weights`, `live`,
+/// `experts`, `first`, `activation` and `out` are [`super::FusedMoe`]'s.
+pub struct DequantFusedMoe;
+
+/// The arguments of [`DequantFusedMoe`].
+pub struct DequantFusedMoeArgs<'a> {
+    pub hidden: &'a Tensor,
+    pub up_gate: &'a Tensor,
+    pub up_gate_scales: &'a Tensor,
+    pub up_gate_scale: &'a Tensor,
+    pub down: &'a Tensor,
+    pub down_scales: &'a Tensor,
+    pub down_scale: &'a Tensor,
+    pub block_rows: usize,
+    pub block_columns: usize,
+    pub ids: &'a Tensor,
+    pub weights: &'a Tensor,
+    pub live: &'a Tensor,
+    pub experts: usize,
+    pub first: usize,
+    pub activation: usize,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for DequantFusedMoe {
+    const NAME: &'static str = "dequant_fused_moe";
+    type Args<'a> = DequantFusedMoeArgs<'a>;
+
+    fn arguments<'a>(a: &'a mut DequantFusedMoeArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(a.hidden),
+            Arg::Read(a.up_gate),
+            Arg::Read(a.up_gate_scales),
+            Arg::read_bound(a.up_gate_scale),
+            Arg::Read(a.down),
+            Arg::Read(a.down_scales),
+            Arg::read_bound(a.down_scale),
+            Arg::from(a.block_rows),
+            Arg::from(a.block_columns),
+            Arg::Read(a.ids),
+            Arg::Read(a.weights),
+            Arg::read_bound(a.live),
+            Arg::from(a.experts),
+            Arg::from(a.first),
+            Arg::from(a.activation),
+            Arg::Write(a.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<DequantFusedMoeArgs<'a>> {
+        let [
+            hidden,
+            up_gate,
+            up_gate_scales,
+            up_gate_scale,
+            down,
+            down_scales,
+            down_scale,
+            block_rows,
+            block_columns,
+            ids,
+            weights,
+            live,
+            experts,
+            first,
+            activation,
+            out,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(DequantFusedMoeArgs {
+            hidden: hidden.read()?,
+            up_gate: up_gate.read()?,
+            up_gate_scales: up_gate_scales.read()?,
+            up_gate_scale: up_gate_scale.bound()?,
+            down: down.read()?,
+            down_scales: down_scales.read()?,
+            down_scale: down_scale.bound()?,
+            block_rows: block_rows.integer()?,
+            block_columns: block_columns.integer()?,
+            ids: ids.read()?,
+            weights: weights.read()?,
+            live: live.bound()?,
+            experts: experts.integer()?,
+            first: first.integer()?,
+            activation: activation.integer()?,
+            out: out.write()?,
+        })
+    }
+}

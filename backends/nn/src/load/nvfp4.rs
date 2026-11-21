@@ -215,8 +215,7 @@ pub struct Nvfp4Weight {
     pub input_scale: Option<Tensor>,
 }
 
-/// A calibrated NVFP4 **stack of experts**, as `gather_gemm_nvfp4` and `route_gemm_nvfp4` read
-/// it.
+/// A calibrated NVFP4 **stack of experts**, as a routed block's packed products read it.
 ///
 /// A model's expert block multiplies whole stacks: its weights are `[experts, rows, columns/2]`
 /// U8, its block scales hold one entry per expert, and the tensor scale varies per expert **and

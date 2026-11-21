@@ -8,7 +8,8 @@ use ops::dynamic_scale::{self, DynamicScale, FLOOR};
 use ops::fp4::{BLOCK_ELEMENTS, GemmArgs, Nvfp4Gemm, PACKED_M_CLASSES};
 use ops::fp8::{E4M3_MAX, Fp8Gemm, Fp8GemmArgs, Fp8Quantize, Fp8QuantizeArgs};
 use ops::gemm::{Args, Gemm};
-use ops::reduce::{self, Function, Reduce};
+use ops::reduce::{self, Reduce};
+use uniserve::primitives::Reduction;
 use tensor::{D, DType, Device, Tensor};
 
 use crate::error::{Error, Result};
@@ -497,7 +498,7 @@ impl Fused for DynamicScalesCall<'_> {
             x: ops::operand(&rows)?,
             out: ops::operand(&partials)?,
             axes: &[1],
-            function: Function::AbsMax,
+            function: Reduction::AbsMax,
         })?;
 
         let encode = ops::empty(1, DType::F32)?;

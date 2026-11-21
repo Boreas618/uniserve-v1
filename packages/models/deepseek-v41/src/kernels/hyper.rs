@@ -66,9 +66,9 @@ impl Kernel<HcSpread> for HcSpreadKernel {
                 Arg::Read(a.x),
                 Arg::Read(a.weight),
                 Arg::Write(&mut partial),
-                Arg::Integer(tokens),
-                Arg::Integer(width),
-                Arg::Integer(chunk),
+                Arg::from(tokens),
+                Arg::from(width),
+                Arg::from(chunk),
             ];
             compute::launch(
                 &module,
@@ -94,9 +94,9 @@ impl Kernel<HcSpread> for HcSpreadKernel {
                 Arg::Read(a.x),
                 Arg::Read(a.weight),
                 Arg::Write(&mut partial),
-                Arg::Integer(tokens),
-                Arg::Integer(width),
-                Arg::Integer(chunk),
+                Arg::from(tokens),
+                Arg::from(width),
+                Arg::from(chunk),
             ];
             compute::launch(
                 &module,
@@ -163,12 +163,12 @@ impl Kernel<HcSpread> for HcSpreadKernel {
                 Arg::Read(a.scale),
                 Arg::Read(a.base),
                 Arg::Write(a.out),
-                Arg::Integer(tokens),
-                Arg::Integer(width),
-                Arg::Integer(runs),
-                Arg::Integer(a.iterations),
-                Arg::Float(a.norm_eps),
-                Arg::Float(a.eps),
+                Arg::from(tokens),
+                Arg::from(width),
+                Arg::from(runs),
+                Arg::from(a.iterations),
+                Arg::from(a.norm_eps),
+                Arg::from(a.eps),
             ];
             return compute::launch(&module, Grid::linear(tokens), &mut args);
         }
@@ -253,9 +253,9 @@ impl Kernel<HcSpreadBf16> for HcSpreadBf16Kernel {
                 Arg::Read(a.x),
                 Arg::Read(a.weight),
                 Arg::Write(&mut partial),
-                Arg::Integer(tokens),
-                Arg::Integer(width),
-                Arg::Integer(chunk),
+                Arg::from(tokens),
+                Arg::from(width),
+                Arg::from(chunk),
             ];
             compute::launch(
                 &module,
@@ -314,12 +314,12 @@ impl Kernel<HcSpreadBf16> for HcSpreadBf16Kernel {
                 Arg::Read(a.scale),
                 Arg::Read(a.base),
                 Arg::Write(a.out),
-                Arg::Integer(tokens),
-                Arg::Integer(width),
-                Arg::Integer(runs),
-                Arg::Integer(a.iterations),
-                Arg::Float(a.norm_eps),
-                Arg::Float(a.eps),
+                Arg::from(tokens),
+                Arg::from(width),
+                Arg::from(runs),
+                Arg::from(a.iterations),
+                Arg::from(a.norm_eps),
+                Arg::from(a.eps),
             ];
             return compute::launch(&module, Grid::linear(tokens), &mut args);
         }
@@ -417,8 +417,8 @@ impl Kernel<HcReduceNormQuant> for HcReduceNormQuantKernel {
             Arg::Write(a.x_out),
             Arg::Write(a.codes),
             Arg::Write(a.scales),
-            Arg::Integer(a.first),
-            Arg::Float(a.eps),
+            Arg::from(a.first),
+            Arg::from(a.eps),
         ];
         compute::launch(&module, Grid::linear(tokens), &mut args)
     }
@@ -454,7 +454,7 @@ impl Kernel<HcPost> for HcPostKernel {
                 Arg::Read(a.residual),
                 Arg::Read(a.weights),
                 Arg::Write(a.out),
-                Arg::Integer(dim),
+                Arg::from(dim),
             ];
             return compute::launch(
                 &module,
@@ -481,7 +481,7 @@ impl Kernel<HcPost> for HcPostKernel {
                 Arg::Read(a.residual),
                 Arg::Read(a.weights),
                 Arg::Write(a.out),
-                Arg::Integer(dim),
+                Arg::from(dim),
             ];
             return compute::launch(
                 &module,
@@ -559,7 +559,7 @@ impl Kernel<HcPostReduceNormQuant> for HcPostReduceNormQuantKernel {
             Arg::Write(a.x_out),
             Arg::Write(a.codes),
             Arg::Write(a.scales),
-            Arg::Float(a.eps),
+            Arg::from(a.eps),
         ];
         compute::launch(&module, Grid::linear(tokens), &mut args)
     }

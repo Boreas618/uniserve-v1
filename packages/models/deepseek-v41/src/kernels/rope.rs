@@ -36,10 +36,10 @@ impl<'a> Rotation<'a> {
         let (factor, low, high) = self.yarn.unwrap_or((1.0, 0.0, 1.0));
         [
             Arg::Read(self.freq),
-            Arg::Integer(usize::from(self.yarn.is_some())),
-            Arg::Float(factor),
-            Arg::Float(low),
-            Arg::Float(high),
+            Arg::from(usize::from(self.yarn.is_some())),
+            Arg::from(factor),
+            Arg::from(low),
+            Arg::from(high),
         ]
     }
 
@@ -129,10 +129,10 @@ impl Kernel<RopeHeadsInvQuant> for RopeHeadsInvQuantKernel {
             Arg::Read(a.rotation.freq),
             Arg::Write(a.codes),
             Arg::Write(a.scales),
-            Arg::Integer(heads),
-            Arg::Float(factor),
-            Arg::Float(low),
-            Arg::Float(high),
+            Arg::from(heads),
+            Arg::from(factor),
+            Arg::from(low),
+            Arg::from(high),
         ];
         compute::launch(&module, Grid::linear(tokens * heads), &mut args)
     }
@@ -157,8 +157,8 @@ impl Op for RopeHeads {
         let mut arguments = vec![Arg::Write(a.x), Arg::Read(a.positions)];
         arguments.extend(a.rotation.arguments());
         arguments.extend([
-            Arg::Integer(usize::from(a.quantize)),
-            Arg::Integer(usize::from(a.inverse)),
+            Arg::from(usize::from(a.quantize)),
+            Arg::from(usize::from(a.inverse)),
         ]);
         arguments
     }
@@ -179,8 +179,8 @@ impl Op for RopeHeads {
             x: x.write()?,
             positions: positions.read()?,
             rotation: Rotation::from_arguments([freq, has_yarn, factor, low, high])?,
-            quantize: quantize.integer()? != 0,
-            inverse: inverse.integer()? != 0,
+            quantize: quantize.integer::<u64>()? != 0,
+            inverse: inverse.integer::<u64>()? != 0,
         })
     }
 }
@@ -217,10 +217,10 @@ impl Kernel<RopeHeads> for RopeHeadsKernel {
                 Arg::Write(a.x),
                 Arg::Read(a.positions),
                 Arg::Read(a.rotation.freq),
-                Arg::Integer(heads),
-                Arg::Float(factor),
-                Arg::Float(low),
-                Arg::Float(high),
+                Arg::from(heads),
+                Arg::from(factor),
+                Arg::from(low),
+                Arg::from(high),
             ];
             return compute::launch(&module, Grid::linear(tokens), &mut args);
         }
@@ -326,10 +326,10 @@ impl Kernel<RopeHeadsIndex> for RopeHeadsIndexKernel {
                 Arg::Read(a.rotation.freq),
                 Arg::Write(a.q_codes),
                 Arg::Write(a.q_scales),
-                Arg::Integer(tokens),
-                Arg::Float(factor),
-                Arg::Float(low),
-                Arg::Float(high),
+                Arg::from(tokens),
+                Arg::from(factor),
+                Arg::from(low),
+                Arg::from(high),
             ];
             return compute::launch(
                 &module,
@@ -386,7 +386,7 @@ impl Op for SplitQKvNorm {
         ];
         arguments.extend(a.rotation.arguments());
         arguments.extend([
-            Arg::Float(a.eps),
+            Arg::from(a.eps),
             Arg::Write(a.qr_codes),
             Arg::Write(a.qr_scales),
             Arg::Write(a.key_codes),
@@ -502,9 +502,9 @@ impl Op for SplitQKvNormCommit {
         arguments.extend(a.rotation.arguments());
         arguments.extend(a.place.arguments());
         arguments.extend([
-            Arg::Integer(a.window),
-            Arg::Integer(a.ratio),
-            Arg::Float(a.eps),
+            Arg::from(a.window),
+            Arg::from(a.ratio),
+            Arg::from(a.eps),
             Arg::Write(a.qr_codes),
             Arg::Write(a.qr_scales),
             Arg::Write(a.win_plane),
@@ -603,15 +603,15 @@ impl Kernel<SplitQKvNormCommit> for SplitQKvNormCommitKernel {
                 Arg::Write(a.win_plane),
                 Arg::Write(a.pool_kv_plane),
                 Arg::Write(a.pool_sc_plane),
-                Arg::Integer(requests),
-                Arg::Integer(width),
-                Arg::Integer(pitch),
-                Arg::Integer(page_size),
-                Arg::Integer(a.window),
-                Arg::Float(a.eps),
-                Arg::Float(factor),
-                Arg::Float(low),
-                Arg::Float(high),
+                Arg::from(requests),
+                Arg::from(width),
+                Arg::from(pitch),
+                Arg::from(page_size),
+                Arg::from(a.window),
+                Arg::from(a.eps),
+                Arg::from(factor),
+                Arg::from(low),
+                Arg::from(high),
             ];
             return compute::launch(&module, Grid::linear(tokens), &mut args);
         }

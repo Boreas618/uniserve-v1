@@ -1,7 +1,9 @@
 //! The model: open, declare, next, forward.
 
+use layers::quantization::Quantization;
 use layers::nn::{
-    Embedding, GatedDeltaNet, Head, Heads, Pipeline, RmsNorm, Rotary, SparseMoe, sample,
+    Embedding, GatedDeltaConfig, GatedDeltaNet, Head, Heads, Partial, Pipeline, RmsNorm, Rotary,
+    SparseMoe, attention_context, sample,
 };
 use layers::prelude::*;
 use qwen3_vl::{VisionConfig, VisionTower};
@@ -11,7 +13,7 @@ use crate::config::{Config, LayerType, TextConfig};
 use crate::moe::sparse_moe;
 
 /// What one request keeps on the device.
-#[derive(State)]
+#[derive(Contexts)]
 pub struct Qwen36State {
     /// The attention layers' keys and values: one position a token, never changed once written.
     pub kv: Context,
@@ -47,6 +49,7 @@ impl DecoderLayer {
     pub fn new(
         config: &TextConfig,
         weights: Weights<'_>,
+        quantization: &Quantization,
         mesh: &DeviceMesh,
         kind: LayerType,
         ordinal: usize,
@@ -57,6 +60,7 @@ impl DecoderLayer {
         let mixer = match kind {
             LayerType::FullAttention => Mixer::Attention(GatedAttention::new(
                 weights.at("self_attn"),
+                quantization,
                 config.hidden_size,
                 mesh,
                 Heads {
@@ -70,6 +74,7 @@ impl DecoderLayer {
             LayerType::LinearAttention => Mixer::Linear(GatedDeltaNet::new(
                 config.gated_delta(),
                 weights.at("linear_attn"),
+                quantization,
                 config.hidden_size,
                 mesh,
             )?),
@@ -87,7 +92,7 @@ impl DecoderLayer {
                 config.hidden_size,
                 eps,
             )?,
-            mlp: sparse_moe(config, weights.at("mlp"), mesh, block)?,
+            mlp: sparse_moe(config, weights.at("mlp"), quantization, mesh, block)?,
             ordinal,
         })
     }
@@ -97,25 +102,27 @@ impl DecoderLayer {
         matches!(self.mixer, Mixer::Linear(_))
     }
 
-    /// The layer over `hidden`, `[tokens, hidden]`: its feed-forward output, not yet added into
-    /// `residual`, the stream. A stack's first layer opens the stream with its `hidden`
-    /// (`residual` `None`); every later layer's input norm adds `hidden` into it first.
-    /// `context` is the one the layer's mixer reads: the appended keys and values of an
-    /// attention layer, the overwritten state of a gated delta layer.
+    /// The layer over `hidden`, the previous layer's output sum `[tokens, hidden]`: its
+    /// feed-forward output sum, not yet added into `residual`, the stream. A stack's first
+    /// layer opens the stream with its `hidden` (`residual` `None`); every later layer's input
+    /// norm adds `hidden` into it first, its reduction inside the norm's kernel. `context` is
+    /// the one the layer's mixer reads: the appended keys and values of an attention layer, the
+    /// overwritten state of a gated delta layer.
     pub fn forward(
         &self,
-        hidden: Tensor,
+        hidden: Partial,
         residual: &mut Option<Tensor>,
         rope: (&Tensor, &Tensor),
         context: &mut Context,
-    ) -> Result<Tensor> {
+    ) -> Result<Partial> {
         let normalized = match residual.as_mut() {
             None => {
+                let hidden = hidden.reduce()?;
                 let normalized = self.input_layernorm.forward(&hidden)?;
                 *residual = Some(hidden);
                 normalized
             }
-            Some(stream) => self.input_layernorm.add(&hidden, stream)?,
+            Some(stream) => self.input_layernorm.add(hidden, stream)?,
         };
         let stream = residual
             .as_mut()
@@ -129,8 +136,7 @@ impl DecoderLayer {
         };
         drop(normalized);
 
-        let normalized = self.post_attention_layernorm.add(&mixed, stream)?;
-        drop(mixed);
+        let normalized = self.post_attention_layernorm.add(mixed, stream)?;
         self.mlp.forward(&normalized)
     }
 }
@@ -149,9 +155,14 @@ pub struct Qwen36 {
     /// The rotation of a step that places image rows, each token at its own coordinates.
     mrope: Rotary,
     visual: VisionTower,
-    kv_bytes: usize,
-    gdn_bytes: usize,
-    image_bytes: usize,
+    /// The attention layers this rank holds, the key/value heads it keeps of each and their
+    /// width, of which `state` declares the appended context.
+    kv: (usize, usize, usize),
+    /// The gated delta layers' config, their count on this rank and the tensor parts, from which
+    /// `state` declares their context, and the element type of their convolution windows.
+    gated_delta: ((GatedDeltaConfig, usize, usize), DType),
+    /// The width of an encoded image row, in the element type of the embedding.
+    image_width: usize,
 }
 
 impl Qwen36 {
@@ -189,7 +200,8 @@ impl Qwen36 {
         state: &mut Qwen36State,
     ) -> Result<Tensor> {
         // A later stage of a pipeline starts from the rows the stage before it left.
-        let (mut hidden, mut residual) = self.pipeline.input(hidden)?;
+        let (hidden, mut residual) = self.pipeline.input(hidden)?;
+        let mut hidden = Partial::from(hidden);
 
         for layer in &self.layers {
             let context = match layer.is_linear() {
@@ -205,7 +217,7 @@ impl Qwen36 {
 }
 
 impl Model for Qwen36 {
-    type State = Qwen36State;
+    type Contexts = Qwen36State;
 
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
         let config: Config = checkpoint.config()?;
@@ -238,6 +250,7 @@ impl Model for Qwen36 {
                 DecoderLayer::new(
                     text,
                     weights.at("layers").at(index),
+                    &config.quantization,
                     mesh,
                     kind,
                     ordinal,
@@ -257,41 +270,60 @@ impl Model for Qwen36 {
             true => weights.at("embed_tokens"),
             false => checkpoint.weights(dtype).at("lm_head"),
         };
-        let element = embed_tokens.dtype().size();
 
         let vision = VisionConfig::read(checkpoint, "config.json")?;
-        let image_bytes = vision.out_hidden * element;
-        let visual = VisionTower::new(vision, &checkpoint.weights(dtype).at("model").at("visual"))?;
+        let image_width = vision.out_hidden;
+        let visual = VisionTower::new(
+            vision,
+            &checkpoint.weights(dtype).at("model").at("visual"),
+            &config.quantization,
+        )?;
         let (rotary, mrope) = text.rotaries()?;
 
         Ok(Self {
-            lm_head: Head::vocab_parallel(head, text.hidden_size, text.vocab_size, mesh.tensor)?,
+            lm_head: Head::vocab_parallel(
+                head,
+                &config.quantization,
+                text.hidden_size,
+                text.vocab_size,
+                mesh.tensor,
+            )?,
             norm: RmsNorm::centred(weights.at("norm"), text.hidden_size, text.rms_norm_eps)?,
             rotary,
             mrope,
             visual,
-            kv_bytes: text.attention_bytes(held.clone(), mesh, element),
-            gdn_bytes: text.gated_delta_bytes(held, mesh, element),
-            image_bytes,
+            kv: text.attention_heads(held.clone(), mesh),
+            gated_delta: (text.gated_delta_layers(held, mesh), embed_tokens.dtype()),
+            image_width,
             embed_tokens,
             layers,
             pipeline,
         })
     }
 
-    fn state(&self) -> Qwen36State {
+    fn contexts(&self) -> Qwen36State {
         Qwen36State {
-            kv: Context::append(self.kv_bytes),
-            gdn: Context::overwrite(self.gdn_bytes),
-            image: Context::append(self.image_bytes).content(),
+            kv: {
+                let (layers, kv_heads, head_dim) = self.kv;
+                attention_context(layers, kv_heads, head_dim, self.embed_tokens.dtype())
+            },
+            gdn: {
+                let ((config, layers, parts), dtype) = self.gated_delta;
+                config.context(layers, parts, dtype)
+            },
+            image: Context::append(
+                1,
+                &[("features", self.embed_tokens.dtype(), &[self.image_width])],
+            )
+            .content(),
         }
     }
 
-    fn next(&self, request: &Request) -> Option<Call> {
+    fn next(&self, request: &Request) -> Option<Forward> {
         // The tokens not yet computed: the rest of the prompt, or the token just sampled.
         match request.pending() {
             0 => None,
-            tokens => Some(Call::new("forward", tokens)),
+            tokens => Some(Forward::new("forward", tokens)),
         }
     }
 
@@ -299,18 +331,18 @@ impl Model for Qwen36 {
     /// by content, which the base calls for each image before the prefill that places it.
     fn forward(&self, batch: &mut Batch<Qwen36State>) -> Result<Outputs> {
         if batch.function() == "encode" {
-            self.visual.encode(batch.requests, &mut batch.state.image)?;
+            self.visual.encode(batch.requests, &mut batch.contexts.image)?;
             return Ok(Outputs::default());
         }
 
         // A prefill's image tokens take the rows their images encoded to.
         let embedded = self.embed_tokens.forward(batch.ids)?;
-        let hidden = qwen3_vl::place(embedded, &mut batch.state.image)?;
+        let hidden = qwen3_vl::place(embedded, &mut batch.contexts.image)?;
 
         // Every attention layer turns its queries and keys by the factors of the batch's
         // positions, over the leading channels of each head.
         let (cos, sin) = self.rope(batch.positions)?;
-        let normalized = self.decode(hidden, (&cos, &sin), batch.state)?;
+        let normalized = self.decode(hidden, (&cos, &sin), batch.contexts)?;
         drop((cos, sin));
 
         let tokens = if batch.sampling.width() == 0 {

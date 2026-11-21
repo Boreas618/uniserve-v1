@@ -1,0 +1,837 @@
+//! Expert-parallel exchange: moving routes to the ranks that hold their experts.
+//!
+//! A rank routes every token to `top` logical experts, of which only its
+//! `[local_offset, local_offset + local_experts)` window is resident. The exchange carries each
+//! route's payload — the hidden state, the expert id and the route weight — to the rank that holds
+//! the expert (dispatch), and returns each token's partial expert sums to the rank that owns the
+//! token (combine). These are the base's collectives along the expert axis
+//! (`collective::dispatch`, `collective::combine`): the routed computation between them is a
+//! kernel package's, over the rows the dispatch lends it.
+//!
+//! The base runs one of two transports, decided once from the group's shape ([`Kind`]):
+//!
+//! - `alltoall`, for a group whose every rank holds experts: every rank maps every rank's
+//!   workspace through the CUDA virtual-memory API and moves rows with plain stores and loads
+//!   over NVLink (FlashInfer's `MoeAlltoAll` data flow). Every extent is a launch value, so one
+//!   module serves every such group.
+//! - DeepEP's elastic dispatch and combine, for a group whose leading ranks hold no experts,
+//!   built against the pinned NCCL's device communicator. The extents are template arguments, so
+//!   a module is compiled for one group and shape.
+//!
+//! Each is a native module, because the transport's workspace and its handshake are its host
+//! code: the module holds the transport's lifecycle (`create`, `step`, `info`, `release`,
+//! `footprint`) beside its launch entry, all over the structures declared here
+//! (`uniserve_expert_exchange.h`).
+//!
+//! # Who owns the transport
+//!
+//! The transport is a device-resident workspace shared between the ranks of one expert group. It is
+//! an execution resource, so the worker creates it through the lifecycle entries of the module the
+//! exchange launches for the group's shape ([`Transport::module`], [`Transport`]), keeps
+//! it across a standby's suspend and restore, and sets its borrowed handle ([`ExchangeTransport`])
+//! on the execution context of the forwards that exchange; the context states it in each launch,
+//! so a model never holds it. Before the transport exists, the module states what it will take of
+//! the device ([`Transport::footprint`]), which the worker divides the device's memory with. `ops`
+//! launches over a handle and never sizes one.
+//!
+//! # The step's capacity
+//!
+//! The ranks agree before each step on how many rows a rank sends at most. The value reaches the
+//! module through [`Transport::step`], which writes it to device memory ahead of the replay, so the
+//! kernels read it at run time: one captured graph serves every capacity, and the views keep the
+//! static extents of the transport's largest step.
+//!
+//! # The bound
+//!
+//! Dispatch only moves rows: it is exact. Combine sums at most one partial per rank in FP32 and
+//! rounds once, so two implementations differ by the `ranks`-term reduction and the output's
+//! rounding.
+
+use std::ffi::{c_char, c_void};
+use std::fmt;
+use std::sync::Arc;
+
+use platform::DevicePtr;
+use platform::Stream;
+use tensor::DType;
+
+use crate::abi::{self, MESSAGE};
+use crate::compute::{self, Arg, File, Source};
+use crate::generation::Generation;
+use crate::kernel::{Image, NativeCall};
+use crate::operand::Operand;
+use crate::{Error, LaunchGrid, Result};
+
+/// Which direction of the exchange one launch performs.
+///
+/// The call carries its number (`uniserve_exchange` in `uniserve_expert_exchange.h`).
+#[repr(i32)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Mode {
+    /// Send every route to the rank holding its expert.
+    Dispatch = 0,
+    /// Return every token's partial expert sums to the rank holding the token.
+    Combine = 1,
+}
+
+impl fmt::Display for Mode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Dispatch => "dispatch",
+            Self::Combine => "combine",
+        })
+    }
+}
+
+pub use crate::base::ExchangeTransport;
+
+/// The arguments of one exchange launch.
+///
+/// At [`Mode::Dispatch`] the rank sends its rows in `state`, `ids` and `weights`; what it received
+/// stands in the transport's views afterwards. At [`Mode::Combine`] the rows its experts computed
+/// stand in the transport's combined view, and the module writes the rank's own rows into `out`.
+/// Views a mode does not read are empty views ([`Operand::unread`]).
+#[derive(Clone)]
+pub struct ExchangeArgs {
+    /// The group's transport, created and owned by the worker and stated by the execution
+    /// context at the launch. `None` in a call that computes nothing (a profile run); a launch
+    /// refuses it.
+    pub transport: Option<ExchangeTransport>,
+    /// The direction this launch performs.
+    pub mode: Mode,
+    /// Rows of this launch's extent: the captured bucket's, of which `live` are the batch's.
+    pub tokens: u32,
+    /// `[tokens, hidden]` states to send.
+    pub state: Operand,
+    /// `[tokens, top]` u32 expert ids.
+    pub ids: Operand,
+    /// `[tokens, top]` FP32 route weights.
+    pub weights: Operand,
+    /// `[1]` u32 on the device: the rows of `tokens` the batch holds, or `None` for all of them.
+    pub live: Option<Operand>,
+    /// `[tokens, hidden]` combined rows, written.
+    pub out: Operand,
+    /// Hidden elements of one row.
+    pub hidden: u32,
+    /// Routes per token.
+    pub top: u32,
+    /// Experts in the router's vocabulary.
+    pub experts: u32,
+    /// Rows one rank may hold, the transport's capacity.
+    pub max_tokens: u32,
+    /// Ranks of the expert group.
+    pub ranks: u32,
+    /// Leading ranks of the group that hold no experts.
+    pub attention: u32,
+    /// Multiprocessors of the device the exchange runs on (`platform::DeviceId::multiprocessors`),
+    /// which DeepEP's epilogues spread over.
+    pub multiprocessors: u32,
+    /// Element type of the states.
+    pub dtype: DType,
+}
+
+/// One launch of the exchange, declared to the modules as `uniserve_exchange_call`.
+///
+/// The structures of `expert_exchange` are generated into `uniserve_expert_exchange.h` with their
+/// layouts asserted ([`abi`]); every kernel includes that one header, so the worker drives any
+/// kernel's transport through the same entries. Dispatch sends this rank's rows and leaves what the rank
+/// received in the transport's views. Combine returns the rows the rank's experts computed, which
+/// it wrote into the transport's `combined` view, and sums each token's partial results into `out`.
+#[repr(C)]
+#[derive(abi::Layout)]
+pub struct Call {
+    pub transport: *mut c_void,
+    /// Dispatch: `[tokens, hidden]` rows to send.
+    pub states: *const c_void,
+    /// Dispatch: `[tokens, top]` expert ids.
+    pub ids: *const i32,
+    /// Dispatch: `[tokens, top]` route weights.
+    pub weights: *const f32,
+    /// `[1]` device count of live rows, or null for all `tokens`.
+    pub live: *const i32,
+    /// Combine: `[tokens, hidden]` summed rows, written.
+    pub out: *mut c_void,
+    /// The [`Mode`], by its number.
+    pub mode: i64,
+    /// Rows of this launch's extent, the captured bucket's.
+    pub tokens: i64,
+    pub top: i64,
+    pub hidden: i64,
+    pub experts: i64,
+    pub max_tokens: i64,
+    pub ranks: i64,
+    pub dtype: i64,
+    /// The entry's message on a nonzero return.
+    pub error: [c_char; MESSAGE],
+}
+
+impl NativeCall for Call {
+    fn message(&self) -> Option<&str> {
+        abi::message(&self.error)
+    }
+}
+
+/// The worker's host channel to the group, as a module sees it, declared to the modules as
+/// `UniserveGroup`.
+///
+/// One instance per rank and group, built by the worker and alive for the transport's whole life.
+/// A module may cache neither the pointer nor a copy of what it points at, and must never free
+/// it. Every function is collective over the group and is called from a lifecycle entry only,
+/// never from a launch. The ranks of a host are threads of one process, so a function blocks its
+/// caller's thread and no other's.
+#[repr(C)]
+#[derive(abi::Layout)]
+pub struct HostGroup {
+    /// What the functions below take as their first argument.
+    pub handle: *mut c_void,
+    /// The group's `ncclComm_t`, for a module that drives NCCL itself, or null.
+    pub communicator: *mut c_void,
+    /// Ranks of the group.
+    pub ranks: i64,
+    /// This rank's index in it.
+    pub rank: i64,
+    /// The CUDA device this rank's transport lives on.
+    pub device: i64,
+    /// Gathers each rank's `bytes` bytes of `mine` into `peers`, `[ranks][bytes]` in rank order:
+    /// peer handles and addresses travel through this.
+    pub all_gather: unsafe extern "C" fn(
+        handle: *mut c_void,
+        mine: *const c_void,
+        peers: *mut c_void,
+        bytes: i64,
+    ) -> i32,
+    /// Returns once every rank of the group has called it.
+    pub barrier: unsafe extern "C" fn(handle: *mut c_void) -> i32,
+    /// Why the last call failed; empty after a successful one.
+    pub error: [c_char; MESSAGE],
+}
+
+/// What the worker states about a transport it creates.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TransportShape {
+    /// Ranks of the group.
+    pub ranks: u32,
+    /// This rank's index in it.
+    pub rank: u32,
+    /// Experts in the router's vocabulary.
+    pub experts: u32,
+    /// Hidden elements of one row.
+    pub hidden: u32,
+    /// Rows one rank sends in one step, at most.
+    pub max_tokens: u32,
+    /// Routes per token.
+    pub top: u32,
+    /// Element type of the states.
+    pub dtype: DType,
+    /// The CUDA device of this rank.
+    pub device: i32,
+    /// Multiprocessors of that device ([`ExchangeArgs::multiprocessors`]).
+    pub multiprocessors: u32,
+    /// Leading ranks that hold no experts; zero when every rank holds its share.
+    pub attention_ranks: u32,
+}
+
+impl TransportShape {
+    /// The arguments of a launch in `mode` over a transport of this shape that sends no row.
+    #[must_use]
+    pub fn args(&self, mode: Mode) -> ExchangeArgs {
+        // Views of no row, of the extents and element types a launch's views have.
+        let empty = |dtype, width: u32| {
+            Operand::new(DevicePtr::from_address(0), dtype, &[0, u64::from(width)])
+        };
+        let (hidden, top) = (self.hidden, self.top);
+        ExchangeArgs {
+            transport: None,
+            mode,
+            tokens: 0,
+            state: empty(self.dtype, hidden),
+            ids: empty(DType::U32, top),
+            weights: empty(DType::F32, top),
+            live: None,
+            out: empty(self.dtype, hidden),
+            hidden: self.hidden,
+            top: self.top,
+            experts: self.experts,
+            max_tokens: self.max_tokens,
+            ranks: self.ranks,
+            attention: self.attention_ranks,
+            multiprocessors: self.multiprocessors,
+            dtype: self.dtype,
+        }
+    }
+
+    /// The transport the base runs for a group of this shape.
+    #[must_use]
+    pub const fn kind(&self) -> Kind {
+        Kind::of(self.attention_ranks)
+    }
+
+    /// The lifecycle call of a transport of this shape, before it exists, over `group`.
+    fn lifecycle(&self, group: *const HostGroup) -> Result<Lifecycle> {
+        Ok(Lifecycle {
+            transport: std::ptr::null_mut(),
+            group,
+            ranks: i64::from(self.ranks),
+            rank: i64::from(self.rank),
+            experts: i64::from(self.experts),
+            hidden: i64::from(self.hidden),
+            max_tokens: i64::from(self.max_tokens),
+            top: i64::from(self.top),
+            dtype: abi::code(self.dtype)?,
+            device: i64::from(self.device),
+            capacity: 0,
+            attention_ranks: i64::from(self.attention_ranks),
+            error: [0; MESSAGE],
+        })
+    }
+}
+
+/// The transport's lifecycle call, as the executor drives it, declared to the modules as
+/// `uniserve_exchange_lifecycle`.
+#[repr(C)]
+#[derive(abi::Layout)]
+pub struct Lifecycle {
+    pub transport: *mut c_void,
+    /// The executor's channel to the group, alive for the whole transport's life.
+    pub group: *const HostGroup,
+    pub ranks: i64,
+    pub rank: i64,
+    /// Experts in the router's vocabulary.
+    pub experts: i64,
+    pub hidden: i64,
+    /// Rows one rank sends in one step, at most.
+    pub max_tokens: i64,
+    pub top: i64,
+    pub dtype: i64,
+    pub device: i64,
+    /// Step entry: the rows per rank the group agreed for this step.
+    pub capacity: i64,
+    /// Leading ranks that hold no experts; zero when every rank holds some.
+    pub attention_ranks: i64,
+    /// The entry's message on a nonzero return.
+    pub error: [c_char; MESSAGE],
+}
+
+/// The views a transport holds, asked for once per transport and again after a restore, whose
+/// addresses it must agree with; declared to the modules as `uniserve_exchange_info`.
+#[repr(C)]
+#[derive(abi::Layout)]
+pub struct Info {
+    pub transport: *mut c_void,
+    /// `[ranks * capacity, hidden]` rows received, in the activation's type.
+    pub states: *mut c_void,
+    /// `[ranks * capacity, top]` i32.
+    pub ids: *mut c_void,
+    /// `[ranks * capacity, top]` f32.
+    pub weights: *mut c_void,
+    /// `[ranks * capacity, hidden]` rows the experts computed.
+    pub combined: *mut c_void,
+    /// `[1]` i32: how many leading rows of those views this step holds.
+    pub live: *mut c_void,
+    pub ranks: i64,
+    pub rank: i64,
+    pub capacity: i64,
+    pub hidden: i64,
+    pub top: i64,
+    pub dtype: i64,
+    pub device: i64,
+    /// The entry's message on a nonzero return.
+    pub error: [c_char; MESSAGE],
+}
+
+type LifecycleEntry = unsafe extern "C" fn(*mut Lifecycle, *mut c_void) -> i32;
+type InfoEntry = unsafe extern "C" fn(*mut Info, *mut c_void) -> i32;
+type FootprintEntry = unsafe extern "C" fn(*mut Lifecycle, *mut i64) -> i32;
+
+impl TransportShape {
+    /// The element type and extents of each region a transport of this shape lays out, in the
+    /// order [`TransportViews`] names them: `states`, `ids`, `weights`, `combined` and `live`.
+    pub fn regions(&self) -> [(DType, Vec<u64>); 5] {
+        let rows = u64::from(self.ranks) * u64::from(self.max_tokens);
+        let hidden = u64::from(self.hidden);
+        let top = u64::from(self.top);
+        [
+            (self.dtype, vec![rows, hidden]),
+            (DType::U32, vec![rows, top]),
+            (DType::F32, vec![rows, top]),
+            (self.dtype, vec![rows, hidden]),
+            (DType::U32, vec![1]),
+        ]
+    }
+}
+
+/// The views of a transport, as the layer reads them.
+#[derive(Clone, Debug)]
+pub struct TransportViews {
+    /// The transport's handle.
+    pub transport: ExchangeTransport,
+    /// `[ranks * capacity, hidden]`: the rows this rank received.
+    pub states: Operand,
+    /// `[ranks * capacity, top]` u32: their expert ids.
+    pub ids: Operand,
+    /// `[ranks * capacity, top]` f32: their route weights.
+    pub weights: Operand,
+    /// `[ranks * capacity, hidden]`: where the rank's experts leave their sums.
+    pub combined: Operand,
+    /// `[1]` u32: the leading rows of those views this step holds.
+    pub live: Operand,
+}
+
+/// A transport the worker owns: what the module's `create` returned, and the entries that drive
+/// it through its life.
+///
+/// The worker ends a transport with [`Transport::release`], which frees what the module
+/// created: its device memory and, for a module that drives NCCL itself, its communicator,
+/// whose proxies' host shared memory outlives the process otherwise. A transport that is dropped
+/// unreleased leaves those to the process's exit.
+pub struct Transport {
+    /// Keeps the module loaded while the handle lives.
+    _kernel: Arc<Image>,
+    call: Lifecycle,
+    step: LifecycleEntry,
+    info: InfoEntry,
+    release: LifecycleEntry,
+    shape: TransportShape,
+    /// The stream the transport was created on, whose device's context the module's entries
+    /// run in.
+    stream: Stream,
+}
+
+// SAFETY: a transport is created and driven on its device's thread, and moves there with its runner.
+unsafe impl Send for Transport {}
+
+impl Transport {
+    /// Calls the module's `create` entry, collectively over the group.
+    ///
+    /// `group` must stay alive until [`Self::release`] returns, because the lifecycle entries reach
+    /// the group through it. Every rank of the group calls this at the same point of its startup,
+    /// each on its own thread, because `create` blocks until the ranks have met.
+    pub fn create(
+        kernel: Arc<Image>,
+        group: *const HostGroup,
+        shape: TransportShape,
+        stream: &Stream,
+    ) -> Result<Self> {
+        // SAFETY: each symbol is the module's lifecycle or info entry, which takes the structure
+        // its type names and the stream, as every native entry does (`kernel`).
+        let (create, step, info, release) = unsafe {
+            (
+                kernel.native_symbol::<LifecycleEntry>("uniserve_expert_exchange_create")?,
+                kernel.native_symbol::<LifecycleEntry>("uniserve_expert_exchange_step")?,
+                kernel.native_symbol::<InfoEntry>("uniserve_expert_exchange_info")?,
+                kernel.native_symbol::<LifecycleEntry>("uniserve_expert_exchange_release")?,
+            )
+        };
+        let mut call = shape.lifecycle(group)?;
+        let handle = stream.raw() as *mut std::ffi::c_void;
+        // The entry allocates the transport's device memory and exchanges its handles on the
+        // device the calling thread holds current, as the CUDA runtime it calls reads it
+        // (`cudaGetDevice`), so the stream's context is current for the call: the thread that
+        // creates a rank's transport may hold no context, or another device's.
+        let status = stream
+            .with_context(|| {
+                // SAFETY: `call` has the layout the header declares, and `group` is the caller's
+                // to keep.
+                unsafe { create(&mut call, handle) }
+            })
+            .map_err(Error::Platform)?;
+        check(status, "create", &call.error)?;
+        Ok(Self {
+            _kernel: kernel,
+            call,
+            step,
+            info,
+            release,
+            shape,
+            stream: stream.clone(),
+        })
+    }
+
+    /// Calls the module's `release` entry, collectively over the group, which frees everything
+    /// the module's `create` made. Every rank of the group calls this at the same point of its
+    /// retirement, each on its own thread: the entry waits for every rank before any frees memory
+    /// a peer reads. The group `create` was given must stay alive until this returns.
+    ///
+    /// Nothing may launch over the transport after it: the caller releases it once the graphs
+    /// that captured launches over it are gone and the forwards that borrowed its handle ended.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Platform`] when the stream's context cannot be made current, or the module's
+    /// refusal; the module's memory is then left to the process's exit.
+    pub fn release(mut self) -> Result<()> {
+        let handle = self.stream.raw() as *mut std::ffi::c_void;
+        // The entry frees on the device the calling thread holds current, as `create` allocates.
+        let (release, call) = (self.release, &mut self.call);
+        let status = self
+            .stream
+            .with_context(|| {
+                // SAFETY: the transport is live, nothing launches over it any longer, and the
+                // call has the header's layout; its group is the caller's to keep until now.
+                unsafe { release(call, handle) }
+            })
+            .map_err(Error::Platform)?;
+        check(status, "release", &call.error)
+    }
+
+    /// The device bytes a transport of `shape` takes once `kernel` creates it, as the
+    /// module states them: what a rank divides its device's memory with before the transport
+    /// exists. `kernel` is the module that creates the transport ([`Transport::module`]).
+    ///
+    /// The entry issues no device work and reaches no peer, so it runs on any thread.
+    ///
+    /// # Errors
+    ///
+    /// A module that exports no footprint entry, the module's refusal of the shape, or a
+    /// negative statement.
+    pub fn footprint(kernel: &Image, shape: &TransportShape) -> Result<u64> {
+        // SAFETY: the symbol is the module's entry of the signature the header declares for it.
+        let footprint = unsafe {
+            kernel.native_symbol::<FootprintEntry>("uniserve_expert_exchange_footprint")?
+        };
+        let mut call = shape.lifecycle(std::ptr::null())?;
+        let mut bytes = 0_i64;
+        // SAFETY: `call` has the layout the header declares, and the entry writes one `i64`.
+        let status = unsafe { footprint(&mut call, &mut bytes) };
+        check(status, "footprint", &call.error)?;
+        u64::try_from(bytes).map_err(|_| Error::Native {
+            entry: "uniserve_expert_exchange_footprint".to_owned(),
+            status,
+            message: Some(format!("the module stated {bytes} bytes")),
+        })
+    }
+
+    /// The handle a launch borrows.
+    pub fn handle(&self) -> ExchangeTransport {
+        // SAFETY: the value `create` returned, alive until `release`.
+        unsafe { ExchangeTransport::from_handle(self.call.transport) }
+    }
+
+    /// The transport's views, as the module laid them out.
+    pub fn views(&self) -> Result<TransportViews> {
+        let mut info = Info {
+            transport: self.call.transport,
+            states: std::ptr::null_mut(),
+            ids: std::ptr::null_mut(),
+            weights: std::ptr::null_mut(),
+            combined: std::ptr::null_mut(),
+            live: std::ptr::null_mut(),
+            ranks: 0,
+            rank: 0,
+            capacity: 0,
+            hidden: 0,
+            top: 0,
+            dtype: 0,
+            device: 0,
+            error: [0; MESSAGE],
+        };
+        // SAFETY: `info` has the layout the header declares; this entry issues no device work.
+        let status = unsafe { (self.info)(&mut info, std::ptr::null_mut()) };
+        check(status, "info", &info.error)?;
+        let [states, ids, weights, combined, live] = self.shape.regions();
+        let view = |pointer: *mut c_void, (dtype, dims): (DType, Vec<u64>)| {
+            Operand::new(DevicePtr::from_address(pointer as u64), dtype, &dims)
+        };
+        Ok(TransportViews {
+            transport: self.handle(),
+            states: view(info.states, states),
+            ids: view(info.ids, ids),
+            weights: view(info.weights, weights),
+            combined: view(info.combined, combined),
+            live: view(info.live, live),
+        })
+    }
+
+    /// Writes the step's agreed capacity on `stream`, ahead of the step's first launch.
+    pub fn step(&mut self, capacity: u32, stream: &Stream) -> Result<()> {
+        self.call.capacity = i64::from(capacity);
+        let handle = stream.raw() as *mut std::ffi::c_void;
+        // The entry issues its write on the device the calling thread holds current, as `create`
+        // does, so the stream's context is current for the call.
+        let (step, call) = (self.step, &mut self.call);
+        let status = stream
+            .with_context(|| {
+                // SAFETY: the transport is live and the call has the header's layout.
+                unsafe { step(call, handle) }
+            })
+            .map_err(Error::Platform)?;
+        check(status, "step", &self.call.error)
+    }
+}
+
+/// A lifecycle entry's status, with the message it left.
+fn check(status: i32, entry: &str, error: &[c_char; MESSAGE]) -> Result<()> {
+    if status == 0 {
+        return Ok(());
+    }
+    Err(Error::Native {
+        entry: format!("uniserve_expert_exchange_{entry}"),
+        status,
+        message: abi::message(error).map(str::to_owned),
+    })
+}
+
+/// The transport the base runs for an expert group, decided once from the group's shape: the
+/// one choice the base makes of how routes travel (module documentation).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// FlashInfer's NVLink all-to-all, for a group whose every rank holds experts.
+    Alltoall,
+    /// DeepEP's elastic dispatch and combine, for a group whose leading ranks hold no experts.
+    DeepEp,
+}
+
+impl Kind {
+    /// The transport of a group whose `attention` leading ranks hold no experts.
+    #[must_use]
+    pub const fn of(attention: u32) -> Self {
+        match attention {
+            0 => Self::Alltoall,
+            _ => Self::DeepEp,
+        }
+    }
+}
+
+/// The `alltoall` module: every entry and the kernels in one unit.
+const ALLTOALL: Source = Source::Cuda {
+    files: &[
+        File {
+            path: "build.py",
+            text: include_str!("alltoall/build.py"),
+        },
+        File {
+            path: "exchange.cu",
+            text: include_str!("alltoall/exchange.cu"),
+        },
+    ],
+    module: "build",
+};
+
+/// The DeepEP module: DeepEP's kernels behind the host code of one unit.
+const DEEPEP: Source = Source::Cuda {
+    files: &[
+        File {
+            path: "build.py",
+            text: include_str!("deepep/build.py"),
+        },
+        File {
+            path: "exchange.cu",
+            text: include_str!("deepep/exchange.cu"),
+        },
+    ],
+    module: "build",
+};
+
+/// The multiprocessors DeepEP's dispatch and combine run on (its `num_sms`), of the device's: the
+/// rest are left to the work beside the exchange. Their copy and reduce epilogues run on every
+/// multiprocessor of the device.
+const DEEPEP_MULTIPROCESSORS: u32 = 24;
+
+/// The RDMA queue pairs DeepEP's kernels address (its `num_qps`), the allocation DeepEP makes for
+/// a buffer that may span RDMA ranks without fast RDMA atomics. A group of this transport is one
+/// NVLink domain, whose kernels move every row through peer-mapped windows and use no queue pair.
+const QUEUE_PAIRS: u32 = 129;
+
+/// The most routes per token the exchanges carry.
+const MAX_TOP: u32 = 32;
+
+/// The name the exchange's refusals carry.
+const NAME: &str = "expert_exchange";
+
+/// The source and constants of the module that runs a group's transport: what keys it, so a
+/// dispatch and its combine launch the module whose lifecycle entries created the transport.
+fn source(args: &ExchangeArgs) -> (&'static Source, Vec<(&'static str, compute::Value)>) {
+    match Kind::of(args.attention) {
+        Kind::Alltoall => (&ALLTOALL, Vec::new()),
+        Kind::DeepEp => (
+            &DEEPEP,
+            vec![
+                ("hidden", args.hidden.into()),
+                ("top", args.top.into()),
+                ("experts", args.experts.into()),
+                ("max_tokens", args.max_tokens.into()),
+                ("ranks", args.ranks.into()),
+                ("attention", args.attention.into()),
+                ("multiprocessors", args.multiprocessors.into()),
+                ("exchange_multiprocessors", DEEPEP_MULTIPROCESSORS.into()),
+                ("queue_pairs", QUEUE_PAIRS.into()),
+            ],
+        ),
+    }
+}
+
+/// Refuses arguments no exchange launches: the rules every transport's launch meets.
+fn refused(args: &ExchangeArgs) -> Result<()> {
+    let hidden = u64::from(args.hidden);
+    let top = u64::from(args.top);
+    let tokens = u64::from(args.tokens);
+
+    if args.tokens > args.max_tokens {
+        return Err(Error::argument(
+            NAME,
+            format!("{tokens} rows exceed the transport's {}", args.max_tokens),
+        ));
+    }
+    if args.top == 0 || args.top > MAX_TOP || args.ranks == 0 || args.attention >= args.ranks {
+        return Err(Error::argument(
+            NAME,
+            format!(
+                "{} routes per token over {} ranks of which {} hold no experts",
+                args.top, args.ranks, args.attention
+            ),
+        ));
+    }
+    if let Some(live) = &args.live {
+        live.require_shape(NAME, &[1])?;
+        if live.dtype != DType::U32 {
+            return Err(Error::argument(
+                NAME,
+                format!("expected a u32 live count, found {}", abi::name(live.dtype)),
+            ));
+        }
+    }
+    match args.mode {
+        Mode::Dispatch => {
+            args.state.require_shape(NAME, &[tokens, hidden])?;
+            if tokens != 0 {
+                args.state.require_row(NAME, args.dtype, hidden)?;
+            }
+            args.ids.require_shape(NAME, &[tokens, top])?;
+            args.weights.require_shape(NAME, &[tokens, top])?;
+            if args.ids.dtype != DType::U32 || args.weights.dtype != DType::F32 {
+                return Err(Error::argument(
+                    NAME,
+                    "a dispatch sends u32 expert ids and FP32 route weights",
+                ));
+            }
+        }
+        Mode::Combine => {
+            args.out.require_shape(NAME, &[tokens, hidden])?;
+            if tokens != 0 {
+                args.out.require_row(NAME, args.dtype, hidden)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A device address as a call structure's pointer.
+fn address<T>(operand: &Operand) -> *const T {
+    operand.ptr.address() as usize as *const T
+}
+
+/// Launches the group's transport in the direction `args` states, over the transport it names.
+/// Under a meta context the module is recorded and nothing is launched; a launching context's
+/// call runs over the group's transport.
+///
+/// # Errors
+///
+/// What [`refused`] refuses; a launching context's call without a transport; the module's refusal.
+pub(crate) fn launch(args: &ExchangeArgs) -> Result<()> {
+    refused(args)?;
+
+    // The transport is the group's launch resource, like the stream: a profile run computes the
+    // call before any transport exists.
+    let transport = match args
+        .transport
+        .filter(|transport| !transport.handle().is_null())
+    {
+        Some(transport) => transport.handle(),
+        None if compute::device()?.is_none() => std::ptr::null_mut(),
+        None => {
+            return Err(Error::argument(
+                NAME,
+                "the call passed no transport; the exchange runs over the group's workspace",
+            ));
+        }
+    };
+
+    let tokens = i64::from(args.tokens);
+    let mut call = Call {
+        transport,
+        states: address(&args.state),
+        ids: address(&args.ids),
+        weights: address(&args.weights),
+        live: args.live.as_ref().map_or(std::ptr::null(), address),
+        out: address::<c_void>(&args.out).cast_mut(),
+        mode: args.mode as i64,
+        tokens,
+        top: i64::from(args.top),
+        hidden: i64::from(args.hidden),
+        experts: i64::from(args.experts),
+        max_tokens: i64::from(args.max_tokens),
+        ranks: i64::from(args.ranks),
+        dtype: abi::code(args.dtype)?,
+        error: [0; MESSAGE],
+    };
+    let (source, constants) = source(args);
+    compute::launch(
+        &compute::module(source, &constants)?,
+        LaunchGrid::linear(1)?,
+        &mut [Arg::Native(&mut call)],
+    )
+}
+
+impl Transport {
+    /// The module that creates, steps, describes and releases a transport of `shape`, and that
+    /// its dispatches and combines launch: the one `generation` loaded for the forwards that
+    /// exchange, which reached it in their profile run.
+    ///
+    /// # Errors
+    ///
+    /// A generation that states no build to key the module with, or did not load it.
+    pub fn module(generation: &Generation, shape: &TransportShape) -> Result<Arc<Image>> {
+        let (source, constants) = source(&shape.args(Mode::Dispatch));
+        let key = generation.module_key(source, &constants)?;
+        generation.module(&key).ok_or_else(|| Error::MissingModule {
+            name: NAME.to_owned(),
+            key: key.to_string(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shape(attention_ranks: u32) -> TransportShape {
+        TransportShape {
+            ranks: 4,
+            rank: 0,
+            experts: 128,
+            hidden: 2048,
+            max_tokens: 16,
+            top: 8,
+            dtype: DType::BF16,
+            device: 0,
+            multiprocessors: 148,
+            attention_ranks,
+        }
+    }
+
+    /// A group whose every rank holds experts runs the all-to-all, one with ranks that hold none
+    /// DeepEP's dispatch and combine.
+    #[test]
+    fn the_transport_is_the_groups_shape() {
+        assert_eq!(shape(0).kind(), Kind::Alltoall);
+        assert_eq!(shape(2).kind(), Kind::DeepEp);
+    }
+
+    /// A dispatch whose views meet its shape passes before any transport exists, as a profile run
+    /// calls it; more rows than the transport holds are refused.
+    #[test]
+    fn a_dispatch_is_checked_against_the_transport() {
+        let view = |dtype, dims: &[u64]| Operand::new(DevicePtr::from_address(0x1000), dtype, dims);
+        let dispatch = |tokens: u64| ExchangeArgs {
+            tokens: tokens as u32,
+            state: view(DType::BF16, &[tokens, 2048]),
+            ids: view(DType::U32, &[tokens, 8]),
+            weights: view(DType::F32, &[tokens, 8]),
+            ..shape(0).args(Mode::Dispatch)
+        };
+        refused(&dispatch(4)).unwrap();
+
+        let refusal = refused(&dispatch(32)).unwrap_err().to_string();
+        assert!(refusal.contains("exceed the transport's 16"), "{refusal}");
+    }
+}

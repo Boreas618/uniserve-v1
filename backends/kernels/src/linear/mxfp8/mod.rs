@@ -12,11 +12,15 @@ const MXFP8_GEMM: Source = Source::Cuda {
     files: &[
         File {
             path: "build.py",
-            text: include_str!("build.py"),
+            text: include_str!("../../../../../packages/kernels/builtin-kernels/kernels/linear/mxfp8/build.py"),
         },
         File {
             path: "mxfp8_gemm.cu",
-            text: include_str!("mxfp8_gemm.cu"),
+            text: include_str!("../../../../../packages/kernels/builtin-kernels/kernels/linear/mxfp8/mxfp8_gemm.cu"),
+        },
+        File {
+            path: "mxfp8_gemm.h",
+            text: include_str!("../../../../../packages/kernels/builtin-kernels/kernels/linear/mxfp8/mxfp8_gemm.h"),
         },
     ],
     module: "build",

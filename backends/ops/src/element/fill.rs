@@ -21,6 +21,7 @@ use crate::operand::Operand;
 
 /// The arguments of one `fill`.
 #[derive(Clone, crate::Args)]
+#[listed]
 pub struct Args {
     /// The elements to set: a row-major window.
     #[written]

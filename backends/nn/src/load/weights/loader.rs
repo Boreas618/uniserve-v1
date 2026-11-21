@@ -265,10 +265,22 @@ impl<'a> WeightLoader<'a> {
 
             // The key carries the retained element type; the bytes still hold the checkpoint's,
             // so the conversion is decided by the source, not by the key.
-            if source_dtype != dtype {
-                Ok(Cow::Owned(convert(source_dtype, dtype, &bytes, name)?))
+            let converted = if source_dtype != dtype {
+                convert(source_dtype, dtype, &bytes, name)?
             } else {
-                Ok(Cow::Owned(bytes))
+                bytes
+            };
+            if layout == WeightLayout::UP_GATE_BLOCK_K || layout == WeightLayout::DOWN_BLOCK_K {
+                let interleaved = layout == WeightLayout::UP_GATE_BLOCK_K;
+                Ok(Cow::Owned(pack_bf16_block_k(
+                    &converted,
+                    shape,
+                    dtype,
+                    interleaved,
+                    name,
+                )?))
+            } else {
+                Ok(Cow::Owned(converted))
             }
         })
     }
@@ -952,7 +964,10 @@ fn block_spans<'a>(
 fn check_layout(tensor: &str, source: &WeightSource, layout: WeightLayout) -> Result<()> {
     match layout {
         WeightLayout::ROW_MAJOR => Ok(()),
-        WeightLayout::UP_GATE | WeightLayout::DOWN => match source {
+        WeightLayout::UP_GATE
+        | WeightLayout::DOWN
+        | WeightLayout::UP_GATE_BLOCK_K
+        | WeightLayout::DOWN_BLOCK_K => match source {
             WeightSource::Parts { .. } | WeightSource::Blocks { .. } => Ok(()),
             WeightSource::Region { .. } | WeightSource::Strided { .. } => Err(Error::weight(
                 tensor,
@@ -971,6 +986,103 @@ fn check_layout(tensor: &str, source: &WeightSource, layout: WeightLayout) -> Re
             format!("layout `{other}` is not one this loader produces"),
         )),
     }
+}
+
+/// Repacks a row-major `[experts, rows, cols]` BF16 weight buffer into `trtllm-gen`'s
+/// `BlockMajorK(64)` + `useShuffledMatrix` layout (`[experts, cols/64, rows, 64]`, where each row
+/// `r` is placed at `ValueLayout::{InterleavedShuffled, Shuffled}(128).destination(r, rows)`).
+///
+/// The byte count is preserved identically (`experts * rows * cols * 2`), so zero extra VRAM is
+/// required and each expert remains a contiguous slice along axis 0 for in-place GPU reordering.
+fn pack_bf16_block_k(
+    bytes: &[u8],
+    shape: &Shape,
+    dtype: DType,
+    interleaved: bool,
+    tensor: &str,
+) -> Result<Vec<u8>> {
+    // A block of the contraction is 128 bytes of BF16 values, and the rows are shuffled within
+    // the 128-row epilogue tile every trtllm-gen BF16 routed GEMM is compiled for.
+    const BLOCK_K: usize = 64;
+    const EPILOGUE_M: u32 = 128;
+    const BLOCK_BYTES: usize = BLOCK_K * 2;
+
+    if dtype != DType::BF16 {
+        return Err(Error::weight(
+            tensor,
+            format!(
+                "BlockMajorK expert packing requires bf16, found {}",
+                ops::abi::name(dtype)
+            ),
+        ));
+    }
+    let &[experts, rows, cols] = shape.dims() else {
+        return Err(Error::weight(
+            tensor,
+            format!(
+                "BlockMajorK expert packing expects [experts, rows, cols], found {:?}",
+                shape.dims()
+            ),
+        ));
+    };
+    if !rows.is_multiple_of(EPILOGUE_M as usize) || !cols.is_multiple_of(BLOCK_K) {
+        return Err(Error::weight(
+            tensor,
+            format!(
+                "BlockMajorK expert packing requires rows ({rows}) % {EPILOGUE_M} == 0 and \
+                 cols ({cols}) % {BLOCK_K} == 0"
+            ),
+        ));
+    }
+
+    let layout = if interleaved {
+        ops::fp4::ValueLayout::InterleavedShuffled {
+            epilogue_tile_m: EPILOGUE_M,
+        }
+    } else {
+        ops::fp4::ValueLayout::Shuffled {
+            epilogue_tile_m: EPILOGUE_M,
+        }
+    };
+    let dest_rows: Vec<usize> = (0..rows)
+        .map(|r| layout.destination(r as u64, rows as u64) as usize)
+        .collect();
+    let k_blocks = cols / BLOCK_K;
+    let expert_bytes = rows * cols * 2;
+    let mut out = vec![0u8; bytes.len()];
+
+    // Pack experts in parallel across available host cores so cold BF16 MoE loads stay fast.
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .clamp(1, experts.max(1));
+    let chunk_experts = experts.div_ceil(workers);
+    let dest_rows_ref = dest_rows.as_slice();
+    std::thread::scope(|scope| {
+        for (chunk_idx, dst_chunk) in out.chunks_mut(chunk_experts * expert_bytes).enumerate() {
+            let start_e = chunk_idx * chunk_experts;
+            let count = dst_chunk.len() / expert_bytes;
+            let src_chunk = &bytes[start_e * expert_bytes..(start_e + count) * expert_bytes];
+            scope.spawn(move || {
+                for local_e in 0..count {
+                    let src_expert =
+                        &src_chunk[local_e * expert_bytes..(local_e + 1) * expert_bytes];
+                    let dst_expert =
+                        &mut dst_chunk[local_e * expert_bytes..(local_e + 1) * expert_bytes];
+                    for (src_r, &dst_r) in dest_rows_ref.iter().enumerate() {
+                        let src_row = &src_expert[src_r * cols * 2..(src_r + 1) * cols * 2];
+                        for kb in 0..k_blocks {
+                            let dst_off = (kb * rows + dst_r) * BLOCK_BYTES;
+                            dst_expert[dst_off..dst_off + BLOCK_BYTES].copy_from_slice(
+                                &src_row[kb * BLOCK_BYTES..(kb + 1) * BLOCK_BYTES],
+                            );
+                        }
+                    }
+                }
+            });
+        }
+    });
+    Ok(out)
 }
 
 /// The elements of `tensor`, a contiguous or strided CPU tensor of integers or floats, as the

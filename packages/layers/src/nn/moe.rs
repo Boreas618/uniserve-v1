@@ -1,77 +1,25 @@
-//! Mixture-of-experts layers and expert weight loading helper.
+//! Mixture-of-experts layers: a routed block ([`Moe`]) and a routed block with a gated shared
+//! expert beside it ([`SparseMoe`]).
+//!
+//! A routed block's weights are the stacks of the experts this rank holds, in the order of the
+//! block's slots ([`crate::ops::moe`]), loaded by the model package from its checkpoint in the
+//! representation it stores them in ([`Stacks`], `Held::modules`) for the experts
+//! [`Routing::held`] names.
 
 use std::ops::Range;
 
 use uniserve::Result;
-use uniserve::abi;
-use uniserve::checkpoint::Weights;
-use uniserve::compute::collective;
+use uniserve::compute::{self, collective};
 use uniserve::kernel::call;
-use uniserve::mesh::{Axis, DeviceMesh, Parallel};
+use uniserve::mesh::{Axis, DeviceMesh};
 use uniserve::tensor::{DType, Tensor};
 
-use super::layers::{Linear, Mlp};
+use super::experts::{Routes, Stacks};
+use super::layers::{Linear, Mlp, Partial, RowLinear};
 use crate::ops::{
-    ExpertExchange, ExpertExchangeArgs, Experts, ExpertsArgs, GatherGemm, GatherGemmArgs, MoeSort,
-    MoeSortArgs, MoeUnpermute, MoeUnpermuteArgs, RouteGemm, RouteGemmArgs, SigmoidGatedAdd,
-    SigmoidGatedAddArgs, SiluAndMul, SiluAndMulArgs, SmallMoe, SmallMoeArgs, TopkSoftmax,
-    TopkSoftmaxArgs, activation,
+    SigmoidGatedAdd, SigmoidGatedAddArgs, SiluAndMul, SiluAndMulArgs,
+    TensorExt, TopkSoftmax, TopkSoftmaxArgs, activation,
 };
-
-/// Extension trait on [`Weights`] for loading per-expert stacked MoE weights with declared shapes.
-pub trait WeightsExt {
-    /// Loads stacked `(up_gate, down)` tensors of shape
-    /// `[slots.len(), 2 * columns.len(), hidden]` and `[slots.len(), hidden, columns.len()]`.
-    ///
-    /// Under `load_format = "dummy"`, routes directly through [`uniserve::checkpoint::Load`] so no
-    /// checkpoint weight files are opened.
-    fn experts(
-        &self,
-        projections: [&str; 3],
-        block: (usize, &str),
-        slots: Range<usize>,
-        columns: Range<usize>,
-        hidden: usize,
-    ) -> Result<(Tensor, Tensor)>;
-}
-
-impl WeightsExt for Weights<'_> {
-    fn experts(
-        &self,
-        projections: [&str; 3],
-        (experts, block): (usize, &str),
-        slots: Range<usize>,
-        columns: Range<usize>,
-        hidden: usize,
-    ) -> Result<(Tensor, Tensor)> {
-        if self.format() == "dummy" {
-            let up_gate = self
-                .at("up_gate")
-                .tensor(&[slots.len(), 2 * columns.len(), hidden], Parallel::None)?;
-            let down = self
-                .at("down")
-                .tensor(&[slots.len(), hidden, columns.len()], Parallel::None)?;
-            return Ok((up_gate, down));
-        }
-
-        let (mut up_gate, mut down) = (Tensor::unbound(), Tensor::unbound());
-        call::<Experts>(ExpertsArgs {
-            list: self.path(),
-            projections: &projections.join(","),
-            experts,
-            block,
-            first: slots.start,
-            held: slots.len(),
-            first_column: columns.start,
-            columns: columns.len(),
-            hidden,
-            dtype: abi::dtype_code(self.dtype()) as usize,
-            up_gate: &mut up_gate,
-            down: &mut down,
-        })?;
-        Ok((up_gate, down))
-    }
-}
 
 /// How a routed block selects experts.
 #[derive(Clone, Debug)]
@@ -79,91 +27,115 @@ pub struct Routing {
     pub experts: usize,
     pub top: usize,
     pub renormalize: bool,
+    /// The block's name among the deployment's routed blocks (`moe_config.expert_order`), empty
+    /// for a block outside the decoder stack.
     pub block: String,
 }
 
+/// The experts of a routed block one rank holds.
+#[derive(Clone, Debug)]
+pub struct Held {
+    /// The experts the rank's slots hold, in slot order: what its stacks are loaded from.
+    pub experts: Vec<usize>,
+    /// The first slot the rank holds: its slots are `first .. first + experts.len()`.
+    pub first: usize,
+    /// The slot of every expert of the block, `[experts]`: where the deployment's expert order
+    /// puts it, the expert's own id without one.
+    pub slots: Vec<u32>,
+}
+
 impl Routing {
-    /// The experts this rank's slots hold, in slot order.
-    pub fn held(&self, mesh: &DeviceMesh) -> Result<Vec<usize>> {
+    /// Declares the block to the base, each expert `width` columns wide on this rank, and the
+    /// experts the rank `mesh` places holds: its window of the block's slots, which the
+    /// deployment's expert order of the block fills, or the checkpoint's own order without one.
+    ///
+    /// # Errors
+    ///
+    /// The base's refusal of the declaration, or an order that is no permutation of the block's
+    /// experts.
+    pub fn held(&self, mesh: &DeviceMesh, width: usize) -> Result<Held> {
+        let order = uniserve::base::routed(&self.block, self.experts, self.top, width)?;
         let window = mesh.experts.range(self.experts);
-        let order = match self.block.as_str() {
-            "" => Vec::new(),
-            block => uniserve::base::expert_order(block)?,
-        };
         if order.is_empty() {
-            return Ok(window.collect());
+            return Ok(Held {
+                experts: window.clone().collect(),
+                first: window.start,
+                slots: (0..self.experts as u32).collect(),
+            });
         }
 
-        let mut sorted = order.clone();
-        sorted.sort_unstable();
-        if !sorted.iter().copied().eq(0..self.experts as u32) {
+        let mut slots = vec![u32::MAX; self.experts];
+        for (slot, expert) in order.iter().enumerate() {
+            match slots.get_mut(*expert as usize) {
+                Some(entry) if *entry == u32::MAX => *entry = slot as u32,
+                _ => {
+                    return Err(uniserve::Error::new(format!(
+                        "the order of {} is no permutation of its {} experts",
+                        self.block, self.experts
+                    )));
+                }
+            }
+        }
+        if order.len() != self.experts {
             return Err(uniserve::Error::new(format!(
-                "the order of {} is no permutation of its {} experts",
-                self.block, self.experts
+                "the order of {} names {} of its {} experts",
+                self.block,
+                order.len(),
+                self.experts
             )));
         }
-        Ok(order[window]
-            .iter()
-            .map(|expert| *expert as usize)
-            .collect())
+        Ok(Held {
+            experts: order[window.clone()]
+                .iter()
+                .map(|expert| *expert as usize)
+                .collect(),
+            first: window.start,
+            slots,
+        })
     }
 }
 
-/// A block of routed experts on one rank.
+/// A block of routed experts on one rank: the router's choice over its scores, and the held
+/// experts' products of each token's routes.
 pub struct Moe {
-    router: Linear,
-    up_gate: Tensor,
-    down: Tensor,
+    stacks: Stacks,
+    /// `[experts]` U32 on the device: each expert's slot ([`Held::slots`]).
+    slots: Tensor,
     routing: Routing,
-    held: Range<usize>,
-    reduces: bool,
+    first: usize,
+    /// The axis this rank's sum of its experts' products runs over: the tensor axis when its
+    /// ranks hold different experts or blocks of every expert's width, none when the rank holds
+    /// every expert whole or an expert group exchanges the routes.
+    over: Option<Axis>,
     exchanges: bool,
 }
 
 impl Moe {
+    /// The block over the stacks of the experts `held` names, in the representation their
+    /// checkpoint stores them in ([`Stacks`]), at the rank `mesh` places.
     pub fn new(
-        router: Linear,
-        (up_gate, down): (Tensor, Tensor),
+        stacks: Stacks,
         routing: Routing,
+        held: &Held,
         mesh: &DeviceMesh,
-    ) -> Self {
-        Self {
-            held: mesh.experts.range(routing.experts),
-            reduces: mesh.tensor.parts > 1,
-            exchanges: mesh.exchanges_experts(),
-            router,
-            up_gate,
-            down,
+    ) -> Result<Self> {
+        let slots = Tensor::host(&held.slots, &[held.slots.len()])?.to_device(stacks.tensor())?;
+        let exchanges = mesh.exchanges_experts();
+
+        Ok(Self {
+            over: (mesh.tensor.parts > 1 && !exchanges).then_some(Axis::Tensor),
+            first: held.first,
+            exchanges,
+            stacks,
+            slots,
             routing,
-        }
+        })
     }
 
-    /// Whether [`Self::forward`] sums local routed partials via a tensor-parallel `all_reduce`
-    /// (as opposed to full expert exchange or single-rank execution).
-    pub fn reduces_locally(&self) -> bool {
-        self.reduces && !self.exchanges
-    }
-
-    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let mut routed = self.forward_partial(x)?;
-        if self.reduces_locally() {
-            collective::all_reduce(Axis::Tensor, &mut routed)?;
-        }
-        Ok(routed)
-    }
-
-    /// Computes this rank's routed expert output without performing the trailing tensor-parallel
-    /// `all_reduce` (when `!self.exchanges`), so [`SparseMoe`] can fold its local shared-expert
-    /// partial into `routed` and issue a single `all_reduce` per layer.
-    pub fn forward_partial(&self, x: &Tensor) -> Result<Tensor> {
-        let scores = self.router.forward(x)?;
-        self.forward_partial_with_scores(x, &scores)
-    }
-
-    /// Computes this rank's routed expert output from precomputed router `scores` (`[tokens,
-    /// experts]`, possibly strided from a fused router+gate projection), without performing the
-    /// trailing tensor-parallel `all_reduce` when `!self.exchanges`.
-    pub fn forward_partial_with_scores(&self, x: &Tensor, scores: &Tensor) -> Result<Tensor> {
+    /// The block's output over `x`, `[tokens, hidden]`, from the router's `scores`
+    /// (`[tokens, experts]`, possibly a strided view of a fused projection): this rank's addend
+    /// of the routes' weighted sum.
+    pub fn forward(&self, x: &Tensor, scores: &Tensor) -> Result<Partial> {
         let tokens = x.len();
         let top = self.routing.top;
 
@@ -173,100 +145,48 @@ impl Moe {
             scores,
             top,
             renormalize: self.routing.renormalize,
+            slots: &self.slots,
             block: &self.routing.block,
             ids: &mut ids,
             weights: &mut weights,
         })?;
 
-        if self.exchanges {
-            let mut routed = x.like();
-            call::<ExpertExchange>(ExpertExchangeArgs {
-                hidden: x,
-                ids: &ids,
-                weights: &weights,
-                up_gate: &self.up_gate,
-                down: &self.down,
-                experts: self.routing.experts,
-                activation: activation::SILU,
-                out: &mut routed,
-            })?;
-            return Ok(routed);
-        }
-
-        let down_shape = self.down.shape();
-        let hidden = x.width();
-        let intermediate = down_shape.get(2).copied().unwrap_or(0);
-        // For tiny batches (`tokens <= 8`, e.g. BS=1 verify and BS=1..8 draft steps where each
-        // active expert sees ~1 token) on BF16 dense experts, bypass MoE sort + 128-row padded
-        // grouped GEMM. Above 8 tokens, multiple tokens share experts and CuTe DSL tcgen05 Tensor
-        // Cores dominate.
-        let fc2_smem = top * (intermediate * 2 + 8);
-        if tokens > 0
-            && tokens <= 8
-            && x.dtype() == DType::Bf16
-            && self.up_gate.dtype() == DType::Bf16
-            && self.down.dtype() == DType::Bf16
-            && hidden > 0
-            && hidden <= 8192
-            && hidden.is_multiple_of(8)
-            && intermediate > 0
-            && intermediate.is_multiple_of(8)
-            && fc2_smem <= 48 * 1024
-        {
-            let mut routed = x.like();
-            call::<SmallMoe>(SmallMoeArgs {
-                hidden: x,
-                up_gate: &self.up_gate,
-                down: &self.down,
-                ids: &ids,
-                weights: &weights,
-                first: self.held.start,
-                held: self.held.len(),
-                out: &mut routed,
-            })?;
-            drop((ids, weights));
-            return Ok(routed);
-        }
-
-        let mut maps = Tensor::unbound();
-        call::<MoeSort>(MoeSortArgs {
-            ids: &ids,
-            weights: &weights,
-            experts: self.routing.experts,
-            first: self.held.start,
-            held: self.held.len(),
-            maps: &mut maps,
-        })?;
-
-        let mut gated = Tensor::unbound();
-        call::<GatherGemm>(GatherGemmArgs {
-            hidden: x,
-            up_gate: &self.up_gate,
-            ids: &ids,
-            maps: &maps,
-            activation: activation::SILU,
-            out: &mut gated,
-        })?;
-        let mut products = Tensor::unbound();
-        call::<RouteGemm>(RouteGemmArgs {
-            gated: &gated,
-            down: &self.down,
-            ids: &ids,
-            maps: &maps,
-            out: &mut products,
-        })?;
-        drop(gated);
-
+        // An expert group's rows go to the ranks that hold their experts, whose products of
+        // every rank's rows come back summed; a rank of no group computes its own rows over the
+        // experts it holds.
         let mut routed = x.like();
-        call::<MoeUnpermute>(MoeUnpermuteArgs {
-            products: &products,
-            maps: &maps,
-            weights: &weights,
-            out: &mut routed,
-        })?;
-        drop((products, maps, ids, weights));
+        if self.exchanges {
+            let mut dispatched = collective::dispatch(Axis::Experts, x, &ids, &weights)?;
+            drop((ids, weights));
 
-        Ok(routed)
+            let received = (&dispatched.hidden, &dispatched.ids, &dispatched.weights);
+            self.products(received, &dispatched.live, &mut dispatched.sums)?;
+            collective::combine(dispatched, &mut routed)?;
+            return Ok(Partial::from(routed));
+        }
+
+        self.products((x, &ids, &weights), &compute::live_rows()?, &mut routed)?;
+        Ok(Partial::new(routed, self.over))
+    }
+
+    /// The held experts' weighted sum of each row of `hidden` over its routes `ids` and
+    /// `weights`, the leading `live` rows holding a token, into `out`.
+    fn products(
+        &self,
+        (hidden, ids, weights): (&Tensor, &Tensor, &Tensor),
+        live: &Tensor,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        let routes = Routes {
+            hidden,
+            ids,
+            weights,
+            live,
+            experts: self.routing.experts,
+            first: self.first,
+            activation: activation::SILU,
+        };
+        self.stacks.products(routes, out)
     }
 
     /// Number of routed experts.
@@ -275,45 +195,56 @@ impl Moe {
     }
 }
 
-/// Routed experts with a sigmoid-gated shared expert.
+/// Routed experts with a sigmoid-gated shared expert beside them:
+/// `out = routed(x) + sigmoid(shared_gate(x)) · shared(x)`.
 pub struct SparseMoe {
     experts: Moe,
     gate: SparseGate,
 }
 
 enum SparseGate {
+    /// The router, the shared expert and its gate, each its own projection.
     Separate {
+        router: Linear,
         shared_expert: Mlp,
         shared_gate: Linear,
     },
+    /// The router and the shared expert's gate as one `[experts + 1, hidden]` projection.
     Fused {
         shared_expert: Mlp,
         fused_gate: Linear,
     },
     /// Single `[experts + gate_stride + 2 * local_intermediate, hidden]` projection producing
     /// `[router_scores | shared_expert_gate (padded to 8-row alignment) | shared_gate_proj |
-    /// shared_up_proj]` in one 16-byte-aligned GEMM.
+    /// shared_up_proj]` in one 16-byte-aligned GEMM, and the shared expert's down projection.
     FusedWithShared {
         projection: Linear,
         gate_stride: usize,
         local_intermediate: usize,
-        down: Linear,
+        down: RowLinear,
     },
 }
 
 impl SparseMoe {
-    pub fn new(experts: Moe, shared_expert: Mlp, shared_expert_gate: Linear) -> Self {
+    /// The block with its own `router`, `shared_expert` and `shared_expert_gate` projections.
+    pub fn new(
+        experts: Moe,
+        router: Linear,
+        shared_expert: Mlp,
+        shared_expert_gate: Linear,
+    ) -> Self {
         Self {
             experts,
             gate: SparseGate::Separate {
+                router,
                 shared_expert,
                 shared_gate: shared_expert_gate,
             },
         }
     }
 
-    /// Constructs a [`SparseMoe`] whose router and shared-expert gate weights are concatenated
-    /// into one `[experts + 1, hidden]` linear projection (`-1` GEMM per MoE layer).
+    /// The block whose router and shared-expert gate weights are concatenated into one
+    /// `[experts + 1, hidden]` linear projection (one GEMM fewer per layer).
     pub fn fused(experts: Moe, shared_expert: Mlp, fused_gate: Linear) -> Self {
         Self {
             experts,
@@ -324,15 +255,15 @@ impl SparseMoe {
         }
     }
 
-    /// Constructs a [`SparseMoe`] whose router, shared-expert gate (padded to `gate_stride` rows
-    /// for 16-byte Blackwell GEMM and strided-load alignment), and shared-expert `gate_proj` +
-    /// `up_proj` weights are concatenated into one projection (`-2` GEMMs per MoE layer).
+    /// The block whose router, shared-expert gate (padded to `gate_stride` rows for 16-byte
+    /// Blackwell GEMM and strided-load alignment), and shared-expert `gate_proj` + `up_proj`
+    /// weights are concatenated into one projection (two GEMMs fewer per layer).
     pub fn fused_with_shared(
         experts: Moe,
         projection: Linear,
         gate_stride: usize,
         local_intermediate: usize,
-        down: Linear,
+        down: RowLinear,
     ) -> Self {
         Self {
             experts,
@@ -345,7 +276,10 @@ impl SparseMoe {
         }
     }
 
-    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+    /// The block's output over `x`: this rank's addend of the routed experts' and the gated
+    /// shared expert's sum, which reduces once.
+    pub fn forward(&self, x: &Tensor) -> Result<Partial> {
+        let experts = self.experts.experts();
         match &self.gate {
             SparseGate::FusedWithShared {
                 projection,
@@ -353,109 +287,79 @@ impl SparseMoe {
                 local_intermediate,
                 down,
             } => {
-                let fuse_all_reduce = self.experts.reduces_locally() && down.reduces();
-                let num_experts = self.experts.experts();
                 let combined = projection.forward(x)?;
-                let scores = combined.narrow(1, 0, num_experts)?;
-                let gate = combined.narrow(1, num_experts, 1)?;
-                let sh_base = num_experts + *gate_stride;
-                let sh_gate = combined.narrow(1, sh_base, *local_intermediate)?;
-                let sh_up =
-                    combined.narrow(1, sh_base + *local_intermediate, *local_intermediate)?;
+                let scores = combined.narrow(1, 0, experts)?;
+                let gate = combined.narrow(1, experts, 1)?;
+                let shared = experts + *gate_stride;
+                let shared_gate = combined.narrow(1, shared, *local_intermediate)?;
+                let shared_up =
+                    combined.narrow(1, shared + *local_intermediate, *local_intermediate)?;
 
-                let mut routed = self.experts.forward_partial_with_scores(x, &scores)?;
-                if !fuse_all_reduce && self.experts.reduces_locally() {
-                    collective::all_reduce(Axis::Tensor, &mut routed)?;
-                }
-
-                let mut sh_hidden =
+                let routed = self.experts.forward(x, &scores)?;
+                let mut hidden =
                     Tensor::temporary(&[x.len(), *local_intermediate], combined.dtype());
                 call::<SiluAndMul>(SiluAndMulArgs {
-                    gate: &sh_gate,
-                    up: &sh_up,
-                    out: &mut sh_hidden,
+                    gate: &shared_gate,
+                    up: &shared_up,
+                    out: &mut hidden,
                 })?;
-                drop((scores, sh_gate, sh_up));
+                drop((scores, shared_gate, shared_up));
 
-                // When both routed and shared experts sum over the same tensor-parallel axis, fold
-                // `sigmoid(gate) · shared_partial` into `routed_partial` locally before a single
-                // `all_reduce`, eliminating 1 redundant collective per MoE layer.
-                let update = if fuse_all_reduce {
-                    down.forward_partial(&sh_hidden)?
-                } else {
-                    down.forward(&sh_hidden)?
-                };
-                drop(sh_hidden);
-
-                call::<SigmoidGatedAdd>(SigmoidGatedAddArgs {
-                    update: &update,
-                    gate: &gate,
-                    target: &mut routed,
-                })?;
-                drop((update, gate, combined));
-                if fuse_all_reduce {
-                    collective::all_reduce(Axis::Tensor, &mut routed)?;
-                }
-                Ok(routed)
+                let update = down.forward(&hidden)?;
+                drop(hidden);
+                gated_sum(routed, update, &gate)
             }
             SparseGate::Fused {
                 shared_expert,
                 fused_gate,
             } => {
-                let fuse_all_reduce = self.experts.reduces_locally() && shared_expert.reduces();
-                let num_experts = self.experts.experts();
                 let combined = fused_gate.forward(x)?;
-                let scores = combined.narrow(1, 0, num_experts)?;
-                let gate = combined.narrow(1, num_experts, 1)?;
-                let mut routed = self.experts.forward_partial_with_scores(x, &scores)?;
-                if !fuse_all_reduce && self.experts.reduces_locally() {
-                    collective::all_reduce(Axis::Tensor, &mut routed)?;
-                }
+                let scores = combined.narrow(1, 0, experts)?;
+                let gate = combined.narrow(1, experts, 1)?;
+                let routed = self.experts.forward(x, &scores)?;
+                drop(scores);
 
-                let update = if fuse_all_reduce {
-                    shared_expert.forward_partial(x)?
-                } else {
-                    shared_expert.forward(x)?
-                };
-                call::<SigmoidGatedAdd>(SigmoidGatedAddArgs {
-                    update: &update,
-                    gate: &gate,
-                    target: &mut routed,
-                })?;
-                drop((update, gate, combined));
-                if fuse_all_reduce {
-                    collective::all_reduce(Axis::Tensor, &mut routed)?;
-                }
-                Ok(routed)
+                gated_sum(routed, shared_expert.forward(x)?, &gate)
             }
             SparseGate::Separate {
+                router,
                 shared_expert,
                 shared_gate,
             } => {
-                let fuse_all_reduce = self.experts.reduces_locally() && shared_expert.reduces();
-                let mut routed = if fuse_all_reduce {
-                    self.experts.forward_partial(x)?
-                } else {
-                    self.experts.forward(x)?
-                };
+                let routed = self.experts.forward(x, &router.forward(x)?)?;
                 let gate = shared_gate.forward(x)?;
 
-                let update = if fuse_all_reduce {
-                    shared_expert.forward_partial(x)?
-                } else {
-                    shared_expert.forward(x)?
-                };
-                call::<SigmoidGatedAdd>(SigmoidGatedAddArgs {
-                    update: &update,
-                    gate: &gate,
-                    target: &mut routed,
-                })?;
-                drop((update, gate));
-                if fuse_all_reduce {
-                    collective::all_reduce(Axis::Tensor, &mut routed)?;
-                }
-                Ok(routed)
+                gated_sum(routed, shared_expert.forward(x)?, &gate)
             }
         }
     }
+}
+
+/// `routed + sigmoid(gate) · update` of two sums: addends of one axis add before the sum's one
+/// reduction (the gate every rank holds whole scales each rank's addend), sums of different axes
+/// are each reduced first.
+fn gated_sum(routed: Partial, update: Partial, gate: &Tensor) -> Result<Partial> {
+    let (mut routed, update) = match routed.over() == update.over() {
+        true => (routed, update),
+        false => (
+            Partial::from(routed.reduce()?),
+            Partial::from(update.reduce()?),
+        ),
+    };
+
+    call::<SigmoidGatedAdd>(SigmoidGatedAddArgs {
+        update: update.value(),
+        gate,
+        target: routed.addend(),
+    })?;
+    Ok(routed)
+}
+
+/// The runs of a checkpoint's expert axis a stack of `held`'s experts reads, in slot order: one
+/// run of one expert per slot, which the deployment's expert order may permute.
+pub fn expert_runs(held: &Held) -> Vec<Range<usize>> {
+    held.experts
+        .iter()
+        .map(|expert| *expert..*expert + 1)
+        .collect()
 }

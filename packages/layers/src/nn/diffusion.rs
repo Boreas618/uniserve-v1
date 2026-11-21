@@ -8,15 +8,15 @@ use uniserve::kernel::call;
 use uniserve::mesh::{Axis, Parallel, Split};
 use uniserve::tensor::{DType, Tensor};
 
-use super::layers::{Linear, RmsNorm};
+use super::layers::{Linear, Partial, RmsNorm, RowLinear};
+use crate::quantization::Quantization;
 use crate::ops::{
-    ActAndMul, ActAndMulArgs, BroadcastAdd, BroadcastAddArgs, BroadcastMul, BroadcastMulArgs,
-    DenseAttentionVarlen, DenseAttentionVarlenArgs, ModulatedRmsNorm, ModulatedRmsNormArgs,
-    ModulatedRmsNormResidual, ModulatedRmsNormResidualArgs, Silu, SiluArgs, SparseAttention,
-    SparseAttentionArgs, TensorExt, VsaAddGatedTiles, VsaAddGatedTilesArgs, VsaComposeGatedRows,
-    VsaComposeGatedRowsArgs, VsaCompressPooled, VsaCompressPooledArgs, VsaPrepareTiles,
-    VsaPrepareTilesArgs, VsaScores, VsaScoresArgs, VsaSelectTiles, VsaSelectTilesArgs,
-    VsaZeroPadding, VsaZeroPaddingArgs, activation, made,
+    ActAndMul, ActAndMulArgs, DenseAttentionVarlen, DenseAttentionVarlenArgs, ModulatedRmsNorm,
+    ModulatedRmsNormArgs, ModulatedRmsNormResidual, ModulatedRmsNormResidualArgs, Silu, SiluArgs,
+    SparseAttention, SparseAttentionArgs, TensorExt, VsaAddGatedTiles, VsaAddGatedTilesArgs,
+    VsaComposeGatedRows, VsaComposeGatedRowsArgs, VsaCompressPooled, VsaCompressPooledArgs,
+    VsaPrepareTiles, VsaPrepareTilesArgs, VsaScores, VsaScoresArgs, VsaSelectTiles,
+    VsaSelectTilesArgs, VsaZeroPadding, VsaZeroPaddingArgs, activation, made,
 };
 
 /// `x · sigmoid(x)`.
@@ -31,7 +31,7 @@ fn vector(table: &Tensor, width: usize, index: usize) -> Result<Tensor> {
 /// Packed SwiGLU feed-forward network (`net.0.proj`, `net.2`).
 pub struct FeedForward {
     inputs: Inputs,
-    down: Linear,
+    down: RowLinear,
     stepwise: bool,
 }
 
@@ -43,27 +43,34 @@ enum Inputs {
 impl FeedForward {
     pub fn new(
         weights: Weights<'_>,
-        hidden: usize,
-        intermediate: usize,
+        quantization: &Quantization,
+        (hidden, intermediate): (usize, usize),
         stepwise: bool,
     ) -> Result<Self> {
-        Self::split(weights, hidden, intermediate, stepwise, Split::WHOLE)
+        Self::split(weights, quantization, (hidden, intermediate), stepwise, Split::WHOLE)
     }
 
     pub fn split(
         weights: Weights<'_>,
-        hidden: usize,
-        intermediate: usize,
+        quantization: &Quantization,
+        (hidden, intermediate): (usize, usize),
         stepwise: bool,
         tensor: Split,
     ) -> Result<Self> {
         let packed = weights.at("net.0.proj");
         let inputs = match tensor.parts {
-            1 => Inputs::Packed(Linear::new(packed, hidden, 2 * intermediate, Parallel::None)?),
+            1 => Inputs::Packed(Linear::new(
+                packed,
+                quantization,
+                hidden,
+                2 * intermediate,
+                Parallel::None,
+            )?),
             parts => {
                 let block = |index: u32| {
                     Linear::new(
                         packed.clone(),
+                        quantization,
                         hidden,
                         2 * intermediate,
                         Parallel::Column(Split {
@@ -78,19 +85,16 @@ impl FeedForward {
                 }
             }
         };
-        let down = match tensor.parts {
-            1 => Parallel::None,
-            _ => Parallel::Row(tensor),
-        };
-
         Ok(Self {
             inputs,
-            down: Linear::new(weights.at("net.2"), intermediate, hidden, down)?,
+            down: RowLinear::new(weights.at("net.2"), quantization, intermediate, hidden, tensor)?,
             stepwise,
         })
     }
 
-    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+    /// The network's output over `x`: this rank's addend of the down projection's sum over the
+    /// tensor axis.
+    pub fn forward(&self, x: &Tensor) -> Result<Partial> {
         let gated = match &self.inputs {
             Inputs::Packed(packed) => {
                 let packed = packed.forward(x)?;
@@ -139,16 +143,20 @@ pub struct DenseAttention {
 impl DenseAttention {
     pub fn new(
         weights: Weights<'_>,
+        quantization: &Quantization,
         hidden: usize,
         (heads, head_dim): (usize, usize),
         eps: f32,
     ) -> Result<Self> {
         let inner = heads * head_dim;
+        let projection = |name: &str, (input, output): (usize, usize)| {
+            Linear::new(weights.at(name), quantization, input, output, Parallel::None)
+        };
         Ok(Self {
-            query: Linear::new(weights.at("to_q"), hidden, inner, Parallel::None)?,
-            key: Linear::new(weights.at("to_k"), hidden, inner, Parallel::None)?,
-            value: Linear::new(weights.at("to_v"), hidden, inner, Parallel::None)?,
-            output: Linear::new(weights.at("to_out.0"), inner, hidden, Parallel::None)?,
+            query: projection("to_q", (hidden, inner))?,
+            key: projection("to_k", (hidden, inner))?,
+            value: projection("to_v", (hidden, inner))?,
+            output: projection("to_out.0", (inner, hidden))?,
             query_norm: RmsNorm::new(weights.at("norm_q"), head_dim, eps)?,
             key_norm: RmsNorm::new(weights.at("norm_k"), head_dim, eps)?,
             heads,
@@ -198,16 +206,25 @@ pub struct TimestepEmbedding {
 impl TimestepEmbedding {
     pub fn new(
         weights: Weights<'_>,
-        input: usize,
-        hidden: usize,
-        output: usize,
+        quantization: &Quantization,
+        (input, hidden, output): (usize, usize, usize),
         dtype: DType,
     ) -> Result<Self> {
         Ok(Self {
-            first: Linear::biased(weights.at("linear_1"), input, hidden, Parallel::None)?
-                .to_dtype(dtype)?,
-            second: Linear::biased(weights.at("linear_2"), hidden, output, Parallel::None)?
-                .to_dtype(dtype)?,
+            first: Linear::biased(
+                weights.at("linear_1").with_dtype(dtype),
+                quantization,
+                input,
+                hidden,
+                Parallel::None,
+            )?,
+            second: Linear::biased(
+                weights.at("linear_2").with_dtype(dtype),
+                quantization,
+                hidden,
+                output,
+                Parallel::None,
+            )?,
         })
     }
 
@@ -306,24 +323,11 @@ impl AdaLnBlock {
         })?;
         drop(update);
 
-        let projected = self.ff.forward(&normalized)?;
+        let projected = self.ff.forward(&normalized)?.reduce()?;
         drop(normalized);
         let gate = stage(5)?.contiguous()?.take(rows, 0)?;
-        let gated = made(|out| {
-            call::<BroadcastMul>(BroadcastMulArgs {
-                lhs: &gate,
-                rhs: &projected,
-                out,
-            })
-        })?;
-
-        made(|out| {
-            call::<BroadcastAdd>(BroadcastAddArgs {
-                lhs: &residual,
-                rhs: &gated,
-                out,
-            })
-        })
+        let gated = gate.broadcast_mul(&projected)?;
+        residual.broadcast_add(&gated)
     }
 }
 

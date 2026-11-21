@@ -46,13 +46,15 @@ macro_rules! operator {
     (@type $lifetime:lifetime, float) => { f32 };
     (@type $lifetime:lifetime, integer) => { usize };
 
-    (@arg read, $value:expr) => { uniserve::kernel::Arg::Read($value) };
+    // A read may be unbound (a field the base lends none of, such as an absent bias): it crosses
+    // an instance boundary as no handle and is read back as unbound.
+    (@arg read, $value:expr) => { uniserve::kernel::Arg::read_bound($value) };
     (@arg write, $value:expr) => { uniserve::kernel::Arg::Write(&mut *$value) };
     (@arg output, $value:expr) => { uniserve::kernel::Arg::Output(&mut *$value) };
-    (@arg float, $value:expr) => { uniserve::kernel::Arg::Float($value) };
-    (@arg integer, $value:expr) => { uniserve::kernel::Arg::Integer($value) };
+    (@arg float, $value:expr) => { uniserve::kernel::Arg::from($value) };
+    (@arg integer, $value:expr) => { uniserve::kernel::Arg::from($value) };
 
-    (@from read, $value:ident) => { $value.read()? };
+    (@from read, $value:ident) => { $value.bound()? };
     (@from write, $value:ident) => { $value.write()? };
     (@from output, $value:ident) => { $value.output()? };
     (@from float, $value:ident) => { $value.float()? };
@@ -134,7 +136,7 @@ impl Op for Embedding {
         vec![
             Arg::Read(arguments.ids),
             Arg::Read(arguments.table),
-            Arg::Integer(arguments.first),
+            Arg::from(arguments.first),
             Arg::Write(arguments.out),
         ]
     }
@@ -212,7 +214,7 @@ impl Op for Mxfp8Gemm {
             Arg::Read(arguments.a_scale),
             Arg::Read(arguments.weight),
             Arg::Read(arguments.w_scale),
-            Arg::Integer(arguments.groups),
+            Arg::from(arguments.groups),
             Arg::Write(arguments.out),
         ]
     }
@@ -314,8 +316,8 @@ impl Op for AddRmsNorm {
             Arg::Read(arguments.x),
             Arg::Write(arguments.residual),
             Arg::Read(arguments.weight),
-            Arg::Float(arguments.eps),
-            Arg::Integer(usize::from(arguments.centred)),
+            Arg::from(arguments.eps),
+            Arg::from(usize::from(arguments.centred)),
             Arg::Write(arguments.out),
         ]
     }
@@ -327,7 +329,53 @@ impl Op for AddRmsNorm {
             residual: residual.write()?,
             weight: weight.read()?,
             eps: eps.float()?,
-            centred: centred.integer()? != 0,
+            centred: centred.integer::<u64>()? != 0,
+            out: out.write()?,
+        })
+    }
+}
+
+/// `x = all_reduce(x)` along `axis`, `residual = x + residual`, then
+/// `out = rms_norm(residual) · weight` (or `· (1 + weight)`).
+pub struct AllReduceAddRmsNorm;
+
+pub struct AllReduceAddRmsNormArgs<'a> {
+    pub axis: usize,
+    pub x: &'a mut Tensor,
+    pub residual: &'a mut Tensor,
+    pub weight: &'a Tensor,
+    pub eps: f32,
+    pub centred: bool,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for AllReduceAddRmsNorm {
+    const NAME: &'static str = "all_reduce_add_rms_norm";
+    type Args<'a> = AllReduceAddRmsNormArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut AllReduceAddRmsNormArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::from(arguments.axis),
+            Arg::Write(arguments.x),
+            Arg::Write(arguments.residual),
+            Arg::Read(arguments.weight),
+            Arg::from(arguments.eps),
+            Arg::from(usize::from(arguments.centred)),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<Arg<'a>>,
+    ) -> uniserve::Result<AllReduceAddRmsNormArgs<'a>> {
+        let [axis, x, residual, weight, eps, centred, out] = listed(Self::NAME, arguments)?;
+        Ok(AllReduceAddRmsNormArgs {
+            axis: axis.integer()?,
+            x: x.write()?,
+            residual: residual.write()?,
+            weight: weight.read()?,
+            eps: eps.float()?,
+            centred: centred.integer::<u64>()? != 0,
             out: out.write()?,
         })
     }
@@ -352,8 +400,8 @@ impl Op for RmsNorm {
         vec![
             Arg::Read(arguments.x),
             Arg::Read(arguments.weight),
-            Arg::Float(arguments.eps),
-            Arg::Integer(usize::from(arguments.centred)),
+            Arg::from(arguments.eps),
+            Arg::from(usize::from(arguments.centred)),
             Arg::Write(arguments.out),
         ]
     }
@@ -364,7 +412,7 @@ impl Op for RmsNorm {
             x: x.read()?,
             weight: weight.read()?,
             eps: eps.float()?,
-            centred: centred.integer()? != 0,
+            centred: centred.integer::<u64>()? != 0,
             out: out.write()?,
         })
     }
@@ -416,8 +464,8 @@ impl Op for InvFreq {
 
     fn arguments<'a>(arguments: &'a mut InvFreqArgs<'_>) -> Vec<Arg<'a>> {
         vec![
-            Arg::Float(arguments.theta),
-            Arg::Integer(arguments.dim),
+            Arg::from(arguments.theta),
+            Arg::from(arguments.dim),
             Arg::Output(arguments.out),
         ]
     }
@@ -492,8 +540,8 @@ impl Op for QkNormRope {
             Arg::Read(arguments.key_weight),
             Arg::Read(arguments.cos),
             Arg::Read(arguments.sin),
-            Arg::Float(arguments.eps),
-            Arg::Integer(usize::from(arguments.centred)),
+            Arg::from(arguments.eps),
+            Arg::from(usize::from(arguments.centred)),
         ]
     }
 
@@ -508,12 +556,16 @@ impl Op for QkNormRope {
             cos: cos.read()?,
             sin: sin.read()?,
             eps: eps.float()?,
-            centred: centred.integer()? != 0,
+            centred: centred.integer::<u64>()? != 0,
         })
     }
 }
 
-/// Causal paged attention over a request's keys and values.
+/// Writes a step's `key` and `value` into the [`KEYS`](crate::ops::KEYS) and
+/// [`VALUES`](crate::ops::VALUES) of layer `layer` of the appended context whose present half is
+/// `present`, then attends each of the step's `query` tokens causally over the positions its row
+/// holds: `out` is `[tokens, heads, head_dim]` in the query's type, each query head reading the
+/// key-value head of its group. `max_kv_len` is the longest key run the deployment serves.
 pub struct PagedAttention;
 
 pub struct PagedAttentionArgs<'a> {
@@ -539,9 +591,9 @@ impl Op for PagedAttention {
             Arg::Read(arguments.value),
             Arg::Read(arguments.past),
             Arg::Write(arguments.present),
-            Arg::Integer(arguments.layer),
-            Arg::Float(arguments.scale),
-            Arg::Integer(arguments.max_kv_len),
+            Arg::from(arguments.layer),
+            Arg::from(arguments.scale),
+            Arg::from(arguments.max_kv_len),
             Arg::Write(arguments.out),
         ]
     }
@@ -611,8 +663,8 @@ impl Op for VocabUnpad {
     fn arguments<'a>(arguments: &'a mut VocabUnpadArgs<'_>) -> Vec<Arg<'a>> {
         vec![
             Arg::Read(arguments.projected),
-            Arg::Integer(arguments.vocabulary),
-            Arg::Integer(arguments.ranks),
+            Arg::from(arguments.vocabulary),
+            Arg::from(arguments.ranks),
             Arg::Write(arguments.out),
         ]
     }
@@ -653,7 +705,7 @@ impl Op for Contiguous {
     }
 }
 
-/// The activations [`ActAndMul`] and [`super::GatherGemm`] apply.
+/// The activations [`ActAndMul`] and [`super::FusedMoe`] apply.
 pub mod activation {
     pub const SILU: usize = 0;
     pub const GELU: usize = 1;
@@ -680,8 +732,8 @@ impl Op for ActAndMul {
         vec![
             Arg::Read(arguments.gate),
             Arg::Read(arguments.value),
-            Arg::Integer(arguments.activation),
-            Arg::Integer(arguments.stepwise),
+            Arg::from(arguments.activation),
+            Arg::from(arguments.stepwise),
             Arg::Output(arguments.out),
         ]
     }
@@ -719,8 +771,8 @@ impl Op for GatedRmsNorm {
             Arg::Read(arguments.x),
             Arg::Read(arguments.gate),
             Arg::Read(arguments.weight),
-            Arg::Float(arguments.eps),
-            Arg::Integer(usize::from(arguments.sigmoid)),
+            Arg::from(arguments.eps),
+            Arg::from(usize::from(arguments.sigmoid)),
             Arg::Write(arguments.out),
         ]
     }
@@ -732,7 +784,7 @@ impl Op for GatedRmsNorm {
             gate: gate.read()?,
             weight: weight.read()?,
             eps: eps.float()?,
-            sigmoid: sigmoid.integer()? != 0,
+            sigmoid: sigmoid.integer::<u64>()? != 0,
             out: out.write()?,
         })
     }

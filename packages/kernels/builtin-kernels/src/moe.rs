@@ -1,386 +1,613 @@
-//! Mixture-of-experts built-in kernels compiled into `uniserve-builtins`.
+//! Mixture-of-experts kernels: the router's choice of experts (`topk_softmax`), the routed
+//! experts' products of a rank's held experts (`fused_moe`), and the gated add that joins a
+//! shared expert to them (`sigmoid_gated_add`).
+//!
+//! `fused_moe` reads a block's BF16 stacks in trtllm-gen's `BlockMajorK` layout
+//! (`layers::ops::FusedMoe::UP_GATE`, `DOWN`) and computes every step with one of two tactics
+//! ([`Tactic`]): the routed products of trtllm-gen's batched-GEMM library over the routes sorted
+//! into tiles of each expert (`moe_sort`, the gated first product, the second product and the
+//! weighted combine, the pipeline FlashInfer's and vLLM's trtllm-gen MoE run), or, for a step
+//! whose routes cannot fill the smallest tile, the per-route products, which read the stacks in
+//! place and need no sort.
+//!
+//! The routed pipeline's stages that do not depend on the stacks' encoding are shared with the
+//! quantized routed experts (`quantized_moe`): the sort ([`sort`], [`Sorted`]), the choice of
+//! its tile ([`token_tile`]) and of the products' cluster ([`cluster`]), and the weighted
+//! combine ([`combine`]).
 
 use layers::ops::{
-    ExpertExchange, ExpertExchangeArgs, Experts, ExpertsArgs, GatherGemm, GatherGemmArgs, MoeSort,
-    MoeSortArgs, MoeUnpermute, MoeUnpermuteArgs, RouteGemm, RouteGemmArgs, SigmoidGatedAdd,
-    SigmoidGatedAddArgs, SmallMoe, SmallMoeArgs, TopkSoftmax, TopkSoftmaxArgs,
+    FusedMoe, FusedMoeArgs, SigmoidGatedAdd, SigmoidGatedAddArgs, TopkSoftmax, TopkSoftmaxArgs,
+    activation,
 };
-use uniserve::compute::{Arg, Constant, File, Grid, Source, Value};
+use uniserve::compute::{self, Arg, Constant, Grid, Source, Value};
 use uniserve::kernel::Kernel;
 use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result, base, compute, register};
+use uniserve::{Error, Result, register};
 
-use crate::triton::{dtype_of, launch_fill, native_dtype_code, numel, ptr, ptr_name, row_stride};
+use crate::triton::{I64_ARG, bound, native_dtype_code, numel, ptr, ptr_name, row_stride};
 
-/// MMA tile rows per expert group in `moe_sort` (`ops::moe::TILE.0`).
-const MOE_TILE: usize = 128;
+/// The routed products' MMA tile in weight rows: every module of the library's routed GEMMs,
+/// BF16 and NVFP4, is compiled for it (`mEpilogueTileM`).
+pub(crate) const TILE_COLUMNS: usize = 128;
 
-/// Worst-case tile count over `local_experts` (`ops::moe::max_tiles`).
-pub(crate) fn moe_max_tiles(tokens: usize, top: usize, local_experts: usize, tile: usize) -> usize {
-    let expanded = tokens * top;
-    if expanded <= local_experts || tile == 0 {
-        expanded
-    } else {
-        (expanded + (tile - 1) * local_experts) / tile
+/// The token tiles the library's routed GEMMs are compiled for, smallest first.
+pub(crate) const TILE_TOKENS: [usize; 5] = [8, 16, 32, 64, 128];
+
+/// The bytes of scratch the library's routed runners take: their workspace holds DeepSeek FP8's
+/// row maxima alone (`mUseDeepSeekFp8 = false` here), and the entry refuses a shorter one.
+pub(crate) const GEMM_WORKSPACE: usize = 65_536;
+
+/// The imbalance FlashInfer's tile choice allows the busiest expert over the even split of the
+/// routes (`flashinfer.utils.calculate_tile_tokens_dim`), as a ratio of tenths: 1.3.
+const IMBALANCE_TENTHS: usize = 13;
+
+/// The dynamic shared memory one block of a per-route kernel may take without opting in.
+const ROUTES_SHARED: usize = 48 * 1024;
+
+/// How `fused_moe` computes one step of a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tactic {
+    /// The per-route products (`moe/routes.cu`).
+    Routes,
+    /// The routed products over the routes sorted into tiles of `tile` rows of one expert,
+    /// launched in thread-block clusters of `cluster`.
+    Tiles {
+        tile: usize,
+        cluster: (usize, usize),
+    },
+}
+
+/// The tactic of a step of `tokens` rows, `top` routes each, over `held` experts of `width`
+/// columns and `hidden` features.
+///
+/// The tile is [`token_tile`]'s among the tiles the library holds BF16 kernels of for these
+/// extents: its kernels of 64 or more rows run in clusters of two alone ([`cluster`]), so over
+/// extents no cluster fills the largest tile is 32.
+///
+/// A step whose even split gives every expert no whole route (fewer routes than held experts)
+/// would run the smallest tile at most one-eighth full and pay the sort and the combine for
+/// it: it takes the per-route products, where their shared memory holds the step's rows.
+fn tactic(tokens: usize, top: usize, held: usize, (width, hidden): (usize, usize)) -> Tactic {
+    let routes = tokens * top;
+    let even = routes / held.max(1);
+    let staged = hidden * 2 <= ROUTES_SHARED && routes_down_shared(top, width) <= ROUTES_SHARED;
+    if even == 0 && staged && hidden.is_multiple_of(8) && width.is_multiple_of(8) {
+        return Tactic::Routes;
+    }
+
+    let tiles = match clustered((width, hidden)) {
+        true => &TILE_TOKENS[..],
+        false => &TILE_TOKENS[..3],
+    };
+    let tile = token_tile(routes, held, tiles);
+    let cluster = cluster(tile, (width, hidden));
+
+    Tactic::Tiles { tile, cluster }
+}
+
+/// The sort's token tile of a step of `routes` routes over `held` experts, among `tiles`
+/// (ascending): FlashInfer's choice (`flashinfer.utils.calculate_tile_tokens_dim`), the routes
+/// the busiest expert is expected to take — the even split `routes / held` scaled by
+/// [`IMBALANCE_TENTHS`] and rounded up to a power of two — or the largest tile when it takes
+/// more.
+///
+/// The choice reads the bucket's extents alone, never the routing, so every replay of a
+/// captured step launches the modules its capture compiled.
+pub(crate) fn token_tile(routes: usize, held: usize, tiles: &[usize]) -> usize {
+    let even = routes / held.max(1);
+    let busiest = (even * IMBALANCE_TENTHS / 10).max(1).next_power_of_two();
+    let largest = tiles[tiles.len() - 1];
+    tiles
+        .iter()
+        .copied()
+        .find(|tile| *tile >= busiest)
+        .unwrap_or(largest)
+}
+
+/// Whether a block of experts of `width` columns and `hidden` features fills the MMA of a
+/// cluster of two, whose 256 weight rows tile both products' row extents (`2 · width` and
+/// `hidden`).
+fn clustered((width, hidden): (usize, usize)) -> bool {
+    (2 * width).is_multiple_of(256) && hidden.is_multiple_of(256)
+}
+
+/// The thread-block cluster the routed products run a token tile of `tile` rows in, rows by
+/// columns: two along the rows from 64 rows up where the extents fill it ([`clustered`]), one
+/// otherwise.
+pub(crate) fn cluster(tile: usize, extents: (usize, usize)) -> (usize, usize) {
+    match tile >= 64 && clustered(extents) {
+        true => (2, 1),
+        false => (1, 1),
     }
 }
 
-/// Worst-case permuted row count (`ops::moe::max_permuted_rows`).
-pub(crate) fn moe_max_permuted_rows(
-    tokens: usize,
-    top: usize,
-    local_experts: usize,
-    tile: usize,
-) -> usize {
-    moe_max_tiles(tokens, top, local_experts, tile) * tile
+/// The shared memory of the per-route second product: the token's gated rows, its slots and
+/// its weights, in 16-byte units.
+fn routes_down_shared(top: usize, width: usize) -> usize {
+    (top * width * 2 + top * 8 + 15) & !15
 }
 
-fn topk_storage_kind(dtype: DType) -> Result<usize> {
+/// The most tiles `routes` routes over `held` experts can fill at `tile` rows a tile: every
+/// expert but one with a single route and the last with the rest (the bound of FlashInfer's
+/// `get_max_num_tiles`), so the sort's buffers hold any routing a captured shape can produce.
+pub(crate) fn max_tiles(routes: usize, held: usize, tile: usize) -> usize {
+    match routes <= held {
+        true => routes,
+        false => (routes + (tile - 1) * held) / tile,
+    }
+}
+
+const TOPK_SOFTMAX: Source = Source::Cuda {
+    files: &[
+        uniserve::kernel_file!("build.py", "moe/topk_softmax_build.py"),
+        uniserve::kernel_file!("topk_softmax.cu", "moe/topk_softmax.cu"),
+    ],
+    module: "build",
+};
+
+const SORT: Source = Source::Cuda {
+    files: &[
+        uniserve::kernel_file!("build.py", "moe/sort_build.py"),
+        uniserve::kernel_file!("sort.cpp", "moe/sort.cpp"),
+        uniserve::kernel_file!("sort_routing.cu", "moe/sort_routing.cu"),
+        uniserve::kernel_file!("sort.h", "moe/sort.h"),
+    ],
+    module: "build",
+};
+
+const GATE_UP: Source = Source::Cuda {
+    files: &[
+        uniserve::kernel_file!("build.py", "moe/gate_up_build.py"),
+        uniserve::kernel_file!("gate_up.cu", "moe/gate_up.cu"),
+        uniserve::kernel_file!("gate_up.h", "moe/gate_up.h"),
+        uniserve::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
+    ],
+    module: "build",
+};
+
+const DOWN: Source = Source::Cuda {
+    files: &[
+        uniserve::kernel_file!("build.py", "moe/down_build.py"),
+        uniserve::kernel_file!("down.cu", "moe/down.cu"),
+        uniserve::kernel_file!("down.h", "moe/down.h"),
+        uniserve::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
+    ],
+    module: "build",
+};
+
+const COMBINE: Source = Source::Cuda {
+    files: &[
+        uniserve::kernel_file!("build.py", "moe/combine_build.py"),
+        uniserve::kernel_file!("combine.cpp", "moe/combine.cpp"),
+        uniserve::kernel_file!("combine.h", "moe/combine.h"),
+    ],
+    module: "build",
+};
+
+const ROUTES: Source = Source::Cuda {
+    files: &[
+        uniserve::kernel_file!("build.py", "moe/routes_build.py"),
+        uniserve::kernel_file!("routes.cu", "moe/routes.cu"),
+    ],
+    module: "build",
+};
+
+const SIGMOID_GATED_ADD: Source = Source::Triton {
+    files: &[uniserve::kernel_file!(
+        "sigmoid_gated_add.py",
+        "moe/sigmoid_gated_add.py"
+    )],
+    module: "sigmoid_gated_add",
+    kernel: "_sigmoid_gated_add_kernel",
+};
+
+/// The storage kind the router kernel reads a score element as.
+fn score_kind(dtype: DType) -> Result<usize> {
     match dtype {
         DType::F32 => Ok(0),
         DType::Bf16 => Ok(1),
         DType::F16 => Ok(2),
         other => Err(Error::new(format!(
-            "topk_softmax expects f32, bf16, or f16 scores, not {}",
+            "topk_softmax reads f32, bf16 or f16 scores, not {}",
             other.name()
         ))),
     }
 }
 
-const SIGMOID_GATED_ADD_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "sigmoid_gated_add.py",
-        text: include_str!(
-            "../../../../backends/kernels/src/element/residual/sigmoid_gated_add.py"
-        ),
-    }],
-    module: "sigmoid_gated_add",
-    kernel: "_sigmoid_gated_add_kernel",
-};
+/// `topk_softmax` (`moe/topk_softmax.cu`): one warp a token; the step's live rows bound the
+/// expert load it counts.
+struct Router;
 
-const TOPK_SOFTMAX_SOURCE: Source = Source::Cuda {
-    files: &[
-        File {
-            path: "build.py",
-            text: include_str!("../../../../backends/kernels/src/moe/routing/build.py"),
-        },
-        File {
-            path: "topk_softmax.cu",
-            text: include_str!("../../../../backends/kernels/src/moe/routing/topk_softmax.cu"),
-        },
-    ],
-    module: "build",
-};
-
-const MOE_SORT_SOURCE: Source = Source::Cuda {
-    files: &[
-        File {
-            path: "build.py",
-            text: include_str!("../../../../backends/kernels/src/moe/sort/build.py"),
-        },
-        File {
-            path: "entry.cpp",
-            text: include_str!("../../../../backends/kernels/src/moe/sort/entry.cpp"),
-        },
-        File {
-            path: "routing.cu",
-            text: include_str!("../../../../backends/kernels/src/moe/sort/routing.cu"),
-        },
-    ],
-    module: "build",
-};
-
-const MOE_COMBINE_SOURCE: Source = Source::Cuda {
-    files: &[
-        File {
-            path: "build.py",
-            text: include_str!("../../../../backends/kernels/src/moe/combine/build.py"),
-        },
-        File {
-            path: "entry.cpp",
-            text: include_str!("../../../../backends/kernels/src/moe/combine/entry.cpp"),
-        },
-    ],
-    module: "build",
-};
-
-struct BuiltinTopkSoftmax;
-impl Kernel<TopkSoftmax> for BuiltinTopkSoftmax {
+impl Kernel<TopkSoftmax> for Router {
     fn launch(&self, a: TopkSoftmaxArgs<'_>) -> Result<()> {
         const WARPS: usize = 4;
 
-        let handled = base::device_step_tensors(
-            &format!("topk_softmax:{}", a.block),
-            &[
-                a.scores.handle() as u64,
-                a.top as u64,
-                u64::from(a.renormalize),
-                a.ids.handle() as u64,
-                a.weights.handle() as u64,
-            ],
-        )?;
-        if !handled.is_empty() {
-            return Ok(());
-        }
         let tokens = a.scores.len();
         let experts = a.scores.width();
         if tokens == 0 || experts == 0 {
             return Ok(());
         }
-        let score_kind = topk_storage_kind(a.scores.dtype())?;
-        // Without a per-expert scale vector, supply a unit FP32 scale (`weight * 1.0 == weight`
-        // bit-for-bit) so `scale_kind = 0` avoids needing a signed `-1` sentinel over WASM's
-        // unsigned integer argument channel.
-        let mut unit_scale = Tensor::temporary(&[experts], DType::F32);
-        launch_fill(&mut unit_scale, 1.0)?;
+        let live = compute::live_rows()?;
+        let mut load = compute::expert_load(a.block)?;
 
-        let constants: [Constant; 5] = [
+        let constants: [Constant; 4] = [
             ("experts", Value::from(experts)),
             ("top", Value::from(a.top)),
             ("warps", Value::from(WARPS)),
             ("scores", Value::Text(ptr_name(a.scores.dtype()))),
-            ("scale", Value::Text("*fp32")),
         ];
-        let program = compute::module(TOPK_SOFTMAX_SOURCE, &constants)?;
+        let program = compute::module(TOPK_SOFTMAX, &constants)?;
+        let load = match load.handle() {
+            0 => Arg::from(0),
+            _ => Arg::Write(&mut load),
+        };
         compute::launch(
             &program,
             Grid::linear(tokens.div_ceil(WARPS)),
             &mut [
                 Arg::Read(a.scores),
-                Arg::Integer(score_kind),
-                Arg::Integer(row_stride(a.scores)),
-                Arg::Integer(tokens),
-                Arg::Integer(experts),
-                Arg::Integer(a.top),
-                Arg::Integer(usize::from(a.renormalize)),
-                Arg::Read(&unit_scale),
-                Arg::Integer(0),
+                Arg::from(score_kind(a.scores.dtype())?),
+                Arg::from(row_stride(a.scores)),
+                Arg::from(tokens),
+                Arg::from(experts),
+                Arg::from(a.top),
+                Arg::from(usize::from(a.renormalize)),
                 Arg::Write(a.ids),
                 Arg::Write(a.weights),
-                Arg::Integer(0),
-                Arg::Integer(0),
-                Arg::Integer(0),
+                Arg::Read(a.slots),
+                bound(&live),
+                load,
             ],
         )
     }
 }
 
-struct BuiltinMoeSort;
-impl Kernel<MoeSort> for BuiltinMoeSort {
-    fn launch(&self, a: MoeSortArgs<'_>) -> Result<()> {
-        let handled = base::device_step_tensors(
-            "moe_sort",
-            &[
-                a.ids.handle() as u64,
-                a.weights.handle() as u64,
-                a.experts as u64,
-                a.first as u64,
-                a.held as u64,
-            ],
-        )?;
-        if let Some(&handle) = handled.first() {
-            *a.maps = Tensor::from_handle_raw(handle);
-            return Ok(());
-        }
-        let tokens = a.ids.len();
+/// `fused_moe` over BF16 stacks in the routed products' layout.
+struct Experts;
+
+impl Kernel<FusedMoe> for Experts {
+    fn launch(&self, a: FusedMoeArgs<'_>) -> Result<()> {
+        let tokens = a.hidden.len();
+        let hidden = a.hidden.width();
         let top = a.ids.width();
-        let tiles = moe_max_tiles(tokens, top, a.held, MOE_TILE).max(1);
-        let permuted = moe_max_permuted_rows(tokens, top, a.held, MOE_TILE).max(1);
-
-        let mut tile_to_expert = Tensor::temporary(&[tiles], DType::U32);
-        let mut tile_to_limit = Tensor::temporary(&[tiles], DType::U32);
-        let mut expanded_to_permuted = Tensor::temporary(&[tokens, top], DType::U32);
-        let mut permuted_to_expanded = Tensor::temporary(&[permuted], DType::U32);
-        let mut total_padded_tokens = Tensor::temporary(&[1], DType::U32);
-        let mut num_non_exiting_tiles = Tensor::temporary(&[1], DType::U32);
-        let mut permuted_to_token = Tensor::temporary(&[permuted], DType::U32);
-
-        if tokens > 0 && top > 0 {
-            let program = compute::module(MOE_SORT_SOURCE, &[])?;
-            compute::launch(
-                &program,
-                Grid::linear(1),
-                &mut [
-                    Arg::Read(a.ids),
-                    Arg::Read(a.weights),
-                    Arg::Write(&mut tile_to_expert),
-                    Arg::Write(&mut tile_to_limit),
-                    Arg::Write(&mut expanded_to_permuted),
-                    Arg::Write(&mut permuted_to_expanded),
-                    Arg::Write(&mut total_padded_tokens),
-                    Arg::Write(&mut num_non_exiting_tiles),
-                    Arg::Integer(tokens),
-                    Arg::Integer(top),
-                    Arg::Integer(a.experts),
-                    Arg::Integer(a.held),
-                    Arg::Integer(a.first),
-                    Arg::Integer(MOE_TILE),
-                    Arg::Integer(native_dtype_code(a.weights.dtype())),
-                    Arg::Integer(0),
-                    Arg::Write(&mut permuted_to_token),
-                ],
-            )?;
+        let [held, gated, contraction] = a.up_gate.shape()[..] else {
+            return Err(Error::new(format!(
+                "fused_moe's up_gate stack is [held, 2 · width, hidden], not {:?}",
+                a.up_gate.shape()
+            )));
+        };
+        let width = gated / 2;
+        if a.down.shape() != [held, hidden, width] || contraction != hidden {
+            return Err(Error::new(format!(
+                "fused_moe's stacks {:?} and {:?} over rows of {hidden}",
+                a.up_gate.shape(),
+                a.down.shape()
+            )));
         }
-        *a.maps = expanded_to_permuted;
-        Ok(())
-    }
-}
-
-struct BuiltinGatherGemm;
-impl Kernel<GatherGemm> for BuiltinGatherGemm {
-    fn launch(&self, a: GatherGemmArgs<'_>) -> Result<()> {
-        let handled = base::device_step_tensors(
-            "gather_gemm",
-            &[
-                a.hidden.handle() as u64,
-                a.up_gate.handle() as u64,
-                a.ids.handle() as u64,
-                a.maps.handle() as u64,
-                a.activation as u64,
-            ],
-        )?;
-        if let Some(&handle) = handled.first() {
-            *a.out = Tensor::from_handle_raw(handle);
+        if a.activation != activation::SILU {
+            return Err(Error::new(
+                "fused_moe's BF16 products gate with silu (SwiGLU) alone",
+            ));
+        }
+        if tokens == 0 || top == 0 {
             return Ok(());
         }
-        let up_shape = a.up_gate.shape();
-        let width = up_shape.get(1).copied().unwrap_or(2) / 2;
-        let routes = numel(&a.ids.shape()).max(1);
-        *a.out = Tensor::temporary(&[routes, width.max(1)], a.hidden.dtype());
-        Ok(())
-    }
-}
 
-struct BuiltinRouteGemm;
-impl Kernel<RouteGemm> for BuiltinRouteGemm {
-    fn launch(&self, a: RouteGemmArgs<'_>) -> Result<()> {
-        let handled = base::device_step_tensors(
-            "route_gemm",
-            &[
-                a.gated.handle() as u64,
-                a.down.handle() as u64,
-                a.ids.handle() as u64,
-                a.maps.handle() as u64,
-            ],
-        )?;
-        if let Some(&handle) = handled.first() {
-            *a.out = Tensor::from_handle_raw(handle);
-            return Ok(());
+        match tactic(tokens, top, held, (width, hidden)) {
+            Tactic::Routes => routes(a, (tokens, top, held), (width, hidden)),
+            Tactic::Tiles { tile, cluster } => {
+                tiles(a, (tokens, top, held), (width, hidden), (tile, cluster))
+            }
         }
-        let down_shape = a.down.shape();
-        let hidden = down_shape.get(1).copied().unwrap_or(1);
-        let routes = numel(&a.ids.shape()).max(1);
-        *a.out = Tensor::temporary(&[routes, hidden], a.gated.dtype());
-        Ok(())
     }
 }
 
-struct BuiltinMoeUnpermute;
-impl Kernel<MoeUnpermute> for BuiltinMoeUnpermute {
-    fn launch(&self, a: MoeUnpermuteArgs<'_>) -> Result<()> {
-        let handled = base::device_step_tensors(
-            "moe_unpermute",
-            &[
-                a.products.handle() as u64,
-                a.maps.handle() as u64,
-                a.weights.handle() as u64,
-                a.out.handle() as u64,
-            ],
-        )?;
-        if !handled.is_empty() {
-            return Ok(());
-        }
-        let tokens = a.out.len();
-        let hidden = a.out.width();
-        let routes_rows = a.products.len();
-        let top = a.weights.width();
-        if tokens == 0 || hidden == 0 {
-            return Ok(());
-        }
-        let in_dtype = native_dtype_code(a.products.dtype());
-        let scale_dtype = native_dtype_code(a.weights.dtype());
-        let out_dtype = native_dtype_code(a.out.dtype());
-        let program = compute::module(MOE_COMBINE_SOURCE, &[])?;
-        compute::launch(
-            &program,
-            Grid::linear(1),
-            &mut [
-                Arg::Read(a.products),
-                Arg::Write(a.out),
-                Arg::Read(a.maps),
-                Arg::Read(a.weights),
-                Arg::Integer(tokens),
-                Arg::Integer(top),
-                Arg::Integer(hidden),
-                Arg::Integer(routes_rows),
-                Arg::Integer(in_dtype),
-                Arg::Integer(scale_dtype),
-                Arg::Integer(out_dtype),
-                Arg::Integer(0),
-            ],
-        )
-    }
+/// The per-route products: every route's gated first product, then each token's weighted sum
+/// of its routes' second products.
+fn routes(
+    a: FusedMoeArgs<'_>,
+    (tokens, top, held): (usize, usize, usize),
+    (width, hidden): (usize, usize),
+) -> Result<()> {
+    let routes = tokens * top;
+    let mut gated = Tensor::temporary(&[routes, width], DType::Bf16);
+    let up_gate = compute::module(
+        ROUTES,
+        &[
+            ("KERNEL", Value::Text("uniserve_routes_up_gate_bf16")),
+            ("SHARED", Value::from(hidden * 2)),
+        ],
+    )?;
+    compute::launch(
+        &up_gate,
+        Grid::new([width.div_ceil(8), routes, 1]),
+        &mut [
+            Arg::Read(a.hidden),
+            Arg::Read(a.up_gate),
+            Arg::Read(a.ids),
+            Arg::Write(&mut gated),
+            Arg::from(tokens),
+            Arg::from(top),
+            Arg::from(hidden),
+            Arg::from(width),
+            Arg::from(a.first),
+            Arg::from(held),
+        ],
+    )?;
+
+    let down = compute::module(
+        ROUTES,
+        &[
+            ("KERNEL", Value::Text("uniserve_routes_down_bf16")),
+            ("SHARED", Value::from(routes_down_shared(top, width))),
+        ],
+    )?;
+    compute::launch(
+        &down,
+        Grid::new([hidden.div_ceil(16), tokens, 1]),
+        &mut [
+            Arg::Read(&gated),
+            Arg::Read(a.down),
+            Arg::Read(a.ids),
+            Arg::Read(a.weights),
+            Arg::Write(a.out),
+            Arg::from(tokens),
+            Arg::from(top),
+            Arg::from(hidden),
+            Arg::from(width),
+            Arg::from(a.first),
+            Arg::from(held),
+        ],
+    )
 }
 
-struct BuiltinExpertExchange;
-impl Kernel<ExpertExchange> for BuiltinExpertExchange {
-    fn launch(&self, a: ExpertExchangeArgs<'_>) -> Result<()> {
-        let _ = base::device_step_tensors(
-            "expert_exchange",
-            &[
-                a.hidden.handle() as u64,
-                a.ids.handle() as u64,
-                a.weights.handle() as u64,
-                a.up_gate.handle() as u64,
-                a.down.handle() as u64,
-                a.experts as u64,
-                a.activation as u64,
-                a.out.handle() as u64,
-            ],
-        )?;
-        Ok(())
-    }
+/// The routed products over the routes sorted into tiles of `tile` rows: the sort, the gated
+/// first product, the second product and the weighted combine.
+fn tiles(
+    a: FusedMoeArgs<'_>,
+    (tokens, top, held): (usize, usize, usize),
+    (width, hidden): (usize, usize),
+    (tile, (cluster_rows, cluster_columns)): (usize, (usize, usize)),
+) -> Result<()> {
+    let Sorted {
+        rows,
+        tile_to_expert,
+        tile_to_limit,
+        expanded_to_permuted,
+        permuted_to_expanded,
+        permuted_to_token,
+        padded,
+        working,
+    } = sort(a.ids, a.weights, a.live, (a.experts, a.first, held), tile)?;
+
+    // One module of each product for the block's extents and the step's tactic.
+    let constants = |rows_of: usize| -> [Constant; 6] {
+        [
+            ("hidden", Value::from(hidden)),
+            ("intermediate", Value::from(rows_of)),
+            ("experts", Value::from(held)),
+            ("top", Value::from(top)),
+            ("tile", Value::from(vec![tile as i64, TILE_COLUMNS as i64])),
+            (
+                "cluster",
+                Value::from(vec![cluster_rows as i64, cluster_columns as i64]),
+            ),
+        ]
+    };
+    let dtype = native_dtype_code(DType::Bf16);
+
+    let mut gated = Tensor::temporary(&[rows, width], DType::Bf16);
+    let mut workspace = Tensor::temporary(&[GEMM_WORKSPACE], DType::U8);
+    let gate_up = compute::module(GATE_UP, &constants(width))?;
+    compute::launch(
+        &gate_up,
+        Grid::linear(1),
+        &mut [
+            Arg::Read(a.hidden),
+            Arg::Read(a.up_gate),
+            Arg::Read(&tile_to_expert),
+            Arg::Read(&tile_to_limit),
+            Arg::Read(&permuted_to_token),
+            Arg::Read(&working),
+            Arg::Read(&padded),
+            Arg::Write(&mut gated),
+            Arg::Write(&mut workspace),
+            Arg::from(GEMM_WORKSPACE),
+            Arg::from(tokens),
+            Arg::from(rows),
+            Arg::from(hidden),
+            Arg::from(width),
+            Arg::from(held),
+            Arg::from(top),
+            Arg::from(tile),
+            Arg::from(TILE_COLUMNS),
+            Arg::from(cluster_rows),
+            Arg::from(cluster_columns),
+            Arg::from(dtype),
+        ],
+    )?;
+    drop(permuted_to_token);
+
+    let mut products = Tensor::temporary(&[rows, hidden], DType::Bf16);
+    let down = compute::module(DOWN, &constants(width))?;
+    compute::launch(
+        &down,
+        Grid::linear(1),
+        &mut [
+            Arg::Read(&gated),
+            Arg::Read(a.down),
+            Arg::Read(&tile_to_expert),
+            Arg::Read(&tile_to_limit),
+            Arg::Read(&permuted_to_expanded),
+            Arg::Read(&working),
+            Arg::Read(&padded),
+            Arg::Write(&mut products),
+            Arg::Write(&mut workspace),
+            Arg::from(GEMM_WORKSPACE),
+            Arg::from(tokens),
+            Arg::from(rows),
+            Arg::from(hidden),
+            Arg::from(width),
+            Arg::from(held),
+            Arg::from(top),
+            Arg::from(tile),
+            Arg::from(TILE_COLUMNS),
+            Arg::from(cluster_rows),
+            Arg::from(cluster_columns),
+            Arg::from(dtype),
+        ],
+    )?;
+    drop((gated, workspace, tile_to_expert, tile_to_limit));
+    drop((permuted_to_expanded, padded, working));
+
+    combine(&products, &expanded_to_permuted, a.weights, a.out)
 }
 
-struct BuiltinSigmoidGatedAdd;
-impl Kernel<SigmoidGatedAdd> for BuiltinSigmoidGatedAdd {
+/// One step's routes sorted into tiles of one held expert each (TensorRT-LLM's routing
+/// pipeline, `moe/sort*`): the maps every routed product reads its rows through, sized for the
+/// worst routing of the step's extents ([`max_tiles`]) so a captured graph replays any routing.
+pub(crate) struct Sorted {
+    /// The permuted rows the maps hold: `max_tiles · tile`.
+    pub(crate) rows: usize,
+    /// `[tiles]` U32: the held expert (`slot − first`) whose routes a tile's rows are.
+    pub(crate) tile_to_expert: Tensor,
+    /// `[tiles]` U32: the permuted row a tile's live rows end at.
+    pub(crate) tile_to_limit: Tensor,
+    /// `[tokens, top]` U32: each route's permuted row, `-1` for a route this rank does not hold
+    /// and `-2` for a route of a row past the live ones.
+    pub(crate) expanded_to_permuted: Tensor,
+    /// `[rows]` U32: each permuted row's route (`token · top + k`).
+    pub(crate) permuted_to_expanded: Tensor,
+    /// `[rows]` U32: each permuted row's token, `-1` on a tile's padding.
+    pub(crate) permuted_to_token: Tensor,
+    /// `[1]` U32: the permuted rows of the tiles that hold routes, which bounds the products' rows.
+    pub(crate) padded: Tensor,
+    /// `[1]` U32: the tiles that hold routes.
+    pub(crate) working: Tensor,
+}
+
+/// Sorts the routes `ids` (`[tokens, top]` U32 slots, with their `weights`) of the leading
+/// `live` rows (every row when unbound) into tiles of `tile` rows, over the `held` experts of
+/// slots `first .. first + held` of a block of `experts` slots.
+pub(crate) fn sort(
+    ids: &Tensor,
+    weights: &Tensor,
+    live: &Tensor,
+    (experts, first, held): (usize, usize, usize),
+    tile: usize,
+) -> Result<Sorted> {
+    let (tokens, top) = (ids.len(), ids.width());
+    let tiles = max_tiles(tokens * top, held, tile);
+    let rows = tiles * tile;
+
+    let mut sorted = Sorted {
+        rows,
+        tile_to_expert: Tensor::temporary(&[tiles], DType::U32),
+        tile_to_limit: Tensor::temporary(&[tiles], DType::U32),
+        expanded_to_permuted: Tensor::temporary(&[tokens, top], DType::U32),
+        permuted_to_expanded: Tensor::temporary(&[rows], DType::U32),
+        permuted_to_token: Tensor::temporary(&[rows], DType::U32),
+        padded: Tensor::temporary(&[1], DType::U32),
+        working: Tensor::temporary(&[1], DType::U32),
+    };
+    let program = compute::module(SORT, &[])?;
+    compute::launch(
+        &program,
+        Grid::linear(1),
+        &mut [
+            Arg::Read(ids),
+            Arg::Read(weights),
+            Arg::Write(&mut sorted.tile_to_expert),
+            Arg::Write(&mut sorted.tile_to_limit),
+            Arg::Write(&mut sorted.expanded_to_permuted),
+            Arg::Write(&mut sorted.permuted_to_expanded),
+            Arg::Write(&mut sorted.padded),
+            Arg::Write(&mut sorted.working),
+            Arg::from(tokens),
+            Arg::from(top),
+            Arg::from(experts),
+            Arg::from(held),
+            Arg::from(first),
+            Arg::from(tile),
+            Arg::from(native_dtype_code(weights.dtype())),
+            bound(live),
+            Arg::Write(&mut sorted.permuted_to_token),
+        ],
+    )?;
+    Ok(sorted)
+}
+
+/// Writes each token's weighted sum of its routes' rows of `products` (`[permuted rows, hidden]`,
+/// one unweighted product a route, read through the sort's `expanded_to_permuted`) into `out`
+/// (`[tokens, hidden]`, `products`' type): summed in route order in FP32 and rounded once. A
+/// route the sort gave no row (its slot is another rank's) adds nothing, so a token none of
+/// whose routes this rank holds gets zeros.
+pub(crate) fn combine(
+    products: &Tensor,
+    expanded_to_permuted: &Tensor,
+    weights: &Tensor,
+    out: &mut Tensor,
+) -> Result<()> {
+    let (tokens, top) = (weights.len(), weights.width());
+    let (hidden, rows) = (out.width(), products.len());
+    let dtype = native_dtype_code(products.dtype());
+    let out_dtype = native_dtype_code(out.dtype());
+    let program = compute::module(COMBINE, &[])?;
+    compute::launch(
+        &program,
+        Grid::linear(1),
+        &mut [
+            Arg::Read(products),
+            Arg::Write(out),
+            Arg::Read(expanded_to_permuted),
+            Arg::Read(weights),
+            Arg::from(tokens),
+            Arg::from(top),
+            Arg::from(hidden),
+            Arg::from(rows),
+            Arg::from(dtype),
+            Arg::from(native_dtype_code(weights.dtype())),
+            Arg::from(out_dtype),
+            Arg::from(0),
+        ],
+    )
+}
+
+/// `sigmoid_gated_add`: one program a row's block of columns.
+struct GatedAdd;
+
+impl Kernel<SigmoidGatedAdd> for GatedAdd {
     fn launch(&self, a: SigmoidGatedAddArgs<'_>) -> Result<()> {
         const MAX_BLOCK: usize = 1024;
         let shape = a.target.shape();
         let rows = a.target.len();
         let columns = a.target.width();
-        let count = numel(&shape);
-        if count == 0 {
+        if numel(&shape) == 0 {
             return Ok(());
         }
         let block = columns.max(1).next_power_of_two().min(MAX_BLOCK);
-        let columns_type = if columns.is_multiple_of(16) {
-            Value::Type {
-                name: "i32",
-                aligned: true,
-            }
-        } else {
-            Value::Type {
-                name: "i32",
-                aligned: false,
-            }
-        };
         let constants: [Constant; 7] = [
             ("target_ptr", ptr(a.target.dtype())),
             ("update_ptr", ptr(a.update.dtype())),
             (
                 "gate_ptr",
                 Value::Type {
-                    name: crate::triton::ptr_name(a.gate.dtype()),
+                    name: ptr_name(a.gate.dtype()),
                     aligned: false,
                 },
             ),
-            ("columns", columns_type),
-            ("gate_stride", crate::triton::I64_ARG),
+            (
+                "columns",
+                Value::Type {
+                    name: "i32",
+                    aligned: columns.is_multiple_of(16),
+                },
+            ),
+            ("gate_stride", I64_ARG),
             ("BLOCK", Value::from(block)),
             ("num_warps", Value::Integer(4)),
         ];
-        let program = compute::module(SIGMOID_GATED_ADD_SOURCE, &constants)?;
+        let program = compute::module(SIGMOID_GATED_ADD, &constants)?;
         compute::launch(
             &program,
             Grid::new([columns.div_ceil(block), rows, 1]),
@@ -388,133 +615,57 @@ impl Kernel<SigmoidGatedAdd> for BuiltinSigmoidGatedAdd {
                 Arg::Write(a.target),
                 Arg::Read(a.update),
                 Arg::Read(a.gate),
-                Arg::Integer(columns),
-                Arg::Integer(row_stride(a.gate)),
-            ],
-        )
-    }
-}
-
-struct BuiltinExperts;
-impl Kernel<Experts> for BuiltinExperts {
-    fn launch(&self, a: ExpertsArgs<'_>) -> Result<()> {
-        let tag = format!("experts:{}|{}|{}", a.list, a.projections, a.block);
-        let handles = base::device_step_tensors(
-            &tag,
-            &[
-                a.experts as u64,
-                a.first as u64,
-                a.held as u64,
-                a.first_column as u64,
-                a.columns as u64,
-                a.hidden as u64,
-                a.dtype as u64,
-            ],
-        )?;
-        if let [up_gate, down] = handles.as_slice() {
-            *a.up_gate = Tensor::from_handle_raw(*up_gate);
-            *a.down = Tensor::from_handle_raw(*down);
-            return Ok(());
-        }
-        let dtype = dtype_of(a.dtype)?;
-        if a.held == 0 || a.columns == 0 || a.hidden == 0 {
-            return Err(Error::new("experts stack requires positive dimensions"));
-        }
-        *a.up_gate = Tensor::new(&[a.held, 2 * a.columns, a.hidden], dtype);
-        *a.down = Tensor::new(&[a.held, a.hidden, a.columns], dtype);
-        Ok(())
-    }
-}
-
-const SMALL_MOE_CUDA_SOURCE: Source = Source::Cuda {
-    files: &[
-        File {
-            path: "small_moe_build.py",
-            text: include_str!("small_moe_build.py"),
-        },
-        File {
-            path: "small_moe_cuda.cu",
-            text: include_str!("small_moe_cuda.cu"),
-        },
-    ],
-    module: "small_moe_build",
-};
-
-struct BuiltinSmallMoe;
-impl Kernel<SmallMoe> for BuiltinSmallMoe {
-    fn launch(&self, a: SmallMoeArgs<'_>) -> Result<()> {
-        let tokens = a.hidden.len();
-        let hidden = a.hidden.width();
-        let top = a.ids.width();
-        let down_shape = a.down.shape();
-        let intermediate = down_shape.get(2).copied().unwrap_or(0);
-        if tokens == 0 || hidden == 0 || top == 0 || intermediate == 0 {
-            return Ok(());
-        }
-
-        let total_routes = tokens * top;
-        let mut gated = Tensor::temporary(&[total_routes, intermediate], DType::Bf16);
-        let fc1_shared = hidden * 2;
-        let fc1_mod = compute::module(
-            SMALL_MOE_CUDA_SOURCE,
-            &[
-                ("KERNEL", Value::Text("uniserve_small_moe_fc1_bf16")),
-                ("SHARED", Value::from(fc1_shared)),
-            ],
-        )?;
-        compute::launch(
-            &fc1_mod,
-            Grid::new([intermediate.div_ceil(8), total_routes, 1]),
-            &mut [
-                Arg::Read(a.hidden),
-                Arg::Read(a.up_gate),
-                Arg::Read(a.ids),
-                Arg::Write(&mut gated),
-                Arg::Integer(tokens),
-                Arg::Integer(top),
-                Arg::Integer(hidden),
-                Arg::Integer(intermediate),
-                Arg::Integer(a.first),
-                Arg::Integer(a.held),
-            ],
-        )?;
-
-        let fc2_shared = (top * intermediate * 2 + top * 8 + 15) & !15;
-        let fc2_mod = compute::module(
-            SMALL_MOE_CUDA_SOURCE,
-            &[
-                ("KERNEL", Value::Text("uniserve_small_moe_fc2_bf16")),
-                ("SHARED", Value::from(fc2_shared)),
-            ],
-        )?;
-        compute::launch(
-            &fc2_mod,
-            Grid::new([hidden.div_ceil(16), tokens, 1]),
-            &mut [
-                Arg::Read(&gated),
-                Arg::Read(a.down),
-                Arg::Read(a.ids),
-                Arg::Read(a.weights),
-                Arg::Write(a.out),
-                Arg::Integer(tokens),
-                Arg::Integer(top),
-                Arg::Integer(hidden),
-                Arg::Integer(intermediate),
-                Arg::Integer(a.first),
-                Arg::Integer(a.held),
+                Arg::from(columns),
+                Arg::from(row_stride(a.gate)),
             ],
         )
     }
 }
 
 pub(crate) fn register() {
-    register::kernel::<TopkSoftmax>("", BuiltinTopkSoftmax);
-    register::kernel::<MoeSort>("", BuiltinMoeSort);
-    register::kernel::<GatherGemm>("", BuiltinGatherGemm);
-    register::kernel::<RouteGemm>("", BuiltinRouteGemm);
-    register::kernel::<MoeUnpermute>("", BuiltinMoeUnpermute);
-    register::kernel::<ExpertExchange>("", BuiltinExpertExchange);
-    register::kernel::<SigmoidGatedAdd>("", BuiltinSigmoidGatedAdd);
-    register::kernel::<SmallMoe>("", BuiltinSmallMoe);
-    register::kernel::<Experts>("", BuiltinExperts);
+    register::kernel::<TopkSoftmax>("", Router);
+    register::kernel::<FusedMoe>("bf16", Experts);
+    register::kernel::<SigmoidGatedAdd>("", GatedAdd);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Tactic, max_tiles, tactic};
+
+    /// Qwen3.6-35B-A3B over four tensor ranks: 256 held experts of 128 columns, 2048 features.
+    const QWEN36_TP4: (usize, usize, usize) = (256, 128, 2048);
+
+    #[test]
+    fn a_step_of_fewer_routes_than_experts_takes_the_per_route_products() {
+        let (held, width, hidden) = QWEN36_TP4;
+        assert_eq!(tactic(4, 8, held, (width, hidden)), Tactic::Routes);
+        assert_eq!(tactic(31, 8, held, (width, hidden)), Tactic::Routes);
+        assert_ne!(tactic(32, 8, held, (width, hidden)), Tactic::Routes);
+    }
+
+    #[test]
+    fn the_tile_follows_the_busiest_experts_routes_up_to_the_largest_kernel() {
+        let (held, width, hidden) = QWEN36_TP4;
+        let tile = |tokens| match tactic(tokens, 8, held, (width, hidden)) {
+            Tactic::Tiles { tile, .. } => tile,
+            Tactic::Routes => 0,
+        };
+        // Even splits of 1, 4, 16, 64 and 512 routes an expert.
+        assert_eq!([32, 128, 512, 2048, 16384].map(tile), [8, 8, 32, 128, 128]);
+        // 2 · 96 columns admit no cluster of two: the tile stops at 32.
+        assert_eq!(
+            tactic(16384, 8, held, (96, hidden)),
+            Tactic::Tiles {
+                tile: 32,
+                cluster: (1, 1)
+            }
+        );
+    }
+
+    #[test]
+    fn the_sorts_tiles_hold_the_worst_routing() {
+        // Every expert one route but the last, which takes the rest.
+        assert_eq!(max_tiles(4096, 256, 128), (4096 + 127 * 256) / 128);
+        assert_eq!(max_tiles(32, 256, 8), 32);
+    }
 }

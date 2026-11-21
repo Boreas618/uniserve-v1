@@ -23,11 +23,15 @@ const CUBLAS_LT: Source = Source::Cuda {
     files: &[
         File {
             path: "build.py",
-            text: include_str!("build.py"),
+            text: include_str!("../../../../packages/kernels/builtin-kernels/kernels/linear/gemm/build.py"),
         },
         File {
             path: "gemm.cpp",
-            text: include_str!("gemm.cpp"),
+            text: include_str!("../../../../packages/kernels/builtin-kernels/kernels/linear/gemm/gemm.cpp"),
+        },
+        File {
+            path: "gemm.h",
+            text: include_str!("../../../../packages/kernels/builtin-kernels/kernels/linear/gemm/gemm.h"),
         },
     ],
     module: "build",

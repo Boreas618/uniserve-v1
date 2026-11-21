@@ -35,8 +35,11 @@ pub enum ProductPrecision {
     Tf32,
 }
 
-/// The arguments of a convolution.
+crate::listed_enumerations!(ProductPrecision);
+
+/// The arguments of a convolution, listed in field order (`uniserve::primitives::Conv`).
 #[derive(Clone, crate::Args)]
+#[listed]
 pub struct Args {
     /// `[n, c, …]`, one or three spatial axes.
     pub input: Operand,

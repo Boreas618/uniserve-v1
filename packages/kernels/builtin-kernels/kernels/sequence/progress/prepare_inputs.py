@@ -1,0 +1,188 @@
+"""A step's inputs from the requests' progress (``prepare_inputs``).
+
+A request's progress lives on the device, one row of each table a request
+slot: its length (the cache positions it computed), the tokens its next step
+holds (``future``: the token it continues from, then the tokens a function
+proposed after it, ``NONE`` past the last proposal), each one's parent among
+them, and the rotary and sampling positions of the first (``logical``,
+``sampling``). Every step begins with this program, one program a row of the
+step:
+
+- a row whose ids the host staged (a prompt chunk) takes them, a chain of
+  parents, the staged rotary positions and cache slots, and draws from the
+  row's staged draw position;
+- any other row takes its slot's future tokens, each one's parent (``-1`` for
+  the first) and the rotary and draw positions of the first plus the token's
+  depth along the parents; a token past the slot's future tokens embeds id 0
+  and continues the chain;
+- a token of a row on the device takes the cache position ``length + t`` and
+  its cache slot through the row's page table (none where the table holds no
+  page); every token up to its row's count takes two draws of its request's
+  stream at its draw position: stage
+  0 chooses the token after it, stage 1 accepts a proposal there. A draw is
+  Philox4x32-10 at the counter ``[position, 0, stage, 0]`` under the request's
+  key, its first word's high 24 bits as a uniform in ``[0, 1)``: the base's
+  ``philox`` addressing, so a draw does not depend on the batch or the step;
+- a row's tokens past its count, up to its extent in the step's layout, are
+  padding: id 0, no parent, position 0, no cache slot, draws 0.
+
+``rows[r] = (slot, first, count, extent, draw, start)``: the row's slot (its
+row of the slot tables), its first token in the step, its tokens, the tokens it
+takes in the step's layout, and, for a staged row, the draw and cache positions
+of its first token; a row whose ``start`` is ``NONE`` continues at its slot's
+length. A row's ``length + count`` is the keys its last token sees.
+``tables[r]`` is row ``r``'s page table, the call's own.
+"""
+
+import triton
+import triton.language as tl
+from triton.language.random import philox_impl
+
+# The id of a token a row does not stage, of a future column that holds no
+# proposal, and of a cache slot no entry has.
+NONE = tl.constexpr(0xFFFFFFFF)
+
+# The fields of a row of `rows`.
+FIELDS = tl.constexpr(6)
+
+
+@triton.jit
+def _uniform(key0, key1, position, stage):
+    """The uniform of stream ``(key0, key1)`` at ``position``, ``stage``."""
+    c0 = (position & 0xFFFFFFFF).to(tl.uint32)
+    c1 = (position >> 32).to(tl.uint32)
+    c2 = tl.zeros_like(c0) + stage
+    c3 = tl.zeros_like(c0)
+    w0, _, _, _ = philox_impl(c0, c1, c2, c3, key0, key1)
+    return (w0 >> 8).to(tl.float32) * (1.0 / 16777216.0)
+
+
+@triton.jit
+def prepare_inputs(
+    lengths,  # *i32 [slots]
+    future,  # *u32 [slots, width]
+    future_parents,  # *i32 [slots, width]
+    logical,  # *i32 [slots]
+    sampling,  # *i32 [slots]
+    rows,  # *u32 [rows, FIELDS]
+    staged,  # *u32 [tokens]
+    staged_positions,  # *i32 [tokens]
+    staged_slots,  # *u32 [tokens]
+    tables,  # *u32 [rows, pages]
+    seeds,  # *u32 [rows, 2]
+    ids,  # *u32 [tokens]
+    parents,  # *i32 [tokens]
+    positions,  # *i32 [tokens]
+    slots,  # *u32 [tokens]
+    draws,  # *f32 [2, tokens]
+    seq_lens,  # *u32 [rows]
+    tokens,  # the step's tokens: the stride between two stages of `draws`
+    width: tl.constexpr,
+    pages: tl.constexpr,
+    page_tokens: tl.constexpr,
+    block: tl.constexpr,
+):
+    row = tl.program_id(0)
+    fields = rows + row * FIELDS
+    slot = tl.load(fields).to(tl.int64)
+    first = tl.load(fields + 1).to(tl.int64)
+    count = tl.load(fields + 2).to(tl.int32)
+    extent = tl.load(fields + 3).to(tl.int32)
+    staged_draw = tl.load(fields + 4).to(tl.int64)
+    staged_start = tl.load(fields + 5)
+    key0 = tl.load(seeds + row * 2)
+    key1 = tl.load(seeds + row * 2 + 1)
+    length = tl.where(
+        staged_start == NONE,
+        tl.load(lengths + slot),
+        staged_start.to(tl.int32),
+    )
+    rotary_base = tl.load(logical + slot)
+    draw_base = tl.load(sampling + slot).to(tl.int64)
+    future_row = slot * width
+    table = tables + row.to(tl.int64) * pages
+
+    tl.store(seq_lens + row, (length + count).to(tl.uint32))
+
+    for start in range(0, extent, block):
+        t = start + tl.arange(0, block)
+        inside = t < extent
+        real = t < count
+        held_on_device = real & (t < width)
+        at = first + t
+
+        held = tl.load(staged + at, mask=real, other=NONE)
+        is_staged = held != NONE
+
+        # A row on the device: its slot's future tokens in order, the first
+        # with no parent; a column that holds no proposal embeds id 0.
+        device_id = tl.load(
+            future + future_row + t, mask=held_on_device, other=0
+        )
+        device_id = tl.where(device_id == NONE, 0, device_id)
+        device_parent = tl.load(
+            future_parents + future_row + t,
+            mask=held_on_device & (t > 0),
+            other=-1,
+        )
+        device_parent = tl.where(t < width, device_parent, t - 1)
+        # The depth of a token along its parents: a chain's token `t` lies `t`
+        # below the first, a tree's as deep as its path, and a token past the
+        # future columns continues the chain.
+        depth = tl.zeros_like(t)
+        walk = tl.where(t < width, device_parent, -1)
+        for _ in tl.static_range(width):
+            up = walk >= 0
+            depth += up.to(tl.int32)
+            above = tl.load(
+                future_parents + future_row + tl.maximum(walk, 0),
+                mask=up & (walk > 0),
+                other=-1,
+            )
+            walk = tl.where(up, above, walk)
+        depth = tl.where(t < width, depth, t)
+
+        token = tl.where(is_staged, held, device_id)
+        parent = tl.where(is_staged, tl.where(t > 0, t - 1, -1), device_parent)
+        rotary = tl.where(
+            is_staged,
+            tl.load(staged_positions + at, mask=real & is_staged, other=0),
+            rotary_base + depth,
+        )
+        drawn_at = tl.where(
+            is_staged,
+            staged_draw + t.to(tl.int64),
+            draw_base + depth.to(tl.int64),
+        )
+
+        # The cache slot of the token's entry: its page's unit, through the
+        # row's page table, and its offset in the page.
+        cache = length + t
+        page = cache // page_tokens
+        unit = tl.load(table + page, mask=real & (page < pages), other=0)
+        unit = unit.to(tl.int64)
+        entry = tl.where(
+            unit != 0,
+            unit * page_tokens + (cache % page_tokens).to(tl.int64),
+            NONE,
+        )
+        held_slot = tl.load(
+            staged_slots + at, mask=real & is_staged, other=NONE
+        )
+        entry = tl.where(is_staged, held_slot.to(tl.int64), entry)
+
+        sample = _uniform(key0, key1, drawn_at, 0)
+        accept = _uniform(key0, key1, drawn_at, 1)
+
+        tl.store(ids + at, tl.where(real, token, 0).to(tl.uint32), mask=inside)
+        tl.store(
+            parents + at, tl.where(real, parent, -1).to(tl.int32), mask=inside
+        )
+        tl.store(
+            positions + at, tl.where(real, rotary, 0).to(tl.int32), mask=inside
+        )
+        tl.store(
+            slots + at, tl.where(real, entry, NONE).to(tl.uint32), mask=inside
+        )
+        tl.store(draws + at, tl.where(real, sample, 0.0), mask=inside)
+        tl.store(draws + tokens + at, tl.where(real, accept, 0.0), mask=inside)

@@ -103,7 +103,7 @@ impl Op for RotaryFactors {
             Arg::Read(arguments.positions),
             Arg::Read(arguments.inv_freq),
             Arg::Text(arguments.sections),
-            Arg::Integer(arguments.interleaved),
+            Arg::from(arguments.interleaved),
             Arg::Output(arguments.cos),
             Arg::Output(arguments.sin),
         ]
@@ -366,15 +366,11 @@ impl Op for Conv1d {
         vec![
             Arg::Read(arguments.x),
             Arg::Read(arguments.weight),
-            if arguments.bias.handle() == 0 {
-                Arg::Integer(0)
-            } else {
-                Arg::Read(arguments.bias)
-            },
-            Arg::Integer(arguments.stride),
-            Arg::Integer(arguments.padding),
-            Arg::Integer(arguments.dilation),
-            Arg::Integer(arguments.groups),
+            Arg::read_bound(arguments.bias),
+            Arg::from(arguments.stride),
+            Arg::from(arguments.padding),
+            Arg::from(arguments.dilation),
+            Arg::from(arguments.groups),
             Arg::Output(arguments.out),
         ]
     }
@@ -382,11 +378,7 @@ impl Op for Conv1d {
     fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<Conv1dArgs<'a>> {
         let [x, weight, bias, stride, padding, dilation, groups, out] =
             listed(Self::NAME, arguments)?;
-        static UNBOUND: std::sync::LazyLock<Tensor> = std::sync::LazyLock::new(Tensor::unbound);
-        let bias = match bias {
-            Arg::Integer(0) => &*UNBOUND,
-            other => other.read()?,
-        };
+        let bias = bias.bound()?;
         Ok(Conv1dArgs {
             x: x.read()?,
             weight: weight.read()?,
@@ -422,15 +414,11 @@ impl Op for ConvTranspose1d {
         vec![
             Arg::Read(arguments.x),
             Arg::Read(arguments.weight),
-            if arguments.bias.handle() == 0 {
-                Arg::Integer(0)
-            } else {
-                Arg::Read(arguments.bias)
-            },
-            Arg::Integer(arguments.stride),
-            Arg::Integer(arguments.padding),
-            Arg::Integer(arguments.dilation),
-            Arg::Integer(arguments.groups),
+            Arg::read_bound(arguments.bias),
+            Arg::from(arguments.stride),
+            Arg::from(arguments.padding),
+            Arg::from(arguments.dilation),
+            Arg::from(arguments.groups),
             Arg::Output(arguments.out),
         ]
     }
@@ -438,11 +426,7 @@ impl Op for ConvTranspose1d {
     fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<ConvTranspose1dArgs<'a>> {
         let [x, weight, bias, stride, padding, dilation, groups, out] =
             listed(Self::NAME, arguments)?;
-        static UNBOUND: std::sync::LazyLock<Tensor> = std::sync::LazyLock::new(Tensor::unbound);
-        let bias = match bias {
-            Arg::Integer(0) => &*UNBOUND,
-            other => other.read()?,
-        };
+        let bias = bias.bound()?;
         Ok(ConvTranspose1dArgs {
             x: x.read()?,
             weight: weight.read()?,
@@ -527,25 +511,17 @@ impl Op for Conv3d {
         vec![
             Arg::Read(arguments.x),
             Arg::Read(arguments.weight),
-            if arguments.bias.handle() == 0 {
-                Arg::Integer(0)
-            } else {
-                Arg::Read(arguments.bias)
-            },
+            Arg::read_bound(arguments.bias),
             Arg::Text(arguments.config),
-            Arg::Integer(arguments.groups),
-            Arg::Integer(arguments.precision),
+            Arg::from(arguments.groups),
+            Arg::from(arguments.precision),
             Arg::Output(arguments.out),
         ]
     }
 
     fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<Conv3dArgs<'a>> {
         let [x, weight, bias, config, groups, precision, out] = listed(Self::NAME, arguments)?;
-        static UNBOUND: std::sync::LazyLock<Tensor> = std::sync::LazyLock::new(Tensor::unbound);
-        let bias = match bias {
-            Arg::Integer(0) => &*UNBOUND,
-            other => other.read()?,
-        };
+        let bias = bias.bound()?;
         Ok(Conv3dArgs {
             x: x.read()?,
             weight: weight.read()?,
@@ -577,8 +553,8 @@ impl Op for CausalPad {
         vec![
             Arg::Read(arguments.x),
             Arg::Text(arguments.spatial),
-            Arg::Integer(arguments.front),
-            Arg::Integer(arguments.padding),
+            Arg::from(arguments.front),
+            Arg::from(arguments.padding),
             Arg::Output(arguments.out),
         ]
     }
@@ -619,11 +595,11 @@ impl Op for FrameNormPad {
             Arg::Read(arguments.x),
             Arg::Read(arguments.weight),
             Arg::Read(arguments.bias),
-            Arg::Integer(arguments.groups),
-            Arg::Float(arguments.eps),
+            Arg::from(arguments.groups),
+            Arg::from(arguments.eps),
             Arg::Text(arguments.spatial),
-            Arg::Integer(arguments.front),
-            Arg::Integer(arguments.padding),
+            Arg::from(arguments.front),
+            Arg::from(arguments.padding),
             Arg::Output(arguments.out),
         ]
     }

@@ -46,6 +46,7 @@ use layers::ops::{
     QkNormRopeArgs, Sinusoidal, SinusoidalArgs,
 };
 use layers::prelude::*;
+use layers::quantization::Quantization;
 use uniserve::compute::collective::Work;
 use uniserve::mesh::Projection;
 
@@ -173,7 +174,13 @@ impl Attention {
                     index: tensor.index * members + index,
                 }),
             };
-            Linear::new(weights.at(name), hidden, inner, parallel)
+            Linear::new(
+                weights.at(name),
+                &Quantization::DENSE,
+                hidden,
+                inner,
+                parallel,
+            )
         };
         let reads = match config.vsa {
             Some(_) => &INPUTS[..],
@@ -189,7 +196,8 @@ impl Attention {
                     .collect::<Result<Vec<_>>>(),
             })
             .collect::<Result<Vec<_>>>()?;
-        let dtype = inputs[0][0].dtype();
+        // The element type the network's weights are read in.
+        let dtype = weights.dtype();
 
         let mixer = match config.vsa {
             None => Mixer::Dense {
@@ -221,7 +229,13 @@ impl Attention {
 
         Ok(Self {
             inputs,
-            output: Linear::new(weights.at("to_out.0"), inner, hidden, output)?,
+            output: Linear::new(
+                weights.at("to_out.0"),
+                &Quantization::DENSE,
+                inner,
+                hidden,
+                output,
+            )?,
             mixer,
             heads,
             head_dim,
@@ -710,9 +724,13 @@ impl OutputHead {
         fusion: Option<Vec<f32>>,
     ) -> Result<Self> {
         let Some(fusion) = fusion else {
-            return Ok(Self::Single(
-                Linear::biased(weights, hidden, out, Parallel::None)?.to_dtype(DType::F32)?,
-            ));
+            return Ok(Self::Single(Linear::biased(
+                weights.with_dtype(DType::F32),
+                &Quantization::DENSE,
+                hidden,
+                out,
+                Parallel::None,
+            )?));
         };
 
         let weight = weights
@@ -851,7 +869,13 @@ impl Transformer {
 
         // The end projections are FP32 parameters at every precision: they touch the trajectory.
         let projection = |name: &str, input: usize| -> Result<Linear> {
-            Linear::biased(weights.at(name), input, hidden, Parallel::None)?.to_dtype(DType::F32)
+            Linear::biased(
+                weights.at(name).with_dtype(DType::F32),
+                &Quantization::DENSE,
+                input,
+                hidden,
+                Parallel::None,
+            )
         };
         // A parallel-decoding student's heads fuse under each modality's shift.
         let head = |name: &str, out: usize, shift: f32| -> Result<OutputHead> {
@@ -876,8 +900,8 @@ impl Transformer {
                         transformer.norm_eps,
                         FeedForward::split(
                             block.at("ff"),
-                            hidden,
-                            transformer.intermediate_size as usize,
+                            &Quantization::DENSE,
+                            (hidden, transformer.intermediate_size as usize),
                             true,
                             mesh.tensor,
                         )?,
@@ -1149,6 +1173,8 @@ pub(crate) struct Modulation {
     time: TimestepEmbedding,
     blocks: Vec<Linear>,
     output: Linear,
+    /// The element type the projections are read in, which the embedded levels take.
+    dtype: DType,
     /// Each distinct level's sinusoid, `[levels, frequency_dim]` FP32 on the device, the levels
     /// in the order the schedule first reaches them, and each `(step, group)`'s entry among
     /// them.
@@ -1169,7 +1195,13 @@ impl Modulation {
         let time_dim = transformer.time_dim as usize;
         let hidden = transformer.hidden_size as usize;
         let projection = |weights: Weights<'_>, output: usize| {
-            Linear::biased(weights, time_dim, output, Parallel::None)
+            Linear::biased(
+                weights,
+                &Quantization::DENSE,
+                time_dim,
+                output,
+                Parallel::None,
+            )
         };
 
         let mut times: Vec<f32> = Vec::new();
@@ -1204,9 +1236,10 @@ impl Modulation {
             .collect::<Result<Vec<_>>>()?;
         let output = projection(weights.at("norm_out").at("linear"), 2 * hidden)?;
 
-        // One row per distinct level, in the projection's element type.
+        // One row per distinct level, in the element type the projections are read in.
+        let dtype = weights.dtype();
         let table =
-            |projection: &Linear| projection.zeros_like(&[times.len(), projection.features()]);
+            |projection: &Linear| projection.zeros(&[times.len(), projection.features()], dtype);
         let tables = (
             blocks.iter().map(table).collect::<Result<Vec<_>>>()?,
             table(&output)?,
@@ -1226,11 +1259,15 @@ impl Modulation {
         Ok(Self {
             time: TimestepEmbedding::new(
                 weights.at("time_embedder"),
-                transformer.frequency_dim as usize,
-                transformer.time_hidden_dim as usize,
-                time_dim,
+                &Quantization::DENSE,
+                (
+                    transformer.frequency_dim as usize,
+                    transformer.time_hidden_dim as usize,
+                    time_dim,
+                ),
                 DType::F32,
             )?,
+            dtype,
             blocks,
             output,
             sinusoid,
@@ -1254,7 +1291,7 @@ impl Modulation {
     /// Writes the tables on the device the weights lie on: each level's sinusoid embedded, and
     /// projected by every block's and the output's modulation.
     pub(crate) fn fill(&self) -> Result<()> {
-        let dtype = self.output.dtype();
+        let dtype = self.dtype;
         let time = self.time.forward(&self.sinusoid)?;
         let activated = silu(&time)?.to_dtype(dtype)?;
         let mut tables = self.tables.borrow_mut();
@@ -1286,6 +1323,8 @@ pub(crate) struct Refiner {
     input: Linear,
     blocks: Vec<(RmsNorm, DenseAttention, RmsNorm, FeedForward)>,
     norm: RmsNorm,
+    /// The element type the refiner's weights are read in.
+    dtype: DType,
 }
 
 impl Refiner {
@@ -1305,9 +1344,20 @@ impl Refiner {
                 let block = refiner.at("refiner_blocks").at(index);
                 Ok((
                     RmsNorm::new(block.at("norm1"), hidden, eps)?,
-                    DenseAttention::new(block.at("attn"), hidden, heads, transformer.qk_norm_eps)?,
+                    DenseAttention::new(
+                        block.at("attn"),
+                        &Quantization::DENSE,
+                        hidden,
+                        heads,
+                        transformer.qk_norm_eps,
+                    )?,
                     RmsNorm::new(block.at("norm2"), hidden, eps)?,
-                    FeedForward::new(block.at("ff"), hidden, intermediate, true)?,
+                    FeedForward::new(
+                        block.at("ff"),
+                        &Quantization::DENSE,
+                        (hidden, intermediate),
+                        true,
+                    )?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1315,18 +1365,20 @@ impl Refiner {
         Ok(Self {
             input: Linear::biased(
                 weights.at("context_embedder"),
+                &Quantization::DENSE,
                 transformer.text_dim as usize,
                 hidden,
                 Parallel::None,
             )?,
             blocks,
             norm: RmsNorm::new(refiner.at("final_norm"), hidden, eps)?,
+            dtype: weights.dtype(),
         })
     }
 
     /// The refiner's element type.
     pub(crate) fn dtype(&self) -> DType {
-        self.input.dtype()
+        self.dtype
     }
 
     /// The refined rows of `features`, `[rows, text_dim]` of which the first `prompt` are the
@@ -1342,7 +1394,7 @@ impl Refiner {
             let attended = attention.forward(&norm1.forward(&x)?, &queries, &keys)?;
             x = x.broadcast_add(&attended)?;
             drop(attended);
-            let projected = ff.forward(&norm2.forward(&x)?)?;
+            let projected = ff.forward(&norm2.forward(&x)?)?.reduce()?;
             x = x.broadcast_add(&projected)?;
         }
         self.norm.forward(&x)

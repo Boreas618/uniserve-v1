@@ -1,21 +1,26 @@
 //! Core neural network layers with explicit weight shape declarations.
 
 use uniserve::Result;
-use uniserve::checkpoint::Weights;
+use std::ops::Range;
+
+use uniserve::checkpoint::{Selection, Weights};
 use uniserve::compute::collective;
 use uniserve::context::Context;
 use uniserve::kernel::call;
 use uniserve::mesh::{Axis, DeviceMesh, Parallel, Projection, Split};
 use uniserve::tensor::{DType, Tensor};
 
+use super::quantized::{Share, Weight};
 use crate::ops::{
-    AddRmsNorm, AddRmsNormArgs, Embedding as EmbeddingOp, EmbeddingArgs, Gemm, GemmArgs,
-    IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, Linear as LinearOp, LinearArgs,
-    LocalArgmax, LocalArgmaxArgs, PagedAttention, PagedAttentionArgs, QkNormRope, QkNormRopeArgs,
-    ReduceArgmax, ReduceArgmaxArgs, RmsNorm as RmsNormOp, RmsNormArgs, RopeFrequencies,
-    RopeFrequenciesArgs, Rotary as RotaryOp, RotaryArgs, RotaryFactors, RotaryFactorsArgs, Sample,
-    SampleArgs, SiluAndMul, SiluAndMulArgs, TensorExt, VocabUnpad, VocabUnpadArgs, concat, made,
+    AddRmsNorm, AddRmsNormArgs, AllReduceAddRmsNorm, AllReduceAddRmsNormArgs,
+    Embedding as EmbeddingOp, EmbeddingArgs, IndexSelect, IndexSelectArgs, InvFreq,
+    InvFreqArgs, KEYS, LocalArgmax, LocalArgmaxArgs, PagedAttention,
+    PagedAttentionArgs, QkNormRope, QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs,
+    RmsNorm as RmsNormOp, RmsNormArgs, RopeFrequencies, RopeFrequenciesArgs, Rotary as RotaryOp,
+    RotaryArgs, RotaryFactors, RotaryFactorsArgs, Sample, SampleArgs, SiluAndMul, SiluAndMulArgs,
+    TensorExt, VALUES, VocabUnpad, VocabUnpadArgs, concat, made,
 };
+use crate::quantization::{Quantization, Scheme};
 
 /// A token embedding table, whole or split by vocabulary rows over the tensor axis.
 pub struct Embedding {
@@ -83,53 +88,169 @@ impl Embedding {
     }
 }
 
-/// A linear map from `input` features to `output` features, sharded along the tensor axis as
-/// `parallel` states, with an optional bias.
+/// The value of a layer whose ranks each computed an addend of it: the sum over the ranks of a
+/// mesh axis of each rank's `addend`, the reduction not yet taken (PyTorch DTensor's `Partial`
+/// placement). A map whose contraction is split over an axis ([`RowLinear`]) outputs one; a
+/// sum over no axis (a map no rank splits, a split of one rank) is its addend.
+///
+/// The consumer takes the reduction: [`Partial::reduce`] alone, or inside its own kernel, as
+/// [`RmsNorm::add`] folds the sum into the residual stream it normalizes. Addends of the same
+/// axis add before one reduction ([`Partial::addend`]), so a layer of several split maps reduces
+/// once.
+#[must_use = "a partial sum is reduced, by its consumer or `reduce`, before its value is read"]
+#[derive(Debug)]
+pub struct Partial {
+    addend: Tensor,
+    over: Option<Axis>,
+}
+
+impl Partial {
+    /// The sum of each rank's `addend` over the ranks of `over`; over `None`, `addend` itself.
+    pub fn new(addend: Tensor, over: Option<Axis>) -> Self {
+        Self { addend, over }
+    }
+
+    /// The axis the sum runs over, `None` for a value every rank holds whole.
+    pub fn over(&self) -> Option<Axis> {
+        self.over
+    }
+
+    /// This rank's addend.
+    pub fn value(&self) -> &Tensor {
+        &self.addend
+    }
+
+    /// This rank's addend, which a kernel may add another addend of the same sum into.
+    pub fn addend(&mut self) -> &mut Tensor {
+        &mut self.addend
+    }
+
+    /// The sum, reduced in place over its axis.
+    pub fn reduce(mut self) -> Result<Tensor> {
+        if let Some(axis) = self.over {
+            collective::all_reduce(axis, &mut self.addend)?;
+        }
+        Ok(self.addend)
+    }
+}
+
+impl From<Tensor> for Partial {
+    /// A value every rank holds whole: the sum over no axis.
+    fn from(value: Tensor) -> Self {
+        Self::new(value, None)
+    }
+}
+
+/// A linear map from `input` features to `output` features, whole or split by its output
+/// features over the tensor axis (`Parallel::Column`), with an optional bias: every rank's
+/// output is its own columns of the value. A map split by its contraction is a [`RowLinear`].
+///
+/// Its weight is in the representation the checkpoint stores it in ([`Weight`]), as the
+/// model's [`Quantization`] states it. A map of several projections stacked along their output
+/// features ([`Linear::concat`]) holds one weight for each run of parts that share a
+/// representation's product: the dense parts joined into one matrix, each encoded part its own,
+/// whose outputs are joined in the parts' order.
 pub struct Linear {
-    weight: Tensor,
+    parts: Vec<Weight>,
     bias: Option<Tensor>,
-    parallel: Parallel,
 }
 
 impl Linear {
-    /// A linear map without bias from `input` features to `output` features.
+    /// A linear map without bias from `input` features to `output` features at `weights`.
+    ///
+    /// # Errors
+    ///
+    /// A split of the contraction (`Parallel::Row`, a [`RowLinear`]'s), or the load's.
     pub fn new(
         weights: Weights<'_>,
+        quantization: &Quantization,
         input: usize,
         output: usize,
         parallel: Parallel,
     ) -> Result<Self> {
+        let share = Share::of(whole_rows(parallel)?, (output, input));
         Ok(Self {
-            weight: weights.at("weight").tensor(&[output, input], parallel)?,
+            parts: vec![Weight::load(&weights, quantization, &share)?],
             bias: None,
-            parallel,
         })
     }
 
-    /// A linear map with bias from `input` features to `output` features.
+    /// A linear map with bias from `input` features to `output` features at `weights`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Linear::new`].
     pub fn biased(
         weights: Weights<'_>,
+        quantization: &Quantization,
         input: usize,
         output: usize,
         parallel: Parallel,
     ) -> Result<Self> {
-        let bias_parallel = match parallel {
-            Parallel::Column(split) => Parallel::Column(split),
-            Parallel::None | Parallel::Row(_) => Parallel::None,
-        };
+        let parallel = whole_rows(parallel)?;
         Ok(Self {
-            weight: weights.at("weight").tensor(&[output, input], parallel)?,
-            bias: Some(weights.at("bias").tensor(&[output], bias_parallel)?),
-            parallel,
+            bias: Some(weights.at("bias").tensor(&[output], parallel)?),
+            ..Self::new(weights, quantization, input, output, parallel)?
         })
     }
 
-    /// Constructs a linear map from an already-loaded `[out_features, in_features]` weight tensor.
-    pub fn from_weight(weight: Tensor, parallel: Parallel) -> Self {
+    /// The projections at `modules` stacked along their output features, each module's `rows`
+    /// of its `[_, input]` weight in order: one map whose output is every part's, joined.
+    ///
+    /// Consecutive dense parts are read as one matrix (one product); an encoded part is its own
+    /// weight, because each encoding's product reads one set of scales.
+    ///
+    /// # Errors
+    ///
+    /// A module's load.
+    pub fn concat(
+        quantization: &Quantization,
+        input: usize,
+        modules: &[(Weights<'_>, &[Range<usize>])],
+    ) -> Result<Self> {
+        let mut parts = Vec::new();
+        let mut dense: Vec<(Weights<'_>, [(usize, &[Range<usize>]); 1])> = Vec::new();
+        let mut dense_rows = 0;
+        let join = |dense: &mut Vec<(Weights<'_>, [(usize, &[Range<usize>]); 1])>,
+                    rows: &mut usize,
+                    parts: &mut Vec<Weight>|
+         -> Result<()> {
+            if dense.is_empty() {
+                return Ok(());
+            }
+            let selected: Vec<(Weights<'_>, Selection<'_>)> = dense
+                .iter()
+                .map(|(weights, selection)| (weights.clone(), &selection[..]))
+                .collect();
+            parts.push(Weight::Dense(Weights::concat(&[*rows, input], &selected)?));
+            dense.clear();
+            *rows = 0;
+            Ok(())
+        };
+
+        for (module, rows) in modules {
+            match quantization.scheme(module)? {
+                Scheme::Dense => {
+                    dense_rows += rows.iter().map(ExactSizeIterator::len).sum::<usize>();
+                    dense.push((module.at("weight"), [(0, *rows)]));
+                }
+                _ => {
+                    join(&mut dense, &mut dense_rows, &mut parts)?;
+                    let share = Share::rows(rows.to_vec(), input);
+                    parts.push(Weight::load(module, quantization, &share)?);
+                }
+            }
+        }
+        join(&mut dense, &mut dense_rows, &mut parts)?;
+
+        Ok(Self { parts, bias: None })
+    }
+
+    /// A linear map over an already-loaded `[out_features, in_features]` dense weight tensor.
+    pub fn from_weight(weight: Tensor) -> Self {
         Self {
-            weight,
+            parts: vec![Weight::Dense(weight)],
             bias: None,
-            parallel,
         }
     }
 
@@ -141,89 +262,94 @@ impl Linear {
         }
     }
 
-    /// Casts weight and optional bias to `dtype`.
-    pub fn to_dtype(self, dtype: DType) -> Result<Self> {
-        let cast = |tensor: Tensor| -> Result<Tensor> {
-            match tensor.dtype() == dtype {
-                true => Ok(tensor),
-                false => tensor.to_dtype(dtype),
-            }
-        };
-
-        Ok(Self {
-            weight: cast(self.weight)?,
-            bias: self.bias.map(cast).transpose()?,
-            parallel: self.parallel,
-        })
-    }
-
-    /// Flattens axes after axis 0 into the input feature dimension.
-    pub fn flattened(self) -> Result<Self> {
-        Ok(Self {
-            weight: self.weight.flatten_from(1)?,
-            ..self
-        })
-    }
-
-    /// The weight's element type.
-    pub fn dtype(&self) -> DType {
-        self.weight.dtype()
-    }
-
-    /// Zeros of `shape` in this projection's dtype on its device.
-    pub fn zeros_like(&self, shape: &[usize]) -> Result<Tensor> {
-        self.weight.zeros_on(shape, self.weight.dtype())
+    /// Zeros of `shape` and `dtype` on the device this projection's weight lies on.
+    pub fn zeros(&self, shape: &[usize], dtype: DType) -> Result<Tensor> {
+        self.tensor().zeros_on(shape, dtype)
     }
 
     /// Moves a host tensor onto the device this projection's weight lies on.
     pub fn to_device(&self, tensor: &Tensor) -> Result<Tensor> {
-        tensor.to_device(&self.weight)
+        tensor.to_device(self.tensor())
     }
 
     /// `x · weightᵀ + bias`, `[rows, out_features]`.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let mut out = self.forward_partial(x)?;
-        if self.bias.is_none()
-            && let Parallel::Row(_) = self.parallel
-        {
-            collective::all_reduce(Axis::Tensor, &mut out)?;
+        let bias = self.bias.as_ref();
+        if let [weight] = self.parts.as_slice() {
+            return weight.forward(x, bias);
         }
-        Ok(out)
-    }
 
-    /// Computes this rank's local `x · weightᵀ` without reducing across tensor-parallel ranks,
-    /// allowing callers (such as [`super::SparseMoe`]) to combine local partials before a single
-    /// `all_reduce`.
-    pub fn forward_partial(&self, x: &Tensor) -> Result<Tensor> {
-        if let Some(bias) = &self.bias {
-            return made(|out| {
-                call::<LinearOp>(LinearArgs {
-                    x,
-                    weight: &self.weight,
-                    bias,
-                    out,
-                })
-            });
+        let outputs = self
+            .parts
+            .iter()
+            .map(|weight| weight.forward(x, None))
+            .collect::<Result<Vec<_>>>()?;
+        let joined = concat(&outputs.iter().collect::<Vec<_>>(), 1)?;
+        match bias {
+            None => Ok(joined),
+            Some(bias) => joined.broadcast_add(bias),
         }
-        let mut out = Tensor::temporary(&[x.len(), self.weight.len()], x.dtype());
-
-        call::<Gemm>(GemmArgs {
-            x,
-            weight: &self.weight,
-            out: &mut out,
-        })?;
-
-        Ok(out)
-    }
-
-    /// Whether [`Self::forward`] performs a tensor-parallel `all_reduce` over its output.
-    pub fn reduces(&self) -> bool {
-        self.bias.is_none() && matches!(self.parallel, Parallel::Row(_))
     }
 
     /// Output features on this rank.
     pub fn features(&self) -> usize {
-        self.weight.len()
+        self.parts.iter().map(Weight::features).sum()
+    }
+
+    /// A tensor of the weight, whose device the map computes on.
+    fn tensor(&self) -> &Tensor {
+        self.parts[0].tensor()
+    }
+}
+
+/// The shard of a [`Linear`]'s weight `parallel` states, which splits no contraction.
+fn whole_rows(parallel: Parallel) -> Result<Parallel> {
+    match parallel {
+        Parallel::Row(split) if split.parts > 1 => Err(uniserve::Error::new(format!(
+            "a linear map whose contraction is split over {} ranks outputs a partial sum: a \
+             RowLinear",
+            split.parts
+        ))),
+        Parallel::Row(_) => Ok(Parallel::None),
+        parallel => Ok(parallel),
+    }
+}
+
+/// A linear map from `input` features to `output` features whose contraction is split over
+/// the ranks of the tensor axis (Megatron's row-parallel linear): each rank holds its block of
+/// the input features' columns of the weight, in the representation the checkpoint stores it
+/// in, reads its block of the input, and outputs its addend of `x · weightᵀ`, a [`Partial`] sum
+/// over the axis. Over a split of one rank the addend is the value.
+pub struct RowLinear {
+    weight: Weight,
+    over: Option<Axis>,
+}
+
+impl RowLinear {
+    /// The map at `weights` from `input` features to `output` features, its contraction split
+    /// by `split` over the tensor axis.
+    pub fn new(
+        weights: Weights<'_>,
+        quantization: &Quantization,
+        input: usize,
+        output: usize,
+        split: Split,
+    ) -> Result<Self> {
+        let share = Share::of(Parallel::Row(split), (output, input));
+        Ok(Self {
+            weight: Weight::load(&weights, quantization, &share)?,
+            over: (split.parts > 1).then_some(Axis::Tensor),
+        })
+    }
+
+    /// This rank's addend of `x · weightᵀ`, `[rows, out_features]`.
+    pub fn forward(&self, x: &Tensor) -> Result<Partial> {
+        Ok(Partial::new(self.weight.forward(x, None)?, self.over))
+    }
+
+    /// The axis the output's sum runs over, `None` for a map no rank splits.
+    pub fn over(&self) -> Option<Axis> {
+        self.over
     }
 }
 
@@ -267,18 +393,31 @@ impl RmsNorm {
         Ok(out)
     }
 
-    /// Adds `x` into `residual` and returns normalized sum.
-    pub fn add(&self, x: &Tensor, residual: &mut Tensor) -> Result<Tensor> {
-        let mut out = x.like();
+    /// Adds the sum `x` into `residual`, the stream, and returns the normalized stream. A
+    /// partial sum is reduced inside the same kernel (an all-reduce fused with the residual add
+    /// and the norm): the stream every rank holds whole gains the whole sum.
+    pub fn add(&self, mut x: Partial, residual: &mut Tensor) -> Result<Tensor> {
+        let mut out = x.addend.like();
 
-        call::<AddRmsNorm>(AddRmsNormArgs {
-            x,
-            residual,
-            weight: &self.weight,
-            eps: self.eps,
-            centred: self.centred,
-            out: &mut out,
-        })?;
+        match x.over {
+            None => call::<AddRmsNorm>(AddRmsNormArgs {
+                x: &x.addend,
+                residual,
+                weight: &self.weight,
+                eps: self.eps,
+                centred: self.centred,
+                out: &mut out,
+            })?,
+            Some(axis) => call::<AllReduceAddRmsNorm>(AllReduceAddRmsNormArgs {
+                axis: axis.code() as usize,
+                x: &mut x.addend,
+                residual,
+                weight: &self.weight,
+                eps: self.eps,
+                centred: self.centred,
+                out: &mut out,
+            })?,
+        }
 
         Ok(out)
     }
@@ -340,19 +479,24 @@ impl Pipeline {
         Ok(input)
     }
 
-    pub fn output(&self, hidden: Tensor, mut residual: Tensor, norm: &RmsNorm) -> Result<Tensor> {
+    /// Finishes the decoder stack on this stage: the last stage adds `hidden`, the last layer's
+    /// output sum, into `residual` and normalizes the stream with `norm` (the sum's reduction
+    /// inside the norm's kernel), and every stage returns the last stage's normalized rows. An
+    /// earlier stage reduces its sum and hands the last layer's output and the stream on.
+    pub fn output(&self, hidden: Partial, mut residual: Tensor, norm: &RmsNorm) -> Result<Tensor> {
         let (stage, last) = (
             self.split.index as usize,
             self.split.parts.max(1) as usize - 1,
         );
         if stage < last {
+            let hidden = hidden.reduce()?;
             for root in stage..last {
                 Self::handoff(root, (&hidden, &residual))?;
             }
             return collective::broadcast(Axis::Pipeline, &hidden, last);
         }
 
-        let normalized = norm.add(&hidden, &mut residual)?;
+        let normalized = norm.add(hidden, &mut residual)?;
         match last {
             0 => Ok(normalized),
             _ => collective::broadcast(Axis::Pipeline, &normalized, last),
@@ -480,6 +624,21 @@ impl Heads {
             ..self
         })
     }
+
+    /// The appended context `layers` attention layers of these key/value heads keep: each
+    /// position's keys and values, `[kv_heads, head_dim]` of `dtype` each ([`KEYS`],
+    /// [`VALUES`]).
+    pub fn context(&self, layers: usize, dtype: DType) -> Context {
+        attention_context(layers, self.kv_heads, self.head_dim, dtype)
+    }
+}
+
+/// The appended context `layers` attention layers of `kv_heads` key/value heads of `head_dim`
+/// elements keep: each position's keys and values in `dtype` ([`KEYS`], [`VALUES`]), which
+/// [`PagedAttention`] writes and attends.
+pub fn attention_context(layers: usize, kv_heads: usize, head_dim: usize, dtype: DType) -> Context {
+    let entry = [kv_heads, head_dim];
+    Context::append(layers, &[(KEYS, dtype, &entry), (VALUES, dtype, &entry)])
 }
 
 /// Causal self-attention with Q/K RMSNorm + RoPE and paged KV context.
@@ -487,7 +646,7 @@ pub struct Attention {
     query: Linear,
     key: Linear,
     value: Linear,
-    output: Linear,
+    output: RowLinear,
     query_norm: RmsNorm,
     key_norm: RmsNorm,
     heads: Heads,
@@ -500,25 +659,30 @@ impl Attention {
     /// Attention over `hidden` features with full model head layout `heads`, sharded by `parallel`.
     pub fn new(
         weights: Weights<'_>,
+        quantization: &Quantization,
         hidden: usize,
         heads: Heads,
         parallel: Parallel,
         eps: f32,
     ) -> Result<Self> {
-        let (split, reduce, tensor_split) = match parallel {
-            Parallel::Column(split) | Parallel::Row(split) => {
-                (Parallel::Column(split), Parallel::Row(split), split)
-            }
-            Parallel::None => (Parallel::None, Parallel::None, Split::WHOLE),
+        let (split, tensor_split) = match parallel {
+            Parallel::Column(split) | Parallel::Row(split) => (Parallel::Column(split), split),
+            Parallel::None => (Parallel::None, Split::WHOLE),
         };
         let query_width = heads.heads * heads.head_dim;
         let kv_width = heads.kv_heads * heads.head_dim;
 
         Ok(Self {
-            query: Linear::new(weights.at("q_proj"), hidden, query_width, split)?,
-            key: Linear::new(weights.at("k_proj"), hidden, kv_width, split)?,
-            value: Linear::new(weights.at("v_proj"), hidden, kv_width, split)?,
-            output: Linear::new(weights.at("o_proj"), query_width, hidden, reduce)?,
+            query: Linear::new(weights.at("q_proj"), quantization, hidden, query_width, split)?,
+            key: Linear::new(weights.at("k_proj"), quantization, hidden, kv_width, split)?,
+            value: Linear::new(weights.at("v_proj"), quantization, hidden, kv_width, split)?,
+            output: RowLinear::new(
+                weights.at("o_proj"),
+                quantization,
+                query_width,
+                hidden,
+                tensor_split,
+            )?,
             query_norm: RmsNorm::new(weights.at("q_norm"), heads.head_dim, eps)?,
             key_norm: RmsNorm::new(weights.at("k_norm"), heads.head_dim, eps)?,
             heads: heads.split(tensor_split)?,
@@ -531,6 +695,7 @@ impl Attention {
     /// Ulysses sequence-parallel attention over `hidden` features with full head layout `heads`.
     pub fn sequence(
         weights: Weights<'_>,
+        quantization: &Quantization,
         hidden: usize,
         heads: Heads,
         eps: f32,
@@ -545,10 +710,16 @@ impl Attention {
         let kv_width = heads.kv_heads * heads.head_dim;
 
         Ok(Self {
-            query: Linear::new(weights.at("q_proj"), hidden, query_width, projections)?,
-            key: Linear::new(weights.at("k_proj"), hidden, kv_width, projections)?,
-            value: Linear::new(weights.at("v_proj"), hidden, kv_width, projections)?,
-            output: Linear::new(weights.at("o_proj"), query_width, hidden, Parallel::None)?,
+            query: Linear::new(weights.at("q_proj"), quantization, hidden, query_width, projections)?,
+            key: Linear::new(weights.at("k_proj"), quantization, hidden, kv_width, projections)?,
+            value: Linear::new(weights.at("v_proj"), quantization, hidden, kv_width, projections)?,
+            output: RowLinear::new(
+                weights.at("o_proj"),
+                quantization,
+                query_width,
+                hidden,
+                Split::WHOLE,
+            )?,
             query_norm: RmsNorm::new(weights.at("q_norm"), heads.head_dim, eps)?,
             key_norm: RmsNorm::new(weights.at("k_norm"), heads.head_dim, eps)?,
             heads: heads.split(split)?,
@@ -558,13 +729,15 @@ impl Attention {
         })
     }
 
+    /// The layer's output over `x`: this rank's addend of the output projection's sum over the
+    /// tensor axis.
     pub fn forward(
         &self,
         x: &Tensor,
         rope: (&Tensor, &Tensor),
         context: &mut Context,
         layer: usize,
-    ) -> Result<Tensor> {
+    ) -> Result<Partial> {
         let (own, tokens) = (x.len(), rope.0.len());
         let Heads {
             heads,
@@ -647,7 +820,7 @@ impl Attention {
         }
     }
 
-    fn project_out(&self, attended: &Tensor, own: usize) -> Result<Tensor> {
+    fn project_out(&self, attended: &Tensor, own: usize) -> Result<Partial> {
         let members = self.sequence.parts as usize;
         if members <= 1 {
             return self.output.forward(attended);
@@ -681,55 +854,54 @@ impl Attention {
     }
 }
 
-/// Gated feed-forward network: `down(silu(gate(x)) · up(x))`.
+/// Gated feed-forward network: `down(silu(gate(x)) · up(x))`, its intermediate features split
+/// over the tensor axis: `gate` and `up` by their output features, `down` by its contraction.
 pub struct Mlp {
     /// Fused `[gate_proj | up_proj]` projection (`[2 * local_intermediate, hidden]`).
     gate_up: Linear,
     local_intermediate: usize,
-    down: Linear,
+    down: RowLinear,
 }
 
 impl Mlp {
     /// Network from `hidden` features through `intermediate` and back.
     pub fn new(
         weights: Weights<'_>,
+        quantization: &Quantization,
         hidden: usize,
         intermediate: usize,
         parallel: Parallel,
     ) -> Result<Self> {
-        let (rows, reduce) = match parallel {
-            Parallel::Column(split) | Parallel::Row(split) => {
-                (split.range(intermediate), Parallel::Row(split))
-            }
-            Parallel::None => (0..intermediate, Parallel::None),
+        let split = match parallel {
+            Parallel::Column(split) | Parallel::Row(split) => split,
+            Parallel::None => Split::WHOLE,
         };
-        let local_intermediate = rows.len();
-        let sel = [(0, std::slice::from_ref(&rows))];
-        let gate_up = Linear::from_weight(
-            Weights::concat(
-                &[2 * local_intermediate, hidden],
-                &[
-                    (weights.at("gate_proj").at("weight"), sel.as_slice()),
-                    (weights.at("up_proj").at("weight"), sel.as_slice()),
-                ],
-            )?,
-            Parallel::None,
-        );
+        let rows = [split.range(intermediate)];
+        let local_intermediate = rows[0].len();
+        let gate_up = Linear::concat(
+            quantization,
+            hidden,
+            &[
+                (weights.at("gate_proj"), &rows[..]),
+                (weights.at("up_proj"), &rows[..]),
+            ],
+        )?;
 
         Ok(Self {
             gate_up,
             local_intermediate,
-            down: Linear::new(weights.at("down_proj"), intermediate, hidden, reduce)?,
+            down: RowLinear::new(
+                weights.at("down_proj"),
+                quantization,
+                intermediate,
+                hidden,
+                split,
+            )?,
         })
     }
 
-    /// Whether [`Self::forward`] reduces its output over the tensor-parallel group.
-    pub fn reduces(&self) -> bool {
-        self.down.reduces()
-    }
-
-    /// Local rank partial of `down(silu(gate(x)) · up(x))` before any tensor-parallel all-reduce.
-    pub fn forward_partial(&self, x: &Tensor) -> Result<Tensor> {
+    /// This rank's addend of `down(silu(gate(x)) · up(x))`, a sum over the tensor axis.
+    pub fn forward(&self, x: &Tensor) -> Result<Partial> {
         let both = self.gate_up.forward(x)?;
         let gate = both.narrow(1, 0, self.local_intermediate)?;
         let up = both.narrow(1, self.local_intermediate, self.local_intermediate)?;
@@ -742,15 +914,7 @@ impl Mlp {
         })?;
         drop((gate, up, both));
 
-        self.down.forward_partial(&hidden)
-    }
-
-    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let mut out = self.forward_partial(x)?;
-        if self.down.reduces() {
-            collective::all_reduce(Axis::Tensor, &mut out)?;
-        }
-        Ok(out)
+        self.down.forward(&hidden)
     }
 }
 
@@ -764,13 +928,19 @@ pub struct Head {
 
 impl Head {
     /// Whole head of `[vocabulary, hidden]`.
-    pub fn new(weights: Weights<'_>, hidden: usize, vocabulary: usize) -> Result<Self> {
-        Self::vocab_parallel(weights, hidden, vocabulary, Split::WHOLE)
+    pub fn new(
+        weights: Weights<'_>,
+        quantization: &Quantization,
+        hidden: usize,
+        vocabulary: usize,
+    ) -> Result<Self> {
+        Self::vocab_parallel(weights, quantization, hidden, vocabulary, Split::WHOLE)
     }
 
     /// Vocabulary-sharded head of `[vocabulary, hidden]` under `split`.
     pub fn vocab_parallel(
         weights: Weights<'_>,
+        quantization: &Quantization,
         hidden: usize,
         vocabulary: usize,
         split: Split,
@@ -784,15 +954,7 @@ impl Head {
                 split.index
             )));
         }
-        let projection = match ranks {
-            1 => Linear::new(weights, hidden, vocabulary, Parallel::None)?,
-            _ => Linear::from_weight(
-                weights
-                    .at("weight")
-                    .select(&[rows.len(), hidden], &[(0, std::slice::from_ref(&rows))])?,
-                Parallel::None,
-            ),
-        };
+        let projection = Linear::concat(quantization, hidden, &[(weights, &[rows][..])])?;
 
         Ok(Self {
             projection,

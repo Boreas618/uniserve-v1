@@ -1,0 +1,71 @@
+//! A step's inputs from the requests' progress on the device (`uniserve::progress`).
+//!
+//! What a request has computed and what it continues from lives on the device, one row of each
+//! table a request slot: its length, and the tokens its next step holds (the token it continues
+//! from, then the tokens a function proposed after it) with each one's parent and the first one's
+//! rotary position. Every
+//! step begins with this operator, which computes from that progress and from what the host stages
+//! (each row's slot, tokens and extent, a prompt row's tokens and positions, each row's random
+//! stream) the step's token ids, parents, rotary positions, cache slots, draws and lengths. The
+//! progress is the worker's: `ops` names it, allocates nothing and keeps nothing.
+
+use crate::Op;
+use crate::operand::Operand;
+
+/// The arguments of `prepare_inputs`, in the order of `uniserve::progress::PrepareArgs`.
+#[derive(Clone, ops::Args)]
+#[listed]
+pub struct PrepareArgs {
+    /// `[slots]` i32: each slot's length.
+    pub lengths: Operand,
+    /// `[slots, width]` u32: the tokens each slot's next step holds, in tree order.
+    pub future: Operand,
+    /// `[slots, width]` i32: each future token's parent among the slot's, −1 for column 0.
+    pub future_parents: Operand,
+    /// `[slots]` i32: the rotary position of each slot's first future token.
+    pub logical: Operand,
+    /// `[slots]` i32: the draw position of each slot's first future token.
+    pub sampling: Operand,
+    /// `[rows, 6]` u32: each row's slot, first token, tokens, extent in the step's layout, and a
+    /// staged row's first draw and cache positions (`u32::MAX` to continue at the slot's length).
+    pub rows: Operand,
+    /// `[tokens]` u32: the ids the host stages, `u32::MAX` for a token the device supplies.
+    pub staged: Operand,
+    /// `[tokens]` i32: the rotary positions of the staged tokens.
+    pub staged_positions: Operand,
+    /// `[tokens]` u32: the cache slots of the staged tokens.
+    pub staged_slots: Operand,
+    /// `[rows, pages]` u32: each row's page table, the call's own.
+    pub tables: Operand,
+    /// `[rows, 2]` u32: each row's random stream, the low and high words of its key.
+    pub seeds: Operand,
+    /// `[tokens]` u32: receives each token's id.
+    #[written]
+    pub ids: Operand,
+    /// `[tokens]` i32: receives each token's parent among its row's tokens.
+    #[written]
+    pub parents: Operand,
+    /// `[tokens]` i32: receives each token's rotary position.
+    #[written]
+    pub positions: Operand,
+    /// `[tokens]` u32: receives each token's cache slot.
+    #[written]
+    pub slots: Operand,
+    /// `[2, tokens]` f32: receives each token's sampling and acceptance draws.
+    #[written]
+    pub draws: Operand,
+    /// `[sequences]` u32: receives the keys each of the first `sequences` rows' last token sees.
+    #[written]
+    pub seq_lens: Operand,
+    /// The tokens of a page of `tables`.
+    pub page: u64,
+}
+
+/// Prepare a step's inputs from the requests' progress.
+pub struct PrepareInputs;
+
+impl Op for PrepareInputs {
+    const NAME: &'static str = "prepare_inputs";
+
+    type Args<'a> = PrepareArgs;
+}

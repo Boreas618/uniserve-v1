@@ -26,11 +26,11 @@ const FP32: Source = Source::Cuda {
     files: &[
         File {
             path: "build.py",
-            text: include_str!("f32/build.py"),
+            text: include_str!("../../../../packages/kernels/builtin-kernels/kernels/attention/f32/build.py"),
         },
         File {
             path: "dense.cu",
-            text: include_str!("f32/dense.cu"),
+            text: include_str!("../../../../packages/kernels/builtin-kernels/kernels/attention/f32/dense.cu"),
         },
     ],
     module: "build",
@@ -42,19 +42,19 @@ const FA4: Source = Source::CuteDsl {
     files: &[
         File {
             path: "build.py",
-            text: include_str!("fa4/build.py"),
+            text: include_str!("../../../../packages/kernels/builtin-kernels/kernels/attention/fa4/build.py"),
         },
         File {
             path: "fa4.py",
-            text: include_str!("fa4/fa4.py"),
+            text: include_str!("../../../../packages/kernels/builtin-kernels/kernels/attention/fa4/fa4.py"),
         },
         File {
             path: "entry.cpp",
-            text: include_str!("fa4/entry.cpp"),
+            text: include_str!("../../../../packages/kernels/builtin-kernels/kernels/attention/fa4/entry.cpp"),
         },
         File {
             path: "forward.toml",
-            text: include_str!("fa4/forward.toml"),
+            text: include_str!("../../../../packages/kernels/builtin-kernels/kernels/attention/fa4/forward.toml"),
         },
     ],
     module: "build",

@@ -1,73 +1,74 @@
 //! Core transformer and causal-LM built-in kernels compiled into `uniserve-builtins`.
 
 use layers::ops::{
-    ActAndMul, ActAndMulArgs, Add, AddArgs, AddRmsNorm, AddRmsNormArgs, Cat, CatArgs, Contiguous,
-    ContiguousArgs, Embedding, EmbeddingArgs, GatedRmsNorm, GatedRmsNormArgs, Gemm, GemmArgs,
-    IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, LocalArgmax, LocalArgmaxArgs, Mxfp8Gemm,
-    Mxfp8GemmArgs, PagedAttention, PagedAttentionArgs, QkNormRope, QkNormRopeArgs, ReduceArgmax,
-    ReduceArgmaxArgs, RmsNorm, RmsNormArgs, Rotary, RotaryArgs, Sample, SampleArgs, SiluAndMul,
-    SiluAndMulArgs, VocabUnpad, VocabUnpadArgs, activation,
+    ActAndMul, ActAndMulArgs, Add, AddArgs, AddRmsNorm, AddRmsNormArgs, AllReduceAddRmsNorm,
+    AllReduceAddRmsNormArgs, Cat, CatArgs, Contiguous, ContiguousArgs, Embedding, EmbeddingArgs,
+    GatedRmsNorm, GatedRmsNormArgs, Gemm, GemmArgs, IndexSelect, IndexSelectArgs, InvFreq,
+    InvFreqArgs, LocalArgmax, LocalArgmaxArgs, Mxfp8Gemm, Mxfp8GemmArgs, QkNormRope,
+    QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs, RmsNorm, RmsNormArgs, Rotary, RotaryArgs,
+    SiluAndMul, SiluAndMulArgs, VocabUnpad, VocabUnpadArgs,
 };
-use uniserve::compute::{Arg, Constant, File, Grid, Source, Value};
+use uniserve::compute::{Arg, Constant, File, Grid, Source, Value, collective};
 use uniserve::kernel::Kernel;
+use uniserve::mesh::Axis;
 use uniserve::tensor::{DType, Tensor};
 use uniserve::{Error, Result, base, compute, register};
 
 use crate::triton::{
-    F32_ARG, I32_ARG, I64_ARG, ROTARY_FACTORS_SOURCE, U32_ARG, U64_ARG, cols, extent,
-    launch_copy_strided, launch_gemm, launch_scaled_add, numel, ptr, ptr_unaligned, row_stride,
-    row_tile, row_warps, rows,
+    F32_ARG, I32_ARG, I64_ARG, ROTARY_FACTORS_SOURCE, U32_ARG, U64_ARG, activation_name, cols,
+    copy, extent, launch_gemm, launch_scaled_add, numel, ptr, ptr_unaligned, row_stride, row_tile,
+    row_warps, rows,
 };
 
 const EMBEDDING_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "embedding.py",
-        text: include_str!("../../../../backends/kernels/src/linear/embedding/embedding.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "embedding.py",
+        "linear/embedding/embedding.py"
+    )],
     module: "embedding",
     kernel: "_embedding_kernel",
 };
 
 const RMS_NORM_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "rms_norm.py",
-        text: include_str!("../../../../backends/kernels/src/element/norm/rms_norm.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "rms_norm.py",
+        "element/norm/rms_norm.py"
+    )],
     module: "rms_norm",
     kernel: "_rms_norm_kernel",
 };
 
 const ADD_RMS_NORM_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "add_rms_norm_inplace.py",
-        text: include_str!("add_rms_norm_inplace.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "add_rms_norm_inplace.py",
+        "add_rms_norm_inplace.py"
+    )],
     module: "add_rms_norm_inplace",
     kernel: "_add_rms_norm_inplace_kernel",
 };
 
 const ACT_AND_MUL_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "act_and_mul.py",
-        text: include_str!("../../../../backends/kernels/src/element/activation/act_and_mul.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "act_and_mul.py",
+        "element/activation/act_and_mul.py"
+    )],
     module: "act_and_mul",
     kernel: "_act_and_mul_kernel",
 };
 
 const GATED_RMS_NORM_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "gated_rms_norm.py",
-        text: include_str!("../../../../backends/kernels/src/element/norm/gated_rms_norm.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "gated_rms_norm.py",
+        "element/norm/gated_rms_norm.py"
+    )],
     module: "gated_rms_norm",
     kernel: "_gated_rms_norm_kernel",
 };
 
-const QK_NORM_ROPE_FILES: &[File] = &[File {
-    path: "qk_norm_rope.py",
-    text: include_str!("../../../../backends/kernels/src/sequence/rope/qk_norm_rope.py"),
-}];
+const QK_NORM_ROPE_FILES: &[File] = &[uniserve::kernel_file!(
+    "qk_norm_rope.py",
+    "sequence/rope/qk_norm_rope.py"
+)];
 
 const QK_NORM_ROPE_SOURCE: Source = Source::Triton {
     files: QK_NORM_ROPE_FILES,
@@ -82,56 +83,51 @@ const QK_NORM_ROPE_NARROWED_SOURCE: Source = Source::Triton {
 };
 
 const LOGITS_GATHER_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "logits_gather.py",
-        text: include_str!("../../../../backends/kernels/src/linear/logits/logits_gather.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "logits_gather.py",
+        "linear/logits/logits_gather.py"
+    )],
     module: "logits_gather",
     kernel: "_logits_gather_kernel",
 };
 
 const VOCAB_UNPAD_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "vocab_unpad.py",
-        text: include_str!("../../../../backends/kernels/src/linear/logits/vocab_unpad.py"),
-    }],
+    files: &[uniserve::kernel_file!(
+        "vocab_unpad.py",
+        "linear/logits/vocab_unpad.py"
+    )],
     module: "vocab_unpad",
     kernel: "_vocab_unpad_kernel",
 };
 
-const ARGMAX_SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "argmax.py",
-        text: include_str!("../../../../backends/kernels/src/linear/sampler/argmax.py"),
-    }],
-    module: "argmax",
-    kernel: "_argmax_kernel",
-};
-
 const LOCAL_ARGMAX_CUDA_SOURCE: Source = Source::Cuda {
     files: &[
-        File {
-            path: "local_argmax_cuda.cu",
-            text: include_str!("local_argmax_cuda.cu"),
-        },
-        File {
-            path: "local_argmax_build.py",
-            text: include_str!("local_argmax_build.py"),
-        },
+        uniserve::kernel_file!("local_argmax_cuda.cu", "local_argmax_cuda.cu"),
+        uniserve::kernel_file!("local_argmax_build.py", "local_argmax_build.py"),
     ],
     module: "local_argmax_build",
 };
 
 const MXFP8_GEMM_SOURCE: Source = Source::Cuda {
     files: &[
-        File {
-            path: "build.py",
-            text: include_str!("../../../../backends/kernels/src/linear/mxfp8/build.py"),
-        },
-        File {
-            path: "mxfp8_gemm.cu",
-            text: include_str!("../../../../backends/kernels/src/linear/mxfp8/mxfp8_gemm.cu"),
-        },
+        uniserve::kernel_file!("build.py", "linear/mxfp8/build.py"),
+        uniserve::kernel_file!("mxfp8_gemm.cu", "linear/mxfp8/mxfp8_gemm.cu"),
+        uniserve::kernel_file!("mxfp8_gemm.h", "linear/mxfp8/mxfp8_gemm.h"),
+    ],
+    module: "build",
+};
+
+const ALL_REDUCE_ADD_RMS_NORM_SOURCE: Source = Source::Cuda {
+    files: &[
+        uniserve::kernel_file!("build.py", "norm/all_reduce_add_rms_norm_build.py"),
+        uniserve::kernel_file!(
+            "all_reduce_add_rms_norm.cu",
+            "norm/all_reduce_add_rms_norm.cu"
+        ),
+        uniserve::kernel_file!(
+            "all_reduce_add_rms_norm.h",
+            "norm/all_reduce_add_rms_norm.h"
+        ),
     ],
     module: "build",
 };
@@ -183,9 +179,9 @@ fn launch_act_and_mul(
             Arg::Read(gate),
             Arg::Read(value),
             Arg::Write(out),
-            Arg::Integer(elements),
-            Arg::Integer(gate_stride),
-            Arg::Integer(value_stride),
+            Arg::from(elements),
+            Arg::from(gate_stride),
+            Arg::from(value_stride),
         ],
     )
 }
@@ -217,8 +213,6 @@ impl Kernel<Cat> for BuiltinCat {
 struct BuiltinEmbedding;
 impl Kernel<Embedding> for BuiltinEmbedding {
     fn launch(&self, a: EmbeddingArgs<'_>) -> Result<()> {
-        let _ = base::device_step_tensors("embedding", &[a.table.handle() as u64])?;
-
         const BLOCK: usize = 16;
         const TILE: usize = 256;
         let tokens = a.ids.len();
@@ -253,10 +247,10 @@ impl Kernel<Embedding> for BuiltinEmbedding {
                 Arg::Read(a.ids),
                 Arg::Read(a.table),
                 Arg::Write(a.out),
-                Arg::Integer(tokens),
-                Arg::Integer(hidden),
-                Arg::Integer(a.first),
-                Arg::Integer(vocab_rows),
+                Arg::from(tokens),
+                Arg::from(hidden),
+                Arg::from(a.first),
+                Arg::from(vocab_rows),
             ],
         )
     }
@@ -276,7 +270,7 @@ impl Kernel<Gemm> for BuiltinGemm {
         if !handled.is_empty() {
             return Ok(());
         }
-        launch_gemm(a.x, a.weight, None, a.out, false, 1.0)
+        launch_gemm(a.x, a.weight, None, None, a.out, false, 1.0)
     }
 }
 
@@ -338,14 +332,14 @@ impl Kernel<Mxfp8Gemm> for BuiltinMxfp8Gemm {
                 Arg::Read(a.a_scale),
                 Arg::Read(a.weight),
                 Arg::Read(a.w_scale),
-                Arg::Integer(m),
-                Arg::Integer(n),
-                Arg::Integer(k),
-                Arg::Integer(a.groups),
-                Arg::Integer(a_row_stride),
-                Arg::Integer(a_scale_stride),
-                Arg::Integer(w_scale_block_n),
-                Arg::Integer(out_row_stride),
+                Arg::from(m),
+                Arg::from(n),
+                Arg::from(k),
+                Arg::from(a.groups),
+                Arg::from(a_row_stride),
+                Arg::from(a_scale_stride),
+                Arg::from(w_scale_block_n),
+                Arg::from(out_row_stride),
             ],
         )
     }
@@ -378,55 +372,8 @@ impl Kernel<IndexSelect> for BuiltinIndexSelect {
                 Arg::Read(a.x),
                 Arg::Read(a.indices),
                 Arg::Write(a.out),
-                Arg::Integer(count),
-                Arg::Integer(width),
-            ],
-        )
-    }
-}
-
-struct BuiltinSample;
-impl Kernel<Sample> for BuiltinSample {
-    fn launch(&self, a: SampleArgs<'_>) -> Result<()> {
-        let handled = base::device_step_tensors(
-            "sample",
-            &[
-                a.logits.handle() as u64,
-                a.sampling.handle() as u64,
-                a.tokens.handle() as u64,
-            ],
-        )?;
-        if !handled.is_empty() {
-            return Ok(());
-        }
-        let num_rows = a.logits.len();
-        let vocab = a.logits.width();
-        if num_rows == 0 || vocab == 0 {
-            return Ok(());
-        }
-        const BLOCK: usize = 1024;
-        let warps = if vocab.max(1).next_power_of_two().min(4096) >= 2048 {
-            8
-        } else {
-            4
-        };
-        let constants: [Constant; 7] = [
-            ("values_ptr", ptr_unaligned(a.logits.dtype())),
-            ("out_ptr", ptr_unaligned(a.tokens.dtype())),
-            ("rows", I64_ARG),
-            ("WIDTH", Value::from(vocab)),
-            ("BLOCK", Value::from(BLOCK)),
-            ("PDL", Value::Bool(false)),
-            ("num_warps", Value::Integer(warps)),
-        ];
-        let program = compute::module(ARGMAX_SOURCE, &constants)?;
-        compute::launch(
-            &program,
-            Grid::linear(num_rows),
-            &mut [
-                Arg::Read(a.logits),
-                Arg::Write(a.tokens),
-                Arg::Integer(num_rows),
+                Arg::from(count),
+                Arg::from(width),
             ],
         )
     }
@@ -464,8 +411,8 @@ impl Kernel<RmsNorm> for BuiltinRmsNorm {
                 Arg::Read(a.x),
                 Arg::Read(a.weight),
                 Arg::Write(a.out),
-                Arg::Integer(columns),
-                Arg::Float(a.eps),
+                Arg::from(columns),
+                Arg::from(a.eps),
             ],
         )
     }
@@ -505,10 +452,78 @@ impl Kernel<AddRmsNorm> for BuiltinAddRmsNorm {
                 Arg::Write(a.residual),
                 Arg::Read(a.weight),
                 Arg::Write(a.out),
-                Arg::Integer(columns),
-                Arg::Float(a.eps),
+                Arg::from(columns),
+                Arg::from(a.eps),
             ],
         )
+    }
+}
+
+/// `all_reduce_add_rms_norm` (`norm/all_reduce_add_rms_norm.cu`): the sum over the axis's ranks
+/// reduced inside the residual add and the norm, through the axis's multicast memory, when the
+/// axis has one and the operands are the kernel's (BF16 rows of a multiple of 8 features, at most
+/// 8192); otherwise the axis's all-reduce, then `add_rms_norm`. The choice reads the axis's
+/// capability, which the communicator fixed when it was created, and the operands' extents and
+/// types, so a profile and a launch of the same step choose alike.
+struct BuiltinAllReduceAddRmsNorm;
+impl Kernel<AllReduceAddRmsNorm> for BuiltinAllReduceAddRmsNorm {
+    fn launch(&self, a: AllReduceAddRmsNormArgs<'_>) -> Result<()> {
+        const MAX_HIDDEN: usize = 8192;
+
+        let axis = Axis::of(a.axis as u32).ok_or_else(|| {
+            Error::new(format!("all_reduce_add_rms_norm: unknown axis {}", a.axis))
+        })?;
+        let rows = a.x.len();
+        let hidden = a.x.width();
+        let bf16 = [
+            a.x.dtype(),
+            a.residual.dtype(),
+            a.weight.dtype(),
+            a.out.dtype(),
+        ]
+        .iter()
+        .all(|dtype| *dtype == DType::Bf16);
+        let fits = bf16 && hidden > 0 && hidden <= MAX_HIDDEN && hidden.is_multiple_of(8);
+
+        match collective::multicast(axis)?.filter(|_| fits) {
+            Some(mut window) => {
+                let program = compute::module(ALL_REDUCE_ADD_RMS_NORM_SOURCE, &[])?;
+                let (region, local) = (window.unicast.len(), window.local.len());
+                collective::launch(
+                    axis,
+                    &program,
+                    Grid::linear(1),
+                    &mut [
+                        Arg::Read(a.x),
+                        Arg::Write(a.residual),
+                        Arg::Read(a.weight),
+                        Arg::Write(a.out),
+                        Arg::Write(&mut window.unicast),
+                        Arg::Write(&mut window.multicast),
+                        Arg::Write(&mut window.local),
+                        Arg::from(region),
+                        Arg::from(local),
+                        Arg::from(window.rank),
+                        Arg::from(window.ranks),
+                        Arg::from(rows),
+                        Arg::from(hidden),
+                        Arg::from(a.eps),
+                        Arg::from(usize::from(a.centred)),
+                    ],
+                )
+            }
+            None => {
+                collective::all_reduce(axis, a.x)?;
+                BuiltinAddRmsNorm.launch(AddRmsNormArgs {
+                    x: a.x,
+                    residual: a.residual,
+                    weight: a.weight,
+                    eps: a.eps,
+                    centred: a.centred,
+                    out: a.out,
+                })
+            }
+        }
     }
 }
 
@@ -573,9 +588,9 @@ impl Kernel<Rotary> for BuiltinRotary {
                 Arg::Read(a.inv_freq),
                 Arg::Write(a.cos),
                 Arg::Write(a.sin),
-                Arg::Integer(total),
-                Arg::Integer(pairs),
-                Arg::Float(1.0),
+                Arg::from(total),
+                Arg::from(pairs),
+                Arg::from(1.0),
             ],
         )
     }
@@ -663,48 +678,21 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
             Arg::Read(a.key_weight),
             Arg::Read(a.cos),
             Arg::Read(a.sin),
-            Arg::Integer(tokens),
-            Arg::Integer(q_token_stride),
-            Arg::Integer(k_token_stride),
-            Arg::Float(a.eps),
+            Arg::from(tokens),
+            Arg::from(q_token_stride),
+            Arg::from(k_token_stride),
+            Arg::from(a.eps),
         ];
         if narrowed {
-            arguments.push(Arg::Integer(rotated));
+            arguments.push(Arg::from(rotated));
         }
         compute::launch(&program, Grid::linear(programs), &mut arguments)
-    }
-}
-
-struct BuiltinPagedAttention;
-impl Kernel<PagedAttention> for BuiltinPagedAttention {
-    fn launch(&self, a: PagedAttentionArgs<'_>) -> Result<()> {
-        let handled = base::device_step_tensors(
-            "paged_attention",
-            &[
-                a.query.handle() as u64,
-                a.key.handle() as u64,
-                a.value.handle() as u64,
-                a.past.handle() as u64,
-                a.present.handle() as u64,
-                a.layer as u64,
-                u64::from(a.scale.to_bits()),
-                a.max_kv_len as u64,
-                a.out.handle() as u64,
-            ],
-        )?;
-        if handled.is_empty() && base::device_kind() != "meta" {
-            return Err(Error::new(
-                "paged_attention requires an active paged-KV step context",
-            ));
-        }
-        Ok(())
     }
 }
 
 struct BuiltinVocabUnpad;
 impl Kernel<VocabUnpad> for BuiltinVocabUnpad {
     fn launch(&self, a: VocabUnpadArgs<'_>) -> Result<()> {
-        let _ = base::device_step_tensors("vocab_unpad", &[a.vocabulary as u64])?;
         let num_rows = a.projected.len();
         let padded = a.projected.width();
         if num_rows == 0 || a.vocabulary == 0 {
@@ -729,10 +717,10 @@ impl Kernel<VocabUnpad> for BuiltinVocabUnpad {
             &mut [
                 Arg::Read(a.projected),
                 Arg::Write(a.out),
-                Arg::Integer(num_rows),
-                Arg::Integer(padded),
-                Arg::Integer(a.vocabulary),
-                Arg::Integer(a.ranks),
+                Arg::from(num_rows),
+                Arg::from(padded),
+                Arg::from(a.vocabulary),
+                Arg::from(a.ranks),
             ],
         )
     }
@@ -743,7 +731,7 @@ impl Kernel<Contiguous> for BuiltinContiguous {
     fn launch(&self, a: ContiguousArgs<'_>) -> Result<()> {
         let shape = a.x.shape();
         let mut out = Tensor::temporary(&shape, a.x.dtype());
-        launch_copy_strided(a.x, &mut out)?;
+        copy(a.x, &mut out)?;
         *a.out = out;
         Ok(())
     }
@@ -754,15 +742,7 @@ impl Kernel<ActAndMul> for BuiltinActAndMul {
     fn launch(&self, a: ActAndMulArgs<'_>) -> Result<()> {
         let shape = a.gate.shape();
         let mut out = Tensor::temporary(&shape, a.gate.dtype());
-        let name = match a.activation {
-            activation::SILU => "silu",
-            activation::GELU => "gelu",
-            activation::GELU_TANH => "gelu_tanh",
-            activation::SIGMOID => "sigmoid",
-            other => {
-                return Err(Error::new(format!("unknown activation code {other}")));
-            }
-        };
+        let name = activation_name(a.activation)?;
         launch_act_and_mul(a.gate, a.value, &mut out, name, a.stepwise != 0)?;
         *a.out = out;
         Ok(())
@@ -811,10 +791,10 @@ impl Kernel<GatedRmsNorm> for BuiltinGatedRmsNorm {
                 Arg::Read(a.gate),
                 Arg::Read(a.weight),
                 Arg::Write(a.out),
-                Arg::Integer(columns),
-                Arg::Integer(heads),
-                Arg::Integer(gate_token_stride),
-                Arg::Float(a.eps),
+                Arg::from(columns),
+                Arg::from(heads),
+                Arg::from(gate_token_stride),
+                Arg::from(a.eps),
             ],
         )
     }
@@ -847,9 +827,9 @@ impl Kernel<LocalArgmax> for BuiltinLocalArgmax {
             &mut [
                 Arg::Read(a.local_logits),
                 Arg::Write(a.out_best),
-                Arg::Integer(shard_stride),
-                Arg::Integer(a.valid_cols),
-                Arg::Integer(a.rank_base),
+                Arg::from(shard_stride),
+                Arg::from(a.valid_cols),
+                Arg::from(a.rank_base),
             ],
         )
     }
@@ -872,9 +852,9 @@ impl Kernel<ReduceArgmax> for BuiltinReduceArgmax {
             &mut [
                 Arg::Read(a.all_best),
                 Arg::Write(a.out_tok),
-                Arg::Integer(rows),
-                Arg::Integer(a.ranks),
-                Arg::Integer(a.vocab),
+                Arg::from(rows),
+                Arg::from(a.ranks),
+                Arg::from(a.vocab),
             ],
         )
     }
@@ -887,14 +867,13 @@ pub(crate) fn register() {
     register::kernel::<Gemm>("", BuiltinGemm);
     register::kernel::<Mxfp8Gemm>("", BuiltinMxfp8Gemm);
     register::kernel::<IndexSelect>("", BuiltinIndexSelect);
-    register::kernel::<Sample>("", BuiltinSample);
     register::kernel::<RmsNorm>("", BuiltinRmsNorm);
     register::kernel::<AddRmsNorm>("", BuiltinAddRmsNorm);
+    register::kernel::<AllReduceAddRmsNorm>("", BuiltinAllReduceAddRmsNorm);
     register::kernel::<SiluAndMul>("", BuiltinSiluAndMul);
     register::kernel::<InvFreq>("", BuiltinInvFreq);
     register::kernel::<Rotary>("", BuiltinRotary);
     register::kernel::<QkNormRope>("", BuiltinQkNormRope);
-    register::kernel::<PagedAttention>("", BuiltinPagedAttention);
     register::kernel::<VocabUnpad>("", BuiltinVocabUnpad);
     register::kernel::<LocalArgmax>("", BuiltinLocalArgmax);
     register::kernel::<ReduceArgmax>("", BuiltinReduceArgmax);

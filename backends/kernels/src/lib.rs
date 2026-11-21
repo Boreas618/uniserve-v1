@@ -11,23 +11,13 @@
 //! covers a built-in kernel at any path it registers.
 
 mod attention;
-mod conv;
-mod element;
 mod fp4;
-mod frame;
 mod gemm;
 mod linear;
-mod media;
-mod moe;
-mod sequence;
 
-mod raster;
-mod strided;
 #[cfg(test)]
 mod testing;
 mod triton;
-
-pub use sequence::range_marker;
 
 use std::sync::Arc;
 
@@ -39,15 +29,9 @@ pub const PACKAGE: &str = "kernels";
 /// Registers every built-in kernel in `registry`.
 pub fn register(registry: &mut Registry) {
     attention::register(registry);
-    conv::register(registry);
-    element::register(registry);
     fp4::register(registry);
-    frame::register(registry);
     gemm::register(registry);
     linear::register(registry);
-    media::register(registry);
-    moe::register(registry);
-    sequence::register(registry);
 }
 
 /// Makes the built-in kernels the process's base registry, every module keyed for `build`: what

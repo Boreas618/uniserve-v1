@@ -40,7 +40,9 @@ mod load;
 pub use load::{adapter, checkpoint, quantization, var_builder, weights};
 
 pub use adapter::{Adapter, Fusion};
-pub use capability::{ExpertExchange, ImageRows, NO_SLOT, PatchFormat, PixelNorm, Step, TokenBatch};
+pub use capability::{
+    ExpertExchange, ImageRows, NO_SLOT, PatchFormat, PixelNorm, Step, TokenBatch, spans,
+};
 pub use checkpoint::{
     Checkpoint, CheckpointFile, FileIdentity, Library, PipelineIndex, Snapshot, Source, Sources,
     TensorLocation,

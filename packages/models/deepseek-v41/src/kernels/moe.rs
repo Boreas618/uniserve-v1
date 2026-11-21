@@ -1,6 +1,6 @@
 //! Routed FP4 and shared MXFP8 MoE kernels: routing, alignment, packed expert GEMMs, and combine.
 
-use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
+use uniserve::compute::{self, Arg, Constant, Grid, Source, Value};
 use uniserve::kernel::Kernel;
 use uniserve::tensor::{DType, Tensor};
 use uniserve::{Error, Result, register};
@@ -10,14 +10,8 @@ use super::{DEVICE_SMS, Param, launch, warps};
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` MXFP4 MoE cubins.
 const MOE_SM100: Source = Source::Cuda {
     files: &[
-        File {
-            path: "moe_sm100_build.py",
-            text: include_str!("../moe_sm100_build.py"),
-        },
-        File {
-            path: "moe_sm100.cu",
-            text: include_str!("../moe_sm100.cu"),
-        },
+        uniserve::kernel_file!("moe_sm100_build.py", "moe_sm100_build.py"),
+        uniserve::kernel_file!("moe_sm100.cu", "moe_sm100.cu"),
     ],
     module: "moe_sm100_build",
 };
@@ -162,11 +156,11 @@ impl Kernel<Align> for AlignKernel {
                 &mut [
                     Arg::Read(a.routes),
                     Arg::Write(a.out),
-                    Arg::Integer(routes),
-                    Arg::Integer(grouping.capacity),
-                    Arg::Integer(grouping.tiles),
-                    Arg::Integer(a.first),
-                    Arg::Integer(a.held),
+                    Arg::from(routes),
+                    Arg::from(grouping.capacity),
+                    Arg::from(grouping.tiles),
+                    Arg::from(a.first),
+                    Arg::from(a.held),
                 ],
             );
         }
@@ -331,15 +325,15 @@ impl Kernel<AlignPacked> for AlignPackedKernel {
                 Arg::Read(a.down_scale),
                 Arg::Write(a.down_packed),
                 Arg::Write(a.state),
-                Arg::Integer(routes),
-                Arg::Integer(grouping.capacity),
-                Arg::Integer(grouping.tiles),
-                Arg::Integer(a.first),
-                Arg::Integer(a.held),
-                Arg::Integer(inter),
-                Arg::Integer(up_ks),
-                Arg::Integer(dn_rows),
-                Arg::Integer(dn_ks),
+                Arg::from(routes),
+                Arg::from(grouping.capacity),
+                Arg::from(grouping.tiles),
+                Arg::from(a.first),
+                Arg::from(a.held),
+                Arg::from(inter),
+                Arg::from(up_ks),
+                Arg::from(dn_rows),
+                Arg::from(dn_ks),
             ],
         )
     }
@@ -397,11 +391,11 @@ fn launch_sm100_expert_up_packed(
                 Arg::Read(ws_pack),
                 Arg::Write(&mut part),
                 Arg::Write(&mut tmap_ws),
-                Arg::Integer(width),
-                Arg::Integer(depth),
-                Arg::Integer(held),
-                Arg::Integer(grouping.capacity),
-                Arg::Integer(grouping.tiles),
+                Arg::from(width),
+                Arg::from(depth),
+                Arg::from(held),
+                Arg::from(grouping.capacity),
+                Arg::from(grouping.tiles),
             ],
         )?;
         return launch_moe_cuda(
@@ -418,10 +412,10 @@ fn launch_sm100_expert_up_packed(
                 Arg::Read(routes),
                 Arg::Write(h_codes),
                 Arg::Write(h_scales),
-                Arg::Integer(width),
-                Arg::Float(limit),
-                Arg::Integer(held),
-                Arg::Integer(grouping.capacity),
+                Arg::from(width),
+                Arg::from(limit),
+                Arg::from(held),
+                Arg::from(grouping.capacity),
             ],
         );
     }
@@ -448,12 +442,12 @@ fn launch_sm100_expert_up_packed(
                 Arg::Write(h_codes),
                 Arg::Write(h_scales),
                 Arg::Write(&mut tmap_ws),
-                Arg::Integer(width),
-                Arg::Integer(depth),
-                Arg::Float(limit),
-                Arg::Integer(held),
-                Arg::Integer(grouping.capacity),
-                Arg::Integer(grouping.tiles),
+                Arg::from(width),
+                Arg::from(depth),
+                Arg::from(limit),
+                Arg::from(held),
+                Arg::from(grouping.capacity),
+                Arg::from(grouping.tiles),
             ],
         );
     }
@@ -473,9 +467,9 @@ fn launch_sm100_expert_up_packed(
             Arg::Read(aligned),
             Arg::Write(&mut g_codes),
             Arg::Write(&mut g_scales),
-            Arg::Integer(depth),
-            Arg::Integer(held),
-            Arg::Integer(grouping.capacity),
+            Arg::from(depth),
+            Arg::from(held),
+            Arg::from(grouping.capacity),
         ],
     )?;
 
@@ -499,12 +493,12 @@ fn launch_sm100_expert_up_packed(
             Arg::Write(h_codes),
             Arg::Write(h_scales),
             Arg::Write(&mut tmap_ws),
-            Arg::Integer(width),
-            Arg::Integer(depth),
-            Arg::Float(limit),
-            Arg::Integer(held),
-            Arg::Integer(grouping.capacity),
-            Arg::Integer(grouping.tiles),
+            Arg::from(width),
+            Arg::from(depth),
+            Arg::from(limit),
+            Arg::from(held),
+            Arg::from(grouping.capacity),
+            Arg::from(grouping.tiles),
         ],
     )
 }
@@ -544,11 +538,11 @@ fn launch_sm100_expert_down_packed(
             Arg::Read(ws_pack),
             Arg::Write(out),
             Arg::Write(&mut tmap_ws),
-            Arg::Integer(width),
-            Arg::Integer(depth),
-            Arg::Integer(held),
-            Arg::Integer(grouping.capacity),
-            Arg::Integer(grouping.tiles),
+            Arg::from(width),
+            Arg::from(depth),
+            Arg::from(held),
+            Arg::from(grouping.capacity),
+            Arg::from(grouping.tiles),
         ],
     )
 }
@@ -768,11 +762,11 @@ impl Kernel<SharedUpSwigluQuant> for SharedUpSwigluQuantKernel {
                     Arg::Read(a.w_scale),
                     Arg::Write(&mut part),
                     Arg::Write(&mut tmap_ws),
-                    Arg::Integer(rows),
-                    Arg::Integer(inter),
-                    Arg::Integer(depth),
-                    Arg::Integer(splits),
-                    Arg::Integer(chunk_k),
+                    Arg::from(rows),
+                    Arg::from(inter),
+                    Arg::from(depth),
+                    Arg::from(splits),
+                    Arg::from(chunk_k),
                 ],
             )?;
             return launch_moe_cuda(
@@ -782,10 +776,10 @@ impl Kernel<SharedUpSwigluQuant> for SharedUpSwigluQuantKernel {
                     Arg::Read(&part),
                     Arg::Write(a.h_codes),
                     Arg::Write(a.h_scales),
-                    Arg::Integer(rows),
-                    Arg::Integer(inter),
-                    Arg::Float(a.limit),
-                    Arg::Integer(splits),
+                    Arg::from(rows),
+                    Arg::from(inter),
+                    Arg::from(a.limit),
+                    Arg::from(splits),
                 ],
             );
         }
@@ -809,10 +803,10 @@ impl Kernel<SharedUpSwigluQuant> for SharedUpSwigluQuantKernel {
                 Arg::Write(a.h_codes),
                 Arg::Write(a.h_scales),
                 Arg::Write(&mut tmap_ws),
-                Arg::Integer(rows),
-                Arg::Integer(inter),
-                Arg::Integer(depth),
-                Arg::Float(a.limit),
+                Arg::from(rows),
+                Arg::from(inter),
+                Arg::from(depth),
+                Arg::from(a.limit),
             ],
         )
     }
@@ -870,9 +864,9 @@ impl Kernel<SharedDownCombine> for SharedDownCombineKernel {
                 Arg::Read(a.products),
                 Arg::Write(a.out),
                 Arg::Write(&mut tmap_ws),
-                Arg::Integer(rows),
-                Arg::Integer(width),
-                Arg::Integer(depth),
+                Arg::from(rows),
+                Arg::from(width),
+                Arg::from(depth),
             ],
         )
     }

@@ -1,15 +1,15 @@
 //! The model: open, declare, next, forward.
 
 use layers::nn::{
-    Attention, Embedding, Head, Heads, Linear, Mlp, Moe, Pipeline, RmsNorm, Rotary, Routing,
-    sample, ulysses,
+    Attention, Embedding, Head, Heads, Linear, Mlp, Moe, Partial, Pipeline, RmsNorm, Rotary,
+    Routing, attention_context, sample, ulysses,
 };
 use layers::prelude::*;
 
 use crate::config::Config;
 
 /// What one request keeps on the device.
-#[derive(State)]
+#[derive(Contexts)]
 pub struct Qwen3State {
     /// Every layer's keys and values: one position a token, never changed once written.
     pub kv: Context,
@@ -19,15 +19,16 @@ pub struct Qwen3State {
 enum FeedForward {
     /// The gated MLP.
     Dense(Mlp),
-    /// Routed experts (`Qwen3MoeSparseMoeBlock`).
-    Routed(Moe),
+    /// Routed experts (`Qwen3MoeSparseMoeBlock`) and their router.
+    Routed(Moe, Linear),
 }
 
 impl FeedForward {
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+    /// This rank's addend of the block's output over `x`.
+    fn forward(&self, x: &Tensor) -> Result<Partial> {
         match self {
             Self::Dense(mlp) => mlp.forward(x),
-            Self::Routed(experts) => experts.forward(x),
+            Self::Routed(experts, router) => experts.forward(x, &router.forward(x)?),
         }
     }
 }
@@ -56,6 +57,7 @@ impl DecoderLayer {
         let self_attn = match mesh.sequence.parts {
             1 => Attention::new(
                 weights.at("self_attn"),
+                &config.quantization,
                 config.hidden_size,
                 heads,
                 parallel,
@@ -63,6 +65,7 @@ impl DecoderLayer {
             )?,
             _ => Attention::sequence(
                 weights.at("self_attn"),
+                &config.quantization,
                 config.hidden_size,
                 heads,
                 config.rms_norm_eps,
@@ -83,9 +86,19 @@ impl DecoderLayer {
                 config.rms_norm_eps,
             )?,
             mlp: match config.routes(layer) {
-                true => FeedForward::Routed(experts(config, weights.at("mlp"), mesh, layer)?),
+                true => FeedForward::Routed(
+                    experts(config, weights.at("mlp"), mesh, layer)?,
+                    Linear::new(
+                        weights.at("mlp").at("gate"),
+                        &config.quantization,
+                        config.hidden_size,
+                        config.num_experts,
+                        Parallel::None,
+                    )?,
+                ),
                 false => FeedForward::Dense(Mlp::new(
                     weights.at("mlp"),
+                    &config.quantization,
                     config.hidden_size,
                     config.intermediate_size,
                     parallel,
@@ -96,11 +109,10 @@ impl DecoderLayer {
 }
 
 /// The routed experts of decoder layer `layer` at `weights` (`<layer>.mlp`), at the rank `mesh`
-/// places. The checkpoint stores one module an expert (`experts.<e>.{gate,up,down}_proj`), dense
-/// or in a packed representation its export declares: the rank holds the expert axis's window of
-/// the block's slots, each the expert the deployment's order places there, and its block of each
-/// expert's intermediate width ([`DeviceMesh::expert_tensor`]), read as the grouped products'
-/// stacks in the representation the checkpoint stores them in (`Weights::experts`).
+/// places. The checkpoint stores one module an expert (`experts.<e>.{gate,up,down}_proj`): the
+/// rank holds the expert axis's window of the block's slots, each the expert the deployment's
+/// order places there, and its block of each expert's intermediate width
+/// ([`DeviceMesh::expert_tensor`]), read as the routed product's stacks (`Held::modules`).
 fn experts(config: &Config, weights: Weights<'_>, mesh: &DeviceMesh, layer: usize) -> Result<Moe> {
     let (experts, intermediate) = (config.num_experts, config.moe_intermediate_size);
     if experts % mesh.experts.parts as usize != 0 {
@@ -125,20 +137,16 @@ fn experts(config: &Config, weights: Weights<'_>, mesh: &DeviceMesh, layer: usiz
         renormalize: config.norm_topk_prob,
         block: format!("layers.{layer}.mlp.experts"),
     };
-    let stacks = weights.at("experts").experts(
-        ["up_proj", "gate_proj", "down_proj"],
-        (experts, &routing.block),
-        mesh.experts.range(experts),
-        width.range(intermediate),
-        config.hidden_size,
+    let columns = width.range(intermediate);
+    let held = routing.held(mesh, columns.len())?;
+    let stacks = held.modules(
+        &weights.at("experts"),
+        &config.quantization,
+        (experts, config.hidden_size),
+        &columns,
     )?;
 
-    Ok(Moe::new(
-        Linear::new(weights.at("gate"), config.hidden_size, experts, Parallel::None)?,
-        stacks,
-        routing,
-        mesh,
-    ))
+    Moe::new(stacks, routing, &held, mesh)
 }
 
 /// Qwen3 on one rank.
@@ -150,13 +158,15 @@ pub struct Qwen3 {
     norm: RmsNorm,
     lm_head: Head,
     rotary: Rotary,
-    kv_bytes: usize,
+    /// The attention layers this rank holds, the key/value heads it keeps of each and their
+    /// width.
+    kv: (usize, usize, usize),
     /// The sequence split this rank's member holds its share of a batch's rows of.
     sequence: Split,
 }
 
 impl Model for Qwen3 {
-    type State = Qwen3State;
+    type Contexts = Qwen3State;
 
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
         let config: Config = checkpoint.config()?;
@@ -195,10 +205,16 @@ impl Model for Qwen3 {
             config.num_key_value_heads / (mesh.tensor.parts * mesh.sequence.parts) as usize;
 
         Ok(Self {
-            lm_head: Head::vocab_parallel(head, config.hidden_size, config.vocab_size, mesh.tensor)?,
+            lm_head: Head::vocab_parallel(
+                head,
+                &config.quantization,
+                config.hidden_size,
+                config.vocab_size,
+                mesh.tensor,
+            )?,
             norm: RmsNorm::new(weights.at("norm"), config.hidden_size, config.rms_norm_eps)?,
             rotary: Rotary::new(config.rope_theta().map_err(Error::new)?, config.head_dim)?,
-            kv_bytes: config.kv_bytes(held.len(), kv_heads, embed_tokens.dtype().size()),
+            kv: (held.len(), kv_heads, config.head_dim),
             embed_tokens,
             layers,
             pipeline,
@@ -206,17 +222,20 @@ impl Model for Qwen3 {
         })
     }
 
-    fn state(&self) -> Qwen3State {
+    fn contexts(&self) -> Qwen3State {
         Qwen3State {
-            kv: Context::append(self.kv_bytes),
+            kv: {
+                let (layers, kv_heads, head_dim) = self.kv;
+                attention_context(layers, kv_heads, head_dim, self.embed_tokens.dtype())
+            },
         }
     }
 
-    fn next(&self, request: &Request) -> Option<Call> {
+    fn next(&self, request: &Request) -> Option<Forward> {
         // The tokens not yet computed: the rest of the prompt, or the token just sampled.
         match request.pending() {
             0 => None,
-            tokens => Some(Call::new("forward", tokens)),
+            tokens => Some(Forward::new("forward", tokens)),
         }
     }
 
@@ -225,26 +244,28 @@ impl Model for Qwen3 {
         // stream; every later norm adds the previous layer's output into the stream first. A
         // later stage of a pipeline starts from the rows the stage before it left.
         let embedded = self.embed_tokens.forward(batch.ids)?;
-        let (mut hidden, mut residual) = self.pipeline.input(embedded)?;
+        let (mut embedded, mut residual) = self.pipeline.input(embedded)?;
 
         // Every layer turns its queries and keys by the factors of the batch's positions: a
         // member of a sequence split turns every row of its heads.
         let (cos, sin) = self.rotary.forward(batch.positions)?;
 
         // A member of a sequence split computes its layers over its share of the rows.
-        let tokens = hidden.len();
+        let tokens = embedded.len();
         if self.sequence.parts > 1 {
-            hidden = ulysses::share(&hidden, self.sequence)?;
+            embedded = ulysses::share(&embedded, self.sequence)?;
         }
 
+        let mut hidden = Partial::from(embedded);
         for (index, layer) in self.layers.iter().enumerate() {
             let normalized = match residual.as_mut() {
                 None => {
+                    let hidden = hidden.reduce()?;
                     let normalized = layer.input_layernorm.forward(&hidden)?;
                     residual = Some(hidden);
                     normalized
                 }
-                Some(stream) => layer.input_layernorm.add(&hidden, stream)?,
+                Some(stream) => layer.input_layernorm.add(hidden, stream)?,
             };
             let stream = residual
                 .as_mut()
@@ -253,11 +274,10 @@ impl Model for Qwen3 {
             let mixed =
                 layer
                     .self_attn
-                    .forward(&normalized, (&cos, &sin), &mut batch.state.kv, index)?;
+                    .forward(&normalized, (&cos, &sin), &mut batch.contexts.kv, index)?;
             drop(normalized);
 
-            let normalized = layer.post_attention_layernorm.add(&mixed, stream)?;
-            drop(mixed);
+            let normalized = layer.post_attention_layernorm.add(mixed, stream)?;
             hidden = layer.mlp.forward(&normalized)?;
         }
 

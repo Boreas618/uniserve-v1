@@ -1,0 +1,1382 @@
+//! Attention over an appended context: the write of a step's keys and values, paged attention,
+//! and an indexer's scores and attention over the positions it selects.
+//!
+//! An attention layer keeps each position's keys and values, and an indexed layer the index key
+//! of each group of positions, in fields of an appended context the model declares by name
+//! ([`KEYS`], [`VALUES`], [`INDEX_KEYS`]). The base lends a field for the step through
+//! [`context::pages`]: the layer's entries over the pool's blocks, the blocks each row of the
+//! step holds, the rows' lengths, their spans of tokens and query counts, the slot each token
+//! writes, and the kernel's workspace. These kernels compute on the lent tensors with the
+//! modules they compile from the files of this package's `kernels/attention` directory, which
+//! they name ([`kernel_file!`]) and never embed: the base knows none of these operators, an edit
+//! of a program changes the modules of exactly the calls whose sources name it, and an edit of
+//! a tactic here is a change of this package's module.
+//!
+//! ```text
+//! s[i, j]   = scale · q[i, h] · k[j, g]          g = h / (q_heads / kv_heads)
+//! p[i, j]   = exp(s[i, j] − max_j s[i, j])       over the keys j visible to query i
+//! out[i, h] = Σ_j p[i, j] · v[j, g] / Σ_j p[i, j]
+//! ```
+//!
+//! Every sum is formed in FP32 and the output is rounded once into the query's element type. A
+//! query with no visible key is zeros, and so is a token of a row's span past the row's queries
+//! in a step of one stride.
+//!
+//! **Tactics.** On a data-center Blackwell GPU (compute capability 10), the architecture
+//! trtllm-gen's library compiles its kernels for, a cache of the queries' own 16-bit type at the
+//! head widths and pages the library holds kernels for runs trtllm-gen's FMHA kernels: the
+//! context kernels for a packed step, the generation kernels for a step of one stride. Every other cache (an E4M3
+//! page with one scale per block, a dense page of another type than the queries) runs this
+//! package's Triton programs, which widen each element to FP32 as they read it.
+
+use layers::ops::{
+    INDEX_KEYS, IndexScores, IndexScoresArgs, IndexedAttention, IndexedAttentionArgs, KEYS,
+    KvWrite, KvWriteArgs, PagedAttention, PagedAttentionArgs, VALUES,
+};
+use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
+use uniserve::context::{self, Pages};
+use uniserve::kernel::Kernel;
+use uniserve::tensor::{DType, Tensor};
+use uniserve::{Error, Result, kernel_file, register};
+
+use crate::triton::{
+    F32_ARG, F32_PTR_UNALIGNED, I32_ARG, I32_PTR, I32_PTR_UNALIGNED, I64_ARG, abi_dtype_name,
+    contiguous_strides, native_dtype_code, ptr, ptr_unaligned,
+};
+
+/// The paged programs' source: a decode program and a prefill program of one module.
+const PAGED_FILES: &[File] = &[kernel_file!(
+    "paged_attention.py",
+    "attention/paged_attention.py"
+)];
+
+/// The decode program: one program per (query row, query head) traverses the row's pages with
+/// a running maximum, normaliser and accumulator.
+const DECODE: Source = Source::Triton {
+    files: PAGED_FILES,
+    module: "paged_attention",
+    kernel: "_paged_attention_decode_kernel",
+};
+
+/// The prefill program: one program per tile of a row's query tokens and one key-value head,
+/// causally masked.
+const PREFILL: Source = Source::Triton {
+    files: PAGED_FILES,
+    module: "paged_attention",
+    kernel: "_paged_attention_prefill_kernel",
+};
+
+/// trtllm-gen's FMHA launch code with this package's entry, compiled against the pinned
+/// library's generated kernel table, with the cubins a compilation can select published beside
+/// the module (`kernels/attention/trtllm/build.py`).
+const TRTLLM: Source = Source::Cuda {
+    files: &[
+        kernel_file!("build.py", "attention/trtllm/build.py"),
+        kernel_file!("entry.cu", "attention/trtllm/entry.cu"),
+        kernel_file!("paged_attention.h", "attention/trtllm/paged_attention.h"),
+    ],
+    module: "build",
+};
+
+/// The staging of a verification's queries at the end of each row's span, and of the outputs
+/// back (`kernels/attention/stage.py`).
+const STAGE: Source = Source::Triton {
+    files: &[kernel_file!("stage.py", "attention/stage.py")],
+    module: "stage",
+    kernel: "_stage_kernel",
+};
+
+/// The scatter of a step's keys and values into dense pages of one type.
+const KV_WRITE: Source = Source::Triton {
+    files: &[kernel_file!("kv_write.py", "attention/kv_write.py")],
+    module: "kv_write",
+    kernel: "_kv_write_kernel",
+};
+
+/// The quantizing write of one plane of E4M3 pages, which derives each page's scale.
+const KV_WRITE_SCALED: Source = Source::Triton {
+    files: &[kernel_file!(
+        "kv_write_scaled.py",
+        "attention/kv_write_scaled.py"
+    )],
+    module: "kv_write_scaled",
+    kernel: "_kv_write_scaled_kernel",
+};
+
+/// `index_scores`'s program: one program per block of a token's score row.
+const INDEX_SCORES: Source = Source::Triton {
+    files: &[kernel_file!("index_scores.py", "attention/index_scores.py")],
+    module: "index_scores",
+    kernel: "_index_scores_kernel",
+};
+
+/// `indexed_attention`'s program: one program per (query head, token).
+const INDEXED_ATTENTION: Source = Source::Triton {
+    files: &[kernel_file!(
+        "indexed_attention.py",
+        "attention/indexed_attention.py"
+    )],
+    module: "indexed_attention",
+    kernel: "_indexed_attention_kernel",
+};
+
+/// The element types trtllm-gen's library holds dense kernels for, a cache of the queries' own.
+const TRTLLM_TYPES: [DType; 2] = [DType::Bf16, DType::F16];
+
+/// The head widths the library's kernels are compiled for.
+const TRTLLM_HEADS: [usize; 3] = [64, 128, 256];
+
+/// The pages the library's paged kernels read.
+const TRTLLM_PAGES: [usize; 3] = [16, 32, 64];
+
+/// The elements of one cache row a cache-write program covers: the head width rounded up to a
+/// power of two, at most this many.
+const WRITE_TILE: usize = 128;
+
+/// The slots one step of the scaled write's scan for a page's first token reads: the source's
+/// own `SCAN`.
+const SCAN: usize = 1024;
+
+/// The most (query token, query head) pairs one prefill program holds, its `BLOCK_Q ·
+/// GROUP_PAD`, and the most elements its query tile holds, which lowers the pairs for a wide
+/// head so that the tile, its accumulator and the key tile fit one multiprocessor without
+/// spilling (`TILE_ROWS`, `TILE_ELEMENTS` of `paged_attention.py`).
+const TILE_ROWS: usize = 128;
+const TILE_ELEMENTS: usize = 16384;
+
+/// The key tile's elements, `TILE · HEAD_DIM` (`KEY_TILE_ELEMENTS` of `paged_attention.py`).
+const KEY_TILE_ELEMENTS: usize = 8192;
+
+/// The prefill program's warps and software-pipelining stages: eight warps over its query tile,
+/// and the next key tile's loads in flight during this one's products (`PREFILL_OPTIONS`).
+const PREFILL_WARPS: i64 = 8;
+const PREFILL_STAGES: i64 = 2;
+
+/// The decode program's stages: Triton's default on an NVIDIA target, the decode program
+/// stating none of its own.
+const DECODE_STAGES: i64 = 3;
+
+/// The most elements one staging program moves of a row.
+const STAGE_BLOCK: usize = 1024;
+
+/// The warps of the indexer's programs.
+const INDEXED_WARPS: i64 = 4;
+
+/// The elements of an indexer program's widest FP32 tile (a block of keys or of cached rows),
+/// which bounds its rows for a wide head so that the tile stays in registers.
+const INDEXED_TILE_ELEMENTS: usize = 8192;
+
+/// The phase of a trtllm-gen call, as `paged_attention.h` numbers it (`uniserve_phase`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    /// Packed query rows with their offsets: the context kernels.
+    Prefill = 0,
+    /// A uniform number of query rows per sequence, aligned to the end of its keys: the
+    /// generation kernels.
+    Decode = 1,
+}
+
+impl Phase {
+    /// The phase as the build module's constants name it.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Prefill => "prefill",
+            Self::Decode => "decode",
+        }
+    }
+}
+
+/// What every paged call states and every kernel holds it to: its extents, as the tensors give
+/// them.
+#[derive(Clone, Copy, Debug)]
+struct Extents {
+    tokens: usize,
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    page: usize,
+    rows: usize,
+    max_pages: usize,
+    /// The tokens of each row's span in a step of one stride; zero for a packed step.
+    span: usize,
+}
+
+/// Refuses a tensor whose last axis is not contiguous, by name.
+fn unit_last(operator: &str, name: &str, tensor: &Tensor) -> Result<()> {
+    if tensor.strides().last() != Some(&1) {
+        return Err(Error::new(format!(
+            "{operator}: the {name} has strides {:?}, a unit stride on its last axis expected",
+            tensor.strides()
+        )));
+    }
+    Ok(())
+}
+
+/// The alignment every paged attention program states for its tensor operands, in bytes.
+///
+/// The tensor-core programs move rows with sixteen-byte vector loads and 128-byte-swizzled TMA
+/// boxes and take `i64` strides, so every axis they traverse must step a whole number of
+/// sixteen-byte units; a base address on such a unit is the base's to keep (the pool's planes,
+/// its tables and every temporary start on one).
+const VECTOR_BYTES: usize = 16;
+
+/// Refuses a tensor an axis of which, other than its unit-stride last, steps no whole number of
+/// [`VECTOR_BYTES`]: a view carved at an odd element offset faults inside a program with no
+/// word about which operand, so it is refused here, by name.
+fn vector_strides(operator: &str, name: &str, tensor: &Tensor) -> Result<()> {
+    let unit = VECTOR_BYTES / tensor.dtype().size().max(1);
+    let strides = tensor.strides();
+    let traversed = &strides[..strides.len().saturating_sub(1)];
+    if let Some(stride) = traversed.iter().find(|stride| !stride.is_multiple_of(unit)) {
+        return Err(Error::new(format!(
+            "{operator}: the {name} steps {stride} elements along an axis, not a whole number of              {unit}-element ({VECTOR_BYTES}-byte) units"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a tensor that is not a contiguous `shape` of `dtype`, by name.
+fn contiguous(operator: &str, name: &str, tensor: &Tensor, dtype: DType) -> Result<()> {
+    let shape = tensor.shape();
+    if tensor.dtype() != dtype || tensor.strides() != contiguous_strides(&shape) {
+        return Err(Error::new(format!(
+            "{operator}: the {name} is {:?} {:?} at strides {:?}, contiguous {dtype:?} expected",
+            shape,
+            tensor.dtype(),
+            tensor.strides()
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a column that is not `[length]` U32, by name.
+fn column(operator: &str, name: &str, tensor: &Tensor, length: usize) -> Result<()> {
+    if tensor.shape() != [length] || tensor.dtype() != DType::U32 {
+        return Err(Error::new(format!(
+            "{operator}: the {name} is {:?} {:?}, [{length}] u32 expected",
+            tensor.shape(),
+            tensor.dtype()
+        )));
+    }
+    Ok(())
+}
+
+/// The rows of a lent field and the width of their block tables, its columns checked against
+/// each other and against the step's `tokens`.
+fn rows_of(operator: &str, pages: &Pages, tokens: usize) -> Result<(usize, usize)> {
+    let [rows, max_pages] = pages.tables.shape()[..] else {
+        return Err(Error::new(format!(
+            "{operator}: the block tables are {:?}, [rows, width] expected",
+            pages.tables.shape()
+        )));
+    };
+    if pages.tables.dtype() != DType::U32 || pages.tables.strides() != [max_pages, 1] {
+        return Err(Error::new(format!(
+            "{operator}: the block tables are {:?} at strides {:?}, contiguous u32 expected",
+            pages.tables.dtype(),
+            pages.tables.strides()
+        )));
+    }
+    column(operator, "lengths", &pages.lengths, rows)?;
+    column(operator, "offsets", &pages.offsets, rows + 1)?;
+    column(operator, "queries", &pages.queries, rows)?;
+    column(operator, "slots", &pages.slots, tokens)?;
+    if rows == 0 || max_pages == 0 || pages.page == 0 {
+        return Err(Error::new(format!(
+            "{operator}: {rows} rows of {max_pages} blocks of {} positions hold no keys",
+            pages.page
+        )));
+    }
+    // A step of one stride lays every row over `span` tokens; a packed step's rows are its
+    // offsets'.
+    if pages.span > 0 && tokens != rows * pages.span {
+        return Err(Error::new(format!(
+            "{operator}: {tokens} tokens of {rows} rows do not lay each row over a span of {}",
+            pages.span
+        )));
+    }
+    Ok((rows, max_pages))
+}
+
+/// The cache-write tile of heads `head_dim` elements wide.
+fn write_tile(head_dim: usize) -> usize {
+    head_dim
+        .clamp(1, WRITE_TILE)
+        .next_power_of_two()
+        .min(WRITE_TILE)
+}
+
+/// Refuses an extent the programs read as an `i32` launch word.
+fn word(operator: &str, what: &str, value: usize) -> Result<usize> {
+    if value > i32::MAX as usize {
+        return Err(Error::new(format!(
+            "{operator}: {what} of {value} exceeds an i32"
+        )));
+    }
+    Ok(value)
+}
+
+/// The heads and the head width of `x`, the tensor `name` of `[tokens, heads, head_dim]`, each
+/// token's heads contiguous after one another.
+fn heads_of(operator: &str, name: &str, x: &Tensor) -> Result<(usize, usize, usize)> {
+    let [tokens, heads, head_dim] = x.shape()[..] else {
+        return Err(Error::new(format!(
+            "{operator}: the {name} is {:?}, [tokens, heads, head_dim] expected",
+            x.shape()
+        )));
+    };
+    let strides = x.strides();
+    if heads == 0 || head_dim == 0 || strides[2] != 1 || (heads > 1 && strides[1] != head_dim) {
+        return Err(Error::new(format!(
+            "{operator}: the {name} of {:?} has strides {strides:?}: each token's heads of \
+             {head_dim} contiguous expected",
+            x.shape()
+        )));
+    }
+    Ok((tokens, heads, head_dim))
+}
+
+/// The key-value heads, the head width and the page of one plane of a layer's field,
+/// `[blocks, page, kv_heads, head_dim]` with a unit last stride.
+fn plane_of(operator: &str, name: &str, pages: &Pages) -> Result<(usize, usize, usize)> {
+    let [_, page, kv_heads, head_dim] = pages.blocks.shape()[..] else {
+        return Err(Error::new(format!(
+            "{operator}: the {name} are {:?}, [blocks, page, kv_heads, head_dim] expected",
+            pages.blocks.shape()
+        )));
+    };
+    unit_last(operator, name, &pages.blocks)?;
+    if page != pages.page || kv_heads == 0 || head_dim == 0 {
+        return Err(Error::new(format!(
+            "{operator}: the {name} are {:?}, blocks of {} positions expected",
+            pages.blocks.shape(),
+            pages.page
+        )));
+    }
+    Ok((page, kv_heads, head_dim))
+}
+
+/// The per-block scale a plane is read and written through: bound exactly when the plane is
+/// E4M3, one F32 entry per block.
+///
+/// An E4M3 plane without its scale would be read unnormalized, and a scale of another plane
+/// would multiply values its write never divided.
+fn scale_of<'p>(operator: &str, name: &str, pages: &'p Pages) -> Result<Option<&'p Tensor>> {
+    let blocks = pages.blocks.shape().first().copied().unwrap_or(0);
+    let bound = pages.scales.handle() != 0;
+    match (pages.blocks.dtype() == DType::Fp8, bound) {
+        (true, true) => {
+            let entries: usize = pages.scales.shape().iter().product();
+            if pages.scales.dtype() != DType::F32 || entries != blocks {
+                return Err(Error::new(format!(
+                    "{operator}: the {name}' scales are {:?} {:?}, one f32 per block of {blocks} \
+                     expected",
+                    pages.scales.shape(),
+                    pages.scales.dtype()
+                )));
+            }
+            Ok(Some(&pages.scales))
+        }
+        (true, false) => Err(Error::new(format!(
+            "{operator}: the {name} are E4M3 and lent no block scales"
+        ))),
+        (false, true) => Err(Error::new(format!(
+            "{operator}: the {name} are {:?}, which no block scale belongs to",
+            pages.blocks.dtype()
+        ))),
+        (false, false) => Ok(None),
+    }
+}
+
+/// Refuses written flags that are not one byte per block of the field: the flag is a byte of
+/// the block, and a wider store into it would clobber the blocks that follow.
+fn flags(operator: &str, name: &str, pages: &Pages) -> Result<()> {
+    let blocks = pages.blocks.shape().first().copied().unwrap_or(0);
+    let entries: usize = pages.written.shape().iter().product();
+    if pages.written.handle() == 0 || pages.written.dtype() != DType::U8 || entries != blocks {
+        return Err(Error::new(format!(
+            "{operator}: the {name}' written flags are {:?} {:?}, one u8 per block of {blocks} \
+             expected",
+            pages.written.shape(),
+            pages.written.dtype()
+        )));
+    }
+    Ok(())
+}
+
+/// Writes the step's `key` and `value`, `[tokens, kv_heads, head_dim]` each, into the layer's
+/// `keys` and `values`, in place: token `t` into slot `slots[t]` of both planes, raising the
+/// written flag of every block that receives a row. A slot of `u32::MAX` writes nothing.
+///
+/// The planes' element type decides the write. Dense planes, BF16, F16 or F32 in both, receive
+/// the rows rounded once into their type, to nearest even, both planes in one launch. E4M3
+/// planes receive the rows quantized, one launch per plane, each page by its own scale:
+///
+/// ```text
+/// proposed = max(|rows written to the page|) / 448
+/// scale    = max(scale, proposed) for a written page, and proposed otherwise
+/// page     = e4m3(page · old scale / scale)             when a written page's scale grew
+/// row      = e4m3(clamp(row / scale, ±448))
+/// ```
+///
+/// so the rows a page already holds keep their decoded values.
+fn write(
+    operator: &str,
+    (key, value): (&Tensor, &Tensor),
+    keys: &mut Pages,
+    values: &mut Pages,
+) -> Result<()> {
+    let (tokens, heads, head_dim) = heads_of(operator, "keys", key)?;
+    if value.shape() != key.shape() || value.dtype() != key.dtype() {
+        return Err(Error::new(format!(
+            "{operator}: keys {:?} {:?} and values {:?} {:?}: one shape and element type \
+             expected",
+            key.shape(),
+            key.dtype(),
+            value.shape(),
+            value.dtype()
+        )));
+    }
+    heads_of(operator, "values", value)?;
+    column(operator, "slots", &keys.slots, tokens)?;
+    let (page, kv_heads, kv_dim) = plane_of(operator, "keys", keys)?;
+    if plane_of(operator, "values", values)? != (page, kv_heads, kv_dim)
+        || (kv_heads, kv_dim) != (heads, head_dim)
+    {
+        return Err(Error::new(format!(
+            "{operator}: a step's {heads} heads of {head_dim} into key planes {:?} and value \
+             planes {:?}",
+            keys.blocks.shape(),
+            values.blocks.shape()
+        )));
+    }
+    flags(operator, "keys", keys)?;
+    flags(operator, "values", values)?;
+    scale_of(operator, "keys", keys)?;
+    scale_of(operator, "values", values)?;
+
+    let dense = |dtype| matches!(dtype, DType::Bf16 | DType::F16 | DType::F32);
+    let dtype = key.dtype();
+    match (keys.blocks.dtype(), values.blocks.dtype()) {
+        (DType::Fp8, DType::Fp8) => {
+            write_scaled(operator, key, keys)?;
+            write_scaled(operator, value, values)
+        }
+        (cache, other) if cache == other && dense(cache) && dense(dtype) => {
+            let tile = write_tile(head_dim);
+            let module = compute::module(
+                KV_WRITE,
+                &[
+                    ("key_ptr", ptr_unaligned(dtype)),
+                    ("value_ptr", ptr_unaligned(dtype)),
+                    ("key_cache_ptr", ptr_unaligned(cache)),
+                    ("value_cache_ptr", ptr_unaligned(cache)),
+                    ("slots_ptr", I32_PTR_UNALIGNED),
+                    ("key_initialized_ptr", ptr_unaligned(DType::U8)),
+                    ("value_initialized_ptr", ptr_unaligned(DType::U8)),
+                    ("tokens", I64_ARG),
+                    ("key_row_stride", I64_ARG),
+                    ("value_row_stride", I64_ARG),
+                    ("page", I32_ARG),
+                    ("heads", I32_ARG),
+                    ("head_dim", I32_ARG),
+                    ("TILE", Value::from(tile)),
+                    ("PDL", Value::Bool(false)),
+                    ("num_warps", Value::Integer(4)),
+                ],
+            )?;
+            compute::launch(
+                &module,
+                Grid::new([tokens, (heads * head_dim).div_ceil(tile), 1]),
+                &mut [
+                    Arg::Read(key),
+                    Arg::Read(value),
+                    Arg::Write(&mut keys.blocks),
+                    Arg::Write(&mut values.blocks),
+                    Arg::Read(&keys.slots),
+                    Arg::Write(&mut keys.written),
+                    Arg::Write(&mut values.written),
+                    Arg::from(tokens),
+                    Arg::from(key.strides()[0]),
+                    Arg::from(value.strides()[0]),
+                    Arg::from(word(operator, "a page", page)?),
+                    Arg::from(word(operator, "a head count", heads)?),
+                    Arg::from(word(operator, "a head", head_dim)?),
+                ],
+            )
+        }
+        (cache, other) => Err(Error::new(format!(
+            "{operator}: {cache:?} keys and {other:?} values over {dtype:?} projections: a cache \
+             is bf16, f16 or f32 in both planes, or E4M3 in both"
+        ))),
+    }
+}
+
+/// The quantizing write of `source`, `[tokens, heads, head_dim]` of BF16 or F32, into one plane
+/// of E4M3 pages and their scales ([`write`]).
+fn write_scaled(operator: &str, source: &Tensor, plane: &mut Pages) -> Result<()> {
+    let dtype = source.dtype();
+    if !matches!(dtype, DType::Bf16 | DType::F32) {
+        return Err(Error::new(format!(
+            "{operator}: an E4M3 cache is written from bf16 or f32 rows, not {dtype:?}"
+        )));
+    }
+    let [tokens, heads, head_dim] = source.shape()[..] else {
+        return Err(Error::new(format!(
+            "{operator}: the rows are {:?}, [tokens, heads, head_dim] expected",
+            source.shape()
+        )));
+    };
+    let page = plane.page;
+
+    let module = compute::module(
+        KV_WRITE_SCALED,
+        &[
+            ("source_ptr", ptr_unaligned(dtype)),
+            ("slots_ptr", I32_PTR_UNALIGNED),
+            ("scales_ptr", F32_PTR_UNALIGNED),
+            ("cache_ptr", ptr_unaligned(DType::Fp8)),
+            ("initialized_ptr", ptr_unaligned(DType::U8)),
+            ("tokens", I64_ARG),
+            ("source_row_stride", I64_ARG),
+            ("page", I32_ARG),
+            ("heads", I32_ARG),
+            ("head_dim", I32_ARG),
+            ("BLOCK", Value::from(write_tile(head_dim))),
+            ("PDL", Value::Bool(false)),
+            ("SCAN", Value::from(SCAN)),
+            ("num_warps", Value::Integer(4)),
+        ],
+    )?;
+
+    // One program per token: a page's maximum is over every row the launch brings to it, so one
+    // program writes each page, the program of the page's first token in the launch, and every
+    // other token's returns at once.
+    let Pages {
+        blocks,
+        scales,
+        written,
+        slots,
+        ..
+    } = plane;
+    compute::launch(
+        &module,
+        Grid::linear(tokens.max(1)),
+        &mut [
+            Arg::Read(source),
+            Arg::Read(&*slots),
+            Arg::Write(scales),
+            Arg::Write(blocks),
+            Arg::Write(written),
+            Arg::from(tokens),
+            Arg::from(source.strides()[0]),
+            Arg::from(word(operator, "a page", page)?),
+            Arg::from(word(operator, "a head count", heads)?),
+            Arg::from(word(operator, "a head", head_dim)?),
+        ],
+    )
+}
+
+/// Checks a paged attention's queries, output and planes against each other and against the
+/// lent rows, and returns its extents.
+///
+/// A table's entries are blocks below the pool's, and nothing here checks that: a program
+/// dereferences every entry it reads with no bound, so the invariant belongs to the table's
+/// producer, the base, and a check here would have to read device memory.
+fn extents(
+    operator: &str,
+    query: &Tensor,
+    out: &Tensor,
+    (keys, values): (&Pages, &Pages),
+    max_kv_len: usize,
+) -> Result<Extents> {
+    let (tokens, q_heads, head_dim) = heads_of(operator, "queries", query)?;
+    if out.shape() != query.shape() {
+        return Err(Error::new(format!(
+            "{operator}: the output is {:?}, the queries' {:?} expected",
+            out.shape(),
+            query.shape()
+        )));
+    }
+    heads_of(operator, "output", out)?;
+
+    let (page, kv_heads, kv_dim) = plane_of(operator, "keys", keys)?;
+    if plane_of(operator, "values", values)? != (page, kv_heads, kv_dim)
+        || values.blocks.dtype() != keys.blocks.dtype()
+        || values.blocks.strides() != keys.blocks.strides()
+    {
+        return Err(Error::new(format!(
+            "{operator}: key planes {:?} {:?} and value planes {:?} {:?}: one layout expected",
+            keys.blocks.shape(),
+            keys.blocks.dtype(),
+            values.blocks.shape(),
+            values.blocks.dtype()
+        )));
+    }
+    if kv_dim != head_dim || !q_heads.is_multiple_of(kv_heads) {
+        return Err(Error::new(format!(
+            "{operator}: {q_heads} query heads of {head_dim} do not group {kv_heads} key heads \
+             of {kv_dim}"
+        )));
+    }
+    if max_kv_len < page {
+        return Err(Error::new(format!(
+            "{operator}: a {max_kv_len}-key bound is shorter than a {page}-position block"
+        )));
+    }
+    for (name, tensor) in [
+        ("queries", query),
+        ("output", out),
+        ("keys", &keys.blocks),
+        ("values", &values.blocks),
+    ] {
+        vector_strides(operator, name, tensor)?;
+    }
+    let (rows, max_pages) = rows_of(operator, keys, tokens)?;
+    if keys.workspace.dtype() != DType::U8 || keys.workspace.shape().iter().product::<usize>() == 0
+    {
+        return Err(Error::new(format!(
+            "{operator}: the workspace is {:?} {:?}, a non-empty u8 region expected",
+            keys.workspace.shape(),
+            keys.workspace.dtype()
+        )));
+    }
+
+    Ok(Extents {
+        tokens,
+        q_heads,
+        kv_heads,
+        head_dim,
+        page,
+        rows,
+        max_pages,
+        span: keys.span,
+    })
+}
+
+/// The compute capability trtllm-gen's FMHA kernels are compiled for: data-center Blackwell,
+/// whose tensor memory they compute in.
+const TRTLLM_CAPABILITY: u32 = 10;
+
+/// Whether trtllm-gen's library holds a kernel for a cache of `cache` read by `query` queries
+/// into an `out` output on a GPU of compute capability major `capability`, at the extents'
+/// head width and page: one 16-bit type throughout, at the architecture, widths and pages its
+/// kernels are compiled for.
+fn trtllm_serves(
+    capability: u32,
+    (query, cache, out): (DType, DType, DType),
+    extents: &Extents,
+) -> bool {
+    capability == TRTLLM_CAPABILITY
+        && TRTLLM_TYPES.contains(&query)
+        && cache == query
+        && out == query
+        && TRTLLM_HEADS.contains(&extents.head_dim)
+        && TRTLLM_PAGES.contains(&extents.page)
+}
+
+/// The paged attention of `query` over the layer's `keys` and `values` into `out`, with the
+/// tactic the cache and the extents select (the module documentation).
+fn attend(
+    operator: &str,
+    query: &Tensor,
+    (keys, values): (&mut Pages, &Pages),
+    scale: f32,
+    max_kv_len: usize,
+    out: &mut Tensor,
+) -> Result<()> {
+    let extents = extents(operator, query, out, (keys, values), max_kv_len)?;
+    // The planes' element type decides whether they are read through scales, so a mismatch in
+    // either direction is refused before any tactic reads them.
+    scale_of(operator, "keys", keys)?;
+    scale_of(operator, "values", values)?;
+
+    let (capability, _) = compute::properties()?.capability;
+    let types = (query.dtype(), keys.blocks.dtype(), out.dtype());
+    if trtllm_serves(capability, types, &extents) {
+        return match extents.span {
+            // A verification's rows hold up to `span` queries each: the generation kernels
+            // read them from the end of each row's span, where staging places them.
+            span if span > 1 => {
+                let width = extents.q_heads * extents.head_dim;
+                let shape = [extents.tokens, extents.q_heads, extents.head_dim];
+                let mut staged = Tensor::temporary(&shape, query.dtype());
+                stage(query, &mut staged, &keys.queries, (span, width), true)?;
+                let mut attended = Tensor::temporary(&shape, query.dtype());
+                launch_trtllm(&staged, (keys, values), extents, scale, &mut attended)?;
+                stage(&attended, out, &keys.queries, (span, width), false)
+            }
+            _ => launch_trtllm(query, (keys, values), extents, scale, out),
+        };
+    }
+    let scales = (
+        scale_of(operator, "keys", keys)?,
+        scale_of(operator, "values", values)?,
+    );
+    launch_triton(query, (keys, values), scales, extents, scale, out)
+}
+
+/// Moves the rows of `source` into `target`, both `[rows · span, heads, head_dim]` with each
+/// token's `width = heads · head_dim` elements contiguous: into the staged layout, each row's
+/// `queries[r]` tokens at the end of its span, when `gather`, and back otherwise, every token
+/// of a span past its row's queries then written as zero (`kernels/attention/stage.py`).
+fn stage(
+    source: &Tensor,
+    target: &mut Tensor,
+    queries: &Tensor,
+    (span, width): (usize, usize),
+    gather: bool,
+) -> Result<()> {
+    let slots = target.shape()[0];
+    let dtype = source.dtype();
+    let block = width.next_power_of_two().min(STAGE_BLOCK);
+    let module = compute::module(
+        STAGE,
+        &[
+            ("source_ptr", ptr_unaligned(dtype)),
+            ("target_ptr", ptr_unaligned(dtype)),
+            ("queries_ptr", I32_PTR_UNALIGNED),
+            ("source_row_stride", I64_ARG),
+            ("target_row_stride", I64_ARG),
+            ("span", I32_ARG),
+            ("width", I32_ARG),
+            ("GATHER", Value::Bool(gather)),
+            ("BLOCK", Value::from(block)),
+            ("num_warps", Value::Integer(4)),
+        ],
+    )?;
+    let (source_stride, target_stride) = (source.strides()[0], target.strides()[0]);
+    compute::launch(
+        &module,
+        Grid::new([slots, width.div_ceil(block), 1]),
+        &mut [
+            Arg::Read(source),
+            Arg::Write(target),
+            Arg::Read(queries),
+            Arg::from(source_stride),
+            Arg::from(target_stride),
+            Arg::from(span),
+            Arg::from(width),
+        ],
+    )
+}
+
+/// `query` attended on trtllm-gen's FMHA kernels into `out`, for a cache of the queries' own
+/// 16-bit type: the context kernels over a packed step's offsets, the generation kernels over a
+/// step of one stride, `span` queries a row aligned to the end of its keys (a decode's one, or
+/// a verification's staged span).
+fn launch_trtllm(
+    query: &Tensor,
+    (keys, values): (&mut Pages, &Pages),
+    extents: Extents,
+    scale: f32,
+    out: &mut Tensor,
+) -> Result<()> {
+    let phase = match extents.span {
+        0 => Phase::Prefill,
+        _ => Phase::Decode,
+    };
+    let dtype = query.dtype();
+    // The generation kernels a decode runs take the causal mask whatever the call's: one query
+    // token per row sees the same keys under either.
+    let module = compute::module(
+        TRTLLM,
+        &[
+            ("phase", Value::Text(phase.name())),
+            ("dtype", Value::Text(abi_dtype_name(dtype))),
+            ("head_dim", Value::from(extents.head_dim)),
+            ("page", Value::from(extents.page)),
+            ("causal", Value::Bool(true)),
+        ],
+    )?;
+
+    // A decode's rows hold `span` queries each at one stride and pass no offsets; a prefill's
+    // longest row is known only from its offsets on the device, which the packed token count
+    // bounds.
+    let (offsets, max_q_len) = match phase {
+        Phase::Prefill => (Arg::Read(&keys.offsets), extents.tokens),
+        Phase::Decode => (Arg::from(0), extents.span),
+    };
+    let (query_strides, out_strides) = (query.strides(), out.strides());
+    let plane_strides = keys.blocks.strides();
+    let num_pages = keys.blocks.shape()[0];
+    let workspace: usize = keys.workspace.shape().iter().product();
+    let codes = [dtype, keys.blocks.dtype(), out.dtype()].map(native_dtype_code);
+
+    compute::launch(
+        &module,
+        Grid::linear(1),
+        &mut [
+            Arg::Write(out),
+            Arg::Read(query),
+            Arg::Read(&keys.blocks),
+            Arg::Read(&values.blocks),
+            Arg::from(0),
+            Arg::from(0),
+            Arg::Write(&mut keys.workspace),
+            Arg::Read(&keys.tables),
+            Arg::Read(&keys.lengths),
+            offsets,
+            Arg::from(extents.rows),
+            Arg::from(extents.tokens),
+            Arg::from(max_q_len),
+            Arg::from(extents.max_pages * extents.page),
+            Arg::from(num_pages),
+            Arg::from(extents.page),
+            Arg::from(extents.q_heads),
+            Arg::from(extents.kv_heads),
+            Arg::from(extents.head_dim),
+            Arg::from(query_strides[0]),
+            Arg::from(query_strides[1]),
+            Arg::from(plane_strides[0]),
+            Arg::from(plane_strides[1]),
+            Arg::from(plane_strides[2]),
+            Arg::from(out_strides[0]),
+            Arg::from(out_strides[1]),
+            Arg::from(scale),
+            Arg::from(1),
+            Arg::from(workspace),
+            Arg::from(codes[0]),
+            Arg::from(codes[1]),
+            Arg::from(codes[2]),
+            Arg::from(phase as usize),
+        ],
+    )
+}
+
+/// The prefill program's tiles for `q_heads` query heads over `kv_heads` key-value heads of
+/// `head_dim`: `(BLOCK_Q, GROUP_PAD, TILE)`, as `prefill_tiles` of `paged_attention.py` states
+/// them. `GROUP_PAD` is the head group rounded up to a power of two, `BLOCK_Q` the query tokens
+/// of one program, `TILE` the keys one iteration reads.
+fn prefill_tiles(q_heads: usize, kv_heads: usize, head_dim: usize) -> (usize, usize, usize) {
+    let group_pad = (q_heads / kv_heads).next_power_of_two();
+    let rows = (TILE_ELEMENTS / head_dim).clamp(16, TILE_ROWS);
+    (
+        (rows / group_pad).max(1),
+        group_pad,
+        (KEY_TILE_ELEMENTS / head_dim).max(16),
+    )
+}
+
+/// `query` attended on this package's Triton programs into `out`: any cache whose element the
+/// programs widen to FP32 (E4M3 with one scale per block, BF16, F16, F32), causally.
+///
+/// **Two programs of one module.** A step of one query a row runs one decode program per
+/// (row, query head) along the row's table; any other runs one prefill program per tile of a
+/// row's query tokens and one key-value head, places each row's queries at the end of its keys,
+/// masks each at its own key, and writes zero to the tokens no row's queries hold.
+fn launch_triton<'p>(
+    query: &'p Tensor,
+    (keys, values): (&'p Pages, &'p Pages),
+    (key_scale, value_scale): (Option<&'p Tensor>, Option<&'p Tensor>),
+    extents: Extents,
+    scale: f32,
+    out: &mut Tensor,
+) -> Result<()> {
+    const OPERATOR: &str = "paged_attention";
+
+    let cache = keys.blocks.dtype();
+    let quantized = match cache {
+        DType::Fp8 => true,
+        DType::Bf16 | DType::F16 | DType::F32 => false,
+        other => {
+            return Err(Error::new(format!(
+                "{OPERATOR}: the Triton programs read an E4M3, BF16, F16 or F32 page, and the \
+                 cache is {other:?}"
+            )));
+        }
+    };
+    let out_bf16 = match out.dtype() {
+        DType::Bf16 => true,
+        DType::F16 => false,
+        other => {
+            return Err(Error::new(format!(
+                "{OPERATOR}: the Triton programs write BF16 or F16, and the output is {other:?}"
+            )));
+        }
+    };
+    if !matches!(query.dtype(), DType::Bf16 | DType::F16) {
+        return Err(Error::new(format!(
+            "{OPERATOR}: the Triton programs read BF16 or F16 queries, not {:?}",
+            query.dtype()
+        )));
+    }
+    for extent in [extents.head_dim, extents.page] {
+        if !extent.is_power_of_two() {
+            return Err(Error::new(format!(
+                "{OPERATOR}: the Triton programs range over the head and the page in powers of \
+                 two: a head of {} and a page of {}",
+                extents.head_dim, extents.page
+            )));
+        }
+    }
+
+    let group = extents.q_heads / extents.kv_heads;
+    let decode = extents.span == 1;
+    // A prefill's tile loads move whole vectors of sixteen-byte-aligned views; a decode states
+    // no alignment.
+    let typed = |dtype: DType| {
+        if decode {
+            ptr_unaligned(dtype)
+        } else {
+            ptr(dtype)
+        }
+    };
+    let table_pointer = if decode { I32_PTR_UNALIGNED } else { I32_PTR };
+
+    let mut constants: Vec<Constant> = vec![
+        ("out_ptr", typed(out.dtype())),
+        ("query_ptr", typed(query.dtype())),
+        ("key_ptr", typed(cache)),
+        ("value_ptr", typed(cache)),
+        ("key_scale_ptr", F32_PTR_UNALIGNED),
+        ("value_scale_ptr", F32_PTR_UNALIGNED),
+        ("page_table_ptr", table_pointer.clone()),
+        ("seq_lens_ptr", table_pointer.clone()),
+    ];
+    if !decode {
+        constants.extend([
+            ("cum_seq_lens_q_ptr", I32_PTR_UNALIGNED),
+            ("queries_ptr", I32_PTR_UNALIGNED),
+        ]);
+    }
+    let strides = [
+        "q_stride_tokens",
+        "q_stride_heads",
+        "q_stride_dim",
+        "k_stride_pages",
+        "k_stride_tokens",
+        "k_stride_heads",
+        "k_stride_dim",
+        "v_stride_pages",
+        "v_stride_tokens",
+        "v_stride_heads",
+        "v_stride_dim",
+        "o_stride_tokens",
+        "o_stride_heads",
+        "o_stride_dim",
+        "max_pages",
+        "page_size",
+    ];
+    constants.extend(strides.map(|name| (name, I32_ARG)));
+    constants.extend([
+        ("softmax_scale", F32_ARG),
+        ("HEAD_DIM", Value::from(extents.head_dim)),
+        ("PAGE", Value::from(extents.page)),
+        ("GROUP", Value::from(group)),
+        ("QUANTIZED", Value::Bool(quantized)),
+        ("OUT_BF16", Value::Bool(out_bf16)),
+    ]);
+
+    let grid = if decode {
+        // A `[page, head_dim]` block takes eight warps from 8192 elements, four below.
+        let warps: i64 = if extents.page * extents.head_dim >= 8192 {
+            8
+        } else {
+            4
+        };
+        constants.extend([
+            ("num_warps", Value::Integer(warps)),
+            ("num_stages", Value::Integer(DECODE_STAGES)),
+        ]);
+        Grid::new([extents.rows, extents.q_heads, 1])
+    } else {
+        let (block_q, group_pad, tile) =
+            prefill_tiles(extents.q_heads, extents.kv_heads, extents.head_dim);
+        // The query and cache types one 16-bit type holds exactly are multiplied on the tensor
+        // cores (`TENSOR_CORE_PAIRS`), with the scores in F16 for F16 queries.
+        let tensor_cores = matches!(
+            (query.dtype(), cache),
+            (DType::Bf16, DType::Fp8 | DType::Bf16) | (DType::F16, DType::Fp8)
+        );
+        constants.extend([
+            ("max_q_len", I32_ARG),
+            ("packed", I32_ARG),
+            ("tokens", I32_ARG),
+            ("rows", I32_ARG),
+            ("BLOCK_Q", Value::from(block_q)),
+            ("GROUP_PAD", Value::from(group_pad)),
+            ("TILE", Value::from(tile)),
+            ("TENSOR_CORES", Value::Bool(tensor_cores)),
+            ("F16_SCORES", Value::Bool(query.dtype() == DType::F16)),
+            ("num_warps", Value::Integer(PREFILL_WARPS)),
+            ("num_stages", Value::Integer(PREFILL_STAGES)),
+        ]);
+        // One program per query tile and key-value head. The rows' lengths are known only on
+        // the device, so the first axis counts the tiles any split of `tokens` among `rows`
+        // rows can need (`cdiv(tokens, BLOCK_Q) + rows`); a program whose number no row's tile
+        // takes returns at once.
+        Grid::new([
+            extents.tokens.div_ceil(block_q) + extents.rows,
+            extents.kv_heads,
+            1,
+        ])
+    };
+    let module = compute::module(if decode { DECODE } else { PREFILL }, &constants)?;
+
+    // The program's arguments in its parameter order: a prefill's row offsets and query counts
+    // come straight after the lengths, its row bound, pack flag, token and row counts after the
+    // scale. A dense page's scale pointers are null, which its programs never read.
+    let strides: Vec<usize> = [
+        query.strides(),
+        keys.blocks.strides(),
+        values.blocks.strides(),
+        out.strides(),
+    ]
+    .concat();
+    let scale_pointer = |scale: Option<&'p Tensor>| match scale {
+        Some(scale) => Arg::Read(scale),
+        None => Arg::from(0),
+    };
+    let mut arguments = vec![
+        Arg::Write(out),
+        Arg::Read(query),
+        Arg::Read(&keys.blocks),
+        Arg::Read(&values.blocks),
+        scale_pointer(key_scale),
+        scale_pointer(value_scale),
+        Arg::Read(&keys.tables),
+        Arg::Read(&keys.lengths),
+    ];
+    if !decode {
+        arguments.extend([Arg::Read(&keys.offsets), Arg::Read(&keys.queries)]);
+    }
+    arguments.extend(strides.into_iter().map(Arg::from));
+    arguments.extend([
+        Arg::from(extents.max_pages),
+        Arg::from(extents.page),
+        Arg::from(scale),
+    ]);
+    if !decode {
+        // A packed step's rows are its offsets'; a step of one stride lays each row over the
+        // span, its queries stated per row.
+        let (max_q_len, packed) = match extents.span {
+            0 => (extents.tokens, 1),
+            span => (span, 0),
+        };
+        arguments.extend([
+            Arg::from(max_q_len),
+            Arg::from(packed),
+            Arg::from(extents.tokens),
+            Arg::from(extents.rows),
+        ]);
+    }
+    compute::launch(&module, grid, &mut arguments)
+}
+
+/// The rows of a program's tile of `width`-element FP32 rows: as many as
+/// [`INDEXED_TILE_ELEMENTS`] holds, between sixteen and `most`.
+fn indexed_rows(width: usize, most: usize) -> usize {
+    (INDEXED_TILE_ELEMENTS / width).clamp(16, most)
+}
+
+/// A program extent: `value` rounded up to a power of two, at least sixteen, as a product's
+/// tile takes it.
+fn padded(value: usize) -> usize {
+    value.next_power_of_two().max(16)
+}
+
+/// Checks the columns both indexed operators address a request's blocks by, the lent block
+/// tables and `entry`, the `[tokens]` U32 table row of each token. Returns the tables' width.
+fn indexed_table(operator: &str, pages: &Pages, entry: &Tensor, tokens: usize) -> Result<usize> {
+    let [_, max_pages] = pages.tables.shape()[..] else {
+        return Err(Error::new(format!(
+            "{operator}: the block tables are {:?}, [rows, width] expected",
+            pages.tables.shape()
+        )));
+    };
+    contiguous(operator, "block tables", &pages.tables, DType::U32)?;
+    column(operator, "entries", entry, tokens)?;
+    if max_pages == 0 {
+        return Err(Error::new(format!("{operator}: block tables of no blocks")));
+    }
+    Ok(max_pages)
+}
+
+/// Writes the step's keys and values into the layer's [`KEYS`] and [`VALUES`] ([`write`]).
+struct BuiltinKvWrite;
+
+impl Kernel<KvWrite> for BuiltinKvWrite {
+    fn launch(&self, a: KvWriteArgs<'_>) -> Result<()> {
+        const NAME: &str = "kv_write";
+
+        let mut keys = context::pages(a.present, a.layer, KEYS)?;
+        let mut values = context::pages(a.present, a.layer, VALUES)?;
+        write(NAME, (a.key, a.value), &mut keys, &mut values)
+    }
+}
+
+/// Writes the step's keys and values into the layer's [`KEYS`] and [`VALUES`], then attends the
+/// step's queries over the positions each row holds ([`write`], [`attend`]).
+struct BuiltinPagedAttention;
+
+impl Kernel<PagedAttention> for BuiltinPagedAttention {
+    fn launch(&self, a: PagedAttentionArgs<'_>) -> Result<()> {
+        const NAME: &str = "paged_attention";
+
+        let mut keys = context::pages(a.present, a.layer, KEYS)?;
+        let mut values = context::pages(a.present, a.layer, VALUES)?;
+        write(NAME, (a.key, a.value), &mut keys, &mut values)?;
+        attend(
+            NAME,
+            a.query,
+            (&mut keys, &values),
+            a.scale,
+            a.max_kv_len,
+            a.out,
+        )
+    }
+}
+
+/// The scores of the index keys each token may select among: `[tokens, max_pages · groups]`
+/// FP32, entry `g` of a row the score of its request's group `g`, `Σ_h relu(q[t, h] · key[g])`
+/// in FP32, and `−inf` from the token's visible count on.
+///
+/// Group `g` of a request is row `g mod groups` of block `tables[entry[t], g / groups]` of the
+/// layer's [`INDEX_KEYS`], `[blocks, groups, width]`.
+struct BuiltinIndexScores;
+
+impl Kernel<IndexScores> for BuiltinIndexScores {
+    fn launch(&self, a: IndexScoresArgs<'_>) -> Result<()> {
+        const NAME: &str = "index_scores";
+
+        let keys = context::pages(a.present, a.layer, INDEX_KEYS)?;
+        let [tokens, heads, width] = a.query.shape()[..] else {
+            return Err(Error::new(format!(
+                "{NAME}: the index queries are {:?}, [tokens, heads, width] expected",
+                a.query.shape()
+            )));
+        };
+        let [_, groups, key_width] = keys.blocks.shape()[..] else {
+            return Err(Error::new(format!(
+                "{NAME}: the index keys are {:?}, [blocks, groups, width] expected",
+                keys.blocks.shape()
+            )));
+        };
+        if key_width != width || heads == 0 || width == 0 || groups == 0 {
+            return Err(Error::new(format!(
+                "{NAME}: {heads} index heads of {width} elements against keys of {key_width} in \
+                 blocks of {groups}"
+            )));
+        }
+        contiguous(NAME, "index queries", a.query, a.query.dtype())?;
+        contiguous(NAME, "index keys", &keys.blocks, keys.blocks.dtype())?;
+        let max_pages = indexed_table(NAME, &keys, a.entry, tokens)?;
+        column(NAME, "visible counts", a.visible, tokens)?;
+
+        let columns = max_pages * groups;
+        let mut out = Tensor::temporary(&[tokens, columns], DType::F32);
+        let width_pad = padded(width);
+        let block = indexed_rows(width_pad, 64);
+        let module = compute::module(
+            INDEX_SCORES,
+            &[
+                ("query", ptr_unaligned(a.query.dtype())),
+                ("keys", ptr_unaligned(keys.blocks.dtype())),
+                ("page_table", I32_PTR_UNALIGNED),
+                ("rows", I32_PTR_UNALIGNED),
+                ("visible", I32_PTR_UNALIGNED),
+                ("out", F32_PTR_UNALIGNED),
+                ("max_pages", I32_ARG),
+                ("HEADS", Value::from(heads)),
+                ("HEADS_PAD", Value::from(padded(heads))),
+                ("WIDTH", Value::from(width)),
+                ("WIDTH_PAD", Value::from(width_pad)),
+                ("GROUPS", Value::from(groups)),
+                ("BLOCK", Value::from(block)),
+                ("num_warps", Value::Integer(INDEXED_WARPS)),
+            ],
+        )?;
+        compute::launch(
+            &module,
+            Grid::new([columns.div_ceil(block), tokens, 1]),
+            &mut [
+                Arg::Read(a.query),
+                Arg::Read(&keys.blocks),
+                Arg::Read(&keys.tables),
+                Arg::Read(a.entry),
+                Arg::Read(a.visible),
+                Arg::Write(&mut out),
+                Arg::from(max_pages),
+            ],
+        )?;
+        *a.out = out;
+        Ok(())
+    }
+}
+
+/// The attention of each query token over the positions its selection names, read from the
+/// layer's [`KEYS`] and [`VALUES`]: `[tokens, heads, head_dim]` in the queries' type.
+///
+/// Position `n` of a token's request is row `n mod page` of block `tables[entry[t], n / page]`;
+/// a negative entry of the selection names none, and a token that names none receives zeros.
+/// The scores (times `scale`), the softmax and the sum are FP32; each probability is rounded
+/// into the cache's element type before it multiplies its value, and the output rounds once.
+struct BuiltinIndexedAttention;
+
+impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
+    fn launch(&self, a: IndexedAttentionArgs<'_>) -> Result<()> {
+        const NAME: &str = "indexed_attention";
+
+        let keys = context::pages(a.present, a.layer, KEYS)?;
+        let values = context::pages(a.present, a.layer, VALUES)?;
+        let [tokens, heads, head_dim] = a.query.shape()[..] else {
+            return Err(Error::new(format!(
+                "{NAME}: the queries are {:?}, [tokens, heads, head_dim] expected",
+                a.query.shape()
+            )));
+        };
+        contiguous(NAME, "queries", a.query, a.query.dtype())?;
+        let (page, kv_heads, key_dim) = plane_of(NAME, "keys", &keys)?;
+        let cache = keys.blocks.dtype();
+        if plane_of(NAME, "values", &values)? != (page, kv_heads, key_dim)
+            || values.blocks.dtype() != cache
+            || key_dim != head_dim
+            || !heads.is_multiple_of(kv_heads)
+            || !matches!(cache, DType::Bf16 | DType::F16 | DType::F32)
+        {
+            return Err(Error::new(format!(
+                "{NAME}: {heads} query heads of {head_dim} over {cache:?} keys of {:?} and \
+                 {:?} values of {:?}: a BF16, F16 or F32 cache the query heads group",
+                keys.blocks.shape(),
+                values.blocks.dtype(),
+                values.blocks.shape()
+            )));
+        }
+        contiguous(NAME, "keys", &keys.blocks, cache)?;
+        contiguous(NAME, "values", &values.blocks, cache)?;
+        let max_pages = indexed_table(NAME, &keys, a.entry, tokens)?;
+        let [selected, columns] = a.selection.shape()[..] else {
+            return Err(Error::new(format!(
+                "{NAME}: the selection is {:?}, [tokens, columns] expected",
+                a.selection.shape()
+            )));
+        };
+        if selected != tokens || columns == 0 {
+            return Err(Error::new(format!(
+                "{NAME}: a selection of {:?} for {tokens} tokens",
+                a.selection.shape()
+            )));
+        }
+        contiguous(NAME, "selection", a.selection, DType::I32)?;
+
+        let dtype = a.query.dtype();
+        let mut out = Tensor::temporary(&[tokens, heads, head_dim], dtype);
+        let dim_pad = padded(head_dim);
+        let module = compute::module(
+            INDEXED_ATTENTION,
+            &[
+                ("query", ptr_unaligned(dtype)),
+                ("key", ptr_unaligned(cache)),
+                ("value", ptr_unaligned(cache)),
+                ("page_table", I32_PTR_UNALIGNED),
+                ("rows", I32_PTR_UNALIGNED),
+                ("selection", I32_PTR_UNALIGNED),
+                ("out", ptr_unaligned(dtype)),
+                ("max_pages", I32_ARG),
+                ("columns", I32_ARG),
+                ("scale", F32_ARG),
+                ("HEADS", Value::from(heads)),
+                ("KV_HEADS", Value::from(kv_heads)),
+                ("HEAD_DIM", Value::from(head_dim)),
+                ("DIM_PAD", Value::from(dim_pad)),
+                ("PAGE", Value::from(page)),
+                ("BLOCK_N", Value::from(indexed_rows(dim_pad, 64))),
+                ("num_warps", Value::Integer(INDEXED_WARPS)),
+            ],
+        )?;
+        compute::launch(
+            &module,
+            Grid::new([heads, tokens, 1]),
+            &mut [
+                Arg::Read(a.query),
+                Arg::Read(&keys.blocks),
+                Arg::Read(&values.blocks),
+                Arg::Read(&keys.tables),
+                Arg::Read(a.entry),
+                Arg::Read(a.selection),
+                Arg::Write(&mut out),
+                Arg::from(max_pages),
+                Arg::from(columns),
+                Arg::from(a.scale),
+            ],
+        )?;
+        *a.out = out;
+        Ok(())
+    }
+}
+
+pub(crate) fn register() {
+    register::kernel::<KvWrite>("", BuiltinKvWrite);
+    register::kernel::<PagedAttention>("", BuiltinPagedAttention);
+    register::kernel::<IndexScores>("", BuiltinIndexScores);
+    register::kernel::<IndexedAttention>("", BuiltinIndexedAttention);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The prefill tiles are `paged_attention.py`'s: 32 query heads over 4 of 128 make a group
+    /// of eight, sixteen tokens a program and keys in tiles of 64; a head of 256 halves the
+    /// tokens.
+    #[test]
+    fn the_prefill_tiles_follow_the_group_and_the_head() {
+        assert_eq!(prefill_tiles(32, 4, 128), (16, 8, 64));
+        assert_eq!(prefill_tiles(32, 4, 256), (8, 8, 32));
+        assert_eq!(prefill_tiles(12, 4, 64), (32, 4, 128));
+        assert_eq!(prefill_tiles(64, 1, 512), (1, 64, 16));
+    }
+
+    /// trtllm-gen serves a cache of the queries' own 16-bit type at its architecture, widths and
+    /// pages, and the Triton programs every other.
+    #[test]
+    fn trtllm_serves_its_architecture_types_widths_and_pages_only() {
+        let extents = |head_dim, page| Extents {
+            tokens: 4,
+            q_heads: 8,
+            kv_heads: 2,
+            head_dim,
+            page,
+            rows: 4,
+            max_pages: 8,
+            span: 1,
+        };
+
+        assert!(trtllm_serves(
+            10,
+            (DType::Bf16, DType::Bf16, DType::Bf16),
+            &extents(256, 64)
+        ));
+        assert!(trtllm_serves(
+            10,
+            (DType::F16, DType::F16, DType::F16),
+            &extents(128, 16)
+        ));
+        assert!(!trtllm_serves(
+            10,
+            (DType::Bf16, DType::Fp8, DType::Bf16),
+            &extents(128, 16)
+        ));
+        assert!(!trtllm_serves(
+            10,
+            (DType::Bf16, DType::F16, DType::Bf16),
+            &extents(128, 16)
+        ));
+        assert!(!trtllm_serves(
+            10,
+            (DType::Bf16, DType::Bf16, DType::Bf16),
+            &extents(96, 16)
+        ));
+        assert!(!trtllm_serves(
+            10,
+            (DType::Bf16, DType::Bf16, DType::Bf16),
+            &extents(128, 128)
+        ));
+        // Hopper and consumer Blackwell have no tensor memory to run its kernels in.
+        for capability in [9, 12] {
+            let types = (DType::Bf16, DType::Bf16, DType::Bf16);
+            assert!(!trtllm_serves(capability, types, &extents(128, 64)));
+        }
+    }
+}

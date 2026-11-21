@@ -24,7 +24,7 @@
 //! left operand unless the right one is strictly beyond it, and a comparison with a NaN is false
 //! (`ne` alone is true), as IEEE 754 orders them.
 //!
-//! Six binary functions exist on the integer element types alone ([`BinaryFunction::integral`]),
+//! Six binary functions exist on the integer element types alone (`uniserve::primitives::Binary::integral`),
 //! named as PyTorch names them and exact as all integer arithmetic is:
 //!
 //! ```text
@@ -56,129 +56,20 @@
 //! `gelu_erf` is the exact GELU `x·Φ(x)` through the complementary error function, which keeps its
 //! relative accuracy where `1 + erf(x/√2)` cancels (to exactly zero in FP32 below `x ≈ −5.5`). `a`
 //! and `b` are the scalars of the call, converted to the type the function evaluates in. On an
-//! integer element only the functions closed over the integers exist ([`UnaryFunction::integral`]).
-
-use std::fmt;
+//! integer element only the functions closed over the integers exist (`uniserve::primitives::Unary::integral`).
 
 use tensor::DType;
+
+use uniserve::primitives::{Binary, Unary};
 
 use crate::Op;
 use crate::operand::Operand;
 
-/// The function an `elementwise_unary` evaluates.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum UnaryFunction {
-    Exp,
-    Log,
-    Sin,
-    Cos,
-    Tanh,
-    Neg,
-    Recip,
-    Sqr,
-    Sqrt,
-    Abs,
-    /// The tanh approximation of the Gaussian error linear unit.
-    Gelu,
-    /// The Gaussian error linear unit through the error function.
-    GeluErf,
-    Erf,
-    Relu,
-    Silu,
-    Sigmoid,
-    Ceil,
-    Floor,
-    /// The nearest integer, a half away from zero.
-    Round,
-    Sign,
-    /// `x · a + b`, with the call's two scalars.
-    Affine,
-    /// `xᵃ`, with the call's first scalar.
-    Powf,
-    /// `x` where it is positive and `(exp(x) − 1) · a` elsewhere, with the call's first scalar.
-    Elu,
-}
-
-impl UnaryFunction {
-    /// Every function.
-    pub const ALL: [Self; 23] = [
-        Self::Exp,
-        Self::Log,
-        Self::Sin,
-        Self::Cos,
-        Self::Tanh,
-        Self::Neg,
-        Self::Recip,
-        Self::Sqr,
-        Self::Sqrt,
-        Self::Abs,
-        Self::Gelu,
-        Self::GeluErf,
-        Self::Erf,
-        Self::Relu,
-        Self::Silu,
-        Self::Sigmoid,
-        Self::Ceil,
-        Self::Floor,
-        Self::Round,
-        Self::Sign,
-        Self::Affine,
-        Self::Powf,
-        Self::Elu,
-    ];
-
-    /// Whether the function is closed over the integers, and so exists on an integer element.
-    ///
-    /// `ceil`, `floor` and `round` are the identity there; the rest wrap as integer arithmetic
-    /// does.
-    pub const fn integral(self) -> bool {
-        matches!(
-            self,
-            Self::Neg
-                | Self::Sqr
-                | Self::Abs
-                | Self::Relu
-                | Self::Ceil
-                | Self::Floor
-                | Self::Round
-                | Self::Sign
-                | Self::Affine
-        )
-    }
-}
-
-impl fmt::Display for UnaryFunction {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Exp => "exp",
-            Self::Log => "log",
-            Self::Sin => "sin",
-            Self::Cos => "cos",
-            Self::Tanh => "tanh",
-            Self::Neg => "neg",
-            Self::Recip => "recip",
-            Self::Sqr => "sqr",
-            Self::Sqrt => "sqrt",
-            Self::Abs => "abs",
-            Self::Gelu => "gelu",
-            Self::GeluErf => "gelu_erf",
-            Self::Erf => "erf",
-            Self::Relu => "relu",
-            Self::Silu => "silu",
-            Self::Sigmoid => "sigmoid",
-            Self::Ceil => "ceil",
-            Self::Floor => "floor",
-            Self::Round => "round",
-            Self::Sign => "sign",
-            Self::Affine => "affine",
-            Self::Powf => "powf",
-            Self::Elu => "elu",
-        })
-    }
-}
+crate::listed_enumerations!(Unary, Binary);
 
 /// The arguments of one `elementwise_unary`.
 #[derive(Clone, crate::Args)]
+#[listed]
 pub struct UnaryArgs {
     /// The values, at any strides.
     pub x: Operand,
@@ -186,7 +77,7 @@ pub struct UnaryArgs {
     #[written]
     pub out: Operand,
     /// The function evaluated.
-    pub function: UnaryFunction,
+    pub function: Unary,
     /// The function's scalars `a` and `b`: affine's factor and addend, powf's exponent or elu's
     /// factor in the first. A function that takes none reads neither. An integer element takes
     /// them converted as a host cast converts them, saturating at the element type's bounds.
@@ -202,109 +93,15 @@ impl Op for ElementwiseUnary {
     type Args<'a> = UnaryArgs;
 }
 
-/// The function an `elementwise_binary` evaluates.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum BinaryFunction {
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Maximum,
-    Minimum,
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    /// The remainder of the floored quotient: zero, or of the sign of the right operand.
-    Remainder,
-    BitwiseAnd,
-    BitwiseOr,
-    BitwiseXor,
-    BitwiseLeftShift,
-    /// A shift toward the low bits that repeats the sign bit of a signed element.
-    BitwiseRightShift,
-}
-
-impl BinaryFunction {
-    /// Every function.
-    pub const ALL: [Self; 18] = [
-        Self::Add,
-        Self::Sub,
-        Self::Mul,
-        Self::Div,
-        Self::Maximum,
-        Self::Minimum,
-        Self::Eq,
-        Self::Ne,
-        Self::Lt,
-        Self::Le,
-        Self::Gt,
-        Self::Ge,
-        Self::Remainder,
-        Self::BitwiseAnd,
-        Self::BitwiseOr,
-        Self::BitwiseXor,
-        Self::BitwiseLeftShift,
-        Self::BitwiseRightShift,
-    ];
-
-    /// Whether the function exists on the integer element types alone.
-    pub const fn integral(self) -> bool {
-        matches!(
-            self,
-            Self::Remainder
-                | Self::BitwiseAnd
-                | Self::BitwiseOr
-                | Self::BitwiseXor
-                | Self::BitwiseLeftShift
-                | Self::BitwiseRightShift
-        )
-    }
-
-    /// Whether the function is a comparison, whose result is `u8`: one where it holds, zero
-    /// where it does not.
-    pub const fn compares(self) -> bool {
-        matches!(
-            self,
-            Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge
-        )
-    }
-
-    /// The element type of the result over operands of `dtype`.
-    pub const fn output(self, dtype: DType) -> DType {
-        if self.compares() { DType::U8 } else { dtype }
-    }
-}
-
-impl fmt::Display for BinaryFunction {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Add => "add",
-            Self::Sub => "sub",
-            Self::Mul => "mul",
-            Self::Div => "div",
-            Self::Maximum => "maximum",
-            Self::Minimum => "minimum",
-            Self::Eq => "eq",
-            Self::Ne => "ne",
-            Self::Lt => "lt",
-            Self::Le => "le",
-            Self::Gt => "gt",
-            Self::Ge => "ge",
-            Self::Remainder => "remainder",
-            Self::BitwiseAnd => "bitwise_and",
-            Self::BitwiseOr => "bitwise_or",
-            Self::BitwiseXor => "bitwise_xor",
-            Self::BitwiseLeftShift => "bitwise_left_shift",
-            Self::BitwiseRightShift => "bitwise_right_shift",
-        })
-    }
+/// The element type `function` writes over inputs of `dtype`: `u8` for a comparison, the inputs'
+/// own otherwise.
+pub fn output(function: Binary, dtype: DType) -> DType {
+    if function.compares() { DType::U8 } else { dtype }
 }
 
 /// The arguments of one `elementwise_binary`.
 #[derive(Clone, crate::Args)]
+#[listed]
 pub struct BinaryArgs {
     /// The left operand, at any strides; a zero stride repeats an axis.
     pub lhs: Operand,
@@ -314,7 +111,7 @@ pub struct BinaryArgs {
     #[written]
     pub out: Operand,
     /// The function evaluated.
-    pub function: BinaryFunction,
+    pub function: Binary,
 }
 
 /// `out[i] = lhs[i] ∘ rhs[i]` over two strided inputs.
@@ -328,6 +125,7 @@ impl Op for ElementwiseBinary {
 
 /// The arguments of one `elementwise_where`.
 #[derive(Clone, crate::Args)]
+#[listed]
 pub struct WhereArgs {
     /// The condition, at any strides, of `u8`, `u32` or `i64` elements: an element is taken from
     /// `on_true` where it is not zero.

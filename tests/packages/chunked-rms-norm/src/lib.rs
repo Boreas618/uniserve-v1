@@ -7,17 +7,14 @@
 //! deployment that registers it replaces every `add_rms_norm` call of its model.
 
 use layers::ops::{AddRmsNorm, AddRmsNormArgs};
-use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
+use uniserve::compute::{self, Arg, Constant, Grid, Source, Value};
 use uniserve::kernel::Kernel;
 use uniserve::tensor::DType;
 use uniserve::{Error, Result, register};
 
 /// The kernel's source: the Triton function `add_rms_norm` of the module `add_rms_norm`.
 const SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "add_rms_norm.py",
-        text: include_str!("add_rms_norm.py"),
-    }],
+    files: &[uniserve::kernel_file!("add_rms_norm.py", "add_rms_norm.py")],
     module: "add_rms_norm",
     kernel: "add_rms_norm",
 };
@@ -126,8 +123,8 @@ impl Kernel<AddRmsNorm> for ChunkedAddRmsNorm {
                 Arg::Write(residual),
                 Arg::Read(weight),
                 Arg::Write(out),
-                Arg::Integer(columns),
-                Arg::Float(eps),
+                Arg::from(columns),
+                Arg::from(eps),
             ],
         )
     }

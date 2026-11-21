@@ -4,13 +4,13 @@ use std::cell::RefCell;
 
 use layers::nn::{Embedding, HyperStreams, RmsNorm, SinkhornConfig, sample};
 use layers::ops::{
-    IndexKeys, IndexKeysArgs, IndexSelect, IndexSelectArgs, KvWrite, KvWriteArgs, VocabUnpad,
+    INDEX_KEYS, IndexSelect, IndexSelectArgs, KEYS, KvWrite, KvWriteArgs, VALUES, VocabUnpad,
     VocabUnpadArgs,
 };
 use layers::prelude::*;
 use uniserve::compute::collective;
 
-use crate::attention::{Attention, Layout, Lent, PLANES, PLANE_WIDTH, Rope};
+use crate::attention::{Attention, Layout, Lent, PLANES, Rope};
 use crate::config::Config;
 use crate::dspark::Dspark;
 use crate::engram::{Engram, Hashing};
@@ -25,7 +25,7 @@ use crate::moe::Experts;
 /// - `rows`: 16-plane compact MXFP8/NVFP4 target KV + index key context (`39,936 B/pos`).
 /// - `hidden`: DSpark conditioning `main_x` (`[tokens, 5120]` BF16 = `10,240 B/pos`).
 /// - `drafter`: 1-plane DSpark 3-stage MXFP8 context (`2,496 B/pos`, sharing `span = 16`).
-#[derive(State)]
+#[derive(Contexts)]
 pub struct DeepseekV41State {
     pub rows: Context,
     pub hidden: Context,
@@ -240,7 +240,7 @@ pub struct DeepseekV41 {
 }
 
 impl Model for DeepseekV41 {
-    type State = DeepseekV41State;
+    type Contexts = DeepseekV41State;
 
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
         let config: Config = checkpoint.config()?;
@@ -322,17 +322,27 @@ impl Model for DeepseekV41 {
         })
     }
 
-    fn state(&self) -> DeepseekV41State {
-        let bf16 = DType::Bf16.size();
-        let plane_bytes = (2 * MARK + self.layout.plane_width) * bf16;
+    fn contexts(&self) -> DeepseekV41State {
+        // Each plane keeps a position's mark, `MARK` channels of one key and value head, and its
+        // row of `plane_width` channels, which the attention reads through `INDEX_KEYS`.
+        let planes = |layers: usize| {
+            Context::append(
+                layers,
+                &[
+                    (KEYS, DType::Bf16, &[1, MARK]),
+                    (VALUES, DType::Bf16, &[1, MARK]),
+                    (INDEX_KEYS, DType::Bf16, &[self.layout.plane_width]),
+                ],
+            )
+        };
         DeepseekV41State {
-            rows: Context::append(self.layout.planes * plane_bytes),
-            hidden: Context::append(self.hidden_size * bf16),
-            drafter: Context::append(plane_bytes),
+            rows: planes(self.layout.planes),
+            hidden: Context::append(1, &[("hidden", DType::Bf16, &[self.hidden_size])]),
+            drafter: planes(1),
         }
     }
 
-    fn next(&self, request: &Request) -> Option<Call> {
+    fn next(&self, request: &Request) -> Option<Forward> {
         let tokens = request.pending();
         if tokens == 0 {
             return None;
@@ -341,7 +351,7 @@ impl Model for DeepseekV41 {
             true => "verify",
             false => "forward",
         };
-        Some(Call::new(function, tokens))
+        Some(Forward::new(function, tokens))
     }
 
     fn forward(&self, batch: &mut Batch<DeepseekV41State>) -> Result<Outputs> {
@@ -356,14 +366,14 @@ impl Model for DeepseekV41 {
             // paired comparisons on the worker thread and graph capture on the capture thread.
             let is_step0 =
                 batch.ids.len() != batch.logits.len() || batch.sampling.dtype() != DType::U32;
-            let (past_hidden, _) = batch.state.hidden.split();
+            let (past_hidden, _) = batch.contexts.hidden.split();
             return if is_step0 {
                 dspark.draft_step0(
                     batch.ids,
                     batch.positions,
                     batch.logits,
                     past_hidden,
-                    &mut batch.state.drafter,
+                    &mut batch.contexts.drafter,
                     &self.embed,
                     &self.head,
                     &self.streams,
@@ -377,7 +387,7 @@ impl Model for DeepseekV41 {
         let (ids, logits_rows, sampling) = (batch.ids, batch.logits, batch.sampling);
         let (positions, offsets) = (batch.positions, batch.offsets);
         let embedded = self.embed.forward(ids)?;
-        let (tables, slots, planes) = self.place(&embedded, &mut batch.state.rows)?;
+        let (tables, slots, planes) = self.place(&embedded, &mut batch.contexts.rows)?;
         let mut h = self.streams.expand(&embedded)?;
         drop(embedded);
 
@@ -438,12 +448,12 @@ impl Model for DeepseekV41 {
             drop(normalized);
             let main_x = dspark.combine_hidden(&captured[0], &captured[1], &captured[2])?;
             drop(captured);
-            let (_, kept) = batch.state.hidden.split();
+            let (_, kept) = batch.contexts.hidden.split();
             compute::copy(kept, &main_x)?;
             return Ok(Outputs::tokens(tokens).hidden(main_x));
         }
 
-        let (_, kept) = batch.state.hidden.split();
+        let (_, kept) = batch.contexts.hidden.split();
         compute::copy(kept, &normalized)?;
         Ok(Outputs::tokens(tokens).hidden(normalized))
     }
@@ -480,24 +490,13 @@ impl DeepseekV41 {
                 layer,
             })?;
 
-            let mut plane = Tensor::unbound();
-            let (mut t, mut s) = (Tensor::unbound(), Tensor::unbound());
-            let (past, present) = rows.split();
-            call::<IndexKeys>(IndexKeysArgs {
-                past,
-                present,
-                layer,
-                width: PLANE_WIDTH,
-                ratio: 1,
-                keys: &mut plane,
-                tables: &mut t,
-                slots: &mut s,
-            })?;
+            let (_, present) = rows.split();
+            let lent = uniserve::context::pages(present, layer, INDEX_KEYS)?;
             if layer == 0 {
-                tables = t;
-                slots = s;
+                tables = lent.tables;
+                slots = lent.slots;
             }
-            planes.push(plane);
+            planes.push(lent.blocks);
         }
 
         Ok((tables, slots, planes))

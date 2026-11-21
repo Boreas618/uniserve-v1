@@ -1,6 +1,6 @@
 //! Two-level 128K sparse indexer scoring and exact radix / block-max top-k selection kernels.
 
-use uniserve::compute::{self, Arg, File, Grid, Source, Value};
+use uniserve::compute::{self, Arg, Grid, Source, Value};
 use uniserve::kernel::{Kernel, Op, listed};
 use uniserve::tensor::{DType, Tensor};
 use uniserve::{Result, register};
@@ -11,14 +11,8 @@ use super::{DEVICE_SMS, LINEAR_PROGRAMS, Param, launch, warps};
 /// Blackwell `sm_100a` CUDA C++ 128K radix top-k kernels (`Source::Cuda`).
 const RADIX_TOPK_CUDA: Source = Source::Cuda {
     files: &[
-        File {
-            path: "radix_topk.cu",
-            text: include_str!("../radix_topk.cu"),
-        },
-        File {
-            path: "radix_topk_build.py",
-            text: include_str!("../radix_topk_build.py"),
-        },
+        uniserve::kernel_file!("radix_topk.cu", "radix_topk.cu"),
+        uniserve::kernel_file!("radix_topk_build.py", "radix_topk_build.py"),
     ],
     module: "radix_topk_build",
 };
@@ -26,14 +20,8 @@ const RADIX_TOPK_CUDA: Source = Source::Cuda {
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` MXFP4 Indexer cubins.
 const INDEX_SCORE_SM100: Source = Source::Cuda {
     files: &[
-        File {
-            path: "index_score_sm100_build.py",
-            text: include_str!("../index_score_sm100_build.py"),
-        },
-        File {
-            path: "index_score_sm100.cu",
-            text: include_str!("../index_score_sm100.cu"),
-        },
+        uniserve::kernel_file!("index_score_sm100_build.py", "index_score_sm100_build.py"),
+        uniserve::kernel_file!("index_score_sm100.cu", "index_score_sm100.cu"),
     ],
     module: "index_score_sm100_build",
 };
@@ -70,10 +58,10 @@ impl Op for IndexScoreFull {
         arguments.extend(a.place.arguments());
         arguments.extend(a.source.arguments());
         arguments.extend([
-            Arg::Integer(a.q_offset),
-            Arg::Integer(a.q_count),
-            Arg::Integer(a.topk),
-            Arg::Float(a.scale),
+            Arg::from(a.q_offset),
+            Arg::from(a.q_count),
+            Arg::from(a.topk),
+            Arg::from(a.scale),
             Arg::Write(a.scores),
         ]);
         arguments
@@ -191,17 +179,17 @@ impl Kernel<IndexScoreFull> for IndexScoreFullKernel {
                 Arg::Read(a.place.offsets),
                 Arg::Write(a.scores),
                 Arg::Write(&mut tmap_ws),
-                Arg::Integer(total_plane_rows),
-                Arg::Integer(a.q_offset),
-                Arg::Integer(a.q_count),
-                Arg::Integer(requests),
-                Arg::Integer(tokens),
-                Arg::Integer(width),
-                Arg::Integer(pitch),
-                Arg::Integer(a.source.key_off),
-                Arg::Integer(a.source.capacity),
-                Arg::Float(a.scale),
-                Arg::Integer(splits),
+                Arg::from(total_plane_rows),
+                Arg::from(a.q_offset),
+                Arg::from(a.q_count),
+                Arg::from(requests),
+                Arg::from(tokens),
+                Arg::from(width),
+                Arg::from(pitch),
+                Arg::from(a.source.key_off),
+                Arg::from(a.source.capacity),
+                Arg::from(a.scale),
+                Arg::from(splits),
             ];
             return compute::launch(
                 &module,
@@ -273,8 +261,8 @@ impl Op for SelectTopkFull {
         arguments.extend(a.place.arguments());
         arguments.extend(a.source.arguments());
         arguments.extend([
-            Arg::Integer(a.q_offset),
-            Arg::Integer(a.q_count),
+            Arg::from(a.q_offset),
+            Arg::from(a.q_count),
             Arg::Write(a.out),
         ]);
         arguments
@@ -341,10 +329,10 @@ impl Kernel<SelectTopkFull> for SelectTopkFullKernel {
             Arg::Read(a.place.positions),
             Arg::Read(a.place.offsets),
             Arg::Write(a.out),
-            Arg::Integer(a.q_offset),
-            Arg::Integer(requests),
-            Arg::Integer(tokens),
-            Arg::Integer(a.source.capacity),
+            Arg::from(a.q_offset),
+            Arg::from(requests),
+            Arg::from(tokens),
+            Arg::from(a.source.capacity),
         ];
         compute::launch(&module, Grid::linear(a.q_count), &mut args)
     }
@@ -374,9 +362,9 @@ impl Op for SelectCandidateBlocks {
         arguments.extend(a.place.arguments());
         arguments.extend(a.source.arguments());
         arguments.extend([
-            Arg::Integer(a.q_offset),
-            Arg::Integer(a.q_count),
-            Arg::Integer(a.block_size),
+            Arg::from(a.q_offset),
+            Arg::from(a.q_count),
+            Arg::from(a.block_size),
             Arg::Write(a.out),
         ]);
         arguments
@@ -450,11 +438,11 @@ impl Kernel<SelectCandidateBlocks> for SelectCandidateBlocksKernel {
             Arg::Read(a.place.positions),
             Arg::Read(a.place.offsets),
             Arg::Write(a.out),
-            Arg::Integer(a.q_offset),
-            Arg::Integer(requests),
-            Arg::Integer(tokens),
-            Arg::Integer(a.source.capacity),
-            Arg::Integer(max_blocks),
+            Arg::from(a.q_offset),
+            Arg::from(requests),
+            Arg::from(tokens),
+            Arg::from(a.source.capacity),
+            Arg::from(max_blocks),
         ];
         compute::launch(&module, Grid::linear(a.q_count), &mut args)
     }
@@ -495,10 +483,10 @@ impl Op for IndexScoreFullBlkmax {
         arguments.extend(a.place.arguments());
         arguments.extend(a.source.arguments());
         arguments.extend([
-            Arg::Integer(a.q_offset),
-            Arg::Integer(a.q_count),
-            Arg::Integer(a.topk),
-            Arg::Float(a.scale),
+            Arg::from(a.q_offset),
+            Arg::from(a.q_count),
+            Arg::from(a.topk),
+            Arg::from(a.scale),
             Arg::Write(a.scores),
             Arg::Write(a.blk_max),
         ]);
@@ -608,18 +596,18 @@ impl Kernel<IndexScoreFullBlkmax> for IndexScoreFullBlkmaxKernel {
             Arg::Write(a.scores),
             Arg::Write(a.blk_max),
             Arg::Write(&mut tmap_ws),
-            Arg::Integer(total_plane_rows),
-            Arg::Integer(a.q_offset),
-            Arg::Integer(a.q_count),
-            Arg::Integer(requests),
-            Arg::Integer(tokens),
-            Arg::Integer(width),
-            Arg::Integer(pitch),
-            Arg::Integer(a.source.key_off),
-            Arg::Integer(a.source.capacity),
-            Arg::Integer(max_blocks),
-            Arg::Float(a.scale),
-            Arg::Integer(splits),
+            Arg::from(total_plane_rows),
+            Arg::from(a.q_offset),
+            Arg::from(a.q_count),
+            Arg::from(requests),
+            Arg::from(tokens),
+            Arg::from(width),
+            Arg::from(pitch),
+            Arg::from(a.source.key_off),
+            Arg::from(a.source.capacity),
+            Arg::from(max_blocks),
+            Arg::from(a.scale),
+            Arg::from(splits),
         ];
         compute::launch(
             &module,
@@ -655,8 +643,8 @@ impl Op for SelectTopkFullBlkmax {
         arguments.extend(a.place.arguments());
         arguments.extend(a.source.arguments());
         arguments.extend([
-            Arg::Integer(a.q_offset),
-            Arg::Integer(a.q_count),
+            Arg::from(a.q_offset),
+            Arg::from(a.q_count),
             Arg::Write(a.out),
         ]);
         arguments
@@ -724,9 +712,9 @@ impl Kernel<SelectTopkFullBlkmax> for SelectTopkFullBlkmaxKernel {
             Arg::Read(a.place.slots),
             Arg::Read(a.place.positions),
             Arg::Write(a.out),
-            Arg::Integer(a.q_offset),
-            Arg::Integer(a.source.capacity),
-            Arg::Integer(max_blocks),
+            Arg::from(a.q_offset),
+            Arg::from(a.source.capacity),
+            Arg::from(max_blocks),
         ];
         compute::launch(&module, Grid::linear(a.q_count), &mut args)
     }
@@ -756,9 +744,9 @@ impl Op for SelectCandidateBlocksBlkmax {
         arguments.extend(a.place.arguments());
         arguments.extend(a.source.arguments());
         arguments.extend([
-            Arg::Integer(a.q_offset),
-            Arg::Integer(a.q_count),
-            Arg::Integer(a.block_size),
+            Arg::from(a.q_offset),
+            Arg::from(a.q_count),
+            Arg::from(a.block_size),
             Arg::Write(a.out),
         ]);
         arguments
@@ -829,9 +817,9 @@ impl Kernel<SelectCandidateBlocksBlkmax> for SelectCandidateBlocksBlkmaxKernel {
             Arg::Read(a.place.slots),
             Arg::Read(a.place.positions),
             Arg::Write(a.out),
-            Arg::Integer(a.q_offset),
-            Arg::Integer(a.source.capacity),
-            Arg::Integer(max_blocks),
+            Arg::from(a.q_offset),
+            Arg::from(a.source.capacity),
+            Arg::from(max_blocks),
         ];
         compute::launch(&module, Grid::linear(a.q_count), &mut args)
     }
@@ -863,9 +851,9 @@ impl Op for SelectTopkAndBlocks {
         arguments.extend(a.place.arguments());
         arguments.extend(a.source.arguments());
         arguments.extend([
-            Arg::Integer(a.q_offset),
-            Arg::Integer(a.q_count),
-            Arg::Integer(a.block_size),
+            Arg::from(a.q_offset),
+            Arg::from(a.q_count),
+            Arg::from(a.block_size),
             Arg::Write(a.out_topk),
             Arg::Write(a.out_cands),
         ]);
@@ -945,11 +933,11 @@ impl Kernel<SelectTopkAndBlocks> for SelectTopkAndBlocksKernel {
             Arg::Read(a.place.offsets),
             Arg::Write(a.out_topk),
             Arg::Write(a.out_cands),
-            Arg::Integer(a.q_offset),
-            Arg::Integer(requests),
-            Arg::Integer(tokens),
-            Arg::Integer(a.source.capacity),
-            Arg::Integer(max_blocks),
+            Arg::from(a.q_offset),
+            Arg::from(requests),
+            Arg::from(tokens),
+            Arg::from(a.source.capacity),
+            Arg::from(max_blocks),
         ];
         compute::launch(&module, Grid::linear(a.q_count), &mut args)
     }
@@ -988,9 +976,9 @@ impl Op for IndexScoreCandidates {
         arguments.extend(a.place.arguments());
         arguments.extend(a.source.arguments());
         arguments.extend([
-            Arg::Integer(a.topk),
-            Arg::Integer(a.block_size),
-            Arg::Float(a.scale),
+            Arg::from(a.topk),
+            Arg::from(a.block_size),
+            Arg::from(a.scale),
             Arg::Write(a.scores),
         ]);
         arguments
@@ -1104,14 +1092,14 @@ impl Kernel<IndexScoreCandidates> for IndexScoreCandidatesKernel {
                 Arg::Read(a.place.positions),
                 Arg::Read(a.place.offsets),
                 Arg::Write(a.scores),
-                Arg::Integer(requests),
-                Arg::Integer(tokens),
-                Arg::Integer(width),
-                Arg::Integer(pitch),
-                Arg::Integer(a.source.key_off),
-                Arg::Integer(a.source.capacity),
-                Arg::Float(a.scale),
-                Arg::Integer(splits),
+                Arg::from(requests),
+                Arg::from(tokens),
+                Arg::from(width),
+                Arg::from(pitch),
+                Arg::from(a.source.key_off),
+                Arg::from(a.source.capacity),
+                Arg::from(a.scale),
+                Arg::from(splits),
             ];
             return compute::launch(
                 &module,
@@ -1167,14 +1155,14 @@ impl Kernel<IndexScoreCandidates> for IndexScoreCandidatesKernel {
                 Arg::Read(a.place.positions),
                 Arg::Read(a.place.offsets),
                 Arg::Write(a.scores),
-                Arg::Integer(requests),
-                Arg::Integer(tokens),
-                Arg::Integer(width),
-                Arg::Integer(pitch),
-                Arg::Integer(a.source.key_off),
-                Arg::Integer(a.source.capacity),
-                Arg::Float(a.scale),
-                Arg::Integer(splits),
+                Arg::from(requests),
+                Arg::from(tokens),
+                Arg::from(width),
+                Arg::from(pitch),
+                Arg::from(a.source.key_off),
+                Arg::from(a.source.capacity),
+                Arg::from(a.scale),
+                Arg::from(splits),
             ];
             return compute::launch(
                 &module,
@@ -1247,7 +1235,7 @@ impl Op for SelectTopkCandidates {
         let mut arguments = vec![Arg::Read(a.scores), Arg::Read(a.candidates)];
         arguments.extend(a.place.arguments());
         arguments.extend(a.source.arguments());
-        arguments.extend([Arg::Integer(a.block_size), Arg::Write(a.out)]);
+        arguments.extend([Arg::from(a.block_size), Arg::Write(a.out)]);
         arguments
     }
 
@@ -1316,9 +1304,9 @@ impl Kernel<SelectTopkCandidates> for SelectTopkCandidatesKernel {
             Arg::Read(a.place.positions),
             Arg::Read(a.place.offsets),
             Arg::Write(a.out),
-            Arg::Integer(requests),
-            Arg::Integer(tokens),
-            Arg::Integer(a.source.capacity),
+            Arg::from(requests),
+            Arg::from(tokens),
+            Arg::from(a.source.capacity),
         ];
         compute::launch(&module, Grid::linear(tokens), &mut args)
     }

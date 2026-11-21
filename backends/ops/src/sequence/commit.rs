@@ -33,7 +33,6 @@
 //! outside the tensor. The sentinel is honoured here on every store, and the
 //! registry states it.
 
-pub use proto::module::commit::COMMIT_FIELDS;
 
 use crate::Op;
 use crate::operand::Operand;
@@ -49,6 +48,7 @@ use crate::operand::Operand;
 /// hand the next step an id the embedding cannot address and land a count in the next slot's row.
 /// Whether the batch is served is the caller's decision, taken where the tokens are read back.
 #[derive(Clone, ops::Args)]
+#[listed]
 pub struct CommitArgs {
     /// `[COMMIT_FIELDS, capacity]` of the index type (i32): the step's commit rows, unit-strided
     /// within a field.

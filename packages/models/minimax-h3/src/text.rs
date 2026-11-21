@@ -16,9 +16,10 @@
 //! holds a run of placeholders for each, which the vision tower's merged rows replace before the
 //! first layer, its DeepStack features added to the first layers' outputs.
 
-use layers::nn::{Embedding, Linear, Mlp, RmsNorm, Rotary};
+use layers::nn::{Embedding, Linear, Mlp, Partial, RmsNorm, Rotary, RowLinear};
 use layers::ops::{DenseAttentionVarlen, DenseAttentionVarlenArgs, QkNormRope, QkNormRopeArgs};
 use layers::prelude::*;
+use layers::quantization::Quantization;
 use qwen3_vl::{VisionConfig, VisionTower, rope_index, vision_rows};
 use serde_json::Value;
 
@@ -96,7 +97,7 @@ struct SelfAttention {
     query: Linear,
     key: Linear,
     value: Linear,
-    output: Linear,
+    output: RowLinear,
     query_norm: RmsNorm,
     key_norm: RmsNorm,
 }
@@ -143,9 +144,9 @@ impl TextEncoder {
                 config.heads, config.kv_heads
             )));
         }
-        let (columns, rows) = match parts {
-            1 => (Parallel::None, Parallel::None),
-            _ => (Parallel::Column(tensor), Parallel::Row(tensor)),
+        let columns = match parts {
+            1 => Parallel::None,
+            _ => Parallel::Column(tensor),
         };
 
         let hidden = config.hidden_size;
@@ -159,10 +160,34 @@ impl TextEncoder {
                 Ok(Layer {
                     input_layernorm: RmsNorm::new(layer.at("input_layernorm"), hidden, eps)?,
                     self_attn: SelfAttention {
-                        query: Linear::new(attention.at("q_proj"), hidden, query_width, columns)?,
-                        key: Linear::new(attention.at("k_proj"), hidden, kv_width, columns)?,
-                        value: Linear::new(attention.at("v_proj"), hidden, kv_width, columns)?,
-                        output: Linear::new(attention.at("o_proj"), query_width, hidden, rows)?,
+                        query: Linear::new(
+                            attention.at("q_proj"),
+                            &Quantization::DENSE,
+                            hidden,
+                            query_width,
+                            columns,
+                        )?,
+                        key: Linear::new(
+                            attention.at("k_proj"),
+                            &Quantization::DENSE,
+                            hidden,
+                            kv_width,
+                            columns,
+                        )?,
+                        value: Linear::new(
+                            attention.at("v_proj"),
+                            &Quantization::DENSE,
+                            hidden,
+                            kv_width,
+                            columns,
+                        )?,
+                        output: RowLinear::new(
+                            attention.at("o_proj"),
+                            &Quantization::DENSE,
+                            query_width,
+                            hidden,
+                            tensor,
+                        )?,
                         query_norm: RmsNorm::new(attention.at("q_norm"), config.head_dim, eps)?,
                         key_norm: RmsNorm::new(attention.at("k_norm"), config.head_dim, eps)?,
                     },
@@ -171,13 +196,23 @@ impl TextEncoder {
                         hidden,
                         eps,
                     )?,
-                    mlp: Mlp::new(layer.at("mlp"), hidden, config.intermediate_size, columns)?,
+                    mlp: Mlp::new(
+                        layer.at("mlp"),
+                        &Quantization::DENSE,
+                        hidden,
+                        config.intermediate_size,
+                        columns,
+                    )?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
 
         Ok(Self {
-            visual: VisionTower::new(vision.clone(), &weights.at("model").at("visual"))?,
+            visual: VisionTower::new(
+                vision.clone(),
+                &weights.at("model").at("visual"),
+                &Quantization::DENSE,
+            )?,
             vision,
             embed_tokens: Embedding::vocab_parallel(
                 model.at("embed_tokens"),
@@ -199,7 +234,7 @@ impl TextEncoder {
         x: &Tensor,
         (cos, sin): (&Tensor, &Tensor),
         offsets: &Tensor,
-    ) -> Result<Tensor> {
+    ) -> Result<Partial> {
         let head_dim = self.config.head_dim;
         let (heads, kv_heads) = self.heads;
         let tokens = x.len();
@@ -305,7 +340,7 @@ impl TextEncoder {
                     residual = Some(hidden);
                     normalized
                 }
-                Some(stream) => layer.input_layernorm.add(&hidden, stream)?,
+                Some(stream) => layer.input_layernorm.add(Partial::from(hidden), stream)?,
             };
             let stream = residual
                 .as_mut()
@@ -313,9 +348,9 @@ impl TextEncoder {
 
             let mixed = self.attend(&layer.self_attn, &normalized, (&cos, &sin), offsets)?;
             drop(normalized);
-            let normalized = layer.post_attention_layernorm.add(&mixed, stream)?;
-            drop(mixed);
-            hidden = layer.mlp.forward(&normalized)?;
+            let normalized = layer.post_attention_layernorm.add(mixed, stream)?;
+            // The DeepStack features add into the whole output.
+            hidden = layer.mlp.forward(&normalized)?.reduce()?;
 
             // The first layers' outputs take the images' DeepStack features at their rows.
             if let Some((rows, features)) = vision.as_ref().filter(|_| index < deepstack) {

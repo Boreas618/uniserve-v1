@@ -24,62 +24,23 @@
 //! minimum, a maximum, a largest magnitude or an index over no element does not exist and is
 //! refused.
 
-use std::fmt;
-
 use tensor::DType;
+
+use uniserve::primitives::Reduction;
 
 use crate::Op;
 use crate::operand::Operand;
 
-/// The function a `reduce` folds with.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Function {
-    Sum,
-    Min,
-    Max,
-    /// The largest magnitude: what a per-tensor quantization scale is measured from.
-    AbsMax,
-    ArgMin,
-    ArgMax,
-}
+crate::listed_enumerations!(Reduction);
 
-impl Function {
-    /// Every function.
-    pub const ALL: [Self; 6] = [
-        Self::Sum,
-        Self::Min,
-        Self::Max,
-        Self::AbsMax,
-        Self::ArgMin,
-        Self::ArgMax,
-    ];
-
-    /// Whether the function returns an index along its one axis rather than a value.
-    pub const fn indexes(self) -> bool {
-        matches!(self, Self::ArgMin | Self::ArgMax)
-    }
-
-    /// The element type of the result over an input of `dtype`.
-    pub const fn output(self, dtype: DType) -> DType {
-        if self.indexes() { DType::U32 } else { dtype }
-    }
-}
-
-impl fmt::Display for Function {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Sum => "sum",
-            Self::Min => "min",
-            Self::Max => "max",
-            Self::AbsMax => "absmax",
-            Self::ArgMin => "argmin",
-            Self::ArgMax => "argmax",
-        })
-    }
+/// The element type of `function`'s result over an input of `dtype`: `u32` for a position.
+pub fn output(function: Reduction, dtype: DType) -> DType {
+    if function.indexes() { DType::U32 } else { dtype }
 }
 
 /// The arguments of one `reduce`.
 #[derive(Clone, crate::Args)]
+#[listed]
 pub struct Args<'a> {
     /// The values, at any strides.
     pub x: Operand,
@@ -90,7 +51,7 @@ pub struct Args<'a> {
     /// The axes of `x` to reduce, each named once.
     pub axes: &'a [usize],
     /// The function folded with.
-    pub function: Function,
+    pub function: Reduction,
 }
 
 /// A strided input folded along some of its axes.

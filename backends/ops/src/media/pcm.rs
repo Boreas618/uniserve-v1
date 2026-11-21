@@ -26,6 +26,7 @@ use crate::operand::Operand;
 
 /// The arguments of one interleave.
 #[derive(Clone, crate::Args)]
+#[listed]
 pub struct Args {
     /// `[samples]` the left channel, FP32: the decoder's own output.
     pub left: Operand,

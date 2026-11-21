@@ -9,10 +9,11 @@ use uniserve::mesh::{DeviceMesh, Parallel};
 use uniserve::tensor::{DType, Tensor};
 use uniserve::{Error, Result};
 
-use super::layers::Linear;
+use super::layers::{Linear, Partial, RowLinear};
+use crate::quantization::Quantization;
 use crate::ops::{
     CausalConv1d, CausalConv1dArgs, GatedDeltaRule, GatedDeltaRuleArgs, GatedRmsNorm,
-    GatedRmsNormArgs,
+    GatedRmsNormArgs, MATRICES, WINDOW, axes,
 };
 
 /// Shape and numerics of a gated delta network.
@@ -33,11 +34,25 @@ impl GatedDeltaConfig {
         (2 * self.key_heads * self.key_dim + self.value_heads * self.value_dim) / parts
     }
 
-    pub fn layer_bytes(&self, parts: usize, element: usize) -> usize {
-        let window = (self.width - 1) * self.channels(parts) * element;
-        let matrices = self.value_heads / parts * self.key_dim * self.value_dim * 4;
+    /// The overwritten context of `layers` such networks of a rank with `parts` tensor parts:
+    /// each layer keeps a request's convolution window, the last `width − 1` inputs of its
+    /// channels in `dtype`, and its rule's state matrices in F32, in the order [`Self::axes`]
+    /// states.
+    pub fn context(&self, layers: usize, parts: usize, dtype: DType) -> Context {
+        let heads = self.value_heads / parts;
+        let matrices = if self.axes == axes::VALUE_KEY {
+            [heads, self.value_dim, self.key_dim]
+        } else {
+            [heads, self.key_dim, self.value_dim]
+        };
 
-        window + matrices
+        Context::overwrite(
+            layers,
+            &[
+                (WINDOW, dtype, &[self.width - 1, self.channels(parts)]),
+                (MATRICES, DType::F32, &matrices),
+            ],
+        )
     }
 }
 
@@ -52,7 +67,7 @@ pub struct GatedDeltaNet {
     a_log: Tensor,
     dt_bias: Tensor,
     norm: Tensor,
-    out_proj: Linear,
+    out_proj: RowLinear,
     config: GatedDeltaConfig,
     heads: (usize, usize),
 }
@@ -62,6 +77,7 @@ impl GatedDeltaNet {
     pub fn new(
         config: GatedDeltaConfig,
         weights: Weights<'_>,
+        quantization: &Quantization,
         hidden: usize,
         mesh: &DeviceMesh,
     ) -> Result<Self> {
@@ -87,32 +103,23 @@ impl GatedDeltaNet {
         let heads = mesh.tensor.range(value_heads);
         let own_v_heads = heads.len();
 
-        let reduce = match parts {
-            1 => Parallel::None,
-            _ => Parallel::Row(mesh.tensor),
-        };
         let whole = parts == 1;
 
         let full_qkv_run = 0..full_channels;
-        let qkv_sel: [(usize, &[Range<usize>]); 1] = match whole {
-            true => [(0, std::slice::from_ref(&full_qkv_run))],
-            false => [(0, runs.as_slice())],
+        let qkv_rows: &[Range<usize>] = match whole {
+            true => std::slice::from_ref(&full_qkv_run),
+            false => runs.as_slice(),
         };
-        let z_sel: [(usize, &[Range<usize>]); 1] = [(0, std::slice::from_ref(&z_run))];
-        let head_sel: [(usize, &[Range<usize>]); 1] = [(0, std::slice::from_ref(&heads))];
-        let total_rows = channels + own_value + 2 * own_v_heads;
-        let in_proj = Linear::from_weight(
-            Weights::concat(
-                &[total_rows, hidden],
-                &[
-                    (weights.at("in_proj_qkv").at("weight"), qkv_sel.as_slice()),
-                    (weights.at("in_proj_z").at("weight"), z_sel.as_slice()),
-                    (weights.at("in_proj_b").at("weight"), head_sel.as_slice()),
-                    (weights.at("in_proj_a").at("weight"), head_sel.as_slice()),
-                ],
-            )?,
-            Parallel::None,
-        );
+        let in_proj = Linear::concat(
+            quantization,
+            hidden,
+            &[
+                (weights.at("in_proj_qkv"), qkv_rows),
+                (weights.at("in_proj_z"), std::slice::from_ref(&z_run)),
+                (weights.at("in_proj_b"), std::slice::from_ref(&heads)),
+                (weights.at("in_proj_a"), std::slice::from_ref(&heads)),
+            ],
+        )?;
 
         let conv1d = match whole {
             true => weights
@@ -139,19 +146,29 @@ impl GatedDeltaNet {
             channels,
             value_width: own_value,
             conv1d,
-            a_log: per_head("A_log", DType::F32)?,
+            // The rule's kernels read the log decay rates and the time-step biases in the
+            // activations' element type and widen them to F32 as they compute.
+            a_log: per_head("A_log", weights.dtype())?,
             dt_bias: per_head("dt_bias", weights.dtype())?,
             norm: weights
                 .at("norm")
                 .at("weight")
                 .tensor(&[config.value_dim], Parallel::None)?,
-            out_proj: Linear::new(weights.at("out_proj"), value_width, hidden, reduce)?,
+            out_proj: RowLinear::new(
+                weights.at("out_proj"),
+                quantization,
+                value_width,
+                hidden,
+                mesh.tensor,
+            )?,
             heads: (key_heads / parts, own_v_heads),
             config,
         })
     }
 
-    pub fn forward(&self, x: &Tensor, context: &mut Context, layer: usize) -> Result<Tensor> {
+    /// The layer's output over `x`: this rank's addend of the output projection's sum over the
+    /// tensor axis.
+    pub fn forward(&self, x: &Tensor, context: &mut Context, layer: usize) -> Result<Partial> {
         let tokens = x.len();
         let (key_heads, value_heads) = self.heads;
         let (key_dim, value_dim) = (self.config.key_dim, self.config.value_dim);

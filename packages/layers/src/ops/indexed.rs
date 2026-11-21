@@ -1,9 +1,26 @@
-//! Indexed attention, ring cache, token history, top-k, and scatter operators.
+//! Indexed attention, KV write, token history, top-k, and scatter operators.
+//!
+//! An attention layer keeps its keys and values in fields of an appended context, which the
+//! model declares by the names here ([`KEYS`], [`VALUES`], [`INDEX_KEYS`]) and the kernels lend
+//! by them (`uniserve::context::pages`).
 
 use uniserve::kernel::{Arg, Op, listed};
 use uniserve::tensor::Tensor;
 
-/// Writes a step's `key` and `value` into layer `layer` of the appended context.
+/// The field of an attention layer's appended context that keeps each position's keys,
+/// `[kv_heads, head_dim]`.
+pub const KEYS: &str = "key";
+
+/// The field of an attention layer's appended context that keeps each position's values,
+/// `[kv_heads, head_dim]`.
+pub const VALUES: &str = "value";
+
+/// The field of an indexed attention layer's appended context that keeps one index key,
+/// `[width]`, for every group of positions an indexer compresses.
+pub const INDEX_KEYS: &str = "index_keys";
+
+/// Writes a step's `key` and `value` into the [`KEYS`] and [`VALUES`] of layer `layer` of the
+/// appended context whose present half is `present`, at the slots the step's tokens write.
 pub struct KvWrite;
 
 pub struct KvWriteArgs<'a> {
@@ -24,7 +41,7 @@ impl Op for KvWrite {
             Arg::Read(arguments.value),
             Arg::Read(arguments.past),
             Arg::Write(arguments.present),
-            Arg::Integer(arguments.layer),
+            Arg::from(arguments.layer),
         ]
     }
 
@@ -40,54 +57,8 @@ impl Op for KvWrite {
     }
 }
 
-/// Index keys of layer `layer` of the appended context.
-pub struct IndexKeys;
-
-pub struct IndexKeysArgs<'a> {
-    pub past: &'a Tensor,
-    pub present: &'a mut Tensor,
-    pub layer: usize,
-    pub width: usize,
-    pub ratio: usize,
-    pub keys: &'a mut Tensor,
-    pub tables: &'a mut Tensor,
-    pub slots: &'a mut Tensor,
-}
-
-impl Op for IndexKeys {
-    const NAME: &'static str = "index_keys";
-    type Args<'a> = IndexKeysArgs<'a>;
-
-    fn arguments<'a>(arguments: &'a mut IndexKeysArgs<'_>) -> Vec<Arg<'a>> {
-        vec![
-            Arg::Read(arguments.past),
-            Arg::Write(arguments.present),
-            Arg::Integer(arguments.layer),
-            Arg::Integer(arguments.width),
-            Arg::Integer(arguments.ratio),
-            Arg::Output(arguments.keys),
-            Arg::Output(arguments.tables),
-            Arg::Output(arguments.slots),
-        ]
-    }
-
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<IndexKeysArgs<'a>> {
-        let [past, present, layer, width, ratio, keys, tables, slots] =
-            listed(Self::NAME, arguments)?;
-        Ok(IndexKeysArgs {
-            past: past.read()?,
-            present: present.write()?,
-            layer: layer.integer()?,
-            width: width.integer()?,
-            ratio: ratio.integer()?,
-            keys: keys.output()?,
-            tables: tables.output()?,
-            slots: slots.output()?,
-        })
-    }
-}
-
-/// Index key scores over visible groups.
+/// Index key scores of each token over the groups of its row it sees, read from the layer's
+/// [`INDEX_KEYS`].
 pub struct IndexScores;
 
 pub struct IndexScoresArgs<'a> {
@@ -109,7 +80,7 @@ impl Op for IndexScores {
             Arg::Read(arguments.query),
             Arg::Read(arguments.past),
             Arg::Write(arguments.present),
-            Arg::Integer(arguments.layer),
+            Arg::from(arguments.layer),
             Arg::Read(arguments.entry),
             Arg::Read(arguments.visible),
             Arg::Output(arguments.out),
@@ -130,7 +101,8 @@ impl Op for IndexScores {
     }
 }
 
-/// Attention of each query token over the selected positions.
+/// Attention of each query token over the positions it selects, read from the layer's [`KEYS`]
+/// and [`VALUES`].
 pub struct IndexedAttention;
 
 pub struct IndexedAttentionArgs<'a> {
@@ -153,10 +125,10 @@ impl Op for IndexedAttention {
             Arg::Read(arguments.query),
             Arg::Read(arguments.past),
             Arg::Write(arguments.present),
-            Arg::Integer(arguments.layer),
+            Arg::from(arguments.layer),
             Arg::Read(arguments.entry),
             Arg::Read(arguments.selection),
-            Arg::Float(arguments.scale),
+            Arg::from(arguments.scale),
             Arg::Output(arguments.out),
         ]
     }
@@ -177,99 +149,14 @@ impl Op for IndexedAttention {
     }
 }
 
-/// Ring buffer of recent raw index keys and positions for layer `layer`.
-pub struct Ring;
+/// The field of a layer's overwritten context that keeps a ring of a request's most recent raw
+/// index keys, `[capacity, width]`, the key of position `p` at row `p mod capacity`.
+pub const RING_KEYS: &str = "index_ring";
 
-pub struct RingArgs<'a> {
-    pub past: &'a Tensor,
-    pub present: &'a mut Tensor,
-    pub layer: usize,
-    pub capacity: usize,
-    pub group: usize,
-    pub width: usize,
-    pub dtype: usize,
-    pub axes: usize,
-    pub keys: &'a mut Tensor,
-    pub positions: &'a mut Tensor,
-}
-
-impl Op for Ring {
-    const NAME: &'static str = "ring";
-    type Args<'a> = RingArgs<'a>;
-
-    fn arguments<'a>(arguments: &'a mut RingArgs<'_>) -> Vec<Arg<'a>> {
-        vec![
-            Arg::Read(arguments.past),
-            Arg::Write(arguments.present),
-            Arg::Integer(arguments.layer),
-            Arg::Integer(arguments.capacity),
-            Arg::Integer(arguments.group),
-            Arg::Integer(arguments.width),
-            Arg::Integer(arguments.dtype),
-            Arg::Integer(arguments.axes),
-            Arg::Output(arguments.keys),
-            Arg::Output(arguments.positions),
-        ]
-    }
-
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<RingArgs<'a>> {
-        let [
-            past,
-            present,
-            layer,
-            capacity,
-            group,
-            width,
-            dtype,
-            axes,
-            keys,
-            positions,
-        ] = listed(Self::NAME, arguments)?;
-        Ok(RingArgs {
-            past: past.read()?,
-            present: present.write()?,
-            layer: layer.integer()?,
-            capacity: capacity.integer()?,
-            group: group.integer()?,
-            width: width.integer()?,
-            dtype: dtype.integer()?,
-            axes: axes.integer()?,
-            keys: keys.output()?,
-            positions: positions.output()?,
-        })
-    }
-}
-
-/// `width` token ids before each attention entry's first token, `[entries, width]` U32.
-pub struct TokenHistory;
-
-pub struct TokenHistoryArgs<'a> {
-    pub width: usize,
-    pub fill: usize,
-    pub out: &'a mut Tensor,
-}
-
-impl Op for TokenHistory {
-    const NAME: &'static str = "token_history";
-    type Args<'a> = TokenHistoryArgs<'a>;
-
-    fn arguments<'a>(arguments: &'a mut TokenHistoryArgs<'_>) -> Vec<Arg<'a>> {
-        vec![
-            Arg::Integer(arguments.width),
-            Arg::Integer(arguments.fill),
-            Arg::Output(arguments.out),
-        ]
-    }
-
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<TokenHistoryArgs<'a>> {
-        let [width, fill, out] = listed(Self::NAME, arguments)?;
-        Ok(TokenHistoryArgs {
-            width: width.integer()?,
-            fill: fill.integer()?,
-            out: out.output()?,
-        })
-    }
-}
+/// The field of a layer's overwritten context that keeps the ring's rotary coordinates,
+/// `[capacity, lanes]` I32, a coordinate row of the rotary axes padded to a power of two of
+/// lanes.
+pub const RING_POSITIONS: &str = "index_ring_positions";
 
 /// Each row's `k` largest values and column indices.
 pub struct TopK;
@@ -288,7 +175,7 @@ impl Op for TopK {
     fn arguments<'a>(arguments: &'a mut TopKArgs<'_>) -> Vec<Arg<'a>> {
         vec![
             Arg::Read(arguments.scores),
-            Arg::Integer(arguments.k),
+            Arg::from(arguments.k),
             Arg::Output(arguments.values),
             Arg::Output(arguments.ids),
         ]

@@ -9,12 +9,17 @@
 //! therefore never accumulates through the next, and every call's pair is compared as soon as both
 //! sides ran it.
 //!
-//! A [`Comparison`] owns one region of the worker's scratch memory the shadow outputs of a call are
-//! carved from, so they never touch the serving model's memory or the graph pool, and the
-//! page-locked memory a call's pairs are copied to. The region holds one call's outputs at a time:
-//! a call is compared before the next compared call carves the region again, and a call made
-//! inside a compared call is computed by its own side alone. A profile run states what one call's
-//! outputs take ([`bytes`]), which sizes the region.
+//! A [`Comparison`] owns one region of the worker's scratch memory the shadow outputs of a call and
+//! their differences are carved from, so they never touch the serving model's memory or the graph
+//! pool, and the page-locked memory a call's differences are copied to. The region holds one
+//! call's outputs at a time: a call is compared before the next compared call carves the region
+//! again, and a call made inside a compared call is computed by its own side alone. A profile run
+//! states what one call's outputs take ([`bytes`]), which sizes the region.
+//!
+//! Each pair is measured on the device by the `difference` operator
+//! (`uniserve::primitives::Difference`), a call of the base's that resolves in the packages the
+//! serving side computes with, under the kept generation's modules: the judge of an update is the
+//! side already serving. Only two numbers a pair cross to the host.
 //!
 //! Execution installs the comparison on the context of a paired forward
 //! ([`crate::Context::set_comparison`]); whoever calls a function it names lends the candidate the
@@ -23,14 +28,18 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use half::{bf16, f16};
 use platform::{Buffer, DevicePtr, Event, EventFlags, PinnedBuffer, Stream};
 use tensor::DType;
 
 use crate::abi;
 use crate::allocator::ALIGNMENT;
+use crate::kernel::Packages;
 use crate::operand::Operand;
 use crate::{Error, Result, context};
+
+/// The bytes one pair's difference takes: two FP32 numbers, the largest difference and the
+/// reference's largest magnitude (`difference`).
+const DIFFERENCE_BYTES: u64 = 8;
 
 /// Per-forward comparison state shared across every compared call in one paired forward.
 ///
@@ -156,15 +165,23 @@ pub struct Comparison {
     /// Each tensor the call in progress writes and the shadow output the candidate writes in its
     /// place, in the call's order.
     outputs: Vec<(Operand, Operand)>,
-    /// The page-locked copies of a call's reference tensors and of its shadow outputs, back to
-    /// back per pair; grown to the largest call compared so far.
-    host: Option<(PinnedBuffer, PinnedBuffer)>,
+    /// The page-locked copy of a call's differences, [`DIFFERENCE_BYTES`] a pair; grown to the
+    /// most pairs one call compared so far.
+    host: Option<PinnedBuffer>,
     /// Superseded page-locked buffers retained until the next quiescent generation boundary
     /// ([`Self::drain_retired`] + `platform::reclaim::flush()`) or comparison drop so paired
     /// forwards never invoke `cuMemFreeHost` while TP ranks execute NCCL collectives.
     retired: Vec<PinnedBuffer>,
     /// Per-forward comparison state and deferred refusal.
     tally: Tally,
+    /// The generation the references of the paired forward compute under, the serving one, and,
+    /// while a reference computes ([`keep`]), the generation the forward computes under, which
+    /// it returns to.
+    kept: Option<Arc<crate::Generation>>,
+    paired: Option<Arc<crate::Generation>>,
+    /// The packages the serving side computes with, whose `difference` kernel measures every
+    /// pair of the paired forward in progress.
+    judge: Option<Arc<dyn Packages>>,
 }
 
 impl Comparison {
@@ -179,6 +196,9 @@ impl Comparison {
             host: None,
             retired: Vec::new(),
             tally: Tally::default(),
+            kept: None,
+            paired: None,
+            judge: None,
         }
     }
 
@@ -188,9 +208,20 @@ impl Comparison {
     }
 
     /// Begins a paired forward that compares every call at the paths `changed` or below them,
-    /// within `tolerance`.
-    pub fn begin(&mut self, changed: Vec<String>, tolerance: f32) {
+    /// within `tolerance`, each call's reference computing under `kept`, the generation the
+    /// paired one would replace ([`keep`]), and each pair measured by the `difference` kernel of
+    /// `judge`, the packages the serving side computes with ([`compare`]).
+    pub fn begin(
+        &mut self,
+        changed: Vec<String>,
+        tolerance: f32,
+        kept: Arc<crate::Generation>,
+        judge: Arc<dyn Packages>,
+    ) {
         self.tally.begin(changed, tolerance);
+        self.kept = Some(kept);
+        self.paired = None;
+        self.judge = Some(judge);
     }
 
     /// The calls the paired forward compared since it began, and the largest difference among
@@ -276,6 +307,11 @@ impl Comparison {
     /// A copy the driver refuses. Mismatched tensor count, layout, size, or dtype are recorded as
     /// a deferred refusal surfaced by [`Comparison::finish`].
     pub fn candidate(&mut self, written: &[Operand], stream: &Stream) -> Result<()> {
+        // A call whose lend did not complete lent the candidate nothing, and its failure is the
+        // refusal (`Comparison::refuse`).
+        if !self.tally.comparing {
+            return Ok(());
+        }
         if written.len() != self.outputs.len() {
             let reason = format!(
                 "the candidate left {} tensors where it was lent {}",
@@ -304,60 +340,22 @@ impl Comparison {
         Ok(())
     }
 
-    /// Compares the shadow outputs the last [`Comparison::lend`] gave with `written`, the tensors
-    /// the reference wrote on `stream` in the same order, and records the call at `key`, whose
-    /// reference ran in `reference` (the serving module, or the base). The reference may have
-    /// written tensors of its own rather than the ones lent, so each pair is a shadow output and
-    /// what the reference left in its tensor's place.
-    ///
-    /// Each call is logged with its tensors, their elements and its difference: the largest
-    /// `max |candidate − reference| / max |reference|` among its written tensors.
-    ///
-    /// Comparison refusals (tolerance exceeded, `NaN`, mismatched tensor count/shape/dtype, or
-    /// unsupported element type) are recorded on this [`Comparison`] and surfaced by
-    /// [`Comparison::finish`] after the paired forward finishes so no rank aborts mid-forward
-    /// ahead of a tensor-parallel collective.
-    ///
-    /// # Errors
-    ///
-    /// A copy or device wait the driver refuses.
-    pub fn compare(
-        &mut self,
-        key: &str,
-        reference: &str,
-        written: &[Operand],
-        stream: &Stream,
-    ) -> Result<()> {
+    /// Records that the candidate of the call at `key` failed with `reason` before it produced
+    /// outputs to compare (its lend, its launch, or the restore of the tensors lent to it): the
+    /// update is refused at [`Comparison::finish`], as a call beyond the tolerance is. The caller
+    /// runs the call's reference all the same, which writes the tensors the forward goes on with,
+    /// so every rank of a tensor-parallel group launches the same collectives whichever ranks'
+    /// candidates failed, and the step a paired forward shadows is untouched by the failure.
+    pub fn refuse(&mut self, key: &str, reason: &str) {
         self.tally.exit_call();
-        if written.len() != self.outputs.len() {
-            let reason = format!(
-                "`{key}` wrote {} tensors where its candidate was lent {}",
-                written.len(),
-                self.outputs.len()
-            );
-            tracing::warn!(function = key, %reason, "a paired call wrote a mismatched tensor count; deferring refusal");
-            self.tally.record_refusal(refused(reason));
-            return Ok(());
-        }
-        let pairs: Vec<(Operand, Operand)> = written
-            .iter()
-            .zip(&self.outputs)
-            .map(|(real, (_, output))| (real.clone(), output.clone()))
-            .collect();
-        let elements = pairs.iter().map(|(real, _)| real.numel()).sum::<u64>();
-        let difference = match self.difference(&pairs, stream) {
-            Ok(difference) => difference,
-            Err(error @ Error::Unsupported { .. }) => {
-                tracing::warn!(function = key, %error, "a paired call could not be compared; deferring refusal");
-                self.tally.record_refusal(error);
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        };
-
-        self.tally
-            .record_result(key, reference, pairs.len(), elements, difference);
-        Ok(())
+        tracing::warn!(
+            function = key,
+            %reason,
+            "a changed function's candidate failed; deferring refusal until end of forward"
+        );
+        self.tally.record_refusal(refused(format!(
+            "the candidate of `{key}` failed: {reason}"
+        )));
     }
 
     /// Where in the region a shadow output of `real` lies, from an [`ALIGNMENT`] boundary, and its
@@ -376,87 +374,98 @@ impl Comparison {
         Ok((start, bytes))
     }
 
-    /// The largest `max |output − real| / max |real|` among `pairs` of the call just launched on
-    /// `stream`, NaN when a pair differs in where it is not finite. Waits for nothing but the
-    /// call's copies, which run right behind the reference, before any later launch can write
-    /// over the real tensors.
-    fn difference(&mut self, pairs: &[(Operand, Operand)], stream: &Stream) -> Result<f32> {
-        let mut total = 0_usize;
-        let mut placed = Vec::with_capacity(pairs.len());
-        for (real, output) in pairs {
-            let bytes = real.byte_len()? as usize;
-            if bytes != output.byte_len()? as usize || real.dtype != output.dtype {
-                return Err(refused(
-                    "a written tensor and its shadow output differ in size or element type"
-                        .to_owned(),
-                ));
-            }
-            placed.push((total, bytes));
-            total += bytes;
+    /// The pairs of the call in progress, each a tensor the reference left in place of a lent
+    /// one and the shadow output the candidate wrote, with the region's `[pairs, 2]` FP32 the
+    /// differences are written to, the generation they compute under and the packages that
+    /// compute them; `Ok(None)` after recording the call's refusal when `written` is not one
+    /// tensor for each lent one.
+    fn measured(&mut self, key: &str, written: &[Operand]) -> Result<Option<Measured>> {
+        if written.len() != self.outputs.len() {
+            let reason = format!(
+                "`{key}` wrote {} tensors where its candidate was lent {}",
+                written.len(),
+                self.outputs.len()
+            );
+            tracing::warn!(function = key, %reason, "a paired call wrote a mismatched tensor count; deferring refusal");
+            self.tally.exit_call();
+            self.tally.record_refusal(refused(reason));
+            return Ok(None);
         }
-        if total == 0 {
+        let pairs: Vec<(Operand, Operand)> = written
+            .iter()
+            .zip(&self.outputs)
+            .map(|(real, (_, output))| (real.clone(), output.clone()))
+            .collect();
+
+        let start = self.cursor.next_multiple_of(ALIGNMENT);
+        let end = start.saturating_add(DIFFERENCE_BYTES * pairs.len() as u64);
+        if end > self.capacity() {
+            return Err(Error::Shadow {
+                needed: end - self.cursor,
+                available: self.capacity().saturating_sub(self.cursor),
+            });
+        }
+        let differences = DevicePtr::from_address(self.region.address() + start);
+
+        let (Some(kept), Some(judge)) = (self.kept.clone(), self.judge.clone()) else {
+            return Err(Error::NoContext {
+                operation: "a comparison of a paired forward that began with no serving side",
+            });
+        };
+        Ok(Some(Measured {
+            pairs,
+            differences,
+            kept,
+            judge,
+        }))
+    }
+
+    /// The largest `max |output − real| / max |real|` among the `measured` pairs, whose
+    /// differences the device wrote on `stream`, NaN when a pair disagrees by NaN: copies the
+    /// region's `[pairs, 2]` differences to page-locked memory and waits for nothing but that
+    /// copy, which runs right behind the `difference` launches.
+    fn relative(&mut self, measured: &Measured, stream: &Stream) -> Result<f32> {
+        let bytes = DIFFERENCE_BYTES as usize * measured.pairs.len();
+        if bytes == 0 {
             return Ok(0.0);
         }
-
-        let held = self.host.as_ref().map_or(0, |(real, _)| real.len());
-        if held < total {
-            let bytes = total.next_power_of_two();
-            let grown = (
-                PinnedBuffer::new(stream.device(), bytes)?,
-                PinnedBuffer::new(stream.device(), bytes)?,
-            );
-            if let Some((old_real, old_output)) = self.host.replace(grown) {
-                self.retired.push(old_real);
-                self.retired.push(old_output);
+        let held = self.host.as_ref().map_or(0, PinnedBuffer::len);
+        if held < bytes {
+            let grown = PinnedBuffer::new(stream.device(), bytes.next_power_of_two())?;
+            if let Some(old) = self.host.replace(grown) {
+                self.retired.push(old);
             }
         }
-        let Some((reals, outputs)) = &self.host else {
+        let Some(host) = &self.host else {
             return Ok(0.0);
         };
-        for ((real, output), (offset, bytes)) in pairs.iter().zip(&placed) {
-            // SAFETY: both host buffers hold at least `total` page-locked bytes, of which
-            // `offset..offset + bytes` is this pair's alone; the sources are the call's tensors
-            // and their shadow outputs, which no launch writes before these copies on the same
-            // stream.
-            unsafe {
-                platform::memcpy_async(
-                    reals.address() + *offset as u64,
-                    real.ptr.address(),
-                    *bytes,
-                    stream,
-                )?;
-                platform::memcpy_async(
-                    outputs.address() + *offset as u64,
-                    output.ptr.address(),
-                    *bytes,
-                    stream,
-                )?;
-            }
+        // SAFETY: the host buffer holds at least `bytes` page-locked bytes; the source is the
+        // region's differences, which the launches before this copy on the same stream wrote.
+        unsafe {
+            platform::memcpy_async(
+                host.address(),
+                measured.differences.address(),
+                bytes,
+                stream,
+            )?;
         }
         let copied = Event::new(EventFlags::default());
         copied.record(stream)?;
         copied.synchronize()?;
 
-        // SAFETY: the buffers are this comparison's own page-locked memory, read once the copies
-        // into them have completed.
-        let (reals, outputs) = unsafe { (reals.as_slice(), outputs.as_slice()) };
+        // SAFETY: the buffer is this comparison's own page-locked memory, read once the copy
+        // into it completed.
+        let host = unsafe { host.as_slice() };
         let mut widest = 0.0_f32;
-        for ((real, _), (offset, bytes)) in pairs.iter().zip(placed) {
-            let reference = values(real.dtype, &reals[offset..offset + bytes])?;
-            let candidate = values(real.dtype, &outputs[offset..offset + bytes])?;
-            let peak = reference
-                .iter()
-                .filter(|value| value.is_finite())
-                .fold(0.0_f32, |peak, value| peak.max(value.abs()));
-            let mut largest = 0.0_f32;
-            for (reference, candidate) in reference.iter().zip(&candidate) {
-                let agree = (reference.is_nan() && candidate.is_nan()) || reference == candidate;
-                if !agree {
-                    largest = largest.max((reference - candidate).abs());
-                }
+        for (pair, (real, _)) in host[..bytes].chunks_exact(8).zip(&measured.pairs) {
+            // A pair of no element wrote nothing: it does not differ.
+            if real.numel() == 0 {
+                continue;
             }
+            let largest = f32::from_ne_bytes([pair[0], pair[1], pair[2], pair[3]]);
+            let peak = f32::from_ne_bytes([pair[4], pair[5], pair[6], pair[7]]);
             let relative = if peak > 0.0 { largest / peak } else { largest };
-            widest = if relative.is_nan() {
+            widest = if relative.is_nan() || widest.is_nan() {
                 f32::NAN
             } else {
                 widest.max(relative)
@@ -464,6 +473,108 @@ impl Comparison {
         }
         Ok(widest)
     }
+}
+
+/// What one compared call's pairs are measured with ([`Comparison::measured`]).
+struct Measured {
+    /// Each tensor the reference wrote and the shadow output the candidate wrote in its place.
+    pairs: Vec<(Operand, Operand)>,
+    /// The region's `[pairs, 2]` FP32 the pairs' differences are written to.
+    differences: DevicePtr,
+    /// The generation the `difference` launches compute under: the serving side's.
+    kept: Arc<crate::Generation>,
+    /// The packages whose `difference` kernel computes them: the serving side's.
+    judge: Arc<dyn Packages>,
+}
+
+/// Compares the shadow outputs the last [`Comparison::lend`] of `comparison` gave with `written`,
+/// the tensors the reference wrote on `stream` in the same order, and records the call at `key`,
+/// whose reference ran in `reference` (the serving module, or the base). The reference may have
+/// written tensors of its own rather than the ones lent, so each pair is a shadow output and what
+/// the reference left in its tensor's place.
+///
+/// Each pair is measured on the device by a `difference` call resolved in the serving side's
+/// packages under the kept generation, made while the comparison holds no lock, since the kernel
+/// the call reaches runs in a host of its own; the call in progress is still being compared, so
+/// the `difference` calls are computed by the serving side alone. Each call is logged with its
+/// tensors, their elements and its difference: the largest `max |candidate − reference| / max
+/// |reference|` among its written tensors.
+///
+/// Comparison refusals (tolerance exceeded, `NaN`, mismatched tensor count, shape or element
+/// type, a pair the `difference` kernel refuses) are recorded on the comparison and surfaced by
+/// [`Comparison::finish`] after the paired forward finishes, so no rank aborts mid-forward ahead
+/// of a tensor-parallel collective.
+///
+/// # Errors
+///
+/// A region too small for the call's differences, no context installed, or a copy or device wait
+/// the driver refuses.
+pub fn compare(
+    comparison: &Mutex<Comparison>,
+    key: &str,
+    reference: &str,
+    written: &[Operand],
+    stream: &Stream,
+) -> Result<()> {
+    // A call whose measurement cannot begin ends all the same, so the calls after it are
+    // compared.
+    let measured = lock(comparison).measured(key, written);
+    let ended = |error| {
+        lock(comparison).tally.exit_call();
+        Err(error)
+    };
+    let measured = match measured {
+        Ok(Some(measured)) => measured,
+        Ok(None) => return Ok(()),
+        Err(error) => return ended(error),
+    };
+    let context = match context::current("a comparison") {
+        Ok(context) => context,
+        Err(error) => return ended(error),
+    };
+
+    let launched = {
+        let paired = context.state().kernels.replace(Arc::clone(&measured.kept));
+        let _judge = crate::kernel::enter(Arc::clone(&measured.judge));
+        let launched = measured
+            .pairs
+            .iter()
+            .enumerate()
+            .filter(|(_, (real, _))| real.numel() > 0)
+            .try_for_each(|(pair, (real, output))| {
+                let out = DevicePtr::from_address(
+                    measured.differences.address() + DIFFERENCE_BYTES * pair as u64,
+                );
+                crate::call::<crate::difference::Difference>(crate::difference::Args {
+                    reference: real.clone(),
+                    candidate: output.clone(),
+                    out: Operand::new(out, DType::F32, &[2]),
+                })
+            });
+        context.state().kernels = paired;
+        launched
+    };
+
+    let mut comparison = lock(comparison);
+    let elements = measured
+        .pairs
+        .iter()
+        .map(|(real, _)| real.numel())
+        .sum::<u64>();
+    let difference = match launched.and_then(|()| comparison.relative(&measured, stream)) {
+        Ok(difference) => difference,
+        Err(error) => {
+            tracing::warn!(function = key, %error, "a paired call could not be compared; deferring refusal");
+            comparison.tally.exit_call();
+            comparison.tally.record_refusal(error);
+            return Ok(());
+        }
+    };
+    comparison.tally.exit_call();
+    comparison
+        .tally
+        .record_result(key, reference, measured.pairs.len(), elements, difference);
+    Ok(())
 }
 
 impl std::fmt::Debug for Comparison {
@@ -476,13 +587,20 @@ impl std::fmt::Debug for Comparison {
 }
 
 /// The bytes the shadow outputs of `written`, the tensors one call writes, take in a comparison's
-/// region, each from an [`ALIGNMENT`] boundary: what a profile run records of every call, which
-/// sizes the region. A tensor of elements of no whole-byte size is never lent and takes none.
+/// region, each from an [`ALIGNMENT`] boundary, and then their differences, from one more:
+/// what a profile run records of every call, which sizes the region. A tensor of elements of no
+/// whole-byte size is never lent and takes none.
 pub fn bytes<'o>(written: impl IntoIterator<Item = &'o Operand>) -> u64 {
-    written
+    let (end, pairs) = written
         .into_iter()
         .filter_map(|real| whole_bytes(real).ok())
-        .fold(0, |end, bytes| end.next_multiple_of(ALIGNMENT) + bytes)
+        .fold((0_u64, 0_u64), |(end, pairs), bytes| {
+            (end.next_multiple_of(ALIGNMENT) + bytes, pairs + 1)
+        });
+    match pairs {
+        0 => 0,
+        pairs => end.next_multiple_of(ALIGNMENT) + DIFFERENCE_BYTES * pairs,
+    }
 }
 
 impl context::Context {
@@ -502,6 +620,46 @@ pub fn current() -> Option<(Arc<Mutex<Comparison>>, Stream)> {
     let comparison = Arc::downcast::<Mutex<Comparison>>(comparison).ok()?;
     let stream = context.stream()?.clone();
     Some((comparison, stream))
+}
+
+/// Makes the calls this thread's paired forward launches from now on compute under the kept
+/// generation (`true`), whose modules the paired generation replaces, or under the paired
+/// generation again (`false`): what a compared call's reference is computed within. The
+/// reference of a call is the kept side's: the replaced model's kernel when the paired
+/// generation replaces the model, the call's own kernel otherwise, each launching the modules the
+/// kept generation compiled for it, so both sides of a call compute on the same inputs and differ
+/// only by what the generation changes.
+///
+/// # Errors
+///
+/// [`Error::NoContext`] outside a paired forward, or a paired forward that began with no kept
+/// generation.
+pub fn keep(kept: bool) -> Result<()> {
+    let context = context::current("a reference")?;
+    let comparison = context
+        .state()
+        .comparison
+        .clone()
+        .and_then(|comparison| Arc::downcast::<Mutex<Comparison>>(comparison).ok())
+        .ok_or(Error::NoContext {
+            operation: "a reference outside a paired forward",
+        })?;
+    let mut comparison = lock(&comparison);
+    match kept {
+        true => {
+            let generation = comparison.kept.clone().ok_or(Error::NoContext {
+                operation: "a reference of a paired forward with no kept generation",
+            })?;
+            let paired = context.state().kernels.replace(generation);
+            comparison.paired = paired;
+        }
+        false => {
+            if let Some(paired) = comparison.paired.take() {
+                context.state().kernels = Some(paired);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The comparison `comparison` held, whatever a panic elsewhere left it as: its state is
@@ -540,105 +698,30 @@ fn copy(stream: &Stream, destination: DevicePtr, source: DevicePtr, bytes: u64) 
     Ok(())
 }
 
-/// The elements of `bytes`, each the number an element of `dtype` denotes.
-fn values(dtype: DType, bytes: &[u8]) -> Result<Vec<f32>> {
-    let width = abi::bytes(dtype).unwrap_or(0) as usize;
-    let refused_type = || refused(format!("{dtype:?} elements are not compared"));
-    if width == 0 {
-        return Err(refused_type());
-    }
-
-    bytes
-        .chunks_exact(width)
-        .map(|element| {
-            Ok(match dtype {
-                DType::F32 => f32::from_ne_bytes(array(element)),
-                DType::F64 => f64::from_ne_bytes(array(element)) as f32,
-                DType::BF16 => bf16::from_ne_bytes(array(element)).to_f32(),
-                DType::F16 => f16::from_ne_bytes(array(element)).to_f32(),
-                DType::F8E4M3 => f8e4m3_to_f32(element[0]),
-                DType::I16 => i16::from_ne_bytes(array(element)) as f32,
-                DType::I32 => i32::from_ne_bytes(array(element)) as f32,
-                DType::U32 => u32::from_ne_bytes(array(element)) as f32,
-                DType::I64 => i64::from_ne_bytes(array(element)) as f32,
-                DType::U8 => f32::from(element[0]),
-                _ => return Err(refused_type()),
-            })
-        })
-        .collect()
-}
-
-/// Decodes one OCP FP8 E4M3FN byte (`s=1, e=4 bias 7, m=3`, `0x7f`/`0xff` = NaN, no infinities)
-/// to its exact `f32` value.
-fn f8e4m3_to_f32(bits: u8) -> f32 {
-    let sign = (bits & 0x80) != 0;
-    let exp = (bits >> 3) & 0x0f;
-    let mant = bits & 0x07;
-    if exp == 0x0f && mant == 0x07 {
-        return f32::NAN;
-    }
-    if exp == 0 {
-        let mag = f32::from(mant) * (1.0_f32 / 512.0_f32);
-        return if sign { -mag } else { mag };
-    }
-    let f32_bits =
-        (u32::from(bits & 0x80) << 24) | ((u32::from(exp) + 120) << 23) | (u32::from(mant) << 20);
-    f32::from_bits(f32_bits)
-}
-
-/// The `N` bytes of one element; `element` is a chunk of exactly the element type's width.
-fn array<const N: usize>(element: &[u8]) -> [u8; N] {
-    let mut bytes = [0; N];
-    bytes.copy_from_slice(&element[..N]);
-    bytes
-}
-
 #[cfg(test)]
 mod tests {
     use platform::DevicePtr;
     use tensor::DType;
 
-    use super::{ALIGNMENT, bytes, values};
+    use super::{ALIGNMENT, DIFFERENCE_BYTES, bytes};
     use crate::Operand;
 
-    /// A call's shadow outputs take each written tensor's bytes from an alignment boundary.
+    /// A call's shadow outputs take each written tensor's bytes from an alignment boundary, and
+    /// their differences two FP32 numbers a tensor from the next one.
     #[test]
     fn a_calls_outputs_take_each_tensor_from_an_alignment_boundary() {
         let output = Operand::new(DevicePtr::from_address(0x1000), DType::BF16, &[3, 50]);
         let state = Operand::new(DevicePtr::from_address(0x8000), DType::I32, &[129]);
 
-        assert_eq!(bytes([&output]), 300);
-        assert_eq!(bytes([&output, &state]), ALIGNMENT * 2 + 129 * 4);
-    }
-
-    /// OCP FP8 E4M3FN bytes decode to exact `f32` values (normals, subnormals, signed zero, NaN).
-    #[test]
-    fn decodes_f8e4m3_values_for_shadow_comparison() {
-        let encoded = [
-            0x00_u8, // +0.0
-            0x80,    // -0.0
-            0x01,    // +2^-9 (min subnormal)
-            0x87,    // -7 * 2^-9 (max negative subnormal)
-            0x08,    // +2^-6 (min normal)
-            0x38,    // +1.0
-            0x3c,    // +1.5
-            0x7e,    // +448.0 (max finite)
-            0xfe,    // -448.0
-            0x7f,    // +NaN
-            0xff,    // -NaN
-        ];
-        let decoded = values(DType::F8E4M3, &encoded).expect("F8E4M3 values should decode");
-        assert_eq!(decoded[0].to_bits(), 0.0_f32.to_bits());
-        assert_eq!(decoded[1].to_bits(), (-0.0_f32).to_bits());
-        assert_eq!(decoded[2], 1.0_f32 / 512.0);
-        assert_eq!(decoded[3], -7.0_f32 / 512.0);
-        assert_eq!(decoded[4], 1.0_f32 / 64.0);
-        assert_eq!(decoded[5], 1.0_f32);
-        assert_eq!(decoded[6], 1.5_f32);
-        assert_eq!(decoded[7], 448.0_f32);
-        assert_eq!(decoded[8], -448.0_f32);
-        assert!(decoded[9].is_nan());
-        assert!(decoded[10].is_nan());
+        assert_eq!(
+            bytes([&output]),
+            300_u64.next_multiple_of(ALIGNMENT) + DIFFERENCE_BYTES
+        );
+        assert_eq!(
+            bytes([&output, &state]),
+            (ALIGNMENT * 2 + 129 * 4).next_multiple_of(ALIGNMENT) + DIFFERENCE_BYTES * 2
+        );
+        assert_eq!(bytes(std::iter::empty()), 0);
     }
 
     /// A mismatch during a paired forward is deferred until `finish()` so peer TP ranks finish

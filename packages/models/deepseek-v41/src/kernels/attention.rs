@@ -41,9 +41,9 @@ impl Op for Attend {
         arguments.extend(a.place.arguments());
         arguments.extend([
             Arg::Read(a.sink),
-            Arg::Integer(a.window),
-            Arg::Integer(a.positions),
-            Arg::Integer(usize::from(a.source.is_some())),
+            Arg::from(a.window),
+            Arg::from(a.positions),
+            Arg::from(usize::from(a.source.is_some())),
         ]);
         let source = a.source.unwrap_or(SourceRows {
             ratio: 0,
@@ -55,7 +55,7 @@ impl Op for Attend {
             capacity: 0,
         });
         arguments.extend(source.arguments());
-        arguments.extend([Arg::Float(a.scale), Arg::Write(a.out)]);
+        arguments.extend([Arg::from(a.scale), Arg::Write(a.out)]);
         arguments
     }
 
@@ -199,13 +199,13 @@ impl Kernel<Attend> for AttendKernel {
                 Arg::Read(a.place.offsets),
                 Arg::Write(&mut *a.out),
                 Arg::Write(&mut partial),
-                Arg::Integer(requests),
-                Arg::Integer(tokens),
-                Arg::Integer(width),
-                Arg::Integer(pitch),
-                Arg::Integer(a.window),
-                Arg::Integer(entry),
-                Arg::Float(a.scale),
+                Arg::from(requests),
+                Arg::from(tokens),
+                Arg::from(width),
+                Arg::from(pitch),
+                Arg::from(a.window),
+                Arg::from(entry),
+                Arg::from(a.scale),
             ];
             compute::launch(
                 &module,
@@ -351,9 +351,9 @@ impl Op for AttendInvQuant {
         arguments.push(Arg::Read(a.sink));
         arguments.extend(a.rotation.arguments());
         arguments.extend([
-            Arg::Integer(a.window),
-            Arg::Integer(a.positions),
-            Arg::Integer(usize::from(a.source.is_some())),
+            Arg::from(a.window),
+            Arg::from(a.positions),
+            Arg::from(usize::from(a.source.is_some())),
         ]);
         let source = a.source.unwrap_or(SourceRows {
             ratio: 0,
@@ -366,7 +366,7 @@ impl Op for AttendInvQuant {
         });
         arguments.extend(source.arguments());
         arguments.extend([
-            Arg::Float(a.scale),
+            Arg::from(a.scale),
             Arg::Write(a.codes),
             Arg::Write(a.scales),
         ]);
@@ -545,16 +545,16 @@ impl Kernel<AttendInvQuant> for AttendInvQuantKernel {
                     Arg::Write(a.codes),
                     Arg::Write(a.scales),
                     Arg::Write(&mut partial),
-                    Arg::Integer(requests),
-                    Arg::Integer(tokens),
-                    Arg::Integer(width),
-                    Arg::Integer(pitch),
-                    Arg::Integer(a.window),
-                    Arg::Integer(entry),
-                    Arg::Float(a.scale),
-                    Arg::Float(factor),
-                    Arg::Float(low),
-                    Arg::Float(high),
+                    Arg::from(requests),
+                    Arg::from(tokens),
+                    Arg::from(width),
+                    Arg::from(pitch),
+                    Arg::from(a.window),
+                    Arg::from(entry),
+                    Arg::from(a.scale),
+                    Arg::from(factor),
+                    Arg::from(low),
+                    Arg::from(high),
                 ];
                 return compute::launch(
                     &module,
@@ -593,13 +593,13 @@ impl Kernel<AttendInvQuant> for AttendInvQuantKernel {
                 Arg::Read(a.place.offsets),
                 Arg::Write(&mut dummy_out),
                 Arg::Write(&mut partial),
-                Arg::Integer(requests),
-                Arg::Integer(tokens),
-                Arg::Integer(width),
-                Arg::Integer(pitch),
-                Arg::Integer(a.window),
-                Arg::Integer(entry),
-                Arg::Float(a.scale),
+                Arg::from(requests),
+                Arg::from(tokens),
+                Arg::from(width),
+                Arg::from(pitch),
+                Arg::from(a.window),
+                Arg::from(entry),
+                Arg::from(a.scale),
             ];
             compute::launch(
                 &module,
@@ -626,9 +626,9 @@ impl Kernel<AttendInvQuant> for AttendInvQuantKernel {
                 Arg::Read(a.rotation.freq),
                 Arg::Write(a.codes),
                 Arg::Write(a.scales),
-                Arg::Float(factor),
-                Arg::Float(low),
-                Arg::Float(high),
+                Arg::from(factor),
+                Arg::from(low),
+                Arg::from(high),
             ];
             return compute::launch(
                 &reduce_mod,

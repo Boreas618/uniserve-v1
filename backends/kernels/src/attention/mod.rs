@@ -1,22 +1,15 @@
 //! The kernels of `ops::attention`'s operators, and what their launches share.
 //!
-//! - `paged_attention` ([`paged`]): trtllm-gen's FMHA kernels for a cache of the queries' own
-//!   16-bit type at the head and page widths its library holds kernels for, registered at those
-//!   keys, and this package's Triton programs for every other cache (an E4M3 page with one scale
-//!   per page, a dense page of another type than the queries), registered at the operator's name;
 //! - `dense_attention` ([`dense`]): the FP32 module (cuBLASLt products and a softmax kernel) at
 //!   `f32`, and FlashAttention-4's forward pass at `bf16` and `f16`;
 //! - `sparse_attention` ([`sparse`]): one kernel over three modules, the one for the target's
 //!   architecture (tcgen05 on data-center Blackwell, wgmma on Hopper, FlashInfer's CuTe DSL pass
-//!   on SM120);
-//! - `index_scores` and `indexed_attention` ([`indexed`]): Triton programs.
+//!   on SM120).
 //!
-//! A native module is passed its call structure (`Call`, `DenseCall`, `SparseCall`), whose C
+//! A native module is passed its call structure (`DenseCall`, `SparseCall`), whose C
 //! declaration is generated from it (`crate::headers`) with its layout asserted.
 
 mod dense;
-mod indexed;
-mod paged;
 mod sparse;
 
 use ops::{Error, Operand, Registry, Result, abi};
@@ -24,15 +17,11 @@ use ops::{Error, Operand, Registry, Result, abi};
 #[cfg(test)]
 pub(crate) use dense::{DenseCall, Mask};
 #[cfg(test)]
-pub(crate) use paged::Call;
-#[cfg(test)]
 pub(crate) use sparse::SparseCall;
 
 pub(crate) fn register(registry: &mut Registry) {
-    paged::register(registry);
     dense::register(registry);
     sparse::register(registry);
-    indexed::register(registry);
 }
 
 /// The elements between consecutive rows of a `[rows, heads, dim]` view.

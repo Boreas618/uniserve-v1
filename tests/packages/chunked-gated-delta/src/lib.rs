@@ -8,8 +8,8 @@
 //! the package's parameter, which the deployment states in its `register` call; the context's
 //! checkpoints fall at chunk ends, so it divides the context's block of positions.
 
-use layers::ops::{GatedDeltaRule, GatedDeltaRuleArgs, TensorExt, axes};
-use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
+use layers::ops::{GatedDeltaRule, GatedDeltaRuleArgs, MATRICES, TensorExt, axes};
+use uniserve::compute::{self, Arg, Constant, Grid, Source, Value};
 use uniserve::context;
 use uniserve::kernel::Kernel;
 use uniserve::tensor::{DType, Tensor};
@@ -18,10 +18,7 @@ use uniserve::{Error, Result, register};
 /// The kernel's source: the Triton function `_chunked_gated_delta_kernel` of the module
 /// `chunked_gated_delta`.
 const SOURCE: Source = Source::Triton {
-    files: &[File {
-        path: "chunked_gated_delta.py",
-        text: include_str!("chunked_gated_delta.py"),
-    }],
+    files: &[uniserve::kernel_file!("chunked_gated_delta.py", "chunked_gated_delta.py")],
     module: "chunked_gated_delta",
     kernel: "_chunked_gated_delta_kernel",
 };
@@ -126,7 +123,7 @@ impl Kernel<GatedDeltaRule> for ChunkedGatedDelta {
             )));
         }
 
-        let field = context::field::<GatedDeltaRule>(present, layer)?;
+        let field = context::field(present, layer, MATRICES)?;
         let requests = field.blocks.len();
         // A block's state starts `frame_elements` elements after the previous block's.
         let block_stride = field.frames.width();
@@ -195,11 +192,11 @@ impl Kernel<GatedDeltaRule> for ChunkedGatedDelta {
                 Arg::Read(&field.checkpoint_blocks),
                 Arg::Write(&mut frames),
                 Arg::Write(out),
-                Arg::Integer(key_heads * key_dim),
-                Arg::Integer(value_heads * value_dim),
-                Arg::Integer(value_heads),
-                Arg::Integer(block_stride),
-                Arg::Float((key_dim as f32).sqrt().recip()),
+                Arg::from(key_heads * key_dim),
+                Arg::from(value_heads * value_dim),
+                Arg::from(value_heads),
+                Arg::from(block_stride),
+                Arg::from((key_dim as f32).sqrt().recip()),
             ],
         )
     }

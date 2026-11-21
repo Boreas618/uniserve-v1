@@ -29,25 +29,25 @@
 //! while the forward's stream goes on computing, and what it received is readable once the
 //! forward's stream finished it.
 //!
-//! The ranks of an expert group meet through the **expert exchange** ([`expert_exchange`]): a
-//! kernel package's transport moves each route to the rank that holds its expert and each
-//! token's sums back. The transport is the context's, beside the group
+//! The ranks of an expert group meet through the **expert exchange** ([`expert_exchange`]): the
+//! group's transport moves each route to the rank that holds its expert (the expert axis's
+//! dispatch) and each token's sums back (its combine). The transport is the context's, beside the group
 //! ([`Context::set_exchange`]), so a module states the exchange's tensors and never the handle.
 
 use std::sync::Arc;
 
-use platform::nccl::{DataType, ReduceOp, group as nccl_group};
+use platform::nccl::{DataType, MulticastWindow, ReduceOp, group as nccl_group};
 use platform::{CaptureStatus, DeviceRange, Stream};
 use tensor::{DType, Tensor};
 
 use crate::Operand;
 use crate::backend as storage;
 use crate::context::{self, Context};
-use crate::moe::{ExchangeArgs, ExpertExchange};
+use crate::moe::ExchangeArgs;
 use crate::{Error, Result};
 
 pub use crate::base::Meet;
-pub use crate::context::{Group, StepBarrier};
+pub use crate::context::{Group, Member, StepBarrier};
 
 impl Group {
     /// Issues the exchange of `block` elements with every rank on `stream`; `send` and `recv`
@@ -122,7 +122,7 @@ pub fn along<T>(axis: usize, operation: impl FnOnce() -> T) -> Result<T> {
     let context = context::current("a collective")?;
     let previous = {
         let mut state = context.state();
-        let (group, split) = state.axes.get(axis).cloned().ok_or_else(|| {
+        let (group, split, multicast) = state.axes.get(axis).cloned().ok_or_else(|| {
             misuse(
                 "along",
                 format!(
@@ -134,14 +134,47 @@ pub fn along<T>(axis: usize, operation: impl FnOnce() -> T) -> Result<T> {
         (
             std::mem::replace(&mut state.group, group),
             std::mem::replace(&mut state.split, split),
+            std::mem::replace(&mut state.multicast, multicast),
         )
     };
 
     let result = operation();
 
     let mut state = context.state();
-    (state.group, state.split) = previous;
+    (state.group, state.split, state.multicast) = previous;
     Ok(result)
+}
+
+/// The multicast memory the current axis's communicator lends the kernels that meet its ranks
+/// through it ([`crate::context::Member::multicast`]), the same under every context of a forward:
+/// `None` without one, or outside any context.
+pub fn multicast() -> Option<MulticastWindow> {
+    context::installed()?.state().multicast
+}
+
+/// Issues `launch`, a kernel that meets the other ranks of the current axis on the device, as
+/// the axis's collectives are issued: under a launching context after the group's members on
+/// the host meet (outside a capture), the stream then waited for unless it is being captured,
+/// so no device waits on a peer whose thread has not reached the launch; under a meta context
+/// `launch` records the call and issues nothing; a rehearsal issues none of the axis's
+/// collectives and skips it.
+///
+/// # Errors
+///
+/// [`Error::NoContext`], [`Error::Collective`] for a launching context with no group, and what
+/// `launch` returns.
+pub fn issue(launch: impl FnOnce() -> Result<()>) -> Result<()> {
+    let context = context::current("a collective kernel")?;
+    if context.is_meta() {
+        return launch();
+    }
+    let Some(stream) = context.collective_stream() else {
+        return Ok(());
+    };
+    let group = group(&context, "a collective kernel")?;
+    meet(&group, stream)?;
+    launch()?;
+    wait_unless_captured(stream)
 }
 
 /// Sums every rank's `x` into every rank's `x`, in place.
@@ -394,9 +427,9 @@ pub fn settle() -> Result<()> {
 /// One launch of the expert exchange over the context's transport.
 ///
 /// `args` states the launch's tensors and leaves its transport unset: the context's is used
-/// ([`Context::set_exchange`]). The call resolves its kernel and is recorded as every call is
-/// ([`crate::call`]), so under a meta context its kernel checks its tensors and names its module
-/// with no transport set.
+/// ([`Context::set_exchange`]). The launch keys the group's transport module as every module is
+/// keyed ([`crate::compute::module`]), so under a meta context it checks its tensors and records
+/// its module with no transport set.
 ///
 /// An exchange launch waits on its device for the same launch of every rank of the expert
 /// group. Under a context that launches, the context's `meet` is therefore called first, and the
@@ -405,8 +438,8 @@ pub fn settle() -> Result<()> {
 /// # Errors
 ///
 /// [`Error::NoContext`]; [`Error::Collective`] when a context that launches holds no transport;
-/// what `meet` returns; [`Error::Launch`] as [`crate::call`]; [`Error::Platform`] when the stream
-/// cannot be waited for.
+/// what `meet` returns; the transport's refusal; [`Error::Platform`] when the stream cannot be
+/// waited for.
 pub fn expert_exchange(args: ExchangeArgs) -> Result<()> {
     let context = context::current("an expert exchange")?;
 
@@ -431,7 +464,7 @@ pub fn expert_exchange(args: ExchangeArgs) -> Result<()> {
         }
     }
 
-    crate::call::<ExpertExchange>(ExchangeArgs { transport, ..args })?;
+    crate::moe::exchange::launch(&ExchangeArgs { transport, ..args })?;
     settle()
 }
 
@@ -628,9 +661,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use crate::moe::ExchangeArgs;
     use crate::moe::exchange::{Mode, TransportShape};
-    use crate::moe::{ExchangeArgs, ExpertExchange};
-    use crate::{Generation, Kernel, Registry};
 
     use super::{
         all_gather, all_reduce, all_to_all, broadcast, expert_exchange, finish, settle, split,
@@ -763,7 +795,6 @@ mod tests {
             rank: 0,
             experts: 8,
             hidden: 64,
-            intermediate: 128,
             max_tokens: 16,
             top: 2,
             dtype: DType::BF16,
@@ -784,20 +815,6 @@ mod tests {
         }
     }
 
-    /// A kernel of the exchange that counts its launches and the transports they were given.
-    struct Counted(Arc<AtomicUsize>);
-
-    impl Kernel<ExpertExchange> for Counted {
-        fn launch(&self, args: ExchangeArgs) -> crate::Result<()> {
-            assert!(
-                args.transport.is_none(),
-                "a meta context lends no transport"
-            );
-            self.0.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        }
-    }
-
     #[test]
     fn an_expert_exchange_needs_a_context() {
         assert!(matches!(
@@ -808,20 +825,13 @@ mod tests {
         ));
     }
 
-    /// Under a meta context the exchange's kernel computes the call without a transport and no
-    /// rank is met.
+    /// Under a meta context the exchange meets no rank: the launch is keyed and issued nowhere.
     #[test]
-    fn a_meta_context_issues_no_exchange_and_meets_no_rank() {
+    fn a_meta_context_meets_no_rank() {
         let met = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&met);
-        let launched = Arc::new(AtomicUsize::new(0));
 
-        let mut registry = Registry::new();
-        registry.kernel::<ExpertExchange, _>("test", "", Counted(Arc::clone(&launched)));
         let context = Context::meta(None);
-        context.set_kernels(Arc::new(
-            Generation::new(0).with_registry(Arc::new(registry)),
-        ));
         context.set_exchange(
             None,
             Some(Arc::new(move || {
@@ -831,9 +841,9 @@ mod tests {
         );
         let _guard = context.enter();
 
-        expert_exchange(dispatch()).unwrap();
+        // A context whose generation states no build keys no module; it met no rank before.
+        assert!(expert_exchange(dispatch()).is_err());
         assert_eq!(met.load(Ordering::Relaxed), 0);
-        assert_eq!(launched.load(Ordering::Relaxed), 1);
     }
 
     #[test]

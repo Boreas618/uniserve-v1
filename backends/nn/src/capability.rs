@@ -58,8 +58,15 @@ pub struct TokenBatch {
     pub slot_mapping: Tensor,
     /// `[rows]` U32 keys visible to each row's last query.
     pub seq_lens: Tensor,
-    /// `[rows + 1]` U32 packed query offsets.
+    /// `[rows + 1]` U32: where each row's span of tokens begins, the batch's token count last. A
+    /// prefill packs its rows, so a row's span is its queries; a decode lays row `r`'s span at `r
+    /// · span()` ([`Self::span`]).
     pub query_offsets: Tensor,
+    /// `[rows]` U32: the queries each row holds in this step, the first tokens of its span, at
+    /// the positions `seq_lens[r] − queries[r] .. seq_lens[r]`; zero for a row of no tokens. A
+    /// verification's row holds its committed token and the drafts it carries, however many
+    /// fewer than the span those are.
+    pub queries: Tensor,
     /// `[rows]` U32 hidden rows whose logits are produced.
     pub logits_rows: Tensor,
     /// Whether this batch runs single-token decode (true) or multi-token prefill (false).
@@ -71,8 +78,6 @@ pub struct TokenBatch {
     /// The bound on keys any row of this batch reads: the attention kernel's reduction
     /// length.
     pub max_kv_len: u32,
-    /// `[rows]` U32 drafted-token counts, when the batch verifies speculative drafts.
-    pub draft_lens: Option<Tensor>,
     /// `[axes, tokens]` I32 multi-axis rotary coordinates, axis-major, when the batch holds the
     /// rows of an image (the model's image encode); `None` when every row is text, whose coordinate on every
     /// axis is its entry of `positions`.
@@ -135,6 +140,24 @@ pub struct ImageRows {
     pub marks: Tensor,
 }
 
+/// The queries of the rows of a batch whose rows hold their whole spans (a prefill, or a decode
+/// of one token a row), from their offsets, `[rows + 1]` U32: `offsets[r + 1] − offsets[r]`, a
+/// row past the batch's own holding none. Computed where the offsets are, so a captured step
+/// derives them on the device.
+///
+/// # Errors
+///
+/// Offsets of no rows, or the device's refusal.
+pub fn spans(offsets: &Tensor) -> Result<Tensor> {
+    let rows = offsets.elem_count().checked_sub(1).ok_or_else(|| {
+        Error::shape("TokenBatch", "offsets of no rows hold no spans".to_owned())
+    })?;
+
+    Ok(offsets
+        .narrow(0, 1, rows)?
+        .sub(&offsets.narrow(0, 0, rows)?)?)
+}
+
 impl TokenBatch {
     /// The number of rows (sequences) of the batch.
     pub fn rows(&self) -> usize {
@@ -144,6 +167,17 @@ impl TokenBatch {
     /// The number of packed query tokens.
     pub fn tokens(&self) -> usize {
         self.num_tokens as usize
+    }
+
+    /// The tokens of every row's span in a batch laid out at one stride: a decode's one token a
+    /// row, a verification's committed token and drafts, row `r`'s span beginning at token `r ·
+    /// span`; zero for a prefill, whose rows' spans are packed by `query_offsets`. A kernel
+    /// chooses its programs from it, and each row then computes its own `queries` on the device.
+    pub fn span(&self) -> usize {
+        match self.decode {
+            true => self.tokens() / self.rows().max(1),
+            false => 0,
+        }
     }
 
     /// Checks the batch's own parts against each other: the shapes and element types a kernel
@@ -192,6 +226,7 @@ impl TokenBatch {
             ("slot_mapping", &self.slot_mapping, tokens, DType::U32),
             ("seq_lens", &self.seq_lens, rows, DType::U32),
             ("query_offsets", &self.query_offsets, rows + 1, DType::U32),
+            ("queries", &self.queries, rows, DType::U32),
         ] {
             if column.elem_count() != expected {
                 return Err(Error::shape(
@@ -215,16 +250,18 @@ impl TokenBatch {
             }
         }
 
-        // Each row names at most one hidden row for its logits in ordinary steps, and a
-        // speculative verification names one logits row per query token (`rows * (drafts + 1)`).
-        if self.logits_rows.elem_count() > tokens || self.logits_rows.dtype() != DType::U32 {
+        // A row names one hidden row for its logits, and a step of one stride may name one for
+        // every token of its spans (a verification samples each of its tokens).
+        let logits = rows * self.span().max(1);
+        if self.logits_rows.elem_count() > logits || self.logits_rows.dtype() != DType::U32 {
             return Err(Error::shape(
                 OWNER,
                 format!(
-                    "logits_rows is {} {} elements for {tokens} tokens, not at most one u32 per \
-                     token",
+                    "logits_rows is {} {} elements, at most {logits} u32 for {rows} rows of span \
+                     {}",
                     self.logits_rows.elem_count(),
-                    ops::abi::name(self.logits_rows.dtype())
+                    ops::abi::name(self.logits_rows.dtype()),
+                    self.span()
                 ),
             ));
         }
@@ -244,16 +281,11 @@ impl TokenBatch {
             ));
         }
 
-        if let Some(draft_lens) = &self.draft_lens
-            && (draft_lens.elem_count() != rows || draft_lens.dtype() != DType::U32)
-        {
+        // A decode lays its rows out at one stride: the bucket's tokens are whole spans.
+        if self.decode && !tokens.is_multiple_of(rows) {
             return Err(Error::shape(
                 OWNER,
-                format!(
-                    "draft_lens is {} {} elements for {rows} rows",
-                    draft_lens.elem_count(),
-                    ops::abi::name(draft_lens.dtype())
-                ),
+                format!("a decode of {rows} rows lays {tokens} tokens out in no whole spans"),
             ));
         }
 
@@ -363,13 +395,13 @@ impl TokenBatch {
     }
 }
 
-/// The rows of one expert-parallel exchange, as execution lends them to a model whose routed
-/// experts are split across ranks.
+/// The rows of one expert-parallel exchange, as execution lends them to the forward of a model
+/// whose routed experts are split across ranks: what the expert axis's dispatch and combine
+/// (`collective::dispatch`, `collective::combine`) move rows through.
 ///
-/// A tensor-parallel deployment replicates the router and keeps each rank's experts, so a token
-/// routed to another rank travels there. The kernel package owns the transport (its buffers, its
-/// ordering, its state); execution creates it once per device and group and sets it on the
-/// execution context of the forward, so no value here holds it. What a model reads are the
+/// A token routed to another rank's expert travels there. The base owns the transport (its
+/// buffers, its ordering, its state, `ops::moe::exchange`); execution creates it once per device
+/// and group and sets it on the execution context of the forward, so no value here holds it. What a model reads are the
 /// tensors the transport wrote and the extents of the layout they are in. `ranks × rank_rows`
 /// rows exist, and `live` states how many of them the running step holds, which the ranks agree
 /// on the device.
@@ -389,6 +421,9 @@ pub struct ExpertExchange {
     /// Multiprocessors of the device the exchange runs on, which the exchange's kernels are
     /// compiled for (`ops::moe::ExchangeArgs::multiprocessors`).
     pub multiprocessors: u32,
+    /// Experts in the router's vocabulary: the slots a route names, which the ranks' windows
+    /// divide.
+    pub experts: u32,
     /// `[ranks * rank_rows, hidden]` in the activation element type: the dispatched activations.
     pub states: Tensor,
     /// `[ranks * rank_rows, top]` U32: the experts each received row is routed to.
@@ -400,18 +435,47 @@ pub struct ExpertExchange {
     pub combined: Tensor,
     /// `[1]` U32: the leading rows of these tensors the running step holds.
     pub live: Tensor,
-    /// `[rank_rows, hidden / 2]` U8: where a fused launch reads this rank's encoded rows.
-    pub packed: Tensor,
-    /// `[rank_rows, hidden / 16]` block scales of those rows.
-    pub packed_scales: Tensor,
-    /// One launch runs the whole expert layer, so the module sorts and multiplies nothing
-    /// itself.
-    pub fused: bool,
-    /// This rank holds no experts: it sends routes and takes sums back, and computes nothing.
+    /// This rank holds no experts: it sends routes and takes sums back, and receives none.
     pub source_only: bool,
 }
 
 impl ExpertExchange {
+    /// A launch of the transport in `mode` that sends and takes back no row: the extents of the
+    /// transport, which a dispatch or a combine states its tensors over
+    /// (`ops::collective::expert_exchange`).
+    pub fn launch(&self, mode: ops::moe::exchange::Mode) -> ops::moe::ExchangeArgs {
+        let hidden = self.states.dims().last().copied().unwrap_or(0);
+        let top = self.ids.dims().last().copied().unwrap_or(0);
+
+        ops::moe::ExchangeArgs {
+            transport: None,
+            mode,
+            tokens: 0,
+            state: ops::Operand::unread(),
+            ids: ops::Operand::unread(),
+            weights: ops::Operand::unread(),
+            live: None,
+            out: ops::Operand::unread(),
+            hidden: hidden as u32,
+            top: top as u32,
+            experts: self.experts,
+            max_tokens: self.rank_rows,
+            ranks: self.ranks,
+            attention: self.attention,
+            multiprocessors: self.multiprocessors,
+            dtype: self.states.dtype(),
+        }
+    }
+
+    /// The rows a dispatch delivers to this rank for a step shaped for [`Self::step_rows`] rows
+    /// a rank: every rank's block of them, and none on a rank that holds no experts.
+    pub fn received(&self) -> usize {
+        match self.source_only {
+            true => 0,
+            false => self.ranks as usize * self.step_rows as usize,
+        }
+    }
+
     /// Checks the received tensors against the extents the exchange laid them out with: the
     /// shapes and element types a kernel reads by address.
     ///
@@ -549,12 +613,12 @@ mod tests {
             slot_mapping: column(DType::U32, rows),
             seq_lens: column(DType::U32, rows),
             query_offsets: column(DType::U32, rows + 1),
+            queries: column(DType::U32, rows),
             logits_rows: column(DType::U32, rows),
             decode: true,
             page_size: 64,
             num_tokens: u32::try_from(rows).unwrap(),
             max_kv_len: 4_096,
-            draft_lens: None,
             rope_positions: None,
             image_rows: None,
             live_tokens: None,
@@ -606,10 +670,25 @@ mod tests {
         logits.logits_rows = column(DType::U32, 8);
         assert!(logits.check().is_err());
 
-        // Draft counts are one per row, when a batch verifies drafts at all.
-        let mut drafts = batch(4);
-        drafts.draft_lens = Some(column(DType::U32, 2));
-        assert!(drafts.check().is_err());
+        // Query counts are one per row.
+        let mut queries = batch(4);
+        queries.queries = column(DType::U32, 2);
+        assert!(queries.check().is_err());
+
+        // A decode's tokens are whole spans of its rows: four rows of three tokens are, five
+        // tokens are not; a verification of four rows of span three names each token's logits.
+        let mut verification = batch(4);
+        verification.num_tokens = 12;
+        verification.positions = column(DType::I32, 12);
+        verification.slot_mapping = column(DType::U32, 12);
+        verification.logits_rows = column(DType::U32, 12);
+        verification.check().expect("four rows of three tokens");
+        assert_eq!(verification.span(), 3);
+        let mut ragged = batch(4);
+        ragged.num_tokens = 5;
+        ragged.positions = column(DType::I32, 5);
+        ragged.slot_mapping = column(DType::U32, 5);
+        assert!(ragged.check().is_err());
 
         // Rotary coordinates are one column per token on every axis.
         let mut coordinates = batch(4);

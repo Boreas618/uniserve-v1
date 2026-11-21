@@ -1,4 +1,6 @@
-//! The precompiled WebAssembly module of UniServe's built-in packages.
+//! The WebAssembly module of UniServe's built-in packages, which the engines build from this
+//! source as they build a deployment's root crate, for each generation whose configuration names
+//! it (`proto::config::EngineConfig::builtins`).
 //!
 //! Loaded by `registry` as the base layer of every instance's table; a deployment's own module
 //! registers after it and covers any key by longest prefix or later registration at the same path.

@@ -3,17 +3,17 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use compile::{Build, Key};
-use platform::nccl::Communicator;
+use platform::nccl::{Communicator, MulticastWindow};
 use platform::{
-    Capture, CaptureMode, CaptureStatus, DeviceRange, Event, EventFlags, Graph, GraphExec,
-    GraphNodeKind, Stream,
+    Capture, CaptureMode, CaptureStatus, DeviceRange, Event, EventFlags, Function, Graph,
+    GraphExec, GraphNodeKind, Retarget, Stream,
 };
 use tensor::Tensor;
 use tensor::backend::Recording;
@@ -22,6 +22,7 @@ use crate::base::{
     ALIGNMENT, Allocation, Allocator, ExchangeTransport, ExpertLoad, HostWork, Meet, Profiler,
 };
 use crate::kernel::{Image, Registry};
+use crate::sources::Sources;
 use crate::{Error, Result};
 
 // ---------------------------------------------------------------------------
@@ -35,6 +36,17 @@ type Base = (Arc<Registry>, Option<Arc<Build>>);
 
 /// The process's base, once set.
 static BASE: Mutex<Option<Base>> = Mutex::new(None);
+
+/// The kernel sources every generation made from now on starts from ([`set_sources`]).
+static SOURCES: Mutex<Option<Arc<Sources>>> = Mutex::new(None);
+
+/// Sets the kernel sources every generation made from now on starts from
+/// ([`Generation::new`]): those of the packages the process serves. A generation already made
+/// keeps its own, and a generation of other kernel sources is made with them
+/// ([`Generation::with_sources`]).
+pub fn set_sources(sources: Arc<Sources>) {
+    *SOURCES.lock().unwrap_or_else(PoisonError::into_inner) = Some(sources);
+}
 
 /// Sets the registry and the build every generation made from now on starts from
 /// ([`Generation::new`]); a generation already made keeps its own.
@@ -62,22 +74,32 @@ pub struct Generation {
     /// What a module's key is computed against: the toolchain and the device this generation's
     /// modules are compiled for.
     build: Option<Arc<Build>>,
+    /// The kernel sources the packages' kernels name their files in ([`Sources`]): what the key of
+    /// a module of a package's kernel is computed from.
+    sources: Arc<Sources>,
 }
 
 impl Generation {
     /// The generation numbered `number`, resolving its calls in the process's base registry
-    /// ([`set_base`]) and holding no module yet.
+    /// ([`set_base`]), keying its packages' kernels by the process's kernel sources
+    /// ([`set_sources`]) and holding no module yet.
     pub fn new(number: u64) -> Self {
         let base = BASE
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .unwrap_or_else(|| (Arc::new(Registry::new()), None));
+        let sources = SOURCES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_default();
         Self {
             number,
             registry: base.0,
             modules: HashMap::new(),
             build: base.1,
+            sources,
         }
     }
 
@@ -86,6 +108,19 @@ impl Generation {
     pub fn with_build(mut self, build: Arc<Build>) -> Self {
         self.build = Some(build);
         self
+    }
+
+    /// This generation with `sources` as the kernel sources its packages' kernels name their
+    /// files in.
+    #[must_use]
+    pub fn with_sources(mut self, sources: Arc<Sources>) -> Self {
+        self.sources = sources;
+        self
+    }
+
+    /// The kernel sources this generation compiles its packages' kernels from.
+    pub fn sources(&self) -> &Arc<Sources> {
+        &self.sources
     }
 
     /// This generation with `registry` as the kernels its calls resolve among.
@@ -115,16 +150,6 @@ impl Generation {
         self.registry.paths()
     }
 
-    /// A generation with this one's number, registry and build, and no loaded modules.
-    pub(crate) fn unloaded(&self) -> Self {
-        Self {
-            number: self.number,
-            registry: Arc::clone(&self.registry),
-            modules: HashMap::new(),
-            build: self.build.clone(),
-        }
-    }
-
     /// Computes the compile-cache key of `source` with `constants` for this generation's build.
     pub(crate) fn module_key<S: AsRef<str>, F: AsRef<[compile::File<S>]>>(
         &self,
@@ -138,6 +163,106 @@ impl Generation {
             ))
         })?;
         Key::new(source, constants, build).map_err(|error| Error::Compile(error.to_string()))
+    }
+
+    /// Computes the compile-cache key of the source a package names, `source`, with `constants`
+    /// for this generation's build: the digest of each file it names, as this generation's
+    /// kernel sources hold it, in place of the file's text.
+    pub(crate) fn named_key(
+        &self,
+        source: &crate::dispatch::Named,
+        constants: &[(String, compile::Value)],
+    ) -> Result<Key> {
+        let build = self.build.as_ref().ok_or_else(|| {
+            Error::Compile(format!(
+                "{}: the context's generation states no device a module is compiled for",
+                source.name()
+            ))
+        })?;
+        let mut files = Vec::with_capacity(source.files.len());
+        for file in &source.files {
+            let text = self.sources.file(&file.package, &file.file)?;
+            files.push((file.path.as_str(), text.digest.clone()));
+        }
+        Key::of(
+            (source.kind, &source.module, source.kernel.as_deref()),
+            &files,
+            constants,
+            build,
+        )
+        .map_err(|error| Error::Compile(error.to_string()))
+    }
+
+    /// The compile request of the source a package names, `source`, with `constants`, under
+    /// `key`: the texts of the files it names, as this generation's kernel sources hold them.
+    pub(crate) fn named_request(
+        &self,
+        key: &Key,
+        source: &crate::dispatch::Named,
+        constants: &[(String, compile::Value)],
+    ) -> Result<compile::Request> {
+        let mut files = Vec::with_capacity(source.files.len());
+        for file in &source.files {
+            let text = self.sources.file(&file.package, &file.file)?;
+            files.push(compile::File {
+                path: Cow::Owned(file.path.clone()),
+                text: Cow::Owned(text.text.to_string()),
+            });
+        }
+        let module: Cow<'static, str> = Cow::Owned(source.module.clone());
+        let source = match (source.kind, &source.kernel) {
+            (compile::Kind::Triton, Some(kernel)) => compile::Source::Triton {
+                files,
+                module,
+                kernel: Cow::Owned(kernel.clone()),
+            },
+            (compile::Kind::Triton, None) => {
+                return Err(Error::Compile(format!(
+                    "the Triton program {module} names no kernel"
+                )));
+            }
+            (compile::Kind::CuteDsl, _) => compile::Source::CuteDsl { files, module },
+            (compile::Kind::Nvcc, _) => compile::Source::Cuda { files, module },
+        };
+        Ok(compile::Request {
+            key: key.clone(),
+            source,
+            constants: constants
+                .iter()
+                .map(|(name, value)| (Cow::Owned(name.clone()), value.clone()))
+                .collect(),
+        })
+    }
+
+    /// The modules of `keys` this generation computes under other keys: for each key a call of
+    /// a package's kernel computed under another generation ([`crate::compute::module_named`]),
+    /// the key the same call computes under this generation's kernel sources, where it differs,
+    /// with what it stands for remembered ([`crate::compute::request`]). A key of a source no
+    /// changed file of these sources names, and one of a source the base holds the text of, keeps
+    /// its key and is left out.
+    ///
+    /// Every launch a captured graph bakes in follows from its call's arguments and from the
+    /// metadata of the module the call reached, so a graph of the serving generation computes
+    /// this generation's call once each of its kernel nodes launches the module of the key mapped
+    /// here ([`crate::kernel::Image::replacement`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Compile`] when a remembered call names a file these sources do not hold.
+    pub fn replaced<'k>(&self, keys: impl IntoIterator<Item = &'k Key>) -> Result<BTreeMap<Key, Key>> {
+        let mut replaced = BTreeMap::new();
+        for key in keys {
+            let Some((source, constants)) = crate::dispatch::named(key) else {
+                continue;
+            };
+            let next = self.named_key(&source, &constants)?;
+            if next != *key {
+                let request = self.named_request(&next, &source, &constants)?;
+                crate::dispatch::remember_named(&next, request, (source, constants));
+                replaced.insert(key.clone(), next);
+            }
+        }
+        Ok(replaced)
     }
 
     /// The GPU target this generation compiles its modules for, if its build names one.
@@ -208,6 +333,7 @@ impl Generation {
             registry: Arc::clone(&self.registry),
             modules: self.modules.clone(),
             build: self.build.clone(),
+            sources: Arc::clone(&self.sources),
         }
     }
 }
@@ -227,7 +353,58 @@ mod generation_tests {
     use std::sync::Arc;
 
     use super::Generation;
+    use crate::compute::{Named, NamedFile, Sources};
     use crate::registry::Registry;
+
+    /// A generation of other kernel sources computes another key for exactly the calls whose
+    /// source names a changed file, the same key for every other call, and remembers what each
+    /// new key stands for: the changed file's text.
+    #[test]
+    fn a_generation_of_other_sources_replaces_the_keys_of_the_changed_files() {
+        let build = Arc::new(compile::Build {
+            toolchain: "t".to_owned(),
+            target: "sm_100a".to_owned(),
+            device: "NVIDIA GB200".to_owned(),
+        });
+        let serving = Arc::new(
+            Generation::new(1)
+                .with_build(Arc::clone(&build))
+                .with_sources(Arc::new(Sources::of([
+                    ("kernels", "a.py", "one"),
+                    ("kernels", "b.py", "two"),
+                ]))),
+        );
+        let named = |file: &str| Named {
+            kind: compile::Kind::Triton,
+            module: "m".to_owned(),
+            kernel: Some("k".to_owned()),
+            files: vec![NamedFile {
+                path: "m.py".to_owned(),
+                package: "kernels".to_owned(),
+                file: file.to_owned(),
+            }],
+        };
+        let context = crate::Context::meta(None);
+        context.set_kernels(Arc::clone(&serving));
+        let (kept_a, kept_b) = {
+            let _guard = context.enter();
+            (
+                crate::compute::module_named(&named("a.py"), &[]).unwrap(),
+                crate::compute::module_named(&named("b.py"), &[]).unwrap(),
+            )
+        };
+
+        let next = serving.next(2).with_sources(Arc::new(Sources::of([
+            ("kernels", "a.py", "one, edited"),
+            ("kernels", "b.py", "two"),
+        ])));
+        let replaced = next.replaced([kept_a.key(), kept_b.key()]).unwrap();
+        assert_eq!(replaced.len(), 1);
+        let edited = &replaced[kept_a.key()];
+        assert_ne!(edited, kept_a.key());
+        let request = crate::compute::request(edited).unwrap();
+        assert_eq!(request.source.files()[0].text, "one, edited");
+    }
 
     /// A kernel the deployment's module registers is held by a generation whose registry covers
     /// none of its operator, an operator the module declares itself, once the modules its launch
@@ -546,6 +723,10 @@ pub struct Context {
     /// Whether this is a rehearsal ([`Context::rehearsal`]): it launches, and its collectives and
     /// expert exchanges issue nothing.
     rehearsal: bool,
+    /// Whether a launch table is being recorded ([`Context::record_launches`]): read outside the
+    /// state's lock by what folds into a call's fingerprint ([`fold_installed`]), which runs for
+    /// every kernel operand.
+    recording: Arc<AtomicBool>,
 }
 
 /// The part of a context that changes: what execution sets between forwards, and what a forward
@@ -568,6 +749,8 @@ pub(crate) struct State {
     /// This rank's index in that group and the group's member count, when the forward is
     /// partitioned along it.
     pub(crate) split: Option<(u64, u64)>,
+    /// The multicast memory the current axis's communicator lends ([`Member::multicast`]).
+    pub(crate) multicast: Option<MulticastWindow>,
     /// Every axis of a forward partitioned along several ([`Context::set_axes`]), in the order
     /// the forward addresses them by.
     pub(crate) axes: Vec<Axis>,
@@ -586,9 +769,15 @@ pub(crate) struct State {
     /// What takes the graph breaks of a forward execution captures ([`Context::set_breaks`]).
     pub(crate) breaks: Option<Arc<dyn Fn(HostWork) -> Result<()> + Send + Sync>>,
 
-    /// The launch table being recorded, as `(operator, key, module path, bytes)` in launch
-    /// order, or `None` while none is ([`Context::record_launches`]).
+    /// The launch table being recorded, as `(operator, key, module path, bytes, fingerprint)` in
+    /// launch order, or `None` while none is ([`Context::record_launches`]).
     pub(crate) launches: Option<Vec<LaunchRecord>>,
+    /// The fingerprint of each active nested call being recorded, matching `reached`: what its
+    /// operands and launches put on the device so far ([`crate::fingerprint`]).
+    pub(crate) folding: Vec<u64>,
+    /// The owners of the equal ranges the recorded launches addressed ([`crate::fingerprint`]),
+    /// each once: what a graph of the recorded forward keeps alive.
+    pub(crate) referenced: Vec<crate::fingerprint::Owner>,
     /// The paths of the profiler ranges the forward is inside, outermost first. A range adds its
     /// path only while a launch table is being recorded, the table being its one reader.
     pub(crate) paths: Vec<String>,
@@ -608,8 +797,9 @@ pub(crate) struct State {
     pub(crate) input_copies: Vec<(u64, u64, u64)>,
 }
 
-/// One entry in a recorded launch table: `(operator, key, module path, shadow bytes)`.
-type LaunchRecord = (Cow<'static, str>, String, String, u64);
+/// One entry in a recorded launch table: `(operator, key, module path, shadow bytes,
+/// fingerprint)` ([`crate::fingerprint`]).
+pub(crate) type LaunchRecord = (Cow<'static, str>, String, String, u64, u64);
 
 /// A probe placed before a call's launches: the profiler that placed it, the stream it is on and
 /// the site its stamp behind the launches takes (`Profiler::launch`, `launched`).
@@ -617,7 +807,42 @@ pub(crate) type Site = (Arc<dyn Profiler>, platform::Stream, u32);
 
 /// One axis of a forward's partition: the group its collectives go through and this rank's place
 /// in it, `None` on an axis the forward is not partitioned along.
-pub(crate) type Axis = (Option<Arc<Group>>, Option<(u64, u64)>);
+pub(crate) type Axis = (Option<Arc<Group>>, Option<(u64, u64)>, Option<MulticastWindow>);
+
+/// This rank's place on one axis of a forward's partition, as [`Context::set_axes`] takes it:
+/// the group the axis's collectives go through (none under a context that issues none), the
+/// rank's index and the axis's ranks, and the multicast memory the group's communicator lends
+/// the kernels that meet the ranks through it ([`crate::collective::multicast`]). The memory is
+/// the communicator's capability, decided when it was created: a meta context and a rehearsal
+/// keep it beside the rank's place, so every context of a forward answers alike.
+#[derive(Clone)]
+pub struct Member {
+    pub group: Option<Arc<Group>>,
+    pub rank: u64,
+    pub ranks: u64,
+    pub multicast: Option<MulticastWindow>,
+}
+
+impl Member {
+    /// Member `rank` of `ranks` of `group`, with the multicast memory its communicator lends.
+    pub fn new(group: Option<Arc<Group>>, rank: u64, ranks: u64) -> Self {
+        let multicast = group.as_ref().and_then(|group| group.communicator().multicast());
+        Self {
+            group,
+            rank,
+            ranks,
+            multicast,
+        }
+    }
+
+    /// The same place without its group: what a context that issues no collective takes.
+    pub fn split(&self) -> Self {
+        Self {
+            group: None,
+            ..self.clone()
+        }
+    }
+}
 
 /// Keeps a context installed on the thread that entered it; dropping it returns the context that
 /// was installed before.
@@ -648,6 +873,7 @@ impl Context {
             allocator: Arc::new(allocator(region)),
             state: Arc::new(Mutex::new(State::new(Some(kernels)))),
             rehearsal: false,
+            recording: Arc::default(),
         }
     }
 
@@ -682,16 +908,17 @@ impl Context {
             let held = self.state();
             let mut state = State::new(held.kernels.clone());
             let mut beside = Vec::with_capacity(held.axes.len());
-            for (group, split) in &held.axes {
+            for (group, split, multicast) in &held.axes {
                 let group = match group {
                     Some(group) => Some(Arc::new(group.beside()?)),
                     None => None,
                 };
-                beside.push((group, *split));
+                beside.push((group, *split, *multicast));
             }
 
             // The first axis is the one a forward's collectives go along outside any other.
-            (state.group, state.split) = beside.first().cloned().unwrap_or((None, None));
+            (state.group, state.split, state.multicast) =
+                beside.first().cloned().unwrap_or((None, None, None));
             state.axes = beside;
             state.exchange = held.exchange;
             state.load = held.load.clone();
@@ -703,6 +930,7 @@ impl Context {
             allocator: Arc::new(self.allocator.alike()),
             state: Arc::new(Mutex::new(state)),
             rehearsal: false,
+            recording: Arc::default(),
         })
     }
 
@@ -737,6 +965,7 @@ impl Context {
             let mut state = State::new(held.kernels.clone());
             state.group = held.group.clone();
             state.split = held.split;
+            state.multicast = held.multicast;
             state.axes = held.axes.clone();
             state.exchange = held.exchange;
             state.meet = held.meet.clone();
@@ -749,6 +978,7 @@ impl Context {
             allocator: Arc::new(allocator(region)),
             state: Arc::new(Mutex::new(state)),
             rehearsal: false,
+            recording: Arc::default(),
         })
     }
 
@@ -776,8 +1006,13 @@ impl Context {
         let state = {
             let held = self.state();
             let mut state = State::new(held.kernels.clone());
-            state.axes = held.axes.iter().map(|(_, split)| (None, *split)).collect();
-            state.split = state.axes.first().and_then(|(_, split)| *split);
+            state.axes = held
+                .axes
+                .iter()
+                .map(|(_, split, multicast)| (None, *split, *multicast))
+                .collect();
+            state.split = state.axes.first().and_then(|(_, split, _)| *split);
+            state.multicast = state.axes.first().and_then(|(_, _, multicast)| *multicast);
             state
         };
 
@@ -786,6 +1021,7 @@ impl Context {
             allocator: Arc::new(allocator(region)),
             state: Arc::new(Mutex::new(state)),
             rehearsal: true,
+            recording: Arc::default(),
         })
     }
 
@@ -801,6 +1037,7 @@ impl Context {
             allocator: Arc::new(region.map_or_else(Allocator::counting, allocator)),
             state: Arc::new(Mutex::new(State::new(Some(Arc::new(Generation::new(0)))))),
             rehearsal: false,
+            recording: Arc::default(),
         }
     }
 
@@ -814,6 +1051,7 @@ impl Context {
             allocator: Arc::clone(&self.allocator),
             state: Arc::clone(&self.state),
             rehearsal: self.rehearsal,
+            recording: Arc::clone(&self.recording),
         });
         let previous = INSTALLED.with(|slot| slot.replace(Some(installed)));
 
@@ -872,17 +1110,33 @@ impl Context {
     ///
     /// Execution starts and takes a table outside the forward it records, so a profiler range
     /// lies wholly inside or wholly outside the recording.
+    ///
+    /// Each entry carries its fingerprint ([`crate::fingerprint`]): what the call's operands and
+    /// launches put on the device, so two tables of the same entries and fingerprints are one
+    /// capture's.
     pub fn record_launches(&self) {
         let mut state = self.state();
         state.launches = Some(Vec::new());
         state.reached.clear();
+        state.folding.clear();
+        state.referenced.clear();
+        self.recording.store(true, Ordering::Release);
     }
 
     /// Ends the recording and returns the launch table; empty when none was being recorded.
-    pub fn take_launches(&self) -> Vec<(Cow<'static, str>, String, String, u64)> {
+    pub fn take_launches(&self) -> Vec<LaunchRecord> {
+        self.recording.store(false, Ordering::Release);
         let mut state = self.state();
         state.reached.clear();
+        state.folding.clear();
         state.launches.take().unwrap_or_default()
+    }
+
+    /// The owners of the equal ranges ([`crate::fingerprint::equate`]) the launches of the last
+    /// recording addressed, each once: what a graph captured over that recording keeps alive, so
+    /// the memory it reads outlives the model that computed it.
+    pub fn take_referenced(&self) -> Vec<crate::fingerprint::Owner> {
+        std::mem::take(&mut self.state().referenced)
     }
 
     /// The input copies of the forward since the last reset, as
@@ -908,7 +1162,7 @@ impl Context {
     /// [`Error::Collective`] when `rank` is not below `ranks`, when `group` is not member `rank`
     /// of `ranks`, or when a context that launches is given a split without a group.
     pub fn set_group(&self, group: Option<Arc<Group>>, rank: u64, ranks: u64) -> Result<()> {
-        self.set_axes(vec![(group, rank, ranks)])
+        self.set_axes(vec![Member::new(group, rank, ranks)])
     }
 
     /// Aligns local ranks of the primary collective group right before launching step `step`.
@@ -927,22 +1181,31 @@ impl Context {
     /// # Errors
     ///
     /// As [`Context::set_group`], for any axis.
-    pub fn set_axes(&self, axes: Vec<(Option<Arc<Group>>, u64, u64)>) -> Result<()> {
+    pub fn set_axes(&self, axes: Vec<Member>) -> Result<()> {
         let mut checked = Vec::with_capacity(axes.len());
-        for (group, rank, ranks) in axes {
-            checked.push(self.axis(group, rank, ranks)?);
+        for member in axes {
+            checked.push(self.axis(member)?);
         }
 
         let mut state = self.state();
-        let (group, split) = checked.first().cloned().unwrap_or((None, None));
+        let (group, split, multicast) = checked.first().cloned().unwrap_or((None, None, None));
         state.group = group;
         state.split = split;
+        state.multicast = multicast;
         state.axes = checked;
         Ok(())
     }
 
     /// One axis's group and this rank's place in it, checked as [`Context::set_group`] states.
-    fn axis(&self, group: Option<Arc<Group>>, rank: u64, ranks: u64) -> Result<Axis> {
+    fn axis(
+        &self,
+        Member {
+            group,
+            rank,
+            ranks,
+            multicast,
+        }: Member,
+    ) -> Result<Axis> {
         let refused = |problem: String| Error::Collective {
             collective: "set_group",
             problem,
@@ -952,7 +1215,7 @@ impl Context {
             if group.is_some() {
                 return Err(refused("a group of no members".to_owned()));
             }
-            return Ok((None, None));
+            return Ok((None, None, None));
         }
 
         if rank >= ranks {
@@ -981,7 +1244,7 @@ impl Context {
             }
             None => {}
         }
-        Ok((group, Some((rank, ranks))))
+        Ok((group, Some((rank, ranks)), multicast))
     }
 
     /// This rank's place on each axis of the forward's partition ([`Context::set_axes`]), in
@@ -991,7 +1254,26 @@ impl Context {
         self.state()
             .axes
             .iter()
-            .map(|(_, split)| split.unwrap_or((0, 0)))
+            .map(|(_, split, _)| split.unwrap_or((0, 0)))
+            .collect()
+    }
+
+    /// This rank's place on each axis without its group ([`Member::split`]), in the order the
+    /// forward addresses them by: what a context beside this one that issues no collective
+    /// takes.
+    pub fn members(&self) -> Vec<Member> {
+        self.state()
+            .axes
+            .iter()
+            .map(|(_, split, multicast)| {
+                let (rank, ranks) = split.unwrap_or((0, 0));
+                Member {
+                    group: None,
+                    rank,
+                    ranks,
+                    multicast: *multicast,
+                }
+            })
             .collect()
     }
 
@@ -1001,7 +1283,7 @@ impl Context {
         self.state()
             .axes
             .iter()
-            .filter_map(|(group, _)| group.clone())
+            .filter_map(|(group, _, _)| group.clone())
             .collect()
     }
 
@@ -1098,6 +1380,7 @@ impl State {
             comparison: None,
             group: None,
             split: None,
+            multicast: None,
             axes: Vec::new(),
             exchange: None,
             meet: None,
@@ -1105,6 +1388,8 @@ impl State {
             load: None,
             breaks: None,
             launches: None,
+            folding: Vec::new(),
+            referenced: Vec::new(),
             paths: Vec::new(),
             sites: Vec::new(),
             input_memory: None,
@@ -1128,6 +1413,95 @@ impl Drop for ContextGuard<'_> {
 /// The context installed on this thread, when one is.
 pub(crate) fn installed() -> Option<Arc<Context>> {
     INSTALLED.with(|slot| slot.borrow().clone())
+}
+
+/// What a call folds into its fingerprint ([`fold_installed`]).
+pub(crate) struct Folder<'a> {
+    state: &'a mut State,
+    print: u64,
+}
+
+impl Folder<'_> {
+    /// Folds `word`.
+    pub(crate) fn word(&mut self, word: u64) {
+        self.print = crate::fingerprint::fold(self.print, word);
+    }
+
+    /// Folds `text`.
+    pub(crate) fn text(&mut self, text: &str) {
+        self.print = crate::fingerprint::fold_text(self.print, text);
+    }
+
+    /// Folds the module of `key` as the call being recorded reached it: one more than its place
+    /// among the modules the innermost call reached, in the order it reached them, and zero for
+    /// a launch outside any call, whose entry names the module itself. The entry names the key,
+    /// so the fingerprint holds which of the call's modules each launch launched, and not which
+    /// source each was compiled from.
+    pub(crate) fn module(&mut self, key: &compile::Key) {
+        let place = self
+            .state
+            .reached
+            .last()
+            .and_then(|reached| reached.iter().position(|reached| reached == key))
+            .map_or(0, |place| place as u64 + 1);
+        self.word(place);
+    }
+
+    /// Folds the device address `address` as it folds across equal ranges
+    /// ([`crate::fingerprint::canonical`]), and keeps the owner of the range it lies in.
+    pub(crate) fn address(&mut self, address: u64) {
+        let (canonical, owner) = crate::fingerprint::canonical(address);
+        self.word(canonical);
+        if let Some(owner) = owner
+            && !self
+                .state
+                .referenced
+                .iter()
+                .any(|held| Arc::ptr_eq(held, &owner))
+        {
+            self.state.referenced.push(owner);
+        }
+    }
+}
+
+/// Folds what `fold` states into the fingerprint of the innermost call the installed context
+/// records, or into the last entry of its table when no call is active (a module launched outside
+/// any operator); nothing when no context is installed or none records a launch table.
+pub(crate) fn fold_installed(fold: impl FnOnce(&mut Folder<'_>)) {
+    INSTALLED.with(|slot| {
+        let slot = slot.borrow();
+        let Some(context) = slot.as_ref() else {
+            return;
+        };
+        if !context.recording.load(Ordering::Acquire) {
+            return;
+        }
+
+        let mut state = context.state();
+        let print = match state.folding.last() {
+            Some(print) => *print,
+            None => match state.launches.as_ref().and_then(|launches| launches.last()) {
+                Some(entry) => entry.4,
+                None => return,
+            },
+        };
+        let mut folder = Folder {
+            state: &mut state,
+            print,
+        };
+        fold(&mut folder);
+        let print = folder.print;
+
+        if let Some(top) = state.folding.last_mut() {
+            *top = print;
+        } else if let Some(entry) = state
+            .launches
+            .as_mut()
+            .and_then(|launches| launches.last_mut())
+        {
+            entry.4 = print;
+        }
+    });
 }
 
 /// The context installed on this thread, which `operation` needs.
@@ -1206,7 +1580,11 @@ mod context_tests {
     fn a_forward_addresses_each_axis_and_returns_to_the_one_before() {
         let context = Context::meta(None);
         context
-            .set_axes(vec![(None, 1, 2), (None, 0, 0), (None, 3, 4)])
+            .set_axes(vec![
+                super::Member::new(None, 1, 2),
+                super::Member::new(None, 0, 0),
+                super::Member::new(None, 3, 4),
+            ])
             .unwrap();
         let _guard = context.enter();
         assert_eq!(split(), Some((1, 2)));
@@ -1684,6 +2062,32 @@ impl CudaRecording {
         })
     }
 
+    /// A recording of the same forward whose kernel nodes launch other functions: each segment's
+    /// template copied with the node of every pair's first function launching its second
+    /// ([`platform::Graph::with_functions`]), each break's host work the same. The copy is not
+    /// instantiated, and this recording and its executables are left as they are. Returns the
+    /// copy and the number of kernel nodes whose function it replaced.
+    fn with_functions(&self, functions: &[(&Function, Retarget<'_>)]) -> Result<(Self, usize)> {
+        let mut segments = Vec::with_capacity(self.segments.len());
+        let mut replaced = 0;
+        for segment in &self.segments {
+            let (template, nodes) = segment.template.with_functions(functions)?;
+            replaced += nodes;
+            segments.push(Segment {
+                exec: None,
+                template,
+                then: segment.then.clone(),
+            });
+        }
+        Ok((
+            Self {
+                segments,
+                kernel_nodes: self.kernel_nodes,
+            },
+            replaced,
+        ))
+    }
+
     /// Launches every segment on `stream`, after the work already queued on it, and between two
     /// segments runs the host work of the break that separates them.
     ///
@@ -1731,6 +2135,47 @@ impl Recording for CudaRecording {
     fn segments(&self) -> usize {
         self.segments.len()
     }
+}
+
+/// The recording of the forward `recording` captured with each pair of `replaced` taking effect:
+/// every kernel node that launches the cubin of a pair's first module launches the second's, a
+/// module compiled from another source for the same calls, with that module's own block and
+/// dynamic shared memory over the node's grid and arguments ([`Image::replacement`] states when
+/// it may). The recording itself, and every executable of it, is left as it is, so the copy is
+/// instantiated beside it and the two serve their generations side by side. Returns the copy
+/// and the number of kernel nodes whose function it replaced; a meta forward's recording, which
+/// launches nothing, is copied as it is.
+///
+/// # Errors
+///
+/// [`Error::KernelForm`] for a pair of a native module, whose launches only a capture records;
+/// the driver's refusal of a copy.
+pub fn retarget(
+    recording: &dyn Recording,
+    replaced: &[(Arc<Image>, Arc<Image>)],
+) -> Result<(Box<dyn Recording>, usize)> {
+    if recording.as_any().is::<MetaRecording>() {
+        return Ok((Box::new(MetaRecording), 0));
+    }
+    let recording = recording
+        .as_any()
+        .downcast_ref::<CudaRecording>()
+        .ok_or_else(|| Error::Break("a recording of no device this backend captures".into()))?;
+
+    let mut functions = Vec::with_capacity(replaced.len());
+    for (kept, next) in replaced {
+        let native = |image: &Image| Error::KernelForm {
+            operator: "launch",
+            kernel: image.name().to_owned(),
+            expected: "cubin",
+            actual: "native",
+        };
+        let (function, _) = kept.retarget().ok_or_else(|| native(kept))?;
+        let (_, retarget) = next.retarget().ok_or_else(|| native(next))?;
+        functions.push((function, retarget));
+    }
+    let (copy, nodes) = recording.with_functions(&functions)?;
+    Ok((Box::new(copy), nodes))
 }
 
 /// What a meta forward records: nothing, since it launches nothing. Its replay performs nothing.
