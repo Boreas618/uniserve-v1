@@ -65,10 +65,21 @@ pub enum Role {
     /// An engine's main process also states its launch `generation`, the
     /// one its workers state ([`Role::Worker`]), which names its session
     /// among the sessions of its epoch; zero for a head that opens none.
+    ///
+    /// An engine's main process states the `claim` its daemon launched it under, the token its
+    /// workers state: the server opens a session ([`Request::Open`]) and takes a session's
+    /// grants and remote places only from a head that states its deployment's current claim and
+    /// an epoch the claim holds, and binds the session to that head's connection. `None` for the
+    /// claim's holder, which receives the token from its claim, and for a head that opens no
+    /// session.
+    ///
+    /// [`Request::Open`]: crate::protocol::Request::Open
     Head {
         deployment: String,
         epoch: u64,
         generation: u64,
+        #[serde(default)]
+        claim: Option<Claim>,
     },
     /// A worker of `scope` in `epoch`, started by the launch `generation` of
     /// its group, for the head that holds `claim`.

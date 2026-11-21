@@ -1003,6 +1003,7 @@ impl ClaimClient {
             deployment: deployment.to_owned(),
             epoch: 0,
             generation: 0,
+            claim: None,
         };
         Ok(Self {
             client: Client::connect(socket, role)?,

@@ -6,7 +6,11 @@
 //!
 //! - **Sessions.** An engine's main process, a head of its epoch, opens the
 //!   epoch's session ([`Request::Open`]) and gets one queue pair per
-//!   scheduler. The session speaks the server's version of the interface
+//!   scheduler. It opens it only on the host and under its deployment's
+//!   current claim, whose token it states in its hello as its workers do,
+//!   for an epoch the claim holds; the session is then the opening
+//!   connection's, and only that connection grants, withdraws, places remote
+//!   ranks of and closes it. The session speaks the server's version of the interface
 //!   (`storage::runtime::VERSIONS`), whose window its `Open` states; the pool
 //!   refuses any other. The engine closes it ([`Request::Close`]) once its
 //!   workers stopped.
@@ -632,22 +636,30 @@ impl Sessions {
         Ok(Handling::Response(Response::Withdrawn, Vec::new()))
     }
 
-    /// See [`Request::Close`], from the head of `epoch` of `deployment`
-    /// that opened the session of its engine of launch `generation`.
+    /// See [`Request::Close`], from the local head `id` of `epoch` of `deployment`: the session of
+    /// its engine of launch `generation` closes only when `id` is the connection that opened it.
+    /// A session whose opener's connection closed waits for its engine's processes to be out
+    /// ([`Self::settle_gone`]), so no request closes it while a worker of the engine may still
+    /// write its blocks.
     pub(super) fn close_pool(
         &mut self,
+        id: ClientId,
         (deployment, epoch, generation): (&str, u64, u64),
     ) -> Result<Handling, (ErrorKind, String)> {
         let engine = (deployment.to_owned(), epoch, generation);
-        let pool = match self.open.remove(&engine) {
-            Some((_, pool)) => Some(pool),
-            None => self.gone.remove(&engine).map(|(pool, _)| pool),
-        };
-        let Some(pool) = pool else {
+        if self.gone.contains_key(&engine) {
             return Err(invalid(&format!(
-                "no session of engine {generation} of epoch {epoch} of {deployment} is open"
+                "the session of engine {generation} of epoch {epoch} of {deployment} lost its \
+                 opener and closes once the engine's processes are out"
+            )));
+        }
+        let Some(pool) = self.opened_by(&engine, id) else {
+            return Err(invalid(&format!(
+                "this connection opened no session of engine {generation} of epoch {epoch} of \
+                 {deployment}"
             )));
         };
+        self.open.remove(&engine);
         self.versions.remove(&pool);
         self.remote.remove(&engine);
         let rolled = self.epoch_ends(&engine);

@@ -61,14 +61,18 @@ enum HelperRole {
         #[arg(long)]
         fill: u8,
     },
-    /// An engine of epoch `epoch` of deployment `model` that opens the session `open` states
-    /// (its MessagePack, as hexadecimal), attaches owner 1 to group 0 through its first
-    /// scheduler's queue pair, closes its connection and stays until its standard input ends.
+    /// An engine of epoch `epoch` of deployment `model` that opens, under `claim`, the session
+    /// `open` states (its MessagePack, as hexadecimal), attaches owner 1 to group 0 through its
+    /// first scheduler's queue pair, closes its connection and stays until its standard input
+    /// ends.
     Engine {
         #[arg(long)]
         socket: PathBuf,
         #[arg(long)]
         epoch: u64,
+        /// The claim, as hexadecimal.
+        #[arg(long)]
+        claim: String,
         #[arg(long)]
         open: String,
     },
@@ -106,8 +110,9 @@ fn main() -> anyhow::Result<()> {
         HelperRole::Engine {
             socket,
             epoch,
+            claim,
             open,
-        } => engine(&socket, epoch, &open),
+        } => engine(&socket, epoch, &claim, &open),
     }
 }
 
@@ -121,6 +126,14 @@ fn unhex(text: &str) -> anyhow::Result<Vec<u8>> {
         .step_by(2)
         .map(|at| Ok(u8::from_str_radix(&text[at..at + 2], 16)?))
         .collect()
+}
+
+/// The claim whose token `text` states, hexadecimal.
+fn claim_of(text: &str) -> anyhow::Result<Claim> {
+    let token = unhex(text)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("a claim is 16 bytes"))?;
+    Ok(Claim(token))
 }
 
 /// Says the client is ready: one byte on standard output.
@@ -138,11 +151,7 @@ fn writer(
     key: &str,
     (bytes, fill): (u64, u8),
 ) -> anyhow::Result<()> {
-    let claim = Claim(
-        unhex(claim)?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("a claim is 16 bytes"))?,
-    );
+    let claim = claim_of(claim)?;
     let key = Key(unhex(key)?
         .try_into()
         .map_err(|_| anyhow::anyhow!("a key is 32 bytes"))?);
@@ -186,7 +195,7 @@ fn writer(
     }
 }
 
-fn engine(socket: &std::path::Path, epoch: u64, open: &str) -> anyhow::Result<()> {
+fn engine(socket: &std::path::Path, epoch: u64, claim: &str, open: &str) -> anyhow::Result<()> {
     let open: Open =
         ::storage::protocol::decode::<::storage::runtime::Open>(&unhex(open)?)?;
     let mut engine = Client::connect(
@@ -195,6 +204,7 @@ fn engine(socket: &std::path::Path, epoch: u64, open: &str) -> anyhow::Result<()
             deployment: "model".into(),
             epoch,
             generation: 0,
+            claim: Some(claim_of(claim)?),
         },
     )?;
     let (_, descriptors) = engine.open_pool(open)?;

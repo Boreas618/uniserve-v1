@@ -661,6 +661,7 @@ pub(crate) fn start(
         &launch.deployment,
         launch.epoch,
         launch.engine,
+        storage.claim,
     )?;
     let pairs = head.open(layout(launch, &ranks)?)?;
     let (open, opened) = head
@@ -913,6 +914,7 @@ fn start_peer(
         &launch.deployment,
         launch.epoch,
         launch.engine,
+        storage.claim,
     )?;
     hosts.open_hosts(&open)?;
 

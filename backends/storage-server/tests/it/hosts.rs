@@ -62,10 +62,10 @@ fn two_hosts(
     let [_, (first, first_storage), (second, second_storage)] =
         handoff_ranks(&importer.socket, importer_claim);
 
-    let mut prefill_engine = engine_head(&lender.socket, 0);
+    let mut prefill_engine = engine_head(&lender.socket, 0, lender_claim);
     let (prefill_opened, descriptors) = prefill_engine.open_pool(layout(0)).unwrap();
     let mut prefill_schedulers = Scheduler::all(&prefill_opened, descriptors);
-    let mut decode_engine = engine_head(&importer.socket, 0);
+    let mut decode_engine = engine_head(&importer.socket, 0, importer_claim);
     let (decode_opened, descriptors) = decode_engine.open_pool(layout(0)).unwrap();
     let mut decode_schedulers = Scheduler::all(&decode_opened, descriptors);
 
@@ -242,6 +242,7 @@ fn a_crossing_copies_a_product_into_a_main_process_of_another_host_through_that_
     // its host's Storage Server; the head states where the reader's lies.
     let buffers = [memfd(&[0; 1024]), memfd(&[0; 1024])];
     let mut ranks = Vec::new();
+    let mut claims = Vec::new();
     for ((server, group, name), buffer) in [(&here, "writer", 10), (&there, "reader", 11)]
         .into_iter()
         .zip(&buffers)
@@ -249,6 +250,7 @@ fn a_crossing_copies_a_product_into_a_main_process_of_another_host_through_that_
         let claim = head(&server.socket)
             .claim(Claimant::Head, 0, vec![scope(group, 0)], Vec::new())
             .unwrap();
+        claims.push(claim);
         let mut worker = rank(&server.socket, group, 0, claim);
         let buffer_tensor = tensor(key(name), "products", 0, 0, Sharing::Private);
         worker
@@ -265,7 +267,7 @@ fn a_crossing_copies_a_product_into_a_main_process_of_another_host_through_that_
             None,
         )
         .unwrap();
-    let mut engine = engine_head(&here.socket, 0);
+    let mut engine = engine_head(&here.socket, 0, claims[0]);
     let (opened, descriptors) = engine.open_pool(processes()).unwrap();
     engine
         .place_remote(

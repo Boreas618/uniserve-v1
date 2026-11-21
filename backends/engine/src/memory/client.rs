@@ -169,6 +169,9 @@ impl StorageClient {
     /// main process of the engine its daemon started at launch `generation`
     /// (`EngineArgs::engine`), whose ranks state the same generation. The generation names the
     /// engine's session among those of its epoch (a standby's beside the serving engine's).
+    /// The head states `claim`, the token of the claim its daemon holds at that server
+    /// ([`StorageLaunch::claim`]): the server opens the engine's session only under the
+    /// deployment's current claim.
     ///
     /// # Errors
     ///
@@ -178,11 +181,13 @@ impl StorageClient {
         deployment: &str,
         epoch: u64,
         generation: u64,
+        claim: [u8; 16],
     ) -> anyhow::Result<Self> {
         let role = Role::Head {
             deployment: deployment.to_owned(),
             epoch,
             generation,
+            claim: Some(Claim(claim)),
         };
         let client = Client::connect(socket, role).with_context(|| {
             format!(
@@ -1753,6 +1758,7 @@ mod tests {
                 deployment: DEPLOYMENT.into(),
                 epoch: EPOCH,
                 generation: 6,
+                claim: None,
             },
         )
         .unwrap();
@@ -1884,6 +1890,7 @@ mod tests {
                 deployment: DEPLOYMENT.into(),
                 epoch: EPOCH,
                 generation: 6,
+                claim: None,
             },
         )
         .unwrap();

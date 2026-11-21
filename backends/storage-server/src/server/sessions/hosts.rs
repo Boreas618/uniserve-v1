@@ -119,6 +119,7 @@ fn transfer(
         deployment,
         epoch,
         generation: 0,
+        claim: None,
     };
     let mut client = Client::connect_remote(endpoint, role)?;
 
@@ -269,6 +270,7 @@ fn pages_there(
         deployment,
         epoch,
         generation: 0,
+        claim: None,
     };
     let mut client = Client::connect_remote(endpoint, role)?;
     let mut tasks = Vec::with_capacity(parts.len());

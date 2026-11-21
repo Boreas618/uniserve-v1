@@ -147,6 +147,8 @@ struct Daemon {
     requests: Connection,
     processes: Connection,
     _claim: storage::ClaimClient,
+    /// The claim's token, which a head of the engine's epoch states to open a session.
+    token: storage::Claim,
 }
 
 /// Starts the built `uniserve engine` with `launch`, written into `directory` and passed as the
@@ -295,17 +297,24 @@ fn started(
         requests,
         processes,
         _claim: claim_client,
+        token,
     }
 }
 
 /// Whether `storage` holds the session of the engine of launch `generation` of `epoch`: a head of
 /// that engine cannot open one again while it is open, or while its processes have not left.
-fn holds_session(storage: &StorageServer, epoch: u64, generation: u64) -> bool {
+fn holds_session(
+    storage: &StorageServer,
+    epoch: u64,
+    generation: u64,
+    claim: storage::Claim,
+) -> bool {
     let mut head = engine::memory::client::StorageClient::connect_head(
         &storage.socket,
         DEPLOYMENT,
         epoch,
         generation,
+        claim.0,
     )
     .unwrap();
     let empty = storage::runtime::Open {
@@ -351,6 +360,7 @@ fn an_engine_started_on_the_meta_device_serves_and_shuts_down() {
         mut requests,
         mut processes,
         _claim: _held,
+        token,
     } = started(directory.path(), &launch, &storage, &[]);
 
     // The start ends serving: `Serving` with what it serves on the request interface, and the
@@ -431,7 +441,7 @@ fn an_engine_started_on_the_meta_device_serves_and_shuts_down() {
     assert!(status.success(), "the engine exited with {status}");
 
     // The epoch's session is open no more: a head of the epoch opens one again.
-    assert!(!holds_session(&storage, launch.epoch, launch.engine));
+    assert!(!holds_session(&storage, launch.epoch, launch.engine, token));
 }
 
 /// The bound of each step of an engine on a device: its start reads and maps the release's
@@ -475,6 +485,7 @@ fn an_engine_on_a_device_shut_down_while_asleep_exits_in_order() {
         mut requests,
         processes: _processes,
         _claim: _held,
+        token,
     } = started(directory.path(), &launch, &storage, &[]);
 
     // A start on a device captures its graphs and creates its KV cache before it serves.
@@ -519,7 +530,7 @@ fn an_engine_on_a_device_shut_down_while_asleep_exits_in_order() {
         .unwrap();
     let status = engine.exited(DEVICE_BOUND);
     assert!(status.success(), "the engine exited with {status}");
-    assert!(!holds_session(&storage, launch.epoch, launch.engine));
+    assert!(!holds_session(&storage, launch.epoch, launch.engine, token));
 
     let left: Vec<&PathBuf> = shared.iter().filter(|path| path.exists()).collect();
     assert!(
@@ -582,6 +593,7 @@ fn an_engine_of_a_dedicated_expert_group_releases_its_exchange_when_it_shuts_dow
         mut requests,
         processes: _processes,
         _claim: _held,
+        token: _,
     } = started(directory.path(), &launch, &storage, &[]);
     until(&mut requests, DEVICE_BOUND, |kind| match kind {
         from_engine::Kind::State(state) if state.state == wire::EngineState::Serving as i32 => {
@@ -795,8 +807,8 @@ fn both_shut_down(a: &mut Daemon, b: &mut Daemon, storage: [(&StorageServer, u64
     assert!(status.success(), "the scheduler node exited with {status}");
     let status = b.engine.exited(LONG);
     assert!(status.success(), "the peer exited with {status}");
-    for (storage, engine) in storage {
-        assert!(!holds_session(storage, epoch, engine));
+    for ((storage, engine), token) in storage.into_iter().zip([a.token, b.token]) {
+        assert!(!holds_session(storage, epoch, engine, token));
     }
 }
 
@@ -830,8 +842,8 @@ fn an_epoch_of_two_processes_of_one_host_standing_for_two_hosts_serves_and_shuts
 
     // The scheduler node holds the epoch's session; the peer's host holds the session of its
     // host regions, where the peer's ranks take their parts.
-    assert!(holds_session(&storage_a, head.epoch, head.engine));
-    assert!(holds_session(&storage_b, peer.epoch, peer.engine));
+    assert!(holds_session(&storage_a, head.epoch, head.engine, a.token));
+    assert!(holds_session(&storage_b, peer.epoch, peer.engine, b.token));
 
     // A sleep and a wake reach the peer's ranks as well as the scheduler node's.
     let resize = |id, change: wire::CacheChange| {
@@ -912,8 +924,8 @@ fn media_epoch_serves_and_shuts_down(deployment: Deployment, peer_rank: u32) {
     );
     let mut b = started(&there, &peer, &storage_b, &[]);
     both_serve(&mut a, &mut b);
-    assert!(holds_session(&storage_a, head.epoch, head.engine));
-    assert!(holds_session(&storage_b, peer.epoch, peer.engine));
+    assert!(holds_session(&storage_a, head.epoch, head.engine, a.token));
+    assert!(holds_session(&storage_b, peer.epoch, peer.engine, b.token));
 
     let storage = [(&storage_a, head.engine), (&storage_b, peer.engine)];
     both_shut_down(&mut a, &mut b, storage, head.epoch);
