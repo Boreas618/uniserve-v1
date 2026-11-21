@@ -24,12 +24,12 @@ dependencies = [
     # CuTe DSL compiles a kernel package to a host launcher object, which the
     # package links with the dialect runtime into a native module (design
     # section 5.3).
-    "nvidia-cutlass-dsl[cu13]==4.6.2",
-    # FlashInfer 0.6.18 (its trtllm-gen launch code, MoE sort and unpermute
-    # sources, and the MegaMoE CuTe DSL kernel the `megamoe` pin reads) and
-    # FlashAttention-4 4.0.0b30 are the sources of the packages that import
-    # them; they are pinned here, not in the serving environment.
-    "flashinfer-python==0.6.18",
+    "nvidia-cutlass-dsl[cu13]==4.8.0",
+    # FlashInfer 0.7.3 (its trtllm-gen launch code, MoE sort and unpermute
+    # sources, and trtllm-gen FMHA/BMM artifact metadata) and FlashAttention-4
+    # 4.0.0b30 are the sources of the packages that import them; they are pinned
+    # here, not in the serving environment.
+    "flashinfer-python==0.7.3",
     "flash-attn-4[cu13]==4.0.0b30",
     # The pinned sources' fetcher asks for each file through urllib3's retry
     # policy, and applies a package's patch to a staged copy with patch-ng.
