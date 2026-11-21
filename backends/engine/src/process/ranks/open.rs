@@ -281,6 +281,7 @@ fn open_rank(
         .collect();
     let (_, fraction) = model_runner.fractions()?;
     let peers = model_runner.peers(device)?;
+    let kv_peers = model_runner.kv_peers(device)?;
     let mut pool = GraphPool::open(
         Arc::clone(&client),
         (device, &peers),
@@ -293,7 +294,7 @@ fn open_rank(
     // Step 18: the cache, whose segments the rank maps or creates at the Storage Server.
     let stream =
         Stream::new(device).with_context(|| format!("creating device {}'s stream", device.0))?;
-    let mut cache = KvCacheMemory::open(cache_config, (device, &peers), &*client, &stream)
+    let mut cache = KvCacheMemory::open(cache_config, (device, &kv_peers), &*client, &stream)
         .context("opening the rank's KV cache")?;
     tracing::info!(
         rank = model_runner.rank(),

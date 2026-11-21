@@ -67,7 +67,7 @@ fn succeeded(submission: crate::worker::Result<Submission>) {
 
 /// The ranks of `launch`'s process loaded onto the meta device to their division.
 pub(crate) fn loaded(launch: &EngineArgs) -> Vec<LoadedRank> {
-    let model_runner = ModelRunner::of(launch).unwrap();
+    let model_runner = ModelRunner::of(launch, None).unwrap();
 
     load_ranks(model_runner.ranks().unwrap(), META, launch, Meeting::Local).unwrap()
 }

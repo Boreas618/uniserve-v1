@@ -88,6 +88,19 @@ pub(crate) fn graph_buckets(
     builtins: &proto::config::Package,
     package: Option<&proto::config::Package>,
 ) -> Result<Buckets> {
+    graph_buckets_with_modules(config, cuda_graph, drafts, builtins, package, None)
+}
+
+/// Same as [`graph_buckets`], reusing already-loaded `(builtins, package)` Wasm modules when
+/// supplied by the caller so startup does not contend on or duplicate module loading.
+pub(crate) fn graph_buckets_with_modules(
+    config: &proto::config::EngineConfig,
+    cuda_graph: &proto::config::CudaGraphConfig,
+    drafts: u32,
+    builtins: &proto::config::Package,
+    package: Option<&proto::config::Package>,
+    loaded: Option<(&registry::Module, Option<&registry::Module>)>,
+) -> Result<Buckets> {
     let rows: Option<Vec<u32>> = cuda_graph
         .decode_batch_sizes
         .as_ref()
@@ -114,7 +127,14 @@ pub(crate) fn graph_buckets(
         bail!("{refusal}");
     }
 
-    let (builtins_mod, package_mod) = runner_modules(builtins, package)?;
+    let owned;
+    let (builtins_mod, package_mod) = match loaded {
+        Some(pair) => pair,
+        None => {
+            owned = runner_modules(builtins, package)?;
+            (&owned.0, owned.1.as_ref())
+        }
+    };
     let options = uniserve::runner::RunnerOptions {
         decode_batch_sizes: rows,
         prefill_token_sizes: tokens,
@@ -123,7 +143,7 @@ pub(crate) fn graph_buckets(
         expert_beside: 0,
     };
     let buckets = crate::runner::policy::Policy::plan_buckets(
-        (&builtins_mod, package_mod.as_ref()),
+        (builtins_mod, package_mod),
         &[],
         (rows_bound, tokens_bound),
         &options,
