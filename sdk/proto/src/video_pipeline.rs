@@ -5,7 +5,7 @@
 
 pub use uniserve::video::{
     AudioFormat, Block, Clip, Component, ConditionBounds, ConditionMediaKind, ConditionPiece,
-    ConditionShape, Description, EncoderLayout, Encoding, Extent, LatentShape, Layout,
+    ConditionShape, Description, EncoderLayout, Extent, LatentShape, Layout,
     LayoutCapacity, METHODS, MediaFormat, Partition, PatchFormat, Phase, Pipeline, PixelNorm,
-    Precision, Product, ProductSpec, RequestKind, Splice, Step, VideoRequest, VisionTokens, method,
+    Product, ProductSpec, RequestKind, Splice, Step, VideoRequest, VisionTokens, method,
 };

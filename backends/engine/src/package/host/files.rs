@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use nn::WeightLoader;
-use nn::weights::{PartBlock, WeightLayout, WeightSource};
+use nn::weights::{Layout, PartBlock, WeightSource};
 use tensor::{DType, Shape, Tensor};
 use uniserve::mesh::Split;
 
@@ -128,10 +128,11 @@ pub(super) fn read_tensor(
     loader: &WeightLoader<'_>,
     name: &str,
     pinned: Option<DType>,
+    layout: Layout,
 ) -> Result<Tensor, String> {
     let checkpoint = loader.checkpoint();
-    if holds(checkpoint, name) {
-        return read_stored(loader, name, pinned)
+    if holds_own(checkpoint, name) {
+        return read_stored(loader, name, pinned, layout)
             .map_err(|error| format!("loading `{name}`: {error}"));
     }
 
@@ -141,7 +142,7 @@ pub(super) fn read_tensor(
     let stage = checkpoint
         .stage(component)
         .map_err(|_| format!("the checkpoint holds no tensor `{name}`"))?;
-    if !holds(stage, tensor) {
+    if !holds_own(stage, tensor) {
         return Err(format!(
             "the checkpoint's {component} holds no tensor `{tensor}`"
         ));
@@ -150,7 +151,8 @@ pub(super) fn read_tensor(
         .reborrow(stage)
         .map_err(|error| format!("loading `{name}`: {error}"))?;
 
-    read_stored(&loader, tensor, pinned).map_err(|error| format!("loading `{name}`: {error}"))
+    read_stored(&loader, tensor, pinned, layout)
+        .map_err(|error| format!("loading `{name}`: {error}"))
 }
 
 /// The extents and element type of `checkpoint`'s tensor `name` as a read of it states them
@@ -182,7 +184,7 @@ pub(super) fn staged<'a>(
     parts: &[uniserve::base::Part],
 ) -> Result<(&'a nn::Checkpoint, Vec<uniserve::base::Part>), String> {
     let (first, _) = parts.first().ok_or("a read of no parts")?;
-    if holds(checkpoint, first) {
+    if holds_own(checkpoint, first) {
         return Ok((checkpoint, parts.to_vec()));
     }
 
@@ -206,10 +208,15 @@ pub(super) fn staged<'a>(
 }
 
 /// Whether `checkpoint`'s own shards hold the tensor `name`, stored or weight-normalized.
-pub(super) fn holds(checkpoint: &nn::Checkpoint, name: &str) -> bool {
+fn holds_own(checkpoint: &nn::Checkpoint, name: &str) -> bool {
     let (direction, gain) = weight_normalized(name);
     checkpoint.tensor(name).is_some()
         || (checkpoint.tensor(&direction).is_some() && checkpoint.tensor(&gain).is_some())
+}
+
+/// Whether `checkpoint` (or a pipeline component named by `name`'s prefix) holds the tensor `name`.
+pub(super) fn holds(checkpoint: &nn::Checkpoint, name: &str) -> bool {
+    extents(checkpoint, name).is_some()
 }
 
 /// The tensors PyTorch's weight normalization stores a weight `name` as: its direction and its
@@ -218,18 +225,31 @@ pub(super) fn weight_normalized(name: &str) -> (String, String) {
     (format!("{name}_v"), format!("{name}_g"))
 }
 
-/// The tensor `name` of the shards `loader` reads ([`holds`]): as stored, or, for a weight that
-/// PyTorch's weight normalization parametrizes, the product of its direction and its gain,
-/// computed in FP32.
+/// The tensor `name` of the shards `loader` reads ([`holds_own`]): as stored (arranged in `layout`),
+/// or, for a weight that PyTorch's weight normalization parametrizes, the product of its direction
+/// and its gain, computed in FP32.
 pub(super) fn read_stored(
     loader: &WeightLoader<'_>,
     name: &str,
     pinned: Option<DType>,
+    layout: Layout,
 ) -> Result<Tensor, nn::Error> {
     if let Some(stored) = loader.checkpoint().tensor(name) {
-        return pin(loader.root(), pinned).get(stored.shape.clone(), name);
+        let shape = stored.shape.clone();
+        let source = WeightSource::Region {
+            tensor: name.to_owned(),
+            start: 0,
+            shape: shape.clone(),
+        };
+        return pin(loader.root(), pinned).load(name, &source, layout, &shape, false);
     }
 
+    if layout != Layout::ROW_MAJOR {
+        return Err(nn::Error::Weight {
+            tensor: name.to_owned(),
+            problem: format!("weight-normalized tensor does not support layout `{layout}`"),
+        });
+    }
     let (direction, gain) = weight_normalized(name);
     loader.weight_norm(name, &direction, &gain, Some(pinned.unwrap_or(DType::F32)))
 }
@@ -275,6 +295,7 @@ pub(super) fn read_shard(
     name: &str,
     part: (u32, Split),
     pinned: Option<DType>,
+    layout: Layout,
 ) -> Result<Tensor, String> {
     let (stage, named) = staged(loader.checkpoint(), &[(name.to_owned(), Vec::new())])?;
     let (tensor, _) = named.first().ok_or("a read of no parts")?;
@@ -296,7 +317,7 @@ pub(super) fn read_shard(
                 parts: blocks,
                 shape: shape.clone(),
             },
-            WeightLayout::ROW_MAJOR,
+            layout,
             &shape,
             false,
         )
@@ -310,7 +331,7 @@ pub(super) fn read_select(
     loader: &WeightLoader<'_>,
     parts: &[uniserve::base::Part],
     pinned: Option<DType>,
-    (shape, layout): (&[usize], WeightLayout),
+    (shape, layout): (&[usize], Layout),
 ) -> Result<Tensor, String> {
     // A pipeline's tensor names its component first, whose stage holds it.
     let (stage, parts) = staged(loader.checkpoint(), parts)?;
@@ -354,6 +375,20 @@ pub(super) fn selected(
     dims: &[usize],
     selection: &[(u32, Vec<(u64, u64)>)],
 ) -> Result<(Vec<usize>, Vec<PartBlock>), String> {
+    if dims.is_empty() {
+        if !selection.is_empty() {
+            return Err("cannot select axes from a scalar (rank-0) tensor".to_owned());
+        }
+        return Ok((
+            Vec::new(),
+            vec![PartBlock {
+                start: 0,
+                rows: 1,
+                columns: 1,
+                row_stride: 1,
+            }],
+        ));
+    }
     let rank = dims.len();
     let mut runs: Vec<Vec<(u64, u64)>> = dims
         .iter()
@@ -451,6 +486,7 @@ pub(super) fn concatenated(
             dims(name).ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
         let (shape, held) = selected(&stored, selection)
             .map_err(|problem| format!("selecting `{name}`: {problem}"))?;
+        let shape = if shape.is_empty() { vec![1] } else { shape };
         extents = match extents {
             None => Some(shape),
             Some(mut sum) if sum.get(1..) == shape.get(1..) && !shape.is_empty() => {

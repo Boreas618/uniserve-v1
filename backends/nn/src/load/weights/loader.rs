@@ -7,22 +7,12 @@ use half::{bf16, f16};
 use tensor::{CpuStorage, DType, Shape, Storage, Tensor};
 
 use super::super::checkpoint::{Checkpoint, FileIdentity, TensorLocation};
-use super::super::format::{Declaration, Nvfp4Names, Representation, Scheme};
 use super::super::shards::{dim, last, numel};
 use super::store::{
-    PartBlock, Provenance, RetainedWeights, Span, WeightKey, WeightLayout, WeightSource,
+    Layout, PartBlock, Provenance, RetainedWeights, Rows, Span, Tiles, WeightKey, WeightSource,
     stored_bytes,
 };
 use crate::error::{Error, Result};
-
-/// The shape of `dims`, which are element counts a file's header or a module's widths gave.
-pub(crate) fn extents(dims: &[u64]) -> Shape {
-    Shape::from(
-        dims.iter()
-            .map(|extent| *extent as usize)
-            .collect::<Vec<_>>(),
-    )
-}
 
 /// The boundary between a checkpoint and retained storage: converts a weight once and publishes
 /// it.
@@ -42,17 +32,13 @@ pub struct WeightLoader<'a> {
     /// The element type every weight is read as unless the model pins another: the launch's
     /// explicit choice, or `None` for the checkpoint's own.
     dtype: Option<DType>,
-    /// How the checkpoint stores its weights: what it declares, resolved against its shards;
-    /// dense until a model [`declares`](WeightLoader::declare) one.
-    representation: Representation,
 }
 
 impl<'a> WeightLoader<'a> {
     /// A loader over `checkpoint` publishing to `store`.
     ///
     /// `dtype` is the launch's explicit element type; with none, a weight keeps the checkpoint's
-    /// representation. What a projection is converted to is its stage's declaration's
-    /// ([`Self::declare`], [`Declaration::converted`]).
+    /// representation.
     pub fn new(
         checkpoint: &'a Checkpoint,
         store: &'a dyn RetainedWeights,
@@ -62,42 +48,12 @@ impl<'a> WeightLoader<'a> {
             checkpoint,
             store,
             dtype,
-            representation: Representation::dense(),
         }
     }
 
     /// The checkpoint this loader reads.
     pub fn checkpoint(&self) -> &'a Checkpoint {
         self.checkpoint
-    }
-
-    /// Reads every later weight by `declaration`, resolved against this loader's checkpoint.
-    ///
-    /// The resolution reads the shard headers once: a weight is packed when its shard stores a
-    /// block scale beside it, whatever the declaration's exclusion list says.
-    ///
-    /// # Errors
-    ///
-    /// When the shards store a representation no operator serves, or contradict the
-    /// declaration ([`Declaration::resolve`]).
-    pub fn declare(&mut self, declaration: &Declaration) -> Result<()> {
-        self.representation = declaration.resolve(self.checkpoint)?;
-        Ok(())
-    }
-
-    /// The field spelling of packed NVFP4 weights under the resolved representation.
-    pub fn names(&self) -> Nvfp4Names {
-        self.representation.names()
-    }
-
-    /// The calibrated activation tensor scale of `module` when the export's manifest states it.
-    pub fn activation_scale(&self, module: &str) -> Result<Option<f32>> {
-        self.representation.activation_scale(module)
-    }
-
-    /// How the checkpoint stores the weight named `weight`, by the resolved representation.
-    pub fn scheme(&self, weight: &str) -> Scheme {
-        self.representation.scheme(weight)
     }
 
     /// The builder of the checkpoint's root: its tensors are named as the checkpoint names them,
@@ -151,7 +107,7 @@ impl<'a> WeightLoader<'a> {
         &self,
         name: &str,
         source: &WeightSource,
-        layout: WeightLayout,
+        layout: Layout,
         shape: &Shape,
         pinned: Option<DType>,
         nonzero: bool,
@@ -244,12 +200,13 @@ impl<'a> WeightLoader<'a> {
                 ),
             ));
         }
-        check_layout(name, source, layout)?;
+        check_arrange(name, shape.dims(), layout)?;
+        let held_shape = Shape::from(layout.extents(shape.dims()));
 
-        if let Some(weight) = self.retained(&key, shape)? {
+        if let Some(weight) = self.retained(&key, &held_shape)? {
             return Ok(weight);
         }
-        self.publish_with(&key, shape, |loader| {
+        self.publish_with(&key, &held_shape, |loader| {
             let bytes = loader.gather(&spans)?;
 
             // The region's own bytes, before any conversion: one read, which this load was
@@ -270,17 +227,15 @@ impl<'a> WeightLoader<'a> {
             } else {
                 bytes
             };
-            if layout == WeightLayout::UP_GATE_BLOCK_K || layout == WeightLayout::DOWN_BLOCK_K {
-                let interleaved = layout == WeightLayout::UP_GATE_BLOCK_K;
-                Ok(Cow::Owned(pack_bf16_block_k(
-                    &converted,
-                    shape,
-                    dtype,
-                    interleaved,
-                    name,
-                )?))
-            } else {
+            if layout == Layout::ROW_MAJOR {
                 Ok(Cow::Owned(converted))
+            } else {
+                Ok(Cow::Owned(arrange(
+                    &converted,
+                    shape.dims(),
+                    element as usize,
+                    layout,
+                )?))
             }
         })
     }
@@ -350,7 +305,7 @@ impl<'a> WeightLoader<'a> {
         let key = WeightKey {
             files: self.identities(&names)?,
             dtype,
-            layout: WeightLayout::ROW_MAJOR,
+            layout: Layout::ROW_MAJOR,
             // The logical name first: the double underscore marks a computed weight, so the key
             // is a region neither source names on its own.
             tensors: vec![format!("{name}__weight_norm"), v.to_owned(), g.to_owned()],
@@ -406,7 +361,6 @@ impl<'a> WeightLoader<'a> {
             checkpoint,
             store: self.store,
             dtype: self.dtype,
-            representation: self.representation.clone(),
         })
     }
 
@@ -670,7 +624,7 @@ fn computed_key(name: &str, dtype: DType, shape: &Shape) -> WeightKey {
     WeightKey {
         files: Vec::new(),
         dtype,
-        layout: WeightLayout::ROW_MAJOR,
+        layout: Layout::ROW_MAJOR,
         tensors: vec![name.to_owned()],
         start: 0,
         shape: shape.clone(),
@@ -960,128 +914,178 @@ fn block_spans<'a>(
     Ok(spans)
 }
 
-/// Verifies the loader can produce `layout` from `source`.
-fn check_layout(tensor: &str, source: &WeightSource, layout: WeightLayout) -> Result<()> {
-    match layout {
-        WeightLayout::ROW_MAJOR => Ok(()),
-        WeightLayout::UP_GATE
-        | WeightLayout::DOWN
-        | WeightLayout::UP_GATE_BLOCK_K
-        | WeightLayout::DOWN_BLOCK_K => match source {
-            WeightSource::Parts { .. } | WeightSource::Blocks { .. } => Ok(()),
-            WeightSource::Region { .. } | WeightSource::Strided { .. } => Err(Error::weight(
-                tensor,
-                format!(
-                    "layout {layout} fuses several projections; a single region cannot produce it"
-                ),
-            )),
-        },
-        // The NVFP4 fields are byte buffers: a packed matrix, a fused stack of packed experts or
-        // the strided rows of either are all the same bytes to the product.
-        WeightLayout::NVFP4_VALUES
-        | WeightLayout::NVFP4_SCALES_LINEAR
-        | WeightLayout::NVFP4_SCALES_SWIZZLED => Ok(()),
-        other => Err(Error::weight(
-            tensor,
-            format!("layout `{other}` is not one this loader produces"),
-        )),
+/// Validates that logical extents `shape` satisfy all divisibility and rank invariants required
+/// by [`arrange`] for `layout`.
+pub fn check_arrange(tensor: &str, shape: &[usize], layout: Layout) -> Result<()> {
+    if layout == Layout::ROW_MAJOR {
+        return Ok(());
     }
+    let &[.., rows, cols] = shape else {
+        return Err(Error::weight(
+            tensor,
+            format!("layout `{layout}` requires at least 2 axes, found {shape:?}"),
+        ));
+    };
+    if let Rows::Shuffled { .. } = layout.rows
+        && !rows.is_multiple_of(32)
+    {
+        return Err(Error::weight(
+            tensor,
+            format!("layout `{layout}` requires rows ({rows}) % 32 == 0"),
+        ));
+    }
+    if layout.tiles == Tiles::BlockMajorK && !cols.is_multiple_of(64) {
+        return Err(Error::weight(
+            tensor,
+            format!("layout `{layout}` requires cols ({cols}) % 64 == 0"),
+        ));
+    }
+    Ok(())
 }
 
-/// Repacks a row-major `[experts, rows, cols]` BF16 weight buffer into `trtllm-gen`'s
-/// `BlockMajorK(64)` + `useShuffledMatrix` layout (`[experts, cols/64, rows, 64]`, where each row
-/// `r` is placed at `ValueLayout::{InterleavedShuffled, Shuffled}(128).destination(r, rows)`).
-///
-/// The byte count is preserved identically (`experts * rows * cols * 2`), so zero extra VRAM is
-/// required and each expert remains a contiguous slice along axis 0 for in-place GPU reordering.
-fn pack_bf16_block_k(
-    bytes: &[u8],
-    shape: &Shape,
-    dtype: DType,
-    interleaved: bool,
-    tensor: &str,
-) -> Result<Vec<u8>> {
-    // A block of the contraction is 128 bytes of BF16 values, and the rows are shuffled within
-    // the 128-row epilogue tile every trtllm-gen BF16 routed GEMM is compiled for.
-    const BLOCK_K: usize = 64;
-    const EPILOGUE_M: u32 = 128;
-    const BLOCK_BYTES: usize = BLOCK_K * 2;
-
-    if dtype != DType::BF16 {
-        return Err(Error::weight(
-            tensor,
-            format!(
-                "BlockMajorK expert packing requires bf16, found {}",
-                ops::abi::name(dtype)
-            ),
-        ));
+/// Arranges row-major tensor bytes of logical extents `shape` and element width `element` bytes
+/// into `layout` (`Rows` permutation followed by `Tiles` packing, parallelized across leading
+/// matrix stacks).
+pub fn arrange(bytes: &[u8], shape: &[usize], element: usize, layout: Layout) -> Result<Vec<u8>> {
+    if element == 0 {
+        return Err(Error::weight("", "arrange requires non-zero element width"));
     }
-    let &[experts, rows, cols] = shape.dims() else {
-        return Err(Error::weight(
-            tensor,
-            format!(
-                "BlockMajorK expert packing expects [experts, rows, cols], found {:?}",
-                shape.dims()
-            ),
-        ));
+    if layout == Layout::ROW_MAJOR {
+        return Ok(bytes.to_vec());
+    }
+    check_arrange("", shape, layout)?;
+
+    let &[ref leading @ .., rows, cols] = shape else {
+        unreachable!("check_arrange verified rank >= 2");
     };
-    if !rows.is_multiple_of(EPILOGUE_M as usize) || !cols.is_multiple_of(BLOCK_K) {
+    let matrices = leading.iter().try_fold(1usize, |acc, &dim| {
+        acc.checked_mul(dim)
+            .ok_or_else(|| Error::weight("", "arrange leading extent overflow"))
+    })?;
+    let expected = matrices
+        .checked_mul(rows)
+        .and_then(|v| v.checked_mul(cols))
+        .and_then(|v| v.checked_mul(element))
+        .ok_or_else(|| Error::weight("", "arrange byte length overflow"))?;
+    if bytes.len() != expected {
         return Err(Error::weight(
-            tensor,
+            "",
             format!(
-                "BlockMajorK expert packing requires rows ({rows}) % {EPILOGUE_M} == 0 and \
-                 cols ({cols}) % {BLOCK_K} == 0"
+                "arrange received {} bytes, expected {expected} for {shape:?} ({element} B/elem)",
+                bytes.len()
             ),
         ));
     }
 
-    let layout = if interleaved {
-        ops::fp4::ValueLayout::InterleavedShuffled {
-            epilogue_tile_m: EPILOGUE_M,
-        }
-    } else {
-        ops::fp4::ValueLayout::Shuffled {
-            epilogue_tile_m: EPILOGUE_M,
-        }
-    };
-    let dest_rows: Vec<usize> = (0..rows)
-        .map(|r| layout.destination(r as u64, rows as u64) as usize)
-        .collect();
-    let k_blocks = cols / BLOCK_K;
-    let expert_bytes = rows * cols * 2;
-    let mut out = vec![0u8; bytes.len()];
+    let held_shape = layout.extents(shape);
+    let held_elems = held_shape.iter().try_fold(1usize, |acc, &dim| {
+        acc.checked_mul(dim)
+            .ok_or_else(|| Error::weight("", "arrange output extent overflow"))
+    })?;
+    let held_bytes = held_elems
+        .checked_mul(element)
+        .ok_or_else(|| Error::weight("", "arrange output byte length overflow"))?;
+    if matrices == 0 || rows == 0 || cols == 0 {
+        return Ok(vec![0u8; held_bytes]);
+    }
 
-    // Pack experts in parallel across available host cores so cold BF16 MoE loads stay fast.
-    let workers = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
-        .clamp(1, experts.max(1));
-    let chunk_experts = experts.div_ceil(workers);
-    let dest_rows_ref = dest_rows.as_slice();
-    std::thread::scope(|scope| {
-        for (chunk_idx, dst_chunk) in out.chunks_mut(chunk_experts * expert_bytes).enumerate() {
-            let start_e = chunk_idx * chunk_experts;
-            let count = dst_chunk.len() / expert_bytes;
-            let src_chunk = &bytes[start_e * expert_bytes..(start_e + count) * expert_bytes];
-            scope.spawn(move || {
-                for local_e in 0..count {
-                    let src_expert =
-                        &src_chunk[local_e * expert_bytes..(local_e + 1) * expert_bytes];
-                    let dst_expert =
-                        &mut dst_chunk[local_e * expert_bytes..(local_e + 1) * expert_bytes];
-                    for (src_r, &dst_r) in dest_rows_ref.iter().enumerate() {
-                        let src_row = &src_expert[src_r * cols * 2..(src_r + 1) * cols * 2];
-                        for kb in 0..k_blocks {
-                            let dst_off = (kb * rows + dst_r) * BLOCK_BYTES;
-                            dst_expert[dst_off..dst_off + BLOCK_BYTES].copy_from_slice(
-                                &src_row[kb * BLOCK_BYTES..(kb + 1) * BLOCK_BYTES],
-                            );
+    // Step 1: compute row destination permutation table for each matrix.
+    let dest_rows: Vec<usize> = match layout.rows {
+        Rows::Stored => (0..rows).collect(),
+        Rows::Shuffled { gated } => {
+            let half = rows / 2;
+            (0..rows)
+                .map(|r| {
+                    let interleaved = if gated {
+                        if r < half {
+                            2 * r
+                        } else {
+                            2 * (r - half) + 1
                         }
-                    }
-                }
-            });
+                    } else {
+                        r
+                    };
+                    (interleaved / 32) * 32 + (interleaved % 4) * 8 + (interleaved % 32) / 4
+                })
+                .collect()
         }
-    });
+    };
+
+    // Step 2: apply tile layout per matrix, parallelizing across leading matrix stacks.
+    let src_matrix_bytes = rows * cols * element;
+    let dst_matrix_bytes = held_bytes / matrices;
+    let mut out = vec![0u8; held_bytes];
+
+    let arrange_matrix = |src: &[u8], dst: &mut [u8]| match layout.tiles {
+        Tiles::RowMajor => {
+            let row_bytes = cols * element;
+            for (src_r, &dst_r) in dest_rows.iter().enumerate() {
+                dst[dst_r * row_bytes..(dst_r + 1) * row_bytes]
+                    .copy_from_slice(&src[src_r * row_bytes..(src_r + 1) * row_bytes]);
+            }
+        }
+        Tiles::BlockMajorK => {
+            const BLOCK_K: usize = 64;
+            let k_blocks = cols / BLOCK_K;
+            let block_bytes = BLOCK_K * element;
+            let row_bytes = cols * element;
+            for (src_r, &dst_r) in dest_rows.iter().enumerate() {
+                let src_row = &src[src_r * row_bytes..(src_r + 1) * row_bytes];
+                for kb in 0..k_blocks {
+                    let dst_off = (kb * rows + dst_r) * block_bytes;
+                    dst[dst_off..dst_off + block_bytes]
+                        .copy_from_slice(&src_row[kb * block_bytes..(kb + 1) * block_bytes]);
+                }
+            }
+        }
+        Tiles::Swizzled => {
+            let padded_cols = cols.div_ceil(4) * 4;
+            for (src_r, &dst_r) in dest_rows.iter().enumerate() {
+                let tile_row = (dst_r / 128) * (128 * padded_cols)
+                    + (dst_r % 32) * 16
+                    + ((dst_r % 128) / 32) * 4;
+                let src_row_base = src_r * cols;
+                for c in 0..cols {
+                    let dst_elem = tile_row + (c / 4) * 512 + (c % 4);
+                    let src_off = (src_row_base + c) * element;
+                    let dst_off = dst_elem * element;
+                    dst[dst_off..dst_off + element]
+                        .copy_from_slice(&src[src_off..src_off + element]);
+                }
+            }
+        }
+    };
+
+    if matrices == 1 {
+        arrange_matrix(bytes, &mut out);
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .clamp(1, matrices);
+        let chunk_matrices = matrices.div_ceil(workers);
+        let arrange_ref = &arrange_matrix;
+        std::thread::scope(|scope| {
+            for (chunk_idx, dst_chunk) in
+                out.chunks_mut(chunk_matrices * dst_matrix_bytes).enumerate()
+            {
+                let start_m = chunk_idx * chunk_matrices;
+                let count = dst_chunk.len() / dst_matrix_bytes;
+                let src_chunk =
+                    &bytes[start_m * src_matrix_bytes..(start_m + count) * src_matrix_bytes];
+                scope.spawn(move || {
+                    for local_m in 0..count {
+                        let src_m =
+                            &src_chunk[local_m * src_matrix_bytes..(local_m + 1) * src_matrix_bytes];
+                        let dst_m = &mut dst_chunk
+                            [local_m * dst_matrix_bytes..(local_m + 1) * dst_matrix_bytes];
+                        arrange_ref(src_m, dst_m);
+                    }
+                });
+            }
+        });
+    }
+
     Ok(out)
 }
 
@@ -1296,7 +1300,7 @@ mod tests {
         let key = WeightKey {
             files: vec![file.clone()],
             dtype: DType::BF16,
-            layout: WeightLayout::UP_GATE,
+            layout: Layout::new(Rows::Shuffled { gated: true }, Tiles::BlockMajorK),
             tensors: vec!["up".to_owned(), "gate".to_owned()],
             start: 0,
             shape: Shape::from((128, 1536, 2048)),
@@ -1307,7 +1311,7 @@ mod tests {
         assert_eq!(
             key.to_string(),
             format!(
-                "{file}|bf16|up_gate|up+gate[0..{}][128, 1536, 2048]",
+                "{file}|bf16|up_gate_block_k|up+gate[0..{}][128, 1536, 2048]",
                 128 * 1536 * 2048
             )
         );
@@ -1520,7 +1524,7 @@ impl<'l, 'a> VarBuilder<'l, 'a> {
             start: first as u64 * row,
             shape: shape.clone(),
         };
-        self.load(&tensor, &source, WeightLayout::ROW_MAJOR, &shape, false)
+        self.load(&tensor, &source, Layout::ROW_MAJOR, &shape, false)
     }
 
     /// The weight `name` gathered from `source` in `layout`, as a tensor of `shape`, at this
@@ -1531,17 +1535,15 @@ impl<'l, 'a> VarBuilder<'l, 'a> {
     ///
     /// # Errors
     ///
-    /// As [`WeightLoader::load`], and when a tensor the source names is stored packed in a
-    /// scheme a dense read cannot state.
+    /// As [`WeightLoader::load`].
     pub fn load(
         &self,
         name: &str,
         source: &WeightSource,
-        layout: WeightLayout,
+        layout: Layout,
         shape: &Shape,
         nonzero: bool,
     ) -> Result<Tensor> {
-        self.refuse_packed(&source_names(source))?;
         self.loader
             .load(name, source, layout, shape, self.dtype, nonzero)
     }
@@ -1551,10 +1553,9 @@ impl<'l, 'a> VarBuilder<'l, 'a> {
     ///
     /// # Errors
     ///
-    /// As [`WeightLoader::weight_norm`], and when the weight is stored packed.
+    /// As [`WeightLoader::weight_norm`].
     pub fn weight_norm(&self, name: &str) -> Result<Tensor> {
         let tensor = self.name(name);
-        self.refuse_packed(std::slice::from_ref(&tensor))?;
 
         let (value, gain) = (format!("{tensor}_v"), format!("{tensor}_g"));
         self.loader.weight_norm(&tensor, &value, &gain, self.dtype)
@@ -1614,12 +1615,6 @@ impl<'l, 'a> VarBuilder<'l, 'a> {
             .writable_zeros(&self.name(name), dtype, &shape.into())
     }
 
-    /// How the checkpoint stores this module's `name`, by the declaration the model's loader
-    /// was given: what a module that has an encoded form chooses its representation by.
-    pub fn scheme(&self, name: &str) -> Scheme {
-        self.loader.scheme(&self.name(name))
-    }
-
     /// The single positive scale this module's `name` holds ([`WeightLoader::tensor_scale`]).
     ///
     /// # Errors
@@ -1632,30 +1627,6 @@ impl<'l, 'a> VarBuilder<'l, 'a> {
     /// The loader, for a module that reads its own packed fields.
     pub fn loader(&self) -> &'l WeightLoader<'a> {
         self.loader
-    }
-
-    /// Refuses a dense read of a weight the checkpoint stores packed, or that the declaration
-    /// converts at load.
-    fn refuse_packed(&self, names: &[String]) -> Result<()> {
-        match names
-            .iter()
-            .map(|name| (name, self.loader.scheme(name)))
-            .find(|(_, scheme)| *scheme != Scheme::Dense)
-        {
-            None => Ok(()),
-            Some((name, Scheme::DynamicFp8 | Scheme::DynamicNvfp4)) => Err(Error::weight(
-                name,
-                "the precision policy converts this weight at load, and the module reading it \
-                 has no encoded form: reading it as dense would serve another precision than the \
-                 policy states. Select the checkpoint's own representation for its module",
-            )),
-            Some((name, _)) => Err(Error::weight(
-                name,
-                "the checkpoint stores this weight packed, and the module reading it has no \
-                 encoded form: reading it as dense would read packed E2M1 as a matrix. Load a \
-                 checkpoint whose calibration excludes it",
-            )),
-        }
     }
 }
 

@@ -8,12 +8,9 @@
 //!
 //! ## The layout
 //!
-//! [`WeightLayout`] is the reading operator's arrangement of the bytes, named by the operator and
-//! filed with the weight. The checkpoint's own tensors are laid out per model framework (an
-//! expert's gate and up projections are separate matrices, gate first); an operator that reads
-//! one fused `[experts, 2·intermediate, hidden]` weight with the up projection first declares
-//! [`WeightLayout::UP_GATE`] and the loader produces that arrangement from the checkpoint's
-//! parts, once, before the bytes are published.
+//! [`Layout`] is the reading operator's arrangement of the bytes, named by the operator and filed
+//! with the weight. The loader applies the requested row ordering ([`Rows`]) and tile arrangement
+//! ([`Tiles`]) once, before the bytes are published.
 //!
 //! ## The key
 //!
@@ -43,78 +40,10 @@ use std::fmt;
 
 use sha2::{Digest, Sha256};
 use tensor::{DType, Shape, Tensor};
+pub use uniserve::checkpoint::{Layout, Rows, Tiles};
 
 use super::super::shards::{FileIdentity, TensorLocation, numel};
 use crate::error::{Error, Result};
-
-/// The arrangement of a weight's bytes that its reading operator declares.
-///
-/// The names enter the retained key, so each one is a stable statement about layout, not about
-/// the operator's kernel or tuning.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct WeightLayout(&'static str);
-
-impl WeightLayout {
-    /// The checkpoint's own contiguous row-major arrangement, unchanged.
-    pub const ROW_MAJOR: Self = Self("row_major");
-
-    /// A routed expert's first projection: `[experts, 2·intermediate, hidden]`, up before gate.
-    pub const UP_GATE: Self = Self("up_gate");
-
-    /// A routed expert's second projection: `[experts, hidden, intermediate]`.
-    pub const DOWN: Self = Self("down");
-
-    /// A routed BF16 expert's first projection packed for `trtllm-gen`: `[experts, 2·intermediate,
-    /// hidden]` stored physically as `[experts, hidden/64, 2·intermediate, 64]` with rows in
-    /// [`GatherGemmBf16::WEIGHT_VALUES`] (`InterleavedShuffled(128)`).
-    pub const UP_GATE_BLOCK_K: Self = Self("up_gate_block_k");
-
-    /// A routed BF16 expert's second projection packed for `trtllm-gen`: `[experts, hidden,
-    /// intermediate]` stored physically as `[experts, intermediate/64, hidden, 64]` with rows in
-    /// [`RouteGemmBf16::WEIGHT_VALUES`] (`Shuffled(128)`).
-    pub const DOWN_BLOCK_K: Self = Self("down_block_k");
-
-    /// A calibrated NVFP4 matrix's packed E2M1 values: `[rows, columns / 2]` U8, one byte per
-    /// pair.
-    pub const NVFP4_VALUES: Self = Self("nvfp4_values");
-
-    /// The same values with their rows in [`ValueLayout::Shuffled`], an arrangement a product's
-    /// kernel declares.
-    ///
-    /// [`ValueLayout::Shuffled`]: ops::fp4::ValueLayout::Shuffled
-    pub const NVFP4_VALUES_SHUFFLED: Self = Self("nvfp4_values_shuffled");
-
-    /// The same values with their rows in [`ValueLayout::GateFirst`].
-    ///
-    /// [`ValueLayout::GateFirst`]: ops::fp4::ValueLayout::GateFirst
-    pub const NVFP4_VALUES_GATE_FIRST: Self = Self("nvfp4_values_gate_first");
-
-    /// The same values with their rows in [`ValueLayout::InterleavedShuffled`].
-    ///
-    /// [`ValueLayout::InterleavedShuffled`]: ops::fp4::ValueLayout::InterleavedShuffled
-    pub const NVFP4_VALUES_INTERLEAVED_SHUFFLED: Self = Self("nvfp4_values_interleaved_shuffled");
-
-    /// A calibrated NVFP4 matrix's E4M3 block scales in the linear layout:
-    /// `[rows, columns / 16]`.
-    pub const NVFP4_SCALES_LINEAR: Self = Self("nvfp4_scales_linear");
-
-    /// The same scales in [`ScaleLayout::Swizzled128X4`], a layout a product's kernel
-    /// declares.
-    ///
-    /// [`ScaleLayout::Swizzled128X4`]: ops::fp4::ScaleLayout::Swizzled128X4
-    pub const NVFP4_SCALES_SWIZZLED: Self = Self("nvfp4_scales_swizzled_128x4");
-
-    /// The layout named `name`.
-    pub const fn named(name: &'static str) -> Self {
-        Self(name)
-    }
-}
-
-impl fmt::Display for WeightLayout {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.0)
-    }
-}
 
 /// Where a weight's bytes come from: one region of one checkpoint tensor, or whole tensors fused
 /// in order along their first axis.
@@ -245,7 +174,7 @@ pub struct WeightKey {
     /// The element type of the retained bytes.
     pub dtype: DType,
     /// The layout of the retained bytes.
-    pub layout: WeightLayout,
+    pub layout: Layout,
     /// The checkpoint tensors' names, in fused order (one name for a plain region).
     pub tensors: Vec<String>,
     /// The first element of the weight's region in the logical tensor.

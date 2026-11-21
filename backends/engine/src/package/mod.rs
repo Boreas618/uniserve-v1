@@ -256,9 +256,7 @@ pub(crate) fn loader<'a>(
     checkpoint: &'a nn::Checkpoint,
     weights: &'a dyn nn::RetainedWeights,
 ) -> nn::Result<WeightLoader<'a>> {
-    let mut loader = WeightLoader::new(checkpoint, weights, None);
-    loader.declare(&nn::quantization::Declaration::read(checkpoint)?)?;
-    Ok(loader)
+    Ok(WeightLoader::new(checkpoint, weights, None))
 }
 
 /// The architecture the checkpoint states: the first of
@@ -358,6 +356,7 @@ pub(crate) fn load(
         loader,
         bracketed,
         "safetensors",
+        &proto::config::Quantization::default(),
     )
 }
 
@@ -378,6 +377,7 @@ pub(crate) fn load_with_format(
     loader: &WeightLoader<'_>,
     bracketed: &[String],
     load_format: &str,
+    quantization: &proto::config::Quantization,
 ) -> nn::Result<Arc<crate::package::PackageModel>> {
     if !serves_architecture(builtins, module, architecture)? {
         return Err(refused(format!(
@@ -391,6 +391,7 @@ pub(crate) fn load_with_format(
     };
     let (shape_objects, shape_host, shape_checkpoint) = ShapeHost::new(Arc::clone(&opened))
         .with_format(load_format)
+        .with_quantization(quantization.clone())
         .ordered(order.clone())
         .into_objects();
     let mut shapes =
@@ -469,6 +470,7 @@ pub(crate) fn load_with_format(
     let kernels = Arc::new(dispatch::Kernels::new(builtins, served.as_ref())?);
     let files = Files::of(checkpoint).with_format(load_format);
     let (tensor_objects, tensor_host, tensor_checkpoint) = TensorHost::new(files.clone())
+        .with_quantization(quantization.clone())
         .bracketing(bracketed.clone())
         .placed(mesh, order.clone())
         .into_objects();

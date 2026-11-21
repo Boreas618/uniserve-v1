@@ -133,6 +133,7 @@ impl TextEncoder {
         (config, vision): (TextConfig, VisionConfig),
         weights: &Weights<'_>,
         tensor: Split,
+        quantization: &Quantization,
     ) -> Result<Self> {
         let model = weights.at("model").at("language_model");
         let eps = config.eps;
@@ -162,28 +163,28 @@ impl TextEncoder {
                     self_attn: SelfAttention {
                         query: Linear::new(
                             attention.at("q_proj"),
-                            &Quantization::DENSE,
+                            quantization,
                             hidden,
                             query_width,
                             columns,
                         )?,
                         key: Linear::new(
                             attention.at("k_proj"),
-                            &Quantization::DENSE,
+                            quantization,
                             hidden,
                             kv_width,
                             columns,
                         )?,
                         value: Linear::new(
                             attention.at("v_proj"),
-                            &Quantization::DENSE,
+                            quantization,
                             hidden,
                             kv_width,
                             columns,
                         )?,
                         output: RowLinear::new(
                             attention.at("o_proj"),
-                            &Quantization::DENSE,
+                            quantization,
                             query_width,
                             hidden,
                             tensor,
@@ -198,7 +199,7 @@ impl TextEncoder {
                     )?,
                     mlp: Mlp::new(
                         layer.at("mlp"),
-                        &Quantization::DENSE,
+                        quantization,
                         hidden,
                         config.intermediate_size,
                         columns,

@@ -7,8 +7,7 @@
 //!   and launch device modules directly via `Device::compile_module` and `Module::launch`.
 //! - The step's tensors that live outside Wasm linear memory (contexts' fields and pages, live
 //!   rows, expert load, the sampling record, token history) are lent by the `Device` and `Tensor`
-//!   methods that name them; `Device::step_tensors` computes the products of encoded projection
-//!   weights.
+//!   methods that name them.
 //! - Every tensor handle read or written through `Device`, `Tensor`, or `Module` is
 //!   verified through `uniserve_core::Handles::borrow` (enforcing handle existence, interface
 //!   identity, read/write access rights, and non-aliasing) before native execution runs.
@@ -32,9 +31,8 @@ use uniserve::objects::{
 
 use super::files::{holds, host_tensor, read_bytes_of};
 use super::{
-    FIELD, Overwritten, PAGES, PlaneSnapshot, Share, Slot, StepArgs, StoredRead, TensorHost,
-    adopt_slot, check_step_tensors_borrows, code, contiguous_strides, derive_slot, dtype,
-    is_cuda_device, lend_slot, rebind_slot, record_field, slot_ref, step_tensors_extra_borrows,
+    FIELD, Overwritten, PAGES, PlaneSnapshot, Slot, StoredRead, TensorHost, adopt_slot, code,
+    contiguous_strides, derive_slot, dtype, is_cuda_device, lend_slot, record_field, slot_ref,
 };
 use crate::memory::context;
 
@@ -386,21 +384,6 @@ impl TensorHost {
                 "load_format = \"dummy\" does not read checkpoint weight `{name}`"
             ));
         }
-        let share = match split.parts {
-            1 => Share::Whole,
-            _ => Share::Split { axis, split },
-        };
-        if let Some(projection) = self.projection(name, share, None)? {
-            let projection = match projection.dtype == dtype {
-                true => projection,
-                false => projection.with_dtype(dtype),
-            };
-            return Ok(adopt_slot(
-                handles,
-                Slot::Projection(projection),
-                Access::Read,
-            ));
-        }
         let read = match split.parts {
             1 => StoredRead::Whole(name.to_owned()),
             _ => StoredRead::Shard(name.to_owned(), axis, split),
@@ -430,28 +413,6 @@ impl TensorHost {
     ) -> Result<u32, String> {
         if self.files.load_format() == "dummy" {
             return Err("load_format = \"dummy\" does not read checkpoint shards".to_owned());
-        }
-        if let [(name, selection)] = parts
-            && let [(0, runs)] = selection.as_slice()
-            && let [(first, count)] = runs.as_slice()
-            && let Some(projection) = self.projection(
-                name,
-                Share::Rows {
-                    first: *first as usize,
-                    count: *count as usize,
-                },
-                None,
-            )?
-        {
-            let projection = match projection.dtype == dtype {
-                true => projection,
-                false => projection.with_dtype(dtype),
-            };
-            return Ok(adopt_slot(
-                handles,
-                Slot::Projection(projection),
-                Access::Read,
-            ));
         }
         self.adopt_read(
             handles,
@@ -523,7 +484,6 @@ impl TensorHost {
         let shape = match slot_ref(handles, tensor) {
             Some(Slot::Bound(tensor)) => tensor.dims().to_vec(),
             Some(Slot::Declared { shape, .. }) => shape.clone(),
-            Some(Slot::Projection(projection)) => projection.shape.clone(),
             None => return Err(format!("no tensor is named {tensor}")),
         };
         Ok(shape.into_iter().map(|extent| extent as u64).collect())
@@ -533,7 +493,6 @@ impl TensorHost {
         match slot_ref(handles, tensor) {
             Some(Slot::Bound(tensor)) => code(tensor.dtype()),
             Some(Slot::Declared { dtype, .. }) => code(*dtype),
-            Some(Slot::Projection(projection)) => code(projection.dtype),
             None => Err(format!("no tensor is named {tensor}")),
         }
     }
@@ -546,7 +505,6 @@ impl TensorHost {
         let strides = match slot_ref(handles, tensor) {
             Some(Slot::Bound(tensor)) => tensor.stride().to_vec(),
             Some(Slot::Declared { shape, .. }) => contiguous_strides(shape),
-            Some(Slot::Projection(projection)) => contiguous_strides(&projection.shape),
             None => return Err(format!("no tensor is named {tensor}")),
         };
         Ok(strides.into_iter().map(|s| s as u64).collect())
@@ -555,7 +513,7 @@ impl TensorHost {
     fn tensor_offset(&self, handles: &Handles<ObjectEntry>, tensor: u32) -> Result<u64, String> {
         match slot_ref(handles, tensor) {
             Some(Slot::Bound(tensor)) => Ok(tensor.layout().start_offset() as u64),
-            Some(Slot::Declared { .. } | Slot::Projection(_)) => Ok(0),
+            Some(Slot::Declared { .. }) => Ok(0),
             None => Err(format!("no tensor is named {tensor}")),
         }
     }
@@ -977,69 +935,6 @@ impl TensorHost {
             self.index_planes.insert(lent[0], (slots, ratio));
         }
         Ok((lent, numbers))
-    }
-
-    /// Computes the products of an encoded projection weight for built-in wasm kernels: `gemm`,
-    /// `linear` and `cast` over a projection handle; any other weight is the kernel's own.
-    pub(super) fn step_tensors(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        kind: &str,
-        args: &[u64],
-    ) -> Result<Vec<u32>, String> {
-        match kind {
-            "gemm" => {
-                let [x, weight, out] = args else {
-                    return Ok(Vec::new());
-                };
-                let Some(Slot::Projection(projection)) = slot_ref(handles, *weight as u32).cloned()
-                else {
-                    return Ok(Vec::new());
-                };
-                let x_tensor = self.resolve_tensor(handles, *x as u32)?;
-                let product = projection
-                    .forward(&x_tensor, None)
-                    .map_err(|error| format!("gemm: {error}"))?;
-                self.bind(handles, *out as u32, product)?;
-                self.launched += 1;
-                Ok(vec![1])
-            }
-            "linear" => {
-                let [x, weight, bias, out] = args else {
-                    return Ok(Vec::new());
-                };
-                let Some(Slot::Projection(projection)) = slot_ref(handles, *weight as u32).cloned()
-                else {
-                    return Ok(Vec::new());
-                };
-                let x_tensor = self.resolve_tensor(handles, *x as u32)?;
-                let bias_tensor = match *bias {
-                    0 => None,
-                    handle => Some(self.resolve_tensor(handles, handle as u32)?),
-                };
-                let product = projection
-                    .forward(&x_tensor, bias_tensor.as_ref())
-                    .map_err(|error| format!("linear: {error}"))?;
-                self.bind(handles, *out as u32, product)?;
-                self.launched += 1;
-                Ok(vec![1])
-            }
-            "cast" => {
-                let [x, target_code, out] = args else {
-                    return Ok(Vec::new());
-                };
-                match slot_ref(handles, *x as u32).cloned() {
-                    Some(Slot::Projection(projection)) => {
-                        let target = dtype(*target_code as u32)?;
-                        let cast = projection.with_dtype(target);
-                        rebind_slot(handles, *out as u32, Slot::Projection(cast))?;
-                        Ok(vec![1])
-                    }
-                    _ => Ok(Vec::new()),
-                }
-            }
-            other => Err(format!("unknown step_tensors tag `{other}`")),
-        }
     }
 
     fn all_reduce(
@@ -1704,6 +1599,7 @@ impl InterfaceBackend for CheckpointBackend {
                 reply(host.checkpoint_mesh(component))
             }
             5 => ok_reply(&host.checkpoint_format()),
+            6 => ok_reply(&host.quantization),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }
@@ -1917,32 +1813,6 @@ impl InterfaceBackend for DeviceBackend {
             .unwrap_or(Access::Write)
     }
 
-    fn extra_borrows(
-        &self,
-        _handle: Handle,
-        method: u32,
-        input: &[u8],
-    ) -> std::result::Result<Vec<(&'static str, Vec<(Handle, Access)>)>, Fault> {
-        step_tensors_extra_borrows(method, input)
-    }
-
-    fn dispatch(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        handle: Handle,
-        method: u32,
-        input: &[u8],
-    ) -> std::result::Result<uniserve::Result<Vec<u8>>, Fault> {
-        if method == 6 {
-            let (kind, args): (&str, StepArgs) =
-                decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;
-            check_step_tensors_borrows(handles, kind, &args)?;
-            let mut host = lock(&self.0);
-            return Ok(reply(host.step_tensors(handles, kind, &args)));
-        }
-        Ok(self.call(handles, handle, method, input))
-    }
-
     fn call(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
@@ -1973,22 +1843,18 @@ impl InterfaceBackend for DeviceBackend {
                 let (axis, work): (u32, u32) = uniserve::abi::decode(input)?;
                 reply(axis_of(axis).and_then(|axis| host.wait(axis, work)))
             }
-            6 => {
-                let (kind, args): (&str, StepArgs) = decode_borrowed(input)?;
-                reply(host.step_tensors(handles, kind, &args))
-            }
-            7 => reply(crate::modules::kernels::properties()),
-            8 => ok_reply(&host.live_rows(handles)),
-            9 => {
+            6 => reply(crate::modules::kernels::properties()),
+            7 => ok_reply(&host.live_rows(handles)),
+            8 => {
                 let (block,): (&str,) = decode_borrowed(input)?;
                 ok_reply(&host.expert_load(handles, block))
             }
-            10 => {
+            9 => {
                 let (axis,): (u32,) = uniserve::abi::decode(input)?;
                 reply(host.multicast(handles, axis))
             }
-            11 => ok_reply(&host.sampling(handles)),
-            12 => reply(host.token_history(handles)),
+            10 => ok_reply(&host.sampling(handles)),
+            11 => reply(host.token_history(handles)),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }
@@ -2184,133 +2050,5 @@ impl OperatorBackend for TensorOperators {
         reason: &str,
     ) -> Result<(), String> {
         lock(&self.0).refuse_call(handles, key, arguments, reason)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use super::*;
-    use crate::package::host::Files;
-
-    fn step_input(kind: &str, args: &[u64]) -> Vec<u8> {
-        uniserve::abi::encode(&(kind, args)).expect("encode step_tensors args")
-    }
-
-    #[test]
-    fn device_step_tensors_enforces_handles_borrow_for_readonly_aliasing_and_wrong_interface() {
-        let (mut objects, _, checkpoint) =
-            TensorHost::new(Files::at(PathBuf::from("/nonexistent"))).into_objects();
-        let ro = objects.adopt_payload(
-            Objects::TENSOR_INTERFACE,
-            Slot::Declared {
-                shape: vec![2, 4],
-                dtype: DType::BF16,
-            },
-            Access::Read,
-        );
-        let rw_a = objects.adopt_payload(
-            Objects::TENSOR_INTERFACE,
-            Slot::Declared {
-                shape: vec![2, 4],
-                dtype: DType::BF16,
-            },
-            Access::Write,
-        );
-        let rw_b = objects.adopt_payload(
-            Objects::TENSOR_INTERFACE,
-            Slot::Declared {
-                shape: vec![2, 4],
-                dtype: DType::BF16,
-            },
-            Access::Write,
-        );
-        let dev = <dyn DeviceObject as Interface>::NAME;
-
-        // 1. Writing into a read-only handle via `step_tensors` must fault with `ReadOnly`.
-        let ro_out = objects
-            .dispatch_object(
-                0,
-                dev,
-                6,
-                &step_input("gemm", &[rw_a as u64, rw_b as u64, ro as u64]),
-            )
-            .expect_err("writing a read-only product handle must fault");
-        assert!(
-            matches!(ro_out, Fault::ReadOnly(h) if h == ro),
-            "{ro_out:?}"
-        );
-
-        // 2. Read-write aliasing must fault with `Aliased`.
-        let rw_alias = objects
-            .dispatch_object(
-                0,
-                dev,
-                6,
-                &step_input("gemm", &[rw_a as u64, ro as u64, rw_a as u64]),
-            )
-            .expect_err("aliasing the input and the product must fault");
-        assert!(
-            matches!(rw_alias, Fault::Aliased(h) if h == rw_a),
-            "{rw_alias:?}"
-        );
-
-        // 3. Wrong-interface and nonexistent handles must fault cleanly.
-        let wrong_iface = objects
-            .dispatch_object(
-                0,
-                dev,
-                6,
-                &step_input("gemm", &[checkpoint as u64, ro as u64, rw_a as u64]),
-            )
-            .expect_err("checkpoint handle passed as tensor must fault");
-        assert!(
-            matches!(wrong_iface, Fault::WrongInterface { .. }),
-            "{wrong_iface:?}"
-        );
-
-        let missing = objects
-            .dispatch_object(
-                0,
-                dev,
-                6,
-                &step_input("gemm", &[999_999, ro as u64, rw_a as u64]),
-            )
-            .expect_err("missing handle must fault");
-        assert!(matches!(missing, Fault::NoHandle(999_999)), "{missing:?}");
-
-        // 4. Optional `bias == 0` in `linear` is allowed while valid tensor handles pass.
-        let linear_ok = objects
-            .dispatch_object(
-                0,
-                dev,
-                6,
-                &step_input("linear", &[ro as u64, ro as u64, 0, rw_a as u64]),
-            )
-            .expect("linear with no bias passes borrow check")
-            .expect("linear returns empty handled vec");
-        assert_eq!(linear_ok.first().copied(), Some(0));
-        let handled: Vec<u32> = uniserve::abi::decode(&linear_ok[1..]).unwrap();
-        assert!(handled.is_empty());
-
-        // 5. `step_tensors_extra_borrows` matches the same contract for direct trait callers.
-        let extra = step_tensors_extra_borrows(
-            6,
-            &step_input("linear", &[ro as u64, ro as u64, ro as u64, rw_b as u64]),
-        )
-        .expect("extra borrows");
-        assert_eq!(
-            extra,
-            vec![(
-                Objects::TENSOR_INTERFACE,
-                vec![
-                    (ro, Access::Read),
-                    (ro, Access::Read),
-                    (ro, Access::Read),
-                    (rw_b, Access::Write),
-                ]
-            )]
-        );
     }
 }

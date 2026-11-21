@@ -325,9 +325,9 @@ pub fn checkpoint_format(checkpoint: u32) -> String {
     Proxy::<dyn CheckpointObject>::new(checkpoint).format()
 }
 
-/// Step-scoped runtime metadata tensors lent to built-in kernels.
-pub fn device_step_tensors(kind: &str, args: &[u64]) -> Result<Vec<u32>> {
-    Proxy::<dyn DeviceObject>::new(0).step_tensors(kind, args)
+/// The deployment's quantization policy (`model_config.quantization`).
+pub fn checkpoint_quantization(checkpoint: u32) -> crate::options::Quantization {
+    Proxy::<dyn CheckpointObject>::new(checkpoint).quantization()
 }
 
 /// The properties of the rank's GPU (`compute::properties`).

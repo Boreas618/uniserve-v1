@@ -215,6 +215,8 @@ impl InterfaceBackend for TestCheckpoint {
             3 => ok_reply(&Some(vec![8u64])),
             // format(&self) -> String
             5 => ok_reply(&self.format),
+            // quantization(&self) -> Quantization
+            6 => ok_reply(&uniserve::options::Quantization::default()),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }
@@ -450,19 +452,17 @@ impl InterfaceBackend for TestDevice {
             4 => ok_reply(&Vec::<u32>::new()),
             // wait
             5 => ok_reply(&()),
-            // step_tensors
-            6 => ok_reply(&Vec::<u32>::new()),
             // properties
-            7 => ok_reply(&uniserve::compute::Properties {
+            6 => ok_reply(&uniserve::compute::Properties {
                 capability: (10, 0),
                 multiprocessors: 148,
             }),
             // live_rows / expert_load / token_history
-            8 | 9 | 12 => ok_reply(&0u32),
+            7 | 8 | 11 => ok_reply(&0u32),
             // multicast
-            10 => ok_reply(&Option::<(Vec<u32>, u64, u64)>::None),
+            9 => ok_reply(&Option::<(Vec<u32>, u64, u64)>::None),
             // sampling
-            11 => ok_reply(&Option::<Vec<u32>>::None),
+            10 => ok_reply(&Option::<Vec<u32>>::None),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }

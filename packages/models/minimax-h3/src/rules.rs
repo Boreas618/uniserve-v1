@@ -42,9 +42,8 @@ use crate::vae;
 use crate::video::{
     AudioFormat, Block, Clip, Component, ConditionBounds, ConditionMediaKind, ConditionPiece,
     ConditionRole, ConditionShape, Description, EncoderLayout, Extent, LatentShape, Layout,
-    LayoutCapacity, MediaFormat, Partition, PatchFormat, Phase, Pipeline, PixelNorm, Precision,
-    Product, ProductSpec, RequestKind, Resolution, Sources, Splice, Step, Video, VideoRequest,
-    VisionTokens,
+    LayoutCapacity, MediaFormat, Partition, PatchFormat, Phase, Pipeline, PixelNorm, Product,
+    ProductSpec, RequestKind, Resolution, Sources, Splice, Step, Video, VideoRequest, VisionTokens,
 };
 
 /// The pipeline class a checkpoint's pipeline index names.
@@ -772,21 +771,8 @@ impl Video for MinimaxH3Pipeline {
                 }
             };
 
-        // Each component's precision: a packed export's calibration, which takes no policy, or
-        // the deployment's policy.
-        let precisions = match sidecar(checkpoint, precision::MANIFEST)? {
-            Some(_) if !quantization.is_empty() => {
-                return Err(Error::new(format!(
-                    "`quantization = {quantization}`: checkpoint format 'modelopt_nvfp4' owns its \
-                     numerical configuration (its `{}` states each module's representation); \
-                     drop `quantization`",
-                    precision::MANIFEST
-                )));
-            }
-            Some(manifest) => precision::calibrated(&manifest)?,
-            None => precision::converted(quantization, &held)?,
-        };
-        let precise = |name: &str| precisions.get(name).cloned().unwrap_or(Precision::Dense);
+        // Validate the deployment's precision policy against any packed export manifest early.
+        let _ = precision::validate(checkpoint, &held, quantization)?;
 
         let mut components: Vec<Component> = COMPONENTS
             .iter()
@@ -796,7 +782,6 @@ impl Video for MinimaxH3Pipeline {
                 // A student's schedulers are the export's, the rest of its pipeline the base's.
                 base: from_base && !STUDENT.contains(&name),
                 adapted: false,
-                precision: precise(name),
             })
             .collect();
         for network in held.iter().copied() {
@@ -810,7 +795,6 @@ impl Video for MinimaxH3Pipeline {
                 weights: true,
                 base: false,
                 adapted: adapted == Some(network),
-                precision: precise(network),
             });
         }
         Ok(components)

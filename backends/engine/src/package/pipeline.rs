@@ -23,12 +23,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use nn::quantization::{Declaration, ModeloptManifest, Scheme};
 use nn::{Checkpoint, Sources, WeightLoader};
 use proto::config::Quantization;
 use registry::{Budget, Instance, Module};
 use service::lock;
-use uniserve::video::{Component, Encoding, Pipeline, Precision, method};
+use uniserve::video::{Component, Pipeline, method};
 
 use super::rules::{RankRules, Root, Rules, VIDEO, file_objects, unplaced_networks};
 use super::video_api::{VideoCheckpoint, VideoFamily, VideoModel, VideoPlacement};
@@ -171,7 +170,6 @@ impl VideoFamily for PackageFamily {
             .map_err(refused)?;
 
         let composed = compose(sources, self.root, &components)?;
-        let declarations = declarations(&composed, &components)?;
         let adapter = sources.adapter.as_ref().map(|adapter| adapter.directory());
         let rules = Rules::new(&self.module, &self.architecture, &composed, adapter)?;
         let whole = rules.open(None, BTreeSet::new())?;
@@ -184,7 +182,7 @@ impl VideoFamily for PackageFamily {
                 package: self.package.clone(),
                 module: self.module.clone(),
                 architecture: self.architecture.clone(),
-                declarations,
+                quantization: quantization.clone(),
                 rules: Arc::new(rules),
                 pipeline,
             }),
@@ -255,62 +253,8 @@ fn compose(
     Checkpoint::compose(checkpoint.clone(), stages, directories)
 }
 
-/// How each weight-holding component of `checkpoint` reads its projections, by its name, as
-/// `components` state their precision: the projections converted at load, or a packed export's
-/// calibration read from its manifest. A component of the checkpoint's own representation is
-/// absent.
-///
-/// # Errors
-///
-/// A conversion the library refuses, or a calibration whose manifest does not parse or states
-/// two scales of one stored projection.
-fn declarations(
-    checkpoint: &Checkpoint,
-    components: &[Component],
-) -> nn::Result<BTreeMap<String, Declaration>> {
-    let manifest = || -> nn::Result<ModeloptManifest> {
-        let value =
-            checkpoint
-                .sidecar(ModeloptManifest::FILE)?
-                .ok_or_else(|| nn::Error::Checkpoint {
-                    path: checkpoint.root().to_path_buf(),
-                    problem: format!("it holds no {}", ModeloptManifest::FILE),
-                })?;
-        ModeloptManifest::parse(&value)
-    };
-
-    let mut declared = BTreeMap::new();
-    for component in components {
-        let declaration = match &component.precision {
-            Precision::Dense => continue,
-            Precision::Converted(patterns) => Declaration::converted(
-                patterns
-                    .iter()
-                    .map(|(pattern, encoding)| {
-                        let scheme = match encoding {
-                            Encoding::Fp8 => Scheme::DynamicFp8,
-                            Encoding::Nvfp4 => Scheme::DynamicNvfp4,
-                        };
-                        (pattern.clone(), scheme)
-                    })
-                    .collect(),
-            )?,
-            Precision::Calibrated(listed) => {
-                let stored: BTreeMap<&str, &str> = listed
-                    .iter()
-                    .map(|(path, module)| (path.as_str(), module.as_str()))
-                    .collect();
-                manifest()?
-                    .declaration(|path| stored.get(path).map(|module| (*module).to_owned()))?
-            }
-        };
-        declared.insert(component.name.clone(), declaration);
-    }
-    Ok(declared)
-}
-
-/// A checkpoint of a package's video architecture, read but not loaded: its pipeline, how each
-/// component reads its projections, the adapter fused into it, and the rules every rank of it
+/// A checkpoint of a package's video architecture, read but not loaded: its pipeline, the
+/// deployment's quantization policy, the adapter fused into it, and the rules every rank of it
 /// opens its own of.
 struct PackageCheckpoint {
     /// The built-in packages of the generation the checkpoint is opened for.
@@ -318,7 +262,7 @@ struct PackageCheckpoint {
     package: proto::config::Package,
     module: Module,
     architecture: String,
-    declarations: BTreeMap<String, Declaration>,
+    quantization: Quantization,
     rules: Arc<Rules>,
     pipeline: Pipeline,
 }
@@ -352,7 +296,7 @@ impl VideoCheckpoint for PackageCheckpoint {
         video::load(
             (&builtins, &self.module),
             (&self.architecture, checkpoint),
-            self.declarations.clone(),
+            self.quantization.clone(),
             loader,
             rules,
             (placement.capacity, placement.denoiser, placement.tensor),
@@ -374,7 +318,6 @@ mod tests {
             weights,
             base,
             adapted: false,
-            precision: Precision::Dense,
         }
     }
 

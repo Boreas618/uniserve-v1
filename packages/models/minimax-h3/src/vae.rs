@@ -48,6 +48,7 @@ pub(crate) struct VideoVaeConfig {
     pub(crate) layers: u32,
     pub(crate) heads: u32,
     pub(crate) head_dim: u32,
+    pub(crate) ffn_mult: u32,
     pub(crate) registers: u32,
     pub(crate) rope_theta: f32,
     pub(crate) rotated: u32,
@@ -104,6 +105,7 @@ impl VideoVaeConfig {
             layers: count("decoder_num_layers")?,
             heads: count("decoder_num_attention_heads")?,
             head_dim,
+            ffn_mult: count("decoder_ffn_mult")?,
             registers: count("decoder_num_register_tokens")?,
             rope_theta: number("decoder_rope_theta")? as f32,
             rotated: (f64::from(head_dim) * f64::from(number("decoder_rope_dim_ratio")? as f32))
@@ -202,22 +204,21 @@ struct DecoderBlock {
 }
 
 impl DecoderBlock {
-    fn new(config: &VideoVaeConfig, weights: &Weights<'_>) -> Result<Self> {
+    fn new(
+        config: &VideoVaeConfig,
+        weights: &Weights<'_>,
+        quantization: &Quantization,
+    ) -> Result<Self> {
         let width = (config.heads * config.head_dim) as usize;
+        let ffn = width * config.ffn_mult as usize;
         let square = |name: &str| -> Result<Linear> {
             Linear::biased(
                 weights.at(name).with_dtype(ACTIVATION),
-                &Quantization::DENSE,
+                quantization,
                 width,
                 width,
                 Parallel::None,
             )
-        };
-        let stored = |name: &str| -> Result<Linear> {
-            let w = weights.at(name).with_dtype(ACTIVATION);
-            let weight = w.at("weight").tensor(&[], Parallel::None)?;
-            let bias = w.at("bias").tensor(&[], Parallel::None)?;
-            Ok(Linear::from_weight(weight).with_bias(bias))
         };
         let vector = |name: &str| weights.at(name).tensor(&[width], Parallel::None);
 
@@ -229,8 +230,20 @@ impl DecoderBlock {
             output: square("attn.to_out.0")?,
             scale1: vector("scale1")?,
             norm2: vector("norm2.weight")?,
-            packed: stored("ff.net.0.proj")?,
-            down: stored("ff.net.2")?,
+            packed: Linear::biased(
+                weights.at("ff.net.0.proj").with_dtype(ACTIVATION),
+                quantization,
+                width,
+                2 * ffn,
+                Parallel::None,
+            )?,
+            down: Linear::biased(
+                weights.at("ff.net.2").with_dtype(ACTIVATION),
+                quantization,
+                ffn,
+                width,
+                Parallel::None,
+            )?,
             scale2: vector("scale2")?,
             heads: config.heads as usize,
             head_dim: config.head_dim as usize,
@@ -355,7 +368,11 @@ pub(crate) struct VideoDecoder {
 
 impl VideoDecoder {
     /// The decoder at `weights` (the VAE's directory).
-    pub(crate) fn new(config: VideoVaeConfig, weights: &Weights<'_>) -> Result<Self> {
+    pub(crate) fn new(
+        config: VideoVaeConfig,
+        weights: &Weights<'_>,
+        quantization: &Quantization,
+    ) -> Result<Self> {
         let decoder = weights.at("decoder");
         let channels = config.latent_channels as usize;
         let width = (config.heads * config.head_dim) as usize;
@@ -374,7 +391,13 @@ impl VideoDecoder {
             .to_dtype(ACTIVATION)?;
 
         let blocks = (0..config.layers)
-            .map(|index| DecoderBlock::new(&config, &decoder.at("transformer_blocks").at(index)))
+            .map(|index| {
+                DecoderBlock::new(
+                    &config,
+                    &decoder.at("transformer_blocks").at(index),
+                    quantization,
+                )
+            })
             .collect::<Result<Vec<_>>>()?;
 
         Ok(Self {

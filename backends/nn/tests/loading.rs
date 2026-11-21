@@ -11,15 +11,12 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use nn::quantization::{ModeloptManifest, Nvfp4Names, UNIFIED_EXPORT};
-use nn::weights::PartBlock;
+use nn::weights::{PartBlock, arrange, check_arrange};
 use nn::{
-    Checkpoint, DType, Device, Library, MetaWeights, PipelineIndex, Shape, Source, Tensor,
-    WeightKey, WeightLayout, WeightLoader, WeightSource,
+    Checkpoint, DType, Device, Layout, Library, MetaWeights, PipelineIndex, Rows, Shape, Source,
+    Tensor, Tiles, WeightKey, WeightLoader, WeightSource,
 };
 use nn_testing::{CpuWeights, Stored, encode, stored, values, write_checkpoint, write_file};
-use ops::fp4::ScaleLayout;
-use ops::fp4::ValueLayout;
 use processing::RootFile;
 
 /// The local directory `directory`.
@@ -47,7 +44,7 @@ fn load(loader: &WeightLoader<'_>, source: &WeightSource, shape: impl Into<Shape
         .load(
             "weight",
             source,
-            WeightLayout::ROW_MAJOR,
+            Layout::ROW_MAJOR,
             &shape.into(),
             None,
             false,
@@ -466,7 +463,7 @@ fn fused_parts_are_joined_in_the_order_the_operator_reads() {
     let store = CpuWeights::new();
     let loader = WeightLoader::new(&checkpoint, &store, Some(DType::F32));
 
-    // `up` before `gate`, as `WeightLayout::UP_GATE` declares.
+    // `up` before `gate`, concatenated in part order.
     let parts = vec!["up".to_owned(), "gate".to_owned()];
     let fused = WeightSource::Parts {
         parts: parts.clone(),
@@ -477,7 +474,7 @@ fn fused_parts_are_joined_in_the_order_the_operator_reads() {
         .load(
             "experts.up_gate",
             &fused,
-            WeightLayout::UP_GATE,
+            Layout::ROW_MAJOR,
             &Shape::from((4, 2)),
             None,
             false,
@@ -486,7 +483,7 @@ fn fused_parts_are_joined_in_the_order_the_operator_reads() {
     assert_eq!(weight.dims(), [4, 2]);
     assert_eq!(values(&weight), [up.clone(), gate.clone()].concat());
     let key = store.keys()[0].to_string();
-    assert!(key.contains("|up_gate|up+gate[0..8][4, 2]"), "{key}");
+    assert!(key.contains("|row_major|up+gate[0..8][4, 2]"), "{key}");
 
     // A rank's block of each part: the second column of both, under a key of its own.
     let block = WeightSource::Parts {
@@ -503,7 +500,7 @@ fn fused_parts_are_joined_in_the_order_the_operator_reads() {
         .load(
             "experts.up_gate",
             &block,
-            WeightLayout::UP_GATE,
+            Layout::ROW_MAJOR,
             &Shape::from((4, 1)),
             None,
             false,
@@ -516,17 +513,6 @@ fn fused_parts_are_joined_in_the_order_the_operator_reads() {
             .iter()
             .any(|key| key.to_string().ends_with("up+gate[1..5][4, 1]|stride_2"))
     );
-
-    // A layout that fuses projections cannot be produced from one region.
-    let single = loader.load(
-        "gate",
-        &region("gate", (2, 2)),
-        WeightLayout::UP_GATE,
-        &Shape::from((2, 2)),
-        None,
-        false,
-    );
-    assert!(single.is_err());
     assert_eq!(store.keys().len(), 2);
 }
 
@@ -592,7 +578,7 @@ fn a_region_of_zeros_is_refused_when_the_load_asks_for_a_value() {
         loader.load(
             tensor,
             &region(tensor, (2, 2)),
-            WeightLayout::ROW_MAJOR,
+            Layout::ROW_MAJOR,
             &Shape::from((2, 2)),
             None,
             nonzero,
@@ -774,334 +760,217 @@ fn a_builder_names_its_constants_by_its_module_path_and_encodes_their_type() {
     }
 }
 
-// ---- Calibrated NVFP4 fields ------------------------------------------------------------------
+// ---- Weight layouts (3x3 Rows x Tiles) --------------------------------------------------------
 
-/// A calibrated NVFP4 matrix is its two byte fields and its tensor scale, published under keys
-/// that name the scale layout; nothing is quantized at load.
+/// Every combination of `Rows` and `Tiles` transforms each matrix according to the layout
+/// specification across 1-, 2-, and 4-byte elements and 2D/3D stacks, zero-padding swizzled
+/// tiles and rejecting shapes that violate divisibility or rank invariants.
 #[test]
-fn a_calibrated_nvfp4_matrix_is_loaded_as_its_fields() {
+fn weight_layout_arrange_covers_all_rows_and_tiles_combinations() {
+    let all_rows = [
+        Rows::Stored,
+        Rows::Shuffled { gated: false },
+        Rows::Shuffled { gated: true },
+    ];
+    let all_tiles = [Tiles::RowMajor, Tiles::BlockMajorK, Tiles::Swizzled];
+
+    // Expected element index inside one matrix for each (Rows, Tiles) combination.
+    let expected_row = |rows_mode: Rows, r: usize, rows: usize| -> usize {
+        match rows_mode {
+            Rows::Stored => r,
+            Rows::Shuffled { gated } => {
+                let half = rows / 2;
+                let inter = if gated {
+                    if r < half {
+                        2 * r
+                    } else {
+                        2 * (r - half) + 1
+                    }
+                } else {
+                    r
+                };
+                (inter / 32) * 32 + (inter % 4) * 8 + (inter % 32) / 4
+            }
+        }
+    };
+
+    for &element in &[1usize, 2, 4] {
+        for &shape in &[&[64usize, 64][..], &[3usize, 64, 64][..]] {
+            let total_elems: usize = shape.iter().product();
+            let src: Vec<u8> = (0..total_elems * element)
+                .map(|i| ((i * 131 + 17) & 0xff) as u8)
+                .collect();
+            let (matrices, rows, cols) = match shape {
+                &[r, c] => (1, r, c),
+                &[m, r, c] => (m, r, c),
+                _ => unreachable!(),
+            };
+
+            for &rows_mode in &all_rows {
+                for &tiles in &all_tiles {
+                    let layout = Layout::new(rows_mode, tiles);
+                    let got = arrange(&src, shape, element, layout).unwrap();
+                    let held = layout.extents(shape);
+                    let held_elems: usize = held.iter().product();
+                    assert_eq!(got.len(), held_elems * element, "{layout} {shape:?}");
+
+                    let padded_rows = if tiles == Tiles::Swizzled {
+                        rows.div_ceil(128) * 128
+                    } else {
+                        rows
+                    };
+                    let padded_cols = if tiles == Tiles::Swizzled {
+                        cols.div_ceil(4) * 4
+                    } else {
+                        cols
+                    };
+                    let mut written = vec![false; held_elems];
+                    let src_m_elems = rows * cols;
+                    let dst_m_elems = padded_rows * padded_cols;
+
+                    for m in 0..matrices {
+                        for r in 0..rows {
+                            let dr = expected_row(rows_mode, r, rows);
+                            for c in 0..cols {
+                                let dst_in_m = match tiles {
+                                    Tiles::RowMajor => dr * cols + c,
+                                    Tiles::BlockMajorK => (c / 64) * (rows * 64) + dr * 64 + (c % 64),
+                                    Tiles::Swizzled => {
+                                        (dr / 128) * (128 * padded_cols)
+                                            + (dr % 32) * 16
+                                            + ((dr % 128) / 32) * 4
+                                            + (c / 4) * 512
+                                            + (c % 4)
+                                    }
+                                };
+                                let src_idx = m * src_m_elems + r * cols + c;
+                                let dst_idx = m * dst_m_elems + dst_in_m;
+                                written[dst_idx] = true;
+                                assert_eq!(
+                                    &got[dst_idx * element..(dst_idx + 1) * element],
+                                    &src[src_idx * element..(src_idx + 1) * element],
+                                    "{layout} elem={element} m={m} r={r} c={c}"
+                                );
+                            }
+                        }
+                    }
+
+                    // Any swizzled padding element must be zero.
+                    for (idx, &is_written) in written.iter().enumerate() {
+                        if !is_written {
+                            assert!(
+                                got[idx * element..(idx + 1) * element]
+                                    .iter()
+                                    .all(|&b| b == 0),
+                                "{layout} non-zero padding at elem {idx}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Non-multiple swizzled dimensions pad to 128x4 and place entries at the exact atom offset.
+    let small_src: Vec<u8> = (0..16).map(|i| 0x30 + i).collect();
+    let swizzled = arrange(
+        &small_src,
+        &[4, 4],
+        1,
+        Layout::new(Rows::Stored, Tiles::Swizzled),
+    )
+    .unwrap();
+    assert_eq!(swizzled.len(), 128 * 4);
+    for r in 0..4 {
+        for c in 0..4 {
+            assert_eq!(swizzled[c + 16 * r], small_src[r * 4 + c]);
+        }
+    }
+    assert_eq!(swizzled.iter().filter(|&&b| b != 0).count(), 16);
+
+    // Invalid rank and divisibility are refused by `check_arrange`.
+    assert!(check_arrange("w", &[64], Layout::new(Rows::Stored, Tiles::Swizzled)).is_err());
+    assert!(
+        check_arrange("w", &[16, 64], Layout::new(Rows::Shuffled { gated: false }, Tiles::RowMajor))
+            .is_err()
+    );
+    assert!(
+        check_arrange("w", &[32, 32], Layout::new(Rows::Stored, Tiles::BlockMajorK)).is_err()
+    );
+}
+
+/// Loading one tensor under distinct layouts publishes separate retained keys, returns padded
+/// extents for swizzled layouts, and agrees with a meta load on both extents and refusals.
+#[test]
+fn weight_loader_publishes_arranged_layouts_under_distinct_keys() {
     let directory = tempfile::tempdir().unwrap();
-    // `[4, 64]` encoded: 32 bytes a row of packed pairs, four block scales a row.
-    let packed: Vec<u8> = (0..128).map(|byte| byte as u8).collect();
     let scales: Vec<u8> = (0..16).map(|byte| 0x30 + byte).collect();
+    let weights = vec![1_u8; 32 * 64 * 2];
     write_checkpoint(
         directory.path(),
         &[&[
-            ("w", DType::U8, vec![4, 32], packed.clone()),
             ("w_scale", DType::U8, vec![4, 4], scales.clone()),
-            ("w_input", DType::F32, vec![1], encode(DType::F32, &[0.5])),
+            ("w_bf16", DType::BF16, vec![32, 64], weights),
         ]],
     );
     let checkpoint = Checkpoint::open(directory.path()).unwrap();
     let store = CpuWeights::new();
     let loader = WeightLoader::new(&checkpoint, &store, None);
-    let fields = |layouts| {
-        loader.nvfp4(
-            &region("w", (4, 32)),
+
+    let swizzled_layout = Layout::new(Rows::Stored, Tiles::Swizzled);
+    let swizzled = loader
+        .load(
+            "w_scale",
             &region("w_scale", (4, 4)),
-            Some("w_input"),
-            UNIFIED_EXPORT,
-            layouts,
-            0.25,
-        )
-    };
-
-    let linear = fields((ScaleLayout::Linear, ScaleLayout::Linear)).unwrap();
-    assert_eq!(
-        (linear.packed.dims(), linear.packed.dtype()),
-        (&[4, 32][..], DType::U8)
-    );
-    assert_eq!(bytes(&linear.packed), packed);
-    assert_eq!(bytes(&linear.scales), scales);
-    assert_eq!(
-        (linear.global_scale, linear.layout),
-        (0.25, ScaleLayout::Linear)
-    );
-
-    // The encoder's operand is the reciprocal of the calibrated activation scale.
-    assert_eq!(values(linear.input_scale.as_ref().unwrap()), [2.0]);
-
-    // The layout names the arrangement, so the fields never share a key with a plain region.
-    let keys = store.keys();
-    assert_eq!(key_of(&keys, "|w[").layout, WeightLayout::NVFP4_VALUES);
-    assert_eq!(
-        key_of(&keys, "|w_scale[").layout,
-        WeightLayout::NVFP4_SCALES_LINEAR
-    );
-    key_of(&keys, "w_input__nvfp4_input_scale");
-
-    // Asked in the product's 128x4 table, the same scales are permuted once: row `r`, column
-    // `c` of the linear table lands at `c + 16 r`, and the padding is zero.
-    let swizzled = fields((ScaleLayout::Linear, ScaleLayout::Swizzled128X4)).unwrap();
-    assert_eq!(swizzled.scales.dims(), [128, 4]);
-    let table = bytes(&swizzled.scales);
-    for row in 0..4 {
-        for column in 0..4 {
-            assert_eq!(table[column + 16 * row], scales[row * 4 + column]);
-        }
-    }
-    assert_eq!(table.iter().filter(|byte| **byte != 0).count(), 16);
-    key_of(
-        &store.keys(),
-        "nvfp4_scales_swizzled_128x4|w_scale__nvfp4_scales",
-    );
-
-    // Block scales are the shape their file's layout names; another layout's shape is refused,
-    // because the two arrangements index the same bytes differently.
-    let error = fields((ScaleLayout::Swizzled128X4, ScaleLayout::Swizzled128X4)).unwrap_err();
-    assert!(error.to_string().contains("swizzled_128x4"), "{error}");
-}
-
-/// A checkpoint opened in one export's spelling and written in the other's is refused by the
-/// spelling, not as a missing tensor.
-#[test]
-fn a_calibrated_projection_is_read_in_the_spelling_its_export_wrote() {
-    let directory = tempfile::tempdir().unwrap();
-    write_checkpoint(
-        directory.path(),
-        &[&[
-            ("proj.weight_packed", DType::U8, vec![2, 8], vec![1; 16]),
-            ("proj.weight_scale", DType::U8, vec![2, 1], vec![0x38; 2]),
-        ]],
-    );
-    let checkpoint = Checkpoint::open(directory.path()).unwrap();
-    let store = CpuWeights::new();
-    let loader = WeightLoader::new(&checkpoint, &store, None);
-    let fields = |names: Nvfp4Names| {
-        loader.nvfp4(
-            &region(&format!("proj.{}", names.values), (2, 8)),
-            &region(&format!("proj.{}", names.block_scale), (2, 1)),
+            swizzled_layout,
+            &Shape::from((4, 4)),
             None,
-            names,
-            (ScaleLayout::Linear, ScaleLayout::Linear),
-            1.0,
-        )
-    };
-
-    fields(ModeloptManifest::NAMES).expect("the packed export's spelling names its packed values");
-    let error = fields(UNIFIED_EXPORT).unwrap_err().to_string();
-    assert!(
-        error.contains(UNIFIED_EXPORT.export) && error.contains("packed E2M1 values"),
-        "{error}"
-    );
-}
-
-/// The shard of a stack of `experts` calibrated experts, `[2, 64]` each, with an `up` and a
-/// `gate` projection, block scales of `scale` elements and a tensor scale of `0.5 · (e + 1)`;
-/// returns the packed bytes in the order the stack reads them.
-fn stack_checkpoint(directory: &Path, experts: u8, scale: DType) -> (Checkpoint, Vec<u8>) {
-    let mut tensors: Vec<(String, DType, Vec<usize>, Vec<u8>)> = Vec::new();
-    let mut expected = Vec::new();
-
-    for expert in 0..experts {
-        for (index, projection) in ["up", "gate"].iter().enumerate() {
-            let stem = format!("experts.{expert}.{projection}_proj");
-            let packed: Vec<u8> = (0..64)
-                .map(|byte| byte as u8 + expert * 64 + index as u8)
-                .collect();
-            let scales: Vec<u8> = (0..8)
-                .map(|byte| 0x20 + byte as u8 + expert * 8 + index as u8)
-                .collect();
-
-            expected.extend_from_slice(&packed);
-            tensors.push((format!("{stem}.weight"), DType::U8, vec![2, 32], packed));
-            tensors.push((format!("{stem}.weight_scale"), scale, vec![2, 4], scales));
-            tensors.push((
-                format!("{stem}.weight_scale_2"),
-                DType::F32,
-                vec![1],
-                encode(DType::F32, &[0.5 * f32::from(expert + 1)]),
-            ));
-        }
-    }
-
-    let named: Vec<(&str, DType, Vec<usize>, Vec<u8>)> = tensors
-        .iter()
-        .map(|(name, dtype, shape, bytes)| (name.as_str(), *dtype, shape.clone(), bytes.clone()))
-        .collect();
-    write_checkpoint(directory, &[&named]);
-    (Checkpoint::open(directory).unwrap(), expected)
-}
-
-/// An expert stack is its experts' encoded tensors concatenated in the operator's reading
-/// order, expert-major, up before gate, and its tensor scales one per expert **and
-/// projection**, published the other way round: one packed table per projection, which is what
-/// the batched-GEMM entry reads.
-#[test]
-fn a_calibrated_expert_stack_is_joined_expert_major_and_projection_by_projection() {
-    let directory = tempfile::tempdir().unwrap();
-    let (checkpoint, expected) = stack_checkpoint(directory.path(), 2, DType::U8);
-    let store = CpuWeights::new();
-    let loader = WeightLoader::new(&checkpoint, &store, None);
-    let stack = |loader: &WeightLoader<'_>| {
-        loader
-            .nvfp4_stack(
-                "layer.0.mlp.experts.up_gate",
-                "experts",
-                &["up_proj", "gate_proj"],
-                &[0, 1],
-                2,
-                UNIFIED_EXPORT,
-                (ValueLayout::Plain, ScaleLayout::Linear),
-                false,
-            )
-            .unwrap()
-    };
-
-    let (loaded, scales) = stack(&loader);
-    assert_eq!(
-        (loaded.values.dims(), loaded.values.dtype()),
-        (&[2, 4, 32][..], DType::U8)
-    );
-    assert_eq!(bytes(&loaded.values), expected);
-    assert_eq!(loaded.scales.dims(), [2, 4, 4]);
-
-    // The scales as the loader read them are expert-major; the published table is one packed
-    // row per projection: up's two experts, then gate's.
-    assert_eq!(scales, [0.5, 0.5, 1.0, 1.0]);
-    assert_eq!(loaded.global_scale.dims(), [2, 2]);
-    assert_eq!(values(&loaded.global_scale), [0.5, 1.0, 0.5, 1.0]);
-
-    // A stack that encodes nothing multiplies by one, published so the encoder reads a tensor.
-    assert_eq!(values(&loaded.encode_scale), [1.0]);
-    assert!(loaded.input_scale.is_none());
-
-    let keys = store.keys();
-    assert_eq!(keys.len(), 4);
-    assert_eq!(
-        key_of(&keys, "layer.0.mlp.experts.up_gate__nvfp4_values").layout,
-        WeightLayout::NVFP4_VALUES
-    );
-    key_of(&keys, "layer.0.mlp.experts.up_gate__nvfp4_scales");
-    key_of(&keys, "layer.0.mlp.experts.up_gate__nvfp4_tensor_scales");
-    assert!(
-        key_of(&keys, "layer.0.mlp.experts.up_gate__nvfp4_encode_scale")
-            .to_string()
-            .contains("|computed:nn:")
-    );
-
-    // A second load of the same checkpoint publishes nothing: the four keys are held.
-    stack(&loader);
-    assert_eq!(store.keys().len(), 4);
-
-    // A redistribution's order is a load of the same checkpoint: slot 0 holds expert 1.
-    let (swapped, _) = loader
-        .nvfp4_stack(
-            "layer.0.mlp.experts.up_gate",
-            "experts",
-            &["up_proj", "gate_proj"],
-            &[1, 0],
-            2,
-            UNIFIED_EXPORT,
-            (ValueLayout::Plain, ScaleLayout::Linear),
             false,
         )
         .unwrap();
-    assert_eq!(bytes(&swapped.values)[..128], expected[128..]);
-}
+    assert_eq!(swizzled.dims(), [128, 4]);
+    let table = bytes(&swizzled);
+    for r in 0..4 {
+        for c in 0..4 {
+            assert_eq!(table[c + 16 * r], scales[r * 4 + c]);
+        }
+    }
 
-/// A stack keeps the checkpoint's own block-scale type, and a shuffled stack permutes its
-/// values' rows inside its shuffle blocks at load, under a layout name of its own.
-#[test]
-fn a_stack_keeps_its_scale_type_and_arranges_its_rows_at_load() {
-    let directory = tempfile::tempdir().unwrap();
-    let (checkpoint, _) = stack_checkpoint(directory.path(), 1, DType::F8E4M3);
-    let store = CpuWeights::new();
-    let loader = WeightLoader::new(&checkpoint, &store, None);
-    let stack = |values: ValueLayout| {
-        loader.nvfp4_stack(
-            "experts.up_gate",
-            "experts",
-            &["up_proj", "gate_proj"],
-            &[0],
-            1,
-            UNIFIED_EXPORT,
-            (values, ScaleLayout::Swizzled128X4),
+    let up_gate_k = Layout::new(Rows::Shuffled { gated: true }, Tiles::BlockMajorK);
+    let packed = loader
+        .load(
+            "w_bf16",
+            &region("w_bf16", (32, 64)),
+            up_gate_k,
+            &Shape::from((32, 64)),
+            None,
             false,
         )
-    };
+        .unwrap();
+    assert_eq!(packed.dims(), [32, 64]);
 
-    let (plain, _) = stack(ValueLayout::Plain).unwrap();
-    assert_eq!(plain.scales.dtype(), DType::F8E4M3);
-    assert_eq!(
-        plain.scales.dims(),
-        [1, 128, 4],
-        "padded to the swizzled table"
+    let keys = store.keys();
+    assert_eq!(key_of(&keys, "|w_scale[").layout, swizzled_layout);
+    assert!(
+        key_of(&keys, "|w_bf16[")
+            .to_string()
+            .contains("|up_gate_block_k|")
     );
 
-    // Four rows are not a whole sixteen-row shuffle block: the arrangement does not exist.
-    let error = stack(ValueLayout::Shuffled {
-        epilogue_tile_m: 64,
-    })
-    .unwrap_err()
-    .to_string();
-    assert!(error.contains("16-row blocks"), "{error}");
-}
-
-/// A stack whose experts disagree on their extents is refused, not read as one stack.
-#[test]
-fn a_stack_needs_every_expert_to_agree_on_its_extents() {
-    let directory = tempfile::tempdir().unwrap();
-    let zeros = |count: usize| vec![0_u8; count];
-    write_checkpoint(
-        directory.path(),
-        &[&[
-            (
-                "experts.0.up_proj.weight",
-                DType::U8,
-                vec![2, 32],
-                zeros(64),
-            ),
-            (
-                "experts.0.up_proj.weight_scale",
-                DType::U8,
-                vec![2, 4],
-                zeros(8),
-            ),
-            (
-                "experts.0.up_proj.weight_scale_2",
-                DType::F32,
-                vec![1],
-                encode(DType::F32, &[1.0]),
-            ),
-            (
-                "experts.1.up_proj.weight",
-                DType::U8,
-                vec![4, 32],
-                zeros(128),
-            ),
-            (
-                "experts.1.up_proj.weight_scale",
-                DType::U8,
-                vec![4, 4],
-                zeros(16),
-            ),
-            (
-                "experts.1.up_proj.weight_scale_2",
-                DType::F32,
-                vec![1],
-                encode(DType::F32, &[1.0]),
-            ),
-        ]],
-    );
-    let checkpoint = Checkpoint::open(directory.path()).unwrap();
-    let store = CpuWeights::new();
-    let loader = WeightLoader::new(&checkpoint, &store, None);
-
-    let error = loader
-        .nvfp4_stack(
-            "layer.0.mlp.experts.up",
-            "experts",
-            &["up_proj"],
-            &[0, 1],
-            2,
-            UNIFIED_EXPORT,
-            (ValueLayout::Plain, ScaleLayout::Linear),
+    // Meta loader agrees on held extents for swizzled and block-K layouts without reading payloads.
+    let meta_store = MetaWeights::new();
+    let meta = WeightLoader::new(&checkpoint, &meta_store, None);
+    let meta_swizzled = meta
+        .load(
+            "w_scale",
+            &region("w_scale", (4, 4)),
+            swizzled_layout,
+            &Shape::from((4, 4)),
+            None,
             false,
         )
-        .expect_err("two experts of different shapes are not one stack");
-    assert!(error.to_string().contains("against the stack's"), "{error}");
-    assert!(store.keys().is_empty());
+        .unwrap();
+    assert_eq!(meta_swizzled.dims(), [128, 4]);
 }
 
 // ---- Stages and policies ----------------------------------------------------------------------
@@ -1191,7 +1060,7 @@ fn dense_loads(loader: &WeightLoader<'_>) -> Vec<(DType, Vec<usize>)> {
                     shape: Shape::from(shape),
                     block,
                 },
-                WeightLayout::UP_GATE,
+                Layout::ROW_MAJOR,
                 &Shape::from(shape),
                 None,
                 false,
@@ -1204,7 +1073,7 @@ fn dense_loads(loader: &WeightLoader<'_>) -> Vec<(DType, Vec<usize>)> {
             .load(
                 "proj.weight",
                 &region("proj.weight", (4, 8)),
-                WeightLayout::ROW_MAJOR,
+                Layout::ROW_MAJOR,
                 &Shape::from((4, 8)),
                 Some(DType::F32),
                 true,
@@ -1322,8 +1191,18 @@ fn a_meta_load_refuses_what_the_header_contradicts() {
         block: None,
     };
     for (source, shape, layout) in [
-        (&past, (8, 8), WeightLayout::ROW_MAJOR),
-        (&tails, (4, 8), WeightLayout::UP_GATE),
+        (&past, (8, 8), Layout::ROW_MAJOR),
+        (&tails, (4, 8), Layout::ROW_MAJOR),
+        (
+            &region("proj.weight", (4, 8)),
+            (4, 8),
+            Layout::new(Rows::Shuffled { gated: false }, Tiles::RowMajor),
+        ),
+        (
+            &region("proj.weight", (4, 8)),
+            (4, 8),
+            Layout::new(Rows::Stored, Tiles::BlockMajorK),
+        ),
     ] {
         let refusal = |loader: &WeightLoader<'_>| {
             loader
@@ -1341,56 +1220,6 @@ fn a_meta_load_refuses_what_the_header_contradicts() {
             .to_string()
     };
     assert_eq!(gain(&meta), gain(&payload));
-
-    // A stack whose block scales are stated as wide as the packed values: the published table
-    // is the loader's to build, so the header alone refuses it.
-    let encoded = tempfile::tempdir().unwrap();
-    write_checkpoint(
-        encoded.path(),
-        &[&[
-            (
-                "experts.0.up_proj.weight",
-                DType::U8,
-                vec![2, 32],
-                vec![1; 64],
-            ),
-            (
-                "experts.0.up_proj.weight_scale",
-                DType::U8,
-                vec![2, 32],
-                vec![1; 64],
-            ),
-            (
-                "experts.0.up_proj.weight_scale_2",
-                DType::F32,
-                vec![1],
-                encode(DType::F32, &[1.0]),
-            ),
-        ]],
-    );
-    let checkpoint = Checkpoint::open(encoded.path()).unwrap();
-    let stack = |loader: &WeightLoader<'_>| {
-        loader
-            .nvfp4_stack(
-                "experts.up",
-                "experts",
-                &["up_proj"],
-                &[0],
-                1,
-                UNIFIED_EXPORT,
-                (ValueLayout::Plain, ScaleLayout::Linear),
-                false,
-            )
-            .expect_err("block scales of another table")
-            .to_string()
-    };
-    let (store, meta) = (CpuWeights::new(), MetaWeights::new());
-    let refused = stack(&WeightLoader::new(&checkpoint, &meta, None));
-    assert_eq!(
-        refused,
-        stack(&WeightLoader::new(&checkpoint, &store, None))
-    );
-    assert!(refused.contains("linear"), "{refused}");
 }
 
 /// A tensor scale is read and refused by its value over every store: a zero scale encodes no

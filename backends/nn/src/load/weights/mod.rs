@@ -3,10 +3,8 @@
 mod loader;
 mod store;
 
-pub(crate) use super::shards::{dim, last, numel};
-pub use loader::{VarBuilder, WeightLoader, convert};
-pub(crate) use loader::{extents, source_names, source_region};
-pub(crate) use store::stored_bytes;
+pub use loader::{VarBuilder, WeightLoader, arrange, check_arrange, convert};
 pub use store::{
-    MetaWeights, PartBlock, Provenance, RetainedWeights, WeightKey, WeightLayout, WeightSource,
+    Layout, MetaWeights, PartBlock, Provenance, RetainedWeights, Rows, Tiles, WeightKey,
+    WeightSource,
 };

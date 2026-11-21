@@ -10,17 +10,14 @@
 
 mod files;
 mod launch;
-mod projection;
 mod shape;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
 
 use nn::family::ExpertOrder;
-use nn::quantization::{Declaration, Scheme};
-use nn::weights::WeightLayout;
 use nn::{ExpertExchange, TokenBatch, WeightLoader};
-use registry::{Access, Argument, Fault, Handle, Handles, ObjectEntry, Objects, decode_borrowed};
+use registry::{Access, Argument, Handle, Handles, ObjectEntry, Objects};
 use tensor::{DType, Shape, Tensor};
 use uniserve::abi;
 use uniserve::mesh::{Axis, DeviceMesh, Split};
@@ -31,7 +28,6 @@ use crate::package::video_api::Lend;
 use crate::runner::model::{Sampling, StateViews};
 
 pub(crate) use files::Files;
-pub(super) use projection::{Projection, Share};
 pub(crate) use shape::ShapeHost;
 
 /// The inputs, lent context handles, and request records prepared for one video pipeline call.
@@ -104,161 +100,6 @@ pub(super) fn take_slot(
         .map_err(|fault| fault.to_string())?
         .into_payload::<Slot>()
         .ok_or_else(|| format!("no tensor is named {handle}"))
-}
-
-/// Inline stack capacity for `Device::step_tensors` `args` slices (the largest call,
-/// `gated_delta_rule`, passes 12 arguments).
-const INLINE_STEP_ARGS: usize = 16;
-
-/// Stack-backed `u64` argument list decoded from `Device::step_tensors` without heap allocation
-/// in the common case (`<= 16` arguments).
-pub(super) enum StepArgs {
-    Inline {
-        values: [u64; INLINE_STEP_ARGS],
-        len: usize,
-    },
-    Heap(Vec<u64>),
-}
-
-impl std::ops::Deref for StepArgs {
-    type Target = [u64];
-
-    fn deref(&self) -> &[u64] {
-        match self {
-            Self::Inline { values, len } => &values[..*len],
-            Self::Heap(vec) => vec,
-        }
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for StepArgs {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = StepArgs;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a sequence of u64 step_tensors arguments")
-            }
-
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut values = [0u64; INLINE_STEP_ARGS];
-                let mut len = 0usize;
-                let mut overflow: Option<Vec<u64>> = None;
-                while let Some(item) = seq.next_element::<u64>()? {
-                    if let Some(vec) = overflow.as_mut() {
-                        vec.push(item);
-                    } else if len < INLINE_STEP_ARGS {
-                        values[len] = item;
-                        len += 1;
-                    } else {
-                        let mut vec = Vec::with_capacity(
-                            seq.size_hint()
-                                .unwrap_or(0)
-                                .saturating_add(INLINE_STEP_ARGS + 1),
-                        );
-                        vec.extend_from_slice(&values);
-                        vec.push(item);
-                        overflow = Some(vec);
-                    }
-                }
-                Ok(match overflow {
-                    Some(vec) => StepArgs::Heap(vec),
-                    None => StepArgs::Inline { values, len },
-                })
-            }
-        }
-
-        deserializer.deserialize_seq(Visitor)
-    }
-}
-
-/// Visits every tensor handle read or written by `Device::step_tensors(kind, args)` with its
-/// required [`Access`] right. Truncating a 64-bit value past `u32::MAX` faults with
-/// `Fault::NoHandle` so upper bits can never alias another handle.
-fn visit_step_tensors_borrows(
-    kind: &str,
-    args: &[u64],
-    mut emit: impl FnMut(Handle, Access),
-) -> Result<(), Fault> {
-    let mut record = |raw: u64, access: Access| -> Result<(), Fault> {
-        let handle = u32::try_from(raw).map_err(|_| Fault::NoHandle(u32::MAX))?;
-        emit(handle, access);
-        Ok(())
-    };
-
-    match kind {
-        "gemm" => {
-            if let [x, weight, out] = args {
-                record(*x, Access::Read)?;
-                record(*weight, Access::Read)?;
-                record(*out, Access::Write)?;
-            }
-        }
-        "linear" => {
-            if let [x, weight, bias, out] = args {
-                record(*x, Access::Read)?;
-                record(*weight, Access::Read)?;
-                if *bias != 0 {
-                    record(*bias, Access::Read)?;
-                }
-                record(*out, Access::Write)?;
-            }
-        }
-        "cast" => {
-            if let [x, _, out] = args {
-                record(*x, Access::Read)?;
-                record(*out, Access::Write)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-/// Verifies every tensor handle read or written by `Device::step_tensors(kind, args)` through
-/// `uniserve_core::Handles::borrow` using a stack-allocated borrow list (zero heap allocation).
-pub(super) fn check_step_tensors_borrows(
-    handles: &Handles<ObjectEntry>,
-    kind: &str,
-    args: &[u64],
-) -> Result<(), Fault> {
-    const MAX_STEP_BORROWS: usize = 12;
-    let mut inline = [(0 as Handle, Access::Read); MAX_STEP_BORROWS];
-    let mut count = 0usize;
-    visit_step_tensors_borrows(kind, args, |handle, access| {
-        debug_assert!(count < MAX_STEP_BORROWS);
-        inline[count] = (handle, access);
-        count += 1;
-    })?;
-    if count == 0 {
-        return Ok(());
-    }
-    handles.borrow(Objects::TENSOR_INTERFACE, &inline[..count])
-}
-
-/// Computes `InterfaceBackend::extra_borrows` for `DeviceObject` method 6 (`step_tensors`).
-pub(super) fn step_tensors_extra_borrows(
-    method: u32,
-    input: &[u8],
-) -> Result<registry::objects::HandleBorrows, Fault> {
-    if method != 6 {
-        return Ok(Vec::new());
-    }
-    let (kind, args): (&str, StepArgs) =
-        decode_borrowed(input).map_err(|error| Fault::Trapped(error.to_string()))?;
-    let mut borrows = Vec::new();
-    visit_step_tensors_borrows(kind, &args, |handle, access| {
-        borrows.push((handle, access));
-    })?;
-    if borrows.is_empty() {
-        return Ok(Vec::new());
-    }
-    Ok(vec![(Objects::TENSOR_INTERFACE, borrows)])
 }
 
 /// A serving model instance that an update's prepared model runs its compared reference kernels
@@ -410,37 +251,12 @@ impl StoredRead {
     }
 }
 
-/// What a handle of a [`TensorHost`] names: a bound tensor, a declared temporary whose storage
-/// is allocated on first write, or an encoded projection weight.
+/// What a handle of a [`TensorHost`] names: a bound tensor or a declared temporary whose storage
+/// is allocated on first write.
 #[derive(Clone, Debug)]
 pub(super) enum Slot {
     Declared { shape: Vec<usize>, dtype: DType },
     Bound(Tensor),
-    Projection(Projection),
-}
-
-/// The loader's arrangement of a read in the package's layout `layout`, named by the layout's
-/// stable spelling (`checkpoint::Layout`'s `Display`), which retained storage keys it by.
-pub(super) fn weight_layout(layout: uniserve::checkpoint::Layout) -> WeightLayout {
-    use uniserve::checkpoint::{Rows, Tiles};
-
-    match (layout.rows, layout.tiles) {
-        (Rows::Stored, Tiles::RowMajor) => WeightLayout::ROW_MAJOR,
-        (Rows::Shuffled { gated: true }, Tiles::BlockMajorK) => WeightLayout::UP_GATE_BLOCK_K,
-        (Rows::Shuffled { gated: false }, Tiles::BlockMajorK) => WeightLayout::DOWN_BLOCK_K,
-        (Rows::Shuffled { gated: true }, Tiles::RowMajor) => {
-            WeightLayout::NVFP4_VALUES_INTERLEAVED_SHUFFLED
-        }
-        (Rows::Shuffled { gated: false }, Tiles::RowMajor) => WeightLayout::NVFP4_VALUES_SHUFFLED,
-        (Rows::Stored, Tiles::Swizzled) => WeightLayout::NVFP4_SCALES_SWIZZLED,
-        (Rows::Shuffled { gated: true }, Tiles::Swizzled) => {
-            WeightLayout::named("up_gate_swizzled_128x4")
-        }
-        (Rows::Shuffled { gated: false }, Tiles::Swizzled) => {
-            WeightLayout::named("down_swizzled_128x4")
-        }
-        (Rows::Stored, Tiles::BlockMajorK) => WeightLayout::named("block_k"),
-    }
 }
 
 /// The view of field `name` (at `index`) in `layer` of the overwritten contexts.
@@ -493,9 +309,9 @@ pub(super) fn selected_key(parts: &[uniserve::base::Part]) -> String {
 #[derive(Default)]
 pub(super) struct Read {
     pub(super) tensors: HashMap<String, Tensor>,
-    pub(super) projections: HashMap<String, Projection>,
     pub(super) holds: HashMap<String, bool>,
     pub(super) extents: HashMap<String, (Vec<usize>, DType)>,
+    pub(super) quantization: uniserve::options::Quantization,
 }
 
 /// A context lending's tensors in the order `uniserve::context` reads them, each read-only or
@@ -622,8 +438,7 @@ pub(crate) struct TensorHost {
     files: Files,
     loader: Option<*const WeightLoader<'static>>,
     opened: HashMap<String, Tensor>,
-    opened_projections: HashMap<String, Projection>,
-    declarations: BTreeMap<String, Declaration>,
+    quantization: uniserve::options::Quantization,
     holds: HashMap<String, bool>,
     extents: HashMap<String, (Vec<usize>, DType)>,
     opening: bool,
@@ -667,8 +482,7 @@ impl TensorHost {
             files,
             loader: None,
             opened: HashMap::new(),
-            opened_projections: HashMap::new(),
-            declarations: BTreeMap::new(),
+            quantization: uniserve::options::Quantization::default(),
             holds: HashMap::new(),
             extents: HashMap::new(),
             opening: false,
@@ -716,9 +530,12 @@ impl TensorHost {
         self
     }
 
-    /// Binds per-component quantization declarations used to load encoded projections.
-    pub(crate) fn declaring(mut self, declarations: BTreeMap<String, Declaration>) -> Self {
-        self.declarations = declarations;
+    /// Binds the deployment quantization policy exposed through `Checkpoint::quantization`.
+    pub(crate) fn with_quantization(
+        mut self,
+        quantization: uniserve::options::Quantization,
+    ) -> Self {
+        self.quantization = quantization;
         self
     }
 
@@ -740,7 +557,7 @@ impl TensorHost {
     pub(super) fn reopened(files: Files, read: Read) -> Self {
         Self {
             opened: read.tensors,
-            opened_projections: read.projections,
+            quantization: read.quantization,
             holds: read.holds,
             extents: read.extents,
             opening: true,
@@ -751,93 +568,10 @@ impl TensorHost {
     pub(super) fn take_opened(&mut self) -> Read {
         Read {
             tensors: std::mem::take(&mut self.opened),
-            projections: std::mem::take(&mut self.opened_projections),
             holds: std::mem::take(&mut self.holds),
             extents: std::mem::take(&mut self.extents),
+            quantization: self.quantization.clone(),
         }
-    }
-
-    /// Loads `name` as an encoded [`Projection`] when its component's (or checkpoint's)
-    /// quantization declaration specifies a non-dense scheme; returns `Ok(None)` for dense weights.
-    pub(super) fn projection(
-        &mut self,
-        name: &str,
-        share: Share,
-        pinned: Option<DType>,
-    ) -> Result<Option<Projection>, String> {
-        let key = format!("projection {name} {share:?} {pinned:?}");
-        if let Some(projection) = self.opened_projections.get(&key) {
-            return Ok(Some(projection.clone()));
-        }
-        if self.loader.is_none() && self.opening {
-            return Ok(None);
-        }
-        let Some(module) = name.strip_suffix(".weight") else {
-            return Ok(None);
-        };
-
-        let loader = self.loader()?;
-        let checkpoint = loader.checkpoint();
-        let component = name
-            .split_once('.')
-            .filter(|(component, _)| self.declarations.contains_key(*component));
-        let (stage, reader, module) = match component {
-            Some((component, weight)) => {
-                let stage = checkpoint
-                    .stage(component)
-                    .map_err(|_| format!("the checkpoint holds no component `{component}`"))?;
-                let mut reader = loader
-                    .reborrow(stage)
-                    .map_err(|error| format!("reading `{name}`: {error}"))?;
-                reader
-                    .declare(&self.declarations[component])
-                    .map_err(|error| format!("declaring `{component}`: {error}"))?;
-                let module = weight.strip_suffix(".weight").unwrap_or(weight);
-                (stage, reader, module)
-            }
-            None => {
-                let reader = loader
-                    .reborrow(checkpoint)
-                    .map_err(|error| format!("reading `{name}`: {error}"))?;
-                (checkpoint, reader, module)
-            }
-        };
-        let weight = format!("{module}.weight");
-        let scheme = reader.scheme(&weight);
-        if scheme == Scheme::Dense {
-            return Ok(None);
-        }
-
-        let stored = stage
-            .tensor(&weight)
-            .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
-        let &[outputs, columns] = stored.shape.dims() else {
-            return Err(format!(
-                "`{name}` is a projection's weight, not {:?}",
-                stored.shape
-            ));
-        };
-        let inputs = match scheme {
-            Scheme::Nvfp4 | Scheme::Nvfp4WeightOnly => 2 * columns,
-            _ => columns,
-        };
-        let dense_fallback = stage
-            .stored_types()
-            .into_iter()
-            .map(|(dtype, _)| dtype)
-            .find(|dtype| matches!(dtype, DType::BF16 | DType::F16))
-            .unwrap_or(DType::BF16);
-        let projection = Projection::load(
-            name,
-            share,
-            (inputs as u64, outputs as u64),
-            scheme,
-            files::pin(reader.root(), pinned).pp(module),
-            pinned,
-            dense_fallback,
-        )?;
-        self.opened_projections.insert(key, projection.clone());
-        Ok(Some(projection))
     }
 
     pub(super) fn opened(
@@ -1124,9 +858,6 @@ impl TensorHost {
             Some(Slot::Declared { .. }) => Err(format!(
                 "tensor {handle} is read before any kernel wrote it"
             )),
-            Some(Slot::Projection(_)) => Err(format!(
-                "tensor {handle} is an encoded projection weight and cannot be read as a dense tensor"
-            )),
             None => Err(format!("no tensor is named {handle}")),
         }
     }
@@ -1146,29 +877,21 @@ impl TensorHost {
         let floating = |dtype: DType| matches!(dtype, DType::BF16 | DType::F16 | DType::F32);
         let pinned = (stored != dtype && floating(stored) && floating(dtype)).then_some(dtype);
         let shape = shape.map_or(dims, <[usize]>::to_vec);
+        let held = layout.extents(&shape);
 
-        let arranged = weight_layout(layout);
         let tensor = self.opened(read.key(pinned, layout), |loader| match read {
-            StoredRead::Whole(name) | StoredRead::Shard(name, ..)
-                if layout != uniserve::checkpoint::Layout::ROW_MAJOR =>
-            {
-                Err(format!(
-                    "`{name}` is read as a tensor, and the layout {layout:?} arranges a \
-                     selection's entries"
-                ))
-            }
-            StoredRead::Whole(name) => files::read_tensor(loader, name, pinned),
+            StoredRead::Whole(name) => files::read_tensor(loader, name, pinned, layout),
             StoredRead::Shard(name, axis, split) => {
-                files::read_shard(loader, name, (*axis, *split), pinned)
+                files::read_shard(loader, name, (*axis, *split), pinned, layout)
             }
             StoredRead::Select(parts) => {
-                files::read_select(loader, parts, pinned, (&shape, arranged))
+                files::read_select(loader, parts, pinned, (&shape, layout))
             }
         })?;
-        if tensor.dims() != shape {
+        if tensor.dims() != held {
             return tensor
-                .reshape(Shape::from(shape.clone()))
-                .map_err(|error| format!("viewing a read as {shape:?}: {error}"));
+                .reshape(Shape::from(held.clone()))
+                .map_err(|error| format!("viewing a read as {held:?}: {error}"));
         }
         Ok(tensor)
     }
@@ -1287,7 +1010,6 @@ impl TensorHost {
         match take_slot(handles, handle)? {
             Slot::Bound(tensor) => Ok(tensor),
             Slot::Declared { .. } => Err(format!("output {handle} was never written")),
-            Slot::Projection(_) => Err(format!("output {handle} is an encoded projection")),
         }
     }
 

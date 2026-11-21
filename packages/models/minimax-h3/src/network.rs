@@ -143,7 +143,12 @@ struct Attention {
 impl Attention {
     /// The attention at `weights` (`attn`) as `mesh` places the rank: its share of the heads of
     /// its tensor rank, the output projection's columns of its tensor rank's heads.
-    fn new(config: &DenoiserConfig, weights: Weights<'_>, mesh: &DeviceMesh) -> Result<Self> {
+    fn new(
+        config: &DenoiserConfig,
+        weights: Weights<'_>,
+        mesh: &DeviceMesh,
+        quantization: &Quantization,
+    ) -> Result<Self> {
         let transformer = &config.transformer;
         let (all_heads, head_dim) = (
             transformer.num_attention_heads as usize,
@@ -176,7 +181,7 @@ impl Attention {
             };
             Linear::new(
                 weights.at(name),
-                &Quantization::DENSE,
+                quantization,
                 hidden,
                 inner,
                 parallel,
@@ -231,7 +236,7 @@ impl Attention {
             inputs,
             output: Linear::new(
                 weights.at("to_out.0"),
-                &Quantization::DENSE,
+                quantization,
                 inner,
                 hidden,
                 output,
@@ -855,6 +860,7 @@ impl Transformer {
         config: &DenoiserConfig,
         weights: Weights<'_>,
         mesh: &DeviceMesh,
+        quantization: &Quantization,
     ) -> Result<Self> {
         let transformer = &config.transformer;
         let hidden = transformer.hidden_size as usize;
@@ -900,13 +906,13 @@ impl Transformer {
                         transformer.norm_eps,
                         FeedForward::split(
                             block.at("ff"),
-                            &Quantization::DENSE,
+                            quantization,
                             (hidden, transformer.intermediate_size as usize),
                             true,
                             mesh.tensor,
                         )?,
                     )?,
-                    attention: Attention::new(config, block.at("attn"), mesh)?,
+                    attention: Attention::new(config, block.at("attn"), mesh, quantization)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;

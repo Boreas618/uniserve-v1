@@ -114,7 +114,8 @@ pub struct Dummy {
 
 impl Kernel<Load> for Dummy {
     fn launch(&self, a: LoadArgs<'_>) -> Result<()> {
-        let mut loaded = Tensor::new(a.shape, a.dtype);
+        let held = a.weights.extents(a.shape);
+        let mut loaded = Tensor::new(&held, a.dtype);
         fill(&mut loaded, self.seed)?;
         *a.loaded = Some(loaded);
         Ok(())

@@ -224,6 +224,19 @@ impl Quantization {
         }
     }
 
+    /// Rejects a non-empty deployment quantization policy for models that serve only their
+    /// checkpoint's own representation.
+    pub fn check_own(checkpoint: &uniserve::checkpoint::Checkpoint, model: &str) -> Result<()> {
+        let policy = checkpoint.quantization();
+        if !policy.is_empty() {
+            return Err(Error::new(format!(
+                "`quantization = {policy}`: {model} serves its checkpoint's own representation \
+                 and takes no quantization policy; drop `quantization`"
+            )));
+        }
+        Ok(())
+    }
+
     /// The spelling of a packed NVFP4 projection's fields.
     pub fn fields(&self) -> Fields {
         self.fields

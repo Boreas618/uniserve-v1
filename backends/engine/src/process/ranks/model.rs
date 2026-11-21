@@ -437,10 +437,6 @@ impl ModelRunner {
         // mesh. A model package serves the checkpoint as its export declares it stored, and no
         // other precision policy.
         let architecture = crate::package::architecture(opened.root())?;
-        nn::quantization::own_representation(
-            &architecture,
-            &self.engine_config().model.quantization,
-        )?;
         let placement = self.mapping.text_placement(drafts)?;
         // The deployment's module and the built-in packages' module of the configuration's
         // generation, which the model's registries layer one over the other.
@@ -469,6 +465,7 @@ impl ModelRunner {
             &loader,
             &crate::probes::module_functions(builtins, package),
             load_format,
+            &self.engine_config().model.quantization,
         )?)
     }
 

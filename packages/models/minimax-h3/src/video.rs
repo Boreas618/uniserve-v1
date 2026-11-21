@@ -16,10 +16,10 @@ use uniserve::{Error, Result, abi};
 
 pub use uniserve::video::{
     AudioFormat, Block, Clip, Component, ConditionBounds, ConditionMediaKind, ConditionPiece,
-    ConditionRole, ConditionShape, Description, EncoderLayout, Encoding, Extent, LatentShape,
-    Layout, LayoutCapacity, METHODS, MediaFormat, Partition, PatchFormat, Phase, Pipeline,
-    PixelNorm, Precision, Product, ProductSpec, RequestKind, Resolution, Splice, Step,
-    VideoRequest, VisionTokens, method,
+    ConditionRole, ConditionShape, Description, EncoderLayout, Extent, LatentShape, Layout,
+    LayoutCapacity, METHODS, MediaFormat, Partition, PatchFormat, Phase, Pipeline, PixelNorm,
+    Product, ProductSpec, RequestKind, Resolution, Splice, Step, VideoRequest, VisionTokens,
+    method,
 };
 
 /// Registers the video model `M` and its pipeline rules `V` under `architecture`.
