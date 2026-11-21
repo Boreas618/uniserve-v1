@@ -209,8 +209,11 @@ fn emit_respond_spans_for_outputs(request: &Request, outputs: &[Output]) {
     }
 }
 
+/// The key of the handler of Dynamo's TCP request plane (`packages/protocols/dynamo`).
+const DYNAMO: &str = "/dynamo";
+
 /// Detects Dynamo's length-prefixed binary request-plane framing (`[u16 BE path_len][path]...`)
-/// so Dynamo frames arriving on the root listener can dispatch directly to `"/dynamo"` without
+/// so Dynamo frames arriving on the root listener can dispatch directly to [`DYNAMO`] without
 /// conflicting with HTTP/1.1 framing.
 fn looks_like_dynamo_frame(bytes: &[u8]) -> bool {
     if bytes.len() < 2 {
@@ -227,6 +230,40 @@ fn looks_like_dynamo_frame(bytes: &[u8]) -> bool {
     }
     std::str::from_utf8(&bytes[2..2 + path_len])
         .is_ok_and(|path| !path.is_empty() && path.contains("dynamo"))
+}
+
+/// The header block of the Dynamo request-plane frame at the front of `bytes`
+/// (`[u16 BE path_len][path][u16 BE headers_len][headers]...`, the headers a JSON object of
+/// strings), or `None` until it has arrived whole. The payload after it may still be arriving.
+fn dynamo_frame_headers(bytes: &[u8]) -> Option<&[u8]> {
+    let path_len = usize::from(u16::from_be_bytes([*bytes.first()?, *bytes.get(1)?]));
+    let at = 2 + path_len;
+    let headers_len = usize::from(u16::from_be_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]));
+    bytes.get(at + 2..at + 2 + headers_len)
+}
+
+/// Whether the Dynamo frame header block `headers` carries `expected` as its bearer token: the
+/// request plane states no credential of its own, so a frame authenticates as an HTTP request
+/// does, by an `authorization: Bearer <key>` entry of its header map (the name in any case).
+fn dynamo_frame_authorized(headers: &[u8], expected: &str) -> bool {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(headers) else {
+        return false;
+    };
+    let value = map
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .and_then(|(_, value)| value.as_str());
+    bearer_matches(value, expected)
+}
+
+/// The request plane's refusal of a frame, as `packages/protocols/dynamo` acknowledges one it
+/// refuses (`plane::encode_ack`): the reason's length (`u32` BE), then the reason.
+fn dynamo_refusal(reason: &str) -> Vec<u8> {
+    let text = format!("Server unavailable: {reason}");
+    let mut out = Vec::with_capacity(4 + text.len());
+    out.extend_from_slice(&u32::try_from(text.len()).unwrap_or(u32::MAX).to_be_bytes());
+    out.extend_from_slice(text.as_bytes());
+    out
 }
 
 /// Filters a serialized `stats` JSON array in native Rust before crossing into wasm linear memory,
@@ -285,12 +322,15 @@ fn filter_events_json(data: &[u8], kinds: &[String], after_id: u64, limit: u32) 
 const DEFAULT_MAX_HEAD_BYTES: usize = 64 * 1024;
 
 /// Per-request listener, authentication, and HTTP framing policy enforced by [`HandlerHost`].
+///
+/// The policy states the listener the bytes arrived on; nothing a handler registers widens it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestPolicy {
     /// Whether the connection arrived on the local admin Unix socket (`ADMIN_LISTENER`).
     /// When `false`, `/admin` and `/admin/*` paths are rejected with `404 Not Found`.
     pub is_admin: bool,
-    /// Optional Bearer token required on `/v1/*` endpoints (`server_config.api_key`).
+    /// Optional Bearer token required on `/v1/*` endpoints and on every Dynamo request-plane
+    /// frame (`server_config.api_key`).
     pub api_key: Option<String>,
     /// Maximum permitted HTTP request body size in bytes (`0` disables the body size cap).
     pub max_request_body: usize,
@@ -298,6 +338,14 @@ pub struct RequestPolicy {
     pub max_request_head: usize,
 }
 
+impl RequestPolicy {
+    /// The bearer token frames must carry on this listener, when the deployment states one.
+    fn required_key(&self) -> Option<&str> {
+        self.api_key.as_deref().filter(|key| !key.is_empty())
+    }
+}
+
+/// The admin listener of a deployment that states no API key.
 impl Default for RequestPolicy {
     fn default() -> Self {
         Self {
@@ -346,6 +394,17 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= lhs ^ rhs;
     }
     diff == 0
+}
+
+/// Whether the `authorization` value `value` is `Bearer <expected>`, compared in constant time.
+fn bearer_matches(value: Option<&str>, expected: &str) -> bool {
+    value
+        .and_then(|value| {
+            value
+                .strip_prefix("Bearer ")
+                .or_else(|| value.strip_prefix("bearer "))
+        })
+        .is_some_and(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()))
 }
 
 fn is_http_token(byte: u8) -> bool {
@@ -489,29 +548,11 @@ fn response_requests_close(wire: &[u8]) -> bool {
     })
 }
 
-/// Extracts the normalized request path from an HTTP/1.x request line (`METHOD /path?q HTTP/1.1\r\n`)
-/// when the first line is complete. Returns `None` if `\r\n` has not arrived yet or `bytes` does
-/// not begin with an HTTP request line whose target starts with `/`.
-fn extract_http_path(bytes: &[u8]) -> Option<&str> {
-    let line_end = bytes.windows(2).position(|window| window == b"\r\n")?;
-    let line = std::str::from_utf8(&bytes[..line_end]).ok()?;
-    let mut parts = line.split_whitespace();
-    let _method = parts.next()?;
-    let target = parts.next()?;
-    let version = parts.next()?;
-    if !version.starts_with("HTTP/") || !target.starts_with('/') {
-        return None;
-    }
-    let path = target.split_once('?').map_or(target, |(path, _)| path);
-    (!path.is_empty()).then_some(path)
-}
-
 /// Engine-hosted wasm protocol handler registry.
 pub struct HandlerHost {
     registry: Registry,
     context: Arc<ArcSwap<HandlerContext>>,
     key: String,
-    has_root_deployment_override: bool,
     unregistered: usize,
 }
 
@@ -538,12 +579,10 @@ impl HandlerHost {
         objects.register_service::<dyn ObservationObject>(Box::new(host_obj), Access::Read);
         objects.register_service::<dyn MediaObject>(Box::new(HostMedia), Access::Read);
         let registry = Registry::with_builtins(builtins, module, objects, Budget::MODEL)?;
-        let has_root_deployment_override = registry.resolves_in_deployment(INTERFACE, "/");
         Ok(Self {
             registry,
             context: shared,
             key: key.into(),
-            has_root_deployment_override,
             unregistered: 0,
         })
     }
@@ -560,18 +599,12 @@ impl HandlerHost {
         self.unregistered
     }
 
-    /// Resolves which registered `Handler` key handles `bytes`: if `bytes` begins with a complete
-    /// HTTP request line whose path is covered by a registered handler (e.g. a deployment override
-    /// at `/v1/echo` or `/v1/chat/completions`, or a built-in route such as `/v1/models`,
-    /// `/v1/videos*`, `/metrics`, `/admin/query`), dispatches to that path; otherwise falls back
-    /// to `self.key` (typically `"/"`, where `http-api` serves `/health`, `/version`, and 404s).
-    fn resolve_key(&self, bytes: &[u8]) -> String {
-        if let Some(path) = extract_http_path(bytes) {
-            return self.resolve_key_for(path, true);
-        }
-        self.key.clone()
-    }
-
+    /// Resolves which registered `Handler` key serves the HTTP request path `path` on a listener
+    /// that is the admin listener when `is_admin`: the path itself when a registered handler
+    /// covers it (e.g. a deployment override at `/v1/echo` or `/v1/chat/completions`, or a
+    /// built-in route such as `/v1/models`, `/v1/videos*`, `/metrics`, `/admin/query`), else
+    /// `self.key` (typically `"/"`, where `http-api` serves `/health`, `/version`, and 404s). An
+    /// `/admin` path resolves to its handler only on the admin listener.
     fn resolve_key_for(&self, path: &str, is_admin: bool) -> String {
         if (!is_admin && is_admin_path(path)) || !self.registry.resolves(INTERFACE, path) {
             return self.key.clone();
@@ -579,8 +612,8 @@ impl HandlerHost {
         path.to_owned()
     }
 
-    /// Feeds unread connection `bytes` into `Handler::accept` using default (unrestricted admin)
-    /// policy.
+    /// Feeds unread connection `bytes` into `Handler::accept` on the admin listener of a
+    /// deployment that states no API key ([`RequestPolicy::default`]).
     ///
     /// # Errors
     ///
@@ -589,9 +622,11 @@ impl HandlerHost {
         self.accept_with(bytes, &RequestPolicy::default())
     }
 
-    /// Feeds unread connection `bytes` into `Handler::accept` under `policy`, enforcing HTTP/1.1
-    /// framing, header/body size limits, listener isolation for `/admin/*`, and Bearer API-key
-    /// authentication for `/v1/*` before dispatching to any built-in or deployment handler.
+    /// Feeds unread connection `bytes` into `Handler::accept` under `policy`, the policy of the
+    /// listener they arrived on. Every frame is checked before any handler, built-in or the
+    /// deployment's, sees it: a Dynamo request-plane frame must carry the API key in its header
+    /// map; any other byte stream is HTTP/1.1, held to the framing and size limits, `/admin/*`
+    /// served only on the admin listener and `/v1/*` only with the Bearer API key.
     ///
     /// If a deployment override traps or faults, it is unregistered so the underlying built-in
     /// handler processes the same buffered bytes without failing the connection.
@@ -604,14 +639,33 @@ impl HandlerHost {
         bytes: &[u8],
         policy: &RequestPolicy,
     ) -> registry::Result<AcceptedFrame> {
-        if self.key == "/" && !self.has_root_deployment_override {
-            if looks_like_dynamo_frame(bytes) && self.registry.resolves(INTERFACE, "/dynamo") {
-                return self.dispatch_accept("/dynamo", bytes, false);
-            }
-            return self.accept_http_guarded(bytes, policy);
+        if looks_like_dynamo_frame(bytes) && self.registry.resolves(INTERFACE, DYNAMO) {
+            return self.accept_dynamo_guarded(bytes, policy);
         }
-        let key = self.resolve_key(bytes);
-        self.dispatch_accept(&key, bytes, false)
+        self.accept_http_guarded(bytes, policy)
+    }
+
+    /// Authenticates the Dynamo request-plane frame at the front of `bytes` before its handler
+    /// parses it. On a listener whose deployment states an API key, a frame whose header map
+    /// lacks the key is refused and its connection closed: the frame may still be arriving, so
+    /// nothing of it is consumed.
+    fn accept_dynamo_guarded(
+        &mut self,
+        bytes: &[u8],
+        policy: &RequestPolicy,
+    ) -> registry::Result<AcceptedFrame> {
+        if let Some(expected) = policy.required_key() {
+            let Some(headers) = dynamo_frame_headers(bytes) else {
+                return Ok(AcceptedFrame::NeedMore);
+            };
+            if !dynamo_frame_authorized(headers, expected) {
+                return Ok(AcceptedFrame::Close {
+                    consumed: 0,
+                    bytes: dynamo_refusal("Incorrect or missing API key"),
+                });
+            }
+        }
+        self.dispatch_accept(DYNAMO, bytes, false)
     }
 
     fn accept_http_guarded(
@@ -789,35 +843,27 @@ impl HandlerHost {
 
         // Bearer authentication on `/v1/*` routes runs before path-key dispatch so neither direct
         // built-in routes nor deployment overrides can bypass `server_config.api_key`.
-        if let Some(expected) = policy.api_key.as_deref().filter(|key| !key.is_empty())
+        if let Some(expected) = policy.required_key()
             && requires_api_key(path)
+            && !bearer_matches(req.header("authorization"), expected)
         {
-            let authorized = req
-                .header("authorization")
-                .and_then(|v| {
-                    v.strip_prefix("Bearer ")
-                        .or_else(|| v.strip_prefix("bearer "))
-                })
-                .is_some_and(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()));
-            if !authorized {
-                let reply = http_error_response(
-                    401,
-                    "invalid_api_key",
-                    "Incorrect or missing API key",
-                    client_close,
-                );
-                return Ok(if client_close {
-                    AcceptedFrame::Close {
-                        consumed,
-                        bytes: reply,
-                    }
-                } else {
-                    AcceptedFrame::Reply {
-                        consumed,
-                        bytes: reply,
-                    }
-                });
-            }
+            let reply = http_error_response(
+                401,
+                "invalid_api_key",
+                "Incorrect or missing API key",
+                client_close,
+            );
+            return Ok(if client_close {
+                AcceptedFrame::Close {
+                    consumed,
+                    bytes: reply,
+                }
+            } else {
+                AcceptedFrame::Reply {
+                    consumed,
+                    bytes: reply,
+                }
+            });
         }
 
         let key = self.resolve_key_for(path, policy.is_admin);
@@ -838,10 +884,6 @@ impl HandlerHost {
             {
                 if self.registry.unregister(INTERFACE, key) {
                     self.unregistered += 1;
-                    if key == "/" {
-                        self.has_root_deployment_override =
-                            self.registry.resolves_in_deployment(INTERFACE, "/");
-                    }
                     self.call_accept(key, bytes)?
                 } else {
                     return Err(err);
@@ -913,10 +955,6 @@ impl HandlerHost {
             {
                 if self.registry.unregister(INTERFACE, key) {
                     self.unregistered += 1;
-                    if key == "/" {
-                        self.has_root_deployment_override =
-                            self.registry.resolves_in_deployment(INTERFACE, "/");
-                    }
                     self.call_respond(key, request, outputs)
                 } else {
                     Err(err)
@@ -948,30 +986,7 @@ impl HandlerHost {
 
 #[cfg(test)]
 mod tests {
-    use proto::request::RequestId;
-
     use super::*;
-
-    #[test]
-    fn extract_http_path_strips_query_and_handles_incomplete_lines() {
-        assert_eq!(
-            extract_http_path(b"POST /v1/echo?x=1&y=2 HTTP/1.1\r\nHost: local\r\n\r\n"),
-            Some("/v1/echo")
-        );
-        assert_eq!(
-            extract_http_path(b"GET /admin/query?q=SELECT%201 HTTP/1.1\r\n\r\n"),
-            Some("/admin/query")
-        );
-        assert_eq!(
-            extract_http_path(b"GET /health HTTP/1.1\r\n"),
-            Some("/health")
-        );
-        // Incomplete request line (no CRLF yet) falls back cleanly.
-        assert_eq!(extract_http_path(b"POST /v1/echo HTTP/1.1"), None);
-        // Non-HTTP wire payloads fall back cleanly.
-        assert_eq!(extract_http_path(b"\x00\x01\x02\r\n"), None);
-        assert_eq!(extract_http_path(b"PING foo BAR\r\n"), None);
-    }
 
     #[test]
     fn handler_host_dispatches_builtin_routes_by_path_with_root_fallback() {
@@ -990,36 +1005,23 @@ mod tests {
         .expect("instantiate HandlerHost");
 
         // Paths covered directly in `uniserve-builtins` resolve to their exact path key.
-        assert_eq!(
-            host.resolve_key(b"POST /v1/chat/completions HTTP/1.1\r\n\r\n"),
-            "/v1/chat/completions"
-        );
-        assert_eq!(
-            host.resolve_key(b"GET /v1/models HTTP/1.1\r\n\r\n"),
-            "/v1/models"
-        );
-        assert_eq!(
-            host.resolve_key(b"POST /v1/videos/sync HTTP/1.1\r\n\r\n"),
-            "/v1/videos/sync"
-        );
-        assert_eq!(
-            host.resolve_key(b"GET /v1/capabilities HTTP/1.1\r\n\r\n"),
-            "/v1/capabilities"
-        );
-        assert_eq!(
-            host.resolve_key(b"GET /metrics HTTP/1.1\r\n\r\n"),
-            "/metrics"
-        );
-        assert_eq!(
-            host.resolve_key(b"GET /admin/query?q=SHOW%20TABLES HTTP/1.1\r\n\r\n"),
-            "/admin/query"
-        );
+        for path in [
+            "/v1/chat/completions",
+            "/v1/models",
+            "/v1/videos/sync",
+            "/v1/capabilities",
+            "/metrics",
+            "/admin/query",
+        ] {
+            assert_eq!(host.resolve_key_for(path, true), path);
+        }
 
-        // Paths served by root `http-api` (`/health`, `/version`, unknown 404) fall back to `/`.
-        assert_eq!(host.resolve_key(b"GET /health HTTP/1.1\r\n\r\n"), "/");
-        assert_eq!(host.resolve_key(b"GET /version HTTP/1.1\r\n\r\n"), "/");
-        assert_eq!(host.resolve_key(b"GET /v1/unknown HTTP/1.1\r\n\r\n"), "/");
-        assert_eq!(host.resolve_key(b"GET /hea"), "/");
+        // Paths served by root `http-api` (`/health`, `/version`, unknown 404) fall back to `/`,
+        // and so does `/admin/query` off the admin listener.
+        for path in ["/health", "/version", "/v1/unknown"] {
+            assert_eq!(host.resolve_key_for(path, true), "/");
+        }
+        assert_eq!(host.resolve_key_for("/admin/query", false), "/");
 
         // Verify live responses for root fallback and direct paths.
         match host
@@ -1308,13 +1310,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn handler_host_dispatches_dynamo_frames() {
-        let builtins = registry::tree_builtins().expect("the built-in packages build");
-        let mut host = HandlerHost::new(builtins, None, "/", HandlerContext::default())
-            .expect("instantiate HandlerHost");
-
-        // Binary Dynamo request-plane frame routes through `/dynamo` automatically.
+    /// A Dynamo request-plane frame asking for the completion of tokens `[10, 20, 30]`, with the
+    /// header map `headers` (JSON).
+    fn dynamo_frame(headers: &[u8]) -> Vec<u8> {
         let control = serde_json::json!({
             "id": "ctx-9",
             "payload_codec": "json",
@@ -1334,15 +1332,24 @@ mod tests {
         two_part.extend_from_slice(&body_bytes);
 
         let path = b"1/dynamo/backend/generate";
-        let hdrs = b"{}";
         let mut frame = Vec::new();
         frame.extend_from_slice(&(path.len() as u16).to_be_bytes());
         frame.extend_from_slice(path);
-        frame.extend_from_slice(&(hdrs.len() as u16).to_be_bytes());
-        frame.extend_from_slice(hdrs);
+        frame.extend_from_slice(&(headers.len() as u16).to_be_bytes());
+        frame.extend_from_slice(headers);
         frame.extend_from_slice(&(two_part.len() as u32).to_be_bytes());
         frame.extend_from_slice(&two_part);
+        frame
+    }
 
+    #[test]
+    fn handler_host_dispatches_dynamo_frames() {
+        let builtins = registry::tree_builtins().expect("the built-in packages build");
+        let mut host = HandlerHost::new(builtins, None, "/", HandlerContext::default())
+            .expect("instantiate HandlerHost");
+
+        // Binary Dynamo request-plane frame routes through `/dynamo` automatically.
+        let frame = dynamo_frame(b"{}");
         match host.accept(&frame).expect("accept Dynamo frame") {
             AcceptedFrame::Compute {
                 consumed,
@@ -1359,6 +1366,72 @@ mod tests {
                 assert_eq!(doc["prompt"], serde_json::json!([10, 20, 30]));
             }
             other => panic!("expected Compute from Dynamo frame, got {other:?}"),
+        }
+    }
+
+    /// On the public listener of a deployment that states an API key, a Dynamo request-plane
+    /// frame computes only with the key in its header map, as a chat request computes only with
+    /// it as its Bearer token: a frame without it, or with another, is refused before any
+    /// handler parses it.
+    #[test]
+    fn dynamo_frames_on_a_keyed_listener_compute_only_with_the_key() {
+        let builtins = registry::tree_builtins().expect("the built-in packages build");
+        let mut host = HandlerHost::new(
+            builtins,
+            None,
+            "/",
+            HandlerContext {
+                models: vec!["qwen3-test".to_owned()],
+                ..HandlerContext::default()
+            },
+        )
+        .expect("instantiate HandlerHost");
+        let public_policy = RequestPolicy {
+            is_admin: false,
+            api_key: Some("top-secret".to_owned()),
+            max_request_body: 1 << 20,
+            max_request_head: 1024,
+        };
+
+        let chat_body = br#"{"model":"qwen3-test","messages":[{"role":"user","content":"hi"}]}"#;
+        let chat_no_auth = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{}",
+            chat_body.len(),
+            std::str::from_utf8(chat_body).unwrap()
+        );
+        match host
+            .accept_with(chat_no_auth.as_bytes(), &public_policy)
+            .unwrap()
+        {
+            AcceptedFrame::Reply { bytes, .. } => {
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(text.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{text}");
+            }
+            other => panic!("expected 401 for unauthenticated chat, got {other:?}"),
+        }
+
+        for headers in [
+            br#"{}"#.as_slice(),
+            br#"{"authorization":"Bearer wrong"}"#.as_slice(),
+        ] {
+            let frame = dynamo_frame(headers);
+            match host.accept_with(&frame, &public_policy).unwrap() {
+                AcceptedFrame::Close { consumed, bytes } => {
+                    assert_eq!(consumed, 0);
+                    let text = String::from_utf8_lossy(&bytes[4..]);
+                    assert!(text.contains("Incorrect or missing API key"), "{text}");
+                }
+                other => panic!("expected the unauthenticated frame refused, got {other:?}"),
+            }
+        }
+
+        let frame = dynamo_frame(br#"{"Authorization":"Bearer top-secret"}"#);
+        match host.accept_with(&frame, &public_policy).unwrap() {
+            AcceptedFrame::Compute { key, request, .. } => {
+                assert_eq!(key, "/dynamo");
+                assert!(matches!(request.action(), Some(Action::Completion(_))));
+            }
+            other => panic!("expected the authenticated frame to compute, got {other:?}"),
         }
     }
 }
