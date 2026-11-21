@@ -79,7 +79,11 @@
 //!   that cannot reach every part of a unit moves none of it. A child's
 //!   report ends the task; a child's loss ends its tasks as failed once its
 //!   process has exited, so an end is reported only when nothing touches
-//!   the blocks any more (A5).
+//!   the blocks any more (A5). A part on another host ends with that host's
+//!   report alone: a part whose helper's connection failed is lost, which
+//!   fails its task in the pool at once, and the task, quarantined once no
+//!   other part can report, keeps its blocks held for as long as this
+//!   process serves, and across its execs.
 
 mod handoff;
 mod hosts;
@@ -211,6 +215,12 @@ pub(crate) struct Sessions {
     /// The tasks of a child whose connection closed, with the child's
     /// process: each ends once that process has exited.
     lost: Vec<(u32, u64)>,
+    /// The pools' tasks, by deployment, whose every part that did not end is lost on another
+    /// host ([`Sessions::parts_lost`]): no end of theirs is heard any more, so they never end
+    /// here, and the pool keeps their blocks. Each keeps what holds the borrow of its import's
+    /// lend of another host ([`Running::release`]). A restart in place passes them on with the
+    /// pools.
+    quarantined: BTreeMap<(String, PoolTask), Option<mpsc::Sender<()>>>,
     /// The epochs on trial whose update was rolled back while a session of
     /// theirs was open: the pool rolls each back once its last session
     /// closes.
@@ -221,12 +231,8 @@ pub(crate) struct Sessions {
     versions: BTreeMap<PoolSession, u32>,
     /// How long a transfer between worker groups may take. A helper that
     /// runs one on another host cancels it after that long too, and then
-    /// waits that long again for its end.
+    /// goes on waiting for its end.
     transfer_deadline: Duration,
-    /// How long a put to the remote store may take: how long a helper whose
-    /// pages another host's connector moves waits for their end once the
-    /// task was stopped.
-    put_deadline: Duration,
 }
 
 /// One rank's part of a host region: the storage that holds it, its bytes
@@ -248,10 +254,12 @@ struct Running {
     task: PoolTask,
     keys: Vec<(Key, bool)>,
     waiting: usize,
+    /// Of the parts `waiting`, those lost on another host, whose end is never heard.
+    lost: usize,
     ok: bool,
     /// The task was told to stop: what it has not started, it does not.
     stopped: bool,
-    /// What stops its transfers on other hosts' Transfer Servers and their connectors' pages.
+    /// What stops its transfers on other hosts' Transfer Servers.
     cancels: Vec<hosts::Stop>,
     /// For an import from a lend of another host: what has the helper return the lend once
     /// dropped ([`imports`]).
@@ -268,6 +276,7 @@ impl Running {
             task,
             keys,
             waiting: 0,
+            lost: 0,
             ok: true,
             stopped: false,
             cancels: Vec::new(),
@@ -301,6 +310,9 @@ pub(crate) struct SessionsHandoff {
     next: u64,
     rolled: Vec<(String, u64)>,
     versions: Vec<(PoolSession, u32)>,
+    /// The quarantined tasks, each by its deployment, its queue pair and its request's number.
+    #[serde(default)]
+    quarantined: Vec<(String, QueueId, u64)>,
 }
 
 impl Sessions {
@@ -323,7 +335,6 @@ impl Sessions {
     /// that run them on other hosts.
     pub(crate) fn configure(&mut self, settings: &ServerSettings) {
         self.transfer_deadline = settings.transfer_deadline();
-        self.put_deadline = settings.put_deadline();
         let limits = crate::buffer_pool::limits(settings);
         self.thread.send(move |pools| pools.limit(limits));
     }
@@ -420,23 +431,25 @@ impl Sessions {
             running: BTreeMap::new(),
             next: 1,
             lost: Vec::new(),
+            quarantined: BTreeMap::new(),
             rolled: BTreeSet::new(),
             versions: BTreeMap::new(),
             transfer_deadline: settings.transfer_deadline(),
-            put_deadline: settings.put_deadline(),
         })
     }
 
-    /// Whether no pool task runs on a child and the buffer pool's thread
-    /// is frozen with no task outstanding: a restart may hand it over.
+    /// Whether no pool task runs on a child or another host and the buffer pool's thread is
+    /// frozen with no task outstanding but the quarantined ones: a restart may hand it over.
     ///
     /// # Errors
     ///
     /// The buffer pool's thread ended, so nothing can be passed on.
     pub(crate) fn quiet(&self) -> io::Result<bool> {
-        Ok(self.running.is_empty()
-            && self.lost.is_empty()
-            && self.thread.call(|pools| pools.quiet())?)
+        if !self.running.is_empty() || !self.lost.is_empty() {
+            return Ok(false);
+        }
+        let quarantined: BTreeSet<(String, PoolTask)> = self.quarantined.keys().cloned().collect();
+        self.thread.call(move |pools| pools.quiet(&quarantined))
     }
 
     /// The sessions for a successor, with the queue pairs' descriptors; the
@@ -463,6 +476,10 @@ impl Sessions {
             next: self.next,
             rolled: std::mem::take(&mut self.rolled).into_iter().collect(),
             versions: std::mem::take(&mut self.versions).into_iter().collect(),
+            quarantined: std::mem::take(&mut self.quarantined)
+                .into_keys()
+                .map(|(deployment, (queue, request))| (deployment, queue, request.0))
+                .collect(),
         };
         Ok((handoff, descriptors))
     }
@@ -504,6 +521,11 @@ impl Sessions {
         sessions.next = handoff.next;
         sessions.rolled = handoff.rolled.into_iter().collect();
         sessions.versions = handoff.versions.into_iter().collect();
+        sessions.quarantined = handoff
+            .quarantined
+            .into_iter()
+            .map(|(deployment, queue, request)| ((deployment, (queue, RequestId(request))), None))
+            .collect();
         Ok(sessions)
     }
 
@@ -989,6 +1011,10 @@ impl Sessions {
                 self.end_pool_task(number, ok);
                 None
             }
+            Notice::PartsLost { number, parts } => {
+                self.parts_lost(number, parts);
+                None
+            }
             Notice::PagesMoved { number, parts } => {
                 for (keys, moved) in parts {
                     self.pool_pages_moved(number, &keys, &moved);
@@ -1070,12 +1096,16 @@ impl Sessions {
             }
         }
         running.waiting = running.waiting.saturating_sub(1);
-        if running.waiting > 0 {
+        if running.waiting > running.lost {
             return;
         }
         let Some(running) = self.running.remove(&number) else {
             return;
         };
+        if running.lost > 0 {
+            self.quarantine(running);
+            return;
+        }
         // The keys done, in order, up to the first that did not move whole.
         let done = running.keys.iter().take_while(|(_, moved)| *moved).count();
         let whole = done == running.keys.len();
@@ -1108,12 +1138,16 @@ impl Sessions {
         };
         running.ok &= ok;
         running.waiting = running.waiting.saturating_sub(parts);
-        if running.waiting > 0 {
+        if running.waiting > running.lost {
             return;
         }
         let Some(running) = self.running.remove(&number) else {
             return;
         };
+        if running.lost > 0 {
+            self.quarantine(running);
+            return;
+        }
         let ((deployment, _), task, ok) = (running.session, running.task, running.ok);
         let (lend, release) = (running.lend, running.release);
         self.thread.send(move |pools| {
@@ -1127,6 +1161,55 @@ impl Sessions {
             // thread instead, the return could reach the lender before the pool took the end.
             drop(release);
         });
+    }
+
+    /// `parts` of the pool task `number` that run on another host were lost: their helper's
+    /// connection to that host failed while they may still read or write the task's blocks
+    /// there, and their end is never heard. The pool fails the task at once
+    /// ([`polling::Pools::lost`]), which answers its request and stops its other parts, and keeps
+    /// its blocks; the task waits for its other parts' ends, and is quarantined once only lost
+    /// ones remain.
+    pub(super) fn parts_lost(&mut self, number: u64, parts: usize) {
+        let Some(running) = self.running.get_mut(&number) else {
+            return;
+        };
+        running.ok = false;
+        running.lost = (running.lost + parts).min(running.waiting);
+        let ((deployment, _), task) = (running.session.clone(), running.task);
+        tracing::warn!(
+            deployment,
+            parts,
+            "parts of a buffer pool task on another host were lost; the task failed and its blocks stay held"
+        );
+        let waiting = running.waiting > running.lost;
+        self.thread.send(move |pools| pools.lost(&deployment, task));
+        if waiting {
+            return;
+        }
+        if let Some(running) = self.running.remove(&number) {
+            self.quarantine(running);
+        }
+    }
+
+    /// A task whose parts that did not end are all lost ([`Self::parts_lost`]) never ends here:
+    /// the pool, which failed it, keeps every block its copies read and write (R9). An import's
+    /// lend of this host ends now, as at the task's end, since the copies hold the lent blocks
+    /// they read; a lend of another host stays borrowed for as long as this process serves,
+    /// since that host's Transfer Server may still read the lent blocks for the task.
+    fn quarantine(&mut self, running: Running) {
+        let ((deployment, _), task) = (running.session, running.task);
+        tracing::warn!(
+            deployment,
+            session = task.0.0,
+            request = task.1.0,
+            "a buffer pool task is quarantined: another host may still copy it, so its blocks stay held"
+        );
+        if let Some((session, owner)) = running.lend {
+            let named = deployment.clone();
+            self.thread
+                .send(move |pools| pools.give_back(&named, session, owner));
+        }
+        self.quarantined.insert((deployment, task), running.release);
     }
 
     /// The child process `pid` that ran a pool's task lost its connection:
@@ -1486,28 +1569,18 @@ impl Sessions {
                 .iter()
                 .map(|(.., (_, of))| of.clone())
                 .collect();
-            let started = hosts::Stop::new().and_then(|(stop, stopped)| {
-                hosts::pages_at(
-                    self.thread.notifier(),
-                    number,
-                    endpoint,
-                    (session.clone(), upload),
-                    remote_parts,
-                    (stopped, self.put_deadline),
-                )
-                .map(|()| stop)
-            });
-            match started {
-                Ok(stop) => {
-                    if let Some(running) = self.running.get_mut(&number) {
-                        running.cancels.push(stop);
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(deployment, %error, "pages on another host cannot be moved");
-                    for keys in keys {
-                        self.pool_pages_moved(number, &keys, &[]);
-                    }
+            // A connector's task cannot be cancelled, so its helper has no stop.
+            let started = hosts::pages_at(
+                self.thread.notifier(),
+                number,
+                endpoint,
+                (session.clone(), upload),
+                remote_parts,
+            );
+            if let Err(error) = started {
+                tracing::warn!(deployment, %error, "pages on another host cannot be moved");
+                for keys in keys {
+                    self.pool_pages_moved(number, &keys, &[]);
                 }
             }
         }
