@@ -6,10 +6,10 @@
 // An enumerator is its enumeration's name and its variant in capitals, the variant being the
 // value's spelling in a kernel key: `bf16` is `UNISERVE_DTYPE_BF16`.
 //
-// `cargo test -p kernels` compares this file with the generator's output, and this command writes
-// it:
+// `cargo test -p ops --test headers` compares this file with the generator's output, and this
+// command writes it:
 //
-//   UPDATE_EXPECT=1 cargo test -p kernels headers
+//   UPDATE_EXPECT=1 cargo test -p ops --test headers
 
 #pragma once
 

@@ -1,6 +1,5 @@
 //! Domain operator definitions (element).
 
-pub mod activation;
 pub mod cast;
 pub mod difference;
 pub mod elementwise;

@@ -36,8 +36,11 @@ impl std::fmt::Display for WeightOrder {
     }
 }
 
+crate::listed_enumerations!(WeightOrder);
+
 /// The arguments of one product.
 #[derive(Clone, crate::Args)]
+#[listed]
 pub struct Args {
     /// Activations, `[m, k]`.
     pub input: Operand,

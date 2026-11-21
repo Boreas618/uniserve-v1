@@ -21,7 +21,7 @@ use tensor::backend::Recording;
 use crate::base::{
     ALIGNMENT, Allocation, Allocator, ExchangeTransport, ExpertLoad, HostWork, Meet, Profiler,
 };
-use crate::kernel::{Image, Registry};
+use crate::kernel::Image;
 use crate::sources::Sources;
 use crate::{Error, Result};
 
@@ -29,13 +29,8 @@ use crate::{Error, Result};
 // Kernel generation
 // ---------------------------------------------------------------------------
 
-/// The registry every generation starts from, the built-in kernels and the packages the process
-/// registered, and what its modules' keys are computed against, the toolchain and the model of
-/// the process's devices.
-type Base = (Arc<Registry>, Option<Arc<Build>>);
-
-/// The process's base, once set.
-static BASE: Mutex<Option<Base>> = Mutex::new(None);
+/// The process's device build, once set ([`set_build`]).
+static BUILD: Mutex<Option<Arc<Build>>> = Mutex::new(None);
 
 /// The kernel sources every generation made from now on starts from ([`set_sources`]).
 static SOURCES: Mutex<Option<Arc<Sources>>> = Mutex::new(None);
@@ -48,27 +43,26 @@ pub fn set_sources(sources: Arc<Sources>) {
     *SOURCES.lock().unwrap_or_else(PoisonError::into_inner) = Some(sources);
 }
 
-/// Sets the registry and the build every generation made from now on starts from
-/// ([`Generation::new`]); a generation already made keeps its own.
-pub fn set_base(registry: Arc<Registry>, build: Option<Arc<Build>>) {
-    *BASE.lock().unwrap_or_else(PoisonError::into_inner) = Some((registry, build));
+/// Sets the build every generation made from now on starts from ([`Generation::new`]); a
+/// generation already made keeps its own.
+pub fn set_build(build: Arc<Build>) {
+    *BUILD.lock().unwrap_or_else(PoisonError::into_inner) = Some(build);
 }
 
-/// Whether a base was set ([`set_base`]).
-pub fn has_base() -> bool {
-    BASE.lock()
+/// Whether a build was set ([`set_build`]).
+pub fn has_build() -> bool {
+    BUILD
+        .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .is_some()
 }
 
-/// The kernels one runner may launch: a registry and the modules its calls reach.
+/// The kernels one runner may launch: the compiled modules and sources its package calls reach.
 ///
 /// Built once and then read-only; an update builds the successor with [`Self::next`] and hands
 /// it to the runner at a step boundary.
 pub struct Generation {
     number: u64,
-    /// The kernels a call resolves among ([`crate::call`]).
-    registry: Arc<Registry>,
     /// The modules this generation loaded, by key ([`crate::compute::module`]).
     modules: HashMap<Key, Arc<Image>>,
     /// What a module's key is computed against: the toolchain and the device this generation's
@@ -80,15 +74,13 @@ pub struct Generation {
 }
 
 impl Generation {
-    /// The generation numbered `number`, resolving its calls in the process's base registry
-    /// ([`set_base`]), keying its packages' kernels by the process's kernel sources
-    /// ([`set_sources`]) and holding no module yet.
+    /// The generation numbered `number`, keying its packages' kernels by the process's build
+    /// ([`set_build`]) and kernel sources ([`set_sources`]) and holding no module yet.
     pub fn new(number: u64) -> Self {
-        let base = BASE
+        let build = BUILD
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .unwrap_or_else(|| (Arc::new(Registry::new()), None));
+            .clone();
         let sources = SOURCES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -96,9 +88,8 @@ impl Generation {
             .unwrap_or_default();
         Self {
             number,
-            registry: base.0,
             modules: HashMap::new(),
-            build: base.1,
+            build,
             sources,
         }
     }
@@ -123,31 +114,11 @@ impl Generation {
         &self.sources
     }
 
-    /// This generation with `registry` as the kernels its calls resolve among.
-    #[must_use]
-    pub fn with_registry(mut self, registry: Arc<Registry>) -> Self {
-        self.registry = registry;
-        self
-    }
-
     /// This generation with `modules` loaded beside the ones it holds, by key.
     #[must_use]
     pub fn with_modules(mut self, modules: impl IntoIterator<Item = (Key, Arc<Image>)>) -> Self {
         self.modules.extend(modules);
         self
-    }
-
-    /// Resolves operator `O` at `key` in this generation's registry.
-    pub(crate) fn resolve<O: crate::Op>(
-        &self,
-        key: &str,
-    ) -> Option<(&str, &str, Arc<dyn crate::Kernel<O>>)> {
-        self.registry.resolve::<O>(key)
-    }
-
-    /// Every registered path with the identity of its kernel, in path order.
-    pub fn paths(&self) -> Vec<(&str, &str)> {
-        self.registry.paths()
     }
 
     /// Computes the compile-cache key of `source` with `constants` for this generation's build.
@@ -318,19 +289,16 @@ impl Generation {
             .collect()
     }
 
-    /// Whether a call of `operator` with the launch entry `key` resolves to a kernel here: a
-    /// kernel of the deployment's module, which its own instance resolves, or one this
-    /// generation's registry covers.
-    fn resolves(&self, operator: &str, key: &str) -> bool {
-        key.split(' ').nth(1) == Some(crate::PACKAGE) || self.registry.covers(operator)
+    /// Whether a call of `operator` with the launch entry `key` resolves to a package kernel.
+    fn resolves(&self, _operator: &str, key: &str) -> bool {
+        key.split(' ').nth(1) == Some(crate::PACKAGE)
     }
 
-    /// The generation numbered `number` with this one's registry, build and modules: what an
+    /// The generation numbered `number` with this one's build, sources, and modules: what an
     /// update adds its modules to ([`Self::with_modules`]).
     pub fn next(&self, number: u64) -> Generation {
         Generation {
             number,
-            registry: Arc::clone(&self.registry),
             modules: self.modules.clone(),
             build: self.build.clone(),
             sources: Arc::clone(&self.sources),
@@ -354,7 +322,6 @@ mod generation_tests {
 
     use super::Generation;
     use crate::compute::{Named, NamedFile, Sources};
-    use crate::registry::Registry;
 
     /// A generation of other kernel sources computes another key for exactly the calls whose
     /// source names a changed file, the same key for every other call, and remembers what each
@@ -411,7 +378,7 @@ mod generation_tests {
     /// reached are loaded; an entry of another identity is not.
     #[test]
     fn a_generation_holds_the_kernels_of_the_deployment_module() {
-        let generation = Generation::new(1).with_registry(Arc::new(Registry::new()));
+        let generation = Generation::new(1);
         let unloaded = "a".repeat(64);
 
         assert!(generation.contains("hc_expand", "hc_expand package"));

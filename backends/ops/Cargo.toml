@@ -32,5 +32,9 @@ ops-derive.workspace = true
 # functions an elementwise, an index and a reduce call name, which cross the module boundary.
 uniserve.workspace = true
 
+[dev-dependencies]
+cbindgen.workspace = true
+expect-test.workspace = true
+
 [lints]
 workspace = true

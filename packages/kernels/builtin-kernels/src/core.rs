@@ -259,7 +259,15 @@ impl Kernel<Embedding> for BuiltinEmbedding {
 struct BuiltinGemm;
 impl Kernel<Gemm> for BuiltinGemm {
     fn launch(&self, a: GemmArgs<'_>) -> Result<()> {
-        launch_gemm(a.x, a.weight, None, None, a.out, false, 1.0)
+        launch_gemm(
+            a.input,
+            a.weight,
+            a.bias,
+            None,
+            a.out,
+            a.order == layers::ops::WeightOrder::KxN,
+            a.alpha,
+        )
     }
 }
 

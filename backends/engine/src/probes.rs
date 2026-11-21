@@ -275,11 +275,15 @@ fn functions(builtins: &Module, deployment: Option<(&Package, &Module)>) -> Vec<
         }
     }
 
-    let mut operators: BTreeSet<String> = crate::modules::kernels::generation(0)
-        .paths()
-        .into_iter()
-        .map(|(path, _)| operator(path).to_owned())
-        .collect();
+    let mut operators: BTreeSet<String> = builtins
+        .registrations(Budget::MODEL)
+        .map(|table| {
+            table
+                .all("Kernel")
+                .map(|(path, _)| operator(path).to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
     if let Some((package, module)) = deployment {
         let kernels = crate::modules::kernels(Some(package)).unwrap_or_default();
         operators.extend(kernels.iter().map(|path| operator(path).to_owned()));

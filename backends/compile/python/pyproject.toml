@@ -42,7 +42,7 @@ dependencies = [
 ]
 
 [tool.uv.sources]
-uniserve-kernels = { path = "../../kernels/python", editable = true }
+uniserve-kernels = { path = "kernels", editable = true }
 
 [project.scripts]
 uniserve-compile = "uniserve_compile.__main__:main"
