@@ -37,9 +37,8 @@ use uniserve::register;
 /// The architecture the checkpoint's `config.json` names.
 pub const ARCHITECTURE: &str = "Qwen3_5MoeForConditionalGeneration";
 
-/// Registers the model and its processors for checkpoints of [`ARCHITECTURE`].
+/// Registers the model and its processor for checkpoints of [`ARCHITECTURE`].
 pub fn register() {
     register::model::<Qwen36>(ARCHITECTURE);
     register::processor::<Qwen36Processor>(ARCHITECTURE);
-    register::image_processor::<qwen3_vl::ImageRules>(ARCHITECTURE);
 }

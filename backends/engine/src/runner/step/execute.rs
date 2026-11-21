@@ -6,9 +6,14 @@ impl StepRunner {
     /// Serves one step of `batch` over `tables` and waits for it: everything of
     /// [`Runner::execute`] but waiting for the copies the batch took.
     fn serve(&mut self, batch: &Batch, tables: &BlockTables) -> Result<BatchOutput> {
-        if let Some(vision) = &self.vision {
-            return vision.serve(
-                self,
+        if !batch.media.is_empty() {
+            let content = self.content.as_ref().ok_or_else(|| {
+                Error::Invalid(format!(
+                    "batch {} carries media rows, and this runner has no content context",
+                    batch.id.0
+                ))
+            })?;
+            return content.serve_encode(
                 &self.model,
                 &self.graphs,
                 self.stream.as_ref(),
@@ -45,10 +50,10 @@ impl StepRunner {
     /// readback is issued behind the drafter, before any later step. Every other batch is served
     /// by [`Runner::execute`] alone.
     fn overlaps(&self, batch: &Batch) -> bool {
-        self.vision.is_none()
+        batch.media.is_empty()
             && self.readback.is_some()
             && self.union.is_none()
-            && self.features.is_none()
+            && self.content.is_none()
             && !batch.shape.is_expert_join()
             && !(batch.requests.is_empty() && batch.columns.calls() == 0)
     }
@@ -91,7 +96,7 @@ impl StepRunner {
         } else {
             self.fill_inputs(batch, &base, tables, &mapping, None)?
         };
-        let images = self.image_copies(batch, tables)?;
+        let images = self.content_copies(batch, tables)?;
 
         // The slot state's writes, ahead of the replay that reads them, from a staging turn no
         // copy in flight reads (`Slots::begin`): a step launched while earlier ones replay does
@@ -102,7 +107,7 @@ impl StepRunner {
         if !masks.is_empty() {
             self.slots.ban(&masks)?;
         }
-        self.place_images(batch, &images)?;
+        self.place_content(batch, &images)?;
 
         if let Some(hook) = self.page_work.as_mut() {
             hook(PageWork::BeforeReplay(batch, tables))?;
@@ -222,13 +227,6 @@ impl StepRunner {
 
 impl Forward for StepRunner {
     fn buckets(&self) -> Vec<Bucket> {
-        if let Some(vision) = &self.vision {
-            return vision
-                .grids
-                .iter()
-                .map(|(bucket, _)| bucket.clone())
-                .collect();
-        }
         let policy = lock(&self.policy);
         self.buckets
             .capture_order()
@@ -238,9 +236,6 @@ impl Forward for StepRunner {
     }
 
     fn eager_buckets(&self) -> Vec<Bucket> {
-        if self.vision.is_some() {
-            return Vec::new();
-        }
         let policy = lock(&self.policy);
         self.buckets
             .capture_order()
@@ -253,9 +248,6 @@ impl Forward for StepRunner {
         // The base's calls of operators in this forward resolve in its model's modules, as the
         // model's own calls do: a forward at a generation's model computes with its kernels.
         let _packages = ops::packages::enter(self.model.packages());
-        if let Some(vision) = &self.vision {
-            return vision.forward(&self.model, &self.graphs, bucket);
-        }
         if !self.buckets.contains(bucket) {
             return Err(Error::Invariant(format!(
                 "bucket {bucket} is none the runner states"
@@ -352,20 +344,16 @@ impl Forward for StepRunner {
             None => None,
         };
 
-        // Image features for prefill steps on runners lent a feature buffer.
-        let images = self.features.as_ref().filter(|_| !decode && !verify);
+        // Staged content fields for prefill steps on runners lent a content context.
+        let content = self.content.as_ref().filter(|_| !decode && !verify);
         let query_offsets = self.column(Column::QueryOffsets, rows + 1)?;
         let logits_rows = self.column(Column::LogitsRows, sampled)?;
         let stateful = self.state.is_some();
         let batch = TokenBatch {
             token_ids: contexts.as_ref().map(|_| ids.clone()),
             token_history: contexts.clone(),
-            rope_positions: match images {
-                Some(features) => Some(features.rope(&positions, tokens)?),
-                None => None,
-            },
-            image_rows: match images {
-                Some(features) => Some(features.rows(tokens)?),
+            content: match content {
+                Some(content) => Some(content.batch(tokens)?),
                 None => None,
             },
             positions,
@@ -665,10 +653,6 @@ impl Forward for StepRunner {
     }
 
     fn idle_inputs(&self, bucket: &Bucket, columns: &mut [u8]) -> Result<()> {
-        if let Some(vision) = &self.vision {
-            vision.grid.set(vision.grid_of(bucket)?);
-            return Ok(());
-        }
         if !self.buckets.contains(bucket) {
             return Err(Error::Invariant(format!(
                 "bucket {bucket} is none the runner states"
@@ -725,9 +709,7 @@ impl Forward for StepRunner {
 
 impl Runner for StepRunner {
     fn serves(&self, shape: &BatchShape) -> bool {
-        if self.vision.is_some() {
-            // Vision runners use fixed encoder buckets owned by the base rather than a Wasm
-            // runner policy, so they never restrict other runners' shapes on the same worker.
+        if shape.is_media() && self.content.is_some() {
             return true;
         }
         lock(&self.policy).serves(shape)
@@ -788,7 +770,7 @@ impl Runner for StepRunner {
             slots: self.slots.shared(),
             buckets: self.buckets.clone(),
             policy: Arc::clone(&self.policy),
-            features: self.features.clone(),
+            content: self.content.clone(),
         };
 
         Ok(Box::new(self.instance(shape)))
@@ -809,10 +791,6 @@ impl Runner for StepRunner {
         model: Option<&crate::runner::model::Model>,
         kernels: &Arc<ops::Generation>,
     ) -> Result<Option<Measure>> {
-        // Vision runners keep their own fixed encoder buckets rather than causal graph options.
-        if self.vision.is_some() {
-            return Ok(None);
-        }
         let Some(model) = model.map_or(Some(&self.model), crate::runner::model::Model::text) else {
             return Ok(None);
         };
@@ -844,9 +822,6 @@ impl Runner for StepRunner {
         kernels: Arc<ops::Generation>,
         (region, values): (Option<platform::DeviceRange>, u64),
     ) -> Result<bool> {
-        if self.vision.is_some() {
-            return Ok(false);
-        }
         if self.prepared.is_some() || self.kept.is_some() {
             return Err(Error::State(
                 "a runner prepares one shape at a time: a generation's shape is held",
@@ -890,22 +865,19 @@ impl Runner for StepRunner {
             slots: prepared.slots.shared(),
             buckets: prepared.buckets.clone(),
             policy: Arc::clone(&prepared.policy),
-            features: prepared.features.clone(),
+            content: prepared.content.clone(),
         };
 
         Ok(Box::new(self.instance(shape)))
     }
 
     fn chosen(&self, outputs: &[Tensor]) -> Option<Tensor> {
-        if self.vision.is_some() {
-            return None;
-        }
         // A step's first output is the token each of its rows chose.
         outputs.first().cloned()
     }
 
     fn candidates(&self, outputs: &[Tensor]) -> Option<Tensor> {
-        if self.vision.is_some() || self.config.candidates == 0 {
+        if self.config.candidates == 0 {
             return None;
         }
         // Scored output order: [chosen, logprobs, ranks, logical, sampling, top_values, top_ids, ...].
@@ -1027,9 +999,6 @@ impl Runner for StepRunner {
     }
 
     fn reference(&self, graphs: Graphs) -> Result<Option<Box<dyn Forward>>> {
-        if self.vision.is_some() {
-            return Ok(None);
-        }
         Ok(Some(self.paired(Arc::clone(&self.model), graphs)?))
     }
 
@@ -1108,10 +1077,10 @@ impl Runner for StepRunner {
         if let Some((_, reason)) = refused.first() {
             return Err(Error::Invalid(format!("batch {}: {reason}", batch.id.0)));
         }
-        let images = self.image_copies(batch, tables)?;
+        let images = self.content_copies(batch, tables)?;
 
         self.fill(batch, &bucket, tables, &mapping, None)?;
-        self.place_images(batch, &images)?;
+        self.place_content(batch, &images)?;
         Ok(bucket)
     }
 
@@ -1203,8 +1172,8 @@ impl Runner for StepRunner {
             )?;
         }
         self.write_inputs(&bucket)?;
-        // No row an earlier batch's image marked stays marked.
-        self.place_images(batch, &[])?;
+        // No row an earlier batch's content marked stays marked.
+        self.place_content(batch, &[])?;
 
         // The rows' cached history reaches their scratch pages ahead of the forward.
         let first: Vec<u32> = spans.iter().map(|span| span.start).collect();
@@ -1291,10 +1260,6 @@ impl Runner for StepRunner {
     /// What the hook refuses; [`Error::Invalid`] for changes given to a runner that was given
     /// nothing that writes its tables.
     fn write_tables(&mut self, changes: &[Change]) -> Result<()> {
-        // Vision runners hold no KV page tables; encoder outputs live in media memory.
-        if self.vision.is_some() {
-            return Ok(());
-        }
         match self.page_work.as_mut() {
             Some(hook) => hook(PageWork::Tables(changes)),
             None if changes.is_empty() => Ok(()),
@@ -1332,14 +1297,10 @@ impl Runner for StepRunner {
     /// The cache's memory, asked through the page-work hook ([`PageWork::Holds`]), and for a
     /// runner lent a feature buffer the rank's media memory, where the encoder outputs lie.
     fn maps(&mut self, region: u8) -> bool {
-        let vision = self
-            .vision
-            .as_ref()
-            .is_some_and(|vision| vision.memory.holds(region));
         let media = self
-            .features
+            .content
             .as_ref()
-            .is_some_and(|features| features.holds(region));
+            .is_some_and(|content| content.holds(region));
 
         let cached = Cell::new(false);
         if let Some(hook) = self.page_work.as_mut()
@@ -1347,36 +1308,12 @@ impl Runner for StepRunner {
         {
             tracing::warn!(region, %error, "the page-work hook does not state the cache's regions");
         }
-        vision || media || cached.get()
+        media || cached.get()
     }
 
-    /// Issues `copies` through the page-work hook ([`PageWork::Copies`]), and those of encoder
-    /// outputs, for a runner lent a feature buffer, through the rank's media memory on its
-    /// stream; the batch's end covers them ([`Runner::wait_copies`]).
-    ///
-    /// # Errors
-    ///
-    /// What the hook or the media memory refuses; [`Error::Unsupported`] for a copy with runs
-    /// given to a runner that was given nothing that issues copies.
     fn copy(&mut self, copies: &[BlockCopy]) -> Result<()> {
-        if let Some(vision) = &self.vision {
-            let media: Vec<BlockCopy> = copies
-                .iter()
-                .filter(|copy| {
-                    !copy.runs.is_empty()
-                        && copy.runs.iter().all(|(from, to)| {
-                            vision.memory.holds(from.0) && vision.memory.holds(to.0)
-                        })
-                })
-                .cloned()
-                .collect();
-            if !media.is_empty() {
-                vision.memory.copy(&media, self.stream.as_ref())?;
-            }
-            return Ok(());
-        }
-        let copies = match self.features.as_mut() {
-            Some(features) => features.copy(copies, self.stream.as_ref())?,
+        let copies = match self.content.as_mut() {
+            Some(content) => content.copy(copies, self.stream.as_ref())?,
             None => copies.to_vec(),
         };
         let copies = copies.as_slice();
@@ -1394,15 +1331,13 @@ impl Runner for StepRunner {
         }
     }
 
-    /// Waits for the copies the cache issued ([`PageWork::Ended`]) and for those of encoder
-    /// outputs, on the runner's stream.
     fn wait_copies(&mut self) -> Result<()> {
         let ended = match self.page_work.as_mut() {
             Some(hook) => hook(PageWork::Ended),
             None => Ok(()),
         };
-        let settled = match self.features.as_mut() {
-            Some(features) => features.settle(self.stream.as_ref()),
+        let settled = match self.content.as_mut() {
+            Some(content) => content.settle(self.stream.as_ref()),
             None => Ok(()),
         };
 

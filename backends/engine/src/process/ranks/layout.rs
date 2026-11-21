@@ -12,7 +12,8 @@ use super::text::{encodes, feature_tensors};
 use crate::memory::buffers::UNIT_BYTES;
 use crate::memory::encoders;
 use crate::memory::pool::{CacheLayout, GroupLayout, host};
-use crate::runner::step::{StepRunner, vision};
+use crate::runner::step::StepRunner;
+use crate::runner::step::content::ContentState;
 
 /// The session's numbers of the deployment's worker groups `groups` and each scheduler's groups,
 /// for `data_parallel` schedulers: the groups that serve requests in the order the schedulers
@@ -241,8 +242,8 @@ pub fn text_layout(
     // on one rank, and the tensors they hold.
     let images = match vision.filter(|_| !encoding.is_empty()) {
         Some((model, rows)) => Some((
-            vision::output_bytes(model, rows)?,
-            vision::region_units(model, rows)?,
+            ContentState::output_bytes(model, rows)?,
+            ContentState::region_units(model, rows)?,
             feature_tensors(model),
         )),
         None => None,

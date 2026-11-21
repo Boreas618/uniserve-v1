@@ -40,5 +40,4 @@ pub const ARCHITECTURE: &str = "Qwen4ExpForConditionalGeneration";
 pub fn register() {
     register::model::<Qwen4Exp>(ARCHITECTURE);
     register::processor::<Qwen4ExpProcessor>(ARCHITECTURE);
-    register::image_processor::<qwen3_vl::ImageRules>(ARCHITECTURE);
 }

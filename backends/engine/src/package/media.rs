@@ -10,7 +10,7 @@ use media::codec::{Rgb24Frames, encode_audio_track, encode_video_unit};
 use media::mux::Container;
 use media::probe::{decoded_track, probe_container, probe_image, readable};
 use media::read::{AudioTransform, ImageTransform, VideoClip, read_audio, read_image, read_video};
-use media::resample::lanczos_resize;
+use media::resample::{bicubic_antialias_u8, lanczos_resize};
 use serde_json::json;
 use uniserve::objects::MediaObject;
 use uniserve::{Error, Result};
@@ -137,6 +137,17 @@ impl MediaObject for HostMedia {
             out.extend_from_slice(&resized[start..start + row_len]);
         }
         Ok(out)
+    }
+
+    fn resample_bicubic(
+        &self,
+        planes: &[u8],
+        channels: u32,
+        (src_w, src_h): (u32, u32),
+        (dst_w, dst_h): (u32, u32),
+    ) -> Result<Vec<u8>> {
+        bicubic_antialias_u8(planes, channels as usize, src_h, src_w, dst_h, dst_w)
+            .map_err(|err| Error::new(err.to_string()))
     }
 
     fn decode_video(

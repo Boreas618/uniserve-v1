@@ -155,7 +155,11 @@ impl ContextLayout {
     }
 
     /// Content-keyed appended context (encoder outputs keyed by content digest).
-    pub fn content(name: impl Into<String>, bytes_per_position: u64) -> Self {
+    pub fn content(
+        name: impl Into<String>,
+        bytes_per_position: u64,
+        fields: Vec<StateField>,
+    ) -> Self {
         let name = name.into();
         let mut decl = ContextDecl::new(name.clone(), Kind::Append, 0, true);
         decl.bytes_per_position = bytes_per_position;
@@ -163,7 +167,7 @@ impl ContextLayout {
             name,
             decl,
             planes: None,
-            fields: Vec::new(),
+            fields: vec![fields],
             ephemeral: false,
         }
     }
@@ -286,7 +290,15 @@ mod tests {
                     dims: vec![16, 16],
                 }]],
             ),
-            ContextLayout::content("vision", 256),
+            ContextLayout::content(
+                "vision",
+                256,
+                vec![StateField {
+                    name: "features".to_owned(),
+                    dtype: DType::BF16,
+                    dims: vec![128],
+                }],
+            ),
         ];
         assert_eq!(pages(&layouts), Some((2, 4, 64, None)));
         assert_eq!(layouts[1].decl.window, 128);

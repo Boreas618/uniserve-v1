@@ -18,8 +18,15 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uniserve::checkpoint::Checkpoint;
-use uniserve::image::{ImageBlock, ImagePatches, ImageProcessor};
+use uniserve::tensor::DType;
 use uniserve::{Error, Result as SdkResult};
+
+/// The context block an image occupies: merged feature rows and rotary position advance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageBlock {
+    pub tokens: u32,
+    pub positions: u32,
+}
 
 /// A vision patch grid: `t` temporal patches of `h` by `w` spatial patches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -308,15 +315,15 @@ impl ImageRules {
     }
 }
 
-impl ImageProcessor for ImageRules {
-    fn open(checkpoint: &Checkpoint) -> SdkResult<Self> {
+impl ImageRules {
+    /// Opens Qwen-VL image rules from a checkpoint's preprocessor config files.
+    pub fn open(checkpoint: &Checkpoint) -> SdkResult<Self> {
         let image_bytes = checkpoint.file(ProcessorConfig::FILES[0])?;
         let image_text = String::from_utf8(image_bytes)
             .map_err(|err| Error::new(format!("{}: {err}", ProcessorConfig::FILES[0])))?;
         let video_text = match checkpoint.file(ProcessorConfig::FILES[1]) {
             Ok(bytes) => String::from_utf8(bytes)
                 .map_err(|err| Error::new(format!("{}: {err}", ProcessorConfig::FILES[1])))?,
-            // Checkpoints that publish only the primary image processor file reuse it.
             Err(_) => image_text.clone(),
         };
         Self::parse(&image_text, &video_text).map_err(Error::new)
@@ -324,7 +331,7 @@ impl ImageProcessor for ImageRules {
 
     /// The block an image takes in a context: its merged rows, and the positions the text after
     /// it advances by ([`position_span`]).
-    fn block(&self, width: u32, height: u32) -> SdkResult<ImageBlock> {
+    pub fn block(&self, width: u32, height: u32) -> SdkResult<ImageBlock> {
         let grid = self
             .config
             .image_grid(height, width)
@@ -335,7 +342,7 @@ impl ImageProcessor for ImageRules {
         })
     }
 
-    fn grid(&self, width: u32, height: u32) -> SdkResult<[u32; 3]> {
+    pub fn grid(&self, width: u32, height: u32) -> SdkResult<[u32; 3]> {
         let grid = self
             .config
             .image_grid(height, width)
@@ -343,28 +350,169 @@ impl ImageProcessor for ImageRules {
         Ok([grid.t, grid.h, grid.w])
     }
 
-    /// Three channels, each patch `temporal_patch_size` frames of `patch_size²` pixels.
-    fn patches(&self) -> ImagePatches {
-        ImagePatches {
-            side: self.config.patch_size,
-            temporal: self.config.temporal_patch_size,
-            merge: self.config.merge_size,
-            channels: 3,
-            mean: self.mean,
-            std: self.std,
-        }
-    }
-
     /// A resized image's area is at most the image budget, in whole merged tokens.
-    fn max_tokens(&self) -> u32 {
+    pub fn max_tokens(&self) -> u32 {
         let token = u64::from(self.config.factor()).pow(2).max(1);
-
         u32::try_from(self.config.image_max_pixels / token).unwrap_or(u32::MAX)
     }
 
-    fn coordinates(&self, grid: [u32; 3]) -> SdkResult<Vec<Vec<i32>>> {
+    pub fn coordinates(&self, grid: [u32; 3]) -> SdkResult<Vec<Vec<i32>>> {
         block_coordinates(grid, self.config.merge_size).map_err(Error::new)
     }
+
+    /// Decodes an image container via `uniserve::media`, resamples with antialiased bicubic
+    /// filtering, normalizes, and packs a 12-byte `[t, h, w]` LE header + patch rows of `dtype`.
+    pub fn encode_input_image(
+        &self,
+        bytes: &[u8],
+        dtype: DType,
+    ) -> SdkResult<(ImageBlock, Vec<u8>)> {
+        let (width, height, rgb) = uniserve::media::decode_image(bytes)?;
+        let grid = self.grid(width, height)?;
+        let block = self.block(width, height)?;
+        let dst_h = grid[1] * self.config.patch_size;
+        let dst_w = grid[2] * self.config.patch_size;
+
+        let area = width as usize * height as usize;
+        let mut planes = vec![0_u8; 3 * area];
+        for (idx, pixel) in rgb.chunks_exact(3).enumerate() {
+            planes[idx] = pixel[0];
+            planes[area + idx] = pixel[1];
+            planes[2 * area + idx] = pixel[2];
+        }
+        let planes = if (dst_h, dst_w) == (height, width) {
+            planes
+        } else {
+            uniserve::media::resample_bicubic(&planes, 3, (width, height), (dst_w, dst_h))?
+        };
+        let payload = self.pack_payload(&planes, grid, dtype)?;
+        Ok((block, payload))
+    }
+
+    /// Packs planar `[3, h * patch, w * patch]` u8 pixels into `[t, h, w]` header + normalized
+    /// merge-ordered patch rows of `dtype`.
+    pub fn pack_payload(&self, planes: &[u8], grid: [u32; 3], dtype: DType) -> SdkResult<Vec<u8>> {
+        let [time, g_rows, g_cols] = grid;
+        let patch = self.config.patch_size as usize;
+        let merge = self.config.merge_size as usize;
+        let temporal = self.config.temporal_patch_size as usize;
+        let channels = 3usize;
+        let h = g_rows as usize * patch;
+        let w = g_cols as usize * patch;
+        let r_area = h * w;
+        if planes.len() != channels * r_area {
+            return Err(Error::new(format!(
+                "expected {} planar bytes for {w}x{h} RGB, got {}",
+                channels * r_area,
+                planes.len()
+            )));
+        }
+        let element = match dtype {
+            DType::F32 => 4usize,
+            DType::Bf16 | DType::F16 => 2usize,
+            other => {
+                return Err(Error::new(format!(
+                    "unsupported Qwen-VL patch dtype {other:?}"
+                )));
+            }
+        };
+        let mean = self.mean.map(|v| v * 255.0);
+        let std = self.std.map(|v| v * 255.0);
+        let mut table = Vec::with_capacity(channels * 256 * element);
+        for c in 0..channels {
+            for b in 0..=u8::MAX {
+                let value = (f32::from(b) - mean[c]) / std[c];
+                match dtype {
+                    DType::F32 => table.extend_from_slice(&value.to_le_bytes()),
+                    DType::Bf16 => table.extend_from_slice(&f32_to_bf16_bits(value).to_le_bytes()),
+                    DType::F16 => table.extend_from_slice(&f32_to_f16_bits(value).to_le_bytes()),
+                    _ => unreachable!(),
+                }
+            }
+        }
+        let patches = time as usize * g_rows as usize * g_cols as usize;
+        let tubelet = channels * temporal * patch * patch;
+        let mut out = Vec::with_capacity(12 + patches * tubelet * element);
+        for dim in grid {
+            out.extend_from_slice(&dim.to_le_bytes());
+        }
+        let block_rows = g_rows as usize / merge;
+        let block_cols = g_cols as usize / merge;
+        for _ in 0..time as usize {
+            for block_row in 0..block_rows {
+                for block_col in 0..block_cols {
+                    for mr in 0..merge {
+                        for mc in 0..merge {
+                            let top = (block_row * merge + mr) * patch;
+                            let left = (block_col * merge + mc) * patch;
+                            for c in 0..channels {
+                                for _ in 0..temporal {
+                                    let plane = c * r_area;
+                                    for y in 0..patch {
+                                        let line = plane + (top + y) * w + left;
+                                        for x in 0..patch {
+                                            let entry = (c * 256 + usize::from(planes[line + x]))
+                                                * element;
+                                            out.extend_from_slice(&table[entry..entry + element]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// IEEE-754 round-to-nearest-even conversion from `f32` to `bf16` bits.
+fn f32_to_bf16_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    if bits & 0x7fff_ffff > 0x7f80_0000 {
+        return ((bits >> 16) | 0x0040) as u16;
+    }
+    let lsb = (bits >> 16) & 1;
+    (bits.wrapping_add(0x7fff + lsb) >> 16) as u16
+}
+
+/// IEEE-754 round-to-nearest-even conversion from `f32` to `f16` bits.
+fn f32_to_f16_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0xff {
+        return sign
+            | 0x7c00
+            | if mant != 0 {
+                0x0200 | ((mant >> 13) as u16)
+            } else {
+                0
+            };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7c00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let shifted = (mant | 0x0080_0000) >> (1 - new_exp);
+        let round = (shifted >> 12) & 1;
+        let sticky = (shifted & 0x0fff) != 0;
+        let lsb = (shifted >> 13) & 1;
+        let out = (shifted >> 13) + u32::from(round != 0 && (sticky || lsb != 0));
+        return sign | (out as u16);
+    }
+    let round = (mant >> 12) & 1;
+    let sticky = (mant & 0x0fff) != 0;
+    let lsb = (mant >> 13) & 1;
+    let out =
+        ((new_exp as u32) << 10) + (mant >> 13) + u32::from(round != 0 && (sticky || lsb != 0));
+    sign | (out as u16)
 }
 
 /// The rotary coordinates of the merged rows of a vision block of `grid` (patches, `[time,
@@ -587,10 +735,6 @@ mod tests {
     fn an_image_block_is_encoded_from_its_grid_at_raster_coordinates() {
         let rules = rules();
         assert_eq!(rules.grid(672, 448).unwrap(), [1, 28, 42]);
-
-        let patches = rules.patches();
-        assert_eq!((patches.side, patches.temporal, patches.merge), (16, 2, 2));
-        assert_eq!((patches.mean, patches.std), ([0.5; 3], [0.5; 3]));
         assert_eq!(rules.max_tokens(), 16_777_216 / (32 * 32));
 
         let axes = rules.coordinates([1, 4, 6]).expect("whole merge blocks");

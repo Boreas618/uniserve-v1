@@ -48,7 +48,7 @@ use uniserve::request::Request;
 
 use crate::memory::context::{self, AttentionPlanes, ContextLayout, IndexKeys, StateField};
 use crate::memory::pool::Blocks;
-use crate::runner::model::{Images, Sampling, StateViews};
+use crate::runner::model::{Sampling, StateViews};
 use host::{Files, Overwritten, Paged, Replaced, ShapeHost, TensorHost};
 
 /// The interface a model is registered under.
@@ -409,11 +409,7 @@ pub(crate) fn load_with_format(
     let vocabulary = summary
         .vocabulary
         .ok_or_else(|| refused("its forward computes no logits over a vocabulary"))?;
-    let backings = layout(
-        &summary.paged,
-        &summary.rows,
-        (&contexts, row_bytes(width, dtype)?),
-    )?;
+    let backings = layout(&summary.paged, &summary.rows, &contexts)?;
     let history = summary.history.map(|(width, fill)| TokenHistory {
         width: width as u32,
         fill: fill as u32,
@@ -430,18 +426,6 @@ pub(crate) fn load_with_format(
             "{stray} is not a routed expert layer of {architecture}"
         )));
     }
-
-    // A model that encodes images sizes and lays them out by the image processor registered for
-    // its architecture.
-    let encodes = context::has_content(&backings);
-    let images = match encodes {
-        // A dummy deployment with only `config.json` may omit image processor sidecars.
-        true if load_format == "dummy" => {
-            images((builtins, module), architecture, checkpoint, dtype).ok()
-        }
-        true => Some(images((builtins, module), architecture, checkpoint, dtype)?),
-        false => None,
-    };
 
     // A model of the deployment module serves in its probed copy when probes attach to its
     // functions; a deployment module that only overrides kernels still loads so cross-instance
@@ -570,7 +554,6 @@ pub(crate) fn load_with_format(
         dtype,
         history,
         backings,
-        images,
         open_keys,
     }))
 }
@@ -607,47 +590,6 @@ pub(crate) fn projection(projection: nn::family::Projection) -> uniserve::mesh::
         nn::family::Projection::Gather => uniserve::mesh::Projection::Gather,
         nn::family::Projection::Exchange => uniserve::mesh::Projection::Exchange,
     }
-}
-
-/// The bytes of one row of the model's width `width` of `dtype` elements: what a position of its
-/// encoder's output holds.
-fn row_bytes(width: usize, dtype: DType) -> nn::Result<usize> {
-    let element = dtype
-        .size_in_bytes()
-        .ok_or_else(|| refused("its hidden state is of an element type of no whole bytes"))?;
-    Ok(width * element)
-}
-
-/// The images of a model that encodes images: the image processor registered for `architecture`
-/// in `(builtins, module)`, opened over `checkpoint`'s files, read as patch rows of `dtype`.
-///
-/// # Errors
-///
-/// No image processor registered for `architecture`, or processor files the checkpoint lacks or
-/// the processor refuses.
-fn images(
-    (builtins, module): (&Module, Option<&Module>),
-    architecture: &str,
-    checkpoint: &nn::Checkpoint,
-    dtype: DType,
-) -> nn::Result<Images> {
-    let processor = processor::WasmImageProcessor::open(
-        builtins,
-        module,
-        architecture,
-        checkpoint.root(),
-    )
-    .map_err(|problem| nn::Error::Checkpoint {
-        path: checkpoint.root().to_path_buf(),
-        problem,
-    })?
-    .ok_or_else(|| {
-        refused(format!(
-            "it encodes images, and no image processor is registered for {architecture}"
-        ))
-    })?;
-
-    Images::new(processor, dtype).map_err(refused)
 }
 
 /// Opens the model in `instance` at the rank `mesh` places, over extents, and runs its forward
@@ -720,7 +662,7 @@ fn forward_one_token(
 fn layout(
     paged: &Paged,
     rows: &BTreeMap<String, (Vec<usize>, DType)>,
-    (contexts, row): (&[(String, Context)], usize),
+    contexts: &[(String, Context)],
 ) -> nn::Result<Vec<ContextLayout>> {
     let mut layouts: Vec<ContextLayout> = Vec::with_capacity(contexts.len());
     for (name, context) in contexts {
@@ -733,14 +675,13 @@ fn layout(
         let bytes = context.bytes();
         let window = context.kept().unwrap_or(0);
         let entry = if context.keyed_by_content() {
-            if !context.appends() || bytes != row {
+            if !context.appends() || bytes == 0 {
                 return Err(refused(format!(
-                    "its context `{name}` keyed by content holds {bytes} bytes a position: the \
-                     base keeps an encoder's output as appended rows of the model's width, {row} \
-                     bytes"
+                    "its context `{name}` keyed by content must be an appended context with \
+                     non-zero field bytes"
                 )));
             }
-            ContextLayout::content(name.clone(), bytes as u64)
+            ContextLayout::content(name.clone(), bytes as u64, host::declared_fields(context))
         } else if !context.appends() {
             ContextLayout::overwritten(name.clone(), bytes as u64, overwritten(name, context)?)
         } else if paged.contains(name) {
@@ -917,8 +858,6 @@ pub struct PackageModel {
     /// What backs each context the model declares, by name, in its order.
     backings: Vec<ContextLayout>,
     /// The image processor of a model that encodes images (one that declares a context keyed by
-    /// content); `None` for a model that takes none.
-    images: Option<Images>,
     /// Kernel keys recorded during a meta `Model::open` (e.g. `load/dummy`'s `fill` kernel) so
     /// the rank compiles them ahead of its device load.
     open_keys: crate::modules::kernels::Keys,
@@ -980,15 +919,20 @@ impl PackageModel {
         attempt(self, &mut loaded)
     }
 
-    fn encode(&self, grid: [u32; 3], pixels: &Tensor, out: &Tensor) -> nn::Result<()> {
+    /// Encodes an opaque content input payload directly into the model's declared content context
+    /// field views by invoking `Model::forward("encode")`.
+    pub fn encode_content(
+        &self,
+        payload: &Tensor,
+        fields: &[(String, Tensor)],
+    ) -> nn::Result<()> {
         self.guarded(|model, loaded| {
             let handle = loaded.model;
-            let (contexts, requests) = lock(&loaded.host).prepare_encode(
+            let (contexts, requests) = lock(&loaded.host).prepare_encode_content(
                 loaded.registry.objects_mut().handles_mut(),
                 &model.backings,
-                grid,
-                pixels,
-                out,
+                payload,
+                fields,
             );
 
             let computed: Result<Outputs, _> = loaded.registry.call(
@@ -1060,7 +1004,7 @@ impl PackageModel {
         let (inputs, contexts) = {
             let mut host = lock(&loaded.host);
             let handles = loaded.registry.objects_mut().handles_mut();
-            let positions = batch.rope_positions.as_ref().unwrap_or(&batch.positions);
+            let positions = &batch.positions;
             let parents = match &batch.parents {
                 Some(parents) => host.lend(handles, parents.clone(), Access::Read),
                 None => 0,
@@ -1089,11 +1033,19 @@ impl PackageModel {
                 let name = &ctx.name;
                 let inert = || (batch.seq_lens.clone(), batch.slot_mapping.clone());
                 let (past, present) = if ctx.is_content() {
-                    let lent = match &batch.image_rows {
-                        Some(rows) => (
-                            host.lend(handles, rows.features.clone(), Access::Read),
-                            host.lend(handles, rows.marks.clone(), Access::Write),
-                        ),
+                    let lent = match &batch.content {
+                        Some(content) => {
+                            let present = host.lend(handles, content.marks.clone(), Access::Write);
+                            host.lend_content(
+                                present,
+                                content
+                                    .fields
+                                    .iter()
+                                    .map(|(name, t)| (name.clone(), t.clone(), Access::Read))
+                                    .collect(),
+                            );
+                            (0, present)
+                        }
                         None => (0, 0),
                     };
                     contexts.push((name.clone(), lent.0, lent.1));
@@ -1301,23 +1253,8 @@ impl PackageModel {
         self.history
     }
 
-    pub fn images(&self) -> Option<&Images> {
-        self.images.as_ref()
-    }
-
-    pub fn encode_image(&self, grid: [u32; 3], pixels: &Tensor, out: &Tensor) -> nn::Result<()> {
-        let images = self
-            .images
-            .as_ref()
-            .ok_or_else(|| refused("it encodes no image"))?;
-        let rows = images.image_rows(grid)? as usize;
-        if out.dims() != [rows, self.hidden as usize] {
-            return Err(refused(format!(
-                "an image of {rows} rows written into {:?}",
-                out.dims()
-            )));
-        }
-        self.encode(grid, pixels, out)
+    pub fn content_context(&self) -> Option<&ContextLayout> {
+        self.backings.iter().find(|ctx| ctx.is_content())
     }
 
     /// The deployment's module of the generation the model was loaded for, whether or not it
@@ -1377,9 +1314,6 @@ mod tests {
     /// The width of a row of the model: 2048 BF16 elements.
     const WIDTH: usize = 2048;
 
-    /// The bytes of one row of the model's width.
-    const ROW: usize = WIDTH * 2;
-
     /// A gated delta network's state as a model declares it for `layers` layers: a window of three
     /// inputs of 64 BF16 channels, and four FP32 matrices of 16 × 16.
     fn gated_delta(layers: usize) -> Context {
@@ -1406,7 +1340,7 @@ mod tests {
     #[test]
     fn an_overwritten_context_is_laid_out_as_its_declared_fields() {
         let contexts = named(vec![("kv", attention(4, 8)), ("gdn", gated_delta(3))]);
-        let backings = layout(&paged(&["kv"]), &BTreeMap::new(), (&contexts, ROW)).unwrap();
+        let backings = layout(&paged(&["kv"]), &BTreeMap::new(), &contexts).unwrap();
 
         let [kv, gdn] = &backings[..] else {
             panic!("{backings:?}");
@@ -1441,7 +1375,7 @@ mod tests {
             ("kv", attention(4, 8)),
             ("gdn", Context::overwrite(3, &[])),
         ]);
-        let refusal = layout(&paged(&["kv"]), &BTreeMap::new(), (&contexts, ROW))
+        let refusal = layout(&paged(&["kv"]), &BTreeMap::new(), &contexts)
             .err()
             .map(|error| error.to_string())
             .unwrap_or_default();
@@ -1459,14 +1393,14 @@ mod tests {
             ("mtp", attention(1, 8)),
         ]);
         let lent = paged(&["kv", "mtp"]);
-        let backings = layout(&lent, &BTreeMap::new(), (&contexts, ROW)).unwrap();
+        let backings = layout(&lent, &BTreeMap::new(), &contexts).unwrap();
 
         assert_eq!(backings[0].planes.unwrap().layers, 4);
         assert!(backings[1].is_overwrite());
         assert_eq!(backings[2].planes.unwrap().layers, 1);
     }
 
-    /// A model that takes images declares its encoder's output, appended rows of its width keyed
+    /// A model that takes images declares its encoder's output, appended fields keyed
     /// by content, beside its cache: the base keeps it as the rank's encoder outputs.
     #[test]
     fn a_context_keyed_by_content_is_the_encoder_outputs() {
@@ -1474,7 +1408,7 @@ mod tests {
             ("kv", attention(4, 8)),
             ("image", rows_of(WIDTH).content()),
         ]);
-        let backings = layout(&paged(&["kv"]), &BTreeMap::new(), (&contexts, ROW)).unwrap();
+        let backings = layout(&paged(&["kv"]), &BTreeMap::new(), &contexts).unwrap();
 
         assert!(backings[0].planes.is_some());
         assert_eq!(backings[1].name, "image");
@@ -1483,14 +1417,14 @@ mod tests {
 
     /// Pages are laid out from the declared fields: two planes of one entry a position and at
     /// most one field of index keys, one entry every `ratio` positions. Other declarations, and
-    /// content contexts of another width than the model's rows, are refused; sliding windows and
-    /// several appended and content contexts are laid out.
+    /// empty content contexts, are refused; sliding windows and several appended and content
+    /// contexts are laid out.
     #[test]
     fn pages_are_laid_out_from_the_declared_fields_and_refuse_what_the_pool_cannot_keep() {
         let refused = |contexts: Vec<(&str, Context)>| match layout(
             &paged(&["kv"]),
             &BTreeMap::new(),
-            (&named(contexts), ROW),
+            &named(contexts),
         ) {
             Ok(_) => panic!("the declaration was laid out"),
             Err(error) => error.to_string(),
@@ -1509,9 +1443,9 @@ mod tests {
         assert!(
             refused(vec![
                 ("kv", attention(4, 8)),
-                ("image", rows_of(WIDTH + 1).content())
+                ("image", Context::append(1, &[]).content())
             ])
-            .contains("rows of the model's width")
+            .contains("keyed by content")
         );
 
         // An indexer's keys, one of 64 elements every four positions, beside the planes.
@@ -1527,7 +1461,7 @@ mod tests {
         let backings = layout(
             &paged(&["kv"]),
             &BTreeMap::new(),
-            (&named(vec![("kv", indexed)]), ROW),
+            &named(vec![("kv", indexed)]),
         )
         .unwrap();
         let planes = backings[0].planes.expect("the indexed planes");
@@ -1547,15 +1481,12 @@ mod tests {
         let multi = layout(
             &paged(&["a", "b"]),
             &BTreeMap::new(),
-            (
-                &named(vec![
-                    ("a", attention(4, 8)),
-                    ("b", attention(4, 8).window(64)),
-                    ("image", rows_of(WIDTH).content()),
-                    ("audio", rows_of(WIDTH).content()),
-                ]),
-                ROW,
-            ),
+            &named(vec![
+                ("a", attention(4, 8)),
+                ("b", attention(4, 8).window(64)),
+                ("image", rows_of(WIDTH).content()),
+                ("audio", rows_of(WIDTH).content()),
+            ]),
         )
         .unwrap();
         assert_eq!(multi.len(), 4);

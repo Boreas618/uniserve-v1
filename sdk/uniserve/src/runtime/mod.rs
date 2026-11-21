@@ -8,7 +8,6 @@ pub mod compute;
 pub mod context;
 pub mod controller;
 pub mod handler;
-pub mod image;
 pub mod kv;
 pub mod media;
 pub mod model;

@@ -12,6 +12,7 @@
 //! tokenization return a 400 [`Failure`].
 
 use std::collections::{HashMap, HashSet};
+#[cfg(test)]
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1191,35 +1192,30 @@ impl ChatEngine {
                 prompt_token_ids.extend(ids);
             }
 
-            let image = decode_image(input.bytes)?;
-            let block = self
-                .processors
-                .image_block(modules, image.width, image.height)
-                .map_err(|err| invalid_request(Some("messages"), err))?
-                .ok_or_else(|| {
-                    invalid_request(
-                        Some("messages"),
-                        "unsupported multimodal content: image_url",
-                    )
-                })?;
-            let mut digest = storage::key::Digest::new(b"chat-image");
-            digest.bytes(&image.digest);
+            if input.tokens == 0 {
+                return Err(invalid_request(
+                    Some("messages"),
+                    "unsupported multimodal content: image_url",
+                ));
+            }
+            let mut content_digest = storage::key::Digest::new(b"chat-image");
+            content_digest.bytes(&input.bytes);
             match isolation_key {
                 Some(key) => {
-                    digest.number(1);
-                    digest.number(key);
+                    content_digest.number(1);
+                    content_digest.number(key);
                 }
-                None => digest.number(0),
+                None => content_digest.number(0),
             }
 
             images.push(ImageInput {
-                digest: digest.finish(),
-                encoded: image.bytes,
+                digest: content_digest.finish(),
+                encoded: input.bytes,
                 position: u32::try_from(prompt_token_ids.len()).unwrap_or(u32::MAX),
-                num_positions: block.positions,
+                num_positions: input.positions,
                 encoders: vec![ImageEncoderInput {
                     encoder: ImageEncoder::Vision,
-                    num_cache_tokens: Some(block.tokens),
+                    num_cache_tokens: Some(input.tokens),
                     max_cache_tokens: None,
                     height: None,
                     width: None,
@@ -1948,15 +1944,6 @@ fn read_context_length(config_text: &str) -> Option<u32> {
         .filter(|&n| n > 0)
 }
 
-/// An image input whose container the base decoded: its bytes, its raster's size and the
-/// digest of its bytes.
-struct DecodedImage {
-    bytes: Vec<u8>,
-    width: u32,
-    height: u32,
-    digest: [u8; 32],
-}
-
 /// The message a processor parsed a completion into (`uniserve::processor::Processor::parse`):
 /// its reasoning, its visible text, and each tool call's function and arguments.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -2186,36 +2173,6 @@ fn conversation(
         document["tools"] = tools;
     }
     Ok(Messages::new(document.to_string().into_bytes()))
-}
-
-/// The container of the image input `bytes`, decoded as far as its raster's size, which sizes
-/// its block, and the digest its encoding is kept by.
-fn decode_image(bytes: Vec<u8>) -> Result<DecodedImage, Failure> {
-    let reader = image::ImageReader::new(Cursor::new(&bytes))
-        .with_guessed_format()
-        .map_err(|err| {
-            invalid_request(
-                Some("messages"),
-                format!("could not determine image format: {err}"),
-            )
-        })?;
-    let (width, height) = reader.into_dimensions().map_err(|err| {
-        invalid_request(
-            Some("messages"),
-            format!("the image cannot be decoded: {err}"),
-        )
-    })?;
-
-    let mut key = storage::key::Digest::new(b"media");
-    key.bytes(&bytes);
-    let digest = key.finish();
-
-    Ok(DecodedImage {
-        bytes,
-        width,
-        height,
-        digest,
-    })
 }
 
 /// Registers tokens declared in `tokenizer_config.json` (`added_tokens_decoder`, named special

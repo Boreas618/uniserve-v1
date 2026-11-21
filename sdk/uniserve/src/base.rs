@@ -890,6 +890,22 @@ pub fn media_mux_mp4(
     Proxy::<dyn MediaObject>::new(0).mux_mp4(units, audio, frame_rate, audio_rate)
 }
 
+/// Resamples planar u8 channels (`[channels, src_h, src_w]`) to `(dst_w, dst_h)` with
+/// antialiased bicubic filtering.
+pub fn media_resample_bicubic(
+    planes: &[u8],
+    channels: u32,
+    src: (u32, u32),
+    dst: (u32, u32),
+) -> Result<Vec<u8>> {
+    Proxy::<dyn MediaObject>::new(0).resample_bicubic(planes, channels, src, dst)
+}
+
+/// The declared fields of the content-keyed context whose present half is `present`.
+pub fn context_content(present: u32) -> Result<Vec<(String, u32)>> {
+    Proxy::<dyn TensorObject>::new(present).context_content()
+}
+
 #[cfg(test)]
 mod tests {
     use super::decode_inline_object_reply;

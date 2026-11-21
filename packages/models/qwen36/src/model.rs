@@ -368,7 +368,10 @@ impl Model for Qwen36 {
             },
             image: Context::append(
                 1,
-                &[("features", self.embed_tokens.dtype(), &[self.image_width])],
+                &[
+                    ("features", self.embed_tokens.dtype(), &[self.image_width]),
+                    ("coordinates", DType::I32, &[3]),
+                ],
             )
             .content(),
             mtp: self.mtp.as_ref().map(Mtp::context),
@@ -398,13 +401,14 @@ impl Model for Qwen36 {
             return Ok(Outputs::default());
         }
 
-        // A prefill's image tokens take the rows their images encoded to.
+        // A prefill's image tokens take the rows and M-RoPE coordinates their images encoded to.
         let embedded = self.embed_tokens.forward(batch.ids)?;
-        let hidden = qwen3_vl::place(embedded, &mut batch.contexts.image)?;
+        let (hidden, positions) =
+            qwen3_vl::place(embedded, batch.positions, &mut batch.contexts.image)?;
 
         // Every attention layer turns its queries and keys by the factors of the batch's
         // positions, over the leading channels of each head.
-        let (cos, sin) = self.rope(batch.positions)?;
+        let (cos, sin) = self.rope(&positions)?;
         let normalized = self.decode(hidden, (&cos, &sin), batch.contexts)?;
         drop((cos, sin));
 

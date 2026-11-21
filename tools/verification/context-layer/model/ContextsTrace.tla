@@ -4,13 +4,15 @@
 (* of `Contexts` (`model/Contexts.tla`) from its initial state.            *)
 (*                                                                         *)
 (* Every accepted `Contexts::take` invokes the unmodified `Contexts.tla`   *)
-(* action (`Admit`, `Pick`, `Forward`, `Commit`, `Preempt`, `Reclaim`,     *)
-(* `Fault`, `Replace`, `Move`) and constrains `View'` to the full recorded *)
-(* Rust state (request phases, records, positions, groups, block tables,   *)
-(* live blocks, active steps, block states/keys/groups, version, counters, *)
-(* and committed prefix history `ever`). TLC simultaneously tracks the     *)
-(* ghost numerical slot values `bval` and checks `Safety` (C1-C6),         *)
-(* `HandoffKeeps` (C7), `FaultKeeps` (C8), and postcondition `Accepted`.   *)
+(* action (`Admit`, `Pick`, `Forward`, `Commit`, `Discard`, `Preempt`,     *)
+(* `Reclaim`, `Fault`, `Replace`, `Move`) and constrains `View'` to the    *)
+(* full recorded Rust state (request phases, records, positions, groups,   *)
+(* block tables, live blocks, in-flight step queues `steps`, block         *)
+(* states/keys/groups, version, counters, and committed prefix history     *)
+(* `ever`). TLC simultaneously tracks the ghost numerical slot values      *)
+(* `bval` and checks `Safety` (C1-C6, C9 Reserved, C10 Published,          *)
+(* C12 Released), `HandoffKeeps` (C7), `FaultKeeps` (C8), `Recorded`       *)
+(* (C11), and postcondition `TraceAccepted`.                               *)
 (***************************************************************************)
 EXTENDS Contexts, ContextSafety, Sequences, TLC
 
@@ -28,7 +30,7 @@ View ==
      grp |-> grp,
      tab |-> tab,
      live |-> live,
-     step |-> step,
+     steps |-> steps,
      bstate |-> bstate,
      bkey |-> bkey,
      bgrp |-> bgrp,
@@ -49,18 +51,26 @@ Act(m) ==
       [] m.act = "Pick" -> Pick(m.r)
       [] m.act = "PickRefused" ->
             (IF m.r \notin Requests
-                \/ m.tokens <= 0
-                \/ n[m.r] + m.tokens > MaxLen
-                \/ (m.drafts = 0 /\ n[m.r] + m.tokens > Len(rec[m.r]))
-                \/ (m.drafts > 0 /\ n[m.r] + m.tokens # Len(rec[m.r]) + m.drafts)
+                \/ m.bound < 1
+                \/ m.bound > MaxBound
+                \/ phase[m.r] # "running"
+                \/ Len(steps[m.r]) >= MaxInFlight
+                \/ Upper(m.r) + m.bound > MaxLen
              THEN TRUE
-             ELSE ~ENABLED Pick(m.r)) /\ Same
+             ELSE LET from == Upper(m.r)
+                      top == from + m.bound
+                      need == {x \in Appended \X StepIndices(from, top) :
+                                  tab[m.r][x[1]][x[2]] = None}
+                  IN ~Room(grp[m.r], Cardinality(need))) /\ Same
       [] m.act = "Forward" -> Forward(m.r)
       [] m.act = "ForwardRefused" ->
             (IF m.r \notin Requests THEN TRUE ELSE ~ENABLED Forward(m.r)) /\ Same
       [] m.act = "Commit" -> Commit(m.r)
       [] m.act = "CommitRefused" ->
             (IF m.r \notin Requests THEN TRUE ELSE ~ENABLED Commit(m.r)) /\ Same
+      [] m.act = "Discard" -> Discard(m.r)
+      [] m.act = "DiscardRefused" ->
+            (IF m.r \notin Requests THEN TRUE ELSE ~ENABLED Discard(m.r)) /\ Same
       [] m.act = "Preempt" -> Preempt(m.r)
       [] m.act = "PreemptRefused" ->
             (IF m.r \notin Requests THEN TRUE ELSE ~ENABLED Preempt(m.r)) /\ Same

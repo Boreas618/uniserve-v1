@@ -433,6 +433,9 @@ pub(crate) struct TensorHost {
     /// Each appended context lent to the step in progress: its present handle, its lent cache
     /// blocks, and the field names declared by the model in declaration order.
     pages: Vec<(u32, *const Blocks, Vec<String>)>,
+    /// Each content-keyed context lent for the step in progress: its present handle and the
+    /// `(field_name, tensor, access)` entries returned by `TensorObject::context_content`.
+    content: Vec<(u32, Vec<(String, Tensor, Access)>)>,
     /// The sampling record the step in progress lends the `sample` operator's kernel.
     sampling: Option<*const Sampling>,
     requests: Vec<Record>,
@@ -475,6 +478,7 @@ impl TensorHost {
             launched: 0,
             batch: None,
             pages: Vec::new(),
+            content: Vec::new(),
             sampling: None,
             requests: Vec::new(),
             state: None,
@@ -679,6 +683,7 @@ impl TensorHost {
     pub(crate) fn end_reference(&mut self) {
         self.batch = None;
         self.pages.clear();
+        self.content.clear();
         self.exchange = None;
         self.state = None;
         self.overwritten.clear();
@@ -699,6 +704,7 @@ impl TensorHost {
         self.opening = false;
         self.batch = None;
         self.pages.clear();
+        self.content.clear();
         self.exchange = None;
         self.sampling = None;
         self.requests.clear();
@@ -746,6 +752,29 @@ impl TensorHost {
             .ok_or_else(|| {
                 "a forward that exchanges its routes is lent no expert exchange".to_owned()
             })
+    }
+
+    pub(crate) fn lend_content(
+        &mut self,
+        present: u32,
+        fields: Vec<(String, Tensor, Access)>,
+    ) {
+        self.content.push((present, fields));
+    }
+
+    pub(super) fn content_fields(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        present: u32,
+    ) -> Result<Vec<(String, u32)>, String> {
+        let Some((_, fields)) = self.content.iter().find(|(h, _)| *h == present) else {
+            return Ok(Vec::new());
+        };
+        let fields = fields.clone();
+        Ok(fields
+            .into_iter()
+            .map(|(name, tensor, access)| (name, lend_slot(handles, Slot::Bound(tensor), access)))
+            .collect())
     }
 
     pub(crate) fn lend_rows(&mut self, present: Option<u32>) {
@@ -1038,34 +1067,39 @@ impl TensorHost {
         self.lend(handles, hidden.clone(), Access::Read)
     }
 
-    pub(crate) fn prepare_encode(
+    pub(crate) fn prepare_encode_content(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         backings: &[crate::memory::context::ContextLayout],
-        grid: [u32; 3],
-        pixels: &Tensor,
-        out: &Tensor,
+        payload: &Tensor,
+        fields: &[(String, Tensor)],
     ) -> (Vec<(String, u32, u32)>, [uniserve::request::Request; 1]) {
         self.launched = 0;
         let contexts = backings
             .iter()
             .map(|ctx| {
                 if ctx.is_content() {
-                    (
-                        ctx.name.clone(),
-                        self.lend(handles, pixels.clone(), Access::Read),
-                        self.lend(handles, out.clone(), Access::Write),
-                    )
+                    let past = self.lend(handles, payload.clone(), Access::Read);
+                    let present = fields
+                        .first()
+                        .map(|(_, t)| self.lend(handles, t.clone(), Access::Write))
+                        .unwrap_or(0);
+                    if present != 0 {
+                        self.lend_content(
+                            present,
+                            fields
+                                .iter()
+                                .map(|(name, t)| (name.clone(), t.clone(), Access::Write))
+                                .collect(),
+                        );
+                    }
+                    (ctx.name.clone(), past, present)
                 } else {
                     (ctx.name.clone(), 0, 0)
                 }
             })
             .collect();
-        let [time, rows, columns] = grid;
-        self.requests = vec![Record {
-            extra: HashMap::from([("grid".to_owned(), format!("{time},{rows},{columns}"))]),
-            ..Record::default()
-        }];
+        self.requests = vec![Record::default()];
         (
             contexts,
             [uniserve::request::Request::new(

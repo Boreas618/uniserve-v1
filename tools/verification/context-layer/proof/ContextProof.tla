@@ -1,9 +1,11 @@
 ----------------------------- MODULE ContextProof -----------------------------
 (***************************************************************************)
 (* Shared lemmas, initiation (Init => IndInv), and safety implication      *)
-(* (IndInv => Safety) for Contexts.tla.                                    *)
+(* (IndInv => Safety) for Contexts.tla (multi-step in-flight queue model). *)
 (***************************************************************************)
 EXTENDS ContextInductive, Integers, FiniteSetTheorems, SequenceTheorems, TLAPS
+
+LOCAL NI == INSTANCE NaturalsInduction
 
 ASSUME Assumptions == Design /\ Sizes
 
@@ -240,8 +242,23 @@ LEMMA IndexPosInStep ==
   <1> QED
     BY <1>4 DEF StepIndices
 
+LEMMA StepIndicesMono ==
+  ASSUME NEW a1 \in Nat, NEW a2 \in Nat, NEW b1 \in Nat, NEW b2 \in Nat,
+         a1 <= a2, b2 <= b1
+  PROVE  StepIndices(a2, b2) \subseteq StepIndices(a1, b1)
+  <1> SUFFICES ASSUME NEW k \in StepIndices(a2, b2) PROVE k \in StepIndices(a1, b1)
+    OBVIOUS
+  <1>1. k \in Indices /\ (k - 1) * B < b2 /\ k * B > a2
+    BY DEF StepIndices
+  <1>2. B \in Nat /\ B >= 1 /\ k \in Nat /\ k >= 1
+    BY <1>1, Assumptions DEF Sizes, Indices
+  <1>3. (k - 1) * B \in Nat /\ k * B \in Nat
+    BY <1>2, MulSub1
+  <1> QED
+    BY <1>1, <1>3 DEF StepIndices
+
 -----------------------------------------------------------------------------
-(* Sequence and Prefix lemmas.                                             *)
+(* Sequence, Prefix, and SubSeq lemmas.                                    *)
 
 LEMMA PrefixProps ==
   ASSUME NEW s \in Seq(Vocab), NEW m \in Nat, m <= Len(s)
@@ -299,6 +316,17 @@ LEMMA PrefixConcat ==
   <1> QED
     BY <1>1, <1>2, <1>3, SeqEqual
 
+LEMMA PrefixFull ==
+  ASSUME NEW s \in Seq(Vocab)
+  PROVE  Prefix(s, Len(s)) = s
+  <1>1. Len(s) \in Nat
+    BY LenProperties
+  <1>2. Prefix(s, Len(s)) \in Seq(Vocab) /\ Len(Prefix(s, Len(s))) = Len(s)
+        /\ \A i \in 1 .. Len(s) : Prefix(s, Len(s))[i] = s[i]
+    BY <1>1, PrefixProps
+  <1> QED
+    BY <1>2, SeqEqual
+
 LEMMA SubSeqBlockProps ==
   ASSUME NEW s \in Seq(Vocab), NEW k \in Indices, k * B <= Len(s)
   PROVE  /\ SubSeq(s, (k - 1) * B + 1, k * B) \in Seq(Vocab)
@@ -316,107 +344,469 @@ LEMMA SubSeqBlockProps ==
   <1> QED
     BY <1>1, <1>3, <1>4, SubSeqProperties DEF Slots
 
+LEMMA SubSeqPrefixProps ==
+  ASSUME NEW S, NEW s \in Seq(S), NEW k \in 0 .. Len(s)
+  PROVE  /\ SubSeq(s, 1, k) \in Seq(S)
+         /\ Len(SubSeq(s, 1, k)) = k
+         /\ \A i \in 1 .. k : SubSeq(s, 1, k)[i] = s[i]
+  <1>1. Len(s) \in Nat /\ k \in Nat
+    BY LenProperties
+  <1>2. \A i \in 1 .. k : s[i] \in S
+    BY <1>1, ElementOfSeq
+  <1>3. CASE k = 0
+    <2>1. SubSeq(s, 1, 0) = <<>>
+      BY SubSeqEmpty
+    <2> QED
+      BY <1>3, <2>1, EmptySeq
+  <1>4. CASE k > 0
+    BY <1>1, <1>2, <1>4, SubSeqProperties
+  <1> QED
+    BY <1>1, <1>3, <1>4
+
+LEMMA SubSeqFull ==
+  ASSUME NEW S, NEW s \in Seq(S)
+  PROVE  SubSeq(s, 1, Len(s)) = s
+  <1>1. Len(s) \in Nat
+    BY LenProperties
+  <1>2. SubSeq(s, 1, Len(s)) \in Seq(S) /\ Len(SubSeq(s, 1, Len(s))) = Len(s)
+        /\ \A i \in 1 .. Len(s) : SubSeq(s, 1, Len(s))[i] = s[i]
+    BY <1>1, SubSeqPrefixProps
+  <1> QED
+    BY <1>2, SeqEqual
+
+LEMMA SubSeqAppendPrefix ==
+  ASSUME NEW S, NEW s \in Seq(S), NEW e \in S, NEW k \in 0 .. Len(s)
+  PROVE  SubSeq(Append(s, e), 1, k) = SubSeq(s, 1, k)
+  <1>1. Len(s) \in Nat /\ Append(s, e) \in Seq(S) /\ Len(Append(s, e)) = Len(s) + 1
+        /\ \A i \in 1 .. Len(s) : Append(s, e)[i] = s[i]
+    BY LenProperties, AppendProperties
+  <1>2. SubSeq(Append(s, e), 1, k) \in Seq(S) /\ Len(SubSeq(Append(s, e), 1, k)) = k
+        /\ \A i \in 1 .. k : SubSeq(Append(s, e), 1, k)[i] = Append(s, e)[i]
+    BY <1>1, SubSeqPrefixProps
+  <1>3. SubSeq(s, 1, k) \in Seq(S) /\ Len(SubSeq(s, 1, k)) = k
+        /\ \A i \in 1 .. k : SubSeq(s, 1, k)[i] = s[i]
+    BY <1>1, SubSeqPrefixProps
+  <1>4. \A i \in 1 .. k : SubSeq(Append(s, e), 1, k)[i] = SubSeq(s, 1, k)[i]
+    BY <1>1, <1>2, <1>3
+  <1> QED
+    BY <1>2, <1>3, <1>4, SeqEqual
+
+LEMMA SubSeqStep ==
+  ASSUME NEW S, NEW s \in Seq(S), NEW k \in 1 .. Len(s)
+  PROVE  SubSeq(s, 1, k) = Append(SubSeq(s, 1, k - 1), s[k])
+  <1>1. Len(s) \in Nat /\ k \in Nat /\ k - 1 \in 0 .. Len(s) /\ s[k] \in S
+    BY LenProperties, ElementOfSeq
+  <1>2. SubSeq(s, 1, k) \in Seq(S) /\ Len(SubSeq(s, 1, k)) = k
+        /\ \A i \in 1 .. k : SubSeq(s, 1, k)[i] = s[i]
+    BY <1>1, SubSeqPrefixProps
+  <1>3. SubSeq(s, 1, k - 1) \in Seq(S) /\ Len(SubSeq(s, 1, k - 1)) = k - 1
+        /\ \A i \in 1 .. (k - 1) : SubSeq(s, 1, k - 1)[i] = s[i]
+    BY <1>1, SubSeqPrefixProps
+  <1>4. Append(SubSeq(s, 1, k - 1), s[k]) \in Seq(S)
+        /\ Len(Append(SubSeq(s, 1, k - 1), s[k])) = k
+        /\ (\A i \in 1 .. (k - 1) : Append(SubSeq(s, 1, k - 1), s[k])[i] = SubSeq(s, 1, k - 1)[i])
+        /\ Append(SubSeq(s, 1, k - 1), s[k])[k] = s[k]
+    BY <1>1, <1>3, AppendProperties
+  <1>5. \A i \in 1 .. k : SubSeq(s, 1, k)[i] = Append(SubSeq(s, 1, k - 1), s[k])[i]
+    BY <1>1, <1>2, <1>3, <1>4
+  <1> QED
+    BY <1>2, <1>4, <1>5, SeqEqual
+
+LEMMA SubSeqTail ==
+  ASSUME NEW S, NEW s \in Seq(S), s # <<>>, NEW k \in 0 .. Len(Tail(s))
+  PROVE  SubSeq(s, 1, k + 1) = <<Head(s)>> \o SubSeq(Tail(s), 1, k)
+  <1>1. Len(s) \in Nat /\ Len(s) >= 1 /\ Head(s) \in S /\ Head(s) = s[1]
+        /\ Tail(s) \in Seq(S) /\ Len(Tail(s)) = Len(s) - 1
+        /\ \A i \in 1 .. Len(Tail(s)) : Tail(s)[i] = s[i + 1]
+    BY LenProperties, HeadTailProperties, EmptySeq
+  <1>2. <<Head(s)>> \in Seq(S) /\ Len(<<Head(s)>>) = 1 /\ <<Head(s)>>[1] = s[1]
+    <2>1. <<Head(s)>> = Append(<<>>, Head(s))
+      BY EmptySeq, AppendProperties
+    <2> QED
+      BY <1>1, <2>1, EmptySeq, AppendProperties
+  <1>3. SubSeq(Tail(s), 1, k) \in Seq(S) /\ Len(SubSeq(Tail(s), 1, k)) = k
+        /\ \A i \in 1 .. k : SubSeq(Tail(s), 1, k)[i] = s[i + 1]
+    BY <1>1, SubSeqPrefixProps
+  <1>4. SubSeq(s, 1, k + 1) \in Seq(S) /\ Len(SubSeq(s, 1, k + 1)) = k + 1
+        /\ \A i \in 1 .. (k + 1) : SubSeq(s, 1, k + 1)[i] = s[i]
+    BY <1>1, SubSeqPrefixProps
+  <1>5. (<<Head(s)>> \o SubSeq(Tail(s), 1, k)) \in Seq(S)
+        /\ Len(<<Head(s)>> \o SubSeq(Tail(s), 1, k)) = k + 1
+        /\ \A i \in 1 .. (k + 1) :
+             (<<Head(s)>> \o SubSeq(Tail(s), 1, k))[i] =
+               IF i <= 1 THEN <<Head(s)>>[i] ELSE SubSeq(Tail(s), 1, k)[i - 1]
+    BY <1>1, <1>2, <1>3, ConcatProperties
+  <1>6. \A i \in 1 .. (k + 1) : SubSeq(s, 1, k + 1)[i] = (<<Head(s)>> \o SubSeq(Tail(s), 1, k))[i]
+    <2> SUFFICES ASSUME NEW i \in 1 .. (k + 1)
+                 PROVE  SubSeq(s, 1, k + 1)[i] = (<<Head(s)>> \o SubSeq(Tail(s), 1, k))[i]
+      OBVIOUS
+    <2>1. CASE i = 1
+      BY <1>1, <1>2, <1>4, <1>5, <2>1
+    <2>2. CASE i > 1
+      <3>1. i - 1 \in 1 .. k /\ (i - 1) + 1 = i
+        BY <1>1, <2>2
+      <3> QED
+        BY <1>3, <1>4, <1>5, <2>2, <3>1
+    <2> QED
+      BY <1>1, <2>1, <2>2
+  <1> QED
+    BY <1>4, <1>5, <1>6, SeqEqual
+
 -----------------------------------------------------------------------------
-(* Keys, contents, and non-Nothing lemmas.                                 *)
+(* SumBounds and Upper lemmas.                                             *)
 
-LEMMA KeyVersionDesign == \A v : KeyVersion(v) = v
-  BY Assumptions DEF KeyVersion, Design
+LEMMA SumBoundsEmpty == SumBounds(<<>>) = 0
+  <1> DEFINE Def(v, i) == v + <<>>[i].bound
+             f == CHOOSE g : g = [i \in 0 .. 0 |-> IF i = 0 THEN 0 ELSE Def(g[i - 1], i)]
+  <1>1. Len(<<>>) = 0
+    BY EmptySeq
+  <1>2. NI!FiniteNatInductiveDefHypothesis(f, 0, Def, 0, 0)
+    BY DEF NI!FiniteNatInductiveDefHypothesis
+  <1>3. NI!FiniteNatInductiveDefConclusion(f, 0, Def, 0, 0)
+    <2>1. HIDE DEF Def, f
+    <2> QED BY ONLY <1>2, NI!FiniteNatInductiveDef
+  <1>4. SumBounds(<<>>) = f[0]
+    BY <1>1 DEF SumBounds, Def
+  <1> HIDE DEF Def, f
+  <1>5. f[0] = 0
+    <2>1. f = [i \in 0 .. 0 |-> IF i = 0 THEN 0 ELSE Def(f[i - 1], i)]
+      BY ONLY <1>3 DEF NI!FiniteNatInductiveDefConclusion
+    <2>2. 0 \in 0 .. 0
+      OBVIOUS
+    <2> QED
+      BY ONLY <2>1, <2>2
+  <1> QED
+    BY ONLY <1>4, <1>5
 
-LEMMA ContentNotNothing ==
-  /\ \A v, c, s, i : PosContent(v, c, s, i) # Nothing
-  /\ \A v, c, s, d : StateAt(v, c, s, d) # Nothing
-  <1>1. Len(Nothing) = 0
-    BY DEF Nothing
-  <1>2. \A v, c, s, i : Len(PosContent(v, c, s, i)) = 3
-    BY DEF PosContent
-  <1>3. \A v, c, s, d : Len(StateAt(v, c, s, d)) = 3
-    BY DEF StateAt
+LEMMA SumBoundsNat ==
+  ASSUME NEW s \in Seq(StepRec)
+  PROVE  SumBounds(s) \in Nat
+  <1>1. Len(s) \in Nat
+    BY LenProperties
+  <1> DEFINE Def(v, i) == v + s[i].bound
+             f == CHOOSE g : g = [i \in 0 .. Len(s) |-> IF i = 0 THEN 0 ELSE Def(g[i - 1], i)]
+  <1>2. NI!FiniteNatInductiveDefHypothesis(f, 0, Def, 0, Len(s))
+    BY DEF NI!FiniteNatInductiveDefHypothesis
+  <1>3. NI!FiniteNatInductiveDefConclusion(f, 0, Def, 0, Len(s))
+    <2>1. HIDE DEF Def, f
+    <2> QED BY ONLY <1>1, <1>2, NI!FiniteNatInductiveDef
+  <1>4. \A v \in Nat, i \in (0 + 1) .. Len(s) : Def(v, i) \in Nat
+    <2> SUFFICES ASSUME NEW v \in Nat, NEW i \in 1 .. Len(s) PROVE v + s[i].bound \in Nat
+      OBVIOUS
+    <2>1. s[i] \in StepRec
+      BY ElementOfSeq
+    <2>2. s[i].bound \in Nat
+      BY <2>1, Assumptions DEF StepRec, Sizes
+    <2> QED
+      BY <2>2
+  <1>5. SumBounds(s) = f[Len(s)]
+    BY DEF SumBounds, Def
+  <1> HIDE DEF Def, f
+  <1>6. f \in [0 .. Len(s) -> Nat]
+    <2>1. 0 \in Nat
+      OBVIOUS
+    <2> QED
+      BY ONLY <1>1, <1>3, <1>4, <2>1, NI!FiniteNatInductiveDefType, Isa
+  <1>7. Len(s) \in 0 .. Len(s)
+    BY <1>1
+  <1> QED
+    BY ONLY <1>5, <1>6, <1>7
+
+LEMMA SumBoundsExt ==
+  ASSUME NEW s1 \in Seq(StepRec), NEW s2 \in Seq(StepRec),
+         Len(s1) = Len(s2),
+         \A i \in 1 .. Len(s1) : s1[i].bound = s2[i].bound
+  PROVE  SumBounds(s1) = SumBounds(s2)
+  <1> DEFINE n0 == Len(s1)
+             Def1(v, i) == v + s1[i].bound
+             Def2(v, i) == v + s2[i].bound
+             f1 == CHOOSE g : g = [i \in 0 .. n0 |-> IF i = 0 THEN 0 ELSE Def1(g[i - 1], i)]
+             f2 == CHOOSE g : g = [i \in 0 .. n0 |-> IF i = 0 THEN 0 ELSE Def2(g[i - 1], i)]
+  <1>1. n0 \in Nat
+    BY LenProperties
+  <1>2. NI!FiniteNatInductiveDefConclusion(f1, 0, Def1, 0, n0)
+    <2>1. NI!FiniteNatInductiveDefHypothesis(f1, 0, Def1, 0, n0)
+      BY DEF NI!FiniteNatInductiveDefHypothesis
+    <2>2. HIDE DEF Def1, f1
+    <2> QED BY ONLY <1>1, <2>1, NI!FiniteNatInductiveDef
+  <1>3. NI!FiniteNatInductiveDefConclusion(f2, 0, Def2, 0, n0)
+    <2>1. NI!FiniteNatInductiveDefHypothesis(f2, 0, Def2, 0, n0)
+      BY DEF NI!FiniteNatInductiveDefHypothesis
+    <2>2. HIDE DEF Def2, f2
+    <2> QED BY ONLY <1>1, <2>1, NI!FiniteNatInductiveDef
+  <1>4. NI!FiniteNatInductiveDefConclusion(f2, 0, Def1, 0, n0)
+    <2>1. f2 = [i \in 0 .. n0 |-> IF i = 0 THEN 0 ELSE f2[i - 1] + s2[i].bound]
+      BY ONLY <1>3 DEF NI!FiniteNatInductiveDefConclusion, Def2
+    <2>2. \A i \in 0 .. n0 :
+            (IF i = 0 THEN 0 ELSE f2[i - 1] + s2[i].bound)
+            = (IF i = 0 THEN 0 ELSE f2[i - 1] + s1[i].bound)
+      BY <1>1
+    <2> QED
+      BY <2>1, <2>2 DEF NI!FiniteNatInductiveDefConclusion, Def1
+  <1>5. SumBounds(s1) = f1[n0] /\ SumBounds(s2) = f2[n0]
+    BY DEF SumBounds, Def1, Def2
+  <1> HIDE DEF Def1, Def2, f1, f2
+  <1>6. f1 = f2
+    BY ONLY <1>1, <1>2, <1>4, NI!FiniteNatInductiveUnique
+  <1> QED
+    BY ONLY <1>5, <1>6
+
+LEMMA SumBoundsAppend ==
+  ASSUME NEW s \in Seq(StepRec), NEW e \in StepRec
+  PROVE  SumBounds(Append(s, e)) = SumBounds(s) + e.bound
+  <1> DEFINE s2 == Append(s, e)
+             n0 == Len(s)
+             Def1(v, i) == v + s[i].bound
+             Def2(v, i) == v + s2[i].bound
+             f1 == CHOOSE g : g = [i \in 0 .. n0 |-> IF i = 0 THEN 0 ELSE Def1(g[i - 1], i)]
+             f2 == CHOOSE g : g = [i \in 0 .. (n0 + 1) |-> IF i = 0 THEN 0 ELSE Def2(g[i - 1], i)]
+  <1>1. n0 \in Nat /\ s2 \in Seq(StepRec) /\ Len(s2) = n0 + 1
+        /\ (\A i \in 1 .. n0 : s2[i] = s[i]) /\ s2[n0 + 1] = e
+    BY LenProperties, AppendProperties
+  <1>2. NI!FiniteNatInductiveDefConclusion(f1, 0, Def1, 0, n0)
+    <2>1. NI!FiniteNatInductiveDefHypothesis(f1, 0, Def1, 0, n0)
+      BY DEF NI!FiniteNatInductiveDefHypothesis
+    <2>2. HIDE DEF Def1, f1
+    <2> QED BY ONLY <1>1, <2>1, NI!FiniteNatInductiveDef
+  <1>3. NI!FiniteNatInductiveDefConclusion(f2, 0, Def2, 0, n0 + 1)
+    <2>1. NI!FiniteNatInductiveDefHypothesis(f2, 0, Def2, 0, n0 + 1)
+      BY DEF NI!FiniteNatInductiveDefHypothesis
+    <2>2. HIDE DEF Def2, f2
+    <2> QED BY ONLY <1>1, <2>1, NI!FiniteNatInductiveDef
+  <1> DEFINE g2 == [i \in 0 .. n0 |-> f2[i]]
+  <1>4. NI!FiniteNatInductiveDefConclusion(g2, 0, Def1, 0, n0)
+    <2>1. f2 = [i \in 0 .. (n0 + 1) |-> IF i = 0 THEN 0 ELSE f2[i - 1] + s2[i].bound]
+      BY ONLY <1>3 DEF NI!FiniteNatInductiveDefConclusion, Def2
+    <2>2. \A i \in 0 .. n0 : g2[i] = IF i = 0 THEN 0 ELSE Def1(g2[i - 1], i)
+      <3> SUFFICES ASSUME NEW i \in 0 .. n0 PROVE g2[i] = IF i = 0 THEN 0 ELSE Def1(g2[i - 1], i)
+        OBVIOUS
+      <3>1. i \in 0 .. (n0 + 1) /\ g2[i] = f2[i]
+        BY <1>1
+      <3>2. f2[i] = IF i = 0 THEN 0 ELSE f2[i - 1] + s2[i].bound
+        BY ONLY <2>1, <3>1
+      <3>3. CASE i = 0
+        BY <3>1, <3>2, <3>3
+      <3>4. CASE i # 0
+        <4>1. i \in 1 .. n0 /\ i - 1 \in 0 .. n0 /\ g2[i - 1] = f2[i - 1]
+          BY <1>1, <3>4
+        <4>2. s2[i] = s[i]
+          BY <1>1, <4>1
+        <4> QED
+          BY <3>1, <3>2, <3>4, <4>1, <4>2 DEF Def1
+      <3> QED
+        BY <3>3, <3>4
+    <2> QED
+      BY <2>2 DEF NI!FiniteNatInductiveDefConclusion
+  <1>5. SumBounds(s) = f1[n0] /\ SumBounds(s2) = f2[n0 + 1]
+    BY <1>1 DEF SumBounds, Def1, Def2
+  <1>6. g2[n0] = f2[n0]
+    BY <1>1
+  <1> HIDE DEF Def1, Def2, f1, f2, g2
+  <1>7. g2 = f1
+    BY ONLY <1>1, <1>2, <1>4, NI!FiniteNatInductiveUnique
+  <1>8. f2[n0] = f1[n0]
+    BY ONLY <1>6, <1>7
+  <1>9. f2[n0 + 1] = f2[n0] + e.bound
+    <2>1. f2 = [i \in 0 .. (n0 + 1) |-> IF i = 0 THEN 0 ELSE f2[i - 1] + s2[i].bound]
+      BY ONLY <1>3 DEF NI!FiniteNatInductiveDefConclusion, Def2
+    <2>2. n0 + 1 \in 0 .. (n0 + 1) /\ n0 + 1 # 0 /\ (n0 + 1) - 1 = n0
+      BY <1>1
+    <2>3. f2[n0 + 1] = f2[n0] + s2[n0 + 1].bound
+      BY ONLY <2>1, <2>2
+    <2> QED
+      BY ONLY <1>1, <2>3
+  <1> QED
+    BY ONLY <1>5, <1>8, <1>9
+
+LEMMA SumBoundsSingleton ==
+  ASSUME NEW e \in StepRec
+  PROVE  SumBounds(<<e>>) = e.bound
+  <1>1. <<e>> = Append(<<>>, e) /\ <<>> \in Seq(StepRec)
+    BY EmptySeq, AppendProperties
+  <1>2. e.bound \in Nat
+    BY Assumptions DEF StepRec, Sizes
+  <1>3. SumBounds(Append(<<>>, e)) = SumBounds(<<>>) + e.bound
+    BY ONLY <1>1, e \in StepRec, SumBoundsAppend
+  <1> QED
+    BY <1>1, <1>2, <1>3, SumBoundsEmpty
+
+LEMMA SumBoundsConcat ==
+  ASSUME NEW s1 \in Seq(StepRec), NEW s2 \in Seq(StepRec)
+  PROVE  SumBounds(s1 \o s2) = SumBounds(s1) + SumBounds(s2)
+  <1> DEFINE P(q) == SumBounds(s1 \o q) = SumBounds(s1) + SumBounds(q)
+  <1>1. P(<<>>)
+    <2>1. s1 \o <<>> = s1
+      BY ConcatEmptySeq
+    <2>2. SumBounds(s1) \in Nat
+      BY SumBoundsNat
+    <2> QED
+      BY <2>1, <2>2, SumBoundsEmpty DEF P
+  <1>2. \A q \in Seq(StepRec), e \in StepRec : P(q) => P(Append(q, e))
+    <2> SUFFICES ASSUME NEW q \in Seq(StepRec), NEW e \in StepRec, P(q) PROVE P(Append(q, e))
+      OBVIOUS
+    <2>1. s1 \o q \in Seq(StepRec) /\ s1 \o Append(q, e) = Append(s1 \o q, e)
+      <3>1. Len(s1) \in Nat /\ Len(q) \in Nat /\ Append(q, e) \in Seq(StepRec)
+            /\ s1 \o q \in Seq(StepRec) /\ s1 \o Append(q, e) \in Seq(StepRec)
+            /\ Append(s1 \o q, e) \in Seq(StepRec)
+        BY LenProperties, ConcatProperties, AppendProperties
+      <3>2. Len(s1 \o Append(q, e)) = Len(s1) + Len(q) + 1
+            /\ Len(Append(s1 \o q, e)) = Len(s1) + Len(q) + 1
+        BY <3>1, ConcatProperties, AppendProperties
+      <3>3. \A i \in 1 .. (Len(s1) + Len(q) + 1) : (s1 \o Append(q, e))[i] = Append(s1 \o q, e)[i]
+        <4> SUFFICES ASSUME NEW i \in 1 .. (Len(s1) + Len(q) + 1)
+                     PROVE  (s1 \o Append(q, e))[i] = Append(s1 \o q, e)[i]
+          OBVIOUS
+        <4>1. CASE i <= Len(s1)
+          BY <4>1, <3>1, ConcatProperties, AppendProperties
+        <4>2. CASE i > Len(s1) /\ i <= Len(s1) + Len(q)
+          <5>1. i - Len(s1) \in 1 .. Len(q)
+            BY <4>2, <3>1
+          <5> QED
+            BY <4>2, <5>1, <3>1, ConcatProperties, AppendProperties
+        <4>3. CASE i = Len(s1) + Len(q) + 1
+          BY <4>3, <3>1, ConcatProperties, AppendProperties
+        <4> QED
+          BY <4>1, <4>2, <4>3, <3>1
+      <3> QED
+        BY <3>1, <3>2, <3>3, SeqEqual
+    <2>2. SumBounds(Append(s1 \o q, e)) = SumBounds(s1 \o q) + e.bound
+      BY ONLY <2>1, e \in StepRec, SumBoundsAppend
+    <2>3. SumBounds(Append(q, e)) = SumBounds(q) + e.bound
+      BY ONLY q \in Seq(StepRec), e \in StepRec, SumBoundsAppend
+    <2>4. SumBounds(s1) \in Nat /\ SumBounds(q) \in Nat /\ e.bound \in Nat
+      BY SumBoundsNat, Assumptions DEF StepRec, Sizes
+    <2> QED
+      BY <2>1, <2>2, <2>3, <2>4 DEF P
+  <1>3. HIDE DEF P
+  <1>4. \A q \in Seq(StepRec) : P(q)
+    BY ONLY <1>1, <1>2, SequencesInductionAppend
+  <1> QED
+    BY <1>4 DEF P
+
+LEMMA SumBoundsTail ==
+  ASSUME NEW s \in Seq(StepRec), s # <<>>
+  PROVE  SumBounds(s) = Head(s).bound + SumBounds(Tail(s))
+  <1>1. Head(s) \in StepRec /\ Tail(s) \in Seq(StepRec) /\ <<Head(s)>> \in Seq(StepRec)
+        /\ s = <<Head(s)>> \o Tail(s)
+    <2>1. Len(s) \in Nat /\ Len(s) >= 1 /\ Head(s) \in StepRec /\ Head(s) = s[1]
+          /\ Tail(s) \in Seq(StepRec) /\ Len(Tail(s)) = Len(s) - 1
+          /\ \A i \in 1 .. Len(Tail(s)) : Tail(s)[i] = s[i + 1]
+      BY LenProperties, HeadTailProperties, EmptySeq
+    <2>2. <<Head(s)>> = Append(<<>>, Head(s)) /\ <<Head(s)>> \in Seq(StepRec)
+          /\ Len(<<Head(s)>>) = 1 /\ <<Head(s)>>[1] = s[1]
+      BY <2>1, EmptySeq, AppendProperties
+    <2>3. (<<Head(s)>> \o Tail(s)) \in Seq(StepRec) /\ Len(<<Head(s)>> \o Tail(s)) = Len(s)
+          /\ \A i \in 1 .. Len(s) : (<<Head(s)>> \o Tail(s))[i] = s[i]
+      <3>1. (<<Head(s)>> \o Tail(s)) \in Seq(StepRec) /\ Len(<<Head(s)>> \o Tail(s)) = Len(s)
+            /\ \A i \in 1 .. Len(s) :
+                 (<<Head(s)>> \o Tail(s))[i] = IF i <= 1 THEN <<Head(s)>>[i] ELSE Tail(s)[i - 1]
+        BY <2>1, <2>2, ConcatProperties
+      <3> QED
+        BY <2>1, <2>2, <3>1
+    <2> QED
+      BY <2>1, <2>2, <2>3, SeqEqual
+  <1>2. SumBounds(<<Head(s)>> \o Tail(s)) = SumBounds(<<Head(s)>>) + SumBounds(Tail(s))
+    BY ONLY <1>1, SumBoundsConcat
+  <1>3. SumBounds(<<Head(s)>>) = Head(s).bound
+    BY ONLY <1>1, SumBoundsSingleton
   <1> QED
     BY <1>1, <1>2, <1>3
 
-LEMMA BlockKeyContent ==
-  ASSUME NEW v \in 1 .. ver, NEW c \in Appended, NEW s \in Seq(Vocab),
-         NEW k \in Indices, k * B <= Len(s)
-  PROVE  /\ ValidKey(BlockKey(v, c, s, k))
-         /\ \A j \in Slots :
-               KeyContent(BlockKey(v, c, s, k))[j] = PosContent(v, c, s, (k - 1) * B + j)
-  <1>1. B \in Nat /\ B >= 1 /\ k \in Nat /\ k >= 1 /\ k - 1 \in Nat /\ ByContent[c] \in BOOLEAN
-    BY Assumptions DEF Sizes, Indices, Appended
-  <1>2. CASE ByContent[c]
-    <2> DEFINE x == SubSeq(s, (k - 1) * B + 1, k * B)
-               key == BlockKey(v, c, s, k)
-    <2>1. key = <<v, c, "content", x>>
-      BY <1>2, KeyVersionDesign DEF BlockKey
-    <2>2. x \in Seq(Vocab) /\ Len(x) = B /\ \A j \in Slots : x[j] = s[(k - 1) * B + j]
-      BY SubSeqBlockProps
-    <2>3. ValidKey(key)
-      BY <1>2, <2>1, <2>2 DEF ValidKey, Appended
-    <2>4. \A j \in Slots : KeyContent(key)[j] = PosContent(v, c, s, (k - 1) * B + j)
-      <3> SUFFICES ASSUME NEW j \in Slots
-                   PROVE  KeyContent(key)[j] = PosContent(v, c, s, (k - 1) * B + j)
-        OBVIOUS
-      <3>1. KeyContent(key)[j] = <<v, c, <<x[j]>>>>
-        BY <2>1 DEF KeyContent
-      <3>2. PosContent(v, c, s, (k - 1) * B + j) = <<v, c, <<s[(k - 1) * B + j]>>>>
-        BY <1>2 DEF PosContent
-      <3> QED
-        BY <2>2, <3>1, <3>2
+LEMMA SumBoundsSubSeqStep ==
+  ASSUME NEW s \in Seq(StepRec), NEW k \in 1 .. Len(s)
+  PROVE  SumBounds(SubSeq(s, 1, k)) = SumBounds(SubSeq(s, 1, k - 1)) + s[k].bound
+  <1>1. Len(s) \in Nat /\ k - 1 \in 0 .. Len(s) /\ s[k] \in StepRec
+    BY LenProperties, ElementOfSeq
+  <1>2. SubSeq(s, 1, k - 1) \in Seq(StepRec)
+    BY <1>1, SubSeqPrefixProps
+  <1>3. SubSeq(s, 1, k) = Append(SubSeq(s, 1, k - 1), s[k])
+    BY SubSeqStep
+  <1> QED
+    BY <1>1, <1>2, <1>3, SumBoundsAppend
+
+LEMMA SumBoundsPrefixLe ==
+  ASSUME NEW s \in Seq(StepRec), NEW k \in 0 .. Len(s)
+  PROVE  SumBounds(SubSeq(s, 1, k)) \in Nat /\ SumBounds(SubSeq(s, 1, k)) <= SumBounds(s)
+  <1>1. Len(s) \in Nat /\ k \in Nat
+    BY LenProperties
+  <1> DEFINE Q(m) == m \in k .. Len(s) => SumBounds(SubSeq(s, 1, k)) <= SumBounds(SubSeq(s, 1, m))
+  <1>2. SumBounds(SubSeq(s, 1, k)) \in Nat
+    <2>1. SubSeq(s, 1, k) \in Seq(StepRec)
+      BY SubSeqPrefixProps
     <2> QED
-      BY <2>3, <2>4
-  <1>3. CASE ~ByContent[c]
-    <2> DEFINE x == Prefix(s, k * B)
-               key == BlockKey(v, c, s, k)
-    <2>1. key = <<v, c, "prefix", x>>
-      BY <1>3, KeyVersionDesign DEF BlockKey
-    <2>2. x \in Seq(Vocab) /\ Len(x) = k * B
-      BY <1>1, PrefixProps
-    <2>3. (k * B) >= B /\ (k * B) % B = 0
-      <3>1. (k - 1) * B \in Nat /\ k * B \in Nat /\ k * B = (k - 1) * B + B /\ k * B >= B
-        BY <1>1, MulSub1
-      <3>2. 0 \in 0 .. (B - 1) /\ k * B = k * B + 0
-        BY <1>1, <3>1
-      <3>3. (k * B) % B = 0
-        BY <1>1, <3>1, <3>2, DivModUnique
+      BY <2>1, SumBoundsNat
+  <1>3. Q(0)
+    BY <1>1, <1>2 DEF Q
+  <1>4. \A m \in Nat : Q(m) => Q(m + 1)
+    <2> SUFFICES ASSUME NEW m \in Nat, Q(m), m + 1 \in k .. Len(s)
+                 PROVE  SumBounds(SubSeq(s, 1, k)) <= SumBounds(SubSeq(s, 1, m + 1))
+      BY DEF Q
+    <2>1. CASE m + 1 = k
+      BY <1>2, <2>1
+    <2>2. CASE m + 1 > k
+      <3>1. m \in k .. Len(s) /\ m + 1 \in 1 .. Len(s) /\ (m + 1) - 1 = m
+        BY <1>1, <2>2
+      <3>2. SumBounds(SubSeq(s, 1, k)) <= SumBounds(SubSeq(s, 1, m))
+        BY <3>1 DEF Q
+      <3>3. SumBounds(SubSeq(s, 1, m + 1)) = SumBounds(SubSeq(s, 1, m)) + s[m + 1].bound
+        BY <3>1, SumBoundsSubSeqStep
+      <3>4. SubSeq(s, 1, m) \in Seq(StepRec) /\ s[m + 1] \in StepRec
+        BY <1>1, <3>1, SubSeqPrefixProps, ElementOfSeq
+      <3>5. SumBounds(SubSeq(s, 1, m)) \in Nat /\ s[m + 1].bound \in Nat
+        BY <3>4, SumBoundsNat, Assumptions DEF StepRec, Sizes
       <3> QED
-        BY <3>1, <3>3
-    <2>4. ValidKey(key)
-      BY <1>3, <2>1, <2>2, <2>3 DEF ValidKey, Appended
-    <2>5. \A j \in Slots : KeyContent(key)[j] = PosContent(v, c, s, (k - 1) * B + j)
-      <3> SUFFICES ASSUME NEW j \in Slots
-                   PROVE  KeyContent(key)[j] = PosContent(v, c, s, (k - 1) * B + j)
-        OBVIOUS
-      <3>1. j \in Nat /\ j >= 1 /\ j <= B
-        BY <1>1 DEF Slots
-      <3>2. Len(x) - B + j = (k - 1) * B + j
-        BY <1>1, <2>2, <3>1
-      <3>3. Prefix(x, (k - 1) * B + j) = Prefix(s, (k - 1) * B + j)
-        BY <1>1, <3>1, PrefixOfPrefix
-      <3>4. KeyContent(key)[j] = <<v, c, Prefix(x, Len(x) - B + j)>>
-        BY <2>1 DEF KeyContent
-      <3>5. PosContent(v, c, s, (k - 1) * B + j) = <<v, c, Prefix(s, (k - 1) * B + j)>>
-        BY <1>3 DEF PosContent
-      <3> QED
-        BY <3>2, <3>3, <3>4, <3>5
+        BY <1>2, <3>2, <3>3, <3>5
     <2> QED
-      BY <2>4, <2>5
+      BY <1>1, <2>1, <2>2
+  <1>5. HIDE DEF Q
+  <1>6. \A m \in Nat : Q(m)
+    BY ONLY <1>3, <1>4, NI!NatInduction
+  <1>7. SumBounds(SubSeq(s, 1, k)) <= SumBounds(SubSeq(s, 1, Len(s)))
+    BY <1>1, <1>6 DEF Q
+  <1>8. SubSeq(s, 1, Len(s)) = s
+    BY SubSeqFull
+  <1> QED
+    BY <1>2, <1>7, <1>8
+
+LEMMA SumBoundsTailPrefix ==
+  ASSUME NEW s \in Seq(StepRec), s # <<>>, NEW k \in 0 .. Len(Tail(s))
+  PROVE  SumBounds(SubSeq(s, 1, k + 1)) = Head(s).bound + SumBounds(SubSeq(Tail(s), 1, k))
+  <1>1. Head(s) \in StepRec /\ Tail(s) \in Seq(StepRec)
+        /\ <<Head(s)>> \in Seq(StepRec)
+        /\ SubSeq(Tail(s), 1, k) \in Seq(StepRec)
+        /\ SubSeq(s, 1, k + 1) = <<Head(s)>> \o SubSeq(Tail(s), 1, k)
+    <2>1. Head(s) \in StepRec /\ Tail(s) \in Seq(StepRec)
+      BY HeadTailProperties
+    <2>2. <<Head(s)>> = Append(<<>>, Head(s)) /\ <<Head(s)>> \in Seq(StepRec)
+      BY <2>1, EmptySeq, AppendProperties
+    <2>3. SubSeq(Tail(s), 1, k) \in Seq(StepRec)
+      BY <2>1, SubSeqPrefixProps
+    <2>4. SubSeq(s, 1, k + 1) = <<Head(s)>> \o SubSeq(Tail(s), 1, k)
+      BY SubSeqTail
+    <2> QED
+      BY <2>1, <2>2, <2>3, <2>4
+  <1>2. SumBounds(<<Head(s)>> \o SubSeq(Tail(s), 1, k))
+          = SumBounds(<<Head(s)>>) + SumBounds(SubSeq(Tail(s), 1, k))
+    BY ONLY <1>1, SumBoundsConcat
+  <1>3. SumBounds(<<Head(s)>>) = Head(s).bound
+    BY ONLY <1>1, SumBoundsSingleton
   <1> QED
     BY <1>1, <1>2, <1>3
 
-LEMMA SnapKeyContent ==
-  ASSUME NEW v \in 1 .. ver, NEW c \in Overwritten, NEW s \in Seq(Vocab),
-         NEW d \in Nat, d >= B, d % B = 0, d <= Len(s), Prefix(s, d) \in ever
-  PROVE  /\ ValidKey(SnapKey(v, c, s, d))
-         /\ KeyContent(SnapKey(v, c, s, d)) = [j \in Slots |-> IF j = 1 THEN StateAt(v, c, s, d) ELSE Nothing]
-  <1>1. SnapKey(v, c, s, d) = <<v, c, "snapshot", Prefix(s, d)>>
-    BY KeyVersionDesign DEF SnapKey
-  <1>2. Prefix(s, d) \in Seq(Vocab) /\ Len(Prefix(s, d)) = d
-    BY PrefixProps
-  <1>3. ValidKey(SnapKey(v, c, s, d))
-    BY <1>1, <1>2 DEF ValidKey, Overwritten
-  <1>4. KeyContent(SnapKey(v, c, s, d)) = [j \in Slots |-> IF j = 1 THEN StateAt(v, c, s, d) ELSE Nothing]
-    BY <1>1 DEF KeyContent, StateAt
+LEMMA UpperProps ==
+  ASSUME TypeInv, NEW r \in Requests
+  PROVE  /\ SumBounds(steps[r]) \in Nat
+         /\ Upper(r) \in Nat
+         /\ n[r] <= Upper(r)
+         /\ (steps[r] = <<>> => Upper(r) = n[r])
+  <1>1. steps[r] \in Seq(StepRec) /\ n[r] \in Nat
+    BY Assumptions DEF TypeInv, Sizes
+  <1>2. SumBounds(steps[r]) \in Nat
+    BY <1>1, SumBoundsNat
+  <1>3. steps[r] = <<>> => SumBounds(steps[r]) = 0
+    BY SumBoundsEmpty
   <1> QED
-    BY <1>3, <1>4
+    BY <1>1, <1>2, <1>3 DEF Upper
 
 -----------------------------------------------------------------------------
 (* Finite set and cardinality helpers.                                     *)
@@ -542,6 +932,406 @@ LEMMA FiniteMaxProp ==
     BY <1>4 DEF Max
 
 -----------------------------------------------------------------------------
+(* Ran, LastRan, DevN, DevRec, and PartialBlockReserved lemmas.            *)
+
+LEMMA MaxInterval ==
+  ASSUME NEW k \in Nat, k >= 1
+  PROVE  Max(1 .. k) = k
+  <1>1. 1 .. k \in SUBSET Nat /\ IsFiniteSet(1 .. k) /\ (1 .. k) # {}
+    BY FS_Interval
+  <1>2. Max(1 .. k) \in 1 .. k /\ \A y \in 1 .. k : y <= Max(1 .. k)
+    BY <1>1, FiniteMaxProp
+  <1>3. k \in 1 .. k
+    OBVIOUS
+  <1> QED
+    BY <1>2, <1>3
+
+LEMMA RanPrefix ==
+  ASSUME TypeInv, StepInv, NEW r \in Running
+  PROVE  /\ IsFiniteSet(Ran(r))
+         /\ LastRan(r) \in 0 .. Len(steps[r])
+         /\ Ran(r) = 1 .. LastRan(r)
+         /\ \A i \in 1 .. Len(steps[r]) : steps[r][i].fwd <=> i <= LastRan(r)
+         /\ (Ran(r) = {} <=> LastRan(r) = 0)
+         /\ (steps[r] = <<>> => LastRan(r) = 0 /\ DevN(r) = n[r] /\ DevRec(r) = rec[r])
+  <1>1. r \in Requests /\ steps[r] \in Seq(StepRec) /\ Len(steps[r]) \in Nat
+    BY LenProperties DEF Running, TypeInv
+  <1>2. IsFiniteSet(Ran(r)) /\ Ran(r) \in SUBSET Nat
+    <2>1. IsFiniteSet(1 .. Len(steps[r]))
+      BY <1>1, FS_Interval
+    <2> QED
+      BY <1>1, <2>1, FS_Subset DEF Ran
+  <1>3. CASE Ran(r) = {}
+    <2>1. LastRan(r) = 0
+      BY <1>3 DEF LastRan
+    <2>2. 1 .. 0 = {}
+      OBVIOUS
+    <2>3. \A i \in 1 .. Len(steps[r]) : ~steps[r][i].fwd
+      BY <1>3 DEF Ran
+    <2> QED
+      BY <1>1, <1>2, <1>3, <2>1, <2>2, <2>3 DEF DevN, DevRec
+  <1>4. CASE Ran(r) # {}
+    <2>1. LastRan(r) = Max(Ran(r)) /\ LastRan(r) \in Ran(r) /\ \A y \in Ran(r) : y <= LastRan(r)
+      BY <1>2, <1>4, FiniteMaxProp DEF LastRan
+    <2>2. LastRan(r) \in 1 .. Len(steps[r]) /\ steps[r][LastRan(r)].fwd
+      BY <2>1 DEF Ran
+    <2>3. \A i \in 1 .. LastRan(r) : steps[r][i].fwd
+      <3> SUFFICES ASSUME NEW i \in 1 .. LastRan(r) PROVE steps[r][i].fwd
+        OBVIOUS
+      <3>1. CASE i = LastRan(r)
+        BY <2>2, <3>1
+      <3>2. CASE i < LastRan(r)
+        <4>1. i \in 1 .. Len(steps[r])
+          BY <1>1, <2>2, <3>2
+        <4> QED
+          BY <2>2, <3>2, <4>1 DEF StepInv
+      <3> QED
+        BY <1>1, <2>2, <3>1, <3>2
+    <2>4. Ran(r) = 1 .. LastRan(r)
+      BY <1>1, <2>1, <2>2, <2>3 DEF Ran
+    <2>5. \A i \in 1 .. Len(steps[r]) : steps[r][i].fwd <=> i <= LastRan(r)
+      BY <1>1, <2>1, <2>2, <2>3 DEF Ran
+    <2>6. steps[r] # <<>>
+      BY <1>1, <2>2, EmptySeq
+    <2> QED
+      BY <1>1, <1>2, <1>4, <2>2, <2>4, <2>5, <2>6
+  <1> QED
+    BY <1>3, <1>4
+
+LEMMA RanStepBounds ==
+  ASSUME TypeInv, ReqInv, StepInv, NEW r \in Running
+  PROVE  /\ \A j \in 1 .. LastRan(r) :
+              /\ n[r] <= steps[r][j].base
+              /\ steps[r][j].base < steps[r][j].m
+              /\ steps[r][j].m <= steps[r][j].top
+              /\ steps[r][j].top <= n[r] + SumBounds(SubSeq(steps[r], 1, j))
+              /\ steps[r][j].top <= Upper(r)
+              /\ steps[r][j].top <= MaxLen
+              /\ Len(rec[r]) <= Len(steps[r][j].out)
+              /\ Prefix(steps[r][j].out, Len(rec[r])) = rec[r]
+         /\ DevN(r) \in 0 .. MaxLen
+         /\ DevRec(r) \in Seq(Vocab)
+         /\ n[r] <= DevN(r) /\ DevN(r) <= Upper(r) /\ DevN(r) < Len(DevRec(r))
+         /\ (LastRan(r) > 0 => DevN(r) <= n[r] + SumBounds(SubSeq(steps[r], 1, LastRan(r))))
+         /\ Len(rec[r]) <= Len(DevRec(r))
+         /\ Prefix(DevRec(r), Len(rec[r])) = rec[r]
+  <1>1. r \in Requests /\ phase[r] = "running" /\ n[r] \in 0 .. MaxLen /\ n[r] \in Nat
+        /\ rec[r] \in Seq(Vocab) /\ Len(rec[r]) \in Nat /\ n[r] < Len(rec[r])
+        /\ SumBounds(steps[r]) \in Nat /\ Upper(r) \in Nat /\ Upper(r) <= MaxLen /\ MaxLen \in Nat
+        /\ steps[r] \in Seq(StepRec) /\ Len(steps[r]) \in Nat
+        /\ LastRan(r) \in 0 .. Len(steps[r])
+        /\ \A i \in 1 .. Len(steps[r]) : steps[r][i].fwd <=> i <= LastRan(r)
+    BY RanPrefix, UpperProps, LenProperties, Assumptions DEF Running, TypeInv, ReqInv, Sizes
+  <1> DEFINE P(j) ==
+        j \in 1 .. LastRan(r) =>
+          /\ n[r] <= steps[r][j].base
+          /\ steps[r][j].base < steps[r][j].m
+          /\ steps[r][j].m <= steps[r][j].top
+          /\ steps[r][j].top <= n[r] + SumBounds(SubSeq(steps[r], 1, j))
+          /\ steps[r][j].top <= Upper(r)
+          /\ steps[r][j].top <= MaxLen
+          /\ Len(rec[r]) <= Len(steps[r][j].out)
+          /\ Prefix(steps[r][j].out, Len(rec[r])) = rec[r]
+  <1>2. P(0)
+    OBVIOUS
+  <1>3. \A j \in Nat : P(j) => P(j + 1)
+    <2> SUFFICES ASSUME NEW j \in Nat, P(j), j + 1 \in 1 .. LastRan(r)
+                 PROVE  /\ n[r] <= steps[r][j + 1].base
+                        /\ steps[r][j + 1].base < steps[r][j + 1].m
+                        /\ steps[r][j + 1].m <= steps[r][j + 1].top
+                        /\ steps[r][j + 1].top <= n[r] + SumBounds(SubSeq(steps[r], 1, j + 1))
+                        /\ steps[r][j + 1].top <= Upper(r)
+                        /\ steps[r][j + 1].top <= MaxLen
+                        /\ Len(rec[r]) <= Len(steps[r][j + 1].out)
+                        /\ Prefix(steps[r][j + 1].out, Len(rec[r])) = rec[r]
+      BY DEF P
+    <2> DEFINE s == steps[r][j + 1]
+    <2>1. j + 1 \in 1 .. Len(steps[r]) /\ s \in StepRec /\ s.fwd
+          /\ s.bound \in Nat /\ s.base \in Nat /\ s.m \in Nat /\ s.top \in Nat
+          /\ s.out \in Seq(Vocab) /\ Len(s.out) \in Nat
+      BY <1>1, ElementOfSeq, LenProperties, Assumptions DEF StepRec, Sizes
+    <2>2. SumBounds(SubSeq(steps[r], 1, j + 1)) = SumBounds(SubSeq(steps[r], 1, j)) + s.bound
+          /\ SumBounds(SubSeq(steps[r], 1, j + 1)) \in Nat
+          /\ SumBounds(SubSeq(steps[r], 1, j + 1)) <= SumBounds(steps[r])
+      <3>1. (j + 1) - 1 = j /\ j + 1 \in 0 .. Len(steps[r])
+        BY <1>1
+      <3> QED
+        BY <1>1, <2>1, <3>1, SumBoundsSubSeqStep, SumBoundsPrefixLe
+    <2>3. CASE j = 0
+      <3>1. s.base = n[r] /\ s.top = s.base + s.bound /\ s.base < s.m /\ s.m <= s.top
+            /\ Len(s.out) >= Len(rec[r]) /\ Prefix(s.out, Len(rec[r])) = rec[r]
+        BY <2>1, <2>3 DEF StepInv
+      <3>2. SubSeq(steps[r], 1, 0) = <<>> /\ SumBounds(SubSeq(steps[r], 1, 0)) = 0
+        BY SubSeqEmpty, SumBoundsEmpty
+      <3> QED
+        BY <1>1, <2>1, <2>2, <2>3, <3>1, <3>2 DEF Upper
+    <2>4. CASE j > 0
+      <3>1. j \in 1 .. LastRan(r) /\ j \in 1 .. Len(steps[r]) /\ (j + 1) - 1 = j
+        BY <1>1, <2>4
+      <3>2. /\ n[r] <= steps[r][j].base
+            /\ steps[r][j].base < steps[r][j].m
+            /\ steps[r][j].m <= steps[r][j].top
+            /\ steps[r][j].top <= n[r] + SumBounds(SubSeq(steps[r], 1, j))
+            /\ Len(rec[r]) <= Len(steps[r][j].out)
+            /\ Prefix(steps[r][j].out, Len(rec[r])) = rec[r]
+        BY <3>1 DEF P
+      <3>3. steps[r][j] \in StepRec /\ steps[r][j].out \in Seq(Vocab) /\ Len(steps[r][j].out) \in Nat
+            /\ steps[r][j].m \in Nat /\ steps[r][j].top \in Nat
+            /\ SumBounds(SubSeq(steps[r], 1, j)) \in Nat
+        BY <1>1, <3>1, ElementOfSeq, LenProperties, SumBoundsPrefixLe, Assumptions DEF StepRec, Sizes
+      <3>4. s.base = steps[r][j].m /\ s.top = s.base + s.bound /\ s.base < s.m /\ s.m <= s.top
+            /\ Len(s.out) >= Len(steps[r][j].out)
+            /\ Prefix(s.out, Len(steps[r][j].out)) = steps[r][j].out
+        BY <2>1, <2>4, <3>1 DEF StepInv
+      <3>5. Prefix(s.out, Len(rec[r])) = rec[r]
+        <4>1. Prefix(Prefix(s.out, Len(steps[r][j].out)), Len(rec[r])) = Prefix(s.out, Len(rec[r]))
+          BY <1>1, <2>1, <3>2, <3>3, <3>4, PrefixOfPrefix
+        <4> QED
+          BY <3>2, <3>4, <4>1
+      <3> QED
+        BY <1>1, <2>1, <2>2, <3>2, <3>3, <3>4, <3>5 DEF Upper
+    <2> QED
+      BY <2>3, <2>4
+  <1>4. HIDE DEF P
+  <1>5. \A j \in Nat : P(j)
+    BY ONLY <1>2, <1>3, NI!NatInduction
+  <1>6. \A j \in 1 .. LastRan(r) :
+          /\ n[r] <= steps[r][j].base
+          /\ steps[r][j].base < steps[r][j].m
+          /\ steps[r][j].m <= steps[r][j].top
+          /\ steps[r][j].top <= n[r] + SumBounds(SubSeq(steps[r], 1, j))
+          /\ steps[r][j].top <= Upper(r)
+          /\ steps[r][j].top <= MaxLen
+          /\ Len(rec[r]) <= Len(steps[r][j].out)
+          /\ Prefix(steps[r][j].out, Len(rec[r])) = rec[r]
+    BY <1>1, <1>5 DEF P
+  <1>7. CASE LastRan(r) = 0
+    <2>1. DevN(r) = n[r] /\ DevRec(r) = rec[r]
+      BY <1>7 DEF DevN, DevRec
+    <2>2. Prefix(rec[r], Len(rec[r])) = rec[r]
+      BY <1>1, PrefixFull
+    <2> QED
+      BY <1>1, <1>6, <1>7, <2>1, <2>2, UpperProps
+  <1>8. CASE LastRan(r) > 0
+    <2> DEFINE lr == LastRan(r)
+    <2>1. lr \in 1 .. LastRan(r) /\ lr \in 1 .. Len(steps[r]) /\ steps[r][lr] \in StepRec
+          /\ steps[r][lr].fwd /\ DevN(r) = steps[r][lr].m /\ DevRec(r) = steps[r][lr].out
+      BY <1>1, <1>8, ElementOfSeq DEF DevN, DevRec
+    <2>2. DevN(r) \in 0 .. MaxLen /\ DevRec(r) \in Seq(Vocab) /\ DevN(r) < Len(DevRec(r))
+      BY <2>1 DEF StepRec, StepInv
+    <2>3. n[r] <= DevN(r) /\ DevN(r) <= Upper(r)
+          /\ DevN(r) <= n[r] + SumBounds(SubSeq(steps[r], 1, lr))
+          /\ Len(rec[r]) <= Len(DevRec(r))
+          /\ Prefix(DevRec(r), Len(rec[r])) = rec[r]
+      <3>1. SumBounds(SubSeq(steps[r], 1, lr)) \in Nat
+        BY <1>1, <2>1, SumBoundsPrefixLe
+      <3> QED
+        BY <1>1, <1>6, <2>1, <2>2, <3>1 DEF StepRec
+    <2> QED
+      BY <1>6, <2>2, <2>3
+  <1> QED
+    BY <1>1, <1>7, <1>8
+
+LEMMA RanPrefixAgree ==
+  ASSUME TypeInv, ReqInv, StepInv, NEW r \in Running,
+         NEW j1 \in 1 .. LastRan(r), NEW j2 \in j1 .. LastRan(r)
+  PROVE  /\ Len(steps[r][j1].out) <= Len(steps[r][j2].out)
+         /\ Prefix(steps[r][j2].out, Len(steps[r][j1].out)) = steps[r][j1].out
+  <1>1. r \in Requests /\ steps[r] \in Seq(StepRec) /\ Len(steps[r]) \in Nat
+        /\ LastRan(r) \in 0 .. Len(steps[r])
+        /\ \A i \in 1 .. Len(steps[r]) : steps[r][i].fwd <=> i <= LastRan(r)
+    BY RanPrefix, LenProperties DEF Running, TypeInv
+  <1>2. j1 \in 1 .. Len(steps[r]) /\ steps[r][j1] \in StepRec
+        /\ steps[r][j1].out \in Seq(Vocab) /\ Len(steps[r][j1].out) \in Nat
+    BY <1>1, ElementOfSeq, LenProperties DEF StepRec
+  <1> DEFINE P(k) ==
+        k \in j1 .. LastRan(r) =>
+          /\ Len(steps[r][j1].out) <= Len(steps[r][k].out)
+          /\ Prefix(steps[r][k].out, Len(steps[r][j1].out)) = steps[r][j1].out
+  <1>3. P(0)
+    OBVIOUS
+  <1>4. \A k \in Nat : P(k) => P(k + 1)
+    <2> SUFFICES ASSUME NEW k \in Nat, P(k), k + 1 \in j1 .. LastRan(r)
+                 PROVE  /\ Len(steps[r][j1].out) <= Len(steps[r][k + 1].out)
+                        /\ Prefix(steps[r][k + 1].out, Len(steps[r][j1].out)) = steps[r][j1].out
+      BY DEF P
+    <2>1. CASE k + 1 = j1
+      BY <1>2, <2>1, PrefixFull
+    <2>2. CASE k + 1 > j1
+      <3>1. k \in j1 .. LastRan(r) /\ k \in 1 .. Len(steps[r]) /\ k + 1 \in 1 .. Len(steps[r])
+            /\ k + 1 # 1 /\ (k + 1) - 1 = k /\ steps[r][k + 1].fwd
+        BY <1>1, <2>2
+      <3>2. steps[r][k] \in StepRec /\ steps[r][k].out \in Seq(Vocab) /\ Len(steps[r][k].out) \in Nat
+            /\ steps[r][k + 1] \in StepRec /\ steps[r][k + 1].out \in Seq(Vocab) /\ Len(steps[r][k + 1].out) \in Nat
+        BY <1>1, <3>1, ElementOfSeq, LenProperties DEF StepRec
+      <3>3. Len(steps[r][j1].out) <= Len(steps[r][k].out)
+            /\ Prefix(steps[r][k].out, Len(steps[r][j1].out)) = steps[r][j1].out
+        BY <3>1 DEF P
+      <3>4. Len(steps[r][k + 1].out) >= Len(steps[r][k].out)
+            /\ Prefix(steps[r][k + 1].out, Len(steps[r][k].out)) = steps[r][k].out
+        BY <3>1 DEF StepInv
+      <3>5. Prefix(Prefix(steps[r][k + 1].out, Len(steps[r][k].out)), Len(steps[r][j1].out))
+              = Prefix(steps[r][k + 1].out, Len(steps[r][j1].out))
+        BY <1>2, <3>2, <3>3, <3>4, PrefixOfPrefix
+      <3> QED
+        BY <1>2, <3>2, <3>3, <3>4, <3>5
+    <2> QED
+      BY <1>1, <2>1, <2>2
+  <1>5. HIDE DEF P
+  <1>6. \A k \in Nat : P(k)
+    BY ONLY <1>3, <1>4, NI!NatInduction
+  <1> QED
+    BY <1>1, <1>6 DEF P
+
+LEMMA PartialBlockReserved ==
+  ASSUME TypeInv, ReqInv, RetainedInv, NEW r \in Running,
+         NEW c \in Appended, NEW k \in StepIndices(n[r], n[r])
+  PROVE  tab[r][c][k] # None /\ bstate[tab[r][c][k]] = "private"
+  <1>1. r \in Requests /\ phase[r] = "running" /\ n[r] \in Nat
+        /\ B \in Nat /\ B >= 1 /\ k \in Indices /\ k \in Nat /\ k >= 1
+        /\ (k - 1) * B < n[r] /\ k * B > n[r]
+        /\ Window[c] \in Nat
+    BY Assumptions DEF Running, TypeInv, Sizes, StepIndices, Indices, Appended
+  <1>2. (k - 1) * B \in Nat /\ k * B \in Nat /\ k * B = (k - 1) * B + B
+    BY <1>1, MulSub1
+  <1>3. n[r] >= 1 /\ n[r] \in 1 .. n[r]
+    BY <1>1, <1>2
+  <1>4. BlockOf(n[r]) = k
+    <2>1. n[r] - (k - 1) * B \in Slots
+      BY <1>1, <1>2 DEF Slots
+    <2>2. (k - 1) * B + (n[r] - (k - 1) * B) = n[r]
+      BY <1>1, <1>2
+    <2> QED
+      BY <1>1, <2>1, <2>2, BlockSlotUnique
+  <1>5. Reads(r, c, n[r])
+    BY <1>1 DEF Reads
+  <1>6. tab[r][c][k] # None
+    BY <1>3, <1>4, <1>5 DEF RetainedInv
+  <1> QED
+    BY <1>1, <1>6 DEF ReqInv
+
+-----------------------------------------------------------------------------
+(* Keys, contents, and non-Nothing lemmas.                                 *)
+
+LEMMA KeyVersionDesign == \A v : KeyVersion(v) = v
+  BY Assumptions DEF KeyVersion, Design
+
+LEMMA ContentNotNothing ==
+  /\ \A v, c, s, i : PosContent(v, c, s, i) # Nothing
+  /\ \A v, c, s, d : StateAt(v, c, s, d) # Nothing
+  <1>1. Len(Nothing) = 0
+    BY DEF Nothing
+  <1>2. \A v, c, s, i : Len(PosContent(v, c, s, i)) = 3
+    BY DEF PosContent
+  <1>3. \A v, c, s, d : Len(StateAt(v, c, s, d)) = 3
+    BY DEF StateAt
+  <1> QED
+    BY <1>1, <1>2, <1>3
+
+LEMMA BlockKeyContent ==
+  ASSUME NEW v, NEW c \in Appended, NEW s \in Seq(Vocab),
+         NEW k \in Indices, k * B <= Len(s)
+  PROVE  \A j \in Slots :
+           KeyContent(BlockKey(v, c, s, k))[j] = PosContent(v, c, s, (k - 1) * B + j)
+  <1>1. B \in Nat /\ B >= 1 /\ k \in Nat /\ k >= 1 /\ k - 1 \in Nat /\ ByContent[c] \in BOOLEAN
+    BY Assumptions DEF Sizes, Indices, Appended
+  <1>2. CASE ByContent[c]
+    <2> DEFINE x == SubSeq(s, (k - 1) * B + 1, k * B)
+               key == BlockKey(v, c, s, k)
+    <2>1. key = <<v, c, "content", x>>
+      BY <1>2, KeyVersionDesign DEF BlockKey
+    <2>2. x \in Seq(Vocab) /\ Len(x) = B /\ \A j \in Slots : x[j] = s[(k - 1) * B + j]
+      BY SubSeqBlockProps
+    <2>3. SUFFICES ASSUME NEW j \in Slots
+                   PROVE  KeyContent(key)[j] = PosContent(v, c, s, (k - 1) * B + j)
+      OBVIOUS
+    <2>4. KeyContent(key)[j] = <<v, c, <<x[j]>>>>
+      BY <2>1 DEF KeyContent
+    <2>5. PosContent(v, c, s, (k - 1) * B + j) = <<v, c, <<s[(k - 1) * B + j]>>>>
+      BY <1>2 DEF PosContent
+    <2> QED
+      BY <2>2, <2>4, <2>5
+  <1>3. CASE ~ByContent[c]
+    <2> DEFINE x == Prefix(s, k * B)
+               key == BlockKey(v, c, s, k)
+    <2>1. key = <<v, c, "prefix", x>>
+      BY <1>3, KeyVersionDesign DEF BlockKey
+    <2>2. x \in Seq(Vocab) /\ Len(x) = k * B
+      BY <1>1, PrefixProps
+    <2>3. SUFFICES ASSUME NEW j \in Slots
+                   PROVE  KeyContent(key)[j] = PosContent(v, c, s, (k - 1) * B + j)
+      OBVIOUS
+    <2>4. j \in Nat /\ j >= 1 /\ j <= B
+      BY <1>1 DEF Slots
+    <2>5. Len(x) - B + j = (k - 1) * B + j
+      BY <1>1, <2>2, <2>4
+    <2>6. Prefix(x, (k - 1) * B + j) = Prefix(s, (k - 1) * B + j)
+      BY <1>1, <2>4, PrefixOfPrefix
+    <2>7. KeyContent(key)[j] = <<v, c, Prefix(x, Len(x) - B + j)>>
+      BY <2>1 DEF KeyContent
+    <2>8. PosContent(v, c, s, (k - 1) * B + j) = <<v, c, Prefix(s, (k - 1) * B + j)>>
+      BY <1>3 DEF PosContent
+    <2> QED
+      BY <2>5, <2>6, <2>7, <2>8
+  <1> QED
+    BY <1>1, <1>2, <1>3
+
+LEMMA BlockKeyValid ==
+  ASSUME NEW v_max \in Nat, NEW v \in 1 .. v_max, NEW ev,
+         NEW c \in Appended, NEW s \in Seq(Vocab),
+         NEW k \in Indices, k * B <= Len(s),
+         ~ByContent[c] => Prefix(s, k * B) \in ev
+  PROVE  ValidKeyAt(BlockKey(v, c, s, k), v_max, ev)
+  <1>1. B \in Nat /\ B >= 1 /\ k \in Nat /\ k >= 1 /\ k - 1 \in Nat /\ ByContent[c] \in BOOLEAN
+    BY Assumptions DEF Sizes, Indices, Appended
+  <1>2. CASE ByContent[c]
+    <2> DEFINE x == SubSeq(s, (k - 1) * B + 1, k * B)
+               key == BlockKey(v, c, s, k)
+    <2>1. key = <<v, c, "content", x>>
+      BY <1>2, KeyVersionDesign DEF BlockKey
+    <2>2. x \in Seq(Vocab) /\ Len(x) = B
+      BY SubSeqBlockProps
+    <2> QED
+      BY <1>2, <2>1, <2>2 DEF ValidKeyAt, Appended
+  <1>3. CASE ~ByContent[c]
+    <2> DEFINE x == Prefix(s, k * B)
+               key == BlockKey(v, c, s, k)
+    <2>1. key = <<v, c, "prefix", x>>
+      BY <1>3, KeyVersionDesign DEF BlockKey
+    <2>2. x \in Seq(Vocab) /\ Len(x) = k * B /\ x \in ev
+      BY <1>1, <1>3, PrefixProps
+    <2>3. (k * B) >= B /\ (k * B) % B = 0
+      <3>1. (k - 1) * B \in Nat /\ k * B \in Nat /\ k * B = (k - 1) * B + B /\ k * B >= B
+        BY <1>1, MulSub1
+      <3>2. 0 \in 0 .. (B - 1) /\ k * B = k * B + 0
+        BY <1>1, <3>1
+      <3>3. (k * B) % B = 0
+        BY <1>1, <3>1, <3>2, DivModUnique
+      <3> QED
+        BY <3>1, <3>3
+    <2> QED
+      BY <1>3, <2>1, <2>2, <2>3 DEF ValidKeyAt, Appended
+  <1> QED
+    BY <1>1, <1>2, <1>3
+
+LEMMA SnapKeyContent ==
+  ASSUME NEW v_max \in Nat, NEW v \in 1 .. v_max, NEW ev,
+         NEW c \in Overwritten, NEW s \in Seq(Vocab),
+         NEW d \in Nat, d >= B, d % B = 0, d <= Len(s), Prefix(s, d) \in ev
+  PROVE  /\ ValidKeyAt(SnapKey(v, c, s, d), v_max, ev)
+         /\ KeyContent(SnapKey(v, c, s, d)) = [j \in Slots |-> IF j = 1 THEN StateAt(v, c, s, d) ELSE Nothing]
+  <1>1. SnapKey(v, c, s, d) = <<v, c, "snapshot", Prefix(s, d)>>
+    BY KeyVersionDesign DEF SnapKey
+  <1>2. Prefix(s, d) \in Seq(Vocab) /\ Len(Prefix(s, d)) = d
+    BY PrefixProps
+  <1>3. ValidKeyAt(SnapKey(v, c, s, d), v_max, ev)
+    BY <1>1, <1>2 DEF ValidKeyAt, Overwritten
+  <1>4. KeyContent(SnapKey(v, c, s, d)) = [j \in Slots |-> IF j = 1 THEN StateAt(v, c, s, d) ELSE Nothing]
+    BY <1>1 DEF KeyContent, StateAt
+  <1> QED
+    BY <1>3, <1>4
+
+-----------------------------------------------------------------------------
 (* Helper: Holds / Held / Lookup / TheBlock consequences of IndInv.        *)
 
 LEMMA HeldDef ==
@@ -626,6 +1416,7 @@ THEOREM InitInv == Init => IndInv
     OBVIOUS
   <1>1. TypeInv
     <2>1. B \in Nat /\ B >= 1 /\ MaxLen \in Nat /\ MaxLen >= 1
+          /\ MaxBound \in Nat /\ MaxInFlight \in Nat
           /\ MaxVersions \in Nat /\ MaxVersions >= 1
           /\ MaxFaults \in Nat /\ MaxMoves \in Nat /\ MaxPreempts \in Nat
       BY Assumptions DEF Sizes
@@ -639,15 +1430,9 @@ THEOREM InitInv == Init => IndInv
     <2>3. /\ tab \in [Requests -> [Contexts -> [Indices -> Blocks \cup {None}]]]
           /\ live \in [Requests -> [Contexts -> Blocks \cup {None}]]
       BY DEF Init, NoTab, Empty, NoLive
-    <2>4. /\ DOMAIN step = Requests
-          /\ \A r \in Requests :
-                /\ step[r].on \in BOOLEAN
-                /\ step[r].base \in 0 .. MaxLen
-                /\ step[r].top \in 0 .. MaxLen
-                /\ step[r].inputs \in Seq(Vocab)
-                /\ step[r].fwd \in BOOLEAN
-                /\ step[r].blk \in [Appended -> [Indices -> Blocks \cup {None}]]
-      BY <2>1 DEF Init, NoStep
+    <2>4. /\ steps \in [Requests -> Seq(StepRec)]
+          /\ \A r \in Requests : Len(steps[r]) <= MaxInFlight
+      BY <2>1, EmptySeq DEF Init
     <2>5. /\ bstate \in [Blocks -> {"free", "private", "shared"}]
           /\ DOMAIN bkey = Blocks
           /\ DOMAIN bval = Blocks
@@ -664,9 +1449,9 @@ THEOREM InitInv == Init => IndInv
   <1>2. BlockInv
     BY DEF Init, BlockInv
   <1>3. ReqInv
-    BY DEF Init, ReqInv, NoTab, NoStep
+    BY DEF Init, ReqInv, NoTab
   <1>4. StepInv
-    BY DEF Init, StepInv, NoStep
+    BY DEF Init, StepInv, Running
   <1>5. ContentInv
     BY DEF Init, ContentInv, Running
   <1>6. RetainedInv
@@ -692,44 +1477,46 @@ THEOREM InitInv == Init => IndInv
     <2> QED
       BY <2>2, <2>3
   <1>9. FcnInv
-    <2>1. NoStep \in [on : BOOLEAN, base : 0 .. MaxLen, top : 0 .. MaxLen,
-                      inputs : Seq(Vocab), fwd : BOOLEAN,
-                      blk : [Appended -> [Indices -> Blocks \cup {None}]]]
-      BY Assumptions, EmptySeq DEF Sizes, NoStep
-    <2> QED
-      BY <2>1 DEF Init, Blank, FcnInv
+    BY DEF Init, Blank, FcnInv
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF IndInv
 
 -----------------------------------------------------------------------------
-(* Safety follows from IndInv.                                             *)
+(* Safety follows from IndInv (C1-C6, C9 Reserved, C10 Published, C12      *)
+(* Released, and TypeOK).                                                  *)
 
 THEOREM InvSafe == IndInv => Safety /\ TypeOK
   <1> SUFFICES ASSUME IndInv PROVE Safety /\ TypeOK
     OBVIOUS
+  <1>0. TypeInv /\ BlockInv /\ ReqInv /\ StepInv /\ ContentInv /\ RetainedInv /\ PrivUnique /\ Bounded
+    BY DEF IndInv
   <1>1. TypeOK
-    BY DEF IndInv, TypeInv, TypeOK
+    BY <1>0 DEF TypeInv, TypeOK
   <1>2. Coherent
     <2> SUFFICES ASSUME NEW r \in Running
-                 PROVE  /\ \A c \in Appended, i \in 1 .. n[r] :
+                 PROVE  /\ Prefix(DevRec(r), Len(rec[r])) = rec[r]
+                        /\ n[r] <= DevN(r)
+                        /\ \A c \in Appended, i \in 1 .. DevN(r) :
                               (Reads(r, c, i) /\ tab[r][c][BlockOf(i)] # None)
-                                  => /\ i <= Len(rec[r])
-                                     /\ bval[tab[r][c][BlockOf(i)]][SlotOf(i)] = PosContent(ver, c, rec[r], i)
+                                  => /\ i <= Len(DevRec(r))
+                                     /\ bval[tab[r][c][BlockOf(i)]][SlotOf(i)] = PosContent(ver, c, DevRec(r), i)
                         /\ \A c \in Overwritten :
                               /\ live[r][c] # None
-                              /\ IF step[r].on /\ step[r].fwd
-                                 THEN bval[live[r][c]][1] = StateAt(ver, c, step[r].inputs, step[r].top)
-                                 ELSE /\ n[r] <= Len(rec[r])
-                                      /\ bval[live[r][c]][1] = StateAt(ver, c, rec[r], n[r])
+                              /\ DevN(r) <= Len(DevRec(r))
+                              /\ bval[live[r][c]][1] = StateAt(ver, c, DevRec(r), DevN(r))
       BY DEF Coherent
     <2>1. r \in Requests /\ phase[r] = "running"
       BY DEF Running
-    <2>2. n[r] < Len(rec[r]) /\ Len(rec[r]) \in Nat /\ n[r] \in 0 .. MaxLen
-      BY <2>1 DEF IndInv, TypeInv, ReqInv
+    <2>2. /\ DevN(r) \in 0 .. MaxLen /\ DevRec(r) \in Seq(Vocab) /\ Len(DevRec(r)) \in Nat
+          /\ n[r] <= DevN(r) /\ DevN(r) < Len(DevRec(r))
+          /\ Prefix(DevRec(r), Len(rec[r])) = rec[r]
+      BY <1>0, RanStepBounds, LenProperties
     <2>3. \A c \in Overwritten : live[r][c] # None
-      BY <2>1, Assumptions DEF IndInv, ReqInv, Sizes
+      BY <1>0, <2>1, Assumptions DEF ReqInv, Sizes
+    <2>4. \A i \in 1 .. DevN(r) : i <= Len(DevRec(r))
+      BY <2>2, Assumptions DEF Sizes
     <2> QED
-      BY <2>1, <2>2, <2>3 DEF IndInv, ContentInv
+      BY <1>0, <2>1, <2>2, <2>3, <2>4 DEF ContentInv
   <1>3. Retained
     <2> SUFFICES ASSUME NEW r \in Running, NEW c \in Appended, NEW i \in 1 .. n[r],
                         Reads(r, c, i)
@@ -737,27 +1524,47 @@ THEOREM InvSafe == IndInv => Safety /\ TypeOK
                         b # None /\ bstate[b] # "free" /\ bval[b][SlotOf(i)] # Nothing
       BY DEF Retained
     <2>1. r \in Requests /\ phase[r] = "running" /\ n[r] \in 0 .. MaxLen /\ MaxLen \in Nat
-      BY Assumptions DEF Running, IndInv, TypeInv, Sizes
-    <2>2. i \in Nat /\ i >= 1 /\ i <= MaxLen
-      BY <2>1
+      BY <1>0, Assumptions DEF Running, TypeInv, Sizes
+    <2>2. i \in Nat /\ i >= 1 /\ i <= MaxLen /\ i \in 1 .. DevN(r)
+      <3>1. n[r] <= DevN(r) /\ DevN(r) \in 0 .. MaxLen
+        BY <1>0, RanStepBounds
+      <3> QED
+        BY <2>1, <3>1
     <2>3. BlockOf(i) \in Indices /\ SlotOf(i) \in Slots
       BY <2>2, BlockSlotProps
     <2> DEFINE b == tab[r][c][BlockOf(i)]
     <2>4. b # None
-      BY DEF IndInv, RetainedInv
+      BY <1>0 DEF RetainedInv
     <2>5. bstate[b] # "free"
-      BY <2>1, <2>3, <2>4 DEF IndInv, ReqInv
-    <2>6. bval[b][SlotOf(i)] = PosContent(ver, c, rec[r], i)
-      BY <2>4 DEF IndInv, ContentInv
+      BY <1>0, <2>1, <2>3, <2>4 DEF ReqInv
+    <2>6. bval[b][SlotOf(i)] = PosContent(ver, c, DevRec(r), i)
+      BY <1>0, <2>2, <2>4 DEF ContentInv
     <2>7. bval[b][SlotOf(i)] # Nothing
       BY <2>6, ContentNotNothing
     <2> QED
       BY <2>4, <2>5, <2>7
   <1>4. Keyed
-    BY DEF IndInv, BlockInv, Keyed
+    BY <1>0 DEF BlockInv, Keyed
   <1>5. Snapshotted
-    BY DEF IndInv, BlockInv, ValidKey, Snapshotted
-  <1>6. Isolated
+    BY <1>0 DEF BlockInv, ValidKey, ValidKeyAt, Snapshotted
+  <1>6. Reserved
+    <2> SUFFICES ASSUME NEW r \in Running, NEW c \in Appended,
+                        NEW k \in StepIndices(n[r], Upper(r))
+                 PROVE  LET b == tab[r][c][k] IN
+                        b # None /\ bstate[b] = "private" /\ HoldersOf(b) = {r}
+      BY DEF Reserved
+    <2> DEFINE b == tab[r][c][k]
+    <2>1. r \in Requests /\ c \in Contexts /\ k \in Indices
+      BY DEF Running, Appended, StepIndices
+    <2>2. b # None /\ bstate[b] = "private"
+      BY <1>0 DEF StepInv
+    <2>3. b \in Blocks /\ Holds(r, b)
+      BY <1>0, <2>1, <2>2 DEF TypeInv, Holds
+    <2>4. HoldersOf(b) = {r}
+      BY <1>0, <2>1, <2>2, <2>3 DEF HoldersOf, PrivUnique
+    <2> QED
+      BY <2>2, <2>4
+  <1>7. Isolated
     <2>1. \A b \in Blocks : bstate[b] = "private" => Cardinality(HoldersOf(b)) <= 1
       <3> SUFFICES ASSUME NEW b \in Blocks, bstate[b] = "private"
                    PROVE  Cardinality(HoldersOf(b)) <= 1
@@ -765,7 +1572,7 @@ THEOREM InvSafe == IndInv => Safety /\ TypeOK
       <3>1. IsFiniteSet(HoldersOf(b))
         BY Assumptions, FS_Subset DEF Sizes, HoldersOf
       <3>2. \A r1, r2 \in HoldersOf(b) : r1 = r2
-        BY DEF IndInv, PrivUnique, HoldersOf
+        BY <1>0 DEF PrivUnique, HoldersOf
       <3> QED
         BY <3>1, <3>2, AtMostOne
     <2>2. \A r \in Requests : \A b \in Held(r) : bstate[b] # "free" /\ bgrp[b] = grp[r]
@@ -778,50 +1585,72 @@ THEOREM InvSafe == IndInv => Safety /\ TypeOK
         <4>1. PICK c \in Contexts, k \in Indices : tab[r][c][k] = b
           BY <3>2
         <4>2. phase[r] = "running"
-          BY <3>1, <4>1 DEF IndInv, ReqInv, Empty
+          BY <1>0, <3>1, <4>1 DEF ReqInv, Empty
         <4>3. c \in Appended \/ c \in Overwritten
           BY AppendedDisjointOverwritten
         <4> QED
-          BY <3>1, <4>1, <4>2, <4>3 DEF IndInv, ReqInv
+          BY <1>0, <3>1, <4>1, <4>2, <4>3 DEF ReqInv
       <3>3. CASE \E c \in Contexts : live[r][c] = b
         <4>1. PICK c \in Contexts : live[r][c] = b
           BY <3>3
         <4>2. phase[r] = "running"
-          BY <3>1, <4>1 DEF IndInv, ReqInv, NoLive
+          BY <1>0, <3>1, <4>1 DEF ReqInv, NoLive
         <4>3. c \in Appended \/ c \in Overwritten
           BY AppendedDisjointOverwritten
         <4> QED
-          BY <3>1, <4>1, <4>2, <4>3 DEF IndInv, ReqInv
+          BY <1>0, <3>1, <4>1, <4>2, <4>3 DEF ReqInv
       <3> QED
         BY <3>1, <3>2, <3>3 DEF Holds
-    <2>3. \A r \in Requests :
-            step[r].on =>
-                \A c \in Appended, k \in StepIndices(step[r].base, step[r].top) :
-                    LET b == step[r].blk[c][k] IN
-                    b # None /\ bstate[b] = "private" /\ HoldersOf(b) = {r}
-      <3> SUFFICES ASSUME NEW r \in Requests, step[r].on,
-                          NEW c \in Appended, NEW k \in StepIndices(step[r].base, step[r].top)
-                   PROVE  LET b == step[r].blk[c][k] IN
-                          b # None /\ bstate[b] = "private" /\ HoldersOf(b) = {r}
+    <2>3. \A r \in Requests : \A j \in 1 .. Len(steps[r]) :
+            \A c \in Appended, k \in StepIndices(n[r], n[r] + SumBounds(SubSeq(steps[r], 1, j))) :
+                LET b == steps[r][j].blk[c][k] IN
+                b # None => (bstate[b] = "private" /\ HoldersOf(b) = {r})
+      <3> SUFFICES ASSUME NEW r \in Requests, NEW j \in 1 .. Len(steps[r]),
+                          NEW c \in Appended,
+                          NEW k \in StepIndices(n[r], n[r] + SumBounds(SubSeq(steps[r], 1, j)))
+                   PROVE  LET b == steps[r][j].blk[c][k] IN
+                          b # None => (bstate[b] = "private" /\ HoldersOf(b) = {r})
         OBVIOUS
-      <3> DEFINE b == step[r].blk[c][k]
-      <3>1. k \in Indices /\ c \in Contexts
-        BY DEF StepIndices, Appended
-      <3>2. b = tab[r][c][k] /\ b # None /\ bstate[b] = "private"
-        BY <3>1 DEF IndInv, StepInv
-      <3>3. b \in Blocks
-        BY <3>1, <3>2 DEF IndInv, TypeInv
-      <3>4. Holds(r, b)
-        BY <3>1, <3>2 DEF Holds
-      <3>5. HoldersOf(b) = {r}
-        BY <3>2, <3>3, <3>4 DEF HoldersOf, IndInv, PrivUnique
+      <3>1. phase[r] = "running" /\ r \in Running
+        <4>1. steps[r] # <<>>
+          BY <1>0, EmptySeq DEF TypeInv
+        <4> QED
+          BY <1>0, <4>1 DEF ReqInv, Running
+      <3>2. steps[r][j].blk[c][k] = tab[r][c][k]
+        BY <1>0, <3>1 DEF StepInv
+      <3>3. k \in StepIndices(n[r], Upper(r))
+        <4>1. n[r] \in Nat /\ steps[r] \in Seq(StepRec) /\ Len(steps[r]) \in Nat
+              /\ SumBounds(steps[r]) \in Nat /\ Upper(r) \in Nat
+          BY <1>0, LenProperties, UpperProps, Assumptions DEF TypeInv, Sizes
+        <4>2. j \in 0 .. Len(steps[r])
+          BY <4>1
+        <4>3. SumBounds(SubSeq(steps[r], 1, j)) \in Nat
+              /\ SumBounds(SubSeq(steps[r], 1, j)) <= SumBounds(steps[r])
+          BY <4>1, <4>2, SumBoundsPrefixLe
+        <4>4. n[r] + SumBounds(SubSeq(steps[r], 1, j)) \in Nat
+              /\ n[r] + SumBounds(SubSeq(steps[r], 1, j)) <= Upper(r)
+          BY <4>1, <4>3 DEF Upper
+        <4> QED
+          BY <4>1, <4>4, StepIndicesMono
       <3> QED
-        BY <3>2, <3>5
+        BY <1>6, <3>1, <3>2, <3>3 DEF Reserved
     <2> QED
-      BY <2>1, <2>2, <2>3 DEF Isolated
-  <1>7. Bounded
-    BY DEF IndInv
+      BY <1>6, <2>1, <2>2, <2>3 DEF Isolated
+  <1>8. Bounded
+    BY <1>0
+  <1>9. Published
+    BY <1>0 DEF BlockInv, ValidKey, ValidKeyAt, Published
+  <1>10. Released
+    <2> SUFFICES ASSUME NEW r \in Requests, phase[r] # "running"
+                 PROVE  /\ steps[r] = <<>> \/ "PreemptStep" \in Hazards
+                        /\ \A c \in Contexts, k \in Indices :
+                               tab[r][c][k] # None => bstate[tab[r][c][k]] = "shared"
+      BY DEF Released
+    <2>1. steps[r] = <<>> /\ tab[r] = Empty
+      BY <1>0 DEF ReqInv
+    <2> QED
+      BY <2>1 DEF Empty
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF Safety
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10 DEF Safety
 
 =============================================================================
