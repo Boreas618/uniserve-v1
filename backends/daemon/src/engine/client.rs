@@ -1398,6 +1398,12 @@ impl EngineClient {
         lock(&self.control).take()
     }
 
+    /// Gives back the connection [`Self::take_control`] took for an exec that did not replace
+    /// the daemon: the engine's process lives under it again.
+    pub fn restore_control(&self, control: Connection) {
+        *lock(&self.control) = Some(control);
+    }
+
     /// Closes the connection without shutting the engine down, as a client of an engine whose
     /// process another connection supervises does when it is dropped. Waits until the reader
     /// ended.

@@ -245,6 +245,15 @@ impl Descriptors {
             .collect()
     }
 
+    /// The descriptor at `index`, taken back when the exec did not happen: closed on the next
+    /// exec again unless that exec names it.
+    fn take(&mut self, index: usize) -> Option<OwnedFd> {
+        let descriptor = self.0.get_mut(index).and_then(Option::take)?;
+        // SAFETY: an `fcntl` on a descriptor this process owns.
+        unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        Some(descriptor)
+    }
+
     fn iter(&self) -> impl Iterator<Item = &OwnedFd> {
         self.0.iter().flatten()
     }
@@ -277,9 +286,12 @@ fn read_config(printed: &str) -> anyhow::Result<Config> {
 
 /// Executes `image` in place with the deployment captured in `ctx`.
 ///
-/// When the exec does not replace this image, the connections ([`crate::connections::Held`]),
-/// the paused responses (which go on in this image), accept driving, the listeners' intake and
-/// the leader's admissions are given back to it, in the reverse order they were taken.
+/// Everything the exec hands over is given back to this image when the exec does not replace
+/// it, in the reverse order it was taken: the engines' control connections and the daemon's
+/// service (whose thread goes on from its handoff), then the connections ([`crate::connections::Held`]),
+/// the paused responses (which go on in this image), accept driving, the listeners' intake, and
+/// the leader's admissions; so a failed exec leaves every engine supervised and every client
+/// served.
 pub(crate) async fn exec(
     ctx: ExecContext,
     config: Option<Config>,
@@ -377,24 +389,30 @@ pub(crate) async fn exec(
         })
         .collect();
 
-    let (service, service_descriptors) = {
-        let mut daemon = service::lock(&daemon);
-        daemon
-            .as_mut()
-            .context("the daemon's service is not running")?
-            .hand_over()?
-    };
-    let service_descriptors = descriptors.extend(service_descriptors);
+    // The engines' control connections: each is given back to its client unless the exec
+    // replaces the image.
+    let mut controlled = Vec::new();
     let mut replicas = Vec::new();
-    for (replica, config) in engines.iter().zip(replica_configs) {
-        let control = match replica.client.as_ref().and_then(|client| client.take_control()) {
-            Some(control) => {
-                let control = control
-                    .hand_over()
-                    .context("handing over an engine's control connection")?;
-                let at = descriptors.push(control.descriptor);
-                Some((at, control.unix, control.received))
-            }
+    for (index, (replica, config)) in engines.iter().zip(replica_configs).enumerate() {
+        let control = match replica.client.as_ref() {
+            Some(client) => match client.take_control() {
+                Some(control) if control.passes_on() => {
+                    let control = control
+                        .hand_over()
+                        .context("handing over an engine's control connection")?;
+                    controlled.push((index, Arc::clone(client)));
+                    let at = descriptors.push(control.descriptor);
+                    Some((at, control.unix, control.received))
+                }
+                Some(control) => {
+                    client.restore_control(control);
+                    give_back_controls(&mut descriptors, &replicas, controlled);
+                    anyhow::bail!(
+                        "an engine's control connection has frames to write: it is not handed over"
+                    );
+                }
+                None => None,
+            },
             None => None,
         };
         replicas.push(ReplicaHandoff {
@@ -410,6 +428,18 @@ pub(crate) async fn exec(
         });
     }
 
+    let service_handover = service::lock(&daemon)
+        .as_mut()
+        .context("the daemon's service is not running")
+        .and_then(Daemon::hand_over);
+    let (service, service_descriptors) = match service_handover {
+        Ok(handed) => handed,
+        Err(error) => {
+            give_back_controls(&mut descriptors, &replicas, controlled);
+            return Err(error);
+        }
+    };
+    let service_descriptors = descriptors.extend(service_descriptors);
     let [client, admin, command] = listeners;
     let mut listener = |(handoff, fds): (ListenerHandoff, Vec<OwnedFd>)| {
         let count = fds.len();
@@ -468,7 +498,56 @@ pub(crate) async fn exec(
             client.attach(&handoff.requests.value);
         }
     }
-    Err(execute(&mut handoff, &descriptors, &image))
+    let error = execute(&mut handoff, &descriptors, &image);
+
+    // The exec did not replace this image: it goes on with what it handed over.
+    let Handoff {
+        service,
+        service_descriptors,
+        replicas,
+        ..
+    } = handoff;
+    give_back_controls(&mut descriptors, &replicas, controlled);
+    let service_fds: Option<Vec<OwnedFd>> = service_descriptors
+        .iter()
+        .map(|&at| descriptors.take(at))
+        .collect();
+    let host = crate::config::leader_host(&serving);
+    let taken_back = match (service::lock(&daemon).as_mut(), service_fds) {
+        (Some(daemon), Some(fds)) => daemon.take_back(host, service, fds),
+        _ => Err(anyhow::anyhow!(
+            "the daemon's service handoff lacks its descriptors"
+        )),
+    };
+    if let Err(again) = taken_back {
+        warn!("the daemon's service did not go on after the exec failed: {again:#}");
+    }
+    Err(error)
+}
+
+/// Gives each engine's control connection the exec took back to its client: its process lives
+/// under it again.
+fn give_back_controls(
+    descriptors: &mut Descriptors,
+    replicas: &[ReplicaHandoff],
+    controlled: Vec<(usize, Arc<crate::engine::client::EngineClient>)>,
+) {
+    for (index, client) in controlled {
+        let Some((at, unix, received)) = replicas.get(index).and_then(|r| r.control.clone()) else {
+            continue;
+        };
+        let Some(descriptor) = descriptors.take(at) else {
+            continue;
+        };
+        match service::Connection::resume(SocketHandoff {
+            descriptor,
+            unix,
+            received,
+        }) {
+            Ok(connection) => client.restore_control(connection),
+            Err(error) => warn!(%error, "an engine's control connection could not be given back"),
+        }
+    }
 }
 
 /// Executes `image` with `handoff`, then this daemon's own image when `image` cannot be
