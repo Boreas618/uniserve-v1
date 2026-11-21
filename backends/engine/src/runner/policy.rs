@@ -43,16 +43,18 @@ use uniserve::interface::Interface;
 use uniserve::model::Forward;
 use uniserve::objects::{GraphObject, RunnerHostObject};
 use uniserve::request::{Request, RequestId};
-use uniserve::schedule::Bucket as Shape;
+use uniserve::runner::RunnerOptions;
+use uniserve::schedule::{Bucket as Shape, Budget as ScheduleBudget};
 
 use crate::error::{Error, Result};
-use crate::runner::buckets::Bucket;
+use crate::runner::buckets::{Bucket, Buckets};
 
 /// The interface and the key the runner is registered at, and its methods' indices.
 const RUNNER: &str = "Runner";
 const KEY: &str = "runner";
-const WARM_UP: u32 = 0;
-const RUN: u32 = 1;
+const BUCKETS: u32 = 0;
+const WARM_UP: u32 = 1;
+const RUN: u32 = 2;
 
 /// What the runner decided for one function of a step.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,46 +65,53 @@ pub(crate) enum Decision {
     Execute,
 }
 
-/// The function of the steps a bucket serves, as the runner names it; `None` for a bucket that
-/// runs beside a step (an expert join's), which follows the step it runs beside.
-pub(crate) fn function(name: &str) -> Option<&'static str> {
-    match name {
-        "decode" => Some("decode"),
-        "verify" => Some("verify"),
-        "prefill" => Some("prefill"),
-        _ => None,
-    }
-}
-
-/// `bucket` as the runner reads it: its function at its tokens and rows; `None` for a bucket
-/// that is not the runner's ([`function`]) or a member's capacity class of an expert union.
+/// `bucket` as the runner reads it: its function at its tokens, rows, and expert capacity class;
+/// `None` for a host or media bucket or an auxiliary `"expert_join"` bucket.
 pub(crate) fn shape(bucket: &Bucket) -> Option<Shape> {
-    let function = function(&bucket.function)?;
-    if bucket.capacity != 0 {
+    if bucket.extent != crate::batch::Extent::None
+        || bucket.mode.host
+        || bucket.is_expert_join()
+    {
         return None;
     }
 
     Some(Shape {
-        function: function.into(),
+        function: bucket.function.clone(),
         tokens: bucket.tokens,
         requests: bucket.rows,
         micros: 0,
+        capacity: bucket.capacity,
     })
 }
 
 /// A batch's shape as the runner reads it: the bucket of its function at its tokens and rows;
-/// `None` for a shape that is not the runner's ([`function`]).
+/// `None` for a host, media, or `"expert_join"` batch.
 pub(crate) fn batch_shape(shape: &crate::batch::Shape) -> Option<Shape> {
+    if shape.extent != crate::batch::Extent::None
+        || shape.mode.host
+        || shape.is_expert_join()
+    {
+        return None;
+    }
     Some(Shape {
-        function: function(&shape.function)?.into(),
+        function: shape.function.clone(),
         tokens: shape.tokens,
         requests: shape.rows,
         micros: 0,
+        capacity: 0,
     })
 }
 
-/// Whether two shapes are one, whatever step time either states.
+/// Whether two shapes are one prepared/captured shape, including expert capacity class.
 pub(crate) fn same(one: &Shape, other: &Shape) -> bool {
+    one.function == other.function
+        && one.tokens == other.tokens
+        && one.requests == other.requests
+        && one.capacity == other.capacity
+}
+
+/// Whether two shapes serve the same batch geometry (ignoring expert capacity class and micros).
+fn same_batch(one: &Shape, other: &Shape) -> bool {
     one.function == other.function && one.tokens == other.tokens && one.requests == other.requests
 }
 
@@ -110,6 +119,8 @@ pub(crate) fn same(one: &Shape, other: &Shape) -> bool {
 /// decisions for the step it runs.
 #[derive(Debug, Default)]
 struct State {
+    /// Encoded [`RunnerOptions`] read by `Runner::buckets` via `RunnerHost::options`.
+    options: Vec<u8>,
     /// The shapes the base prepared.
     prepared: Vec<Shape>,
     /// The shapes the runner captured; graph `n` is the `n`-th, from one.
@@ -212,6 +223,11 @@ impl InterfaceBackend for RunnerBackend {
                 let mut state = lock(&self.0);
                 reply(state.decide(batch, call.function(), Decision::Execute))
             }
+            // options(&self) -> Vec<u8>
+            2 => {
+                let state = lock(&self.0);
+                uniserve::interface::output(&state.options)
+            }
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }
@@ -305,6 +321,97 @@ impl std::fmt::Debug for Policy {
 }
 
 impl Policy {
+    /// Queries the deployment's registered `Runner::buckets` for the shapes to prepare for
+    /// `functions` within `(rows_bound, tokens_bound)`, expanding the returned shapes into engine
+    /// [`Buckets`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if instantiating the runner module fails, `Runner::buckets` traps, or it returns no
+    /// usable bucket.
+    pub(crate) fn plan_buckets(
+        (builtins, module): (&Module, Option<&Module>),
+        functions: &[&str],
+        (rows_bound, tokens_bound): (u32, u32),
+        options: &RunnerOptions,
+        sampled: bool,
+    ) -> Result<Buckets> {
+        let encoded_options = uniserve::abi::encode(options).map_err(refused)?;
+        let state = Arc::new(Mutex::new(State {
+            options: encoded_options,
+            ..State::default()
+        }));
+        let mut objects = Objects::new();
+        objects.register_backend_service(RunnerBackend(Arc::clone(&state)), Access::Write);
+        objects.register_backend(GraphBackend(Arc::clone(&state)));
+        let mut registry =
+            Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
+
+        let names: Vec<String> = functions.iter().map(|&name| name.to_owned()).collect();
+        let limits = ScheduleBudget {
+            tokens: tokens_bound,
+            requests: rows_bound,
+            buckets: Vec::new(),
+        };
+        let planned: Vec<Shape> = registry
+            .call(RUNNER, KEY, BUCKETS, &(names, limits))
+            .map_err(refused)?;
+        if planned.is_empty() {
+            return Err(Error::Invalid(format!(
+                "no captured bucket fits a batch of {rows_bound} rows and {tokens_bound} tokens"
+            )));
+        }
+        Buckets::from_planned(&planned, sampled)
+    }
+
+    /// Queries the deployment's registered `Runner::buckets` for the expert-union capacity classes
+    /// of `base` up to `capacity` rows per member (with intermediate `beside` rows).
+    pub(crate) fn plan_expert_buckets(
+        (builtins, module): (&Module, Option<&Module>),
+        base: &Buckets,
+        capacity: u32,
+        beside: u32,
+    ) -> Result<Buckets> {
+        let functions_owned = base.functions();
+        let functions: Vec<&str> = functions_owned.iter().map(String::as_str).collect();
+        let sampled = base
+            .iter()
+            .any(|bucket| !bucket.mode.greedy && !bucket.mode.host);
+        let decode_rows: Vec<u32> = base
+            .iter()
+            .filter(|bucket| bucket.is_decode() || bucket.is_verify())
+            .map(|bucket| bucket.rows)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let prefill_tokens: Vec<u32> = base
+            .iter()
+            .filter(|bucket| bucket.is_prefill())
+            .map(|bucket| bucket.tokens)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let drafts = base
+            .iter()
+            .find(|bucket| bucket.is_verify() && bucket.rows > 0)
+            .map_or(0, |bucket| (bucket.tokens / bucket.rows).saturating_sub(1));
+        let (rows_bound, tokens_bound) = base.bounds();
+        let options = RunnerOptions {
+            decode_batch_sizes: (!decode_rows.is_empty()).then_some(decode_rows),
+            prefill_token_sizes: (!prefill_tokens.is_empty()).then_some(prefill_tokens),
+            drafts,
+            expert_capacity: capacity,
+            expert_beside: beside,
+        };
+        Self::plan_buckets(
+            (builtins, module),
+            &functions,
+            (rows_bound.max(1), tokens_bound.max(1)),
+            &options,
+            sampled,
+        )
+    }
+
     /// The runner of `module` (the one of `builtins`, the built-in packages' module of the same
     /// generation, when the module registers none, or for a model of the engine's own, which
     /// `module` is `None` for), warmed up over the prepared `buckets`: the runner's captures are
@@ -365,7 +472,7 @@ impl Policy {
             Some(shape) => lock(&self.state)
                 .served
                 .iter()
-                .any(|served| same(served, &shape)),
+                .any(|served| same_batch(served, &shape)),
             None => true,
         }
     }
@@ -390,7 +497,7 @@ impl Policy {
     /// A runner that fails, traps, or computes a function twice in the step.
     pub(crate) fn run(
         &mut self,
-        function: &'static str,
+        function: &str,
         tokens: u32,
         requests: &[proto::request::RequestId],
         batch: u32,
@@ -413,7 +520,12 @@ impl Policy {
                 RUNNER,
                 KEY,
                 RUN,
-                &(Forward::new(function, tokens), batch, [0u32; 7], requests),
+                &(
+                    Forward::named(function.to_owned(), tokens),
+                    batch,
+                    [0u32; 7],
+                    requests,
+                ),
             )
             .map_err(refused);
 
@@ -457,6 +569,7 @@ mod tests {
             tokens: 8,
             requests: 2,
             micros: 0,
+            capacity: 0,
         };
         assert_eq!(decisions.of("verify", 7).unwrap(), Decision::Replay(shape));
     }

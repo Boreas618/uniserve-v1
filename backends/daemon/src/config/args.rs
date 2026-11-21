@@ -316,55 +316,28 @@ mod tests {
     /// captured bucket. A bound at the ceiling is admitted, and a stated value is never clamped
     /// to fit.
     #[test]
-    fn a_token_bound_above_the_captured_graphs_is_refused_by_name() {
+    fn cuda_graph_tiers_validate_ordering_without_binding_fixed_runner_ladders() {
         let graph_buckets = "[cuda_graph_config]\nprefill_token_sizes = [512]\n";
-        let refusal = |text: String| {
-            let (config, stated) = parse(&text).unwrap();
-            format!("{:#}", validate(&config, &stated).unwrap_err())
-        };
-
         let (config, stated) = parse(&package(&format!(
-            "max_num_batched_tokens = 512\n{graph_buckets}"
+            "max_num_batched_tokens = 1024\n{graph_buckets}"
         )))
         .unwrap();
-        validate(&config, &stated).expect("a bound at the buckets' ceiling is admitted");
-        let (config, stated) = parse(&package(graph_buckets)).unwrap();
-        validate(&config, &stated).expect("an unstated budget follows the buckets");
+        validate(&config, &stated)
+            .expect("runner packages may serve shapes beyond static cuda_graph_config hints");
         assert_eq!(config.cuda_graph_config.tiers().tokens, Some(512));
 
-        let message = refusal(package(&format!(
-            "max_num_batched_tokens = 1024\n{graph_buckets}"
-        )));
-        assert!(
-            message.contains("`max_num_batched_tokens` is 1024"),
-            "{message}"
-        );
-        assert!(
-            message.contains("512 tokens the deployment's captured graphs"),
-            "{message}"
-        );
-
-        // The batch of requests is the same rule against the largest decode graph.
         let decodes = "[cuda_graph_config]\ndecode_batch_sizes = [1, 2, 4, 8]\n";
-        let (config, stated) = parse(&package(decodes)).unwrap();
-        validate(&config, &stated).expect("an unstated batch follows the buckets");
-        assert_eq!(config.cuda_graph_config.tiers().rows, Some(8));
-        let message = refusal(package(&format!(
+        let (config, stated) = parse(&package(&format!(
             "{decodes}[scheduler_config]\nmax_batch = 16\n"
-        )));
-        assert!(
-            message.contains("`scheduler_config.max_batch` is 16"),
-            "{message}"
-        );
+        )))
+        .unwrap();
+        validate(&config, &stated)
+            .expect("runner packages determine served decode row counts at warm_up");
+        assert_eq!(config.cuda_graph_config.tiers().rows, Some(8));
 
-        // The prefill chunk is the same bound and is refused the same way.
-        let message = refusal(package(&format!(
-            "{graph_buckets}[scheduler_config]\nchunked_prefill_size = 1024\n"
-        )));
-        assert!(
-            message.contains("`scheduler_config.chunked_prefill_size` is 1024"),
-            "{message}"
-        );
+        let non_increasing = "[cuda_graph_config]\ndecode_batch_sizes = [4, 2]\n";
+        let (config, stated) = parse(&package(non_increasing)).unwrap();
+        assert!(validate(&config, &stated).is_err());
     }
 
     /// A package names its model; one without is refused.

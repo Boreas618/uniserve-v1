@@ -148,10 +148,14 @@ impl ModelRunner {
             })?;
             devices.push(DeviceId(ordinal));
         }
-        // A speculating deployment's decode steps are verifications, each prefill and
-        // verification followed by its drafter's bucket.
-        let buckets = graph_buckets(build, &build.cuda_graph)?
-            .with_drafts(build.speculative.num_draft_tokens);
+        let opts = build.graph_options();
+        let buckets = graph_buckets(
+            build,
+            &build.cuda_graph,
+            build.speculative.num_draft_tokens,
+            &opts.builtins,
+            opts.package.as_ref(),
+        )?;
         let rows_bound = u32::try_from(build.max_running_requests.get())
             .context("more request slots than the protocol addresses")?;
         let mut runner = Self {

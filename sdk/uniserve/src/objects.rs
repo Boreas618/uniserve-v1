@@ -141,11 +141,13 @@ pub trait ModuleObject: Send {
     fn launch_along(&self, axis: u32, grid: [u64; 3], arguments: &[Argument]) -> Result<()>;
 }
 
-/// The runner backend: capturing prepared shapes into graphs and executing steps.
+/// The runner backend: capturing prepared shapes into graphs, executing steps, and exposing
+/// runner sizing options.
 #[interface(name = "RunnerHost")]
 pub trait RunnerHostObject: Send {
     fn capture(&mut self, bucket: &[u8]) -> Result<u32>;
     fn execute(&mut self, call: &[u8], batch: u32) -> Result<()>;
+    fn options(&self) -> Vec<u8>;
 }
 
 /// A captured graph (`compute::capture`), replayed on a batch.

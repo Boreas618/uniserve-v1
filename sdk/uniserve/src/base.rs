@@ -623,6 +623,11 @@ pub fn capture(message: &[u8]) -> Result<u32> {
     Proxy::<dyn RunnerHostObject>::new(0).capture(message)
 }
 
+/// The encoded runner sizing options of this deployment (`crate::runner::RunnerOptions`).
+pub fn runner_options() -> Vec<u8> {
+    Proxy::<dyn RunnerHostObject>::new(0).options()
+}
+
 /// Replays `graph` on the batch `batch`.
 pub fn replay(graph: u32, batch: u32) -> Result<()> {
     Proxy::<dyn GraphObject>::new(graph).replay(batch)

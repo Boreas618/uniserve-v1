@@ -61,20 +61,44 @@ pub(crate) struct ModelRunner {
     pub(super) condition_rows: Option<u32>,
 }
 
-/// The buckets every rank of a deployment of `config` captures under the sizes of
-/// `cuda_graph`, before a speculating deployment's drafts make its decode buckets verifications
-/// (`Buckets::with_drafts`): the sizes within the bounds a batch may reach, the requests in
-/// flight and the context a prefill chunk cannot exceed, since a bucket above either would be
-/// captured and never filled. What the epoch's ranks start with, and what a kernel generation of
-/// other sizes captures the ranks' graphs for.
+/// Loads the built-in and optional deployment Wasm modules for runner bucket planning.
+fn runner_modules(
+    builtins: &proto::config::Package,
+    package: Option<&proto::config::Package>,
+) -> Result<(registry::Module, Option<registry::Module>)> {
+    let builtins_mod = if builtins.digest.is_empty() && builtins.directory.is_empty() {
+        registry::tree_builtins()
+            .context("building built-in packages for runner bucket planning")?
+            .clone()
+    } else {
+        crate::modules::module(builtins)
+            .map_err(|err| anyhow::anyhow!("loading built-ins for runner bucket planning: {err}"))?
+    };
+    let package_mod = match package {
+        Some(pkg) if !pkg.digest.is_empty() || !pkg.directory.is_empty() => {
+            Some(crate::modules::module(pkg).map_err(|err| {
+                anyhow::anyhow!("loading deployment package for runner bucket planning: {err}")
+            })?)
+        }
+        _ => None,
+    };
+    Ok((builtins_mod, package_mod))
+}
+
+/// The buckets every rank of a deployment of `config` captures under `cuda_graph`, `drafts`, and
+/// the runner registered in `(builtins, package)`: queried from `Runner::buckets` within the
+/// deployment's request and context bounds.
 ///
 /// # Errors
 ///
 /// A configuration whose context length was not resolved, a stated token tier above the bound
-/// that admits it ([`tier_refusal`]), or sizes of which no bucket fits.
+/// that admits it ([`tier_refusal`]), or a runner that plans no bucket.
 pub(crate) fn graph_buckets(
     config: &proto::config::EngineConfig,
     cuda_graph: &proto::config::CudaGraphConfig,
+    drafts: u32,
+    builtins: &proto::config::Package,
+    package: Option<&proto::config::Package>,
 ) -> Result<Buckets> {
     let rows: Option<Vec<u32>> = cuda_graph
         .decode_batch_sizes
@@ -102,15 +126,28 @@ pub(crate) fn graph_buckets(
         bail!("{refusal}");
     }
 
-    let buckets = Buckets::for_batch(
-        rows.as_deref(),
-        tokens.as_deref(),
-        rows_bound,
-        tokens_bound,
+    let (builtins_mod, package_mod) = runner_modules(builtins, package)?;
+    let functions: &[&str] = if drafts > 0 {
+        &["verify", "prefill"]
+    } else {
+        &["decode", "prefill"]
+    };
+    let options = uniserve::runner::RunnerOptions {
+        decode_batch_sizes: rows,
+        prefill_token_sizes: tokens,
+        drafts,
+        expert_capacity: 0,
+        expert_beside: 0,
+    };
+    let buckets = crate::runner::policy::Policy::plan_buckets(
+        (&builtins_mod, package_mod.as_ref()),
+        functions,
+        (rows_bound, tokens_bound),
+        &options,
         true,
     )?;
     if buckets.is_empty() {
-        bail!("the build config captures no graph bucket");
+        bail!("the deployment's runner plans no graph bucket");
     }
     Ok(buckets)
 }

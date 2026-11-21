@@ -374,39 +374,6 @@ impl fmt::Display for Bucket {
     }
 }
 
-/// The decode row counts captured when the build config names none: dense small batches kept exact,
-/// then strides of eight, because a bucket is captured for every size in the list.
-pub(crate) fn default_decode_rows() -> Vec<u32> {
-    (1..=32).chain((40..=128).step_by(8)).collect()
-}
-
-/// The prefill token counts captured when the build config names none: geometric progression from
-/// small prompts up to 16K so default startups stay fast without over-padding chunks.
-pub(crate) fn default_prefill_tokens() -> Vec<u32> {
-    vec![
-        4, 8, 16, 32, 64, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288,
-        16384,
-    ]
-}
-
-/// The row buckets of prefill graphs for a batch of at most `rows` rows.
-///
-/// Powers of two from eight, then `rows`, so that every batch the rank forms fits one and a bucket
-/// at most doubles its rows. The last power of two below `rows` merges into it rather than leaving
-/// a bucket that holds few row counts.
-pub(crate) fn prefill_row_buckets(rows: u32) -> Vec<u32> {
-    let mut buckets = Vec::new();
-    let mut size = 8;
-    while 2 * size <= rows {
-        buckets.push(size);
-        size *= 2;
-    }
-    if rows > 0 {
-        buckets.push(rows);
-    }
-    buckets
-}
-
 /// The buckets one runner captures, in the order it captures them.
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct Buckets {
@@ -423,6 +390,84 @@ impl Buckets {
         }
     }
 
+    /// Expands shapes planned by `Runner::buckets` into engine execution buckets (with the
+    /// required `StepMode` variants per shape, preserving expert capacity classes).
+    pub(crate) fn from_planned(
+        shapes: &[uniserve::schedule::Bucket],
+        sampled: bool,
+    ) -> Result<Self> {
+        let mut buckets = Vec::new();
+        for shape in shapes {
+            if shape.requests == 0 {
+                return Err(Error::Invalid(format!(
+                    "runner planned bucket `{}` with 0 requests",
+                    shape.function
+                )));
+            }
+            let function = shape.function.as_ref();
+            match function {
+                "decode" => {
+                    buckets.push(Bucket::decode(shape.requests, true).at_capacity(shape.capacity));
+                    if sampled {
+                        buckets.push(
+                            Bucket::decode(shape.requests, false).at_capacity(shape.capacity),
+                        );
+                    }
+                }
+                "verify" => {
+                    if shape.tokens < shape.requests {
+                        return Err(Error::Invalid(format!(
+                            "runner planned `verify` bucket with {} tokens for {} requests",
+                            shape.tokens, shape.requests
+                        )));
+                    }
+                    let drafts = (shape.tokens / shape.requests).saturating_sub(1);
+                    buckets.push(
+                        Bucket::verify(shape.requests, drafts, true).at_capacity(shape.capacity),
+                    );
+                    if sampled {
+                        buckets.push(
+                            Bucket::verify(shape.requests, drafts, false)
+                                .at_capacity(shape.capacity),
+                        );
+                    }
+                }
+                "prefill" => {
+                    let tokens = shape.tokens.max(shape.requests);
+                    for mode in [
+                        StepMode::PREFILL_WRITE,
+                        StepMode::PREFILL_OUTPUT,
+                        StepMode::PREFILL_GREEDY,
+                        StepMode::PREFILL_SCORED,
+                    ] {
+                        buckets.push(
+                            Bucket::prefill(shape.requests, tokens, mode)
+                                .at_capacity(shape.capacity),
+                        );
+                    }
+                }
+                "expert_join" => {
+                    buckets.push(Bucket::expert_join().at_capacity(shape.capacity));
+                }
+                other => {
+                    buckets.push(Bucket {
+                        function: Cow::Owned(other.to_owned()),
+                        mode: StepMode::DECODE_GREEDY,
+                        rows: shape.requests,
+                        tokens: shape.tokens.max(shape.requests),
+                        extent: Extent::None,
+                        serves: None,
+                        capacity: shape.capacity,
+                    });
+                }
+            }
+        }
+        if buckets.is_empty() {
+            return Err(Error::Invalid("runner planned no usable buckets".into()));
+        }
+        Ok(Self::new(buckets))
+    }
+
     /// The scheduled function names a runner over these buckets serves.
     ///
     /// `"expert_join"` is an auxiliary bucket issued beside a batch and serves no scheduled
@@ -437,79 +482,6 @@ impl Buckets {
             served.insert(name.to_owned());
         }
         served.into_iter().collect()
-    }
-
-    /// The bucket set of a build config's decode row sizes and prefill row and token sizes.
-    pub fn causal_lm(rows: &[u32], tokens: &[u32], sampled: bool) -> Self {
-        let mut buckets = Vec::new();
-        for &rows in rows {
-            buckets.push(Bucket::decode(rows, true));
-            if sampled {
-                buckets.push(Bucket::decode(rows, false));
-            }
-        }
-        for bucket in prefill_row_buckets(rows.iter().copied().max().unwrap_or(0)) {
-            for &count in tokens {
-                // A prefill chunk never holds fewer tokens than rows: a row holds at least one.
-                for mode in [
-                    StepMode::PREFILL_WRITE,
-                    StepMode::PREFILL_OUTPUT,
-                    StepMode::PREFILL_GREEDY,
-                    StepMode::PREFILL_SCORED,
-                ] {
-                    buckets.push(Bucket::prefill(bucket, count.max(bucket), mode));
-                }
-            }
-        }
-        Self::new(buckets)
-    }
-
-    /// The bucket set of a rank that admits batches of `rows` rows and `tokens` tokens, from the
-    /// sizes the deployment configured and the default sizes where it configured none.
-    pub(crate) fn for_batch(
-        decode: Option<&[u32]>,
-        prefill: Option<&[u32]>,
-        rows: u32,
-        tokens: u32,
-        sampled: bool,
-    ) -> Result<Self> {
-        let mut decode: Vec<u32> = match decode {
-            Some(sizes) => sizes.to_vec(),
-            None => default_decode_rows(),
-        };
-        let mut prefill: Vec<u32> = match prefill {
-            Some(sizes) => sizes.to_vec(),
-            None => default_prefill_tokens(),
-        };
-        decode.retain(|size| *size != 0 && *size <= rows);
-        prefill.retain(|size| *size != 0 && *size <= tokens);
-        if decode.is_empty() && prefill.is_empty() {
-            return Err(Error::Invalid(format!(
-                "no captured bucket fits a batch of {rows} rows and {tokens} tokens"
-            )));
-        }
-        Ok(Self::causal_lm(&decode, &prefill, sampled))
-    }
-
-    /// The set of a deployment that speculates with its model package's embedded drafter,
-    /// verifying at most `drafts` drafts a row: each decode bucket becomes the verification
-    /// bucket of its rows ([`Bucket::verify`]).
-    #[must_use]
-    pub fn with_drafts(&self, drafts: u32) -> Self {
-        if drafts == 0 {
-            return self.clone();
-        }
-
-        let mut buckets = Vec::with_capacity(self.ascending.len());
-        for bucket in &self.ascending {
-            let target = if bucket.is_decode() {
-                Bucket::verify(bucket.rows, drafts, bucket.mode.greedy)
-            } else {
-                bucket.clone()
-            };
-            buckets.push(target);
-        }
-        Self::new(buckets)
     }
 
     /// The largest decode row count and prefill token count the set captures: **the batch bound the
@@ -561,16 +533,41 @@ impl Buckets {
 mod tests {
     use super::*;
 
+    fn planned_shape(
+        function: &'static str,
+        requests: u32,
+        tokens: u32,
+    ) -> uniserve::schedule::Bucket {
+        uniserve::schedule::Bucket {
+            function: function.into(),
+            tokens,
+            requests,
+            micros: 0,
+            capacity: 0,
+        }
+    }
+
     #[test]
     fn a_model_runner_serves_the_functions_its_buckets_are_planned_as() {
-        let buckets = Buckets::causal_lm(&[8], &[64], true);
+        let buckets = Buckets::from_planned(
+            &[planned_shape("decode", 8, 8), planned_shape("prefill", 8, 64)],
+            true,
+        )
+        .unwrap();
 
         assert_eq!(buckets.functions(), vec!["decode", "prefill"]);
     }
 
     #[test]
     fn a_speculating_rank_verifies_without_auxiliary_drafter_buckets() {
-        let buckets = Buckets::causal_lm(&[8], &[64], true).with_drafts(3);
+        let buckets = Buckets::from_planned(
+            &[
+                planned_shape("verify", 8, 32),
+                planned_shape("prefill", 8, 64),
+            ],
+            true,
+        )
+        .unwrap();
 
         assert_eq!(buckets.functions(), vec!["prefill", "verify"]);
     }
@@ -635,7 +632,21 @@ mod tests {
 
     #[test]
     fn every_shape_selects_the_smallest_bucket_that_holds_it() {
-        let buckets = Buckets::causal_lm(&[1, 8, 32], &[128, 512], true);
+        let buckets = Buckets::from_planned(
+            &[
+                planned_shape("decode", 1, 1),
+                planned_shape("decode", 8, 8),
+                planned_shape("decode", 32, 32),
+                planned_shape("prefill", 8, 128),
+                planned_shape("prefill", 8, 512),
+                planned_shape("prefill", 16, 128),
+                planned_shape("prefill", 16, 512),
+                planned_shape("prefill", 32, 128),
+                planned_shape("prefill", 32, 512),
+            ],
+            true,
+        )
+        .unwrap();
         let captured: Vec<Bucket> = buckets.iter().cloned().collect();
         assert!(!captured.is_empty());
         let mut selected = 0;
@@ -687,7 +698,15 @@ mod tests {
 
     #[test]
     fn an_uncovered_shape_selects_no_bucket() {
-        let buckets = Buckets::causal_lm(&[1, 8], &[128], false);
+        let buckets = Buckets::from_planned(
+            &[
+                planned_shape("decode", 1, 1),
+                planned_shape("decode", 8, 8),
+                planned_shape("prefill", 8, 128),
+            ],
+            false,
+        )
+        .unwrap();
         let long = Shape::prefill(1, 129, StepMode::PREFILL_OUTPUT);
         assert!(buckets.select(&long).is_none());
         let wide = Shape::decode(9, true);
@@ -699,8 +718,15 @@ mod tests {
 
     #[test]
     fn the_admission_bound_is_the_largest_warmed_bucket_and_never_the_build_configs() {
-        let buckets =
-            Buckets::for_batch(None, None, 256, 1_000_000, true).expect("the default sizes");
+        let builtins = registry::tree_builtins().expect("built-in packages build");
+        let buckets = crate::runner::policy::Policy::plan_buckets(
+            (builtins, None),
+            &["decode", "prefill"],
+            (256, 1_000_000),
+            &uniserve::runner::RunnerOptions::default(),
+            true,
+        )
+        .expect("the built-in runner plans default sizes");
         let (rows, tokens) = buckets.bounds();
         assert_eq!((rows, tokens), (128, 16384));
 
@@ -736,7 +762,19 @@ mod tests {
 
     #[test]
     fn smallest_holding_bucket_serves_a_forward() {
-        let buckets = Buckets::causal_lm(&[1, 8, 32], &[128, 512], false);
+        let buckets = Buckets::from_planned(
+            &[
+                planned_shape("decode", 1, 1),
+                planned_shape("decode", 8, 8),
+                planned_shape("decode", 32, 32),
+                planned_shape("prefill", 8, 128),
+                planned_shape("prefill", 8, 512),
+                planned_shape("prefill", 32, 128),
+                planned_shape("prefill", 32, 512),
+            ],
+            false,
+        )
+        .unwrap();
 
         assert_eq!(
             buckets.select(&Shape::decode(5, true)),
@@ -756,7 +794,15 @@ mod tests {
 
     #[test]
     fn capture_order_is_largest_first() {
-        let buckets = Buckets::causal_lm(&[1, 8], &[64], false);
+        let buckets = Buckets::from_planned(
+            &[
+                planned_shape("decode", 1, 1),
+                planned_shape("decode", 8, 8),
+                planned_shape("prefill", 8, 64),
+            ],
+            false,
+        )
+        .unwrap();
         let order: Vec<Bucket> = buckets.capture_order().cloned().collect();
         assert_eq!(order.first(), buckets.iter().last());
         assert_eq!(order.len(), buckets.iter().len());
@@ -771,7 +817,14 @@ mod tests {
 
     #[test]
     fn bucket_sizes_are_consistent() {
-        let buckets = Buckets::causal_lm(&[16], &[4], false);
+        let buckets = Buckets::from_planned(
+            &[
+                planned_shape("decode", 16, 16),
+                planned_shape("prefill", 16, 4),
+            ],
+            false,
+        )
+        .unwrap();
         for bucket in buckets.iter() {
             if bucket.is_decode() {
                 assert_eq!(bucket.tokens, bucket.rows);
@@ -790,110 +843,19 @@ mod tests {
     }
 
     #[test]
-    fn the_capture_set_is_the_bucket_set() {
-        let buckets = Buckets::for_batch(Some(&[1, 2, 4, 8]), Some(&[512]), 256, 40960, true)
-            .expect("the deployment's sizes");
-        assert_eq!(buckets.iter().len(), 12);
-
-        let defaults =
-            Buckets::for_batch(None, None, u32::MAX, u32::MAX, true).expect("the default sizes");
-        let (rows, tokens) = (default_decode_rows(), default_prefill_tokens());
-        let mut stated: BTreeSet<Bucket> = BTreeSet::new();
-        for &row in &rows {
-            stated.insert(Bucket::decode(row, true));
-            stated.insert(Bucket::decode(row, false));
-        }
-        let largest = rows.iter().copied().max().unwrap_or(0);
-        for row in prefill_row_buckets(largest) {
-            for &count in &tokens {
-                for mode in [
-                    StepMode::PREFILL_WRITE,
-                    StepMode::PREFILL_OUTPUT,
-                    StepMode::PREFILL_GREEDY,
-                    StepMode::PREFILL_SCORED,
-                ] {
-                    stated.insert(Bucket::prefill(row, count.max(row), mode));
-                }
-            }
-        }
-        assert_eq!(defaults.iter().len(), stated.len());
-        for bucket in &stated {
-            assert!(defaults.contains(bucket), "{bucket}");
-        }
-    }
-
-    #[test]
-    fn the_default_sizes_are_clamped_to_the_batch_bound() {
-        let buckets =
-            Buckets::for_batch(None, None, 8, 64, false).expect("default sizes within the bound");
-        for bucket in buckets.iter() {
-            assert!(bucket.rows <= 8, "{bucket}");
-            assert!(bucket.tokens <= 64, "{bucket}");
-        }
-        assert!(
-            buckets
-                .select(&Shape::prefill(8, 64, StepMode::PREFILL_WRITE))
-                .is_some()
-        );
-        for rows in 1..=8 {
-            assert_eq!(
-                buckets
-                    .select(&Shape::decode(rows, true))
-                    .map(|bucket| bucket.rows),
-                Some(rows)
-            );
-        }
-    }
-
-    #[test]
-    fn a_configured_size_above_the_bound_is_not_captured() {
-        let buckets = Buckets::for_batch(Some(&[4, 1024]), Some(&[512]), 8, 64, false)
-            .expect("the sizes below the bound fit");
-        assert!(buckets.contains(&Bucket::decode(4, true)));
-        assert!(!buckets.contains(&Bucket::decode(1024, true)));
-        assert!(
-            buckets
-                .iter()
-                .all(|bucket| bucket.is_decode() || bucket.tokens <= 4)
-        );
-    }
-
-    #[test]
-    fn sizes_that_all_exceed_the_bound_are_refused() {
-        assert!(Buckets::for_batch(Some(&[256]), Some(&[4096]), 8, 64, false).is_err());
-        assert!(Buckets::for_batch(Some(&[8, 256]), Some(&[4096]), 8, 64, false).is_ok());
-    }
-
-    #[test]
-    fn sampling_variants_follow_the_deployment() {
-        let rows = [4_u32];
-        let greedy = Buckets::for_batch(Some(&rows), None, 8, 64, false).expect("a bucket set");
-        let sampled = Buckets::for_batch(Some(&rows), None, 8, 64, true).expect("a bucket set");
-        assert!(
-            !greedy
-                .iter()
-                .any(|bucket| bucket.is_decode() && !bucket.mode.greedy)
-        );
-        assert!(
-            sampled
-                .iter()
-                .any(|bucket| bucket.is_decode() && !bucket.mode.greedy)
-        );
-        let shape = Shape::decode(4, true);
-        assert_eq!(greedy.select(&shape), sampled.select(&shape));
-    }
-
-    #[test]
-    fn the_bounds_are_what_the_set_captures() {
-        let buckets =
-            Buckets::for_batch(Some(&[1, 8]), Some(&[0, 64, 256]), u32::MAX, u32::MAX, true)
-                .expect("sizes within the bound");
-        assert_eq!(buckets.bounds(), (8, 256));
-        assert!(!buckets.contains(&Bucket::prefill(8, 0, StepMode::PREFILL_WRITE)));
-        let defaults =
-            Buckets::for_batch(None, None, u32::MAX, u32::MAX, false).expect("the default sizes");
-        let (rows, tokens) = defaults.bounds();
-        assert_eq!(rows, default_decode_rows().into_iter().max().unwrap());
-        assert_eq!(tokens, default_prefill_tokens().into_iter().max().unwrap());
+    fn planned_shapes_expand_sampling_variants_and_bounds() {
+        let shapes = [
+            planned_shape("decode", 1, 1),
+            planned_shape("decode", 8, 8),
+            planned_shape("prefill", 8, 64),
+            planned_shape("prefill", 8, 256),
+        ];
+        let greedy = Buckets::from_planned(&shapes, false).unwrap();
+        let sampled = Buckets::from_planned(&shapes, true).unwrap();
+        assert!(!greedy.iter().any(|b| b.is_decode() && !b.mode.greedy));
+        assert!(sampled.iter().any(|b| b.is_decode() && !b.mode.greedy));
+        assert_eq!(greedy.bounds(), (8, 256));
+        assert_eq!(sampled.bounds(), (8, 256));
+        assert!(Buckets::from_planned(&[], false).is_err());
     }
 }

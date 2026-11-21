@@ -358,7 +358,22 @@ mod tests {
     const DRAFTS: u32 = 3;
 
     fn served() -> Buckets {
-        Buckets::causal_lm(&[1, 8], &[16, 64], true).with_drafts(DRAFTS)
+        let mut buckets = Vec::new();
+        for rows in [1, 8] {
+            buckets.push(Bucket::verify(rows, DRAFTS, true));
+            buckets.push(Bucket::verify(rows, DRAFTS, false));
+        }
+        for tokens in [16, 64] {
+            for mode in [
+                crate::batch::StepMode::PREFILL_WRITE,
+                crate::batch::StepMode::PREFILL_OUTPUT,
+                crate::batch::StepMode::PREFILL_GREEDY,
+                crate::batch::StepMode::PREFILL_SCORED,
+            ] {
+                buckets.push(Bucket::prefill(8, tokens, mode));
+            }
+        }
+        Buckets::new(buckets)
     }
 
     fn runner(served: &Buckets) -> Runner<'_> {

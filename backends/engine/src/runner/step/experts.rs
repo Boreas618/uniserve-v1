@@ -1,5 +1,5 @@
-//! One rank's member of an expert union: the step agreement, the capacity classes of its
-//! buckets, and the exchange its forwards run over.
+//! One rank's member of an expert union: the step agreement and the exchange its forwards run
+//! over.
 //!
 //! The members of an expert union run every expert layer together: an exchange launch on one
 //! member waits on its device for the same launch of every other. A member with a batch
@@ -25,10 +25,10 @@
 //!
 //! ## Capacity classes
 //!
-//! The expert work of a graph is shaped for the rows per member its step holds. A bucket is
-//! therefore captured once per capacity class ([`classes`]), and a step runs the smallest
-//! class that holds the agreed capacity. The transport reads the exact capacity from device
-//! memory, where [`Member::write`] puts it ahead of the step's first launch.
+//! The expert work of a graph is shaped for the rows per member its step holds. The runner's
+//! `Runner::buckets` plans each bucket's capacity classes, and a step runs the smallest class
+//! that holds the agreed capacity. The transport reads the exact capacity from device memory,
+//! where [`Member::write`] puts it ahead of the step's first launch.
 //!
 //! ## The exchange
 //!
@@ -58,49 +58,9 @@ use tensor::Tensor;
 
 use crate::error::{Error, Result};
 use crate::parallel::HostGroup;
-use crate::runner::buckets::{Bucket, Buckets};
 
 /// What submits a join batch to the worker of every other member of the union.
 pub(crate) type JoinHook = Arc<dyn Fn(Batch) -> Result<()> + Send + Sync>;
-
-/// The buckets of a member of an expert union: each bucket of `buckets`, and the join,
-/// captured for the step capacities it meets, of which `capacity` is the largest.
-///
-/// When every member decodes, a step holds at most the largest decode bucket's rows, which
-/// the smallest class holds. A decode beside another member's prefill of a few prompts takes
-/// the middle class of `beside` rows (`moe_config.beside_rows`), and a step another member
-/// fills with a large prefill takes the class of the whole capacity. One class for every step
-/// would shape each decode's expert work for the largest prefill any member could send. A
-/// class within a quarter of the whole capacity is not captured: the smaller shape would save
-/// little.
-pub(crate) fn classes(buckets: &Buckets, capacity: u32, beside: u32) -> Buckets {
-    let decode = buckets
-        .iter()
-        .filter(|bucket| bucket.is_decode())
-        .map(|bucket| bucket.rows)
-        .max()
-        .unwrap_or(1);
-
-    let stated = buckets
-        .iter()
-        .cloned()
-        .chain(std::iter::once(Bucket::expert_join()));
-
-    Buckets::new(stated.flat_map(|bucket| {
-        let small = bucket.tokens.max(decode).min(capacity);
-        let mut classes = vec![bucket.at_capacity(capacity)];
-
-        if small.saturating_mul(4) <= capacity {
-            classes.push(bucket.at_capacity(small));
-        }
-
-        let decodes = bucket.is_decode() || bucket.is_expert_join();
-        if decodes && small < beside && beside.saturating_mul(4) <= capacity {
-            classes.push(bucket.at_capacity(beside));
-        }
-        classes
-    }))
-}
 
 /// What a member of an expert union lends its runner's forwards ([`Member::regions`]): the
 /// transport's regions and the shape of an exchange over them. The runner's forward, and every

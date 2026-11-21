@@ -40,7 +40,13 @@ pub(crate) fn runner_options(
     options: &proto::config::GraphOptions,
 ) -> Result<GraphOptions> {
     Ok(GraphOptions {
-        buckets: graph_buckets(config, &options.cuda_graph)?,
+        buckets: graph_buckets(
+            config,
+            &options.cuda_graph,
+            options.num_draft_tokens,
+            &options.builtins,
+            options.package.as_ref(),
+        )?,
         candidates: options.max_logprobs,
         drafts: options.num_draft_tokens,
         package: options.package.clone(),
@@ -97,7 +103,7 @@ impl Bounds {
         options: &GraphOptions,
         max_logprobs: u32,
     ) -> Self {
-        let drafted = options.buckets.with_drafts(options.drafts);
+        let drafted = &options.buckets;
         let functions = drafted.functions();
         let shapes: Vec<Shape> = drafted
             .iter()

@@ -104,6 +104,9 @@ pub struct Bucket {
     pub requests: u32,
     /// The step time the base measured at this shape, in microseconds.
     pub micros: u64,
+    /// Step token capacity class for an expert-parallel union (`0` outside an expert union).
+    #[serde(default)]
+    pub capacity: u32,
 }
 
 impl Bucket {
@@ -345,6 +348,7 @@ mod tests {
             tokens,
             requests,
             micros: 0,
+            capacity: 0,
         }
     }
 

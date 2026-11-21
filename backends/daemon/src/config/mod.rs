@@ -752,46 +752,6 @@ pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
         "video_config.text_capacities",
         &config.video_config.text_capacities,
     )?;
-    let tiers = config.cuda_graph_config.tiers();
-    let mut token_bounds = Vec::new();
-    if let Some(budget) = config.max_num_batched_tokens {
-        token_bounds.push((
-            "max_num_batched_tokens",
-            u32::try_from(budget.get()).unwrap_or(u32::MAX),
-        ));
-    }
-    if let Some(chunk) = config.scheduler_config.chunked_prefill_size {
-        token_bounds.push((
-            "scheduler_config.chunked_prefill_size",
-            u32::try_from(chunk.get()).unwrap_or(u32::MAX),
-        ));
-    }
-    if let Some(ceiling) = tiers.tokens {
-        for (option, value) in token_bounds {
-            anyhow::ensure!(
-                value <= ceiling,
-                "`{option}` is {value}, above the {ceiling} tokens the deployment's captured \
-                 graphs bound a batch to: the engine admits no batch larger than its largest \
-                 bucket. State a bound at or below {ceiling}, or capture a larger bucket in \
-                 `cuda_graph_config`"
-            );
-        }
-    }
-    // A batch of requests is bounded by the largest *decode* graph, which is
-    // a row count: a prefill graph's token count says nothing about how many
-    // requests a decode step may hold.
-    if let Some(ceiling) = tiers.rows {
-        let batch = u32::try_from(config.scheduler_config.max_batch.get()).unwrap_or(u32::MAX);
-        // A batch the deployment leaves unstated follows the buckets (a step's budget takes
-        // the smaller of the two), so only a stated batch can be outside it.
-        anyhow::ensure!(
-            batch <= ceiling || !stated.contains("scheduler_config.max_batch"),
-            "`scheduler_config.max_batch` is {batch}, above the {ceiling} requests the \
-             deployment's captured decode graphs bound a batch to: the engine admits no batch \
-             wider than its largest decode bucket. State a batch at or below {ceiling}, or capture a \
-             larger decode bucket in `cuda_graph_config`"
-        );
-    }
     if let Some(slowdown) = config.update_config.transfer_slowdown {
         anyhow::ensure!(
             slowdown.is_finite() && slowdown > 0.0,
