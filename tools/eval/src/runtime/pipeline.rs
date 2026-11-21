@@ -357,11 +357,16 @@ async fn measure(
     // flight is the load's max_concurrency. An idle connection is dropped after
     // 2 s, before the servers measured close theirs (uvicorn's keep-alive of 5 s
     // in vLLM and SGLang): a request sent on a connection the server is closing
-    // meets a reset that no server caused.
-    let client = reqwest::Client::builder()
+    // meets a reset that no server caused. The client sets no TCP user timeout
+    // (reqwest's default aborts a connection whose sent bytes stay unacknowledged
+    // for 30 s): a server that is slow to read a large request body under a burst
+    // has not failed the request, which only the point's `request_timeout_s` bounds.
+    let builder = reqwest::Client::builder()
         .pool_max_idle_per_host(usize::MAX)
-        .pool_idle_timeout(Duration::from_secs(2))
-        .build()?;
+        .pool_idle_timeout(Duration::from_secs(2));
+    #[cfg(target_os = "linux")]
+    let builder = builder.tcp_user_timeout(None);
+    let client = builder.build()?;
     let clock = Clock::new();
     let (warmup_records, priming_records, measured_records) = {
         let collected = lock(collected);
