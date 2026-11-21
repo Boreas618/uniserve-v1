@@ -4,6 +4,7 @@
 //! real queue pair.
 
 mod commits;
+mod numerics;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -348,19 +349,30 @@ fn hex(key: &Key) -> String {
     key.0.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// The chain of class 0 over the blocks of four tokens of `tokens` under the zero seed bound to
+/// the tests' numerics and under `isolation` (SD §4.3): each block's key chains its parent's,
+/// from the root of the bound seed and the isolation key.
+fn chain(tokens: &[u32], isolation: Option<u64>) -> Vec<Key> {
+    let seed = crate::scheduler::tests::numerics().key(&Key([0; 32]));
+    let mut parent = storage::key::page_root(&seed, isolation);
+    tokens
+        .chunks_exact(4)
+        .map(|block| {
+            parent = storage::key::page_key(&parent, 0, 0, block);
+            parent
+        })
+        .collect()
+}
+
 #[test]
 fn keys_chain_the_prompt_under_the_seed_and_the_isolation_key() {
     // SD §4.3: zero seed, group 0, blocks of 4 tokens, prompt 1..=8.
     let mut session = serving(&[full(4)], KvCacheConfig::default());
-    let id = session.request(1, (1..=8).collect());
+    let prompt: Vec<u32> = (1..=8).collect();
+    let id = session.request(1, prompt.clone());
     let keys: Vec<String> = session.row(id).keys[0].iter().map(hex).collect();
-    assert_eq!(
-        keys,
-        [
-            "d82404dd8bfea249aec17a3856952089f9a004f8c56e533b9f9cbae86f47b421",
-            "ba86d1709ff8ac538e9aabba75a7f8838f16d3c622ce9b286bd63301cb520c37"
-        ]
-    );
+    let expected: Vec<String> = chain(&prompt, None).iter().map(hex).collect();
+    assert_eq!(keys, expected);
 
     let mut isolated = session.row(id).clone();
     if let proto::request::Request::Generation(input) = &mut isolated.input {
@@ -373,13 +385,8 @@ fn keys_chain_the_prompt_under_the_seed_and_the_isolation_key() {
         .iter()
         .map(hex)
         .collect();
-    assert_eq!(
-        keys,
-        [
-            "e96a1c1f75c37f1ee0012bb59a32daabf95e1086c1e0585b2df75f575abd99d9",
-            "2fa8b480f6a0e7db59c2d7d139b2eb3ed0e146ea90f851648a545756422560d5"
-        ]
-    );
+    let expected: Vec<String> = chain(&prompt, Some(7)).iter().map(hex).collect();
+    assert_eq!(keys, expected);
 }
 
 #[test]

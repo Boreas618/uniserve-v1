@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::batch::cache::ContextPolicy;
-use crate::batch::{Shape, StepMode};
+use crate::batch::{Numerics, Shape, StepMode};
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender};
 use proto::config::{SchedulerConfig, Tuning, WorkerGroupConfig};
@@ -1313,10 +1313,22 @@ fn a_failed_executor_job_stops_the_loop_and_reaches_the_engine() {
 }
 
 /// The modules of the built-in schedule alone, which a scheduler of the tests serves: the source
-/// tree's built-in packages' module and no deployment's.
-pub(crate) fn built_in() -> (registry::Module, Option<registry::Module>) {
+/// tree's built-in packages' module and no deployment's, with the numerics of the tests' kernels
+/// ([`numerics`]).
+pub(crate) fn built_in() -> (registry::Module, Option<registry::Module>, Numerics) {
     let builtins = registry::tree_builtins().expect("the built-in packages build");
-    (builtins.clone(), None)
+    (builtins.clone(), None, numerics())
+}
+
+/// What the kernels of the tests' schedulers compute with: the numerics of the built-in packages
+/// of no device slice and no kernel source, compiled for no device.
+pub(crate) fn numerics() -> Numerics {
+    let build = compile::Build {
+        toolchain: "meta".to_owned(),
+        target: "meta".to_owned(),
+        device: "meta".to_owned(),
+    };
+    Numerics::of(&build, ("", &proto::config::Kernels::new()), None)
 }
 
 /// The step values of a scheduler of the tests, which no deployment changes: the default batch,

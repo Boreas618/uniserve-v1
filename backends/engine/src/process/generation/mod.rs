@@ -65,7 +65,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use crossbeam_channel::{RecvTimeoutError, Sender};
 use service::lock;
 
-use crate::batch::Generations;
+use crate::batch::{Generations, Numerics};
 use crate::runner::model::Model;
 use crate::runner::{GraphOptions, RunnerId};
 use crate::scheduler::GraphLimits;
@@ -1378,12 +1378,24 @@ pub(crate) fn swap_schedule(
 /// A generation of other graph options switches whole ([`switch_whole`]): `limits` are its
 /// schedulers' limits and the serving ones, which a failed switch restores.
 ///
+/// `numerics` are what the kept generation's kernels and the generation's compute with. From
+/// the boundary the stamps move at, every scheduler keys the blocks of its batches by the
+/// trial's numerics ([`Numerics::trial`]): a batch of the trial replays either generation's
+/// graphs, and its blocks are found by no request of either generation alone, so a rollback
+/// finds none of them ([`rollback`]) and neither does the generation once it committed
+/// ([`commit`]).
+///
 /// # Errors
 ///
 /// A device that did not switch or whose capture failed, or a scheduler that refused the
 /// schedule: the switch is rolled back, so every scheduler serves its previous schedule and every
-/// worker the generation that served (the prepared one is given back), and the stamps are the
-/// previous generation's.
+/// worker the generation that served (the prepared one is given back), and the stamps and the
+/// numerics are the previous generation's.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a switch moves the schedulers, the ranks, the stamps, the schedule, the limits and \
+              the numerics together at one boundary"
+)]
 pub(crate) fn switch(
     schedulers: &[Sender<Message>],
     route: Option<&Arc<Route>>,
@@ -1392,11 +1404,20 @@ pub(crate) fn switch(
     (generation, failed): (u64, Failed),
     schedule: &(registry::Module, Option<registry::Module>),
     limits: Option<(&Arc<GraphLimits>, &Arc<GraphLimits>)>,
+    (kept_numerics, numerics): (Numerics, Numerics),
 ) -> Result<Option<Switching>> {
     let ranks = route.map(Arc::as_ref);
+    let trial = Numerics::trial(kept_numerics, numerics);
     if let Some(limits) = limits {
-        return switch_whole(schedulers, ranks, served, (generation, schedule), limits)
-            .map(|()| None);
+        return switch_whole(
+            schedulers,
+            ranks,
+            served,
+            (generation, schedule),
+            limits,
+            (kept_numerics, trial),
+        )
+        .map(|()| None);
     }
     let kept = served.schedule();
     let set = at_boundary(schedulers, || {
@@ -1410,10 +1431,15 @@ pub(crate) fn switch(
             .map(|(inbox, _)| inbox.clone())
             .collect();
 
-        // A scheduler that refuses the schedule serves its own, and so do the others.
-        if let Err(failure) = every(replies, "the generation's schedule") {
-            let back = ask(&took, Message::RollbackSchedule)
-                .and_then(|replies| every(replies, "the previous schedule"));
+        // A scheduler that refuses the schedule, or that stopped before it took the trial's
+        // numerics, serves its own, and so do the others.
+        let taken =
+            every(replies, "the generation's schedule").and_then(|()| renumber(schedulers, trial));
+        if let Err(failure) = taken {
+            let back = renumber(schedulers, kept_numerics).and_then(|()| {
+                ask(&took, Message::RollbackSchedule)
+                    .and_then(|replies| every(replies, "the previous schedule"))
+            });
             if let Err(error) = back {
                 tracing::error!(%error, generation, "a scheduler did not serve its schedule again");
             }
@@ -1449,9 +1475,10 @@ pub(crate) fn switch(
                 );
                 served.set_schedule(kept);
                 served.set_kernels(kept);
+                let renumbered = renumber(schedulers, kept_numerics);
                 let schedules = ask(schedulers, Message::RollbackSchedule)
                     .and_then(|replies| every(replies, "the previous schedule"));
-                devices.and(schedules)
+                devices.and(renumbered).and(schedules)
             });
             if let Err(error) = back {
                 tracing::error!(%error, generation, "a switch that failed was not rolled back");
@@ -1464,20 +1491,23 @@ pub(crate) fn switch(
 /// [`switch`] of a generation of other graph options, whose runners' shapes switch whole: once
 /// every rank installed every bucket of the generation, every scheduler takes the schedule at one
 /// batch boundary, every rank switches to the generation whole, its shapes included, and
-/// the batches formed from there on carry `generation` as their stamps and fit `next`, the
-/// generation's limits ([`Message::SetGraphs`]). The trial begins with the boundary's end.
+/// the batches formed from there on carry `generation` as their stamps, fit `next`, the
+/// generation's limits ([`Message::SetGraphs`]), and key their blocks by `trial`, the trial's
+/// numerics ([`Message::Numerics`]). The trial begins with the boundary's end.
 ///
 /// # Errors
 ///
 /// As [`switch`]: a rank that did not prepare or switch, or a scheduler that refused the schedule,
 /// rolls the switch back, every scheduler serving its previous schedule within `kept`, the
-/// serving limits, and every rank the generation and the shapes that served.
+/// serving limits, under `kept_numerics`, and every rank the generation and the shapes that
+/// served.
 fn switch_whole(
     schedulers: &[Sender<Message>],
     route: Option<&Route>,
     served: &Generations,
     (generation, schedule): (u64, &(registry::Module, Option<registry::Module>)),
     (next, kept): (&Arc<GraphLimits>, &Arc<GraphLimits>),
+    (kept_numerics, trial): (Numerics, Numerics),
 ) -> Result<()> {
     let kept_generation = served.schedule();
     let give_back = || {
@@ -1537,6 +1567,7 @@ fn switch_whole(
         }
         served.set_schedule(generation);
         served.set_kernels(generation);
+        renumber(schedulers, trial)?;
         ask(schedulers, |reply| {
             Message::SetGraphs(Arc::clone(next), reply)
         })
@@ -1547,12 +1578,13 @@ fn switch_whole(
             give_back();
             served.set_schedule(kept_generation);
             served.set_kernels(kept_generation);
+            let renumbered = renumber(schedulers, kept_numerics);
             let limits = ask(schedulers, |reply| {
                 Message::SetGraphs(Arc::clone(kept), reply)
             });
             let schedules = ask(schedulers, Message::RollbackSchedule)
                 .and_then(|replies| every(replies, "the previous schedule"));
-            limits.map(drop).and(schedules)
+            renumbered.and(limits.map(drop)).and(schedules)
         });
         if let Err(error) = back {
             tracing::error!(%error, generation, "a switch that failed was not rolled back");
@@ -1709,7 +1741,10 @@ impl Drop for Switching {
 /// releases the generation it kept, behind the batches it holds and so after the kept
 /// generation's last one,
 /// the regions of the shapes the generation replaced are given back (`binding`), and every
-/// scheduler drops the schedule it kept.
+/// scheduler drops the schedule it kept. Every batch replays the generation's graphs from here
+/// on, so at one batch boundary every scheduler keys the blocks of its batches by `numerics`,
+/// what the generation's kernels compute with, when the trial keyed them by its own
+/// ([`Numerics::trial`]); `None` when the trial computed with the generation's numerics.
 ///
 /// # Errors
 ///
@@ -1719,6 +1754,7 @@ pub(crate) fn commit(
     route: Option<&Route>,
     (workers, binding): (&[Arc<Worker>], &WeightBinding),
     generation: u64,
+    numerics: Option<Numerics>,
 ) -> Result<()> {
     // A generation that changed no kernel holds nothing on the ranks to commit. Every bucket it
     // captures again is installed on every rank before the commit (`Switching::finish`), so the
@@ -1744,6 +1780,10 @@ pub(crate) fn commit(
             .send(Message::CommitSchedule)
             .map_err(|_| stopped(index))?;
     }
+    if let Some(numerics) = numerics {
+        at_boundary(schedulers, || renumber(schedulers, numerics))
+            .with_context(|| format!("keying the blocks of generation {generation}"))?;
+    }
     if let Err(error) = reclaim_at_boundary(schedulers, workers, binding) {
         tracing::warn!(generation, %error, "boundary reclamation after commit failed");
     }
@@ -1752,8 +1792,10 @@ pub(crate) fn commit(
 
 /// Ends the trial of generation `generation` against it (`Rollback`): at one batch boundary every
 /// worker serves `kept`, the generation the trial kept, again and releases `generation`'s
-/// graphs, the batches formed from here on carry `kept`, and every scheduler serves the schedule
-/// it kept again.
+/// graphs, the batches formed from here on carry `kept` and key their blocks by `numerics`, what
+/// the kept generation's kernels compute with, and every scheduler serves the schedule it kept
+/// again. No request keyed by the kept numerics finds a block the trial wrote, which the trial's
+/// numerics keyed ([`switch`]).
 ///
 /// A generation of other graph options rolls the runners' shapes back with it, and every
 /// scheduler forms its batches within `limits`, the kept generation's, from the boundary on; the
@@ -1769,7 +1811,7 @@ pub(crate) fn rollback(
     route: Option<&Route>,
     (workers, binding): (&[Arc<Worker>], &WeightBinding),
     served: &Generations,
-    (generation, kept): (u64, u64),
+    ((generation, kept), numerics): ((u64, u64), Numerics),
     limits: Option<&Arc<GraphLimits>>,
 ) -> Result<()> {
     at_boundary(schedulers, || {
@@ -1779,6 +1821,7 @@ pub(crate) fn rollback(
         );
         served.set_kernels(kept);
         served.set_schedule(kept);
+        let renumbered = renumber(schedulers, numerics);
 
         let shaped = match limits {
             Some(limits) => ask(schedulers, |reply| {
@@ -1800,8 +1843,23 @@ pub(crate) fn rollback(
         {
             tracing::warn!(generation, %error, "boundary reclamation after rollback failed");
         }
-        devices.and(shaped).and(schedules).and(regions).and(models)
+        devices
+            .and(renumbered)
+            .and(shaped)
+            .and(schedules)
+            .and(regions)
+            .and(models)
     })
+}
+
+/// Has every scheduler key the blocks of the batches it forms from here on by `numerics`
+/// (`Message::Numerics`), within a boundary of every scheduler that its caller holds.
+///
+/// # Errors
+///
+/// A scheduler that stopped.
+fn renumber(schedulers: &[Sender<Message>], numerics: Numerics) -> Result<()> {
+    ask(schedulers, |reply| Message::Numerics(numerics, reply)).map(drop)
 }
 
 /// Reclaims evicted GPU module images (LRU cap), retired page-locked buffers, deferred CUDA

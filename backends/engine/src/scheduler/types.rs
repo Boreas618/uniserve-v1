@@ -15,7 +15,7 @@ use proto::request::{Event, FinishReason, MigrationCause, RequestId};
 use storage::QueuePair;
 use storage::runtime::{self, GroupId, OwnerId};
 
-use crate::batch::{Batch, BatchId, BatchOutput, Capacity};
+use crate::batch::{Batch, BatchId, BatchOutput, Capacity, Numerics};
 
 /// The tracing target of each step's trace line (`schedule.rs`, `mod.rs`).
 pub(super) const STEPS: &str = "engine::scheduler::steps";
@@ -178,6 +178,10 @@ pub enum Message {
     RollbackSchedule(Sender<Result<(), Error>>),
     /// Drop the schedule kept for rollback.
     CommitSchedule,
+    /// Key every block from the next batch on by the numerics the batches compute with from
+    /// there: a generation's switch, its commit and its rollback, at a boundary of every
+    /// scheduler (`Kv::renumber`). The reply is sent once the scheduler took them.
+    Numerics(Numerics, Sender<()>),
     /// Form every batch from the next step on within what a kernel generation's graphs capture
     /// (`GraphLimits`): the generation of other graph options that switches, or the one a
     /// rollback serves again. The reply is sent once the scheduler took them.

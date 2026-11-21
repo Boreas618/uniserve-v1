@@ -56,7 +56,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use crate::batch::{Capacity, Generations};
+use crate::batch::{Capacity, Generations, Numerics};
 use crate::executor::Route;
 use crate::executor::messages::{FromPeer, MainProcessResponse};
 use crate::executor::peers::{Liveness, PendingResponse, Remote};
@@ -107,6 +107,10 @@ pub struct Engine {
     pub(crate) max_running_requests: usize,
     /// The generation batches are assembled for, which the schedulers read and a switch moves.
     pub(crate) served: Arc<Generations>,
+    /// What the serving generation's kernels compute with, which every scheduler binds its keys
+    /// to (`Message::Numerics`): another generation's from its commit on. A peer, which runs no
+    /// scheduler, holds its own computation of them.
+    pub(crate) numerics: Numerics,
     /// What ends the session with the buffer pool once the workers have stopped: the head's
     /// `Close`, or whatever stands for the buffer pool in its place.
     pub(crate) session: Box<dyn FnOnce() -> Result<()> + Send>,
@@ -202,9 +206,10 @@ impl Engine {
     /// `pairs` and the executor `executor_of(index, groups, inbox)` gives it: the executor of
     /// its worker groups `groups`, which sends to its channel `inbox`, and the shadow pass over
     /// its batches. `capacities` is what each worker group of the session serves, by its number;
-    /// `schedule` the first generation's modules, its built-in packages' module and its
-    /// deployment's module, whose schedule every scheduler serves over the built-in one (none for
-    /// the built-in schedule alone), and `model` the checkpoint whose model the
+    /// the first generation is its modules, its built-in packages' module and its deployment's
+    /// module, whose schedule every scheduler serves over the built-in one (none for the built-in
+    /// schedule alone), with the numerics its kernels compute with, which every scheduler binds
+    /// its keys to; and `model` the checkpoint whose model the
     /// executors compute, which a text deployment's schedulers ask what each request computes next
     /// (none for executors that compute no model); `session` what ends the session.
     ///
@@ -227,8 +232,8 @@ impl Engine {
         opened: &Opened,
         pairs: Vec<QueuePair>,
         capacities: Vec<(GroupId, Capacity)>,
-        (schedule, model): (
-            (registry::Module, Option<registry::Module>),
+        ((builtins, module, numerics), model): (
+            (registry::Module, Option<registry::Module>, Numerics),
             Option<Arc<nn::Checkpoint>>,
         ),
         mut executor_of: impl FnMut(
@@ -308,7 +313,7 @@ impl Engine {
                 index,
                 pair,
                 groups,
-                schedule.clone(),
+                (builtins.clone(), module.clone(), numerics),
                 executor,
                 output,
                 Arc::clone(&served),
@@ -354,6 +359,7 @@ impl Engine {
             tuning,
             max_running_requests,
             served,
+            numerics,
             session,
             workers: Vec::new(),
             groups: None,
@@ -430,6 +436,7 @@ impl Engine {
             tuning: _,
             max_running_requests: _,
             served: _,
+            numerics: _,
             shares_regions: _,
         } = self;
         let mut result: Result<()> = Ok(());
@@ -522,13 +529,24 @@ impl Engine {
     }
 }
 
+/// The threads that load the first generation's packages while the ranks start: their modules,
+/// every scheduler's schedule being registered from them
+/// ([`crate::process::generation::schedule`]), and the device slices of the modules
+/// ([`crate::modules::slices`]).
+pub(crate) type Loading = (
+    JoinHandle<Result<(registry::Module, Option<registry::Module>)>>,
+    JoinHandle<Result<(String, Option<String>)>>,
+);
+
 /// Starts the epoch `launch` describes on this node: its ranks, the session with the buffer
 /// pool, the workers and the schedulers (module documentation). Its ranks' storage is at the
 /// Storage Server the daemon's claim responded with (`storage`), their kernels are compiled
-/// through the compile cache, and `schedule` is the launch's built-in packages' module and
+/// through the compile cache, and `schedule` loads the launch's built-in packages' module and
 /// deployment's module, every scheduler's schedule being registered from them
-/// ([`crate::process::generation::schedule`]). `liveness` is what a lost peer link marks; an
-/// engine of one main process holds it nowhere.
+/// ([`crate::process::generation::schedule`]), and their device slices
+/// ([`crate::modules::slices`]), of which the numerics every scheduler binds its keys to are
+/// computed once the start's build is known ([`crate::modules::numerics`]). `liveness` is what a
+/// lost peer link marks; an engine of one main process holds it nowhere.
 ///
 /// The ranks load onto the meta device when the launch's `engine_config.device.device` is
 /// `meta`: nothing is allocated, no kernel is resolved, and the generation served holds none.
@@ -546,7 +564,7 @@ impl Engine {
 pub(crate) fn start(
     launch: &EngineArgs,
     storage: &crate::memory::client::StorageLaunch,
-    schedule: std::thread::JoinHandle<Result<(registry::Module, Option<registry::Module>)>>,
+    (schedule, slices): Loading,
     liveness: Arc<Liveness>,
     room: Arc<dyn RoomAsk>,
 ) -> Result<Engine> {
@@ -647,8 +665,25 @@ pub(crate) fn start(
         }
     };
     let mut ranks = load_ranks(model_runner.ranks()?, backing, launch, meeting)?;
+
+    // The device slices were built beside the ranks' load; the build the kernels compile for is
+    // the compiler's.
+    let slices = slices
+        .join()
+        .map_err(|_| anyhow::anyhow!("building the packages' device slices panicked"))??;
+    let packages = (
+        &launch.engine_config.builtins,
+        launch.engine_config.package.as_ref(),
+    );
+    let numerics = crate::modules::numerics(packages, &slices);
     if let Some(channel) = upstream {
-        return start_peer(launch, storage, (&model_runner, ranks), channel, liveness);
+        return start_peer(
+            launch,
+            storage,
+            (&model_runner, ranks),
+            (channel, numerics),
+            liveness,
+        );
     }
 
     // The session, opened before the ranks map memory: its device KV regions state no segment.
@@ -775,13 +810,17 @@ pub(crate) fn start(
     // replica of another host borrows it.
     let mut lending = launch.clone();
     lending.engine_config.scheduler.storage = storage.tcp.clone();
+    let (builtins, module) = schedule;
     let mut engine = Engine::new(
         &lending,
         &open,
         &opened,
         pairs,
         capacities,
-        (schedule, Some(Arc::new(model_runner.checkpoint_read()?))),
+        (
+            (builtins, module, numerics),
+            Some(Arc::new(model_runner.checkpoint_read()?)),
+        ),
         |_, groups, inbox| {
             let shadow = Arc::new(Mutex::new(Shadow::over(groups.to_vec())));
             let groups =
@@ -892,7 +931,8 @@ fn agree(created: &mut Vec<(String, Segments)>, region: String, segments: Segmen
 /// hold, which the scheduler node's start asks for once every rank is warm.
 ///
 /// The engine of a peer holds no scheduler and no session head: the scheduler node's schedulers
-/// drive its ranks, and its `session` closes the host regions' session at its host.
+/// drive its ranks, and its `session` closes the host regions' session at its host. It holds
+/// `numerics`, what its kernels compute with, as the generation its updates keep.
 ///
 /// # Errors
 ///
@@ -901,7 +941,7 @@ fn start_peer(
     launch: &EngineArgs,
     storage: &StorageLaunch,
     (model_runner, mut ranks): (&ModelRunner, Vec<LoadedRank>),
-    mut channel: service::Connection,
+    (mut channel, numerics): (service::Connection, Numerics),
     liveness: Arc<Liveness>,
 ) -> Result<Engine> {
     let (id, open, opened) = crate::executor::peers::session(&mut channel)?;
@@ -1007,6 +1047,7 @@ fn start_peer(
         // its ranks' slots, and the peer states the launch's bound.
         max_running_requests: launch.engine_config.max_running_requests.get(),
         served: Arc::new(Generations::new(FIRST_GENERATION, FIRST_GENERATION)),
+        numerics,
         session,
         workers,
         groups: Some(route),

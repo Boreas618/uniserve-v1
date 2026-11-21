@@ -58,7 +58,9 @@ impl MainProcess {
     pub(super) fn engine_info(&self) -> Option<wire::EngineInfo> {
         let engine = self.engine.as_ref()?;
 
-        // The seeds of every cache group the rank computes.
+        // The seeds of every cache group the rank computes, bound to the numerics the serving
+        // generation computes with, as the schedulers root the chains of its blocks at them: two
+        // epochs state equal seeds only where their weights, page layouts and numerics agree.
         let prefix_seeds = engine
             .capacities
             .iter()
@@ -68,7 +70,7 @@ impl MainProcess {
                 capacity
                     .seeds
                     .iter()
-                    .map(|seed| seed.0.to_vec())
+                    .map(|seed| engine.numerics.key(seed).0.to_vec())
                     .collect()
             })
             .unwrap_or_default();

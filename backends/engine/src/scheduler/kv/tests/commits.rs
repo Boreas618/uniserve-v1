@@ -812,11 +812,13 @@ fn an_encoder_output_is_pinned_where_cached_and_else_allocated_and_committed_onc
     if let proto::request::Request::Generation(input) = &mut session.row_mut(id).input {
         input.multimodal_inputs.images = vec![image];
     }
-    // SD §4.3: the output's key covers the image's digest, and no draw.
+    // SD §4.3: the output's key covers the image's digest, and no draw, bound to the numerics
+    // that encode it.
     let mut inputs = Digest::new(b"image-encoding");
     inputs.bytes(&[9; 32]);
     inputs.number(0);
-    let key = Key(encoder_output("vision_features", "", &inputs.finish()));
+    let content = Key(encoder_output("vision_features", "", &inputs.finish()));
+    let key = crate::scheduler::tests::numerics().key(&content);
     let encodings = session.scheduler.kv.encodings_of(session.row(id));
     assert_eq!(encodings, [(key, None)]);
     session.row_mut(id).encodings = encodings;

@@ -183,8 +183,12 @@ fn start(launch: &EngineArgs, fixture: Fixture) -> Result<Engine> {
         pairs,
         capacities,
         // The schedulers serve the built-in schedule of the source tree's built-in packages
-        // (`crate::builtins`), and the fakes compute no model, which they would ask of.
-        ((registry::tree_builtins()?.clone(), None), None),
+        // (`crate::builtins`) under the fakes' numerics, and the fakes compute no model, which
+        // they would ask of.
+        (
+            (registry::tree_builtins()?.clone(), None, crate::numerics()),
+            None,
+        ),
         |index, _, inbox| {
             let fake = fakes
                 .get(index)

@@ -527,6 +527,39 @@ pub(crate) fn slice(package: Option<&proto::config::Package>) -> nn::Result<Opti
     Ok(Some(digest))
 }
 
+/// The device slices of the modules of `builtins` and of `package` ([`slice`]), `None` for no
+/// package: the device code of a generation of them, of which its numerics are computed
+/// ([`numerics`]).
+///
+/// # Errors
+///
+/// A crate that does not build, or a module that does not compile.
+pub(crate) fn slices(
+    builtins: &proto::config::Package,
+    package: Option<&proto::config::Package>,
+) -> nn::Result<(String, Option<String>)> {
+    let sliced = |package: &proto::config::Package| {
+        slice(Some(package))?
+            .ok_or_else(|| refused(format!("{} has no device slice", package.directory)))
+    };
+    let deployed = package.map(sliced).transpose()?;
+    Ok((sliced(builtins)?, deployed))
+}
+
+/// The numerics a generation of the packages `builtins` and `package`, whose modules' device
+/// slices are `slices` ([`slices`]), computes with on this process's devices: their device
+/// slices, the kernel sources they record and the build the process compiles its kernels for
+/// ([`kernels::build`]).
+pub(crate) fn numerics(
+    (builtins, package): (&proto::config::Package, Option<&proto::config::Package>),
+    (built, deployed): &(String, Option<String>),
+) -> crate::batch::Numerics {
+    let deployment = package
+        .zip(deployed.as_deref())
+        .map(|(package, slice)| (slice, &package.kernels));
+    crate::batch::Numerics::of(&kernels::build(), (built, &builtins.kernels), deployment)
+}
+
 /// Whether a generation of the packages `target` (the built-in packages and the deployment's)
 /// computes on the devices as one of `serving` does, so that replacing `serving` with `target`
 /// is a program, which changes host code alone: every layer's module has the same device slice

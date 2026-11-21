@@ -8,6 +8,7 @@ use crate::worker::completion::Status;
 use super::{
     commit, reclaim_at_boundary, reclaim_local, rollback, shadow as shadow_pass, switch,
 };
+use crate::batch::Numerics;
 use crate::executor::Shadow;
 use crate::executor::tests::{Behaviour, GROUP, behaving};
 use crate::process::epoch::ask;
@@ -79,6 +80,15 @@ fn trapping() -> registry::Module {
     registry::Module::new(&wat::parse_str(&text).unwrap()).unwrap()
 }
 
+/// What the kernels of generation `generation` compute with: generation 1's are those every
+/// scheduler of the node started with, and every later generation computes otherwise.
+fn numerics(generation: u64) -> Numerics {
+    match generation {
+        1 => crate::scheduler::tests::numerics(),
+        _ => Numerics(storage::Key([u8::try_from(generation).unwrap(); 32])),
+    }
+}
+
 /// The modules of a generation that serves the source tree's built-in packages and `module`.
 fn modules(module: Option<registry::Module>) -> (registry::Module, Option<registry::Module>) {
     let builtins = registry::tree_builtins().expect("the built-in packages build");
@@ -97,6 +107,7 @@ fn on_trial() -> Node {
         (2, Box::new(drop)),
         &modules(None),
         None,
+        (numerics(1), numerics(2)),
     )
     .unwrap();
     // Every bucket switched with the generation: nothing goes on during the trial.
@@ -125,6 +136,7 @@ fn a_commit_leaves_the_generation_on_trial_alone() {
         Some(&node.route),
         (&node.workers, &node.binding),
         2,
+        Some(numerics(2)),
     )
     .unwrap();
     assert_eq!(node.served.kernels(), 2);
@@ -142,7 +154,7 @@ fn a_rollback_leaves_the_kept_generation_alone() {
         Some(&node.route),
         (&node.workers, &node.binding),
         &node.served,
-        (2, 1),
+        ((2, 1), numerics(1)),
         None,
     )
     .unwrap();
@@ -166,6 +178,7 @@ fn a_schedule_a_scheduler_refuses_rolls_the_switch_back() {
         (2, Box::new(drop)),
         &refused,
         None,
+        (numerics(1), numerics(2)),
     );
     assert!(failed.is_err());
 

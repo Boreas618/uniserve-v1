@@ -19,7 +19,8 @@
 //! [`Capacity`] is what a worker group's workers serve, stated once they are ready, with the cache
 //! groups it names ([`cache`]) and a media group's pipeline, whose products a request's phases
 //! write and read (`uniserve::video`); [`philox`] holds the counter-based draws a sampled row's
-//! random value comes from. A media read's row carries its request's condition media and a
+//! random value comes from, and [`Numerics`] names what a kernel generation's forwards compute
+//! with, which the keys of the blocks they write are bound to. A media read's row carries its request's condition media and a
 //! muxing call's output its generated artifact ([`MediaOutput`]), each a sealed memory file the
 //! process shares.
 
@@ -83,9 +84,11 @@ macro_rules! ensure_valid {
 pub mod cache;
 pub mod capacity;
 pub(crate) mod columns;
+pub mod numerics;
 pub mod philox;
 
 pub use capacity::Capacity;
+pub use numerics::Numerics;
 
 /// The scheduler's name for one batch, unique within an epoch.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]

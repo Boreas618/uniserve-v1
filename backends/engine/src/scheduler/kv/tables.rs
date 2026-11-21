@@ -49,9 +49,10 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::time::Instant;
 
+use crate::batch::Numerics;
 use crate::batch::cache::{ContextPolicy, LIVE, state_blocks};
 use proto::config::{KvCacheConfig, SchedulerConfig};
-use proto::request::ImageEncoder;
+use proto::request::{ImageEncoder, RequestId};
 use storage::Key;
 use storage::key::{Digest, encoder_output, page_key, page_root};
 use storage::runtime::{self, GroupId, OwnerId};
@@ -430,16 +431,31 @@ impl Kv {
     }
 
     /// The key every chain of class `class` starts from (SD §4.3): the root of the request's
-    /// seed for the class, its `state_seeds` override or the scheduler's, under its isolation
-    /// key.
+    /// seed for the class under its isolation key. The seed is its `state_seeds` override, the
+    /// seed of the epoch whose state it continues, which that epoch bound to its own numerics;
+    /// or the scheduler's page seed of the class bound to the numerics it serves
+    /// ([`Numerics::key`]), so a chain names the kernels that compute its blocks.
     fn root(&self, request: &Request, class: u32) -> Key {
         let cache = request.generation().map(|input| &input.cache);
         let stated = cache.and_then(|cache| cache.state_seeds.get(class as usize));
-        let seed = stated
-            .map(|seed| Key(*seed))
-            .or_else(|| self.seeds.get(class as usize).copied())
-            .unwrap_or(Key([0; 32]));
+        let seed = match stated {
+            Some(seed) => Key(*seed),
+            None => {
+                let seed = self.seeds.get(class as usize).copied();
+                self.numerics.key(&seed.unwrap_or(Key([0; 32])))
+            }
+        };
         page_root(&seed, cache.and_then(|cache| cache.isolation_key))
+    }
+
+    /// The tokens up to which `request`'s chains may name its blocks: those the numerics its
+    /// keys are bound to computed, for a request keyed under other numerics than the serving
+    /// ones ([`Kv::renumber`]); every token otherwise.
+    fn keyed_tokens(&self, request: &Request) -> u32 {
+        match self.stopped.get(&request.id) {
+            Some(Some(computed)) => *computed,
+            _ => u32::MAX,
+        }
     }
 
     /// Per cache class, the key of every complete block of a token request's `token_ids`
@@ -452,16 +468,17 @@ impl Kv {
     }
 
     /// Extends each chain of `keys` over the complete blocks of the request's tokens it does not
-    /// cover yet.
+    /// cover yet, up to the tokens its keys may name ([`Kv::keyed_tokens`]).
     fn chain(&self, request: &Request, keys: &mut [Vec<Key>], groups: &[WorkerGroup]) {
         if !keyed(request) {
             return;
         }
         let tokens = &request.token_ids;
+        let keyed = (self.keyed_tokens(request) as usize).min(tokens.len());
         let shapes = shapes(request, groups).iter().zip(keys.iter_mut());
         for (class, (&(_, block), chain)) in (0u32..).zip(shapes) {
             let block = block as usize;
-            let complete = tokens.len() / block.max(1);
+            let complete = keyed / block.max(1);
             let mut parent = match chain.last() {
                 Some(key) => *key,
                 None => self.root(request, class),
@@ -484,14 +501,118 @@ impl Kv {
         request.keys = keys;
     }
 
+    /// Keys every block from the next batch on by `numerics` (`Message::Numerics`): another
+    /// generation's kernels, or a trial's ([`Numerics::trial`]). The scheduler calls it with
+    /// nothing in flight, at a boundary of its batches, for every request it holds. A request
+    /// keyed under the numerics that served publishes no block the new ones compute (SD §4.3):
+    ///
+    /// - a queued request that holds nothing drops its keys and its encoder outputs' keys, which
+    ///   its admission computes again under the new numerics;
+    /// - a request whose admission is in flight reads the hit its keys find, and its chains stop
+    ///   at that hit once it is admitted ([`Kv::admitted`]);
+    /// - any other request stops its chains at the tokens it computed ([`Kv::keyed_tokens`]),
+    ///   which the numerics its keys are bound to computed, and keys its encoder outputs not held
+    ///   yet, which the new numerics encode, by them.
+    ///
+    /// A request keyed under other numerics already keeps the tokens it was stopped at, which no
+    /// later change raises. Numerics equal to the serving ones change nothing.
+    pub(crate) fn renumber<'a>(
+        &mut self,
+        numerics: Numerics,
+        requests: impl IntoIterator<Item = &'a mut Request>,
+        groups: &[WorkerGroup],
+    ) {
+        if numerics == self.numerics {
+            return;
+        }
+        self.numerics = numerics;
+
+        for request in requests {
+            if request.keys.is_empty() && request.encodings.is_empty() {
+                continue;
+            }
+            match request.status {
+                RequestStatus::Finished => {}
+                RequestStatus::Waiting if request.queued => {
+                    request.keys.clear();
+                    request.encodings.clear();
+                    self.stopped.remove(&request.id);
+                }
+                RequestStatus::WaitingForRemoteKvs if request.queued => {
+                    self.stopped.entry(request.id).or_insert(None);
+                }
+                _ => {
+                    let computed = request.num_computed_tokens;
+                    let held = self.stopped.entry(request.id).or_insert(Some(computed));
+                    let stopped = held.map_or(computed, |held| held.min(computed));
+                    *held = Some(stopped);
+                    self.stop_keys(request, stopped, groups);
+                }
+            }
+        }
+    }
+
+    /// The admission of `request` ended in a hit of `num_cached_tokens`: a request whose
+    /// admission was in flight when the numerics changed ([`Kv::renumber`]) stops its chains
+    /// there, which is what its keys found, and keys its encoder outputs not held by the
+    /// numerics that encode them.
+    pub(crate) fn admitted(&mut self, request: &mut Request, groups: &[WorkerGroup]) {
+        let Some(held) = self.stopped.get_mut(&request.id) else {
+            return;
+        };
+        if held.is_none() {
+            let hit = request.num_cached_tokens;
+            *held = Some(hit);
+            self.stop_keys(request, hit, groups);
+        }
+    }
+
+    /// `request`'s admission returned to the waiting queue with nothing held: one whose
+    /// admission was in flight when the numerics changed drops its keys, which its next
+    /// admission computes again under the serving numerics.
+    pub(crate) fn requeued(&mut self, request: &mut Request) {
+        if self.stopped.get(&request.id) == Some(&None) {
+            request.keys.clear();
+            request.encodings.clear();
+            self.stopped.remove(&request.id);
+        }
+    }
+
+    /// Forgets request `id`, which left the scheduler.
+    pub(crate) fn forget(&mut self, id: RequestId) {
+        self.stopped.remove(&id);
+    }
+
+    /// Stops `request`'s chains at token `stopped` (every block of a class's chain ends at or
+    /// before it) and keys the encoder outputs it holds no position of yet by the serving
+    /// numerics. The blocks it holds read-only lie before the tokens it computed, so the keys
+    /// of every one stay.
+    fn stop_keys(&self, request: &mut Request, stopped: u32, groups: &[WorkerGroup]) {
+        let shapes = shapes(request, groups).iter().zip(request.keys.iter_mut());
+        for (&(_, block), chain) in shapes {
+            chain.truncate((stopped / block.max(1)) as usize);
+        }
+
+        let keyed = self.encodings_of(request);
+        for (entry, (key, _)) in request.encodings.iter_mut().zip(keyed) {
+            if entry.1.is_none() {
+                entry.0 = key;
+            }
+        }
+    }
+
     /// The key of a request's partial last block of class `class` when its tokens end at `end`
     /// (SD §4.3 "A tail"): the key of `token_ids[full * block..end]` after its complete blocks.
+    /// `None` past the tokens its keys may name ([`Kv::keyed_tokens`]).
     pub(super) fn tail_key(
         &self,
         request: &Request,
         (class, end): (usize, u32),
         groups: &[WorkerGroup],
     ) -> Option<Key> {
+        if end > self.keyed_tokens(request) {
+            return None;
+        }
         let &(_, block) = shapes(request, groups).get(class)?;
         let full = end / block;
         let parent = match full.checked_sub(1) {
@@ -505,8 +626,9 @@ impl Kv {
     }
 
     /// The key of each encoder output of a request, with no position held yet (SD §4.3),
-    /// `encoder_output(name, identity, inputs)`, `identity` being that of the weights that compute
-    /// the scheduler's encoder outputs (`Kv::encoder_identity`). A token request's outputs are its
+    /// `encoder_output(name, identity, inputs)` bound to the numerics the scheduler serves
+    /// ([`Numerics::key`]), `identity` being that of the weights that compute the scheduler's
+    /// encoder outputs (`Kv::encoder_identity`). A token request's outputs are its
     /// images', in context order, each over the image's digest and, for an encoder that samples
     /// its posterior, the input's draw among the request's latent encodings under a seed of 0
     /// (`S/encodings.rs:35-72`); no group states an encoder that samples yet, so none has a draw.
@@ -534,7 +656,8 @@ impl Kv {
                 draws += u64::from(encoder.encoder == ImageEncoder::Latent);
                 let inputs = digest.finish();
                 let identity = &self.encoder_identity;
-                keys.push((Key(encoder_output(name, identity, &inputs)), None));
+                let content = Key(encoder_output(name, identity, &inputs));
+                keys.push((self.numerics.key(&content), None));
             }
         }
         keys
