@@ -57,9 +57,12 @@ pub enum Refusal {
 /// Everything that reaches the ledger.
 ///
 /// The core's own operations (draw, free, lend, commit, publish, reclaim, mount, unmount) are
-/// plain values. Every response to a loan is made only by consuming or reading the [`Loan`] it
-/// answers ([`Loan::returned`], [`Loan::rearranged`], [`Loan::act`]): its payload's fields are
-/// private and it has no public constructor.
+/// plain values. Every response to a loan is made only by consuming or reading the token it
+/// answers: the borrower's [`Loan`] ([`Loan::returned`], [`Loan::rearranged`], [`Loan::act`]),
+/// the lender's [`Watch`] over the borrower ([`Watch::exited`], [`Watch::expired`],
+/// [`Watch::timed_out`]) or a [`Fence`] ([`Fence::revoked`]). Its payload's fields are private
+/// and it has no public constructor, so evidence of a borrower's end is a value only the lender's
+/// side constructs, and only from what proves the end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Input {
     /// Creates `resource` by drawing `amount` units from `quota` (Rule 1).
@@ -84,6 +87,39 @@ pub enum Input {
     Return(Return),
     /// A decision's answer; from [`Loan::rearranged`].
     Rearrange(Rearrangement),
+    /// Evidence that a loan's borrower ended without returning; from [`Watch::exited`] or
+    /// [`Fence::revoked`]. The loan ends: its shares and rights return, and every whole it held
+    /// returns with its content undefined.
+    End(Evidence),
+    /// A plugin call ended without an answer; from [`Watch::expired`]. The loan ends as on
+    /// evidence, and the mount point of a decision falls back.
+    Expire(Expiry),
+    /// A loan's borrower passed its time bound; from [`Watch::timed_out`]. It is a report, not
+    /// evidence (Rule 3): the loan stays, and the ledger asks for the borrower to be fenced.
+    TimedOut(Timeout),
+}
+
+/// Evidence that a borrower ended: the exit status of the local process that held the loan, or
+/// confirmation that a fenced borrower's access was revoked; only [`Watch::exited`] and
+/// [`Fence::revoked`] make one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Evidence {
+    generation: Generation,
+    /// The exit status for a local process; `None` for a completed revocation.
+    status: Option<i32>,
+}
+
+// NAME-PENDING: Expiry
+/// The end of a plugin call that gave no answer; only [`Watch::expired`] makes one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Expiry {
+    generation: Generation,
+}
+
+/// A report that a borrower passed its time bound; only [`Watch::timed_out`] makes one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timeout {
+    generation: Generation,
 }
 
 /// An action a holder asks to take through a fragment (Definition 3); only [`Loan::act`] makes
@@ -112,13 +148,21 @@ pub struct Rearrangement {
 
 /// Everything the ledger asks a backend to do, and what it records.
 ///
-/// A [`Loan`] is a value only the ledger constructs (private fields, no public constructor) and is
-/// not `Clone`: a borrower acts only under a loan it was handed, and answers it only by consuming
-/// it. The records (`Allowed`, `Mounted`, `Refused`) permit nothing.
+/// A [`Loan`], a [`Watch`] and a [`Fence`] are values only the ledger constructs (private fields,
+/// no public constructor) and are not `Clone`: a borrower acts only under a loan it was handed and
+/// answers it only by consuming it, and the lender's side reports a borrower's end only by
+/// consuming the watch or fence of that loan. The records (`Allowed`, `Mounted`, `Refused`)
+/// permit nothing.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Output {
     /// A loan to its borrower.
     Lent(Loan),
+    /// The lender's watch over the borrower of a loan whose term is not a mount: to whoever
+    /// observes the borrower's end (the runtime that runs a call, the supervisor of a backend
+    /// process, the transfer backend of a remote host).
+    Watch(Watch),
+    /// Fence the borrower of a loan that timed out, so its late writes have no effect.
+    Fence(Fence),
     /// The action may be taken: the actor holds a fragment that permits it.
     Allowed(Action),
     /// The implementation now mounted at `point`, if any.
@@ -134,6 +178,56 @@ pub struct Loan {
     holder: Holder,
     term: Term,
     items: Vec<(ResourceId, Access)>,
+}
+
+// NAME-PENDING: Watch
+/// The lender's watch over a loan's borrower: the only way to report the borrower's end without
+/// its return.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Watch {
+    generation: Generation,
+    term: Term,
+}
+
+/// A request to fence a loan's borrower: revoke its access (a remote host's memory registration,
+/// a local process), after which its late writes have no effect.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Fence {
+    generation: Generation,
+}
+
+impl Evidence {
+    pub closed spec fn spec_generation(&self) -> Generation {
+        self.generation
+    }
+
+    pub closed spec fn spec_status(&self) -> Option<i32> {
+        self.status
+    }
+}
+
+impl Expiry {
+    pub closed spec fn spec_generation(&self) -> Generation {
+        self.generation
+    }
+}
+
+impl Timeout {
+    pub closed spec fn spec_generation(&self) -> Generation {
+        self.generation
+    }
+}
+
+impl Watch {
+    pub closed spec fn spec_new(generation: Generation, term: Term) -> Watch {
+        Watch { generation, term }
+    }
+}
+
+impl Fence {
+    pub closed spec fn spec_new(generation: Generation) -> Fence {
+        Fence { generation }
+    }
 }
 
 impl Action {
@@ -329,7 +423,8 @@ pub open spec fn allowed(
     &&& permits(m.fragments[(g, resource)].access, access)
 }
 
-/// The outputs of a loan: the loan itself, to its borrower.
+/// The outputs of a loan: the loan itself, to its borrower, and unless its term is a mount, the
+/// lender's watch over the borrower.
 pub open spec fn lend_outputs(
     out: Seq<Output>,
     g: Generation,
@@ -337,7 +432,21 @@ pub open spec fn lend_outputs(
     term: Term,
     items: Vec<(ResourceId, Access)>,
 ) -> Seq<Output> {
-    out.push(Output::Lent(Loan::spec_new(g, holder, term, items)))
+    let lent = out.push(Output::Lent(Loan::spec_new(g, holder, term, items)));
+    if term == Term::Mount {
+        lent
+    } else {
+        lent.push(Output::Watch(Watch::spec_new(g, term)))
+    }
+}
+
+/// Evidence fits the term it ends: an exit status ends a loan to a local backend process; a
+/// completed revocation ends a loan to a backend or to a remote host.
+pub open spec fn evidence_fits(status: Option<i32>, term: Term) -> bool {
+    match status {
+        Some(_) => term == Term::Completion,
+        None => term == Term::Completion || term == Term::CrossHost,
+    }
 }
 
 /// The ledger's step relation: an accepted input changes the state by its transition and gives
@@ -427,6 +536,31 @@ pub open spec fn step(pre: Ledger, post: Ledger, input: Input) -> bool {
                 x.spec_picks(),
             ) {
                 ends(pre, post, g, false, pick_map(x.spec_picks()), false)
+            } else {
+                refused(pre, post)
+            }
+        },
+        Input::End(e) => {
+            let g = e.spec_generation();
+            if m.loans.contains_key(g) && evidence_fits(e.spec_status(), m.loans[g].term) {
+                ends(pre, post, g, true, Map::empty(), false)
+            } else {
+                refused(pre, post)
+            }
+        },
+        Input::Expire(x) => {
+            let g = x.spec_generation();
+            if m.loans.contains_key(g) && m.loans[g].term == Term::Call {
+                ends(pre, post, g, true, Map::empty(), true)
+            } else {
+                refused(pre, post)
+            }
+        },
+        Input::TimedOut(t) => {
+            let g = t.spec_generation();
+            if m.loans.contains_key(g) && (m.loans[g].term == Term::Completion || m.loans[g].term
+                == Term::CrossHost) {
+                n == m && out2 == out.push(Output::Fence(Fence::spec_new(g)))
             } else {
                 refused(pre, post)
             }
@@ -1034,6 +1168,13 @@ impl Ledger {
                 let g = self.next;
                 self.lend_checked(holder, term, share, &items);
                 self.outputs.push_back(Output::Lent(Loan { generation: g, holder, term, items }));
+                let mounted = match term {
+                    Term::Mount => true,
+                    _ => false,
+                };
+                if !mounted {
+                    self.outputs.push_back(Output::Watch(Watch { generation: g, term }));
+                }
             },
         }
     }
@@ -1647,6 +1788,98 @@ impl Ledger {
         }
         self.end_loan(g, false, &picks, false);
     }
+
+    /// Ends a loan on evidence of its borrower's end: shares and rights return as they were, and
+    /// every whole returns with its content undefined, since the borrower may have stopped in the
+    /// middle of a write.
+    fn take_end(&mut self, e: Evidence)
+        requires
+            old(self).wf(),
+            inv(old(self).model()),
+        ensures
+            final(self).wf(),
+            inv(final(self).model()),
+            step(*old(self), *final(self), Input::End(e)),
+    {
+        let g = e.generation;
+        let term = match self.loans.get(&g) {
+            Some(l) => l.term,
+            None => {
+                self.refuse(Refusal::UnknownLoan(g));
+                return ;
+            },
+        };
+        let fits = match (e.status, term) {
+            (Some(_), Term::Completion) => true,
+            (None, Term::Completion) => true,
+            (None, Term::CrossHost) => true,
+            _ => false,
+        };
+        if !fits {
+            self.refuse(Refusal::WrongTerm(g));
+            return ;
+        }
+        let picks: DenseMap<ResourceId, ResourceId> = DenseMap::new();
+        self.end_loan(g, true, &picks, false);
+    }
+
+    /// Ends a plugin call that gave no answer: as on evidence, and a decision's mount point falls
+    /// back to the implementation it covered once no decision holds a share of it.
+    fn take_expire(&mut self, x: Expiry)
+        requires
+            old(self).wf(),
+            inv(old(self).model()),
+        ensures
+            final(self).wf(),
+            inv(final(self).model()),
+            step(*old(self), *final(self), Input::Expire(x)),
+    {
+        let g = x.generation;
+        let term = match self.loans.get(&g) {
+            Some(l) => l.term,
+            None => {
+                self.refuse(Refusal::UnknownLoan(g));
+                return ;
+            },
+        };
+        if !is_call(term) {
+            self.refuse(Refusal::WrongTerm(g));
+            return ;
+        }
+        let picks: DenseMap<ResourceId, ResourceId> = DenseMap::new();
+        self.end_loan(g, true, &picks, true);
+    }
+
+    /// A timeout is a report, never the end of a loan: the ledger asks for the borrower to be
+    /// fenced and keeps every fragment lent until evidence of its end arrives.
+    fn take_timed_out(&mut self, t: Timeout)
+        requires
+            old(self).wf(),
+            inv(old(self).model()),
+        ensures
+            final(self).wf(),
+            inv(final(self).model()),
+            step(*old(self), *final(self), Input::TimedOut(t)),
+    {
+        let g = t.generation;
+        let term = match self.loans.get(&g) {
+            Some(l) => l.term,
+            None => {
+                self.refuse(Refusal::UnknownLoan(g));
+                return ;
+            },
+        };
+        let fenced = match term {
+            Term::Completion => true,
+            Term::CrossHost => true,
+            _ => false,
+        };
+        if !fenced {
+            self.refuse(Refusal::WrongTerm(g));
+            return ;
+        }
+        self.outputs.push_back(Output::Fence(Fence { generation: g }));
+    }
 }
 
 proof fn lemma_push_contains<A>(s: Seq<A>, a: A, x: A)
@@ -1756,6 +1989,9 @@ impl Machine for Ledger {
             Input::Act(action) => self.take_act(action),
             Input::Return(x) => self.take_return(x),
             Input::Rearrange(x) => self.take_rearrange(x),
+            Input::End(e) => self.take_end(e),
+            Input::Expire(x) => self.take_expire(x),
+            Input::TimedOut(t) => self.take_timed_out(t),
         }
     }
 
@@ -1872,6 +2108,69 @@ impl Loan {
             generation: self.generation,
             picks,
         })
+    }
+}
+
+impl Watch {
+    /// The generation of the loan watched.
+    pub fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    pub fn term(&self) -> Term {
+        self.term
+    }
+
+    /// The local process that held the loan exited with `status` (from `waitpid`): evidence of
+    /// its end, which only its supervisor observes.
+    pub fn exited(self, status: i32) -> Input {
+        Input::End(Evidence {
+            generation: self.generation,
+            status: Some(status),
+        })
+    }
+
+    /// The plugin call that held the loan ended without an answer: it trapped, ran out of its
+    /// instruction budget or passed its wall-clock bound, which the runtime that runs it observes.
+    pub fn expired(self) -> Input {
+        Input::Expire(Expiry {
+            generation: self.generation,
+        })
+    }
+
+    /// The borrower passed its time bound. This is a report, not evidence: the watch stays, and
+    /// the ledger answers with a [`Fence`].
+    pub fn timed_out(&self) -> Input {
+        Input::TimedOut(Timeout {
+            generation: self.generation,
+        })
+    }
+}
+
+impl Fence {
+    /// The generation of the loan whose borrower is fenced.
+    pub fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    /// The borrower's access was revoked (a remote host's memory registration, writes relayed
+    /// under the loan's generation): its late writes have no effect, which is evidence of its end.
+    pub fn revoked(self) -> Input {
+        Input::End(Evidence {
+            generation: self.generation,
+            status: None,
+        })
+    }
+}
+
+impl Evidence {
+    pub fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    /// The exit status, for evidence from a local process.
+    pub fn status(&self) -> Option<i32> {
+        self.status
     }
 }
 
