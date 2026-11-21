@@ -652,7 +652,7 @@ fn whole_host_regions(rank: &LoadedRank, layout: &Open) -> Result<Vec<String>> {
 fn rank_host(rank: &LoadedRank) -> Result<String> {
     let groups = &rank.model_runner.engine_config().parallel.worker_groups;
     let number = rank.model_runner.rank() as usize;
-    let (index, position) = WorkerGroupConfig::place_rank(groups, number)
+    let (index, position) = WorkerGroupConfig::member_rank(groups, number)
         .with_context(|| format!("the deployment's worker groups place no rank {number}"))?;
     Ok(groups[index].ranks[position].host.clone())
 }

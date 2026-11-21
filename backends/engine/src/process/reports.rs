@@ -850,7 +850,7 @@ pub(super) fn lowered_shares(
     let ranks: usize = groups.iter().map(|group| group.ranks.len()).sum();
     let mut fractions = BTreeMap::new();
     for rank in 0..ranks {
-        let (group, position) = proto::config::WorkerGroupConfig::place_rank(groups, rank)
+        let (group, position) = proto::config::WorkerGroupConfig::member_rank(groups, rank)
             .with_context(|| format!("the deployment's worker groups place no rank {rank}"))?;
         let placed = &groups[group].ranks[position];
         let fraction = proto::config::WorkerGroupConfig::device_fraction(

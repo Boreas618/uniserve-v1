@@ -489,7 +489,7 @@ impl Scheduler {
         // The shortage is stated as a running request's is: the group the admission takes, the
         // positions its units hold, and the region's cached blocks no request holds.
         let group = request
-            .placement
+            .groups
             .values()
             .next()
             .copied()
@@ -564,7 +564,7 @@ impl Scheduler {
         let group = self
             .requests
             .get(&id)
-            .and_then(|request| request.placement.values().next().copied())
+            .and_then(|request| request.groups.values().next().copied())
             .and_then(|group| self.group_index(group))
             .unwrap_or(0);
         let units = self.kv.block_units(0, 0).unwrap_or(1).max(1);

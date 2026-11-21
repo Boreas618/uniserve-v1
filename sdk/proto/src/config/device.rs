@@ -1,4 +1,4 @@
-//! Device placement, execution, MoE, CUDA graph, compiler, and worker runtime sections.
+//! Device assignment, execution, MoE, CUDA graph, compiler, and worker runtime sections.
 
 use std::collections::BTreeMap;
 use std::fmt;

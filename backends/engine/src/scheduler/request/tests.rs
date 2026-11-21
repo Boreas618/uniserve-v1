@@ -128,7 +128,7 @@ fn running(request: GenerationRequest) -> Request {
         "encode_image",
         "encode_latent",
     ] {
-        request.placement.insert(function.to_owned(), GroupId(0));
+        request.groups.insert(function.to_owned(), GroupId(0));
     }
     request
 }

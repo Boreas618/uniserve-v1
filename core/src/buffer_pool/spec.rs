@@ -460,7 +460,7 @@ pub open spec fn spec_p7_capacity_identity(s: SpecPoolState) -> bool {
         }
 }
 
-/// P8 (Copy validity / Placement): Every copy/crossing/import reads a block valid in the
+/// P8 (Copy validity / Location): Every copy/crossing/import reads a block valid in the
 /// source memory (or host parts) and writes an isolated private target (or unvalid fill memory).
 pub open spec fn spec_p8_copy_validity(s: SpecPoolState) -> bool {
     &&& forall|cp: SpecCopy| #[trigger] s.copies.contains(cp) ==> {
@@ -608,7 +608,7 @@ pub open spec fn spec_inv(s: SpecPoolState) -> bool {
     // Capacity words exactness (P6) and identity (P7)
     &&& spec_p6_exactness(s)
     &&& spec_p7_capacity_identity(s)
-    // Copy & task placement/isolation (P8)
+    // Copy & task location/isolation (P8)
     &&& spec_p8_copy_validity(s)
 }
 

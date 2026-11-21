@@ -108,7 +108,7 @@ fn row(
         input,
         arrival: now,
         status: RequestStatus::Running,
-        placement: BTreeMap::from([
+        groups: BTreeMap::from([
             ("prefill".to_owned(), A),
             ("decode".to_owned(), A),
             ("verify".to_owned(), A),

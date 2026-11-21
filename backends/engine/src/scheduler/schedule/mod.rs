@@ -1,6 +1,6 @@
 //! A scheduler's step: a request's arrival
 //! ([`Scheduler::add_request`]), the step that assembles the batches that fit now
-//! ([`Scheduler::schedule`]), the admission and placement of waiting requests, the blocks running
+//! ([`Scheduler::schedule`]), the admission and group assignment of waiting requests, the blocks running
 //! requests ask for ahead of their next call, and preemption and starvation.
 //!
 //! The step is vLLM's `schedule()`: the policy names the step's work in its order, and the
@@ -354,7 +354,7 @@ impl Scheduler {
         let Some(request) = self.requests.get(&id) else {
             return false;
         };
-        let Some(&group) = request.placement.get(function) else {
+        let Some(&group) = request.groups.get(function) else {
             return false;
         };
 
@@ -511,7 +511,7 @@ impl Scheduler {
             return None;
         }
         let capacity = request
-            .placement
+            .groups
             .get(function)
             .and_then(|group| self.group(*group))
             .or_else(|| self.groups.iter().find(|group| group.serves(function)))
@@ -994,7 +994,7 @@ impl Scheduler {
     }
 }
 
-/// Admission and placement (SD §3.5).
+/// Admission and group assignment (SD §3.5).
 impl Scheduler {
     /// Starts or continues the admission of waiting request `id` (SD §3.5). False when it does
     /// not fit: the queue stops here. True when it started a round, when its admission waits for
@@ -1200,13 +1200,13 @@ impl Scheduler {
     /// Places request `id` on a group for every phase it runs (SD §3.5 `place`, §7.3 "Routes"),
     /// in the order of its route: a group it is placed on already; else, for a request placed
     /// nowhere yet, `named`, the group the schedule named it in, when it is a candidate; else the
-    /// least loaded candidate. False, with the request's placement as it was, when a phase has no
+    /// least loaded candidate. False, with the request's group assignment as it was, when a phase has no
     /// candidate. Each group the request is newly placed on counts it once.
     fn place(&mut self, id: RequestId, named: Option<GroupId>) -> bool {
         let Some(request) = self.requests.get(&id) else {
             return false;
         };
-        let before = request.placement.clone();
+        let before = request.groups.clone();
         let route = self.route(request);
 
         for function in route {
@@ -1214,7 +1214,7 @@ impl Scheduler {
                 return false;
             };
             let candidates = self.candidates(request, &function);
-            let nowhere = request.placement.is_empty();
+            let nowhere = request.groups.is_empty();
 
             // The group the schedule named the request in takes its first call.
             let named = named
@@ -1225,11 +1225,11 @@ impl Scheduler {
                 return false;
             };
             let Some(group) = self.choose(request, &candidates, named) else {
-                self.restore_placement(id, before);
+                self.restore_groups(id, before);
                 return false;
             };
             if let Some(request) = self.requests.get_mut(&id) {
-                request.placement.insert(function, group);
+                request.groups.insert(function, group);
             }
         }
 
@@ -1285,10 +1285,10 @@ impl Scheduler {
         functions
     }
 
-    /// Restores request `id`'s placement to `before`; no group counted it yet.
-    fn restore_placement(&mut self, id: RequestId, before: BTreeMap<String, GroupId>) {
+    /// Restores request `id`'s group assignment to `before`; no group counted it yet.
+    fn restore_groups(&mut self, id: RequestId, before: BTreeMap<String, GroupId>) {
         if let Some(request) = self.requests.get_mut(&id) {
-            request.placement = before;
+            request.groups = before;
         }
     }
 
@@ -1317,7 +1317,7 @@ impl Scheduler {
 /// The groups `request` is placed on, each once.
 fn placed_groups(request: &Request) -> Vec<GroupId> {
     let mut groups = Vec::new();
-    for &group in request.placement.values() {
+    for &group in request.groups.values() {
         if !groups.contains(&group) {
             groups.push(group);
         }
@@ -1352,10 +1352,10 @@ fn refund(budget: &mut Budget, tokens: u32) {
     budget.1 = budget.1.saturating_add(1);
 }
 
-/// Placement (SD §3.5 `place`, §7.3 "Routes"). The caller places a request's phases in the order
+/// Group assignment (SD §3.5 `place`, §7.3 "Routes"). The caller places a request's phases in the order
 /// of its route (a video request's denoiser first, then its feeders, decoders, encoders and
 /// muxer), so that the stages that follow the denoiser land beside it and the video encoder
-/// beside the decoder; it records each choice in `placement` and calls
+/// beside the decoder; it records each choice in `groups` and calls
 /// [`WorkerGroup::join`] once per group the request is newly placed on.
 impl Scheduler {
     /// The groups that can run `function` of `request`, in the order they are configured: those
@@ -1367,7 +1367,7 @@ impl Scheduler {
             .filter(|group| group.serves(function))
             .filter(|group| {
                 request
-                    .placement
+                    .groups
                     .values()
                     .any(|&placed| placed == group.id())
                     || self.free_slots(group) > 0
@@ -1389,7 +1389,7 @@ impl Scheduler {
         named: Option<usize>,
     ) -> Option<GroupId> {
         let held = request
-            .placement
+            .groups
             .values()
             .filter_map(|id| candidates.iter().position(|candidate| candidate == id))
             .min();
@@ -1397,7 +1397,7 @@ impl Scheduler {
             return Some(held);
         }
 
-        let nowhere = request.placement.is_empty();
+        let nowhere = request.groups.is_empty();
         if nowhere && let Some(&named) = named.and_then(|index| candidates.get(index)) {
             return Some(named);
         }

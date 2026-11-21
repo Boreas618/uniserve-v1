@@ -14,7 +14,7 @@ pub type ExpertOrder = BTreeMap<String, Vec<u32>>;
 
 /// How a deployment splits a model, and this rank's place in the split.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TextPlacement {
+pub struct TextSplit {
     pub tensor: Split,
     pub pipeline: Split,
     pub sequence: SequenceSplit,
@@ -25,7 +25,7 @@ pub struct TextPlacement {
     pub draft_tokens: u32,
 }
 
-impl TextPlacement {
+impl TextSplit {
     /// One rank holding the whole model.
     pub const WHOLE: Self = Self {
         tensor: Split::WHOLE,

@@ -434,7 +434,7 @@ mod tests {
             input: input.into(),
             arrival: now,
             status: RequestStatus::Running,
-            placement: BTreeMap::new(),
+            groups: BTreeMap::new(),
             attachments: Vec::new(),
             scheduled: BTreeMap::new(),
             completed: BTreeMap::new(),
@@ -587,7 +587,7 @@ mod tests {
         let mut scheduler = scheduler(vec![model(), model()], &[4, 4]);
         scheduler.groups[1].occupancy.set_requests(3);
         let mut placed = request(1);
-        placed.placement.insert("prefill".to_owned(), GroupId(1));
+        placed.groups.insert("prefill".to_owned(), GroupId(1));
 
         let candidates = scheduler.candidates(&placed, "decode");
         assert_eq!(candidates, [GroupId(0), GroupId(1)]);
@@ -597,9 +597,9 @@ mod tests {
         );
 
         placed
-            .placement
+            .groups
             .insert("encode_image".to_owned(), GroupId(1));
-        placed.placement.insert("prefill".to_owned(), GroupId(0));
+        placed.groups.insert("prefill".to_owned(), GroupId(0));
         let candidates = scheduler.candidates(&placed, "decode");
         assert_eq!(candidates, [GroupId(0), GroupId(1)]);
         assert_eq!(
@@ -651,7 +651,7 @@ mod tests {
         let mut held = request(1);
 
         assert_eq!(scheduler.candidates(&held, "prefill"), [GroupId(1)]);
-        held.placement.insert("prefill".to_owned(), GroupId(0));
+        held.groups.insert("prefill".to_owned(), GroupId(0));
         assert_eq!(
             scheduler.candidates(&held, "decode"),
             [GroupId(0), GroupId(1)]

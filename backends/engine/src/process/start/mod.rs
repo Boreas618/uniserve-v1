@@ -1119,7 +1119,7 @@ fn held_groups(
     numbers: &[GroupId],
     rank: u32,
 ) -> Result<Vec<GroupId>> {
-    let (group, position) = WorkerGroupConfig::place_rank(groups, rank as usize)
+    let (group, position) = WorkerGroupConfig::member_rank(groups, rank as usize)
         .with_context(|| format!("the deployment's worker groups place no rank {rank}"))?;
     let host = &groups[group].ranks[position].host;
 

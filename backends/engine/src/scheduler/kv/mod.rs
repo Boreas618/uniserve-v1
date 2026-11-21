@@ -3,7 +3,7 @@
 //! them. [`Kv`] owns that state and those rules; the scheduler owns the requests' lives, the
 //! queue pair, the executor and the policy, and states to [`Kv`] only what a decision reads:
 //!
-//! - **In.** The request a decision is for (its tokens, progress, placement and tables,
+//! - **In.** The request a decision is for (its tokens, progress, group assignments and tables,
 //!   `Request`), the worker groups it may run on (`WorkerGroup`: the cache groups their workers
 //!   state and the regions the session gives each class there), the scheduler's resolved
 //!   configuration and the step's [`Budget`], every completion the buffer pool wrote, with the

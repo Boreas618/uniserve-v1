@@ -87,7 +87,7 @@ impl ModelRunner {
         // tensor group route the same tokens, so its first rank counts them for the group;
         // pipeline stages and sequence members route tokens or layers of their own and each
         // counts its own.
-        if stream.is_some() && self.text_placement()?.tensor.rank() == 0 {
+        if stream.is_some() && self.text_split()?.tensor.rank() == 0 {
             let layers = self.expert_layers();
             if !layers.is_empty() {
                 crate::runner::Forward::graphs(&runner)

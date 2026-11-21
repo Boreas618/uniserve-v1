@@ -428,9 +428,9 @@ fn a_multimodal_handoff_imports_state_and_settles_without_reencoding() {
             0,
         );
         assert_eq!(request.num_prompt_tokens, lend_tokens + 1);
-        request.placement.insert("prefill".to_owned(), A);
-        request.placement.insert("decode".to_owned(), A);
-        request.placement.insert("encode_image".to_owned(), A);
+        request.groups.insert("prefill".to_owned(), A);
+        request.groups.insert("decode".to_owned(), A);
+        request.groups.insert("encode_image".to_owned(), A);
         request.attachments.push((A, OwnerId(1), 0, false));
         request.encodings = vec![(Key([5; 32]), None)];
         request.path = Some(Path::Push(Transport::Nixl));
@@ -632,7 +632,7 @@ fn a_verification_commits_its_checkpoint_once_its_accepted_tokens_reach_the_boun
     let id = session.request(1, (1..=6).collect());
     let request = session.row_mut(id);
     request.status = RequestStatus::Running;
-    request.placement.insert("verify".to_owned(), A);
+    request.groups.insert("verify".to_owned(), A);
     // The verification of token 7 and its draft at position 7 ran up to 8 and kept the state
     // there; the draft was rejected, so 7 tokens are computed and the corrected token 9 is
     // sampled. The full-attention table holds three blocks, the first committed; the state
@@ -901,7 +901,7 @@ fn the_kv_decisions_alone_pin_the_hit_and_allocate_the_first_chunk() {
         ..KvCacheConfig::default()
     });
     let mut request = attached(&[(A, OWNER_A, 3)]);
-    request.placement.insert("prefill".to_owned(), A);
+    request.groups.insert("prefill".to_owned(), A);
     request.token_ids = (1..=9).collect();
     request.num_prompt_tokens = 9;
     request.keys = kv.keys_of(&request, &groups);

@@ -129,7 +129,7 @@ impl ModelRunner {
     /// The layout of the rank's cache for `model` (step 5): one attention group of the model's
     /// layers, the state group of a model that keeps a recurrent state, the index keys its
     /// attention reads when it states them, and the draft group of the drafter the checkpoint
-    /// carries and the rank's placement loads ([`ModelRunner::drafter_cache`]).
+    /// carries and the rank's split loads ([`ModelRunner::drafter_cache`]).
     ///
     /// # Errors
     ///
@@ -590,7 +590,7 @@ impl ModelRunner {
         let config = self.engine_config();
         let groups = &config.parallel.worker_groups;
         let rank = self.rank();
-        let (group, position) = WorkerGroupConfig::place_rank(groups, rank as usize)
+        let (group, position) = WorkerGroupConfig::member_rank(groups, rank as usize)
             .with_context(|| format!("the deployment's worker groups place no rank {rank}"))?;
         let group = &groups[group];
 

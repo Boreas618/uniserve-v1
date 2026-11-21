@@ -656,7 +656,7 @@ impl Scheduler {
         let groups = &self.groups;
         for request in self.requests.values_mut() {
             let stale: Vec<(String, GroupId, String)> = request
-                .placement
+                .groups
                 .iter()
                 .filter_map(|(from, &group_id)| {
                     let group = groups.iter().find(|group| group.id() == group_id)?;
@@ -664,15 +664,15 @@ impl Scheduler {
                         return None;
                     }
                     let to = group.capacity.progress_function()?;
-                    if request.placement.contains_key(to) {
+                    if request.groups.contains_key(to) {
                         return None;
                     }
                     Some((from.clone(), group_id, to.to_owned()))
                 })
                 .collect();
             for (from, group_id, to) in stale {
-                request.placement.remove(&from);
-                request.placement.insert(to, group_id);
+                request.groups.remove(&from);
+                request.groups.insert(to, group_id);
             }
         }
     }
@@ -900,7 +900,7 @@ impl Scheduler {
                 return false;
             };
             let group = request
-                .placement
+                .groups
                 .get(function)
                 .and_then(|group| self.group(*group));
             let room = group.is_some_and(|group| {
@@ -1400,7 +1400,7 @@ impl Scheduler {
         if let Some(request) = self.requests.get_mut(&id) {
             request.status = RequestStatus::Waiting;
             request.pending = 0;
-            request.placement.clear();
+            request.groups.clear();
             request.attachments.clear();
             request.blocks.clear();
             (request.live, request.live_asked) = (0, 0);
@@ -1428,13 +1428,13 @@ impl Scheduler {
         self.warmed(id);
     }
 
-    /// Takes a request off each group it is placed on, once per group, as its `placement` reads.
+    /// Takes a request off each group it is placed on, once per group, as its `groups` reads.
     fn leave_groups(&mut self, id: RequestId) {
         let Some(request) = self.requests.get(&id) else {
             return;
         };
         let mut placed: Vec<GroupId> = Vec::new();
-        for &group in request.placement.values() {
+        for &group in request.groups.values() {
             if !placed.contains(&group) {
                 placed.push(group);
             }
