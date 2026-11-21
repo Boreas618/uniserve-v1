@@ -48,11 +48,11 @@ Isolation ==
         /\ r \notin known => pending[r] = 0 /\ group[r] = None /\ idle[r] = 0
 
 Order ==
-    \A g \in Groups :
-        /\ \A i, j \in 1..Len(queue[g]) : i < j => queue[g][i].step < queue[g][j].step
-        /\ \A i \in 1..Len(queue[g]) : queue[g][i].step < step
-        /\ asked # None => /\ asked + 1 = step
-                           /\ \A i \in 1..Len(queue[g]) : queue[g][i].step < asked
+    /\ \A g \in Groups :
+          /\ \A i, j \in 1..Len(queue[g]) : i < j => queue[g][i].step < queue[g][j].step
+          /\ \A i \in 1..Len(queue[g]) : queue[g][i].step < step
+    /\ asked # None => /\ asked + 1 = step
+                       /\ \A g \in Groups : \A i \in 1..Len(queue[g]) : queue[g][i].step < asked
 
 AnsweredAsked == ~h.unasked
 
