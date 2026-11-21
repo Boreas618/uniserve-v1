@@ -608,9 +608,10 @@ fn forward(
     function: &str,
 ) -> Result<Vec<String>, Error> {
     let f32 = dtype_code(DType::F32);
-    // Inputs + past are lent Read; present is lent Write!
+    // The seven inputs `Model::forward` takes (ids, parents, positions, offsets, logits, draws,
+    // sampling) and the past are lent Read; the present is lent Write.
     let mut lent = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..8 {
         lent.push(registry.objects_mut().lend_payload(
             Objects::TENSOR_INTERFACE,
             Shaped::contiguous(vec![4u64, 8], f32),
@@ -639,8 +640,10 @@ fn forward(
             model,
             function,
             0u32,
-            [lent[0], lent[1], lent[2], lent[3], lent[4]],
-            vec![("kv".to_owned(), lent[5], present)],
+            [
+                lent[0], lent[1], lent[2], lent[3], lent[4], lent[5], lent[6],
+            ],
+            vec![("kv".to_owned(), lent[7], present)],
             Vec::<uniserve::request::Request>::new(),
         ),
     );
@@ -1163,55 +1166,23 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
     // 3. Accept dual registration: `mock` overrides built-in `accept` -> prefix kernel;
     //    unregistering falls back to built-in `accept`.
     launched.lock().expect("log").clear();
-    let chosen = registry.objects_mut().lend_payload(
-        Objects::TENSOR_INTERFACE,
-        Shaped::contiguous(vec![8], dtype_code(DType::U32)),
-        Access::Read,
-    );
-    let drafts = registry.objects_mut().lend_payload(
-        Objects::TENSOR_INTERFACE,
-        Shaped::contiguous(vec![8], dtype_code(DType::U32)),
-        Access::Read,
-    );
-    let windows = registry.objects_mut().lend_payload(
-        Objects::TENSOR_INTERFACE,
-        Shaped::contiguous(vec![2, 4], dtype_code(DType::U32)),
-        Access::Read,
-    );
-    let firsts = registry.objects_mut().lend_payload(
-        Objects::TENSOR_INTERFACE,
-        Shaped::contiguous(vec![2], dtype_code(DType::U32)),
-        Access::Read,
-    );
-    let rates = registry.objects_mut().lend_payload(
-        Objects::TENSOR_INTERFACE,
-        Shaped::contiguous(vec![3], dtype_code(DType::F32)),
-        Access::Read,
-    );
-    let draws = registry.objects_mut().lend_payload(
-        Objects::TENSOR_INTERFACE,
-        Shaped::contiguous(vec![8], dtype_code(DType::F32)),
-        Access::Read,
-    );
-    let agreed = registry.objects_mut().lend_payload(
-        Objects::TENSOR_INTERFACE,
-        Shaped::contiguous(vec![2], dtype_code(DType::U32)),
-        Access::Write,
-    );
-    let last = registry.objects_mut().lend_payload(
-        Objects::TENSOR_INTERFACE,
-        Shaped::contiguous(vec![2], dtype_code(DType::U32)),
-        Access::Write,
-    );
+    // A step of two rows of four tokens each: `uniserve::progress::Accept`'s arguments.
+    let lend = |registry: &mut Registry, shape: Vec<u64>, dtype: DType, access: Access| {
+        registry.objects_mut().lend_payload(
+            Objects::TENSOR_INTERFACE,
+            Shaped::contiguous(shape, dtype_code(dtype)),
+            access,
+        )
+    };
     let accept_args = vec![
-        Argument::Read(chosen),
-        Argument::Read(drafts),
-        Argument::Read(windows),
-        Argument::Read(firsts),
-        Argument::Read(rates),
-        Argument::Read(draws),
-        Argument::Write(agreed),
-        Argument::Write(last),
+        Argument::Read(lend(&mut registry, vec![8], DType::U32, Access::Read)),
+        Argument::Read(lend(&mut registry, vec![8], DType::U32, Access::Read)),
+        Argument::Read(lend(&mut registry, vec![8], DType::I32, Access::Read)),
+        Argument::Read(lend(&mut registry, vec![3], DType::U32, Access::Read)),
+        Argument::Read(lend(&mut registry, vec![3], DType::F32, Access::Read)),
+        Argument::Read(lend(&mut registry, vec![2, 8], DType::F32, Access::Read)),
+        Argument::Write(lend(&mut registry, vec![8], DType::U32, Access::Write)),
+        Argument::Write(lend(&mut registry, vec![8], DType::U32, Access::Write)),
     ];
     let made: Vec<u32> = registry
         .call("Kernel", "accept", 1, &accept_args)
