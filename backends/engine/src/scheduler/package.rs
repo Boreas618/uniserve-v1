@@ -632,14 +632,18 @@ impl Scheduler {
             Some((_, Some(call))) => self.pending(request).min(call.positions()),
             _ => self.pending(request),
         };
+        let (computed, in_flight) = self
+            .core
+            .progress(request.id)
+            .unwrap_or((request.landed_tokens(), request.num_tokens_in_flight));
         Fields {
             priority: request.input.priority(),
             arrived_at: monotonic_nanos(request.arrival),
             emitted_at: monotonic_nanos(request.last_progress),
             generated: request.generated(),
             pending,
-            computed: request.landed_tokens(),
-            in_flight: request.num_tokens_in_flight,
+            computed,
+            in_flight,
         }
     }
 

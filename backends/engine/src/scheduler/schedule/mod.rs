@@ -101,6 +101,12 @@ impl Scheduler {
         let drafts = u32::try_from(self.config.draft_tokens).unwrap_or(u32::MAX);
         let mut request = Request::new(input, self.epoch, Instant::now(), window, drafts);
         request.listing = self.kv.lists_asked();
+        let seed = request
+            .generation()
+            .and_then(|g| g.sampling.seed)
+            .unwrap_or(0);
+        let pending = request.num_prompt_tokens.max(1);
+        self.core.on_arrive(id, &request.token_ids, seed, pending);
         let at = if request.resumes() {
             self.waiting
                 .iter()
@@ -268,6 +274,10 @@ impl Scheduler {
                 return Vec::new();
             }
             sealed.push(batch);
+        }
+        if let Err(fault) = self.core.on_validate_and_launch(&sealed, &self.groups) {
+            self.schedule_failed(fault);
+            return Vec::new();
         }
         let empty = self.copy_batches(&sealed);
         sealed.extend(empty);

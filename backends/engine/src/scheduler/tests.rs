@@ -1185,6 +1185,7 @@ fn a_flush_evicts_every_cached_block_the_scheduler_knows_of() {
 /// Runs the bench's scheduler on a thread of its own over `inbox`, its outputs sent to `output`;
 /// the receiver returned responds once `run` has returned.
 fn running(inbox: Receiver<Message>, output: Sender<Output>) -> Receiver<()> {
+    let _ = built_in();
     let (ended, end) = crossbeam_channel::bounded(1);
     std::thread::spawn(move || {
         let mut bench = bench(1024);

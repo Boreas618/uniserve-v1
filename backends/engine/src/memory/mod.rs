@@ -52,7 +52,6 @@ pub(crate) mod allocation;
 pub(crate) mod buffers;
 pub mod client;
 pub mod context;
-pub mod contexts;
 pub mod division;
 pub(crate) use self::host_pages::encoders;
 pub mod exclusive;

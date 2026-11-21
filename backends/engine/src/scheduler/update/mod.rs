@@ -119,6 +119,7 @@ impl Scheduler {
 
     /// Applies each call's output of `batch` to its request, in row order ([`Self::update`]).
     fn apply_calls(&mut self, batch: Batch, output: Result<BatchOutput, Error>) {
+        self.core.on_batch_finished(batch.id);
         let group = self.group_index(batch.group);
         if let Some(group) = group {
             let group = &mut self.groups[group];
@@ -213,6 +214,10 @@ impl Scheduler {
     /// its KV once nothing of it is in flight (`super::handoff`).
     fn update_prefill(&mut self, id: RequestId, batch: &Batch, row: usize, call: CallOutput) {
         let start = stated_start(batch, row);
+        let committed = tokens_of(batch, row);
+        if committed > 0 {
+            self.core.on_token_commit(id, committed, &call.tokens);
+        }
         // The chunk that samples the prompt's first token asked the drafter for proposals after
         // it, which the first verification carries (SD §7.2 "Speculation").
         if !call.tokens.is_empty()
@@ -277,6 +282,8 @@ impl Scheduler {
         let rejected = scheduled.saturating_sub(len32(tokens.len()));
         request.num_computed_tokens = request.num_computed_tokens.saturating_sub(rejected);
         request.spec_token_ids.clone_from(&call.draft_token_ids);
+        self.core
+            .on_token_commit(id, scheduled.saturating_sub(rejected), &tokens);
         self.count_speculation(batch, row, &call);
 
         self.append_tokens(id, &tokens, &call, &eos);

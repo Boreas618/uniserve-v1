@@ -48,6 +48,7 @@
 //! `impl Scheduler` blocks of the sibling files (SD §6).
 
 mod control;
+mod core_driver;
 mod group;
 mod kv;
 mod package;
@@ -57,7 +58,6 @@ mod request;
 mod rows;
 mod schedule;
 mod stats;
-pub mod step_loop;
 pub(crate) use stats::STATS_PERIOD;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -198,6 +198,9 @@ pub struct Scheduler {
 
     /// The schedule every step calls (`package`).
     schedule: Schedule,
+    /// Verified `uniserve-core` state machines (`Scheduler` + `Requests`) driven directly on
+    /// every arrival, batch validation/launch, commit, and retirement.
+    core: core_driver::CoreDriver,
     /// The step time measured at each shape the groups' runners serve, in microseconds: the
     /// device time of the batches of that shape, smoothed over the last few
     /// ([`Scheduler::measure_step`]); a schedule reads it in its budget's buckets.
@@ -362,6 +365,7 @@ impl Scheduler {
             features: request::served_features(&workers),
             ..limits
         };
+        let core = core_driver::CoreDriver::new(&workers, bounds.tokens, bounds.rows);
         let mut scheduler = Self {
             config,
             stated: given,
@@ -393,6 +397,7 @@ impl Scheduler {
             unmapped: HashMap::new(),
             released: vec![false; layout.regions.len()],
             schedule,
+            core,
             step_times: HashMap::new(),
             next: HashMap::new(),
             executor,
@@ -637,6 +642,8 @@ impl Scheduler {
             }
         }
         self.ceilings = ceilings(self.groups.iter().map(|group| &group.capacity));
+        self.core
+            .reset_ceilings(&self.groups, self.ceilings.tokens, self.ceilings.rows);
         self.limits.max_logprobs = limits.max_logprobs;
 
         // A verification carries at most the generation's drafts, which its graphs hold.
@@ -1417,6 +1424,7 @@ impl Scheduler {
     /// Takes a request out of the scheduler: off every group it is placed on, and its owners out
     /// of `owners`.
     fn forget(&mut self, id: RequestId) {
+        self.core.on_discard(id);
         self.leave_groups(id);
         if let Some(request) = self.requests.remove(&id) {
             for (_, owner, _, _) in &request.attachments {
@@ -1460,6 +1468,7 @@ impl Scheduler {
         request.status = RequestStatus::Running;
         request.queued = false;
         request.last_progress = now;
+        let cached_tokens = request.num_cached_tokens;
         let trace = request.input.trace();
         if trace != 0 {
             service::span::end(service::span::Stage::Admit, trace);
@@ -1472,6 +1481,7 @@ impl Scheduler {
             "an admission ended: the request runs"
         );
         let queued_at = unix_secs(request.arrival);
+        self.core.on_admitted(id, cached_tokens);
         // The hit is final here: every response of the admission arrived.
         let cached_tokens = request.num_cached_tokens as usize;
         self.waiting.retain(|waiting| *waiting != id);

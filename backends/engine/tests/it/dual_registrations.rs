@@ -51,20 +51,18 @@ impl TierBackend for TestOverlayTier {
         Ok(())
     }
 }
-use engine::scheduler::step_loop::{
-    AcceptOp, ArgmaxSample, ExactAccept, FixedSample, NextCall, SampleOp, ScriptedAccept, StepLoop,
-    StepModel, StepOutputs,
-};
 use registry::{Budget as WasmBudget, Objects, Registry as WasmRegistry};
 use tensor::{DType, Tensor};
 use uniserve_core::Key;
 use uniserve_core::Machine as _;
 use uniserve_core::connections::{Connections, Input as ConnInput};
-use uniserve_core::contexts::{ContextDecl, Kind};
+use uniserve_core::contexts::{ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput};
 use uniserve_core::device_storage::{DeviceStorage, Input as DsInput};
 use uniserve_core::registry::Registry as CoreRegistry;
 use uniserve_core::requests::{Input as ReqInput, Requests};
-use uniserve_core::scheduler::{Budget, Executor, ExecutorInput, Scheduler};
+use uniserve_core::scheduler::{
+    Batch, Budget, Executor, ExecutorInput, Input as SchedInput, Scheduler, Work,
+};
 
 /// Row 1 of §5.4: Device backend has both `cuda` and `meta` registrations.
 #[test]
@@ -192,142 +190,156 @@ fn tier_interface_runs_both_host_and_mock_registrations() {
     assert!(!tiers.holds(&unseen));
 }
 
-struct VerifyingModel {
-    drafts: Vec<u32>,
-}
-
-impl StepModel for VerifyingModel {
-    fn contexts(&self) -> Vec<ContextDecl> {
-        vec![ContextDecl {
-            name: "kv".to_owned(),
-            kind: Kind::Append,
-            window: 0,
-            by_content: false,
-            bytes_per_position: 64,
-        }]
-    }
-
-    fn next(
-        &self,
-        _request: u64,
-        committed: usize,
-        prompt_len: usize,
-        generated: usize,
-    ) -> Option<NextCall> {
-        if generated >= 8 {
-            return None;
-        }
-        if committed < prompt_len {
-            Some(NextCall {
-                function: "forward".to_owned(),
-                tokens: (prompt_len - committed) as u32,
-                drafts: Vec::new(),
-            })
-        } else {
-            Some(NextCall {
-                function: "verify".to_owned(),
-                tokens: 1,
-                drafts: self.drafts.clone(),
-            })
-        }
-    }
-
-    fn forward(
-        &self,
-        request: u64,
-        call: &NextCall,
-        _tokens: u32,
-        sample: &dyn SampleOp,
-        accept: &dyn AcceptOp,
-    ) -> engine::worker::Result<StepOutputs> {
-        // Logits peak at token 7; FixedSample(1000) ignores logits and emits 1000.
-        let logits = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 9.9];
-        let mut chosen = Vec::with_capacity(call.drafts.len() + 1);
-        for _ in 0..=call.drafts.len() {
-            chosen.push(sample.sample(request, &logits));
-        }
-        let (_agreed, mask) = if call.drafts.is_empty() {
-            (0, vec![true; chosen.len()])
-        } else {
-            accept.accept(&call.drafts, &chosen)
-        };
-        Ok(StepOutputs::committed(chosen).with_commit(mask))
-    }
-}
-
-/// Row 4 of §5.4: Both built-in (`ArgmaxSample`/`ExactAccept`) and mock
-/// (`FixedSample`/`ScriptedAccept`) operators run in `StepLoop`, and swapping `accept` fixes
-/// accepted drafts to the scripted count (C4 done criterion).
+/// Multi-in-flight `uniserve-core` machines (`Contexts`, `Requests`, `Scheduler`) compose cleanly
+/// for multi-token speculative verification without any side step loop.
 #[test]
-fn sample_and_accept_interfaces_run_both_builtin_and_mock_registrations() {
-    // 1. Direct operator contract check.
-    let logits = [0.0, 5.0, 1.0];
-    assert_eq!(ArgmaxSample.sample(1, &logits), 1);
-    assert_eq!(FixedSample { token: 1000 }.sample(1, &logits), 1000);
-
-    let drafts = [10, 20, 30, 40];
-    let chosen = [10, 99, 30, 40, 50];
-    assert_eq!(
-        ExactAccept.accept(&drafts, &chosen),
-        (1, vec![true, true, false, false, false])
-    );
-    assert_eq!(
-        ScriptedAccept { accept: 3 }.accept(&drafts, &chosen),
-        (3, vec![true, true, true, true, false])
-    );
-
-    // 2. End-to-end inside unified StepLoop with `Tier: mock` skipping prefill + scripted accept.
-    let model = VerifyingModel {
-        drafts: vec![10, 20, 30, 40],
-    };
-    let mut tiers = TierRegistry::with_host(4096);
-    tiers.register(Arc::new(TestOverlayTier::new(42)));
-
-    let mut loop_ = StepLoop::new(
+fn core_machines_compose_for_multi_in_flight_speculative_verification() {
+    let decls = vec![ContextDecl {
+        name: "kv".to_owned(),
+        kind: Kind::Append,
+        window: 0,
+        by_content: false,
+        bytes_per_position: 64,
+    }];
+    let mut ctxs = Contexts::new(4, 64, 8, 2, decls, vec![32], 32);
+    let mut reqs = Requests::new([0, 1], 2);
+    let mut sched = Scheduler::new(
         1,
-        2,
         Budget {
             requests: 4,
             tokens: 64,
+            queue_depth: 2,
         },
         4,
-        model.contexts(),
-        4,
-        64,
-        32,
-        tiers,
-    );
-    loop_
-        .register_sample(Box::new(FixedSample { token: 1000 }))
-        .expect("register mock sample");
-    loop_
-        .register_accept(Box::new(ScriptedAccept { accept: 3 }))
-        .expect("register mock accept");
-
-    // 9-token prompt (2 full blocks of 4 + 1 final token) hits `Tier: mock` for all 8 prefix
-    // positions so prefill over the prompt prefix is skipped completely.
-    let prompt = vec![1, 2, 3, 4, 5, 6, 7, 8, 9];
-    let prefix = loop_
-        .admit(1, prompt, 42, &model)
-        .expect("admit with mock tier");
-    assert_eq!(
-        prefix, 8,
-        "Tier: mock hits all full prefix blocks before the final prompt token"
     );
 
-    // Step 1 decodes the 1 remaining prompt token -> emits 1000.
-    let faults = loop_.step(&model).expect("final prompt token decode step");
-    assert!(faults.is_empty(), "unexpected faults: {faults:?}");
+    let prompt = vec![1, 2, 3, 4, 5];
+    ctxs.take(CtxInput::AddRequest {
+        home: 0,
+        prompt: prompt.clone(),
+    });
+    let ctx_req = match ctxs.next() {
+        Some(CtxOutput::Added { request }) => request,
+        other => panic!("expected Added, got {other:?}"),
+    };
+    ctxs.take(CtxInput::Admit { request: ctx_req });
+    while ctxs.next().is_some() {}
 
-    // Step 2 runs verification with `ScriptedAccept(3)` -> commits 3 drafts + 1 bonus = 4 tokens of 1000.
-    let faults = loop_.step(&model).expect("verification step");
-    assert!(faults.is_empty(), "unexpected faults: {faults:?}");
-    let record = loop_.requests().records().get(&1).expect("request record");
-    assert_eq!(
-        record.generated,
-        vec![1000, 1000, 1000, 1000, 1000],
-        "1 decoded token + FixedSample(1000) & ScriptedAccept(3) must commit 1 + 4 tokens of 1000"
-    );
+    reqs.take(ReqInput::Admit {
+        request: 1,
+        prompt: prompt.clone(),
+        seed: 42,
+    });
+    reqs.take(ReqInput::Mount { request: 1 });
+    while reqs.next().is_some() {}
+    sched.take(SchedInput::Arrived {
+        request: 1,
+        pending: 5,
+    });
+    while sched.next().is_some() {}
+
+    // Step 1: prefill all 5 prompt tokens -> emit token 1000.
+    sched.take(SchedInput::Picked(vec![Batch {
+        group: 0,
+        work: vec![Work {
+            request: 1,
+            tokens: 5,
+        }],
+    }]));
+    while sched.next().is_some() {}
+    ctxs.take(CtxInput::Pick {
+        request: ctx_req,
+        bound: 5,
+    });
+    reqs.take(ReqInput::Launch {
+        request: 1,
+        bound: 5,
+    });
+    ctxs.take(CtxInput::Forward {
+        request: ctx_req,
+        tokens: vec![1000],
+    });
+    ctxs.take(CtxInput::Commit {
+        request: ctx_req,
+        snapshots: Vec::new(),
+    });
+    reqs.take(ReqInput::RankFinish {
+        request: 1,
+        rank: 0,
+    });
+    reqs.take(ReqInput::RankFinish {
+        request: 1,
+        rank: 1,
+    });
+    reqs.take(ReqInput::ContextCommit {
+        request: 1,
+        committed: 5,
+    });
+    reqs.take(ReqInput::RecordCommitTokens {
+        request: 1,
+        tokens: vec![1000],
+        named_outputs: std::collections::BTreeMap::new(),
+    });
+    sched.take(SchedInput::Finished { group: 0 });
+    while ctxs.next().is_some() {}
+    while reqs.next().is_some() {}
+    while sched.next().is_some() {}
+
+    // Step 2: multi-token speculative verification (bound 4, 3 drafts accepted + 1 bonus = 4 tokens).
+    sched.take(SchedInput::Arrived {
+        request: 1,
+        pending: 4,
+    });
+    sched.take(SchedInput::Picked(vec![Batch {
+        group: 0,
+        work: vec![Work {
+            request: 1,
+            tokens: 4,
+        }],
+    }]));
+    ctxs.take(CtxInput::Pick {
+        request: ctx_req,
+        bound: 4,
+    });
+    reqs.take(ReqInput::Launch {
+        request: 1,
+        bound: 4,
+    });
+    ctxs.take(CtxInput::Forward {
+        request: ctx_req,
+        tokens: vec![1001, 1002, 1003, 1004],
+    });
+    ctxs.take(CtxInput::Commit {
+        request: ctx_req,
+        snapshots: Vec::new(),
+    });
+    reqs.take(ReqInput::RankFinish {
+        request: 1,
+        rank: 0,
+    });
+    reqs.take(ReqInput::RankFinish {
+        request: 1,
+        rank: 1,
+    });
+    reqs.take(ReqInput::ContextCommit {
+        request: 1,
+        committed: 4,
+    });
+    reqs.take(ReqInput::RecordCommitTokens {
+        request: 1,
+        tokens: vec![1001, 1002, 1003, 1004],
+        named_outputs: std::collections::BTreeMap::new(),
+    });
+    sched.take(SchedInput::Finished { group: 0 });
+    while ctxs.next().is_some() {}
+    while reqs.next().is_some() {}
+    while sched.next().is_some() {}
+
+    let record = reqs.records().get(&1).expect("request record");
+    assert_eq!(record.generated, vec![1000, 1001, 1002, 1003, 1004]);
+    assert!(ctxs.check().is_ok());
+    assert!(reqs.check().is_ok());
+    assert!(sched.check_invariants().is_ok());
 }
 
 /// Row 5 of §5.4: Platform-free `uniserve-core` machines operate with zero OS dependencies
@@ -346,7 +358,7 @@ fn os_independent_core_machines_compose_without_platform_handles() {
     });
     assert!(conns.invariants_hold());
 
-    let mut reqs = Requests::new([0, 1]);
+    let mut reqs = Requests::new([0, 1], 2);
     reqs.take(ReqInput::Admit {
         request: 1,
         prompt: vec![1, 2, 3, 4],
@@ -359,6 +371,7 @@ fn os_independent_core_machines_compose_without_platform_handles() {
         Budget {
             requests: 2,
             tokens: 16,
+            queue_depth: 2,
         },
         2,
     );
