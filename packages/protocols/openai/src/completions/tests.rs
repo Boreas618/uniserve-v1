@@ -87,10 +87,13 @@ fn done(prompt: u32, completion: u32) -> Output {
 }
 
 fn prompt(token_ids: Vec<u32>) -> Output {
+    let prompt_tokens = u32::try_from(token_ids.len()).unwrap_or(u32::MAX);
     Output::Prompt {
         token_ids,
         logprobs: None,
         echo: None,
+        prompt_tokens,
+        cached_tokens: 0,
     }
 }
 
@@ -117,7 +120,7 @@ fn document_names_vllm_fields_and_states_usage() {
         finished("stop", Some(Stop::Text("!".to_owned())), 3, 2),
         done(3, 2),
     ];
-    let document = json_body(&Completions.respond(&request, &outputs));
+    let document = json_body(&Completions.respond(&request, &outputs).bytes);
 
     assert_eq!(
         keys(&document),
@@ -175,18 +178,22 @@ fn stream_chunks_carry_text_finish_then_usage_and_done() {
     }));
     assert!(request.is_streamed());
 
-    let head = String::from_utf8(Completions.respond(&request, &[])).unwrap();
+    let head = String::from_utf8(Completions.respond(&request, &[]).bytes).unwrap();
     assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
     assert!(head.contains("text/event-stream"), "{head}");
 
-    let first = events(&Completions.respond(
-        &request,
-        &[
-            prompt(vec![1, 2, 3]),
-            Output::Text("hel".to_owned()),
-            tokens(vec![7]),
-        ],
-    ));
+    let first = events(
+        &Completions
+            .respond(
+                &request,
+                &[
+                    prompt(vec![1, 2, 3]),
+                    Output::Text("hel".to_owned()),
+                    tokens(vec![7]),
+                ],
+            )
+            .bytes,
+    );
     assert_eq!(first.len(), 1, "{first:?}");
     let chunk: Value = serde_json::from_str(&first[0]).unwrap();
     assert_eq!(
@@ -212,15 +219,19 @@ fn stream_chunks_carry_text_finish_then_usage_and_done() {
     assert_eq!(choice["prompt_token_ids"], json!([1, 2, 3]));
     assert_eq!(choice["token_ids"], json!([7]));
 
-    let last = events(&Completions.respond(
-        &request,
-        &[
-            Output::Text("lo".to_owned()),
-            tokens(vec![8]),
-            finished("length", None, 3, 2),
-            done(3, 2),
-        ],
-    ));
+    let last = events(
+        &Completions
+            .respond(
+                &request,
+                &[
+                    Output::Text("lo".to_owned()),
+                    tokens(vec![8]),
+                    finished("length", None, 3, 2),
+                    done(3, 2),
+                ],
+            )
+            .bytes,
+    );
     assert_eq!(last.len(), 3, "{last:?}");
     let chunk: Value = serde_json::from_str(&last[0]).unwrap();
     assert_eq!(chunk["choices"][0]["text"], "lo");
@@ -264,6 +275,8 @@ fn echo_with_logprobs_lists_prompt_positions_then_generated_ones() {
                 text: "ab".to_owned(),
                 tokens: vec!["a".to_owned(), "b".to_owned()],
             }),
+            prompt_tokens: 2,
+            cached_tokens: 0,
         },
         Output::Text("é!".to_owned()),
         Output::Tokens {
@@ -278,7 +291,7 @@ fn echo_with_logprobs_lists_prompt_positions_then_generated_ones() {
         finished("length", None, 2, 2),
         done(2, 2),
     ];
-    let document = json_body(&Completions.respond(&request, &outputs));
+    let document = json_body(&Completions.respond(&request, &outputs).bytes);
     let choice = &document["choices"][0];
 
     assert_eq!(choice["text"], "abé!");
@@ -322,13 +335,15 @@ fn echo_with_no_max_tokens_responds_with_the_prompt_alone() {
                 text: "ab".to_owned(),
                 tokens: Vec::new(),
             }),
+            prompt_tokens: 2,
+            cached_tokens: 0,
         },
         Output::Text("zz".to_owned()),
         tokens(vec![30]),
         finished("length", None, 2, 1),
         done(2, 1),
     ];
-    let document = json_body(&Completions.respond(&request, &outputs));
+    let document = json_body(&Completions.respond(&request, &outputs).bytes);
     assert_eq!(document["choices"][0]["text"], "ab");
     assert_eq!(document["usage"]["completion_tokens"], 1);
 }
@@ -345,14 +360,16 @@ fn failure_responds_with_error_document() {
     };
 
     let request = accept(&json!({"model": MODEL, "prompt": "hi"}));
-    let wire = Completions.respond(&request, &[Output::Failed(failed.clone())]);
+    let wire = Completions
+        .respond(&request, &[Output::Failed(failed.clone())])
+        .bytes;
     assert!(wire.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
     let document = json_body(&wire);
     assert_eq!(document["error"]["param"], "max_tokens");
     assert_eq!(document["error"]["type"], "invalid_request_error");
 
     let streamed = accept(&json!({"model": MODEL, "prompt": "hi", "stream": true}));
-    let stream = events(&Completions.respond(&streamed, &[Output::Failed(failed)]));
+    let stream = events(&Completions.respond(&streamed, &[Output::Failed(failed)]).bytes);
     assert_eq!(stream.len(), 2, "{stream:?}");
     assert!(stream[0].contains("\"error\""), "{stream:?}");
     assert_eq!(stream[1], "[DONE]");
@@ -449,7 +466,7 @@ fn several_choices_interleave_in_a_stream_and_merge_in_a_document() {
     let streamed = accept(&stream_body);
     let mut indices = Vec::new();
     for (index, end) in [(2, false), (0, true), (3, true), (1, true)] {
-        let wire = Completions.respond(&streamed, &step(index, "x", end));
+        let wire = Completions.respond(&streamed, &step(index, "x", end)).bytes;
         for payload in events(&wire) {
             let chunk: Value = serde_json::from_str(&payload).unwrap();
             indices.push(chunk["choices"][0]["index"].as_u64().unwrap());
@@ -462,7 +479,7 @@ fn several_choices_interleave_in_a_stream_and_merge_in_a_document() {
     assert_eq!(indices, [2, 0, 3, 1]);
     let mut last = step(2, "y", true);
     last.push(done(2, 8));
-    let end = events(&Completions.respond(&streamed, &last));
+    let end = events(&Completions.respond(&streamed, &last).bytes);
     assert_eq!(end.len(), 3, "{end:?}");
     let usage: Value = serde_json::from_str(&end[1]).unwrap();
     assert_eq!(usage["usage"]["prompt_tokens"], 2);
@@ -475,7 +492,7 @@ fn several_choices_interleave_in_a_stream_and_merge_in_a_document() {
         .flat_map(|index| step(index, &index.to_string(), true))
         .collect();
     outputs.push(done(2, 8));
-    let document = json_body(&Completions.respond(&request, &outputs));
+    let document = json_body(&Completions.respond(&request, &outputs).bytes);
     let choices = document["choices"].as_array().unwrap();
     assert_eq!(choices.len(), 4);
     for (position, choice) in choices.iter().enumerate() {

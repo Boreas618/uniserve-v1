@@ -887,15 +887,8 @@ fn a_refused_class_of_a_load_is_taken_as_a_miss() {
 fn a_refused_key_of_a_clone_is_taken_as_a_miss() {
     let mut harness = Deployment::tokens().build();
     let mut request = token(1, 6, 20);
-    request.stop_strings = vec!["end".to_owned()];
     let id = harness.submit(request.clone());
-    harness.run(20);
-    let generated = harness.tokens(id);
-    assert_eq!(
-        generated.len(),
-        2,
-        "the queue depth of outputs ahead of the daemon"
-    );
+    harness.run_until(20, |harness| harness.tokens(id).len() >= 2);
 
     // The drain ends the request as migratable: its partial last block is committed under its
     // tail key.
@@ -911,6 +904,7 @@ fn a_refused_key_of_a_clone_is_taken_as_a_miss() {
         harness.terminal(id),
         Some(Event::Migratable { .. })
     ));
+    let generated = harness.tokens(id);
     harness.apply(Message::Resume);
 
     harness
@@ -921,8 +915,6 @@ fn a_refused_key_of_a_clone_is_taken_as_a_miss() {
     let before = harness.batches().len();
     harness.submit(request);
     harness.run_until(200, |harness| {
-        let published = harness.tokens(id).len();
-        harness.apply(Message::Acknowledge(id, published as u32));
         matches!(harness.terminal(id), Some(Event::Finished { .. }))
     });
     assert!(harness.responses().into_iter().any(|response| {

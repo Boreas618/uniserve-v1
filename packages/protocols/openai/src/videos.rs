@@ -180,11 +180,11 @@ impl Handler for Videos {
         Ok(Some((consumed, request)))
     }
 
-    fn respond(&self, request: &Request, outputs: &[Output]) -> Vec<u8> {
+    fn respond(&self, request: &Request, outputs: &[Output]) -> uniserve::handler::Response {
         if let Some(Action::Reply(bytes)) = request.action() {
-            return bytes.clone();
+            return uniserve::handler::Response::finished(bytes.clone());
         }
-        self.respond_http(request, outputs).to_http1_bytes()
+        uniserve::handler::Response::finished(self.respond_http(request, outputs).to_http1_bytes())
     }
 }
 
@@ -225,10 +225,10 @@ impl Handler for Capabilities {
         )))
     }
 
-    fn respond(&self, request: &Request, _outputs: &[Output]) -> Vec<u8> {
+    fn respond(&self, request: &Request, _outputs: &[Output]) -> uniserve::handler::Response {
         match request.action() {
-            Some(Action::Reply(bytes)) => bytes.clone(),
-            _ => Vec::new(),
+            Some(Action::Reply(bytes)) => uniserve::handler::Response::finished(bytes.clone()),
+            _ => uniserve::handler::Response::finished(Vec::new()),
         }
     }
 }
@@ -368,7 +368,7 @@ mod tests {
                 },
             ],
         );
-        let sync_head = String::from_utf8(sync_wire).unwrap();
+        let sync_head = String::from_utf8(sync_wire.bytes).unwrap();
         assert!(sync_head.starts_with("HTTP/1.1 200 OK\r\n"), "{sync_head}");
         assert!(
             sync_head.contains("content-type: video/mp4\r\n"),
@@ -397,7 +397,7 @@ mod tests {
                 length: 65_536,
             }],
         );
-        let content_head = String::from_utf8(content_wire).unwrap();
+        let content_head = String::from_utf8(content_wire.bytes).unwrap();
         assert!(
             content_head.starts_with("HTTP/1.1 200 OK\r\n"),
             "{content_head}"
@@ -414,7 +414,7 @@ mod tests {
 
         let cancel_req = Request::cancel("vid_42");
         let cancel_wire = Videos.respond(&cancel_req, &[Output::Job(Box::new(job))]);
-        let cancel_text = String::from_utf8(cancel_wire).unwrap();
+        let cancel_text = String::from_utf8(cancel_wire.bytes).unwrap();
         assert!(cancel_text.contains("\"deleted\":true"), "{cancel_text}");
     }
 }

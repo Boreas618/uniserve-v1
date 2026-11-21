@@ -63,15 +63,17 @@ impl Handler for Echo {
         )))
     }
 
-    fn respond(&self, request: &Request, outputs: &[Output]) -> Vec<u8> {
+    fn respond(&self, request: &Request, outputs: &[Output]) -> uniserve::handler::Response {
         if let Some(uniserve::request::Action::Reply(bytes)) = request.action() {
-            return bytes.clone();
+            return uniserve::handler::Response::finished(bytes.clone());
         }
         // The head, before any output.
         if outputs.is_empty() {
-            return http::Response::new(200)
-                .header("content-type", "text/plain")
-                .to_http1_stream_head();
+            return uniserve::handler::Response::more(
+                http::Response::new(200)
+                    .header("content-type", "text/plain")
+                    .to_http1_stream_head(),
+            );
         }
 
         // The text each step adds; the end of generation ends the line, and the request's end
@@ -94,7 +96,10 @@ impl Handler for Echo {
         if done {
             wire.extend_from_slice(http::FINAL_CHUNK);
         }
-        wire
+        uniserve::handler::Response {
+            bytes: wire,
+            finished: done,
+        }
     }
 }
 
@@ -133,7 +138,7 @@ impl Handler for Greedy {
         Ok(Some((consumed, request)))
     }
 
-    fn respond(&self, request: &Request, outputs: &[Output]) -> Vec<u8> {
+    fn respond(&self, request: &Request, outputs: &[Output]) -> uniserve::handler::Response {
         ChatCompletions.respond(request, outputs)
     }
 }

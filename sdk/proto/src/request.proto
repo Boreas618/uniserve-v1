@@ -306,16 +306,14 @@ message Request {
 
 // A command for one request.
 message Command {
+  reserved 4;
+  reserved "acknowledge";
   uint64 request = 1;
   oneof kind {
     // The client went away: the request ends as cancelled.
     Cancel cancel = 2;
-    // The daemon's decoder matched a stop string: the request ends as
-    // stopped.
+    // The response ended early: the request ends as stopped.
     StopRequest stop = 3;
-    // The daemon's decoder found that this many public tokens complete no
-    // stop string.
-    Acknowledge acknowledge = 4;
     // The daemon ends the request at once.
     Abort abort = 5;
     // The daemon's consumer took this many of the request's events in all.
@@ -335,9 +333,6 @@ message Command {
 
 message Cancel {}
 message StopRequest {}
-message Acknowledge {
-  uint64 output_tokens = 1;
-}
 message Abort {}
 message Consumed {
   uint64 events = 1;
@@ -581,13 +576,14 @@ message ReplicaSlot {
 // submits it through `Leader::submit` / `Migrator` (preserving multi-replica
 // routing, prefill/decode handoff, and mid-stream epoch migration).
 message ComputeTask {
+  reserved 4;
+  reserved "has_stop_strings";
   // Prost-encoded `wire::Request` bytes of the response's first choice (kept boxed on the heap
   // to avoid inflating `Operated`).
   bytes request = 1;
   // Opaque engine-serialized formatting session passed back in `FormatEvents`.
   bytes session = 2;
   bool streamed = 3;
-  bool has_stop_strings = 4;
   bool return_logprobs = 5;
   // Indices into `HandleBytes.slots` chosen by the deployment's `Schedule::pick` for the first
   // choice.
@@ -657,13 +653,13 @@ message FormatEvents {
   repeated TimedEvent events = 3;
 }
 
-// Formatted wire bytes, updated opaque session, flow-control decisions, and
+// Formatted wire bytes, updated opaque session, completion status, and
 // synchronous probe samples produced by `FormatEvents`.
 message FormattedEvents {
+  reserved 3, 4;
+  reserved "stop_matched", "ack_tokens";
   bytes session = 1;
   bytes response = 2;
-  bool stop_matched = 3;
-  optional uint32 ack_tokens = 4;
   bool finished = 5;
   bool failed = 6;
   repeated ProbeSample samples = 7;
@@ -1042,17 +1038,15 @@ message BlockingCalls {
 // ---------------------------------------------------------------- requests
 
 message GenerationRequest {
-  reserved 2, 4, 6, 7, 13, 14, 17, 18;
+  reserved 2, 4, 6, 7, 9, 10, 12, 13, 14, 17, 18;
   reserved "negative_prompt_token_ids", "constraint", "image", "max_images",
+      "stop_strings", "stop_token_ids", "include_stop_token",
       "image_generation", "readout", "generated_images", "trajectory";
   repeated uint32 prompt_token_ids = 1;
   repeated ImageInput images = 3;
   SamplingParams sampling = 5;
   uint64 max_und_tokens = 8;
-  repeated string stop_strings = 9;
-  repeated uint32 stop_token_ids = 10;
   CachePolicy cache = 11;
-  bool include_stop_token = 12;
   // The tokens a migrated request generated on the engines that served it
   // before, in order; empty for a new request. They continue its prompt, and
   // the engine counts them as generated: against `max_und_tokens` and

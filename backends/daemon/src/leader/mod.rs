@@ -661,7 +661,6 @@ impl Leader {
         replica: usize,
         engine_request: proto::request::RequestId,
         consumed: u64,
-        acknowledgement: Option<&proto::handoff::Acknowledgement>,
         record: Option<Request>,
     ) -> Result<RequestEvents, SubmitError> {
         let replicas = self.replicas();
@@ -669,7 +668,7 @@ impl Leader {
             .get(replica)
             .or_else(|| replicas.first())
             .ok_or_else(|| SubmitError::Unavailable("no replica available for takeover".to_owned()))?;
-        target.take_over(engine_request, consumed, acknowledgement, record)
+        target.take_over(engine_request, consumed, record)
     }
 
     /// The spans every process of the deployment keeps in its rings within `span_window`.

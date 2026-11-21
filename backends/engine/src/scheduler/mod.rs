@@ -539,13 +539,10 @@ impl Scheduler {
                 Some(None) => {}
                 None => self.cancel(id, reason),
             },
-            Message::Acknowledge(id, tokens) if !self.warm_ups.contains_key(&id) => {
-                self.acknowledge(id, tokens);
-            }
             Message::Consumed(id, events) if !self.warm_ups.contains_key(&id) => {
                 self.consumed(id, events);
             }
-            Message::Acknowledge(..) | Message::Consumed(..) => {}
+            Message::Consumed(..) => {}
             // The requests of each completed batch advance.
             Message::Output(batch, output) => self.update(batch, output),
             // The executor's stamped requests join the step's requests, behind those held.
@@ -1250,11 +1247,7 @@ impl Scheduler {
             return;
         }
 
-        let held = match &request.terminal {
-            Some(Event::Migratable { .. }) => !idle,
-            Some(Event::Finished { .. }) => self.awaits_acknowledgement(request),
-            _ => false,
-        };
+        let held = matches!(&request.terminal, Some(Event::Migratable { .. })) && !idle;
         if held {
             return;
         }
@@ -1373,18 +1366,6 @@ impl Scheduler {
         {
             *held = FinishReason::Stop;
             *stop_reason = None;
-            self.release(id);
-        }
-    }
-
-    /// The output tokens of a request the daemon's decoder has passed: a finished request whose
-    /// terminal waited for them may end, and a running one may pipeline again.
-    pub(super) fn acknowledge(&mut self, id: RequestId, tokens: u32) {
-        let Some(request) = self.requests.get_mut(&id) else {
-            return;
-        };
-        request.num_acknowledged_tokens = request.num_acknowledged_tokens.max(tokens);
-        if request.status == RequestStatus::Finished {
             self.release(id);
         }
     }
@@ -1518,44 +1499,6 @@ impl Scheduler {
                 request.leave_group(&mut self.groups[index]);
             }
         }
-    }
-
-    /// Whether a finished request's `Finished` waits for the daemon's decoder (SD §7.2 "Stop
-    /// strings", `S/control.rs:838-856`): the request has stop strings, ended by itself rather
-    /// than by an error, a cancel or the decoder's own stop, and has published output tokens the
-    /// decoder has not passed. A final end-of-sequence token, and a stop token without
-    /// `include_stop_token`, were never published.
-    fn awaits_acknowledgement(&self, request: &Request) -> bool {
-        let Some(input) = request.generation() else {
-            return false;
-        };
-        let Some(Event::Finished {
-            reason,
-            stop_reason,
-            ..
-        }) = &request.terminal
-        else {
-            return false;
-        };
-        let decoded = matches!(
-            reason,
-            FinishReason::Error | FinishReason::Cancelled | FinishReason::Aborted
-        ) || (*reason == FinishReason::Stop && stop_reason.is_none());
-        if input.stop_strings.is_empty() || decoded {
-            return false;
-        }
-
-        let output = u32::try_from(request.token_ids.len())
-            .unwrap_or(u32::MAX)
-            .saturating_sub(request.num_prompt_tokens);
-        let eos = self.eos_of(request);
-        let end = (reason.clone(), stop_reason.clone());
-        let unpublished = request
-            .token_ids
-            .last()
-            .filter(|_| output > 0)
-            .is_some_and(|&last| !request.publishes(last, Some(&end), &eos));
-        output.saturating_sub(u32::from(unpublished)) > request.num_acknowledged_tokens
     }
 
     /// The `Save` of a preempted video request's trajectory at its committed step, for its owner

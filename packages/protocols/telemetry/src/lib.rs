@@ -138,10 +138,10 @@ impl Handler for Prometheus {
         Ok(Some((consumed, Request::reply(resp.to_http1_bytes()))))
     }
 
-    fn respond(&self, request: &Request, _outputs: &[Output]) -> Vec<u8> {
+    fn respond(&self, request: &Request, _outputs: &[Output]) -> uniserve::handler::Response {
         match request.action() {
-            Some(Action::Reply(bytes)) => bytes.clone(),
-            _ => Vec::new(),
+            Some(Action::Reply(bytes)) => uniserve::handler::Response::finished(bytes.clone()),
+            _ => uniserve::handler::Response::finished(Vec::new()),
         }
     }
 }

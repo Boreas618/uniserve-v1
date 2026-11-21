@@ -245,9 +245,9 @@ impl Handler for HttpApi {
         Ok(Some((consumed, routed)))
     }
 
-    fn respond(&self, request: &Request, outputs: &[Output]) -> Vec<u8> {
+    fn respond(&self, request: &Request, outputs: &[Output]) -> uniserve::handler::Response {
         if let Some(Action::Reply(bytes)) = request.action() {
-            return bytes.clone();
+            return uniserve::handler::Response::finished(bytes.clone());
         }
         match request.extra(ROUTE_EXTRA).as_deref() {
             Some("videos") => Videos.respond(request, outputs),
@@ -338,14 +338,15 @@ mod tests {
             consumed: consumed1,
         });
         let resp1 = handler.respond(&req1, &[]);
+        assert!(resp1.finished);
         conns.take(Input::Respond {
             connection: 1,
             generation: 1,
-            bytes: resp1.clone(),
+            bytes: resp1.bytes.clone(),
         });
         let outs = drain(&mut conns);
         assert!(outs.iter().any(|o| matches!(o, ConnOutput::Write { .. })));
-        let resp1_text = std::str::from_utf8(&resp1).unwrap();
+        let resp1_text = std::str::from_utf8(&resp1.bytes).unwrap();
         assert!(resp1_text.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(resp1_text.contains("\"status\":\"ok\""));
 
@@ -362,8 +363,9 @@ mod tests {
             consumed: consumed2,
         });
         let resp2 = handler.respond(&req2, &[]);
+        assert!(resp2.finished);
         assert!(
-            std::str::from_utf8(&resp2)
+            std::str::from_utf8(&resp2.bytes)
                 .unwrap()
                 .starts_with("HTTP/1.1 401 Unauthorized\r\n")
         );
@@ -394,7 +396,8 @@ mod tests {
                 .to_string(),
             );
         let head = handler.respond(&req, &[]);
-        let head_str = std::str::from_utf8(&head).unwrap();
+        assert!(!head.finished);
+        let head_str = std::str::from_utf8(&head.bytes).unwrap();
         assert!(head_str.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(head_str.contains("text/event-stream"));
         assert!(head_str.contains("transfer-encoding: chunked"));
@@ -420,7 +423,8 @@ mod tests {
                 }),
             ],
         );
-        let chunk_str = std::str::from_utf8(&chunk).unwrap();
+        assert!(chunk.finished);
+        let chunk_str = std::str::from_utf8(&chunk.bytes).unwrap();
         assert!(chunk_str.contains("\"content\":\"hello\""));
         assert!(chunk_str.contains("data: [DONE]\n\n"));
         assert!(chunk_str.ends_with("0\r\n\r\n"));
@@ -441,7 +445,8 @@ mod tests {
                 .expect("malformed HTTP does not hang waiting for more bytes");
             assert_eq!(consumed, bad.len());
             let wire = public.respond(&req, &[]);
-            let text = String::from_utf8(wire).expect("UTF-8 HTTP response");
+            assert!(wire.finished);
+            let text = String::from_utf8(wire.bytes).expect("UTF-8 HTTP response");
             assert!(
                 text.starts_with("HTTP/1.1 400 Bad Request\r\n"),
                 "expected 400 for {bad:?}, got:\n{text}"
@@ -455,7 +460,9 @@ mod tests {
         // Public `HttpApi::new()` refuses `/admin/query` with 404.
         let sql_req = b"POST /admin/query HTTP/1.1\r\nContent-Length: 8\r\n\r\nSELECT 1";
         let (_, req) = public.accept(sql_req).unwrap().unwrap();
-        let text = String::from_utf8(public.respond(&req, &[])).unwrap();
+        let resp = public.respond(&req, &[]);
+        assert!(resp.finished);
+        let text = String::from_utf8(resp.bytes).unwrap();
         assert!(
             text.starts_with("HTTP/1.1 404 Not Found\r\n"),
             "public HttpApi must not expose /admin/query:\n{text}"

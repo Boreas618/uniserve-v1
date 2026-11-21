@@ -397,6 +397,36 @@ pub mod http {
     }
 }
 
+/// What [`Handler::respond`] produced from a step's outputs: outbound wire bytes written to the
+/// connection, and whether the response is finished.
+///
+/// Returning `finished: true` ends the request: protocol end conditions (stop strings, stop token
+/// identifiers, protocol token limits) belong to the handler, and the base cancels any in-flight
+/// device steps and releases the request's resources.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Response {
+    pub bytes: Vec<u8>,
+    pub finished: bool,
+}
+
+impl Response {
+    /// Outbound bytes of a response that continues with further steps.
+    pub fn more(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            finished: false,
+        }
+    }
+
+    /// Outbound bytes of a response that ends the request now.
+    pub fn finished(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            finished: true,
+        }
+    }
+}
+
 /// A wire-protocol endpoint registered at its path or listener key (`uniserve::register::handler`).
 ///
 /// `accept` receives raw unread connection bytes from the shared-memory receive buffer and returns:
@@ -406,15 +436,16 @@ pub mod http {
 /// - `Err(_)` when the incoming byte stream violates the protocol.
 ///
 /// `respond` formats `outputs` for `request` into raw outbound wire bytes written back to the
-/// connection's shared-memory send buffer.
+/// connection's shared-memory send buffer, and states whether the response is finished.
 #[interface]
 pub trait Handler {
     /// Parses a complete request from a prefix of `bytes`, returning bytes consumed and the
     /// request, or `Ok(None)` if more bytes are needed.
     fn accept(&self, bytes: &[u8]) -> crate::Result<Option<(usize, Request)>>;
 
-    /// Formats `outputs` for `request` into raw outbound wire bytes.
-    fn respond(&self, request: &Request, outputs: &[Output]) -> Vec<u8>;
+    /// Formats `outputs` for `request` into raw outbound wire bytes and reports whether the
+    /// response is finished.
+    fn respond(&self, request: &Request, outputs: &[Output]) -> Response;
 }
 
 /// What a request produced, in the order it produced it: the outputs of each step, as the base
@@ -440,6 +471,10 @@ pub enum Output {
         token_ids: Vec<u32>,
         logprobs: Option<Vec<Vec<Logprob>>>,
         echo: Option<Echo>,
+        #[serde(default)]
+        prompt_tokens: u32,
+        #[serde(default)]
+        cached_tokens: u32,
     },
     /// Visible text the message gained.
     Text(String),
@@ -599,4 +634,9 @@ pub fn models() -> Vec<String> {
 /// empty for a deployment whose model generates no video.
 pub fn capabilities() -> Vec<u8> {
     crate::base::capabilities()
+}
+
+/// The checkpoint's `generation_config.json` bytes, or empty when absent.
+pub fn generation_config() -> Vec<u8> {
+    crate::base::generation_config()
 }

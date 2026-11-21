@@ -20,6 +20,7 @@ mod completions;
 mod error;
 mod models;
 mod response;
+mod stop;
 mod videos;
 
 pub use chat::ChatCompletions;

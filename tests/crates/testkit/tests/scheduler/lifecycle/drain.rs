@@ -148,20 +148,14 @@ const BUDGET: usize = 12;
 /// the prompt and its first generated token. Returns the request and the tokens it generated,
 /// with admission open again (`Resume`).
 fn migrated(harness: &mut Harness, prompt: u32) -> (GenerationRequest, Vec<u32>) {
-    let mut request = token(1, prompt, BUDGET);
-    request.stop_strings = vec!["end".to_owned()];
+    let request = token(1, prompt, BUDGET);
     let id = harness.submit(request.clone());
-    harness.run(20);
-    let generated = harness.tokens(id);
-    assert_eq!(
-        generated.len(),
-        2,
-        "the queue depth of outputs ahead of the daemon"
-    );
+    harness.run_until(20, |harness| harness.tokens(id).len() >= 2);
 
     let replied = harness.drain(Instant::now(), false);
     assert!(replied_within(harness, &replied, 10));
     assert!(drained(harness.events(id).last()));
+    let generated = harness.tokens(id);
 
     // Its tails' `Commit`s and its `Detach` reach the buffer pool once the workers stamped them.
     harness.run_until(10, |harness| {
@@ -174,8 +168,8 @@ fn migrated(harness: &mut Harness, prompt: u32) -> (GenerationRequest, Vec<u32>)
     (request, generated)
 }
 
-/// The daemon resubmits `request` with the tokens it generated, and its decoder passes every
-/// token as it is published, until the request finishes. Returns the batches formed meanwhile.
+/// The daemon resubmits `request` with the tokens it generated until the request finishes.
+/// Returns the batches formed meanwhile.
 fn resubmitted(
     harness: &mut Harness,
     mut request: GenerationRequest,
@@ -186,8 +180,6 @@ fn resubmitted(
     request.generated_token_ids = generated;
     harness.submit(request);
     harness.run_until(200, |harness| {
-        let published = harness.tokens(id).len() as u32;
-        harness.apply(Message::Acknowledge(id, published));
         matches!(harness.terminal(id), Some(Event::Finished { .. }))
     });
     harness.batches().split_off(before)

@@ -14,16 +14,23 @@
 //! and a document with reasoning carries no token metadata at all.
 
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use uniserve::handler::{Failure, Handler, Logprob, Output, http, models};
+use uniserve::handler::{
+    Failure, Handler, Logprob, Output, Response, Stop, Usage, generation_config, http, models,
+};
 use uniserve::request::Request;
 
 use crate::error::{document, failure, refusal};
 use crate::response::{
     CompletionUsage, DONE, UNLIKELY_LOGPROB, event, now_nanos, response_id, stop_reason,
     stream_head, wire,
+};
+use crate::stop::{
+    StopCriteria, TextStopBuffer, cut_at_stop, find_stop_string, match_stop_token,
+    merge_generation_defaults,
 };
 
 /// The chat completion endpoint.
@@ -41,6 +48,9 @@ struct Fields {
     model: String,
     /// When the response was created, in seconds since the UNIX epoch; every chunk repeats it.
     created: u64,
+    /// Whether the client asked for server-sent events (`stream: true`).
+    #[serde(default)]
+    stream: bool,
     /// Whether a streamed response ends with a usage chunk.
     include_usage: bool,
     /// Whether generated-token logprobs are listed, and how many candidates of a position.
@@ -52,11 +62,15 @@ struct Fields {
     include_reasoning: bool,
     /// Whether token identifiers are listed.
     return_token_ids: bool,
+    /// Protocol-level stop criteria (`stop`, `stop_token_ids`, `include_stop_str_in_output`,
+    /// `min_tokens`).
+    #[serde(default)]
+    stop: StopCriteria,
 }
 
 impl Fields {
     /// The fields of the chat completion request `body`, named `id`, created at `created`.
-    fn of(body: &Value, id: String, created: u64) -> Self {
+    fn of(body: &Value, id: String, created: u64, stream: bool, stop: StopCriteria) -> Self {
         let flag = |name: &str| body.get(name).and_then(Value::as_bool);
 
         Self {
@@ -67,6 +81,7 @@ impl Fields {
                 .unwrap_or_default()
                 .to_owned(),
             created,
+            stream,
             include_usage: body
                 .pointer("/stream_options/include_usage")
                 .and_then(Value::as_bool)
@@ -81,6 +96,7 @@ impl Fields {
                 .is_some_and(|value| !value.is_null()),
             include_reasoning: flag("include_reasoning").unwrap_or(true),
             return_token_ids: flag("return_token_ids").unwrap_or(false),
+            stop,
         }
     }
 
@@ -91,19 +107,58 @@ impl Fields {
             .and_then(|fields| serde_json::from_str(&fields).ok())
             .unwrap_or_default()
     }
+
+    /// Whether the outbound wire format is SSE chunks rather than a single JSON document.
+    fn is_sse(&self, request: &Request) -> bool {
+        self.stream || (request.is_streamed() && !self.stop.is_active())
+    }
+}
+
+/// Per-request incremental state for requests with active protocol stop conditions.
+#[derive(Default)]
+struct ChatStopState {
+    prompt_tokens: u32,
+    cached_tokens: u32,
+    generated_tokens: u32,
+    tool_calls: u32,
+    content_buf: TextStopBuffer,
+    reasoning_buf: TextStopBuffer,
+    /// Accumulated raw outputs for non-streaming requests that check stop criteria step-by-step.
+    outputs: Vec<Output>,
+    /// Accumulated visible text for non-streaming stop-string matching.
+    content: String,
+    /// Accumulated reasoning text for non-streaming stop-string matching.
+    reasoning: String,
+}
+
+fn stop_states() -> &'static Mutex<HashMap<String, ChatStopState>> {
+    static STATES: OnceLock<Mutex<HashMap<String, ChatStopState>>> = OnceLock::new();
+    STATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 impl ChatCompletions {
     /// Parses one HTTP request into a chat completion [`Request`] or immediate HTTP refusal.
     pub fn accept_http(&self, http: &http::Request) -> Result<Request, http::Response> {
         let served = models();
-        self.accept_http_with(http, &served, now_nanos())
+        let defaults = generation_config();
+        self.accept_http_with_defaults(http, &served, &defaults, now_nanos())
     }
 
+    #[cfg(test)]
     fn accept_http_with(
         &self,
         http: &http::Request,
         served_models: &[String],
+        now_ns: u64,
+    ) -> Result<Request, http::Response> {
+        self.accept_http_with_defaults(http, served_models, &[], now_ns)
+    }
+
+    fn accept_http_with_defaults(
+        &self,
+        http: &http::Request,
+        served_models: &[String],
+        generation_defaults: &[u8],
         now_ns: u64,
     ) -> Result<Request, http::Response> {
         if http.method() != "POST" {
@@ -116,7 +171,7 @@ impl ChatCompletions {
 
         // A body that is not JSON is refused here; one that is JSON but not a chat completion
         // request is refused by the base, which parses the schema.
-        let body: Value = serde_json::from_slice(http.body()).map_err(|error| {
+        let mut body: Value = serde_json::from_slice(http.body()).map_err(|error| {
             failure(&refusal(
                 400,
                 "json_parse_error",
@@ -136,14 +191,27 @@ impl ChatCompletions {
             }));
         }
 
+        let stop = StopCriteria::parse(&body)?;
+        let merged = merge_generation_defaults(&mut body, generation_defaults, true);
+
         let id = response_id("chatcmpl", &[http.header("x-request-id")], now_ns);
         let created = now_ns / 1_000_000_000;
-        let fields = Fields::of(&body, id, created);
         let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+        let incremental = stream || stop.is_active();
+        let fields = Fields::of(&body, id, created, stream, stop);
 
-        let request = Request::chat(http.body().to_vec())
+        let payload = if merged {
+            serde_json::to_vec(&body).unwrap_or_else(|_| http.body().to_vec())
+        } else {
+            http.body().to_vec()
+        };
+        let request = Request::chat(payload)
             .with_extra(FIELDS, serde_json::to_string(&fields).unwrap_or_default());
-        Ok(if stream { request.streamed() } else { request })
+        Ok(if incremental {
+            request.streamed()
+        } else {
+            request
+        })
     }
 
     /// Formats `outputs` for `request` as an HTTP response (head/chunk for streamed, full document
@@ -151,7 +219,7 @@ impl ChatCompletions {
     pub fn respond_http(&self, request: &Request, outputs: &[Output]) -> http::Response {
         let fields = Fields::read(request);
 
-        if !request.is_streamed() {
+        if !fields.is_sse(request) {
             return completion(&fields, outputs);
         }
 
@@ -175,6 +243,286 @@ impl ChatCompletions {
         }
         http::Response::new(200).body(body)
     }
+
+    fn respond_with_stop(
+        &self,
+        request: &Request,
+        fields: &Fields,
+        outputs: &[Output],
+    ) -> Response {
+        let is_sse = fields.is_sse(request);
+        if outputs.is_empty() {
+            return if is_sse {
+                Response::more(stream_head().to_http1_stream_head())
+            } else {
+                Response::more(Vec::new())
+            };
+        }
+
+        let mut states = stop_states()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = states.entry(fields.id.clone()).or_default();
+
+        if !is_sse {
+            let mut matched: Option<Stop> = None;
+            let mut terminal = false;
+
+            for output in outputs {
+                match output {
+                    Output::Prompt {
+                        token_ids,
+                        prompt_tokens,
+                        cached_tokens,
+                        ..
+                    } => {
+                        state.prompt_tokens = (*prompt_tokens)
+                            .max(u32::try_from(token_ids.len()).unwrap_or(u32::MAX));
+                        state.cached_tokens = *cached_tokens;
+                        state.outputs.push(output.clone());
+                    }
+                    Output::Text(delta) => {
+                        state.content.push_str(delta);
+                        state.outputs.push(output.clone());
+                    }
+                    Output::Reasoning(delta) => {
+                        state.reasoning.push_str(delta);
+                        state.outputs.push(output.clone());
+                    }
+                    Output::ToolCall { .. } => {
+                        state.tool_calls = state.tool_calls.saturating_add(1);
+                        state.outputs.push(output.clone());
+                    }
+                    Output::Tokens { ids, .. } => {
+                        let step_before = state.generated_tokens;
+                        if matched.is_none()
+                            && let Some((stop, kept)) =
+                                match_stop_token(step_before, ids, &fields.stop)
+                        {
+                            state.generated_tokens =
+                                step_before.saturating_add(u32::try_from(kept).unwrap_or(u32::MAX));
+                            matched = Some(stop);
+                        } else {
+                            state.generated_tokens = state
+                                .generated_tokens
+                                .saturating_add(u32::try_from(ids.len()).unwrap_or(u32::MAX));
+                        }
+                        state.outputs.push(output.clone());
+                    }
+                    Output::Done(_) | Output::Failed(_) => {
+                        terminal = true;
+                        state.outputs.push(output.clone());
+                    }
+                    other => state.outputs.push(other.clone()),
+                }
+            }
+
+            if matched.is_none()
+                && state.generated_tokens > fields.stop.min_tokens
+                && !fields.stop.strings.is_empty()
+            {
+                if let Some((stop, offset)) = find_stop_string(&state.content, &fields.stop.strings)
+                {
+                    cut_at_stop(&mut state.content, &stop, offset, fields.stop.include_stop);
+                    matched = Some(Stop::Text(stop));
+                } else if let Some((stop, offset)) =
+                    find_stop_string(&state.reasoning, &fields.stop.strings)
+                {
+                    cut_at_stop(
+                        &mut state.reasoning,
+                        &stop,
+                        offset,
+                        fields.stop.include_stop,
+                    );
+                    matched = Some(Stop::Text(stop));
+                }
+            }
+
+            if let Some(stop) = matched {
+                let mut acc = states.remove(&fields.id).unwrap_or_default();
+                let mut rebuilt = Vec::new();
+                for output in acc.outputs {
+                    match output {
+                        Output::Text(_)
+                        | Output::Reasoning(_)
+                        | Output::Finished { .. }
+                        | Output::Done(_) => {}
+                        other => rebuilt.push(other),
+                    }
+                }
+                if !acc.reasoning.is_empty() {
+                    rebuilt.push(Output::Reasoning(std::mem::take(&mut acc.reasoning)));
+                }
+                if !acc.content.is_empty() {
+                    rebuilt.push(Output::Text(std::mem::take(&mut acc.content)));
+                }
+                let usage = Usage {
+                    prompt_tokens: acc.prompt_tokens,
+                    completion_tokens: acc.generated_tokens,
+                    cached_tokens: acc.cached_tokens,
+                };
+                rebuilt.push(Output::Finished {
+                    reason: "stop".to_owned(),
+                    stop: Some(stop),
+                    tool_calls: acc.tool_calls,
+                    usage: usage.clone(),
+                });
+                rebuilt.push(Output::Done(usage));
+                return Response::finished(completion(fields, &rebuilt).to_http1_bytes());
+            }
+
+            if terminal {
+                let acc = states.remove(&fields.id).unwrap_or_default();
+                return Response::finished(completion(fields, &acc.outputs).to_http1_bytes());
+            }
+            return Response::more(Vec::new());
+        }
+
+        // SSE streaming with active stop criteria.
+        let step_tokens: u32 = outputs
+            .iter()
+            .filter_map(|o| match o {
+                Output::Tokens { ids, .. } => Some(u32::try_from(ids.len()).unwrap_or(u32::MAX)),
+                _ => None,
+            })
+            .fold(0u32, u32::saturating_add);
+        let projected_total = state.generated_tokens.saturating_add(step_tokens);
+
+        let mut filtered = Vec::with_capacity(outputs.len());
+        let mut matched: Option<Stop> = None;
+        let mut ended = false;
+
+        for output in outputs {
+            match output {
+                Output::Prompt {
+                    token_ids,
+                    prompt_tokens,
+                    cached_tokens,
+                    ..
+                } => {
+                    state.prompt_tokens = (*prompt_tokens)
+                        .max(u32::try_from(token_ids.len()).unwrap_or(u32::MAX));
+                    state.cached_tokens = *cached_tokens;
+                    filtered.push(output.clone());
+                }
+                Output::Text(delta) => {
+                    if matched.is_none() {
+                        let (safe, hit) =
+                            state
+                                .content_buf
+                                .push(delta, projected_total, &fields.stop);
+                        if !safe.is_empty() {
+                            filtered.push(Output::Text(safe));
+                        }
+                        if hit.is_some() {
+                            matched = hit;
+                        }
+                    }
+                }
+                Output::Reasoning(delta) => {
+                    if matched.is_none() {
+                        let (safe, hit) =
+                            state
+                                .reasoning_buf
+                                .push(delta, projected_total, &fields.stop);
+                        if !safe.is_empty() {
+                            filtered.push(Output::Reasoning(safe));
+                        }
+                        if hit.is_some() {
+                            matched = hit;
+                        }
+                    }
+                }
+                Output::ToolCall { .. } => {
+                    state.tool_calls = state.tool_calls.saturating_add(1);
+                    filtered.push(output.clone());
+                }
+                Output::Tokens { ids, .. } => {
+                    let before = state.generated_tokens;
+                    if matched.is_none()
+                        && let Some((stop, kept)) = match_stop_token(before, ids, &fields.stop)
+                    {
+                        state.generated_tokens =
+                            before.saturating_add(u32::try_from(kept).unwrap_or(u32::MAX));
+                        if !fields.stop.include_stop {
+                            state.content_buf.clear();
+                            state.reasoning_buf.clear();
+                        }
+                        matched = Some(stop);
+                    } else {
+                        state.generated_tokens = before
+                            .saturating_add(u32::try_from(ids.len()).unwrap_or(u32::MAX));
+                    }
+                    filtered.push(output.clone());
+                }
+                Output::Finished { .. } => {
+                    if matched.is_none() {
+                        let tail_r = state.reasoning_buf.flush();
+                        if !tail_r.is_empty() {
+                            filtered.push(Output::Reasoning(tail_r));
+                        }
+                        let tail_c = state.content_buf.flush();
+                        if !tail_c.is_empty() {
+                            filtered.push(Output::Text(tail_c));
+                        }
+                        filtered.push(output.clone());
+                    }
+                }
+                Output::Done(_) => {
+                    ended = true;
+                    if matched.is_none() {
+                        filtered.push(output.clone());
+                    }
+                }
+                Output::Failed(_) => {
+                    ended = true;
+                    filtered.push(output.clone());
+                }
+                other => filtered.push(other.clone()),
+            }
+        }
+
+        if let Some(stop) = matched {
+            let acc = states.remove(&fields.id).unwrap_or_default();
+            let usage = Usage {
+                prompt_tokens: acc.prompt_tokens,
+                completion_tokens: acc.generated_tokens,
+                cached_tokens: acc.cached_tokens,
+            };
+            filtered.push(Output::Finished {
+                reason: "stop".to_owned(),
+                stop: Some(stop),
+                tool_calls: acc.tool_calls,
+                usage: usage.clone(),
+            });
+            filtered.push(Output::Done(usage));
+            ended = true;
+        } else if ended {
+            states.remove(&fields.id);
+        }
+
+        let mut body = Vec::new();
+        for chunk in chunks(fields, &filtered) {
+            match chunk {
+                Event::Chunk(chunk) => {
+                    event(&mut body, &serde_json::to_vec(&chunk).unwrap_or_default())
+                }
+                Event::Failed(failed) => {
+                    event(&mut body, &document(&failed));
+                    body.extend_from_slice(DONE);
+                }
+                Event::Done => body.extend_from_slice(DONE),
+            }
+        }
+        let mut bytes = http::encode_chunk(&body);
+        if ended {
+            bytes.extend_from_slice(http::FINAL_CHUNK);
+        }
+        Response {
+            bytes,
+            finished: ended,
+        }
+    }
 }
 
 impl Handler for ChatCompletions {
@@ -189,9 +537,13 @@ impl Handler for ChatCompletions {
         Ok(Some((consumed, request)))
     }
 
-    fn respond(&self, request: &Request, outputs: &[Output]) -> Vec<u8> {
+    fn respond(&self, request: &Request, outputs: &[Output]) -> Response {
         if let Some(uniserve::request::Action::Reply(bytes)) = request.action() {
-            return bytes.clone();
+            return Response::finished(bytes.clone());
+        }
+        let fields = Fields::read(request);
+        if fields.stop.is_active() {
+            return self.respond_with_stop(request, &fields, outputs);
         }
         wire(request, outputs, &self.respond_http(request, outputs))
     }
@@ -820,8 +1172,8 @@ mod tests {
             )
             .expect("accept with blank x-request-id");
 
-        let body1 = http_json_body(&ChatCompletions.respond(&req1, &finished_outputs("one")));
-        let body2 = http_json_body(&ChatCompletions.respond(&req2, &finished_outputs("two")));
+        let body1 = http_json_body(&ChatCompletions.respond(&req1, &finished_outputs("one")).bytes);
+        let body2 = http_json_body(&ChatCompletions.respond(&req2, &finished_outputs("two")).bytes);
 
         let id1 = body1["id"].as_str().expect("string completion id");
         let id2 = body2["id"].as_str().expect("string completion id");
@@ -848,7 +1200,9 @@ mod tests {
                 1_700_000_000_000_000_000,
             )
             .expect("accept document");
-        let doc_body = http_json_body(&ChatCompletions.respond(&doc_req, &finished_outputs("ok")));
+        let doc_resp = ChatCompletions.respond(&doc_req, &finished_outputs("ok"));
+        assert!(doc_resp.finished);
+        let doc_body = http_json_body(&doc_resp.bytes);
         assert_eq!(doc_body["id"], "chatcmpl-req-42");
 
         let stream_req = ChatCompletions
@@ -858,11 +1212,84 @@ mod tests {
                 1_700_000_000_000_000_000,
             )
             .expect("accept stream");
-        let chunk_wire = ChatCompletions.respond(&stream_req, &finished_outputs("ok"));
-        let chunk_text = String::from_utf8(chunk_wire).expect("UTF-8 SSE stream");
+        let chunk_resp = ChatCompletions.respond(&stream_req, &finished_outputs("ok"));
+        assert!(chunk_resp.finished);
+        let chunk_text = String::from_utf8(chunk_resp.bytes).expect("UTF-8 SSE stream");
         assert!(
             chunk_text.contains("\"id\":\"chatcmpl-req-42\""),
             "streamed chunks must carry completion id: {chunk_text}"
+        );
+    }
+
+    #[test]
+    fn stop_string_holds_partial_prefix_and_finishes_stream_when_matched() {
+        let served = vec!["qwen3-test".to_owned()];
+        let body = serde_json::json!({
+            "model": "qwen3-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true,
+            "stop": ["END"],
+        })
+        .to_string()
+        .into_bytes();
+        let req = ChatCompletions
+            .accept_http_with(
+                &http::Request::new("POST", "/v1/chat/completions", Vec::new(), body),
+                &served,
+                1_700_000_000_000_000_000,
+            )
+            .expect("accept stop stream");
+        assert!(req.is_streamed());
+
+        let head = ChatCompletions.respond(&req, &[]);
+        assert!(!head.finished);
+
+        // Partial prefix "EN" is held back while "hel" is emitted.
+        let step1 = ChatCompletions.respond(
+            &req,
+            &[
+                Output::Prompt {
+                    token_ids: vec![1, 2],
+                    logprobs: None,
+                    echo: None,
+                    prompt_tokens: 2,
+                    cached_tokens: 1,
+                },
+                Output::Text("helEN".to_owned()),
+                Output::Tokens {
+                    ids: vec![10, 11],
+                    logprobs: None,
+                    reasoning: false,
+                    offset: 0,
+                },
+            ],
+        );
+        assert!(!step1.finished);
+        let s1 = String::from_utf8(step1.bytes).unwrap();
+        assert!(s1.contains("\"content\":\"hel\""), "{s1}");
+        assert!(!s1.contains("EN"), "{s1}");
+
+        // Completing "D!" matches "END" and ends the stream immediately.
+        let step2 = ChatCompletions.respond(
+            &req,
+            &[
+                Output::Text("D!".to_owned()),
+                Output::Tokens {
+                    ids: vec![12],
+                    logprobs: None,
+                    reasoning: false,
+                    offset: 0,
+                },
+            ],
+        );
+        assert!(step2.finished);
+        let s2 = String::from_utf8(step2.bytes).unwrap();
+        assert!(s2.contains("\"finish_reason\":\"stop\""), "{s2}");
+        assert!(s2.contains("\"stop_reason\":\"END\""), "{s2}");
+        assert!(s2.contains("data: [DONE]"), "{s2}");
+        assert!(
+            !s2.contains("\"content\":"),
+            "stop string excluded from content delta by default: {s2}"
         );
     }
 }

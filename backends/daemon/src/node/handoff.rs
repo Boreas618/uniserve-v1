@@ -60,31 +60,6 @@ pub(crate) enum Next {
     Apply(Submitted),
 }
 
-/// Stop-string acknowledgement progress preserved across daemon `exec`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct AcknowledgementHandoff {
-    pub(crate) received_tokens: u64,
-    pub(crate) acknowledged_tokens: u64,
-}
-
-impl From<proto::handoff::Acknowledgement> for AcknowledgementHandoff {
-    fn from(value: proto::handoff::Acknowledgement) -> Self {
-        Self {
-            received_tokens: value.received_tokens,
-            acknowledged_tokens: value.acknowledged_tokens,
-        }
-    }
-}
-
-impl From<AcknowledgementHandoff> for proto::handoff::Acknowledgement {
-    fn from(value: AcknowledgementHandoff) -> Self {
-        Self {
-            received_tokens: value.received_tokens,
-            acknowledged_tokens: value.acknowledged_tokens,
-        }
-    }
-}
-
 /// One in-flight compute response (streaming SSE or accumulated JSON body) preserved across
 /// daemon `exec` so the next image takes over the engine request stream and finishes writing to
 /// the inherited client connection.
@@ -94,13 +69,9 @@ pub(crate) struct StreamHandoff {
     pub(crate) replica: usize,
     pub(crate) engine_request: u64,
     pub(crate) consumed: u64,
-    #[serde(default)]
-    pub(crate) acknowledgement: Option<AcknowledgementHandoff>,
     pub(crate) record: Option<Vec<u8>>,
     pub(crate) session: Vec<u8>,
     pub(crate) streamed: bool,
-    #[serde(default)]
-    pub(crate) has_stop_strings: bool,
     pub(crate) return_logprobs: bool,
     /// Prost-encoded `wire::TimedEvent`s already consumed from the engine before `exec` (for
     /// non-streaming responses accumulating events or a lookahead event from logprob pairing).

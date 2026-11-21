@@ -11,7 +11,7 @@
 //! [`ChatEngine`]: direct `prompt_token_ids` requests succeed, while requests that require
 //! tokenization return a 400 [`Failure`].
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -73,6 +73,7 @@ impl LoadedTokenizer {
             .map_err(|err| format!("tokenizer decoding failed: {err}"))
     }
 
+    #[cfg(test)]
     fn token_to_id(&self, token: &str) -> Option<u32> {
         self.inner.token_to_id(token)
     }
@@ -90,10 +91,10 @@ pub(super) struct ChatEngine {
     tokenizer_error: Option<String>,
     /// The model packages' processors of the checkpoint, by the generation that registers them.
     processors: Processors,
-    sampling_defaults: SamplingDefaults,
+    /// Raw bytes of `generation_config.json` (empty when absent), exposed to protocol `Handler`s
+    /// through `HandlerHostObject::generation_config`.
+    generation_config: Vec<u8>,
     max_model_len: u32,
-    primary_eos: Option<u32>,
-    eos_token_ids: Vec<u32>,
     /// The largest token identifier a prompt may state: the larger of the tokenizer's largest
     /// and the model's last embedding row (`vocab_size - 1`); `None` when the checkpoint states
     /// neither.
@@ -103,13 +104,10 @@ pub(super) struct ChatEngine {
 }
 
 /// Lowered chat or completion request ready for scheduler admission, plus the metadata needed to
-/// decode its emitted tokens, logprobs, stop strings, and structured reasoning/tool calls.
+/// decode its emitted tokens, logprobs, and structured reasoning/tool calls.
 pub(super) struct LoweredChatRequest {
     pub(super) generation: GenerationRequest,
     pub(super) skip_special_tokens: bool,
-    pub(super) include_stop_str_in_output: bool,
-    pub(super) stop_strings: Vec<String>,
-    pub(super) min_tokens: usize,
     pub(super) return_logprobs: bool,
     pub(super) return_prompt_logprobs: bool,
     pub(super) return_token_ids: bool,
@@ -150,8 +148,6 @@ pub(super) struct CompletedChat<'a> {
     pub(super) return_logprobs: bool,
     pub(super) return_prompt_logprobs: bool,
     pub(super) skip_special_tokens: bool,
-    pub(super) include_stop_str_in_output: bool,
-    pub(super) matched_stop: Option<&'a (String, usize)>,
     pub(super) tools: Option<&'a str>,
     pub(super) reason: FinishReason,
     pub(super) stop_reason: Option<StopReason>,
@@ -222,14 +218,6 @@ pub(super) struct ChatFormatSession {
     return_logprobs: bool,
     return_prompt_logprobs: bool,
     skip_special_tokens: bool,
-    #[serde(default)]
-    include_stop_str_in_output: bool,
-    #[serde(default)]
-    stop_strings: Vec<String>,
-    #[serde(default)]
-    min_tokens: usize,
-    #[serde(default)]
-    matched_stop: Option<(String, usize)>,
     /// The tools the model may call, as a JSON array.
     #[serde(default)]
     tools: Option<String>,
@@ -322,10 +310,6 @@ impl ChatFormatSession {
             return_logprobs: lowered.return_logprobs,
             return_prompt_logprobs: lowered.return_prompt_logprobs,
             skip_special_tokens: lowered.skip_special_tokens,
-            include_stop_str_in_output: lowered.include_stop_str_in_output,
-            stop_strings: lowered.stop_strings.clone(),
-            min_tokens: lowered.min_tokens,
-            matched_stop: None,
             tools: lowered.tools.clone(),
             priority: lowered.generation.priority,
             probe_request_id,
@@ -360,19 +344,21 @@ impl ChatFormatSession {
 }
 
 /// Result of applying a batch of timestamped scheduler events to a [`ChatFormatSession`]:
-/// the wire bytes, the stop and acknowledgement of the batch's choice, and whether the response
-/// ended (every choice finished, or the request failed).
+/// the wire bytes and whether the response ended (every choice finished, the handler ended
+/// early, or the request failed).
 #[derive(Default)]
 pub(super) struct FormattedBatch {
     pub(super) response: Vec<u8>,
-    pub(super) stop_matched: bool,
-    pub(super) ack_tokens: Option<u32>,
     pub(super) finished: bool,
     pub(super) failed: bool,
     pub(super) samples: Vec<wire::ProbeSample>,
 }
 
 impl ChatEngine {
+    /// Raw bytes of `generation_config.json` (empty when absent) exposed to protocol `Handler`s.
+    pub(super) fn generation_config(&self) -> &[u8] {
+        &self.generation_config
+    }
     /// Validates that any processor registered in `(builtins, package)` for this checkpoint opens
     /// cleanly (used before installing a program swap).
     pub(super) fn check_processor(
@@ -401,11 +387,13 @@ impl ChatEngine {
     pub(super) fn load(
         checkpoint_dir: &Path,
         configured_max_model_len: u32,
-        configured_eos: &[u32],
+        _configured_eos: &[u32],
     ) -> Self {
         let config_text = read_optional(checkpoint_dir, CONFIG);
         let tokenizer_config_text = read_optional(checkpoint_dir, TOKENIZER_CONFIG);
-        let generation_config_text = read_optional(checkpoint_dir, GENERATION_CONFIG);
+        let generation_config = read_optional(checkpoint_dir, GENERATION_CONFIG)
+            .map(String::into_bytes)
+            .unwrap_or_default();
 
         // Load tokenizer if `tokenizer.json` is present.
         let (tokenizer, tokenizer_error) = if checkpoint_dir.join("tokenizer.json").exists() {
@@ -419,39 +407,6 @@ impl ChatEngine {
         } else {
             (None, None)
         };
-
-        let tokenizer_config: TokenizerConfig = tokenizer_config_text
-            .as_deref()
-            .and_then(|text| serde_json::from_str(text).ok())
-            .unwrap_or_default();
-        let generation_config: Option<GenerationConfig> = generation_config_text
-            .as_deref()
-            .and_then(|text| serde_json::from_str(text).ok());
-        let sampling_defaults = generation_config
-            .as_ref()
-            .map(sampling_defaults_of)
-            .unwrap_or_default();
-
-        // Resolve primary and full EOS token sets.
-        let primary_eos = tokenizer
-            .as_ref()
-            .and_then(|tok| {
-                tokenizer_config
-                    .eos_token
-                    .as_ref()
-                    .and_then(|token| tok.token_to_id(token.text()))
-            })
-            .or_else(|| configured_eos.first().copied());
-        let mut eos_set: BTreeSet<u32> = configured_eos.iter().copied().collect();
-        if let Some(config_eos) = generation_config
-            .as_ref()
-            .and_then(|cfg| cfg.eos_token_id.clone())
-        {
-            eos_set.extend(config_eos.into_set());
-        }
-        if let Some(primary) = primary_eos {
-            eos_set.insert(primary);
-        }
 
         let max_model_len = if configured_max_model_len > 0 {
             configured_max_model_len
@@ -482,10 +437,8 @@ impl ChatEngine {
             tokenizer,
             tokenizer_error,
             processors: Processors::new(checkpoint_dir),
-            sampling_defaults,
+            generation_config,
             max_model_len,
-            primary_eos,
-            eos_token_ids: eos_set.into_iter().collect(),
             max_token_id,
             truncation_side,
         }
@@ -498,7 +451,6 @@ impl ChatEngine {
         modules: &Modules,
         body: &[u8],
         request_id: RequestId,
-        streamed: bool,
         limits: Option<&GenerationLimits>,
         fallback_max_logprobs: u32,
     ) -> Result<LoweredChatRequest, Failure> {
@@ -506,7 +458,7 @@ impl ChatEngine {
             invalid_request(None, format!("invalid chat completion request JSON: {err}"))
         })?;
 
-        let stream = streamed || parsed.fields.stream.unwrap_or(false);
+        let stream = parsed.fields.stream.unwrap_or(false);
         let max_logprobs = limits.map_or(fallback_max_logprobs, |l| l.max_logprobs);
 
         // Validate `tool_choice` and compute callable tools.
@@ -563,7 +515,6 @@ impl ChatEngine {
             .saturating_add(image_tokens);
         let max_und_tokens = resolve_max_tokens(
             user_max_tokens,
-            self.sampling_defaults.max_output_tokens,
             self.max_model_len,
             prompt_len,
             "messages",
@@ -602,7 +553,6 @@ impl ChatEngine {
         modules: &Modules,
         body: &[u8],
         request_id: RequestId,
-        streamed: bool,
         limits: Option<&GenerationLimits>,
         fallback_max_logprobs: u32,
     ) -> Result<Vec<LoweredChatRequest>, Failure> {
@@ -610,7 +560,7 @@ impl ChatEngine {
             invalid_request(None, format!("invalid completion request JSON: {err}"))
         })?;
 
-        let stream = streamed || parsed.fields.stream.unwrap_or(false);
+        let stream = parsed.fields.stream.unwrap_or(false);
         let max_logprobs = limits.map_or(fallback_max_logprobs, |l| l.max_logprobs);
         let echo = parsed.echo.unwrap_or(false);
         parsed.refuse_unserved(stream)?;
@@ -672,7 +622,6 @@ impl ChatEngine {
             let prompt_len = u32::try_from(prompt_token_ids.len()).unwrap_or(u32::MAX);
             let max_und_tokens = resolve_max_tokens(
                 max_tokens.map(|count| count.max(1)),
-                None,
                 self.max_model_len,
                 prompt_len,
                 "prompt",
@@ -785,19 +734,6 @@ impl ChatEngine {
             echo,
         } = lowering;
 
-        // Validate `stop` strings.
-        let stop_strings = fields
-            .stop
-            .as_ref()
-            .map(StringOrArray::to_vec)
-            .unwrap_or_default();
-        if stop_strings.iter().any(String::is_empty) {
-            return Err(invalid_request(
-                Some("stop"),
-                "stop strings must not be empty",
-            ));
-        }
-
         if sampling.min_tokens > max_und_tokens {
             return Err(invalid_request(
                 Some("min_tokens"),
@@ -808,19 +744,8 @@ impl ChatEngine {
             ));
         }
 
-        // Append non-primary checkpoint EOS tokens as explicit stop tokens unless `ignore_eos`.
-        let mut stop_token_ids = fields.stop_token_ids.clone().unwrap_or_default();
-        if !sampling.ignore_eos {
-            for &eos_id in &self.eos_token_ids {
-                if Some(eos_id) != self.primary_eos && !stop_token_ids.contains(&eos_id) {
-                    stop_token_ids.push(eos_id);
-                }
-            }
-        }
-
         let return_logprobs = sampling.generated_logprobs_requested();
         let return_prompt_logprobs = sampling.prompt_logprobs_requested();
-        let min_tokens = sampling.min_tokens;
 
         let generation = GenerationRequest {
             trace: 0,
@@ -829,11 +754,8 @@ impl ChatEngine {
             multimodal_inputs,
             sampling,
             max_und_tokens,
-            stop_strings: stop_strings.clone(),
-            stop_token_ids,
             priority: fields.priority.unwrap_or(0),
             cache,
-            include_stop_token: fields.include_stop_str_in_output,
             generated_token_ids: Vec::new(),
             adapter: 0,
             transfer: false,
@@ -861,9 +783,6 @@ impl ChatEngine {
         Ok(LoweredChatRequest {
             generation,
             skip_special_tokens: fields.skip_special_tokens.unwrap_or(true),
-            include_stop_str_in_output: fields.include_stop_str_in_output,
-            stop_strings,
-            min_tokens,
             return_logprobs,
             return_prompt_logprobs,
             return_token_ids: fields.return_token_ids.unwrap_or(false),
@@ -908,24 +827,6 @@ impl ChatEngine {
                 .collect();
             String::from_utf8_lossy(&bytes).into_owned()
         }
-    }
-
-    /// Checks whether the decoded text of `tokens` matches any configured stop string. Returns
-    /// `(stop_string, byte_offset)` for the earliest match.
-    pub(super) fn find_stop_string(
-        &self,
-        tokens: &[u32],
-        skip_special_tokens: bool,
-        stop_strings: &[String],
-    ) -> Option<(String, usize)> {
-        if stop_strings.is_empty() {
-            return None;
-        }
-        let text = self.decode_tokens(tokens, skip_special_tokens);
-        stop_strings
-            .iter()
-            .filter_map(|stop| text.find(stop).map(|offset| (stop.clone(), offset)))
-            .min_by_key(|(_, offset)| *offset)
     }
 
     /// Builds the ordered `uniserve::handler::Output` list for a completed generation request:
@@ -978,19 +879,12 @@ impl ChatEngine {
             token_ids: completed.prompt_ids.to_vec(),
             logprobs: prompt_logprobs,
             echo,
+            prompt_tokens: u32::try_from(completed.prompt_tokens).unwrap_or(u32::MAX),
+            cached_tokens: completed.cached_tokens,
         }];
 
-        // 2. Decode generated tokens to text and apply stop-string truncation if matched.
-        let mut decoded_text = self.decode_tokens(completed.tokens, completed.skip_special_tokens);
-        if let Some((stop_str, offset)) = completed.matched_stop {
-            let keep = if completed.include_stop_str_in_output {
-                offset.saturating_add(stop_str.len())
-            } else {
-                *offset
-            };
-            let clamped = decoded_text.floor_char_boundary(keep.min(decoded_text.len()));
-            decoded_text.truncate(clamped);
-        }
+        // 2. Decode generated tokens to text.
+        let decoded_text = self.decode_tokens(completed.tokens, completed.skip_special_tokens);
 
         // 3. Parse reasoning (`<think>...</think>`) and tool calls (`<tool_call>...</tool_call>`).
         let mut tool_calls: u32 = 0;
@@ -1061,13 +955,7 @@ impl ChatEngine {
             prompt_tokens: completed.prompt_tokens,
             completion_tokens: completed.completion_tokens,
         };
-        outputs.push(finished_output(
-            completed.matched_stop,
-            &ended,
-            completed.tokens.len(),
-            tool_calls,
-            completed.cached_tokens,
-        ));
+        outputs.push(finished_output(&ended, tool_calls, completed.cached_tokens));
 
         outputs
     }
@@ -1203,7 +1091,7 @@ impl ChatEngine {
             .seed
             .map_or_else(next_random_seed, |seed| seed as u64);
         let top_k = match fields.top_k {
-            None => self.sampling_defaults.top_k.unwrap_or(0),
+            None => 0,
             Some(-1) => 0,
             Some(count) => u32::try_from(count).map_err(|_| {
                 invalid_request(
@@ -1214,18 +1102,12 @@ impl ChatEngine {
         };
 
         let sampling = SamplingParams {
-            temperature: fields
-                .temperature
-                .or(self.sampling_defaults.temperature)
-                .unwrap_or(1.0),
+            temperature: fields.temperature.unwrap_or(1.0),
             top_k,
-            top_p: fields.top_p.or(self.sampling_defaults.top_p).unwrap_or(1.0),
-            min_p: fields.min_p.or(self.sampling_defaults.min_p).unwrap_or(0.0),
+            top_p: fields.top_p.unwrap_or(1.0),
+            min_p: fields.min_p.unwrap_or(0.0),
             typical_p: fields.typical_p.unwrap_or(1.0),
-            repetition_penalty: fields
-                .repetition_penalty
-                .or(self.sampling_defaults.repetition_penalty)
-                .unwrap_or(1.0),
+            repetition_penalty: fields.repetition_penalty.unwrap_or(1.0),
             frequency_penalty: fields.frequency_penalty.unwrap_or(0.0),
             presence_penalty: fields.presence_penalty.unwrap_or(0.0),
             seed: Some(seed),
@@ -1413,10 +1295,8 @@ impl ChatEngine {
             session.listed_chars = session.listed_chars.saturating_add(chars(&echo.tokens));
         }
 
-        // A streamed request scores its prompt only for an echo, whose scores the prompt's
-        // positions list before the generated ones.
         let scores = std::mem::take(&mut session.prompt_logprobs);
-        let logprobs = (echo.is_some() && session.return_prompt_logprobs).then(|| {
+        let logprobs = session.return_prompt_logprobs.then(|| {
             scores
                 .iter()
                 .map(|row| {
@@ -1429,6 +1309,8 @@ impl ChatEngine {
             token_ids,
             logprobs,
             echo,
+            prompt_tokens: session.prompt_len,
+            cached_tokens: session.cached_tokens,
         }
     }
 
@@ -1462,39 +1344,12 @@ impl ChatEngine {
     }
 
     /// Decodes `session.tokens` into the prefix safe to emit during streaming: holds back any
-    /// trailing U+FFFD (incomplete multi-byte UTF-8) and any trailing partial stop-string prefix
-    /// until `finished` or a stop-string match settles it.
+    /// trailing U+FFFD (incomplete multi-byte UTF-8) until `finished`.
     fn safe_streaming_text(&self, session: &ChatFormatSession, finished: bool) -> String {
         let mut text = self.decode_tokens(&session.tokens, session.skip_special_tokens);
-        if let Some((stop_str, offset)) = &session.matched_stop {
-            let keep = if session.include_stop_str_in_output {
-                offset.saturating_add(stop_str.len())
-            } else {
-                *offset
-            };
-            let clamped = text.floor_char_boundary(keep.min(text.len()));
-            text.truncate(clamped);
-            return text;
-        }
         if !finished {
             while text.ends_with('\u{FFFD}') {
                 text.pop();
-            }
-            if !session.stop_strings.is_empty() && session.tokens.len() >= session.min_tokens {
-                let mut hold = 0usize;
-                for stop in &session.stop_strings {
-                    let max_prefix = stop.len().saturating_sub(1).min(text.len());
-                    for k in (1..=max_prefix).rev() {
-                        if stop.is_char_boundary(k) && text.ends_with(&stop[..k]) {
-                            hold = hold.max(k);
-                            break;
-                        }
-                    }
-                }
-                if hold > 0 {
-                    let keep = text.floor_char_boundary(text.len().saturating_sub(hold));
-                    text.truncate(keep);
-                }
             }
         }
         text
@@ -1587,7 +1442,11 @@ impl ChatEngine {
         events: Vec<(u32, u64, Event)>,
     ) -> Result<FormattedBatch, String>
     where
-        F: FnMut(&str, &uniserve::request::Request, &[Output]) -> Result<Vec<u8>, String>,
+        F: FnMut(
+            &str,
+            &uniserve::request::Request,
+            &[Output],
+        ) -> Result<uniserve::handler::Response, String>,
     {
         let mut batch = FormattedBatch::default();
         let mut others = std::mem::take(&mut session.others);
@@ -1636,9 +1495,12 @@ impl ChatEngine {
                     batch.finished = true;
                     batch.failed = true;
                 }
-                let bytes = respond_fn(&session.handler_key, &session.handler_request, &outputs)?;
-                batch.response.extend_from_slice(&bytes);
-                if failed {
+                let reply = respond_fn(&session.handler_key, &session.handler_request, &outputs)?;
+                batch.response.extend_from_slice(&reply.bytes);
+                if reply.finished {
+                    batch.finished = true;
+                }
+                if batch.finished || failed {
                     break;
                 }
             }
@@ -1657,8 +1519,8 @@ impl ChatEngine {
                 outputs.extend(self.choice_outputs(sub, fallback));
             }
             outputs.push(Output::Done(usage));
-            let bytes = respond_fn(&session.handler_key, &session.handler_request, &outputs)?;
-            batch.response.extend_from_slice(&bytes);
+            let reply = respond_fn(&session.handler_key, &session.handler_request, &outputs)?;
+            batch.response.extend_from_slice(&reply.bytes);
             batch.finished = true;
             batch.failed = outputs
                 .iter()
@@ -1723,13 +1585,6 @@ impl ChatEngine {
                     {
                         let tok_ns = *tok_ns;
                         let token = *token;
-                        if session.matched_stop.is_some() {
-                            if !matches!(events.get(i + 1), Some((_, Event::TextToken { .. }))) {
-                                break;
-                            }
-                            i += 1;
-                            continue;
-                        }
                         session.tokens.push(token);
                         run_tokens.push(token);
                         if session.return_logprobs {
@@ -1780,27 +1635,6 @@ impl ChatEngine {
                         batch.samples.extend(span_samples);
                         session.emitted_at = tok_ns;
 
-                        // Stop-string matching & prefix acknowledgement.
-                        if !session.stop_strings.is_empty() {
-                            if session.tokens.len() > session.min_tokens {
-                                if let Some(matched) = self.find_stop_string(
-                                    &session.tokens,
-                                    session.skip_special_tokens,
-                                    &session.stop_strings,
-                                ) {
-                                    session.matched_stop = Some(matched);
-                                    batch.stop_matched = true;
-                                } else {
-                                    batch.ack_tokens = Some(
-                                        u32::try_from(session.tokens.len()).unwrap_or(u32::MAX),
-                                    );
-                                }
-                            } else {
-                                batch.ack_tokens =
-                                    Some(u32::try_from(session.tokens.len()).unwrap_or(u32::MAX));
-                            }
-                        }
-
                         if !matches!(events.get(i + 1), Some((_, Event::TextToken { .. }))) {
                             break;
                         }
@@ -1825,16 +1659,14 @@ impl ChatEngine {
                     id: token,
                     candidates,
                 } => {
-                    if session.matched_stop.is_none() {
-                        let stored: Vec<StoredLogprob> =
-                            candidates.iter().map(StoredLogprob::from).collect();
-                        if session.tokens.last().copied() == Some(*token)
-                            && let Some(last) = session.token_logprobs.last_mut()
-                        {
-                            *last = stored;
-                        } else {
-                            session.token_logprobs.push(stored);
-                        }
+                    let stored: Vec<StoredLogprob> =
+                        candidates.iter().map(StoredLogprob::from).collect();
+                    if session.tokens.last().copied() == Some(*token)
+                        && let Some(last) = session.token_logprobs.last_mut()
+                    {
+                        *last = stored;
+                    } else {
+                        session.token_logprobs.push(stored);
                     }
                 }
                 Event::Finished {
@@ -1867,7 +1699,7 @@ impl ChatEngine {
                         session.emitted_at,
                         at_ns,
                         u32::try_from(ended.prompt_tokens).unwrap_or(u32::MAX),
-                        u32::try_from(ended.generated(session)).unwrap_or(u32::MAX),
+                        u32::try_from(ended.completion_tokens).unwrap_or(u32::MAX),
                         0,
                         Vec::new(),
                     );
@@ -1996,8 +1828,6 @@ impl ChatEngine {
                 return_logprobs: session.return_logprobs,
                 return_prompt_logprobs: session.return_prompt_logprobs,
                 skip_special_tokens: session.skip_special_tokens,
-                include_stop_str_in_output: session.include_stop_str_in_output,
-                matched_stop: session.matched_stop.as_ref(),
                 tools: session.tools.as_deref(),
                 reason: ended.reason.clone(),
                 stop_reason: ended.stop_reason.clone(),
@@ -2012,21 +1842,14 @@ impl ChatEngine {
         )
     }
 
-    /// The `Output::Finished` of a choice that ended as `ended`, with `tool_calls` calls: a
-    /// matched stop string stops it, and its usage counts the tokens up to that stop.
+    /// The `Output::Finished` of a choice that ended as `ended`, with `tool_calls` calls.
     fn finished_output(
         &self,
         session: &ChatFormatSession,
         ended: &Ended,
         tool_calls: u32,
     ) -> Output {
-        finished_output(
-            session.matched_stop.as_ref(),
-            ended,
-            session.tokens.len(),
-            tool_calls,
-            session.cached_tokens,
-        )
+        finished_output(ended, tool_calls, session.cached_tokens)
     }
 }
 
@@ -2039,50 +1862,22 @@ struct Ended {
     completion_tokens: usize,
 }
 
-impl Ended {
-    /// The tokens the choice generated: those up to a matched stop string, which ends it before
-    /// the engine counted them all.
-    fn generated(&self, session: &ChatFormatSession) -> usize {
-        if session.matched_stop.is_some() {
-            session.tokens.len()
-        } else {
-            self.completion_tokens
-        }
-    }
-}
-
-/// The `Output::Finished` of a choice that ended as `ended` after `generated` tokens (those
-/// before a matched stop string `matched`), with `tool_calls` calls and `cached_tokens` of its
-/// prompt cached: why it finished in vLLM's words, the stop that ended it, and its usage.
-fn finished_output(
-    matched: Option<&(String, usize)>,
-    ended: &Ended,
-    generated: usize,
-    tool_calls: u32,
-    cached_tokens: u32,
-) -> Output {
-    let reason = if matched.is_some() {
-        "stop"
-    } else {
-        match ended.reason {
-            FinishReason::Completed | FinishReason::Eos | FinishReason::Stop => "stop",
-            FinishReason::MaxTokens => "length",
-            FinishReason::Cancelled | FinishReason::Aborted => "abort",
-            FinishReason::Repetition => "repetition",
-            FinishReason::CacheCapacity => "cache_capacity",
-            FinishReason::Error => "error",
-        }
+/// The `Output::Finished` of a choice that ended as `ended`, with `tool_calls` calls and
+/// `cached_tokens` of its prompt cached: why it finished in vLLM's words, the stop that ended it,
+/// and its usage.
+fn finished_output(ended: &Ended, tool_calls: u32, cached_tokens: u32) -> Output {
+    let reason = match ended.reason {
+        FinishReason::Completed | FinishReason::Eos | FinishReason::Stop => "stop",
+        FinishReason::MaxTokens => "length",
+        FinishReason::Cancelled | FinishReason::Aborted => "abort",
+        FinishReason::Repetition => "repetition",
+        FinishReason::CacheCapacity => "cache_capacity",
+        FinishReason::Error => "error",
     };
-    let stop = match (matched, ended.stop_reason.clone()) {
-        (Some((text, _)), _) => Some(Stop::Text(text.clone())),
-        (None, Some(StopReason::Token(id))) => Some(Stop::Token(id)),
-        (None, Some(StopReason::String(text))) => Some(Stop::Text(text)),
-        (None, None) => None,
-    };
-    let completion_tokens = if matched.is_some() {
-        generated
-    } else {
-        ended.completion_tokens
+    let stop = match ended.stop_reason.clone() {
+        Some(StopReason::Token(id)) => Some(Stop::Token(id)),
+        Some(StopReason::String(text)) => Some(Stop::Text(text)),
+        None => None,
     };
     Output::Finished {
         reason: reason.to_owned(),
@@ -2090,7 +1885,7 @@ fn finished_output(
         tool_calls,
         usage: Usage {
             prompt_tokens: u32::try_from(ended.prompt_tokens).unwrap_or(u32::MAX),
-            completion_tokens: u32::try_from(completion_tokens).unwrap_or(u32::MAX),
+            completion_tokens: u32::try_from(ended.completion_tokens).unwrap_or(u32::MAX),
             cached_tokens,
         },
     }
@@ -2109,7 +1904,7 @@ fn request_usage(first: &ChatFormatSession, others: &[ChatFormatSession]) -> Opt
                 .saturating_add(u32::try_from(ended.prompt_tokens).unwrap_or(u32::MAX));
             usage.cached_tokens = usage.cached_tokens.saturating_add(choice.cached_tokens);
         }
-        let generated = u32::try_from(ended.generated(choice)).unwrap_or(u32::MAX);
+        let generated = u32::try_from(ended.completion_tokens).unwrap_or(u32::MAX);
         usage.completion_tokens = usage.completion_tokens.saturating_add(generated);
     }
     Some(usage)
@@ -2262,17 +2057,6 @@ fn read_vocab_size(config_text: &str) -> Option<u32> {
         .and_then(|size| u32::try_from(size).ok())
 }
 
-fn sampling_defaults_of(config: &GenerationConfig) -> SamplingDefaults {
-    SamplingDefaults {
-        temperature: config.temperature,
-        top_p: config.top_p,
-        top_k: config.top_k,
-        min_p: config.min_p,
-        repetition_penalty: config.repetition_penalty,
-        max_output_tokens: config.max_new_tokens,
-    }
-}
-
 fn parse_logprob_count(
     value: i32,
     parameter: &'static str,
@@ -2291,12 +2075,11 @@ fn parse_logprob_count(
     })
 }
 
-/// The tokens a request may generate: what it asks (`user_max_tokens`, else the checkpoint's
-/// `default_max_tokens`), at most the room `max_model_len` leaves after the prompt. A prompt that
-/// leaves no room is refused, naming the request's prompt field `prompt_param`.
+/// The tokens a request may generate: what it asks (`user_max_tokens`), at most the room
+/// `max_model_len` leaves after the prompt. A prompt that leaves no room is refused, naming the
+/// request's prompt field `prompt_param`.
 fn resolve_max_tokens(
     user_max_tokens: Option<u32>,
-    default_max_tokens: Option<u32>,
     max_model_len: u32,
     prompt_len: u32,
     prompt_param: &str,
@@ -2312,9 +2095,7 @@ fn resolve_max_tokens(
                 ),
             )
         })?;
-    Ok(user_max_tokens
-        .or(default_max_tokens)
-        .map_or(room, |requested| requested.min(room)))
+    Ok(user_max_tokens.map_or(room, |requested| requested.min(room)))
 }
 
 /// The tools the model of the chat request `parsed` may call, as the JSON array the request
@@ -2567,75 +2348,6 @@ const TOKENIZER_CONFIG: &str = "tokenizer_config.json";
 /// The generation defaults a checkpoint may publish.
 const GENERATION_CONFIG: &str = "generation_config.json";
 
-/// What the base reads of `tokenizer_config.json` beside the tokens it declares: the
-/// end-of-sequence token generation stops at.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct TokenizerConfig {
-    eos_token: Option<NamedToken>,
-}
-
-/// A named token of `tokenizer_config.json`, stated as its text or as an object of it.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-enum NamedToken {
-    Text(String),
-    WithContent { content: String },
-}
-
-impl NamedToken {
-    /// The token's text.
-    fn text(&self) -> &str {
-        match self {
-            Self::Text(text) | Self::WithContent { content: text } => text,
-        }
-    }
-}
-
-/// The generation defaults of `generation_config.json`.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct GenerationConfig {
-    eos_token_id: Option<OneOrManyTokenIds>,
-    temperature: Option<f32>,
-    top_p: Option<f32>,
-    top_k: Option<u32>,
-    min_p: Option<f32>,
-    repetition_penalty: Option<f32>,
-    max_new_tokens: Option<u32>,
-}
-
-/// A token-id field stated as one identifier or a list, as `generation_config.json` writes
-/// `eos_token_id`.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-enum OneOrManyTokenIds {
-    One(u32),
-    Many(Vec<u32>),
-}
-
-impl OneOrManyTokenIds {
-    /// The identifiers, each once, in order.
-    fn into_set(self) -> BTreeSet<u32> {
-        match self {
-            Self::One(id) => BTreeSet::from([id]),
-            Self::Many(ids) => ids.into_iter().collect(),
-        }
-    }
-}
-
-/// The sampling defaults a checkpoint's generation configuration states, which a request's
-/// unstated fields take.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct SamplingDefaults {
-    temperature: Option<f32>,
-    top_p: Option<f32>,
-    top_k: Option<u32>,
-    min_p: Option<f32>,
-    repetition_penalty: Option<f32>,
-    max_output_tokens: Option<u32>,
-}
-
 // ---------------------------------------------------------------------------
 // OpenAI `/v1/chat/completions` JSON wire schema
 // ---------------------------------------------------------------------------
@@ -2644,8 +2356,8 @@ fn default_true() -> bool {
     true
 }
 
-/// The fields chat and completion requests share: sampling, stop conditions, how the response
-/// names and lists tokens, and how the request is scheduled and cached.
+/// The fields chat and completion requests share: sampling, how the response names and lists
+/// tokens, and how the request is scheduled and cached.
 #[derive(Debug, Deserialize)]
 struct SamplingFields {
     temperature: Option<f32>,
@@ -2665,10 +2377,6 @@ struct SamplingFields {
     bad_words: Option<Vec<String>>,
     bad_words_ids: Option<Vec<Vec<u32>>>,
     allowed_token_ids: Option<Vec<u32>>,
-    stop: Option<StringOrArray>,
-    stop_token_ids: Option<Vec<u32>>,
-    #[serde(default)]
-    include_stop_str_in_output: bool,
     skip_special_tokens: Option<bool>,
     return_token_ids: Option<bool>,
     return_tokens_as_token_ids: Option<bool>,
@@ -2996,22 +2704,6 @@ enum TruncationSide {
     Right,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum StringOrArray {
-    One(String),
-    Many(Vec<String>),
-}
-
-impl StringOrArray {
-    fn to_vec(&self) -> Vec<String> {
-        match self {
-            Self::One(s) => vec![s.clone()],
-            Self::Many(list) => list.clone(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(untagged)]
 enum BoolOrInt {
@@ -3209,10 +2901,10 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}]
         });
         let lowered = engine
-            .lower_request(&modules(),
+            .lower_request(
+                &modules(),
                 &default_req.to_string().into_bytes(),
                 RequestId(1),
-                false,
                 None,
                 20,
             )
@@ -3230,7 +2922,7 @@ mod tests {
         assert!(lowered.generation.cache.read);
         assert!(lowered.skip_special_tokens);
 
-        // Explicit full sampling parameters, logprobs, prompt_logprobs, stop, cache_salt.
+        // Explicit full sampling parameters, logprobs, prompt_logprobs, cache_salt.
         let full_req = json!({
             "model": "qwen3",
             "messages": [{"role": "user", "content": "hi"}],
@@ -3249,9 +2941,6 @@ mod tests {
             "logit_bias": {"10": 1.5, "2": -2.0},
             "bad_words_ids": [[1, 2]],
             "allowed_token_ids": [1, 2, 3],
-            "stop": ["END", "STOP"],
-            "stop_token_ids": [99],
-            "include_stop_str_in_output": true,
             "skip_special_tokens": false,
             "logprobs": true,
             "top_logprobs": 5,
@@ -3260,10 +2949,10 @@ mod tests {
             "cache_salt": "tenant-a"
         });
         let lowered = engine
-            .lower_request(&modules(),
+            .lower_request(
+                &modules(),
                 &full_req.to_string().into_bytes(),
                 RequestId(2),
-                false,
                 None,
                 20,
             )
@@ -3287,9 +2976,6 @@ mod tests {
         assert_eq!(s.n_logprobs, 5);
         assert!(s.return_prompt_logprobs);
         assert_eq!(s.n_prompt_logprobs, 5);
-        assert_eq!(lowered.generation.stop_strings, vec!["END", "STOP"]);
-        assert_eq!(lowered.generation.stop_token_ids, vec![99]);
-        assert!(lowered.generation.include_stop_token);
         assert!(!lowered.skip_special_tokens);
         assert_eq!(lowered.generation.priority, -3);
         assert!(lowered.generation.cache.isolation_key.is_some());
@@ -3303,11 +2989,10 @@ mod tests {
             json!({"messages": [{"role": "user", "content": "hi"}], "top_p": 0.0}),
             json!({"messages": [{"role": "user", "content": "hi"}], "top_logprobs": 50}),
             json!({"messages": [{"role": "user", "content": "hi"}], "logit_bias": {"abc": 1.0}}),
-            json!({"messages": [{"role": "user", "content": "hi"}], "stop": ""}),
             json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1, "max_completion_tokens": 2}),
         ] {
             let err = engine
-                .lower_request(&modules(), &bad.to_string().into_bytes(), RequestId(3), false, None, 20)
+                .lower_request(&modules(), &bad.to_string().into_bytes(), RequestId(3), None, 20)
                 .err()
                 .expect("invalid request should fail");
             assert_eq!(err.status, 400, "{bad} -> {err:?}");
@@ -3317,6 +3002,8 @@ mod tests {
 
     #[test]
     fn checkpoint_generation_config_defaults_and_bool_prompt_logprobs() {
+        use super::super::handlers::{AcceptedFrame, HandlerContext, HandlerHost};
+
         let dir = fixture_checkpoint(
             false,
             Some(
@@ -3324,13 +3011,40 @@ mod tests {
             ),
         );
         let engine = engine(dir.path(), 0);
-        let req = json!({
+        let mut host = HandlerHost::new(
+            registry::tree_builtins().expect("the built-in packages build"),
+            None,
+            "/",
+            HandlerContext {
+                models: vec!["qwen3-test".to_owned()],
+                capabilities: b"{}".to_vec(),
+                stats_json: b"[]".to_vec(),
+                events_json: b"[]".to_vec(),
+                generation_config: engine.generation_config().to_vec(),
+            },
+        )
+        .expect("instantiate HandlerHost");
+        let body = json!({
+            "model": "qwen3-test",
             "messages": [{"role": "user", "content": "hi"}],
             "prompt_logprobs": true,
             "top_logprobs": 3
-        });
+        })
+        .to_string();
+        let req_wire = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let AcceptedFrame::Compute { request, .. } = host.accept(req_wire.as_bytes()).unwrap()
+        else {
+            panic!("expected Compute frame");
+        };
+        let Some(uniserve::request::Action::Chat(merged_body)) = request.action() else {
+            panic!("expected Action::Chat");
+        };
         let lowered = engine
-            .lower_request(&modules(), &req.to_string().into_bytes(), RequestId(1), false, None, 20)
+            .lower_request(&modules(), merged_body, RequestId(1), None, 20)
             .unwrap();
         assert_eq!(lowered.generation.sampling.temperature, 0.6);
         assert_eq!(lowered.generation.sampling.top_p, 0.95);
@@ -3339,7 +3053,6 @@ mod tests {
         assert_eq!(lowered.generation.sampling.n_logprobs, 3);
         assert!(lowered.generation.sampling.return_prompt_logprobs);
         assert_eq!(lowered.generation.sampling.n_prompt_logprobs, 0);
-        assert!(lowered.generation.stop_token_ids.contains(&151643));
     }
 
     #[test]
@@ -3361,7 +3074,7 @@ mod tests {
             "chat_template_kwargs": {"enable_thinking": false}
         });
         let r1 = engine
-            .lower_request(&modules(), &req.to_string().into_bytes(), RequestId(1), false, None, 20)
+            .lower_request(&modules(), &req.to_string().into_bytes(), RequestId(1), None, 20)
             .expect("lower vision request");
         assert_eq!(r1.generation.multimodal_inputs.images.len(), 1);
         let image = &r1.generation.multimodal_inputs.images[0];
@@ -3380,7 +3093,7 @@ mod tests {
 
         // Sending the identical image again yields the exact same content digest for cache reuse.
         let r2 = engine
-            .lower_request(&modules(), &req.to_string().into_bytes(), RequestId(2), false, None, 20)
+            .lower_request(&modules(), &req.to_string().into_bytes(), RequestId(2), None, 20)
             .expect("lower second vision request");
         assert_eq!(
             r1.generation.multimodal_inputs.images[0].digest,
@@ -3445,8 +3158,6 @@ mod tests {
                 return_logprobs: true,
                 return_prompt_logprobs: true,
                 skip_special_tokens: true,
-                include_stop_str_in_output: false,
-                matched_stop: None,
                 tools: Some(&tools),
                 reason: FinishReason::Stop,
                 stop_reason: Some(StopReason::Token(151645)),
@@ -3466,6 +3177,7 @@ mod tests {
                 token_ids,
                 logprobs: Some(lp),
                 echo: None,
+                ..
             } => {
                 assert_eq!(token_ids, &prompt_ids);
                 assert_eq!(lp.len(), prompt_ids.len() - 1);
@@ -3519,10 +3231,10 @@ mod tests {
             "temperature": 0.0
         });
         let lowered = engine
-            .lower_completion(&modules(),
+            .lower_completion(
+                &modules(),
                 &direct.to_string().into_bytes(),
                 RequestId(1),
-                false,
                 None,
                 20,
             )
@@ -3533,10 +3245,10 @@ mod tests {
         // A text prompt and a conversation need the tokenizer.
         let text = json!({"prompt": "hi"});
         let err = engine
-            .lower_completion(&modules(),
+            .lower_completion(
+                &modules(),
                 &text.to_string().into_bytes(),
                 RequestId(2),
-                false,
                 None,
                 20,
             )
@@ -3548,10 +3260,10 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}]
         });
         let err = engine
-            .lower_request(&modules(),
+            .lower_request(
+                &modules(),
                 &msgs.to_string().into_bytes(),
                 RequestId(2),
-                false,
                 None,
                 20,
             )
@@ -3589,16 +3301,18 @@ mod tests {
                 capabilities: b"{}".to_vec(),
                 stats_json: b"[]".to_vec(),
                 events_json: b"[]".to_vec(),
+                ..HandlerContext::default()
             },
         )
         .expect("instantiate HandlerHost");
 
-        // 1. Non-streaming with `logprobs`, `top_logprobs`, and `prompt_logprobs`.
+        // 1. Non-streaming with `logprobs`, `top_logprobs`, `prompt_logprobs`, and `stop`.
         let body = json!({
             "model": "qwen3-test",
             "messages": [{"role": "user", "content": "hi"}],
             "max_completion_tokens": 8,
             "temperature": 0.0,
+            "stop": " wor",
             "logprobs": true,
             "top_logprobs": 2,
             "prompt_logprobs": 2,
@@ -3618,7 +3332,7 @@ mod tests {
         assert_eq!(key, "/v1/chat/completions");
 
         let lowered = engine
-            .lower_request(&modules(), body.as_bytes(), RequestId(1), false, None, 20)
+            .lower_request(&modules(), body.as_bytes(), RequestId(1), None, 20)
             .unwrap();
         let prompt_ids = &lowered.generation.prompt_token_ids;
         let gen_ids = tok.encode("hello world", false).unwrap();
@@ -3644,10 +3358,7 @@ mod tests {
             })
             .collect();
 
-        // Test stop-string truncation (`" wor"` excluded).
-        let matched = engine
-            .find_stop_string(&gen_ids, true, &[" wor".to_owned()])
-            .expect("stop string matches");
+        // Stop-string truncation (`" wor"` excluded) happens inside the OpenAI wasm `Handler`.
         let outputs = engine.build_outputs(
             CompletedChat {
                 prompt_ids,
@@ -3659,8 +3370,6 @@ mod tests {
                 return_logprobs: true,
                 return_prompt_logprobs: true,
                 skip_special_tokens: true,
-                include_stop_str_in_output: false,
-                matched_stop: Some(&matched),
                 tools: None,
                 reason: FinishReason::Stop,
                 stop_reason: None,
@@ -3674,7 +3383,8 @@ mod tests {
             None,
         );
         let http_resp = host.respond(&key, &request, &ended(outputs)).unwrap();
-        let text = std::str::from_utf8(&http_resp).unwrap();
+        assert!(http_resp.finished);
+        let text = std::str::from_utf8(&http_resp.bytes).unwrap();
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
         let json_body: Value =
             serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
@@ -3726,8 +3436,6 @@ mod tests {
                 return_logprobs: false,
                 return_prompt_logprobs: false,
                 skip_special_tokens: true,
-                include_stop_str_in_output: false,
-                matched_stop: None,
                 tools: None,
                 reason: FinishReason::Eos,
                 stop_reason: None,
@@ -3740,11 +3448,12 @@ mod tests {
             },
             None,
         );
-        let mut wire = host.respond(&key, &request, &[]).unwrap();
+        let mut wire = host.respond(&key, &request, &[]).unwrap().bytes;
         wire.extend_from_slice(
             &host
                 .respond(&key, &request, &ended(stream_outputs))
-                .unwrap(),
+                .unwrap()
+                .bytes,
         );
         let wire_text = std::str::from_utf8(&wire).unwrap();
         assert!(wire_text.starts_with("HTTP/1.1 200 OK\r\n"), "{wire_text}");
@@ -3774,6 +3483,7 @@ mod tests {
                 capabilities: b"{}".to_vec(),
                 stats_json: b"[]".to_vec(),
                 events_json: b"[]".to_vec(),
+                ..HandlerContext::default()
             },
         )
         .expect("instantiate HandlerHost");
@@ -3800,7 +3510,7 @@ mod tests {
             panic!("expected Compute frame");
         };
         let lowered = engine
-            .lower_completion(&modules(), body.as_bytes(), RequestId(7), true, None, 20)
+            .lower_completion(&modules(), body.as_bytes(), RequestId(7), None, 20)
             .unwrap()
             .remove(0);
         let mut session = ChatFormatSession::new(key, request, &lowered, 7, 1_000);
@@ -3864,6 +3574,7 @@ mod tests {
                 capabilities: b"{}".to_vec(),
                 stats_json: b"[]".to_vec(),
                 events_json: b"[]".to_vec(),
+                ..super::super::handlers::HandlerContext::default()
             },
         )
         .expect("instantiate HandlerHost")
@@ -3890,10 +3601,10 @@ mod tests {
         engine: &ChatEngine,
         body: &Value,
     ) -> Result<Vec<LoweredChatRequest>, Failure> {
-        engine.lower_completion(&modules(),
+        engine.lower_completion(
+            &modules(),
             body.to_string().as_bytes(),
             RequestId(1),
-            body["stream"].as_bool().unwrap_or(false),
             None,
             20,
         )
@@ -4077,7 +3788,6 @@ mod tests {
             (json!({"prompt": "hi", "n": 0}), "n"),
             (json!({"prompt": "hi", "logprobs": -2}), "logprobs"),
             (json!({"prompt": "hi", "logprobs": 21}), "logprobs"),
-            (json!({"prompt": "hi", "stop": [""]}), "stop"),
             (json!({"prompt": "hi", "suffix": "x"}), "suffix"),
             (
                 json!({"prompt": "hi", "stream_options": {"include_usage": true}}),
@@ -4327,7 +4037,7 @@ mod tests {
             panic!("expected Compute frame");
         };
         let lowered = engine
-            .lower_request(&modules(), body.as_bytes(), RequestId(1), true, None, 20)
+            .lower_request(&modules(), body.as_bytes(), RequestId(1), None, 20)
             .unwrap();
         let mut session = ChatFormatSession::new(key, request, &lowered, 1, 1_000);
         session.modules = None;
