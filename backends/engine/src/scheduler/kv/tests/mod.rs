@@ -977,3 +977,47 @@ fn a_step_installs_the_eviction_order_ahead_of_its_allocations() {
     };
     assert_eq!(written, [victims, allocate(1, 0, 3, 1)]);
 }
+
+/// Ordering a warm prefix cache with thousands of unpinned blocks chunks `Schedule::preempt`
+/// calls so the Wasm schedule stays within `DEFAULT_SCHEDULE_FUEL` and installs victims without
+/// faulting.
+#[test]
+fn install_victims_chunks_large_warm_cache_within_schedule_fuel() {
+    let mut session = serving(&[full(4)], KvCacheConfig::default());
+    let (output, outputs) = crossbeam_channel::unbounded();
+    session.scheduler.output = output;
+    let count = 1024usize;
+    let listed: Vec<(Key, u8, u8)> = (0..count)
+        .map(|i| {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+            (Key(bytes), 0, DEVICE)
+        })
+        .collect();
+    session.list(&listed);
+    session.pool.register(1).store(count as u64, Ordering::Release);
+
+    // Trigger whole-region installation via a smaller bound (matching shrink/excess on switch).
+    session.scheduler.kv.resized(0, 1);
+    session.scheduler.install_victims();
+    session.scheduler.post().unwrap();
+
+    for output in outputs.try_iter() {
+        assert!(
+            !matches!(output, Output::ScheduleRolledBack(_)),
+            "schedule faulted while chunking warm cache victims: {output:?}"
+        );
+    }
+    let mut record = Vec::new();
+    let mut installed = 0usize;
+    while session.pool.next_request(&mut record).unwrap() {
+        if let runtime::Request::Victims { keys, .. } = runtime::Request::decode(&record).unwrap().1
+        {
+            installed = keys.len();
+        }
+    }
+    assert!(
+        installed > crate::scheduler::kv::cache::SHORTAGE_BLOCKS,
+        "expected chunked victim installation beyond one batch, got {installed}"
+    );
+}

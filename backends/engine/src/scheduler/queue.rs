@@ -8,6 +8,7 @@ use std::time::Instant;
 use proto::request::RequestId;
 use storage::Key;
 use storage::runtime::{self, Cause, Completion, GroupId, Medium, OwnerId};
+use uniserve::schedule::{BlockId, Victim};
 
 use crate::batch::Batch;
 
@@ -728,12 +729,59 @@ impl Scheduler {
         let pending = u32::try_from(pending).unwrap_or(u32::MAX);
         let shrinking = self.draining.as_ref().is_some_and(|(.., shrink)| *shrink);
 
-        let (installing, list) = self.kv.victims(
+        let (regions, list) = self.kv.victim_regions(
             (&taking, pending),
             (shrinking, self.running.len()),
             &self.config,
             &self.groups,
         );
+        let units = self.kv.block_units(0, 0).unwrap_or(1).max(1);
+        let mut installing = Vec::new();
+        for entry in regions {
+            let mut ordered = (!entry.batches.is_empty()).then(Vec::new);
+            if !entry.batches.is_empty() {
+                let group = self
+                    .groups
+                    .iter()
+                    .position(|group| {
+                        (0..self.kv.class_count()).any(|class| {
+                            group
+                                .regions(class as u8)
+                                .iter()
+                                .any(|&r| usize::from(r) == entry.region)
+                        })
+                    })
+                    .unwrap_or(0);
+                for (need_units, blocks) in entry.batches {
+                    let positions = need_units
+                        .div_ceil(units)
+                        .saturating_mul(self.config.block_tokens.max(1));
+                    let victims = match self.victims(group, positions, blocks) {
+                        Ok(victims) => victims,
+                        Err(fault) => {
+                            self.schedule_failed(fault);
+                            return;
+                        }
+                    };
+                    if let Some(ids) = ordered.as_mut() {
+                        ids.extend(victims.into_iter().filter_map(|victim| match victim {
+                            Victim::Block(BlockId(id)) => Some(id),
+                            Victim::Request(_) => None,
+                        }));
+                    }
+                }
+            }
+            if let Some(request) = self.kv.apply_victims(
+                entry.region,
+                entry.number,
+                entry.reserve,
+                entry.fits,
+                entry.replace,
+                ordered.as_deref(),
+            ) {
+                installing.push(request);
+            }
+        }
         let replaced = |held: &runtime::Request| {
             installing.iter().any(|victims| match (held, victims) {
                 (

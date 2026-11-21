@@ -218,9 +218,10 @@ pub(crate) struct Step<'a> {
 /// here, in every per-region field, by its place in the session's regions (`Open::regions`),
 /// which is how the layout of a group and a class names it too.
 ///
-/// Invariants: a block is in its region's `order` exactly when it is in `cache`, on that region's
-/// tier, with no pin of the scheduler's requests; `ordered` is the units of each `order`;
-/// `installed` names a head of each `order` as the scheduler last installed it.
+/// Invariants: a block is in its region's `unpinned` set exactly when it is in `cache`, on that
+/// region's tier, with no pin of the scheduler's requests; `unpinned_units` is the units of each
+/// `unpinned` set; `planned` holds the eviction order last returned by `Schedule::preempt`;
+/// `installed` names a prefix of `planned` as the scheduler last installed it.
 pub(crate) struct Kv {
     /// The classes of the session; a request names a class by its index here.
     classes: Vec<runtime::Class>,
@@ -275,13 +276,17 @@ pub(crate) struct Kv {
 
     /// Every cached block the scheduler knows of, by [`Cached::id`].
     cache: HashMap<u64, Cached>,
-    /// Per region, the cached blocks no request of the scheduler holds, by last use and id: the
-    /// eviction order it installs.
-    order: Vec<BTreeSet<(u64, u64)>>,
-    /// Per region, the units of the blocks in `order`.
-    ordered: Vec<u32>,
+    /// Per region, the cached blocks no request of this scheduler holds (eviction policy belongs
+    /// solely to `Schedule::preempt`).
+    unpinned: Vec<BTreeSet<u64>>,
+    /// Per region, the units of the blocks in `unpinned`.
+    unpinned_units: Vec<u32>,
+    /// Per region, the block ids ordered by the last `Schedule::preempt` batch.
+    planned: Vec<Vec<u64>>,
+    /// Per region, whether new unpinned candidates arrived since `planned` was populated.
+    needs_replan: Vec<bool>,
     /// Per region, the numbers of the keys of the last `Victims` the scheduler submitted there:
-    /// the head of `order` it installed.
+    /// the head of `planned` it installed.
     installed: Vec<Vec<u64>>,
     /// Per region, the numbers of the keys of the last `Victims` the buffer pool responded there:
     /// the head the buffer pool holds while a later `Victims` is without a response.
@@ -401,8 +406,10 @@ impl Kv {
             retiring: vec![0; count],
             words: vec![[0; 3]; count],
             cache: HashMap::new(),
-            order: vec![BTreeSet::new(); count],
-            ordered: vec![0; count],
+            unpinned: vec![BTreeSet::new(); count],
+            unpinned_units: vec![0; count],
+            planned: vec![Vec::new(); count],
+            needs_replan: vec![false; count],
             installed: vec![Vec::new(); count],
             responded: vec![Vec::new(); count],
             given_up: HashMap::new(),
@@ -716,23 +723,24 @@ impl Kv {
         }
     }
 
-    /// The units of `order[region]` beyond the head installed there, which the buffer pool's
+    /// The units of `unpinned[region]` beyond the head installed there, which the buffer pool's
     /// `available` word does not count: it evicts them once a later `Victims` names them.
     pub(crate) fn beyond_head(&self, region: usize) -> u32 {
-        let (Some(order), Some(installed)) = (self.order.get(region), self.installed.get(region))
+        let (Some(unpinned), Some(installed)) =
+            (self.unpinned.get(region), self.installed.get(region))
         else {
             return 0;
         };
         let kept = |id: &u64| {
             self.cache
                 .get(id)
-                .filter(|row| order.contains(&(row.last_used, *id)))
+                .filter(|_| unpinned.contains(id))
         };
         let head = installed
             .iter()
             .filter_map(kept)
             .map(|row| self.class_units(row.class, region));
-        self.ordered.get(region).map_or(0, |units| {
+        self.unpinned_units.get(region).map_or(0, |units| {
             units.saturating_sub(head.fold(0, u32::saturating_add))
         })
     }
@@ -794,8 +802,8 @@ impl Kv {
     /// one is without a response, the last responded; both are counted. A block that left `cache` is
     /// counted as one unit.
     pub(crate) fn left_head(&self, region: usize) -> u32 {
-        let (Some(order), Some(installed), Some(responded)) = (
-            self.order.get(region),
+        let (Some(unpinned), Some(installed), Some(responded)) = (
+            self.unpinned.get(region),
             self.installed.get(region),
             self.responded.get(region),
         ) else {
@@ -805,7 +813,7 @@ impl Kv {
         heads
             .into_iter()
             .map(|id| match self.cache.get(&id) {
-                Some(row) if order.contains(&(row.last_used, id)) => 0,
+                Some(_) if unpinned.contains(&id) => 0,
                 Some(row) => self.class_units(row.class, region).max(1),
                 None => 1,
             })
