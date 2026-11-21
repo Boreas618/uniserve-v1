@@ -13,4 +13,3 @@ mod memory;
 mod meta_forward;
 mod obligations;
 mod routed_device;
-mod scheduler_step_perf;
