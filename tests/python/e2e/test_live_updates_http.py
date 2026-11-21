@@ -34,11 +34,20 @@ own, so a case states them in the package it starts with.
   recomputes the ones it ran once it wakes, and responds as before.
 - The host tier keeps a prompt's blocks across flushes, devices, cache
   pressure and weight updates.
+- A kernel generation of a deployment that speculates pairs a
+  verification: Qwen3.6, serving as its model package with its
+  multi-token-prediction head speculating, gains the kernel package
+  ``chunked-rms-norm`` while requests run; a paired forward computes a
+  served verification over its requests' own blocks and recurrent state,
+  every changed call by both sides within the update's tolerance, the
+  update commits, and every response holds to its prompt's first by vLLM's
+  near-tie rule.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import signal
 import threading
 import time
@@ -49,7 +58,7 @@ from typing import Any
 
 import httpx
 import pytest
-from uniserve_testing import admin, chat, updates
+from uniserve_testing import admin, chat, packages, updates
 from uniserve_testing.assets import CHECKPOINTS
 from uniserve_testing.caching import cached_tokens
 from uniserve_testing.deployments import (
@@ -1759,3 +1768,245 @@ def test_step_options_change_with_no_new_process(deployments: Deployments):
             assert admin.replica(server).epoch == epoch, change
         _assert_whole(stream)
         assert admin.processes(server) == launched
+
+
+#: The drafts a verification of the speculating deployment carries at most.
+SPECULATED_DRAFTS = 3
+
+#: The largest relative difference a compared call may show: the documented
+#: default of ``worker_config.compare_tolerance``, which the speculating
+#: deployment states so that the case holds each pair to what it serves by.
+COMPARE_TOLERANCE = 1.6e-2
+
+#: The prompts of the speculating deployment's closed loop, one request in
+#: flight each, so that verifications of eight rows run while the generation
+#: prepares, and the tokens each response generates.
+SPECULATED_PROMPTS = (
+    "Explain what a KV cache is in two sentences.",
+    "Name three prime numbers above one hundred.",
+    "Write one sentence about the sea.",
+    "What is 17 times 23?",
+    "Give a synonym for 'quick'.",
+    "Summarize the plot of a story about a lighthouse.",
+    "Translate 'good morning' into French.",
+    "List two uses of a thermometer.",
+)
+SPECULATED_TOKENS = 96
+
+#: The ``main`` of the speculating deployment, and of its next package, which
+#: also registers the kernel package ``chunked-rms-norm`` for every
+#: ``add_rms_norm`` call of the model, traversing a row in chunks of 1024
+#: elements: a kernel other than the base's, at a function every step of
+#: the model computes, verifications among them.
+QWEN36_MAIN = "fn main() {\n    qwen36::register();\n}\n"
+CHUNKED_MAIN = (
+    "fn main() {\n"
+    "    qwen36::register();\n"
+    "    chunked_rms_norm::register(1024);\n"
+    "}\n"
+)
+
+#: The function the next package's kernel covers.
+CHUNKED_FUNCTION = "add_rms_norm"
+
+#: The engine's line for one compared call of a changed function
+#: (``backends/ops/src/comparison.rs``): the call's key, the side that
+#: computed the reference (the serving module's kernel, ``module``, or the
+#: base's, ``base``), and the call's largest difference relative to the
+#: reference's magnitude.
+COMPARED = re.compile(
+    r"a changed function was computed by both sides on the same inputs"
+    r'.*?\bfunction="?(?P<function>[^"\s]+)"?'
+    r'.*?\breference="?(?P<reference>[^"\s]+)"?'
+    r".*?\bdifference=(?P<difference>\S+)"
+)
+
+#: The engine's line for one paired forward of a served batch
+#: (``backends/engine/src/worker/thread.rs``): the calls it compared and the
+#: shape of the batch it paired, its rows and tokens.
+PAIRED = re.compile(
+    r"a paired forward compared the changed functions with the ones they "
+    r"replace.*?\bcalls=(?P<calls>\d+)"
+    r".*?\bbucket=\S*?(?P<rows>\d+) rows/(?P<tokens>\d+) tokens"
+)
+
+#: The ANSI escapes of a log's colored fields.
+ESCAPES = re.compile(r"\x1b\[[0-9;]*m")
+
+
+class _Loop:
+    """A closed loop of greedy requests, one in flight per prompt, that keeps
+    each prompt's responses with the tokens ranked beside every token, and
+    every failure, as they happen.
+    """  # noqa: D205
+
+    def __init__(
+        self, base_url: str, name: str, prompts: tuple[str, ...]
+    ) -> None:
+        self.base_url = base_url
+        self.name = name
+        self.failures: list[str] = []
+        self.responses: dict[str, list[list[tuple[str, set[str]]]]] = {
+            prompt: [] for prompt in prompts
+        }
+        self.completed = 0
+        self._progress = threading.Condition()
+        self._stop = threading.Event()
+        self._threads = [
+            threading.Thread(target=self._run, args=(prompt,), daemon=True)
+            for prompt in prompts
+        ]
+        for thread in self._threads:
+            thread.start()
+
+    def served(self, count: int) -> None:
+        """Wait until the loop completed `count` requests, or one failed."""
+        with self._progress:
+            self._progress.wait_for(
+                lambda: self.completed >= count or bool(self.failures)
+            )
+
+    def _run(self, prompt: str) -> None:
+        request = {
+            **_request(self.name, prompt, SPECULATED_TOKENS),
+            "logprobs": True,
+            "top_logprobs": 5,
+        }
+        while not self._stop.is_set():
+            try:
+                response = chat.complete(self.base_url, request)
+            except httpx.HTTPError as error:
+                with self._progress:
+                    self.failures.append(f"{prompt!r}: {error!r}")
+                    self._progress.notify_all()
+                return
+            with self._progress:
+                self.responses[prompt].append(chat.ranked_tokens(response))
+                self.completed += 1
+                self._progress.notify_all()
+
+    def stop(self) -> None:
+        """End the loop once every request in flight responded."""
+        self._stop.set()
+        for thread in self._threads:
+            thread.join()
+
+
+@pytest.mark.model("qwen3.6")
+def test_a_speculating_deployments_kernel_generation_pairs_its_verifications(
+    deployments: Deployments, repository: Path
+):
+    """A kernel generation of a deployment that speculates pairs a
+    verification, and the requests go on as they would.
+
+    Qwen3.6 serves as its model package with its multi-token-prediction head
+    speculating three drafts, so every step past a prompt is a verification
+    whose rows each take the request's token and its drafts. While a closed
+    loop of greedy requests runs, the package gains the kernel package
+    ``chunked-rms-norm``, which covers the base's ``add_rms_norm`` for every
+    call of the model. The generation's paired forwards compute a served
+    verification over its requests' own blocks and recurrent state, each
+    call of a changed function by both sides, ``add_rms_norm`` against the
+    base's kernel, every pair within the update's tolerance; the update
+    commits, no request fails, requests keep completing on the new kernel,
+    and every response of a prompt, before, across and after the switch,
+    holds to its first by vLLM's near-tie rule: pairing a verification left
+    the states the step that serves it reads as they were.
+    """  # noqa: D205
+    name = "qwen36-live-speculating"
+    options = merged(
+        OPTIONS,
+        {
+            "model": CHECKPOINTS["qwen3.6"].model,
+            "served_model_name": name,
+            "speculative_config": {"num_draft_tokens": SPECULATED_DRAFTS},
+            "worker_config": {"compare_tolerance": COMPARE_TOLERANCE},
+        },
+    )
+    serving = {
+        "uniserve": {"path": str(packages.package_dir(repository, "uniserve"))},
+        "qwen36": {"path": str(packages.package_dir(repository, "qwen36"))},
+    }
+    with deployments.serve(
+        options, name=name, dependencies=serving, main=QWEN36_MAIN
+    ) as server:
+        assert server.package is not None
+        loop = _Loop(server.base_url, name, SPECULATED_PROMPTS)
+        try:
+            loop.served(len(SPECULATED_PROMPTS))
+
+            # The next package: the same options, the kernel package among
+            # its dependencies and registered beside the model.
+            current = admin.current(server).config
+            packages.write(
+                server.package,
+                current,
+                dependencies={
+                    **serving,
+                    "chunked-rms-norm": {
+                        "path": str(
+                            packages.package_dir(repository, "chunked-rms-norm")
+                        )
+                    },
+                },
+                main=CHUNKED_MAIN,
+            )
+            record = admin.revision(admin.run(server))
+
+            # Requests keep completing on the new kernel after the commit.
+            committed = loop.completed
+            loop.served(committed + len(SPECULATED_PROMPTS))
+        finally:
+            loop.stop()
+        assert server.log_path is not None
+        log = ESCAPES.sub("", server.log_path.read_text(errors="replace"))
+
+    pairs = [match.groupdict() for match in COMPARED.finditer(log)]
+    paired = [
+        {key: int(value) for key, value in match.groupdict().items()}
+        for match in PAIRED.finditer(log)
+    ]
+    (deployments.directory / "compared.json").write_text(
+        json.dumps(
+            {"paired": paired, "pairs": pairs, "responses": loop.responses},
+            default=sorted,
+            indent=1,
+        )
+    )
+    assert not loop.failures, loop.failures
+    assert record["effect"] == "generation", record
+    assert loop.completed >= committed + len(SPECULATED_PROMPTS)
+
+    # Every response of a prompt is its first one's greedy response up to the
+    # near-tie rule: the batches a closed loop forms differ in rows, and
+    # buckets of other rows reduce in another order.
+    for prompt, responses in loop.responses.items():
+        for index, response in enumerate(responses[1:], start=1):
+            chat.assert_logprobs_close(
+                responses[0], response, f"{prompt!r} {index}"
+            )
+
+    # A paired forward computed a verification: a batch whose rows each take
+    # the request's token and its drafts (the verification's stride), with
+    # calls compared in it.
+    verifications = [
+        forward
+        for forward in paired
+        if forward["tokens"] == forward["rows"] * (1 + SPECULATED_DRAFTS)
+        and forward["calls"] > 0
+    ]
+    assert verifications, paired
+
+    # The covered function was computed by both sides, against the base's
+    # kernel, since the serving module registers none at it; and every pair
+    # the update compared lies within its tolerance.
+    covered = [
+        pair
+        for pair in pairs
+        if pair["function"].split("/")[0] == CHUNKED_FUNCTION
+    ]
+    functions = sorted({pair["function"] for pair in pairs})
+    assert covered, f"no {CHUNKED_FUNCTION} call was compared, only {functions}"
+    assert {pair["reference"] for pair in covered} == {"base"}, covered
+    for pair in pairs:
+        assert float(pair["difference"]) <= COMPARE_TOLERANCE, pair
