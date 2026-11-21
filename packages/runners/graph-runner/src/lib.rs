@@ -34,8 +34,10 @@ pub fn default_decode_rows() -> Vec<u32> {
 }
 
 /// The fewest rows of an expert-union decode or verification shape the built-in runner cuts into
-/// two microbatches when the deployment registers it without a parameter ([`register`]).
-pub const SPLIT_ROWS: u32 = 32;
+/// two microbatches when the deployment registers it without a parameter ([`register`]): none
+/// (`u32::MAX`), until an end-to-end measurement of the cut (`tools/cases/microbatches`) shows it
+/// gains; a deployment states its own threshold with [`register_split`].
+pub const SPLIT_ROWS: u32 = u32::MAX;
 
 /// The microbatches the built-in runner gives each shape of an expert union: two for a shape whose
 /// rows continue from device progress (a decode or a verification) of at least `split_rows`
@@ -284,7 +286,7 @@ impl Runner for BuiltInRunner {
 }
 
 /// Registers the built-in runner at the key `runner`, cutting expert-union decode and
-/// verification shapes of at least [`SPLIT_ROWS`] rows into two microbatches.
+/// verification shapes of at least [`SPLIT_ROWS`] rows into two microbatches (none by default).
 pub fn register() {
     register::runner(BuiltInRunner::default());
 }
