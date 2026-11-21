@@ -310,6 +310,44 @@ operator! {
     }
 }
 
+operator! {
+    /// The antialiased bicubic resize of an 8-bit image, as torch's `interpolate(...,
+    /// mode="bicubic", antialias=True)` (torchvision's `resize(..., BICUBIC, antialias=True)`)
+    /// computes a `uint8` tensor:
+    ///
+    /// ```text
+    /// a filter per axis:  Keys' cubic (a = -0.5), its support widened by the downscale factor,
+    ///                     each output's weights normalized and fixed to int16
+    /// out  = vertical(horizontal(x))      each pass Σ x·w + ½ shifted down, clamped to 0..=255
+    /// ```
+    ///
+    /// `x` is U8 `[channels, rows, columns]` of any strides (an interleaved RGB frame `[rows,
+    /// columns, 3]` permuted to its channels first), `out` U8 `[channels, out_rows, out_columns]`
+    /// contiguous. The intermediate of the horizontal pass is rounded to 8 bits as the
+    /// reference's is, so the result is the reference's to the bit.
+    ResizeBicubic, ResizeBicubicArgs = "resize_bicubic" { x: read, out: write }
+}
+
+operator! {
+    /// The normalized patches of an 8-bit image, as Qwen2-VL's image processor lays out its
+    /// `pixel_values`: `x` U8 `[channels, rows, columns]` contiguous, each element normalized in
+    /// FP32 by its channel, `(x - mean[c]) / std[c]` (`mean` and `std` F32 `[channels]`, on the
+    /// 0..=255 scale of `x`), cut into `patch × patch` patches, the patches of each `merge × merge`
+    /// block of them together (blocks in raster order, a block's patches in raster order), each
+    /// patch repeated over `temporal` frames as one row `[channels, temporal, patch, patch]` of
+    /// `out`, `[(rows / patch) · (columns / patch), channels · temporal · patch²]`, rounded to
+    /// nearest even into `out`'s element type (F32, BF16 or F16).
+    Patchify, PatchifyArgs = "patchify" {
+        x: read,
+        mean: read,
+        std: read,
+        patch: integer,
+        merge: integer,
+        temporal: integer,
+        out: write,
+    }
+}
+
 /// Joins a grid of overlapping raster tiles.
 pub struct StitchTiles;
 

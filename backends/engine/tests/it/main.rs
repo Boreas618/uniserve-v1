@@ -12,4 +12,5 @@ mod http_handler_wasm;
 mod memory;
 mod meta_forward;
 mod obligations;
+mod pixels_device;
 mod routed_device;

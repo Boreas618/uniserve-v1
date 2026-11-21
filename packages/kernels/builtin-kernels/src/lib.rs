@@ -8,6 +8,7 @@ mod indexed;
 mod load;
 mod media;
 mod moe;
+mod pixels;
 mod primitives;
 mod progress;
 mod quantized;
@@ -27,6 +28,7 @@ pub fn register() {
     progress::register();
     rows::register();
     media::register();
+    pixels::register();
     core::register();
     quantized::register();
     quantized_moe::register();
