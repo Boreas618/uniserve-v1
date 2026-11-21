@@ -8,7 +8,7 @@ Beside the probes, every main process subscribes to NVIDIA's CUPTI once, as it s
 
 ### A probe point is a function
 
-A probe is an implementation of `uniserve::probe::Probe` (`enabled`, `on_close`) a package registers under its name with `register::probe`. Probes do not cover one another: every registered key is a probe of its own, and a deployment's probe at a key covers the built-in one at that key. When the deployment's module is loaded the base asks each probe, for every function it knows, whether it attaches to it (`enabled`); from then on each call of an attached function closes a span, which the base hands to every probe attached to it (`on_close`). A function is observed one of three ways:
+A probe is an implementation of `uniserve::probe::Probe` (`enabled`, `on_close`) a package registers under its name with `register::probe`. Probes do not cover one another: every registered key is a probe of its own, and a deployment's probe at a key covers the built-in one at that key. When the deployment's module is loaded the base asks each probe, for every function it knows, whether it attaches to it (`enabled`); from then on each call of an attached function closes a span, which the base hands to every probe attached to it (`on_close`). A failure stays with the probe that failed: a probe whose `enabled` traps or refuses attaches to nothing and its key returns to the built-in probe it covered, if any, while the other probes attach as they answer; a deployment module that does not build or load leaves the built-in probes attached alone. A function is observed one of three ways:
 
 | Function | Named | Observed | Span's times |
 | --- | --- | --- | --- |

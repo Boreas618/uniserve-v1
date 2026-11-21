@@ -214,23 +214,38 @@ fn run(receiver: &Receiver<Message>) {
 }
 
 /// The runtime of the probes of the built-in packages `builtins` and of `package`'s module, the
-/// built-in probes alone for no package; `None`, logged, when a module does not build or a probe
-/// does not attach.
+/// built-in probes alone for no package. A failure stays with what failed: a deployment module
+/// that does not build or load leaves the built-in probes attached alone, and a probe that fails
+/// attaching attaches to nothing ([`registry::Probes::attach`]); `None`, logged, only when the
+/// built-in packages' module does not load.
 fn loaded(builtins: &Package, package: Option<&Package>) -> Option<Runtime> {
     let builtins = crate::modules::module(builtins)
         .inspect_err(|error| tracing::warn!("the built-in probes do not load: {error}"))
         .ok()?;
-    let module = package
-        .map(crate::modules::module)
-        .transpose()
-        .inspect_err(|error| tracing::warn!("the deployment's probes do not load: {error}"))
-        .ok()?;
-    runtime(&builtins, package.zip(module.as_ref()))
+    let deployment = package.and_then(|package| {
+        crate::modules::module(package)
+            .inspect_err(|error| {
+                tracing::warn!(
+                    "the deployment's probes do not load; the built-in probes attach alone: \
+                     {error}"
+                );
+            })
+            .ok()
+            .map(|module| (package, module))
+    });
+
+    let Some((package, module)) = deployment else {
+        return runtime(&builtins, None);
+    };
+    runtime(&builtins, Some((package, &module))).or_else(|| {
+        tracing::warn!("the built-in probes attach without the deployment's");
+        runtime(&builtins, None)
+    })
 }
 
 /// The runtime of the probes of the built-in packages' module `builtins` and of the deployment's
 /// module `deployment` (its package and its module), attached to every function the engine
-/// knows of them ([`functions`]).
+/// knows of them ([`functions`]); `None`, logged, when the modules do not load.
 fn runtime(builtins: &Module, deployment: Option<(&Package, &Module)>) -> Option<Runtime> {
     let functions = functions(builtins, deployment);
     Runtime::new(
@@ -240,7 +255,7 @@ fn runtime(builtins: &Module, deployment: Option<(&Package, &Module)>) -> Option
         Box::new(Unread),
         Budget::MODEL,
     )
-    .inspect_err(|error| tracing::warn!("the engine's probes do not attach: {error}"))
+    .inspect_err(|error| tracing::warn!("the engine's probes do not load: {error}"))
     .ok()
 }
 
