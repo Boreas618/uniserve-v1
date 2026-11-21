@@ -333,6 +333,13 @@ impl<const N: usize> Lending<N> {
 /// `uniserve::context::Pages`: the field's entries, its block scales and written flags
 /// (writable), the rows' tables, lengths, span offsets and query counts and the tokens' slots
 /// (read-only), and the kernel workspace (writable).
+///
+/// The entries, scales and flags are each one tensor over every block of the pool, shared
+/// blocks included, lent writable whole: a kernel writes a token's entry at the slot
+/// `slots[t]` it reads on the device, so the launch ABI gives it one address for the field and
+/// no per-block access. Which blocks a write reaches is bounded by the slots the base computes
+/// (read-only here) and by the kernel; the only device-level protection of shared blocks is
+/// the pool's read-only mapping of the value plane (`memory::pool::planes`).
 pub(crate) const PAGES: Lending<9> = Lending {
     access: [
         Access::Write,
@@ -350,6 +357,10 @@ pub(crate) const PAGES: Lending<9> = Lending {
 /// `uniserve::context::Field`: the requests' span offsets, lengths, blocks, checkpoints and
 /// checkpoint blocks (read-only), the field's frames (writable), the block after each token and
 /// the requests' query counts (read-only).
+///
+/// The frames are the field's view of every block of the state pool, shared checkpoints
+/// included, lent writable whole for the same reason as [`PAGES`]' entries: a kernel writes the
+/// frames the read-only block columns name, at addresses it computes on the device.
 pub(crate) const FIELD: Lending<8> = Lending {
     access: [
         Access::Read,
@@ -1013,17 +1024,36 @@ impl TensorHost {
         rebind_slot(handles, handle, Slot::Bound(tensor))
     }
 
+    /// The tensors among `written` a compared call writes as outputs: every one but the
+    /// present halves of the step's contexts, which hold no bytes and name the fields the
+    /// call's kernels write in place ([`TensorHost::present`]).
     pub(super) fn outputs(&self, written: &[u32]) -> Vec<u32> {
         written
             .iter()
             .copied()
             .filter(|handle| {
-                !self
+                let overwritten = self
                     .overwritten
                     .iter()
-                    .any(|context| context.present == *handle)
+                    .any(|context| context.present == *handle);
+                let appended = self.pages.iter().any(|(present, ..)| present == handle);
+                !overwritten && !appended
             })
             .collect()
+    }
+
+    /// The present half of a context of the step, on `device`: a tensor of no elements at no
+    /// address, which reads and writes nothing. Lent writable, it names the context's writes
+    /// for the step, which the kernels reach only through the fields the base lends for it
+    /// (`TensorObject::context_pages`, `TensorObject::context_field`) with each tensor's own
+    /// access, so no control data of the base (the slots, the block tables, the lengths) is
+    /// lent writable through it.
+    ///
+    /// # Errors
+    ///
+    /// A device of no backend.
+    pub(crate) fn present(device: &tensor::Device) -> Result<Tensor, String> {
+        ops::retained(0, 0usize, DType::U8, device).map_err(|error| error.to_string())
     }
 
     pub(crate) fn lend(
@@ -1505,5 +1535,92 @@ mod tests {
         let mismatched: Result<(), String> =
             call(&mut objects, (short, TENSOR), 5, &(source,)).unwrap();
         assert!(mismatched.unwrap_err().contains("copy_from"));
+    }
+
+    /// The present half of an appended context names no bytes of the base: written, it writes
+    /// nothing, and through it a kernel is lent the context's field with the base's control data
+    /// (the rows' tables, lengths and the tokens' slots) read-only.
+    #[test]
+    fn the_present_half_of_a_context_lends_the_bases_control_data_read_only() {
+        let meta = |dims: &[usize], dtype| ops::meta_tensor(dims, dtype).unwrap();
+        let rows = 2;
+        let batch = nn::TokenBatch {
+            token_ids: None,
+            token_history: None,
+            positions: meta(&[rows], DType::I32),
+            slot_mapping: meta(&[rows], DType::U32),
+            seq_lens: meta(&[rows], DType::U32),
+            query_offsets: meta(&[rows + 1], DType::U32),
+            queries: meta(&[rows], DType::U32),
+            logits_rows: meta(&[rows], DType::U32),
+            decode: true,
+            page_size: 4,
+            num_tokens: rows as u32,
+            max_kv_len: 4,
+            content: None,
+            live_tokens: None,
+            state_offsets: None,
+            state_lens: None,
+            state_blocks: None,
+            checkpoints: None,
+            checkpoint_blocks: None,
+            token_blocks: None,
+            parents: None,
+            draws: None,
+            accept_rates: None,
+            next_ids: None,
+        };
+        let blocks = crate::memory::pool::Blocks {
+            tables: meta(&[rows, 1], DType::U32),
+            block_size: 4,
+            planes: [
+                meta(&[1, 2, 4, 1, 8], DType::BF16),
+                meta(&[1, 2, 4, 1, 8], DType::BF16),
+            ],
+            flags: [
+                meta(&[1, 2, 1, 1, 1], DType::U8),
+                meta(&[1, 2, 1, 1, 1], DType::U8),
+            ],
+            scales: None,
+            index_keys: None,
+            workspace: meta(&[16], DType::U8),
+        };
+
+        let (mut objects, host) = rank_objects();
+        let present = {
+            let mut host = service::lock(&host);
+            let marker = TensorHost::present(&ops::meta()).unwrap();
+            let present = host.lend(objects.handles_mut(), marker, registry::Access::Write);
+            let fields = vec!["keys".to_owned(), "values".to_owned()];
+            // SAFETY: the batch and the blocks outlive every call below, and the lending ends
+            // with the test's objects.
+            unsafe {
+                host.lend_step(
+                    &batch,
+                    (vec![(present, &blocks, fields)], None),
+                    (None, Vec::new()),
+                    None,
+                )
+            };
+            present
+        };
+        let shape: Vec<u64> = call(&mut objects, (present, TENSOR), 0, &())
+            .unwrap()
+            .unwrap();
+        assert_eq!(shape, [0]);
+
+        let (lent, _): (Vec<u32>, Vec<u64>) =
+            call(&mut objects, (present, TENSOR), 20, &(0u64, "keys"))
+                .unwrap()
+                .unwrap();
+        let [entries, _, _, tables, lengths, _, _, slots, _] = lent[..] else {
+            panic!("a field of an appended context is nine tensors, not {lent:?}");
+        };
+        for control in [tables, lengths, slots] {
+            let written: Result<Result<(), String>, _> =
+                call(&mut objects, (control, TENSOR), 5, &(entries,));
+            assert_eq!(written.unwrap_err(), registry::Fault::ReadOnly(control));
+        }
+        service::lock(&host).end_lending(objects.handles_mut());
     }
 }

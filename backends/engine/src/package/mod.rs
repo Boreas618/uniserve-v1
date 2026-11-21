@@ -1124,9 +1124,14 @@ impl PackageModel {
             let mut kept = None;
             let mut appended = Vec::new();
             let mut contexts: Vec<(String, u32, u32)> = Vec::with_capacity(self.backings.len());
+            // The present half of a context names the context's writes of this step: a tensor
+            // of no bytes, lent writable, through which the kernels ask for the fields they
+            // write (`context::pages`, `context::field`). The base's control data (the slots,
+            // the block tables, the lengths) is lent only read-only, inside those fields and as
+            // the past half; no handle lends it writable.
+            let marker = || TensorHost::present(batch.seq_lens.device()).map_err(refused);
             for ctx in &self.backings {
                 let name = &ctx.name;
-                let inert = || (batch.seq_lens.clone(), batch.slot_mapping.clone());
                 let (past, present) = if ctx.is_content() {
                     let lent = match &batch.content {
                         Some(content) => {
@@ -1155,7 +1160,7 @@ impl PackageModel {
                     })?;
                     page_index += 1;
                     let past = host.lend(handles, batch.seq_lens.clone(), Access::Read);
-                    let present = host.lend(handles, batch.slot_mapping.clone(), Access::Write);
+                    let present = host.lend(handles, marker()?, Access::Write);
                     appended.push((present, blocks, field_names(&ctx.fields)));
                     contexts.push((name.clone(), past, present));
                     continue;
@@ -1165,14 +1170,12 @@ impl PackageModel {
                     first += layers.len();
                     match (state, &batch.state_blocks) {
                         (Some(views), Some(slots)) => {
-                            let live = views
-                                .get(layer)
-                                .and_then(|fields| fields.first())
-                                .cloned()
-                                .ok_or_else(|| {
-                                    refused(format!("no state is lent for its context `{name}`"))
-                                })?;
-                            let present = host.lend(handles, live, Access::Write);
+                            if views.get(layer).and_then(|fields| fields.first()).is_none() {
+                                return Err(refused(format!(
+                                    "no state is lent for its context `{name}`"
+                                )));
+                            }
+                            let present = host.lend(handles, marker()?, Access::Write);
                             overwritten.push(Overwritten {
                                 present,
                                 first: layer,
@@ -1186,10 +1189,10 @@ impl PackageModel {
                             ));
                             continue;
                         }
-                        _ => inert(),
+                        _ => (batch.seq_lens.clone(), marker()?),
                     }
                 } else {
-                    inert()
+                    (batch.seq_lens.clone(), marker()?)
                 };
                 let present = host.lend(handles, present, Access::Write);
                 if ctx.ephemeral {
