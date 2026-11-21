@@ -1,17 +1,24 @@
 //! Refinement bridge connecting executable [`BufferPool`] directly to [`super::spec`].
 //!
-//! Defines [`BufferPool::spec_view`] projecting the concrete arena, region run lists, and
-//! hash-indexed [`crate::collections::DenseMap`] tables onto [`spec::SpecPoolState`], and
-//! proves:
+//! Defines [`BufferPool::spec_view`], the projection of the concrete arena, region run lists, and
+//! hash-indexed [`crate::collections::DenseMap`] tables onto [`spec::SpecPoolState`], and proves:
 //! - [`BufferPool::new`] satisfies [`spec::spec_init`], [`spec::spec_inv`], and all seven
 //!   abstract safety properties P1–P3, P5–P8 via [`spec::lemma_spec_init_implies_inv`] and
 //!   [`spec::lemma_spec_inv_implies_safety`].
-//! - Every reachable concrete state satisfying [`BufferPool::inv`] satisfies abstract P3
-//!   disjointness/bounds and exact P6/P7 region free and member cardinalities on its
-//!   [`BufferPool::spec_view`] (`lemma_inv_refines_spec_conservation`).
-//! - Concrete transitions refine [`spec::spec_next`] (stutter transitions on metadata/queue
-//!   drains, `spec_tick`, and `spec_advance`), chaining directly into
-//!   [`spec::lemma_spec_next_preserves_inv`] and [`spec::lemma_spec_inv_implies_safety`].
+//! - Every concrete state satisfying [`BufferPool::inv`] satisfies [`spec_kv_conserved`] on its
+//!   [`BufferPool::spec_view`]: P3 disjointness and bounds and exact P6/P7 region free and member
+//!   cardinalities (`lemma_inv_refines_spec_conservation`), invoked by every
+//!   [`crate::Machine::take`].
+//!
+//! The projection states the regions, owners, slots, host copies, trial, `completed` words,
+//! epochs, and capacity words; it does not project owner tables, device copies, validity,
+//! deferred work, copies, or tasks (they project to empty), and its unit roles are only `Free`
+//! and `Retired`. `KvCore`'s inductive invariant [`spec::spec_inv`] therefore does not hold of
+//! the projection of a pool that holds blocks, and the model's per-action refinement lemmas do
+//! not apply to it: a block of the pool has several units and runs where the model's has one,
+//! and one handler is a path of several model steps (a load of several keys, an open's `Grow`
+//! of each unit, the evictions before a store), so the machine's steps are stated over
+//! [`super::machine::PoolView`] instead.
 
 use vstd::prelude::*;
 
@@ -508,6 +515,21 @@ proof fn lemma_blocks_units_contained_and_disjoint(
     }
 }
 
+/// The design model's capacity conservation of a state: P3's unit disjointness and membership
+/// bounds (free and held units lie in their regions, and none is both), P6's free-word exactness
+/// (`cap_free[r] == |free_in(r)|`), P7's member cardinality (`region_cap[r] == |member_in(r)|`),
+/// and that a region's free and held units fit in it (`|free_in(r)| + |held_in(r)| <= region_cap[r]`).
+pub open spec fn spec_kv_conserved(s: SpecPoolState) -> bool {
+    &&& s.free.subset_of(s.member)
+    &&& s.held.subset_of(s.member)
+    &&& s.free.disjoint(s.held)
+    &&& forall|r: u8| #[trigger] s.region_cap.dom().contains(r) ==> {
+        &&& spec::spec_region_units(s.member, r).len() == s.region_cap[r]
+        &&& spec::spec_free_in(s, r).len() == s.cap_free[r]
+        &&& spec::spec_free_in(s, r).len() + spec::spec_held_in(s, r).len() <= s.region_cap[r]
+    }
+}
+
 impl BufferPool {
     /// Abstract TLA+ state view ([`spec::SpecPoolState`]) of this concrete [`BufferPool`].
     pub open(crate) spec fn spec_view(&self) -> SpecPoolState {
@@ -662,27 +684,14 @@ impl BufferPool {
     }
 
     /// Concrete-to-abstract invariant bridge: for every reachable [`BufferPool`] satisfying
-    /// [`BufferPool::inv`], its [`BufferPool::spec_view`] obeys abstract P3 unit disjointness
-    /// and membership bounds, exact P6 free-unit accounting (`cap_free[r] == |free_in(r)|`),
-    /// exact P7 region member cardinality (`region_cap[r] == |member_in(r)|`), and capacity
-    /// conservation (`|free_in(r)| + |held_in(r)| <= region_cap[r]`).
+    /// [`BufferPool::inv`], its [`BufferPool::spec_view`] obeys [`spec_kv_conserved`]. Invoked
+    /// by every [`crate::Machine::take`], so every step of the machine states it of its result.
     pub proof fn lemma_inv_refines_spec_conservation(&self)
         requires
             self.inv(),
         ensures
-            ({
-                let s = self.spec_view();
-                &&& s.free.subset_of(s.member)
-                &&& s.held.subset_of(s.member)
-                &&& s.free.disjoint(s.held)
-                &&& s.now == self.now_spec()
-                &&& forall|r: u8| #[trigger] s.region_cap.dom().contains(r) ==> {
-                    &&& spec::spec_region_units(s.member, r).len() == s.region_cap[r]
-                    &&& spec::spec_free_in(s, r).len() == s.cap_free[r]
-                    &&& spec::spec_free_in(s, r).len() + spec::spec_held_in(s, r).len()
-                        <= s.region_cap[r]
-                }
-            }),
+            spec_kv_conserved(self.spec_view()),
+            self.spec_view().now == self.now_spec(),
     {
         let s = self.spec_view();
         lemma_region_id_set_membership(self.regions@.len());
@@ -707,126 +716,6 @@ impl BufferPool {
             vstd::set_lib::lemma_set_disjoint_lens(ff, fh);
             vstd::set_lib::lemma_len_subset(ff.union(fh), fm);
         };
-    }
-
-    /// Stutter-step refinement: any concrete operation that leaves [`BufferPool::spec_view`]
-    /// unchanged refines [`spec::spec_next`] and preserves [`spec::spec_inv`] and safety P1–P8.
-    pub proof fn lemma_stutter_refines_spec_next(pre: BufferPool, post: BufferPool)
-        requires
-            pre.spec_view() == post.spec_view(),
-            spec::spec_inv(pre.spec_view()),
-        ensures
-            spec::spec_next(pre.spec_view(), post.spec_view()),
-            spec::spec_inv(post.spec_view()),
-            spec::spec_p1_isolation(post.spec_view()),
-            spec::spec_p2_integrity(post.spec_view()),
-            spec::spec_p3_conservation(post.spec_view()),
-            spec::spec_p5_trial_visibility(post.spec_view()),
-            spec::spec_p6_exactness(post.spec_view()),
-            spec::spec_p7_capacity_identity(post.spec_view()),
-            spec::spec_p8_copy_validity(post.spec_view()),
-    {
-        spec::lemma_spec_next_preserves_inv(pre.spec_view(), post.spec_view());
-        spec::lemma_spec_inv_implies_safety(post.spec_view());
-    }
-
-    /// Clock-step refinement: a pure clock advance to `now` refines [`spec::spec_tick`] and
-    /// [`spec::spec_next`], preserving [`spec::spec_inv`] and all safety properties P1–P8.
-    pub proof fn lemma_tick_refines_spec_tick(pre: BufferPool, post: BufferPool, now: u64)
-        requires
-            spec::spec_inv(pre.spec_view()),
-            post.spec_view() == (SpecPoolState { now, ..pre.spec_view() }),
-        ensures
-            spec::spec_tick(pre.spec_view(), post.spec_view(), now),
-            spec::spec_next(pre.spec_view(), post.spec_view()),
-            spec::spec_inv(post.spec_view()),
-            spec::spec_p1_isolation(post.spec_view()),
-            spec::spec_p2_integrity(post.spec_view()),
-            spec::spec_p3_conservation(post.spec_view()),
-            spec::spec_p5_trial_visibility(post.spec_view()),
-            spec::spec_p6_exactness(post.spec_view()),
-            spec::spec_p7_capacity_identity(post.spec_view()),
-            spec::spec_p8_copy_validity(post.spec_view()),
-    {
-        let pre_s = pre.spec_view();
-        let post_s = post.spec_view();
-        assert(post_s.tasks =~= pre_s.tasks.map(|t: SpecTask|
-            if (t.kind == spec::SpecTaskKind::Prefetch || t.kind == spec::SpecTaskKind::Put) && t.deadline <= now {
-                SpecTask { expired: true, ..t }
-            } else {
-                t
-            }
-        ));
-        assert(spec::spec_capacities_match(post_s)) by {
-            assert forall|r: u8| #[trigger] post_s.region_cap.dom().contains(r) implies {
-                &&& post_s.cap_free.dom().contains(r)
-                &&& post_s.cap_evictable.dom().contains(r)
-                &&& post_s.cap_retiring.dom().contains(r)
-                &&& post_s.cap_free[r] == spec::spec_free_in(post_s, r).len()
-                &&& post_s.cap_evictable[r] == spec::spec_evictable_in(post_s, r).len()
-                &&& post_s.cap_retiring[r] == spec::spec_retired_in(post_s, r).len()
-            } by {
-                assert(spec::spec_free_in(post_s, r) =~= spec::spec_free_in(pre_s, r));
-                assert(spec::spec_evictable_in(post_s, r) =~= spec::spec_evictable_in(pre_s, r));
-                assert(spec::spec_retired_in(post_s, r) =~= spec::spec_retired_in(pre_s, r));
-            };
-        };
-        assert(spec::spec_tick(pre_s, post_s, now));
-        assert(spec::spec_next(pre_s, post_s));
-        spec::lemma_spec_next_preserves_inv(pre_s, post_s);
-        spec::lemma_spec_inv_implies_safety(post_s);
-    }
-
-    /// Monotonic `completed` advance refinement: advancing `(client, group)`'s `completed` word
-    /// with no due deferred work refines [`spec::spec_advance`] and [`spec::spec_next`],
-    /// preserving [`spec::spec_inv`] and all safety properties P1–P8.
-    pub proof fn lemma_advance_refines_spec_advance(
-        pre: BufferPool,
-        post: BufferPool,
-        client: ClientId,
-        group: GroupId,
-        completed: u64,
-    )
-        requires
-            spec::spec_inv(pre.spec_view()),
-            pre.spec_view().completed.dom().contains((client, group)),
-            completed > pre.spec_view().completed[(client, group)],
-            post.spec_view() == (SpecPoolState {
-                completed: pre.spec_view().completed.insert((client, group), completed),
-                ..pre.spec_view()
-            }),
-        ensures
-            spec::spec_advance(pre.spec_view(), post.spec_view(), (client, group), completed),
-            spec::spec_next(pre.spec_view(), post.spec_view()),
-            spec::spec_inv(post.spec_view()),
-            spec::spec_p1_isolation(post.spec_view()),
-            spec::spec_p2_integrity(post.spec_view()),
-            spec::spec_p3_conservation(post.spec_view()),
-            spec::spec_p5_trial_visibility(post.spec_view()),
-            spec::spec_p6_exactness(post.spec_view()),
-            spec::spec_p7_capacity_identity(post.spec_view()),
-            spec::spec_p8_copy_validity(post.spec_view()),
-    {
-        let pre_s = pre.spec_view();
-        let post_s = post.spec_view();
-        assert(spec::spec_capacities_match(post_s)) by {
-            assert forall|r: u8| #[trigger] post_s.region_cap.dom().contains(r) implies {
-                &&& post_s.cap_free.dom().contains(r)
-                &&& post_s.cap_evictable.dom().contains(r)
-                &&& post_s.cap_retiring.dom().contains(r)
-                &&& post_s.cap_free[r] == spec::spec_free_in(post_s, r).len()
-                &&& post_s.cap_evictable[r] == spec::spec_evictable_in(post_s, r).len()
-                &&& post_s.cap_retiring[r] == spec::spec_retired_in(post_s, r).len()
-            } by {
-                assert(spec::spec_free_in(post_s, r) =~= spec::spec_free_in(pre_s, r));
-                assert(spec::spec_evictable_in(post_s, r) =~= spec::spec_evictable_in(pre_s, r));
-                assert(spec::spec_retired_in(post_s, r) =~= spec::spec_retired_in(pre_s, r));
-            };
-        };
-        assert(spec::spec_advance(pre_s, post_s, (client, group), completed));
-        assert(spec::spec_next(pre_s, post_s));
-        spec::lemma_spec_next_preserves_inv(pre_s, post_s);
-        spec::lemma_spec_inv_implies_safety(post_s);
     }
 }
 

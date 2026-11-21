@@ -105,6 +105,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
     {
@@ -142,6 +143,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
@@ -162,6 +164,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
@@ -175,6 +178,7 @@ impl BufferPool {
             while i < blocks.len()
                 invariant
                     self.inv(),
+                    super::keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
                     0 <= i <= blocks@.len(),
@@ -197,6 +201,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
     {
@@ -205,6 +210,7 @@ impl BufferPool {
         while i < self.lends.len()
             invariant
                 self.inv(),
+                super::keeps_outputs(*old(self), *self),
                 0 <= i <= self.lends.keys_spec().len(),
             decreases self.lends.keys_spec().len() - i,
         {
@@ -245,6 +251,7 @@ impl BufferPool {
         while j < due.len()
             invariant
                 self.inv(),
+                super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 0 <= j <= due@.len(),
@@ -334,6 +341,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
@@ -346,6 +354,7 @@ impl BufferPool {
         while i < blocks.len()
             invariant
                 self.inv(),
+                super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 0 <= i <= blocks@.len(),
@@ -363,6 +372,7 @@ impl BufferPool {
             while p < prev.len()
                 invariant
                     self.inv(),
+                    super::keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
                     0 <= p <= prev@.len(),
@@ -377,6 +387,7 @@ impl BufferPool {
         while j < blocks.len()
             invariant
                 self.inv(),
+                super::keeps_outputs(*old(self), *self),
                 0 <= j <= blocks@.len(),
             decreases blocks@.len() - j,
         {
@@ -404,6 +415,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
@@ -412,6 +424,7 @@ impl BufferPool {
         while i < self.borrows.len()
             invariant
                 self.inv(),
+                super::keeps_outputs(*old(self), *self),
                 0 <= i <= self.borrows.keys_spec().len(),
             decreases self.borrows.keys_spec().len() - i,
         {
@@ -429,6 +442,7 @@ impl BufferPool {
         while j < ended.len()
             invariant
                 self.inv(),
+                super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 0 <= j <= ended@.len(),
@@ -440,6 +454,7 @@ impl BufferPool {
                 while k < blocks.len()
                     invariant
                         self.inv(),
+                        super::keeps_outputs(*old(self), *self),
                         self.now == old(self).now,
                         self.regions@.len() == old(self).regions@.len(),
                         0 <= k <= blocks@.len(),
@@ -488,6 +503,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
     {
@@ -504,6 +520,7 @@ impl BufferPool {
         while ti < tables.len()
             invariant
                 self.inv(),
+                super::keeps_outputs(*old(self), *self),
                 0 <= ti <= tables@.len(),
             decreases tables@.len() - ti,
         {
@@ -538,6 +555,7 @@ impl BufferPool {
             while wi < wanted.len()
                 invariant
                     self.inv(),
+                    super::keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
                     0 <= wi <= wanted@.len(),
@@ -548,6 +566,7 @@ impl BufferPool {
                 while offset < count
                     invariant
                         self.inv(),
+                        super::keeps_outputs(*old(self), *self),
                         self.now == old(self).now,
                         self.regions@.len() == old(self).regions@.len(),
                         0 <= offset <= count,
@@ -570,6 +589,7 @@ impl BufferPool {
         while wi < wanted.len()
             invariant
                 self.inv(),
+                super::keeps_outputs(*old(self), *self),
                 0 <= wi <= wanted@.len(),
             decreases wanted@.len() - wi,
         {
@@ -641,6 +661,7 @@ impl BufferPool {
         while ni < needs.len()
             invariant
                 self.inv(),
+                super::keeps_outputs(*old(self), *self),
                 0 <= ni <= needs@.len(),
             decreases needs@.len() - ni,
         {
@@ -655,6 +676,7 @@ impl BufferPool {
         while evi < evictions.len()
             invariant
                 self.inv(),
+                super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 0 <= evi <= evictions@.len(),
@@ -666,6 +688,7 @@ impl BufferPool {
             while ki < keys.len()
                 invariant
                     self.inv(),
+                    super::keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
                     0 <= ki <= keys@.len(),
@@ -737,6 +760,7 @@ impl BufferPool {
         while ok_idx < order.len()
             invariant
                 self.inv(),
+                super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 order@.len() == wanted@.len(),
@@ -752,6 +776,7 @@ impl BufferPool {
             while c < count
                 invariant
                     self.inv(),
+                    super::keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
                     0 <= c <= count,
@@ -776,6 +801,7 @@ impl BufferPool {
         while wi2 < wanted.len()
             invariant
                 self.inv(),
+                super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 taken@.len() == wanted@.len(),
@@ -788,6 +814,7 @@ impl BufferPool {
             while bi < blk_list_len && (bi as u64) < (count as u64)
                 invariant
                     self.inv(),
+                    super::keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
                     taken@.len() == wanted@.len(),
@@ -827,6 +854,7 @@ impl BufferPool {
             while ci < copies.len()
                 invariant
                     self.inv(),
+                    super::keeps_outputs(*old(self), *self),
                     0 <= ci <= copies@.len(),
                 decreases copies@.len() - ci,
             {
@@ -835,6 +863,7 @@ impl BufferPool {
                 while si2 < stated.len()
                     invariant
                         self.inv(),
+                        super::keeps_outputs(*old(self), *self),
                         0 <= si2 <= stated@.len(),
                     decreases stated@.len() - si2,
                 {
@@ -985,6 +1014,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
     {
@@ -1006,6 +1036,7 @@ impl BufferPool {
         while ci < copies.len()
             invariant
                 self.inv(),
+                super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 0 <= ci <= copies@.len(),
@@ -1042,6 +1073,7 @@ impl BufferPool {
         while ci2 < copies.len()
             invariant
                 self.inv(),
+                super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 0 <= ci2 <= copies@.len(),
