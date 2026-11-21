@@ -619,14 +619,6 @@ impl ModelRunner {
             .iter()
             .find(|group| group.id.0 == self.group)
     }
-
-    /// This rank's index as a member of its worker group: its position in the group's rank list.
-    pub(crate) fn member_index(&self) -> Result<usize> {
-        let groups = &self.engine_config().parallel.worker_groups;
-        WorkerGroupConfig::member_rank(groups, self.rank as usize)
-            .map(|(_, index)| index)
-            .with_context(|| format!("the deployment's worker groups place no rank {}", self.rank))
-    }
 }
 
 /// This rank as a member of its worker group, the GPUs that hold one complete copy of the model,
