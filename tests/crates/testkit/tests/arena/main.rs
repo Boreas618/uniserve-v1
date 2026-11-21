@@ -7,6 +7,7 @@
 #![cfg(test)]
 
 mod arena;
+mod fuel;
 mod replay;
 mod scan;
 mod trace;

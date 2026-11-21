@@ -5519,6 +5519,7 @@ dependencies = [
  "qwen36",
  "qwen4-exp",
  "request-probes",
+ "slab 2.0.0",
  "sql-query",
  "step-probes",
  "telemetry",

@@ -8,6 +8,8 @@
 fn main() {
     builtin_kernels::register();
     arrival::register();
+    // The pages of every arena, with a recurrent state's copy kept every 256 positions.
+    slab::register(256);
     graph_runner::register();
     qwen3::register();
     qwen36::register();

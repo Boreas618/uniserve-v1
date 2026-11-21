@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "The WebAssembly module of UniServe's built-in packages, which the engines build from this source: models, schedule, runner, API handlers, and probes."
+description = "The WebAssembly module of UniServe's built-in packages, which the engines build from this source: models, schedule, allocator, runner, API handlers, and probes."
 
 [[bin]]
 name = "uniserve-builtins"
@@ -22,6 +22,7 @@ qwen3.workspace = true
 qwen36.workspace = true
 qwen4-exp.workspace = true
 request-probes.workspace = true
+slab.workspace = true
 sql-query.workspace = true
 step-probes.workspace = true
 telemetry.workspace = true
