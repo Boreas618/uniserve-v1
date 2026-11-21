@@ -13,7 +13,8 @@ use crate::storage::{
 
 use super::util::{
     block_state_eq, block_state_min, block_state_rank, contains_u8, lookup_place_sorted,
-    medium_eq, push_u64, sat_add_u32, sat_add_u64, sort_place_keys, sort_u32_pairs,
+    medium_eq, push_u64, sat_add_u32, sat_add_u64, sort_and_dedup_place, sort_place_keys,
+    sort_u32_pairs,
     sort_u64_pairs,
 };
 use super::{
@@ -291,12 +292,11 @@ impl BufferPool {
         {
             let tier = tiers[ti];
             let mut capacity: u64 = 0;
-            let mut place: Vec<(Key, usize)> = Vec::new();
+            let mut raw_place: Vec<(Key, usize)> = Vec::new();
             let mut ri: usize = 0;
             while ri < self.regions.len()
                 invariant
                     self.inv(),
-                    super::util::key_pairs_strictly_sorted(place@),
                     0 <= ri <= self.regions@.len(),
                 decreases self.regions@.len() - ri,
             {
@@ -307,10 +307,11 @@ impl BufferPool {
                     && holds
                 {
                     capacity = sat_add_u64(capacity, self.regions[ri].units() as u64);
-                    self.regions[ri].record_eviction_order_sorted(&mut place);
+                    self.regions[ri].append_eviction_order(&mut raw_place);
                 }
                 ri = ri + 1;
             }
+            let place = sort_and_dedup_place(raw_place);
 
             let mut ranked: Vec<(usize, Key)> = Vec::new();
             let mut ki: usize = 0;
@@ -350,7 +351,7 @@ impl BufferPool {
                 }
                 ki = ki + 1;
             }
-            sort_place_keys(&mut ranked);
+            let ranked = sort_place_keys(ranked);
             let mut keys: Vec<Key> = Vec::with_capacity(ranked.len());
             let mut ri2: usize = 0;
             while ri2 < ranked.len()

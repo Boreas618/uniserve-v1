@@ -53,6 +53,7 @@ use region::{Region, Run};
 use util::{
     Queue, clone_stamps, clone_vec_u8, clone_vec_usize, contains_usize, group_bit,
     insert_sorted_unique_key, key_eq, lookup_place_sorted, sat_add_u32, sat_add_u64,
+    sort_and_dedup_place,
     sort_dedup_keys, sort_listing_entries,
 };
 #[cfg(verus_keep_ghost)]
@@ -5520,18 +5521,18 @@ impl BufferPool {
             gi = gi + 1;
         }
 
-        let mut place: Vec<(Key, usize)> = Vec::new();
+        let mut raw_place: Vec<(Key, usize)> = Vec::new();
         let mut ri: usize = 0;
         while ri < self.regions.len()
             invariant
                 self.inv(),
-                util::key_pairs_strictly_sorted(place@),
                 0 <= ri <= self.regions@.len(),
             decreases self.regions@.len() - ri,
         {
-            self.regions[ri].record_eviction_order_sorted(&mut place);
+            self.regions[ri].append_eviction_order(&mut raw_place);
             ri = ri + 1;
         }
+        let place = sort_and_dedup_place(raw_place);
 
         let mut ranked: Vec<(usize, (Key, u8, u16, u8, Groups, Groups))> = Vec::new();
         let mut ci: usize = 0;
@@ -5587,7 +5588,7 @@ impl BufferPool {
             ci = ci + 1;
         }
 
-        sort_listing_entries(&mut ranked);
+        let ranked = sort_listing_entries(ranked);
         let mut keys: Vec<(Key, u8, u16, u8, Groups, Groups)> = Vec::with_capacity(ranked.len());
         let mut r: usize = 0;
         while r < ranked.len()

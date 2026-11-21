@@ -1784,6 +1784,146 @@ pub(crate) fn record_place_sorted(place: &mut Vec<(Key, usize)>, key: Key, idx: 
     }
 }
 
+/// Bottom-up O(N log N) double-buffered merge sort on `(Key, usize)` pairs by `(key, idx)`,
+/// reusing a single scratch buffer across passes instead of allocating per merge width.
+fn sort_key_pairs(mut items: Vec<(Key, usize)>) -> Vec<(Key, usize)> {
+    let n = items.len();
+    if n <= 1 {
+        return items;
+    }
+    let mut scratch: Vec<(Key, usize)> = Vec::with_capacity(n);
+    let mut width: usize = 1;
+    while width < n
+        invariant
+            items@.len() == n,
+            width >= 1,
+        decreases if n > width { n - width } else { 0 },
+    {
+        scratch.clear();
+        let mut left: usize = 0;
+        while left < n
+            invariant
+                items@.len() == n,
+                scratch@.len() == left,
+                0 <= left <= n,
+                width >= 1,
+            decreases n - left,
+        {
+            let mid = if width < n - left { left + width } else { n };
+            let right = if width < n - mid { mid + width } else { n };
+            let mut a = left;
+            let mut b = mid;
+            while a < mid && b < right
+                invariant
+                    items@.len() == n,
+                    left <= a <= mid <= b <= right <= n,
+                    scratch@.len() == left + (a - left) + (b - mid),
+                decreases (mid - a) + (right - b),
+            {
+                let take_b = match key_cmp(&items[a].0, &items[b].0) {
+                    Ordering::Greater => true,
+                    Ordering::Less => false,
+                    Ordering::Equal => items[a].1 > items[b].1,
+                };
+                if take_b {
+                    scratch.push(items[b]);
+                    b = b + 1;
+                } else {
+                    scratch.push(items[a]);
+                    a = a + 1;
+                }
+            }
+            while a < mid
+                invariant
+                    items@.len() == n,
+                    left <= a <= mid <= b <= right <= n,
+                    scratch@.len() == left + (a - left) + (b - mid),
+                decreases mid - a,
+            {
+                scratch.push(items[a]);
+                a = a + 1;
+            }
+            while b < right
+                invariant
+                    items@.len() == n,
+                    left <= a <= mid <= b <= right <= n,
+                    scratch@.len() == left + (a - left) + (b - mid),
+                decreases right - b,
+            {
+                scratch.push(items[b]);
+                b = b + 1;
+            }
+            left = right;
+        }
+        let tmp = items;
+        items = scratch;
+        scratch = tmp;
+        if width > n - width {
+            break;
+        }
+        width = width + width;
+    }
+    items
+}
+
+/// Turns unsorted `(Key, idx)` eviction-order entries into a strictly sorted `Vec<(Key, usize)>`
+/// keeping the minimum `idx` per key, in O(N log N) time with a single scratch allocation.
+pub(crate) fn sort_and_dedup_place(raw: Vec<(Key, usize)>) -> (res: Vec<(Key, usize)>)
+    ensures
+        key_pairs_strictly_sorted(res@),
+{
+    let sorted = sort_key_pairs(raw);
+    let mut res: Vec<(Key, usize)> = Vec::with_capacity(sorted.len());
+    let mut i: usize = 0;
+    while i < sorted.len()
+        invariant
+            0 <= i <= sorted@.len(),
+            key_pairs_strictly_sorted(res@),
+        decreases sorted@.len() - i,
+    {
+        let key = sorted[i].0;
+        let idx = sorted[i].1;
+        if res.len() == 0 {
+            res.push((key, idx));
+        } else {
+            let last = res.len() - 1;
+            match key_cmp(&res[last].0, &key) {
+                Ordering::Less => {
+                    let ghost old_r = res@;
+                    res.push((key, idx));
+                    proof {
+                        assert forall|a: int, b: int| 0 <= a < b < res@.len() implies key_lt_spec(res@[a].0, res@[b].0) by {
+                            if b < old_r.len() {
+                                assert(res@[a] == old_r[a] && res@[b] == old_r[b]);
+                            } else if a < last as int {
+                                assert(key_lt_spec(old_r[a].0, old_r[last as int].0));
+                                lemma_key_cmp_total_order(old_r[a].0, old_r[last as int].0, key);
+                            }
+                        };
+                    }
+                }
+                Ordering::Equal => {
+                    if idx < res[last].1 {
+                        let ghost old_r = res@;
+                        res[last] = (key, idx);
+                        proof {
+                            assert forall|a: int, b: int| 0 <= a < b < res@.len() implies key_lt_spec(res@[a].0, res@[b].0) by {
+                                assert(res@[a].0 == old_r[a].0 && res@[b].0 == old_r[b].0);
+                            };
+                        }
+                    }
+                }
+                Ordering::Greater => {
+                    // Unreachable when `sorted` is ordered; keeps the postcondition unconditional.
+                    record_place_sorted(&mut res, key, idx);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    res
+}
+
 /// Looks up `key`'s earliest eviction position, or `usize::MAX` if absent.
 pub(crate) fn lookup_place_sorted(place: &[(Key, usize)], key: &Key) -> usize
     requires
@@ -1923,12 +2063,13 @@ pub(crate) fn sort_keys_vec(items: &mut Vec<Key>) {
     }
 }
 
-/// Bottom-up O(N log N) merge sort on `Vec<(usize, Key)>` by `(place, key)`.
-pub(crate) fn sort_place_keys(items: &mut Vec<(usize, Key)>) {
+/// Bottom-up O(N log N) double-buffered merge sort on `Vec<(usize, Key)>` by `(place, key)`.
+pub(crate) fn sort_place_keys(mut items: Vec<(usize, Key)>) -> Vec<(usize, Key)> {
     let n = items.len();
     if n <= 1 {
-        return;
+        return items;
     }
+    let mut scratch: Vec<(usize, Key)> = Vec::with_capacity(n);
     let mut width: usize = 1;
     while width < n
         invariant
@@ -1936,12 +2077,12 @@ pub(crate) fn sort_place_keys(items: &mut Vec<(usize, Key)>) {
             width >= 1,
         decreases if n > width { n - width } else { 0 },
     {
-        let mut out: Vec<(usize, Key)> = Vec::with_capacity(n);
+        scratch.clear();
         let mut left: usize = 0;
         while left < n
             invariant
                 items@.len() == n,
-                out@.len() == left,
+                scratch@.len() == left,
                 0 <= left <= n,
                 width >= 1,
             decreases n - left,
@@ -1954,7 +2095,7 @@ pub(crate) fn sort_place_keys(items: &mut Vec<(usize, Key)>) {
                 invariant
                     items@.len() == n,
                     left <= a <= mid <= b <= right <= n,
-                    out@.len() == left + (a - left) + (b - mid),
+                    scratch@.len() == left + (a - left) + (b - mid),
                 decreases (mid - a) + (right - b),
             {
                 let take_b = if items[a].0 > items[b].0 {
@@ -1968,10 +2109,10 @@ pub(crate) fn sort_place_keys(items: &mut Vec<(usize, Key)>) {
                     }
                 };
                 if take_b {
-                    out.push(items[b]);
+                    scratch.push(items[b]);
                     b = b + 1;
                 } else {
-                    out.push(items[a]);
+                    scratch.push(items[a]);
                     a = a + 1;
                 }
             }
@@ -1979,38 +2120,44 @@ pub(crate) fn sort_place_keys(items: &mut Vec<(usize, Key)>) {
                 invariant
                     items@.len() == n,
                     left <= a <= mid <= b <= right <= n,
-                    out@.len() == left + (a - left) + (b - mid),
+                    scratch@.len() == left + (a - left) + (b - mid),
                 decreases mid - a,
             {
-                out.push(items[a]);
+                scratch.push(items[a]);
                 a = a + 1;
             }
             while b < right
                 invariant
                     items@.len() == n,
                     left <= a <= mid <= b <= right <= n,
-                    out@.len() == left + (a - left) + (b - mid),
+                    scratch@.len() == left + (a - left) + (b - mid),
                 decreases right - b,
             {
-                out.push(items[b]);
+                scratch.push(items[b]);
                 b = b + 1;
             }
             left = right;
         }
-        *items = out;
+        let tmp = items;
+        items = scratch;
+        scratch = tmp;
         if width > n - width {
             break;
         }
         width = width + width;
     }
+    items
 }
 
-/// Bottom-up O(N log N) merge sort on `Vec<(usize, (Key, u8, u16, u8, Groups, Groups))>` by `(place, key)`.
-pub(crate) fn sort_listing_entries(items: &mut Vec<(usize, (Key, u8, u16, u8, Groups, Groups))>) {
+/// Bottom-up O(N log N) double-buffered merge sort on `Vec<(usize, (Key, u8, u16, u8, Groups, Groups))>` by `(place, key)`.
+pub(crate) fn sort_listing_entries(
+    mut items: Vec<(usize, (Key, u8, u16, u8, Groups, Groups))>,
+) -> Vec<(usize, (Key, u8, u16, u8, Groups, Groups))> {
     let n = items.len();
     if n <= 1 {
-        return;
+        return items;
     }
+    let mut scratch: Vec<(usize, (Key, u8, u16, u8, Groups, Groups))> = Vec::with_capacity(n);
     let mut width: usize = 1;
     while width < n
         invariant
@@ -2018,12 +2165,12 @@ pub(crate) fn sort_listing_entries(items: &mut Vec<(usize, (Key, u8, u16, u8, Gr
             width >= 1,
         decreases if n > width { n - width } else { 0 },
     {
-        let mut out: Vec<(usize, (Key, u8, u16, u8, Groups, Groups))> = Vec::with_capacity(n);
+        scratch.clear();
         let mut left: usize = 0;
         while left < n
             invariant
                 items@.len() == n,
-                out@.len() == left,
+                scratch@.len() == left,
                 0 <= left <= n,
                 width >= 1,
             decreases n - left,
@@ -2036,7 +2183,7 @@ pub(crate) fn sort_listing_entries(items: &mut Vec<(usize, (Key, u8, u16, u8, Gr
                 invariant
                     items@.len() == n,
                     left <= a <= mid <= b <= right <= n,
-                    out@.len() == left + (a - left) + (b - mid),
+                    scratch@.len() == left + (a - left) + (b - mid),
                 decreases (mid - a) + (right - b),
             {
                 let take_b = if items[a].0 > items[b].0 {
@@ -2050,10 +2197,10 @@ pub(crate) fn sort_listing_entries(items: &mut Vec<(usize, (Key, u8, u16, u8, Gr
                     }
                 };
                 if take_b {
-                    out.push(items[b]);
+                    scratch.push(items[b]);
                     b = b + 1;
                 } else {
-                    out.push(items[a]);
+                    scratch.push(items[a]);
                     a = a + 1;
                 }
             }
@@ -2061,30 +2208,33 @@ pub(crate) fn sort_listing_entries(items: &mut Vec<(usize, (Key, u8, u16, u8, Gr
                 invariant
                     items@.len() == n,
                     left <= a <= mid <= b <= right <= n,
-                    out@.len() == left + (a - left) + (b - mid),
+                    scratch@.len() == left + (a - left) + (b - mid),
                 decreases mid - a,
             {
-                out.push(items[a]);
+                scratch.push(items[a]);
                 a = a + 1;
             }
             while b < right
                 invariant
                     items@.len() == n,
                     left <= a <= mid <= b <= right <= n,
-                    out@.len() == left + (a - left) + (b - mid),
+                    scratch@.len() == left + (a - left) + (b - mid),
                 decreases right - b,
             {
-                out.push(items[b]);
+                scratch.push(items[b]);
                 b = b + 1;
             }
             left = right;
         }
-        *items = out;
+        let tmp = items;
+        items = scratch;
+        scratch = tmp;
         if width > n - width {
             break;
         }
         width = width + width;
     }
+    items
 }
 
 /// Bottom-up O(N log N) merge sort on `Vec<(u32, u32)>` lexicographically.

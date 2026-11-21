@@ -62,6 +62,9 @@ pub(crate) struct Directory {
     reporter: Option<report::Reporter>,
     /// The subscription to the master's events, on the server that holds the directory.
     subscription: Option<events::Subscription>,
+    /// Whether this server's local node holdings need refreshing before serving `Request::Hits`
+    /// when this server holds the directory itself (`leader.is_none()`).
+    local_stale: bool,
 }
 
 /// One deployment's view: each node's report, by host name.
@@ -80,7 +83,8 @@ struct Node {
 
 impl Node {
     fn new(from: Option<ClientId>, tiers: &[Holding]) -> Self {
-        let mut index: HashMap<Key, u8> = HashMap::new();
+        let capacity = tiers.iter().map(|holding| holding.keys.len()).max().unwrap_or(0);
+        let mut index: HashMap<Key, u8> = HashMap::with_capacity(capacity);
         for holding in tiers {
             let bit = match holding.tier {
                 Medium::Device => DEVICE,
@@ -139,7 +143,32 @@ impl Directory {
             leader,
             reporter: None,
             subscription,
+            local_stale: true,
         })
+    }
+
+    /// Whether this server reports periodically to a remote leader's directory.
+    pub(crate) fn has_leader(&self) -> bool {
+        self.leader.is_some()
+    }
+
+    /// Marks the local node's directory view stale so the next `Request::Hits` refreshes it.
+    pub(crate) fn mark_local_stale(&mut self) {
+        self.local_stale = true;
+    }
+
+    /// Whether the local node's directory view should be refreshed before serving `Request::Hits`.
+    pub(crate) fn needs_local_refresh(&self) -> bool {
+        self.local_stale
+    }
+
+    /// Records this server's own node holdings locally without forwarding to a remote leader.
+    pub(crate) fn record_local(&mut self, holdings: Vec<(String, Vec<Holding>)>) {
+        self.local_stale = false;
+        for (deployment, tiers) in holdings {
+            let node = self.node.clone();
+            self.record(&deployment, node, None, tiers);
+        }
     }
 
     /// Serve with `settings` from now on: the next report goes to the leader they name, at the
@@ -204,6 +233,7 @@ impl Directory {
                 reporter.send(leader.clone(), reports);
             }
         }
+        self.local_stale = false;
         for (deployment, tiers) in holdings {
             let node = self.node.clone();
             self.record(&deployment, node, None, tiers);
