@@ -573,7 +573,7 @@ impl Kv {
         budget: &Budget,
     ) -> Vec<runtime::Request> {
         self.extend_keys(request, groups);
-        if !writes(request, groups, budget) {
+        if !writes(request, groups, budget) || request.unwritten {
             return Vec::new();
         }
         let checkpoint = kept_by(request, call, groups);
@@ -594,13 +594,16 @@ impl Kv {
         _config: &SchedulerConfig,
     ) -> Vec<runtime::Request> {
         self.extend_keys(request, groups);
-        if !keyed(request) {
+        if !keyed(request) || request.unwritten {
             return Vec::new();
         }
+        // The base is committed only when it holds the state at its block's boundary: an imported
+        // state inside a block holds the state after the lent tokens instead.
         let base = state_shape(request, groups).and_then(|(class, block, _)| {
             let [base, _] = checkpoints(request.blocks.get(class)?);
-            let boundary = (base? + 1) * block;
-            (boundary <= request.num_computed_tokens).then_some(base?)
+            let base = base.filter(|base| request.unkeyed_state != Some(*base))?;
+            let boundary = (base + 1) * block;
+            (boundary <= request.landed_tokens()).then_some(base)
         });
         let commits = self.commits(request, base, true, groups);
         self.hand_commits(request, commits, groups)

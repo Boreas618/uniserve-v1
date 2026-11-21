@@ -485,6 +485,8 @@ impl Scheduler {
             }
             if is_progress {
                 request.num_tokens_in_flight += tokens;
+            } else if is_token {
+                request.num_ingest_in_flight += tokens;
             }
         }
         if let (Some(index), Some(request)) = (self.group_index(group), self.requests.get(&id)) {

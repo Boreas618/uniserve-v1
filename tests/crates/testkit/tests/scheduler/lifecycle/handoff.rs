@@ -254,3 +254,59 @@ fn a_recurrent_state_is_imported_with_the_pages_and_the_prompt_is_not_computed_a
         assert_eq!(harness.failure(), None);
     }
 }
+
+/// A recurrent state imported inside a block holds the state after the lent tokens, not after
+/// that block's boundary: a continuation that decodes past the boundary, not to a checkpoint the
+/// state interval keeps, and leaves as migratable, commits the attention pages it wrote and never
+/// that state under the block's key, so no later request whose prefix ends at the boundary
+/// continues from it.
+#[test]
+fn an_imported_state_inside_a_block_is_never_committed_under_its_key() {
+    let mut harness = Deployment::tokens()
+        .cache(&[
+            (ContextPolicy::append(), BLOCK),
+            (ContextPolicy::overwrite(), BLOCK),
+        ])
+        .build();
+    let request = transferring(1, 16);
+    let (lend, generated) = prefill(&mut harness, request.clone());
+    let id = request.request_id;
+    harness.submit(continuation(request, generated, lend));
+    harness.run_until(20, |harness| {
+        harness.handoffs().iter().any(|(of, _)| *of == id)
+    });
+    harness.route(id, Path::Push(Transport::Nixl));
+
+    // The import placed the state of the prompt's 10 tokens in block 2, whose boundary is 12.
+    let state = (PROMPT - 1) / BLOCK;
+    assert!(!PROMPT.is_multiple_of(BLOCK));
+    harness.run_until(40, |harness| {
+        harness.tokens(id).len() as u32 >= (state + 1) * BLOCK - PROMPT + 2
+    });
+    let replied = {
+        let (reply, replied) = crossbeam_channel::bounded(1);
+        harness.apply(engine::scheduler::Message::Drain(
+            MigrationCause::Drain,
+            Some(std::time::Instant::now()),
+            false,
+            reply,
+        ));
+        replied
+    };
+    harness.run_until(20, |_| replied.try_recv().is_ok());
+    harness.settle(50);
+
+    let committed_state: Vec<u32> = harness
+        .taken()
+        .into_iter()
+        .filter_map(|request| match request {
+            Request::Commit { class: 1, at, .. } => Some(at),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !committed_state.contains(&state),
+        "the imported state is committed under block {state}'s key: {committed_state:?}"
+    );
+    assert_eq!(harness.failure(), None);
+}
