@@ -19,6 +19,13 @@
 //! - **C3 (survival across daemon `exec` and engine loss):** neither daemon `exec`
 //!   (`DaemonExecStart`/`DaemonExecFinish`) nor engine loss (`LoseEngine`/`RestartEngine`) drops
 //!   listeners, open connections, or received/queued bytes.
+//! - **C4 (no taken connection outside the handover):** the OS backend takes a connection from a
+//!   listener's backlog only under a take the machine granted (`Take`), which the connection's
+//!   `Accept` or an `Untake` settles; an exec's first transition stops the intake
+//!   (`StopIntake`), after which no take is granted, and `DaemonExecStart` holds only once the
+//!   intake is stopped and no take is outstanding. So every connection the kernel handed this
+//!   image is a connection of the handover's snapshot, and every later one waits in the
+//!   backlog of the listener the next image inherits (`execing ==> !intake_open && taking == 0`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -109,6 +116,16 @@ pub enum ConnectionFault {
     AlreadyExecing,
     /// `DaemonExecFinish` while not execing.
     NotExecing,
+    /// `Take` while the intake is stopped for an exec.
+    IntakeStopped,
+    /// `Accept` of a connection no granted take covers.
+    NotTaken(ListenerId),
+    /// `Untake` with no take outstanding.
+    NoTake,
+    /// `Take` past the takes the machine counts.
+    TooManyTakes,
+    /// `DaemonExecStart` while the intake is open or a take is outstanding.
+    IntakeOpen,
     /// `RestartEngine` while engine is already alive.
     EngineAlreadyAlive,
 }
@@ -116,7 +133,18 @@ pub enum ConnectionFault {
 /// Every input that drives [`Connections`], matching the actions of `Connections.tla`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Input {
-    /// OS listener accepted an inbound connection (`Accept(l, c)`).
+    /// The OS backend asks to take one connection from listener `l`'s backlog (`Take(l)`): it
+    /// takes it only once the take is granted, and settles the take with the connection's
+    /// `Accept` or with `Untake` when it took none.
+    Take { listener: ListenerId },
+    /// A granted take that took no connection (`Untake(l)`).
+    Untake { listener: ListenerId },
+    /// The exec's first transition (`StopIntake`): no take is granted from here on, so a client
+    /// that connects waits in its listener's backlog.
+    StopIntake,
+    /// An exec that did not happen gives the listeners back to this image (`ResumeIntake`).
+    ResumeIntake,
+    /// OS listener accepted an inbound connection under a granted take (`Accept(l, c)`).
     Accept {
         listener: ListenerId,
         connection: ConnId,
@@ -1631,6 +1659,10 @@ pub struct Connections {
     closed_ranges: Vec<(ConnId, ConnId)>,
     execing: bool,
     exec_count: u64,
+    /// Whether takes from the listeners' backlogs are granted (`Take`); stopped by an exec.
+    intake_open: bool,
+    /// Granted takes not yet settled by an `Accept` or an `Untake`.
+    taking: u64,
 
     engine_alive: bool,
     engine_gen: EngineGen,
@@ -1728,6 +1760,14 @@ impl Connections {
         self.exec_count
     }
 
+    pub closed spec fn spec_intake_open(&self) -> bool {
+        self.intake_open
+    }
+
+    pub closed spec fn spec_taking(&self) -> u64 {
+        self.taking
+    }
+
     pub closed spec fn spec_engine_alive(&self) -> bool {
         self.engine_alive
     }
@@ -1765,6 +1805,8 @@ impl Connections {
     /// with their ghost histories.
     pub closed spec fn spec_inv(&self) -> bool {
         &&& self.outputs.wf()
+        // C4: while an exec hands the machine over, every connection taken was accepted.
+        &&& (self.execing ==> (!self.intake_open && self.taking == 0))
         &&& listeners_sorted(self.listeners@)
         &&& conns_sorted(self.connections@)
         &&& ranges_wf(self.closed_ranges@)
@@ -1833,7 +1875,14 @@ impl Connections {
         &&& Self::spec_durable_unchanged(pre, post)
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_intake_unchanged(pre, post)
         &&& Self::spec_engine_unchanged(pre, post)
+    }
+
+    /// Helper: the listeners' intake is unchanged.
+    pub open spec fn spec_intake_unchanged(pre: Connections, post: Connections) -> bool {
+        &&& post.spec_intake_open() == pre.spec_intake_open()
+        &&& post.spec_taking() == pre.spec_taking()
     }
 
     /// Initial state predicate (`Init` in `Connections.tla`).
@@ -1841,6 +1890,8 @@ impl Connections {
         &&& s.spec_listeners() == init_listeners
         &&& !s.spec_execing()
         &&& s.spec_exec_count() == 0
+        &&& s.spec_intake_open()
+        &&& s.spec_taking() == 0
         &&& s.spec_engine_alive()
         &&& s.spec_engine_gen() == 0
         &&& s.spec_loss_count() == 0
@@ -1869,6 +1920,9 @@ impl Connections {
         &&& !pre.spec_execing()
         &&& pre.spec_listeners().contains(listener)
         &&& pre.spec_cstate(connection) == ConnState::Unused
+        &&& pre.spec_taking() > 0
+        &&& post.spec_taking() == pre.spec_taking() - 1
+        &&& post.spec_intake_open() == pre.spec_intake_open()
         &&& post.spec_listeners() == pre.spec_listeners()
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
@@ -2136,10 +2190,67 @@ impl Connections {
         &&& post.spec_outputs() == pre.spec_outputs().push(Output::Close { connection })
     }
 
-    /// `DaemonExecStart` in `Connections.tla` (C3: preserves every listener, conn, and buffer).
+    /// `Take(l)` (C4): a take from listener `l`'s backlog, granted while the intake is open.
+    pub open spec fn spec_take(pre: Connections, post: Connections, listener: ListenerId) -> bool {
+        &&& !pre.spec_execing()
+        &&& pre.spec_intake_open()
+        &&& pre.spec_listeners().contains(listener)
+        &&& pre.spec_taking() < u64::MAX
+        &&& post.spec_taking() == pre.spec_taking() + 1
+        &&& post.spec_intake_open() == pre.spec_intake_open()
+        &&& Self::spec_durable_unchanged(pre, post)
+        &&& post.spec_execing() == pre.spec_execing()
+        &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_outputs() == pre.spec_outputs()
+    }
+
+    /// `Untake(l)` (C4): a granted take that took no connection is settled.
+    pub open spec fn spec_untake(pre: Connections, post: Connections) -> bool {
+        &&& pre.spec_taking() > 0
+        &&& post.spec_taking() == pre.spec_taking() - 1
+        &&& post.spec_intake_open() == pre.spec_intake_open()
+        &&& Self::spec_durable_unchanged(pre, post)
+        &&& post.spec_execing() == pre.spec_execing()
+        &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_outputs() == pre.spec_outputs()
+    }
+
+    /// `StopIntake` (C4): the exec's first transition stops granting takes; the takes granted
+    /// before it are settled by their `Accept` or `Untake`.
+    pub open spec fn spec_stop_intake(pre: Connections, post: Connections) -> bool {
+        &&& !pre.spec_execing()
+        &&& !post.spec_intake_open()
+        &&& post.spec_taking() == pre.spec_taking()
+        &&& Self::spec_durable_unchanged(pre, post)
+        &&& post.spec_execing() == pre.spec_execing()
+        &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_outputs() == pre.spec_outputs()
+    }
+
+    /// `ResumeIntake` (C4): an exec that did not happen grants takes again.
+    pub open spec fn spec_resume_intake(pre: Connections, post: Connections) -> bool {
+        &&& !pre.spec_execing()
+        &&& post.spec_intake_open()
+        &&& post.spec_taking() == pre.spec_taking()
+        &&& Self::spec_durable_unchanged(pre, post)
+        &&& post.spec_execing() == pre.spec_execing()
+        &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_outputs() == pre.spec_outputs()
+    }
+
+    /// `DaemonExecStart` in `Connections.tla` (C3: preserves every listener, conn, and buffer;
+    /// C4: holds only once the intake is stopped and every take settled, so every connection the
+    /// kernel handed this image is in the handover).
     pub open spec fn spec_daemon_exec_start(pre: Connections, post: Connections) -> bool {
         let next_cnt = spec_sat_inc_u64(pre.spec_exec_count());
         &&& !pre.spec_execing()
+        &&& !pre.spec_intake_open()
+        &&& pre.spec_taking() == 0
+        &&& Self::spec_intake_unchanged(pre, post)
         &&& post.spec_execing()
         &&& post.spec_exec_count() == next_cnt
         &&& Self::spec_durable_unchanged(pre, post)
@@ -2152,6 +2263,8 @@ impl Connections {
     pub open spec fn spec_daemon_exec_finish(pre: Connections, post: Connections) -> bool {
         &&& pre.spec_execing()
         &&& !post.spec_execing()
+        &&& post.spec_intake_open()
+        &&& post.spec_taking() == 0
         &&& post.spec_exec_count() == pre.spec_exec_count()
         &&& Self::spec_durable_unchanged(pre, post)
         &&& Self::spec_engine_unchanged(pre, post)
@@ -2211,6 +2324,10 @@ impl Connections {
     pub open spec fn spec_next(pre: Connections, post: Connections, input: Input) -> bool {
         Self::spec_stutter_fault(pre, post)
         || match input {
+            Input::Take { listener } => Self::spec_take(pre, post, listener),
+            Input::Untake { .. } => Self::spec_untake(pre, post),
+            Input::StopIntake => Self::spec_stop_intake(pre, post),
+            Input::ResumeIntake => Self::spec_resume_intake(pre, post),
             Input::Accept { listener, connection } =>
                 Self::spec_accept(pre, post, listener, connection),
             Input::Connect { connection, address } =>
@@ -2296,6 +2413,8 @@ impl Connections {
             closed_ranges: Vec::new(),
             execing: false,
             exec_count: 0,
+            intake_open: true,
+            taking: 0,
             engine_alive: true,
             engine_gen: 0,
             loss_count: 0,
@@ -2494,6 +2613,8 @@ impl Connections {
             closed_ranges,
             execing: true,
             exec_count,
+            intake_open: false,
+            taking: 0,
             engine_alive,
             engine_gen,
             loss_count,
@@ -2726,6 +2847,23 @@ impl Connections {
         self.execing
     }
 
+    /// Whether takes from the listeners' backlogs are granted (`Take`).
+    pub fn intake_open(&self) -> (res: bool)
+        ensures
+            res == self.spec_intake_open(),
+    {
+        self.intake_open
+    }
+
+    /// Granted takes not yet settled by an `Accept` or an `Untake`: zero once an exec's stopped
+    /// intake holds every connection the backend took.
+    pub fn taking(&self) -> (res: u64)
+        ensures
+            res == self.spec_taking(),
+    {
+        self.taking
+    }
+
     /// Number of daemon `exec` handovers started so far.
     pub fn exec_count(&self) -> (res: u64)
         ensures
@@ -2912,6 +3050,12 @@ impl Connections {
             self.fault(ConnectionFault::ConnectionAlreadyUsed(connection));
             return;
         }
+        // C4: the connection settles the take the backend was granted before it took it.
+        if self.taking == 0 {
+            self.fault(ConnectionFault::NotTaken(listener));
+            return;
+        }
+        self.taking = self.taking - 1;
         let rec = ConnectionRecord {
             state: ConnState::Open,
             rx_buf: Vec::new(),
@@ -3776,6 +3920,74 @@ impl Connections {
         }
     }
 
+    fn handle_take(&mut self, listener: ListenerId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_take(*old(self), *final(self), listener),
+    {
+        if self.execing || !self.intake_open {
+            self.fault(ConnectionFault::IntakeStopped);
+            return;
+        }
+        if listener_search(&self.listeners, listener).is_err() {
+            self.fault(ConnectionFault::UnknownListener(listener));
+            return;
+        }
+        if self.taking == u64::MAX {
+            self.fault(ConnectionFault::TooManyTakes);
+            return;
+        }
+        self.taking = self.taking + 1;
+    }
+
+    fn handle_untake(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_untake(*old(self), *final(self)),
+    {
+        if self.taking == 0 {
+            self.fault(ConnectionFault::NoTake);
+            return;
+        }
+        self.taking = self.taking - 1;
+    }
+
+    fn handle_stop_intake(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_stop_intake(*old(self), *final(self)),
+    {
+        if self.execing {
+            self.fault(ConnectionFault::AlreadyExecing);
+            return;
+        }
+        self.intake_open = false;
+    }
+
+    fn handle_resume_intake(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_resume_intake(*old(self), *final(self)),
+    {
+        if self.execing {
+            self.fault(ConnectionFault::AlreadyExecing);
+            return;
+        }
+        self.intake_open = true;
+    }
+
     fn handle_daemon_exec_start(&mut self)
         requires
             old(self).inv(),
@@ -3786,6 +3998,11 @@ impl Connections {
     {
         if self.execing {
             self.fault(ConnectionFault::AlreadyExecing);
+            return;
+        }
+        // C4: the handover holds every connection taken: the intake is stopped and settled.
+        if self.intake_open || self.taking != 0 {
+            self.fault(ConnectionFault::IntakeOpen);
             return;
         }
         // C3: preserve every listener, connection, rx_buf/rx_off, and tx_buf/tx_off verbatim.
@@ -3809,6 +4026,8 @@ impl Connections {
             return;
         }
         self.execing = false;
+        // The image that goes on with the deployment takes from its inherited listeners.
+        self.intake_open = true;
         let ghost pre_out_len = old(self).outputs.view().len();
         self.outputs.push_back(Output::ExecFinished {
             exec_count: self.exec_count,
@@ -3967,6 +4186,10 @@ impl Machine for Connections {
 
     fn take(&mut self, input: Self::Input) {
         match input {
+            Input::Take { listener } => self.handle_take(listener),
+            Input::Untake { .. } => self.handle_untake(),
+            Input::StopIntake => self.handle_stop_intake(),
+            Input::ResumeIntake => self.handle_resume_intake(),
             Input::Accept {
                 listener,
                 connection,
@@ -4204,7 +4427,11 @@ pub proof fn lemma_conn_step_c3_survival(pre: Connections, post: Connections, in
                 | Input::DaemonExecStart
                 | Input::DaemonExecFinish
                 | Input::LoseEngine
-                | Input::RestartEngine => {
+                | Input::RestartEngine
+                | Input::Take {.. }
+                | Input::Untake {.. }
+                | Input::StopIntake
+                | Input::ResumeIntake => {
                     assert(Connections::spec_conn_unchanged(pre, post, c));
                 }
             }
@@ -4294,7 +4521,11 @@ pub proof fn lemma_conn_next_preserves_inv(
                 | Input::DaemonExecStart
                 | Input::DaemonExecFinish
                 | Input::LoseEngine
-                | Input::RestartEngine => {
+                | Input::RestartEngine
+                | Input::Take {.. }
+                | Input::Untake {.. }
+                | Input::StopIntake
+                | Input::ResumeIntake => {
                     assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
                 }
             }
@@ -4348,7 +4579,11 @@ pub proof fn lemma_conn_next_preserves_inv(
                 | Input::DaemonExecStart
                 | Input::DaemonExecFinish
                 | Input::LoseEngine
-                | Input::RestartEngine => {
+                | Input::RestartEngine
+                | Input::Take {.. }
+                | Input::Untake {.. }
+                | Input::StopIntake
+                | Input::ResumeIntake => {
                     assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
                 }
             }
@@ -4370,6 +4605,33 @@ pub proof fn lemma_conn_write_error_closes_without_drop(
         post.spec_tx_off(connection) == pre.spec_tx_off(connection),
         post.spec_written(connection) =~= pre.spec_written(connection),
         post.spec_flight(connection).is_none(),
+{
+}
+
+/// C4 theorem: a daemon `exec` starts only once every connection the OS backend took from a
+/// listener's backlog under a granted take is a connection of the machine, so the handover's
+/// snapshot holds it, and no take is granted while the exec holds the machine: a client that
+/// connects meanwhile is in the backlog of a listener the next image inherits.
+pub proof fn lemma_conn_exec_holds_every_taken_connection(pre: Connections, post: Connections)
+    requires
+        pre.inv(),
+        Connections::spec_daemon_exec_start(pre, post),
+    ensures
+        pre.spec_taking() == 0,
+        !pre.spec_intake_open(),
+        post.spec_taking() == 0,
+        !post.spec_intake_open(),
+{
+}
+
+/// C4 theorem: no take is granted while an exec holds the machine.
+pub proof fn lemma_conn_no_take_while_execing(pre: Connections, post: Connections, listener: ListenerId)
+    requires
+        pre.inv(),
+        pre.spec_execing(),
+        Connections::spec_next(pre, post, Input::Take { listener }),
+    ensures
+        Connections::spec_stutter_fault(pre, post),
 {
 }
 
@@ -4464,6 +4726,15 @@ impl fmt::Display for ConnectionFault {
             }
             Self::AlreadyExecing => f.write_str("daemon exec already in progress"),
             Self::NotExecing => f.write_str("daemon exec is not in progress"),
+            Self::IntakeStopped => f.write_str("the listeners' intake is stopped for an exec"),
+            Self::NotTaken(listener) => {
+                write!(f, "a connection of listener {listener} was accepted under no take")
+            }
+            Self::NoTake => f.write_str("a take was settled with none outstanding"),
+            Self::TooManyTakes => f.write_str("too many takes are outstanding"),
+            Self::IntakeOpen => {
+                f.write_str("an exec started with the intake open or a take outstanding")
+            }
             Self::EngineAlreadyAlive => f.write_str("engine is already alive"),
         }
     }
@@ -4581,6 +4852,7 @@ mod tests {
     #[test]
     fn c1_inbound_bytes_delivered_in_order_once() {
         let mut machine = Connections::new([1]);
+        machine.take(Input::Take { listener: 1 });
         machine.take(Input::Accept {
             listener: 1,
             connection: 10,
@@ -4701,6 +4973,7 @@ mod tests {
     #[test]
     fn c3_daemon_exec_preserves_listeners_connections_and_buffers() {
         let mut machine = Connections::new([1, 2]);
+        machine.take(Input::Take { listener: 1 });
         machine.take(Input::Accept {
             listener: 1,
             connection: 42,
@@ -4715,6 +4988,8 @@ mod tests {
             bytes: b"HTTP/1.1 200 OK\r\n\r\n".to_vec(),
         });
         let _ = drain(&mut machine);
+
+        machine.take(Input::StopIntake);
 
         machine.take(Input::DaemonExecStart);
         assert_eq!(
@@ -4762,6 +5037,7 @@ mod tests {
     #[test]
     fn c3_engine_loss_preserves_bytes_and_rejects_stale_generation() {
         let mut machine = Connections::new([1]);
+        machine.take(Input::Take { listener: 1 });
         machine.take(Input::Accept {
             listener: 1,
             connection: 9,
@@ -4886,10 +5162,12 @@ mod tests {
         let mut trace = Vec::new();
 
         let inputs = vec![
+            Input::Take { listener: 1 },
             Input::Accept {
                 listener: 1,
                 connection: 1,
             },
+            Input::Take { listener: 2 },
             Input::Accept {
                 listener: 2,
                 connection: 2,
@@ -4902,6 +5180,7 @@ mod tests {
                 connection: 1,
                 len: 6,
             },
+            Input::StopIntake,
             Input::DaemonExecStart,
             Input::DaemonExecFinish,
             Input::AcceptCommit {
@@ -4952,6 +5231,7 @@ mod tests {
                 generation: 1,
                 bytes: b"-resp2".to_vec(),
             },
+            Input::StopIntake,
             Input::DaemonExecStart,
             Input::DaemonExecFinish,
             Input::Written {
@@ -5104,6 +5384,7 @@ mod tests {
         let resp_payload = vec![b'B'; 4096];
 
         // 1. Keep one long-lived connection open across many pipelined commits/writes.
+        machine.take(Input::Take { listener: 1 });
         machine.take(Input::Accept {
             listener: 1,
             connection: 1,
@@ -5168,6 +5449,7 @@ mod tests {
 
         // 2. Open, transfer 4 KiB each direction, and close 1,000 more connections (IDs 2..=1001).
         for cid in 2u64..=1001 {
+            machine.take(Input::Take { listener: 1 });
             machine.take(Input::Accept {
                 listener: 1,
                 connection: cid,
@@ -5215,6 +5497,7 @@ mod tests {
         // Closed IDs still report `Closed` and refuse reuse (`ConnectionAlreadyUsed`).
         for cid in [1u64, 500, 1001] {
             assert_eq!(machine.state(cid), ConnState::Closed);
+            machine.take(Input::Take { listener: 1 });
             machine.take(Input::Accept {
                 listener: 1,
                 connection: cid,

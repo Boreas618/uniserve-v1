@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* Inductive step of Connections for every action of Next, plus assembly:  *)
 (*   THEOREM Invariant == Spec => []IndInv                                 *)
-(*   THEOREM Safe      == Spec => []Safety      (C1, C2, C3_ListenersKept) *)
+(*   THEOREM Safe      == Spec => []Safety  (C1, C2, C3_ListenersKept, C4) *)
 (*   THEOREM Survival  == Spec => C3_Survival   (C3)                       *)
 (***************************************************************************)
 EXTENDS ConnectionsProof
@@ -12,18 +12,36 @@ USE Assumptions DEF Design
 LEMMA Stutter ==
   ASSUME IndInv, UNCHANGED vars
   PROVE  IndInv'
-  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, FlightInv, vars
+  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv, vars
+
+LEMMA StepTake ==
+  ASSUME IndInv, NEW l \in Listeners, Take(l)
+  PROVE  IndInv'
+  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept,
+         C4_HandoverHoldsTaken, FlightInv, Take, engineVars
+
+LEMMA StepUntake ==
+  ASSUME IndInv, NEW l \in Listeners, Untake(l)
+  PROVE  IndInv'
+  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept,
+         C4_HandoverHoldsTaken, FlightInv, Untake, engineVars
+
+LEMMA StepIntake ==
+  ASSUME IndInv, StopIntake \/ ResumeIntake
+  PROVE  IndInv'
+  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept,
+         C4_HandoverHoldsTaken, FlightInv, StopIntake, ResumeIntake, engineVars
 
 LEMMA StepAccept ==
   ASSUME IndInv, NEW l \in Listeners, NEW c \in Conns, Accept(l, c)
   PROVE  IndInv'
-  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, FlightInv,
+  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
          Accept, ConnStates, engineVars
 
 LEMMA StepConnect ==
   ASSUME IndInv, NEW c \in Conns, Connect(c)
   PROVE  IndInv'
-  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, FlightInv,
+  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
          Connect, ConnStates, engineVars
 
 LEMMA StepSocketRead ==
@@ -65,8 +83,10 @@ LEMMA StepSocketRead ==
       BY <2>3 DEF IndInv, TypeOK, FlightInv, SocketRead, engineVars
     <2> QED
       BY <2>2, <2>3
+  <1>9. C4_HandoverHoldsTaken'
+    BY DEF IndInv, C4_HandoverHoldsTaken, SocketRead, engineVars, daemonVars
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5 DEF IndInv
+    BY <1>2, <1>3, <1>4, <1>5, <1>9 DEF IndInv
 
 LEMMA StepAcceptStart ==
   ASSUME IndInv, NEW c \in Conns, NEW n \in 1..MaxIn, AcceptStart(c, n)
@@ -79,13 +99,15 @@ LEMMA StepAcceptStart ==
     BY DEF IndInv, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, AcceptStart, daemonVars
   <1>4. FlightInv'
     BY DEF IndInv, TypeOK, FlightInv, AcceptStart, MakeFlight, daemonVars
+  <1>9. C4_HandoverHoldsTaken'
+    BY DEF IndInv, C4_HandoverHoldsTaken, AcceptStart, engineVars, daemonVars
   <1> QED
-    BY <1>2, <1>3, <1>4 DEF IndInv
+    BY <1>2, <1>3, <1>4, <1>9 DEF IndInv
 
 LEMMA StepAcceptNeedMore ==
   ASSUME IndInv, NEW c \in Conns, AcceptNeedMore(c)
   PROVE  IndInv'
-  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, FlightInv,
+  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
          AcceptNeedMore, NoFlight, FlightRecs, daemonVars
 
 LEMMA StepAcceptCommit ==
@@ -97,11 +119,17 @@ LEMMA StepAcceptCommit ==
              newDel == delivered[c] \o chunk
   <1>1. off = rxOff[c] /\ off \in Nat /\ n \in Nat /\ off + n <= Len(rxBuf[c])
     BY DEF IndInv, TypeOK, FlightInv, FlightRecs, AcceptCommit
+  <1>0. /\ rxBuf[c] \in Seq(Bytes) /\ delivered[c] \in Seq(Bytes)
+        /\ Len(delivered[c]) = rxOff[c]
+        /\ \A i \in 1..Len(delivered[c]) : delivered[c][i] = rxBuf[c][i]
+    BY DEF IndInv, TypeOK, C1_InboundOrder
   <1>2. newDel \in Seq(Bytes) /\ Len(newDel) = off + n
         /\ \A i \in 1..(off + n) : newDel[i] = rxBuf[c][i]
-    BY <1>1, ConcatSubSeq DEF IndInv, TypeOK, C1_InboundOrder
+    BY <1>0, <1>1, ConcatSubSeq
+  <1>8. intakeOpen' = intakeOpen /\ taking' = taking
+    BY DEF AcceptCommit
   <1>3. TypeOK'
-    BY <1>1, <1>2 DEF IndInv, TypeOK, AcceptCommit, NoFlight, FlightRecs
+    BY <1>1, <1>2, <1>8 DEF IndInv, TypeOK, AcceptCommit, NoFlight, FlightRecs
   <1>4. C1_InboundOrder'
     <2> SUFFICES ASSUME NEW d \in Conns
                  PROVE  /\ rxOff'[d] <= Len(rxBuf'[d])
@@ -118,8 +146,10 @@ LEMMA StepAcceptCommit ==
     BY DEF IndInv, C2_OutboundOrder, C3_ListenersKept, AcceptCommit
   <1>6. FlightInv'
     BY DEF IndInv, TypeOK, FlightInv, AcceptCommit, NoFlight
+  <1>9. C4_HandoverHoldsTaken'
+    BY DEF IndInv, C4_HandoverHoldsTaken, AcceptCommit, engineVars, daemonVars
   <1> QED
-    BY <1>3, <1>4, <1>5, <1>6 DEF IndInv
+    BY <1>3, <1>4, <1>5, <1>6, <1>9 DEF IndInv
 
 LEMMA StepHandlerRespond ==
   ASSUME IndInv, NEW c \in Conns, NEW b \in Bytes, HandlerRespond(c, b)
@@ -130,7 +160,7 @@ LEMMA StepHandlerRespond ==
   <1>2. TypeOK'
     BY <1>1 DEF IndInv, TypeOK, HandlerRespond, engineVars
   <1>3. C1_InboundOrder' /\ C3_ListenersKept' /\ FlightInv'
-    BY DEF IndInv, C1_InboundOrder, C3_ListenersKept, FlightInv, HandlerRespond, engineVars
+    BY DEF IndInv, C1_InboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv, HandlerRespond, engineVars
   <1>4. C2_OutboundOrder'
     <2> SUFFICES ASSUME NEW d \in Conns
                  PROVE  /\ txOff'[d] <= Len(txBuf'[d])
@@ -143,8 +173,10 @@ LEMMA StepHandlerRespond ==
       BY <2>2 DEF IndInv, TypeOK, C2_OutboundOrder, HandlerRespond
     <2> QED
       BY <2>1, <2>2
+  <1>9. C4_HandoverHoldsTaken'
+    BY DEF IndInv, C4_HandoverHoldsTaken, HandlerRespond, engineVars, daemonVars
   <1> QED
-    BY <1>2, <1>3, <1>4 DEF IndInv
+    BY <1>2, <1>3, <1>4, <1>9 DEF IndInv
 
 LEMMA StepSocketWrite ==
   ASSUME IndInv, NEW c \in Conns, NEW k \in 1..MaxOut, SocketWrite(c, k)
@@ -160,7 +192,7 @@ LEMMA StepSocketWrite ==
   <1>3. TypeOK'
     BY <1>1, <1>2 DEF IndInv, TypeOK, SocketWrite, engineVars
   <1>4. C1_InboundOrder' /\ C3_ListenersKept' /\ FlightInv'
-    BY DEF IndInv, C1_InboundOrder, C3_ListenersKept, FlightInv, SocketWrite, engineVars
+    BY DEF IndInv, C1_InboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv, SocketWrite, engineVars
   <1>5. C2_OutboundOrder'
     <2> SUFFICES ASSUME NEW d \in Conns
                  PROVE  /\ txOff'[d] <= Len(txBuf'[d])
@@ -173,43 +205,45 @@ LEMMA StepSocketWrite ==
       BY <2>2 DEF IndInv, TypeOK, C2_OutboundOrder, SocketWrite
     <2> QED
       BY <2>1, <2>2
+  <1>9. C4_HandoverHoldsTaken'
+    BY DEF IndInv, C4_HandoverHoldsTaken, SocketWrite, engineVars, daemonVars
   <1> QED
-    BY <1>3, <1>4, <1>5 DEF IndInv
+    BY <1>3, <1>4, <1>5, <1>9 DEF IndInv
 
 LEMMA StepWriteError ==
   ASSUME IndInv, NEW c \in Conns, WriteError(c)
   PROVE  IndInv'
-  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, FlightInv,
+  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
          WriteError, ConnStates, NoFlight, FlightRecs
 
 LEMMA StepCloseConn ==
   ASSUME IndInv, NEW c \in Conns, CloseConn(c)
   PROVE  IndInv'
-  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, FlightInv,
+  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
          CloseConn, ConnStates, NoFlight, FlightRecs
 
 LEMMA StepDaemonExecStart ==
   ASSUME IndInv, DaemonExecStart
   PROVE  IndInv'
-  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, FlightInv,
+  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
          DaemonExecStart, engineVars
 
 LEMMA StepDaemonExecFinish ==
   ASSUME IndInv, DaemonExecFinish
   PROVE  IndInv'
-  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, FlightInv,
+  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
          DaemonExecFinish, engineVars
 
 LEMMA StepLoseEngine ==
   ASSUME IndInv, LoseEngine
   PROVE  IndInv'
-  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, FlightInv,
+  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
          LoseEngine, daemonVars, NoFlight, FlightRecs
 
 LEMMA StepRestartEngine ==
   ASSUME IndInv, RestartEngine
   PROVE  IndInv'
-  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, FlightInv,
+  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
          RestartEngine, daemonVars
 
 LEMMA StepHazardStale ==
@@ -246,8 +280,15 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
     BY <1>12, StepHazardStale
   <1>13. CASE UNCHANGED vars
     BY <1>13, Stutter
+  <1>14. CASE \E l \in Listeners : Take(l)
+    BY <1>14, StepTake
+  <1>15. CASE \E l \in Listeners : Untake(l)
+    BY <1>15, StepUntake
+  <1>16. CASE StopIntake \/ ResumeIntake
+    BY <1>16, StepIntake
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13 DEF Next
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13,
+       <1>14, <1>15, <1>16 DEF Next
 
 THEOREM Invariant == Spec => []IndInv
   BY InitInv, Step, PTL DEF Spec
@@ -294,8 +335,12 @@ LEMMA NextSurvival ==
     BY <1>12 DEF HazardStaleAcceptCommit
   <1>13. CASE UNCHANGED vars
     BY <1>13, PrefixSelf DEF IndInv, TypeOK, vars, SurvivalAction
+  <1>14. CASE (\E l \in Listeners : Take(l) \/ Untake(l)) \/ StopIntake \/ ResumeIntake
+    BY <1>14, PrefixSelf DEF IndInv, TypeOK, Take, Untake, StopIntake, ResumeIntake,
+                             engineVars, SurvivalAction
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13 DEF Next
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13,
+       <1>14 DEF Next
 
 THEOREM Survival == Spec => C3_Survival
   <1>1. Spec => []IndInv

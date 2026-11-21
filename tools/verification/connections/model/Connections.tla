@@ -39,6 +39,8 @@ VARIABLES
     txOff,         \* [Conns -> Nat]: committed socket write offset into txBuf
     execing,       \* BOOLEAN: daemon is in the middle of exec handover
     execCount,     \* Nat: execs started so far
+    intakeOpen,    \* BOOLEAN: takes from the listeners' backlogs are granted (C4)
+    taking,        \* Nat: granted takes not yet settled by Accept or Untake (C4)
 
     \* Engine state (lost on LoseEngine, recreated on RestartEngine).
     engineAlive,   \* BOOLEAN
@@ -51,11 +53,12 @@ VARIABLES
     written,       \* [Conns -> Seq(Bytes)]: bytes written out to OS socket
     lastEvent      \* STRING: tag of most recent notable event
 
-daemonVars == <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execing, execCount>>
+daemonVars == <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execing, execCount, intakeOpen, taking,
+                intakeOpen, taking>>
 engineVars == <<engineAlive, engineGen, lossCount, acceptFlight>>
 obsVars == <<delivered, written, lastEvent>>
-vars == <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execing, execCount,
-          engineAlive, engineGen, lossCount, acceptFlight,
+vars == <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execing, execCount, intakeOpen, taking,
+          intakeOpen, taking, engineAlive, engineGen, lossCount, acceptFlight,
           delivered, written, lastEvent>>
 
 Init ==
@@ -67,6 +70,8 @@ Init ==
     /\ txOff = [c \in Conns |-> 0]
     /\ execing = FALSE
     /\ execCount = 0
+    /\ intakeOpen = TRUE
+    /\ taking = 0
     /\ engineAlive = TRUE
     /\ engineGen = 0
     /\ lossCount = 0
@@ -79,13 +84,49 @@ Init ==
 (* Connection lifecycle and inbound byte stream (C1).                      *)
 (***************************************************************************)
 
+\* C4: the backend takes a connection from a backlog only under a granted take; a take
+\* reserves one of the unused connection slots.
+Take(l) ==
+    /\ ~execing
+    /\ intakeOpen
+    /\ l \in listeners
+    /\ taking < Cardinality({c \in Conns : cstate[c] = "unused"})
+    /\ taking' = taking + 1
+    /\ lastEvent' = NONE
+    /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execing, execCount,
+                   intakeOpen, engineVars, delivered, written>>
+
+Untake(l) ==
+    /\ taking > 0
+    /\ taking' = taking - 1
+    /\ lastEvent' = NONE
+    /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execing, execCount,
+                   intakeOpen, engineVars, delivered, written>>
+
+\* The exec's first transition: no take is granted from here on.
+StopIntake ==
+    /\ ~execing
+    /\ intakeOpen' = FALSE
+    /\ lastEvent' = NONE
+    /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execing, execCount, taking,
+                   engineVars, delivered, written>>
+
+ResumeIntake ==
+    /\ ~execing
+    /\ intakeOpen' = TRUE
+    /\ lastEvent' = NONE
+    /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execing, execCount, taking,
+                   engineVars, delivered, written>>
+
 Accept(l, c) ==
     /\ ~execing
     /\ l \in listeners
     /\ cstate[c] = "unused"
+    /\ taking > 0
+    /\ taking' = taking - 1
     /\ cstate' = [cstate EXCEPT ![c] = "open"]
     /\ lastEvent' = "Accepted"
-    /\ UNCHANGED <<listeners, rxBuf, rxOff, txBuf, txOff, execing, execCount,
+    /\ UNCHANGED <<listeners, rxBuf, rxOff, txBuf, txOff, execing, execCount, intakeOpen,
                    engineVars, delivered, written>>
 
 Connect(c) ==
@@ -93,7 +134,7 @@ Connect(c) ==
     /\ cstate[c] = "unused"
     /\ cstate' = [cstate EXCEPT ![c] = "open"]
     /\ lastEvent' = "Connected"
-    /\ UNCHANGED <<listeners, rxBuf, rxOff, txBuf, txOff, execing, execCount,
+    /\ UNCHANGED <<listeners, rxBuf, rxOff, txBuf, txOff, execing, execCount, intakeOpen, taking,
                    engineVars, delivered, written>>
 
 SocketRead(c, b) ==
@@ -102,7 +143,7 @@ SocketRead(c, b) ==
     /\ Len(rxBuf[c]) < MaxIn
     /\ rxBuf' = [rxBuf EXCEPT ![c] = Append(@, b)]
     /\ lastEvent' = "Read"
-    /\ UNCHANGED <<listeners, cstate, rxOff, txBuf, txOff, execing, execCount,
+    /\ UNCHANGED <<listeners, cstate, rxOff, txBuf, txOff, execing, execCount, intakeOpen, taking,
                    engineVars, delivered, written>>
 
 AcceptStart(c, n) ==
@@ -147,7 +188,7 @@ AcceptCommit(c) ==
        /\ lastEvent' = IF execCount > 0 \/ lossCount > 0
                        THEN "DeliveredAfterRecovery"
                        ELSE "Delivered"
-       /\ UNCHANGED <<listeners, cstate, rxBuf, txBuf, txOff, execing, execCount,
+       /\ UNCHANGED <<listeners, cstate, rxBuf, txBuf, txOff, execing, execCount, intakeOpen, taking,
                       engineAlive, engineGen, lossCount, written>>
 
 (***************************************************************************)
@@ -161,7 +202,7 @@ HandlerRespond(c, b) ==
     /\ Len(txBuf[c]) < MaxOut
     /\ txBuf' = [txBuf EXCEPT ![c] = Append(@, b)]
     /\ lastEvent' = "Responded"
-    /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txOff, execing, execCount,
+    /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txOff, execing, execCount, intakeOpen, taking,
                    engineVars, delivered, written>>
 
 SocketWrite(c, k) ==
@@ -181,7 +222,7 @@ SocketWrite(c, k) ==
        /\ lastEvent' = IF execCount > 0 \/ lossCount > 0
                        THEN "WrittenAfterRecovery"
                        ELSE "Written"
-       /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, execing, execCount,
+       /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, execing, execCount, intakeOpen, taking,
                       engineVars, delivered>>
 
 WriteError(c) ==
@@ -195,7 +236,7 @@ WriteError(c) ==
             /\ acceptFlight' = [acceptFlight EXCEPT ![c] = NoFlight]
             /\ UNCHANGED txOff
     /\ lastEvent' = "WriteErrorClosed"
-    /\ UNCHANGED <<listeners, rxBuf, rxOff, txBuf, execing, execCount,
+    /\ UNCHANGED <<listeners, rxBuf, rxOff, txBuf, execing, execCount, intakeOpen, taking,
                    engineAlive, engineGen, lossCount, delivered, written>>
 
 CloseConn(c) ==
@@ -204,7 +245,7 @@ CloseConn(c) ==
     /\ cstate' = [cstate EXCEPT ![c] = "closed"]
     /\ acceptFlight' = [acceptFlight EXCEPT ![c] = NoFlight]
     /\ lastEvent' = "Closed"
-    /\ UNCHANGED <<listeners, rxBuf, rxOff, txBuf, txOff, execing, execCount,
+    /\ UNCHANGED <<listeners, rxBuf, rxOff, txBuf, txOff, execing, execCount, intakeOpen, taking,
                    engineAlive, engineGen, lossCount, delivered, written>>
 
 (***************************************************************************)
@@ -213,6 +254,8 @@ CloseConn(c) ==
 
 DaemonExecStart ==
     /\ ~execing
+    /\ ~intakeOpen
+    /\ taking = 0
     /\ execCount < MaxExecs
     /\ execing' = TRUE
     /\ execCount' = execCount + 1
@@ -234,13 +277,14 @@ DaemonExecStart ==
               /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf>>
        ELSE UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff>>
     /\ lastEvent' = NONE
-    /\ UNCHANGED <<engineVars, delivered, written>>
+    /\ UNCHANGED <<intakeOpen, taking, engineVars, delivered, written>>
 
 DaemonExecFinish ==
     /\ execing
     /\ execing' = FALSE
+    /\ intakeOpen' = TRUE
     /\ lastEvent' = "ExecDone"
-    /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execCount,
+    /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execCount, taking,
                    engineVars, delivered, written>>
 
 LoseEngine ==
@@ -256,12 +300,12 @@ LoseEngine ==
               /\ Len(rxBuf[c]) > 0
               /\ rxBuf' = [rxBuf EXCEPT ![c] = <<>>]
               /\ rxOff' = [rxOff EXCEPT ![c] = 0]
-              /\ UNCHANGED <<listeners, cstate, txBuf, txOff, execing, execCount>>
+              /\ UNCHANGED <<listeners, cstate, txBuf, txOff, execing, execCount, intakeOpen, taking>>
        ELSE IF "ResetRxOffOnLoss" \in Hazards /\ \E c \in Conns : rxOff[c] > 0
        THEN \E c \in Conns :
               /\ rxOff[c] > 0
               /\ rxOff' = [rxOff EXCEPT ![c] = 0]
-              /\ UNCHANGED <<listeners, cstate, rxBuf, txBuf, txOff, execing, execCount>>
+              /\ UNCHANGED <<listeners, cstate, rxBuf, txBuf, txOff, execing, execCount, intakeOpen, taking>>
        ELSE UNCHANGED daemonVars
     /\ lastEvent' = NONE
     /\ UNCHANGED <<engineGen, delivered, written>>
@@ -285,6 +329,10 @@ HazardStaleAcceptCommit(c) ==
     /\ UNCHANGED <<daemonVars, engineVars, written>>
 
 Next ==
+    \/ \E l \in Listeners : Take(l)
+    \/ \E l \in Listeners : Untake(l)
+    \/ StopIntake
+    \/ ResumeIntake
     \/ \E l \in Listeners, c \in Conns : Accept(l, c)
     \/ \E c \in Conns : Connect(c)
     \/ \E c \in Conns, b \in Bytes : SocketRead(c, b)

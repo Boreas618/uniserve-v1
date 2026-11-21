@@ -17,5 +17,9 @@ NoReclaimed == "reclaimed" \notin seen        \* a shared block nobody holds is 
 NoReplaced == "replaced" \notin seen          \* the declaration changes
 NoMovedCommit == "movedCommit" \notin seen    \* a request moved with positions commits a step after it
 NoFaultCommit == "faultCommit" \notin seen    \* a request that kept its positions over a lost step commits after it
+NoOverlapped == "overlapped" \notin seen      \* a step is given while another is in flight
+NoBehind == "behind" \notin seen              \* a step runs from progress behind the bound its reservation assumed
+NoLandedBehind == "landedBehind" \notin seen  \* a step lands while the one behind it already ran
+NoDiscarded == "discarded" \notin seen        \* a request ends with steps in flight
 
 =============================================================================

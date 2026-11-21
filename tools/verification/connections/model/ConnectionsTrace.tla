@@ -28,6 +28,8 @@ View ==
      txOff |-> txOff,
      execing |-> execing,
      execCount |-> execCount,
+     intakeOpen |-> intakeOpen,
+     taking |-> taking,
      engineAlive |-> engineAlive,
      engineGen |-> engineGen,
      lossCount |-> lossCount,
@@ -40,7 +42,17 @@ TraceInit == Init /\ k = 1 /\ View = Start
 Same == UNCHANGED vars
 
 Act(m) ==
-    CASE m.act = "Accept" -> Accept(m.l, m.c)
+    CASE m.act = "Take" -> Take(m.l)
+      [] m.act = "TakeRefused" ->
+            (IF m.l \notin Listeners THEN TRUE ELSE ~ENABLED Take(m.l)) /\ Same
+      [] m.act = "Untake" -> Untake(m.l)
+      [] m.act = "UntakeRefused" ->
+            (IF m.l \notin Listeners THEN TRUE ELSE ~ENABLED Untake(m.l)) /\ Same
+      [] m.act = "StopIntake" -> StopIntake
+      [] m.act = "StopIntakeRefused" -> ~ENABLED StopIntake /\ Same
+      [] m.act = "ResumeIntake" -> ResumeIntake
+      [] m.act = "ResumeIntakeRefused" -> ~ENABLED ResumeIntake /\ Same
+      [] m.act = "Accept" -> Accept(m.l, m.c)
       [] m.act = "AcceptRefused" ->
             (IF m.l \notin Listeners \/ m.c \notin Conns THEN TRUE
              ELSE ~ENABLED Accept(m.l, m.c)) /\ Same

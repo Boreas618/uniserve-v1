@@ -32,11 +32,13 @@ MC_Text Versionless Keyed|Coherent
 MC_Text PreemptStep Isolated|Coherent
 MC_Handoff MoveAppended HandoffKeeps
 MC_Text FaultReleases FaultKeeps
+MC_Text ReserveLanded Reserved|Isolated
+MC_Text DiscardKeeps Released
 "
 
 # configuration and the witnesses it must violate.
 witnesses="
-MC_Text NoHit NoRejected NoDone NoDeduplicated NoReclaimed NoReplaced NoFaultCommit
+MC_Text NoHit NoRejected NoDone NoDeduplicated NoReclaimed NoReplaced NoFaultCommit NoOverlapped NoBehind NoLandedBehind NoDiscarded
 MC_Hybrid NoSnapshotHit NoFaultCommit
 MC_Window NoWindow NoHit
 MC_Content NoHit

@@ -27,9 +27,20 @@
 (* value the model's computation gives it, written as a tuple of the       *)
 (* declaration's version, the context and what the position depends on:   *)
 (* the token prefix through it, or for `content` the call's input alone.   *)
-(* The model's sampling is the deterministic `NextToken`; a step may       *)
-(* carry drafted tokens, and a draft stands only when it equals the token  *)
-(* the model samples at the position before it (§5.2).                     *)
+(* The model's sampling is the deterministic `NextToken`.                  *)
+(*                                                                         *)
+(* A request's steps overlap: the schedule gives a running request a step  *)
+(* of at most `bound` positions past its committed positions and every     *)
+(* step still in flight, each step reserving private blocks for its whole  *)
+(* bound; the steps run on the device in issue order, each from the        *)
+(* progress the one before it left there, and their results land in that  *)
+(* order, each committing the positions that stood. A step computes the    *)
+(* record's tokens it reaches and, past them, tokens the device proposed;  *)
+(* a proposal stands only when it equals the token the model samples at    *)
+(* the position before it. The base never learns the proposals: a step's   *)
+(* result is the tokens it committed. The device's progress (`DevRec`,     *)
+(* `DevN`) runs ahead of the request's record by the steps that ran and    *)
+(* have not landed.                                                        *)
 (*                                                                         *)
 (* Each hazard is behaviour of an implementation that breaks one rule,     *)
 (* switched on by its name in `Hazards`; the suite shows each violates     *)
@@ -44,7 +55,8 @@ CONSTANTS
     NextToken(_),\* the token the model samples after a token sequence
     B,           \* positions per block
     MaxLen,      \* a request ends when its record holds this many tokens
-    MaxDrafts,   \* drafted tokens a step may verify
+    MaxBound,    \* the positions one step reserves at most
+    MaxInFlight, \* the steps a request may have in flight (a bound)
     Contexts,    \* the contexts the model declares
     Kind,        \* [Contexts -> {"append", "overwrite"}]
     Window,      \* [Contexts -> Nat]: the window's positions; 0 for none
@@ -121,7 +133,7 @@ VARIABLES
               \* snapshot at depth k*B per index
     live,     \* [Requests -> [Contexts -> Blocks \cup {None}]]: an overwritten
               \* context's private value
-    step,     \* [Requests -> step record, NoStep when none]: the step a request computes
+    steps,    \* [Requests -> Seq(step record)]: the steps in flight, in issue order
     bstate,   \* [Blocks -> {"free", "private", "shared"}]
     bkey,     \* [Blocks -> key, Nothing when none]
     bval,     \* [Blocks -> [Slots -> content, Nothing when none]]
@@ -131,7 +143,7 @@ VARIABLES
     ever,     \* every token prefix some request committed (history)
     seen      \* the behaviours reached, some by request (history, for the witnesses)
 
-vars == <<phase, rec, n, grp, tab, live, step, bstate, bkey, bval, bgrp, ver,
+vars == <<phase, rec, n, grp, tab, live, steps, bstate, bkey, bval, bgrp, ver,
           faults, moves, preempts, ever, seen>>
 blockVars == <<bstate, bkey, bval, bgrp>>
 
@@ -165,9 +177,32 @@ Empty == [c \in Contexts |-> [k \in Indices |-> None]]
 NoLive == [c \in Contexts |-> None]
 NoTab == [r \in Requests |-> Empty]
 
-\* No step under way: a record of the same fields, so that steps compare.
-NoStep == [on |-> FALSE, base |-> 0, top |-> 0, inputs |-> <<>>, fwd |-> FALSE,
-           blk |-> [c \in Appended |-> [k \in Indices |-> None]]]
+(***************************************************************************)
+(* Steps in flight.                                                        *)
+(***************************************************************************)
+
+\* A step the schedule gave: its bound and the blocks of each appended context
+\* it was issued over (`blk`); the device fills in the rest when it runs: the
+\* positions it computed from `base`, through `top`, over `inputs`, the
+\* positions `m` that stood and the record `out` they leave.
+Picked(k, t) == [bound |-> k, blk |-> [c \in Appended |-> t[c]], fwd |-> FALSE, base |-> 0,
+                 top |-> 0, inputs |-> <<>>, m |-> 0, out |-> <<>>]
+
+RECURSIVE SumBounds(_)
+SumBounds(s) == IF s = <<>> THEN 0 ELSE Head(s).bound + SumBounds(Tail(s))
+
+\* The positions a request's blocks are reserved for: past its committed
+\* positions, every step in flight at its bound.
+Upper(r) == n[r] + SumBounds(steps[r])
+
+\* The steps that ran on the device: a prefix of the steps in flight.
+Ran(r) == {i \in 1 .. Len(steps[r]) : steps[r][i].fwd}
+LastRan(r) == IF Ran(r) = {} THEN 0 ELSE Max(Ran(r))
+
+\* The device's progress: the record and the positions the steps that ran
+\* left, which the request's own lag by the steps that have not landed.
+DevRec(r) == IF LastRan(r) = 0 THEN rec[r] ELSE steps[r][LastRan(r)].out
+DevN(r) == IF LastRan(r) = 0 THEN n[r] ELSE steps[r][LastRan(r)].m
 
 \* The blocks freed when a request gives up everything it holds: its private
 \* blocks. Its shared blocks lose a holder and stay until reclaimed.
@@ -227,7 +262,7 @@ Admit(r) ==
                  THEN TheBlock(g, SnapKey(ver, c, rec[r], from(c))) ELSE None
     IN
     /\ phase[r] = "waiting"
-    /\ ~step[r].on
+    /\ steps[r] = <<>>
     /\ Room(g, Cardinality(Overwritten))
     \* Each overwritten context's value is copied from its snapshot into a
     \* private block of the request: copy-on-write.
@@ -246,85 +281,114 @@ Admit(r) ==
         /\ bgrp' = [b \in Blocks |-> IF \E c \in Overwritten : f[c] = b THEN g ELSE bgrp[b]]
         /\ bkey' = bkey
         /\ seen' = seen \cup (IF d > 0 THEN {"hit"} \cup (IF Overwritten # {} THEN {"snapshotHit"} ELSE {}) ELSE {})
-    /\ UNCHANGED <<rec, grp, step, ver, faults, moves, preempts, ever>>
+    /\ UNCHANGED <<rec, grp, steps, ver, faults, moves, preempts, ever>>
 
 (***************************************************************************)
-(* A step: the schedule gives a request tokens; the base adds that many    *)
-(* private positions (Pick); the runner computes them (Forward); the base  *)
-(* keeps what the step committed (Commit).                                 *)
+(* A step: the schedule gives a request a bound; the base reserves private *)
+(* blocks for that many positions past every step in flight (Pick); the    *)
+(* device computes the oldest step that has not run from its progress      *)
+(* (Forward); the oldest step's result lands and the base keeps what it    *)
+(* committed (Commit), or the request ends with steps in flight (Discard). *)
 (***************************************************************************)
 
-\* The indices of an appended context a step writes from position base+1 to top.
+\* The indices of an appended context positions base+1 .. top lie in.
 StepIndices(base, top) == {k \in Indices : (k - 1) * B < top /\ k * B > base}
 
+\* `ReserveLanded` reserves a step's positions past the committed ones alone,
+\* as if the steps in flight committed nothing.
 Pick(r) ==
-    LET L == Len(rec[r]) IN
     /\ phase[r] = "running"
-    /\ ~step[r].on
-    /\ \E k \in 1 .. (MaxLen - n[r]), d \in 0 .. MaxDrafts :
-        LET top == n[r] + k
-            need == {x \in Appended \X StepIndices(n[r], top) : tab[r][x[1]][x[2]] = None}
+    /\ Len(steps[r]) < MaxInFlight
+    /\ \E k \in 1 .. MaxBound :
+        LET from == IF "ReserveLanded" \in Hazards THEN n[r] ELSE Upper(r)
+            top == from + k
+            need == {x \in Appended \X StepIndices(from, top) : tab[r][x[1]][x[2]] = None}
         IN
-        \* Positions past the record are drafts: a prefill chunk carries none.
-        /\ IF d = 0 THEN top <= L ELSE top = L + d
+        /\ top <= MaxLen
         /\ Room(grp[r], Cardinality(need))
-        /\ \E ds \in [1 .. d -> Vocab], f \in [need -> FreeBlocks] :
+        /\ \E f \in [need -> FreeBlocks] :
             /\ Injective(f)
             /\ LET t == [c \in Contexts |-> [i \in Indices |->
                            IF <<c, i>> \in need THEN f[<<c, i>>] ELSE tab[r][c][i]]]
                IN
                /\ tab' = [tab EXCEPT ![r] = t]
-               /\ step' = [step EXCEPT ![r] =
-                     [on |-> TRUE, base |-> n[r], top |-> top,
-                      inputs |-> Prefix(rec[r], Min(L, top)) \o ds,
-                      fwd |-> FALSE,
-                      blk |-> [c \in Appended |-> t[c]]]]
+               /\ steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(k, t))]
             /\ bstate' = [b \in Blocks |-> IF \E x \in need : f[x] = b THEN "private" ELSE bstate[b]]
             /\ bgrp' = [b \in Blocks |-> IF \E x \in need : f[x] = b THEN grp[r] ELSE bgrp[b]]
             /\ UNCHANGED <<bkey, bval>>
-    /\ UNCHANGED <<phase, rec, n, grp, live, ver, faults, moves, preempts, ever, seen>>
+    /\ seen' = seen \cup (IF steps[r] # <<>> THEN {"overlapped"} ELSE {})
+    /\ UNCHANGED <<phase, rec, n, grp, live, ver, faults, moves, preempts, ever>>
 
-\* The runner writes the step's positions of every appended context into the
-\* blocks the step was given, and each overwritten context's value in place.
+\* How many proposals stand: a proposal stands while every one before it
+\* stood and it equals the token the model samples after its prefix.
+Accepted(inputs, L, top) ==
+    Max({a \in 0 .. (top - L) :
+            \A j \in 1 .. a : inputs[L + j] = NextToken(Prefix(inputs, L + j - 1))})
+
+\* The device computes the oldest step that has not run, from its progress:
+\* the positions from the device's committed ones through the step's bound,
+\* the record's tokens and past them the tokens it proposed (`ds`). It writes
+\* every appended context's positions into the blocks it was issued over, settles each
+\* overwritten value in place on the state after the positions that stood,
+\* and its progress advances by them. `KeepLive` leaves the value after every
+\* position the step computed, past rejected proposals.
 Forward(r) ==
-    LET s == step[r]
-        writes == {<<s.blk[x[1]][BlockOf(x[2])], SlotOf(x[2]), PosContent(ver, x[1], s.inputs, x[2])>> :
-                     x \in Appended \X ((s.base + 1) .. s.top)}
-                  \cup {<<live[r][c], 1, StateAt(ver, c, s.inputs, s.top)>> :
-                          c \in {c \in Overwritten : live[r][c] # None}}
-        target(b, j) == {w \in writes : w[1] = b /\ w[2] = j}
+    LET i == LastRan(r) + 1
+        s == steps[r][i]
+        base == DevN(r)
+        top == base + s.bound
+        dev == DevRec(r)
+        L == Len(dev)
     IN
-    /\ s.on
-    /\ ~s.fwd
-    \* A preempted request's step is discarded before it runs; `PreemptStep`
-    \* preempts a request whose step is under way and lets the step run.
+    /\ i <= Len(steps[r])
+    \* A preempted request's steps are discarded before they run; `PreemptStep`
+    \* preempts a request whose steps were given positions and lets them run.
     /\ phase[r] = "running" \/ "PreemptStep" \in Hazards
-    /\ bval' = [b \in Blocks |-> [j \in Slots |->
-                   IF target(b, j) # {} THEN (CHOOSE w \in target(b, j) : TRUE)[3] ELSE bval[b][j]]]
-    /\ step' = [step EXCEPT ![r] = IF phase[r] = "running" THEN [s EXCEPT !.fwd = TRUE] ELSE NoStep]
-    /\ UNCHANGED <<phase, rec, n, grp, tab, live, bstate, bkey, bgrp, ver, faults, moves, preempts, ever, seen>>
+    /\ \E ds \in [1 .. (IF top > L THEN top - L ELSE 0) -> Vocab] :
+        LET inputs == IF top > L THEN dev \o ds ELSE Prefix(dev, top)
+            m == IF top > L THEN L + Accepted(inputs, L, top) ELSE top
+            out == IF top < L THEN dev ELSE Prefix(inputs, m) \o <<NextToken(Prefix(inputs, m))>>
+            writes == {<<s.blk[x[1]][BlockOf(x[2])], SlotOf(x[2]), PosContent(ver, x[1], inputs, x[2])>> :
+                         x \in Appended \X ((base + 1) .. top)}
+                      \cup {<<live[r][c], 1,
+                              StateAt(ver, c, inputs, IF "KeepLive" \in Hazards THEN top ELSE m)>> :
+                              c \in {c \in Overwritten : live[r][c] # None}}
+            target(b, j) == {w \in writes : w[1] = b /\ w[2] = j}
+        IN
+        /\ bval' = [b \in Blocks |-> [j \in Slots |->
+                       IF target(b, j) # {} THEN (CHOOSE w \in target(b, j) : TRUE)[3] ELSE bval[b][j]]]
+        /\ steps' = [steps EXCEPT ![r] =
+                       IF phase[r] = "running"
+                       THEN [steps[r] EXCEPT ![i] = [s EXCEPT !.fwd = TRUE, !.base = base,
+                                 !.top = top, !.inputs = inputs, !.m = m, !.out = out]]
+                       ELSE Tail(steps[r])]
+        /\ seen' = seen \cup (IF base < n[r] + SumBounds(SubSeq(steps[r], 1, i - 1))
+                              THEN {"behind"} ELSE {})
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, bstate, bkey, bgrp, ver, faults, moves, preempts, ever>>
 
-\* How many drafted positions stand: a draft stands while every draft before
-\* it stood and it equals the token the model samples after its prefix.
-Accepted(s, L) ==
-    Max({a \in 0 .. (IF s.top > L THEN s.top - L ELSE 0) :
-            \A j \in 1 .. a : s.inputs[L + j] = NextToken(Prefix(s.inputs, L + j - 1))})
-
+\* The oldest step's result lands: the request commits the positions that
+\* stood and records the tokens they leave; it publishes the blocks they
+\* filled, keeps a snapshot at the deepest block boundary they crossed, drops
+\* what left a window, and releases the blocks no step in flight still has
+\* reserved. The positions the step computed past them are cleared where no
+\* later step that ran wrote them again.
 Commit(r) ==
-    LET s == step[r]
+    LET s == Head(steps[r])
+        rest == Tail(steps[r])
         g == grp[r]
-        L == Len(rec[r])
-        m == IF s.top < L THEN s.top ELSE L + Accepted(s, L)
-        \* The record gains the accepted drafts and the token sampled after them.
-        r2 == IF s.top < L THEN rec[r]
-              ELSE Prefix(s.inputs, m) \o <<NextToken(Prefix(s.inputs, m))>>
+        m == s.m
+        r2 == s.out
         \* `CommitAll` keeps every position of the step.
         kept == IF "CommitAll" \in Hazards THEN s.top ELSE m
+        \* The positions the steps still in flight have reserved, and those the
+        \* ones that ran have written.
+        reserved == kept + SumBounds(rest)
+        written == Max({kept} \cup {rest[j].top : j \in {j \in 1 .. Len(rest) : rest[j].fwd}})
         dropped(c, k) ==
             /\ c \in Appended
             /\ tab[r][c][k] # None
             /\ bstate[tab[r][c][k]] = "private"
-            /\ \/ (k - 1) * B >= kept
+            /\ \/ (k - 1) * B >= reserved
                \/ /\ Window[c] > 0
                   /\ k * B <= kept - Window[c] + (IF "WindowEarly" \in Hazards THEN 1 ELSE 0)
         unheld(c, k) ==
@@ -350,9 +414,11 @@ Commit(r) ==
                               tab[r][c][k] = b /\ full(c, k) /\ ~dup(c, k)}
         keyOf(b) == LET x == CHOOSE x \in Appended \X Indices : tab[r][x[1]][x[2]] = b
                     IN pubKey(x[1], x[2])
-        \* Positions past what was kept are dropped from the blocks that stay.
+        \* Positions the step computed past what was kept, which no later step
+        \* that ran wrote again, are dropped from the blocks that stay.
         clear(b, j) == \E c \in Appended, k \in Indices :
-                           tab[r][c][k] = b /\ (k - 1) * B + j > kept /\ (k - 1) * B + j <= s.top
+                           tab[r][c][k] = b
+                           /\ (k - 1) * B + j > written /\ (k - 1) * B + j <= s.top
         \* The snapshot: at the deepest block boundary the step crossed and
         \* committed. `SnapshotDraft` takes it at a boundary the step only computed.
         reach == IF "SnapshotDraft" \in Hazards THEN s.top ELSE m
@@ -361,11 +427,13 @@ Commit(r) ==
             IF dropped(c, k) \/ unheld(c, k) THEN None
             ELSE IF dup(c, k) THEN TheBlock(g, pubKey(c, k))
             ELSE tab[r][c][k]
+        \* A request that reaches its length ends, and the steps still in
+        \* flight behind it are discarded.
         done == Len(r2) >= MaxLen
-        rejected == s.top > L /\ m < s.top
+        rejected == s.top > Len(rec[r]) /\ m < s.top
     IN
     /\ phase[r] = "running"
-    /\ s.on
+    /\ steps[r] # <<>>
     /\ s.fwd
     /\ \E snaps \in SUBSET Overwritten :
         \* A snapshot is taken where the group has room for it; one it lacks
@@ -384,13 +452,6 @@ Commit(r) ==
                            IF c \in snaps /\ k * B = boundary THEN snapBlock(c)
                            ELSE IF c \in Appended THEN newTab(c, k)
                            ELSE tab[r][c][k]]]
-                   \* An overwritten value returns to the last committed
-                   \* position: the step's value at it. `KeepLive` keeps the
-                   \* value the step left, past rejected drafts.
-                   liveVal(c) == IF "KeepLive" \in Hazards THEN bval[live[r][c]][1]
-                                 ELSE StateAt(ver, c, s.inputs, m)
-                   isLive(b) == \E c \in Overwritten : live[r][c] = b
-                   liveOf(b) == CHOOSE c \in Overwritten : live[r][c] = b
                    ownFreed == IF done THEN (freed \cup PrivateOf(r)) \ published ELSE freed
                IN
                /\ bstate' = [b \in Blocks |->
@@ -407,7 +468,6 @@ Commit(r) ==
                      IF isSnap(b)
                      THEN [j \in Slots |-> IF j = 1 THEN StateAt(ver, snapOf(b), s.inputs, boundary) ELSE Nothing]
                      ELSE IF b \in ownFreed THEN Blank
-                     ELSE IF isLive(b) THEN [j \in Slots |-> IF j = 1 THEN liveVal(liveOf(b)) ELSE Nothing]
                      ELSE [j \in Slots |-> IF clear(b, j) THEN Nothing ELSE bval[b][j]]]
                /\ bgrp' = [b \in Blocks |->
                      IF isSnap(b) THEN g ELSE IF b \in ownFreed THEN None ELSE bgrp[b]]
@@ -416,16 +476,31 @@ Commit(r) ==
     /\ phase' = [phase EXCEPT ![r] = IF done THEN "done" ELSE "running"]
     /\ rec' = [rec EXCEPT ![r] = r2]
     /\ n' = [n EXCEPT ![r] = IF done THEN 0 ELSE kept]
-    /\ step' = [step EXCEPT ![r] = NoStep]
+    /\ steps' = [steps EXCEPT ![r] = IF done THEN <<>> ELSE rest]
     /\ ever' = ever \cup {Prefix(r2, i) : i \in 1 .. m}
     /\ seen' = seen
               \cup (IF rejected THEN {"rejected"} ELSE {})
               \cup (IF done THEN {"done"} ELSE {})
+              \cup (IF rest # <<>> /\ Head(rest).fwd THEN {"landedBehind"} ELSE {})
               \cup (IF \E c \in Appended, k \in Indices : unheld(c, k) THEN {"window"} ELSE {})
               \cup (IF \E c \in Appended, k \in Indices : dup(c, k) THEN {"deduplicated"} ELSE {})
               \cup (IF ("moved" \o r) \in seen THEN {"movedCommit"} ELSE {})
               \cup (IF ("faultKept" \o r) \in seen THEN {"faultCommit"} ELSE {})
     /\ UNCHANGED <<grp, ver, faults, moves, preempts>>
+
+\* The request ends while steps are in flight (a stop string matched, the
+\* client cancelled): no step in flight commits, and every block it reserved
+\* is released with the request's other private blocks. `DiscardKeeps` keeps
+\* the request's blocks.
+Discard(r) ==
+    /\ phase[r] = "running"
+    /\ steps[r] # <<>>
+    /\ IF "DiscardKeeps" \in Hazards THEN UNCHANGED <<tab, live, blockVars>> ELSE ReleaseAll({r})
+    /\ phase' = [phase EXCEPT ![r] = "done"]
+    /\ n' = [n EXCEPT ![r] = 0]
+    /\ steps' = [steps EXCEPT ![r] = <<>>]
+    /\ seen' = seen \cup {"discarded"}
+    /\ UNCHANGED <<rec, grp, ver, faults, moves, preempts, ever>>
 
 (***************************************************************************)
 (* What else happens to a request's contexts.                              *)
@@ -433,16 +508,16 @@ Commit(r) ==
 
 \* The schedule names a request as a victim: it gives up its private
 \* positions and continues later from shared blocks. `PreemptStep` preempts a
-\* request whose step was given positions and lets the step run.
+\* request whose steps were given positions and lets them run.
 Preempt(r) ==
     /\ phase[r] = "running"
-    /\ ~step[r].on \/ ("PreemptStep" \in Hazards /\ ~step[r].fwd)
+    /\ steps[r] = <<>> \/ ("PreemptStep" \in Hazards /\ Ran(r) = {})
     /\ preempts < MaxPreempts
     /\ ReleaseAll({r})
     /\ phase' = [phase EXCEPT ![r] = "waiting"]
     /\ n' = [n EXCEPT ![r] = 0]
     /\ preempts' = preempts + 1
-    /\ UNCHANGED <<rec, grp, step, ver, faults, moves, ever, seen>>
+    /\ UNCHANGED <<rec, grp, steps, ver, faults, moves, ever, seen>>
 
 \* The schedule names a shared block as a victim (`Victim::Block`): the base
 \* takes it only when no request holds it. `ReclaimHeld` takes a held one.
@@ -454,23 +529,23 @@ Reclaim(b) ==
     /\ bval' = [bval EXCEPT ![b] = Blank]
     /\ bgrp' = [bgrp EXCEPT ![b] = None]
     /\ seen' = seen \cup {"reclaimed"}
-    /\ UNCHANGED <<phase, rec, n, grp, tab, live, step, ver, faults, moves, preempts, ever>>
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, steps, ver, faults, moves, preempts, ever>>
 
-\* The steps under way are lost: a package trapped in them, or the engine
+\* The steps in flight are lost: a package trapped in them, or the engine
 \* process computing them was lost. The positions they were given are
-\* dropped; a request whose overwritten value the lost step already wrote in
+\* dropped; a request whose overwritten value a lost step already settled in
 \* place has lost it and starts again from what it can map. `FaultKeep` keeps
 \* that value; `FaultReleases` makes every request with a step start again.
 Fault ==
-    LET lost == {r \in Requests : step[r].on /\ phase[r] = "running"}
+    LET lost == {r \in Requests : steps[r] # <<>> /\ phase[r] = "running"}
         invalid == {r \in lost :
                        IF "FaultReleases" \in Hazards THEN TRUE
-                       ELSE step[r].fwd /\ Overwritten # {} /\ "FaultKeep" \notin Hazards}
+                       ELSE Ran(r) # {} /\ Overwritten # {} /\ "FaultKeep" \notin Hazards}
         kept == lost \ invalid
-        stepBlocks(r) == {tab[r][x[1]][x[2]] : x \in Appended \X {k \in Indices : (k - 1) * B >= step[r].base}} \ {None}
+        stepBlocks(r) == {tab[r][x[1]][x[2]] : x \in Appended \X {k \in Indices : (k - 1) * B >= n[r]}} \ {None}
         S == (UNION {PrivateOf(r) : r \in invalid}) \cup (UNION {stepBlocks(r) : r \in kept})
         clear(b, j) == \E r \in kept, c \in Appended, k \in Indices :
-                           tab[r][c][k] = b /\ (k - 1) * B + j > step[r].base
+                           tab[r][c][k] = b /\ (k - 1) * B + j > n[r]
     IN
     /\ faults < MaxFaults
     /\ lost # {}
@@ -478,7 +553,7 @@ Fault ==
                  IF r \in invalid THEN Empty
                  ELSE IF r \in kept
                  THEN [c \in Contexts |-> [k \in Indices |->
-                         IF c \in Appended /\ (k - 1) * B >= step[r].base THEN None ELSE tab[r][c][k]]]
+                         IF c \in Appended /\ (k - 1) * B >= n[r] THEN None ELSE tab[r][c][k]]]
                  ELSE tab[r]]
     /\ live' = [r \in Requests |-> IF r \in invalid THEN NoLive ELSE live[r]]
     /\ bstate' = FreeState(S)
@@ -488,7 +563,7 @@ Fault ==
     /\ bgrp' = FreeGrp(S)
     /\ phase' = [r \in Requests |-> IF r \in invalid THEN "waiting" ELSE phase[r]]
     /\ n' = [r \in Requests |-> IF r \in invalid THEN 0 ELSE n[r]]
-    /\ step' = [r \in Requests |-> IF r \in lost THEN NoStep ELSE step[r]]
+    /\ steps' = [r \in Requests |-> IF r \in lost THEN <<>> ELSE steps[r]]
     /\ faults' = faults + 1
     /\ seen' = seen \cup {("faultKept" \o r) : r \in {r \in kept : n[r] > 0}}
     /\ UNCHANGED <<rec, grp, ver, moves, preempts, ever>>
@@ -499,13 +574,13 @@ Fault ==
 Replace ==
     LET running == {r \in Requests : phase[r] = "running"} IN
     /\ ver < MaxVersions
-    /\ \A r \in Requests : ~step[r].on
+    /\ \A r \in Requests : steps[r] = <<>>
     /\ ReleaseAll(running)
     /\ ver' = ver + 1
     /\ phase' = [r \in Requests |-> IF r \in running THEN "waiting" ELSE phase[r]]
     /\ n' = [r \in Requests |-> IF r \in running THEN 0 ELSE n[r]]
     /\ seen' = seen \cup {"replaced"}
-    /\ UNCHANGED <<rec, grp, step, faults, moves, preempts, ever>>
+    /\ UNCHANGED <<rec, grp, steps, faults, moves, preempts, ever>>
 
 \* A request changes groups at a step boundary (the schedule returned it in
 \* another group's batch). Its blocks are brought to the other group's
@@ -519,7 +594,7 @@ Move(r, g2) ==
     IN
     /\ g2 # grp[r]
     /\ moves < MaxMoves
-    /\ ~step[r].on
+    /\ steps[r] = <<>>
     /\ phase[r] # "done"
     /\ grp' = [grp EXCEPT ![r] = g2]
     /\ moves' = moves + 1
@@ -551,7 +626,7 @@ Move(r, g2) ==
                                   ELSE IF b \in S THEN None ELSE bgrp[b]]
             /\ UNCHANGED <<phase, n>>
             /\ seen' = seen \cup (IF n[r] > 0 THEN {("moved" \o r)} ELSE {})
-    /\ UNCHANGED <<rec, step, ver, faults, preempts, ever>>
+    /\ UNCHANGED <<rec, steps, ver, faults, preempts, ever>>
 
 (***************************************************************************)
 (* The specification.                                                      *)
@@ -564,7 +639,7 @@ Init ==
     /\ grp = Home
     /\ tab = NoTab
     /\ live = [r \in Requests |-> NoLive]
-    /\ step = [r \in Requests |-> NoStep]
+    /\ steps = [r \in Requests |-> <<>>]
     /\ bstate = [b \in Blocks |-> "free"]
     /\ bkey = [b \in Blocks |-> Nothing]
     /\ bval = [b \in Blocks |-> Blank]
@@ -578,7 +653,7 @@ Init ==
 
 Next ==
     \/ \E r \in Requests :
-          \/ Admit(r) \/ Pick(r) \/ Forward(r) \/ Commit(r) \/ Preempt(r)
+          \/ Admit(r) \/ Pick(r) \/ Forward(r) \/ Commit(r) \/ Discard(r) \/ Preempt(r)
           \/ \E g \in Groups : Move(r, g)
     \/ \E b \in Blocks : Reclaim(b)
     \/ Fault

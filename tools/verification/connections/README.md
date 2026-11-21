@@ -1,6 +1,6 @@
 # The Connections machine design model
 
-The formal model of `specs/core.md` §3.6 and §6.2 (`Connections`, in the state-holding daemon): listener and outbound connection lifecycle (`Accept`, `Connect`, `CloseConn`), reading socket bytes into daemon-owned shared-memory receive buffers (`SocketRead`), engine-side `Handler::accept` mapping and consumption offset commits (`AcceptStart`, `AcceptNeedMore`, `AcceptCommit`), `Handler::respond` outbound buffering and OS socket writes or write-error closure (`HandlerRespond`, `SocketWrite`, `WriteError`), daemon `exec` handover (`DaemonExecStart`, `DaemonExecFinish`), and engine loss and recovery (`LoseEngine`, `RestartEngine`). Nothing here needs a device.
+The formal model of `specs/core.md` §3.6 and §6.2 (`Connections`, in the state-holding daemon): listener and outbound connection lifecycle (`Accept`, `Connect`, `CloseConn`), reading socket bytes into daemon-owned shared-memory receive buffers (`SocketRead`), engine-side `Handler::accept` mapping and consumption offset commits (`AcceptStart`, `AcceptNeedMore`, `AcceptCommit`), `Handler::respond` outbound buffering and OS socket writes or write-error closure (`HandlerRespond`, `SocketWrite`, `WriteError`), the listeners' intake (`Take`, `Untake`, `StopIntake`, `ResumeIntake`), daemon `exec` handover (`DaemonExecStart`, `DaemonExecFinish`), and engine loss and recovery (`LoseEngine`, `RestartEngine`). Nothing here needs a device.
 
 ## Layout
 
@@ -18,6 +18,7 @@ The formal model of `specs/core.md` §3.6 and §6.2 (`Connections`, in the state
 | C1 (`C1_InboundOrder`, `C1_Delivered`) | Every byte read on a connection is delivered to `Handler::accept` in exact order at most once (safety) and eventually delivered unless closed (liveness) | Safety proved (TLAPS + in-place Verus on `core/src/connections.rs`); liveness checked (TLC) |
 | C2 (`C2_OutboundOrder`, `C2_WrittenOrClosed`) | Every byte returned by `Handler::respond` is written out on the socket in exact order at most once (safety) and eventually written out or else the connection is closed (liveness) | Safety proved (TLAPS + in-place Verus on `core/src/connections.rs`); liveness checked (TLC) |
 | C3 (`C3_ListenersKept`, `C3_Survival`, `C3_ExecFinishes`, `C3_EngineRecovers`) | Daemon `exec` and engine loss preserve every listener, every open connection, and every received/queued byte and offset; exec finishes and lost engines restart | Safety proved (TLAPS + in-place Verus on `core/src/connections.rs`); liveness checked (TLC) |
+| C4 (`C4_HandoverHoldsTaken`) | The OS backend takes a connection from a listener's backlog only under a take the machine granted (`Take`, settled by `Accept` or `Untake`); an exec's first transition stops the intake (`StopIntake`) and `DaemonExecStart` holds only once no take is outstanding, so every connection the kernel handed the image is in the handover and every later one waits in the backlog of the listener the next image inherits | Safety proved (TLAPS + in-place Verus on `core/src/connections.rs`, `lemma_conn_exec_holds_every_taken_connection`); checked by TLC and the Rust trace alignment |
 
 | Configuration | What it searches |
 | --- | --- |

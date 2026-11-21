@@ -6,7 +6,7 @@ The model of the context layer of `specs/design.md` §6.2 to §6.4: the operatio
 
 | Folder | What it holds |
 | --- | --- |
-| `model/` | `Contexts.tla`: requests with their records, the contexts a model declares (`append` or `overwrite`, with `window` and `content`), and the base's operations on them: `Admit` (map by key, the deepest position every context reaches; an overwritten value copied from its snapshot), `Pick` (add private positions for the tokens the schedule gave, drafts among them), `Forward` (the runner writes the step's positions and each overwritten value in place), `Commit` (keep what stood, drop the rest, publish filled blocks, take a snapshot at the deepest boundary committed, drop what left a window), `Preempt` (`Victim::Request`), `Reclaim` (`Victim::Block`), `Fault` (the steps under way lost to a package's trap or a lost engine), `Replace` (a package replaced by one whose declaration changed) and `Move` (a request changes groups and its blocks, snapshots and overwritten values go with it). The buffer pool below is abstracted to its contract: a block is free, private or shared, lies in one group's memory, and each group holds a bounded number. Each hazard is behaviour that breaks one rule, switched on by its name in `Hazards`. `ContextsTrace.tla`: trace-alignment harness checking JSONL runs of `uniserve-core::Contexts` as behaviours of `Contexts` |
+| `model/` | `Contexts.tla`: requests with their records, the contexts a model declares (`append` or `overwrite`, with `window` and `content`), and the base's operations on them: `Admit` (map by key, the deepest position every context reaches; an overwritten value copied from its snapshot), `Pick` (reserve private positions for a step's bound past the committed positions and every step in flight; several steps of a request are in flight at once, in issue order), `Forward` (the device computes the oldest step that has not run from its progress: the record's tokens and past them its own proposals, writes the step's positions, and settles each overwritten value on the state after the positions that stood), `Commit` (the oldest step lands: record the tokens it committed, publish filled blocks, take a snapshot at the deepest boundary committed, drop what left a window, release what no step in flight still reserves), `Discard` (a request ends with steps in flight: none commits and every reservation is released), `Preempt` (`Victim::Request`), `Reclaim` (`Victim::Block`), `Fault` (the steps under way lost to a package's trap or a lost engine), `Replace` (a package replaced by one whose declaration changed) and `Move` (a request changes groups and its blocks, snapshots and overwritten values go with it). The buffer pool below is abstracted to its contract: a block is free, private or shared, lies in one group's memory, and each group holds a bounded number. Each hazard is behaviour that breaks one rule, switched on by its name in `Hazards`. `ContextsTrace.tla`: trace-alignment harness checking JSONL runs of `uniserve-core::Contexts` as behaviours of `Contexts` |
 | `properties/` | `ContextSafety.tla`: `Coherent`, `Retained`, `Keyed`, `Snapshotted`, `Isolated`, `Bounded` as invariants and `HandoffKeeps`, `FaultKeeps` as action properties; `ContextWitness.tla`: behaviours the design must reach, each stated as never happening so that TLC reports it; `properties.toml` lists them |
 | `configs/` | The configurations TLC searches (`MC_*.tla`, `MC_*.cfg`) |
 | `proof/` | Unbounded TLAPS safety proof under `Assumptions == Design /\ Sizes`: `ContextInductive.tla` (`IndInv`), `ContextProof.tla` (initiation `InitInv`, safety implication `InvSafe`, and shared arithmetic/set/sequence lemmas), `ContextStep1.tla` (`StepAdmit`, `StepPick`, `StepForward`), `ContextStep2.tla` (`StepCommit`), `ContextStep3.tla` (`ReleaseAllPreserves`, `StepPreempt`, `StepReplace`, `StepReclaim`, `StepFault`, `StepMove`), and `ContextStep.tla` (`Step`, `Invariant`, `Safe`, `HandoffSafe`, `FaultSafe`) |
@@ -23,6 +23,10 @@ The model of the context layer of `specs/design.md` §6.2 to §6.4: the operatio
 | `Bounded` | A group holds no more blocks than its memory |
 | `HandoffKeeps` | A request that changes groups keeps every position it holds: it computes nothing again |
 | `FaultKeeps` | A lost step costs a request only the positions it was given, unless it overwrote a value in place |
+| `Reserved` | Every position past a running request's committed ones through the bound of its steps in flight lies in a private block of its own: a step's positions are covered whatever the steps before it commit, all its proposals standing included |
+| `Published` | A shared block of a prefix or a snapshot holds positions some request committed: a step in flight publishes nothing |
+| `Recorded` | A request's record grows only by tokens the model samples |
+| `Released` | A request that is not running holds no step in flight and no private block |
 
 | Hazard | The rule it breaks | Violates |
 | --- | --- | --- |
@@ -37,6 +41,8 @@ The model of the context layer of `specs/design.md` §6.2 to §6.4: the operatio
 | `PreemptStep` | A request is preempted only at a step boundary | `Isolated` |
 | `MoveAppended` | Every context travels with a request that changes groups | `HandoffKeeps` |
 | `FaultReleases` | A lost step releases only what it invalidated | `FaultKeeps` |
+| `ReserveLanded` | A step reserves its bound past every step in flight at its bound | `Reserved` |
+| `DiscardKeeps` | A request that ends with steps in flight releases what they reserved | `Released` |
 
 | Configuration | What it searches |
 | --- | --- |
@@ -52,9 +58,10 @@ The model of the context layer of `specs/design.md` §6.2 to §6.4: the operatio
 | Action | Where the tree performs it |
 | --- | --- |
 | `Admit` | The scheduler's admission: the deepest boundary every class accepts (`backends/engine/src/scheduler/kv/tables.rs`, `lookup`, `admission_requests`), its live block of each overwritten context, a private block of the context's class at `LIVE` in its table, and a recurrent state restored from the checkpoint its prefix ends at into it (`first_call_asks`, `restored`, `holds_state`, the batch's `StateCopy`) |
-| `Pick` | The blocks of a call's positions (`first_call_asks`, `units_asked`), allocated by the buffer pool (`Allocate`) |
-| `Forward` | The runner's forward over the slot's tables, the live block of each overwritten context written in place (`backends/engine/src/runner/causal_lm.rs`, `columns::fill_state`) |
-| `Commit` | `commit_filled` and `give_up_behind` (`tables.rs`): full blocks and the checkpoint the call kept published under their keys, what left a window released; a verification's accepted tokens alone advance the recurrent state: the live block is settled on the block of the state after its last accepted token (`speculation.rs`) |
+| `Pick` | The blocks of a call's positions at its bound (`next_call`, `first_call_asks`, `units_asked`), allocated by the buffer pool (`Allocate`), behind the calls in flight (`Request::pipelines`) |
+| `Forward` | The runner's forward from the slot's progress on the device (`prepare_inputs`), over the slot's tables, the live block of each overwritten context settled on the state after the last accepted token (`backends/engine/src/runner/step/speculation.rs`, `columns::fill_state`) |
+| `Commit` | The landing of a call's output (`update_decode`): `commit_filled` and `give_up_behind` (`commits.rs`), full blocks and the checkpoint the call kept within its landed tokens published under their keys, what left a window released, the call's rejected positions given back to the bound of the calls behind it |
+| `Discard` | A request that finishes while calls are in flight: their outputs are dropped and its blocks released |
 | `Preempt` | `Victim::Request`: the request ends as migratable and is submitted again with its tokens (`backends/engine/src/scheduler/schedule.rs`, `preempt`) |
 | `Reclaim` | `Victim::Block`: a block of the shortage's blocks, evicted by key only while no request holds it (`Kv::blocks`, `Kv::victim`, `backends/engine/src/scheduler/kv/cache.rs`) |
 | `Fault` | A scheduling policy that traps is instantiated again and its requests keep their blocks (`policy_failed`); a lost engine ends its requests as migratable, which resume from what they committed |

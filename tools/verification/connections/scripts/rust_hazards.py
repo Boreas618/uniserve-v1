@@ -213,7 +213,17 @@ fn main() {
     let mut obs_responded: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
     let mut obs_written: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
 
-    // Accept conn 1 and dial conn 2.
+    // Accept conn 1 under a granted take and dial conn 2.
+    step_and_check(
+        &mut m,
+        Input::Take { listener: 1 },
+        &init_listeners,
+        &conns,
+        &mut obs_read,
+        &mut obs_delivered,
+        &mut obs_responded,
+        &mut obs_written,
+    );
     step_and_check(
         &mut m,
         Input::Accept {
@@ -340,6 +350,16 @@ fn main() {
 
     // Daemon exec with open connections, non-empty rx_buf/tx_buf, and rx_off > 0, tx_off > 0
     // (covers DropConnOnExec, DropBufOnExec, ResetTxOffOnExec).
+    step_and_check(
+        &mut m,
+        Input::StopIntake,
+        &init_listeners,
+        &conns,
+        &mut obs_read,
+        &mut obs_delivered,
+        &mut obs_responded,
+        &mut obs_written,
+    );
     step_and_check(
         &mut m,
         Input::DaemonExecStart,

@@ -70,8 +70,8 @@ LEMMA InitInv == Init => IndInv
     OBVIOUS
   <1>1. TypeOK
     BY Assumptions DEF Init, TypeOK, Sizes, ConnStates, FlightRecs, NoFlight
-  <1>2. C1_InboundOrder /\ C2_OutboundOrder /\ C3_ListenersKept
-    BY DEF Init, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept
+  <1>2. C1_InboundOrder /\ C2_OutboundOrder /\ C3_ListenersKept /\ C4_HandoverHoldsTaken
+    BY DEF Init, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken
   <1>3. FlightInv
     BY DEF Init, FlightInv, NoFlight
   <1> QED
