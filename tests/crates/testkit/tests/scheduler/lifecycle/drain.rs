@@ -543,3 +543,37 @@ fn a_drained_request_whose_chunk_failed_commits_nothing_of_it() {
         "nothing of the failed chunk is committed"
     );
 }
+
+/// A request that continues another epoch's state, under that epoch's seed, leaves as migratable
+/// without committing its tails: its keys name the other epoch's kernels, which did not compute
+/// the blocks it holds here, so no block of it becomes a shared block under such a key. A request
+/// under this epoch's own seeds commits its tails as it leaves
+/// (`a_migrated_request_clones_its_committed_tail_and_continues_from_it`).
+#[test]
+fn a_request_continuing_another_epochs_state_commits_no_tail_as_it_leaves() {
+    let mut harness = Deployment::tokens().build();
+    let mut request = token(1, 6, BUDGET);
+    request.cache.state_seeds = vec![[7; 32]];
+    let id = harness.submit(request);
+    harness.run_until(20, |harness| harness.tokens(id).len() >= 2);
+
+    let replied = harness.drain(Instant::now(), false);
+    assert!(replied_within(&mut harness, &replied, 10));
+    assert!(drained(harness.events(id).last()));
+    harness.run_until(10, |harness| {
+        harness
+            .taken()
+            .iter()
+            .any(|request| matches!(request, Request::Detach { .. }))
+    });
+
+    let committed: Vec<Key> = harness
+        .taken()
+        .into_iter()
+        .filter_map(|request| match request {
+            Request::Commit { key, .. } => Some(key),
+            _ => None,
+        })
+        .collect();
+    assert!(committed.is_empty(), "committed {committed:?}");
+}

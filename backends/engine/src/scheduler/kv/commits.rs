@@ -586,7 +586,10 @@ impl Kv {
     /// §4.3): every complete block not committed yet and each full-attention and sliding-window
     /// class's partial last block under its tail key, whatever the write switches say; and its
     /// recurrent-state base, when the target wrote it and no refill lags behind it. A request
-    /// whose blocks have no keys commits nothing.
+    /// whose blocks have no keys commits nothing, and neither does one that continues another
+    /// epoch's state (`CachePolicy::state_seeds`): its keys are rooted at that epoch's seed, which
+    /// names that epoch's kernels, while this epoch's kernels computed the blocks, so publishing
+    /// them would give a key content its kernels did not write.
     pub(crate) fn commit_tails(
         &mut self,
         request: &mut Request,
@@ -594,7 +597,10 @@ impl Kv {
         _config: &SchedulerConfig,
     ) -> Vec<runtime::Request> {
         self.extend_keys(request, groups);
-        if !keyed(request) || request.unwritten {
+        let continues_other_epoch = request
+            .generation()
+            .is_some_and(|input| !input.cache.state_seeds.is_empty());
+        if !keyed(request) || request.unwritten || continues_other_epoch {
             return Vec::new();
         }
         // The base is committed only when it holds the state at its block's boundary: an imported
