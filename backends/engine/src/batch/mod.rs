@@ -1112,6 +1112,7 @@ impl Batch {
             "a batch carries two calls on one slot"
         );
         self.columns.check(&self.shape)?;
+        self.columns.check_call_slots()?;
         self.columns.check_state_copies(&slots)
     }
 
@@ -1286,6 +1287,50 @@ impl Columns {
 
     /// Checks the recurrent-state restores against the calls of the batch: a restore runs on the
     /// slot of one of the batch's calls, and a slot restores at most once.
+    /// Checks that every call's rows and commit run on the call's slot: each call owns rows of
+    /// the batch that no other call owns, each of them on the call's slot ([`Columns::slots`]),
+    /// and its commit names that slot or commits nothing (a negative slot).
+    ///
+    /// A runner checks a call's writes against the call's slot (the call's entries of the
+    /// device block table), while the device gathers a row's page tables, slot state and
+    /// recurrent state by the row's slot and commits at the commit's: a row on another slot than
+    /// its call's would write entries the check never saw, and a commit on another slot would
+    /// advance another request.
+    fn check_call_slots(&self) -> ValidationResult<()> {
+        let (rows, calls) = (self.rows(), self.calls());
+        let mut owner = vec![None; rows];
+
+        for (index, call) in self.rows.calls.iter().enumerate() {
+            let owned = call.rows.start as usize..call.rows.end as usize;
+            ensure_valid!(
+                owned.start <= owned.end && owned.end <= rows,
+                "call {index} owns rows {:?} of a batch of {rows} rows",
+                call.rows
+            );
+
+            for row in owned {
+                ensure_valid!(
+                    owner[row].replace(index).is_none(),
+                    "row {row} belongs to two calls of the batch"
+                );
+                ensure_valid!(
+                    i64::from(self.slots[row]) == i64::from(call.slot),
+                    "row {row} of call {index} on slot {} runs on slot {}",
+                    call.slot,
+                    self.slots[row]
+                );
+            }
+
+            let committed = self.commit[uniserve::sampling::commit::column::SLOT * calls + index];
+            ensure_valid!(
+                committed < 0 || committed == i64::from(call.slot),
+                "call {index} on slot {} commits on slot {committed}",
+                call.slot
+            );
+        }
+        Ok(())
+    }
+
     fn check_state_copies(&self, slots: &HashSet<u32>) -> ValidationResult<()> {
         let mut restored = HashSet::with_capacity(self.state_copies.len());
         for copy in &self.state_copies {
@@ -1358,7 +1403,6 @@ mod tests {
     fn verification() -> Batch {
         let tokens = 5;
         let rows = 3;
-        let calls = 2;
 
         Batch {
             id: BatchId(4),
@@ -1396,7 +1440,7 @@ mod tests {
                 slots: vec![1, 1, 2],
                 parameters: vec![0.0; rows * PARAMETER_COLUMNS as usize],
                 draws: vec![DrawAddress::default(); rows],
-                commit: vec![0; COMMIT_FIELDS * calls],
+                commit: commit(&[1, 2]),
                 page_size: 16,
                 max_kv_len: 4096,
                 ..Columns::default()
@@ -1404,6 +1448,14 @@ mod tests {
             media: Vec::new(),
             new_slots: Vec::new(),
         }
+    }
+
+    /// The commit table of calls on `slots`, every other field zero.
+    fn commit(slots: &[i64]) -> Vec<i64> {
+        let mut table = vec![0; COMMIT_FIELDS * slots.len()];
+        let at = uniserve::sampling::commit::column::SLOT * slots.len();
+        table[at..at + slots.len()].copy_from_slice(slots);
+        table
     }
 
     fn refusal(batch: &Batch) -> String {
@@ -1431,6 +1483,33 @@ mod tests {
         let mut per_row_commit = verification();
         per_row_commit.columns.commit = vec![0; COMMIT_FIELDS * 3];
         assert!(refusal(&per_row_commit).contains("commit"));
+    }
+
+    /// A call's rows run on its slot and belong to it alone, and its commit names its slot or
+    /// commits nothing: the device gathers a row's tables and state by the row's slot and commits
+    /// at the commit's, while a call's writes are checked against the call's.
+    #[test]
+    fn a_row_or_a_commit_on_another_slot_than_its_call_s_is_refused() {
+        let mut moved = verification();
+        moved.columns.slots[1] = 2;
+        assert!(refusal(&moved).contains("row 1 of call 0 on slot 1 runs on slot 2"));
+
+        let mut shared = verification();
+        shared.columns.rows.calls[1].rows = 1..3;
+        assert!(refusal(&shared).contains("row 1 belongs to two calls"));
+
+        let mut outside = verification();
+        outside.columns.rows.calls[1].rows = 2..4;
+        assert!(refusal(&outside).contains("call 1 owns rows 2..4 of a batch of 3 rows"));
+
+        let mut committed = verification();
+        committed.columns.commit = commit(&[2, 2]);
+        assert!(refusal(&committed).contains("call 0 on slot 1 commits on slot 2"));
+
+        // A commit of no slot commits nothing.
+        let mut inert = verification();
+        inert.columns.commit = commit(&[-1, 2]);
+        inert.check().unwrap();
     }
 
     /// The counts must fit the shape the bucket is chosen by, and a token batch names one call
