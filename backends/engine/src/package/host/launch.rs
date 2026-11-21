@@ -665,6 +665,14 @@ impl TensorHost {
         self.resolve_tensor(handles, handle)
     }
 
+    /// `Tensor::copy_from`: the elements of `from` copied into `to`, converted to `to`'s
+    /// element type. `to` keeps its shape, which `from` must have, and its own storage: a
+    /// declared tensor gets storage of its declared shape and element type first, so the
+    /// source's storage never becomes the target's (a read-only source never becomes a
+    /// writable tensor), and a lent target is written where it is.
+    ///
+    /// A host source copied into a declared tensor while the model opens is published as a
+    /// constant of the weight store instead: new retained storage holding the source's bytes.
     fn copy(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
@@ -689,58 +697,63 @@ impl TensorHost {
         {
             return Ok(());
         }
-        // Materializing or copying into a freshly declared tensor binds directly onto device.
-        if let Some(Slot::Declared {
-            dtype: target_dt, ..
-        }) = slot_ref(handles, to)
+
+        let (shape, element, declared) = match slot_ref(handles, to) {
+            Some(Slot::Declared { shape, dtype }) => (shape.clone(), *dtype, true),
+            Some(Slot::Bound(dst)) => (dst.dims().to_vec(), dst.dtype(), false),
+            None => return Err(format!("no tensor is named {to}")),
+        };
+        if src.dims() != shape.as_slice() {
+            return Err(format!(
+                "copy_from: tensor {from} of {:?} into tensor {to} of {shape:?}",
+                src.dims()
+            ));
+        }
+
+        if declared
+            && matches!(src.device(), Device::Cpu)
+            && let Ok(loader) = self.loader()
         {
-            let target_dt = *target_dt;
-            let moved = if matches!(src.device(), Device::Cpu) {
-                if let Ok(loader) = self.loader() {
-                    let typed = if src.dtype() == target_dt {
-                        src.clone()
-                    } else {
-                        src.to_dtype(target_dt)
-                            .map_err(|error| format!("copy to dtype: {error}"))?
-                    };
-                    let bytes = read_bytes_of(&typed)?;
-                    loader
-                        .constant(
-                            &format!("open.const.{to}"),
-                            target_dt,
-                            typed.shape(),
-                            &bytes,
-                            "package::open",
-                        )
-                        .map_err(|error| format!("publish constant: {error}"))?
-                } else {
-                    let device = match ops::compute::device() {
-                        Ok(Some(id)) => ops::cuda(id.0 as usize),
-                        Ok(None) => ops::meta(),
-                        Err(_) => Device::Cpu,
-                    };
-                    src.to_device(&device)
-                        .and_then(|t| {
-                            if t.dtype() == target_dt {
-                                Ok(t)
-                            } else {
-                                t.to_dtype(target_dt)
-                            }
-                        })
-                        .map_err(|error| format!("copy to device: {error}"))?
-                }
-            } else {
-                src.contiguous().map_err(|error| format!("copy: {error}"))?
-            };
-            return self.bind(handles, to, moved);
+            let typed = src
+                .to_dtype(element)
+                .map_err(|error| format!("copy to dtype: {error}"))?;
+            let bytes = read_bytes_of(&typed)?;
+            let published = loader
+                .constant(
+                    &format!("open.const.{to}"),
+                    element,
+                    typed.shape(),
+                    &bytes,
+                    "package::open",
+                )
+                .map_err(|error| format!("publish constant: {error}"))?;
+            return self.bind(handles, to, published);
         }
+
         let dst = self.storage(handles, to)?;
-        if matches!(dst.device(), Device::Cpu) || matches!(src.device(), Device::Cpu) {
-            let moved = src
-                .to_device(dst.device())
-                .map_err(|error| format!("copy to device: {error}"))?;
-            return self.bind(handles, to, moved);
+        if matches!(dst.device(), Device::Cpu) {
+            // A host tensor's elements are a typed vector that no kernel writes in place: the
+            // target takes a copy of its own, never the source's vector.
+            let copied = match src.device() {
+                Device::Cpu => src.copy(),
+                _ => src.to_device(&Device::Cpu),
+            }
+            .and_then(|copied| copied.to_dtype(element))
+            .map_err(|error| format!("copy to the host: {error}"))?;
+            return self.bind(handles, to, copied);
         }
+
+        // A host source is moved to the target's device and converted to its element type
+        // first; the copy then writes the target's own storage.
+        let src = match src.device() {
+            Device::Cpu => src
+                .to_device(dst.device())
+                .map_err(|error| format!("copy to device: {error}"))?,
+            _ => src,
+        };
+        let src = src
+            .to_dtype(element)
+            .map_err(|error| format!("copy to dtype: {error}"))?;
         let dst_op = ops::operand(&dst).map_err(|error| error.to_string())?;
         let src_op = ops::operand(&src).map_err(|error| error.to_string())?;
         ops::call::<ops::copy_strided::CopyStrided>(ops::copy_strided::Args {

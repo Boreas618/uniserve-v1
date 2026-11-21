@@ -708,9 +708,16 @@ impl ShapeHost {
             self.rows.insert(context, (src.shape, src.dtype));
             return Ok(());
         }
-        // Regular tensor copy (used by `ToDevice`, `InvFreq`, `Cat`, `Concat`, `SliceSet`).
+        // Regular tensor copy (used by `ToDevice`, `InvFreq`, `Cat`, `Concat`, `SliceSet`): the
+        // target keeps its shape, which the source must have, as the CUDA host's copy requires.
         let mut dst = meta_ref(handles, to)?.clone();
-        if src.host_bytes.is_some() && dst.shape == src.shape && dst.dtype == src.dtype {
+        if dst.shape != src.shape {
+            return Err(format!(
+                "copy_from: tensor {from} of {:?} into tensor {to} of {:?}",
+                src.shape, dst.shape
+            ));
+        }
+        if src.host_bytes.is_some() && dst.dtype == src.dtype {
             dst.host_bytes = src.host_bytes;
             handles
                 .rebind(
