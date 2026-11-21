@@ -1,6 +1,6 @@
 # media
 
-Host media of the main process: H.264/AAC output encoding and MP4 muxing, conditional media reading (images, audio tracks and reference videos), and the host resamplers model conditioning uses. The crate is called by the engine's media runner (`crates/engine/src/runner/media.rs`) on the main process's blocking thread pool, and its probe by the server's condition checks.
+Host media of the main process: H.264/AAC output encoding and MP4 muxing, conditional media reading (images, audio tracks and reference videos), and the host resamplers model conditioning uses. The crate is called by the engine's host media object (`backends/engine/src/package/media.rs`), which serves the deployment's processors and handlers, and by the evaluation tools (`tools/eval/src/media.rs`).
 
 ## Native dependency
 
@@ -18,7 +18,7 @@ The `uniserve-media` binary (`cargo build -p media --bin uniserve-media --featur
 
 The parent bounds the child (`limits`): every call has a deadline (`CALL_DEADLINE`, or a container probe's own timeout) at which the child stops reading and decoding media, through FFmpeg's interrupt callback, its input reads and its demux and decode loops, and fails the call; a child that has not answered `CALL_GRACE` later is killed and reaped before the call reports its failure. The child runs within an address-space limit (`CHILD_ADDRESS_SPACE`) and a CPU-time limit it rearms before each call (`CALL_CPU`). A call whose child crashed or was ended is reported failed and never sent again, since media that crashes one child would crash the next; the next call spawns a fresh child.
 
-`codec::require_codecs` opens both output encoders with their declared options, so a runtime that lacks libx264 or the AAC encoder fails at start, by name.
+`codec::require_codecs` opens both output encoders with their declared options and fails naming one the runtime lacks (`Error::MissingCodec`). No serving process calls it when it starts, since the media child starts with the first media call; an encode on a runtime without an encoder fails with the same error, by name.
 
 ## Encoders
 
