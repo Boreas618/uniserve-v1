@@ -87,7 +87,7 @@ mod update;
 
 pub(crate) use self::barrier::LaunchBarrier;
 pub(crate) use self::update::input_bound;
-pub(crate) use self::update::{Chosen, Retargeted};
+pub(crate) use self::update::{Chosen, RetargetPlan, Retargeted};
 use self::update::{
     Cuda, Prepared, Read, State, Update, acquire_rehearsal_memory, backend, begin_preparing,
     bracket, check_prepared_copies, check_steady_for_next, first_uses, host_rows, host_tokens,

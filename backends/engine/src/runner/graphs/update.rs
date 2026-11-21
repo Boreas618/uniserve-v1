@@ -11,6 +11,7 @@ use ops::moe::ExchangeTransport;
 use ops::{Context, Generation, Group};
 use platform::{DeviceAllocation, DeviceRange, Event, Stream};
 use proto::report::KernelLaunch;
+use tensor::backend::Recording;
 use tensor::{Device, Tensor};
 
 use super::capture::Executable;
@@ -188,31 +189,75 @@ pub struct Graph {
     pub(super) costs: Costs,
 }
 
+/// Off-thread plan for retargeting one serving graph to a new kernel-source generation.
+///
+/// Created on the worker thread without calling CUDA (`ops::clone_templates` clones only template
+/// handles), then executed on the background capture thread pool so cloning and patching CUDA
+/// graph templates never stalls serving decode steps.
+pub(crate) struct RetargetPlan {
+    table: Table,
+    prints: Vec<u64>,
+    retained: Vec<ops::fingerprint::Owner>,
+    copies: Copies,
+    outputs: Vec<Tensor>,
+    next: Arc<Generation>,
+    costs: Costs,
+    templates: Option<(
+        Box<dyn Recording>,
+        Vec<Arc<ops::Image>>,
+        Vec<(Arc<ops::Image>, Arc<ops::Image>)>,
+    )>,
+    pre_instantiate: bool,
+}
+
+impl RetargetPlan {
+    /// Clones and retargets the CUDA graph templates and optionally pre-instantiates hot buckets.
+    ///
+    /// # Errors
+    ///
+    /// Returns any CUDA driver error from cloning, retargeting, or instantiating the graph.
+    pub(crate) fn build(self) -> Result<(Graph, usize)> {
+        let (executable, nodes) = match self.templates {
+            Some((recording, kernels, pairs)) => {
+                let (retargeted, nodes) = ops::retarget(&*recording, &pairs)?;
+                let mut executable = Executable::new(retargeted, kernels);
+                if self.pre_instantiate {
+                    executable.refresh()?;
+                }
+                (Some(executable), nodes)
+            }
+            None => (None, 0),
+        };
+        let graph = Graph {
+            table: self.table,
+            prints: self.prints,
+            _retained: self.retained,
+            copies: self.copies,
+            outputs: self.outputs,
+            kernels: self.next,
+            executable,
+            costs: self.costs,
+        };
+        Ok((graph, nodes))
+    }
+}
+
 impl Graph {
     /// What the capture of this graph cost.
     pub fn costs(&self) -> Costs {
         self.costs
     }
 
-    /// This graph as generation `next` computes it, where `next` compiles every module of a key
-    /// `replaced` maps under the key it is mapped to, from other kernel sources, and keeps every
-    /// other module, and `pairs` are those modules' images, the kept one first: its launch table
-    /// with each such key replaced, its fingerprints, copies and outputs as they are, and an
-    /// executable whose kernel nodes launch the pairs' second modules
-    /// ([`Executable::retargeted`]). The module the graph was captured with is the serving
-    /// model's, byte for byte, so its forward of the bucket makes the launches this graph's
-    /// table states with those keys replaced, each of the same arguments and grid
-    /// ([`ops::Image::replacement`]).
-    ///
-    /// # Errors
-    ///
-    /// A module `next` does not hold, or the driver's refusal of the executable's copy.
-    fn retargeted(
+    /// Builds a [`RetargetPlan`] for generation `next` without invoking CUDA, cloning only metadata
+    /// and uninstantiated template handles so the background capture pool can perform
+    /// `cuGraphClone` / `cuGraphKernelNodeSetParams` without blocking serving steps.
+    fn plan_retarget(
         &self,
         next: &Arc<Generation>,
         replaced: &BTreeMap<compile::Key, compile::Key>,
-        pairs: &[(Arc<ops::Image>, Arc<ops::Image>)],
-    ) -> Result<(Self, usize)> {
+        pairs: Vec<(Arc<ops::Image>, Arc<ops::Image>)>,
+        pre_instantiate: bool,
+    ) -> Result<RetargetPlan> {
         let table: Table = self
             .table
             .iter()
@@ -230,25 +275,25 @@ impl Graph {
                 (operator.clone(), entry, path.clone())
             })
             .collect();
-        let (executable, nodes) = match &self.executable {
+        let templates = match &self.executable {
             Some(executable) => {
                 let kernels = super::capture::kernels_of(next, &table)?;
-                let (executable, nodes) = executable.retargeted(pairs, kernels)?;
-                (Some(executable), nodes)
+                let recording = executable.clone_templates()?;
+                Some((recording, kernels, pairs))
             }
-            None => (None, 0),
+            None => None,
         };
-        let graph = Self {
+        Ok(RetargetPlan {
             table,
             prints: self.prints.clone(),
-            _retained: self._retained.clone(),
+            retained: self._retained.clone(),
             copies: self.copies.clone(),
             outputs: self.outputs.clone(),
-            kernels: Arc::clone(next),
-            executable,
+            next: Arc::clone(next),
             costs: self.costs,
-        };
-        Ok((graph, nodes))
+            templates,
+            pre_instantiate,
+        })
     }
 }
 
@@ -476,26 +521,22 @@ impl Graphs {
         })
     }
 
-    /// Gives generation `number`, being prepared beside the serving one with other kernel
-    /// sources and the serving modules byte for byte, the copy of the graph `bucket` serves from
-    /// whose kernel nodes launch the modules it compiles from the changed sources
-    /// ([`Graphs::retargets`]): the copy is instantiated beside the serving graph before its
-    /// first replay, and a batch stamped with the generation replays it from its switch on
-    /// ([`Graphs::switch`]). The serving graph is never changed, so a rollback replays it again
-    /// from one boundary. Returns what the generation does with the bucket's graph, the copy's
-    /// replaced kernel nodes counted.
+    /// Creates an off-thread [`RetargetPlan`] for `bucket` under generation `number` without
+    /// calling CUDA on the worker serving thread. The resulting graph is later installed through
+    /// [`Graphs::install`] once the background capture pool finishes cloning and patching its
+    /// templates.
     ///
     /// # Errors
     ///
-    /// No generation `number` is being prepared, as [`Graphs::retargets`], or the driver's
-    /// refusal of the copy.
-    pub(crate) fn retarget(
+    /// When `number` is not being prepared, `bucket` has no retargetable serving graph, or a
+    /// module image is missing.
+    pub(crate) fn plan_retarget(
         &self,
         number: u64,
         bucket: &Bucket,
         replaced: &BTreeMap<compile::Key, compile::Key>,
-    ) -> Result<Retargeted> {
-        let mut state = self.state.borrow_mut();
+    ) -> Result<RetargetPlan> {
+        let state = self.state.borrow();
         let next = match &state.update {
             Update::Preparing { next, .. } if next.number() == number => Arc::clone(next),
             _ => {
@@ -506,17 +547,22 @@ impl Graphs {
             }
         };
         let Some((_, graph)) = state.served(bucket) else {
-            return Ok(Retargeted::Kept);
+            return Err(Error::Invariant(format!(
+                "bucket {bucket} has no serving graph to retarget for generation {number}"
+            )));
         };
         let pairs = match retargeted_pairs(bucket, graph, &next, replaced)? {
-            None => return Ok(Retargeted::Capture),
-            Some(pairs) if pairs.is_empty() => return Ok(Retargeted::Kept),
-            Some(pairs) => pairs,
+            Some(pairs) if !pairs.is_empty() => pairs,
+            _ => {
+                return Err(Error::Invariant(format!(
+                    "bucket {bucket} is not retargetable for generation {number}"
+                )));
+            }
         };
-
-        let (copy, nodes) = graph.retargeted(&next, replaced, &pairs)?;
-        state.graphs.insert((bucket.clone(), number), copy);
-        Ok(Retargeted::Nodes(nodes))
+        // Pre-instantiate hot buckets that have already served traffic so the first replay after
+        // switching takes no `cuGraphInstantiate` stall on the serving thread.
+        let pre_instantiate = state.uses.get(bucket).copied().unwrap_or(0) > 0;
+        graph.plan_retarget(&next, replaced, pairs, pre_instantiate)
     }
 
     /// Begins preparing `next` beside the serving generation for paired forwards alone, when the
@@ -718,6 +764,19 @@ impl Graphs {
         state.settle();
         for key in replaced {
             state.graphs.remove(&key);
+        }
+        // Keep `state.profiles` synchronized with every graph committed by this generation so
+        // `Graphs::keys()` and subsequent kernel-source updates (including reverts) resolve
+        // replaced module keys against the active serving graphs rather than startup profiles.
+        let committed_tables: Vec<(Bucket, Table)> = state
+            .graphs
+            .iter()
+            .filter_map(|((bucket, generation), graph)| {
+                (*generation == number).then(|| (bucket.clone(), graph.table.clone()))
+            })
+            .collect();
+        for (bucket, table) in committed_tables {
+            state.profiles.insert(bucket, table);
         }
 
         // The last reference to the kept generation's kernels that no graph holds drops here.

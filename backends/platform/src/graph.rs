@@ -77,7 +77,7 @@ impl Drop for Core {
 /// and the graph itself share its destruction, so node handles stay valid for
 /// as long as anything refers to them. Dropping it destroys the graph once
 /// nothing does.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Graph {
     core: Arc<Core>,
 }

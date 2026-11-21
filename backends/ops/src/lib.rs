@@ -82,8 +82,8 @@ pub use backend::{
 pub use base::{Allocator, Error, Profiler, Result, Tolerance};
 pub use comparison::Comparison;
 pub use context::{
-    Context, ContextGuard, Generation, Group, Member, StepBarrier, has_build, retarget, set_build,
-    set_sources,
+    Context, ContextGuard, Generation, Group, Member, StepBarrier, clone_templates, has_build,
+    retarget, set_build, set_sources,
 };
 pub use dispatch::{LOAD_ENTRY, begin_call, call, end_call, graph_break};
 pub use kernel::{
