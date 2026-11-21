@@ -3,6 +3,12 @@
 //! The supervisor spawns `uniserve-download` over a dedicated Unix `socketpair` carrying
 //! MessagePack-encoded [`Request`] and [`Response`] frames on [`service::Connection`], paired with
 //! a lifeline pipe (`--lifeline`) and an exit-reason memory file (`service::exit_reason`).
+//!
+//! A resolution may download for a long time, so while it runs the child sends
+//! [`Response::Resolving`] every [`HEARTBEAT`]: a caller bounds its wait by the child's silence
+//! ([`SILENCE`]) rather than by the transfer's length, and a child silent that long is wedged and
+//! is ended (killed and reaped) before the call reports its failure. The child's own requests to
+//! the Hub are bounded by the timeouts of [`HubSettings`].
 
 use std::io;
 use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
@@ -10,7 +16,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use service::{Connection, Message};
@@ -27,6 +33,13 @@ pub const LIFELINE_OPTION: &str = "--lifeline";
 
 /// Upper bound on one download control frame (paths and file lists only).
 const MAX_MESSAGE_BYTES: usize = 16 << 20;
+
+/// How often the child reports that a request is still being resolved.
+pub const HEARTBEAT: Duration = Duration::from_secs(1);
+
+/// The longest a caller waits without any frame from the child: many [`HEARTBEAT`]s, so a child
+/// this silent is wedged rather than slow.
+pub const SILENCE: Duration = Duration::from_secs(60);
 
 /// One typed request sent over [`service::Connection`] to `uniserve-download`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +62,8 @@ pub enum Request {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Response {
     Pong,
+    /// The request is still being resolved; sent every [`HEARTBEAT`] until its answer.
+    Resolving,
     Checkpoint {
         directory: PathBuf,
         files: Vec<String>,
@@ -159,8 +174,23 @@ impl Service {
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(error) => return Err(error),
             };
-            let response = runtime.block_on(self.dispatch(request));
+            let response = runtime.block_on(self.answer(request, &mut connection))?;
             connection.deliver(&response)?;
+        }
+    }
+
+    /// Dispatches `request`, reporting [`Response::Resolving`] on `connection` every
+    /// [`HEARTBEAT`] until its answer is ready.
+    async fn answer(&self, request: Request, connection: &mut Connection) -> io::Result<Response> {
+        let dispatch = self.dispatch(request);
+        tokio::pin!(dispatch);
+        let start = tokio::time::Instant::now() + HEARTBEAT;
+        let mut heartbeat = tokio::time::interval_at(start, HEARTBEAT);
+        loop {
+            tokio::select! {
+                response = &mut dispatch => return Ok(response),
+                _ = heartbeat.tick() => connection.deliver(&Response::Resolving)?,
+            }
         }
     }
 }
@@ -305,14 +335,23 @@ impl Client {
             });
         }
 
-        let child = command.spawn().map_err(|error| {
+        let mut child = command.spawn().map_err(|error| {
             Error::Protocol(format!("spawning {}: {error}", executable.display()))
         })?;
         drop(theirs);
         drop(lifeline.read);
 
-        let connection = Connection::new(ours)
-            .map_err(|error| Error::Protocol(format!("wrapping download connection: {error}")))?;
+        let connection = match Connection::new(ours) {
+            Ok(connection) => connection,
+            Err(error) => {
+                // The child never gets a channel: end it and reap it rather than leave a zombie.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Protocol(format!(
+                    "wrapping download connection: {error}"
+                )));
+            }
+        };
         Ok(Self {
             child,
             connection,
@@ -331,19 +370,45 @@ impl Client {
         service::exit_reason::read(&self.reason)
     }
 
-    /// Sends one [`Request`] and waits for its [`Response`].
+    /// Sends one [`Request`] and waits for its [`Response`], skipping the child's
+    /// [`Response::Resolving`] reports.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Protocol`] on transport or codec failure, enriched with the child's
-    /// `service::exit_reason` when available.
+    /// `service::exit_reason` when available, and when the child sends nothing for [`SILENCE`]:
+    /// it is then killed and reaped first, so the call has ended when it reports so.
     pub fn call(&mut self, request: &Request) -> Result<Response> {
         if let Err(error) = self.connection.deliver(request) {
             return Err(self.transport_error("sending request", error));
         }
-        self.connection
-            .recv_next::<Response>()
-            .map_err(|error| self.transport_error("receiving response", error))
+        let mut deadline = Instant::now() + SILENCE;
+        loop {
+            match self.connection.try_recv::<Response>() {
+                Ok(Some(Response::Resolving)) => deadline = Instant::now() + SILENCE,
+                Ok(Some(response)) => return Ok(response),
+                Ok(None) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        self.end();
+                        return Err(Error::Protocol(format!(
+                            "uniserve-download sent nothing for {SILENCE:?}; it was ended"
+                        )));
+                    }
+                    if let Err(error) = self.connection.wait(remaining) {
+                        return Err(self.transport_error("receiving response", error));
+                    }
+                }
+                Err(error) => return Err(self.transport_error("receiving response", error)),
+            }
+        }
+    }
+
+    /// Kills the child and reaps it: its exit is what proves its request ended.
+    fn end(&mut self) {
+        self.connection.shutdown();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 
     /// Sends a health-check ping and verifies the child responds with [`Response::Pong`].
@@ -475,6 +540,89 @@ mod tests {
             })
             .await;
         assert!(matches!(resp, Response::Error { .. }));
+    }
+
+    /// A source that takes `delay` to resolve any locator to `directory`.
+    struct Slow {
+        delay: Duration,
+        directory: PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::CheckpointSource for Slow {
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+
+        fn matches(&self, _locator: &str) -> bool {
+            true
+        }
+
+        fn resolve_cached(&self, _locator: &str) -> Result<Option<ResolvedCheckpoint>> {
+            Ok(None)
+        }
+
+        async fn resolve(
+            &self,
+            _locator: &str,
+            _files: Option<&[String]>,
+        ) -> Result<ResolvedCheckpoint> {
+            tokio::time::sleep(self.delay).await;
+            Ok(ResolvedCheckpoint {
+                directory: self.directory.clone(),
+                files: Vec::new(),
+            })
+        }
+    }
+
+    /// While a resolution runs, the child reports every heartbeat that it is resolving, and then
+    /// answers.
+    #[test]
+    fn a_long_resolution_reports_it_is_resolving_until_it_answers() {
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+        let server_conn = Connection::new(server_sock).unwrap();
+        let mut client_conn = Connection::new(client_sock).unwrap();
+        let directory = PathBuf::from("/resolved");
+        let resolver = CheckpointResolver::new(vec![Box::new(Slow {
+            delay: HEARTBEAT * 5 / 2,
+            directory: directory.clone(),
+        })]);
+        let server_thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            Service::with_resolver(resolver)
+                .serve(server_conn, None, &runtime)
+                .unwrap();
+        });
+
+        client_conn
+            .deliver(&Request::ResolveCheckpoint {
+                locator: "org/model".to_owned(),
+                files: None,
+                settings: None,
+                cache_only: false,
+            })
+            .unwrap();
+        let mut reports = 0;
+        let answer = loop {
+            match client_conn.recv_next::<Response>().unwrap() {
+                Response::Resolving => reports += 1,
+                other => break other,
+            }
+        };
+        assert_eq!(
+            answer,
+            Response::Checkpoint {
+                directory,
+                files: Vec::new(),
+            }
+        );
+        assert_eq!(reports, 2, "one report per heartbeat while it resolved");
+
+        client_conn.shutdown();
+        server_thread.join().unwrap();
     }
 
     #[test]

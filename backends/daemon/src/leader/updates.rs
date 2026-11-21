@@ -1112,7 +1112,7 @@ impl Replica {
         stated: Stated,
         revision: u64,
     ) -> Result<Convergence, UpdateError> {
-        let _replacing = self
+        let replacing = self
             .replacing
             .try_lock()
             .map_err(|_| UpdateError::InProgress)?;
@@ -1128,6 +1128,19 @@ impl Replica {
             return Ok(Convergence::Daemon {
                 config: Box::new(next),
             });
+        }
+        // The target's checkpoints download without the replacement lock (bounded, and cancelled
+        // with this update); the update goes on only if nothing replaced the replica meanwhile.
+        drop(replacing);
+        super::prepare::fetch_checkpoints(&target)
+            .await
+            .map_err(|error| UpdateError::Refused(format!("{error:#}")))?;
+        let _replacing = self
+            .replacing
+            .try_lock()
+            .map_err(|_| UpdateError::InProgress)?;
+        if *service::lock(&self.config) != current {
+            return Err(UpdateError::InProgress);
         }
         let served = service::lock(&self.served)
             .clone()

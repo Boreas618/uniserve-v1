@@ -25,7 +25,9 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use self::migration::{RequestEvents, Target};
-use self::prepare::{detect_model_kind, epoch_hosts, epoch_launches, prepare_engine};
+use self::prepare::{
+    detect_model_kind, epoch_hosts, epoch_launches, fetch_checkpoints, prepare_engine,
+};
 use self::replica::{Replicas, Slot};
 use crate::config::{Config, ModelKind, Stated};
 use crate::engine::client::{EngineClient, EngineOp, EngineReply, SubmitError};
@@ -433,6 +435,9 @@ impl Leader {
             deployment,
         )?);
 
+        // Downloads run on the blocking pool, bounded and cancelled with this start; the
+        // preparation then reads the fetched checkpoints from the cache.
+        fetch_checkpoints(config).await?;
         let engine_config = prepare_engine(config, stated)?;
         let hosts = epoch_hosts(&engine_config)?;
         info!(parallel = ?engine_config.parallel, "starting the engine process");

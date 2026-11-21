@@ -1025,6 +1025,14 @@ impl Cancellation {
     }
 }
 
+/// The descriptor a wait passes as its interrupt ([`Connection::wait_or`]): readable once
+/// cancelled.
+impl AsFd for Cancellation {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.end.as_fd()
+    }
+}
+
 /// Observes whether a connection's peer closed it, without reading it ([`Connection::hangup`]).
 ///
 /// The observer holds its own descriptor of the connection, so it stays valid whatever happens to
