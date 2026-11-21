@@ -126,6 +126,7 @@ const DENSE_ATTENTION_F32_SOURCE: Source = Source::Cuda {
     files: &[
         uniserve::kernel_file!("build.py", "attention/f32/build.py"),
         uniserve::kernel_file!("dense.cu", "attention/f32/dense.cu"),
+        uniserve::kernel_file!("dense_attention.h", "attention/dense_attention.h"),
     ],
     module: "build",
 };
@@ -136,6 +137,7 @@ const DENSE_ATTENTION_FA4_SOURCE: Source = Source::CuteDsl {
         uniserve::kernel_file!("fa4.py", "attention/fa4/fa4.py"),
         uniserve::kernel_file!("entry.cpp", "attention/fa4/entry.cpp"),
         uniserve::kernel_file!("forward.toml", "attention/fa4/forward.toml"),
+        uniserve::kernel_file!("dense_attention.h", "attention/dense_attention.h"),
     ],
     module: "build",
 };
@@ -144,6 +146,7 @@ const SPARSE_ATTENTION_SOURCE: Source = Source::Cuda {
     files: &[
         uniserve::kernel_file!("build.py", "attention/tcgen05/build.py"),
         uniserve::kernel_file!("attention.cu", "attention/tcgen05/attention.cu"),
+        uniserve::kernel_file!("sparse_attention.h", "attention/tcgen05/sparse_attention.h"),
         uniserve::kernel_file!(
             "unpaired-tile.patch",
             "attention/tcgen05/unpaired-tile.patch"
@@ -1262,6 +1265,12 @@ impl Kernel<VsaSelectTiles> for BuiltinVsaSelectTiles {
 struct BuiltinSparseAttention;
 impl Kernel<SparseAttention> for BuiltinSparseAttention {
     fn launch(&self, a: SparseAttentionArgs<'_>) -> Result<()> {
+        let (major, minor) = compute::properties()?.capability;
+        if major != 10 {
+            return Err(Error::new(format!(
+                "sparse_attention tcgen05 kernel requires SM100 (Blackwell), got SM{major}{minor}"
+            )));
+        }
         let dtype = dtype_of(a.dtype)?;
         let q_shape = a.query.shape();
         let k_shape = a.key.shape();

@@ -64,7 +64,7 @@ uniserve-kernels = { workspace = true }
 # compile cache's environment is a project of its own with its own lock, which
 # holds the compilers apart from the development tools.
 [tool.uv.workspace]
-members = ["tests/support", "backends/kernels/python"]
+members = ["tests/support", "backends/compile/python/kernels"]
 exclude = ["backends/compile/python"]
 
 [tool.uv]
@@ -110,8 +110,6 @@ cache-keys = [
     { file = "backends/**/*.json" },
     { file = "backends/**/*.wat" },
     { file = "backends/**/*.ptx" },
-    { file = "backends/kernels/src/**/*.{py,cu,cpp,h,cuh}" },
-    { file = "backends/kernels/src/**/*.patch" },
     { file = "packages/**/*.rs" },
     { file = "packages/**/*.toml" },
     { file = "packages/**/*.py" },

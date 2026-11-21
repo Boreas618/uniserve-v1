@@ -69,7 +69,7 @@
 #include <string>
 #include <unordered_map>
 
-#include <uniserve_dense_attention.h>
+#include "dense_attention.h"
 
 // The two compiled-in values, which the build module defines (`build.py`):
 //

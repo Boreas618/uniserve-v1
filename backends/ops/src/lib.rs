@@ -6,7 +6,6 @@
 extern crate self as ops;
 
 pub mod abi;
-pub mod attention;
 mod backend;
 mod base;
 pub mod collective;
@@ -45,7 +44,7 @@ pub mod error {
 }
 
 pub mod generation {
-    pub use crate::context::{Generation, has_base, set_base};
+    pub use crate::context::{Generation, has_build, set_build};
 }
 
 pub mod operand {
@@ -63,7 +62,7 @@ pub mod profiler {
 
 pub mod registry {
     pub use crate::dispatch::{begin_call, call, end_call};
-    pub use crate::kernel::{Args, Kernel, Op, PACKAGE, Registry};
+    pub use crate::kernel::{Args, Op, PACKAGE};
 }
 
 pub mod tolerance {
@@ -72,8 +71,8 @@ pub mod tolerance {
     };
 }
 
-pub use element::{activation, cast, difference, elementwise, fill, reduce};
-pub use linear::{dequant, dynamic_scale, fp4, fp8, gemm, mxfp8};
+pub use element::{cast, difference, elementwise, fill, reduce};
+pub use linear::gemm;
 pub use media::{conv, pcm, rgb};
 pub use sequence::{commit, copy_strided, index, progress, rows, sampler, values};
 
@@ -83,13 +82,12 @@ pub use backend::{
 pub use base::{Allocator, Error, Profiler, Result, Tolerance};
 pub use comparison::Comparison;
 pub use context::{
-    Context, ContextGuard, Generation, Group, Member, StepBarrier, has_base, retarget, set_base,
+    Context, ContextGuard, Generation, Group, Member, StepBarrier, has_build, retarget, set_build,
     set_sources,
 };
 pub use dispatch::{LOAD_ENTRY, begin_call, call, end_call, graph_break};
-pub use fp4::{Nvfp4Gemm, Nvfp4Quantize, ScaleLayout};
 pub use kernel::{
-    Args, Argument, Arguments, CubinMetadata, Entry, Image, Kernel, LaunchGrid, Listed, LoadCall,
-    NativeCall, NativeEntry, NativeMetadata, Op, Operand, PACKAGE, Packages, Registry, Replacement,
+    Args, Argument, Arguments, CubinMetadata, Entry, Image, LaunchGrid, Listed, LoadCall,
+    NativeCall, NativeEntry, NativeMetadata, Op, Operand, PACKAGE, Packages, Replacement,
 };
 pub use ops_derive::Args;

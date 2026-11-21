@@ -12,7 +12,7 @@
 //! table among them, so the model computes in FP16 throughout, as a checkpoint served in FP16
 //! is.
 
-use layers::ops::{Gemm, GemmArgs, TensorExt};
+use layers::ops::{Gemm, GemmArgs, TensorExt, WeightOrder};
 use uniserve::checkpoint::{Load, LoadArgs};
 use uniserve::compute::{self, Arg, Constant, Grid, Source, Value};
 use uniserve::kernel::Kernel;
@@ -85,7 +85,19 @@ fn pointer(dtype: DType) -> Result<Value> {
 
 impl Kernel<Gemm> for HalfGemm {
     fn launch(&self, arguments: GemmArgs<'_>) -> Result<()> {
-        let GemmArgs { x, weight, out } = arguments;
+        let GemmArgs {
+            input: x,
+            weight,
+            bias,
+            out,
+            alpha,
+            order,
+        } = arguments;
+        if bias.is_some() || (alpha - 1.0).abs() > 0.0 || order != WeightOrder::NxK {
+            return Err(Error::new(
+                "gemm/f16 supports only NxK products without bias and with alpha = 1.0",
+            ));
+        }
 
         let (&[n, k], Some(&width)) = (weight.shape().as_slice(), x.shape().last()) else {
             return Err(Error::new(format!(

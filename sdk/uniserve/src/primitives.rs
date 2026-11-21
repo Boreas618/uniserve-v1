@@ -503,6 +503,98 @@ impl Op for Conv {
     }
 }
 
+enumeration! {
+    /// How a dense matrix product's weight matrix is stored.
+    WeightOrder {
+        /// `[k, n]`: the contraction axis first.
+        KxN = "kxn",
+        /// `[n, k]`: the output axis first, as checkpoints store a projection.
+        NxK = "nxk",
+    }
+}
+
+/// Dense matrix product `out = alpha · (input · weight) (+ bias)`.
+///
+/// ```text
+/// input  [m, k]        row-major, k elements on the last axis
+/// weight [k, n]        (WeightOrder::KxN) or [n, k] (WeightOrder::NxK)
+/// bias   [n]           optional
+/// out    [m, n]        row-major
+/// ```
+///
+/// The call's key is the weight's element type (`gemm/bf16`, `gemm/f16`).
+pub struct Gemm;
+
+/// The arguments of [`Gemm`].
+pub struct GemmArgs<'a> {
+    pub input: &'a Tensor,
+    pub weight: &'a Tensor,
+    pub bias: Option<&'a Tensor>,
+    pub out: &'a mut Tensor,
+    pub alpha: f32,
+    pub order: WeightOrder,
+}
+
+impl<'a> GemmArgs<'a> {
+    /// Standard `[n, k]` projection `out = input · weightᵀ` with unit scale and no bias.
+    pub fn nxk(input: &'a Tensor, weight: &'a Tensor, out: &'a mut Tensor) -> Self {
+        Self {
+            input,
+            weight,
+            bias: None,
+            out,
+            alpha: 1.0,
+            order: WeightOrder::NxK,
+        }
+    }
+}
+
+impl Op for Gemm {
+    const NAME: &'static str = "gemm";
+    type Args<'a> = GemmArgs<'a>;
+
+    fn key(arguments: &GemmArgs<'_>) -> String {
+        arguments.weight.dtype().name().to_owned()
+    }
+
+    fn arguments<'a>(arguments: &'a mut GemmArgs<'_>) -> Vec<Arg<'a>> {
+        let mut listed = vec![Arg::Read(arguments.input), Arg::Read(arguments.weight)];
+        listed.push(Arg::from(usize::from(arguments.bias.is_some())));
+        listed.extend(arguments.bias.map(Arg::Read));
+        listed.push(Arg::Write(&mut *arguments.out));
+        listed.push(Arg::from(f64::from(arguments.alpha)));
+        listed.push(Arg::from(arguments.order as u64));
+        listed
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<GemmArgs<'a>> {
+        let malformed = || Error::new("`gemm` takes [input, weight, n, bias…, out, alpha, order]");
+        let mut listed = arguments.into_iter();
+        let mut next = || listed.next().ok_or_else(malformed);
+        let input = next()?.read()?;
+        let weight = next()?.read()?;
+        let bias = match next()?.integer::<usize>()? {
+            0 => None,
+            1 => Some(next()?.read()?),
+            _ => return Err(malformed()),
+        };
+        let out = next()?.write()?;
+        let alpha = next()?.float()?;
+        let order = WeightOrder::of(next()?.integer()?)?;
+        if next().is_ok() {
+            return Err(malformed());
+        }
+        Ok(GemmArgs {
+            input,
+            weight,
+            bias,
+            out,
+            alpha,
+            order,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Binary, Indexing, Reduction, Unary, axes_of, axes_word};

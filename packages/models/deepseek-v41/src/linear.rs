@@ -149,11 +149,7 @@ impl BlockScaled {
             )));
         }
         let mut out = Tensor::temporary(&[x.len(), self.features()], dtype);
-        call::<Gemm>(GemmArgs {
-            x,
-            weight: &self.weight,
-            out: &mut out,
-        })?;
+        call::<Gemm>(GemmArgs::nxk(x, &self.weight, &mut out))?;
         Ok(out)
     }
 

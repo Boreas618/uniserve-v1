@@ -291,11 +291,33 @@ mod tests {
                 while let Some(rel) = scan_text[pos..].find(kind) {
                     let start = pos + rel;
                     let after = &scan_text[start..];
-                    let end = after
-                        .find("};")
+                    let Some(open) = after.find('{') else {
+                        pos = start + kind.len();
+                        continue;
+                    };
+                    let mut depth = 0usize;
+                    let mut end = None;
+                    for (offset, ch) in after[open..].char_indices() {
+                        match ch {
+                            '{' => depth += 1,
+                            '}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    end = Some(open + offset);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let end = end
                         .unwrap_or_else(|| panic!("unterminated {kind} in {}", rs_path.display()));
-                    let block = &after[..end + 1];
-                    pos = start + end + 2;
+                    let block = &after[..=end];
+                    pos = start + end + 1;
+                    // Skip `macro_rules!` templates whose arguments are metavariables.
+                    if block.contains("$file") || block.contains("$path") {
+                        continue;
+                    }
 
                     // Resolve embedded file paths directly or through a named `*_FILES` slice.
                     let mut embedded = extract_sources(block);
@@ -333,13 +355,16 @@ mod tests {
                     match kind {
                         "Source::Triton" => {
                             triton_checked += 1;
-                            let kernel =
-                                extract_quoted_field(block, "kernel").unwrap_or_else(|| {
-                                    panic!(
-                                        "missing `kernel` field in {}:\n{block}",
-                                        rs_path.display()
-                                    )
-                                });
+                            let Some(kernel) = extract_quoted_field(block, "kernel") else {
+                                // `const fn` helper forwarding a `kernel: &'static str` parameter.
+                                if block.contains("kernel,") {
+                                    continue;
+                                }
+                                panic!(
+                                    "missing `kernel` field in {}:\n{block}",
+                                    rs_path.display()
+                                );
+                            };
                             let def_needle = format!("def {kernel}(");
                             let found = resolved.iter().any(|py_path| {
                                 let py_text = fs::read_to_string(py_path).expect("read .py");
@@ -433,8 +458,7 @@ mod tests {
     }
 
     /// Verifies that every native `build.py` `metadata.json` layout matches the `static_assert`
-    /// struct size in the C header that declares its call structure: a generated C ABI header
-    /// under `backends/kernels/python/.../include/`, or the header a package's source ships.
+    /// struct size in the C header that declares its call structure.
     #[test]
     fn cuda_build_py_metadata_sizes_match_c_abi_headers() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -443,90 +467,96 @@ mod tests {
             .expect("repo root");
         // Each case is a build module, the header declaring its call structure, both by their
         // paths in the repository, and the structure's size.
-        const GENERATED: &str = "backends/kernels/python/src/uniserve_kernels/include";
         let cases = [
             (
-                "packages/kernels/builtin-kernels/kernels/attention/trtllm/build.py".to_owned(),
-                "packages/kernels/builtin-kernels/kernels/attention/trtllm/paged_attention.h"
-                    .to_owned(),
+                "packages/kernels/builtin-kernels/kernels/attention/trtllm/build.py",
+                "packages/kernels/builtin-kernels/kernels/attention/trtllm/paged_attention.h",
                 784,
             ),
             (
-                "packages/kernels/builtin-kernels/kernels/linear/gemm/build.py".to_owned(),
-                "packages/kernels/builtin-kernels/kernels/linear/gemm/gemm.h".to_owned(),
+                "packages/kernels/builtin-kernels/kernels/linear/gemm/build.py",
+                "packages/kernels/builtin-kernels/kernels/linear/gemm/gemm.h",
                 616,
             ),
             (
-                "packages/kernels/builtin-kernels/kernels/linear/mxfp8/build.py".to_owned(),
-                "packages/kernels/builtin-kernels/kernels/linear/mxfp8/mxfp8_gemm.h".to_owned(),
+                "packages/kernels/builtin-kernels/kernels/linear/mxfp8/build.py",
+                "packages/kernels/builtin-kernels/kernels/linear/mxfp8/mxfp8_gemm.h",
                 616,
             ),
             (
-                "backends/kernels/src/attention/f32/build.py".to_owned(),
-                format!("{GENERATED}/uniserve_dense_attention.h"),
+                "packages/kernels/builtin-kernels/kernels/linear/nvfp4/build.py",
+                "packages/kernels/builtin-kernels/kernels/linear/nvfp4/nvfp4_gemm.h",
+                600,
+            ),
+            (
+                "packages/kernels/builtin-kernels/kernels/attention/f32/build.py",
+                "packages/kernels/builtin-kernels/kernels/attention/dense_attention.h",
                 712,
             ),
             (
-                "backends/kernels/src/attention/fa4/build.py".to_owned(),
-                format!("{GENERATED}/uniserve_dense_attention.h"),
+                "packages/kernels/builtin-kernels/kernels/attention/fa4/build.py",
+                "packages/kernels/builtin-kernels/kernels/attention/dense_attention.h",
                 712,
             ),
             (
-                "backends/kernels/src/attention/tcgen05/build.py".to_owned(),
-                format!("{GENERATED}/uniserve_sparse_attention.h"),
+                "packages/kernels/builtin-kernels/kernels/attention/tcgen05/build.py",
+                "packages/kernels/builtin-kernels/kernels/attention/tcgen05/sparse_attention.h",
                 704,
             ),
             (
-                "backends/kernels/src/attention/wgmma/build.py".to_owned(),
-                format!("{GENERATED}/uniserve_sparse_attention.h"),
-                704,
-            ),
-            (
-                "packages/kernels/builtin-kernels/kernels/conv/build.py".to_owned(),
-                "packages/kernels/builtin-kernels/kernels/conv/conv.h".to_owned(),
+                "packages/kernels/builtin-kernels/kernels/conv/build.py",
+                "packages/kernels/builtin-kernels/kernels/conv/conv.h",
                 728,
             ),
             (
-                "packages/kernels/builtin-kernels/kernels/frame/moments/build.py".to_owned(),
-                "packages/kernels/builtin-kernels/kernels/frame/moments/moments.h".to_owned(),
+                "packages/kernels/builtin-kernels/kernels/frame/moments/build.py",
+                "packages/kernels/builtin-kernels/kernels/frame/moments/moments.h",
                 608,
             ),
             (
-                "packages/kernels/builtin-kernels/kernels/frame/norm_pad/build.py".to_owned(),
-                "packages/kernels/builtin-kernels/kernels/frame/norm_pad/norm_pad.h".to_owned(),
+                "packages/kernels/builtin-kernels/kernels/frame/norm_pad/build.py",
+                "packages/kernels/builtin-kernels/kernels/frame/norm_pad/norm_pad.h",
                 728,
             ),
             (
-                "packages/kernels/builtin-kernels/kernels/moe/sort_build.py".to_owned(),
-                "packages/kernels/builtin-kernels/kernels/moe/sort.h".to_owned(),
+                "packages/kernels/builtin-kernels/kernels/moe/sort_build.py",
+                "packages/kernels/builtin-kernels/kernels/moe/sort.h",
                 648,
             ),
             (
-                "packages/kernels/builtin-kernels/kernels/moe/combine_build.py".to_owned(),
-                "packages/kernels/builtin-kernels/kernels/moe/combine.h".to_owned(),
+                "packages/kernels/builtin-kernels/kernels/moe/combine_build.py",
+                "packages/kernels/builtin-kernels/kernels/moe/combine.h",
                 608,
             ),
             (
-                "packages/kernels/builtin-kernels/kernels/moe/gate_up_build.py".to_owned(),
-                "packages/kernels/builtin-kernels/kernels/moe/gate_up.h".to_owned(),
+                "packages/kernels/builtin-kernels/kernels/moe/gate_up_build.py",
+                "packages/kernels/builtin-kernels/kernels/moe/gate_up.h",
                 680,
             ),
             (
-                "packages/kernels/builtin-kernels/kernels/moe/down_build.py".to_owned(),
-                "packages/kernels/builtin-kernels/kernels/moe/down.h".to_owned(),
+                "packages/kernels/builtin-kernels/kernels/moe/down_build.py",
+                "packages/kernels/builtin-kernels/kernels/moe/down.h",
                 680,
             ),
             (
-                "packages/kernels/builtin-kernels/kernels/norm/all_reduce_add_rms_norm_build.py"
-                    .to_owned(),
-                "packages/kernels/builtin-kernels/kernels/norm/all_reduce_add_rms_norm.h"
-                    .to_owned(),
+                "packages/kernels/builtin-kernels/kernels/moe/nvfp4_gate_up_build.py",
+                "packages/kernels/builtin-kernels/kernels/moe/nvfp4_gate_up.h",
+                720,
+            ),
+            (
+                "packages/kernels/builtin-kernels/kernels/moe/nvfp4_down_build.py",
+                "packages/kernels/builtin-kernels/kernels/moe/nvfp4_down.h",
+                696,
+            ),
+            (
+                "packages/kernels/builtin-kernels/kernels/norm/all_reduce_add_rms_norm_build.py",
+                "packages/kernels/builtin-kernels/kernels/norm/all_reduce_add_rms_norm.h",
                 632,
             ),
         ];
 
         for (build_rel, header_rel, expected_size) in cases {
-            let build_text = fs::read_to_string(repo_root.join(&build_rel)).expect("read build.py");
+            let build_text = fs::read_to_string(repo_root.join(build_rel)).expect("read build.py");
             let (_, computed_size, error_len) = parse_build_py_metadata_layout(&build_text)
                 .unwrap_or_else(|e| {
                     panic!("{build_rel}: {e}");
@@ -542,7 +572,7 @@ mod tests {
             );
 
             let header_text =
-                fs::read_to_string(repo_root.join(&header_rel)).expect("read C ABI header");
+                fs::read_to_string(repo_root.join(header_rel)).expect("read C ABI header");
             let size_assert = format!("== {expected_size},");
             assert!(
                 header_text.contains(&size_assert),

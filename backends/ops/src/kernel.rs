@@ -29,9 +29,8 @@
 //! given, never allocates, synchronizes or reads device memory on the host, and is safe to call
 //! while the stream is capturing.
 
-use std::any::Any;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ffi::{c_char, c_void};
 use std::sync::Arc;
 
@@ -2299,91 +2298,6 @@ pub fn enter(packages: Arc<dyn Packages>) -> Entered {
 /// The packages calls on this thread resolve in, innermost first entered last ([`enter`]).
 pub(crate) fn current_packages() -> Option<Arc<dyn Packages>> {
     PACKAGES.with(|entered| entered.borrow().last().cloned())
-}
-
-/// An implementation of the operator `O` on a device.
-pub trait Kernel<O: Op>: Send + Sync + 'static {
-    /// Computes the operator on `arguments`: checks them, compiles the source it launches for the
-    /// constants they fix, and launches it.
-    ///
-    /// # Errors
-    ///
-    /// Arguments the kernel does not compute, a module the cache does not hold, or a launch's
-    /// failure.
-    fn launch(&self, arguments: O::Args<'_>) -> Result<()>;
-}
-
-/// One registration: the kernel, type-erased, and what it is.
-struct Registration {
-    /// What registered it and which implementation it is: two registrations of the same
-    /// implementation at the same path state the same text, so a call whose kernel kept its
-    /// text kept its kernel.
-    identity: String,
-    /// The kernel as `Arc<dyn Kernel<O>>` of its operator `O`.
-    kernel: Box<dyn Any + Send + Sync>,
-}
-
-/// The kernels registered for every operator, by their full paths.
-#[derive(Default)]
-pub struct Registry {
-    kernels: HashMap<String, Registration>,
-}
-
-impl Registry {
-    /// A registry that holds no kernel.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Registers `kernel` of `package` for operator `O` at `path` under the operator's name
-    /// (`""` registers at the name). A registration at a path covers every key below it, and
-    /// one at a path another holds replaces that one.
-    pub fn kernel<O: Op, K: Kernel<O>>(&mut self, package: &str, path: &str, kernel: K) {
-        let full = join(O::NAME, path);
-        let identity = format!("{package}:{}", std::any::type_name::<K>());
-        let kernel: Arc<dyn Kernel<O>> = Arc::new(kernel);
-        self.kernels.insert(
-            full,
-            Registration {
-                identity,
-                kernel: Box::new(kernel),
-            },
-        );
-    }
-
-    /// The kernel of operator `O` registered at the most specific path that covers `key`, with
-    /// the path it is registered at and its identity.
-    pub(crate) fn resolve<O: Op>(&self, key: &str) -> Option<(&str, &str, Arc<dyn Kernel<O>>)> {
-        let mut path = key;
-        loop {
-            if let Some((full, registered)) = self.kernels.get_key_value(path) {
-                let kernel = registered.kernel.downcast_ref::<Arc<dyn Kernel<O>>>()?;
-                return Some((full, &registered.identity, Arc::clone(kernel)));
-            }
-            path = &path[..path.rfind('/')?];
-        }
-    }
-
-    /// Whether a kernel is registered for operator `operator` at any path.
-    pub fn covers(&self, operator: &str) -> bool {
-        self.kernels.keys().any(|path| {
-            path == operator
-                || path
-                    .strip_prefix(operator)
-                    .is_some_and(|below| below.starts_with('/'))
-        })
-    }
-
-    /// Every registered path with the identity of its kernel, in path order.
-    pub fn paths(&self) -> Vec<(&str, &str)> {
-        let mut paths: Vec<(&str, &str)> = self
-            .kernels
-            .iter()
-            .map(|(path, registered)| (path.as_str(), registered.identity.as_str()))
-            .collect();
-        paths.sort_unstable();
-        paths
-    }
 }
 
 /// `name` and `path` joined by `/`, or `name` alone for an empty path.

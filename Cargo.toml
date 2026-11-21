@@ -39,7 +39,6 @@ members = [
     "backends/tensor",
     "backends/ops",
     "backends/ops/derive",
-    "backends/kernels",
     "backends/nn",
     "backends/compile",
     "backends/processing",
@@ -129,7 +128,6 @@ platform = { path = "backends/platform" }
 tensor = { path = "backends/tensor" }
 ops = { path = "backends/ops" }
 ops-derive = { path = "backends/ops/derive" }
-kernels = { path = "backends/kernels" }
 nn = { path = "backends/nn" }
 compile = { path = "backends/compile" }
 processing = { path = "backends/processing" }

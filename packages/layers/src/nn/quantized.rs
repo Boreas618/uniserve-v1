@@ -259,11 +259,9 @@ impl Weight {
         let mut measured = None;
 
         match self {
-            Self::Dense(weight) if bias.handle() == 0 => call::<Gemm>(GemmArgs {
-                x,
-                weight,
-                out: &mut out,
-            })?,
+            Self::Dense(weight) if bias.handle() == 0 => {
+                call::<Gemm>(GemmArgs::nxk(x, weight, &mut out))?
+            }
             Self::Dense(weight) => call::<LinearOp>(LinearArgs {
                 x,
                 weight,

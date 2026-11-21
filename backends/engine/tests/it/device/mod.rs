@@ -59,7 +59,7 @@ impl Kernels {
             target,
             name,
         )?;
-        kernels::install(Some(Arc::new(jobs.build().clone())));
+        ops::set_build(Arc::new(jobs.build().clone()));
         Ok(Self {
             jobs,
             device: platform::Device::new(DEVICE)?,

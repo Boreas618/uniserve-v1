@@ -73,6 +73,7 @@ pub fn record<T>(
 
     let output = {
         let _guard = context.enter();
+        let _packages = ops::packages::enter(std::sync::Arc::new(MetaPackages));
         forward()
     };
     let table = context.take_launches();
@@ -94,16 +95,23 @@ pub fn record<T>(
     (output, recording)
 }
 
-/// Makes the built-in kernels the process's base registry, unless a base is set: what a meta
-/// forward's calls resolve in. Its modules are keyed for no device; a recording names them and
-/// compiles nothing.
+/// Minimal `ops::Packages` double for meta-device forward recordings in `nn` tests.
+struct MetaPackages;
+
+impl ops::Packages for MetaPackages {
+    fn launch(&self, key: &str, _arguments: &[ops::Argument<'_>]) -> ops::Result<String> {
+        Ok(key.split('/').next().unwrap_or(key).to_owned())
+    }
+}
+
+/// Sets the meta device build when no build is set: what a meta forward's calls key modules by.
 pub fn install_kernels() {
-    if !ops::has_base() {
-        kernels::install(Some(std::sync::Arc::new(compile::Build {
+    if !ops::has_build() {
+        ops::set_build(std::sync::Arc::new(compile::Build {
             toolchain: "meta".to_owned(),
             target: "meta".to_owned(),
             device: "meta".to_owned(),
-        })));
+        }));
     }
 }
 

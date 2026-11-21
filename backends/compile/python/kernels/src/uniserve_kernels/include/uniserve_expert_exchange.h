@@ -7,10 +7,10 @@
 // The assertions at the end state the size and every field offset of each structure as Rust lays it
 // out.
 //
-// `cargo test -p kernels` compares this file with the generator's output, and this command writes
-// it:
+// `cargo test -p ops --test headers` compares this file with the generator's output, and this
+// command writes it:
 //
-//   UPDATE_EXPECT=1 cargo test -p kernels headers
+//   UPDATE_EXPECT=1 cargo test -p ops --test headers
 
 #pragma once
 

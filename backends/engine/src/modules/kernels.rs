@@ -146,8 +146,8 @@ fn meta_build() -> Arc<Build> {
 /// Makes the built-in kernels the process's base with modules keyed for no device, unless the
 /// start set a base: what a forward on the meta backend outside a serving start resolves in.
 pub(crate) fn ensure_base() {
-    if !ops::has_base() {
-        kernels::install(Some(meta_build()));
+    if !ops::has_build() {
+        ops::set_build(meta_build());
     }
     serve_built_sources();
 }
@@ -259,7 +259,7 @@ pub fn generation(number: u64) -> ops::Generation {
 pub(crate) fn start(launch: &EngineArgs, meta: bool) -> Result<Option<Arc<Compiler>>> {
     serve(launch)?;
     if meta || launch.devices.is_empty() {
-        kernels::install(Some(meta_build()));
+        ops::set_build(meta_build());
         return Ok(None);
     }
 
@@ -317,7 +317,7 @@ pub(crate) fn start(launch: &EngineArgs, meta: bool) -> Result<Option<Arc<Compil
         "the revision's record names the modules its engines loaded"
     );
 
-    kernels::install(Some(Arc::new(jobs.build().clone())));
+    ops::set_build(Arc::new(jobs.build().clone()));
     // A process starts one epoch over devices of one model: their properties are every kernel's.
     let _ = PROPERTIES.set(Properties {
         capability,

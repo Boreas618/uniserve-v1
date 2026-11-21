@@ -1371,7 +1371,6 @@ dependencies = [
  "half",
  "image",
  "indexmap 2.14.0",
- "kernels",
  "libc",
  "media",
  "nn",
@@ -2486,22 +2485,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kernels"
-version = "2.0.0"
-dependencies = [
- "cbindgen",
- "compile",
- "expect-test",
- "libm",
- "nn",
- "ops",
- "platform",
- "proto",
- "tensor",
- "uniserve",
-]
-
-[[package]]
 name = "kv-events"
 version = "2.0.0"
 dependencies = [
@@ -3015,7 +2998,6 @@ version = "2.0.0"
 dependencies = [
  "compile",
  "hf-hub",
- "kernels",
  "nn",
  "ops",
  "processing",
@@ -3237,7 +3219,9 @@ dependencies = [
 name = "ops"
 version = "2.0.0"
 dependencies = [
+ "cbindgen",
  "compile",
+ "expect-test",
  "half",
  "ops-derive",
  "platform",

@@ -498,11 +498,11 @@ impl VideoDecoder {
             &[restored.shape()[0], self.post_quant_conv.shape()[0]],
             ACTIVATION,
         );
-        call::<Gemm>(GemmArgs {
-            x: &restored,
-            weight: &self.post_quant_conv,
-            out: &mut product,
-        })?;
+        call::<Gemm>(GemmArgs::nxk(
+            &restored,
+            &self.post_quant_conv,
+            &mut product,
+        ))?;
         let quantized = product.broadcast_add(&self.post_quant_bias)?;
         drop(product);
         drop(restored);

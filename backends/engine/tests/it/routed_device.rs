@@ -33,8 +33,8 @@ use std::sync::Arc;
 use engine::runner::buckets::Bucket;
 use engine::runner::graphs::{Forward, Graphs};
 use engine::worker::Result;
+use nn::{Layout, Rows, Tiles};
 use ops::Argument;
-use ops::fp4::ValueLayout;
 use platform::{DeviceAllocation, DeviceRange, Stream};
 use tensor::{DType, Device, Tensor};
 
@@ -46,11 +46,6 @@ const HIDDEN: usize = 1024;
 const WIDTH: usize = 128;
 const EXPERTS: usize = 16;
 const TOP: usize = 4;
-
-/// The rows one MMA tile of the products' epilogue covers, which the `BlockMajorK` arrangement
-/// shuffles rows within, and the elements of one contraction block (128 bytes of BF16).
-const EPILOGUE_ROWS: u32 = 128;
-const BLOCK_K: usize = 64;
 
 /// A slot no rank holds: the route of a row no rank filled.
 const NO_SLOT: u32 = u32::MAX;
@@ -101,30 +96,19 @@ fn bf16(values: &[f32]) -> (Vec<f32>, Vec<u8>) {
 }
 
 /// The BF16 bytes of `matrices` row-major `[rows, columns]` matrices in trtllm-gen's
-/// `BlockMajorK` arrangement (`checkpoint::Layout::BlockMajorK`): each matrix as
-/// `[columns / 64, rows, 64]`, its rows permuted by `layout`.
+/// `BlockMajorK` arrangement (`Layout::new(Rows::Shuffled { gated }, Tiles::BlockMajorK)`).
 fn block_major_k(
     bytes: &[u8],
     (matrices, rows, columns): (usize, usize, usize),
-    layout: ValueLayout,
+    gated: bool,
 ) -> Vec<u8> {
-    let block = BLOCK_K * 2;
-    let matrix = rows * columns * 2;
-    let mut arranged = vec![0_u8; bytes.len()];
-    for at in 0..matrices {
-        let (from, to) = (
-            &bytes[at * matrix..][..matrix],
-            &mut arranged[at * matrix..][..matrix],
-        );
-        for row in 0..rows {
-            let placed = layout.destination(row as u64, rows as u64) as usize;
-            for k in 0..columns / BLOCK_K {
-                to[(k * rows + placed) * block..][..block]
-                    .copy_from_slice(&from[row * columns * 2 + k * block..][..block]);
-            }
-        }
-    }
-    arranged
+    nn::weights::arrange(
+        bytes,
+        &[matrices, rows, columns],
+        2,
+        Layout::new(Rows::Shuffled { gated }, Tiles::BlockMajorK),
+    )
+    .unwrap()
 }
 
 /// Device memory holding `bytes`, and the retained tensor of `dims` and `dtype` over it.
@@ -187,14 +171,8 @@ impl Block {
             .collect();
         let (up_gate, up_gate_bytes) = bf16(&up_gate);
         let (down, down_bytes) = bf16(&down);
-        let gated = ValueLayout::InterleavedShuffled {
-            epilogue_tile_m: EPILOGUE_ROWS,
-        };
-        let projected = ValueLayout::Shuffled {
-            epilogue_tile_m: EPILOGUE_ROWS,
-        };
-        let up_gate_bytes = block_major_k(&up_gate_bytes, (held, 2 * WIDTH, HIDDEN), gated);
-        let down_bytes = block_major_k(&down_bytes, (held, HIDDEN, WIDTH), projected);
+        let up_gate_bytes = block_major_k(&up_gate_bytes, (held, 2 * WIDTH, HIDDEN), true);
+        let down_bytes = block_major_k(&down_bytes, (held, HIDDEN, WIDTH), false);
         (
             Self {
                 up_gate,

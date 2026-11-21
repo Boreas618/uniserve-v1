@@ -152,41 +152,7 @@ impl Op for Embedding {
     }
 }
 
-/// `out = x · weightᵀ`.
-pub struct Gemm;
-
-pub struct GemmArgs<'a> {
-    pub x: &'a Tensor,
-    pub weight: &'a Tensor,
-    pub out: &'a mut Tensor,
-}
-
-impl Op for Gemm {
-    const NAME: &'static str = "gemm";
-    type Args<'a> = GemmArgs<'a>;
-
-    /// A weight's element type selects the kernel: `gemm/bf16`, `gemm/f16`.
-    fn key(arguments: &GemmArgs<'_>) -> String {
-        arguments.weight.dtype().name().to_owned()
-    }
-
-    fn arguments<'a>(arguments: &'a mut GemmArgs<'_>) -> Vec<Arg<'a>> {
-        vec![
-            Arg::Read(arguments.x),
-            Arg::Read(arguments.weight),
-            Arg::Write(arguments.out),
-        ]
-    }
-
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<GemmArgs<'a>> {
-        let [x, weight, out] = listed(Self::NAME, arguments)?;
-        Ok(GemmArgs {
-            x: x.read()?,
-            weight: weight.read()?,
-            out: out.write()?,
-        })
-    }
-}
+pub use uniserve::primitives::{Gemm, GemmArgs, WeightOrder};
 
 /// Block-scaled MXFP8 dense product.
 pub struct Mxfp8Gemm;

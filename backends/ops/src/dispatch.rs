@@ -584,25 +584,18 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
             state.profiler.clone(),
         )
     };
-    let generation = generation.ok_or_else(|| {
+    let _generation = generation.ok_or_else(|| {
         refused(Error::Unsupported {
             operation: "a call",
-            reason: "the context holds no generation, whose registry resolves a kernel".to_owned(),
+            reason: "the context holds no generation".to_owned(),
         })
     })?;
-    // A kernel the process's base registers computes the call; any other call is a package's,
-    // resolved in the packages the computation in progress on this thread computes with.
-    let resolved = match generation.resolve::<O>(&key) {
-        Some((path, identity, kernel)) => Resolved::Base(path, identity, kernel),
-        None => Resolved::Packages(crate::kernel::current_packages().ok_or_else(|| {
-            refused(Error::Unsupported {
-                operation: "a call",
-                reason: "no kernel of the base covers its key, and no computation entered the \
-                         packages a package's kernel resolves in"
-                    .to_owned(),
-            })
-        })?),
-    };
+    let packages = crate::kernel::current_packages().ok_or_else(|| {
+        refused(Error::Unsupported {
+            operation: "a call",
+            reason: "no computation entered the packages a kernel resolves in".to_owned(),
+        })
+    })?;
 
     // What a compared call's shadow outputs take, the tensors it writes each from an alignment
     // boundary, is counted only when the table will hold it.
@@ -629,19 +622,14 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
         state.reached.push(Vec::new());
         state.folding.push(crate::fingerprint::SEED);
     }
-    let launched = match resolved {
-        Resolved::Base(path, identity, kernel) => kernel
-            .launch(arguments)
-            .map(|()| (path.to_owned(), identity.to_owned())),
-        Resolved::Packages(packages) => match arguments.list() {
-            Some(listed) => packages
-                .launch(&key, &listed)
-                .map(|path| (path, PACKAGE.to_owned())),
-            None => Err(Error::Unsupported {
-                operation: "a call",
-                reason: "its operator states no arguments a package's kernel takes".to_owned(),
-            }),
-        },
+    let launched = match arguments.list() {
+        Some(listed) => packages
+            .launch(&key, &listed)
+            .map(|path| (path, PACKAGE.to_owned())),
+        None => Err(Error::Unsupported {
+            operation: "a call",
+            reason: "its operator states no arguments a package's kernel takes".to_owned(),
+        }),
     }
     .map_err(refused);
     if recording {
@@ -667,14 +655,6 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
             .map_err(|source| refused(Error::Probe(source)))?;
     }
     Ok(())
-}
-
-/// Where a call's kernel is: a kernel the process's base registers, with the path it is
-/// registered at and its identity, or one of the packages the computation in progress computes
-/// with ([`crate::kernel::enter`]).
-enum Resolved<'g, O: Op> {
-    Base(&'g str, &'g str, Arc<dyn crate::Kernel<O>>),
-    Packages(Arc<dyn crate::kernel::Packages>),
 }
 
 /// Begins a call at `key` whose kernel runs elsewhere than [`call`] (a kernel of a deployment's
@@ -797,18 +777,19 @@ fn record(
 
 #[cfg(test)]
 pub(crate) mod dispatch_tests {
-    use crate::{Kernel, Registry};
+    use std::collections::BTreeMap;
     use std::sync::Mutex;
 
     use super::*;
     use crate::Generation;
+    use crate::packages::{Argument, Packages, enter};
 
     struct Scale;
 
     #[derive(Clone, crate::Args)]
+    #[listed]
     struct ScaleArgs {
-        phase: &'static str,
-        seen: Arc<Mutex<Vec<&'static str>>>,
+        phase_id: u32,
     }
 
     impl Op for Scale {
@@ -816,96 +797,106 @@ pub(crate) mod dispatch_tests {
         type Args<'a> = ScaleArgs;
 
         fn key(arguments: &ScaleArgs) -> String {
-            arguments.phase.to_owned()
+            match arguments.phase_id {
+                0 => "decode".to_owned(),
+                1 => "prefill".to_owned(),
+                _ => "prefill/long".to_owned(),
+            }
         }
     }
 
-    struct Named(&'static str);
+    type Handler = Box<dyn Fn(&[Argument<'_>]) -> Result<()> + Send + Sync>;
 
-    /// A meta context whose generation's registry holds one kernel of `scale`, for the tests that
-    /// observe a context through its launch table.
+    struct TestPackages {
+        handlers: BTreeMap<String, (&'static str, Handler)>,
+    }
+
+    impl TestPackages {
+        fn new() -> Self {
+            Self {
+                handlers: BTreeMap::new(),
+            }
+        }
+
+        fn register(
+            &mut self,
+            path: &str,
+            name: &'static str,
+            handler: impl Fn(&[Argument<'_>]) -> Result<()> + Send + Sync + 'static,
+        ) {
+            self.handlers
+                .insert(path.to_owned(), (name, Box::new(handler)));
+        }
+    }
+
+    impl Packages for TestPackages {
+        fn launch(&self, key: &str, arguments: &[Argument<'_>]) -> Result<String> {
+            let mut path = key;
+            loop {
+                if let Some((_, handler)) = self.handlers.get(path) {
+                    handler(arguments)?;
+                    return Ok(path.to_owned());
+                }
+                let Some(cut) = path.rfind('/') else {
+                    return Err(Error::Unsupported {
+                        operation: "a call",
+                        reason: format!("no package kernel covers `{key}`"),
+                    });
+                };
+                path = &path[..cut];
+            }
+        }
+    }
+
+    /// A meta context whose generation holds no native registry; pair with [`launch_scale`].
     pub(crate) fn scale_context() -> Context {
-        let mut registry = Registry::new();
-        registry.kernel::<Scale, _>("built-in", "", Named("general"));
         let context = Context::meta(None);
-        context.set_kernels(Arc::new(
-            Generation::new(0).with_registry(Arc::new(registry)),
-        ));
+        context.set_kernels(Arc::new(Generation::new(0)));
         context
     }
 
-    /// One call of `scale` under the installed context.
+    /// One call of `scale` under the installed context, entering a minimal test package.
     pub(crate) fn launch_scale() -> Result<()> {
-        call::<Scale>(ScaleArgs {
-            phase: "decode",
-            seen: Arc::default(),
-        })
-    }
-
-    impl Kernel<Scale> for Named {
-        fn launch(&self, arguments: ScaleArgs) -> Result<()> {
-            arguments.seen.lock().unwrap().push(self.0);
-            Ok(())
-        }
-    }
-
-    fn calls(registry: Registry, phases: &[&'static str]) -> Vec<&'static str> {
-        let context = Context::meta(None);
-        context.set_kernels(Arc::new(
-            Generation::new(0).with_registry(Arc::new(registry)),
-        ));
-        let _guard = context.enter();
-
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        for phase in phases {
-            call::<Scale>(ScaleArgs {
-                phase,
-                seen: Arc::clone(&seen),
-            })
-            .unwrap();
-        }
-        let calls = seen.lock().unwrap().clone();
-        drop(_guard);
-        calls
+        let mut packages = TestPackages::new();
+        packages.register("scale", "general", |_| Ok(()));
+        let _entered = enter(Arc::new(packages));
+        call::<Scale>(ScaleArgs { phase_id: 0 })
     }
 
     #[test]
     fn a_call_takes_the_kernel_at_the_most_specific_path() {
-        let mut registry = Registry::new();
-        registry.kernel::<Scale, _>("built-in", "", Named("general"));
-        registry.kernel::<Scale, _>("chunked", "prefill", Named("prefill"));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut packages = TestPackages::new();
+        let s1 = Arc::clone(&seen);
+        packages.register("scale", "general", move |_| {
+            s1.lock().unwrap().push("general");
+            Ok(())
+        });
+        let s2 = Arc::clone(&seen);
+        packages.register("scale/prefill", "prefill", move |_| {
+            s2.lock().unwrap().push("prefill");
+            Ok(())
+        });
 
-        assert_eq!(
-            calls(registry, &["decode", "prefill", "prefill/long"]),
-            ["general", "prefill", "prefill"]
-        );
-    }
-
-    #[test]
-    fn a_later_registration_at_one_path_replaces_the_earlier() {
-        let mut registry = Registry::new();
-        registry.kernel::<Scale, _>("built-in", "", Named("first"));
-        registry.kernel::<Scale, _>("package", "", Named("second"));
-
-        assert_eq!(calls(registry, &["decode"]), ["second"]);
+        let context = scale_context();
+        let _guard = context.enter();
+        let _entered = enter(Arc::new(packages));
+        for phase_id in [0, 1, 2] {
+            call::<Scale>(ScaleArgs { phase_id }).unwrap();
+        }
+        assert_eq!(*seen.lock().unwrap(), ["general", "prefill", "prefill"]);
     }
 
     #[test]
     fn a_key_no_path_covers_is_refused_with_the_key() {
-        let mut registry = Registry::new();
-        registry.kernel::<Scale, _>("chunked", "prefill", Named("prefill"));
+        let mut packages = TestPackages::new();
+        packages.register("scale/prefill", "prefill", |_| Ok(()));
 
-        let context = Context::meta(None);
-        context.set_kernels(Arc::new(
-            Generation::new(0).with_registry(Arc::new(registry)),
-        ));
+        let context = scale_context();
         let _guard = context.enter();
+        let _entered = enter(Arc::new(packages));
 
-        let refused = call::<Scale>(ScaleArgs {
-            phase: "decode",
-            seen: Arc::default(),
-        })
-        .unwrap_err();
+        let refused = call::<Scale>(ScaleArgs { phase_id: 0 }).unwrap_err();
         assert!(
             matches!(refused, Error::Launch { ref operator, ref key, .. } if operator == "scale" && key == "scale/decode")
         );
@@ -914,6 +905,7 @@ pub(crate) mod dispatch_tests {
     struct Fill;
 
     #[derive(Clone, crate::Args)]
+    #[listed]
     struct FillArgs {
         #[written]
         out: crate::Operand,
@@ -924,26 +916,16 @@ pub(crate) mod dispatch_tests {
         type Args<'a> = FillArgs;
     }
 
-    struct Filling;
-
-    impl Kernel<Fill> for Filling {
-        fn launch(&self, _: FillArgs) -> Result<()> {
-            Ok(())
-        }
-    }
-
     /// A recorded call states the bytes the shadow outputs of the tensors it writes take, each
     /// from an alignment boundary: what an update's comparison of it carves.
     #[test]
     fn a_recorded_call_states_what_its_shadow_outputs_take() {
-        let mut registry = Registry::new();
-        registry.kernel::<Fill, _>("built-in", "", Filling);
-        let context = Context::meta(None);
-        context.set_kernels(Arc::new(
-            Generation::new(0).with_registry(Arc::new(registry)),
-        ));
+        let mut packages = TestPackages::new();
+        packages.register("fill", "filling", |_| Ok(()));
+        let context = scale_context();
         context.record_launches();
         let _guard = context.enter();
+        let _entered = enter(Arc::new(packages));
 
         let out = crate::Operand::new(
             platform::DevicePtr::from_address(0x1000),
@@ -965,6 +947,7 @@ pub(crate) mod dispatch_tests {
     struct Touch;
 
     #[derive(Clone, crate::Args)]
+    #[listed]
     struct TouchArgs {
         elements: usize,
     }
@@ -974,27 +957,22 @@ pub(crate) mod dispatch_tests {
         type Args<'a> = TouchArgs;
     }
 
-    /// A kernel whose launch reads one tensor it allocates, of the call's elements.
-    struct Touching;
-
-    impl Kernel<Touch> for Touching {
-        fn launch(&self, arguments: TouchArgs) -> Result<()> {
-            let tensor = crate::empty(arguments.elements, tensor::DType::BF16)?;
-            crate::operand(&tensor)?;
-            Ok(())
-        }
-    }
-
     /// The fingerprints of the calls of one recorded forward of `Touch` over each of `calls`.
     fn fingerprints(calls: &[usize]) -> Vec<u64> {
-        let mut registry = Registry::new();
-        registry.kernel::<Touch, _>("built-in", "", Touching);
-        let context = Context::meta(None);
-        context.set_kernels(Arc::new(
-            Generation::new(0).with_registry(Arc::new(registry)),
-        ));
+        let mut packages = TestPackages::new();
+        packages.register("touch", "touching", |args| {
+            let elements = match args.first() {
+                Some(Argument::Integer(n)) => *n as usize,
+                _ => 0,
+            };
+            let tensor = crate::empty(elements, tensor::DType::BF16)?;
+            crate::operand(&tensor)?;
+            Ok(())
+        });
+        let context = scale_context();
         context.record_launches();
         let _guard = context.enter();
+        let _entered = enter(Arc::new(packages));
         for elements in calls {
             call::<Touch>(TouchArgs {
                 elements: *elements,
@@ -1023,27 +1001,15 @@ pub(crate) mod dispatch_tests {
 
     #[test]
     fn a_recorded_call_names_its_kernel_and_its_registration() {
-        let mut registry = Registry::new();
-        registry.kernel::<Scale, _>("built-in", "", Named("general"));
-        assert!(registry.covers("scale"));
-        assert!(!registry.covers("sca"));
-
-        let context = Context::meta(None);
-        context.set_kernels(Arc::new(
-            Generation::new(0).with_registry(Arc::new(registry)),
-        ));
+        let context = scale_context();
         context.record_launches();
         let _guard = context.enter();
-        call::<Scale>(ScaleArgs {
-            phase: "decode",
-            seen: Arc::default(),
-        })
-        .unwrap();
+        launch_scale().unwrap();
 
         let table = context.take_launches();
         assert_eq!(table.len(), 1);
         assert_eq!(table[0].0, "scale");
-        assert!(table[0].1.starts_with("scale built-in:"), "{}", table[0].1);
+        assert_eq!(table[0].1, "scale package");
     }
 
     #[test]

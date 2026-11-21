@@ -28,7 +28,7 @@
 // in place.
 
 #include <block_sparse_kernel_blackwell.cuh>
-#include <uniserve_sparse_attention.h>
+#include "sparse_attention.h"
 
 #include <cmath>
 #include <cstdio>
