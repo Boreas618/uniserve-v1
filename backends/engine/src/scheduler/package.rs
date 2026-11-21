@@ -996,9 +996,16 @@ impl Scheduler {
         tracing::warn!(scheduler = self.index, %fault, "the schedule faulted");
         if matches!(fault, Fault::Illegal(_)) {
             self.stats.schedule_refusals = self.stats.schedule_refusals.saturating_add(1);
-            if !self.schedule.on_trial() {
-                return;
-            }
+        }
+        self.schedule_refused(fault);
+    }
+
+    /// The tail of [`Self::schedule_failed`] for a fault already counted: a refused value leaves
+    /// the serving schedule in place outside a trial, and on trial the schedule it replaced serves
+    /// again; any other fault recovers the schedule or fails the scheduler.
+    pub(super) fn schedule_refused(&mut self, fault: Fault) {
+        if matches!(fault, Fault::Illegal(_)) && !self.schedule.on_trial() {
+            return;
         }
         if self.schedule.recoverable() && self.schedule.recover().is_ok() {
             return self.emit(super::Output::ScheduleRolledBack(fault.to_string()));

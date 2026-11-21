@@ -8,7 +8,7 @@
 //! exposing verified `computed()` and `in_flight()` progress directly to Wasm `Schedule::pick`
 //! and `Model::next` while keeping hot-path latency O(1) and memory bounded across long uptimes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use proto::request::RequestId;
 use uniserve_core::Machine as _;
@@ -32,8 +32,11 @@ pub(super) struct CoreDriver {
     /// Deferred `(num_groups, max_tokens, max_calls, max_queue_depth)` ceiling update waiting for
     /// in-flight batches to drain before rebuilding `CoreScheduler`.
     pending_ceilings: Option<(u32, u32, usize, u32)>,
-    /// Maps each active `BatchId` submitted to `CoreScheduler` to its core group index so
-    /// `SchedInput::Finished` matches launched token batches 1-to-1.
+    /// Per core group, the native batches of each step the core launched there, oldest first.
+    /// The core holds one batch per group and step; the step's native batches of that group (one
+    /// per function) are its parts, and the core's batch ends when the last of them ends.
+    launches: HashMap<u32, VecDeque<HashSet<BatchId>>>,
+    /// The core group of every native batch in `launches`.
     launched_batches: HashMap<BatchId, u32>,
     /// Tracks requests currently admitted in `CoreScheduler` (`request -> active`).
     active_sched: HashMap<RequestId, ()>,
@@ -70,6 +73,7 @@ impl CoreDriver {
             queue_depth: max_queue_depth as usize,
             max_in_flight,
             pending_ceilings: None,
+            launches: HashMap::new(),
             launched_batches: HashMap::new(),
             active_sched: HashMap::new(),
             active_reqs: HashMap::new(),
@@ -189,114 +193,138 @@ impl CoreDriver {
         self.drain_requests();
     }
 
-    /// Validates formed token batches through `CoreScheduler` (`Input::Picked`) and records each
-    /// request's launched in-flight step bound in `CoreRequests` (`Input::Launch`).
-    ///
-    /// Returns `Err(package::Fault)` if `CoreScheduler` rejects the picked batches.
-    pub(super) fn on_validate_and_launch(
-        &mut self,
-        batches: &[Batch],
-        groups: &[WorkerGroup],
-    ) -> Result<(), package::Fault> {
-        let mut core_batches: Vec<(BatchId, u32, CoreBatch)> = Vec::new();
-        let mut step_launches: Vec<(RequestId, usize)> = Vec::new();
+    /// The work of a step the core has accepted so far, one core batch per worker group.
+    pub(super) fn begin_step(&self) -> StepPick {
+        StepPick::default()
+    }
 
-        for batch in batches {
-            if batch.requests.is_empty() || batch.shape.is_media() {
-                continue;
-            }
-            let Some(group_idx) = groups.iter().position(|g| g.id() == batch.group) else {
-                continue;
-            };
-            let group_id = u32::try_from(group_idx).unwrap_or(0);
-            let mut work = Vec::with_capacity(batch.requests.len());
-            for (row, &req_id) in batch.requests.iter().enumerate() {
-                let tokens = row_token_count(batch, row);
-                if tokens == 0 {
-                    continue;
-                }
-                // Keep CoreScheduler's per-request demand synchronized with what Model::next and
-                // draft proposals made ready for this step before validating `Picked`.
-                if !self.active_sched.contains_key(&req_id) {
-                    self.scheduler.take(SchedInput::Arrived {
-                        request: req_id.0,
-                        pending: tokens,
-                    });
-                    self.drain_scheduler();
-                    self.active_sched.insert(req_id, ());
-                } else {
-                    let current = self.scheduler.pending(req_id.0).unwrap_or(0);
-                    if current < tokens {
-                        self.scheduler.take(SchedInput::Demand {
-                            request: req_id.0,
-                            pending: tokens,
-                        });
-                        self.drain_scheduler();
-                    }
-                }
-                work.push(CoreWork {
-                    request: req_id.0,
-                    tokens,
+    /// Asks the core whether request `id` may compute `tokens` tokens on core group `group` in
+    /// the step `pick` holds, beside the work it already holds. `pending` is what the request has
+    /// waiting by its own state, the fact `Model::next` stated: the prompt left for an ingest call,
+    /// one token for a decode, one and its drafts for a verification.
+    ///
+    /// The answer is the core's pure `Scheduler::check` of the step with this work added, so the
+    /// caller asks before it changes anything of its own: a refused call leaves nothing behind
+    /// (neither the request's progress nor its batch row), and an accepted one is added to `pick`
+    /// with [`StepPick::add`] once the caller placed its row. The final `Picked` of the step is the
+    /// same check of the same state, so it accepts what each call was accepted under.
+    pub(super) fn admits(
+        &mut self,
+        pick: &StepPick,
+        group: u32,
+        id: RequestId,
+        pending: u32,
+        tokens: u32,
+    ) -> Result<(), package::Fault> {
+        // The request's waiting tokens are a fact of its state, given to the core before it
+        // judges the answer that names it.
+        if self.active_sched.contains_key(&id) {
+            if self.scheduler.pending(id.0) != Some(pending) {
+                self.scheduler.take(SchedInput::Demand {
+                    request: id.0,
+                    pending,
                 });
-                step_launches.push((req_id, tokens as usize));
+                self.drain_scheduler();
             }
-            if !work.is_empty() {
-                core_batches.push((
-                    batch.id,
-                    group_id,
-                    CoreBatch {
-                        group: group_id,
-                        work,
-                    },
-                ));
-            }
+        } else {
+            self.scheduler.take(SchedInput::Arrived {
+                request: id.0,
+                pending,
+            });
+            self.drain_scheduler();
+            self.active_sched.insert(id, ());
+        }
+        if self.scheduler.pending(id.0).is_none() {
+            // The core ended the request at its last finished batch; it arrives again.
+            self.active_sched.remove(&id);
+            self.scheduler.take(SchedInput::Arrived {
+                request: id.0,
+                pending,
+            });
+            self.drain_scheduler();
+            self.active_sched.insert(id, ());
         }
 
-        if core_batches.is_empty() {
+        let trial = pick.with(group, id, tokens);
+        self.scheduler.check(&trial).map_err(|fault| {
+            package::Fault::Illegal(format!(
+                "uniserve-core scheduler refused request {} on group {group}: {fault:?}",
+                id.0
+            ))
+        })
+    }
+
+    /// Launches the step `pick` holds (`Input::Picked`) as the native batches `sealed`, and records
+    /// each accepted call's in-flight bound in `CoreRequests` (`Input::Launch`).
+    ///
+    /// Every call of `pick` was accepted by [`Self::admits`] against the state `Picked` sees, so a
+    /// refusal here is a defect of the scheduler's own bookkeeping, returned as an error the
+    /// caller fails the scheduler with: native progress already advanced for these calls.
+    pub(super) fn launch(
+        &mut self,
+        pick: StepPick,
+        sealed: &[Batch],
+        groups: &[WorkerGroup],
+    ) -> Result<(), String> {
+        if pick.batches.is_empty() {
             return Ok(());
         }
-
-        let picked: Vec<CoreBatch> = core_batches.iter().map(|(_, _, b)| b.clone()).collect();
-        self.scheduler.take(SchedInput::Picked(picked));
-        let mut fault: Option<package::Fault> = None;
+        let launched: Vec<u32> = pick.batches.iter().map(|batch| batch.group).collect();
+        self.scheduler.take(SchedInput::Picked(pick.batches));
+        let mut refusal = None;
         while let Some(out) = self.scheduler.next() {
-            if let SchedOutput::Fault(core_fault) = out {
-                fault = Some(package::Fault::Illegal(format!(
-                    "uniserve-core scheduler refused batch: {core_fault:?}"
-                )));
+            if let SchedOutput::Fault(fault) = out {
+                refusal = Some(fault);
             }
         }
-        if let Some(fault) = fault {
-            return Err(fault);
+        if let Some(fault) = refusal {
+            return Err(format!(
+                "uniserve-core refused a step whose every call it accepted: {fault:?}"
+            ));
         }
 
-        for (batch_id, group_id, _) in core_batches {
-            self.launched_batches.insert(batch_id, group_id);
+        // The core's batch of each group is the step's native token batches of that group.
+        for group in launched {
+            let parts: HashSet<BatchId> = sealed
+                .iter()
+                .filter(|batch| core_group(batch, groups) == Some(group))
+                .map(|batch| batch.id)
+                .collect();
+            for &id in &parts {
+                self.launched_batches.insert(id, group);
+            }
+            self.launches.entry(group).or_default().push_back(parts);
         }
 
-        for (req_id, bound) in step_launches {
-            if self.active_reqs.contains_key(&req_id) {
+        for (id, bound) in pick.launches {
+            if self.active_reqs.contains_key(&id) {
                 self.requests.take(ReqInput::Launch {
-                    request: req_id.0,
+                    request: id.0,
                     bound,
                 });
                 self.drain_requests();
-                self.in_flight_steps
-                    .entry(req_id)
-                    .or_default()
-                    .push_back(bound);
+                self.in_flight_steps.entry(id).or_default().push_back(bound);
             }
         }
         Ok(())
     }
 
-    /// Notifies `CoreScheduler` that `batch_id` completed on its worker group.
+    /// Notifies `CoreScheduler` that native batch `batch_id` ended on its worker group: the
+    /// core's batch of that group and step ends once each of its native batches ended, in the
+    /// order the core launched them.
     pub(super) fn on_batch_finished(&mut self, batch_id: BatchId) {
         if let Some(group) = self.launched_batches.remove(&batch_id) {
-            self.scheduler.take(SchedInput::Finished { group });
-            while let Some(out) = self.scheduler.next() {
-                if let SchedOutput::Ended(req) = out {
-                    self.active_sched.remove(&RequestId(req));
+            let queue = self.launches.entry(group).or_default();
+            if let Some(parts) = queue.iter_mut().find(|parts| parts.contains(&batch_id)) {
+                parts.remove(&batch_id);
+            }
+            while queue.front().is_some_and(HashSet::is_empty) {
+                queue.pop_front();
+                self.scheduler.take(SchedInput::Finished { group });
+                while let Some(out) = self.scheduler.next() {
+                    if let SchedOutput::Ended(req) = out {
+                        self.active_sched.remove(&RequestId(req));
+                    }
                 }
             }
         }
@@ -406,21 +434,42 @@ impl CoreDriver {
     }
 }
 
-/// Number of tokens scheduled for call `row` of `batch`.
-fn row_token_count(batch: &Batch, row: usize) -> u32 {
-    let rows = &batch.columns.rows;
-    let Some(call) = rows.calls.get(row) else {
-        return 0;
-    };
-    let start = rows
-        .query_offsets
-        .get(call.rows.start as usize)
-        .copied()
-        .unwrap_or(0);
-    let end = rows
-        .query_offsets
-        .get(call.rows.end as usize)
-        .copied()
-        .unwrap_or(start);
-    u32::try_from(end.saturating_sub(start)).unwrap_or(0)
+/// The core's group index of native batch `batch`: its worker group's position among `groups`.
+fn core_group(batch: &Batch, groups: &[WorkerGroup]) -> Option<u32> {
+    let index = groups.iter().position(|group| group.id() == batch.group)?;
+    u32::try_from(index).ok()
+}
+
+/// The work of one step the core has accepted call by call ([`CoreDriver::admits`]): one core
+/// batch per worker group, whatever functions the group's native batches of the step run.
+#[derive(Debug, Default)]
+pub(super) struct StepPick {
+    batches: Vec<CoreBatch>,
+    /// Each accepted call's request and token count, in the order they were accepted.
+    launches: Vec<(RequestId, usize)>,
+}
+
+impl StepPick {
+    /// The step's work with request `id` computing `tokens` tokens on group `group` added.
+    fn with(&self, group: u32, id: RequestId, tokens: u32) -> Vec<CoreBatch> {
+        let mut batches = self.batches.clone();
+        let work = CoreWork {
+            request: id.0,
+            tokens,
+        };
+        match batches.iter_mut().find(|batch| batch.group == group) {
+            Some(batch) => batch.work.push(work),
+            None => batches.push(CoreBatch {
+                group,
+                work: vec![work],
+            }),
+        }
+        batches
+    }
+
+    /// Adds the call the core accepted and the caller placed in its batch.
+    pub(super) fn add(&mut self, group: u32, id: RequestId, tokens: u32) {
+        self.batches = self.with(group, id, tokens);
+        self.launches.push((id, tokens as usize));
+    }
 }
