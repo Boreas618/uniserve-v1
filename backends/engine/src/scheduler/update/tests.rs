@@ -43,7 +43,7 @@ fn running(bench: &mut Bench, functions: &[&str]) {
     request.status = RequestStatus::Running;
     request.queued = false;
     for function in functions {
-        request.placement.insert((*function).to_owned(), A);
+        request.groups.insert((*function).to_owned(), A);
     }
     request.num_computed_tokens = 3;
     scheduler.running.push(ID);
@@ -554,8 +554,8 @@ fn a_full_returns_an_admission_to_the_queue_detached() {
     scheduler.waiting.push_back(ID);
     let request = scheduler.requests.get_mut(&ID).unwrap();
     request.pending = 2;
-    request.placement.insert("prefill".to_owned(), A);
-    request.placement.insert("decode".to_owned(), B);
+    request.groups.insert("prefill".to_owned(), A);
+    request.groups.insert("decode".to_owned(), B);
     scheduler.groups[0].occupancy.set_requests(1);
     scheduler.groups[1].occupancy.set_requests(1);
     for (owner, group) in [(OWNER_A, A), (OWNER_B, B)] {
@@ -583,7 +583,7 @@ fn a_full_returns_an_admission_to_the_queue_detached() {
     let request = &scheduler.requests[&ID];
     assert_eq!(request.status, RequestStatus::Waiting);
     assert!(request.queued && request.attachments.is_empty() && request.pending == 0);
-    assert!(request.placement.is_empty());
+    assert!(request.groups.is_empty());
     assert_eq!(scheduler.waiting, [ID]);
     assert!(scheduler.owners.is_empty());
     assert_eq!(scheduler.groups[0].occupancy.requests(), 0);

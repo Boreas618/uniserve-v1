@@ -36,7 +36,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use nn::family::{ExpertOrder, ExpertShape, TextPlacement, TokenHistory};
+use nn::family::{ExpertOrder, ExpertShape, TextSplit, TokenHistory};
 use nn::{ExpertExchange, TokenBatch, WeightLoader};
 use registry::{Access, Argument, Budget, Handle, Handles, Module, ObjectEntry, Objects, Registry};
 use service::lock;
@@ -559,26 +559,26 @@ pub(crate) fn load_with_format(
 }
 
 /// The rank's place in the mesh a model package is opened at (`Model::open`), from the rank's
-/// placement: its tensor, pipeline and sequence splits, and its window of the routed experts,
+/// split: its tensor, pipeline and sequence splits, and its window of the routed experts,
 /// which is the tensor group's own when that group holds whole experts
-/// (`TextPlacement::tensor_experts`) and the expert group's otherwise; `union` states that the
+/// (`TextSplit::tensor_experts`) and the expert group's otherwise; `union` states that the
 /// rank is a member of an expert union, whose routed layers exchange their routes.
-pub(crate) fn mesh(placement: &TextPlacement, union: bool) -> DeviceMesh {
+pub(crate) fn mesh(text_split: &TextSplit, union: bool) -> DeviceMesh {
     let split = |split: nn::Split| Split {
         parts: split.size(),
         index: split.rank(),
     };
-    let tensor = split(placement.tensor);
+    let tensor = split(text_split.tensor);
 
     DeviceMesh {
         tensor,
-        pipeline: split(placement.pipeline),
-        sequence: split(placement.sequence.split),
+        pipeline: split(text_split.pipeline),
+        sequence: split(text_split.sequence.split),
         gather: Split::WHOLE,
-        projection: projection(placement.sequence.projection),
-        experts: match placement.tensor_experts && tensor.parts > 1 {
+        projection: projection(text_split.sequence.projection),
+        experts: match text_split.tensor_experts && tensor.parts > 1 {
             true => tensor,
-            false => split(placement.experts),
+            false => split(text_split.experts),
         },
         exchange: union,
     }

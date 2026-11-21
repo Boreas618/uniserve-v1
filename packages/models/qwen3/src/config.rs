@@ -66,7 +66,7 @@ impl Config {
     }
 
     /// Whether decoder layer `layer` routes its tokens over experts rather than through the
-    /// dense MLP (`Qwen3MoeSparseMoeBlock`'s placement).
+    /// dense MLP (`Qwen3MoeSparseMoeBlock`'s layer index).
     pub fn routes(&self, layer: usize) -> bool {
         self.num_experts > 0
             && !self.mlp_only_layers.contains(&layer)

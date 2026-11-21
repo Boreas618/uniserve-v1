@@ -401,7 +401,7 @@ impl WorkerGroupConfig {
     /// The deployment numbers its ranks over every group in the order the groups are stated, each
     /// group's ranks in their own order, as the daemon places one main process per host over that
     /// numbering; `None` past the last rank.
-    pub fn place_rank(groups: &[Self], rank: usize) -> Option<(usize, usize)> {
+    pub fn member_rank(groups: &[Self], rank: usize) -> Option<(usize, usize)> {
         let mut first = 0;
         for (index, group) in groups.iter().enumerate() {
             if rank < first + group.ranks.len() {
@@ -971,8 +971,8 @@ mod tests {
             WorkerGroupConfig::scheduler_blocks(&two, 2).unwrap(),
             vec![vec![0], vec![1]]
         );
-        assert_eq!(WorkerGroupConfig::place_rank(&two, 2), Some((1, 0)));
-        assert_eq!(WorkerGroupConfig::place_rank(&two, 3), None);
+        assert_eq!(WorkerGroupConfig::member_rank(&two, 2), Some((1, 0)));
+        assert_eq!(WorkerGroupConfig::member_rank(&two, 3), None);
 
         let shorthand = WorkerGroupConfig::data_parallel(
             &["engine".to_owned()],
@@ -987,7 +987,7 @@ mod tests {
             vec![vec![0], vec![1]]
         );
         assert_eq!(WorkerGroupConfig::first_ranks(&shorthand), vec![0, 2]);
-        assert_eq!(WorkerGroupConfig::place_rank(&shorthand, 3), Some((1, 1)));
+        assert_eq!(WorkerGroupConfig::member_rank(&shorthand, 3), Some((1, 1)));
         assert!(WorkerGroupConfig::scheduler_blocks(&shorthand, 3).is_err());
     }
 

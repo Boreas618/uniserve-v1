@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
 use nn::Split;
-use nn::family::{ExpertOrder, SequenceSplit, TextPlacement};
+use nn::family::{ExpertOrder, SequenceSplit, TextSplit};
 use platform::DeviceId;
 use proto::config::{EngineArgs, WorkerGroupConfig, WorkerGroupRole};
 
@@ -413,7 +413,7 @@ impl ModelRunner {
 
     /// [`ModelRunner::load_text`] for a deployment that drafts `drafts` tokens a step: the model
     /// with its drafter for drafts above zero, and its state sized by them
-    /// ([`ModelRunner::text_placement`]). What a kernel generation of other drafts loads beside
+    /// ([`ModelRunner::text_split`]). What a kernel generation of other drafts loads beside
     /// the serving model.
     pub(crate) fn load_drafting(
         &self,
@@ -433,7 +433,7 @@ impl ModelRunner {
         // mesh. A model package serves the checkpoint as its export declares it stored, and no
         // other precision policy.
         let architecture = crate::package::architecture(opened.root())?;
-        let placement = self.mapping.text_placement(drafts)?;
+        let split = self.mapping.text_split(drafts)?;
         // The deployment's module and the built-in packages' module of the configuration's
         // generation, which the model's registries layer one over the other.
         let (builtins, package) = (
@@ -455,7 +455,7 @@ impl ModelRunner {
             &architecture,
             (
                 &opened,
-                crate::package::mesh(&placement, self.union.is_some()),
+                crate::package::mesh(&split, self.union.is_some()),
                 experts,
             ),
             &loader,
@@ -475,15 +475,15 @@ impl ModelRunner {
             .unwrap_or_default()
     }
 
-    /// The placement this rank's causal language model loads at: its splits of the model and
+    /// The split this rank's causal language model loads at: its splits of the model and
     /// its share of the routed experts, as the deployment places the rank.
     ///
     /// # Errors
     ///
     /// A split whose rank lies outside its degree.
-    pub(crate) fn text_placement(&self) -> Result<TextPlacement> {
+    pub(crate) fn text_split(&self) -> Result<TextSplit> {
         self.mapping
-            .text_placement(self.engine_config().speculative.num_draft_tokens)
+            .text_split(self.engine_config().speculative.num_draft_tokens)
     }
 }
 
@@ -601,7 +601,7 @@ impl ModelRunner {
     /// This rank's position in its worker group.
     pub(crate) fn position(&self) -> Result<usize> {
         let groups = &self.engine_config().parallel.worker_groups;
-        WorkerGroupConfig::place_rank(groups, self.rank as usize)
+        WorkerGroupConfig::member_rank(groups, self.rank as usize)
             .map(|(_, position)| position)
             .with_context(|| format!("the deployment's worker groups place no rank {}", self.rank))
     }
@@ -670,7 +670,7 @@ impl Mapping {
         })
     }
 
-    /// The placement this rank's causal language model loads at, for a deployment that drafts
+    /// The split this rank's causal language model loads at, for a deployment that drafts
     /// `draft_tokens` tokens a step: its tensor, pipeline and sequence splits, its share of the
     /// expert union's experts, and, when expert parallelism shards its own group's experts,
     /// whole experts of its tensor-parallel group's slots (`docs/expert_parallelism.md`).
@@ -678,8 +678,8 @@ impl Mapping {
     /// # Errors
     ///
     /// A split whose rank lies outside its degree.
-    pub(super) fn text_placement(&self, draft_tokens: u32) -> Result<TextPlacement> {
-        Ok(TextPlacement {
+    pub(super) fn text_split(&self, draft_tokens: u32) -> Result<TextSplit> {
+        Ok(TextSplit {
             tensor: Split::new(self.tensor_parallel, self.tensor_rank)?,
             pipeline: Split::new(self.pipeline_parallel, self.pipeline_rank)?,
             sequence: self.sequence,

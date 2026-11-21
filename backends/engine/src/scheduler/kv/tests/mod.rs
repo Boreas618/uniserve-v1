@@ -194,7 +194,7 @@ impl Session {
         };
         let mut request = Request::new(input.into(), 1, Instant::now(), WINDOW, 0);
         for function in ["prefill", "decode", "encode_image"] {
-            request.placement.insert(function.to_owned(), A);
+            request.groups.insert(function.to_owned(), A);
         }
         request.attachments = vec![(A, OwnerId(id), 1, true)];
         request.blocks = vec![Blocks::default(); self.scheduler.kv.class_count()];

@@ -90,7 +90,7 @@ impl Embedding {
 
 /// The value of a layer whose ranks each computed an addend of it: the sum over the ranks of a
 /// mesh axis of each rank's `addend`, the reduction not yet taken (PyTorch DTensor's `Partial`
-/// placement). A map whose contraction is split over an axis ([`RowLinear`]) outputs one; a
+/// sharding). A map whose contraction is split over an axis ([`RowLinear`]) outputs one; a
 /// sum over no axis (a map no rank splits, a split of one rank) is its addend.
 ///
 /// The consumer takes the reduction: [`Partial::reduce`] alone, or inside its own kernel, as

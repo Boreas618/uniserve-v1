@@ -44,7 +44,7 @@ fn running(bench: &mut Bench) -> RequestId {
     let request = bench.scheduler.requests.get_mut(&id).unwrap();
     request.status = RequestStatus::Running;
     request.queued = false;
-    request.placement.insert("prefill".to_owned(), A);
+    request.groups.insert("prefill".to_owned(), A);
     bench.scheduler.running.push(id);
     id
 }
@@ -155,21 +155,21 @@ fn a_token_request_is_placed_by_the_roles_of_the_groups() {
         let request = Request::new(tokens(id, &[1, 2], 4).into(), 1, Instant::now(), WINDOW, 0);
         scheduler.requests.insert(RequestId(id), request);
         let placed = scheduler.place(RequestId(id), None);
-        (placed, scheduler.requests[&RequestId(id)].placement.clone())
+        (placed, scheduler.requests[&RequestId(id)].groups.clone())
     };
 
-    let (placed, placement) = place(scheduler, 1);
+    let (placed, groups) = place(scheduler, 1);
     assert!(placed);
-    assert_eq!(placement.get("prefill").copied(), Some(A));
-    assert_eq!(placement.get("decode").copied(), Some(A));
+    assert_eq!(groups.get("prefill").copied(), Some(A));
+    assert_eq!(groups.get("decode").copied(), Some(A));
     assert_eq!(scheduler.groups[0].occupancy.requests(), 1);
 
     serve(&mut bench, 0, WorkerGroupRole::Model, &["prefill"]);
     serve(&mut bench, 1, WorkerGroupRole::Experts, &["decode"]);
     let scheduler = &mut bench.scheduler;
-    let (placed, placement) = place(scheduler, 2);
+    let (placed, groups) = place(scheduler, 2);
     assert!(!placed);
-    assert!(placement.is_empty());
+    assert!(groups.is_empty());
     assert_eq!(scheduler.groups[0].occupancy.requests(), 1);
 }
 
@@ -198,7 +198,7 @@ fn a_generation_of_no_drafts_decodes_on_the_same_group() {
     bench.scheduler.config.draft_tokens = 2;
     let id = running(&mut bench);
     let request = bench.scheduler.requests.get_mut(&id).unwrap();
-    request.placement.insert("verify".to_owned(), A);
+    request.groups.insert("verify".to_owned(), A);
 
     bench.scheduler.set_graphs(&limits(0, &decoding));
     let scheduler = &bench.scheduler;
@@ -206,14 +206,14 @@ fn a_generation_of_no_drafts_decodes_on_the_same_group() {
     assert!(scheduler.groups[0].serves("decode"));
     assert!(!scheduler.groups[0].serves("verify"));
     let request = &scheduler.requests[&id];
-    assert_eq!(request.placement.get("decode").copied(), Some(A));
-    assert_eq!(request.placement.get("verify").copied(), None);
+    assert_eq!(request.groups.get("decode").copied(), Some(A));
+    assert_eq!(request.groups.get("verify").copied(), None);
 
     // Drafts again: the request verifies on the same group.
     bench.scheduler.set_graphs(&limits(2, &verifying));
     let request = &bench.scheduler.requests[&id];
-    assert_eq!(request.placement.get("verify").copied(), Some(A));
-    assert_eq!(request.placement.get("decode").copied(), None);
+    assert_eq!(request.groups.get("verify").copied(), Some(A));
+    assert_eq!(request.groups.get("decode").copied(), None);
     assert_eq!(bench.scheduler.config.draft_tokens, 2);
 }
 

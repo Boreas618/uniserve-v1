@@ -41,7 +41,7 @@ pub(crate) struct Request {
     // Where it is.
     pub status: RequestStatus,
     /// Per function name, the group that serves it.
-    pub placement: BTreeMap<String, GroupId>,
+    pub groups: BTreeMap<String, GroupId>,
     /// Per group the request is attached to: its owner there (drawn at each admission), its slot
     /// row there (from `Attached`; 0, a row no owner holds, until then), and whether that group
     /// has seen it.
@@ -183,7 +183,7 @@ impl Request {
 
     /// The owner of this request on the group placed for `function`.
     pub(crate) fn owner_on(&self, function: &str) -> Option<OwnerId> {
-        let group = *self.placement.get(function)?;
+        let group = *self.groups.get(function)?;
         self.attachments
             .iter()
             .find(|(attached, _, _, _)| *attached == group)
@@ -215,7 +215,7 @@ impl Request {
             input,
             arrival,
             status: RequestStatus::Waiting,
-            placement: BTreeMap::new(),
+            groups: BTreeMap::new(),
             attachments: Vec::new(),
             scheduled: BTreeMap::new(),
             completed: BTreeMap::new(),
@@ -316,7 +316,7 @@ impl Request {
 
     /// The placed ingest function name for this request, if any.
     pub(crate) fn ingest_function<'a>(&'a self, groups: &[WorkerGroup]) -> Option<&'a str> {
-        self.placement.iter().find_map(|(function, &group_id)| {
+        self.groups.iter().find_map(|(function, &group_id)| {
             groups
                 .iter()
                 .any(|group| group.id() == group_id && group.capacity.is_ingest(function))
@@ -326,7 +326,7 @@ impl Request {
 
     /// The placed progress (decode or verify) function name for this request, if any.
     pub(crate) fn progress_function<'a>(&'a self, groups: &[WorkerGroup]) -> Option<&'a str> {
-        self.placement.iter().find_map(|(function, &group_id)| {
+        self.groups.iter().find_map(|(function, &group_id)| {
             groups
                 .iter()
                 .any(|group| group.id() == group_id && group.capacity.is_progress(function))
@@ -336,7 +336,7 @@ impl Request {
 
     /// The group placed for this request's ingest function, if any.
     pub(crate) fn ingest_group<'a>(&self, groups: &'a [WorkerGroup]) -> Option<&'a WorkerGroup> {
-        self.placement.iter().find_map(|(function, &group_id)| {
+        self.groups.iter().find_map(|(function, &group_id)| {
             groups
                 .iter()
                 .find(|group| group.id() == group_id && group.capacity.is_ingest(function))
@@ -417,7 +417,7 @@ impl Request {
             }
         };
         let mut ready: Vec<&'a str> = self
-            .placement
+            .groups
             .keys()
             .map(String::as_str)
             .filter(|function| self.ready(function, groups))
@@ -570,7 +570,7 @@ impl Request {
 
     /// The group placed for `function`, if any.
     fn placed<'a>(&self, function: &str, groups: &'a [WorkerGroup]) -> Option<&'a WorkerGroup> {
-        let id = *self.placement.get(function)?;
+        let id = *self.groups.get(function)?;
         groups.iter().find(|group| group.id() == id)
     }
 
@@ -726,7 +726,7 @@ impl Request {
     pub(crate) fn leave_group(&self, group: &mut WorkerGroup) {
         let id = group.id();
         let held: Vec<String> = self
-            .placement
+            .groups
             .iter()
             .filter(|(function, placed)| {
                 **placed == id

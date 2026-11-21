@@ -25,7 +25,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use nn::family::TextPlacement;
+use nn::family::TextSplit;
 use nn::{ContentBatch, DType, ExpertExchange, MetaWeights, Split, Tensor};
 use nn_testing::text::{self, WORKSPACE_BYTES};
 use nn_testing::{Launch, PAGE_TOKENS, Release, meta, record};
@@ -220,13 +220,13 @@ fn model_launches(_what: &str, launches: Vec<Launch>) -> Vec<Launch> {
 type Model = Arc<crate::package::PackageModel>;
 
 /// The model package registered for `release`'s architecture, loaded from its headers through a
-/// meta store at the mesh the base derives from `placement`, as a rank loads it: the model the
+/// meta store at the mesh the base derives from `split`, as a rank loads it: the model the
 /// root crate `tests/deployments/<root>` registers, built for wasm32, or for no root the base's
 /// built-in package.
 fn loaded(
     release: Release,
     root: Option<&str>,
-    placement: &TextPlacement,
+    split: &TextSplit,
 ) -> nn::Result<Model> {
     let checkpoint = release.checkpoint();
     let store = MetaWeights::new();
@@ -255,8 +255,8 @@ fn loaded(
             &checkpoint,
             // An expert group of one-rank schedulers is an expert union.
             super::mesh(
-                placement,
-                placement.experts.size() > 1 && !placement.tensor_experts,
+                split,
+                split.experts.size() > 1 && !split.tensor_experts,
             ),
             &nn::family::ExpertOrder::new(),
         ),
@@ -264,13 +264,13 @@ fn loaded(
         &[],
         "safetensors",
         &proto::config::Quantization::default(),
-        placement.draft_tokens,
+        split.draft_tokens,
     )
 }
 
 /// [`loaded`], which must load.
-fn model(release: Release, root: Option<&str>, placement: &TextPlacement) -> Model {
-    loaded(release, root, placement)
+fn model(release: Release, root: Option<&str>, split: &TextSplit) -> Model {
+    loaded(release, root, split)
         .unwrap_or_else(|error| panic!("{release}: the package's model: {error}"))
 }
 
@@ -349,21 +349,21 @@ fn assert_rank_profiles(
     }
 }
 
-/// A profile run of every rank of each split of `placements` of `release`, the package
+/// A profile run of every rank of each split of `splits` of `release`, the package
 /// registered by `root` opened at the mesh the base derives from the rank's place: the shapes
 /// named in `refused` are refused at load, every other one profiles on every rank. An expert
 /// group's ranks exchange their routes.
 fn assert_splits_profile(
     release: Release,
     root: &str,
-    placements: &[Shape],
+    splits: &[Shape],
     refused: &[&str],
 ) {
-    for (shape, placed, ranks) in placements {
+    for (shape, placed, ranks) in splits {
         for rank in 0..*ranks {
-            let placement = placed(*ranks, rank);
+            let split = placed(*ranks, rank);
             let model = match (
-                loaded(release, Some(root), &placement),
+                loaded(release, Some(root), &split),
                 refused.contains(shape),
             ) {
                 (Ok(model), false) => model,
@@ -385,16 +385,16 @@ fn assert_splits_profile(
             // A forward runs over one group: its tensor split, its pipeline, its expert union or
             // its sequence split.
             let axes: Vec<Split> = [
-                placement.tensor,
-                placement.pipeline,
-                placement.experts,
-                placement.sequence.split,
+                split.tensor,
+                split.pipeline,
+                split.experts,
+                split.sequence.split,
             ]
             .into_iter()
             .filter(|axis| axis.size() > 1)
             .take(1)
             .collect();
-            let exchanged = (placement.experts.size() > 1).then_some(placement.experts.size());
+            let exchanged = (split.experts.size() > 1).then_some(split.experts.size());
 
             assert_rank_profiles(
                 &format!("{release} {shape}, rank {rank} of {ranks}"),
@@ -445,64 +445,64 @@ fn exchange(
 
 /// A rank `rank` of a tensor split of `ranks` ranks: its share of every head, of the vocabulary
 /// and of every expert's width.
-fn tensor_rank(ranks: u32, rank: u32) -> TextPlacement {
-    TextPlacement {
+fn tensor_rank(ranks: u32, rank: u32) -> TextSplit {
+    TextSplit {
         tensor: Split::new(ranks, rank).expect("a rank of the split"),
-        ..TextPlacement::WHOLE
+        ..TextSplit::WHOLE
     }
 }
 
 /// A rank of a tensor split whose ranks each hold whole experts of their window
 /// (`moe_config.expert_parallel` over one group's tensor ranks).
-fn tensor_experts_rank(ranks: u32, rank: u32) -> TextPlacement {
-    TextPlacement {
+fn tensor_experts_rank(ranks: u32, rank: u32) -> TextSplit {
+    TextSplit {
         tensor_experts: true,
         ..tensor_rank(ranks, rank)
     }
 }
 
 /// A stage `rank` of a pipeline of `ranks` stages: its share of the decoder layers, in order.
-fn pipeline_rank(ranks: u32, rank: u32) -> TextPlacement {
-    TextPlacement {
+fn pipeline_rank(ranks: u32, rank: u32) -> TextSplit {
+    TextSplit {
         pipeline: Split::new(ranks, rank).expect("a stage of the pipeline"),
-        ..TextPlacement::WHOLE
+        ..TextSplit::WHOLE
     }
 }
 
 /// A rank of an expert group of `ranks` one-rank schedulers (`data_parallel_size` with
 /// `moe_config.expert_parallel`): its window of the experts, the whole of everything else.
-fn expert_rank(ranks: u32, rank: u32) -> TextPlacement {
-    TextPlacement {
+fn expert_rank(ranks: u32, rank: u32) -> TextSplit {
+    TextSplit {
         experts: Split::new(ranks, rank).expect("a rank of the expert group"),
-        ..TextPlacement::WHOLE
+        ..TextSplit::WHOLE
     }
 }
 
 /// A member `rank` of a sequence split of `ranks` members (Ulysses) whose attention gathers
 /// every member's rows: its share of a batch's rows, its share of the heads of every row.
-fn sequence_gather_rank(ranks: u32, rank: u32) -> TextPlacement {
-    TextPlacement {
+fn sequence_gather_rank(ranks: u32, rank: u32) -> TextSplit {
+    TextSplit {
         sequence: nn::family::SequenceSplit {
             split: Split::new(ranks, rank).expect("a member of the split"),
             projection: nn::family::Projection::Gather,
         },
-        ..TextPlacement::WHOLE
+        ..TextSplit::WHOLE
     }
 }
 
 /// [`sequence_gather_rank`] for an attention that exchanges its members' projections.
-fn sequence_exchange_rank(ranks: u32, rank: u32) -> TextPlacement {
-    TextPlacement {
+fn sequence_exchange_rank(ranks: u32, rank: u32) -> TextSplit {
+    TextSplit {
         sequence: nn::family::SequenceSplit {
             split: Split::new(ranks, rank).expect("a member of the split"),
             projection: nn::family::Projection::Exchange,
         },
-        ..TextPlacement::WHOLE
+        ..TextSplit::WHOLE
     }
 }
 
-/// A parallel shape by name: the placement of each of its ranks, and the ranks.
-type Shape = (&'static str, fn(u32, u32) -> TextPlacement, u32);
+/// A parallel shape by name: the split of each of its ranks, and the ranks.
+type Shape = (&'static str, fn(u32, u32) -> TextSplit, u32);
 
 /// The parallel shapes a routed model is served in, by name, with the ranks of each.
 const SPLITS: &[Shape] = &[
@@ -591,7 +591,7 @@ fn the_built_in_packages_profile_every_causal_family() {
         QWEN3_8_FLASH_NEXT_NVFP4,
     ];
     for release in releases {
-        let model = model(release, None, &TextPlacement::WHOLE);
+        let model = model(release, None, &TextSplit::WHOLE);
         assert_rank_profiles(&format!("{release}, built in"), &model, &[], None);
     }
 }
@@ -602,12 +602,12 @@ fn the_built_in_packages_profile_every_causal_family() {
 #[ignore = "reads the Hugging Face releases Qwen/Qwen3-30B-A3B and Qwen/Qwen3-32B and builds a \
             package for wasm32"]
 fn the_qwen3_package_profiles_routed_and_dense_qwen3() {
-    let routed = model(QWEN3_30B_A3B, Some("qwen3"), &TextPlacement::WHOLE);
+    let routed = model(QWEN3_30B_A3B, Some("qwen3"), &TextSplit::WHOLE);
     assert!(routed.experts().is_some());
     assert_eq!(routed.expert_layers().len(), 48);
     assert_rank_profiles("Qwen3-30B-A3B", &routed, &[], None);
 
-    let dense = model(QWEN3_32B, Some("qwen3"), &TextPlacement::WHOLE);
+    let dense = model(QWEN3_32B, Some("qwen3"), &TextSplit::WHOLE);
     assert!(dense.experts().is_none() && dense.expert_layers().is_empty());
     assert_rank_profiles("Qwen3-32B", &dense, &[], None);
 }
@@ -618,7 +618,7 @@ fn the_qwen3_package_profiles_routed_and_dense_qwen3() {
 #[ignore = "reads the Hugging Face release nvidia/Qwen3-30B-A3B-NVFP4 and builds a package for \
             wasm32"]
 fn the_qwen3_package_profiles_an_nvfp4_export() {
-    let model = model(QWEN3_30B_A3B_NVFP4, Some("qwen3"), &TextPlacement::WHOLE);
+    let model = model(QWEN3_30B_A3B_NVFP4, Some("qwen3"), &TextSplit::WHOLE);
     assert!(model.experts().is_some());
     assert_rank_profiles("Qwen3-30B-A3B-NVFP4", &model, &[], None);
 }
@@ -628,7 +628,7 @@ fn the_qwen3_package_profiles_an_nvfp4_export() {
 #[test]
 #[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
 fn the_qwen36_package_profiles_its_buckets() {
-    let model = model(QWEN3_6_35B_A3B, Some("qwen36"), &TextPlacement::WHOLE);
+    let model = model(QWEN3_6_35B_A3B, Some("qwen36"), &TextSplit::WHOLE);
     assert_eq!(
         context::pages(&model.contexts()).map(|(layers, ..)| layers),
         Some(10)
@@ -644,7 +644,7 @@ fn the_qwen36_package_profiles_its_buckets() {
 #[ignore = "reads the Hugging Face release nvidia/Qwen3.6-35B-A3B-NVFP4 and builds a package for \
             wasm32"]
 fn the_qwen36_package_profiles_a_weight_only_export() {
-    let model = model(QWEN3_6_35B_A3B_NVFP4, Some("qwen36"), &TextPlacement::WHOLE);
+    let model = model(QWEN3_6_35B_A3B_NVFP4, Some("qwen36"), &TextSplit::WHOLE);
     assert!(model.experts().is_some());
     assert_rank_profiles("Qwen3.6-35B-A3B-NVFP4", &model, &[], None);
 }
@@ -658,7 +658,7 @@ fn the_chunked_gated_delta_package_profiles_qwen36() {
     let model = model(
         QWEN3_6_35B_A3B,
         Some("qwen36-chunked-delta"),
-        &TextPlacement::WHOLE,
+        &TextSplit::WHOLE,
     );
     assert_rank_profiles("Qwen3.6-35B-A3B chunked", &model, &[], None);
 }
@@ -668,7 +668,7 @@ fn the_chunked_gated_delta_package_profiles_qwen36() {
 #[test]
 #[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
 fn the_f16_weights_package_profiles_qwen36() {
-    let model = model(QWEN3_6_35B_A3B, Some("qwen36-f16"), &TextPlacement::WHOLE);
+    let model = model(QWEN3_6_35B_A3B, Some("qwen36-f16"), &TextSplit::WHOLE);
     assert_eq!(model.dtype(), DType::F16);
     assert_rank_profiles("Qwen3.6-35B-A3B f16", &model, &[], None);
 }
@@ -684,7 +684,7 @@ fn the_qwen4_exp_package_profiles_its_buckets() {
     let model = model(
         QWEN3_8_FLASH_NEXT_NVFP4,
         Some("qwen4-exp"),
-        &TextPlacement::WHOLE,
+        &TextSplit::WHOLE,
     );
     assert!(context::pages(&model.contexts()).is_some_and(|(.., keys)| keys.is_some()));
     assert!(model.token_history().is_some());
@@ -692,9 +692,9 @@ fn the_qwen4_exp_package_profiles_its_buckets() {
 }
 
 /// A rank that serves the vision tower beside the whole model.
-const WITH_VISION: TextPlacement = TextPlacement {
+const WITH_VISION: TextSplit = TextSplit {
     vision: true,
-    ..TextPlacement::WHOLE
+    ..TextSplit::WHOLE
 };
 
 /// The Qwen3.6 package's vision tower encodes a 28 x 42 patch grid of 294 rows into its content
@@ -783,12 +783,12 @@ const DRAFTS: u32 = 3;
 #[test]
 #[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
 fn the_qwen36_mtp_package_drafts() {
-    let placement = TextPlacement {
+    let split = TextSplit {
         drafter: true,
         draft_tokens: DRAFTS,
-        ..TextPlacement::WHOLE
+        ..TextSplit::WHOLE
     };
-    let package = model(QWEN3_6_35B_A3B, Some("qwen36"), &placement);
+    let package = model(QWEN3_6_35B_A3B, Some("qwen36"), &split);
     assert_eq!(context::all_pages(&package.contexts()).len(), 2);
     assert_rank_profiles("Qwen3.6-35B-A3B MTP", &package, &[], None);
 }
@@ -800,7 +800,7 @@ fn the_qwen36_mtp_package_drafts() {
 #[test]
 #[ignore = "reads the Hugging Face release Qwen/Qwen3-32B and builds a package for wasm32"]
 fn a_kernel_package_s_calls_name_the_modules_they_reach() {
-    let package = model(QWEN3_32B, Some("qwen3-chunked-norm"), &TextPlacement::WHOLE);
+    let package = model(QWEN3_32B, Some("qwen3-chunked-norm"), &TextSplit::WHOLE);
     let (rows, tokens) = (8, 8);
     let decode = batch(true, rows, tokens, 1);
 

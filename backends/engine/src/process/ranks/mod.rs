@@ -5,7 +5,7 @@ mod load;
 mod memory;
 mod model;
 mod open;
-mod placement;
+mod split;
 mod text;
 
 pub use self::layout::text_layout;

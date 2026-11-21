@@ -304,7 +304,7 @@ pub(super) fn attached(attachments: &[(GroupId, OwnerId, u32)]) -> Request {
         input: input.into(),
         arrival: now,
         status: RequestStatus::WaitingForRemoteKvs,
-        placement: BTreeMap::new(),
+        groups: BTreeMap::new(),
         attachments: attachments
             .iter()
             .map(|&(group, owner, slot)| (group, owner, slot, false))

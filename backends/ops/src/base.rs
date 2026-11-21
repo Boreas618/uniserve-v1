@@ -481,7 +481,7 @@ pub struct Allocator {
     blocks: Mutex<Blocks>,
 }
 
-/// The free blocks below `top`, indexed twice: by size for placement and by offset for merging.
+/// The free blocks below `top`, indexed twice: by size for allocation and by offset for merging.
 #[derive(Debug, Default)]
 struct Blocks {
     /// How many resets the region has seen; a block names the reset it was allocated under.

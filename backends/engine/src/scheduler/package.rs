@@ -614,7 +614,7 @@ impl Scheduler {
             return 0;
         };
         let group = request
-            .placement
+            .groups
             .get(function)
             .and_then(|id| self.group(*id));
         match group {
@@ -646,7 +646,7 @@ impl Scheduler {
     /// The queue number of the group that holds running `request`: the group of its ingest
     /// function, falling back to any placed group.
     fn holder(request: &Request, groups: &[usize], all: &[super::WorkerGroup]) -> Option<usize> {
-        if let Some(held) = request.placement.iter().find_map(|(function, &group)| {
+        if let Some(held) = request.groups.iter().find_map(|(function, &group)| {
             all.iter()
                 .any(|entry| entry.id() == group && entry.capacity.is_ingest(function))
                 .then_some(group)
@@ -655,7 +655,7 @@ impl Scheduler {
             return Some(position);
         }
         request
-            .placement
+            .groups
             .values()
             .find_map(|held| groups.iter().position(|&index| all[index].id() == *held))
     }

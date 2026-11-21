@@ -691,7 +691,7 @@ fn holds_state(
         return false;
     }
 
-    let group = request.placement.get(function).copied();
+    let group = request.groups.get(function).copied();
     let seen = request
         .attachments
         .iter()
@@ -1187,7 +1187,7 @@ impl Kv {
         if let Some(class) = self.encoder_class(request, groups) {
             for (index, (_, rows, _, input)) in request.image_spans().enumerate() {
                 let encoder = request
-                    .placement
+                    .groups
                     .iter()
                     .find_map(|(function, &group_id)| {
                         self::group(groups, group_id)
@@ -1597,7 +1597,7 @@ impl Kv {
             if start < from {
                 continue;
             }
-            let Some((owner, group)) = request.placement.iter().find_map(|(function, &group_id)| {
+            let Some((owner, group)) = request.groups.iter().find_map(|(function, &group_id)| {
                 group(groups, group_id)
                     .is_some_and(|g| g.capacity.encoder_kind(function) == Some(input.encoder))
                     .then(|| request.owner_on(function).map(|owner| (owner, group_id)))

@@ -80,7 +80,7 @@ impl ModelRunner {
     pub(super) fn placed(&self, rank: u32) -> Result<Self> {
         let groups = &self.engine_config().parallel.worker_groups;
         let (index, member) =
-            WorkerGroupConfig::place_rank(groups, rank as usize).with_context(|| {
+            WorkerGroupConfig::member_rank(groups, rank as usize).with_context(|| {
                 format!("the deployment's worker groups place no rank {rank} for this process")
             })?;
         let group = &groups[index];
@@ -224,7 +224,7 @@ impl ModelRunner {
             .collect();
         let placed = self.placed(self.rank)?;
         let (group, _) =
-            WorkerGroupConfig::place_rank(groups, self.rank as usize).with_context(|| {
+            WorkerGroupConfig::member_rank(groups, self.rank as usize).with_context(|| {
                 format!("the deployment's worker groups place no rank {}", self.rank)
             })?;
         Ok(Some(Collective {
