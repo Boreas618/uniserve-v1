@@ -7,6 +7,9 @@ publish = false
 description = "The wasmtime backend of the core's registry: compiles and instantiates uniserve-builtins and the deployment's module, checks every handle call through uniserve_core::Handles, seals registrations after main, meters fuel and epoch deadlines, and unregisters faulted implementations."
 
 [dependencies]
+# The toolchain child a build of a root crate runs as (`compile::child`, J1), and the seals of the
+# compiled code a package cache keeps (`compile::seal`).
+compile.workspace = true
 postcard.workspace = true
 serde.workspace = true
 # cargo's messages, which name the binary a build of a deployment's root crate made.
@@ -24,6 +27,8 @@ uniserve-core.workspace = true
 rustc-demangle.workspace = true
 wasm-encoder.workspace = true
 wasmparser.workspace = true
+# The manifests a build of a root crate reads to find the lockfile it may write.
+toml.workspace = true
 # The runtime of package modules: compiles them, meters fuel and epoch deadlines, bounds
 # memory, links only the `uniserve` imports (no WASI).
 wasmtime.workspace = true
