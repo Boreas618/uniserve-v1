@@ -1928,8 +1928,11 @@ impl Node {
             .live()
             .ok_or_else(|| ChangeError::new("the deployment does not serve"))?;
         live.leader.replicas()[0].start_standby();
-        // The revision is served with this image's built-in packages (`Revisions::load`).
-        let (stored, _) = self.revisions.load(number).map_err(ChangeError::state)?;
+        // The revision is served with this image's built-in packages (`Revisions::load_for_image`).
+        let (stored, _) = self
+            .revisions
+            .load_for_image(number)
+            .map_err(ChangeError::state)?;
         let held = command.map_or_else(CancellationToken::new, command::Connection::held);
         let submission = Submission {
             held,

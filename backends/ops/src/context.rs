@@ -739,6 +739,10 @@ pub(crate) struct State {
     /// The launch table being recorded, as `(operator, key, module path, bytes, fingerprint)` in
     /// launch order, or `None` while none is ([`Context::record_launches`]).
     pub(crate) launches: Option<Vec<LaunchRecord>>,
+    /// Distinct `(dtype, merged_rank)` shapes of tensors allocated or written during a meta
+    /// profile run, so startup compiles and loads the exact `difference` + `fill` kernels shadow
+    /// comparisons invoke on those outputs.
+    pub(crate) written_layouts: std::collections::HashSet<(tensor::DType, usize)>,
     /// The fingerprint of each active nested call being recorded, matching `reached`: what its
     /// operands and launches put on the device so far ([`crate::fingerprint`]).
     pub(crate) folding: Vec<u64>,
@@ -1084,6 +1088,7 @@ impl Context {
     pub fn record_launches(&self) {
         let mut state = self.state();
         state.launches = Some(Vec::new());
+        state.written_layouts.clear();
         state.reached.clear();
         state.folding.clear();
         state.referenced.clear();
@@ -1097,6 +1102,12 @@ impl Context {
         state.reached.clear();
         state.folding.clear();
         state.launches.take().unwrap_or_default()
+    }
+
+    /// Returns and clears the distinct `(dtype, merged_rank)` shapes written during recording on
+    /// this meta context.
+    pub fn take_written_layouts(&self) -> std::collections::HashSet<(tensor::DType, usize)> {
+        std::mem::take(&mut self.state().written_layouts)
     }
 
     /// The owners of the equal ranges ([`crate::fingerprint::equate`]) the launches of the last
@@ -1355,6 +1366,7 @@ impl State {
             load: None,
             breaks: None,
             launches: None,
+            written_layouts: std::collections::HashSet::new(),
             folding: Vec::new(),
             referenced: Vec::new(),
             paths: Vec::new(),
@@ -1375,6 +1387,49 @@ impl Drop for ContextGuard<'_> {
         // restore.
         let _ = INSTALLED.try_with(|slot| slot.replace(previous));
     }
+}
+
+/// Records the `(dtype, merged_rank)` of a tensor allocated or written during a meta profile run
+/// so the serving generation compiles and loads the exact `difference` kernels needed for shadow
+/// comparison. Zero-cost outside meta launch recording.
+pub(crate) fn note_written(dtype: tensor::DType, dims: &[usize], strides: &[usize]) {
+    INSTALLED.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(context) = borrow.as_ref() else {
+            return;
+        };
+        if context.device.is_some() || !context.recording.load(Ordering::Relaxed) {
+            return;
+        }
+        let rank = merged_rank(dims, strides);
+        context.state().written_layouts.insert((dtype, rank));
+    });
+}
+
+/// Computes the rank after merging adjacent contiguous axes (matching `difference`'s traversal
+/// layout): 1 for contiguous or scalar tensors, up to 6 for strided views.
+fn merged_rank(dims: &[usize], strides: &[usize]) -> usize {
+    let mut axes: Vec<(usize, usize)> = dims
+        .iter()
+        .copied()
+        .zip(strides.iter().copied())
+        .filter(|&(d, _)| d > 1)
+        .collect();
+    if axes.len() <= 1 {
+        return 1;
+    }
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(axes.len());
+    for (dim, stride) in axes.drain(..) {
+        if let Some((prev_dim, prev_stride)) = merged.last_mut()
+            && *prev_stride == stride.saturating_mul(dim)
+        {
+            *prev_dim = prev_dim.saturating_mul(dim);
+            *prev_stride = stride;
+            continue;
+        }
+        merged.push((dim, stride));
+    }
+    merged.len().clamp(1, 6)
 }
 
 /// The context installed on this thread, when one is.

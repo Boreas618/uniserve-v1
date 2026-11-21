@@ -555,7 +555,9 @@ fn byte_length(dtype: DType, elements: u64) -> Result<u64> {
 /// [`Error::NoContext`]; [`Error::OutOfMemory`]; [`Error::TooLarge`].
 pub fn empty(shape: impl Into<Shape>, dtype: DType) -> Result<Tensor> {
     let shape = shape.into();
-    let storage = CudaStorage::of_elements(shape.elem_count(), dtype, None)?;
+    let elems = shape.elem_count();
+    crate::context::note_written(dtype, &[elems.max(1)], &[1]);
+    let storage = CudaStorage::of_elements(elems, dtype, None)?;
 
     Ok(Tensor::from_storage(
         Storage::Backend(Box::new(storage)),

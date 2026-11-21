@@ -241,7 +241,7 @@ fn binary(
     if !pins_toolchain(directory) {
         command.env("RUSTUP_TOOLCHAIN", toolchain()?);
     }
-    let output = command
+    command
         .current_dir(directory)
         .args(["build", "--release", "--offline", "--quiet"])
         .args(["--target", "wasm32-unknown-unknown"])
@@ -251,7 +251,13 @@ fn binary(
                 Image::Module => WASM_RUSTFLAGS_CONFIG,
                 Image::Slice => SLICE_RUSTFLAGS_CONFIG,
             },
-        ])
+        ]);
+    // Build the device slice in a single codegen unit so ThinLTO partitioning does not shift
+    // device code across CGUs when a host-only module in the same model crate is edited.
+    if matches!(image, Image::Slice) {
+        command.args(["--config", "profile.release.codegen-units=1"]);
+    }
+    let output = command
         .args(["--message-format", "json-render-diagnostics"])
         .arg("--manifest-path")
         .arg(&manifest)
