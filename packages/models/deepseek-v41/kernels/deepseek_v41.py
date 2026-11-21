@@ -1291,8 +1291,24 @@ def _place(
 
 
 @triton.jit
+def _held(at, pitch, PAGE: tl.constexpr):  # noqa: N803
+    """Whether position ``at`` lies within its request's table row.
+
+    The row is ``pitch`` pages wide: the entry a position past it reads is
+    the block number of another request's row.
+    """
+    return (at >= 0) & (at // PAGE < pitch)
+
+
+@triton.jit
 def _rows(tables_ptr, request, at, valid, pitch, PAGE: tl.constexpr):  # noqa: N803
-    """The cache rows of a request's positions."""
+    """The cache rows of a request's positions.
+
+    A position that is not ``valid``, or that lies past the request's table
+    row (``_held``), reads no entry and names a row of the padding unit; a
+    program that writes skips such a position itself.
+    """
+    valid = valid & _held(at, pitch, PAGE)
     at = tl.where(valid, at, 0)
     page = tl.load(
         tables_ptr + request.to(tl.int64) * pitch + at // PAGE,
@@ -1329,7 +1345,9 @@ def commit(
     request, position, first, writes = _place(
         token, positions_ptr, offsets_ptr, slots_ptr, requests, tokens, REQUESTS
     )
-    if not writes:
+    # A position past the request's table row names none of its blocks: it
+    # writes nothing rather than into a block of another request's row.
+    if (not writes) | (not _held(position, pitch, PAGE)):
         return
     row_idx = _rows(tables_ptr, request, position, True, pitch, PAGE)
     win_base = (win_plane_ptr + row_idx * width + window).to(
@@ -1403,7 +1421,14 @@ def compress(
     request, position, first, writes = _place(
         token, positions_ptr, offsets_ptr, slots_ptr, requests, tokens, REQUESTS
     )
-    if ((position + 1) % RATIO != 0) | (not writes):
+    # A group whose last position lies past the request's table row writes
+    # nothing; its members lie at or before that position, so within the row
+    # when it does.
+    if (
+        ((position + 1) % RATIO != 0)
+        | (not writes)
+        | (not _held(position, pitch, PAGE))
+    ):
         return
     group = position // RATIO
     own_idx = _rows(tables_ptr, request, position, True, pitch, PAGE)
