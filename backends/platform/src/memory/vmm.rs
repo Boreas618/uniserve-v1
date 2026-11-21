@@ -538,51 +538,6 @@ impl PhysicalAllocation {
 
 /// The bytes of segments this process created and keeps the creating
 /// handles of, by device ordinal: NVML attributes them to this process
-/// Allocates `bytes` bytes of physical memory on `device` (must be a non-zero multiple of the
-/// device's allocation granularity), exports a shareable POSIX file descriptor, and releases
-/// the creator's local handle so NVML attributes the backing allocation to no process.
-///
-/// The exported POSIX file descriptor keeps the physical allocation alive until imported and/or
-/// retained by the Storage Server.
-///
-/// # Errors
-///
-/// Fails when `bytes` is zero or the CUDA driver refuses allocation or export.
-pub fn create_descriptor(device: DeviceId, bytes: usize) -> Result<OwnedFd> {
-    if bytes == 0 {
-        return Err(Error::invalid("a physical allocation cannot be empty"));
-    }
-    let context = PrimaryContext::retain(device)?;
-    let _guard = context.enter()?;
-    let properties = sys::CUmemAllocationProp::device(
-        device.handle()?,
-        sys::CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
-    );
-    let driver = driver()?;
-    let mut handle = 0;
-    driver.check(
-        // SAFETY: the driver reads `properties` and writes the created handle into `handle`.
-        unsafe { (driver.mem_create)(&mut handle, bytes, &properties, 0) },
-        "cuMemCreate",
-    )?;
-    let exported = ShareableHandle::export(handle, HandleType::Descriptor);
-    // Release the creator's handle unconditionally: the exported POSIX descriptor holds its own
-    // driver reference, and NVML attributes the allocation to no process.
-    // SAFETY: `handle` is this function's own reference from `cuMemCreate`.
-    let release = driver.check(unsafe { (driver.mem_release)(handle) }, "cuMemRelease");
-    match exported? {
-        ShareableHandle::Descriptor(descriptor) => {
-            release?;
-            Ok(descriptor)
-        }
-        ShareableHandle::Fabric(_) => Err(Error::invalid(
-            "a descriptor export returned a fabric handle",
-        )),
-    }
-}
-
-/// The bytes of segments this process created and keeps the creating
-/// handles of, by device ordinal: NVML attributes them to this process
 /// although a Storage Server retains them.
 static CREATED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 
@@ -793,83 +748,55 @@ impl SegmentedMapping {
 
     /// Maps every segment of `imports`, each `(index, descriptor)` of a physical allocation of
     /// its length that another process created, with the mapping's protection.
-    pub fn import_many(&mut self, imports: &[(usize, &OwnedFd)]) -> Result<()> {
-        let with_offsets: Vec<(usize, &OwnedFd, usize)> = imports
-            .iter()
-            .map(|&(index, descriptor)| (index, descriptor, 0))
-            .collect();
-        self.import_many_offset(&with_offsets)
-    }
-
-    /// Maps every segment of `imports`, each `(index, descriptor, handle_offset)` mapping
-    /// `[handle_offset, handle_offset + segment_len)` of `descriptor`'s physical allocation with
-    /// the mapping's protection. Multiple segments referencing the same descriptor share one
-    /// `cuMemImportFromShareableHandle` call and one refcounted handle released once every
-    /// referencing segment unmaps.
     ///
     /// # Errors
     ///
     /// Fails when a segment does not exist or is mapped already, before anything is mapped, or
     /// when the driver refuses; the segments mapped before a refusal stay mapped, with their
     /// access granted.
-    pub fn import_many_offset(&mut self, imports: &[(usize, &OwnedFd, usize)]) -> Result<()> {
+    pub fn import_many(&mut self, imports: &[(usize, &OwnedFd)]) -> Result<()> {
         let mut placed = Vec::with_capacity(imports.len());
-        for &(index, descriptor, handle_offset) in imports {
+        for &(index, descriptor) in imports {
             let (offset, bytes) = self.unmapped(index)?;
-            placed.push((index, offset, bytes, descriptor, handle_offset));
+            placed.push((index, offset, bytes, descriptor));
         }
         if placed.is_empty() {
             return Ok(());
         }
         // Runs are found in address order, whatever order the caller named the segments in.
-        placed.sort_by_key(|&(_, offset, _, _, _)| offset);
+        placed.sort_by_key(|&(_, offset, _, _)| offset);
 
         let context = PrimaryContext::retain(self.device)?;
         let _guard = context.enter()?;
         let driver = driver()?;
         let protection = self.protection;
         let mut mapped: Vec<(usize, usize)> = Vec::with_capacity(placed.len());
-        let mut imported_handles: BTreeMap<i32, Arc<u64>> = BTreeMap::new();
         let mut result = Ok(());
-        for &(index, offset, bytes, descriptor, handle_offset) in &placed {
-            let raw_fd = descriptor.as_raw_fd();
-            let (handle, newly_imported) = if let Some(existing) = imported_handles.get(&raw_fd) {
-                (Arc::clone(existing), false)
-            } else {
-                match import_descriptor(descriptor.as_fd()) {
-                    Ok(raw) => {
-                        let shared = Arc::new(raw);
-                        imported_handles.insert(raw_fd, Arc::clone(&shared));
-                        (shared, true)
-                    }
-                    Err(error) => {
-                        result = Err(error);
-                        break;
-                    }
+        for &(index, offset, bytes, descriptor) in &placed {
+            let handle = match import_descriptor(descriptor.as_fd()) {
+                Ok(raw) => raw,
+                Err(error) => {
+                    result = Err(error);
+                    break;
                 }
             };
             let address = self.address + offset as u64;
             let map = driver.check(
-                // SAFETY: the target lies inside the reserved range, unmapped.
-                unsafe { (driver.mem_map)(address, bytes, handle_offset, *handle, 0) },
+                // SAFETY: the target lies inside the reserved range, unmapped; CUDA requires
+                // `offset == 0` in `cuMemMap`.
+                unsafe { (driver.mem_map)(address, bytes, 0, handle, 0) },
                 "cuMemMap",
             );
             if let Err(error) = map {
-                if newly_imported {
-                    imported_handles.remove(&raw_fd);
-                    if let Some(raw) = Arc::into_inner(handle) {
-                        // SAFETY: this handle was just imported and never stored in any segment.
-                        unsafe { (driver.mem_release)(raw) };
-                    }
-                }
+                // SAFETY: this handle was just imported and never stored in any segment.
+                unsafe { (driver.mem_release)(handle) };
                 result = Err(error);
                 break;
             }
-            self.segments[index].2 = Some(handle);
+            self.segments[index].2 = Some(Arc::new(handle));
             self.segments[index].3 = protection;
             mapped.push((offset, bytes));
         }
-        drop(imported_handles);
 
         // One grant per run of mapped segments that lie back to back.
         let mut runs: Vec<(usize, usize)> = Vec::new();
