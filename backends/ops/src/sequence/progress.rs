@@ -26,8 +26,10 @@ pub struct PrepareArgs {
     pub logical: Operand,
     /// `[slots]` i32: the draw position of each slot's first future token.
     pub sampling: Operand,
-    /// `[rows, 6]` u32: each row's slot, first token, tokens, extent in the step's layout, and a
-    /// staged row's first draw and cache positions (`u32::MAX` to continue at the slot's length).
+    /// `[rows, 8]` u32: each row's slot, first token, tokens, extent in the step's layout, a
+    /// staged row's first draw and cache positions (`u32::MAX` to continue at the slot's length),
+    /// state checkpoint flags (`bit 0 = keep every block`, `bit 1 = keep exact end`), and
+    /// checkpoint interval in tokens.
     pub rows: Operand,
     /// `[tokens]` u32: the ids the host stages, `u32::MAX` for a token the device supplies.
     pub staged: Operand,
@@ -39,6 +41,9 @@ pub struct PrepareArgs {
     pub tables: Operand,
     /// `[rows, 2]` u32: each row's random stream, the low and high words of its key.
     pub seeds: Operand,
+    /// `[rows, state_pages]` u32: each row's writable state checkpoint block table (`u32::MAX`
+    /// where unmapped or read-only); unread when `state_page == 0`.
+    pub state_tables: Operand,
     /// `[tokens]` u32: receives each token's id.
     #[written]
     pub ids: Operand,
@@ -57,8 +62,16 @@ pub struct PrepareArgs {
     /// `[sequences]` u32: receives the keys each of the first `sequences` rows' last token sees.
     #[written]
     pub seq_lens: Operand,
+    /// `[rows]` u32: receives the token position each row checkpoints its recurrent state at.
+    #[written]
+    pub checkpoints: Operand,
+    /// `[rows]` u32: receives the physical block each row writes its state checkpoint into.
+    #[written]
+    pub checkpoint_blocks: Operand,
     /// The tokens of a page of `tables`.
     pub page: u64,
+    /// The tokens per state checkpoint block of `state_tables`; `0` disables checkpoints.
+    pub state_page: u64,
 }
 
 /// Prepare a step's inputs from the requests' progress.

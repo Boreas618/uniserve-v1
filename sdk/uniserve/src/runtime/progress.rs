@@ -65,11 +65,13 @@ pub struct PrepareArgs<'a> {
     /// `[slots]` I32: the draw position of each slot's first future token, the position of the
     /// token its choice is.
     pub sampling: &'a Tensor,
-    /// `[rows, 6]` U32: each row's slot (its row of the slot tables), its first token among the
-    /// step's, its token count, the tokens it takes in the step's layout (its padding included)
-    /// and, for a staged row, the draw and cache positions of its first token (`u32::MAX` for
-    /// the cache position of a row that continues at its slot's length). A row on the device takes
-    /// cache positions for all of its count, its future tokens' ids for the first `width`.
+    /// `[rows, 8]` U32: each row's slot (its row of the slot tables), its first token among the
+    /// step's, its token count, the tokens it takes in the step's layout (its padding included),
+    /// for a staged row the draw and cache positions of its first token (`u32::MAX` for the cache
+    /// position of a row that continues at its slot's length), its recurrent-state checkpoint
+    /// flags (`bit 0 = keep every block boundary`, `bit 1 = keep exact end`), and its checkpoint
+    /// interval in tokens (`0` keeps every block boundary). A row on the device takes cache
+    /// positions for all of its count, its future tokens' ids for the first `width`.
     pub rows: &'a Tensor,
     /// `[tokens]` U32: the token ids the host stages, a prompt row's prompt tokens; `u32::MAX`
     /// for a token of a row that continues from its progress on the device.
@@ -85,6 +87,9 @@ pub struct PrepareArgs<'a> {
     pub tables: &'a Tensor,
     /// `[rows, 2]` U32: each row's random stream, the low and high words of its key.
     pub seeds: &'a Tensor,
+    /// `[rows, state_pages]` U32: each row's writable recurrent-state checkpoint block table
+    /// (`u32::MAX` where a block is unmapped or read-only); unread when `state_page == 0`.
+    pub state_tables: &'a Tensor,
     /// `[tokens]` U32: receives each token's id.
     pub ids: &'a mut Tensor,
     /// `[tokens]` I32: receives each token's parent among its row's tokens, −1 for the first.
@@ -99,8 +104,17 @@ pub struct PrepareArgs<'a> {
     pub draws: &'a mut Tensor,
     /// `[rows]` U32: receives the keys each row's last token sees, its length and its tokens.
     pub seq_lens: &'a mut Tensor,
+    /// `[rows]` U32: receives the token position each row checkpoints its recurrent state at
+    /// (`0` for no checkpoint).
+    pub checkpoints: &'a mut Tensor,
+    /// `[rows]` U32: receives the physical block each row writes its recurrent-state checkpoint
+    /// into (`u32::MAX` for no block).
+    pub checkpoint_blocks: &'a mut Tensor,
     /// The tokens of a page of `tables`.
     pub page: usize,
+    /// The tokens per recurrent-state checkpoint block of `state_tables`; `0` disables device
+    /// checkpoint calculation and writes `0` / `u32::MAX`.
+    pub state_page: usize,
 }
 
 impl Op for PrepareInputs {
@@ -120,13 +134,17 @@ impl Op for PrepareInputs {
             Arg::Read(arguments.staged_slots),
             Arg::Read(arguments.tables),
             Arg::Read(arguments.seeds),
+            Arg::Read(arguments.state_tables),
             Arg::Write(arguments.ids),
             Arg::Write(arguments.parents),
             Arg::Write(arguments.positions),
             Arg::Write(arguments.slots),
             Arg::Write(arguments.draws),
             Arg::Write(arguments.seq_lens),
+            Arg::Write(arguments.checkpoints),
+            Arg::Write(arguments.checkpoint_blocks),
             Arg::from(arguments.page),
+            Arg::from(arguments.state_page),
         ]
     }
 
@@ -143,13 +161,17 @@ impl Op for PrepareInputs {
             staged_slots,
             tables,
             seeds,
+            state_tables,
             ids,
             parents,
             positions,
             slots,
             draws,
             seq_lens,
+            checkpoints,
+            checkpoint_blocks,
             page,
+            state_page,
         ] = listed(Self::NAME, arguments)?;
         Ok(PrepareArgs {
             lengths: lengths.read()?,
@@ -163,13 +185,17 @@ impl Op for PrepareInputs {
             staged_slots: staged_slots.read()?,
             tables: tables.read()?,
             seeds: seeds.read()?,
+            state_tables: state_tables.read()?,
             ids: ids.write()?,
             parents: parents.write()?,
             positions: positions.write()?,
             slots: slots.write()?,
             draws: draws.write()?,
             seq_lens: seq_lens.write()?,
+            checkpoints: checkpoints.write()?,
+            checkpoint_blocks: checkpoint_blocks.write()?,
             page: page.integer()?,
+            state_page: state_page.integer()?,
         })
     }
 }

@@ -619,6 +619,8 @@ pub(crate) fn token_rows(columns: &Columns, drafts: usize) -> Columns {
         input_ids: Vec::with_capacity(total_tokens),
         commit: columns.commit.clone(),
         checkpoints: columns.checkpoints.clone(),
+        state_flags: columns.state_flags.clone(),
+        state_interval: columns.state_interval,
         page_size: columns.page_size,
         max_kv_len: columns.max_kv_len,
         ..Columns::default()
@@ -935,7 +937,12 @@ pub(crate) fn fill_verification(
             layout.slice_mut::<u32>(block, Column::Progress, bucket_rows * PROGRESS_FIELDS)?;
         for (index, row) in progress.chunks_exact_mut(PROGRESS_FIELDS).enumerate() {
             let first = (index * stride_q) as u32;
-            row.copy_from_slice(&progress_row(slots, (first, 0, stride_q as u32), None));
+            row.copy_from_slice(&progress_row(
+                slots,
+                (first, 0, stride_q as u32),
+                None,
+                (0, 0),
+            ));
         }
     }
     layout
@@ -1062,10 +1069,19 @@ pub(crate) fn fill_verification(
             }
             None => None,
         };
+        let state_flags = match scratch {
+            Some(_) => 0,
+            None => columns.state_flags.get(row).copied().unwrap_or(0),
+        };
+        let state_interval = match scratch {
+            Some(_) => 0,
+            None => columns.state_interval,
+        };
         let progress = progress_row(
             own.unwrap_or(slots),
             (slot_base as u32, computed as u32, stride_q as u32),
             staged,
+            (u32::from(state_flags), state_interval),
         );
         for (field, value) in progress.into_iter().enumerate() {
             write_u32(block, progress_off, index * PROGRESS_FIELDS + field, value);
@@ -1927,6 +1943,7 @@ impl StepRunner {
             let entries = self.prepare_over(
                 (rows, tokens),
                 (self.slots.logical(), &tables, speculation.pool.page),
+                None,
             )?;
             write_rows(
                 &self.column(Column::DraftSlots, tokens)?,
@@ -1999,8 +2016,8 @@ impl StepRunner {
             // A verification's state rows are its sequences, each seeing its keys.
             state_lens: stateful.then(|| prepared.seq_lens.clone()),
             state_blocks: state_column(Column::StateBlocks, rows)?,
-            checkpoints: state_column(Column::Checkpoints, rows)?,
-            checkpoint_blocks: state_column(Column::CheckpointBlocks, rows)?,
+            checkpoints: stateful.then(|| prepared.checkpoints.clone()),
+            checkpoint_blocks: stateful.then(|| prepared.checkpoint_blocks.clone()),
             token_blocks: state_column(Column::TokenBlocks, tokens)?,
         };
         batch.check()?;
@@ -2368,6 +2385,7 @@ impl StepRunner {
             true => Some(self.prepare_over(
                 (rows, tokens),
                 (self.slots.logical(), &pages.tables, speculation.pool.page),
+                None,
             )?),
             false => None,
         };

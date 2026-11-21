@@ -333,6 +333,9 @@ pub struct StepRunner {
     /// The views of the recurrent state's fields over the cache's pool, when the model keeps
     /// one: what every shape's forwards address the rows' blocks in.
     state: Option<StateViews>,
+    /// The state group's pooled writable checkpoint table, `[slots + 1, width]` U32, read by
+    /// device `prepare_inputs` to resolve `checkpoint_blocks` without host lookups.
+    state_table: Option<Tensor>,
     /// What issues a batch's page work; `None` for a runner that serves no batch with any.
     page_work: Option<PageWorkHook>,
     /// The scratch page set of paired forwards, group for group as `cache`; empty for a
@@ -896,6 +899,7 @@ impl StepRunner {
             slots,
             cache,
             state,
+            state_table: None,
             page_work: None,
             scratch: Vec::new(),
             scratch_state: None,
@@ -969,6 +973,7 @@ impl StepRunner {
             slots,
             cache: Vec::new(),
             state: None,
+            state_table: None,
             page_work: None,
             scratch: Vec::new(),
             scratch_state: None,
@@ -1439,6 +1444,7 @@ impl StepRunner {
             slots,
             cache: self.cache.clone(),
             state: self.state.clone(),
+            state_table: self.state_table.clone(),
             page_work: None,
             scratch: self.scratch.clone(),
             scratch_state: self.scratch_state.clone(),
@@ -1837,11 +1843,7 @@ impl StepRunner {
             columns::fill_state(
                 &self.layout,
                 tables,
-                (
-                    class,
-                    self.config.page_size,
-                    self.config.state_frames as usize,
-                ),
+                (class, self.config.state_frames as usize),
                 &batch.columns,
                 verify,
                 bucket,
@@ -2087,6 +2089,9 @@ pub(crate) fn history_ids(contexts: &Tensor, ids: &Tensor, index: &Tensor) -> Re
 pub(super) struct Prepared {
     /// `[tokens]` U32: each token's id, a staged one or its slot's future token.
     pub(super) ids: Tensor,
+    /// `[tokens]` I32: each token's parent among its row's tokens, −1 for the first.
+    #[allow(dead_code)]
+    pub(super) parents: Tensor,
     /// `[tokens]` I32: each token's rotary position.
     pub(super) positions: Tensor,
     /// `[tokens]` U32: the cache slot each token's keys and values are written at.
@@ -2095,6 +2100,10 @@ pub(super) struct Prepared {
     pub(super) draws: Tensor,
     /// `[rows]` U32: the keys each row's last token sees.
     pub(super) seq_lens: Tensor,
+    /// `[rows]` U32: the token position each row checkpoints its recurrent state at (`0` for none).
+    pub(super) checkpoints: Tensor,
+    /// `[rows]` U32: the physical block each row writes its state checkpoint into (`NO_SLOT` for none).
+    pub(super) checkpoint_blocks: Tensor,
 }
 
 impl StepRunner {
@@ -2115,16 +2124,32 @@ impl StepRunner {
         tables: &Tensor,
     ) -> Result<Prepared> {
         let page = self.config.page_size;
-        self.prepare_over((rows, tokens), (self.slots.verified(), tables, page))
+        // Paired/scratch forwards keep no checkpoints so serving state blocks are never touched.
+        let state = match (&self.state_table, self.paired.get() || self.verification.get()) {
+            (Some(table), false) => {
+                let table_rows = self.column(Column::TableRows, rows)?;
+                Some((table.index_select(&table_rows, 0)?, page))
+            }
+            _ => None,
+        };
+        self.prepare_over(
+            (rows, tokens),
+            (self.slots.verified(), tables, page),
+            state.as_ref().map(|(t, p)| (t, *p)),
+        )
     }
 
     /// [`StepRunner::prepare`] over another context of the rows: `lengths` states the position
     /// each slot's first future token takes in it, `[slots + 1]` I32, and `tables` its pages of
-    /// `page` positions, as that context's attention reads them.
+    /// `page` positions, as that context's attention reads them. When `state` is `Some((state_tables,
+    /// state_page))`, device-side recurrent-state checkpoints are computed from `lengths` and
+    /// `state_tables`; when `None`, `checkpoints` is zeroed and `checkpoint_blocks` is filled with
+    /// `NO_SLOT`.
     pub(super) fn prepare_over(
         &self,
         (rows, tokens): (usize, usize),
         (lengths, tables, page): (&Tensor, &Tensor, u32),
+        state: Option<(&Tensor, u32)>,
     ) -> Result<Prepared> {
         let ids = ops::empty(tokens, DType::U32)?;
         let parents = ops::empty(tokens, DType::I32)?;
@@ -2132,6 +2157,12 @@ impl StepRunner {
         let slots = ops::empty(tokens, DType::U32)?;
         let draws = ops::empty((2, tokens), DType::F32)?;
         let seq_lens = ops::empty(rows, DType::U32)?;
+        let checkpoints = ops::empty(rows, DType::U32)?;
+        let checkpoint_blocks = ops::empty(rows, DType::U32)?;
+        let (state_tables, state_page) = match state {
+            Some((state_tables, state_page)) => (state_tables, u64::from(state_page)),
+            None => (tables, 0),
+        };
 
         ops::call::<ops::progress::PrepareInputs>(ops::progress::PrepareArgs {
             lengths: ops::operand(lengths)?,
@@ -2145,21 +2176,28 @@ impl StepRunner {
             staged_slots: ops::operand(&self.column(Column::SlotMapping, tokens)?)?,
             tables: ops::operand(tables)?,
             seeds: ops::operand(&self.column(Column::Seeds, (rows, 2))?)?,
+            state_tables: ops::operand(state_tables)?,
             ids: ops::operand(&ids)?,
             parents: ops::operand(&parents)?,
             positions: ops::operand(&positions)?,
             slots: ops::operand(&slots)?,
             draws: ops::operand(&draws)?,
             seq_lens: ops::operand(&seq_lens)?,
+            checkpoints: ops::operand(&checkpoints)?,
+            checkpoint_blocks: ops::operand(&checkpoint_blocks)?,
             page: u64::from(page),
+            state_page,
         })?;
 
         Ok(Prepared {
             ids,
+            parents,
             positions,
             slots,
             draws,
             seq_lens,
+            checkpoints,
+            checkpoint_blocks,
         })
     }
 

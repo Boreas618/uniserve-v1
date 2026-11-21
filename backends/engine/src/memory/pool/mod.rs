@@ -1018,6 +1018,12 @@ impl KvCacheMemory {
         self.planes.state_views(fields)
     }
 
+    /// The state group's pooled writable checkpoint table, `[slots + 1, width]` U32, or `None`
+    /// for a cache with no state group.
+    pub(crate) fn state_table(&self) -> Result<Option<Tensor>> {
+        self.tables.state_table()
+    }
+
     /// Issues `copies`, a batch's state copies, each a state block's first unit and the first
     /// unit of the block it is copied into: every unit of the block whole on `stream`, in stream
     /// order, before the forward that reads the destination. A cache that holds no device checks
@@ -1135,6 +1141,7 @@ mod tests {
                 position: position as u32,
                 run: Some((UNITS, *unit, 1)),
                 reset: true,
+                writable: true,
             })
             .collect()
     }
@@ -1286,6 +1293,7 @@ mod tests {
                 position,
                 run: None,
                 reset: false,
+                writable: false,
             })
             .collect();
         cache.apply(&left, None)?;
@@ -1305,6 +1313,7 @@ mod tests {
             position: 0,
             run: Some((UNITS, unit, count)),
             reset: true,
+            writable: true,
         };
 
         for refused in [reset(0, 1), reset(16, 1), reset(15, 2)] {
@@ -1559,6 +1568,7 @@ mod tests {
             position: 0,
             run: Some((UNITS, 3, 3)),
             reset: true,
+            writable: true,
         };
         cache.apply(&[state_block], Some(&stream))?;
         cache.apply(&allocated(2, 0, &[4]), Some(&stream))?;

@@ -73,6 +73,7 @@ impl StepRunner {
         };
 
         let mut runner = Self::new(model, config, graphs, stream, groups, views)?;
+        runner.state_table = cache.state_table()?;
         if cache.scratch_capacity() > 0 && runner.config.scratch_pages > 0 {
             runner.lend_scratch(cache)?;
         }
