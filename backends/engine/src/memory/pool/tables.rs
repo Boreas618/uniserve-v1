@@ -127,17 +127,21 @@ impl PageTables {
         let entries = (slots as usize + 1) * width as usize;
         let attn_words = tables.rows.len() * entries;
 
-        // SAFETY: each fill spans its slice of the newly allocated `storage`; `stream` is
+        // Each fill spans its slice of the newly allocated `storage` (`device_bytes`: the
+        // attention tables, the state table, the attention tables' writable bits); `stream` is
         // synchronized before returning.
         if attn_words > 0 {
+            // SAFETY: the attention tables, the storage's first `attn_words` words.
             unsafe { memset_d32(storage.address(), 0, attn_words, stream) }?;
         }
         if tables.state_rows.is_some() {
             let offset = (attn_words * 4) as u64;
+            // SAFETY: the state table, the `entries` words after the attention tables.
             unsafe { memset_d32(storage.address() + offset, nn::NO_SLOT, entries, stream) }?;
         }
         if attn_words > 0 {
             let offset = tables.writable_offset(0) as u64;
+            // SAFETY: the writable bits, the storage's last `attn_words` words.
             unsafe { memset_d32(storage.address() + offset, 0, attn_words, stream) }?;
         }
         stream.synchronize()?;
