@@ -26,9 +26,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::protocol::{
     Claim, Claimant, ClientMessage, Event, Extent, Hello, Item, Key, KvProgram, Lent, Link,
-    Listing, Location, Mode, Priority, ProgramRecord, ProgramStart, Quota, RESPONSE, Refusal,
-    Registration, Request, Response, Role, Scope, Segment, ServerMessage, Span, StorageRecord,
-    TaskStatus, TensorRecord, Tensors, Throttle, UnitLayout, UnitRun, Usage, VERSIONS, Welcome,
+    Listing, Location, Mode, PeerSecret, Priority, ProgramRecord, ProgramStart, Quota, RESPONSE,
+    Refusal, Registration, Request, Response, Role, Scope, Segment, ServerMessage, Span,
+    StorageRecord, TaskStatus, TensorRecord, Tensors, Throttle, UnitLayout, UnitRun, Usage,
+    VERSIONS, Welcome,
 };
 use crate::queue::QueueDescriptors;
 use crate::runtime::{Open, Opened};
@@ -55,38 +56,48 @@ pub struct Client {
 impl Client {
     /// Connect to the server at `socket` as `role`.
     pub fn connect(socket: &Path, role: Role) -> Result<Self> {
-        Self::open(Connection::new(UnixStream::connect(socket)?)?, role, false)
+        Self::open(Connection::new(UnixStream::connect(socket)?)?, role, None)
     }
 
     /// Say hello as `role` on `connection`, a connection to this host's server that exists
     /// already: a child's channel, whose other end the server made and keeps as the child's own
     /// (its Mooncake connector's or its Transfer Server's).
     pub fn on_connection(connection: Connection, role: Role) -> Result<Self> {
-        Self::open(connection, role, false)
+        Self::open(connection, role, None)
     }
 
     /// Connect to the server of another host at `address` (`host:port`,
-    /// its `Endpoint`) as [`Role::Peer`]: the Transfer Server of this host
-    /// that READs storage there. Connecting, and every call after it
-    /// ([`Client::call`]), fails once the protocol's bound of its request
-    /// passes without a response ([`Request::remote_deadline`]), so a host that
-    /// stopped responding fails the caller's task instead of holding it.
-    pub fn connect_peer(address: &str) -> Result<Self> {
-        Self::connect_remote(address, Role::Peer)
+    /// its `Endpoint`) as a [`Role::Peer`] of `deployment`, proving that this host holds the
+    /// deployment's peer secret `secret`: the Transfer Server of this host that READs and
+    /// WRITEs storage there, or its Storage Server that borrows a lend or reports to the
+    /// cluster directory. Connecting, and every call after it ([`Client::call`]), fails once
+    /// the protocol's bound of its request passes without a response
+    /// ([`Request::remote_deadline`]), so a host that stopped responding fails the caller's task
+    /// instead of holding it.
+    pub fn connect_peer(address: &str, deployment: &str, secret: &PeerSecret) -> Result<Self> {
+        let role = Role::Peer {
+            deployment: deployment.to_owned(),
+        };
+        Self::connect_remote(address, role, secret)
     }
 
     /// Connect to the server of another host at `address` (`host:port`,
-    /// its `Endpoint`) as `role`, as [`Self::connect_peer`] does. A Storage
-    /// Server reaches another host's this way for its buffer pools' tasks: as
-    /// a [`Role::Peer`] to hold host copies it reads, as a [`Role::Head`] of
-    /// the deployment to submit a transfer into a rank of that host.
-    pub fn connect_remote(address: &str, role: Role) -> Result<Self> {
+    /// its `Endpoint`) as `role`, as [`Self::connect_peer`] does, proving the role's
+    /// deployment's peer secret `secret`. A Storage Server reaches another host's this way for
+    /// its buffer pools' tasks: as a [`Role::Peer`] to hold host copies it reads, as a
+    /// [`Role::Head`] of the deployment to submit a transfer into a rank of that host.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no address answers, and with [`Error::Refused`] when the server refuses the
+    /// proof ([`Refusal::Unproven`]).
+    pub fn connect_remote(address: &str, role: Role, secret: &PeerSecret) -> Result<Self> {
         let mut refused = None;
         for candidate in address.to_socket_addrs()? {
             match std::net::TcpStream::connect_timeout(&candidate, RESPONSE) {
                 Ok(stream) => {
                     enable_keepalive(&stream);
-                    return Self::open(Connection::new(stream)?, role, true);
+                    return Self::open(Connection::new(stream)?, role, Some(secret));
                 }
                 Err(error) => refused = Some(error),
             }
@@ -102,16 +113,25 @@ impl Client {
     /// Says hello as `role` in this build's window of versions ([`VERSIONS`])
     /// and reads the server's welcome, within the protocol's response bound for
     /// another host's server: the connection speaks the version the welcome
-    /// agrees on.
+    /// agrees on. A connection to another host's server (`secret` given) answers the server's
+    /// challenge with the proof that it holds `secret` ([`Hello::proof`]) before the welcome.
     ///
     /// # Errors
     ///
     /// [`Error::Version`] when the server speaks no version of this client's
     /// window, [`Error::Refused`] when it refuses the hello otherwise.
-    fn open(mut connection: Connection, role: Role, remote: bool) -> Result<Self> {
-        connection.send(&ClientMessage::Hello(Hello::new(VERSIONS, role)))?;
+    fn open(mut connection: Connection, role: Role, secret: Option<&PeerSecret>) -> Result<Self> {
+        let remote = secret.is_some();
+        let hello = Hello::new(VERSIONS, role);
+        connection.send(&ClientMessage::Hello(hello.clone()))?;
         let deadline = remote.then(|| Instant::now() + RESPONSE);
-        let welcome = match receive(&mut connection, deadline)?.0 {
+        let mut answered = receive(&mut connection, deadline)?.0;
+        if let (ServerMessage::Challenge { nonce }, Some(secret)) = (&answered, secret) {
+            let proof = hello.proof(secret, nonce)?;
+            connection.send(&ClientMessage::Proof(proof))?;
+            answered = receive(&mut connection, deadline)?.0;
+        }
+        let welcome = match answered {
             ServerMessage::Welcome(Welcome::Refused {
                 refusal: Refusal::Version(refusal),
             }) => return Err(Error::Version(refusal)),
@@ -394,6 +414,9 @@ impl Client {
             ServerMessage::Welcome(_) => {
                 return Err(Error::Protocol("a second welcome".into()));
             }
+            ServerMessage::Challenge { .. } => {
+                return Err(Error::Protocol("a challenge after the welcome".into()));
+            }
         }
         Ok(())
     }
@@ -656,6 +679,15 @@ impl Client {
                 regions,
             } => Ok((exposure, metadata, regions)),
             other => Err(unexpected("expose", &other)),
+        }
+    }
+
+    /// See [`Request::Peers`]: from the claim's holder, the deployment's peer secret, which
+    /// connections from other hosts of the deployment prove.
+    pub fn admit_peers(&mut self, secret: PeerSecret) -> Result<()> {
+        match self.request(&Request::Peers { secret }, &[])?.0 {
+            Response::Noted => Ok(()),
+            other => Err(unexpected("peers", &other)),
         }
     }
 
@@ -1094,6 +1126,12 @@ impl ClaimClient {
     /// See [`Request::Publish`]: publish the committed `epochs` together.
     pub fn publish(&mut self, epochs: Vec<u64>) -> Result<()> {
         self.client.publish(epochs)
+    }
+
+    /// See [`Request::Peers`]: state the deployment's peer secret, which connections from the
+    /// deployment's other hosts prove and this server's own connections to them prove too.
+    pub fn admit_peers(&mut self, secret: PeerSecret) -> Result<()> {
+        self.client.admit_peers(secret)
     }
 
     /// See [`Request::Unclaim`]: end `epoch`'s retention of `scopes`, which no claim of this

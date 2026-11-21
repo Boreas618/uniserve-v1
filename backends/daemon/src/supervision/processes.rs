@@ -335,6 +335,8 @@ impl Processes {
             epoch,
             retire: retire.to_vec(),
             release: release.to_vec(),
+            // The leader's daemon states the deployment's peer secret.
+            peer_secret: Vec::new(),
         }));
         let refused = reply.as_ref().map_or(true, |reply| !reply.error.is_empty());
         self.note(|| {

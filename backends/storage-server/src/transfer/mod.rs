@@ -650,6 +650,7 @@ impl TransferServer {
                 bytes,
             } => self.allocate(request, gpu, bytes),
             Event::Deregister { request } => self.deregister(request),
+            Event::Peers { deployment, secret } => self.network.admit(deployment, secret),
             Event::TaskProgress { .. }
             | Event::TaskEnded { .. }
             | Event::Pool { .. }

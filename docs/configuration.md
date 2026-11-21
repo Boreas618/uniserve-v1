@@ -306,7 +306,7 @@ A change takes effect at the next step (`step`) when the running servers take ev
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `tcp` | Unset | The TCP endpoint (`HOST:PORT`, port `0` picks one) on which the server also accepts other hosts' heads and peers, which its readiness record states as `peer`; local connections only when unset. The endpoint is not authenticated |
+| `tcp` | Unset | The TCP endpoint (`HOST:PORT`, port `0` picks one) on which the server also accepts other hosts' heads and peers, which its readiness record states as `peer`; local connections only when unset. A connection there proves its deployment's peer secret at its hello, which the leader's daemon issues with the deployment's claims ([The KV cache's storage](admin.md#the-kv-caches-storage-and-the-weights)) |
 | `host_reserve_gib` | `10` | Host storage, in GiB, that new host storage (a buffer pool's host region, the host copy of an epoch's weights) leaves to the host's other processes: storage the host's available storage less the reserve cannot hold is refused |
 | `transfer_calibration` | Unset | The host's transfer calibration, the JSON document `evoserve storage-server calibrate --output PATH` writes on each host the deployment serves on (below): the server reads it when it starts and refuses to start on one it cannot read or that does not hold together. Unset: the server runs no Transfer Server, and refuses transfers as unavailable |
 | `transfer_chunk_us` | `1000` | How long one chunk of the Transfer Server's copies lasts at the link's bandwidth, in microseconds; a chunk lasts at least the link's calibrated per-copy cost |

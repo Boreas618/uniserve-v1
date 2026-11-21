@@ -13,7 +13,7 @@ use ::storage::runtime::Medium;
 use ::storage::{Client, Key};
 
 use crate::PATIENCE;
-use crate::server::{Running, head, key};
+use crate::server::{PEER_SECRET, Running, head, key, peer_head};
 use crate::sessions::host_copy;
 
 /// Settings that report every 20 ms to `directory`, the leader's server, or hold the directory
@@ -56,6 +56,9 @@ fn hits_until(head: &mut Client, chain: &[Key], done: impl Fn(&Hits) -> bool) ->
 #[test]
 fn a_node_s_pages_reach_the_leader_s_directory_until_its_connection_closes() {
     let leader = Running::with_settings(settings(None, None));
+    peer_head(&leader.socket)
+        .claim(::storage::Claimant::Head, 0, Vec::new(), Vec::new())
+        .unwrap();
     let member = Running::with_settings(settings(Some(&leader.tcp), None));
     let (_engine, _schedulers, _opened, _parts) = host_copy(&member);
 
@@ -89,7 +92,10 @@ fn a_node_s_pages_reach_the_leader_s_directory_until_its_connection_closes() {
 #[test]
 fn a_report_replaces_what_its_node_reported_before() {
     let leader = Running::with_settings(settings(None, None));
-    let mut peer = Client::connect_peer(&leader.tcp).unwrap();
+    peer_head(&leader.socket)
+        .claim(::storage::Claimant::Head, 0, Vec::new(), Vec::new())
+        .unwrap();
+    let mut peer = Client::connect_peer(&leader.tcp, "model", &PEER_SECRET).unwrap();
     let report = |peer: &mut Client, device: &[u8], host: &[u8]| {
         let holding = |tier, keys: &[u8]| Holding {
             tier,

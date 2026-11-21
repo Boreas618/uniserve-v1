@@ -269,6 +269,46 @@ pub(crate) fn head(socket: &Path) -> Client {
     .unwrap()
 }
 
+/// The peer secret of the tests' deployment, which every server of a test that serves another
+/// host is stated, and every connection between two of them proves.
+pub(crate) const PEER_SECRET: ::storage::protocol::PeerSecret =
+    ::storage::protocol::PeerSecret([0x5a; 32]);
+
+/// A head of the deployment that states the deployment's peer secret ([`PEER_SECRET`]) over
+/// each claim it makes, as every host's daemon does: the server admits the deployment's other
+/// hosts from then on, and its own connections to them prove the secret. Every other request is
+/// its client's.
+pub(crate) struct PeerHead(Client);
+
+impl PeerHead {
+    /// [`Client::claim`], then the deployment's peer secret stated over the claim.
+    pub(crate) fn claim(
+        &mut self,
+        claimant: Claimant,
+        epoch: u64,
+        scopes: Vec<Scope>,
+        retire: Vec<u64>,
+    ) -> ::storage::Result<Claim> {
+        let claim = self.0.claim(claimant, epoch, scopes, retire)?;
+        self.0.admit_peers(PEER_SECRET)?;
+        Ok(claim)
+    }
+}
+
+impl std::ops::Deref for PeerHead {
+    type Target = Client;
+
+    fn deref(&self) -> &Client {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PeerHead {
+    fn deref_mut(&mut self) -> &mut Client {
+        &mut self.0
+    }
+}
+
 /// A worker's put of tensors that each take the rest of their storage from their offset: what
 /// a transfer case copies from or into reaches the bytes a span names, since a copy reaches its
 /// tensor's own bytes alone ([`tensor`] states four of them).
@@ -300,6 +340,11 @@ impl PutWhole for Client {
             .collect();
         self.put(whole, storages)
     }
+}
+
+/// A head of the server at `socket` whose claims state the deployment's peer secret.
+pub(crate) fn peer_head(socket: &Path) -> PeerHead {
+    PeerHead(head(socket))
 }
 
 /// A head that claims every epoch of `epochs` of the deployment, as a daemon of engines that

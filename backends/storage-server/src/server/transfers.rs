@@ -40,7 +40,8 @@
 //! (a handoff's push), through an exposure that host makes for writes.
 //!
 //! The other direction serves another host's Transfer Server, a
-//! [`Role::Peer`]: its [`Request::Expose`](::storage::protocol::Request::Expose) names byte
+//! [`Role::Peer`] that proved its deployment's peer secret ([`super::peers`]):
+//! its [`Request::Expose`](::storage::protocol::Request::Expose) names byte
 //! ranges of regions of the deployment here, read or written, which the server
 //! checks as a task's spans are (a written range of a read-only tensor is
 //! refused), and has the Transfer Server register, each range exactly and for

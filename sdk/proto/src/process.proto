@@ -293,6 +293,12 @@ message Claim {
   // named them: the replicas an update moved to another epoch while `epoch`
   // serves the deployment's other replicas (`Request::Unclaim`).
   repeated Scope release = 7;
+  // The deployment's peer secret, 32 bytes, which the leader's daemon issues
+  // once for the deployment and states in every claim it routes: the node's
+  // daemon states it to its Storage Server over the claim, which then admits
+  // only connections of the deployment's other hosts that prove it
+  // (`Request::Peers`). Empty, the leader's daemon states the deployment's.
+  bytes peer_secret = 8;
 }
 
 message Scope {

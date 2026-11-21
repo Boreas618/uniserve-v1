@@ -208,15 +208,23 @@ impl Directory {
 
     /// This node's report of what it holds of each deployment (`holdings`): recorded in this
     /// server's own directory, and sent to the leader's server when this node is not the
-    /// leader's.
-    pub(crate) fn report(&mut self, holdings: Vec<(String, Vec<Holding>)>) {
+    /// leader's, over a connection that proves the deployment's peer secret (`secrets`); a
+    /// deployment whose secret no head stated yet is reported once one does.
+    pub(crate) fn report(
+        &mut self,
+        holdings: Vec<(String, Vec<Holding>)>,
+        secrets: &crate::server::Secrets,
+    ) {
         if let Some(leader) = &self.leader {
             let reports = holdings
                 .iter()
-                .map(|(deployment, tiers)| report::Report {
-                    deployment: deployment.clone(),
-                    node: self.node.clone(),
-                    tiers: tiers.clone(),
+                .filter_map(|(deployment, tiers)| {
+                    Some(report::Report {
+                        deployment: deployment.clone(),
+                        node: self.node.clone(),
+                        tiers: tiers.clone(),
+                        secret: secrets.get(deployment)?,
+                    })
                 })
                 .collect();
             let reporter = match &mut self.reporter {
@@ -356,9 +364,19 @@ mod tests {
     #[test]
     fn a_report_replaces_its_node_and_a_closed_connection_forgets_it() {
         let mut directory = directory();
-        directory.record("d", "a".into(), Some(7), vec![holding(Medium::Host, &[1, 2])]);
+        directory.record(
+            "d",
+            "a".into(),
+            Some(7),
+            vec![holding(Medium::Host, &[1, 2])],
+        );
         directory.record("d", "a".into(), Some(7), vec![holding(Medium::Host, &[9])]);
-        directory.report(vec![("d".into(), vec![holding(Medium::Device, &[1])])]);
+        let secrets =
+            crate::server::Secrets::of(vec![("d".into(), storage::protocol::PeerSecret([1; 32]))]);
+        directory.report(
+            vec![("d".into(), vec![holding(Medium::Device, &[1])])],
+            &secrets,
+        );
         let chain = vec![key(1), key(2)];
         let hit = |directory: &Directory| {
             directory.hits("d", std::slice::from_ref(&chain), &[])[0]

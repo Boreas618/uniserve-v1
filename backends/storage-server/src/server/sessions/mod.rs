@@ -107,6 +107,7 @@ use storage::protocol::{
 };
 use storage::runtime::{Medium, Open, RequestId};
 
+use super::peers::Secrets;
 use super::{Handling, StorageId, invalid, resource};
 use crate::ClientId;
 use crate::buffer_pool::{ClientId as PoolSession, QueueId, Revoke};
@@ -240,6 +241,9 @@ pub(crate) struct Sessions {
     /// runs one on another host cancels it after that long too, and then
     /// goes on waiting for its end.
     transfer_deadline: Duration,
+    /// The deployments' peer secrets, which the server's admission checks, and which every
+    /// helper that talks to another host proves there ([`super::peers`]).
+    secrets: Secrets,
 }
 
 /// One rank's part of a host region: the storage that holds it, its bytes
@@ -320,6 +324,9 @@ pub(crate) struct SessionsHandoff {
     /// The quarantined tasks, each by its deployment, its queue pair and its request's number.
     #[serde(default)]
     quarantined: Vec<(String, QueueId, u64)>,
+    /// The deployments' peer secrets.
+    #[serde(default)]
+    secrets: Vec<(String, storage::protocol::PeerSecret)>,
 }
 
 impl Sessions {
@@ -413,6 +420,12 @@ impl Sessions {
         self.thread.send(move |pools| pools.revoked(&named, revoke));
     }
 
+    /// The deployments' peer secrets, which the server's admission checks and every
+    /// conversation of the sessions with another host proves ([`super::peers`]).
+    pub(super) fn secrets(&self) -> Secrets {
+        self.secrets.clone()
+    }
+
     /// The tensor byte ranges, on this host, of the runs `runs` of `deployment`'s regions in the
     /// memories `memories` (every memory that maps a region, for none named): per local rank of
     /// each, every field's bytes of the run's units, as `(tensor key, location, first byte, end)`
@@ -498,6 +511,7 @@ impl Sessions {
             rolled: BTreeSet::new(),
             versions: BTreeMap::new(),
             transfer_deadline: settings.transfer_deadline(),
+            secrets: Secrets::default(),
         })
     }
 
@@ -569,6 +583,7 @@ impl Sessions {
                 .into_keys()
                 .map(|(deployment, (queue, request))| (deployment, queue, request.0))
                 .collect(),
+            secrets: self.secrets.all(),
         };
         Ok((handoff, descriptors))
     }
@@ -615,6 +630,7 @@ impl Sessions {
             .into_iter()
             .map(|(deployment, queue, request)| ((deployment, (queue, RequestId(request))), None))
             .collect();
+        sessions.secrets = Secrets::of(handoff.secrets);
         Ok(sessions)
     }
 
@@ -1148,7 +1164,7 @@ impl Sessions {
         for (endpoint, spans) in remote {
             let started = hosts::Stop::new().and_then(|(cancel, cancelled)| {
                 hosts::transfer_at(
-                    self.thread.notifier(),
+                    (self.thread.notifier(), self.secrets.clone()),
                     number,
                     endpoint,
                     session.clone(),
@@ -1748,7 +1764,7 @@ impl Sessions {
                 .collect();
             // A connector's task cannot be cancelled, so its helper has no stop.
             let started = hosts::pages_at(
-                self.thread.notifier(),
+                (self.thread.notifier(), self.secrets.clone()),
                 number,
                 endpoint,
                 (session.clone(), upload),

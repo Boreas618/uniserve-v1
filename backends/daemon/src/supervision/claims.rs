@@ -58,6 +58,13 @@ pub(crate) struct ClaimHolder {
     /// The claim, with the `host:port` other nodes reach the server at (empty when they
     /// cannot), as its engines are told; `None` until an engine claimed the node.
     claim: Option<(storage::ClaimClient, String)>,
+    /// The deployment's peer secret, which every node's Storage Server admits the
+    /// deployment's other hosts by: issued here on the leader's node ([`Self::peer_secret`]),
+    /// stated by the leader's claims on every other node.
+    peer_secret: Option<storage::protocol::PeerSecret>,
+    /// The secret the claim's connection stated to the server last, which it states again
+    /// only once it changes.
+    stated: Option<storage::protocol::PeerSecret>,
 }
 
 /// A node's storage server and claim as they cross the daemon's exec: the server's state, the
@@ -73,6 +80,11 @@ pub(crate) struct Handoff {
     /// The storage server's state ([`storage_server::Handoff::state`]) and how many descriptors
     /// it names, once the node started one.
     storage: Option<(Vec<u8>, usize)>,
+    /// The deployment's peer secret, as this node knows it, and as its claim stated it.
+    #[serde(default)]
+    peer_secret: Option<storage::protocol::PeerSecret>,
+    #[serde(default)]
+    stated: Option<storage::protocol::PeerSecret>,
 }
 
 impl ClaimHolder {
@@ -91,7 +103,32 @@ impl ClaimHolder {
             settings,
             storage: None,
             claim: None,
+            peer_secret: None,
+            stated: None,
         }
+    }
+
+    /// The deployment's peer secret, which the leader states in every claim it routes: the one
+    /// this node holds, or, on the leader's node before any, a new one from the kernel's random
+    /// source, which the daemon keeps across its execs.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the kernel gives no random bytes.
+    pub(crate) fn peer_secret(&mut self) -> anyhow::Result<storage::protocol::PeerSecret> {
+        if let Some(secret) = self.peer_secret {
+            return Ok(secret);
+        }
+        let mut secret = [0_u8; 32];
+        let filled = rustix::rand::getrandom(&mut secret, rustix::rand::GetRandomFlags::empty())
+            .context("drawing the deployment's peer secret")?;
+        anyhow::ensure!(
+            filled == secret.len(),
+            "the kernel gave {filled} of the peer secret's 32 random bytes"
+        );
+        let secret = storage::protocol::PeerSecret(secret);
+        self.peer_secret = Some(secret);
+        Ok(secret)
     }
 
     /// The deployment's default Storage Server settings in wire form, which the leader fills into
@@ -283,6 +320,16 @@ impl ClaimHolder {
                     format!("connecting to the storage server at {}", socket.display())
                 })?;
             self.claim = Some((client, self.tcp(&record)));
+            self.stated = None;
+        }
+        if !claim.peer_secret.is_empty() {
+            let secret: [u8; 32] = claim.peer_secret.as_slice().try_into().map_err(|_| {
+                anyhow::anyhow!(
+                    "the claim states a peer secret of {} bytes, not 32",
+                    claim.peer_secret.len()
+                )
+            })?;
+            self.peer_secret = Some(storage::protocol::PeerSecret(secret));
         }
         let Some((client, tcp)) = &mut self.claim else {
             anyhow::bail!("the deployment's claim is held once it is made");
@@ -291,6 +338,16 @@ impl ClaimHolder {
         let token = client
             .claim(claimant, claim.epoch, scopes, claim.retire.clone())
             .with_context(|| format!("claiming deployment {}", claim.deployment))?;
+        // The server admits the deployment's other hosts by the secret the leader issued, which
+        // the claim's connection states once it holds the claim.
+        if let Some(secret) = self.peer_secret
+            && self.stated != Some(secret)
+        {
+            client
+                .admit_peers(secret)
+                .with_context(|| format!("stating the peer secret of {}", claim.deployment))?;
+            self.stated = Some(secret);
+        }
         // The scopes of the replicas another epoch serves now end in this one.
         if !claim.release.is_empty() {
             let released = claim
@@ -509,6 +566,8 @@ impl ClaimHolder {
             settings: self.settings.clone(),
             claim,
             storage,
+            peer_secret: self.peer_secret,
+            stated: self.stated,
         };
         Ok((handoff, descriptors))
     }
@@ -563,6 +622,8 @@ impl ClaimHolder {
             holder.storage = Some(storage_server::Storage::resume(handoff, program)?);
         }
         holder.claim = claim;
+        holder.peer_secret = handoff.peer_secret;
+        holder.stated = handoff.stated;
         Ok(holder)
     }
 }

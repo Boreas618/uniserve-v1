@@ -29,7 +29,9 @@ use ::storage::{Claimant, Key, Location, Sharing};
 use service::Connection;
 
 use crate::server::PutWhole as _;
-use crate::server::{Running, engine_head, head, host, key, memfd, scope, tensor, transfer_child};
+use crate::server::{
+    PEER_SECRET, Running, engine_head, host, key, memfd, peer_head, scope, tensor, transfer_child,
+};
 use crate::sessions::{
     HEADS, KV, Scheduler, assert_imported, handoff_ranks, imported_units, layout, lend_two_pages,
     listed, rank, write_pages,
@@ -56,10 +58,10 @@ fn two_hosts(
     lender: &Running,
     importer: &Running,
 ) -> (Scheduler, Lender, [OwnedFd; 2], Vec<Box<dyn std::any::Any>>) {
-    let lender_claim = head(&lender.socket)
+    let lender_claim = peer_head(&lender.socket)
         .claim(Claimant::Head, 0, vec![scope("prefill", 0)], Vec::new())
         .unwrap();
-    let importer_claim = head(&importer.socket)
+    let importer_claim = peer_head(&importer.socket)
         .claim(
             Claimant::Head,
             0,
@@ -256,7 +258,7 @@ fn a_crossing_copies_a_product_into_a_main_process_of_another_host_through_that_
         .into_iter()
         .zip(&buffers)
     {
-        let claim = head(&server.socket)
+        let claim = peer_head(&server.socket)
             .claim(Claimant::Head, 0, vec![scope(group, 0)], Vec::new())
             .unwrap();
         claims.push(claim);
@@ -362,8 +364,19 @@ impl Peer {
         };
         stream.set_nonblocking(false).unwrap();
         let mut connection = Connection::new(stream).unwrap();
-        let hello: ClientMessage = connection.recv(crate::PATIENCE).unwrap().unwrap();
-        assert!(matches!(hello, ClientMessage::Hello(_)));
+        // The helper proves the deployment's peer secret, as every connection from another
+        // host does.
+        let ClientMessage::Hello(hello) = connection.recv(crate::PATIENCE).unwrap().unwrap() else {
+            panic!("the helper said no hello");
+        };
+        let nonce = [9; 32];
+        connection
+            .send(&ServerMessage::Challenge { nonce })
+            .unwrap();
+        let ClientMessage::Proof(proof) = connection.recv(crate::PATIENCE).unwrap().unwrap() else {
+            panic!("the helper proved nothing");
+        };
+        assert!(proof.matches(&hello.proof(&PEER_SECRET, &nonce).unwrap()));
         connection
             .send(&ServerMessage::Welcome(Welcome::Accepted))
             .unwrap();
@@ -430,7 +443,7 @@ fn copying(server: &Running, request: RequestId) -> bool {
 /// on while the test holds it.
 fn writing_for(here: &Running, peer: &str) -> (Scheduler, u8, u8, Vec<Box<dyn std::any::Any>>) {
     let buffer = memfd(&[0; 1024]);
-    let claim = head(&here.socket)
+    let claim = peer_head(&here.socket)
         .claim(Claimant::Head, 0, vec![scope("writer", 0)], Vec::new())
         .unwrap();
     let mut worker = rank(&here.socket, "writer", 0, claim);
