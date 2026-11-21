@@ -44,6 +44,9 @@ pub struct StorageServer {
     /// What stops the server's loop.
     control: Arc<storage_server::Control>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// The claim of [`DEPLOYMENT`] the test holds as a daemon does, connected at its first
+    /// [`StorageServer::claim`]: an engine's head opens its session only under it.
+    daemon: std::sync::Mutex<Option<storage::ClaimClient>>,
     _directory: tempfile::TempDir,
 }
 
@@ -95,8 +98,34 @@ impl StorageServer {
             socket,
             control,
             thread: Some(thread),
+            daemon: std::sync::Mutex::new(None),
             _directory: directory,
         }
+    }
+
+    /// Claims `epoch` of [`DEPLOYMENT`] at the server as its daemon does, naming no scope, and
+    /// returns the claim's token: what an engine's head of the epoch states to open its session
+    /// (`storage::Role::Head`). Every epoch claimed so far stays claimed, under one token.
+    ///
+    /// # Panics
+    ///
+    /// When the server cannot be reached or refuses the claim.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "test support fails the test that claims"
+    )]
+    pub fn claim(&self, epoch: u64) -> [u8; 16] {
+        let mut daemon = service::lock(&self.daemon);
+        let client = match &mut *daemon {
+            Some(client) => client,
+            slot @ None => {
+                slot.insert(storage::ClaimClient::connect(&self.socket, DEPLOYMENT).unwrap())
+            }
+        };
+        client
+            .claim(storage::Claimant::Head, epoch, Vec::new(), Vec::new())
+            .unwrap()
+            .0
     }
 }
 

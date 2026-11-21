@@ -659,6 +659,7 @@ fn a_deployment_s_tensors_are_not_seen_by_another_deployment() {
             deployment: "other".into(),
             epoch: 0,
             generation: 0,
+            claim: None,
         },
     )
     .unwrap();

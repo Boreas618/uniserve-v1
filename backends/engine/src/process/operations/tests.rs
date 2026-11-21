@@ -8,7 +8,6 @@
 //! each worker serves, and the segment table the Storage Server holds.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -107,6 +106,19 @@ fn layout(epoch: u64) -> Open {
     }
 }
 
+/// The head of an engine of `epoch` (its launch generation too) at `server`, under the
+/// deployment's claim of the epoch, which the test makes as the engine's daemon would.
+fn head(server: &StorageServer, epoch: u64) -> StorageClient {
+    StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        epoch,
+        epoch,
+        server.claim(epoch),
+    )
+    .unwrap()
+}
+
 /// The parts of a serving engine of epoch 1 on the meta device (module documentation).
 pub(in crate::process) struct Node {
     /// The scheduler's inbox.
@@ -122,18 +134,14 @@ pub(in crate::process) struct Node {
     /// The generation the scheduler's batches carry.
     pub(in crate::process) served: Arc<crate::batch::Generations>,
     threads: Vec<JoinHandle<()>>,
-    /// The Storage Server's socket.
-    socket: PathBuf,
-    /// The Storage Server, which the node of epoch 1 runs and a successor shares.
-    server: Option<StorageServer>,
+    /// The Storage Server, which the node of epoch 1 starts and a successor shares, and whose
+    /// deployment the test claims for every epoch a node's head opens a session of.
+    server: Arc<StorageServer>,
 }
 
 impl Node {
     pub(in crate::process) fn start() -> Self {
-        let server = StorageServer::start();
-        let mut node = Self::open(&server.socket, layout(1));
-        node.server = Some(server);
-        node
+        Self::open(Arc::new(StorageServer::start()), layout(1))
     }
 
     /// An engine of epoch `epoch` beside this one, of the same layout, whose division numbers its
@@ -145,14 +153,14 @@ impl Node {
         let mut layout = layout(epoch);
         layout.regions[0].units = 0;
         layout.regions[0].limit = units;
-        Self::open(&self.socket, layout)
+        Self::open(Arc::clone(&self.server), layout)
     }
 
-    /// The parts of an engine of `layout`'s epoch whose session the Storage Server at `socket`
-    /// responds, its scheduler running over the session as the head keeps it.
-    fn open(socket: &Path, layout: Open) -> Self {
+    /// The parts of an engine of `layout`'s epoch whose session `server` responds, its scheduler
+    /// running over the session as the head keeps it.
+    fn open(server: Arc<StorageServer>, layout: Open) -> Self {
         let epoch = layout.epoch;
-        let mut head = StorageClient::connect_head(socket, DEPLOYMENT, epoch, epoch).unwrap();
+        let mut head = head(&server, epoch);
         let mut pairs = head.open(layout).unwrap();
         let (layout, opened) = head
             .session()
@@ -206,8 +214,7 @@ impl Node {
             head: Mutex::new(head),
             served,
             threads: vec![thread],
-            socket: socket.to_owned(),
-            server: None,
+            server,
         }
     }
 
@@ -231,7 +238,7 @@ impl Node {
     /// The buffer pool's response to a session of the same layout, of epoch `epoch`, opened now
     /// and closed again.
     fn seen(&self, epoch: u64) -> Opened {
-        let mut head = StorageClient::connect_head(&self.socket, DEPLOYMENT, epoch, epoch).unwrap();
+        let mut head = head(&self.server, epoch);
         head.open(layout(epoch)).unwrap();
         let opened = head.session().unwrap().1.clone();
         head.close().unwrap();

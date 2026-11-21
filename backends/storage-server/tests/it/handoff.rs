@@ -189,7 +189,7 @@ mod device {
             ),
         ];
 
-        let mut engine = engine_head(&server.socket, 0);
+        let mut engine = engine_head(&server.socket, 0, claim);
         let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
         let mut schedulers = Scheduler::all(&opened, descriptors);
         let lender = lend_two_pages(&mut schedulers, &opened, |units| {
@@ -254,10 +254,10 @@ mod device {
             ),
         ];
 
-        let mut lending_engine = engine_head(&lending.socket, 0);
+        let mut lending_engine = engine_head(&lending.socket, 0, lending_claim);
         let (lending_opened, descriptors) = lending_engine.open_pool(layout(0)).unwrap();
         let mut lending_schedulers = Scheduler::all(&lending_opened, descriptors);
-        let mut importing_engine = engine_head(&importing.socket, 0);
+        let mut importing_engine = engine_head(&importing.socket, 0, importing_claim);
         let (importing_opened, descriptors) = importing_engine.open_pool(layout(0)).unwrap();
         let mut importing_schedulers = Scheduler::all(&importing_opened, descriptors);
 
@@ -332,7 +332,7 @@ mod device {
             first,
             (0, HEADS),
         );
-        let mut engine = engine_head(&lending.socket, 0);
+        let mut engine = engine_head(&lending.socket, 0, claim);
         let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
         let mut schedulers = Scheduler::all(&opened, descriptors);
         let lender = lend_pages(&mut schedulers[0], &opened, |units| {
@@ -441,7 +441,7 @@ mod device {
                 (1, 1),
             ),
         ];
-        let mut engine = engine_head(&importing.socket, 0);
+        let mut engine = engine_head(&importing.socket, 0, claim);
         let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
         let mut decode_scheduler = Scheduler::all(&opened, descriptors).remove(1);
         attach_decode(&mut decode_scheduler);

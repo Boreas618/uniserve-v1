@@ -102,11 +102,12 @@
 //!
 //! **Session.** An engine's session with the buffer pool of its
 //! deployment on the host (`crate::runtime`): the engine's main process, a
-//! [`Role::Head`] of its epoch that states its launch generation, opens it
-//! with [`Request::Open`] and gets one queue pair per scheduler, on which
-//! every request of the buffer pool travels in shared memory; it ends it
-//! with [`Request::Close`] once its workers have stopped, and the server
-//! closes it when the engine's processes are gone. An epoch has a session
+//! [`Role::Head`] of its epoch that states its launch generation and the
+//! claim its daemon launched it under, opens it with [`Request::Open`] and
+//! gets one queue pair per scheduler, on which every request of the buffer
+//! pool travels in shared memory; the session is bound to that connection,
+//! which ends it with [`Request::Close`] once its workers have stopped, and
+//! the server closes it when the engine's processes are gone. An epoch has a session
 //! per engine of it on the host: the serving engine's and its standby's,
 //! or a lost engine's and its relaunch's. Each rank states where its part of a device region's
 //! units lies ([`Request::Place`]), or the head states it for a rank of
@@ -167,8 +168,11 @@ use crate::runtime::{Open, Opened};
 /// it speaks each connection's agreed version. Version 34 has no operator's
 /// `Restart` and `Stop`: the server is a thread of the state-holding process,
 /// which passes it across its `exec` and ends it with itself; a client of
-/// version 33 never sends either but an operator's command.
-pub const VERSIONS: service::Versions = service::Versions::new(33, 34);
+/// version 33 never sends either but an operator's command. In version 35 an
+/// engine's head states the claim it runs under (`Role::Head::claim`): the
+/// server opens a session only under its deployment's current claim, so a head
+/// of an earlier version, which states none, opens no session.
+pub const VERSIONS: service::Versions = service::Versions::new(33, 35);
 
 /// How long a server of another host may take to respond to a request it responds from what it holds
 /// (a hello, a borrow or return of a lend, a task's submission, a connector's
@@ -448,10 +452,14 @@ pub enum Request {
     /// Responded with [`Response::Opened`], with the descriptors of each
     /// scheduler's queue pair (`crate::QueueDescriptors`), in the order of
     /// [`Open::schedulers`]; the
-    /// server's end of each is served from then on. A region another
+    /// server's end of each is served from then on. The session is the
+    /// connection's: only the connection that opened it grants, withdraws,
+    /// places remote ranks of and closes it. A region another
     /// session of the deployment stated under the same name is that
     /// region, and groups that state one device memory read and write the
-    /// same memory. Refused, opening nothing, when the server does not
+    /// same memory. Refused, opening nothing, when the head states no claim
+    /// or another than its deployment's current one, or an epoch the claim
+    /// does not hold ([`Role::Head`]), when the server does not
     /// serve the interface version the layout states, when the engine's
     /// session is open (or its processes have not left since it lost its
     /// connection), or when the layout does not fit the buffer
@@ -460,10 +468,12 @@ pub enum Request {
     /// sessions. A host region's storage is admitted part by part, as each
     /// rank of this host takes its part ([`Request::HostPart`]), not here.
     Open(Open),
-    /// From the engine's main process that opened its session: its
-    /// workers have stopped, and the session closes as the session of an
-    /// engine that is gone. Responded with
-    /// [`Response::Closed`].
+    /// From the connection of the engine's main process that opened its
+    /// session: its workers have stopped, and the session closes as the
+    /// session of an engine that is gone. Responded with
+    /// [`Response::Closed`]; refused, closing nothing, from any other
+    /// connection. A session whose opener's connection closed closes once
+    /// the engine's processes are out, never at a request.
     Close,
     /// From a worker: where its part of the units of the device region
     /// `region` of its deployment's buffer pool lies, in the device memory
@@ -486,7 +496,8 @@ pub enum Request {
         runs: Vec<UnitRun>,
         layout: Option<UnitLayout>,
     },
-    /// From the head of an epoch whose session is open, on the host: where
+    /// From the connection that opened its engine's session, on the host,
+    /// under its deployment's current claim: where
     /// the part `part` of the units of the device region `region` lies in
     /// the device memory `memory` for its rank of another host (the rank
     /// whose index in its worker group is `part`, [`Request::Place`]), as
@@ -505,7 +516,8 @@ pub enum Request {
         runs: Vec<UnitRun>,
         layout: Option<UnitLayout>,
     },
-    /// From the head of an epoch whose session is open, on the host: the
+    /// From the connection that opened its engine's session, on the host,
+    /// under its deployment's current claim: the
     /// engine's ranks created the storages of `segment` of the device
     /// region `region`, units `first` to `first + units` of its memory
     /// space, on every rank that maps the region. The units the region
@@ -522,8 +534,8 @@ pub enum Request {
         first: u32,
         units: u32,
     },
-    /// From the head of an epoch whose session is open, on the host: the
-    /// engine's ranks are to release the storages of `segment` of the
+    /// From the connection that opened its engine's session, on the host:
+    /// the engine's ranks are to release the storages of `segment` of the
     /// memory space of the device region `region`. Its units leave the
     /// space's free ranges and the segment leaves its table, so no region
     /// grows into them again until a grant. Responded with

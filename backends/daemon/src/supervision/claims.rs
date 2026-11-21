@@ -211,6 +211,7 @@ impl ClaimHolder {
             deployment: self.deployment.clone(),
             epoch: 0,
             generation: 0,
+            claim: None,
         };
         storage::Client::connect(&socket, role)
             .with_context(|| format!("connecting to the Storage Server at {}", socket.display()))
