@@ -106,11 +106,17 @@ pub struct Input {
     pub function: String,
     /// The media type of [`Self::bytes`] (`image/png`), as the client stated it.
     pub mime: String,
-    /// The input's container, as the client sent it.
+    /// The model-prepared input payload (raw container bytes or packed patch tensor bytes).
     pub bytes: Vec<u8>,
     /// The text of [`Prompt::text`] that stands where the input's rows stand: the next
     /// occurrence of it after the previous input's.
     pub placeholder: String,
+    /// Context rows (positions) this input occupies in the prompt.
+    #[serde(default)]
+    pub tokens: u32,
+    /// Logical rotary positions this input advances past its start.
+    #[serde(default)]
+    pub positions: u32,
 }
 
 /// Why a conversation cannot be rendered: what a client reads, and the request's field at fault

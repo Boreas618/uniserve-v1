@@ -1238,6 +1238,41 @@ impl Graphs {
         outputs
     }
 
+    /// Runs an uncaptured closure eagerly under this graph runner's launching context and stream
+    /// (falling back to direct execution when these graphs hold no device). When `staging_bytes`
+    /// is positive, lends a temporary page-locked host buffer for async host-to-device copies and
+    /// synchronizes the stream before releasing it.
+    pub fn run_eager<T>(
+        &self,
+        staging_bytes: usize,
+        f: impl FnOnce() -> nn::Result<T>,
+    ) -> Result<T> {
+        let Ok(cuda) = self.cuda() else {
+            return f().map_err(Error::from);
+        };
+        let pinned = (staging_bytes > 0)
+            .then(|| platform::PinnedBuffer::new(cuda.stream.device(), staging_bytes))
+            .transpose()?;
+        if let Some(buf) = &pinned {
+            // SAFETY: `buf` stays alive and exclusively owned by this context until the stream
+            // synchronizes below and the buffer pointer is cleared.
+            unsafe { cuda.launching.set_input_buffer(buf.as_ptr(), buf.len() as u64) };
+        }
+        cuda.launching.reset();
+        let out = {
+            let _guard = cuda.launching.enter();
+            f().map_err(Error::from)
+        };
+        if pinned.is_some() {
+            let synced = cuda.stream.synchronize();
+            // SAFETY: null withdraws the temporary staging buffer once all copies completed.
+            unsafe { cuda.launching.set_input_buffer(std::ptr::null_mut(), 0) };
+            synced?;
+        }
+        cuda.done.record(&cuda.stream)?;
+        out
+    }
+
     /// The kernels the serving forwards of these graphs launched since they were made: every
     /// kernel node of each replayed graph and every launch of each eager forward. Paired
     /// forwards, rehearsals and captures are not serving forwards; graphs that hold no device

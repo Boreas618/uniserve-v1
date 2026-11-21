@@ -725,7 +725,7 @@ fn image_row(
         seed: 0,
         width: 0,
         height: 0,
-        frames: 0,
+        frames: encoder.num_cache_tokens.unwrap_or(0),
         rounds: 0,
         unit: 0,
         rank: None,

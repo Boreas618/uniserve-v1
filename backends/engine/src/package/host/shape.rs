@@ -1023,6 +1023,7 @@ impl InterfaceBackend for ShapeTensorBackend {
                 let (_axis, sums): (u32, u32) = uniserve::abi::decode(input)?;
                 reply(meta_ref(handles, sums).and_then(|_| meta_ref(handles, handle).map(drop)))
             }
+            23 => ok_reply(&Vec::<(String, u32)>::new()),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }

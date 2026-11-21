@@ -26,7 +26,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use nn::family::TextPlacement;
-use nn::{DType, ExpertExchange, ImageRows, MetaWeights, Split, Tensor};
+use nn::{ContentBatch, DType, ExpertExchange, MetaWeights, Split, Tensor};
 use nn_testing::text::{self, WORKSPACE_BYTES};
 use nn_testing::{Launch, PAGE_TOKENS, Release, meta, record};
 use testkit::assets::{
@@ -40,10 +40,6 @@ use crate::runner::model::StateViews;
 
 /// Request slots of the recurrent state's buffers.
 const SLOTS: usize = 8;
-
-/// The launch that clears the decode kernel's arrival counters: a fill of the cache's workspace
-/// (`nn::functional::zero_arrival_counters_`), the one fill of a step.
-const COUNTERS: &str = "fill";
 
 /// The index columns of a meta batch of `rows` rows of `tokens` tokens in all, whose rows may
 /// each read `row_pages` pages.
@@ -60,24 +56,28 @@ fn batch_reading(
     row_pages: usize,
     history: Option<&nn::family::TokenHistory>,
 ) -> nn::TokenBatch {
-    text::batch(
-        decode,
-        [
-            meta(tokens, DType::I32),
-            meta(tokens, DType::U32),
-            meta(rows, DType::U32),
-            meta(rows + 1, DType::U32),
-            meta(rows, DType::U32),
-        ],
-        history.map(|history| {
-            (
+    record(&[], || {
+        Ok(text::batch(
+            decode,
+            [
+                meta(tokens, DType::I32),
                 meta(tokens, DType::U32),
-                meta((rows, history.width as usize), DType::U32),
-            )
-        }),
-        PAGE_TOKENS,
-        PAGE_TOKENS * row_pages as u32,
-    )
+                meta(rows, DType::U32),
+                meta(rows + 1, DType::U32),
+                meta(rows, DType::U32),
+            ],
+            history.map(|history| {
+                (
+                    meta(tokens, DType::U32),
+                    meta((rows, history.width as usize), DType::U32),
+                )
+            }),
+            PAGE_TOKENS,
+            PAGE_TOKENS * row_pages as u32,
+        ))
+    })
+    .0
+    .expect("meta batch")
 }
 
 /// The meta blocks of an appended context of `layers` layers of `kv_heads` heads of `head_dim`
@@ -211,34 +211,9 @@ fn recorded_step(
     recording
 }
 
-/// `launches` without the clearing of the arrival counters, which it asserts happens once,
-/// before the first paged attention. A step of no paged attention (an indexed attention's) is
-/// compared whole.
-fn model_launches(what: &str, launches: Vec<Launch>) -> Vec<Launch> {
-    if !launches
-        .iter()
-        .any(|(operator, _)| *operator == "paged_attention")
-    {
-        return launches;
-    }
-    let cleared: Vec<usize> = launches
-        .iter()
-        .enumerate()
-        .filter(|(_, (operator, _))| *operator == COUNTERS)
-        .map(|(index, _)| index)
-        .collect();
-    let attended = launches
-        .iter()
-        .position(|(operator, _)| *operator == "paged_attention");
-    assert!(
-        matches!((cleared.as_slice(), attended), ([clear], Some(first)) if *clear < first),
-        "{what} clears the arrival counters at {cleared:?}, its first attention at {attended:?}"
-    );
-
+/// Returns `launches` recorded for one profiled step of `what`.
+fn model_launches(_what: &str, launches: Vec<Launch>) -> Vec<Launch> {
     launches
-        .into_iter()
-        .filter(|(operator, _)| *operator != COUNTERS)
-        .collect()
 }
 
 /// A model loaded for a profile run.
@@ -722,27 +697,36 @@ const WITH_VISION: TextPlacement = TextPlacement {
     ..TextPlacement::WHOLE
 };
 
-/// The Qwen3.6 package's vision tower sizes an image of 448 x 672 pixels to a 28 x 42 patch grid
-/// of 294 rows at three M-RoPE axes, and encodes it: the same kernels on every run.
+/// The Qwen3.6 package's vision tower encodes a 28 x 42 patch grid of 294 rows into its content
+/// fields (`features`, `coordinates`): the same kernels on every run.
 #[test]
 #[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
 fn the_qwen36_package_encodes_an_image() {
     let package = model(QWEN3_6_35B_A3B, Some("qwen36"), &WITH_VISION);
-    let encoder = package.images().expect("the package's images");
+    assert!(package.content_context().is_some());
 
-    let grid = encoder.image_grid(448, 672).expect("an image's grid");
-    assert_eq!(grid, [1, 28, 42]);
-    let rows = encoder.image_rows(grid).expect("whole merge blocks");
-    assert_eq!(rows, 294);
-    assert_eq!(encoder.position_axes(), 3);
-    assert!(encoder.max_image_rows() >= rows);
+    let (t, h, w) = (1usize, 28usize, 42usize);
+    let rows = (h / 2) * (w / 2);
+    let tubelet = 3 * 2 * 16 * 16;
+    let elem = package.dtype().size_in_bytes().expect("activation width");
+    let mut payload_bytes = vec![0u8; 12 + t * h * w * tubelet * elem];
+    payload_bytes[0..4].copy_from_slice(&(t as u32).to_le_bytes());
+    payload_bytes[4..8].copy_from_slice(&(h as u32).to_le_bytes());
+    payload_bytes[8..12].copy_from_slice(&(w as u32).to_le_bytes());
+    let payload = Tensor::from_slice(&payload_bytes, payload_bytes.len(), &tensor::Device::Cpu)
+        .expect("host payload");
 
     profiled("an image of 28x42 patches", || {
         let (encoded, recording) = record(&[], || {
-            let format = encoder.patch_format();
-            let pixels = meta((28 * 42, format.width() as usize), format.dtype);
-            let features = meta((rows as usize, package.hidden() as usize), package.dtype());
-            package.encode_image(grid, &pixels, &features)
+            let features = meta((rows, package.hidden() as usize), package.dtype());
+            let coords = meta((rows, 3), DType::I32);
+            package.encode_content(
+                &payload,
+                &[
+                    ("features".to_owned(), features),
+                    ("coordinates".to_owned(), coords),
+                ],
+            )
         });
         encoded.unwrap_or_else(|error| panic!("the image's rows: {error}"));
         recording.launches
@@ -760,9 +744,11 @@ fn the_qwen36_package_prefills_image_rows() {
     let row_pages = (tokens / rows).div_ceil(PAGE_TOKENS as usize);
     let hidden = package.hidden() as usize;
     let images = |batch: nn::TokenBatch| nn::TokenBatch {
-        rope_positions: Some(meta((3, tokens), DType::I32)),
-        image_rows: Some(ImageRows {
-            features: meta((tokens, hidden), package.dtype()),
+        content: Some(ContentBatch {
+            fields: vec![
+                ("features".to_owned(), meta((tokens, hidden), package.dtype())),
+                ("coordinates".to_owned(), meta((tokens, 3), DType::I32)),
+            ],
             marks: meta((tokens, 1), DType::U8),
         }),
         ..batch

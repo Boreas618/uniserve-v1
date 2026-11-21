@@ -174,6 +174,8 @@ impl Chat {
                     mime: image.mime,
                     bytes: image.bytes,
                     placeholder: images.placeholder.to_owned(),
+                    tokens: 0,
+                    positions: 0,
                 })
                 .collect(),
             None => Vec::new(),

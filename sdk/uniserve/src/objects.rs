@@ -87,6 +87,9 @@ pub trait TensorObject: Send {
     /// Combines into this tensor, `[tokens, hidden]`, written whole, the sums every rank of axis
     /// `axis` computed of this rank's rows, which they wrote into the `sums` of their dispatch.
     fn combine_into(&mut self, axis: u32, sums: u32) -> Result<()>;
+    /// The declared fields of the content-keyed context whose present half this is:
+    /// each `(name, tensor_handle)` lent writable on write calls or read-only on read calls.
+    fn context_content(&mut self) -> Result<Vec<(String, u32)>>;
 }
 
 /// A rank's device capability: allocating tensors, compiling kernel modules, declaring routed
@@ -271,6 +274,15 @@ pub trait MediaObject: Send {
         src: (u32, u32),
         resized: (u32, u32),
         crop: (u32, u32, u32, u32),
+    ) -> Result<Vec<u8>>;
+    /// Resamples planar u8 channels (`[channels, src_h, src_w]`) to `(dst_w, dst_h)` with
+    /// antialiased bicubic filtering.
+    fn resample_bicubic(
+        &self,
+        planes: &[u8],
+        channels: u32,
+        src: (u32, u32),
+        dst: (u32, u32),
     ) -> Result<Vec<u8>>;
     /// Decodes a video container to RGB24 frames at `fps` scaled to `(width, height)`, keeping
     /// `frames` frames from `start_frame`.

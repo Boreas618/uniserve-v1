@@ -184,12 +184,11 @@ mod columns;
 mod execute;
 
 use self::execute::{at_capacity, check_cache, check_state, refuse_drawn_rows, stated};
+pub(crate) mod content;
 pub(crate) mod experts;
-mod features;
 mod output;
 mod readback;
 mod slots;
-pub(crate) mod vision;
 pub(crate) mod wiring;
 
 use std::cell::Cell;
@@ -208,8 +207,8 @@ use uniserve::sampling::commit::COMMIT_FIELDS;
 use uniserve::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
 
 use self::columns::{Column, Layout, Refusal};
+use self::content::ContentState;
 use self::experts::{Member, Regions};
-use self::features::Features;
 use self::readback::{Pending, Readback};
 use self::slots::Slots;
 use crate::error::Waker;
@@ -360,10 +359,8 @@ pub struct StepRunner {
     regions: Option<Regions>,
     /// The stream the graphs replay on; `None` for graphs that hold no device.
     stream: Option<Stream>,
-    /// The feature buffer of prefills with image rows, for a runner lent one.
-    features: Option<Features>,
-    /// Integrated vision image-encoding state when the model declares a content-keyed image context.
-    vision: Option<vision::VisionState>,
+    /// Generic content-keyed context state for encoding and prefill staging.
+    content: Option<ContentState>,
     /// The bytes of the input block of the step being prepared: a batch's columns are padded
     /// here, where a refusal costs nothing, before anything of the step is issued.
     inputs: Vec<u8>,
@@ -407,7 +404,7 @@ struct Form {
     slots: Slots,
     buckets: Buckets,
     policy: Arc<Mutex<Policy>>,
-    features: Option<Features>,
+    content: Option<ContentState>,
 }
 
 /// A step the runner launched and has not landed: what its landing reads beside its batch.
@@ -815,8 +812,7 @@ impl StepRunner {
             union: None,
             regions: None,
             stream,
-            features: None,
-            vision: None,
+            content: None,
             inputs: Vec::new(),
             readback,
             flights: VecDeque::new(),
@@ -836,75 +832,6 @@ impl StepRunner {
             )));
         }
         Ok(runner)
-    }
-
-    /// Builds a [`StepRunner`] configured to serve vision image encoding for `model`.
-    pub(crate) fn for_vision(
-        model: Arc<crate::package::PackageModel>,
-        graphs: Graphs,
-        stream: Option<Stream>,
-        memory: Arc<BufferMemory>,
-        (class, rows): (u8, u32),
-        threads: std::num::NonZeroUsize,
-    ) -> Result<Self> {
-        let vision = vision::VisionState::new(&model, memory, class, rows, threads)?;
-        let input_bytes = vision::input_bytes(&model, rows)? as usize;
-        if graphs.input(0, input_bytes, DType::U8).is_err() {
-            return Err(Error::Invalid(format!(
-                "the graphs hold fewer than the {input_bytes} bytes of the vision runner's input pixels"
-            )));
-        }
-        let dummy_buckets = Buckets::new([
-            Bucket::decode(1, true),
-            Bucket::prefill(1, 1, crate::batch::StepMode::PREFILL_WRITE),
-        ]);
-        let layout = Layout::of(dummy_buckets.iter(), 0, (0, 0))?;
-        let slots = Slots::new(None, 1, model.vocabulary().max(1), 1, 1, None)?;
-        let config = StepConfig {
-            functions: vec!["encode_image".to_owned()],
-            buckets: dummy_buckets.clone(),
-            slots: 1,
-            page_size: 1,
-            max_kv_len: 1,
-            candidates: 0,
-            scratch_pages: 0,
-            drafts: 0,
-            state_class: None,
-            state_frames: 0,
-            state_units: 0,
-        };
-        let policy = Policy::new((model.builtins(), None), std::iter::empty())?;
-        Ok(Self {
-            model,
-            config,
-            graphs,
-            layout,
-            slots,
-            cache: Vec::new(),
-            state: None,
-            state_table: None,
-            page_work: None,
-            scratch: Vec::new(),
-            scratch_state: None,
-            paired: Cell::new(false),
-            verification: Cell::new(false),
-            buckets: dummy_buckets,
-            policy: Arc::new(Mutex::new(policy)),
-            eager: Cell::new(false),
-            union: None,
-            regions: None,
-            stream,
-            features: None,
-            vision: Some(vision),
-            inputs: Vec::new(),
-            readback: None,
-            flights: VecDeque::new(),
-            lander: None,
-            prepared: None,
-            kept: None,
-            next_model: None,
-            kept_model: None,
-        })
     }
 
     /// Sets what issues a batch's page work on the runner's stream.
@@ -931,31 +858,29 @@ impl StepRunner {
         self.page_work = Some(hook);
     }
 
-    /// The bytes of device memory the feature buffer of a runner of `model` under `config`
-    /// takes ([`StepRunner::set_features`]): zero for a model without a vision tower.
+    /// The bytes of device memory the content staging buffer of a runner of `model` under `config`
+    /// takes ([`StepRunner::set_content`]): zero for a model without a content-keyed context.
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] for a config with no bucket.
-    pub(crate) fn image_bytes(
+    pub(crate) fn content_bytes(
         config: &StepConfig,
         model: &crate::package::PackageModel,
     ) -> Result<u64> {
-        Features::bytes(model, stated(config, model)?.1.tokens())
+        ContentState::staging_bytes(model, stated(config, model)?.1.tokens())
     }
 
-    /// Lends the runner a feature buffer, [`StepRunner::image_bytes`] of device memory it
-    /// allocates on its stream's device, through which its prefills place image rows: the
-    /// encoder output of an image block is the block of class `class` that the rank's tables
-    /// hold at the block's position, in `memory`, the rank's media memory. The runner also
-    /// issues through `memory` the copies of encoder outputs that start with its batches.
+    /// Lends the runner a content buffer state, [`StepRunner::content_bytes`] of device memory it
+    /// allocates on its stream's device, through which it serves content encoding and prefills
+    /// with content rows in `memory` at class `class`.
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] for a model without a vision tower; the driver's refusal of the
+    /// [`Error::Invalid`] for a model without a content-keyed context; the driver's refusal of the
     /// allocation.
-    pub(crate) fn set_features(&mut self, memory: Arc<BufferMemory>, class: u8) -> Result<()> {
-        let features = Features::new(
+    pub(crate) fn set_content(&mut self, memory: Arc<BufferMemory>, class: u8) -> Result<()> {
+        let content = ContentState::new(
             &self.model,
             self.layout.tokens(),
             self.stream.as_ref(),
@@ -963,24 +888,27 @@ impl StepRunner {
             class,
         )?;
 
-        self.features = Some(features);
+        if !self.config.functions.iter().any(|f| f == "encode_image") {
+            self.config.functions.push("encode_image".to_owned());
+        }
+        self.content = Some(content);
         Ok(())
     }
 
-    /// The copies that place `batch`'s image rows through `tables` (`features`); none for a
-    /// runner lent no feature buffer.
-    fn image_copies(&self, batch: &Batch, tables: &BlockTables) -> Result<Vec<DeviceCopy>> {
-        match &self.features {
-            Some(features) => features.copies(batch, tables),
+    /// The copies that place `batch`'s content rows through `tables` (`content`); none for a
+    /// runner lent no content buffer.
+    fn content_copies(&self, batch: &Batch, tables: &BlockTables) -> Result<Vec<DeviceCopy>> {
+        match &self.content {
+            Some(content) => content.copies(batch, tables),
             None => Ok(Vec::new()),
         }
     }
 
-    /// Issues `copies`, those of [`StepRunner::image_copies`], and marks `batch`'s image
+    /// Issues `copies`, those of [`StepRunner::content_copies`], and marks `batch`'s content
     /// rows, on the runner's stream ahead of the replay.
-    fn place_images(&mut self, batch: &Batch, copies: &[DeviceCopy]) -> Result<()> {
-        match self.features.as_mut() {
-            Some(features) => features.issue(batch, copies, self.stream.as_ref()),
+    fn place_content(&mut self, batch: &Batch, copies: &[DeviceCopy]) -> Result<()> {
+        match self.content.as_mut() {
+            Some(content) => content.issue(batch, copies, self.stream.as_ref()),
             None => Ok(()),
         }
     }
@@ -1143,6 +1071,9 @@ impl StepRunner {
             bucket.causal_lm()?;
         }
         config.functions = Self::served_functions(&config.buckets, model);
+        if self.content.is_some() && !config.functions.iter().any(|f| f == "encode_image") {
+            config.functions.push("encode_image".to_owned());
+        }
         let (mut buckets, layout) = stated(&config, model)?;
 
         // A member of an expert union captures every bucket at each capacity class, which bound
@@ -1176,10 +1107,10 @@ impl StepRunner {
                 model.vocabulary()
             )));
         }
-        let features = self
-            .features
+        let content = self
+            .content
             .as_ref()
-            .map(|features| features.with_tokens(model, layout.tokens(), stream))
+            .map(|content| content.with_tokens(model, layout.tokens(), stream))
             .transpose()?;
 
         let graphs = graphs(layout.bytes())?;
@@ -1200,12 +1131,12 @@ impl StepRunner {
             slots,
             buckets,
             policy: Arc::new(Mutex::new(policy)),
-            features,
+            content,
         })
     }
 
     /// The device bytes `shape` allocates beside its graphs' region: its ban masks when they
-    /// are not the serving shape's, and a feature buffer larger than the serving one.
+    /// are not the serving shape's, and a content staging buffer larger than the serving one.
     fn shape_bytes(&self, shape: &Form) -> Result<u64> {
         let vocabulary = self.model.vocabulary();
         let rows = shape.layout.rows() as u32;
@@ -1214,14 +1145,14 @@ impl StepRunner {
         } else {
             Slots::ban_bytes(vocabulary, rows)
         };
-        let features = match &self.features {
+        let content = match &self.content {
             Some(_) if shape.layout.tokens() > self.layout.tokens() => {
-                Features::bytes(&shape.model, shape.layout.tokens())?
+                ContentState::staging_bytes(&shape.model, shape.layout.tokens())?
             }
             _ => 0,
         };
 
-        Ok(bans + features)
+        Ok(bans + content)
     }
 
     /// A runner of the serving shape that computes with `model` over `graphs`: one side of an
@@ -1240,7 +1171,7 @@ impl StepRunner {
             slots: self.slots.shared(),
             buckets: self.buckets.clone(),
             policy: Arc::clone(&self.policy),
-            features: self.features.clone(),
+            content: self.content.clone(),
         };
 
         // The side computes over the inputs the runner prepared for the pair.
@@ -1260,7 +1191,7 @@ impl StepRunner {
             slots,
             buckets,
             policy,
-            features,
+            content,
         } = shape;
 
         Self {
@@ -1283,8 +1214,7 @@ impl StepRunner {
             union: None,
             regions: self.regions.clone(),
             stream: None,
-            features,
-            vision: self.vision.clone(),
+            content,
             inputs: Vec::new(),
             readback: None,
             flights: VecDeque::new(),
@@ -1306,7 +1236,7 @@ impl StepRunner {
         std::mem::swap(&mut self.slots, &mut shape.slots);
         std::mem::swap(&mut self.buckets, &mut shape.buckets);
         std::mem::swap(&mut self.policy, &mut shape.policy);
-        std::mem::swap(&mut self.features, &mut shape.features);
+        std::mem::swap(&mut self.content, &mut shape.content);
     }
 
     /// The head of input tensor `column`, as `shape`.
@@ -1453,10 +1383,10 @@ impl StepRunner {
         // Image rows are placed by the prefill of a runner lent a feature buffer, and work the
         // runner states no bucket for is refused by its name, never served as text.
         let prefill = !verify && !shape.is_decode();
-        if !columns.vision.is_empty() && (self.features.is_none() || !prefill) {
+        if !columns.vision.is_empty() && (self.content.is_none() || !prefill) {
             return Err(Error::Unsupported(format!(
-                "batch {} carries image rows, which this runner places only in a prefill and \
-                 only when it is lent a feature buffer",
+                "batch {} carries content rows, which this runner places only in a prefill and \
+                 only when it is lent a content buffer",
                 batch.id.0
             )));
         }
@@ -1739,15 +1669,10 @@ impl StepRunner {
         model: &Arc<crate::package::PackageModel>,
         graphs: Graphs,
     ) -> Result<Box<StepRunner>> {
-        // A vision runner's encoder buckets are the base's: its policy is the built-in one over
-        // none, as the runner's own was made (`StepRunner::for_vision`).
-        let policy = match self.vision {
-            Some(_) => Policy::new((model.builtins(), None), std::iter::empty())?,
-            None => Policy::new(
-                (model.builtins(), model.module().as_ref()),
-                self.buckets.iter(),
-            )?,
-        };
+        let policy = Policy::new(
+            (model.builtins(), model.module().as_ref()),
+            self.buckets.iter(),
+        )?;
         let shape = Form {
             model: Arc::clone(model),
             config: self.config.clone(),
@@ -1756,7 +1681,7 @@ impl StepRunner {
             slots: self.slots.shared(),
             buckets: self.buckets.clone(),
             policy: Arc::new(Mutex::new(policy)),
-            features: self.features.clone(),
+            content: self.content.clone(),
         };
 
         Ok(Box::new(self.instance(shape)))

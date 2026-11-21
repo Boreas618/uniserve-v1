@@ -23,14 +23,13 @@
 //! region, at the units the session gives every rank of the group alike.
 
 use std::collections::BTreeMap;
-use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
-use crate::memory::buffers::BufferMemory;
 use crate::memory::pool::{CacheLayout, KvCacheMemory};
 use crate::runner::graphs::{Graphs, Profiles};
+use crate::runner::step::content::ContentState;
 use crate::runner::step::experts::Member;
-use crate::runner::step::{StepConfig, StepRunner, vision};
+use crate::runner::step::{StepConfig, StepRunner};
 use anyhow::{Context as _, Result};
 use ops::Generation;
 use platform::Stream;
@@ -136,9 +135,9 @@ impl ModelRunner {
     /// whole, and its features within the feature bytes. Every text group captures this rank's
     /// buckets. Zero for a model without a vision tower or a launch that admits no image.
     pub(crate) fn image_rows(&self, model: &crate::package::PackageModel) -> u32 {
-        let Some(vision) = model.images() else {
+        if model.content_context().is_none() {
             return 0;
-        };
+        }
         let limits = &self.engine_config().model.generation_limits;
         let widest = self
             .buckets
@@ -147,20 +146,15 @@ impl ModelRunner {
             .map(|bucket| bucket.tokens)
             .max()
             .unwrap_or(0);
-        let row = u64::from(vision::feature_bytes(model)).max(1);
+        let row = u64::from(ContentState::row_bytes(model)).max(1);
         let features = u32::try_from(limits.max_vision_feature_bytes / row).unwrap_or(u32::MAX);
 
-        vision
-            .max_image_rows()
-            .min(limits.max_vit_grid_tokens)
-            .min(widest)
-            .min(features)
+        limits.max_vit_grid_tokens.min(widest).min(features)
     }
 }
 
-/// Whether a text group of `role` encodes images, given a model with a vision tower: a model
-/// group does, since a token request's image encodings are placed on the group of its prefill,
-/// which reads them (`crate::scheduler`'s placement). An expert group encodes none.
+/// Whether a text group of `role` encodes content inputs: a model group does; an expert group
+/// encodes none.
 pub(crate) fn encodes(role: WorkerGroupRole) -> bool {
     role == WorkerGroupRole::Model
 }
@@ -176,40 +170,24 @@ pub(crate) fn encoder_class(layout: &CacheLayout) -> Result<u8> {
     u8::try_from(layout.group_count()).context("more cache groups than a session numbers classes")
 }
 
-/// The digest of the tensors an encoder output of `model`'s vision tower holds, which its class
-/// states (`storage::runtime::Class::tensors`): rows of features of the model's width in its
-/// activation type, then their rotary coordinates (`crate::runner::vision`).
+/// Digest of the content-keyed context fields declared by `model`, used as the storage class
+/// tensor descriptor (`storage::runtime::Class::tensors`).
 pub(crate) fn feature_tensors(model: &crate::package::PackageModel) -> [u8; 32] {
-    let axes = model.images().map_or(0, |vision| vision.position_axes());
-
-    let mut tensors = storage::key::Digest::new(b"uniserve.vision-features");
-    tensors.text(proto::request::ImageEncoder::Vision.output());
-    tensors.text(ops::abi::name(model.dtype()));
-    tensors.number(u64::from(model.hidden()));
-    tensors.number(u64::from(axes));
+    let mut tensors = storage::key::Digest::new(b"uniserve.content-fields");
+    if let Some(ctx) = model.content_context() {
+        tensors.text(&ctx.name);
+        tensors.number(ctx.decl.bytes_per_position);
+        if let Some(fields) = ctx.fields.first() {
+            for field in fields {
+                tensors.text(&field.name);
+                tensors.text(ops::abi::name(field.dtype));
+                for &dim in &field.dims {
+                    tensors.number(dim as u64);
+                }
+            }
+        }
+    }
     tensors.finish()
-}
-
-/// The vision runner of `model` encoding images of at most `rows` rows
-/// ([`ModelRunner::image_rows`]) over `graphs`, which replay on `stream` (`None` for graphs that
-/// hold no device), writing the encoder outputs of class `class` into `memory`, the rank's media
-/// memory, and sharing an image's conversion over `threads` threads. The start profiles it once,
-/// over graphs that hold no device ([`profile`], step 7), and the serving one takes that pass
-/// (step 22).
-///
-/// # Errors
-///
-/// What the runner refuses of the model or its graphs.
-pub(crate) fn vision_runner(
-    model: Arc<crate::package::PackageModel>,
-    graphs: Graphs,
-    stream: Option<Stream>,
-    memory: Arc<BufferMemory>,
-    (class, rows): (u8, u32),
-    threads: NonZeroUsize,
-) -> Result<StepRunner> {
-    StepRunner::for_vision(model, graphs, stream, memory, (class, rows), threads)
-        .context("building the rank's vision step runner")
 }
 
 /// Runs the rank's one profile pass over `runner` and the instances `beside` it, each an instance
@@ -315,21 +293,17 @@ impl ModelRunner {
 
         // The shapes a batch is formed against: a drafter's bucket is issued behind the batch it
         // follows, and no batch states it.
-        let mut buckets: Vec<_> = config
+        let buckets: Vec<_> = config
             .buckets
             .iter()
             .filter(|bucket| !matches!(bucket.function.as_ref(), "draft" | "expert_join"))
             .map(|bucket| bucket.shape())
             .collect();
 
-        // The image encodings, one image a batch: each bucket the vision runner captures holds
-        // one.
         let mut feature_bytes = 0;
-        if let Some(images) = images {
+        if images.is_some() {
             functions.insert("encode_image".to_owned(), config.slots.max(1));
-            let captured = vision::captured(text_model, images)?;
-            buckets.extend(captured.iter().map(|bucket| bucket.shape()));
-            feature_bytes = vision::feature_bytes(text_model);
+            feature_bytes = ContentState::row_bytes(text_model);
         }
 
         let (calls, _) = config.buckets.bounds();

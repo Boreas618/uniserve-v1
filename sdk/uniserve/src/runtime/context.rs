@@ -149,6 +149,21 @@ impl Context {
         (&self.past, &mut self.present)
     }
 
+    /// The declared fields lent for this content-keyed context on the current step: writable
+    /// field views `[rows, ...dims]` on a write call, or read-only staged views `[tokens, ...dims]`
+    /// on a read call (with `self.split().1` holding the `[tokens, 1]` U8 mask). Empty when the
+    /// context is not lent for this step.
+    pub fn content_fields(&mut self) -> Result<Vec<(String, Tensor)>> {
+        if !self.present.is_bound() {
+            return Ok(Vec::new());
+        }
+        let handles = base::context_content(self.present.handle())?;
+        Ok(handles
+            .into_iter()
+            .map(|(name, handle)| (name, Tensor::from_handle(handle)))
+            .collect())
+    }
+
     fn new(bytes: usize, appends: bool) -> Self {
         Self {
             bytes,

@@ -88,19 +88,6 @@ def format_step(raw, ctx_decls, num_indices):
     appended = [
         (i, d["name"]) for i, d in enumerate(ctx_decls) if d["kind"] == "append"
     ]
-    if raw is None:
-        empty_blk = Fn(
-            (cname, tuple("none" for _ in range(num_indices)))
-            for _, cname in appended
-        )
-        return {
-            "on": False,
-            "base": 0,
-            "top": 0,
-            "inputs": (),
-            "fwd": False,
-            "blk": empty_blk,
-        }
     blk = Fn(
         (
             cname,
@@ -111,14 +98,23 @@ def format_step(raw, ctx_decls, num_indices):
         )
         for ci, cname in appended
     )
+    m_val = raw["m"] if "m" in raw else raw.get("committed_pos", 0)
     return {
-        "on": True,
+        "bound": int(raw["bound"]),
+        "blk": blk,
+        "fwd": bool(raw["fwd"]),
         "base": int(raw["base"]),
         "top": int(raw["top"]),
         "inputs": tuple(int(t) for t in raw["inputs"]),
-        "fwd": bool(raw["fwd"]),
-        "blk": blk,
+        "m": int(m_val),
+        "out": tuple(int(t) for t in raw["out"]),
     }
+
+
+def format_steps(raw_steps, ctx_decls, num_indices):
+    return tuple(
+        format_step(entry, ctx_decls, num_indices) for entry in raw_steps
+    )
 
 
 def format_view(cfg, st):
@@ -171,10 +167,10 @@ def format_view(cfg, st):
         "grp": Fn((req_name(r), grp_name(st["grp"][str(r)])) for r in req_ids),
         "tab": tab,
         "live": live,
-        "step": Fn(
+        "steps": Fn(
             (
                 req_name(r),
-                format_step(st["step"][str(r)], ctx_decls, num_indices),
+                format_steps(st["steps"][str(r)], ctx_decls, num_indices),
             )
             for r in req_ids
         ),
@@ -207,7 +203,7 @@ def step_action(rec, view):
     args = rec.get("args", {})
     refused = bool(rec.get("refused", False))
     base = {"check": True, "view": view}
-    if act in ("Admit", "Forward", "Commit", "Preempt"):
+    if act in ("Admit", "Forward", "Commit", "Discard", "Preempt"):
         base.update(
             {
                 "act": f"{act}Refused" if refused else act,
@@ -221,8 +217,7 @@ def step_action(rec, view):
                 {
                     "act": "PickRefused",
                     "r": req_name(args["r"]),
-                    "tokens": int(args["tokens"]),
-                    "drafts": len(args.get("drafts", [])),
+                    "bound": int(args["bound"]),
                 }
             )
         else:
@@ -280,7 +275,8 @@ def build_module(cfg, lines):
         "TVocab": tla(frozenset(int(v) for v in cfg["vocab"])),
         "TB": str(int(cfg["b"])),
         "TMaxLen": str(int(cfg["max_len"])),
-        "TMaxDrafts": str(int(cfg["max_drafts"])),
+        "TMaxBound": str(int(cfg["max_bound"])),
+        "TMaxInFlight": str(int(cfg["max_in_flight"])),
         "TContexts": tla(frozenset(ctx_names)),
         "TKind": Fn((d["name"], d["kind"]) for d in ctx_decls).tla(),
         "TWindow": Fn((d["name"], int(d["window"])) for d in ctx_decls).tla(),
@@ -327,7 +323,8 @@ def build_module(cfg, lines):
         ("NextToken", "TNextToken"),
         ("B", "TB"),
         ("MaxLen", "TMaxLen"),
-        ("MaxDrafts", "TMaxDrafts"),
+        ("MaxBound", "TMaxBound"),
+        ("MaxInFlight", "TMaxInFlight"),
         ("Contexts", "TContexts"),
         ("Kind", "TKind"),
         ("Window", "TWindow"),
@@ -357,9 +354,13 @@ def build_module(cfg, lines):
         "    Snapshotted",
         "    Isolated",
         "    Bounded",
+        "    Reserved",
+        "    Published",
+        "    Released",
         "PROPERTIES",
         "    HandoffKeeps",
         "    FaultKeeps",
+        "    Recorded",
         "POSTCONDITION TraceAccepted",
         "CHECK_DEADLOCK FALSE",
     ]

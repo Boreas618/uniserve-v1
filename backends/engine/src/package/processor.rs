@@ -1,9 +1,6 @@
-//! Model package request processors as the engine calls them:
-//!
-//! - `Processor` (`uniserve::processor`), pooled per generation (`Modules`) so concurrent
-//!   requests run without serialization and in-flight sessions keep their arrival generation;
-//! - multimodal `ImageProcessor` (`uniserve::image`), opened per generation for chat prompt image
-//!   sizing and per worker rank for vision bucket sizing and coordinate generation.
+//! Model package request processors (`uniserve::processor`), pooled per generation (`Modules`)
+//! so concurrent requests run without serialization and in-flight sessions keep their arrival
+//! generation.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -13,7 +10,6 @@ use registry::{Access, Budget, Handle, Handles, InterfaceBackend, Module, Object
 use registry::{Registry, decode_borrowed, reply};
 use serde::{Deserialize, Serialize};
 use service::lock;
-use uniserve::image::{ImageBlock, ImagePatches};
 use uniserve::interface::Interface;
 use uniserve::objects::{CheckpointObject, MediaObject};
 use uniserve::processor::{Completion, Messages, Prompt, Refusal};
@@ -26,14 +22,6 @@ const PROCESSOR: &str = "Processor";
 const OPEN: u32 = 0;
 const RENDER: u32 = 1;
 const PARSE: u32 = 2;
-
-const IMAGE_PROCESSOR: &str = "ImageProcessor";
-const IMG_OPEN: u32 = 0;
-const IMG_BLOCK: u32 = 1;
-const IMG_GRID: u32 = 2;
-const IMG_PATCHES: u32 = 3;
-const IMG_MAX_TOKENS: u32 = 4;
-const IMG_COORDINATES: u32 = 5;
 
 /// The generations whose pools stay open: the serving one and those requests in flight still
 /// name, as an update leaves at most one generation on trial beside the kept one.
@@ -109,18 +97,6 @@ impl Processors {
         messages: &Messages,
     ) -> Result<Result<Prompt, Refusal>, String> {
         self.pool(modules)?.call(RENDER, messages)
-    }
-
-    /// Sizes an image of `width` x `height` pixels through the `ImageProcessor` registered by
-    /// `modules` for this checkpoint's architecture; returns `Ok(None)` when no `ImageProcessor`
-    /// is registered or the checkpoint declares no image processor files.
-    pub(crate) fn image_block(
-        &self,
-        modules: &Modules,
-        width: u32,
-        height: u32,
-    ) -> Result<Option<ImageBlock>, String> {
-        self.pool(modules)?.image_block(width, height)
     }
 
     /// `completion` parsed by the processor `modules` register: the message it states, as
@@ -206,21 +182,17 @@ impl Processors {
             architecture: self.architecture.clone()?,
             checkpoint: self.checkpoint.clone(),
             idle: Mutex::new(Vec::new()),
-            image: Mutex::new(None),
         }))
     }
 }
 
-/// The instances of one generation's chat and image processors.
+/// The instances of one generation's chat processor.
 struct Pool {
     builtins: Module,
     package: Option<Module>,
     architecture: String,
     checkpoint: PathBuf,
     idle: Mutex<Vec<Instance>>,
-    /// Lazily opened `ImageProcessor` for this generation (`None` = unopened, `Some(None)` = none
-    /// registered for this architecture).
-    image: Mutex<Option<Option<WasmImageProcessor>>>,
 }
 
 struct Instance {
@@ -261,23 +233,6 @@ impl Pool {
         }
     }
 
-    fn image_block(&self, width: u32, height: u32) -> Result<Option<ImageBlock>, String> {
-        let mut guard = lock(&self.image);
-        if guard.is_none() {
-            let opened = WasmImageProcessor::open(
-                &self.builtins,
-                self.package.as_ref(),
-                &self.architecture,
-                &self.checkpoint,
-            )?;
-            *guard = Some(opened);
-        }
-        match guard.as_ref().and_then(Option::as_ref) {
-            Some(processor) => processor.block(width, height).map(Some),
-            None => Ok(None),
-        }
-    }
-
     fn open(&self) -> Result<Instance, String> {
         let mut objects = Objects::new();
         objects.register_backend(FileBackend(Files::at(self.checkpoint.clone())));
@@ -302,101 +257,6 @@ impl Pool {
             registry,
             processor,
         })
-    }
-}
-
-/// An opened wasm `ImageProcessor` instance backed by the checkpoint's files.
-pub(crate) struct WasmImageProcessor {
-    architecture: String,
-    instance: Mutex<Instance>,
-    patches: ImagePatches,
-    max_tokens: u32,
-}
-
-impl WasmImageProcessor {
-    /// Opens the `ImageProcessor` registered for `architecture` in `(builtins, package)` over
-    /// `checkpoint`'s files; returns `Ok(None)` when no `ImageProcessor` is registered.
-    pub(crate) fn open(
-        builtins: &Module,
-        package: Option<&Module>,
-        architecture: &str,
-        checkpoint: &Path,
-    ) -> Result<Option<Self>, String> {
-        let mut objects = Objects::new();
-        objects.register_backend(FileBackend(Files::at(checkpoint.to_path_buf())));
-        let handle: Handle =
-            objects.adopt_payload(<dyn CheckpointObject as Interface>::NAME, (), Access::Read);
-        let mut registry = Registry::with_builtins(builtins, package, objects, Budget::MODEL)
-            .map_err(|error| error.to_string())?;
-        if !registry.resolves(IMAGE_PROCESSOR, architecture) {
-            return Ok(None);
-        }
-
-        let processor: u64 = registry
-            .call(IMAGE_PROCESSOR, architecture, IMG_OPEN, &handle)
-            .map_err(|error| format!("opening the image processor of {architecture}: {error}"))?;
-        registry.end_call();
-
-        let patches: ImagePatches = registry
-            .call(IMAGE_PROCESSOR, architecture, IMG_PATCHES, &processor)
-            .map_err(|error| format!("reading image patches of {architecture}: {error}"))?;
-        registry.end_call();
-
-        let max_tokens: u32 = registry
-            .call(IMAGE_PROCESSOR, architecture, IMG_MAX_TOKENS, &processor)
-            .map_err(|error| format!("reading max image tokens of {architecture}: {error}"))?;
-        registry.end_call();
-
-        Ok(Some(Self {
-            architecture: architecture.to_owned(),
-            instance: Mutex::new(Instance {
-                registry,
-                processor,
-            }),
-            patches,
-            max_tokens,
-        }))
-    }
-
-    pub(crate) fn block(&self, width: u32, height: u32) -> Result<ImageBlock, String> {
-        let mut guard = lock(&self.instance);
-        let handle = guard.processor;
-        let result = guard
-            .registry
-            .call(IMAGE_PROCESSOR, &self.architecture, IMG_BLOCK, &(handle, width, height));
-        guard.registry.end_call();
-        result.map_err(|error| error.to_string())
-    }
-
-    pub(crate) fn grid(&self, width: u32, height: u32) -> Result<[u32; 3], String> {
-        let mut guard = lock(&self.instance);
-        let handle = guard.processor;
-        let result = guard
-            .registry
-            .call(IMAGE_PROCESSOR, &self.architecture, IMG_GRID, &(handle, width, height));
-        guard.registry.end_call();
-        result.map_err(|error| error.to_string())
-    }
-
-    pub(crate) fn patches(&self) -> ImagePatches {
-        self.patches
-    }
-
-    pub(crate) fn max_tokens(&self) -> u32 {
-        self.max_tokens
-    }
-
-    pub(crate) fn coordinates(&self, grid: [u32; 3]) -> Result<Vec<Vec<i32>>, String> {
-        let mut guard = lock(&self.instance);
-        let handle = guard.processor;
-        let result = guard.registry.call(
-            IMAGE_PROCESSOR,
-            &self.architecture,
-            IMG_COORDINATES,
-            &(handle, grid),
-        );
-        guard.registry.end_call();
-        result.map_err(|error| error.to_string())
     }
 }
 

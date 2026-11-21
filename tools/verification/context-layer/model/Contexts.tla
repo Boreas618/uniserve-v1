@@ -188,8 +188,11 @@ NoTab == [r \in Requests |-> Empty]
 Picked(k, t) == [bound |-> k, blk |-> [c \in Appended |-> t[c]], fwd |-> FALSE, base |-> 0,
                  top |-> 0, inputs |-> <<>>, m |-> 0, out |-> <<>>]
 
-RECURSIVE SumBounds(_)
-SumBounds(s) == IF s = <<>> THEN 0 ELSE Head(s).bound + SumBounds(Tail(s))
+\* Sum of the bounds of a sequence of steps (written as a recursive function
+\* rather than a `RECURSIVE` operator so TLC and TLAPS check the same module).
+SumBounds(s) ==
+    LET f[i \in 0 .. Len(s)] == IF i = 0 THEN 0 ELSE f[i - 1] + s[i].bound
+    IN f[Len(s)]
 
 \* The positions a request's blocks are reserved for: past its committed
 \* positions, every step in flight at its bound.

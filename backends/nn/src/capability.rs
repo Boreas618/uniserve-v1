@@ -38,13 +38,6 @@ use tensor::{DType, Tensor};
 
 use crate::error::{Error, Result};
 
-/// Per-channel RGB normalization `(mean, std)`.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct PixelNorm {
-    pub mean: [f32; 3],
-    pub std: [f32; 3],
-}
-
 /// The entry of a slot column that addresses no slot: a padding token writes no cache row, and a
 /// padding row reads and writes no recurrent state.
 pub const NO_SLOT: u32 = u32::MAX;
@@ -83,13 +76,9 @@ pub struct TokenBatch {
     /// The bound on keys any row of this batch reads: the attention kernel's reduction
     /// length.
     pub max_kv_len: u32,
-    /// `[axes, tokens]` I32 multi-axis rotary coordinates, axis-major, when the batch holds the
-    /// rows of an image (the model's image encode); `None` when every row is text, whose coordinate on every
-    /// axis is its entry of `positions`.
-    pub rope_positions: Option<Tensor>,
-    /// The image rows of a prefill, lent to the model's forward, which places them itself.
-    /// `None` for a batch that holds no image rows.
-    pub image_rows: Option<ImageRows>,
+    /// Staged content-keyed context fields and row marks lent to a step that reads a content
+    /// context (`Context::content`); `None` when the step reads no content context.
+    pub content: Option<ContentBatch>,
     /// `[1]` U32: the token rows of this batch that are live, when execution states them.
     ///
     /// A captured bucket is wider than the batch that fills it. A module that partitions work by
@@ -143,14 +132,14 @@ pub struct TokenBatch {
     pub accept_rates: Option<Tensor>,
 }
 
-/// The image rows of a prefill ([`TokenBatch::image_rows`]): the features each image row takes
-/// in place of its placeholder token's embedding.
+/// Staged content-keyed context fields lent to a step (`TokenBatch::content`): each declared
+/// field tensor `[tokens, ...dims]` alongside the `[tokens, 1]` U8 mask naming rows that hold
+/// content entries.
 #[derive(Clone, Debug)]
-pub struct ImageRows {
-    /// `[tokens, hidden]` in the model's activation type: at an image row, the row of the encoder
-    /// output its block holds (the model's image encode); at any other row, nothing to read.
-    pub features: Tensor,
-    /// `[tokens, 1]` U8: one at an image row, zero at a text row.
+pub struct ContentBatch {
+    /// Declared `(field_name, tensor)` views narrowed to the batch's token count.
+    pub fields: Vec<(String, Tensor)>,
+    /// `[tokens, 1]` U8: one where a content entry was copied, zero elsewhere.
     pub marks: Tensor,
 }
 
@@ -276,21 +265,6 @@ impl TokenBatch {
                     self.logits_rows.elem_count(),
                     ops::abi::name(self.logits_rows.dtype()),
                     self.span()
-                ),
-            ));
-        }
-
-        if let Some(coordinates) = &self.rope_positions
-            && (coordinates.rank() != 2
-                || coordinates.dims()[1] != tokens
-                || coordinates.dtype() != DType::I32)
-        {
-            return Err(Error::shape(
-                OWNER,
-                format!(
-                    "rope_positions is {:?} {}, [axes, {tokens}] i32 expected",
-                    coordinates.dims(),
-                    ops::abi::name(coordinates.dtype())
                 ),
             ));
         }
@@ -572,43 +546,6 @@ impl ExpertExchange {
 }
 
 /// The patch rows of a vision tower, as the processor lays them out.
-///
-/// Each row is one channel-major tubelet of `channels × temporal × side × side` values; rows run
-/// over each temporal patch's merge blocks of `merge × merge` patches, a short temporal patch
-/// repeating its last frame. A value is `(byte - 255 · mean) / (255 · std)` in FP32, rounded
-/// once to `dtype`.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct PatchFormat {
-    /// The pixels one patch spans along each side of a frame; a block's frames are resized to
-    /// its grid times this.
-    pub side: u32,
-    /// Frames one temporal patch spans.
-    pub temporal: u32,
-    /// Patches one merge block spans along each side.
-    pub merge: u32,
-    /// The raster's channels.
-    pub channels: u32,
-    /// The processor's normalization.
-    pub norm: PixelNorm,
-    /// The element type the rows are stored in: the tower's weights' own.
-    pub dtype: DType,
-}
-
-impl PatchFormat {
-    /// The elements of one patch row: `channels · temporal · side²`.
-    pub const fn width(&self) -> u32 {
-        self.channels * self.temporal * self.side * self.side
-    }
-
-    /// The raster a block of `grid` (`[temporal, rows, columns]` patches) spans,
-    /// `(height, width)` in pixels: the size the processor resized the block's frames to when it
-    /// laid out the grid, which execution resizes them to again before it lays out their
-    /// patches.
-    pub const fn raster(&self, grid: [u32; 3]) -> (u32, u32) {
-        (grid[1] * self.side, grid[2] * self.side)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use tensor::{DType, Device, Tensor};
@@ -633,8 +570,7 @@ mod tests {
             page_size: 64,
             num_tokens: u32::try_from(rows).unwrap(),
             max_kv_len: 4_096,
-            rope_positions: None,
-            image_rows: None,
+            content: None,
             live_tokens: None,
             token_ids: None,
             token_history: None,
@@ -706,11 +642,6 @@ mod tests {
         ragged.positions = column(DType::I32, 5);
         ragged.slot_mapping = column(DType::U32, 5);
         assert!(ragged.check().is_err());
-
-        // Rotary coordinates are one column per token on every axis.
-        let mut coordinates = batch(4);
-        coordinates.rope_positions = Some(Tensor::zeros((3, 5), DType::I32, &Device::Cpu).unwrap());
-        assert!(coordinates.check().is_err());
 
         // And an empty batch is not a batch.
         let mut empty = batch(4);

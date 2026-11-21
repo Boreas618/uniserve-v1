@@ -9,9 +9,9 @@ use storage::QueuePair;
 use storage::runtime::{Group, GroupId, Open, Opened, Segments};
 
 use super::layout::group_numbers;
-use super::load::{Loaded, LoadedRank, encoder_bytes, join_hook, runner_peaks};
+use super::load::{Loaded, LoadedRank, encoder_bytes, join_hook};
 use super::memory::{fewest_units, plane_segments};
-use super::text::{encoder_class, vision_runner};
+use super::text::encoder_class;
 use crate::batch::Capacity;
 use crate::executor::Route;
 use crate::executor::peers::Remote;
@@ -23,7 +23,7 @@ use crate::memory::pool::{CacheRegions, KvCacheMemory};
 use crate::memory::tables::BlockTables;
 use crate::process::binding::{self, Served};
 use crate::runner::graphs::{Graphs, LaunchBarrier};
-use crate::runner::step::{StepRunner, vision};
+use crate::runner::step::StepRunner;
 use crate::runner::{Runner, RunnerId};
 use crate::worker::{Sequences, Worker};
 
@@ -90,7 +90,7 @@ pub(crate) fn open_ranks(
     // does maps the one part of the host region of encoder outputs the process copies with.
     let holder = ranks
         .iter()
-        .find(|rank| matches!(&rank.loaded, Loaded::Text(text) if text.vision.is_some()))
+        .find(|rank| matches!(&rank.loaded, Loaded::Text(text) if text.has_content))
         .and_then(|rank| rank.client.clone());
     let session = (layout, opened);
 
@@ -228,16 +228,16 @@ fn open_rank(
     let Some(client) = client.clone() else {
         // Steps 18 and 21-22 over owners that hold no device.
         let cache = Arc::new(Mutex::new(meta_cache));
-        let media = match (&rank.vision, group) {
-            (Some(_), Some(group)) => Some(Arc::new(encoder_memory(
+        let media = match (rank.has_content, group) {
+            (true, Some(group)) => Some(Arc::new(encoder_memory(
                 model_runner.rank(),
                 (session, opened),
                 group,
                 (class, slots),
                 None,
             )?)),
-            (Some(_), None) => bail!("a rank that encodes images maps no region of its group"),
-            (None, _) => None,
+            (true, None) => bail!("a rank that encodes content maps no region of its group"),
+            (false, _) => None,
         };
         let mut runner = model_runner.runner(
             Arc::clone(&rank.model),
@@ -250,44 +250,29 @@ fn open_rank(
             kernels,
         )?;
         if let Some(memory) = &media {
-            runner.set_features(Arc::clone(memory), class)?;
+            runner.set_content(Arc::clone(memory), class)?;
         }
         crate::runner::Forward::graphs(&runner).adopt_profiles(&rank.profiles);
-        let vision = match (media, &rank.vision_profiles) {
-            (Some(memory), Some(profiles)) => {
-                let inputs = vision::input_bytes(rank.model.as_ref(), images)?;
-                let graphs = Graphs::meta(Arc::clone(kernels), inputs);
-                let model = Arc::clone(&rank.model);
-                let threads = model_runner.host_threads()?;
-                let runner = vision_runner(model, graphs, None, memory, (class, images), threads)?;
-                crate::runner::Forward::graphs(&runner).adopt_profiles(profiles);
-                Some(runner)
-            }
-            (Some(_), None) => {
-                bail!("a rank that encodes images holds no profile of its vision runner")
-            }
-            (None, _) => None,
-        };
 
         rank.config = config;
         rank.cache = cache;
         rank.runner = Some(runner);
-        rank.vision_runner = vision;
         return Ok(created);
     };
 
-    // Step 17: the graph pool, with a region for each runner and the scratch and resident pools
-    // it reserves; the resident pool holds, on a rank that encodes images, its region of encoder
-    // outputs.
-    let peaks = runner_peaks(rank.peaks, rank.vision);
+    // Step 17: the graph pool, with a region for the runner and the scratch and resident pools
+    // it reserves; the resident pool holds, on a rank that encodes content, its region of
+    // content outputs.
+    let peaks = [rank.peaks];
     let (_, scratch) = model_runner.pools(
         device,
         (&config, &cache_config.layout, cache_config.width),
         &peaks,
     )?;
-    let outputs = match rank.vision {
-        Some(_) => encoder_bytes(rank.model.as_ref(), images)?,
-        None => 0,
+    let outputs = if rank.has_content {
+        encoder_bytes(rank.model.as_ref(), images)?
+    } else {
+        0
     };
     let resident = outputs;
     let regions: Vec<(RunnerId, u64)> = (0..)
@@ -323,10 +308,10 @@ fn open_rank(
     }
     let cache = Arc::new(Mutex::new(cache));
 
-    // On a rank that encodes images, its media memory over its group's region of encoder
+    // On a rank that encodes content, its media memory over its group's region of encoder
     // outputs, from the resident pool.
-    let media = match (&rank.vision, group) {
-        (Some(_), Some(group)) => {
+    let media = match (rank.has_content, group) {
+        (true, Some(group)) => {
             let holder = holder.unwrap_or(&client);
             let memory = encoder_memory(
                 model_runner.rank(),
@@ -337,8 +322,8 @@ fn open_rank(
             )?;
             Some(Arc::new(memory))
         }
-        (Some(_), None) => bail!("a rank that encodes images maps no region of its group"),
-        (None, _) => None,
+        (true, None) => bail!("a rank that encodes content maps no region of its group"),
+        (false, _) => None,
     };
 
     // Steps 21-22: the serving runner in its region of the graph pool, its shadow region beside
@@ -364,38 +349,12 @@ fn open_rank(
         kernels,
     )?;
     if let Some(memory) = &media {
-        runner.set_features(Arc::clone(memory), class)?;
+        runner.set_content(Arc::clone(memory), class)?;
     }
     let graphs = crate::runner::Forward::graphs(&runner);
     graphs.set_shadow(pool.shadow(rank.peaks.shadow)?)?;
     graphs.adopt_profiles(&rank.profiles);
     streams.push(("device", stream));
-
-    // The vision runner in its region of the graph pool, on a stream of its own, with its
-    // launch tables from the profile pass; it computes no paired forward and keeps no shadow
-    // region.
-    let vision = match (media, rank.vision, &rank.vision_profiles) {
-        (Some(memory), Some(peaks), Some(profiles)) => {
-            let encoding = Stream::new(device)
-                .with_context(|| format!("creating device {}'s stream", device.0))?;
-            let graphs = Graphs::new(
-                encoding.clone(),
-                Arc::clone(kernels),
-                pool.region(RunnerId(1))?,
-                vision::input_bytes(rank.model.as_ref(), images)?,
-                peaks.inputs,
-                2,
-            )?;
-            let model = Arc::clone(&rank.model);
-            let issued = Some(encoding.clone());
-            let threads = model_runner.host_threads()?;
-            let runner = vision_runner(model, graphs, issued, memory, (class, images), threads)?;
-            crate::runner::Forward::graphs(&runner).adopt_profiles(profiles);
-            streams.push(("device", encoding));
-            Some(runner)
-        }
-        _ => None,
-    };
 
     tracing::info!(
         rank = model_runner.rank(),
@@ -409,7 +368,6 @@ fn open_rank(
     rank.cache = cache;
     *rank_pool = Some(Arc::new(Mutex::new(pool)));
     rank.runner = Some(runner);
-    rank.vision_runner = vision;
     Ok(created)
 }
 
@@ -506,7 +464,7 @@ pub(crate) fn bind(
     let mut places = Vec::new();
     let holder = ranks.iter().position(|rank| {
         let Loaded::Text(text) = &rank.loaded;
-        text.vision.is_some()
+        text.has_content
     });
     // Register each rank's host KV parts in parallel across GPUs (each rank calls
     // `cuMemHostRegister_v2` on its own device context, avoiding N× serial host-pinning latency).
@@ -876,11 +834,7 @@ pub(crate) fn spawn(
             if let Some(barrier) = barriers.get(id) {
                 crate::runner::Forward::graphs(&runner).set_launch_barrier(Arc::clone(barrier));
             }
-            // The vision step runner of a rank that encodes images is `RunnerId(1)`.
-            let mut runners: Vec<Box<dyn Runner>> = vec![Box::new(runner)];
-            if let Some(vision) = text.vision_runner.take() {
-                runners.push(Box::new(vision));
-            }
+            let runners: Vec<Box<dyn Runner>> = vec![Box::new(runner)];
             let tables = BlockTables::new(*id, &mapped, &unit_bytes).with_parts(&parts);
             (tables, runners)
         };
@@ -1045,7 +999,9 @@ pub(crate) fn capacities(
                 .map(storage::key::page_seed)
                 .collect();
             let model = text.model.as_ref();
-            let images = text.vision.map(|_| rank.model_runner.image_rows(model));
+            let images = text
+                .has_content
+                .then(|| rank.model_runner.image_rows(model));
             rank.model_runner
                 .capacity(&text.config, model, cache.layout(), seeds, images)?
         };

@@ -1,5 +1,6 @@
 # The properties of the context layer's model, each a formula of its module.
 [[property]]
+id = "C1"
 name = "Coherent"
 module = "ContextSafety"
 kind = "invariant"
@@ -7,9 +8,10 @@ states = "Every position a running request reads holds what its record names"
 status = "proved"
 proof = "proof/ContextStep.tla"
 theorem = "Safe"
-verus = "verus/contexts.rs::ContextMachine::lemma_wf_implies_coherent"
+verus = "core/src/contexts/spec.rs::Contexts::lemma_wf_implies_coherent"
 
 [[property]]
+id = "C2"
 name = "Retained"
 module = "ContextSafety"
 kind = "invariant"
@@ -17,9 +19,10 @@ states = "A committed position of an appended context is never dropped while its
 status = "proved"
 proof = "proof/ContextStep.tla"
 theorem = "Safe"
-verus = "verus/contexts.rs::ContextMachine::lemma_wf_implies_retained"
+verus = "core/src/contexts/spec.rs::Contexts::lemma_wf_implies_retained"
 
 [[property]]
+id = "C3"
 name = "Keyed"
 module = "ContextSafety"
 kind = "invariant"
@@ -27,9 +30,10 @@ states = "A shared block's content is a function of its key"
 status = "proved"
 proof = "proof/ContextStep.tla"
 theorem = "Safe"
-verus = "verus/contexts.rs::ContextMachine::lemma_wf_implies_safety"
+verus = "core/src/contexts/spec.rs::Contexts::lemma_wf_implies_safety"
 
 [[property]]
+id = "C4"
 name = "Snapshotted"
 module = "ContextSafety"
 kind = "invariant"
@@ -37,9 +41,10 @@ states = "A snapshot is of a committed position"
 status = "proved"
 proof = "proof/ContextStep.tla"
 theorem = "Safe"
-verus = "verus/contexts.rs::ContextMachine::lemma_wf_implies_safety"
+verus = "core/src/contexts/spec.rs::Contexts::lemma_wf_implies_safety"
 
 [[property]]
+id = "C5"
 name = "Isolated"
 module = "ContextSafety"
 kind = "invariant"
@@ -47,9 +52,10 @@ states = "A private block has one holder; a held block is in use in its request'
 status = "proved"
 proof = "proof/ContextStep.tla"
 theorem = "Safe"
-verus = "verus/contexts.rs::ContextMachine::lemma_wf_implies_isolated"
+verus = "core/src/contexts/spec.rs::Contexts::lemma_wf_implies_isolated"
 
 [[property]]
+id = "C6"
 name = "Bounded"
 module = "ContextSafety"
 kind = "invariant"
@@ -57,9 +63,10 @@ states = "A group holds no more blocks than its memory"
 status = "proved"
 proof = "proof/ContextStep.tla"
 theorem = "Safe"
-verus = "verus/contexts.rs::ContextMachine::lemma_wf_implies_bounded"
+verus = "core/src/contexts/spec.rs::Contexts::lemma_wf_implies_bounded"
 
 [[property]]
+id = "C7"
 name = "HandoffKeeps"
 module = "ContextSafety"
 kind = "action"
@@ -67,9 +74,10 @@ states = "A request that changes groups keeps every position it holds"
 status = "proved"
 proof = "proof/ContextStep.tla"
 theorem = "HandoffSafe"
-verus = "verus/contexts.rs::ContextMachine::move_group"
+verus = "core/src/contexts/ops_fault_move.rs::Contexts::move_group"
 
 [[property]]
+id = "C8"
 name = "FaultKeeps"
 module = "ContextSafety"
 kind = "action"
@@ -77,4 +85,48 @@ states = "A lost step costs a request only its own positions unless it overwrote
 status = "proved"
 proof = "proof/ContextStep.tla"
 theorem = "FaultSafe"
-verus = "verus/contexts.rs::ContextMachine::fault"
+verus = "core/src/contexts/ops_fault_move.rs::Contexts::fault"
+
+[[property]]
+id = "C9"
+name = "Reserved"
+module = "ContextSafety"
+kind = "invariant"
+states = "Every step in flight has private blocks of its own request for every position it computes when all its proposals stand"
+status = "proved"
+proof = "proof/ContextStep.tla"
+theorem = "Safe"
+verus = "core/src/contexts/proofs.rs::lemma_take_preserves_safety"
+
+[[property]]
+id = "C10"
+name = "Published"
+module = "ContextSafety"
+kind = "invariant"
+states = "A shared block of a prefix or a snapshot holds committed positions only"
+status = "proved"
+proof = "proof/ContextStep.tla"
+theorem = "Safe"
+verus = "core/src/contexts/proofs.rs::lemma_take_preserves_safety"
+
+[[property]]
+id = "C11"
+name = "Recorded"
+module = "ContextSafety"
+kind = "action"
+states = "A request's record grows by committed tokens only, each the token the model samples after the ones before it"
+status = "proved"
+proof = "proof/ContextStep.tla"
+theorem = "RecordedSafe"
+verus = "core/src/contexts/proofs.rs::lemma_take_preserves_safety"
+
+[[property]]
+id = "C12"
+name = "Released"
+module = "ContextSafety"
+kind = "invariant"
+states = "A request that ends or loses its steps in flight keeps no step in flight and no private block reservation"
+status = "proved"
+proof = "proof/ContextStep.tla"
+theorem = "Safe"
+verus = "core/src/contexts/proofs.rs::lemma_take_preserves_safety"

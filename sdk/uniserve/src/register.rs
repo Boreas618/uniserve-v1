@@ -9,7 +9,6 @@ use crate::checkpoint::Checkpoint;
 use crate::context::Context;
 use crate::controller::Controller;
 use crate::handler::Handler;
-use crate::image::{self, ImageProcessing, ImageProcessor};
 use crate::interface::{self, Interface, output, unknown};
 use crate::kernel::{Kernel, Op};
 use crate::kv::KvPolicy;
@@ -316,14 +315,6 @@ pub fn processor<P: Processor>(architecture: &str) {
     {
         let _ = architecture;
     }
-}
-
-/// Registers the image processor `P` for checkpoints whose `config.json` states `architecture`.
-///
-/// Stays in the device slice because worker ranks query patch geometry, rotary axes, and vision
-/// bucket ceilings through it.
-pub fn image_processor<P: ImageProcessor>(architecture: &str) {
-    interface::register::<dyn ImageProcessing>(architecture, Box::new(image::Typed::<P>::new()));
 }
 
 /// Registers the deployment's KV movement policy.

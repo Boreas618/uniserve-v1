@@ -13,7 +13,7 @@ use proto::config::EngineArgs;
 
 use super::memory::{Peaks, fewest_units, replaces};
 use super::model::{Collective, Mapping, ModelRunner, graph_buckets, placed_ranks};
-use super::text::{Keys, encoder_class, keys, profile, vision_runner};
+use super::text::{Keys, encoder_class, keys, profile};
 use crate::batch::Batch;
 use crate::memory::buffers::{BufferMemory, UNIT_BYTES};
 use crate::memory::client::StorageClient;
@@ -25,8 +25,9 @@ use crate::memory::weights::WeightStore;
 use crate::parallel::{HostGroup, Rendezvous};
 use crate::process::binding;
 use crate::runner::graphs::{Graphs, Profiles};
+use crate::runner::step::content::ContentState;
 use crate::runner::step::experts::JoinHook;
-use crate::runner::step::{StepConfig, StepRunner, vision};
+use crate::runner::step::{StepConfig, StepRunner};
 use crate::worker::Worker;
 
 /// How the weight binding loads this rank's model again: the rank's model runner, pointed at the
@@ -306,15 +307,11 @@ pub(crate) struct TextRank {
     pub(crate) replaces: bool,
     /// What the profile run states of the rank's runner, which its pools are sized by.
     pub(crate) peaks: Peaks,
-    /// What the profile run states of the rank's vision runner (`RunnerId(1)`), on a rank that
-    /// encodes images (`ModelRunner::encodes_images`); `None` on any other. It computes no paired
-    /// forward, so it states no shadow region.
-    pub(crate) vision: Option<Peaks>,
+    /// Whether this rank encodes content-keyed inputs (`ModelRunner::encodes_images`).
+    pub(crate) has_content: bool,
     /// What the rank's one profile pass found of each bucket of its runner, which the serving
     /// runner takes at the rank's opening instead of profiling again ([`open_ranks`]).
     pub(crate) profiles: Profiles,
-    /// The same of the rank's vision runner, on a rank that encodes images.
-    pub(crate) vision_profiles: Option<Profiles>,
     /// The communicator of the rank's worker group, over the group's one parallel axis (its
     /// tensor, pipeline or sequence ranks); `None` for a group of one and on the meta device.
     pub(crate) group: Option<Arc<ops::Group>>,
@@ -327,9 +324,6 @@ pub(crate) struct TextRank {
     pub(crate) cache: Arc<Mutex<KvCacheMemory>>,
     /// The rank's serving runner, from its opening until its worker takes it ([`spawn`]).
     pub(crate) runner: Option<StepRunner>,
-    /// The serving vision step runner of a rank that encodes images, from its opening until its
-    /// worker takes it beside the causal step runner.
-    pub(crate) vision_runner: Option<StepRunner>,
     /// The node's expert union this rank is a member of: the union's host group, the members'
     /// workers once [`spawn`] set them, the rank's place among them, and the multiprocessors of
     /// the rank's device its exchange is compiled for, as its start's backing stated them
@@ -393,7 +387,7 @@ impl LoadedRank {
     pub(crate) fn encodes(&self) -> bool {
         let Loaded::Text(text) = &self.loaded;
         let serves = |function: &str| {
-            let images = function == "encode_image" && text.vision.is_some();
+            let images = function == "encode_image" && text.has_content;
             images || text.config.functions.iter().any(|f| f == function)
         };
         ["encode", "encode_image", "encode_latent"]
@@ -580,10 +574,9 @@ pub(crate) fn load_ranks(
 struct SharedProfile {
     multicast: bool,
     profiles: Profiles,
-    vision_profiles: Option<Profiles>,
     keys: Keys,
     peaks: Peaks,
-    vision: Option<Peaks>,
+    has_content: bool,
 }
 
 /// Synchronizes a single shared profile pass from rank 0 to peer ranks in a symmetric local TP
@@ -884,7 +877,7 @@ fn load_rank(
         ProfileRole::Follower(_) | ProfileRole::Solo => None,
     };
 
-    let (profiles, vision_profiles, keys, peaks, vision) = if let Some(shared) = adopted {
+    let (profiles, keys, peaks, has_content) = if let Some(shared) = adopted {
         let mut keys = shared.keys;
         keys.extend(meta.open_keys().iter().cloned());
         tracing::info!(
@@ -892,13 +885,7 @@ fn load_rank(
             elapsed_ms = elapsed_ms(),
             "the rank adopted its symmetric group's profile"
         );
-        (
-            shared.profiles,
-            shared.vision_profiles,
-            keys,
-            shared.peaks,
-            shared.vision,
-        )
+        (shared.profiles, keys, shared.peaks, shared.has_content)
     } else {
         let meta_member = match &union {
             Some((group, targets, place, multiprocessors)) => model_runner.union_member(
@@ -923,11 +910,11 @@ fn load_rank(
             &unserved,
         )?;
 
-        // A rank that encodes images profiles its causal runner lent a feature buffer, whose
-        // prefills place image rows, and its vision runner, over a media memory of no device: the
-        // region numbers it states are none of a forward's concern.
+        // A rank that encodes content profiles its step runner lent a content buffer and records
+        // its content-encoding kernel keys on the meta device.
         let class = encoder_class(&layout)?;
-        let media = if model_runner.encodes_images(meta.as_ref())? {
+        let has_content = model_runner.encodes_images(meta.as_ref())?;
+        if has_content {
             let slots = (0, model_runner.slots());
             let memory = Arc::new(BufferMemory::meta(
                 model_runner.rank(),
@@ -936,11 +923,8 @@ fn load_rank(
                 0,
                 &[],
             )?);
-            profiled.set_features(Arc::clone(&memory), class)?;
-            Some(memory)
-        } else {
-            None
-        };
+            profiled.set_content(Arc::clone(&memory), class)?;
+        }
         // The instances beside the profiled runner, each over a meta model and owners of its own; a
         // member of an expert union profiles alone, its exchange recorded by its one member.
         let beside = match &union {
@@ -951,7 +935,7 @@ fn load_rank(
                 (&layout, &experts),
                 (&unserved, inputs),
                 group.as_ref(),
-                media.as_ref().map(|_| class),
+                has_content.then_some(class),
             )?,
         };
         let profiles = profile(&profiled, beside)?;
@@ -959,7 +943,7 @@ fn load_rank(
             rank = model_runner.rank(),
             elapsed_ms = elapsed_ms(),
             instances = profilers,
-            "the rank's causal runner was profiled"
+            "the rank's step runner was profiled"
         );
         let mut keys = keys(&profiled)?;
         keys.extend(meta.open_keys().iter().cloned());
@@ -976,41 +960,26 @@ fn load_rank(
         };
         drop(profiled);
 
-        let (vision, vision_profiles) = match media {
-            Some(memory) => {
-                let inputs = vision::input_bytes(meta.as_ref(), images)?;
-                let graphs = Graphs::meta(Arc::clone(&unserved), inputs);
-                let model = Arc::clone(&meta);
-                let threads = model_runner.host_threads()?;
-                let runner = vision_runner(model, graphs, None, memory, (class, images), threads)?;
-                let profiles = profile(&runner, Vec::new())?;
-                let graphs = crate::runner::Forward::graphs(&runner);
-                keys.extend(graphs.keys());
-                keys.extend(ops::comparison::profile_difference(
-                    Arc::clone(&unserved),
-                    meta.packages(),
-                    &graphs.written_layouts(),
-                ));
-                let peaks = Peaks {
-                    graph: graphs.peak(),
-                    shadow: 0,
-                    inputs: graphs.input_peak(),
-                };
-                (Some(peaks), Some(profiles))
-            }
-            None => (None, None),
-        };
+        if has_content {
+            let (encode_keys, encode_layouts) =
+                ContentState::profile_encode(meta.as_ref(), &unserved)?;
+            keys.extend(encode_keys);
+            keys.extend(ops::comparison::profile_difference(
+                Arc::clone(&unserved),
+                meta.packages(),
+                &encode_layouts,
+            ));
+        }
         if let Some(guard) = lead_guard {
             guard.complete(SharedProfile {
                 multicast: has_multicast,
                 profiles: profiles.clone(),
-                vision_profiles: vision_profiles.clone(),
                 keys: keys.clone(),
                 peaks,
-                vision,
+                has_content,
             });
         }
-        (profiles, vision_profiles, keys, peaks, vision)
+        (profiles, keys, peaks, has_content)
     };
     tracing::info!(
         rank = model_runner.rank(),
@@ -1018,10 +987,9 @@ fn load_rank(
         graph = peaks.graph,
         shadow = peaks.shadow,
         inputs = peaks.inputs,
-        vision_graph = vision.map_or(0, |vision| vision.graph),
-        vision_inputs = vision.map_or(0, |vision| vision.inputs),
+        has_content,
         image_rows = images,
-        "the rank's runners were profiled: the bytes of their regions, shadow regions and inputs"
+        "the rank's runner was profiled: the bytes of its region, shadow region and inputs"
     );
 
     let (storage, resolve, room) = match backing {
@@ -1053,14 +1021,12 @@ fn load_rank(
                     first: units,
                     replaces: false,
                     peaks,
-                    vision,
+                    has_content,
                     profiles,
-                    vision_profiles,
                     group,
                     config: meta_config,
                     cache: meta_cache,
                     runner: None,
-                    vision_runner: None,
                     union,
                 })),
             });
@@ -1130,14 +1096,14 @@ fn load_rank(
         model_runner.pools(
             device,
             (&meta_config, meta.layout(), meta.width()),
-            &runner_peaks(peaks, vision),
+            &[peaks],
         )?
     };
     let mut regions = vec![("graph pool", graph), ("scratch pool", scratch)];
-    if vision.is_some() {
+    if has_content {
         regions.push(("buffer pool", encoder_bytes(model.as_ref(), images)?));
-        let features = StepRunner::image_bytes(&meta_config, model.as_ref())?;
-        regions.push(("image features", features));
+        let staging = StepRunner::content_bytes(&meta_config, model.as_ref())?;
+        regions.push(("content staging", staging));
     }
     // Only a member of the expert union holds a transport.
     let transport = match &union {
@@ -1214,14 +1180,12 @@ fn load_rank(
             first,
             replaces,
             peaks,
-            vision,
+            has_content,
             profiles,
-            vision_profiles,
             group,
             config: meta_config,
             cache: meta_cache,
             runner: None,
-            vision_runner: None,
             union,
         })),
     })
@@ -1264,7 +1228,7 @@ fn profile_instances(
         if let Some(class) = features {
             let slots = (0, model_runner.slots());
             let memory = BufferMemory::meta(model_runner.rank(), (1, 1), slots, 0, &[])?;
-            runner.set_features(Arc::new(memory), class)?;
+            runner.set_content(Arc::new(memory), class)?;
         }
         Ok(runner)
     };
@@ -1312,21 +1276,15 @@ fn meta_owners(
     Ok((config, cache))
 }
 
-/// The peaks of a text rank's runners, in the order of their ids: its causal runner's `peaks`,
-/// then the `vision` runner's of a rank that encodes images.
-pub(super) fn runner_peaks(peaks: Peaks, vision: Option<Peaks>) -> Vec<Peaks> {
-    std::iter::once(peaks).chain(vision).collect()
-}
-
-/// The device bytes of the region of encoder outputs of a rank that encodes `model`'s images of
-/// at most `rows` rows (`VisionRunner::region_units`), which its media memory takes from the
+/// The device bytes of the region of encoder outputs of a rank that encodes `model`'s content of
+/// at most `rows` rows (`ContentState::region_units`), which its media memory takes from the
 /// resident pool.
 ///
 /// # Errors
 ///
-/// A model without a vision tower, no rows, or a region of more units than a session numbers.
+/// A model without a content context, no rows, or a region of more units than a session numbers.
 pub(super) fn encoder_bytes(model: &crate::package::PackageModel, rows: u32) -> Result<u64> {
-    let units = vision::region_units(model, rows)?;
+    let units = ContentState::region_units(model, rows)?;
     Ok(BufferMemory::device_bytes(units, 0, 0, UNIT_BYTES))
 }
 

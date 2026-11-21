@@ -630,16 +630,14 @@ impl VisionTower {
 }
 
 impl VisionTower {
-    /// The model's `encode` of one image: the base's call that writes the context keyed by
-    /// content. The context's past half is the image's patch rows, `[patches, tubelet]` in the
-    /// processor's layout, and its merged rows are written into the present half, `[rows,
-    /// out_hidden]`; the grid is the [`GRID`] field of the record of the call's one request. A
-    /// causal language model places the merged rows alone: a tower that states DeepStack features
-    /// computes them, and they are not kept.
+    /// Encodes one image into the model's content-keyed context: writes both the merged vision
+    /// `"features"` (`[rows, out_hidden]`) and relative M-RoPE `"coordinates"` (`[rows, 3]` I32)
+    /// into the declared content fields.
     ///
-    /// # Errors
-    ///
-    /// A call of no request or whose record states no grid, or pixels that do not describe it.
+    /// When `context.split().0` is a 1D `U8` payload (produced by `ImageRules::encode_input_image`),
+    /// the leading 12 bytes carry `[t, h, w]` little-endian `u32` and the remainder holds the
+    /// packed patch rows moved asynchronously to device. Otherwise `past` is already a `[patches,
+    /// tubelet]` tensor and `grid` is read from `request.extra("grid")`.
     pub fn encode(&self, requests: &[Request], context: &mut Context) -> Result<()> {
         let [request] = requests else {
             return Err(Error::new(format!(
@@ -647,14 +645,68 @@ impl VisionTower {
                 requests.len()
             )));
         };
-        let grid = grid(request)?;
-        let (pixels, rows) = context.split();
+        let mut fields = context.content_fields()?;
+        let (past, _) = context.split();
+        let dtype = self.pos_embed.dtype();
+        let tubelet = self.config.in_channels
+            * self.config.temporal_patch_size
+            * self.config.patch_size
+            * self.config.patch_size;
 
-        let features = self.forward(grid, pixels)?;
+        let (grid, pixels) = if past.dtype() == DType::U8 && past.shape().len() == 1 {
+            if past.len() == 0 {
+                let merge = self.config.merge;
+                let rows = fields.first().map(|(_, t)| t.len()).unwrap_or(1).max(1);
+                let grid = [1, merge, rows * merge];
+                let patches = grid[0] * grid[1] * grid[2];
+                let zeros = vec![0u8; patches * tubelet * dtype.size()];
+                let host_pixels = Tensor::host(&zeros, &[zeros.len()])?
+                    .view_as(dtype)?
+                    .reshape(&[patches, tubelet])?;
+                (grid, host_pixels.to_device(&self.pos_embed)?)
+            } else {
+                let header = past.narrow(0, 0, 12)?.read_bytes()?;
+                let t = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
+                let h = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+                let w = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+                let patches = t * h * w;
+                let payload_bytes = patches * tubelet * dtype.size();
+                let raw = past.narrow(0, 12, payload_bytes)?;
+                let host_pixels = raw.view_as(dtype)?.reshape(&[patches, tubelet])?;
+                ([t, h, w], host_pixels.to_device(&self.pos_embed)?)
+            }
+        } else {
+            let g = grid(request)?;
+            let patches = g[0] * g[1] * g[2];
+            (g, past.reshape(&[patches, tubelet])?)
+        };
+
+        let features = self.forward(grid, &pixels)?;
         let merged = features
             .narrow(1, 0, self.config.out_hidden)?
             .contiguous()?;
-        rows.slice_set(&merged, 0, 0)
+        let rows = merged.len();
+        let axes = block_coordinates(
+            [grid[0] as u32, grid[1] as u32, grid[2] as u32],
+            self.config.merge as u32,
+        )
+        .map_err(Error::new)?;
+        let mut coords_row_major = Vec::with_capacity(rows * 3);
+        for row in 0..rows {
+            coords_row_major.push(axes[0][row]);
+            coords_row_major.push(axes[1][row]);
+            coords_row_major.push(axes[2][row]);
+        }
+        let coords = Tensor::host(&coords_row_major, &[rows, 3])?.to_device(&merged)?;
+
+        for (name, dst) in &mut fields {
+            match name.as_str() {
+                "features" => dst.slice_set(&merged, 0, 0)?,
+                "coordinates" => dst.slice_set(&coords, 0, 0)?,
+                _ => {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -677,21 +729,40 @@ pub fn grid(request: &Request) -> Result<[usize; 3]> {
         .map_err(|_| Error::new(format!("the grid `{stated}` is not three extents")))
 }
 
-/// `embedded`, a prefill's embeddings `[tokens, hidden]`, with its image rows placed: each token
-/// at which the context keyed by content holds a row takes that row in place of its embedding,
-/// as Qwen3-VL scatters the tower's rows over the placeholders' embeddings. A step lent no rows
-/// of the context (a decode) is `embedded` as it is.
+/// Places cached vision rows into `embedded` (`[tokens, hidden]`) and computes the `[3, tokens]`
+/// M-RoPE coordinates from `positions` (`[tokens]` I32) using the lent content context fields
+/// (`"features"`, `"coordinates"`) and mask (`context.split().1`).
 ///
-/// # Errors
-///
-/// Rows or marks of other extents than the embeddings.
-pub fn place(embedded: Tensor, context: &mut Context) -> Result<Tensor> {
-    let (rows, marks) = context.split();
-    if rows.handle() == 0 {
-        return Ok(embedded);
+/// On steps lent no content context (decode/verify), returns `embedded` and `positions` unchanged.
+pub fn place(
+    embedded: Tensor,
+    positions: &Tensor,
+    context: &mut Context,
+) -> Result<(Tensor, Tensor)> {
+    let fields = context.content_fields()?;
+    let (_, marks) = context.split();
+    if fields.is_empty() || !marks.is_bound() {
+        let passthrough = positions.narrow(0, 0, positions.len())?;
+        return Ok((embedded, passthrough));
     }
+    let features = fields
+        .iter()
+        .find(|(name, _)| name == "features")
+        .map(|(_, tensor)| tensor)
+        .ok_or_else(|| Error::new("content context missing `features` field"))?;
+    let coordinates = fields
+        .iter()
+        .find(|(name, _)| name == "coordinates")
+        .map(|(_, tensor)| tensor)
+        .ok_or_else(|| Error::new("content context missing `coordinates` field"))?;
 
-    marks.where_cond(rows, &embedded)
+    let hidden = marks.where_cond(features, &embedded)?;
+    let tokens = positions.len();
+    let text = positions.reshape(&[1, tokens])?.broadcast_as(&[3, tokens])?;
+    let image = coordinates.transpose(0, 1)?.broadcast_add(&text)?;
+    let mask = marks.transpose(0, 1)?.broadcast_as(&[3, tokens])?;
+    let rope_positions = mask.where_cond(&image, &text)?;
+    Ok((hidden, rope_positions))
 }
 
 #[cfg(test)]

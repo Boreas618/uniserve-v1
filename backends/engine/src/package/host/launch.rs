@@ -1804,6 +1804,7 @@ impl InterfaceBackend for TensorBackend {
                 let (axis, sums): (u32, u32) = uniserve::abi::decode(input)?;
                 reply(axis_of(axis).and_then(|axis| host.combine(handles, axis, (sums, handle))))
             }
+            23 => reply(host.content_fields(handles, handle)),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
         }
     }
