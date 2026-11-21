@@ -259,44 +259,6 @@ fn scatter_plane_rows(
     Ok(())
 }
 
-/// Byte-reinterpreting view of `tensor` as element type `target`.
-fn view_as_dtype(tensor: &Tensor, target: DType) -> Result<Tensor, String> {
-    if tensor.dtype() == target {
-        return Ok(tensor.clone());
-    }
-    let from_bytes = tensor
-        .dtype()
-        .size_in_bytes()
-        .ok_or_else(|| format!("{:?} has no whole-byte size", tensor.dtype()))?;
-    let to_bytes = target
-        .size_in_bytes()
-        .ok_or_else(|| format!("{target:?} has no whole-byte size"))?;
-    let mut dims = tensor.dims().to_vec();
-    let last = dims
-        .last_mut()
-        .ok_or_else(|| "view_as requires at least one axis".to_owned())?;
-    if !(*last * from_bytes).is_multiple_of(to_bytes) {
-        return Err(format!(
-            "last axis {} of {:?} ({from_bytes}B) does not divide {target:?} ({to_bytes}B)",
-            *last,
-            tensor.dtype()
-        ));
-    }
-    *last = (*last * from_bytes) / to_bytes;
-    if matches!(tensor.device(), Device::Cpu) {
-        let bytes = read_bytes_of(tensor)?;
-        return host_tensor(&dims, target, &bytes);
-    }
-    let operand = ops::operand(tensor).map_err(|error| error.to_string())?;
-    ops::retained(
-        operand.ptr.address(),
-        dims.as_slice(),
-        target,
-        tensor.device(),
-    )
-    .map_err(|error| error.to_string())
-}
-
 impl TensorHost {
     /// Registers CUDA device object backends (`Checkpoint`, `Tensor`, `Device`, `Module`,
     /// `Graph`, `RequestStore`), profiler/comparison hooks, and probe brackets into [`Objects`].
@@ -669,8 +631,15 @@ impl TensorHost {
         tensor: u32,
         element: u32,
     ) -> Result<u32, String> {
+        // The view is the source's storage read as `element`: the source's strides and start
+        // restated in the new element size, over the source's allocation, which it keeps alive,
+        // and reaching no byte the source does not (`Tensor::view`). Derived from the source's
+        // handle, it has no more access than the source, and a view of a lent tensor ends with
+        // the call that lent it.
         let base = self.storage_or_read(handles, tensor)?;
-        let viewed = view_as_dtype(&base, dtype(element)?)?;
+        let viewed = base
+            .view(dtype(element)?)
+            .map_err(|error| format!("viewing tensor {tensor} as another element type: {error}"))?;
         derive_slot(handles, tensor, Slot::Bound(viewed))
     }
 

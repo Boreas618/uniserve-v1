@@ -185,6 +185,10 @@ impl BackendStorage for HostStorage {
         Arc::<HostDevice>::clone(&self.device)
     }
 
+    fn elements(&self) -> usize {
+        self.storage.elements()
+    }
+
     fn try_clone(&self, _layout: &Layout) -> Result<Box<dyn BackendStorage>> {
         Ok(self.on_same_device(self.storage.clone()))
     }

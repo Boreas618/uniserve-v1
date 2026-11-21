@@ -1309,6 +1309,82 @@ impl Layout {
         })
     }
 
+    /// This layout over elements of `from` bytes, restated over the same bytes read as elements
+    /// of `to` bytes: PyTorch's `Tensor.view(dtype)` for element types of different sizes.
+    ///
+    /// The last axis is the one that changes, so it must be contiguous (stride 1). Reading wider
+    /// elements, its extent, the start offset and every other stride must be whole multiples of
+    /// the ratio, so no element of the result straddles two of the layout's rows; reading
+    /// narrower ones scales them all by the ratio. The result addresses exactly the bytes this
+    /// layout addresses: a broadcast axis stays a broadcast axis, and no element lies past the
+    /// last byte this layout reaches.
+    ///
+    /// # Errors
+    ///
+    /// For a layout of no axes, a last axis whose stride is not 1, an extent, offset or stride
+    /// the ratio does not divide, or element sizes neither of which divides the other.
+    pub fn reinterpreted(&self, from: usize, to: usize) -> Result<Self> {
+        if from == to {
+            return Ok(self.clone());
+        }
+        let rank = self.dims().len();
+        if rank == 0 {
+            crate::bail!("a view as another element size needs an axis, and the layout has none")
+        }
+        if from == 0 || to == 0 || (!from.is_multiple_of(to) && !to.is_multiple_of(from)) {
+            crate::bail!("elements of {from} bytes cannot be read as elements of {to} bytes")
+        }
+        let last = rank - 1;
+        if self.stride[last] != 1 {
+            crate::bail!(
+                "the last axis of {:?} has stride {}, and a view as another element size reads \
+                 it as contiguous bytes",
+                self.dims(),
+                self.stride[last]
+            )
+        }
+
+        let mut dims = self.dims().to_vec();
+        let mut stride = self.stride.clone();
+        let start_offset = if from > to {
+            // Narrower elements: every extent and stride in bytes stays, counted in more elements.
+            let ratio = from / to;
+            dims[last] *= ratio;
+            for axis in stride.iter_mut().take(last) {
+                *axis *= ratio;
+            }
+            self.start_offset * ratio
+        } else {
+            // Wider elements: each one gathers `ratio` elements of one row of the layout.
+            let ratio = to / from;
+            let whole = dims[last].is_multiple_of(ratio)
+                && self.start_offset.is_multiple_of(ratio)
+                && stride
+                    .iter()
+                    .take(last)
+                    .all(|axis| axis.is_multiple_of(ratio));
+            if !whole {
+                crate::bail!(
+                    "{:?} of strides {:?} from offset {} does not group into elements of {to} \
+                     bytes",
+                    self.dims(),
+                    self.stride,
+                    self.start_offset
+                )
+            }
+            dims[last] /= ratio;
+            for axis in stride.iter_mut().take(last) {
+                *axis /= ratio;
+            }
+            self.start_offset / ratio
+        };
+        Ok(Self {
+            shape: Shape::from(dims),
+            stride,
+            start_offset,
+        })
+    }
+
     pub(crate) fn strided_index(&self) -> StridedIndex<'_> {
         StridedIndex::new(self.dims(), self.stride(), self.start_offset())
     }

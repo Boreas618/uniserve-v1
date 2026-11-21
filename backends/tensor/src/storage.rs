@@ -137,7 +137,15 @@ impl Storage {
         }
     }
 
-    /// The elements of the storage read as `dtype`, an element type of the same size in bytes.
+    /// The whole elements the storage holds.
+    pub(crate) fn elements(&self) -> usize {
+        match self {
+            Self::Cpu(storage) => storage.elements(),
+            Self::Backend(storage) => storage.elements(),
+        }
+    }
+
+    /// The bytes of the storage read as elements of `dtype`, an element type of whole bytes.
     /// A backend storage shares its memory with the result; a CPU storage is copied.
     pub(crate) fn view(&self, dtype: DType) -> Result<Self> {
         match self {

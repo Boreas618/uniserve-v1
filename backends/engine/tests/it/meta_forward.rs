@@ -404,14 +404,23 @@ fn a_view_as_another_element_type_shares_the_storage_and_launches_nothing() {
         assert_eq!(signed.strides(), [1, 8]);
     }
 
-    // An element type of another size would hold another number of elements.
-    for dtype in [DType::I64, DType::BF16, DType::U8, DType::F4] {
-        let refused = floats.view(dtype).unwrap_err();
-        assert!(
-            matches!(cause(&refused), Error::ElementType { .. }),
-            "{dtype:?}"
-        );
+    // An element type of another size reads the same bytes as more or fewer elements of the
+    // last axis, where the storage is; a last axis that is not contiguous is refused, and an
+    // element type narrower than a byte holds no whole number of elements.
+    {
+        let halves = operand(&floats.view(DType::BF16).unwrap()).unwrap();
+        assert_eq!(halves.ptr.address(), address(&floats));
+        assert_eq!(halves.dims(), [4, 16]);
+        assert_eq!(halves.strides(), [16, 1]);
+        let rows = floats.narrow(0, 1, 2).unwrap().view(DType::I64).unwrap();
+        let rows = operand(&rows).unwrap();
+        assert_eq!(rows.ptr.address(), address(&floats) + 32);
+        assert_eq!(rows.dims(), [2, 4]);
+        assert_eq!(rows.strides(), [4, 1]);
     }
+    assert!(floats.t().unwrap().view(DType::U8).is_err());
+    let refused = floats.view(DType::F4).unwrap_err();
+    assert!(matches!(cause(&refused), Error::ElementType { .. }));
 
     // Nothing was allocated and nothing launched.
     assert_eq!(context.peak(), 256);
