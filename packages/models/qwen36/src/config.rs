@@ -146,7 +146,7 @@ impl TextConfig {
     }
 
     /// The gated delta networks' shape and numerics: SiLU-gated output norms, each value head's
-    /// matrix stored `[key_dim, value_dim]`.
+    /// matrix stored `[key_dim, value_dim]` for coalesced chunked prefill and tiled recurrence.
     pub fn gated_delta(&self) -> GatedDeltaConfig {
         GatedDeltaConfig {
             key_heads: self.linear_num_key_heads,

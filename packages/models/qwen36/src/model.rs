@@ -218,6 +218,12 @@ impl Qwen36 {
         self.embed_tokens.forward(ids)
     }
 
+    /// The whole replicated `[vocab_size, hidden_size]` embedding table when held unsharded on
+    /// every rank, enabling fused embedding gather inside the MTP drafter.
+    pub fn embed_table(&self) -> Option<&Tensor> {
+        self.embed_tokens.table()
+    }
+
     /// Projects the selected normalized hidden states into vocabulary logits, which a drafter shares.
     pub fn project_logits(&self, hidden: &Tensor, selected: &Tensor) -> Result<Tensor> {
         self.lm_head.forward(hidden, selected)
@@ -226,6 +232,11 @@ impl Qwen36 {
     /// Pure-greedy distributed argmax over the selected normalized hidden states, shared with the drafter.
     pub fn greedy_tokens(&self, hidden: &Tensor, selected: &Tensor) -> Result<Tensor> {
         self.lm_head.greedy_argmax(hidden, selected)
+    }
+
+    /// Pure-greedy distributed argmax over every row of `hidden`, shared with the drafter.
+    pub fn greedy_tokens_rows(&self, hidden: &Tensor) -> Result<Tensor> {
+        self.lm_head.greedy_argmax_rows(hidden)
     }
 
     /// The batch's rotation factors, every layer's: of each token's position, `[tokens]`, or of
@@ -306,11 +317,12 @@ impl Model for Qwen36 {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let embed_tokens = Embedding::vocab_parallel(
+        // Replicate the untied input embedding table across TP ranks so main-backbone and MTP
+        // token embeddings execute locally with zero AllReduce barriers per step.
+        let embed_tokens = Embedding::new(
             weights.at("embed_tokens"),
             text.vocab_size,
             text.hidden_size,
-            mesh.tensor,
         )?;
 
         // A tied head reads the embedding table.
@@ -410,7 +422,6 @@ impl Model for Qwen36 {
         // positions, over the leading channels of each head.
         let (cos, sin) = self.rope(&positions)?;
         let normalized = self.decode(hidden, (&cos, &sin), batch.contexts)?;
-        drop((cos, sin));
 
         let chosen = if batch.sampling.shape().len() == 2 && batch.sampling.width() == 0 {
             self.lm_head.greedy_argmax(&normalized, batch.logits)?
@@ -420,6 +431,7 @@ impl Model for Qwen36 {
         };
 
         let Some(mtp) = &self.mtp else {
+            drop((cos, sin));
             return Ok(Outputs::tokens(chosen).hidden(normalized));
         };
         let is_verify = batch.function() == "verify";
@@ -455,12 +467,14 @@ impl Model for Qwen36 {
                 self,
                 ids,
                 positions,
+                (&cos, &sin),
                 offsets,
                 &normalized,
                 &committed,
                 Some(&commit),
                 mtp_ctx,
             )?;
+            drop((cos, sin));
             return Ok(Outputs::tokens(committed)
                 .commit(commit)
                 .propose(proposal)
@@ -471,12 +485,14 @@ impl Model for Qwen36 {
             self,
             ids,
             positions,
+            (&cos, &sin),
             offsets,
             &normalized,
             &chosen,
             None,
             mtp_ctx,
         )?;
+        drop((cos, sin));
         Ok(Outputs::tokens(chosen).propose(proposal).hidden(normalized))
     }
 
