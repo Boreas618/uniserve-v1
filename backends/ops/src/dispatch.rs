@@ -97,12 +97,17 @@ pub enum StagedModule {
     },
 }
 
-/// Reads the module published in `directory` into host memory without touching CUDA.
+/// Reads the module published in `directory` into host memory without touching CUDA, once its
+/// files are verified to be the ones the compile cache sealed when it published them
+/// (`compile::Cache::verify`): a library is opened and a cubin read only as compiled.
 ///
 /// # Errors
 ///
-/// [`Error::Metadata`] for an unreadable file or invalid `metadata.json`.
+/// [`Error::Metadata`] for a module whose files are not its seal's, an unreadable file or
+/// invalid `metadata.json`.
 pub fn stage(directory: &std::path::Path) -> Result<StagedModule> {
+    compile::Cache::verify(directory)
+        .map_err(|error| Error::Metadata(format!("{}: {error}", directory.display())))?;
     let library = directory.join("module.so");
     if library.is_file() {
         let meta_path = directory.join("metadata.json");

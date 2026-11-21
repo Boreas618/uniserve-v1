@@ -10,34 +10,34 @@
 //!   (the engines of every deployment, a prebuild) shares one bound;
 //! - **in admission & runtime memory**: a job starts only when the host's available memory, less
 //!   the reserve the host keeps for serving (`host_reserve`), holds the peak one job of its
-//!   toolchain reserves (`peak_memory`), and the running subprocess tree is terminated if its
-//!   resident memory exceeds the job's memory limit;
-//! - **in time**: every compile subprocess runs in its own process group with a wall-clock
-//!   deadline (`timeout`, plus `RLIMIT_CPU`), and is terminated with `SIGKILL` to its process
-//!   group when the deadline elapses;
-//! - **in filesystem scope**: every source file path is validated to stay strictly inside the
-//!   job's workspace (rejecting absolute paths, `..` traversal, NUL bytes, and symlink escapes),
-//!   and the staged output directory is verified to contain no escaping symlinks before
-//!   publication.
+//!   toolchain reserves (`peak_memory`), and every process of the job is killed once their
+//!   resident memory together exceeds that peak;
+//! - **in time**: every process of the job is killed once the job runs past its deadline
+//!   ([`DEFAULT_JOB_TIMEOUT`]), and when the job's program exits, whatever it left running;
+//! - **in filesystem scope**: the job writes only its workspace, its output directory and the
+//!   cache of pinned sources, and reads every file but the base's sealing key: the job is a
+//!   toolchain child ([`crate::child`]), which the kernel confines. The base writes the
+//!   source's files into the workspace itself, every path validated to stay strictly inside it
+//!   (rejecting absolute paths, `..` traversal, NUL bytes, and symlink escapes).
 //!
-//! The bounds are the deployment's options of the cache (`compile_config`,
-//! [`proto::config::CompileConfig`]).
+//! The parallelism and memory bounds are the deployment's options of the cache
+//! (`compile_config`, [`proto::config::CompileConfig`]); the deadline is the same for every job.
 //!
 //! A key is compiled once whichever process asks first ([`crate::Cache::hold`]), and the module
-//! is published atomically into the writable root ([`crate::Cache::publish`]).
+//! is sealed and published atomically into the writable root ([`crate::Cache::publish`]).
 
 use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use proto::config::{CompileConfig, PeakMemory};
 use serde::Serialize;
 
 use crate::cache::{Cache, Record};
+use crate::child::{Outcome, Sink};
 use crate::environment::{Environment, Toolchain};
 use crate::key::{Build, Key};
 use crate::source::{File as SourceFile, Kind, OwnedConstant, OwnedSource, Source, Value};
@@ -47,29 +47,8 @@ use crate::{Error, Result};
 /// How long a job waits on the slot gate before re-probing cross-process locks or host memory.
 const WAIT: Duration = Duration::from_millis(200);
 
-/// How often a bounded compile subprocess is polled for completion, timeout, and RSS bounds.
-const POLL_INTERVAL: Duration = Duration::from_millis(20);
-
-/// Default wall-clock time limit for one compile subprocess (J1).
+/// The wall-clock limit of every compile job (J1).
 pub const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(600);
-
-/// Runtime resource bounds enforced on a toolchain compile subprocess (J1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct JobLimits {
-    /// Maximum wall-clock duration a compile subprocess may run before its process group is killed.
-    pub timeout: Duration,
-    /// Maximum resident memory (RSS, in bytes) across the compile subprocess's process group.
-    pub memory_bytes: u64,
-}
-
-impl Default for JobLimits {
-    fn default() -> Self {
-        Self {
-            timeout: DEFAULT_JOB_TIMEOUT,
-            memory_bytes: PeakMemory::default().triton,
-        }
-    }
-}
 
 /// Intra-process wakeup gate for compile job slots: releasing a slot increments `generation` and
 /// wakes every waiting worker thread immediately, while bounded timeouts still re-probe cross-
@@ -270,207 +249,6 @@ fn write_file_nofollow(dest: &Path, display_path: &str, contents: &[u8]) -> Resu
     handle
         .write_all(contents)
         .map_err(|error| Error::io(dest, error))
-}
-
-/// Verifies that every entry inside `root` is a regular file or directory confined inside `root`
-/// (no symlinks escaping or pointing elsewhere), preventing a toolchain subprocess from planting
-/// escaping symlinks in the staged cache output (J1).
-fn verify_directory_confined(root: &Path) -> Result<()> {
-    let canonical_root = std::fs::canonicalize(root).map_err(|error| Error::io(root, error))?;
-    let mut stack = vec![canonical_root.clone()];
-
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).map_err(|error| Error::io(&dir, error))? {
-            let entry = entry.map_err(|error| Error::io(&dir, error))?;
-            let path = entry.path();
-            let meta = std::fs::symlink_metadata(&path).map_err(|error| Error::io(&path, error))?;
-            if meta.file_type().is_symlink() {
-                return Err(Error::WorkspacePath {
-                    path: path.display().to_string(),
-                    reason: "compile output contains a symbolic link".to_owned(),
-                });
-            }
-            if meta.is_dir() {
-                let canonical_dir =
-                    std::fs::canonicalize(&path).map_err(|error| Error::io(&path, error))?;
-                if !canonical_dir.starts_with(&canonical_root) {
-                    return Err(Error::WorkspacePath {
-                        path: path.display().to_string(),
-                        reason: "output directory escapes staged root".to_owned(),
-                    });
-                }
-                stack.push(canonical_dir);
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Outcome of waiting on a bounded toolchain subprocess.
-enum BoundedOutcome {
-    Exited(ExitStatus),
-    TimedOut { elapsed: Duration, limit: Duration },
-    MemoryExceeded { observed: u64, limit: u64 },
-}
-
-/// Runs `command` in an isolated process group with wall-clock timeout and resident-memory bounds
-/// (J1), writing optional `input` to its standard input and killing the entire process group when
-/// either bound is exceeded.
-fn run_bounded(
-    command: &mut Command,
-    input: Option<&[u8]>,
-    limits: JobLimits,
-    key: &str,
-    name: &str,
-    log_path: &Path,
-) -> Result<BoundedOutcome> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        let cpu_seconds = limits.timeout.as_secs().saturating_add(1).max(1);
-        // SAFETY: `pre_exec` runs only async-signal-safe syscalls (`setpgid`, `setrlimit`)
-        // in the newly forked child process before `exec`.
-        unsafe {
-            command.pre_exec(move || {
-                // Put the child in its own process group so timeout/memory enforcement kills the
-                // entire compiler subprocess tree (`python`, `nvcc`, `ptxas`, `ld`).
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                // Apply a CPU-time ceiling alongside wall-clock polling as defense in depth.
-                let cpu = libc::rlimit {
-                    rlim_cur: cpu_seconds as libc::rlim_t,
-                    rlim_max: cpu_seconds as libc::rlim_t,
-                };
-                let _ = libc::setrlimit(libc::RLIMIT_CPU, &cpu);
-                Ok(())
-            });
-        }
-    }
-
-    let mut child = command.spawn().map_err(|error| Error::Job {
-        key: key.to_owned(),
-        name: name.to_owned(),
-        log: format!("the compile environment's interpreter cannot be run: {error}"),
-    })?;
-
-    if let Some(bytes) = input
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        // Ignore BrokenPipe if the child already exited before reading stdin; `wait` will report
-        // its exit status and log.
-        if let Err(error) = stdin.write_all(bytes)
-            && error.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            kill_process_tree(&mut child);
-            return Err(Error::io(log_path, error));
-        }
-    }
-
-    let started = Instant::now();
-    let pid = child.id();
-
-    loop {
-        if let Some(status) = child.try_wait().map_err(|error| Error::io(log_path, error))? {
-            return Ok(BoundedOutcome::Exited(status));
-        }
-
-        let elapsed = started.elapsed();
-        if elapsed >= limits.timeout {
-            kill_process_tree(&mut child);
-            return Ok(BoundedOutcome::TimedOut {
-                elapsed,
-                limit: limits.timeout,
-            });
-        }
-
-        if limits.memory_bytes > 0
-            && let Some(rss) = process_group_rss_bytes(pid)
-            && rss > limits.memory_bytes
-        {
-            kill_process_tree(&mut child);
-            return Ok(BoundedOutcome::MemoryExceeded {
-                observed: rss,
-                limit: limits.memory_bytes,
-            });
-        }
-
-        let remaining = limits.timeout.saturating_sub(elapsed);
-        std::thread::sleep(POLL_INTERVAL.min(remaining));
-    }
-}
-
-/// Terminates the child's entire process group with `SIGKILL` and reaps the direct child.
-fn kill_process_tree(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        let pgid = child.id() as libc::pid_t;
-        if pgid > 0 {
-            // SAFETY: sending SIGKILL to the process group we created via `setpgid(0, 0)`.
-            unsafe {
-                let _ = libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-/// Sums resident memory (`VmRSS`, in bytes) across every live process belonging to process group
-/// `pgid` by inspecting `/proc/<pid>/status` on Linux.
-fn process_group_rss_bytes(pgid: u32) -> Option<u64> {
-    let entries = std::fs::read_dir("/proc").ok()?;
-    let mut total_bytes: u64 = 0;
-    let mut found_any = false;
-
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid_str) = name.to_str() else {
-            continue;
-        };
-        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(pid) = pid_str.parse::<u32>() else {
-            continue;
-        };
-
-        // Check whether this process belongs to `pgid` (either leader `pid == pgid` or via stat).
-        let in_group = pid == pgid || read_proc_pgid(pid) == Some(pgid);
-        if !in_group {
-            continue;
-        }
-        if let Some(rss) = read_proc_rss_bytes(pid) {
-            total_bytes = total_bytes.saturating_add(rss);
-            found_any = true;
-        }
-    }
-
-    found_any.then_some(total_bytes)
-}
-
-/// Reads the process group id (field 5) from `/proc/<pid>/stat`.
-fn read_proc_pgid(pid: u32) -> Option<u32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // Field 2 (`comm`) may contain spaces or parentheses; split after the last ')'.
-    let after_comm = stat.rsplit_once(')')?.1;
-    // Fields after ')': 0=state, 1=ppid, 2=pgrp.
-    after_comm.split_whitespace().nth(2)?.parse().ok()
-}
-
-/// Reads `VmRSS` in bytes from `/proc/<pid>/status`.
-fn read_proc_rss_bytes(pid: u32) -> Option<u64> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    let kb: u64 = status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))?
-        .trim()
-        .trim_end_matches("kB")
-        .trim()
-        .parse()
-        .ok()?;
-    Some(kb.saturating_mul(1024))
 }
 
 /// One module to compile: its key and what it is compiled from.
@@ -720,12 +498,14 @@ impl Jobs {
         let staged = self.cache.stage(&request.key)?;
         let workspace = staged.with_extension("work");
         let compiled = self.run(environment, toolchain, request, &workspace, &staged);
-        let _ = std::fs::remove_dir_all(&workspace);
+        remove_tree(&workspace);
         if let Err(error) = compiled {
-            let _ = std::fs::remove_dir_all(&staged);
+            remove_tree(&staged);
             return Err(error);
         }
 
+        // Every process of the job ended with it, so the output is the job's last word: the
+        // cache seals exactly what is there now.
         let record = Record {
             source: format!("{} {}", request.source.kind(), request.source.name()),
             constants: constants(&request.constants),
@@ -733,12 +513,16 @@ impl Jobs {
             device: self.build.device.clone(),
             toolchain: self.build.toolchain.clone(),
         };
-        self.cache.publish(&request.key, &staged, &record)
+        let published = self.cache.publish(&request.key, &staged, &record);
+        if published.is_err() {
+            remove_tree(&staged);
+        }
+        published
     }
 
     /// Runs one compile job: the source's files written strictly inside `workspace`, the driver
-    /// run there under time and memory bounds (J1) with the request on its standard input and its
-    /// output in the log.
+    /// run there as a toolchain child (J1) with the request on its standard input and its output
+    /// in the log.
     fn run(
         &self,
         environment: &Environment,
@@ -747,9 +531,7 @@ impl Jobs {
         workspace: &Path,
         output: &Path,
     ) -> Result<()> {
-        if workspace.exists() {
-            std::fs::remove_dir_all(workspace).map_err(|error| Error::io(workspace, error))?;
-        }
+        crate::seal::remove_tree(workspace).map_err(|error| Error::io(workspace, error))?;
         write_workspace_files(workspace, request.source.files())?;
 
         #[expect(
@@ -789,59 +571,44 @@ impl Jobs {
         let errors = log
             .try_clone()
             .map_err(|error| Error::io(&log_path, error))?;
-        let mut command = environment.compile();
-        command
-            .current_dir(workspace)
-            .stdin(Stdio::piped())
-            .stdout(log)
-            .stderr(errors);
+        std::fs::create_dir_all(&self.pins).map_err(|error| Error::io(&self.pins, error))?;
 
-        let limits = JobLimits {
-            timeout: self.job_timeout,
-            memory_bytes: peak(&self.peak_memory, request.source.kind()),
+        // The job is package code: it writes its workspace, its output and the pinned sources it
+        // fetches (which every fetch verifies against their pinned digests), and nothing else.
+        // Every tool's cache directories lie in the workspace and its scratch files in the
+        // child's own directory, both removed with the job, so no job reads what another left.
+        let finished = environment
+            .compile(
+                workspace,
+                self.job_timeout,
+                peak(&self.peak_memory, request.source.kind()),
+            )
+            .env("XDG_CACHE_HOME", workspace.join(".cache"))
+            .input(input)
+            .stdout(Sink::File(log))
+            .stderr(Sink::File(errors))
+            .writable(workspace)
+            .writable(output)
+            .writable(&self.pins)
+            .run()?;
+
+        let failed = |reason: String| Error::Job {
+            key: request.key.to_string(),
+            name: request.source.name(),
+            log: format!("{reason}; {}:\n{}", log_path.display(), log_tail(&log_path)),
         };
-        let key_str = request.key.to_string();
-        let name = request.source.name();
-        let outcome = run_bounded(
-            &mut command,
-            Some(&input),
-            limits,
-            &key_str,
-            &name,
-            &log_path,
-        )?;
-
-        match outcome {
-            BoundedOutcome::Exited(status) if status.success() => {
-                verify_directory_confined(output)?;
-                Ok(())
-            }
-            BoundedOutcome::Exited(status) => Err(Error::Job {
-                key: key_str,
-                name,
-                log: format!("{status}; {}:\n{}", log_path.display(), log_tail(&log_path)),
-            }),
-            BoundedOutcome::TimedOut { elapsed, limit } => Err(Error::Job {
-                key: key_str,
-                name,
-                log: format!(
-                    "compile job timed out after {:.2}s (limit {:.2}s) and was killed; {}:\n{}",
-                    elapsed.as_secs_f64(),
-                    limit.as_secs_f64(),
-                    log_path.display(),
-                    log_tail(&log_path),
-                ),
-            }),
-            BoundedOutcome::MemoryExceeded { observed, limit } => Err(Error::Job {
-                key: key_str,
-                name,
-                log: format!(
-                    "compile job exceeded memory limit ({observed} bytes > {limit} bytes) and was \
-                     killed; {}:\n{}",
-                    log_path.display(),
-                    log_tail(&log_path),
-                ),
-            }),
+        match finished.outcome {
+            Outcome::Exited(status) if status.success() => Ok(()),
+            Outcome::Exited(status) => Err(failed(status.to_string())),
+            Outcome::TimedOut { elapsed, limit } => Err(failed(format!(
+                "compile job timed out after {:.2}s (limit {:.2}s) and was killed",
+                elapsed.as_secs_f64(),
+                limit.as_secs_f64(),
+            ))),
+            Outcome::MemoryExceeded { observed, limit } => Err(failed(format!(
+                "compile job exceeded memory limit ({observed} bytes > {limit} bytes) and was \
+                 killed"
+            ))),
         }
     }
 
@@ -859,9 +626,15 @@ impl Jobs {
             needed,
             &self.gate,
             WAIT,
-            available_memory,
+            crate::child::available_memory,
         )
     }
+}
+
+/// Removes a job's workspace or output, whatever its permissions; a directory that cannot be
+/// removed is left for the next job of its key, which removes it first.
+fn remove_tree(directory: &Path) {
+    let _ = crate::seal::remove_tree(directory);
 }
 
 /// Reads the last 40 lines of a compile job's log file.
@@ -932,24 +705,8 @@ fn constants(constants: &[OwnedConstant]) -> serde_json::Value {
     serde_json::Value::Object(fields)
 }
 
-/// The host memory available to new work without swapping, in bytes: the kernel's
-/// `MemAvailable` estimate.
-fn available_memory() -> Option<u64> {
-    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kilobytes: u64 = meminfo
-        .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:"))?
-        .trim()
-        .trim_end_matches("kB")
-        .trim()
-        .parse()
-        .ok()?;
-    Some(kilobytes * 1024)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::process::{Command, Stdio};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -957,10 +714,7 @@ mod tests {
     use crate::Error;
     use crate::source::File as SourceFile;
 
-    use super::{
-        BoundedOutcome, JobLimits, SlotGate, acquire_slot, run_bounded, validate_workspace_path,
-        verify_directory_confined, write_workspace_files,
-    };
+    use super::{SlotGate, acquire_slot, validate_workspace_path, write_workspace_files};
 
     #[test]
     fn unreadable_meminfo_serializes_to_single_job() {
@@ -1053,83 +807,6 @@ mod tests {
         assert_eq!(observed, 2048);
     }
 
-    /// J1: a compile subprocess that runs past its wall-clock deadline is killed promptly.
-    #[test]
-    fn j1_timed_out_job_is_killed() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("timeout.log");
-        let mut command = Command::new("sh");
-        command
-            .args(["-c", "sleep 30"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-
-        let began = Instant::now();
-        let outcome = run_bounded(
-            &mut command,
-            None,
-            JobLimits {
-                timeout: Duration::from_millis(150),
-                memory_bytes: 1 << 30,
-            },
-            "deadbeef",
-            "sleep-test",
-            &log,
-        )
-        .unwrap();
-
-        assert!(
-            matches!(outcome, BoundedOutcome::TimedOut { .. }),
-            "expected TimedOut"
-        );
-        assert!(
-            began.elapsed() < Duration::from_secs(5),
-            "timed-out subprocess must be killed promptly, took {:?}",
-            began.elapsed()
-        );
-    }
-
-    /// J1: a compile subprocess whose resident memory exceeds its bound is killed.
-    #[test]
-    fn j1_oversized_memory_job_is_killed() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("oom.log");
-        let mut command = Command::new("python3");
-        command
-            .args([
-                "-c",
-                "import time; buf = bytearray(48 * 1024 * 1024); buf[::4096] = b'x' * (len(buf) // 4096); time.sleep(10)",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-
-        let began = Instant::now();
-        let outcome = run_bounded(
-            &mut command,
-            None,
-            JobLimits {
-                timeout: Duration::from_secs(10),
-                memory_bytes: 16 * 1024 * 1024,
-            },
-            "feedface",
-            "mem-test",
-            &log,
-        )
-        .unwrap();
-
-        assert!(
-            matches!(outcome, BoundedOutcome::MemoryExceeded { .. }),
-            "expected MemoryExceeded"
-        );
-        assert!(
-            began.elapsed() < Duration::from_secs(5),
-            "memory-exceeding subprocess must be killed promptly, took {:?}",
-            began.elapsed()
-        );
-    }
-
     /// J1: paths escaping the workspace (`..`, absolute, NUL, or symlinks) are refused and never
     /// write outside the workspace.
     #[test]
@@ -1196,13 +873,6 @@ mod tests {
             .unwrap_err();
             assert!(matches!(file_err, Error::WorkspacePath { .. }));
             assert_eq!(std::fs::read_to_string(&target_outside).unwrap(), "clean");
-
-            // Staged output verification also rejects symlinks planted by a compiler subprocess.
-            let staged = parent.path().join("staged");
-            std::fs::create_dir_all(&staged).unwrap();
-            std::os::unix::fs::symlink(&target_outside, staged.join("module.cubin")).unwrap();
-            let out_err = verify_directory_confined(&staged).unwrap_err();
-            assert!(matches!(out_err, Error::WorkspacePath { .. }));
         }
     }
 }

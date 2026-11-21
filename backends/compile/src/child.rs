@@ -1,0 +1,1261 @@
+//! Toolchain children: the processes that run package code on the base's behalf, confined and
+//! bounded under backend assumption J1: a toolchain child ends within its time and memory limits
+//! and writes files only in its working directories.
+//!
+//! A package's code runs natively in two places, both in a child of the base: the build of a
+//! deployment's root crate (cargo runs its build scripts and procedural macros) and a kernel's
+//! compile job (the compile driver imports the package's build module). A [`Child`] is the one way
+//! the base runs either, and what it guarantees holds for every process the child starts:
+//!
+//! - **Files.** The child writes only beneath the directories it is given ([`Child::writable`]),
+//!   into the files it is given ([`Child::writable_file`]) and in a scratch directory of its own
+//!   (its `TMPDIR`, and its working directory unless it is given one, removed when it ends), and
+//!   reads every file except the base's sealing key ([`crate::seal`]). Landlock enforces both in
+//!   the kernel; a host whose kernel offers no Landlock runs no toolchain child at all
+//!   ([`Error::Unconfined`]).
+//! - **Time and memory.** The child ends within its wall-clock limit and the resident memory of
+//!   all its processes stays within its memory limit, or every one of them is killed.
+//! - **Lifetime.** Every process the child starts ends with it: when the child's program exits,
+//!   when a limit is reached, and when the process that started it dies.
+//!
+//! The process tree is held by a reaper: a process the base forks between itself and the
+//! program, which is the program's child subreaper (`PR_SET_CHILD_SUBREAPER`), so a process that
+//! leaves the program's process group or session, or whose parent exits, is reparented to the
+//! reaper and stays in the tree the limits account. The reaper kills the whole tree once the
+//! program exits or the base asks it to, and it watches a pipe whose only writer is the base (its
+//! lifeline): the base's exit, however it happens, closes the pipe and the reaper kills the tree.
+//! A cgroup would hold the tree as well; the subreaper needs no delegated cgroup hierarchy, which
+//! a container's read-only cgroup file system does not give.
+
+use std::ffi::{CString, OsStr, OsString};
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
+use std::time::{Duration, Instant};
+
+/// How often the base polls a running child for its end, its time and its memory, and how long
+/// the reaper waits on its lifeline between reaping its children.
+const POLL: Duration = Duration::from_millis(20);
+
+/// How long the base keeps reading a child's output once its reaper ended: every writer of the
+/// output ended before the reaper did, so the output's end is already there unless the reaper
+/// itself was killed from outside.
+const DRAIN: Duration = Duration::from_secs(2);
+
+/// The file a process's direct children are listed in (`CONFIG_PROC_CHILDREN`), which the reaper
+/// reads to kill its tree and the base reads to account its memory.
+const CHILDREN: &[u8] = b"/proc/thread-self/children\0";
+
+/// Why a toolchain child could not run.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The host cannot confine a toolchain child as J1 requires, so none runs.
+    #[error("this host cannot confine a toolchain child (J1): {0}")]
+    Unconfined(String),
+
+    /// The child could not be started: a pipe, the fork, its program, its directory.
+    #[error("starting {program}: {source}")]
+    Spawn {
+        program: String,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Where one of a child's output streams goes.
+#[derive(Debug)]
+pub enum Sink {
+    /// Kept in memory and returned in [`Finished`].
+    Capture,
+    /// Written to the file.
+    File(File),
+    /// Discarded.
+    Null,
+}
+
+/// How a child ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The program exited, or was killed by a signal it did not get from the base, with this
+    /// status. Every process it left was killed before the child was reported finished.
+    Exited(ExitStatus),
+    /// The child ran past its wall-clock limit and every process of it was killed.
+    TimedOut { elapsed: Duration, limit: Duration },
+    /// The resident memory of the child's processes exceeded the limit and every process of it
+    /// was killed.
+    MemoryExceeded { observed: u64, limit: u64 },
+}
+
+/// A child that ended: how, and the output it was asked to keep.
+#[derive(Debug)]
+pub struct Finished {
+    pub outcome: Outcome,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl Finished {
+    /// Whether the program exited successfully within its limits.
+    pub fn success(&self) -> bool {
+        matches!(self.outcome, Outcome::Exited(status) if status.success())
+    }
+}
+
+/// A toolchain child: a program, what it may write, and its limits.
+#[derive(Debug)]
+pub struct Child {
+    program: OsString,
+    args: Vec<OsString>,
+    /// Changes to the base's environment, in order: a value, or the variable's removal.
+    env: Vec<(OsString, Option<OsString>)>,
+    /// The working directory; the child's scratch directory when none is stated.
+    directory: Option<PathBuf>,
+    input: Vec<u8>,
+    stdout: Sink,
+    stderr: Sink,
+    writable: Vec<PathBuf>,
+    files: Vec<PathBuf>,
+    timeout: Duration,
+    memory: u64,
+}
+
+impl Child {
+    /// A child running `program`, ended once it runs `timeout` or its processes' resident memory
+    /// exceeds `memory` bytes. It runs in its scratch directory and may write nothing else until
+    /// it is given where ([`Self::current_dir`], [`Self::writable`]); its standard input is empty
+    /// and its output discarded until stated.
+    pub fn new(program: impl AsRef<OsStr>, timeout: Duration, memory: u64) -> Self {
+        Self {
+            program: program.as_ref().to_owned(),
+            args: Vec::new(),
+            env: Vec::new(),
+            directory: None,
+            input: Vec::new(),
+            stdout: Sink::Null,
+            stderr: Sink::Null,
+            writable: Vec::new(),
+            files: Vec::new(),
+            timeout,
+            memory,
+        }
+    }
+
+    /// Runs the program in `directory` rather than its scratch directory; the child writes there
+    /// only if it is also [`Self::writable`].
+    #[must_use]
+    pub fn current_dir(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.directory = Some(directory.into());
+        self
+    }
+
+    /// Adds `arg` to the program's arguments.
+    #[must_use]
+    pub fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
+        self.args.push(arg.as_ref().to_owned());
+        self
+    }
+
+    /// Adds every one of `args` to the program's arguments.
+    #[must_use]
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.args
+            .extend(args.into_iter().map(|arg| arg.as_ref().to_owned()));
+        self
+    }
+
+    /// Sets the variable `key` of the child's environment, which is the base's otherwise.
+    #[must_use]
+    pub fn env(mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Self {
+        self.env
+            .push((key.as_ref().to_owned(), Some(value.as_ref().to_owned())));
+        self
+    }
+
+    /// Removes the variable `key` from the child's environment.
+    #[must_use]
+    pub fn env_remove(mut self, key: impl AsRef<OsStr>) -> Self {
+        self.env.push((key.as_ref().to_owned(), None));
+        self
+    }
+
+    /// The bytes the program reads on its standard input.
+    #[must_use]
+    pub fn input(mut self, input: impl Into<Vec<u8>>) -> Self {
+        self.input = input.into();
+        self
+    }
+
+    /// Where the program's standard output goes.
+    #[must_use]
+    pub fn stdout(mut self, sink: Sink) -> Self {
+        self.stdout = sink;
+        self
+    }
+
+    /// Where the program's standard error goes.
+    #[must_use]
+    pub fn stderr(mut self, sink: Sink) -> Self {
+        self.stderr = sink;
+        self
+    }
+
+    /// Lets the child create, change and remove files beneath `directory`, which must exist when
+    /// the child runs.
+    #[must_use]
+    pub fn writable(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.writable.push(directory.into());
+        self
+    }
+
+    /// Lets the child rewrite the existing file `file` in place, and nothing else beside it.
+    #[must_use]
+    pub fn writable_file(mut self, file: impl Into<PathBuf>) -> Self {
+        self.files.push(file.into());
+        self
+    }
+
+    /// Runs the child to its end.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unconfined`] when the host cannot confine it (no Landlock, no list of a process's
+    /// children, a writable directory that holds the sealing key); [`Error::Spawn`] when it
+    /// cannot be started.
+    pub fn run(self) -> Result<Finished, Error> {
+        let name = self.program.to_string_lossy().into_owned();
+        let spawn = |source: io::Error| Error::Spawn {
+            program: name.clone(),
+            source,
+        };
+
+        if !Path::new(OsStr::from_bytes(&CHILDREN[..CHILDREN.len() - 1])).exists() {
+            return Err(Error::Unconfined(
+                "the kernel lists no process's children (/proc/<pid>/task/<tid>/children), so a \
+                 child's processes cannot all be found and ended"
+                    .to_owned(),
+            ));
+        }
+        // The child's scratch directory: its `TMPDIR`, and its working directory unless it is
+        // given one. It lies beside nothing of the base's, and is removed once every process of
+        // the child ended.
+        let scratch = Scratch::new().map_err(spawn)?;
+        let mut writable = self.writable.clone();
+        writable.push(scratch.0.clone());
+        let ruleset = landlock::ruleset(&writable, &self.files)?;
+
+        let mut changes = vec![(
+            OsString::from("TMPDIR"),
+            Some(scratch.0.clone().into_os_string()),
+        )];
+        changes.extend(self.env.iter().cloned());
+        let environment = environment(&changes);
+        let working = self.directory.clone().unwrap_or_else(|| scratch.0.clone());
+        let program = resolve(&self.program, &environment, &working).map_err(spawn)?;
+        let argv: Vec<CString> = std::iter::once(self.program.clone())
+            .chain(self.args.iter().cloned())
+            .map(c_string)
+            .collect::<io::Result<_>>()
+            .map_err(spawn)?;
+        let envp: Vec<CString> = environment
+            .into_iter()
+            .map(|(key, value)| {
+                let mut entry = key.into_vec();
+                entry.push(b'=');
+                entry.extend(value.into_vec());
+                c_string(OsString::from_vec(entry))
+            })
+            .collect::<io::Result<_>>()
+            .map_err(spawn)?;
+        let directory = c_string(working.into_os_string()).map_err(spawn)?;
+
+        let (stdin_read, stdin_write) = pipe().map_err(spawn)?;
+        let (stdout_read, stdout_write) = sink(self.stdout).map_err(spawn)?;
+        let (stderr_read, stderr_write) = sink(self.stderr).map_err(spawn)?;
+        let (lifeline_read, lifeline_write) = pipe().map_err(spawn)?;
+        let (status_read, status_write) = pipe().map_err(spawn)?;
+
+        let mut argv_pointers: Vec<*const libc::c_char> =
+            argv.iter().map(|arg| arg.as_ptr()).collect();
+        argv_pointers.push(std::ptr::null());
+        let mut envp_pointers: Vec<*const libc::c_char> =
+            envp.iter().map(|entry| entry.as_ptr()).collect();
+        envp_pointers.push(std::ptr::null());
+
+        // The program's CPU time is bounded beside its wall-clock time, a bound that holds for
+        // each of its processes even if every other bound failed.
+        let seconds = self.timeout.as_secs().saturating_add(1).max(1);
+        let prepared = Prepared {
+            program: program.as_ptr(),
+            argv: argv_pointers.as_ptr(),
+            envp: envp_pointers.as_ptr(),
+            directory: directory.as_ptr(),
+            ruleset: ruleset.as_raw_fd(),
+            stdin: stdin_read.as_raw_fd(),
+            stdout: stdout_write.as_raw_fd(),
+            stderr: stderr_write.as_raw_fd(),
+            lifeline: lifeline_read.as_raw_fd(),
+            status: status_write.as_raw_fd(),
+            cpu: libc::rlimit {
+                rlim_cur: seconds as libc::rlim_t,
+                rlim_max: seconds as libc::rlim_t,
+            },
+        };
+
+        // SAFETY: the forked process runs only `reap`, which calls async-signal-safe functions
+        // on memory prepared above and never returns; this process keeps every buffer `prepared`
+        // points into alive until the fork returned.
+        let reaper = unsafe { libc::fork() };
+        if reaper < 0 {
+            return Err(spawn(io::Error::last_os_error()));
+        }
+        if reaper == 0 {
+            // SAFETY: see above; this is the forked process.
+            unsafe { reap(&prepared) }
+        }
+
+        // The child's ends of every pipe live in the reaper and the program alone, so each of
+        // this process's reads ends when they do.
+        drop((ruleset, stdin_read, stdout_write, stderr_write));
+        drop((lifeline_read, status_write));
+
+        let mut streams = Streams::new(stdin_write, self.input, stdout_read, stderr_read);
+        let started = Instant::now();
+        let mut lifeline = Some(lifeline_write);
+        let mut limited = None;
+        loop {
+            streams.pump(POLL);
+            if reaped(reaper) {
+                break;
+            }
+            if limited.is_some() {
+                continue;
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= self.timeout {
+                limited = Some(Outcome::TimedOut {
+                    elapsed,
+                    limit: self.timeout,
+                });
+            } else if self.memory > 0 {
+                let observed = tree_memory(reaper as u32);
+                if observed > self.memory {
+                    limited = Some(Outcome::MemoryExceeded {
+                        observed,
+                        limit: self.memory,
+                    });
+                }
+            }
+            if limited.is_some() {
+                // Closing the lifeline asks the reaper to kill the tree; it exits once the tree
+                // is gone, which ends this loop.
+                drop(lifeline.take());
+            }
+        }
+        drop(lifeline);
+
+        let records = read_all(status_read);
+        let deadline = Instant::now() + DRAIN;
+        while !streams.ended() && Instant::now() < deadline {
+            streams.pump(POLL);
+        }
+        let (stdout, stderr) = streams.into_output();
+        drop(scratch);
+
+        let outcome = match limited {
+            Some(limited) => limited,
+            None => match records {
+                Record::Exited(status) => Outcome::Exited(ExitStatus::from_raw(status)),
+                Record::Failed { stage, errno } => {
+                    return Err(spawn(io::Error::other(format!(
+                        "{stage}: {}",
+                        io::Error::from_raw_os_error(errno)
+                    ))));
+                }
+                Record::Missing => {
+                    return Err(spawn(io::Error::other(
+                        "the child's reaper ended without reporting the program's end",
+                    )));
+                }
+            },
+        };
+        Ok(Finished {
+            outcome,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+/// A child's scratch directory, readable and writable by the user alone, removed when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "uniserve-child-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = crate::seal::remove_tree(&path);
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = crate::seal::remove_tree(&self.0);
+    }
+}
+
+/// What the forked processes use, prepared before the fork: nothing after it allocates.
+struct Prepared {
+    program: *const libc::c_char,
+    argv: *const *const libc::c_char,
+    envp: *const *const libc::c_char,
+    directory: *const libc::c_char,
+    ruleset: RawFd,
+    stdin: RawFd,
+    stdout: RawFd,
+    stderr: RawFd,
+    lifeline: RawFd,
+    status: RawFd,
+    cpu: libc::rlimit,
+}
+
+/// The record kinds the reaper and the program write on the status pipe, each followed by one
+/// value: `STARTING`, `CONFINING` and `EXECUTING` an `errno` of the stage that failed, `EXITED`
+/// the program's wait status.
+const STARTING: i32 = 1;
+const CONFINING: i32 = 2;
+const EXECUTING: i32 = 3;
+const EXITED: i32 = 4;
+
+/// What the status pipe reported.
+enum Record {
+    Exited(i32),
+    Failed { stage: &'static str, errno: i32 },
+    Missing,
+}
+
+/// Reads every record of the status pipe: a failure the program reported before it could run
+/// wins over the exit status the reaper reported after it.
+fn read_all(status: OwnedFd) -> Record {
+    let mut file = File::from(status);
+    let mut bytes = Vec::new();
+    let _ = io::Read::read_to_end(&mut file, &mut bytes);
+
+    let mut record = Record::Missing;
+    let (records, _) = bytes.as_chunks::<8>();
+    for chunk in records {
+        let kind = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let value = i32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let stage = match kind {
+            STARTING => "forking the program",
+            CONFINING => "confining the program",
+            EXECUTING => "executing the program",
+            EXITED => {
+                if matches!(record, Record::Missing) {
+                    record = Record::Exited(value);
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        record = Record::Failed {
+            stage,
+            errno: value,
+        };
+    }
+    record
+}
+
+/// The reaper: the forked process between the base and the program. It forks the program, reaps
+/// every process reparented to it, and kills the whole tree once the program exits or its
+/// lifeline closes, then reports the program's end and exits.
+///
+/// # Safety
+///
+/// Called only in a process just forked from a multithreaded one: it calls async-signal-safe
+/// functions alone, on memory `prepared` points into, and never returns.
+unsafe fn reap(prepared: &Prepared) -> ! {
+    // SAFETY: every call is an async-signal-safe system call on descriptors and memory the
+    // caller prepared before the fork, as the function's contract states.
+    unsafe {
+        let keep = [
+            prepared.ruleset,
+            prepared.stdin,
+            prepared.stdout,
+            prepared.stderr,
+            prepared.lifeline,
+            prepared.status,
+        ];
+        close_others(&keep);
+        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+
+        // The base's signal mask and its ignored SIGPIPE are the base's own; the program starts
+        // with neither, as every program the shell starts.
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+
+        let program = libc::fork();
+        if program < 0 {
+            report(prepared.status, STARTING, errno());
+            libc::_exit(1);
+        }
+        if program == 0 {
+            start(prepared);
+        }
+        for fd in [
+            prepared.ruleset,
+            prepared.stdin,
+            prepared.stdout,
+            prepared.stderr,
+        ] {
+            libc::close(fd);
+        }
+
+        let mut status: Option<libc::c_int> = None;
+        loop {
+            loop {
+                let mut raw = 0;
+                let reaped = libc::waitpid(-1, &mut raw, libc::WNOHANG);
+                if reaped <= 0 {
+                    break;
+                }
+                if reaped == program {
+                    status = Some(raw);
+                }
+            }
+            if status.is_some() {
+                break;
+            }
+            let mut lifeline = libc::pollfd {
+                fd: prepared.lifeline,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if libc::poll(&mut lifeline, 1, POLL.as_millis() as libc::c_int) > 0
+                && lifeline.revents != 0
+            {
+                break;
+            }
+        }
+
+        kill_tree(program, &mut status);
+        if let Some(status) = status {
+            report(prepared.status, EXITED, status);
+        }
+        libc::_exit(0)
+    }
+}
+
+/// The program: in its own process group, with the child's standard streams, directory, CPU
+/// limit and confinement, executed.
+///
+/// # Safety
+///
+/// As [`reap`].
+unsafe fn start(prepared: &Prepared) -> ! {
+    // SAFETY: as in `reap`: async-signal-safe system calls on prepared memory alone.
+    unsafe {
+        libc::close(prepared.lifeline);
+        libc::setpgid(0, 0);
+        if libc::dup2(prepared.stdin, 0) < 0
+            || libc::dup2(prepared.stdout, 1) < 0
+            || libc::dup2(prepared.stderr, 2) < 0
+            || libc::chdir(prepared.directory) != 0
+        {
+            report(prepared.status, EXECUTING, errno());
+            libc::_exit(127);
+        }
+        libc::setrlimit(libc::RLIMIT_CPU, &prepared.cpu);
+
+        // Landlock binds the process and everything it starts from here on; no new privileges
+        // is what lets an unprivileged process bind itself, and keeps a set-user-ID program from
+        // leaving the bounds.
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+            || libc::syscall(
+                libc::SYS_landlock_restrict_self,
+                prepared.ruleset,
+                0 as libc::c_uint,
+            ) != 0
+        {
+            report(prepared.status, CONFINING, errno());
+            libc::_exit(126);
+        }
+        libc::close(prepared.ruleset);
+
+        libc::execve(prepared.program, prepared.argv, prepared.envp);
+        report(prepared.status, EXECUTING, errno());
+        libc::_exit(127)
+    }
+}
+
+/// Kills every process of the reaper's tree and reaps it: each round signals the reaper's
+/// children, whose own children are reparented to the reaper as they die, until it has none.
+///
+/// # Safety
+///
+/// As [`reap`].
+unsafe fn kill_tree(program: libc::pid_t, status: &mut Option<libc::c_int>) {
+    // SAFETY: as in `reap`: async-signal-safe system calls, reading into a stack buffer.
+    unsafe {
+        libc::kill(-program, libc::SIGKILL);
+        loop {
+            let listed = libc::open(CHILDREN.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC);
+            if listed >= 0 {
+                let mut buffer = [0_u8; 512];
+                let mut pid: libc::pid_t = 0;
+                loop {
+                    let read = libc::read(listed, buffer.as_mut_ptr().cast(), buffer.len());
+                    if read <= 0 {
+                        break;
+                    }
+                    for &byte in &buffer[..read as usize] {
+                        if byte.is_ascii_digit() {
+                            pid = pid
+                                .saturating_mul(10)
+                                .saturating_add(i32::from(byte - b'0'));
+                        } else {
+                            if pid > 0 {
+                                libc::kill(pid, libc::SIGKILL);
+                            }
+                            pid = 0;
+                        }
+                    }
+                }
+                if pid > 0 {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                libc::close(listed);
+            }
+
+            let mut raw = 0;
+            let reaped = libc::waitpid(-1, &mut raw, 0);
+            if reaped < 0 {
+                if errno() == libc::EINTR {
+                    continue;
+                }
+                // `ECHILD`: the tree is gone.
+                break;
+            }
+            if reaped == program && status.is_none() {
+                *status = Some(raw);
+            }
+        }
+    }
+}
+
+/// Writes one record on the status pipe.
+///
+/// # Safety
+///
+/// As [`reap`].
+unsafe fn report(fd: RawFd, kind: i32, value: i32) {
+    let mut record = [0_u8; 8];
+    record[..4].copy_from_slice(&kind.to_le_bytes());
+    record[4..].copy_from_slice(&value.to_le_bytes());
+    // SAFETY: writes the stack record it is given the length of.
+    unsafe {
+        libc::write(fd, record.as_ptr().cast(), record.len());
+    }
+}
+
+/// Closes every descriptor but `keep`: a forked process holds a copy of each descriptor of the
+/// base, another child's lifeline among them, which would keep that lifeline open past the
+/// base's exit.
+///
+/// # Safety
+///
+/// As [`reap`].
+unsafe fn close_others(keep: &[RawFd]) {
+    let mut sorted = [0 as RawFd; 8];
+    let count = keep.len().min(sorted.len());
+    sorted[..count].copy_from_slice(&keep[..count]);
+    let sorted = &mut sorted[..count];
+    sorted.sort_unstable();
+
+    let mut first: libc::c_uint = 0;
+    for &fd in sorted.iter() {
+        let fd = fd as libc::c_uint;
+        if fd > first {
+            // SAFETY: closes descriptors of this process alone, none of them one it keeps.
+            unsafe {
+                libc::syscall(libc::SYS_close_range, first, fd - 1, 0 as libc::c_uint);
+            }
+        }
+        first = fd + 1;
+    }
+    // SAFETY: closes every descriptor above the last one this process keeps.
+    unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            first,
+            libc::c_uint::MAX,
+            0 as libc::c_uint,
+        );
+    }
+}
+
+/// The calling thread's `errno`.
+fn errno() -> i32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// Whether the reaper `pid` exited, reaping it if so.
+fn reaped(pid: libc::pid_t) -> bool {
+    let mut status = 0;
+    // SAFETY: waits on this process's own child, writing only `status`.
+    let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+    waited == pid || (waited < 0 && errno() == libc::ECHILD)
+}
+
+/// The host memory available to new work without swapping, in bytes: the kernel's
+/// `MemAvailable` estimate, from which a caller sizes a child's memory limit.
+pub fn available_memory() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kilobytes: u64 = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    Some(kilobytes * 1024)
+}
+
+/// The resident memory in bytes of every process of the tree under `root`, found through each
+/// process's list of children: the reaper's subreaper role keeps every process of the child in
+/// that tree, whatever session or process group it moved to.
+fn tree_memory(root: u32) -> u64 {
+    let mut pending = vec![root];
+    let mut total: u64 = 0;
+    while let Some(pid) = pending.pop() {
+        total = total.saturating_add(resident(pid));
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+            continue;
+        };
+        for task in tasks.flatten() {
+            let Ok(children) = std::fs::read_to_string(task.path().join("children")) else {
+                continue;
+            };
+            pending.extend(
+                children
+                    .split_ascii_whitespace()
+                    .filter_map(|child| child.parse::<u32>().ok()),
+            );
+        }
+    }
+    total
+}
+
+/// The resident memory of the process `pid` in bytes (`VmRSS`); none for a process that ended.
+fn resident(pid: u32) -> u64 {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return 0;
+    };
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|value| {
+            value
+                .trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+        .map_or(0, |kilobytes| kilobytes.saturating_mul(1024))
+}
+
+/// The child's environment: the base's, with `changes` applied in order.
+fn environment(changes: &[(OsString, Option<OsString>)]) -> Vec<(OsString, OsString)> {
+    let mut environment: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    for (key, value) in changes {
+        environment.retain(|(present, _)| present != key);
+        if let Some(value) = value {
+            environment.push((key.clone(), value.clone()));
+        }
+    }
+    environment
+}
+
+/// The file `program` names: itself when it names a path, else the first executable of that
+/// name in the child's `PATH`. A relative path is resolved against the child's directory, where
+/// the program starts.
+fn resolve(
+    program: &OsStr,
+    environment: &[(OsString, OsString)],
+    directory: &Path,
+) -> io::Result<CString> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if program.as_bytes().contains(&b'/') {
+        let path = Path::new(program);
+        let path = match path.is_absolute() {
+            true => path.to_path_buf(),
+            false => directory.join(path),
+        };
+        return c_string(path.into_os_string());
+    }
+    let search = environment
+        .iter()
+        .find(|(key, _)| key == "PATH")
+        .map(|(_, value)| value.clone())
+        .unwrap_or_else(|| OsString::from("/usr/local/bin:/usr/bin:/bin"));
+    std::env::split_paths(&search)
+        .map(|directory| directory.join(program))
+        .find(|candidate| {
+            std::fs::metadata(candidate)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "{} is on no directory of the PATH",
+                    program.to_string_lossy()
+                ),
+            )
+        })
+        .and_then(|path| c_string(path.into_os_string()))
+}
+
+/// `value` as a C string.
+fn c_string(value: OsString) -> io::Result<CString> {
+    CString::new(value.into_vec()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "an argument, a variable or a path holds a NUL byte",
+        )
+    })
+}
+
+/// A pipe whose ends are closed on `exec` and numbered above the standard streams, so the
+/// program's `dup2` onto 0, 1 and 2 never overwrites one of them.
+fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as RawFd; 2];
+    // SAFETY: `pipe2` writes the two descriptors it opens into `fds`.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: both descriptors were just opened and are owned by nothing else.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    Ok((above_streams(read)?, above_streams(write)?))
+}
+
+/// `fd`, or a copy of it numbered 3 or above when it is one of the standard streams' numbers
+/// (a process started with a closed standard stream gets those numbers for its next files).
+fn above_streams(fd: OwnedFd) -> io::Result<OwnedFd> {
+    if fd.as_raw_fd() > 2 {
+        return Ok(fd);
+    }
+    // SAFETY: `fcntl` duplicates a descriptor this process owns.
+    let copy = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if copy < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `copy` was just opened and is owned by nothing else.
+    Ok(unsafe { OwnedFd::from_raw_fd(copy) })
+}
+
+/// The base's end and the program's end of an output stream going to `sink`.
+fn sink(sink: Sink) -> io::Result<(Option<OwnedFd>, OwnedFd)> {
+    match sink {
+        Sink::Capture => pipe().map(|(read, write)| (Some(read), write)),
+        Sink::File(file) => {
+            // SAFETY: the file's descriptor moves into the returned owner.
+            let fd = unsafe { OwnedFd::from_raw_fd(file.into_raw_fd()) };
+            Ok((None, above_streams(fd)?))
+        }
+        Sink::Null => {
+            let null = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+            Ok((None, above_streams(OwnedFd::from(null))?))
+        }
+    }
+}
+
+/// The base's ends of a running child's standard streams: the input it still writes and the
+/// output it reads, all without blocking.
+struct Streams {
+    input: Option<(OwnedFd, Vec<u8>, usize)>,
+    stdout: Option<(OwnedFd, Vec<u8>)>,
+    stderr: Option<(OwnedFd, Vec<u8>)>,
+    kept: [Vec<u8>; 2],
+}
+
+impl Streams {
+    fn new(
+        stdin: OwnedFd,
+        input: Vec<u8>,
+        stdout: Option<OwnedFd>,
+        stderr: Option<OwnedFd>,
+    ) -> Self {
+        for fd in std::iter::once(&stdin)
+            .chain(stdout.iter())
+            .chain(stderr.iter())
+        {
+            nonblocking(fd);
+        }
+        Self {
+            // An empty input is the end of the input at once.
+            input: (!input.is_empty()).then_some((stdin, input, 0)),
+            stdout: stdout.map(|fd| (fd, Vec::new())),
+            stderr: stderr.map(|fd| (fd, Vec::new())),
+            kept: [Vec::new(), Vec::new()],
+        }
+    }
+
+    /// Whether every output stream reached its end.
+    fn ended(&self) -> bool {
+        self.stdout.is_none() && self.stderr.is_none()
+    }
+
+    /// Moves what is ready within `timeout`: the next part of the input, and every byte of
+    /// output.
+    fn pump(&mut self, timeout: Duration) {
+        let mut polled = Vec::with_capacity(3);
+        if let Some((fd, _, _)) = &self.input {
+            polled.push(libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            });
+        }
+        for (fd, _) in [&self.stdout, &self.stderr].into_iter().flatten() {
+            polled.push(libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        if polled.is_empty() {
+            std::thread::sleep(timeout);
+            return;
+        }
+        // SAFETY: `poll` reads and writes the `polled` array it is given the length of.
+        let ready = unsafe {
+            libc::poll(
+                polled.as_mut_ptr(),
+                polled.len() as libc::nfds_t,
+                timeout.as_millis() as libc::c_int,
+            )
+        };
+        if ready <= 0 {
+            return;
+        }
+
+        if let Some((fd, input, written)) = &mut self.input {
+            let finished = loop {
+                // SAFETY: writes from the initialized remainder of `input`.
+                let wrote = unsafe {
+                    libc::write(
+                        fd.as_raw_fd(),
+                        input[*written..].as_ptr().cast(),
+                        input.len() - *written,
+                    )
+                };
+                if wrote > 0 {
+                    *written += wrote as usize;
+                    if *written == input.len() {
+                        break true;
+                    }
+                    continue;
+                }
+                // `EAGAIN` waits for the next poll; any other error (`EPIPE`: the program stopped
+                // reading) ends the input.
+                break wrote < 0 && errno() != libc::EAGAIN;
+            };
+            if finished {
+                self.input = None;
+            }
+        }
+        for (index, stream) in [&mut self.stdout, &mut self.stderr].into_iter().enumerate() {
+            let Some((fd, kept)) = stream else {
+                continue;
+            };
+            let mut buffer = [0_u8; 1 << 16];
+            let ended = loop {
+                // SAFETY: reads into the stack buffer it is given the length of.
+                let read =
+                    unsafe { libc::read(fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
+                if read > 0 {
+                    kept.extend_from_slice(&buffer[..read as usize]);
+                    continue;
+                }
+                break read == 0 || errno() != libc::EAGAIN;
+            };
+            if ended {
+                self.kept[index] = std::mem::take(kept);
+                *stream = None;
+            }
+        }
+    }
+
+    /// The output kept of the standard output and the standard error.
+    fn into_output(mut self) -> (Vec<u8>, Vec<u8>) {
+        for (index, stream) in [self.stdout.take(), self.stderr.take()]
+            .into_iter()
+            .enumerate()
+        {
+            if let Some((_, kept)) = stream {
+                self.kept[index] = kept;
+            }
+        }
+        let [stdout, stderr] = self.kept;
+        (stdout, stderr)
+    }
+}
+
+/// Makes `fd` non-blocking.
+fn nonblocking(fd: &OwnedFd) {
+    // SAFETY: reads and sets the status flags of a descriptor this process owns.
+    unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+    }
+}
+
+/// The Landlock ruleset of a child: what it may write and read.
+mod landlock {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+
+    use super::Error;
+
+    /// `landlock_create_ruleset`'s flag asking for the kernel's Landlock ABI version.
+    const VERSION: u32 = 1;
+    /// `landlock_add_rule`'s rule type of a file hierarchy.
+    const PATH_BENEATH: libc::c_int = 1;
+
+    const WRITE_FILE: u64 = 1 << 1;
+    const READ_FILE: u64 = 1 << 2;
+    const READ_DIR: u64 = 1 << 3;
+    const REMOVE_DIR: u64 = 1 << 4;
+    const REMOVE_FILE: u64 = 1 << 5;
+    const MAKE_CHAR: u64 = 1 << 6;
+    const MAKE_DIR: u64 = 1 << 7;
+    const MAKE_REG: u64 = 1 << 8;
+    const MAKE_SOCK: u64 = 1 << 9;
+    const MAKE_FIFO: u64 = 1 << 10;
+    const MAKE_BLOCK: u64 = 1 << 11;
+    const MAKE_SYM: u64 = 1 << 12;
+    /// ABI 2: linking or renaming a file into another directory.
+    const REFER: u64 = 1 << 13;
+    /// ABI 3: truncating a file.
+    const TRUNCATE: u64 = 1 << 14;
+
+    /// The rights a rule on a file (not a directory) may grant.
+    const FILE_RIGHTS: u64 = WRITE_FILE | READ_FILE | TRUNCATE;
+
+    #[repr(C)]
+    struct RulesetAttr {
+        handled_access_fs: u64,
+        handled_access_net: u64,
+    }
+
+    #[repr(C, packed)]
+    struct PathBeneathAttr {
+        allowed_access: u64,
+        parent_fd: libc::c_int,
+    }
+
+    /// The ruleset that lets a child write beneath `writable` and into `files`, and read every
+    /// file but the sealing key's ([`crate::seal::key_directory`]).
+    ///
+    /// Landlock grants rights beneath directories and denies the rest; reading is granted beneath
+    /// every entry of each directory on the way from `/` to the key's directory except the next
+    /// one on that way, which leaves the key's directory alone unreadable. Listing directories
+    /// is granted everywhere: it shows names, never contents.
+    pub(super) fn ruleset(writable: &[PathBuf], files: &[PathBuf]) -> Result<OwnedFd, Error> {
+        // SAFETY: asks for the ABI version, passing no attribute.
+        let abi = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                std::ptr::null::<RulesetAttr>(),
+                0_usize,
+                VERSION,
+            )
+        };
+        if abi < 1 {
+            return Err(Error::Unconfined(format!(
+                "the kernel offers no Landlock ({})",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        let mut writes = WRITE_FILE
+            | REMOVE_DIR
+            | REMOVE_FILE
+            | MAKE_CHAR
+            | MAKE_DIR
+            | MAKE_REG
+            | MAKE_SOCK
+            | MAKE_FIFO
+            | MAKE_BLOCK
+            | MAKE_SYM;
+        if abi >= 2 {
+            writes |= REFER;
+        }
+        if abi >= 3 {
+            writes |= TRUNCATE;
+        }
+        let handled = writes | READ_FILE | READ_DIR;
+
+        let attr = RulesetAttr {
+            handled_access_fs: handled,
+            handled_access_net: 0,
+        };
+        // SAFETY: passes the attribute and its size; the kernel returns a new descriptor.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                &attr as *const RulesetAttr,
+                std::mem::size_of::<RulesetAttr>(),
+                0_u32,
+            )
+        };
+        if fd < 0 {
+            return Err(Error::Unconfined(format!(
+                "a Landlock ruleset cannot be created ({})",
+                std::io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: the kernel just opened `fd`, which nothing else owns.
+        let ruleset = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+
+        let protected = crate::seal::key_directory()
+            .ok()
+            .and_then(|directory| directory.canonicalize().ok());
+
+        allow(&ruleset, Path::new("/"), READ_DIR, true)?;
+        for directory in writable {
+            let canonical = directory
+                .canonicalize()
+                .map_err(|error| Error::Unconfined(format!("{}: {error}", directory.display())))?;
+            if let Some(protected) = &protected
+                && (protected.starts_with(&canonical) || canonical.starts_with(protected))
+            {
+                return Err(Error::Unconfined(format!(
+                    "{} holds or lies in the directory of the base's sealing key, which no \
+                     toolchain child reads or writes",
+                    directory.display()
+                )));
+            }
+            allow(&ruleset, &canonical, handled, true)?;
+        }
+        let file_rights = FILE_RIGHTS & handled;
+        for file in files
+            .iter()
+            .map(PathBuf::as_path)
+            .chain([Path::new("/dev/null")])
+        {
+            allow(&ruleset, file, file_rights, true)?;
+        }
+
+        match &protected {
+            Some(protected) => readable_except(&ruleset, protected)?,
+            None => allow(&ruleset, Path::new("/"), READ_FILE, true)?,
+        }
+        Ok(ruleset)
+    }
+
+    /// Grants reading files beneath everything but `protected`: beneath each entry of every
+    /// directory on the way to it, other than the next directory on the way.
+    fn readable_except(ruleset: &OwnedFd, protected: &Path) -> Result<(), Error> {
+        let mut below = protected;
+        while let Some(directory) = below.parent() {
+            let Ok(entries) = std::fs::read_dir(directory) else {
+                below = directory;
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path == below {
+                    continue;
+                }
+                // An entry that leads into the protected directory, or above it (a symbolic
+                // link to it, or to one of the directories that hold it), would grant it.
+                let Ok(real) = path.canonicalize() else {
+                    continue;
+                };
+                if real.starts_with(protected) || protected.starts_with(&real) {
+                    continue;
+                }
+                allow(ruleset, &real, READ_FILE, false)?;
+            }
+            below = directory;
+        }
+        Ok(())
+    }
+
+    /// Adds the rule granting `rights` beneath `path` (on `path` itself for a file); a path that
+    /// cannot be opened fails the ruleset when `required`, and is skipped otherwise.
+    fn allow(ruleset: &OwnedFd, path: &Path, rights: u64, required: bool) -> Result<(), Error> {
+        let unconfined =
+            |error: std::io::Error| Error::Unconfined(format!("{}: {error}", path.display()));
+        let Ok(name) = CString::new(path.as_os_str().as_bytes()) else {
+            return Err(unconfined(std::io::Error::other(
+                "the path holds a NUL byte",
+            )));
+        };
+        // SAFETY: opens a path-only descriptor of a NUL-terminated path.
+        let fd = unsafe { libc::open(name.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if fd < 0 {
+            let error = std::io::Error::last_os_error();
+            return match required {
+                true => Err(unconfined(error)),
+                false => Ok(()),
+            };
+        }
+        // SAFETY: `fd` was just opened and is owned by nothing else.
+        let parent = unsafe { OwnedFd::from_raw_fd(fd) };
+        let directory = std::fs::metadata(path).is_ok_and(|meta| meta.is_dir());
+        let rights = match directory {
+            true => rights,
+            false => rights & FILE_RIGHTS,
+        };
+        if rights == 0 {
+            return Ok(());
+        }
+        let rule = PathBeneathAttr {
+            allowed_access: rights,
+            parent_fd: parent.as_raw_fd(),
+        };
+        // SAFETY: passes a path-beneath rule over a descriptor this process owns.
+        let added = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_add_rule,
+                ruleset.as_raw_fd(),
+                PATH_BENEATH,
+                &rule as *const PathBeneathAttr,
+                0_u32,
+            )
+        };
+        if added != 0 {
+            let error = std::io::Error::last_os_error();
+            return match required {
+                true => Err(unconfined(error)),
+                false => Ok(()),
+            };
+        }
+        Ok(())
+    }
+}

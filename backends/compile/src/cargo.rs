@@ -1,0 +1,145 @@
+//! How the base runs cargo on a package's crate: which cargo, with which toolchain, as a
+//! toolchain child ([`crate::child`]).
+//!
+//! A package states the toolchain its crate is built with by a channel in a `rust-toolchain.toml`
+//! (or a legacy `rust-toolchain`) of its directory or one above; a crate that pins none is built
+//! with the toolchain the base itself is built with. The base reads that file itself and names the
+//! channel to rustup (`RUSTUP_TOOLCHAIN`), so rustup never reads a package's toolchain file: a
+//! toolchain file that names a `path` would have rustup run the package's own binaries in place
+//! of cargo and rustc, and is refused.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::child::Child;
+
+/// The repository's `rust-toolchain.toml`, which rustup selects for every cargo command in the
+/// tree: the toolchain the base is built with.
+const BASE_TOOLCHAIN: &str = include_str!("../../../rust-toolchain.toml");
+
+/// A child running cargo (the one the process's `CARGO` names, else rustup's in
+/// `$HOME/.cargo/bin`, else `cargo` on the `PATH`) with the toolchain the crate in `directory`
+/// pins ([`toolchain`]), ended once it runs `timeout` or holds `memory` bytes.
+///
+/// # Errors
+///
+/// The crate's toolchain file names no channel, or names a path.
+pub fn child(directory: &Path, timeout: Duration, memory: u64) -> Result<Child, String> {
+    let cargo = std::env::var_os("CARGO")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let home = std::env::var_os("HOME")?;
+            Some(PathBuf::from(home).join(".cargo/bin/cargo"))
+        })
+        .filter(|cargo| cargo.exists())
+        .unwrap_or_else(|| PathBuf::from("cargo"));
+    Ok(Child::new(cargo, timeout, memory).env("RUSTUP_TOOLCHAIN", toolchain(directory)?))
+}
+
+/// The toolchain channel the crate in `directory` is built with: the one the nearest toolchain
+/// file at or above `directory` states, or the base's when there is none.
+///
+/// # Errors
+///
+/// The nearest toolchain file names no channel, names a path, or cannot be read.
+pub fn toolchain(directory: &Path) -> Result<String, String> {
+    let pinned = directory.ancestors().find_map(|ancestor| {
+        ["rust-toolchain.toml", "rust-toolchain"]
+            .into_iter()
+            .map(|name| ancestor.join(name))
+            .find(|file| file.is_file())
+    });
+    let (file, text) = match pinned {
+        Some(file) => {
+            let text = std::fs::read_to_string(&file)
+                .map_err(|error| format!("reading {}: {error}", file.display()))?;
+            (file.display().to_string(), text)
+        }
+        None => (
+            "the base's rust-toolchain.toml".to_owned(),
+            BASE_TOOLCHAIN.to_owned(),
+        ),
+    };
+    channel(&text).ok_or_else(|| {
+        format!(
+            "{file} states no toolchain channel: a package's toolchain is a channel rustup \
+             installs, never a path"
+        )
+    })
+}
+
+/// The channel a toolchain file `text` states: the value of its `[toolchain]` table's
+/// `channel`, or the single line of a legacy file that names a channel alone. A file that names
+/// a `path` states none.
+fn channel(text: &str) -> Option<String> {
+    match text.parse::<toml::Table>() {
+        Ok(table) => {
+            let toolchain = table.get("toolchain")?.as_table()?;
+            if toolchain.contains_key("path") {
+                return None;
+            }
+            toolchain.get("channel")?.as_str().map(str::to_owned)
+        }
+        Err(_) => {
+            let line = text.trim();
+            let named = !line.is_empty()
+                && !line.contains(['/', '\n', ' '])
+                && line
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte));
+            named.then(|| line.to_owned())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BASE_TOOLCHAIN, channel, toolchain};
+
+    /// A toolchain file's channel is the value of its `channel` key, whatever surrounds it, or the
+    /// one line of a legacy file; a file without the key, or one naming a path, states none.
+    #[test]
+    fn a_toolchain_file_states_its_channel_and_never_a_path() {
+        let file = "# The toolchain.\n[toolchain]\nchannel = \"1.99.1\"\ntargets = [\"wasm32\"]\n";
+        assert_eq!(channel(file).as_deref(), Some("1.99.1"));
+        assert_eq!(
+            channel("[toolchain]\n  channel=\"nightly-2026-01-01\"\n").as_deref(),
+            Some("nightly-2026-01-01")
+        );
+        assert_eq!(
+            channel("nightly-2026-01-01\n").as_deref(),
+            Some("nightly-2026-01-01")
+        );
+        assert_eq!(channel("[toolchain]\ncomponents = [\"clippy\"]\n"), None);
+        assert_eq!(channel("[toolchain]\npath = \"/package/tc\"\n"), None);
+        assert_eq!(channel("/package/tc\n"), None);
+        assert!(channel(BASE_TOOLCHAIN).is_some());
+    }
+
+    /// A crate pins the toolchain of the nearest file at or above its directory, a crate under no
+    /// file the base's, and a crate whose file names a path none at all.
+    #[test]
+    fn a_crate_is_built_with_the_toolchain_it_pins() {
+        let root = tempfile::tempdir().unwrap();
+        let crate_directory = root.path().join("workspace/package");
+        std::fs::create_dir_all(&crate_directory).unwrap();
+        assert_eq!(
+            toolchain(&crate_directory),
+            Ok(channel(BASE_TOOLCHAIN).unwrap())
+        );
+
+        std::fs::write(
+            root.path().join("workspace/rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.98.0\"\n",
+        )
+        .unwrap();
+        assert_eq!(toolchain(&crate_directory).as_deref(), Ok("1.98.0"));
+
+        std::fs::write(
+            crate_directory.join("rust-toolchain.toml"),
+            "[toolchain]\npath = \"/package/tc\"\n",
+        )
+        .unwrap();
+        assert!(toolchain(&crate_directory).is_err());
+    }
+}

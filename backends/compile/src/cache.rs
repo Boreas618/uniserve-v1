@@ -7,10 +7,18 @@
 //! root holds every module its packages reach compiles nothing at a first start.
 //!
 //! Publication: a compile job writes into a temporary directory beside the module's place in the
-//! writable root; the cache writes the record [`COMMITTED`] there last, fsyncs every file and
-//! renames the directory into place in one step. Only a directory with the record is a module,
-//! and the record arrives with every file, so a reader never finds a partial module, and a job
-//! interrupted before the rename leaves nothing a reader can find.
+//! writable root; once every process of the job ended, the cache writes the record [`COMMITTED`]
+//! there, seals the directory ([`crate::seal`]: the digest of every file, computed by the base,
+//! tagged under the user's key, and every file and directory made read-only), fsyncs every file
+//! and renames the directory into place in one step. Only a sealed directory with the record is a
+//! module, and the record arrives with every file, so a reader never finds a partial module, and
+//! a job interrupted before the rename leaves nothing a reader can find.
+//!
+//! A reader takes a module by its content, never by its name: a directory of the writable root
+//! is a module only if its seal verifies under the user's key, and one of a read-only root only
+//! if its files are the ones its seal lists ([`Trust::Content`]: such a root is sealed by the
+//! host that compiled it and trusted by the configuration that names it). A directory that does
+//! not verify is no module; the next job of its key replaces it.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -18,6 +26,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::key::Key;
+use crate::seal::{self, Trust};
 use crate::{Error, Result};
 
 /// The record that makes a module directory a committed module.
@@ -80,13 +89,38 @@ impl Cache {
         &self.writable
     }
 
-    /// The directory of the committed module of `key`, in the first root that holds one.
+    /// The directory of the committed module of `key`, in the first root that holds one whose
+    /// seal verifies: by its content in a read-only root, and by its tag under the user's key in
+    /// the writable root.
     pub fn find(&self, key: &Key) -> Option<PathBuf> {
         self.read_only
             .iter()
-            .chain(std::iter::once(&self.writable))
-            .map(|root| root.join(key.as_str()))
-            .find(|directory| directory.join(COMMITTED).is_file())
+            .map(|root| (root, Trust::Content))
+            .chain(std::iter::once((&self.writable, Trust::Host)))
+            .map(|(root, trust)| (root.join(key.as_str()), trust))
+            .find(|(directory, trust)| {
+                directory.join(COMMITTED).is_file()
+                    && seal::verify_tree(directory, &context(key), *trust).is_ok()
+            })
+            .map(|(directory, _)| directory)
+    }
+
+    /// Verifies the module in `directory`, one a cache found ([`Self::find`]), right before a
+    /// reader loads it: its files are still the ones its seal lists for the key the directory is
+    /// named by. The seal's tag was verified when the module was found.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Constants`] for a directory not named by a key; [`Error::Seal`] for a module
+    /// whose files are not its seal's.
+    pub fn verify(directory: &Path) -> Result<()> {
+        let name = directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let key = Key::parse(name)?;
+        seal::verify_tree(directory, &context(&key), Trust::Content)?;
+        Ok(())
     }
 
     /// The toolchain identity the first read-only root that records one was compiled with: what
@@ -145,9 +179,7 @@ impl Cache {
             key.as_str(),
             std::process::id()
         ));
-        if staged.exists() {
-            std::fs::remove_dir_all(&staged).map_err(|error| Error::io(&staged, error))?;
-        }
+        seal::remove_tree(&staged).map_err(|error| Error::io(&staged, error))?;
         std::fs::create_dir_all(&staged).map_err(|error| Error::io(&staged, error))?;
         Ok(staged)
     }
@@ -160,12 +192,17 @@ impl Cache {
     }
 
     /// Publishes the module a job wrote into `staged` as the module of `key`, with `record`:
-    /// the record is written last, every file synced, and the directory renamed into place in
-    /// one step. A module another process published first is kept, and `staged` removed.
+    /// the record is written, the directory sealed and every file synced, and the directory
+    /// renamed into place in one step. A module another process published first is kept, and
+    /// `staged` removed; a directory at the module's place that is no module (one that does not
+    /// verify, or that holds no record) is removed first. The caller holds the key
+    /// ([`Self::hold`]) and every writer of `staged` ended.
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] when a file cannot be written, synced or renamed.
+    /// [`Error::Seal`] when `staged` holds anything but regular files and directories (a named
+    /// pipe, a socket, a device, a symbolic link, a hard link); [`Error::Io`] when a file cannot
+    /// be written, synced or renamed.
     pub fn publish(&self, key: &Key, staged: &Path, record: &Record) -> Result<PathBuf> {
         let place = self.writable.join(key.as_str());
 
@@ -176,11 +213,26 @@ impl Cache {
         let text = serde_json::to_vec_pretty(record).expect("a record serializes");
         let committed = staged.join(COMMITTED);
         std::fs::write(&committed, text).map_err(|error| Error::io(&committed, error))?;
+        seal::seal_tree(staged, &context(key))?;
         sync_tree(staged)?;
 
-        if place.join(COMMITTED).is_file() {
-            std::fs::remove_dir_all(staged).map_err(|error| Error::io(staged, error))?;
+        if place.join(COMMITTED).is_file()
+            && seal::verify_tree(&place, &context(key), Trust::Host).is_ok()
+        {
+            seal::remove_tree(staged).map_err(|error| Error::io(staged, error))?;
             return Ok(place);
+        }
+        if std::fs::symlink_metadata(&place).is_ok() {
+            // No module, and in the way of one: moved aside in one step, so no reader finds it
+            // half removed, then removed.
+            let aside = self.writable.join(format!(
+                "{TEMPORARY}{}-{}-replaced",
+                key.as_str(),
+                std::process::id()
+            ));
+            seal::remove_tree(&aside).map_err(|error| Error::io(&aside, error))?;
+            std::fs::rename(&place, &aside).map_err(|error| Error::io(&place, error))?;
+            seal::remove_tree(&aside).map_err(|error| Error::io(&aside, error))?;
         }
         std::fs::rename(staged, &place).map_err(|error| Error::io(&place, error))?;
         File::open(&self.writable)
@@ -190,7 +242,14 @@ impl Cache {
     }
 }
 
-/// Syncs every file under `directory` and the directory itself.
+/// What a module's seal is bound to: its key, so a module renamed to another key's place is no
+/// module of that key.
+fn context(key: &Key) -> String {
+    format!("compiled module {}", key.as_str())
+}
+
+/// Syncs every file under `directory` and the directory itself: a sealed directory, which holds
+/// only regular files and directories.
 fn sync_tree(directory: &Path) -> Result<()> {
     for entry in std::fs::read_dir(directory).map_err(|error| Error::io(directory, error))? {
         let path = entry.map_err(|error| Error::io(directory, error))?.path();

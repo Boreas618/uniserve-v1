@@ -157,12 +157,31 @@ def stated(
     }
 
 
+def workspace_caches(workspace: pathlib.Path) -> None:
+    """Keep Triton's own directories in the job's ``workspace``.
+
+    Triton caches each compilation in its cache directory and, on a later
+    compilation of the same source and options, returns the files it finds
+    there without checking them; it also reads kernels to override from a
+    directory of its own. The defaults of all of them lie in the user's home
+    (``~/.triton``), which every job of the host would share: a job compiles
+    from its own sources alone, so each keeps them in its workspace, which the
+    compile cache removes with the job.
+    """
+    home = workspace / ".triton"
+    triton.knobs.cache.home_dir = str(workspace)
+    triton.knobs.cache.dir = str(home / "cache")
+    triton.knobs.cache.dump_dir = str(home / "dump")
+    triton.knobs.cache.override_dir = str(home / "override")
+
+
 def build(request: Request) -> None:
     """Compile the source and constants ``request`` names into its output
     directory.
     """  # noqa: D205
     if request.kernel is None:
         raise SystemExit(f"{request.key}: a Triton source names its kernel")
+    workspace_caches(request.package)
     compilation = stated(
         importlib.import_module(request.module),
         request.kernel,
