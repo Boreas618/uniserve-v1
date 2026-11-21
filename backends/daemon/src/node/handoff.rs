@@ -30,7 +30,7 @@ use crate::updates::{Updater, spawn_advancer};
 /// The formats of the handoff this build writes and reads.
 pub(crate) const FORMATS: service::Versions = service::Versions::one(2);
 
-/// The option of `uniserve serve` that names the handoff's descriptor in the next image.
+/// The option of `evoserve serve` that names the handoff's descriptor in the next image.
 pub const OPTION: &str = "exec";
 
 /// The change an exec serves, which the next image converges.
@@ -86,7 +86,7 @@ pub(crate) struct StreamHandoff {
 /// Environment variable carrying the monotonic nanosecond timestamp right before `fexecve`, so
 /// the next image logs the exact kernel `fexecve` + startup latency (`exec_to_resume_ms`) without
 /// altering the serialized [`Handoff`] format.
-const EXEC_MONO_NS_ENV: &str = "UNISERVE_EXEC_MONO_NS";
+const EXEC_MONO_NS_ENV: &str = "EVOSERVE_EXEC_MONO_NS";
 
 fn monotonic_ns() -> u64 {
     let mut ts = libc::timespec {
@@ -591,7 +591,7 @@ fn exec_with(
     let mut arguments = vec![
         std::env::args_os()
             .next()
-            .unwrap_or_else(|| "uniserve".into()),
+            .unwrap_or_else(|| "evoserve".into()),
     ];
     arguments.extend(service::logging::arguments().into_iter().map(Into::into));
     arguments.extend(

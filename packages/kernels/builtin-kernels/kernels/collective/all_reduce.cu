@@ -63,7 +63,7 @@ __device__ __forceinline__ void gpu_mc_barrier(
   __syncthreads();
 }
 
-__global__ void __launch_bounds__(512) uniserve_ar_oneshot_f32(
+__global__ void __launch_bounds__(512) evoserve_ar_oneshot_f32(
     const void* __restrict__ src_ptr,
     void* __restrict__ dst_ptr,
     void* __restrict__ uc_buf0,
@@ -138,7 +138,7 @@ __global__ void __launch_bounds__(512) uniserve_ar_oneshot_f32(
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 
-__global__ void __launch_bounds__(512) uniserve_ar_oneshot_bf16(
+__global__ void __launch_bounds__(512) evoserve_ar_oneshot_bf16(
     const void* __restrict__ src_ptr,
     void* __restrict__ dst_ptr,
     void* __restrict__ uc_buf0,
@@ -213,7 +213,7 @@ __global__ void __launch_bounds__(512) uniserve_ar_oneshot_bf16(
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 
-__global__ void __launch_bounds__(512) uniserve_ar_twoshot_f32(
+__global__ void __launch_bounds__(512) evoserve_ar_twoshot_f32(
     const void* __restrict__ src_ptr,
     void* __restrict__ dst_ptr,
     void* __restrict__ uc_buf,
@@ -313,7 +313,7 @@ __global__ void __launch_bounds__(512) uniserve_ar_twoshot_f32(
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 
-__global__ void __launch_bounds__(512) uniserve_ar_twoshot_bf16(
+__global__ void __launch_bounds__(512) evoserve_ar_twoshot_bf16(
     const void* __restrict__ src_ptr,
     void* __restrict__ dst_ptr,
     void* __restrict__ uc_buf,
@@ -431,7 +431,7 @@ constexpr int64_t kLocalBytes = 1024;
 constexpr unsigned kThreads = 512;
 constexpr int kMaxCtas = 128;
 
-int32_t refuse(uniserve_all_reduce_call* call, const char* message) {
+int32_t refuse(evoserve_all_reduce_call* call, const char* message) {
   std::snprintf(call->error, sizeof(call->error), "%s", message);
   return 1;
 }
@@ -472,7 +472,7 @@ cudaError_t launch_pdl(void (*kernel)(Args...), int grid, cudaStream_t stream, A
   return cudaLaunchKernelEx(&config, kernel, args...);
 }
 
-int32_t launch(uniserve_all_reduce_call* call, cudaStream_t stream) {
+int32_t launch(evoserve_all_reduce_call* call, cudaStream_t stream) {
   if (call->count <= 0) {
     return 0;
   }
@@ -488,10 +488,10 @@ int32_t launch(uniserve_all_reduce_call* call, cudaStream_t stream) {
 
   bool is_bf16 = false;
   int64_t elem_bytes = 0;
-  if (call->dtype == UNISERVE_DTYPE_BF16 && call->count % 8 == 0) {
+  if (call->dtype == EVOSERVE_DTYPE_BF16 && call->count % 8 == 0) {
     is_bf16 = true;
     elem_bytes = 2;
-  } else if (call->dtype == UNISERVE_DTYPE_F32 && call->count % 4 == 0) {
+  } else if (call->dtype == EVOSERVE_DTYPE_F32 && call->count % 4 == 0) {
     is_bf16 = false;
     elem_bytes = 4;
   } else {
@@ -512,7 +512,7 @@ int32_t launch(uniserve_all_reduce_call* call, cudaStream_t stream) {
     auto* mc_flag = reinterpret_cast<uint64_t*>(mc + kFlagBaseOffset + kOneShotFlagOffset);
     auto* uc_flag = reinterpret_cast<uint64_t*>(uc + kFlagBaseOffset + kOneShotFlagOffset);
     auto* state = reinterpret_cast<uint64_t*>(local + kLocalOneShotOffset);
-    auto kernel = is_bf16 ? uniserve_ar_oneshot_bf16 : uniserve_ar_oneshot_f32;
+    auto kernel = is_bf16 ? evoserve_ar_oneshot_bf16 : evoserve_ar_oneshot_f32;
     const int64_t n_u4 = is_bf16 ? (call->count >> 3) : (call->count >> 2);
     const int64_t needed_ctas = (n_u4 + kThreads - 1) / kThreads;
     int oneshot_grid = needed_ctas < 1 ? 1 : (needed_ctas < grid ? static_cast<int>(needed_ctas) : grid);
@@ -527,7 +527,7 @@ int32_t launch(uniserve_all_reduce_call* call, cudaStream_t stream) {
   auto* mc_flag = reinterpret_cast<uint64_t*>(mc + kFlagBaseOffset + kTwoShotFlagOffset);
   auto* uc_flag = reinterpret_cast<uint64_t*>(uc + kFlagBaseOffset + kTwoShotFlagOffset);
   auto* state = reinterpret_cast<uint64_t*>(local + kLocalTwoShotOffset);
-  auto kernel = is_bf16 ? uniserve_ar_twoshot_bf16 : uniserve_ar_twoshot_f32;
+  auto kernel = is_bf16 ? evoserve_ar_twoshot_bf16 : evoserve_ar_twoshot_f32;
   const int64_t chunk_elems = kTwoShotBytes / elem_bytes;
   for (int64_t offset_elems = 0; offset_elems < call->count; offset_elems += chunk_elems) {
     const int64_t this_elems =
@@ -547,7 +547,7 @@ int32_t launch(uniserve_all_reduce_call* call, cudaStream_t stream) {
 
 }  // namespace
 
-extern "C" int32_t uniserve_launch(uniserve_all_reduce_call* call, void* stream) {
+extern "C" int32_t evoserve_launch(evoserve_all_reduce_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }

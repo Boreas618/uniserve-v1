@@ -32,9 +32,9 @@ serving main process promotes the standby in place of a relaunch, and the
 request continues on it.
 
 Which main process serves before and after a kill is what the leader states
-of the replica each second (:func:`uniserve_testing.admin.replica`): the
-serving process's launch generation (``uniserve_replica_generation``) and
-the parked standby's (``uniserve_replica_standby_generation``), which a
+of the replica each second (:func:`evoserve_testing.admin.replica`): the
+serving process's launch generation (``evoserve_replica_generation``) and
+the parked standby's (``evoserve_replica_standby_generation``), which a
 promotion makes the serving one; the ``process`` events name the process of
 each launch generation. Each test's deployment runs a Storage Server of its
 own.
@@ -49,10 +49,10 @@ from typing import Any
 
 import httpx
 import pytest
-from uniserve_testing import admin, chat, client
-from uniserve_testing.assets import CHECKPOINTS
-from uniserve_testing.deployments import Deployments
-from uniserve_testing.packages import Config, merged
+from evoserve_testing import admin, chat, client
+from evoserve_testing.assets import CHECKPOINTS
+from evoserve_testing.deployments import Deployments
+from evoserve_testing.packages import Config, merged
 
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen3")]
 

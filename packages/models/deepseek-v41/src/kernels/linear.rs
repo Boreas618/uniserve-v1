@@ -1,17 +1,17 @@
 //! Quantization, block-scaled MXFP8 and BF16 linear projections, and bounded SwiGLU kernels.
 
-use uniserve::compute::{self, Arg, Grid, Source, Value};
-use uniserve::kernel::Kernel;
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result, register};
+use evoserve::compute::{self, Arg, Grid, Source, Value};
+use evoserve::kernel::Kernel;
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, register};
 
 use super::{HC_ROPE_QUANT_SM100, Param, device_sms, is_sm100, launch, warps};
 
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` dense MXFP8 GEMM cubins.
 const BLOCK_LINEAR_SM100: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("block_linear_sm100_build.py", "block_linear_sm100_build.py"),
-        uniserve::kernel_file!("block_linear_sm100.cu", "block_linear_sm100.cu"),
+        evoserve::kernel_file!("block_linear_sm100_build.py", "block_linear_sm100_build.py"),
+        evoserve::kernel_file!("block_linear_sm100.cu", "block_linear_sm100.cu"),
     ],
     module: "block_linear_sm100_build",
 };

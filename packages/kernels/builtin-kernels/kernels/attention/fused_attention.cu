@@ -2,12 +2,12 @@
 //
 // Fused attention pre- and post-processing BF16 CUDA kernels:
 //
-// 1. `uniserve_rope_kv_stage_bf16`:
+// 1. `evoserve_rope_kv_stage_bf16`:
 //    Fuses Q/K per-head RMSNorm + split-half partial/full RoPE + paged K/V cache write
 //    (including page initialization flags) + verification query right-alignment staging
 //    into a single launch (1 warp = 32 threads per `(token, head)`).
 //
-// 2. `uniserve_gated_scatter_bf16`:
+// 2. `evoserve_gated_scatter_bf16`:
 //    Fuses verification output left-alignment un-staging (zeroing padding tokens past
 //    `queries[row]`) + sigmoid output gating `attended * sigmoid(gate)` into a single
 //    launch (1 warp = 32 threads per 256-element tile of one token).
@@ -149,7 +149,7 @@ __device__ __forceinline__ void norm_rope_head_bf16(
 }  // namespace
 
 // Grid: `(tokens, q_heads + kv_heads, 1)`, Block: `32` threads (1 warp).
-extern "C" __global__ void __launch_bounds__(32) uniserve_rope_kv_stage_bf16(
+extern "C" __global__ void __launch_bounds__(32) evoserve_rope_kv_stage_bf16(
     const __nv_bfloat16* __restrict__ query,
     const __nv_bfloat16* __restrict__ key,
     const __nv_bfloat16* __restrict__ value,
@@ -299,7 +299,7 @@ extern "C" __global__ void __launch_bounds__(32) uniserve_rope_kv_stage_bf16(
 }
 
 // Grid: `(tokens, ceil(width / 256), 1)`, Block: `32` threads (1 warp, 8 elements/lane).
-extern "C" __global__ void __launch_bounds__(32) uniserve_gated_scatter_bf16(
+extern "C" __global__ void __launch_bounds__(32) evoserve_gated_scatter_bf16(
     const __nv_bfloat16* __restrict__ attended,
     const __nv_bfloat16* __restrict__ gate,
     const uint32_t* __restrict__ queries,

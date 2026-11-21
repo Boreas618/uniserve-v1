@@ -1,7 +1,7 @@
 //! Anonymous shared-memory files (`memfd_create`) carrying a connection's buffered bytes across
 //! an in-place daemon `exec`.
 //!
-//! [`uniserve_core::connections::Connections`] holds every connection's unconsumed received
+//! [`evoserve_core::connections::Connections`] holds every connection's unconsumed received
 //! bytes and unwritten response bytes; the handover writes each into a memfd of its own, whose
 //! descriptor the next image inherits, so the handoff file carries none of them. The next image
 //! reads them back into the machine it restores ([`take`]).

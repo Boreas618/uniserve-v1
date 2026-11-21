@@ -1,6 +1,6 @@
 # Mooncake
 
-UniServe uses three parts of Mooncake 0.3.13.post1, the release the workspace's `mooncake_store` binding pins: Mooncake Store, the pool of host memory across nodes that keeps the pages of the buffer pools' host KV caches (`kv_cache_config.mooncake`); its master's KV events, which the cluster directory follows to know which pages the store holds (`kv_cache_config.mooncake.events`); and the Transfer Engine, one of the two transports a handoff's pages cross hosts by (`storage_config.handoff_transports`, beside [NIXL](nixl.md)). Building UniServe needs no Mooncake installation: every part is loaded at run time, and a host that uses none of them never loads Mooncake.
+EvoServe uses three parts of Mooncake 0.3.13.post1, the release the workspace's `mooncake_store` binding pins: Mooncake Store, the pool of host memory across nodes that keeps the pages of the buffer pools' host KV caches (`kv_cache_config.mooncake`); its master's KV events, which the cluster directory follows to know which pages the store holds (`kv_cache_config.mooncake.events`); and the Transfer Engine, one of the two transports a handoff's pages cross hosts by (`storage_config.handoff_transports`, beside [NIXL](nixl.md)). Building EvoServe needs no Mooncake installation: every part is loaded at run time, and a host that uses none of them never loads Mooncake.
 
 ## Provisioning
 
@@ -16,7 +16,7 @@ A Transfer Server whose host lacks `libtransfer_engine.so`, or whose library lac
 
 ## Mooncake Store and its events
 
-The connector names a page's object `uniserve_{page key}_{pool layout}_{kv head offset}-{kv head count}` in hexadecimal, one object per page, rank part and representation, and never removes one: the master evicts objects. Run the master with its event publisher to let routing see the store's pages:
+The connector names a page's object `evoserve_{page key}_{pool layout}_{kv head offset}-{kv head count}` in hexadecimal, one object per page, rank part and representation, and never removes one: the master evicts objects. Run the master with its event publisher to let routing see the store's pages:
 
 ```sh
 mooncake_master --rpc_port=50051 --enable_kv_events \
@@ -31,7 +31,7 @@ master = "10.0.0.1:50051"
 events = "10.0.0.1:50053"
 ```
 
-The leader node's Storage Server, which holds the cluster directory, subscribes to the publisher when it starts and connects again whenever the connection fails. The master publishes each object it stores or removes as an event of a ZMQ batch (three frames: an empty topic, the batch's sequence number, eight bytes big-endian from 1, and a MessagePack `[timestamp_ms, [event, ...], dp_rank]`); the directory reads each event's `event_type` (`stored` or `removed`), `object_key` and `medium`, skips an object whose key is not a page of UniServe's, and holds a page while any object of its key stands on any medium. A batch numbered below the last one is a master that restarted, and the directory forgets the store's pages until the new master's events state them again. The directory keeps no other record of the store: the master owns its objects, and a pull or a prefetch asks the store itself. A page the directory still names after the store evicted it is computed by the request that wanted it.
+The leader node's Storage Server, which holds the cluster directory, subscribes to the publisher when it starts and connects again whenever the connection fails. The master publishes each object it stores or removes as an event of a ZMQ batch (three frames: an empty topic, the batch's sequence number, eight bytes big-endian from 1, and a MessagePack `[timestamp_ms, [event, ...], dp_rank]`); the directory reads each event's `event_type` (`stored` or `removed`), `object_key` and `medium`, skips an object whose key is not a page of EvoServe's, and holds a page while any object of its key stands on any medium. A batch numbered below the last one is a master that restarted, and the directory forgets the store's pages until the new master's events state them again. The directory keeps no other record of the store: the master owns its objects, and a pull or a prefetch asks the store itself. A page the directory still names after the store evicted it is computed by the request that wanted it.
 
 ## Transfer Engine
 
@@ -41,4 +41,4 @@ A span between two hosts states its transport (`Region::Remote`, `sdk/storage/sr
 
 Device storage is registered through its dma-buf (`cuMemGetHandleForAddressRange`, `ibv_reg_dmabuf_mr`): the `storage-server` command states `WITH_NVIDIA_PEERMEM=0` in its process before any thread starts, which its Transfer Server and its calibration step hold, since the server's device storage is CUDA VMM allocations, which the engine's default registration of the address through `nvidia-peermem` refuses. The engine registers every range for remote writes, which a read-only mapping cannot grant, so a read-only host tensor (weights kept in host storage) crosses hosts over NIXL alone. A span over Mooncake is the engine's to carry: no fabric handle replaces it, as one does for NIXL on hosts of one NVLink fabric.
 
-The Transfer Server paces the engine's transfers at the rate of the engine's own READs into each end of the host, which the host's transfer calibration states (`uniserve storage-server calibrate --mooncake-reads`: two engines of the step READ host storage into host storage and each GPU through the host's RDMA ports, `docs/configuration.md` under `storage_config`); a host whose calibration states no such rate fails each task that crosses hosts over Mooncake. Between two GB200 hosts over two InfiniBand NDR adapters, the engine wrote GPU storage into the other host's GPU at 77.9 GB/s and read it at 78.5 GB/s.
+The Transfer Server paces the engine's transfers at the rate of the engine's own READs into each end of the host, which the host's transfer calibration states (`evoserve storage-server calibrate --mooncake-reads`: two engines of the step READ host storage into host storage and each GPU through the host's RDMA ports, `docs/configuration.md` under `storage_config`); a host whose calibration states no such rate fails each task that crosses hosts over Mooncake. Between two GB200 hosts over two InfiniBand NDR adapters, the engine wrote GPU storage into the other host's GPU at 77.9 GB/s and read it at 78.5 GB/s.

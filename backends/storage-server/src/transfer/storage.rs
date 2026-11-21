@@ -31,7 +31,7 @@ use std::sync::{Arc, OnceLock};
 
 use ::storage::protocol::LinkEnd;
 use platform::{DeviceId, PeerMapping, Protection, ShareableHandle};
-use uniserve::kv::Transport;
+use evoserve::kv::Transport;
 
 use super::devices::Gpus;
 use super::network::Network;

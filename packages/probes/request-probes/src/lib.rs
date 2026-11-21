@@ -21,7 +21,7 @@
 //! A deployment's package registered at `latency` or `requests` covers the built-in one, as at
 //! every key.
 
-use uniserve::prelude::*;
+use evoserve::prelude::*;
 
 /// Time to first token and inter-token latency.
 pub struct Latency;
@@ -83,7 +83,7 @@ pub fn register() {
 #[cfg(test)]
 mod tests {
     use registry::{Budget, Closed, Kind, Record, Runtime, Sample, Unread};
-    use uniserve::probe::Function;
+    use evoserve::probe::Function;
 
     const MS: u64 = 1_000_000;
 

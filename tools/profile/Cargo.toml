@@ -9,7 +9,7 @@ publish = false
 path = "src/lib.rs"
 
 [[bin]]
-name = "uniserve-profile"
+name = "evoserve-profile"
 path = "src/main.rs"
 
 [dependencies]

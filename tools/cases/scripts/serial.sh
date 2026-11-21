@@ -15,8 +15,8 @@
 # <output root>/<selection>.driver.log. The runner ends when every line is done and the file
 # `serial.stop` exists; otherwise it waits for more lines.
 set -uo pipefail
-REPO=${UNISERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
-ARTIFACTS=${UNISERVE_ARTIFACTS_DIR:-$REPO/artifacts}
+REPO=${EVOSERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
+ARTIFACTS=${EVOSERVE_ARTIFACTS_DIR:-$REPO/artifacts}
 C=$ARTIFACTS/cases
 log=$C/serial.log
 

@@ -1,6 +1,6 @@
-//! Typed subprocess IPC protocol for `uniserve-download`.
+//! Typed subprocess IPC protocol for `evoserve-download`.
 //!
-//! The supervisor spawns `uniserve-download` over a dedicated Unix `socketpair` carrying
+//! The supervisor spawns `evoserve-download` over a dedicated Unix `socketpair` carrying
 //! MessagePack-encoded [`Request`] and [`Response`] frames on [`service::Connection`], paired with
 //! a lifeline pipe (`--lifeline`) and an exit-reason memory file (`service::exit_reason`).
 //!
@@ -41,7 +41,7 @@ pub const HEARTBEAT: Duration = Duration::from_secs(1);
 /// this silent is wedged rather than slow.
 pub const SILENCE: Duration = Duration::from_secs(60);
 
-/// One typed request sent over [`service::Connection`] to `uniserve-download`.
+/// One typed request sent over [`service::Connection`] to `evoserve-download`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
     /// Health check verifying the child process is alive.
@@ -63,7 +63,7 @@ pub enum Request {
     },
 }
 
-/// One typed response sent over [`service::Connection`] by `uniserve-download`.
+/// One typed response sent over [`service::Connection`] by `evoserve-download`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Response {
     Pong,
@@ -103,7 +103,7 @@ impl Message for Response {
     }
 }
 
-/// Dispatcher executing [`Request`]s against a [`CheckpointResolver`] inside `uniserve-download`.
+/// Dispatcher executing [`Request`]s against a [`CheckpointResolver`] inside `evoserve-download`.
 #[derive(Default)]
 pub struct Service {
     resolver: CheckpointResolver,
@@ -311,7 +311,7 @@ impl Lifeline {
     }
 }
 
-/// Reusable handle to a supervised `uniserve-download` child process speaking typed MessagePack
+/// Reusable handle to a supervised `evoserve-download` child process speaking typed MessagePack
 /// frames over a Unix socketpair.
 pub struct Client {
     child: Child,
@@ -321,7 +321,7 @@ pub struct Client {
 }
 
 impl Client {
-    /// Spawns `executable` (`uniserve-download`) with a Unix socketpair, lifeline pipe, and
+    /// Spawns `executable` (`evoserve-download`) with a Unix socketpair, lifeline pipe, and
     /// `service::exit_reason` memory file.
     ///
     /// # Errors
@@ -390,7 +390,7 @@ impl Client {
         })
     }
 
-    /// Process ID of the running `uniserve-download` child.
+    /// Process ID of the running `evoserve-download` child.
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
@@ -422,7 +422,7 @@ impl Client {
                     if remaining.is_zero() {
                         self.end();
                         return Err(Error::Protocol(format!(
-                            "uniserve-download sent nothing for {SILENCE:?}; it was ended"
+                            "evoserve-download sent nothing for {SILENCE:?}; it was ended"
                         )));
                     }
                     if let Err(error) = self.connection.wait(remaining) {

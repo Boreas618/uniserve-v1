@@ -88,13 +88,13 @@ __device__ __forceinline__ int32_t tiles_of(int32_t count, int32_t tile_tokens) 
 /// extent belongs to no token: it is not counted into a tile, it receives no permuted row, and the
 /// map states it as `-2` rather than letting a reader dereference an index that names nothing.
 /// A null count states no count, and every row is live.
-__device__ __forceinline__ int64_t live_routes(const uniserve_moe_sort_call& call) {
+__device__ __forceinline__ int64_t live_routes(const evoserve_moe_sort_call& call) {
   const int64_t expanded = call.tokens * call.top;
   return call.live_tokens == nullptr ? expanded : call.live_tokens[0] * call.top;
 }
 
 /// The local expert of one route of a live row, or -1 when this rank does not hold it.
-__device__ __forceinline__ int32_t local_expert_of(const uniserve_moe_sort_call& call,
+__device__ __forceinline__ int32_t local_expert_of(const evoserve_moe_sort_call& call,
                                                    int64_t route) {
   const int64_t local = static_cast<int64_t>(call.ids[route]) - call.local_offset;
   return (local >= 0 && local < call.local_experts) ? static_cast<int32_t>(local) : -1;
@@ -115,7 +115,7 @@ __device__ __forceinline__ void slice_of(int64_t first, int64_t past, int warp, 
 /// Counts the routes of `[first, past)` into each warp's row of `warp_counts`, then turns the rows
 /// into where each warp's slice starts within the chunk, and leaves the chunk's counts in `totals`.
 /// When `prezeroed` is true, `warp_counts` has already been zeroed and synchronized before `pdl_wait`.
-__device__ __forceinline__ void count_chunk(const uniserve_moe_sort_call& call, int64_t first,
+__device__ __forceinline__ void count_chunk(const evoserve_moe_sort_call& call, int64_t first,
                                             int64_t past, int64_t live, int32_t* warp_counts,
                                             int32_t* totals, bool prezeroed = false) {
   const int local_experts = static_cast<int>(call.local_experts);
@@ -156,7 +156,7 @@ __device__ __forceinline__ void count_chunk(const uniserve_moe_sort_call& call, 
 
 /// Writes each expert's first tile into `bases` from the counts in `totals`, the tile metadata, the
 /// two scalars and the padding rows of each expert's last tile.
-__device__ __forceinline__ void write_tiles(const uniserve_moe_sort_call& call,
+__device__ __forceinline__ void write_tiles(const evoserve_moe_sort_call& call,
                                             const int32_t* totals, int32_t* bases) {
   const int local_experts = static_cast<int>(call.local_experts);
   const int32_t tile_tokens = static_cast<int32_t>(call.tile_tokens);
@@ -288,7 +288,7 @@ __device__ __forceinline__ void write_tiles(const uniserve_moe_sort_call& call,
 
 /// Places the routes of `[first, past)`: `warp_counts` holds where each warp's slice starts within
 /// the chunk, and `starts` the first permuted row of each expert for this chunk.
-__device__ __forceinline__ void place_chunk(const uniserve_moe_sort_call& call, int64_t first,
+__device__ __forceinline__ void place_chunk(const evoserve_moe_sort_call& call, int64_t first,
                                             int64_t past, int64_t live, int32_t* warp_counts,
                                             const int32_t* starts) {
   const int local_experts = static_cast<int>(call.local_experts);
@@ -324,7 +324,7 @@ __device__ __forceinline__ void place_chunk(const uniserve_moe_sort_call& call, 
 }
 
 /// A whole batch of at most `kChunk` routes.
-__global__ void __launch_bounds__(kThreads) sort_block_kernel(uniserve_moe_sort_call call) {
+__global__ void __launch_bounds__(kThreads) sort_block_kernel(evoserve_moe_sort_call call) {
   extern __shared__ int32_t shared[];
   const int local_experts = static_cast<int>(call.local_experts);
   int32_t* warp_counts = shared;
@@ -355,7 +355,7 @@ __global__ void __launch_bounds__(kThreads) sort_block_kernel(uniserve_moe_sort_
 }
 
 /// The chunk `blockIdx.x` owns, as `[first, past)`.
-__device__ __forceinline__ void chunk_of(const uniserve_moe_sort_call& call, int64_t* first,
+__device__ __forceinline__ void chunk_of(const evoserve_moe_sort_call& call, int64_t* first,
                                          int64_t* past) {
   const int64_t expanded = call.tokens * call.top;
   *first = static_cast<int64_t>(blockIdx.x) * kChunk;
@@ -363,7 +363,7 @@ __device__ __forceinline__ void chunk_of(const uniserve_moe_sort_call& call, int
 }
 
 /// The first of three launches: each chunk's counts, at the head of its own routes in the map.
-__global__ void __launch_bounds__(kThreads) sort_count_kernel(uniserve_moe_sort_call call) {
+__global__ void __launch_bounds__(kThreads) sort_count_kernel(evoserve_moe_sort_call call) {
   extern __shared__ int32_t shared[];
   const int local_experts = static_cast<int>(call.local_experts);
   int32_t* warp_counts = shared;
@@ -387,7 +387,7 @@ __global__ void __launch_bounds__(kThreads) sort_count_kernel(uniserve_moe_sort_
 }
 
 /// The second: turns each chunk's counts into its first row in each expert, and writes the tiles.
-__global__ void __launch_bounds__(kThreads) sort_tiles_kernel(uniserve_moe_sort_call call,
+__global__ void __launch_bounds__(kThreads) sort_tiles_kernel(evoserve_moe_sort_call call,
                                                               int chunks) {
   extern __shared__ int32_t shared[];
   const int local_experts = static_cast<int>(call.local_experts);
@@ -419,7 +419,7 @@ __global__ void __launch_bounds__(kThreads) sort_tiles_kernel(uniserve_moe_sort_
 }
 
 /// The third: each chunk reads its row before it overwrites the routes that row sits in.
-__global__ void __launch_bounds__(kThreads) sort_place_kernel(uniserve_moe_sort_call call) {
+__global__ void __launch_bounds__(kThreads) sort_place_kernel(evoserve_moe_sort_call call) {
   extern __shared__ int32_t shared[];
   const int local_experts = static_cast<int>(call.local_experts);
   int32_t* warp_counts = shared;
@@ -447,7 +447,7 @@ __global__ void __launch_bounds__(kThreads) sort_place_kernel(uniserve_moe_sort_
 
 }  // namespace
 
-int32_t uniserve_moe_sort_launch(const uniserve_moe_sort_call* call, void* stream) {
+int32_t evoserve_moe_sort_launch(const evoserve_moe_sort_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }

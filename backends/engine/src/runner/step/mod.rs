@@ -204,8 +204,8 @@ use nn::TokenBatch;
 use platform::Stream;
 use service::span::{self, Stage};
 use tensor::{DType, Shape, Tensor};
-use uniserve::sampling::commit::COMMIT_FIELDS;
-use uniserve::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
+use evoserve::sampling::commit::COMMIT_FIELDS;
+use evoserve::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
 
 use self::columns::{Column, Layout, Refusal};
 use self::content::ContentState;
@@ -1312,7 +1312,7 @@ impl StepRunner {
     }
 
     /// Scores `tokens` under `logits` (`[rows, vocabulary]`): the `logprobs` operator
-    /// (`uniserve::sampling::Logprobs`), into the outputs of [`StepRunner::scores`], in the order
+    /// (`evoserve::sampling::Logprobs`), into the outputs of [`StepRunner::scores`], in the order
     /// a step's outputs state them.
     pub(crate) fn score_logits(&self, logits: &Tensor, tokens: &Tensor) -> Result<Vec<Tensor>> {
         let rows = tokens.dims().first().copied().unwrap_or(0);
@@ -1340,7 +1340,7 @@ impl StepRunner {
     }
 
     /// Commits a step's chosen tokens into the slots' device state: the `slot_commit` operator
-    /// (`uniserve::sampling::SlotCommit`) over the step's commit rows `table`,
+    /// (`evoserve::sampling::SlotCommit`) over the step's commit rows `table`,
     /// `[COMMIT_FIELDS, rows]` I32, each row's task columns and the slots' state, the penalty
     /// counts the runner's slots keep among it.
     #[expect(
@@ -1965,7 +1965,7 @@ pub(super) struct Prepared {
 
 impl StepRunner {
     /// The inputs of a step of `rows` rows and `tokens` tokens from the requests' progress on
-    /// the device: the base's call of `prepare_inputs` (`uniserve::progress`), which a forward
+    /// the device: the base's call of `prepare_inputs` (`evoserve::progress`), which a forward
     /// issues before anything that reads its inputs. Each row's progress row, random stream and
     /// staged ids are the host's columns ([`Column::Progress`], [`Column::Seeds`],
     /// [`Column::StagedIds`], with [`Column::Positions`] and [`Column::SlotMapping`] the staged

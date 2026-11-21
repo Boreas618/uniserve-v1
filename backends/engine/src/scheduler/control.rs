@@ -6,8 +6,8 @@ use std::time::Instant;
 use crossbeam_channel::Sender;
 use proto::request::{Event, FinishReason, Lend, MigrationCause, RequestId};
 use storage::runtime::{self, Lender, OwnerId};
-use uniserve::kv::{Medium, Path};
-use uniserve::schedule::{BlockId, Victim};
+use evoserve::kv::{Medium, Path};
+use evoserve::schedule::{BlockId, Victim};
 
 use super::Scheduler;
 use super::kv::{self, Step};

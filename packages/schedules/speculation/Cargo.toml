@@ -7,11 +7,11 @@ publish = false
 description = "The verification length of speculative decoding as a schedule package: one plus the drafts likely to survive, from each request's measured acceptance and the model's stated survival."
 
 [dependencies]
-uniserve.workspace = true
+evoserve.workspace = true
 
 [dev-dependencies]
 # The base the unit tests serve the schedule's calls from.
-uniserve-testing.workspace = true
+evoserve-testing.workspace = true
 
 [lints]
 workspace = true

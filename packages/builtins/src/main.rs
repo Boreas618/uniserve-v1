@@ -1,4 +1,4 @@
-//! The WebAssembly module of UniServe's built-in packages, which the engines build from this
+//! The WebAssembly module of EvoServe's built-in packages, which the engines build from this
 //! source as they build a deployment's root crate, for each generation whose configuration names
 //! it (`proto::config::EngineConfig::builtins`).
 //!

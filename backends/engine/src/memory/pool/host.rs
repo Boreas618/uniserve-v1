@@ -97,7 +97,7 @@ fn state_of(digest: &mut ::storage::key::Digest, layout: &CacheLayout, group: &G
 /// representation and the group's shape and logical layers. It names the group's host region
 /// (`PageShape::layout`).
 fn layout_digest(layout: &CacheLayout, group: &GroupLayout) -> [u8; 32] {
-    let mut digest = ::storage::key::Digest::new(b"uniserve-page-layout");
+    let mut digest = ::storage::key::Digest::new(b"evoserve-page-layout");
     digest.text(PAGE_ENCODING);
     digest.number(u64::from(layout.quantized));
     digest.number(layout.plane_bytes);
@@ -118,7 +118,7 @@ fn layout_digest(layout: &CacheLayout, group: &GroupLayout) -> [u8; 32] {
 /// shape and logical layers, without the representation [`layout_digest`] adds. Pages of one
 /// prompt computed by one model in two representations hold the same logical content.
 fn content_digest(layout: &CacheLayout, group: &GroupLayout) -> [u8; 32] {
-    let mut digest = ::storage::key::Digest::new(b"uniserve-page-content-layout");
+    let mut digest = ::storage::key::Digest::new(b"evoserve-page-content-layout");
     digest.text(PAGE_ENCODING);
     content_of(&mut digest, group);
     state_of(&mut digest, layout, group);
@@ -162,7 +162,7 @@ pub(crate) fn class_digests(
         .group(group)
         .ok_or_else(|| Error::Invalid(format!("the cache holds no group {group}")))?;
 
-    let mut encoding = ::storage::key::Digest::new(b"uniserve-page-class-encoding");
+    let mut encoding = ::storage::key::Digest::new(b"evoserve-page-class-encoding");
     encoding.bytes(&layout_digest(layout, entry));
     encoding.number(u64::from(ranks));
     Ok((content_digest(layout, entry), encoding.finish()))
@@ -179,7 +179,7 @@ pub(crate) fn page_identities(layout: &CacheLayout, fingerprint: &str) -> Vec<Ke
     (0..layout.group_count())
         .filter_map(|index| layout.group(index))
         .map(|group| {
-            let mut identity = ::storage::key::Digest::new(b"uniserve-page-identity");
+            let mut identity = ::storage::key::Digest::new(b"evoserve-page-identity");
             identity.text(fingerprint);
             identity.bytes(&content_digest(layout, group));
             identity.key()

@@ -23,7 +23,7 @@ types and the allocation stay with the operator's Rust side.
 import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
-from uniserve_kernels import dependent_launch
+from evoserve_kernels import dependent_launch
 
 
 @triton.jit(do_not_specialize=["rows", "vocabulary"])

@@ -7,13 +7,13 @@
 //
 // Replaces three separate launches (`silu_and_mul`, `down_proj` GEMM, `sigmoid_gated_add`)
 // and two intermediate tensors with one kernel across all batch sizes:
-// - `uniserve_shared_expert_small_bf16` (`tokens <= 8`): stages all `tokens` gated activations
+// - `evoserve_shared_expert_small_bf16` (`tokens <= 8`): stages all `tokens` gated activations
 //   in shared memory and streams `weight` once across all tokens (1 warp per output row).
-// - `uniserve_shared_expert_narrow_bf16` (`8 < tokens <= 32`): 32x16x64 4-warp `cp.async`
+// - `evoserve_shared_expert_narrow_bf16` (`8 < tokens <= 32`): 32x16x64 4-warp `cp.async`
 //   double-buffered BF16 tensor-core kernel doubling CTA occupancy on small batches.
-// - `uniserve_shared_expert_med_bf16` (`32 < tokens <= 512`): 32x32x64 4-warp `cp.async`
+// - `evoserve_shared_expert_med_bf16` (`32 < tokens <= 512`): 32x32x64 4-warp `cp.async`
 //   double-buffered BF16 tensor-core kernel (`mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`).
-// - `uniserve_shared_expert_large_bf16` (`tokens > 512`): 64x64x64 4-warp `cp.async`
+// - `evoserve_shared_expert_large_bf16` (`tokens > 512`): 64x64x64 4-warp `cp.async`
 //   double-buffered BF16 tensor-core kernel cutting weight HBM reads 4x vs 32x16.
 
 #include <cuda_bf16.h>
@@ -57,7 +57,7 @@ __device__ __forceinline__ uint4 silu_mul_u4(uint4 gv, uint4 uv) {
 // Small-batch fused shared expert (`tokens <= 8`, `k % 8 == 0`).
 // Grid: `(ceil(n / 8), 1, 1)`, Block: `256` threads (8 warps, 1 warp per output channel).
 // Dynamic shared memory: `tokens * k * 2 + tokens * 4` bytes.
-extern "C" __global__ void __launch_bounds__(256) uniserve_shared_expert_small_bf16(
+extern "C" __global__ void __launch_bounds__(256) evoserve_shared_expert_small_bf16(
     const __nv_bfloat16* __restrict__ gate,
     const __nv_bfloat16* __restrict__ up,
     const __nv_bfloat16* __restrict__ router_gate,
@@ -420,7 +420,7 @@ __device__ __forceinline__ void shared_expert_mma_impl(
 // Narrow-batch (`8 < tokens <= 32`) 32x16x64 4-warp BF16 Tensor-Core fused shared expert.
 // Doubles CTA count vs 32x32 (`128` vs `64` CTAs at `n = 2048, tokens = 32`) to saturate B200 SMs.
 // Grid: `(ceil(n / 16), ceil(tokens / 32), 1)`, Block: `128` threads.
-extern "C" __global__ void __launch_bounds__(128) uniserve_shared_expert_narrow_bf16(
+extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_narrow_bf16(
     const __nv_bfloat16* __restrict__ gate,
     const __nv_bfloat16* __restrict__ up,
     const __nv_bfloat16* __restrict__ router_gate,
@@ -439,7 +439,7 @@ extern "C" __global__ void __launch_bounds__(128) uniserve_shared_expert_narrow_
 
 // Medium-batch (`32 < tokens <= 512`) 32x32x64 4-warp BF16 Tensor-Core fused shared expert.
 // Grid: `(ceil(n / 32), ceil(tokens / 32), 1)`, Block: `128` threads.
-extern "C" __global__ void __launch_bounds__(128) uniserve_shared_expert_med_bf16(
+extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_med_bf16(
     const __nv_bfloat16* __restrict__ gate,
     const __nv_bfloat16* __restrict__ up,
     const __nv_bfloat16* __restrict__ router_gate,
@@ -458,7 +458,7 @@ extern "C" __global__ void __launch_bounds__(128) uniserve_shared_expert_med_bf1
 
 // Large-batch (`tokens > 512`) 64x64x64 4-warp BF16 Tensor-Core fused shared expert.
 // Grid: `(ceil(n / 64), ceil(tokens / 64), 1)`, Block: `128` threads.
-extern "C" __global__ void __launch_bounds__(128) uniserve_shared_expert_large_bf16(
+extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_large_bf16(
     const __nv_bfloat16* __restrict__ gate,
     const __nv_bfloat16* __restrict__ up,
     const __nv_bfloat16* __restrict__ router_gate,
@@ -943,7 +943,7 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
 
 }  // namespace
 
-extern "C" __global__ void __launch_bounds__(128) uniserve_combine_shared_expert_narrow_bf16(
+extern "C" __global__ void __launch_bounds__(128) evoserve_combine_shared_expert_narrow_bf16(
     const __nv_bfloat16* __restrict__ gate,
     const __nv_bfloat16* __restrict__ up,
     const __nv_bfloat16* __restrict__ router_gate,
@@ -964,7 +964,7 @@ extern "C" __global__ void __launch_bounds__(128) uniserve_combine_shared_expert
         tokens, k, n, top, gate_stride, up_stride, router_gate_stride);
 }
 
-extern "C" __global__ void __launch_bounds__(128) uniserve_combine_shared_expert_med_bf16(
+extern "C" __global__ void __launch_bounds__(128) evoserve_combine_shared_expert_med_bf16(
     const __nv_bfloat16* __restrict__ gate,
     const __nv_bfloat16* __restrict__ up,
     const __nv_bfloat16* __restrict__ router_gate,
@@ -985,7 +985,7 @@ extern "C" __global__ void __launch_bounds__(128) uniserve_combine_shared_expert
         tokens, k, n, top, gate_stride, up_stride, router_gate_stride);
 }
 
-extern "C" __global__ void __launch_bounds__(128) uniserve_combine_shared_expert_large_bf16(
+extern "C" __global__ void __launch_bounds__(128) evoserve_combine_shared_expert_large_bf16(
     const __nv_bfloat16* __restrict__ gate,
     const __nv_bfloat16* __restrict__ up,
     const __nv_bfloat16* __restrict__ router_gate,

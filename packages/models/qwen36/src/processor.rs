@@ -4,8 +4,8 @@
 
 use chat::{Chat, Formats, ImageMarkup, ToolCallFormat};
 use qwen3_vl::ImageRules;
-use uniserve::checkpoint::Checkpoint;
-use uniserve::processor::{Completion, Messages, Processor, Prompt, Refusal};
+use evoserve::checkpoint::Checkpoint;
+use evoserve::processor::{Completion, Messages, Processor, Prompt, Refusal};
 
 /// What Qwen3.6 writes and how its prompts take images.
 const FORMATS: Formats = Formats {
@@ -28,7 +28,7 @@ pub struct Qwen36Processor {
 }
 
 impl Processor for Qwen36Processor {
-    fn open(checkpoint: &Checkpoint) -> uniserve::Result<Self> {
+    fn open(checkpoint: &Checkpoint) -> evoserve::Result<Self> {
         let chat = Chat::open(checkpoint, FORMATS)?;
         let images = ImageRules::open(checkpoint).ok();
         Ok(Self { chat, images })
@@ -38,7 +38,7 @@ impl Processor for Qwen36Processor {
         qwen3_vl::render(&self.chat, self.images.as_ref(), messages)
     }
 
-    fn parse(&self, completion: &Completion) -> uniserve::Result<Vec<u8>> {
+    fn parse(&self, completion: &Completion) -> evoserve::Result<Vec<u8>> {
         self.chat.parse(completion)
     }
 }

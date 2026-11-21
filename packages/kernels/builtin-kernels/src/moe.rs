@@ -20,10 +20,10 @@ use layers::ops::{
     SigmoidGatedAddArgs, SparseExperts, SparseExpertsArgs, TopkSoftmax, TopkSoftmaxArgs,
     activation,
 };
-use uniserve::compute::{self, Arg, Constant, Grid, Source, Value};
-use uniserve::kernel::Kernel;
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result, register};
+use evoserve::compute::{self, Arg, Constant, Grid, Source, Value};
+use evoserve::kernel::Kernel;
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, register};
 
 use crate::triton::{I64_ARG, bound, native_dtype_code, numel, ptr, ptr_name, row_stride};
 
@@ -147,77 +147,77 @@ pub(crate) fn max_tiles(routes: usize, held: usize, tile: usize) -> usize {
 
 const TOPK_SOFTMAX: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "moe/topk_softmax_build.py"),
-        uniserve::kernel_file!("topk_softmax.cu", "moe/topk_softmax.cu"),
+        evoserve::kernel_file!("build.py", "moe/topk_softmax_build.py"),
+        evoserve::kernel_file!("topk_softmax.cu", "moe/topk_softmax.cu"),
     ],
     module: "build",
 };
 
 const TOPK_SORT: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "moe/topk_sort_build.py"),
-        uniserve::kernel_file!("topk_sort.cu", "moe/topk_sort.cu"),
+        evoserve::kernel_file!("build.py", "moe/topk_sort_build.py"),
+        evoserve::kernel_file!("topk_sort.cu", "moe/topk_sort.cu"),
     ],
     module: "build",
 };
 
 const SORT: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "moe/sort_build.py"),
-        uniserve::kernel_file!("sort.cpp", "moe/sort.cpp"),
-        uniserve::kernel_file!("sort_routing.cu", "moe/sort_routing.cu"),
-        uniserve::kernel_file!("sort.h", "moe/sort.h"),
+        evoserve::kernel_file!("build.py", "moe/sort_build.py"),
+        evoserve::kernel_file!("sort.cpp", "moe/sort.cpp"),
+        evoserve::kernel_file!("sort_routing.cu", "moe/sort_routing.cu"),
+        evoserve::kernel_file!("sort.h", "moe/sort.h"),
     ],
     module: "build",
 };
 
 const GATE_UP: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "moe/gate_up_build.py"),
-        uniserve::kernel_file!("gate_up.cu", "moe/gate_up.cu"),
-        uniserve::kernel_file!("gate_up.h", "moe/gate_up.h"),
-        uniserve::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
+        evoserve::kernel_file!("build.py", "moe/gate_up_build.py"),
+        evoserve::kernel_file!("gate_up.cu", "moe/gate_up.cu"),
+        evoserve::kernel_file!("gate_up.h", "moe/gate_up.h"),
+        evoserve::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
     ],
     module: "build",
 };
 
 const DOWN: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "moe/down_build.py"),
-        uniserve::kernel_file!("down.cu", "moe/down.cu"),
-        uniserve::kernel_file!("down.h", "moe/down.h"),
-        uniserve::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
+        evoserve::kernel_file!("build.py", "moe/down_build.py"),
+        evoserve::kernel_file!("down.cu", "moe/down.cu"),
+        evoserve::kernel_file!("down.h", "moe/down.h"),
+        evoserve::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
     ],
     module: "build",
 };
 
 const COMBINE: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "moe/combine_build.py"),
-        uniserve::kernel_file!("combine.cpp", "moe/combine.cpp"),
-        uniserve::kernel_file!("combine.h", "moe/combine.h"),
+        evoserve::kernel_file!("build.py", "moe/combine_build.py"),
+        evoserve::kernel_file!("combine.cpp", "moe/combine.cpp"),
+        evoserve::kernel_file!("combine.h", "moe/combine.h"),
     ],
     module: "build",
 };
 
 const ROUTES: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "moe/routes_build.py"),
-        uniserve::kernel_file!("routes.cu", "moe/routes.cu"),
+        evoserve::kernel_file!("build.py", "moe/routes_build.py"),
+        evoserve::kernel_file!("routes.cu", "moe/routes.cu"),
     ],
     module: "build",
 };
 
 const SHARED_EXPERT: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "moe/shared_expert_build.py"),
-        uniserve::kernel_file!("shared_expert.cu", "moe/shared_expert.cu"),
+        evoserve::kernel_file!("build.py", "moe/shared_expert_build.py"),
+        evoserve::kernel_file!("shared_expert.cu", "moe/shared_expert.cu"),
     ],
     module: "build",
 };
 
 const SIGMOID_GATED_ADD: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "sigmoid_gated_add.py",
         "moe/sigmoid_gated_add.py"
     )],
@@ -339,7 +339,7 @@ fn routes(
     let up_gate = compute::module(
         ROUTES,
         &[
-            ("KERNEL", Value::Text("uniserve_routes_up_gate_bf16")),
+            ("KERNEL", Value::Text("evoserve_routes_up_gate_bf16")),
             ("SHARED", Value::from(hidden * 2)),
         ],
     )?;
@@ -363,7 +363,7 @@ fn routes(
     let down = compute::module(
         ROUTES,
         &[
-            ("KERNEL", Value::Text("uniserve_routes_down_bf16")),
+            ("KERNEL", Value::Text("evoserve_routes_down_bf16")),
             ("SHARED", Value::from(routes_down_shared(top, width))),
         ],
     )?;
@@ -698,25 +698,25 @@ impl Kernel<SharedExpertAdd> for SharedExpert {
         let small_shared = tokens * k * 2 + tokens * 4;
         let (kernel, shared, grid) = if tokens <= 8 && small_shared <= ROUTES_SHARED {
             (
-                "uniserve_shared_expert_small_bf16",
+                "evoserve_shared_expert_small_bf16",
                 small_shared,
                 Grid::new([n.div_ceil(8), 1, 1]),
             )
         } else if tokens <= 32 {
             (
-                "uniserve_shared_expert_narrow_bf16",
+                "evoserve_shared_expert_narrow_bf16",
                 0,
                 Grid::new([n.div_ceil(16), tokens.div_ceil(32), 1]),
             )
         } else if tokens <= 512 {
             (
-                "uniserve_shared_expert_med_bf16",
+                "evoserve_shared_expert_med_bf16",
                 0,
                 Grid::new([n.div_ceil(32), tokens.div_ceil(32), 1]),
             )
         } else {
             (
-                "uniserve_shared_expert_large_bf16",
+                "evoserve_shared_expert_large_bf16",
                 0,
                 Grid::new([n.div_ceil(64), tokens.div_ceil(64), 1]),
             )
@@ -752,7 +752,7 @@ impl Kernel<SharedExpertAdd> for SharedExpert {
 /// `sparse_experts`: fused routing, routed BF16 experts, and sigmoid-gated shared expert.
 ///
 /// - On `Tactic::Routes` (small decode/verify steps), fuses the shared expert's down projection
-///   directly into `uniserve_routes_down_shared_bf16`, eliminating the separate `shared_expert_add`
+///   directly into `evoserve_routes_down_shared_bf16`, eliminating the separate `shared_expert_add`
 ///   launch and output round-trip.
 /// - On `Tactic::Tiles` (medium/large decode/verify/prefill steps), runs `Experts`
 ///   (`sort -> gate_up -> down -> combine` via `moeUnpermute`) followed by PDL-overlapped
@@ -1078,17 +1078,17 @@ fn tiles_combine_shared(
 
     let (kernel, grid) = if tokens <= 32 {
         (
-            "uniserve_combine_shared_expert_narrow_bf16",
+            "evoserve_combine_shared_expert_narrow_bf16",
             Grid::new([hidden.div_ceil(16), tokens.div_ceil(32), 1]),
         )
     } else if tokens <= 512 {
         (
-            "uniserve_combine_shared_expert_med_bf16",
+            "evoserve_combine_shared_expert_med_bf16",
             Grid::new([hidden.div_ceil(32), tokens.div_ceil(32), 1]),
         )
     } else {
         (
-            "uniserve_combine_shared_expert_large_bf16",
+            "evoserve_combine_shared_expert_large_bf16",
             Grid::new([hidden.div_ceil(64), tokens.div_ceil(64), 1]),
         )
     };
@@ -1131,14 +1131,14 @@ fn routes_shared(
     let up_gate = compute::module(
         ROUTES,
         &[
-            ("KERNEL", Value::Text("uniserve_routes_up_gate_bf16")),
+            ("KERNEL", Value::Text("evoserve_routes_up_gate_bf16")),
             ("SHARED", Value::from(hidden * 2)),
         ],
     )?;
     let down = compute::module(
         ROUTES,
         &[
-            ("KERNEL", Value::Text("uniserve_routes_down_shared_bf16")),
+            ("KERNEL", Value::Text("evoserve_routes_down_shared_bf16")),
             ("SHARED", Value::from(down_shared_smem)),
         ],
     )?;

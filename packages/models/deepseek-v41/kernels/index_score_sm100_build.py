@@ -1,6 +1,6 @@
 """Build module for Blackwell sm_100a tcgen05 128K Indexer cubins."""
 
-from uniserve_compile import cuda
+from evoserve_compile import cuda
 
 
 def compile(request):
@@ -27,7 +27,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++17",
-            definitions={**base_defs, "UNISERVE_KERNEL_INDEX_SCORE_FULL": 1},
+            definitions={**base_defs, "EVOSERVE_KERNEL_INDEX_SCORE_FULL": 1},
         )
         signature = {
             "q_codes_ptr": "*fp8e4nv",
@@ -69,8 +69,8 @@ def compile(request):
             standard="c++17",
             definitions={
                 **base_defs,
-                "UNISERVE_KERNEL_INDEX_SCORE_FULL": 1,
-                "UNISERVE_EMIT_BLKMAX": 1,
+                "EVOSERVE_KERNEL_INDEX_SCORE_FULL": 1,
+                "EVOSERVE_EMIT_BLKMAX": 1,
             },
         )
         signature = {
@@ -116,7 +116,7 @@ def compile(request):
             standard="c++17",
             definitions={
                 **base_defs,
-                "UNISERVE_KERNEL_INDEX_SCORE_CAND": 1,
+                "EVOSERVE_KERNEL_INDEX_SCORE_CAND": 1,
             },
         )
         signature = {
@@ -157,7 +157,7 @@ def compile(request):
             standard="c++17",
             definitions={
                 **base_defs,
-                "UNISERVE_KERNEL_INDEX_SCORE_CAND_G4": 1,
+                "EVOSERVE_KERNEL_INDEX_SCORE_CAND_G4": 1,
             },
         )
         signature = {

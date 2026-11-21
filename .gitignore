@@ -32,7 +32,7 @@ logs/
 *.profdata
 flamegraph.svg
 
-# UniServe generated artifacts
+# EvoServe generated artifacts
 results/
 benchmark-results/
 benchmarks/results/

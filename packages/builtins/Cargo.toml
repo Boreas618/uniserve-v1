@@ -1,13 +1,13 @@
 [package]
-name = "uniserve-builtins"
+name = "evoserve-builtins"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "The WebAssembly module of UniServe's built-in packages, which the engines build from this source: models, schedule, allocator, runner, API handlers, and probes."
+description = "The WebAssembly module of EvoServe's built-in packages, which the engines build from this source: models, schedule, allocator, runner, API handlers, and probes."
 
 [[bin]]
-name = "uniserve-builtins"
+name = "evoserve-builtins"
 path = "src/main.rs"
 
 [dependencies]
@@ -27,7 +27,7 @@ sql-query.workspace = true
 step-probes.workspace = true
 telemetry.workspace = true
 trial.workspace = true
-uniserve.workspace = true
+evoserve.workspace = true
 
 [lints]
 workspace = true

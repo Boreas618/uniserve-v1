@@ -1,7 +1,7 @@
 # The repository's checks and test suites. cargo is rustup's, at the release
 # `rust-toolchain.toml` pins; every Python command runs in the repository's
-# environment, which installs the `uniserve` executable the tests run. Serving
-# is `uniserve serve <package>`, a policy package directory (docs/configuration.md).
+# environment, which installs the `evoserve` executable the tests run. Serving
+# is `evoserve serve <package>`, a policy package directory (docs/configuration.md).
 
 # A recipe's arguments reach its command as the shell's positional arguments,
 # so `"$@"` passes each one as it was given, a marker expression's spaces
@@ -41,7 +41,7 @@ bench-build *cargo:
 [doc("Layer rules: dependency bans and the core's disallowed methods")]
 rules:
     cargo deny check bans
-    cargo clippy -p uniserve-core --lib --no-deps -- -D warnings
+    cargo clippy -p evoserve-core --lib --no-deps -- -D warnings
 
 [doc("Lint: fmt + clippy + ruff")]
 lint: fmt clippy
@@ -61,16 +61,16 @@ test-python-gpu *pytest:
     {{ uv_run }} pytest -n auto --dist loadgroup --basetemp "{{ e2e }}/pytest" \
         --junitxml "{{ e2e }}/junit.xml" -m "e2e and gpu" "$@"
 
-# Every deployment runs `uniserve` under memcheck (tests/python/sanitizer/uniserve),
+# Every deployment runs `evoserve` under memcheck (tests/python/sanitizer/evoserve),
 # its engines included, with more of each device left free
 # (tests/python/sanitizer/options.toml) and every wait stretched (docs/testing.md).
 [doc("The missing-state tests (GPU) under compute-sanitizer's memcheck; arguments go to pytest")]
 test-python-sanitizer *pytest:
-    {{ just_executable() }} e2e="{{ e2e }}" test-python-gpu --uniserve tests/python/sanitizer/uniserve --time-scale 20 \
+    {{ just_executable() }} e2e="{{ e2e }}" test-python-gpu --evoserve tests/python/sanitizer/evoserve --time-scale 20 \
         --serve-config tests/python/sanitizer/options.toml \
         -m "e2e and gpu and missing_state" "$@"
 
-[doc("Verify the shipped uniserve-core crate in place with Verus (zero escapes, default-off serde)")]
+[doc("Verify the shipped evoserve-core crate in place with Verus (zero escapes, default-off serde)")]
 verus-core *verus:
     tools/verification/scripts/verus_core.sh "$@"
 
@@ -78,14 +78,14 @@ verus-core *verus:
 verify-arch:
     #!/usr/bin/env bash
     set -euo pipefail
-    # Layer 1: default uniserve-core has zero serde and zero workspace crate edges.
+    # Layer 1: default evoserve-core has zero serde and zero workspace crate edges.
     ROOT=$(pwd)
-    if cargo tree -p uniserve-core --no-default-features -e normal --offline | grep -qw serde; then
-        echo "FAIL: default uniserve-core dependency tree contains serde" >&2
+    if cargo tree -p evoserve-core --no-default-features -e normal --offline | grep -qw serde; then
+        echo "FAIL: default evoserve-core dependency tree contains serde" >&2
         exit 1
     fi
-    if cargo tree -p uniserve-core --no-default-features -e normal --offline --depth 1 | tail -n +2 | grep -Fq "($ROOT/"; then
-        echo "FAIL: uniserve-core depends on another workspace crate" >&2
+    if cargo tree -p evoserve-core --no-default-features -e normal --offline --depth 1 | tail -n +2 | grep -Fq "($ROOT/"; then
+        echo "FAIL: evoserve-core depends on another workspace crate" >&2
         exit 1
     fi
     # Layer 2: daemon never pulls engine, tensor/ops/nn, media, wasmtime, or protocol crates.

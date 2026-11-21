@@ -9,7 +9,7 @@ description = "The built-in endpoints of the OpenAI API: chat completions, text 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-uniserve.workspace = true
+evoserve.workspace = true
 
 [lints]
 workspace = true

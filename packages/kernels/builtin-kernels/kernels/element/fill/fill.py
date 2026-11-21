@@ -17,7 +17,7 @@ does not depend on a rounding mode or on how a compiler converts a scalar.
 
 import triton
 import triton.language as tl
-from uniserve_kernels import dependent_launch, strided
+from evoserve_kernels import dependent_launch, strided
 
 
 @triton.jit

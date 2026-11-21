@@ -4,12 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Built-in numerical kernels, safetensors weight loader, and host storage tier compiled into uniserve-builtins."
+description = "Built-in numerical kernels, safetensors weight loader, and host storage tier compiled into evoserve-builtins."
 
 [dependencies]
 accept = { path = "../accept" }
 layers.workspace = true
-uniserve.workspace = true
+evoserve.workspace = true
 
 [lints]
 workspace = true

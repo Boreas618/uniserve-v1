@@ -1,5 +1,5 @@
 //! Typed subprocess IPC protocol for running FFmpeg codecs, probing, condition reading, and MP4
-//! muxing inside a long-lived `uniserve-media` child process.
+//! muxing inside a long-lived `evoserve-media` child process.
 //!
 //! Control envelopes ([`Request`] and [`Response`]) travel as MessagePack frames over a dedicated
 //! Unix `socketpair` ([`service::Connection`]). Bulk media payloads (images, containers, RGB24
@@ -8,7 +8,7 @@
 //!
 //! The child process is supervised by a Linux `pidfd`, a lifeline pipe (`--lifeline`), and an
 //! exit-reason memory file (`service::exit_reason`), matching the workspace's supervision model.
-//! [`SupervisedClient`] lazily spawns `uniserve-media` on first FFmpeg call and spawns a fresh one
+//! [`SupervisedClient`] lazily spawns `evoserve-media` on first FFmpeg call and spawns a fresh one
 //! for the next call once a child exited.
 //!
 //! The parent bounds every call and the child's resources ([`crate::limits`]): a call that is not
@@ -119,7 +119,7 @@ pub enum ErrorKind {
     MissingCodec,
 }
 
-/// One typed codec/probe/mux/read request sent over [`service::Connection`] to `uniserve-media`.
+/// One typed codec/probe/mux/read request sent over [`service::Connection`] to `evoserve-media`.
 ///
 /// Every non-zero `bytes` length corresponds to one sealed `memfd` descriptor attached via
 /// `SCM_RIGHTS` in declaration order. Zero-length inputs attach no descriptor.
@@ -213,7 +213,7 @@ pub enum Request {
     },
 }
 
-/// One typed response sent over [`service::Connection`] by `uniserve-media`.
+/// One typed response sent over [`service::Connection`] by `evoserve-media`.
 ///
 /// [`Response::Media`] carries one sealed `memfd` descriptor via `SCM_RIGHTS` whenever `bytes > 0`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -329,7 +329,7 @@ fn response_error(kind: ErrorKind, message: String) -> Error {
     }
 }
 
-/// Stateful dispatcher executing [`Request`]s inside the long-lived `uniserve-media` process.
+/// Stateful dispatcher executing [`Request`]s inside the long-lived `evoserve-media` process.
 #[cfg(feature = "ffmpeg")]
 #[derive(Default)]
 pub struct Service {
@@ -349,7 +349,7 @@ impl Service {
     /// Before each request, limits this process's CPU time (`RLIMIT_CPU`) to what earlier
     /// requests used plus `limit`, so one request that runs away is killed by the kernel
     /// (`SIGXCPU`) however its deadline fares. For the process the service owns: the
-    /// `uniserve-media` binary arms [`CALL_CPU`].
+    /// `evoserve-media` binary arms [`CALL_CPU`].
     #[must_use]
     pub fn cpu_per_call(mut self, limit: Duration) -> Self {
         self.cpu_per_call = Some(limit);
@@ -884,7 +884,7 @@ fn pidfd_exited(pidfd: BorrowedFd<'_>) -> bool {
     ready > 0 && (pollfd.revents & libc::POLLIN) != 0
 }
 
-/// Reusable handle to a long-lived, supervised `uniserve-media` child process speaking typed
+/// Reusable handle to a long-lived, supervised `evoserve-media` child process speaking typed
 /// MessagePack frames over a Unix socketpair with `SCM_RIGHTS` sealed `memfd` payloads.
 pub struct Client {
     child: Child,
@@ -896,7 +896,7 @@ pub struct Client {
 }
 
 impl Client {
-    /// Spawns `executable` (`uniserve-media`) with a Unix socketpair, Linux `pidfd`, lifeline
+    /// Spawns `executable` (`evoserve-media`) with a Unix socketpair, Linux `pidfd`, lifeline
     /// pipe, and `service::exit_reason` memory file, limited to [`CHILD_ADDRESS_SPACE`] of address
     /// space and [`CALL_CPU`] of CPU time until it arms its own per-call limit.
     ///
@@ -983,7 +983,7 @@ impl Client {
         })
     }
 
-    /// Spawns `uniserve-media` discovered via `UNISERVE_MEDIA_BIN`, as a sibling beside the
+    /// Spawns `evoserve-media` discovered via `EVOSERVE_MEDIA_BIN`, as a sibling beside the
     /// current executable, or on `PATH`.
     ///
     /// # Errors
@@ -994,7 +994,7 @@ impl Client {
         Self::spawn(&executable)
     }
 
-    /// Process ID of the running `uniserve-media` child.
+    /// Process ID of the running `evoserve-media` child.
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
@@ -1061,7 +1061,7 @@ impl Client {
             Ok(None) => {
                 self.end();
                 Err(Error::Codec(format!(
-                    "uniserve-media did not answer within {:?}; it was ended",
+                    "evoserve-media did not answer within {:?}; it was ended",
                     started.elapsed()
                 )))
             }
@@ -1440,7 +1440,7 @@ impl Client {
         )?)
     }
 
-    /// Gracefully closes the channel and waits for `uniserve-media` to exit cleanly.
+    /// Gracefully closes the channel and waits for `evoserve-media` to exit cleanly.
     ///
     /// # Errors
     ///
@@ -1480,7 +1480,7 @@ impl Drop for Client {
     }
 }
 
-/// Thread-safe, lazily spawned supervisor for a resident `uniserve-media` child.
+/// Thread-safe, lazily spawned supervisor for a resident `evoserve-media` child.
 ///
 /// The child is not spawned until the first FFmpeg-backed operation is invoked, so pure-text
 /// processes incur zero process overhead. Calls take turns on the one child, each bounded by its
@@ -1496,13 +1496,13 @@ pub struct SupervisedClient {
 }
 
 impl SupervisedClient {
-    /// Creates a lazy supervisor that locates `uniserve-media` via `UNISERVE_MEDIA_BIN`, as a
+    /// Creates a lazy supervisor that locates `evoserve-media` via `EVOSERVE_MEDIA_BIN`, as a
     /// sibling beside the current executable, or on `PATH`.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Creates a lazy supervisor targeting an explicit `uniserve-media` executable path.
+    /// Creates a lazy supervisor targeting an explicit `evoserve-media` executable path.
     pub fn with_executable(executable: impl Into<PathBuf>) -> Self {
         Self {
             executable: Some(executable.into()),
@@ -1510,7 +1510,7 @@ impl SupervisedClient {
         }
     }
 
-    /// Returns the PID of the currently live `uniserve-media` child, if one has been spawned.
+    /// Returns the PID of the currently live `evoserve-media` child, if one has been spawned.
     pub fn pid(&self) -> Option<u32> {
         let mut guard = self
             .client
@@ -1543,7 +1543,7 @@ impl SupervisedClient {
         {
             let pid = client.pid();
             let reason = client.exit_reason();
-            tracing::warn!(pid, %reason, "uniserve-media exited; spawning a fresh child");
+            tracing::warn!(pid, %reason, "evoserve-media exited; spawning a fresh child");
             *guard = None;
         }
         if guard.is_none() {
@@ -1563,7 +1563,7 @@ impl SupervisedClient {
                     pid,
                     %reason,
                     error = %transport_err,
-                    "uniserve-media call failed; the next call spawns a fresh child"
+                    "evoserve-media call failed; the next call spawns a fresh child"
                 );
                 *guard = None;
                 Err(transport_err)
@@ -1576,7 +1576,7 @@ impl SupervisedClient {
         self.run(|client| client.call_transport(&Request::Ping, &[]).map(expect_pong))
     }
 
-    /// Verifies that `uniserve-media`'s FFmpeg runtime provides the serving encoders.
+    /// Verifies that `evoserve-media`'s FFmpeg runtime provides the serving encoders.
     pub fn require_codecs(&self) -> Result<()> {
         self.run(|client| {
             client
@@ -1879,7 +1879,7 @@ impl SupervisedClient {
     }
 }
 
-/// Process-wide lazily spawned resident `uniserve-media` client used by free functions when the
+/// Process-wide lazily spawned resident `evoserve-media` client used by free functions when the
 /// crate is built without the `ffmpeg` feature.
 #[cfg(not(feature = "ffmpeg"))]
 pub(crate) fn shared_client() -> &'static SupervisedClient {
@@ -1887,7 +1887,7 @@ pub(crate) fn shared_client() -> &'static SupervisedClient {
     SHARED.get_or_init(SupervisedClient::new)
 }
 
-/// The resource limits a `uniserve-media` child starts with: [`CHILD_ADDRESS_SPACE`] of address
+/// The resource limits a `evoserve-media` child starts with: [`CHILD_ADDRESS_SPACE`] of address
 /// space and [`CALL_CPU`] of CPU time, each within the hard limit this process holds (which an
 /// unprivileged child cannot exceed), the CPU limit's hard limit kept so the child can rearm it
 /// for each call.
@@ -1927,9 +1927,9 @@ fn child_limits() -> io::Result<[(libc::__rlimit_resource_t, libc::rlimit); 2]> 
 fn discover_executable() -> PathBuf {
     std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("uniserve-media")))
+        .and_then(|exe| exe.parent().map(|dir| dir.join("evoserve-media")))
         .filter(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from("uniserve-media"))
+        .unwrap_or_else(|| PathBuf::from("evoserve-media"))
 }
 
 fn pcm_to_le_bytes(pcm: &[i16]) -> Vec<u8> {
@@ -2123,7 +2123,7 @@ mod tests {
 
     #[test]
     fn supervised_client_is_lazy_and_reports_missing_executable() {
-        let client = SupervisedClient::with_executable("/nonexistent/uniserve-media-test-bin");
+        let client = SupervisedClient::with_executable("/nonexistent/evoserve-media-test-bin");
         assert!(client.pid().is_none());
         assert!(matches!(client.ping(), Err(Error::Codec(_))));
         assert!(client.pid().is_none());

@@ -13,7 +13,7 @@
 //! A member of an expert union exchanges every expert layer's routes with the other members. The
 //! runner cuts an expert-union decode or verification shape of at least [`SPLIT_ROWS`] rows (the
 //! package's parameter, [`register_split`]) into two microbatches
-//! (`uniserve::schedule::Bucket::microbatches`), which the base runs interleaved so that one
+//! (`evoserve::schedule::Bucket::microbatches`), which the base runs interleaved so that one
 //! part's exchange overlaps the other's computation; every other shape runs whole. A small batch
 //! is not cut: halving it leaves too little computation to hide an exchange behind, and each
 //! part's kernels run at half the rows. The default is the threshold of vLLM's dual-batch overlap
@@ -21,11 +21,11 @@
 
 use std::collections::BTreeSet;
 
-use uniserve::Result;
-use uniserve::model::Batch;
-use uniserve::register;
-use uniserve::runner::{GraphRunner, Runner, RunnerOptions, options};
-use uniserve::schedule::{Bucket, Budget};
+use evoserve::Result;
+use evoserve::model::Batch;
+use evoserve::register;
+use evoserve::runner::{GraphRunner, Runner, RunnerOptions, options};
+use evoserve::schedule::{Bucket, Budget};
 
 /// Default decode/verification row sizes when `cuda_graph_config.decode_batch_sizes` is omitted:
 /// dense small batches kept exact, then strides of eight up to 128.

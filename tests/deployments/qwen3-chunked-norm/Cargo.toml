@@ -9,7 +9,7 @@ description = "The dense Qwen3 model package with `add_rms_norm` computed by the
 [dependencies]
 chunked-rms-norm = { path = "../../../tests/packages/chunked-rms-norm" }
 qwen3 = { path = "../../../packages/models/qwen3" }
-uniserve.workspace = true
+evoserve.workspace = true
 
 [lints]
 workspace = true

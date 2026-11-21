@@ -5,12 +5,12 @@ One set of constants -> one module.
 Compiles trtllm-gen's routed BF16 first matrix (`PermuteGemm1::Runner` with
 `MatrixLayout::BlockMajorK`, `useShuffledMatrix = true`, fused `SwiGlu`, and
 dynamic `tile_tokens` in `{8, 16, 32, 64, 128}`) against the pinned
-`trtllm-gen-bmm` artifact via `uniserve_compile.trtllm.build_routed_gemm`.
+`trtllm-gen-bmm` artifact via `evoserve_compile.trtllm.build_routed_gemm`.
 """
 
 import json
 
-from uniserve_compile import trtllm
+from evoserve_compile import trtllm
 
 SELECTED = {
     "mDtypeA": "Dtype::Bfloat16",
@@ -31,11 +31,11 @@ SELECTED = {
 
 def write_metadata(request):
     """The positional signature of the module's entry."""
-    # The fields of `uniserve_gather_gemm_bf16_call` (`gate_up.h`) in
+    # The fields of `evoserve_gather_gemm_bf16_call` (`gate_up.h`) in
     # declaration order, by which the compile base packs a launch's
     # arguments, the error buffer trailing them.
     metadata = {
-        "name": "uniserve_launch",
+        "name": "evoserve_launch",
         "signature": {
             "hidden": "*u8",
             "weights": "*u8",

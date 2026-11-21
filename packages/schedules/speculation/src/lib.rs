@@ -37,9 +37,9 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use uniserve::register;
-use uniserve::request::{Request, RequestId};
-use uniserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
+use evoserve::register;
+use evoserve::request::{Request, RequestId};
+use evoserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
 
 /// What the schedule measured of one decoding request.
 #[derive(Clone, Copy, Debug, Default)]
@@ -314,9 +314,9 @@ pub fn register(keep: f64) {
 
 #[cfg(test)]
 mod tests {
-    use uniserve::schedule::{BlockId, Bucket};
-    use uniserve::time::Instant;
-    use uniserve_testing::{Base, Record, budget, victims, work};
+    use evoserve::schedule::{BlockId, Bucket};
+    use evoserve::time::Instant;
+    use evoserve_testing::{Base, Record, budget, victims, work};
 
     use super::*;
 

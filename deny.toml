@@ -16,9 +16,9 @@ multiple-versions = "allow"
 wildcards = "allow"
 deny = [
   # The engine and the Storage Server reach devices themselves; `ops` launches and allocates on
-  # them; `uniserve-cli` sets up the process's device environment before it starts either;
+  # them; `evoserve-cli` sets up the process's device environment before it starts either;
   # `testkit` drives the engine's backends in tests.
-  { crate = "platform", wrappers = ["engine", "ops", "storage-server", "uniserve-cli", "testkit"] },
+  { crate = "platform", wrappers = ["engine", "ops", "storage-server", "evoserve-cli", "testkit"] },
   # `registry` is the only runtime of modules; `testkit` instantiates modules in tests.
   { crate = "wasmtime", wrappers = ["registry", "testkit"] },
 ]

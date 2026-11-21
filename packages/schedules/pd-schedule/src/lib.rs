@@ -40,11 +40,11 @@
 use std::cmp::Reverse;
 use std::ops::Range;
 
-use uniserve::register;
-use uniserve::request::{Request, RequestId};
-use uniserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
-use uniserve::stats::stats;
-use uniserve::time::{Duration, Instant, secs};
+use evoserve::register;
+use evoserve::request::{Request, RequestId};
+use evoserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
+use evoserve::stats::stats;
+use evoserve::time::{Duration, Instant, secs};
 
 /// The series of each request's time to first token, in seconds.
 pub const TTFT: &str = "time_to_first_token_seconds";
@@ -143,7 +143,7 @@ impl Disaggregated {
         }
         self.prefill = Some(count);
 
-        uniserve::gauge!(PREFILL_GROUPS).set(count);
+        evoserve::gauge!(PREFILL_GROUPS).set(count);
     }
 
     /// The tokens a decoding request verifies this step: its certain token and the drafts worth
@@ -305,8 +305,8 @@ pub fn register(targets: Targets, pinned: Option<usize>) {
 
 #[cfg(test)]
 mod tests {
-    use uniserve::schedule::BlockId;
-    use uniserve_testing::{Base, Record, budget, victims, work};
+    use evoserve::schedule::BlockId;
+    use evoserve_testing::{Base, Record, budget, victims, work};
 
     use super::*;
 

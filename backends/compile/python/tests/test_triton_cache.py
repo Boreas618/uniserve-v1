@@ -1,6 +1,6 @@
 """Triton's own caches stay in the job's workspace.
 
-A Triton compile job runs :func:`uniserve_compile.triton.build`, which calls
+A Triton compile job runs :func:`evoserve_compile.triton.build`, which calls
 ``triton.compile``. Triton keeps every compilation in its cache directory and,
 on a later compilation of the same source and options, returns the files it
 finds there without checking them. A job's caches lie in its workspace, which
@@ -45,9 +45,9 @@ def test_a_jobs_triton_cache_is_its_own(
     monkeypatch.setenv("TRITON_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("TRITON_CACHE_DIR", str(shared))
 
-    from uniserve_compile import triton as driver
-    from uniserve_compile.request import Request, Target
-    from uniserve_compile.toolchain import Toolchain
+    from evoserve_compile import triton as driver
+    from evoserve_compile.request import Request, Target
+    from evoserve_compile.toolchain import Toolchain
 
     toolchain = Toolchain(
         interpreter="",

@@ -6,7 +6,7 @@ Generates genuine TLA+ behaviours from `DeviceStorage.tla` via `tla2tools.jar
 -simulate` across all 5 design configurations (`MC_Tasks`, `MC_Quota`,
 `MC_Restart`, `MC_Foreign`, `MC_Claims`), compiles a Rust replay driver directly
 against the shipped Verus-verified `core/src/device_storage/` (using an
-isolated minimal `uniserve_core` crate containing ONLY `collections`, `machine`,
+isolated minimal `evoserve_core` crate containing ONLY `collections`, `machine`,
 and `device_storage`), feeds every TLC action step-by-step into `DeviceStorage`
 via `Machine::take` / `drain(&mut m)`, and asserts at EVERY step:
 
@@ -374,19 +374,19 @@ def simulate_config(cfg: str, num: int, depth: int, seed: int) -> list[list[dict
 
 
 # ---------------------------------------------------------------------------
-# Rust replay driver (`uniserve_core::device_storage::DeviceStorage`)
+# Rust replay driver (`evoserve_core::device_storage::DeviceStorage`)
 # ---------------------------------------------------------------------------
 
 DEVICE_STORAGE_DRIVER_RS = (
     shared_drive.RUST_JSON_PARSER
     + r"""
 use std::collections::{BTreeMap, BTreeSet};
-use uniserve_core::device_storage::{
+use evoserve_core::device_storage::{
     ClaimantId, DeploymentId, DeviceStorage, EpochId, GetMode, HeadId, Input, ItemId, LocationId,
     Output, ProcId, ProcIdentity, ProcLifecycle, Retainer, ScopeId, ShootState, StorageId,
     TensorAccess, TensorKey,
 };
-use uniserve_core::machine::{Machine, drain};
+use evoserve_core::machine::{Machine, drain};
 
 // ---------------------------------------------------------------------------
 // Generic TLA+ function/tuple JSON helpers

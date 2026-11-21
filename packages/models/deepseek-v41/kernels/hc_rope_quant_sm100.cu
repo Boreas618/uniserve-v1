@@ -48,7 +48,7 @@ __device__ __forceinline__ uint16_t dsv41_pack_e4m3x2(float a, float b) {
 
 }  // namespace
 
-#ifdef UNISERVE_KERNEL_HC_MIX
+#ifdef EVOSERVE_KERNEL_HC_MIX
 extern "C" __global__ void __launch_bounds__(256, 4) hc_mix_sm100(
     const __nv_bfloat16* __restrict__ x_ptr,
     const float* __restrict__ fn_ptr,
@@ -56,7 +56,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) hc_mix_sm100(
     int64_t tokens,
     int64_t width,
     int64_t chunk) {
-    static constexpr int BT = UNISERVE_BT;
+    static constexpr int BT = EVOSERVE_BT;
     const int tile_t = blockIdx.x;
     const int run = blockIdx.y;
     const int tid = threadIdx.x;
@@ -163,7 +163,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) hc_mix_sm100(
 }
 #endif
 
-#ifdef UNISERVE_KERNEL_HC_MIX_TCGEN05
+#ifdef EVOSERVE_KERNEL_HC_MIX_TCGEN05
 // Blackwell sm_100a `tcgen05` BF16 2-split (`hi + lo` exact-FP32) `hc_mix` + fused `sq_sum`.
 // K_SLAB = 128 BF16 (2 x 64-BF16 SW128 tiles per stage), BM = 64, STAGES = 2, 3 CTAs/SM.
 // Writes `partial[runs, tokens, 33]` FP32 with mixes in `0..23` and `sq_sum` in `32`
@@ -450,7 +450,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) hc_mix_tcgen05_sm100(
 }
 #endif
 
-#ifdef UNISERVE_KERNEL_HC_MIX_TCGEN05_BF16W
+#ifdef EVOSERVE_KERNEL_HC_MIX_TCGEN05_BF16W
 // Single-pass Blackwell `sm_100a` `tcgen05` BF16 `hc_mix` + fused `sq_sum` over pre-cast BF16
 // `hc_fn` weights (`[24, 20480]` BF16, 2x smaller than FP32). Uses `N = 32` (`WT_BYTES = 32*128`),
 // `32` TMEM cols, and `49.2 KB` SMEM for 4 CTAs/SM occupancy across BS=1..128.
@@ -706,7 +706,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) hc_mix_tcgen05_bf16w_sm100(
 }
 #endif
 
-#ifdef UNISERVE_KERNEL_HC_MIX_WEIGHTS
+#ifdef EVOSERVE_KERNEL_HC_MIX_WEIGHTS
 __device__ __forceinline__ float dsv41_fast_rcp(float x) {
     float r;
     asm volatile("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
@@ -824,7 +824,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_mix_weights_sm100(
 }
 #endif
 
-#ifdef UNISERVE_KERNEL_HC_REDUCE_NORM_QUANT
+#ifdef EVOSERVE_KERNEL_HC_REDUCE_NORM_QUANT
 // 320 threads (10 warps, MIN_CTAS=4) for `dim = 5120`, `hc = 4`:
 // Each thread processes 2 contiguous 8-ch halves (`c = tid * 16 + p * 8`, `p = 0, 1`), so
 // 2 adjacent threads form one 32-ch MXFP8 block (1 warp-shuffle) and emit a single coalesced
@@ -963,7 +963,7 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_reduce_rmsnorm_quant_sm1
 }
 #endif
 
-#ifdef UNISERVE_KERNEL_HC_POST_F32
+#ifdef EVOSERVE_KERNEL_HC_POST_F32
 // Fused `cast(F32 -> BF16) + hc_post` directly consuming FP32 `all_reduce` outputs.
 // Grid: [tokens, dim / 1024, 1], Block: 256 threads (4 cols/thread -> 1024 cols/block).
 extern "C" __global__ void __launch_bounds__(256) hc_post_from_f32_sm100(
@@ -1026,7 +1026,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_post_from_f32_sm100(
 }
 #endif
 
-#ifdef UNISERVE_KERNEL_ROPE_HEADS
+#ifdef EVOSERVE_KERNEL_ROPE_HEADS
 extern "C" __global__ void __launch_bounds__(256) rope_heads_sm100(
     __nv_bfloat16* __restrict__ x_ptr,
     const int32_t* __restrict__ positions_ptr,
@@ -1035,12 +1035,12 @@ extern "C" __global__ void __launch_bounds__(256) rope_heads_sm100(
     float factor,
     float low,
     float high) {
-    static constexpr int DIM = UNISERVE_DIM;
-    static constexpr int ROPE = UNISERVE_ROPE;
+    static constexpr int DIM = EVOSERVE_DIM;
+    static constexpr int ROPE = EVOSERVE_ROPE;
     static constexpr int PAIRS = ROPE / 2;  // 32
     static constexpr int FIRST_CH = DIM - ROPE;
-    static constexpr bool INVERSE = (UNISERVE_INVERSE != 0);
-    static constexpr bool YARN = (UNISERVE_YARN != 0);
+    static constexpr bool INVERSE = (EVOSERVE_INVERSE != 0);
+    static constexpr bool YARN = (EVOSERVE_YARN != 0);
 
     const int tok = blockIdx.x;
     const int tid = threadIdx.x;
@@ -1088,7 +1088,7 @@ extern "C" __global__ void __launch_bounds__(256) rope_heads_sm100(
 }
 #endif
 
-#ifdef UNISERVE_KERNEL_HC_POST_BF16
+#ifdef EVOSERVE_KERNEL_HC_POST_BF16
 // Vectorized BF16 `hc_post`: 8 BF16s/thread (`uint4` coalesced loads/stores).
 // Grid: [tokens, dim / 2048? -> dim / 1024 with 128 threads, or dim / 512 with 64 threads]
 // Using Grid: [tokens, dim / 1024, 1], Block: 128 threads (8 cols/thread -> 1024 cols/block).
@@ -1151,7 +1151,7 @@ extern "C" __global__ void __launch_bounds__(128) hc_post_bf16_sm100(
 }
 #endif
 
-#ifdef UNISERVE_KERNEL_HC_POST_REDUCE_NORM_QUANT
+#ifdef EVOSERVE_KERNEL_HC_POST_REDUCE_NORM_QUANT
 // Mega-fused `hc_post(BF16) + hc_reduce + rms_norm + quantize` for `hc = 4`, `dim = 5120`.
 // Grid: [tokens, 1, 1], Block: 320 threads (10 warps, MIN_CTAS=4, 16 cols/thread, 2 threads = 32-ch
 // quant with 1 warp-shuffle and coalesced 128-bit `uint4` FP8 stores).
@@ -1309,7 +1309,7 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_s
 }
 #endif
 
-#ifdef UNISERVE_KERNEL_HC_POST_REDUCE_NORM_QUANT_STREAM
+#ifdef EVOSERVE_KERNEL_HC_POST_REDUCE_NORM_QUANT_STREAM
 // HBM-roofline `hc_post(BF16) + hc_reduce + rms_norm + quantize` for `hc = 4`, `dim = 5120`,
 // large batches (`tokens >= 256`): 160 threads (5 warps, 4 vectorized uint4 passes/thread)
 // fits 8 CTAs/SM = 1,216 resident CTAs on GB200 (1 single wave at M=512 vs 3 waves at 640 thr),
@@ -1489,7 +1489,7 @@ extern "C" __global__ void __launch_bounds__(160, 8) hc_post_reduce_norm_quant_s
 }
 #endif
 
-#ifdef UNISERVE_KERNEL_ROPE_HEADS_INV_QUANT
+#ifdef EVOSERVE_KERNEL_ROPE_HEADS_INV_QUANT
 // Zero-SMEM fused `rope_heads(inverse=true) + quantize` for `DIM = 512`, `ROPE = 64`.
 // Grid: [tokens * heads, 1, 1], Block: 64 threads (2 warps, 8 channels/thread -> 512 ch/head).
 extern "C" __global__ void __launch_bounds__(64) rope_heads_inv_quant_sm100(
@@ -1502,7 +1502,7 @@ extern "C" __global__ void __launch_bounds__(64) rope_heads_inv_quant_sm100(
     float factor,
     float low,
     float high) {
-    static constexpr bool YARN = (UNISERVE_YARN != 0);
+    static constexpr bool YARN = (EVOSERVE_YARN != 0);
     const int64_t blk = blockIdx.x;  // tok * heads + head
     const int64_t tok = blk / heads;
     const int tid = threadIdx.x;     // 0..63 -> 8 channels each = 512
@@ -1576,7 +1576,7 @@ extern "C" __global__ void __launch_bounds__(64) rope_heads_inv_quant_sm100(
 }
 #endif
 
-#ifdef UNISERVE_KERNEL_QUANTIZE
+#ifdef EVOSERVE_KERNEL_QUANTIZE
 extern "C" __global__ void __launch_bounds__(256) quantize_sm100(
     const __nv_bfloat16* __restrict__ x_ptr,
     uint8_t* __restrict__ codes_ptr,
@@ -1625,7 +1625,7 @@ extern "C" __global__ void __launch_bounds__(256) quantize_sm100(
 }
 #endif
 
-#ifdef UNISERVE_KERNEL_SPLIT_Q_KV_NORM_COMMIT
+#ifdef EVOSERVE_KERNEL_SPLIT_Q_KV_NORM_COMMIT
 __device__ __forceinline__ int32_t dsv41_find_request(
     const int32_t* __restrict__ offsets,
     int32_t requests,
@@ -1669,8 +1669,8 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
     float factor,
     float low,
     float high) {
-    static constexpr bool YARN = (UNISERVE_YARN != 0);
-    static constexpr int RATIO = UNISERVE_RATIO;
+    static constexpr bool YARN = (EVOSERVE_YARN != 0);
+    static constexpr int RATIO = EVOSERVE_RATIO;
     const int64_t tok = blockIdx.x;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -1841,7 +1841,7 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
 }
 #endif
 
-#ifdef UNISERVE_KERNEL_ROPE_HEADS_INDEX
+#ifdef EVOSERVE_KERNEL_ROPE_HEADS_INDEX
 __device__ __forceinline__ float dsv41_fp4_round(float x) {
     const float a = fabsf(x);
     const float m = (a <= 0.25f) ? 0.0f
@@ -1867,7 +1867,7 @@ extern "C" __global__ void __launch_bounds__(256) rope_heads_index_sm100(
     float factor,
     float low,
     float high) {
-    static constexpr bool YARN = (UNISERVE_YARN != 0);
+    static constexpr bool YARN = (EVOSERVE_YARN != 0);
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
     if (idx >= tokens * 512) return;
     const int64_t tok = idx >> 9;
@@ -1932,7 +1932,7 @@ extern "C" __global__ void __launch_bounds__(256) rope_heads_index_sm100(
 }
 #endif
 
-#ifdef UNISERVE_KERNEL_SWIGLU_QUANT
+#ifdef EVOSERVE_KERNEL_SWIGLU_QUANT
 __device__ __forceinline__ float dsv41_silu_fast(float x) {
     float neg_e;
     asm volatile("ex2.approx.ftz.f32 %0, %1;" : "=f"(neg_e) : "f"(-x * 1.4426950408889634f));

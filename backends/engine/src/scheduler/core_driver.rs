@@ -1,7 +1,7 @@
-//! Production driver embedding the Verus-verified `uniserve-core` state machines
-//! (`uniserve_core::scheduler::Scheduler` and `uniserve_core::requests::Requests`) directly on
+//! Production driver embedding the Verus-verified `evoserve-core` state machines
+//! (`evoserve_core::scheduler::Scheduler` and `evoserve_core::requests::Requests`) directly on
 //! the serving scheduler's hot path alongside the Storage Server's verified
-//! `uniserve_core::buffer_pool::BufferPool`.
+//! `evoserve_core::buffer_pool::BufferPool`.
 //!
 //! Every request arrival, prefix-hit admission, batch validation/launch, batch completion,
 //! multi-token commit, requeue, and request retirement transitions the verified core machines,
@@ -11,9 +11,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use proto::request::RequestId;
-use uniserve_core::Machine as _;
-use uniserve_core::requests::{Input as ReqInput, RecordState, Requests, Stop};
-use uniserve_core::scheduler::{
+use evoserve_core::Machine as _;
+use evoserve_core::requests::{Input as ReqInput, RecordState, Requests, Stop};
+use evoserve_core::scheduler::{
     Batch as CoreBatch, Budget as CoreBudget, Input as SchedInput, Launch as CoreLaunch,
     Output as SchedOutput, Pick as CorePick, Scheduler as CoreScheduler, Work as CoreWork,
 };
@@ -23,7 +23,7 @@ use crate::batch::{Batch, BatchId};
 use super::WorkerGroup;
 use super::package;
 
-/// Verified `uniserve-core` state-machine driver held by the production [`super::Scheduler`].
+/// Verified `evoserve-core` state-machine driver held by the production [`super::Scheduler`].
 pub(super) struct CoreDriver {
     scheduler: CoreScheduler,
     requests: Requests,
@@ -35,7 +35,7 @@ pub(super) struct CoreDriver {
     /// The core's open question of the next step, answered by the step's accepted calls.
     pick: Option<CorePick>,
     /// The core's faults since the last step was launched.
-    faults: Vec<uniserve_core::Fault>,
+    faults: Vec<evoserve_core::Fault>,
     /// Per core group, the native batches of each step the core launched there, oldest first,
     /// with the core's launch of that batch. The core holds one batch per group and step; the
     /// step's native batches of that group (one per function) are its parts, and the core's batch
@@ -249,7 +249,7 @@ impl CoreDriver {
         let trial = pick.with(group, id, tokens);
         self.scheduler.check(&trial).map_err(|fault| {
             package::Fault::Illegal(format!(
-                "uniserve-core scheduler refused request {} on group {group}: {fault:?}",
+                "evoserve-core scheduler refused request {} on group {group}: {fault:?}",
                 id.0
             ))
         })
@@ -277,7 +277,7 @@ impl CoreDriver {
         }
         let Some(question) = self.pick.take() else {
             return Err(
-                "uniserve-core put no question for a step whose every call it accepted".to_owned(),
+                "evoserve-core put no question for a step whose every call it accepted".to_owned(),
             );
         };
         self.faults.clear();
@@ -285,7 +285,7 @@ impl CoreDriver {
         let launched = self.drain_scheduler();
         if let Some(fault) = self.faults.first() {
             return Err(format!(
-                "uniserve-core refused a step whose every call it accepted: {fault:?}"
+                "evoserve-core refused a step whose every call it accepted: {fault:?}"
             ));
         }
 

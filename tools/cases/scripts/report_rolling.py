@@ -1,7 +1,7 @@
 """Case 3's baseline table: per change, what its rolling restart cost.
 
 The rolling restart's length, the spare capacity it needed and the streams it
-cut, from the replicas' windows (scripts/rolling.py) and `uniserve-eval check-
+cut, from the replicas' windows (scripts/rolling.py) and `evoserve-eval check-
 case`'s window measures; the requests nginx sent to another replica from its
 upstreams log. Usage: report_rolling.py BUNDLE STATE > rolling.md
 """

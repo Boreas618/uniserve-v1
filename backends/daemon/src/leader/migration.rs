@@ -26,8 +26,8 @@
 //! engine that continues the request is passed the record and maps the blocks the buffer pool
 //! keeps under its keys (the request's prefix and its previous life's private pages, which
 //! `CacheResume` names): it computes again only the positions below the record's that it
-//! finds no block for, and counts them (`uniserve_request_recomputed_tokens_total`). A record
-//! crosses the daemon's exec with its response (`uniserve.handoff.ChatStream.request`), and
+//! finds no block for, and counts them (`evoserve_request_recomputed_tokens_total`). A record
+//! crosses the daemon's exec with its response (`evoserve.handoff.ChatStream.request`), and
 //! the next image's stream migrates from it as this one would have. The request's consumer reads one stream throughout
 //! ([`RequestEvents`]): the new engine continues after the last token it
 //! received and charges the request's whole usage, or continues the
@@ -680,7 +680,7 @@ impl RequestEvents {
     /// Encodes the resumable request record for handoff.
     pub fn record(&self) -> Option<Vec<u8>> {
         // The record is the request interface's own message, the one the handoff schema names
-        // (`uniserve.request.Request`), stating the private pages and the position reached.
+        // (`evoserve.request.Request`), stating the private pages and the position reached.
         let mut record = self.request.clone()?;
         let Request::Generation(request) = &mut record;
         reach(

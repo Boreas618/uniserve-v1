@@ -7,7 +7,7 @@
 //! rewrites them in a copy of the module, as a binary instrumentation tool does:
 //!
 //! - the copy imports one more function of the base, `probe(function, exit)` (module
-//!   [`uniserve::abi::IMPORTS`]), with a type of its own appended to the type section;
+//!   [`evoserve::abi::IMPORTS`]), with a type of its own appended to the type section;
 //! - each chosen function's body moves to a new function appended after every other, and the
 //!   function keeps its index with a body of four calls: `probe(id, 0)`, the moved body on the
 //!   same arguments, `probe(id, 1)`, and the moved body's results returned. Every caller, export,
@@ -20,7 +20,7 @@
 //! moved body reports the entry and no exit, as the trap ends the instance.
 //!
 //! A function's name is its symbol in the module's name section, demangled without its hash:
-//! `qwen3::model::DecoderLayer::forward`, `<qwen3::model::Qwen3 as uniserve::model::Model>::open`.
+//! `qwen3::model::DecoderLayer::forward`, `<qwen3::model::Qwen3 as evoserve::model::Model>::open`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -225,7 +225,7 @@ impl Reencode for Rewriter<'_> {
     ) -> std::result::Result<(), reencode::Error<Self::Error>> {
         reencode::utils::parse_import_section(self, imports, section)?;
         imports.import(
-            uniserve::abi::IMPORTS,
+            evoserve::abi::IMPORTS,
             PROBE,
             EntityType::Function(self.probe_type),
         );

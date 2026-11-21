@@ -198,7 +198,7 @@ pub struct Scheduler {
 
     /// The schedule every step calls (`package`).
     schedule: Schedule,
-    /// Verified `uniserve-core` state machines (`Scheduler` + `Requests`) driven directly on
+    /// Verified `evoserve-core` state machines (`Scheduler` + `Requests`) driven directly on
     /// every arrival, batch validation/launch, commit, and retirement.
     core: core_driver::CoreDriver,
     /// The step time measured at each shape the groups' runners serve, in microseconds: the
@@ -208,7 +208,7 @@ pub struct Scheduler {
     /// What the model said each request computes next (`Model::next`), with how far the request
     /// had come when it was asked ([`Request::computed`]); a request is asked again once it came
     /// further. Empty for a scheduler that asks no model ([`Scheduler::serve_model`]).
-    next: HashMap<RequestId, (request::Progress, Option<uniserve::model::Forward>)>,
+    next: HashMap<RequestId, (request::Progress, Option<evoserve::model::Forward>)>,
     executor: Box<dyn Executor>,
     output: Sender<Output>,
     /// While `update` applies a batch's output, the events it has produced, which leave together
@@ -759,7 +759,7 @@ impl Scheduler {
         if self.stopped {
             return false;
         }
-        let _range = crate::profiling::ranges::range(c"uniserve.scheduler.step", None);
+        let _range = crate::profiling::ranges::range(c"evoserve.scheduler.step", None);
 
         // The step values this step reads, whatever arrives while it runs: the snapshot the
         // control thread replaces is taken once here.

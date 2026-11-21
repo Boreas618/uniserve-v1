@@ -4,14 +4,14 @@
 //! it.
 //!
 //! A CUDA source's build module is package code: the compile driver imports it from the job's
-//! workspace and calls its `compile(request)` (`uniserve_compile.__main__.DRIVERS["cuda"]`). The
+//! workspace and calls its `compile(request)` (`evoserve_compile.__main__.DRIVERS["cuda"]`). The
 //! job tests run that path through the public `Jobs` API with a compile environment whose
 //! interpreter does exactly that import and call, so the code under test is the base's job
 //! runner, cache and publication; the package's `build.py` is the only actor.
 //!
 //! The environment is a stand-in at the process boundary: a source tree whose
 //! `backends/compile/python/.venv` records the tree's lock (so no `uv sync` runs), whose
-//! `uniserve-compile toolchain --json` prints a description with a CUDA toolkit, and whose
+//! `evoserve-compile toolchain --json` prints a description with a CUDA toolkit, and whose
 //! `python` imports the request's build module from the workspace and calls `compile(request)`.
 //! No GPU and no real toolchain are needed.
 
@@ -25,12 +25,12 @@ use compile::{Cache, File, Jobs, Key, Request, Source, Target, Value};
 use proto::config::{CompileConfig, PeakMemory};
 use sha2::Digest as _;
 
-/// What `uniserve-compile toolchain --json` prints: a toolchain whose CUDA toolkit is available,
+/// What `evoserve-compile toolchain --json` prints: a toolchain whose CUDA toolkit is available,
 /// so a CUDA source's job runs.
 const TOOLCHAIN: &str = r#"{"interpreter":"/stand-in/python","driver":"stand-in","kernels":{"missing":"none"},"distributions":{},"triton":{"missing":"none"},"cute_dsl":{"missing":"none"},"cuda":{"available":{"version":"13.0.0","root":"/none","nvcc":"/none/nvcc","include":"/none/include","lib":"/none/lib","stubs":"/none/stubs"}},"cudnn":{"missing":"none"},"host_compiler":{"missing":"none"}}"#;
 
-/// The environment's interpreter, run as `python -m uniserve_compile compile` in the workspace:
-/// what `uniserve_compile.__main__` does for a CUDA source, importing the request's build module
+/// The environment's interpreter, run as `python -m evoserve_compile compile` in the workspace:
+/// what `evoserve_compile.__main__` does for a CUDA source, importing the request's build module
 /// from the workspace and calling its `compile(request)`.
 const INTERPRETER: &str = r#"#!/usr/bin/env python3
 import importlib, json, pathlib, sys
@@ -53,7 +53,7 @@ fn tree(root: &Path) -> PathBuf {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    std::fs::write(project.join(".venv/uniserve-synced-lock"), digest).unwrap();
+    std::fs::write(project.join(".venv/evoserve-synced-lock"), digest).unwrap();
 
     let executable = |path: PathBuf, text: &str| {
         use std::os::unix::fs::PermissionsExt as _;
@@ -61,7 +61,7 @@ fn tree(root: &Path) -> PathBuf {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     };
     executable(
-        bin.join("uniserve-compile"),
+        bin.join("evoserve-compile"),
         &format!("#!/bin/sh\ncat <<'EOF'\n{TOOLCHAIN}\nEOF\n"),
     );
     executable(bin.join("python"), INTERPRETER);

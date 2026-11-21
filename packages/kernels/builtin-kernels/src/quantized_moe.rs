@@ -23,11 +23,11 @@
 use layers::ops::{
     DequantFusedMoe, DequantFusedMoeArgs, NVFP4_BLOCK, Nvfp4FusedMoe, Nvfp4FusedMoeArgs, activation,
 };
-use uniserve::checkpoint::Layout;
-use uniserve::compute::{self, Arg, Constant, Grid, Source, Value};
-use uniserve::kernel::Kernel;
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result, register};
+use evoserve::checkpoint::Layout;
+use evoserve::compute::{self, Arg, Constant, Grid, Source, Value};
+use evoserve::kernel::Kernel;
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, register};
 
 use crate::moe::{
     GEMM_WORKSPACE, Sorted, TILE_COLUMNS, TILE_TOKENS, cluster, combine, sort, token_tile,
@@ -42,7 +42,7 @@ use crate::triton::{
 };
 
 const NVFP4_ALPHAS: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "nvfp4_alphas.py",
         "moe/nvfp4_alphas.py"
     )],
@@ -52,31 +52,31 @@ const NVFP4_ALPHAS: Source = Source::Triton {
 
 const NVFP4_GATE_UP: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "moe/nvfp4_gate_up_build.py"),
-        uniserve::kernel_file!("nvfp4_options.py", "moe/nvfp4_options.py"),
-        uniserve::kernel_file!("nvfp4_gate_up.cu", "moe/nvfp4_gate_up.cu"),
-        uniserve::kernel_file!("nvfp4_gate_up.h", "moe/nvfp4_gate_up.h"),
-        uniserve::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
+        evoserve::kernel_file!("build.py", "moe/nvfp4_gate_up_build.py"),
+        evoserve::kernel_file!("nvfp4_options.py", "moe/nvfp4_options.py"),
+        evoserve::kernel_file!("nvfp4_gate_up.cu", "moe/nvfp4_gate_up.cu"),
+        evoserve::kernel_file!("nvfp4_gate_up.h", "moe/nvfp4_gate_up.h"),
+        evoserve::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
     ],
     module: "build",
 };
 
 const NVFP4_DOWN: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("build.py", "moe/nvfp4_down_build.py"),
-        uniserve::kernel_file!("nvfp4_options.py", "moe/nvfp4_options.py"),
-        uniserve::kernel_file!("nvfp4_down.cu", "moe/nvfp4_down.cu"),
-        uniserve::kernel_file!("nvfp4_down.h", "moe/nvfp4_down.h"),
-        uniserve::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
+        evoserve::kernel_file!("build.py", "moe/nvfp4_down_build.py"),
+        evoserve::kernel_file!("nvfp4_options.py", "moe/nvfp4_options.py"),
+        evoserve::kernel_file!("nvfp4_down.cu", "moe/nvfp4_down.cu"),
+        evoserve::kernel_file!("nvfp4_down.h", "moe/nvfp4_down.h"),
+        evoserve::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
     ],
     module: "build",
 };
 
 const DEQUANT_EXPERTS: Source = Source::Triton {
     files: &[
-        uniserve::kernel_file!("dequant_experts.py", "moe/dequant_experts.py"),
-        uniserve::kernel_file!("dequant_tile.py", "linear/dequant/dequant_tile.py"),
-        uniserve::kernel_file!("act_and_mul.py", "element/activation/act_and_mul.py"),
+        evoserve::kernel_file!("dequant_experts.py", "moe/dequant_experts.py"),
+        evoserve::kernel_file!("dequant_tile.py", "linear/dequant/dequant_tile.py"),
+        evoserve::kernel_file!("act_and_mul.py", "element/activation/act_and_mul.py"),
     ],
     module: "dequant_experts",
     kernel: "_dequant_experts_kernel",

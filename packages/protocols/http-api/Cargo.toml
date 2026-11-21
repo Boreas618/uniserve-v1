@@ -12,10 +12,10 @@ serde.workspace = true
 serde_json.workspace = true
 sql-query = { path = "../sql-query" }
 telemetry = { path = "../telemetry" }
-uniserve.workspace = true
+evoserve.workspace = true
 
 [dev-dependencies]
-uniserve-core = { workspace = true, features = ["verification"] }
+evoserve-core = { workspace = true, features = ["verification"] }
 
 [lints]
 workspace = true

@@ -8,7 +8,7 @@ rows on the device without a host-side index list.
 
 import triton
 import triton.language as tl
-from uniserve_kernels import dependent_launch
+from evoserve_kernels import dependent_launch
 
 
 @triton.jit(do_not_specialize=["count", "columns"])

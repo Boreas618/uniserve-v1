@@ -1,9 +1,9 @@
 //! Compact 16-plane KV context descriptors (`SourceRows`, `Place`), key commit, and compression.
 
-use uniserve::compute::{Arg, Constant, Value};
-use uniserve::kernel::{Kernel, Op, listed};
-use uniserve::tensor::Tensor;
-use uniserve::{Result, register};
+use evoserve::compute::{Arg, Constant, Value};
+use evoserve::kernel::{Kernel, Op, listed};
+use evoserve::tensor::Tensor;
+use evoserve::{Result, register};
 
 use super::rope::Rotation;
 use super::{Param, launch, request_lanes, warps};

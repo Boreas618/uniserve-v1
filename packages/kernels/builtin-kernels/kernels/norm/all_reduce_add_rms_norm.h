@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The call structure of `all_reduce_add_rms_norm`'s module entry (`uniserve_launch`).
+// The call structure of `all_reduce_add_rms_norm`'s module entry (`evoserve_launch`).
 //
 // The package launches the module positionally (`core.rs`): the compile base packs the launch's
 // arguments into this structure by the signature the module's `metadata.json` states
@@ -13,9 +13,9 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "uniserve_abi.h"
+#include "evoserve_abi.h"
 
-struct uniserve_all_reduce_add_rms_norm_call {
+struct evoserve_all_reduce_add_rms_norm_call {
   /// `[rows, hidden]` BF16: this rank's addend of the sum.
   const void *x;
   /// `[rows, hidden]` BF16: the residual stream, which gains the sum.
@@ -40,13 +40,13 @@ struct uniserve_all_reduce_add_rms_norm_call {
   float eps;
   int64_t centred;
   /// NUL-terminated refusal message on a nonzero return.
-  char error[UNISERVE_MESSAGE];
+  char error[EVOSERVE_MESSAGE];
 };
 
-static_assert(offsetof(uniserve_all_reduce_add_rms_norm_call, x) == 0, "the package's packing of uniserve_all_reduce_add_rms_norm_call");
-static_assert(offsetof(uniserve_all_reduce_add_rms_norm_call, local) == 48, "the package's packing of uniserve_all_reduce_add_rms_norm_call");
-static_assert(offsetof(uniserve_all_reduce_add_rms_norm_call, hidden) == 96, "the package's packing of uniserve_all_reduce_add_rms_norm_call");
-static_assert(offsetof(uniserve_all_reduce_add_rms_norm_call, eps) == 104, "the package's packing of uniserve_all_reduce_add_rms_norm_call");
-static_assert(offsetof(uniserve_all_reduce_add_rms_norm_call, centred) == 112, "the package's packing of uniserve_all_reduce_add_rms_norm_call");
-static_assert(offsetof(uniserve_all_reduce_add_rms_norm_call, error) == 120, "the package's packing of uniserve_all_reduce_add_rms_norm_call");
-static_assert(sizeof(uniserve_all_reduce_add_rms_norm_call) == 632, "the package's packing of uniserve_all_reduce_add_rms_norm_call");
+static_assert(offsetof(evoserve_all_reduce_add_rms_norm_call, x) == 0, "the package's packing of evoserve_all_reduce_add_rms_norm_call");
+static_assert(offsetof(evoserve_all_reduce_add_rms_norm_call, local) == 48, "the package's packing of evoserve_all_reduce_add_rms_norm_call");
+static_assert(offsetof(evoserve_all_reduce_add_rms_norm_call, hidden) == 96, "the package's packing of evoserve_all_reduce_add_rms_norm_call");
+static_assert(offsetof(evoserve_all_reduce_add_rms_norm_call, eps) == 104, "the package's packing of evoserve_all_reduce_add_rms_norm_call");
+static_assert(offsetof(evoserve_all_reduce_add_rms_norm_call, centred) == 112, "the package's packing of evoserve_all_reduce_add_rms_norm_call");
+static_assert(offsetof(evoserve_all_reduce_add_rms_norm_call, error) == 120, "the package's packing of evoserve_all_reduce_add_rms_norm_call");
+static_assert(sizeof(evoserve_all_reduce_add_rms_norm_call) == 632, "the package's packing of evoserve_all_reduce_add_rms_norm_call");

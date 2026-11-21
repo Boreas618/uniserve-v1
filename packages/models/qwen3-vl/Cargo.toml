@@ -12,7 +12,7 @@ layers.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-uniserve.workspace = true
+evoserve.workspace = true
 
 [lints]
 workspace = true

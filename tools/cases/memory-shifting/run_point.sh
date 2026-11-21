@@ -41,7 +41,7 @@ host_state() {
   free -g
   nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv
   nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv
-  ps -eo pid,etimes,cmd | grep -E 'uniserve-eval|sglang|vllm' | grep -v grep
+  ps -eo pid,etimes,cmd | grep -E 'evoserve-eval|sglang|vllm' | grep -v grep
 }
 host_state > "$out/host-start.txt" 2>&1
 
@@ -51,7 +51,7 @@ sampler=$!
 
 cd "$REPO"
 timeout --signal=TERM --kill-after=120 "$limit" \
-  target/release/uniserve-eval run --config "$HERE/profiles.toml" "$point" \
+  target/release/evoserve-eval run --config "$HERE/profiles.toml" "$point" \
   --output-root "$out" --launch-timeout-s 1800 > "$out/harness.log" 2>&1
 status=$?
 echo "exit status $status" >> "$out/harness.log"

@@ -1,10 +1,10 @@
-# UniServe virtual workspace.
+# EvoServe virtual workspace.
 #
 # The repository is organized into three strict runtime layers plus cross-layer
 # contracts, CLI entrypoint, tools, and tests:
-#   cli/       User-facing `uniserve` CLI (`uniserve-cli`)
-#   core/      Layer 1: Verus-verified pure state machines (`uniserve-core`)
-#   sdk/       Cross-layer contracts and wire interfaces (`uniserve`, `proto`, `service`, `storage`)
+#   cli/       User-facing `evoserve` CLI (`evoserve-cli`)
+#   core/      Layer 1: Verus-verified pure state machines (`evoserve-core`)
+#   sdk/       Cross-layer contracts and wire interfaces (`evoserve`, `proto`, `service`, `storage`)
 #   backends/  Layer 2: Native runtime, execution, storage, kernel, and helper backends
 #   packages/  Layer 3: Sandboxed WebAssembly packages grouped by capability domain
 #   tools/     Evaluation, profiling, formal verification, and case studies
@@ -20,8 +20,8 @@ members = [
     "core",
 
     # Cross-layer SDK & wire contracts
-    "sdk/uniserve",
-    "sdk/uniserve/macros",
+    "sdk/evoserve",
+    "sdk/evoserve/macros",
     "sdk/proto",
     "sdk/proto/derive",
     "sdk/service",
@@ -86,7 +86,7 @@ members = [
     "tests/crates/testkit",
     "tests/crates/testkit/tests/deployment",
     "tests/crates/nn-testing",
-    "tests/crates/uniserve-testing",
+    "tests/crates/evoserve-testing",
     "tests/ownership",
     "tests/packages/chunked-gated-delta",
     "tests/packages/chunked-rms-norm",
@@ -111,11 +111,11 @@ readme = "README.md"
 
 [workspace.dependencies]
 # ---- Layer 1: verified core ----
-uniserve-core = { path = "core" }
+evoserve-core = { path = "core" }
 
 # ---- Cross-layer SDK ----
-uniserve = { path = "sdk/uniserve" }
-uniserve-macros = { path = "sdk/uniserve/macros" }
+evoserve = { path = "sdk/evoserve" }
+evoserve-macros = { path = "sdk/evoserve/macros" }
 proto = { path = "sdk/proto" }
 proto-derive = { path = "sdk/proto/derive" }
 service = { path = "sdk/service" }
@@ -158,7 +158,7 @@ trial = { path = "packages/controllers/trial" }
 # ---- Test support & test packages ----
 testkit = { path = "tests/crates/testkit" }
 nn-testing = { path = "tests/crates/nn-testing" }
-uniserve-testing = { path = "tests/crates/uniserve-testing" }
+evoserve-testing = { path = "tests/crates/evoserve-testing" }
 mock = { path = "tests/packages/mock" }
 
 # ---- Third-party dependencies ----
@@ -274,8 +274,8 @@ undocumented_unsafe_blocks = "deny"
 unsafe_code = "forbid"
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "deny"
-# A module's device slice is built with `--cfg uniserve_slice="device"` (`registry::Module::build`).
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(uniserve_slice, values("device"))'] }
+# A module's device slice is built with `--cfg evoserve_slice="device"` (`registry::Module::build`).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(evoserve_slice, values("device"))'] }
 
 [profile.dev]
 panic = "abort"

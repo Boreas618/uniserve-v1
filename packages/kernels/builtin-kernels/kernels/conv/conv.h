@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The call structure of `conv`'s cuDNN module entry (`uniserve_launch`, `conv.cu`).
+// The call structure of `conv`'s cuDNN module entry (`evoserve_launch`, `conv.cu`).
 //
 // The package launches the module positionally (`functional.rs`, `launch_conv`): the compile base
 // packs the launch's arguments into this structure by the signature the module's `metadata.json`
@@ -11,13 +11,13 @@
 
 #include <cstddef>
 #include <cstdint>
-#include "uniserve_abi.h"
+#include "evoserve_abi.h"
 
 /// The call structure the module's entry receives.
 ///
 /// The spatial extents are passed as three axes, so one structure serves a 1-d and a 3-d
 /// convolution and the unused axes are 1, and `transposed` says which pass the library runs.
-struct uniserve_conv_call {
+struct evoserve_conv_call {
   void *out;
   const void *input;
   const void *weight;
@@ -45,23 +45,23 @@ struct uniserve_conv_call {
   /// the output change, and the filter stays packed.
   int32_t channels_last;
   /// The entry's message on a nonzero return.
-  char error[UNISERVE_MESSAGE];
+  char error[EVOSERVE_MESSAGE];
 };
 
-static_assert(sizeof(uniserve_conv_call) == 728, "the launch's packing of uniserve_conv_call");
-static_assert(offsetof(uniserve_conv_call, out) == 0, "the launch's packing of uniserve_conv_call");
-static_assert(offsetof(uniserve_conv_call, input) == 8, "the launch's packing of uniserve_conv_call");
-static_assert(offsetof(uniserve_conv_call, weight) == 16, "the launch's packing of uniserve_conv_call");
-static_assert(offsetof(uniserve_conv_call, bias) == 24, "the launch's packing of uniserve_conv_call");
-static_assert(offsetof(uniserve_conv_call, input_shape) == 32, "the launch's packing of uniserve_conv_call");
-static_assert(offsetof(uniserve_conv_call, weight_shape) == 72, "the launch's packing of uniserve_conv_call");
-static_assert(offsetof(uniserve_conv_call, out_shape) == 112, "the launch's packing of uniserve_conv_call");
-static_assert(offsetof(uniserve_conv_call, kernel) == 152, "the launch's packing of uniserve_conv_call");
-static_assert(offsetof(uniserve_conv_call, stride) == 164, "the launch's packing of uniserve_conv_call");
-static_assert(offsetof(uniserve_conv_call, padding) == 176, "the launch's packing of uniserve_conv_call");
-static_assert(offsetof(uniserve_conv_call, dilation) == 188, "the launch's packing of uniserve_conv_call");
-static_assert(offsetof(uniserve_conv_call, groups) == 200, "the launch's packing of uniserve_conv_call");
-static_assert(offsetof(uniserve_conv_call, transposed) == 204, "the launch's packing of uniserve_conv_call");
-static_assert(offsetof(uniserve_conv_call, tf32) == 208, "the launch's packing of uniserve_conv_call");
-static_assert(offsetof(uniserve_conv_call, channels_last) == 212, "the launch's packing of uniserve_conv_call");
-static_assert(offsetof(uniserve_conv_call, error) == 216, "the launch's packing of uniserve_conv_call");
+static_assert(sizeof(evoserve_conv_call) == 728, "the launch's packing of evoserve_conv_call");
+static_assert(offsetof(evoserve_conv_call, out) == 0, "the launch's packing of evoserve_conv_call");
+static_assert(offsetof(evoserve_conv_call, input) == 8, "the launch's packing of evoserve_conv_call");
+static_assert(offsetof(evoserve_conv_call, weight) == 16, "the launch's packing of evoserve_conv_call");
+static_assert(offsetof(evoserve_conv_call, bias) == 24, "the launch's packing of evoserve_conv_call");
+static_assert(offsetof(evoserve_conv_call, input_shape) == 32, "the launch's packing of evoserve_conv_call");
+static_assert(offsetof(evoserve_conv_call, weight_shape) == 72, "the launch's packing of evoserve_conv_call");
+static_assert(offsetof(evoserve_conv_call, out_shape) == 112, "the launch's packing of evoserve_conv_call");
+static_assert(offsetof(evoserve_conv_call, kernel) == 152, "the launch's packing of evoserve_conv_call");
+static_assert(offsetof(evoserve_conv_call, stride) == 164, "the launch's packing of evoserve_conv_call");
+static_assert(offsetof(evoserve_conv_call, padding) == 176, "the launch's packing of evoserve_conv_call");
+static_assert(offsetof(evoserve_conv_call, dilation) == 188, "the launch's packing of evoserve_conv_call");
+static_assert(offsetof(evoserve_conv_call, groups) == 200, "the launch's packing of evoserve_conv_call");
+static_assert(offsetof(evoserve_conv_call, transposed) == 204, "the launch's packing of evoserve_conv_call");
+static_assert(offsetof(evoserve_conv_call, tf32) == 208, "the launch's packing of evoserve_conv_call");
+static_assert(offsetof(evoserve_conv_call, channels_last) == 212, "the launch's packing of evoserve_conv_call");
+static_assert(offsetof(evoserve_conv_call, error) == 216, "the launch's packing of evoserve_conv_call");

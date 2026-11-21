@@ -38,15 +38,15 @@
 // row, and the draw is one more pass.
 //
 // The module is a cubin: its build module defines the warps of a block
-// (`UNISERVE_WARPS`), and the kernel reads its arguments in the order its Rust
+// (`EVOSERVE_WARPS`), and the kernel reads its arguments in the order its Rust
 // kernel launches them. Launches synchronize nothing, so CUDA graphs capture them.
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
 
-#if !defined(UNISERVE_WARPS)
-#error "the build module defines UNISERVE_WARPS"
+#if !defined(EVOSERVE_WARPS)
+#error "the build module defines EVOSERVE_WARPS"
 #endif
 
 namespace {
@@ -55,7 +55,7 @@ using u32 = unsigned int;
 using u64 = unsigned long long;
 
 constexpr int kWarp = 32;
-constexpr int kWarps = UNISERVE_WARPS;
+constexpr int kWarps = EVOSERVE_WARPS;
 constexpr int kThreads = kWarps * kWarp;
 constexpr u32 kFull = 0xffffffffu;
 
@@ -724,7 +724,7 @@ __device__ void draw_row(Shared& shared, const float* values, int vocabulary, fl
 // none, or whose kept candidates hold a NaN or +inf, reports 0 and holds
 // token 0. One block per row.
 extern "C" __global__ void __launch_bounds__(kThreads)
-    uniserve_sampling_from_logits(const float* logits, int64_t row_stride, int rows, int vocabulary,
+    evoserve_sampling_from_logits(const float* logits, int64_t row_stride, int rows, int vocabulary,
                                   const float* parameters, const float* draws, int32_t* tokens,
                                   int32_t* valid) {
   __shared__ Shared shared;

@@ -709,7 +709,7 @@ impl Server {
         self.admit_host(bytes)?;
         let at = Location::Host { numa_node: None };
         let descriptor =
-            memory::shared_memory("uniserve-storage", bytes, None, false).map_err(resource)?;
+            memory::shared_memory("evoserve-storage", bytes, None, false).map_err(resource)?;
         self.put(
             holder,
             &[TensorRecord {

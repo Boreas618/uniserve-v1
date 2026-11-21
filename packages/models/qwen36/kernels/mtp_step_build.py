@@ -1,6 +1,6 @@
 """Build module for Qwen3.6 MTP PDL CUDA prepare and proposal-pack kernels."""
 
-from uniserve_compile import cuda
+from evoserve_compile import cuda
 
 
 def compile(request):
@@ -9,7 +9,7 @@ def compile(request):
         source=request.package / "mtp_step.cu",
         standard="c++20",
     )
-    if kernel_name == "uniserve_mtp_prepare":
+    if kernel_name == "evoserve_mtp_prepare":
         signature = {
             "ids": "*u32",
             "positions": "*i32",
@@ -39,7 +39,7 @@ def compile(request):
             "is_verify": "i32",
         }
         warps = 4
-    elif kernel_name == "uniserve_mtp_pack_proposal":
+    elif kernel_name == "evoserve_mtp_pack_proposal":
         signature = {
             "d0": "*u32",
             "d1": "*u32",

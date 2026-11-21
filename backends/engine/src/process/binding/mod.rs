@@ -446,7 +446,7 @@ fn rejected(what: &str, error: impl std::fmt::Display) -> Error {
 /// their load's order: what roots the prefix hash chains of the pages computed with them, so a
 /// page of another checkpoint never matches.
 pub(crate) fn identity_of(names: impl IntoIterator<Item = impl AsRef<str>>) -> String {
-    let mut digest = ::storage::key::Digest::new(b"uniserve-weights-identity");
+    let mut digest = ::storage::key::Digest::new(b"evoserve-weights-identity");
     for name in names {
         digest.text(name.as_ref());
     }

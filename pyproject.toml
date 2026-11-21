@@ -7,7 +7,7 @@ requires = [
 build-backend = "setuptools.build_meta"
 
 # The repository's Python environment. This project is what `uv sync` builds
-# and installs: the `uniserve` executable, onto the environment's `bin/`, with
+# and installs: the `evoserve` executable, onto the environment's `bin/`, with
 # the development and test tools beside it. Its Python packages are
 # the workspace's members (`[tool.uv.workspace]`). The compile cache keeps its
 # own locked environment (`crates/compile/python`), the one place a compiler
@@ -16,9 +16,9 @@ build-backend = "setuptools.build_meta"
 # `requires-python` is the one statement of the Python release: uv selects the
 # interpreter by it, and ruff reads its target from it.
 [project]
-name = "uniserve"
+name = "evoserve"
 version = "2.0.0"
-description = "UniServe: the Rust serving runtime."
+description = "EvoServe: the Rust serving runtime."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = []
@@ -32,10 +32,10 @@ test = [
     # GPUs it leases (tests/python/e2e/conftest.py).
     "pytest-xdist>=3.6",
     # The tests' pytest plugin and shared helpers (`tests/support`).
-    "uniserve-testing",
+    "evoserve-testing",
     # The library the package's kernel sources import, as the compile environment installs
     # it: the GPU tests of a kernel launch its source as the package compiles it.
-    "uniserve-kernels",
+    "evoserve-kernels",
     # The HTTP tests compare served tensors, and tokenize with the
     # tokenizer of the checkpoint they serve.
     "safetensors",
@@ -57,8 +57,8 @@ gpu = [
 ]
 
 [tool.uv.sources]
-uniserve-testing = { workspace = true }
-uniserve-kernels = { workspace = true }
+evoserve-testing = { workspace = true }
+evoserve-kernels = { workspace = true }
 
 # The Python packages the repository holds, locked with the root project. The
 # compile cache's environment is a project of its own with its own lock, which
@@ -121,35 +121,35 @@ cache-keys = [
 # workspace's members.
 packages = []
 
-# The executables of a UniServe deployment, installed onto PATH:
-# - `uniserve`: `serve` (node daemon), `stats` (probe series), `storage-server`,
+# The executables of an EvoServe deployment, installed onto PATH:
+# - `evoserve`: `serve` (node daemon), `stats` (probe series), `storage-server`,
 #   and hidden `engine` worker processes. Links zero FFmpeg and zero `hf-hub`.
-# - `uniserve-download`: dedicated checkpoint resolution and download subprocess.
-# - `uniserve-media`: dedicated FFmpeg codec/probe/mux/read subprocess (`optional`
+# - `evoserve-download`: dedicated checkpoint resolution and download subprocess.
+# - `evoserve-media`: dedicated FFmpeg codec/probe/mux/read subprocess (`optional`
 #   so pure-text installations on hosts without FFmpeg 8.1 still succeed).
 #
 # They are binaries rather than Python extension modules, and serving runs them,
 # so they build with Cargo's release profile even for an editable install, where
 # setuptools-rust would otherwise choose a debug build.
 [[tool.setuptools-rust.bins]]
-target = "uniserve"
+target = "evoserve"
 path = "cli/Cargo.toml"
 debug = false
 
 [[tool.setuptools-rust.bins]]
-target = "uniserve-download"
+target = "evoserve-download"
 path = "backends/download/Cargo.toml"
 debug = false
 
 [[tool.setuptools-rust.bins]]
-target = "uniserve-media"
+target = "evoserve-media"
 path = "backends/media/Cargo.toml"
 features = ["ffmpeg"]
 optional = true
 debug = false
 
 # The tests import no module by its position in the tree: the shared helpers
-# and the plugin are the installed `uniserve-testing` package, and each test
+# and the plugin are the installed `evoserve-testing` package, and each test
 # module is imported on its own (`importlib` mode), so no test directory is a
 # package and none is put on the search path.
 #

@@ -1,9 +1,9 @@
-"""Case 2's UniServe evidence from the bundles of its points.
+"""Case 2's EvoServe evidence from the bundles of its points.
 
 Usage: report.py BUNDLE... > tables.md
 
-Each bundle is a run of `uniserve-eval run` under
-artifacts/cases/shape/protocol-2.md, checked by `uniserve-eval check-case
+Each bundle is a run of `evoserve-eval run` under
+artifacts/cases/shape/protocol-2.md, checked by `evoserve-eval check-case
 --ttft-ms 2000 --tpot-ms 50` (its `case.json`). For every bundle it states:
 
 - per mix interval: goodput, the requests on target of those submitted, and
@@ -27,11 +27,11 @@ from pathlib import Path
 # The span around each change over which reuse is reported, in seconds.
 SPAN_S = 300.0
 
-QUERIED = "uniserve_prefix_cache_queried_tokens_total"
-HIT = "uniserve_prefix_cache_hit_tokens_total"
-HOST_HIT = "uniserve_prefix_cache_host_hit_tokens_total"
-IMPORTS = "uniserve_request_imports_total"
-FAILED_IMPORTS = "uniserve_request_import_failures_total"
+QUERIED = "evoserve_prefix_cache_queried_tokens_total"
+HIT = "evoserve_prefix_cache_hit_tokens_total"
+HOST_HIT = "evoserve_prefix_cache_host_hit_tokens_total"
+IMPORTS = "evoserve_request_imports_total"
+FAILED_IMPORTS = "evoserve_request_import_failures_total"
 GAUGE = "prefill_groups"
 
 

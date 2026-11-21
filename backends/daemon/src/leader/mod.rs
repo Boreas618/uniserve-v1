@@ -460,7 +460,7 @@ impl Leader {
             .into_iter()
             .map(|started| started.context("the engine startup task did not complete")?)
             .collect::<anyhow::Result<Vec<_>>>()
-            .context("failed to start the UniServe engine")?;
+            .context("failed to start the EvoServe engine")?;
         let mut clients = clients.into_iter();
         let (client, served, observer) = clients
             .next()

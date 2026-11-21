@@ -1,8 +1,8 @@
 //! Engram n-gram hashing, MXFP8 table lookup, and signed-sqrt stream gating kernels.
 
-use uniserve::compute::Value;
-use uniserve::kernel::Kernel;
-use uniserve::{Result, register};
+use evoserve::compute::Value;
+use evoserve::kernel::Kernel;
+use evoserve::{Result, register};
 
 use super::{Param, launch, request_lanes, warps};
 

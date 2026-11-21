@@ -1,9 +1,9 @@
 //! Two-level 128K sparse indexer scoring and exact radix / block-max top-k selection kernels.
 
-use uniserve::compute::{self, Arg, Grid, Source, Value};
-use uniserve::kernel::{Kernel, Op, listed};
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Result, register};
+use evoserve::compute::{self, Arg, Grid, Source, Value};
+use evoserve::kernel::{Kernel, Op, listed};
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Result, register};
 
 use super::kv::{Place, SourceRows};
 use super::{Param, device_sms, is_sm100, launch, warps};
@@ -11,8 +11,8 @@ use super::{Param, device_sms, is_sm100, launch, warps};
 /// Blackwell `sm_100a` CUDA C++ 128K radix top-k kernels (`Source::Cuda`).
 const RADIX_TOPK_CUDA: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("radix_topk.cu", "radix_topk.cu"),
-        uniserve::kernel_file!("radix_topk_build.py", "radix_topk_build.py"),
+        evoserve::kernel_file!("radix_topk.cu", "radix_topk.cu"),
+        evoserve::kernel_file!("radix_topk_build.py", "radix_topk_build.py"),
     ],
     module: "radix_topk_build",
 };
@@ -20,8 +20,8 @@ const RADIX_TOPK_CUDA: Source = Source::Cuda {
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` MXFP4 Indexer cubins.
 const INDEX_SCORE_SM100: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("index_score_sm100_build.py", "index_score_sm100_build.py"),
-        uniserve::kernel_file!("index_score_sm100.cu", "index_score_sm100.cu"),
+        evoserve::kernel_file!("index_score_sm100_build.py", "index_score_sm100_build.py"),
+        evoserve::kernel_file!("index_score_sm100.cu", "index_score_sm100.cu"),
     ],
     module: "index_score_sm100_build",
 };

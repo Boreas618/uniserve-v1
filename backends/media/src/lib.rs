@@ -38,12 +38,12 @@
 //!
 //! Encoding, muxing and the libav* reading calls go through one C shim over
 //! the FFmpeg 8.1 headers (`src/ffi/shim.c`) when the `ffmpeg` feature is
-//! enabled (used by the standalone `uniserve-media` binary and FFmpeg tests).
+//! enabled (used by the standalone `evoserve-media` binary and FFmpeg tests).
 //! Without the `ffmpeg` feature (the default for library consumers such as
 //! `engine` and `eval`), the crate links zero FFmpeg libraries: host resampling
 //! runs in-process while FFmpeg-backed operations, and image probing and
 //! reading, whose decoders parse a client's bytes, delegate to a supervised
-//! `uniserve-media` child process over [`subprocess`] (`service::Connection` +
+//! `evoserve-media` child process over [`subprocess`] (`service::Connection` +
 //! `SCM_RIGHTS` `memfd`), where a decoder's fault ends only the child.
 //!
 //! [`MediaRunner`] is the side the main process calls: one value holding the

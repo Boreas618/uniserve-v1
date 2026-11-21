@@ -24,7 +24,7 @@ pub use model::{Qwen3, Qwen3State};
 
 pub use processor::Qwen3Processor;
 
-use uniserve::register;
+use evoserve::register;
 
 /// The architecture the checkpoint's `config.json` names: the dense Qwen3.
 pub const ARCHITECTURE: &str = "Qwen3ForCausalLM";

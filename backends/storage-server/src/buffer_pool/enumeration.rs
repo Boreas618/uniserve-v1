@@ -24,7 +24,7 @@ use storage::protocol::Key;
 use storage::runtime::{GroupId, Lender, OwnerId, Request, RequestId, Stamps, Medium};
 
 use super::replay::{SessionNames, apply, copies_asked, stated_input};
-use uniserve_core::{Machine, harness};
+use evoserve_core::{Machine, harness};
 use super::trace::Input;
 use super::{BufferPool, Class, Group, Memories};
 
@@ -1121,7 +1121,7 @@ impl Driver {
     /// Every request sequence of one configuration ([`enumerate`]): the distinct states reached
     /// and the distinct transitions between two of them.
     /// Every request sequence of one configuration, driven through the shared
-    /// [`uniserve_core::harness::enumerate`] harness.
+    /// [`evoserve_core::harness::enumerate`] harness.
     fn enumerate_shape(shape: Shape, directory: Option<&Path>) -> Result<(usize, usize), String> {
         struct StepMachine {
             driver: Driver,

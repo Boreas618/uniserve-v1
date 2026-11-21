@@ -7,7 +7,7 @@
 //! divide the running requests into ranges.
 //!
 //! Every period it reads the median of the running requests over the last `window`
-//! (`uniserve_scheduler_running_requests`) and the output token rate over the last period
+//! (`evoserve_scheduler_running_requests`) and the output token rate over the last period
 //! (`generation_tokens_total`, which the base's request probes write). The layout that serves is the one whose sizes the options
 //! state; once it has served for a whole `window`, the rate is averaged into its record for the
 //! range the running requests fall in. When another layout's record in that range averages at
@@ -22,14 +22,14 @@
 
 use std::collections::BTreeMap;
 
-use uniserve::controller::Controller;
-use uniserve::options::Options;
-use uniserve::register;
-use uniserve::stats::stats;
-use uniserve::time::{Duration, secs};
+use evoserve::controller::Controller;
+use evoserve::options::Options;
+use evoserve::register;
+use evoserve::stats::stats;
+use evoserve::time::{Duration, secs};
 
 /// The series of the deployment's running requests.
-pub const RUNNING: &str = "uniserve_scheduler_running_requests";
+pub const RUNNING: &str = "evoserve_scheduler_running_requests";
 
 /// The counter of the deployment's generated tokens.
 pub const TOKENS: &str = "generation_tokens_total";
@@ -172,7 +172,7 @@ pub fn register(bounds: Bounds) {
 
 #[cfg(test)]
 mod tests {
-    use uniserve_testing::Base;
+    use evoserve_testing::Base;
 
     use super::*;
 

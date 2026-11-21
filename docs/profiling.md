@@ -2,13 +2,13 @@
 
 A serving deployment measures itself with probes: any function is a probe point, and a probe is a package that says in code which functions it attaches to and what it records of each call. The base's own request and step probes are built in and always attached; a deployment attaches more by registering a probe package in its `main` and running its command again, an ordinary update. What probes measure becomes the deployment's time series, which the command prints, `/metrics` exports, schedules and controllers read, and an update compares before and after its switch.
 
-Beside the probes, every main process subscribes to NVIDIA's CUPTI once, as it starts, for two always-on counters; the routed experts' load is counted for their redistribution; every request's host stages are `span` events of the observation store (`/admin/query`, [admin](admin.md)), which `uniserve-profile` exports as a Perfetto trace; and `uniserve-profile` reads captures of Nsight Systems and cProfile, producing hints about host waits, GIL ownership, copies and language crossings. None of them changes what a forward computes.
+Beside the probes, every main process subscribes to NVIDIA's CUPTI once, as it starts, for two always-on counters; the routed experts' load is counted for their redistribution; every request's host stages are `span` events of the observation store (`/admin/query`, [admin](admin.md)), which `evoserve-profile` exports as a Perfetto trace; and `evoserve-profile` reads captures of Nsight Systems and cProfile, producing hints about host waits, GIL ownership, copies and language crossings. None of them changes what a forward computes.
 
 ## Probes
 
 ### A probe point is a function
 
-A probe is an implementation of `uniserve::probe::Probe` (`enabled`, `on_close`) a package registers under its name with `register::probe`. Probes do not cover one another: every registered key is a probe of its own, and a deployment's probe at a key covers the built-in one at that key. When the deployment's module is loaded the base asks each probe, for every function it knows, whether it attaches to it (`enabled`); from then on each call of an attached function closes a span, which the base hands to every probe attached to it (`on_close`). A failure stays with the probe that failed: a probe whose `enabled` traps or refuses attaches to nothing and its key returns to the built-in probe it covered, if any, while the other probes attach as they answer; a deployment module that does not build or load leaves the built-in probes attached alone. A function is observed one of three ways:
+A probe is an implementation of `evoserve::probe::Probe` (`enabled`, `on_close`) a package registers under its name with `register::probe`. Probes do not cover one another: every registered key is a probe of its own, and a deployment's probe at a key covers the built-in one at that key. When the deployment's module is loaded the base asks each probe, for every function it knows, whether it attaches to it (`enabled`); from then on each call of an attached function closes a span, which the base hands to every probe attached to it (`on_close`). A failure stays with the probe that failed: a probe whose `enabled` traps or refuses attaches to nothing and its key returns to the built-in probe it covered, if any, while the other probes attach as they answer; a deployment module that does not build or load leaves the built-in probes attached alone. A function is observed one of three ways:
 
 | Function | Named | Observed | Span's times |
 | --- | --- | --- | --- |
@@ -48,18 +48,18 @@ Each engine process closes its spans on a thread of its own, holding an instance
 
 ### Metrics and their readers
 
-A probe writes what it measured as metrics of Prometheus' three types: `counter!(name).increment(n)`, `gauge!(name).set(value)`, `histogram!(name).record(value)`, each with labels (`histogram!("kernel_seconds", "kernel" => name)`). The engine's probes' values leave with the schedulers' statistics (`SchedulerStats.samples`); the daemon writes them and its own probes' into the observation store's `stats` table, which keeps every series in buckets of a second (an hour of them, then a minute's for seven days), under the revision that serves. The base's own metrics carry the `uniserve_` prefix; a probe's metric is named by its package. A series has four readers, none written by the probe:
+A probe writes what it measured as metrics of Prometheus' three types: `counter!(name).increment(n)`, `gauge!(name).set(value)`, `histogram!(name).record(value)`, each with labels (`histogram!("kernel_seconds", "kernel" => name)`). The engine's probes' values leave with the schedulers' statistics (`SchedulerStats.samples`); the daemon writes them and its own probes' into the observation store's `stats` table, which keeps every series in buckets of a second (an hour of them, then a minute's for seven days), under the revision that serves. The base's own metrics carry the `evoserve_` prefix; a probe's metric is named by its package. A series has four readers, none written by the probe:
 
-- **The command's output.** The daemon, in the foreground, logs one line a second of what the probes measured in the second before (`probes: name reading | ...`: a histogram's median, 99th percentile and count, a counter's increase, a gauge's reading) and, as it stops, the whole run's. A run of the command that updates the deployment prints the same line each second from the switch on (`uniserve: probes: ...`). `uniserve stats <address> [NAME]... [--last SECONDS] [--every SECONDS]` prints any series of the serving deployment the package names, read from its daemon on this node (the leader's) over the command's socket, at any time, such as before an edit and after a switch: every metric the probes wrote when no name is given, each label set's reading over the last `--last` seconds (60 by default) and then its reading in each interval of `--every` seconds (10 by default), oldest first, as `HH:MM:SS reading` in UTC, `-` for an interval of no value; a name the store holds no value of prints `name: -`.
+- **The command's output.** The daemon, in the foreground, logs one line a second of what the probes measured in the second before (`probes: name reading | ...`: a histogram's median, 99th percentile and count, a counter's increase, a gauge's reading) and, as it stops, the whole run's. A run of the command that updates the deployment prints the same line each second from the switch on (`evoserve: probes: ...`). `evoserve stats <address> [NAME]... [--last SECONDS] [--every SECONDS]` prints any series of the serving deployment the package names, read from its daemon on this node (the leader's) over the command's socket, at any time, such as before an edit and after a switch: every metric the probes wrote when no name is given, each label set's reading over the last `--last` seconds (60 by default) and then its reading in each interval of `--every` seconds (10 by default), oldest first, as `HH:MM:SS reading` in UTC, `-` for an interval of no value; a name the store holds no value of prints `name: -`.
 - **`/metrics`** on the deployment's listener, in Prometheus' text format 0.0.4: every series of the store, a counter as its total, a gauge as its latest reading, a histogram as cumulative `_bucket{le}` counts at the store's bucket bounds (each `2^(1/8)` wide) with `_sum` and `_count`.
 - **Schedules and controllers**, through `stats(name).window(secs(10)).p99()` (and `p50`, `rate`) over the same series.
-- **An update's comparison.** Before it ends, the updating command prints each probe metric before and after the switch side by side, over as long before the switch as the change lived after it (`uniserve: before and after the switch:`, then `name: before ... | after ...`).
+- **An update's comparison.** Before it ends, the updating command prints each probe metric before and after the switch side by side, over as long before the switch as the change lived after it (`evoserve: before and after the switch:`, then `name: before ... | after ...`).
 
 ```text
-uniserve: switching
-uniserve: probes: generation_tokens_total +142 | inter_token_latency_seconds p50 20.41ms p99 20.84ms n 136 | kernel_seconds p50 9.4us p99 112.1us n 2610 | num_requests_running 6
-uniserve: before and after the switch:
-uniserve:   inter_token_latency_seconds: before p50 19.92ms p99 20.61ms n 2051 | after p50 20.41ms p99 20.90ms n 2014
+evoserve: switching
+evoserve: probes: generation_tokens_total +142 | inter_token_latency_seconds p50 20.41ms p99 20.84ms n 136 | kernel_seconds p50 9.4us p99 112.1us n 2610 | num_requests_running 6
+evoserve: before and after the switch:
+evoserve:   inter_token_latency_seconds: before p50 19.92ms p99 20.61ms n 2051 | after p50 20.41ms p99 20.90ms n 2014
 ```
 
 ### Attaching a probe
@@ -83,7 +83,7 @@ The request and step probes are built-in packages, always attached to interface 
 | `step-probes`, `queue_length` | `Schedule::pick` | `num_requests_running`, `num_requests_waiting` | gauge | The queue each step decided over |
 | `step-probes`, `steps` | `Runner::run` | `iteration_tokens_total` | histogram | The tokens of each batch |
 
-A request the client abandons, or one that fails, writes no end; `uniserve_requests_total{finish_reason}` counts every request's finish reason.
+A request the client abandons, or one that fails, writes no end; `evoserve_requests_total{finish_reason}` counts every request's finish reason.
 
 ### The reference probes
 
@@ -91,13 +91,13 @@ A request the client abandons, or one that fails, writes no end; `uniserve_reque
 
 ### Probe points on the device
 
-A kernel or a package's function inside `forward` is timed by stamps of the device's timer that a capture places before and after it and that every replay of the graph runs. The context a runner captures a graph under carries the process's range markers as its profiler (`ops::Context::set_profiler`) while the stream captures and the generation places points: an operator call of an attached kernel gets one stamp before its launches and one after (`ops::Profiler::launch`, `launched`), a kernel of the base and one the deployment's module registers alike (a module's kernel reaches the backend through `uniserve::compute::launch`, and its call is bracketed where the module's instance resolves it, `ops::begin_call` and `end_call`), and an attached function of the deployment's module one at its entry and one at its exit, which the rank's probed copy of the module reports (`ops::profiler::enter`, `Range::exit`). Each stamp is a launch of the built-in kernel package's `range_marker` stamp kernel (`backends/kernels/src/sequence/range_marker`), single-threaded, on the forward's stream; the start compiles it through the compile cache and loads it on every device. A worker brackets each batch's execution with a step marker of the same kernel on the runner's stream at either end while some generation places points, which stores the batch's id in the stream's step cell that the stamps read, so every stamp names its step.
+A kernel or a package's function inside `forward` is timed by stamps of the device's timer that a capture places before and after it and that every replay of the graph runs. The context a runner captures a graph under carries the process's range markers as its profiler (`ops::Context::set_profiler`) while the stream captures and the generation places points: an operator call of an attached kernel gets one stamp before its launches and one after (`ops::Profiler::launch`, `launched`), a kernel of the base and one the deployment's module registers alike (a module's kernel reaches the backend through `evoserve::compute::launch`, and its call is bracketed where the module's instance resolves it, `ops::begin_call` and `end_call`), and an attached function of the deployment's module one at its entry and one at its exit, which the rank's probed copy of the module reports (`ops::profiler::enter`, `Range::exit`). Each stamp is a launch of the built-in kernel package's `range_marker` stamp kernel (`backends/kernels/src/sequence/range_marker`), single-threaded, on the forward's stream; the start compiles it through the compile cache and loads it on every device. A worker brackets each batch's execution with a step marker of the same kernel on the runner's stream at either end while some generation places points, which stores the batch's id in the stream's step cell that the stamps read, so every stamp names its step.
 
 A stamp reads `%globaltimer`, takes the next sequence number from a device counter, and writes 16 bytes (time, marker, step and an epoch tag) into its slot of a double buffer in pinned host storage, 4096 stamps a half; the stamp that completes a half publishes it, and a stamp's tagged word and a half's publication are stores with release semantics at system scope, so a reader that acquires them reads every stamp they cover. Each worker reads its device's stamps after every batch, without any device synchronization; a slot of a complete half without its epoch's tag was overwritten before the reader took it, and the steps open across such a loss are not measured. At a step's end its stamps are sorted by time and each instance's entry is paired with its next exit: one span of the instance's function, its times converted to the host's clock through the device's latest calibration (a clock kernel's read against the host's clock around it, the least uncertain of three samples, taken again every 10 s), its step the batch's id. The spans go to the engine's probes.
 
 ## CUPTI in a main process
 
-A main process loads CUPTI as `libcupti.so.13`, the soname NVIDIA's CUPTI package of CUDA 13 installs on the loader's default search path, and accepts CUPTI 13.4.92 (API version 130401) or later: an older CUPTI is refused with an error naming the release to install, and the process logs that CUPTI is not subscribed and serves without it. Earlier CUDA 13 releases fail the work they record: the CUDA 13.0 toolkit's own CUPTI (2025.3.0, API version 130000) stalls a process that replays CUDA graphs while kernels are recorded and faults inside `cuGraphLaunch` once graph launches traced by node have filled the device buffers it pre-allocates, and 13.0.85 has the device write kernel timestamps into host records that may already be freed. The same CUPTI is the process's NVTX injection: the `uniserve` executable registers it with NVTX, so the `uniserve.worker` ranges reach a timeline with no variable in the process's environment, and a profiler that names its own NVTX injection library (Nsight Systems) takes them instead. CUPTI accepts one subscriber per process, so the process subscribes once, before it loads a module, and the counters enable the callbacks and activity records they need on that subscription. A process a profiler already subscribed, such as Nsight Systems tracing CUDA, logs that CUPTI is not subscribed and reports neither counter; the probes do not use CUPTI and stay as attached. The subscription lasts as long as the process.
+A main process loads CUPTI as `libcupti.so.13`, the soname NVIDIA's CUPTI package of CUDA 13 installs on the loader's default search path, and accepts CUPTI 13.4.92 (API version 130401) or later: an older CUPTI is refused with an error naming the release to install, and the process logs that CUPTI is not subscribed and serves without it. Earlier CUDA 13 releases fail the work they record: the CUDA 13.0 toolkit's own CUPTI (2025.3.0, API version 130000) stalls a process that replays CUDA graphs while kernels are recorded and faults inside `cuGraphLaunch` once graph launches traced by node have filled the device buffers it pre-allocates, and 13.0.85 has the device write kernel timestamps into host records that may already be freed. The same CUPTI is the process's NVTX injection: the `evoserve` executable registers it with NVTX, so the `evoserve.worker` ranges reach a timeline with no variable in the process's environment, and a profiler that names its own NVTX injection library (Nsight Systems) takes them instead. CUPTI accepts one subscriber per process, so the process subscribes once, before it loads a module, and the counters enable the callbacks and activity records they need on that subscription. A process a profiler already subscribed, such as Nsight Systems tracing CUDA, logs that CUPTI is not subscribed and reports neither counter; the probes do not use CUPTI and stay as attached. The subscription lasts as long as the process.
 
 CUDA graph executables are instantiated in their current CUPTI tracing mode: whole-graph records (`CUPTI_ACTIVITY_KIND_GRAPH_TRACE`) or node records. The always-on counters' whole-graph record is held from before a worker's warmup captures, so that each executable, made at its bucket's first replay, is instantiated once, in the mode it serves in; switched on later, it would have each bucket's next replay instantiate it again. A process subscribed to CUPTI replaces its executables the same way after it unmaps or maps again storage its graphs address (a sleep and wake, a cache's giving back or growth, a change of the weights' mappings, a committed expert redistribution): with `nvidia-cuda-cupti` 13.0.85 and driver 580.82.07 on GB200, an executable CUPTI instrumented by node before such a remapping faults inside CUPTI in `cuGraphLaunch` at its next launch, while one instantiated after it replays correctly. Executables instantiated for whole-graph tracing must not run in node mode: with `nvidia-cuda-cupti` 13.0.85 on GB200, that combination retains timestamp slots until CUPTI exhausts its profiling buffers.
 
@@ -107,14 +107,14 @@ A serving rank reports two counters from CUPTI with every batch result, which re
 
 | Metric | Labels | What it counts |
 | --- | --- | --- |
-| `uniserve_blocking_calls_total` | `thread`, `call` | Driver calls that made a serving thread wait for the device: stream, event and context synchronization, synchronous copies, `cuMemFree`, `cuMemFreeHost` and `cuMemUnmap`. `thread` is `device` (a rank's device thread, which waits for its own work by design) or `control` (the control thread, which must not wait) |
-| `uniserve_stream_seconds_total` | `stream`, `state` | Seconds of the device time of each observed stream, `device` (the streams a rank's runners compute on), from CUPTI's activity records of the kernels, copies and fills on the stream and of its graph launches (a launch is one record): `busy` is the length of the union of their intervals, `gap` the time the stream had nothing to run between its first operation and its latest end, whether it waited for the host, for another stream or for any work, and `late` the time of records that arrived after the two seconds of device time the union keeps behind the stream's latest end, counted in neither; and `copy` (the streams a rank's copies between its device and the host regions run on), whose `busy` is the time between CUDA events recorded before and after each issue of copies, since CUPTI records no batch of copies (`cuMemcpyBatchAsync`) |
+| `evoserve_blocking_calls_total` | `thread`, `call` | Driver calls that made a serving thread wait for the device: stream, event and context synchronization, synchronous copies, `cuMemFree`, `cuMemFreeHost` and `cuMemUnmap`. `thread` is `device` (a rank's device thread, which waits for its own work by design) or `control` (the control thread, which must not wait) |
+| `evoserve_stream_seconds_total` | `stream`, `state` | Seconds of the device time of each observed stream, `device` (the streams a rank's runners compute on), from CUPTI's activity records of the kernels, copies and fills on the stream and of its graph launches (a launch is one record): `busy` is the length of the union of their intervals, `gap` the time the stream had nothing to run between its first operation and its latest end, whether it waited for the host, for another stream or for any work, and `late` the time of records that arrived after the two seconds of device time the union keeps behind the stream's latest end, counted in neither; and `copy` (the streams a rank's copies between its device and the host regions run on), whose `busy` is the time between CUDA events recorded before and after each issue of copies, since CUPTI records no batch of copies (`cuMemcpyBatchAsync`) |
 
 Both counters stay on while the process serves. On GB200, one request of Qwen3-30B-A3B in bfloat16 decoded 149.2 tokens a second without CUPTI and 146.8 with the counters. Recording each node of a graph, which the counters do not, costs every kernel timestamps: the same request decoded 133.0 tokens a second.
 
-The module boundary's own cost is counted the same way: `uniserve_module_crossings_total` (labelled by replica and scheduler) counts the crossings of the boundary between the base and the WebAssembly modules (`uniserve-builtins` and the deployment's module) that a rank's forwards made, each call of the base into the module and each call of the base from the module's code once with its return, from the module's instances on the rank's worker thread (wasmtime's call hook, `registry::take_crossings`). Every package—built-in and deployment alike—runs on this single WebAssembly path. A forward replayed from a captured graph crosses nothing; a forward the module runs eagerly crosses once per operator call it makes, so the counter divided by `uniserve_forwards_total{mode="eager"}` is the crossings of one eager forward (`uniserve_forward_seconds_total`). A forward a graph captures runs once in the module on the worker's capture thread: the log line of each captured bucket (`a bucket was captured beside the serving graphs`) states its crossings (`crossings`) beside its time (`capture_ms`).
+The module boundary's own cost is counted the same way: `evoserve_module_crossings_total` (labelled by replica and scheduler) counts the crossings of the boundary between the base and the WebAssembly modules (`evoserve-builtins` and the deployment's module) that a rank's forwards made, each call of the base into the module and each call of the base from the module's code once with its return, from the module's instances on the rank's worker thread (wasmtime's call hook, `registry::take_crossings`). Every package—built-in and deployment alike—runs on this single WebAssembly path. A forward replayed from a captured graph crosses nothing; a forward the module runs eagerly crosses once per operator call it makes, so the counter divided by `evoserve_forwards_total{mode="eager"}` is the crossings of one eager forward (`evoserve_forward_seconds_total`). A forward a graph captures runs once in the module on the worker's capture thread: the log line of each captured bucket (`a bucket was captured beside the serving graphs`) states its crossings (`crossings`) beside its time (`capture_ms`).
 
-Every launch a serving deployment makes is counted, by the launch tables of the graphs and eager forwards its steps ran, in the counter `uniserve_kernel_launches_total`, labelled by operator (`op`) and launch table entry (`kernel`: the path its call resolved to, its kernel's identity and the keys of its modules): the deployment's kernel inventory, which one query of `/admin/query` reads, with no probe attached.
+Every launch a serving deployment makes is counted, by the launch tables of the graphs and eager forwards its steps ran, in the counter `evoserve_kernel_launches_total`, labelled by operator (`op`) and launch table entry (`kernel`: the path its call resolved to, its kernel's identity and the keys of its modules): the deployment's kernel inventory, which one query of `/admin/query` reads, with no probe attached.
 
 ## Expert load
 
@@ -124,12 +124,12 @@ About once a second, with a batch result, the worker copies its runners' counter
 
 | Metric | Labels | What it counts |
 | --- | --- | --- |
-| `uniserve_expert_tokens_total` | `replica`, `scheduler`, `layer`, `expert` | Tokens the router sent to expert `expert` (the model's own expert id, `0..experts`) of the routed layer at module path `layer` (`layers.N.mlp.experts`, the key `moe_config.expert_order` states it by); an expert that took no token in an interval writes no row |
+| `evoserve_expert_tokens_total` | `replica`, `scheduler`, `layer`, `expert` | Tokens the router sent to expert `expert` (the model's own expert id, `0..experts`) of the routed layer at module path `layer` (`layers.N.mlp.experts`, the key `moe_config.expert_order` states it by); an expert that took no token in an interval writes no row |
 
 ```sql
 -- Each expert's share of a layer's tokens over the last ten minutes
 SELECT labels['expert'] AS expert, sum(value) AS tokens FROM stats
-WHERE name = 'uniserve_expert_tokens_total' AND labels['layer'] = 'layers.0.mlp.experts'
+WHERE name = 'evoserve_expert_tokens_total' AND labels['layer'] = 'layers.0.mlp.experts'
   AND time > now() - INTERVAL '10 minutes'
 GROUP BY 1 ORDER BY tokens DESC;
 ```
@@ -179,13 +179,13 @@ curl --unix-socket "$admin" -G http://admin/admin/query --data-urlencode "q=
 
 **Cost.** On GB200, a host record (`the_cost_of_one_record` in `service::span`, a release build) took 36.0 ns on the Grace CPU, of which 30.6 ns is the read of `CLOCK_REALTIME`: a request that decodes 512 tokens writes about 3,000 records in the daemon (three stages per engine event), about 110 µs of the daemon's CPU over its life.
 
-`uniserve-profile timeline` reads the spans through the admin socket and writes them as one trace in the Trace Event Format, which the Perfetto UI opens:
+`evoserve-profile timeline` reads the spans through the admin socket and writes them as one trace in the Trace Event Format, which the Perfetto UI opens:
 
 ```bash
-target/release/uniserve-profile timeline --admin "unix:$admin" --request "$REQUEST" -o request.json
-target/release/uniserve-profile timeline --admin "unix:$admin" --batch 7.4182 -o batch.json
-target/release/uniserve-profile timeline --admin "unix:$admin" --last 5 -o recent.json
-target/release/uniserve-profile timeline --admin "unix:$admin" --from "$FROM_NS" --to "$TO_NS" -o window.json
+target/release/evoserve-profile timeline --admin "unix:$admin" --request "$REQUEST" -o request.json
+target/release/evoserve-profile timeline --admin "unix:$admin" --batch 7.4182 -o batch.json
+target/release/evoserve-profile timeline --admin "unix:$admin" --last 5 -o recent.json
+target/release/evoserve-profile timeline --admin "unix:$admin" --from "$FROM_NS" --to "$TO_NS" -o window.json
 ```
 
 | Option | Spans selected |
@@ -214,9 +214,9 @@ The spread is the standard deviation of the windows (three for the greedy points
 
 ## Capture and inspect a CUDA timeline with Nsight Systems
 
-Set `profiling_config.nvtx_ranges = true` in the deployment to start its ranges on. Each worker, the thread of one device, marks every job it runs with a synchronous range of the `uniserve.worker` domain named for the job's kind: `uniserve.worker.execute`, `resume`, `pass`, `shadow`, `map`, `stamp`, `capture`, `prepare`, `switch`, `commit`, `rollback` and `control`; `execute`, `resume` and `shadow` carry the batch ID as a numeric payload. Native ranges use the NVIDIA NVTX SDK directly and issue no CUDA operations. Nsight Systems holds CUPTI's subscription in the processes it traces, so they report no CUPTI counter.
+Set `profiling_config.nvtx_ranges = true` in the deployment to start its ranges on. Each worker, the thread of one device, marks every job it runs with a synchronous range of the `evoserve.worker` domain named for the job's kind: `evoserve.worker.execute`, `resume`, `pass`, `shadow`, `map`, `stamp`, `capture`, `prepare`, `switch`, `commit`, `rollback` and `control`; `execute`, `resume` and `shadow` carry the batch ID as a numeric payload. Native ranges use the NVIDIA NVTX SDK directly and issue no CUDA operations. Nsight Systems holds CUPTI's subscription in the processes it traces, so they report no CUPTI counter.
 
-Capture a representative workload with Nsight Systems. `CAPTURE` is an output prefix and `PACKAGE` a deployment package whose `Cargo.toml` states `profiling_config.nvtx_ranges = true` under `[package.metadata.uniserve]`; run the fixed workload against the server the command starts.
+Capture a representative workload with Nsight Systems. `CAPTURE` is an output prefix and `PACKAGE` a deployment package whose `Cargo.toml` states `profiling_config.nvtx_ranges = true` under `[package.metadata.evoserve]`; run the fixed workload against the server the command starts.
 
 ```bash
 nsys profile \
@@ -224,13 +224,13 @@ nsys profile \
   --cuda-graph-trace=graph --sample=process-tree \
   --cudabacktrace=sync:0,storage:0 \
   --export=sqlite --output="$CAPTURE" \
-  uniserve serve "$PACKAGE"
+  evoserve serve "$PACKAGE"
 
-target/release/uniserve-profile trace "$CAPTURE.sqlite"
-target/release/uniserve-profile trace "$CAPTURE.sqlite" --json
+target/release/evoserve-profile trace "$CAPTURE.sqlite"
+target/release/evoserve-profile trace "$CAPTURE.sqlite" --json
 ```
 
-The reader uses the Nsight Systems 2025.4 SQLite export schema. It opens the file read-only. `--scope PREFIX` selects synchronous NVTX ranges by name, defaulting to `uniserve.`; repeated `--rule NAME` options select individual rules. Hints do not cause a failing exit status. Invalid inputs or unreadable exports do.
+The reader uses the Nsight Systems 2025.4 SQLite export schema. It opens the file read-only. `--scope PREFIX` selects synchronous NVTX ranges by name, defaulting to `evoserve.`; repeated `--rule NAME` options select individual rules. Hints do not cause a failing exit status. Invalid inputs or unreadable exports do.
 
 | Rule | Execution expectation | Evidence and interpretation |
 | --- | --- | --- |
@@ -256,7 +256,7 @@ A Python client of the server can be read the same way: standard cProfile captur
 
 ```bash
 .venv/bin/python -m cProfile -o "$CALLS" "$CLIENT"
-target/release/uniserve-profile calls "$CALLS" \
+target/release/evoserve-profile calls "$CALLS" \
   --native "$NATIVE"
 ```
 

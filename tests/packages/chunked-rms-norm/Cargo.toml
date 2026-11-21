@@ -8,7 +8,7 @@ description = "A kernel package: `add_rms_norm` as a Triton program that travers
 
 [dependencies]
 layers.workspace = true
-uniserve.workspace = true
+evoserve.workspace = true
 
 [lints]
 workspace = true

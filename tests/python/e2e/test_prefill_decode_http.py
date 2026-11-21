@@ -19,11 +19,11 @@ responded and states nothing running or waiting: no import failed.
 
 The one-host case places both replicas on the module's two GPUs. The two-host
 case places the decode replica on the first GPU of the run's second host
-(``--peer-host``, ``uniserve_testing.plugin``): the package lists this host,
+(``--peer-host``, ``evoserve_testing.plugin``): the package lists this host,
 the leader, and the second host by their host names
-(:func:`uniserve_testing.deployments.two_hosts`), and the second host's
+(:func:`evoserve_testing.deployments.two_hosts`), and the second host's
 daemon serves the same package there and joins the leader
-(:meth:`uniserve_testing.deployments.Deployments.follower`), at a Build
+(:meth:`evoserve_testing.deployments.Deployments.follower`), at a Build
 Server there that installs the tree's packages from this repository's path,
 which the second host must mount at the same path. Its Transfer Server reads
 the prefill replica's pages through the NIXL package each host has installed
@@ -34,7 +34,7 @@ one round after another: the deployment's module changes to one that
 registers the built-in schedule ``arrival``, which hands nothing off,
 and back to ``disaggregation``, each a generation of the serving engines,
 and the deployment changes epoch by a build option that keeps its layout
-and weights (:func:`uniserve_testing.updates.epoch_change`), its target
+and weights (:func:`evoserve_testing.updates.epoch_change`), its target
 engines started beside the serving ones; every round responds to the
 undivided deployment's tokens and no import fails.
 
@@ -54,12 +54,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from uniserve_testing import admin, chat, client, updates
-from uniserve_testing.assets import CHECKPOINTS
-from uniserve_testing.deployments import Deployments, two_hosts
-from uniserve_testing.packages import merged
-from uniserve_testing.remote import RemoteHost
-from uniserve_testing.servers import Server
+from evoserve_testing import admin, chat, client, updates
+from evoserve_testing.assets import CHECKPOINTS
+from evoserve_testing.deployments import Deployments, two_hosts
+from evoserve_testing.packages import merged
+from evoserve_testing.remote import RemoteHost
+from evoserve_testing.servers import Server
 
 # The module's cases share two GPUs: the undivided reference serves on the
 # first, and the one-host deployment of a prefill and a decode replica on
@@ -95,11 +95,11 @@ OPTIONS: dict[str, Any] = {
 
 # The decode replica's import counters: the imports responded ``Imported`` and
 # those responded ``Failed``.
-IMPORTS = "uniserve_request_imports_total"
-FAILED_IMPORTS = "uniserve_request_import_failures_total"
+IMPORTS = "evoserve_request_imports_total"
+FAILED_IMPORTS = "evoserve_request_import_failures_total"
 
 # Each prompt's greedy tokens, each by its token id with no candidate ranked
-# (`uniserve_testing.chat.ranked_tokens`).
+# (`evoserve_testing.chat.ranked_tokens`).
 Decoded = list[list[tuple[str, set[str]]]]
 
 # How long the scheduler's report may take to count the imports of the
@@ -120,7 +120,7 @@ def _schedule(repository: Path) -> dict[str, Any]:
     """  # noqa: D205
     return {
         "dependencies": {
-            "uniserve": {"path": str(repository / "sdk" / "uniserve")},
+            "evoserve": {"path": str(repository / "sdk" / "evoserve")},
             "disaggregation": {
                 "path": str(
                     repository / "packages" / "schedules" / "disaggregation"
@@ -198,8 +198,8 @@ def _failed_imports(server: Server, requests: int) -> float:
         busy = sum(
             sample.value
             for name in (
-                "uniserve_scheduler_running_requests",
-                "uniserve_scheduler_waiting_requests",
+                "evoserve_scheduler_running_requests",
+                "evoserve_scheduler_waiting_requests",
             )
             for sample in admin.gauge(server, name)
         )
@@ -374,10 +374,10 @@ def test_a_hybrid_model_is_transferred_without_computing_its_prompt(
         # The decode replica's admissions: the prompt tokens each queried,
         # all but its last, and those its import held.
         queried = admin.counter(
-            server, "uniserve_prefix_cache_queried_tokens_total", replica="1"
+            server, "evoserve_prefix_cache_queried_tokens_total", replica="1"
         )
         held = admin.counter(
-            server, "uniserve_prefix_cache_hit_tokens_total", replica="1"
+            server, "evoserve_prefix_cache_hit_tokens_total", replica="1"
         )
 
     assert failed == 0

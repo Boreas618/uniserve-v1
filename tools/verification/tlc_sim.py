@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Shared TLC `-simulate` trace generator and TLA+ value parser for bidirectional
-TLA+ -> Rust cross-checking across all 8 `uniserve-core` models.
+TLA+ -> Rust cross-checking across all 8 `evoserve-core` models.
 
 Invokes TLC with `-simulate num=N,file=... -depth D -seed S` to generate genuine
 model behaviours with exact action names, arguments, and full post-states, and

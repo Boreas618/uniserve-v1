@@ -4,7 +4,7 @@ The protocol is artifacts/cases/layers/protocol.md. Usage:
 
     python3 report.py <bundle> > changes.md
 
-The bundle is the run's, after `uniserve-eval check-case` wrote its
+The bundle is the run's, after `evoserve-eval check-case` wrote its
 `case.json`. Per change of the run (its rollback and its commit each a row):
 how it ended (the command's output), the time preparing (from the update's
 first `preparing` event to its `switching` event), the pause (the largest
@@ -62,12 +62,12 @@ def ending(change: dict) -> str:
     lines = [
         line
         for line in str(change.get("output", "")).splitlines()
-        if line.startswith("uniserve: ") or line.startswith("killed ")
+        if line.startswith("evoserve: ") or line.startswith("killed ")
     ]
     for line in reversed(lines):
         if "revision" in line or line.startswith("killed "):
-            return line.removeprefix("uniserve: ")
-    return lines[-1].removeprefix("uniserve: ") if lines else "-"
+            return line.removeprefix("evoserve: ")
+    return lines[-1].removeprefix("evoserve: ") if lines else "-"
 
 
 def main() -> None:

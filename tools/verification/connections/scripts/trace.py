@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check `uniserve-core` `Connections` traces against `Connections.tla`.
+"""Check `evoserve-core` `Connections` traces against `Connections.tla`.
 
 Verifies JSONL runs via `model/ConnectionsTrace.tla` and TLC.
 
@@ -400,12 +400,12 @@ def export_traces(repo_root, trace_root):
     env["CARGO_TARGET_DIR"] = env.get(
         "CARGO_TARGET_DIR", str(repo_root / "target" / "trace-align")
     )
-    env["UNISERVE_TRACE_OUT"] = str(trace_root)
+    env["EVOSERVE_TRACE_OUT"] = str(trace_root)
     cmd = [
         "cargo",
         "test",
         "-p",
-        "uniserve-core",
+        "evoserve-core",
         "--test",
         "trace_alignment",
         "export_connections_traces",

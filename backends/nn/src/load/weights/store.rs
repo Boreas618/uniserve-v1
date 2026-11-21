@@ -40,7 +40,7 @@ use std::fmt;
 
 use sha2::{Digest, Sha256};
 use tensor::{DType, Shape, Tensor};
-pub use uniserve::checkpoint::{Layout, Rows, Tiles};
+pub use evoserve::checkpoint::{Layout, Rows, Tiles};
 
 use super::super::shards::{FileIdentity, TensorLocation, numel};
 use crate::error::{Error, Result};

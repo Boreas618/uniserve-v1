@@ -1,6 +1,6 @@
 """Build module for Blackwell sm_100a tcgen05 NVFP4/MXFP8 Attention cubins."""
 
-from uniserve_compile import cuda
+from evoserve_compile import cuda
 
 
 def _attend_signature(fuse_quant: bool) -> dict[str, str]:
@@ -67,7 +67,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={**base_defs, "UNISERVE_KERNEL_ATTEND": 1},
+            definitions={**base_defs, "EVOSERVE_KERNEL_ATTEND": 1},
         )
         cuda.cubin(
             request,
@@ -90,7 +90,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={**base_defs, "UNISERVE_KERNEL_ATTEND_H32": 1},
+            definitions={**base_defs, "EVOSERVE_KERNEL_ATTEND_H32": 1},
         )
         cuda.cubin(
             request,
@@ -113,7 +113,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={**base_defs, "UNISERVE_KERNEL_ATTEND_G4": 1},
+            definitions={**base_defs, "EVOSERVE_KERNEL_ATTEND_G4": 1},
         )
         cuda.cubin(
             request,
@@ -131,7 +131,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={**base_defs, "UNISERVE_KERNEL_ATTEND_REDUCE": 1},
+            definitions={**base_defs, "EVOSERVE_KERNEL_ATTEND_REDUCE": 1},
         )
         signature = {
             "partial_ptr": "*fp32",
@@ -151,7 +151,7 @@ def compile(request):
             standard="c++20",
             definitions={
                 **base_defs,
-                "UNISERVE_KERNEL_ATTEND_REDUCE_INV_QUANT": 1,
+                "EVOSERVE_KERNEL_ATTEND_REDUCE_INV_QUANT": 1,
             },
         )
         signature = {
@@ -185,7 +185,7 @@ def compile(request):
             standard="c++20",
             definitions={
                 **base_defs,
-                "UNISERVE_KERNEL_DSPARK_ATTEND_INV_QUANT": 1,
+                "EVOSERVE_KERNEL_DSPARK_ATTEND_INV_QUANT": 1,
             },
         )
         signature = {

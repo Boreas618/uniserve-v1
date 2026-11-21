@@ -18,7 +18,7 @@ form does not reproduce: the operator's tolerance is the sum's own rounding over
 
 import triton
 import triton.language as tl
-from uniserve_kernels import dependent_launch
+from evoserve_kernels import dependent_launch
 
 
 @triton.jit(do_not_specialize=["columns", "eps"])

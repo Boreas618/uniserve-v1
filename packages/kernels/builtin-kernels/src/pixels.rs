@@ -12,10 +12,10 @@
 //! the device, so the result is the reference's to the bit.
 
 use layers::ops::{Patchify, PatchifyArgs, ResizeBicubic, ResizeBicubicArgs, TensorExt};
-use uniserve::compute::{self, Arg, Grid, Source, Value};
-use uniserve::kernel::Kernel;
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result, kernel_file, register};
+use evoserve::compute::{self, Arg, Grid, Source, Value};
+use evoserve::kernel::Kernel;
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, kernel_file, register};
 
 use crate::triton::{I32_PTR_UNALIGNED, I64_ARG, ptr_name};
 

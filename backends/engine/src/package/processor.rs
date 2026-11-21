@@ -1,4 +1,4 @@
-//! Model package request processors (`uniserve::processor`), pooled per generation (`Modules`)
+//! Model package request processors (`evoserve::processor`), pooled per generation (`Modules`)
 //! so concurrent requests run without serialization and in-flight sessions keep their arrival
 //! generation.
 
@@ -10,14 +10,14 @@ use registry::{Access, Budget, Handle, Handles, InterfaceBackend, Module, Object
 use registry::{Registry, decode_borrowed, reply};
 use serde::{Deserialize, Serialize};
 use service::lock;
-use uniserve::interface::Interface;
-use uniserve::objects::{CheckpointObject, MediaObject};
-use uniserve::processor::{Completion, Messages, Prompt, Refusal};
+use evoserve::interface::Interface;
+use evoserve::objects::{CheckpointObject, MediaObject};
+use evoserve::processor::{Completion, Messages, Prompt, Refusal};
 
 use super::host::Files;
 use super::media::HostMedia;
 
-/// Interface names and method ordinals matching `sdk/uniserve`.
+/// Interface names and method ordinals matching `sdk/evoserve`.
 const PROCESSOR: &str = "Processor";
 const OPEN: u32 = 0;
 const RENDER: u32 = 1;
@@ -303,14 +303,14 @@ impl InterfaceBackend for FileBackend {
         _handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> uniserve::Result<Vec<u8>> {
+    ) -> evoserve::Result<Vec<u8>> {
         match method {
             0 => {
                 let (name,): (&str,) = decode_borrowed(input)?;
                 reply(self.0.read(name))
             }
-            6 => registry::ok_reply(&uniserve::options::Quantization::default()),
-            other => Err(uniserve::Error::new(format!(
+            6 => registry::ok_reply(&evoserve::options::Quantization::default()),
+            other => Err(evoserve::Error::new(format!(
                 "a processor's checkpoint lends its files alone, not method {other} of {}",
                 self.interface()
             ))),

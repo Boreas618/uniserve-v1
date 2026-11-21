@@ -23,7 +23,7 @@ fn arange(tokens: usize, like: &Tensor) -> Result<Tensor> {
 /// offsets) it lies in, clamped to the last entry, with the entry's first token and the first
 /// token past it: `(entry, first, end)`, `[tokens]` each, the entry U32 and the bounds I32.
 fn entries_of(offsets: &Tensor, tokens: usize) -> Result<(Tensor, Tensor, Tensor)> {
-    use uniserve::primitives::Binary::{Ge, Minimum};
+    use evoserve::primitives::Binary::{Ge, Minimum};
 
     let entries = offsets.len() - 1;
     let offsets = offsets.to_dtype(DType::I32)?;
@@ -67,7 +67,7 @@ impl Columns {
     /// half) and continue in the state blocks `blocks` (`[entries]`, an overwritten context's
     /// past half).
     pub fn new(offsets: &Tensor, lengths: &Tensor, blocks: &Tensor, tokens: usize) -> Result<Self> {
-        use uniserve::primitives::Binary::{Add, Lt, Maximum, Sub};
+        use evoserve::primitives::Binary::{Add, Lt, Maximum, Sub};
 
         let token = arange(tokens, offsets)?;
 
@@ -105,7 +105,7 @@ impl Columns {
 /// first, then its own, from the step's token `ids` and, for an entry's first tokens, from the
 /// ids before the entry (`before`, `[entries, width]`).
 pub fn ngram_context(ids: &Tensor, before: &Tensor, columns: &Columns) -> Result<Tensor> {
-    use uniserve::primitives::Binary::{Add, Ge, Mul, Sub};
+    use evoserve::primitives::Binary::{Add, Ge, Mul, Sub};
 
     let (tokens, entries, width) = (ids.len(), before.len(), before.width());
     let index = &columns.index;

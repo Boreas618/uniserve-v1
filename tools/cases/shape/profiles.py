@@ -1,8 +1,8 @@
-"""Writes profiles.toml: case 2's UniServe points under protocol 2 for `<tree>`.
+"""Writes profiles.toml: case 2's EvoServe points under protocol 2 for `<tree>`.
 
 The protocol is artifacts/cases/shape/protocol-2.md. Run
 `python3 profiles.py <tree>` to write `profiles.toml` beside this script so
-every server command, environment (`UNISERVE_TREE`), and change package path
+every server command, environment (`EVOSERVE_TREE`), and change package path
 points into the export `<tree>` under test.
 """
 
@@ -13,8 +13,8 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-REPO = Path(os.environ.get("UNISERVE_ROOT", HERE.parents[2]))
-ARTIFACTS = Path(os.environ.get("UNISERVE_ARTIFACTS_DIR", REPO / "artifacts"))
+REPO = Path(os.environ.get("EVOSERVE_ROOT", HERE.parents[2]))
+ARTIFACTS = Path(os.environ.get("EVOSERVE_ARTIFACTS_DIR", REPO / "artifacts"))
 PROMPTS = str(ARTIFACTS / "cases/prompts/shifting-mix.jsonl")
 
 SERVERS = [
@@ -117,7 +117,7 @@ def main() -> None:
     tree = Path(sys.argv[1]).resolve()
     case = f"{tree}/tools/cases/shape"
     lines = [
-        "# Case 2's UniServe points under protocol 2 "
+        "# Case 2's EvoServe points under protocol 2 "
         "(artifacts/cases/shape/protocol-2.md),",
         f"# written by profiles.py for the tree {tree}.",
         'root = "."',
@@ -132,15 +132,15 @@ def main() -> None:
             f'command = ["{case}/serve.sh", "serve", "{case}/packages/{pkg}"]',
             "",
             f"[servers.{server}.environment]",
-            f'UNISERVE_TREE = "{tree}"',
+            f'EVOSERVE_TREE = "{tree}"',
             "",
         ]
 
-    lines += benchmark("uniserve-pd", "shape-pd", tree)
+    lines += benchmark("evoserve-pd", "shape-pd", tree)
     for split in ("1p5d", "2p4d", "3p3d", "4p2d", "5p1d"):
-        lines += benchmark(f"uniserve-{split}", f"shape-{split}", tree)
+        lines += benchmark(f"evoserve-{split}", f"shape-{split}", tree)
     lines += benchmark(
-        "uniserve-layout",
+        "evoserve-layout",
         "shape-pd",
         tree,
         settle_s=300.0,
@@ -152,7 +152,7 @@ def main() -> None:
         ],
     )
     lines += benchmark(
-        "uniserve-devices",
+        "evoserve-devices",
         "shape-pd",
         tree,
         settle_s=300.0,

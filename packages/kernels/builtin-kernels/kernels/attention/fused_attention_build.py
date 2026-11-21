@@ -1,10 +1,10 @@
 """Build module for fused BF16 attention pre- and post-processing kernels.
 
 Source: `fused_attention.cu`. One kernel per module: `KERNEL` selects either
-`uniserve_rope_kv_stage_bf16` or `uniserve_gated_scatter_bf16`.
+`evoserve_rope_kv_stage_bf16` or `evoserve_gated_scatter_bf16`.
 """
 
-from uniserve_compile import cuda
+from evoserve_compile import cuda
 
 ROPE_KV_SIGNATURE = {
     "query": "*bf16",
@@ -48,8 +48,8 @@ GATED_SCATTER_SIGNATURE = {
 }
 
 KERNELS = {
-    "uniserve_rope_kv_stage_bf16": (1, ROPE_KV_SIGNATURE),
-    "uniserve_gated_scatter_bf16": (1, GATED_SCATTER_SIGNATURE),
+    "evoserve_rope_kv_stage_bf16": (1, ROPE_KV_SIGNATURE),
+    "evoserve_gated_scatter_bf16": (1, GATED_SCATTER_SIGNATURE),
 }
 
 

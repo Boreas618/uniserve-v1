@@ -1,5 +1,5 @@
 //! Compiles the cross-build interfaces' Protobuf schemas into Rust, and names the build this crate
-//! is compiled in (`UNISERVE_SOURCE_DIGEST`).
+//! is compiled in (`EVOSERVE_SOURCE_DIGEST`).
 //!
 //! The schemas are compiled with `protox`, a Protobuf compiler written in
 //! Rust, so a build needs no `protoc`. They lie under `src/`, so they count
@@ -7,7 +7,7 @@
 //!
 //! The build identity is a digest of the workspace sources every artifact of
 //! a build is compiled from. A node's daemon and the engine processes of the
-//! epochs it serves may run different builds of `uniserve` and exchange the engine
+//! epochs it serves may run different builds of `evoserve` and exchange the engine
 //! interface's messages in a positional encoding, so each registration
 //! states the build it runs and the engine refuses any other; the package
 //! version cannot tell two builds of one version apart, the digest does.
@@ -16,7 +16,7 @@
 //! workspace's manifest, lockfile and toolchain file, and of each member
 //! crate under `crates/` its manifest, its build script
 //! and every file under its `src/`; the workspace's root package is the
-//! `uniserve` executable, whose manifest is the workspace manifest and whose
+//! `evoserve` executable, whose manifest is the workspace manifest and whose
 //! sources are the root `src/`. A member's tests, benches and examples
 //! are part of no artifact and are left out. Each file enters with its path
 //! relative to the workspace root and its length, so the digest depends on
@@ -61,14 +61,14 @@ fn workspace_root() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("the workspace manifest has no directory"))
 }
 
-/// Emits `UNISERVE_SOURCE_DIGEST`, the digest of the workspace sources every artifact of the
-/// build is compiled from; `UNISERVE_ENGINE_DIGEST`, the digest of the sources an engine process
+/// Emits `EVOSERVE_SOURCE_DIGEST`, the digest of the workspace sources every artifact of the
+/// build is compiled from; `EVOSERVE_ENGINE_DIGEST`, the digest of the sources an engine process
 /// runs (every member under `core`, `sdk` and `backends` but the daemon's crate: no package,
 /// which the engines build into modules from their source, and no command-line or daemon code);
-/// and `UNISERVE_WORKSPACE`, the workspace root they were computed over.
+/// and `EVOSERVE_WORKSPACE`, the workspace root they were computed over.
 fn emit_source_digest() -> io::Result<()> {
     let root = workspace_root()?;
-    println!("cargo:rustc-env=UNISERVE_WORKSPACE={}", root.display());
+    println!("cargo:rustc-env=EVOSERVE_WORKSPACE={}", root.display());
 
     let mut members = Vec::new();
     for root_dir in ["cli", "core", "sdk", "backends", "packages"] {
@@ -95,8 +95,8 @@ fn emit_source_digest() -> io::Result<()> {
     for path in &watched {
         println!("cargo:rerun-if-changed={}", root.join(path).display());
     }
-    println!("cargo:rustc-env=UNISERVE_SOURCE_DIGEST={whole}");
-    println!("cargo:rustc-env=UNISERVE_ENGINE_DIGEST={engine}");
+    println!("cargo:rustc-env=EVOSERVE_SOURCE_DIGEST={whole}");
+    println!("cargo:rustc-env=EVOSERVE_ENGINE_DIGEST={engine}");
     Ok(())
 }
 
@@ -194,7 +194,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "ExpertOrder",
     ] {
         config.type_attribute(
-            format!(".uniserve.request.{message}"),
+            format!(".evoserve.request.{message}"),
             "#[derive(serde::Serialize, serde::Deserialize)]",
         );
     }

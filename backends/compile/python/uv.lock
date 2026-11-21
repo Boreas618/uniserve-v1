@@ -879,7 +879,7 @@ wheels = [
 ]
 
 [[package]]
-name = "uniserve-compile"
+name = "evoserve-compile"
 version = "2.0.0"
 source = { editable = "." }
 dependencies = [
@@ -888,7 +888,7 @@ dependencies = [
     { name = "nvidia-cutlass-dsl", extra = ["cu13"] },
     { name = "patch-ng" },
     { name = "triton" },
-    { name = "uniserve-kernels" },
+    { name = "evoserve-kernels" },
     { name = "urllib3" },
 ]
 
@@ -904,7 +904,7 @@ requires-dist = [
     { name = "nvidia-cutlass-dsl", extras = ["cu13"], specifier = "==4.8.0" },
     { name = "patch-ng", specifier = "==1.19.1" },
     { name = "triton", specifier = "==3.7.1" },
-    { name = "uniserve-kernels", editable = "kernels" },
+    { name = "evoserve-kernels", editable = "kernels" },
     { name = "urllib3", specifier = "==2.8.0" },
 ]
 
@@ -912,7 +912,7 @@ requires-dist = [
 test = [{ name = "pytest", specifier = "==9.1.1" }]
 
 [[package]]
-name = "uniserve-kernels"
+name = "evoserve-kernels"
 version = "2.0.0"
 source = { editable = "kernels" }
 

@@ -11,7 +11,7 @@ publish = false
 # memory it serves from, and the generation update between them
 # (`engine -> nn -> ops -> platform`, beside `tensor` and `registry`). The
 # library dispatches by computational capability and links no concrete model
-# package; its `command` is the `engine` command of the `uniserve` executable,
+# package; its `command` is the `engine` command of the `evoserve` executable,
 # which loads WebAssembly model, protocol, schedule, runner, and kernel packages
 # through `backends/registry`.
 
@@ -24,7 +24,7 @@ arc-swap.workspace = true
 base64.workspace = true
 # Byte views of plain numeric slices passed to device copies.
 bytemuck.workspace = true
-# The `engine` command's arguments (`command::Args`), a command of the `uniserve` executable.
+# The `engine` command's arguments (`command::Args`), a command of the `evoserve` executable.
 clap.workspace = true
 # The compile cache the modules a profile run names are compiled through, and the built-in kernel
 # package every generation's registry starts from.
@@ -53,7 +53,7 @@ proto.workspace = true
 # The peer link's messages between the engine processes of an epoch, in MessagePack.
 rmp-serde.workspace = true
 rustix = { workspace = true, features = ["fs", "pipe", "system"] }
-# The precompiled `uniserve-builtins` module and the deployment's module, running through one
+# The precompiled `evoserve-builtins` module and the deployment's module, running through one
 # wasmtime boundary.
 registry.workspace = true
 serde = { workspace = true, features = ["rc"] }
@@ -71,11 +71,11 @@ tempfile.workspace = true
 tracing.workspace = true
 # The interface crate: the messages and the byte layout a model package's calls cross the module
 # boundary with.
-uniserve.workspace = true
-uniserve-core = { workspace = true, features = ["serde"] }
+evoserve.workspace = true
+evoserve-core = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
-uniserve-core = { workspace = true, features = ["serde", "verification"] }
+evoserve-core = { workspace = true, features = ["serde", "verification"] }
 # SGLang's block hashes, which the KV events' test computes as SGLang does.
 sha2.workspace = true
 # What the unit and integration tests serve from: a Storage Server on a thread of the test's
@@ -97,7 +97,7 @@ wat.workspace = true
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(uniserve_slice, values("device"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(evoserve_slice, values("device"))'] }
 
 [lints.clippy]
 clone_on_ref_ptr = "warn"

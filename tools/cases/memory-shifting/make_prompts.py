@@ -1,7 +1,7 @@
 """Writes the chat rows of the memory-shifting comparison from its traces.
 
 Each trace row (`artifacts/memory-design/make_trace.py`: `arrival`, `prompt`,
-`output`, both in tokens) becomes one `uniserve-eval` JSON Lines row whose
+`output`, both in tokens) becomes one `evoserve-eval` JSON Lines row whose
 single user message renders, through the checkpoint's chat template with its
 generation prompt and no template arguments, to exactly `prompt` tokens, and
 whose `output_len` is `output` (the request's `max_completion_tokens`).

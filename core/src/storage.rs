@@ -481,7 +481,7 @@ impl GroupId {
 }
 
 /// Wire tag identifying a registered cross-host transfer transport (`0` / `1`, mapped to
-/// transport registrations outside `uniserve-core` so core carries no vendor names).
+/// transport registrations outside `evoserve-core` so core carries no vendor names).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]

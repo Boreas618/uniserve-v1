@@ -12,7 +12,7 @@
 //! A deployment's package registered at `queue_length` or `steps` covers the built-in one, as at
 //! every key.
 
-use uniserve::prelude::*;
+use evoserve::prelude::*;
 
 /// The running and waiting requests of every step.
 pub struct QueueLength;
@@ -52,10 +52,10 @@ pub fn register() {
 #[cfg(test)]
 mod tests {
     use registry::{Budget, Closed, Kind, Runtime, Sample, Unread};
-    use uniserve::probe::Function;
-    use uniserve::request::{Request, RequestId};
-    use uniserve::schedule::{Batch, Group, Queue, Work};
-    use uniserve::time::Instant;
+    use evoserve::probe::Function;
+    use evoserve::request::{Request, RequestId};
+    use evoserve::schedule::{Batch, Group, Queue, Work};
+    use evoserve::time::Instant;
 
     fn runtime() -> Runtime {
         let functions = [

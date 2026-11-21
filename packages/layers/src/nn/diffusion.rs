@@ -1,12 +1,12 @@
 //! Diffusion transformer layers with explicit weight shape declarations.
 
-use uniserve::Result;
-use uniserve::abi;
-use uniserve::checkpoint::Weights;
-use uniserve::compute::collective;
-use uniserve::kernel::call;
-use uniserve::mesh::{Axis, Parallel, Split};
-use uniserve::tensor::{DType, Tensor};
+use evoserve::Result;
+use evoserve::abi;
+use evoserve::checkpoint::Weights;
+use evoserve::compute::collective;
+use evoserve::kernel::call;
+use evoserve::mesh::{Axis, Parallel, Split};
+use evoserve::tensor::{DType, Tensor};
 
 use super::layers::{Linear, Partial, RmsNorm, RowLinear};
 use crate::quantization::Quantization;

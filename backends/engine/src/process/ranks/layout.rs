@@ -86,7 +86,7 @@ pub(super) fn units_region(
     layout: &CacheLayout,
     config: &proto::config::EngineConfig,
 ) -> Result<String> {
-    let mut digest = storage::key::Digest::new(b"uniserve.units-region");
+    let mut digest = storage::key::Digest::new(b"evoserve.units-region");
     digest.text(&config.layout().identity());
     // Every cache group's blocks lie in the region, the state group's among them: the digest of
     // its pages names the cells its fields lie over.
@@ -494,7 +494,7 @@ pub fn text_layout(
 ///
 /// A region of more units than a session numbers.
 pub(super) fn host_encoders(tensors: &[u8; 32], units: u64) -> Result<Region> {
-    let mut digest = storage::key::Digest::new(b"uniserve.host-encoders");
+    let mut digest = storage::key::Digest::new(b"evoserve.host-encoders");
     digest.bytes(tensors);
     digest.bytes(&encoders::layout());
     digest.number(units);

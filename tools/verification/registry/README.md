@@ -6,7 +6,7 @@ The formal verification of `specs/core.md` §3.1, §4.3, and §6.2 (`Registry` a
 
 | Folder | What it holds |
 | --- | --- |
-| `model/` | `Registry.tla`: registry tables and generations (`regTable`, `usedRegs`, `retiredRegs`, `removedEntries`, `servingReg`, `prevReg`, `trialReg`, `updatePhase`), step boundaries and active calls (`stepActive`, `stepReg`, `stepCallRegs`, `stepDispatches`, `inCall`, `callTarget`), and per-instance handle tables (`htable`, `lastReach`). Ten hazards switched on by name in `Hazards`: `NoEndCallClean`, `DeriveOwned`, `SkipHandleCheck`, `SkipAccessCheck`, `SkipAliasCheck`, `DoubleWriteLend`, `DeriveEscalate`, `MidStepSwitch`, `CallRemoved`, `UnregisterWipeAll`. `RegistryTrace.tla`: trace-alignment harness checking JSONL runs of `uniserve-core` (`Registry`, `Binding`, `Handles`) as behaviours of `Registry` |
+| `model/` | `Registry.tla`: registry tables and generations (`regTable`, `usedRegs`, `retiredRegs`, `removedEntries`, `servingReg`, `prevReg`, `trialReg`, `updatePhase`), step boundaries and active calls (`stepActive`, `stepReg`, `stepCallRegs`, `stepDispatches`, `inCall`, `callTarget`), and per-instance handle tables (`htable`, `lastReach`). Ten hazards switched on by name in `Hazards`: `NoEndCallClean`, `DeriveOwned`, `SkipHandleCheck`, `SkipAccessCheck`, `SkipAliasCheck`, `DoubleWriteLend`, `DeriveEscalate`, `MidStepSwitch`, `CallRemoved`, `UnregisterWipeAll`. `RegistryTrace.tla`: trace-alignment harness checking JSONL runs of `evoserve-core` (`Registry`, `Binding`, `Handles`) as behaviours of `Registry` |
 | `properties/` | `RegistrySafety.tla`: R1 (`R1_LentBound`, `R1_ReachValid`), R2 (`R2_WriteAccess`, `R2_NoAlias`, `R2_ExclusiveWriter`, `R2_SharedReadOnly`), R3 (`R3_StepSingleRegistry`), R4 (`R4_NoRemovedCall`), and R5 (`R5_UnregisterFallback`); `RegistryLiveness.tla`: `CallEnds`, `StepEnds`, `TrialDecides`, `PrepareCompletes` under `FairSpec`; `RegistryWitness.tla`: 11 reachability witnesses; `properties.toml` |
 | `proof/` | `RegistryInductive.tla` (`IndInv`, `Design`, `Sizes`), `RegistryProof.tla` (`FiniteMax`, `BestPathProp`, `BestPathUnique`, `PopTopProps`, initiation, safety implication), `RegistryStep.tla` (inductive step for every action, `Spec => []Safety`, `Spec => R5_UnregisterFallback`) |
 | `scripts/` | `tlc.sh`, `prove.sh`, `verus.sh` (verifies shipped `core/src/{handles,registry}.rs` in place), `suite.sh` (`design`, `hazards`, `witnesses`, `liveness`, `verus`, `trace`, `bidirectional`, `rust-hazards`), `trace.py`, `z3-capped.sh` |
@@ -35,12 +35,12 @@ tools/verification/registry/scripts/verus.sh                     # in-place Veru
 tools/verification/registry/scripts/prove.sh                     # TLAPS proof (561 obligations)
 tools/verification/registry/scripts/suite.sh                     # design, hazards, witnesses, liveness, verus, trace, bidirectional, rust-hazards
 tools/verification/registry/scripts/suite.sh hazards witnesses liveness verus bidirectional rust-hazards
-tools/verification/registry/scripts/trace.py                     # export & TLC-check uniserve-core traces (pos + neg)
+tools/verification/registry/scripts/trace.py                     # export & TLC-check evoserve-core traces (pos + neg)
 tools/verification/registry/scripts/tlc.sh MC_Handles            # one configuration
 HAZARDS=DeriveOwned tools/verification/registry/scripts/tlc.sh MC_Handles
 ```
 
-TLC uses `tla2tools.jar` under JDK 21, TLAPS uses `tlapm` with `z3-capped.sh` from `TLA_TOOLS` (resolved via `$TLA_TOOLS` or `${UNISERVE_TOOLS_DIR:-../tools}/tla`), and Verus uses `$VERUS` (or `verus` on `PATH`) (`0.2026.11.22`, Rust `1.100.0`). Logs and temporary state directories live under `artifacts/verification/registry/` and working state directories are removed on completion.
+TLC uses `tla2tools.jar` under JDK 21, TLAPS uses `tlapm` with `z3-capped.sh` from `TLA_TOOLS` (resolved via `$TLA_TOOLS` or `${EVOSERVE_TOOLS_DIR:-../tools}/tla`), and Verus uses `$VERUS` (or `verus` on `PATH`) (`0.2026.11.22`, Rust `1.100.0`). Logs and temporary state directories live under `artifacts/verification/registry/` and working state directories are removed on completion.
 
 ## What is established
 

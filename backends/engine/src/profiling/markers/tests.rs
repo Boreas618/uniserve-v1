@@ -123,7 +123,7 @@ fn collect(closed: Closed) {
 /// system's temporary directory, for `device`'s target and model.
 fn jobs(device: DeviceId) -> compile::Jobs {
     let tree = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let root = std::env::temp_dir().join("uniserve-markers-tests");
+    let root = std::env::temp_dir().join("evoserve-markers-tests");
     compile::Jobs::new(
         compile::Cache::new(Vec::new(), root.join("modules")).unwrap(),
         Some(&tree),

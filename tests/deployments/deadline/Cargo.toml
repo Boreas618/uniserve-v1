@@ -8,7 +8,7 @@ description = "A deployment whose schedule is the package `deadline`, which the 
 
 [dependencies]
 deadline = { path = "../../../packages/schedules/deadline" }
-uniserve.workspace = true
+evoserve.workspace = true
 
 [lints]
 workspace = true

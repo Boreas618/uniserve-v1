@@ -18,7 +18,7 @@
 //!
 //! [`Capacity`] is what a worker group's workers serve, stated once they are ready, with the cache
 //! groups it names ([`cache`]) and a media group's pipeline, whose products a request's phases
-//! write and read (`uniserve::video`); [`philox`] holds the counter-based draws a sampled row's
+//! write and read (`evoserve::video`); [`philox`] holds the counter-based draws a sampled row's
 //! random value comes from, and [`Numerics`] names what a kernel generation's forwards compute
 //! with, which the keys of the blocks they write are bound to. A media read's row carries its request's condition media and a
 //! muxing call's output its generated artifact ([`MediaOutput`]), each a sealed memory file the
@@ -463,14 +463,14 @@ pub struct Columns {
     pub input_ids: Vec<i32>,
     /// `[rows]` the sampler's slot view: the runner's per-slot sampling state.
     pub slots: Vec<i32>,
-    /// `rows x uniserve::sampling::parameters::PARAMETER_COLUMNS` f32 request parameters, row-major.
+    /// `rows x evoserve::sampling::parameters::PARAMETER_COLUMNS` f32 request parameters, row-major.
     pub parameters: Vec<f32>,
     /// `[rows]` where each row's draw lies: its request's Philox stream and the logical position
     /// of the token it samples ([`philox`]). The runner turns each into the row's uniform
     /// before the replay, so a sampled token depends on its request's seed and position alone. A
     /// greedy row and a row that samples nothing carry one too; its draw is never read.
     pub draws: Vec<DrawAddress>,
-    /// `slot_commit` (`uniserve::sampling::commit`)'s column table, column-major `[columns][calls]`
+    /// `slot_commit` (`evoserve::sampling::commit`)'s column table, column-major `[columns][calls]`
     /// i64; a negative commit slot belongs to a padded row and keeps its token state.
     pub commit: Vec<i64>,
     /// The KV page size in tokens, the same number the policy sees in `Room`.
@@ -509,7 +509,7 @@ pub struct Columns {
     /// `[rows]` the input after each row's tokens where its request already holds it, `-1` where
     /// the token the row chooses comes next: a chunk of a prompt that does not end it states the
     /// prompt token after it, which a context that reads ahead of its positions embeds at the
-    /// chunk's last one (`uniserve::model::Batch::next`). Empty when no row states one.
+    /// chunk's last one (`evoserve::model::Batch::next`). Empty when no row states one.
     #[serde(default)]
     pub next_ids: Vec<i32>,
     /// `[tokens]` the prompt token each token's logits score, `-1` for a token that scores none;
@@ -1222,7 +1222,7 @@ impl Columns {
     /// Checks every mandatory column against the batch's token, row, and call counts and shape.
     fn check_required_counts(&self, shape: &Shape) -> ValidationResult<()> {
         let (tokens, rows, calls) = (self.tokens(), self.rows(), self.calls());
-        let parameters = uniserve::sampling::parameters::PARAMETER_COLUMNS as usize;
+        let parameters = evoserve::sampling::parameters::PARAMETER_COLUMNS as usize;
 
         for (name, actual, expected) in [
             ("positions", self.rows.positions.len(), tokens),
@@ -1236,7 +1236,7 @@ impl Columns {
             (
                 "commit",
                 self.commit.len(),
-                uniserve::sampling::commit::COMMIT_FIELDS * calls,
+                evoserve::sampling::commit::COMMIT_FIELDS * calls,
             ),
         ] {
             ensure_valid!(
@@ -1331,7 +1331,7 @@ impl Columns {
                 );
             }
 
-            let committed = self.commit[uniserve::sampling::commit::column::SLOT * calls + index];
+            let committed = self.commit[evoserve::sampling::commit::column::SLOT * calls + index];
             ensure_valid!(
                 committed < 0 || committed == i64::from(call.slot),
                 "call {index} on slot {} commits on slot {committed}",
@@ -1402,8 +1402,8 @@ impl CallOutput {
 
 #[cfg(test)]
 mod tests {
-    use uniserve::sampling::commit::COMMIT_FIELDS;
-    use uniserve::sampling::parameters::PARAMETER_COLUMNS;
+    use evoserve::sampling::commit::COMMIT_FIELDS;
+    use evoserve::sampling::parameters::PARAMETER_COLUMNS;
 
     use super::*;
 
@@ -1463,7 +1463,7 @@ mod tests {
     /// The commit table of calls on `slots`, every other field zero.
     fn commit(slots: &[i64]) -> Vec<i64> {
         let mut table = vec![0; COMMIT_FIELDS * slots.len()];
-        let at = uniserve::sampling::commit::column::SLOT * slots.len();
+        let at = evoserve::sampling::commit::column::SLOT * slots.len();
         table[at..at + slots.len()].copy_from_slice(slots);
         table
     }

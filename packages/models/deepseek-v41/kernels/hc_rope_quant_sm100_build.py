@@ -1,6 +1,6 @@
 """Build module for DeepSeek-V4.1 `sm_100a` HC, RoPE, and quant cubins."""
 
-from uniserve_compile import cuda
+from evoserve_compile import cuda
 
 
 def compile(request):
@@ -14,8 +14,8 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "UNISERVE_KERNEL_HC_MIX": 1,
-                "UNISERVE_BT": bt,
+                "EVOSERVE_KERNEL_HC_MIX": 1,
+                "EVOSERVE_BT": bt,
             },
         )
         signature = {
@@ -38,7 +38,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"UNISERVE_KERNEL_HC_MIX_TCGEN05": 1},
+            definitions={"EVOSERVE_KERNEL_HC_MIX_TCGEN05": 1},
         )
         signature = {
             "x_ptr": "*bf16",
@@ -63,7 +63,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"UNISERVE_KERNEL_HC_MIX_TCGEN05_BF16W": 1},
+            definitions={"EVOSERVE_KERNEL_HC_MIX_TCGEN05_BF16W": 1},
         )
         signature = {
             "x_ptr": "*bf16",
@@ -83,7 +83,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"UNISERVE_KERNEL_HC_MIX_WEIGHTS": 1},
+            definitions={"EVOSERVE_KERNEL_HC_MIX_WEIGHTS": 1},
         )
         signature = {
             "partial_ptr": "*fp32",
@@ -104,7 +104,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"UNISERVE_KERNEL_HC_REDUCE_NORM_QUANT": 1},
+            definitions={"EVOSERVE_KERNEL_HC_REDUCE_NORM_QUANT": 1},
         )
         signature = {
             "h_ptr": "*bf16",
@@ -123,7 +123,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"UNISERVE_KERNEL_HC_POST_F32": 1},
+            definitions={"EVOSERVE_KERNEL_HC_POST_F32": 1},
         )
         signature = {
             "f_ptr": "*fp32",
@@ -139,7 +139,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"UNISERVE_KERNEL_HC_POST_BF16": 1},
+            definitions={"EVOSERVE_KERNEL_HC_POST_BF16": 1},
         )
         signature = {
             "f_ptr": "*bf16",
@@ -155,7 +155,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"UNISERVE_KERNEL_HC_POST_REDUCE_NORM_QUANT": 1},
+            definitions={"EVOSERVE_KERNEL_HC_POST_REDUCE_NORM_QUANT": 1},
         )
         signature = {
             "f_ptr": "*bf16",
@@ -175,7 +175,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"UNISERVE_KERNEL_HC_POST_REDUCE_NORM_QUANT_STREAM": 1},
+            definitions={"EVOSERVE_KERNEL_HC_POST_REDUCE_NORM_QUANT_STREAM": 1},
         )
         signature = {
             "f_ptr": "*bf16",
@@ -200,11 +200,11 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "UNISERVE_KERNEL_ROPE_HEADS": 1,
-                "UNISERVE_DIM": dim,
-                "UNISERVE_ROPE": rope,
-                "UNISERVE_INVERSE": inverse,
-                "UNISERVE_YARN": yarn,
+                "EVOSERVE_KERNEL_ROPE_HEADS": 1,
+                "EVOSERVE_DIM": dim,
+                "EVOSERVE_ROPE": rope,
+                "EVOSERVE_INVERSE": inverse,
+                "EVOSERVE_YARN": yarn,
             },
         )
         signature = {
@@ -225,8 +225,8 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "UNISERVE_KERNEL_ROPE_HEADS_INV_QUANT": 1,
-                "UNISERVE_YARN": yarn,
+                "EVOSERVE_KERNEL_ROPE_HEADS_INV_QUANT": 1,
+                "EVOSERVE_YARN": yarn,
             },
         )
         signature = {
@@ -247,7 +247,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"UNISERVE_KERNEL_QUANTIZE": 1},
+            definitions={"EVOSERVE_KERNEL_QUANTIZE": 1},
         )
         signature = {
             "x_ptr": "*bf16",
@@ -266,9 +266,9 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "UNISERVE_KERNEL_SPLIT_Q_KV_NORM_COMMIT": 1,
-                "UNISERVE_YARN": yarn,
-                "UNISERVE_RATIO": ratio,
+                "EVOSERVE_KERNEL_SPLIT_Q_KV_NORM_COMMIT": 1,
+                "EVOSERVE_YARN": yarn,
+                "EVOSERVE_RATIO": ratio,
             },
         )
         signature = {
@@ -305,8 +305,8 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "UNISERVE_KERNEL_ROPE_HEADS_INDEX": 1,
-                "UNISERVE_YARN": yarn,
+                "EVOSERVE_KERNEL_ROPE_HEADS_INDEX": 1,
+                "EVOSERVE_YARN": yarn,
             },
         )
         signature = {
@@ -327,7 +327,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"UNISERVE_KERNEL_SWIGLU_QUANT": 1},
+            definitions={"EVOSERVE_KERNEL_SWIGLU_QUANT": 1},
         )
         signature = {
             "x_ptr": "*bf16",

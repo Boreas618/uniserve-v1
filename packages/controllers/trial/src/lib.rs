@@ -11,11 +11,11 @@
 //!   Any breach returns `Some(trial.kept)`, telling the base to switch directly back to the kept
 //!   side without starting a new update.
 
-use uniserve::controller::{self, Controller, Trial, TrialPhase};
-use uniserve::options::Options;
-use uniserve::register;
-use uniserve::stats::stats;
-use uniserve::time::{Duration, Instant, secs};
+use evoserve::controller::{self, Controller, Trial, TrialPhase};
+use evoserve::options::Options;
+use evoserve::register;
+use evoserve::stats::stats;
+use evoserve::time::{Duration, Instant, secs};
 
 /// Largest relative output difference recorded by paired forwards during preparation.
 pub const COMPARISON_MAX_RELATIVE_DIFF: &str = "comparison.max_relative_diff";
@@ -170,10 +170,10 @@ pub fn register() {
 mod tests {
     use std::collections::BTreeMap;
 
-    use uniserve::controller::{Controller, Trial, TrialPhase};
-    use uniserve::options::Options;
-    use uniserve::time::Instant;
-    use uniserve_testing::Base;
+    use evoserve::controller::{Controller, Trial, TrialPhase};
+    use evoserve::options::Options;
+    use evoserve::time::Instant;
+    use evoserve_testing::Base;
 
     use super::*;
 

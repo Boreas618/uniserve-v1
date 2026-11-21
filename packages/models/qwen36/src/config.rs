@@ -6,8 +6,8 @@ use layers::nn::{GatedDeltaConfig, Rotary};
 use layers::quantization::Quantization;
 use layers::ops::axes;
 use serde::Deserialize;
-use uniserve::mesh::DeviceMesh;
-use uniserve::prelude::{DType, Error, Result};
+use evoserve::mesh::DeviceMesh;
+use evoserve::prelude::{DType, Error, Result};
 
 /// A Qwen3.6 checkpoint's configuration: Hugging Face's `Qwen3_5MoeConfig`, whose language
 /// model's fields are under `text_config`.

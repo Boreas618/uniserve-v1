@@ -11,7 +11,7 @@
 // ActivationSiluKernel.cu. The module compiles without fast math, as PyTorch does,
 // so the composition is bit for bit PyTorch's.
 //
-// The module's entry, `uniserve_launch`, launches the kernel on the call's stream.
+// The module's entry, `evoserve_launch`, launches the kernel on the call's stream.
 
 #include <cuda_runtime.h>
 
@@ -37,7 +37,7 @@ __device__ __forceinline__ int64_t source_index(int64_t index, int64_t extent, b
   return index < 0 ? 0 : (index >= extent ? extent - 1 : index);
 }
 
-// How a frame's values normalize is the call's `uniserve_normalization`. Per
+// How a frame's values normalize is the call's `evoserve_normalization`. Per
 // channel, the fused branch reads (first, second) = (a, b) of
 // ComputeFusedParamsCUDAKernel's `a * x + b`; the centered and single-pixel
 // branches read (mean, rstd).
@@ -121,7 +121,7 @@ __global__ void __launch_bounds__(kThreads) frame_norm_pad_kernel(
   const int group_base = (sample * frames + frame) * groups;
   for (int channel = thread; channel < channels; channel += kThreads) {
     const int ng = group_base + channel / channels_per_group;
-    if (normalization == UNISERVE_NORMALIZATION_FUSED) {
+    if (normalization == EVOSERVE_NORMALIZATION_FUSED) {
       const float scale = weight == nullptr ? rstd[ng] : rstd[ng] * weight[channel];
       const float shift = -scale * mean[ng] + (bias == nullptr ? 0 : bias[channel]);
       parameters[channel] = scale;
@@ -177,9 +177,9 @@ __global__ void __launch_bounds__(kThreads) frame_norm_pad_kernel(
         }
         const float x = loaded[r][k];
         float y;
-        if (normalization == UNISERVE_NORMALIZATION_FUSED) {
+        if (normalization == EVOSERVE_NORMALIZATION_FUSED) {
           y = first * x + second;
-        } else if (normalization == UNISERVE_NORMALIZATION_CENTERED) {
+        } else if (normalization == EVOSERVE_NORMALIZATION_CENTERED) {
           y = (x - first) * second;
         } else {
           y = normalize_single(x, first, second, weight, bias, channel);
@@ -210,15 +210,15 @@ __global__ void __launch_bounds__(kThreads) frame_norm_pad_kernel(
 }
 
 // The message an entry writes before it returns a nonzero status.
-int32_t refuse(const uniserve_frame_norm_pad_call* call, const char* message) {
-  std::snprintf(const_cast<uniserve_frame_norm_pad_call*>(call)->error, sizeof(call->error), "%s",
+int32_t refuse(const evoserve_frame_norm_pad_call* call, const char* message) {
+  std::snprintf(const_cast<evoserve_frame_norm_pad_call*>(call)->error, sizeof(call->error), "%s",
                 message);
   return 1;
 }
 
 }  // namespace
 
-extern "C" int32_t uniserve_launch(const uniserve_frame_norm_pad_call* call, void* stream) {
+extern "C" int32_t evoserve_launch(const evoserve_frame_norm_pad_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }
@@ -232,9 +232,9 @@ extern "C" int32_t uniserve_launch(const uniserve_frame_norm_pad_call* call, voi
   if (call->channels_per_group <= 0 || call->groups <= 0) {
     return refuse(call, "frame_norm_pad needs positive channels per group and groups");
   }
-  if (call->normalization != UNISERVE_NORMALIZATION_FUSED &&
-      call->normalization != UNISERVE_NORMALIZATION_CENTERED &&
-      call->normalization != UNISERVE_NORMALIZATION_SINGLEPIXEL) {
+  if (call->normalization != EVOSERVE_NORMALIZATION_FUSED &&
+      call->normalization != EVOSERVE_NORMALIZATION_CENTERED &&
+      call->normalization != EVOSERVE_NORMALIZATION_SINGLEPIXEL) {
     return refuse(call, "frame_norm_pad was given no normalization branch it knows");
   }
   const int64_t widest = std::numeric_limits<int>::max();

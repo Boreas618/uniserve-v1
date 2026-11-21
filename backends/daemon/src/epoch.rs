@@ -55,7 +55,7 @@ impl EpochId {
 }
 
 /// The epochs a deployment's daemon keeps and the processes it manages on
-/// its node: the state its sampled gauges (`uniserve_epoch_state`) and `process` events
+/// its node: the state its sampled gauges (`evoserve_epoch_state`) and `process` events
 /// report and a change is routed by.
 #[derive(Debug, Default)]
 pub struct Epochs {
@@ -234,7 +234,7 @@ impl Epochs {
         service::lock(&self.processes).clone()
     }
 
-    /// Every epoch's record, ascending by number, whose state `uniserve_epoch_state` samples.
+    /// Every epoch's record, ascending by number, whose state `evoserve_epoch_state` samples.
     pub fn statuses(&self) -> Vec<EpochStatus> {
         service::lock(&self.records)
             .iter()
@@ -378,7 +378,7 @@ mod tests {
             rank: 0,
             pid: Some(42),
             epoch: Some(0),
-            build: "uniserve".to_owned(),
+            build: "evoserve".to_owned(),
             generation: 4,
             state: proto::admin::ProcessState::Serving,
             interface: None,
@@ -398,7 +398,7 @@ mod tests {
             rank: 0,
             pid: Some(42),
             epoch: None,
-            build: "uniserve".to_owned(),
+            build: "evoserve".to_owned(),
             generation: 1,
             state: proto::admin::ProcessState::Serving,
             interface: None,

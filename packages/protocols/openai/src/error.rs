@@ -1,7 +1,7 @@
 //! OpenAI's error document, `{"error": {"message", "type", "param", "code"}}`.
 
 use serde_json::json;
-use uniserve::handler::{Failure, http};
+use evoserve::handler::{Failure, http};
 
 /// The document a failure responds with, and its status.
 pub fn failure(failure: &Failure) -> http::Response {

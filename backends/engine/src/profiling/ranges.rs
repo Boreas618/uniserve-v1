@@ -1,4 +1,4 @@
-//! NVTX ranges of the `uniserve.worker` domain, switched at run time.
+//! NVTX ranges of the `evoserve.worker` domain, switched at run time.
 //!
 //! An external profiler's timeline (Nsight Systems, `docs/profiling.md`) shows each host phase of
 //! a batch and each storage job beside the kernels they issue, and when the scheduler applies a
@@ -9,7 +9,7 @@
 //! devices, and the step values change it while the process serves ([`set_enabled`]).
 //!
 //! NVTX reaches a tool through its injection when the process makes its first NVTX call: the
-//! `uniserve` executable registers the CUPTI the process loads as NVTX's static injection
+//! `evoserve` executable registers the CUPTI the process loads as NVTX's static injection
 //! ([`platform::cupti::initialize_nvtx_injection`]), which a profiler that names its own injection
 //! library (Nsight Systems) overrides, so that profiler records the ranges.
 
@@ -46,7 +46,7 @@ pub(crate) fn range(name: &'static CStr, batch: Option<u64>) -> Option<LocalRang
     if !enabled() {
         return None;
     }
-    let domain = DOMAIN.get_or_init(|| Domain::new(c"uniserve.worker"));
+    let domain = DOMAIN.get_or_init(|| Domain::new(c"evoserve.worker"));
     let mut attributes = domain.event_attributes_builder().message(name);
     if let Some(batch) = batch {
         attributes = attributes.payload(batch);

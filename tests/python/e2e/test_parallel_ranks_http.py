@@ -6,7 +6,7 @@ group's ranks assigns each rank its position in the parallel degrees
 (``worker_groups``, ``docs/configuration.md``). Each configuration's greedy
 chat outputs agree with the outputs of the same model on one device by the
 rule of vLLM's ``check_logprobs_close``
-(:func:`uniserve_testing.chat.assert_logprobs_close`): the tokens are equal,
+(:func:`evoserve_testing.chat.assert_logprobs_close`): the tokens are equal,
 or at their first difference each side's token is among the other side's
 five most likely tokens, as a change in reduction order may break a near
 tie. The sequences are not compared past that position, and two outputs
@@ -19,10 +19,10 @@ from contextlib import AbstractContextManager
 from typing import Any
 
 import pytest
-from uniserve_testing import chat, client
-from uniserve_testing.assets import CHECKPOINTS
-from uniserve_testing.deployments import Deployments
-from uniserve_testing.servers import Server
+from evoserve_testing import chat, client
+from evoserve_testing.assets import CHECKPOINTS
+from evoserve_testing.deployments import Deployments
+from evoserve_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,

@@ -27,8 +27,8 @@ use proto::request::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokenizers::{AddedToken, Tokenizer};
-use uniserve::handler::{Echo, Failure, Logprob, Output, Stop, Usage};
-use uniserve::processor::{Completion, Messages, Prompt};
+use evoserve::handler::{Echo, Failure, Logprob, Output, Stop, Usage};
+use evoserve::processor::{Completion, Messages, Prompt};
 
 use crate::package::processor::{Modules, Processors};
 
@@ -205,7 +205,7 @@ impl From<&StoredLogprob> for TokenLogprob {
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct ChatFormatSession {
     pub(super) handler_key: String,
-    pub(super) handler_request: uniserve::request::Request,
+    pub(super) handler_request: evoserve::request::Request,
     pub(super) prompt_len: u32,
     /// Whether the completion begins inside the message's reasoning.
     #[serde(default)]
@@ -290,7 +290,7 @@ impl ChatFormatSession {
     /// Initializes a new opaque formatting session from a lowered chat request.
     pub(super) fn new(
         handler_key: String,
-        handler_request: uniserve::request::Request,
+        handler_request: evoserve::request::Request,
         lowered: &LoweredChatRequest,
         probe_request_id: u64,
         arrived_at: u64,
@@ -850,7 +850,7 @@ impl ChatEngine {
         }
     }
 
-    /// Builds the ordered `uniserve::handler::Output` list for a completed generation request:
+    /// Builds the ordered `evoserve::handler::Output` list for a completed generation request:
     /// `Prompt`, optional `Reasoning` / `Text` / `ToolCall` / `Arguments`, `Tokens`, and
     /// `Finished`.
     pub(super) fn build_outputs(
@@ -1562,9 +1562,9 @@ impl ChatEngine {
     where
         F: FnMut(
             &str,
-            &uniserve::request::Request,
+            &evoserve::request::Request,
             &[Output],
-        ) -> Result<uniserve::handler::Response, String>,
+        ) -> Result<evoserve::handler::Response, String>,
     {
         let mut batch = FormattedBatch::default();
         let mut others = std::mem::take(&mut session.others);
@@ -2084,7 +2084,7 @@ fn read_context_length(config_text: &str) -> Option<u32> {
         .filter(|&n| n > 0)
 }
 
-/// The message a processor parsed a completion into (`uniserve::processor::Processor::parse`):
+/// The message a processor parsed a completion into (`evoserve::processor::Processor::parse`):
 /// its reasoning, its visible text, and each tool call's function and arguments.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ParsedMessage {
@@ -2861,7 +2861,7 @@ mod tests {
     use tempfile::tempdir;
     use tokenizers::models::bpe::{BPE, Vocab};
     use tokenizers::pre_tokenizers::byte_level::ByteLevel;
-    use uniserve::objects::MediaObject;
+    use evoserve::objects::MediaObject;
 
     use super::*;
 
@@ -2893,27 +2893,27 @@ mod tests {
     struct HeaderProbe;
 
     impl HeaderProbe {
-        fn refused<T>(what: &str) -> uniserve::Result<T> {
-            Err(uniserve::Error::new(format!(
+        fn refused<T>(what: &str) -> evoserve::Result<T> {
+            Err(evoserve::Error::new(format!(
                 "the tests' media backend {what}"
             )))
         }
     }
 
     impl MediaObject for HeaderProbe {
-        fn decode_image(&self, _bytes: &[u8]) -> uniserve::Result<(u32, u32, Vec<u8>)> {
+        fn decode_image(&self, _bytes: &[u8]) -> evoserve::Result<(u32, u32, Vec<u8>)> {
             Self::refused("decodes no image")
         }
 
-        fn probe(&self, kind: &str, bytes: &[u8]) -> uniserve::Result<Vec<u8>> {
+        fn probe(&self, kind: &str, bytes: &[u8]) -> evoserve::Result<Vec<u8>> {
             if kind != "image" {
                 return Self::refused("probes images alone");
             }
             let (width, height) = image::ImageReader::new(Cursor::new(bytes))
                 .with_guessed_format()
-                .map_err(|error| uniserve::Error::new(error.to_string()))?
+                .map_err(|error| evoserve::Error::new(error.to_string()))?
                 .into_dimensions()
-                .map_err(|error| uniserve::Error::new(error.to_string()))?;
+                .map_err(|error| evoserve::Error::new(error.to_string()))?;
             Ok(serde_json::to_vec(
                 &json!({"kind": "image", "width": width, "height": height}),
             )?)
@@ -2925,7 +2925,7 @@ mod tests {
             _src: (u32, u32),
             _resized: (u32, u32),
             _crop: (u32, u32, u32, u32),
-        ) -> uniserve::Result<Vec<u8>> {
+        ) -> evoserve::Result<Vec<u8>> {
             Self::refused("resizes no image")
         }
 
@@ -2937,7 +2937,7 @@ mod tests {
             _height: u32,
             _start_frame: u32,
             _frames: u32,
-        ) -> uniserve::Result<Vec<u8>> {
+        ) -> evoserve::Result<Vec<u8>> {
             Self::refused("decodes no video")
         }
 
@@ -2949,7 +2949,7 @@ mod tests {
             _start_sample: u64,
             _source_samples: u64,
             _samples: u64,
-        ) -> uniserve::Result<Vec<u8>> {
+        ) -> evoserve::Result<Vec<u8>> {
             Self::refused("decodes no audio")
         }
 
@@ -2960,11 +2960,11 @@ mod tests {
             _height: u32,
             _frames: u32,
             _fps: u32,
-        ) -> uniserve::Result<Vec<u8>> {
+        ) -> evoserve::Result<Vec<u8>> {
             Self::refused("encodes no video")
         }
 
-        fn encode_audio(&self, _pcm: &[u8], _sample_rate: u32) -> uniserve::Result<Vec<u8>> {
+        fn encode_audio(&self, _pcm: &[u8], _sample_rate: u32) -> evoserve::Result<Vec<u8>> {
             Self::refused("encodes no audio")
         }
 
@@ -2974,7 +2974,7 @@ mod tests {
             _audio: &[u8],
             _frame_rate: u32,
             _audio_rate: u32,
-        ) -> uniserve::Result<Vec<u8>> {
+        ) -> evoserve::Result<Vec<u8>> {
             Self::refused("muxes nothing")
         }
     }
@@ -3302,7 +3302,7 @@ mod tests {
         else {
             panic!("expected Compute frame");
         };
-        let Some(uniserve::request::Action::Chat(merged_body)) = request.action() else {
+        let Some(evoserve::request::Action::Chat(merged_body)) = request.action() else {
             panic!("expected Action::Chat");
         };
         let lowered = engine
@@ -3851,7 +3851,7 @@ mod tests {
     fn accept_completion(
         host: &mut super::super::handlers::HandlerHost,
         body: &Value,
-    ) -> (String, uniserve::request::Request) {
+    ) -> (String, evoserve::request::Request) {
         let body = body.to_string();
         let wire = format!(
             "POST /v1/completions HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{}",
@@ -3881,7 +3881,7 @@ mod tests {
     fn completion_session(
         _engine: &ChatEngine,
         key: String,
-        request: uniserve::request::Request,
+        request: evoserve::request::Request,
         choices: Vec<LoweredChatRequest>,
     ) -> ChatFormatSession {
         let request = request.accepted();

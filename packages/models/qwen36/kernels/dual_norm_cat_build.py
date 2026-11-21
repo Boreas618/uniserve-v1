@@ -1,17 +1,17 @@
 """The build module of Qwen3.6 MTP's fused dual RMSNorm + concat kernels."""
 
-from uniserve_compile import cuda
+from evoserve_compile import cuda
 
 
 def compile(request):
     kernel_name = str(
-        request.fields.get("KERNEL", "uniserve_dual_rms_norm_cat_bf16")
+        request.fields.get("KERNEL", "evoserve_dual_rms_norm_cat_bf16")
     )
     unit = cuda.Unit(
         source=request.package / "dual_norm_cat.cu",
         standard="c++20",
     )
-    if kernel_name == "uniserve_embed_dual_rms_norm_cat_bf16":
+    if kernel_name == "evoserve_embed_dual_rms_norm_cat_bf16":
         signature = {
             "ids": "*u32",
             "embed_table": "*bf16",

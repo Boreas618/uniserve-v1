@@ -3,7 +3,7 @@
 The target serves on trial until its trial lasted ``update_config.trial``,
 when it commits by itself, or until a fault on trial rolls it back.
 
-Qwen3-MoE streams a long greedy count. While it streams, ``uniserve
+Qwen3-MoE streams a long greedy count. While it streams, ``evoserve
 serve`` run again changes what only a new epoch executes: the target's engines
 start beside the serving ones on the same GPUs, open their sessions with the
 host's buffer pool, map the weights they share and park. The switch then lets
@@ -39,18 +39,18 @@ alone, with the same usage.
   host tier or the remote store behind it.
 
 A change is applied on a thread of its own
-(:func:`uniserve_testing.admin.changing`), whose response arrives once it
+(:func:`evoserve_testing.admin.changing`), whose response arrives once it
 committed or rolled back, while the case reads the target on trial. A case
 that reads the trial serves with a trial of :data:`READ_TRIAL`, one whose
 target a fault rolls back with :data:`FAULT_TRIAL`, and one that reads
 nothing of the trial with :data:`SHORT_TRIAL`. What the tests check is what
-the admin API reports: ``uniserve serve`` run again reports the revision the
+the admin API reports: ``evoserve serve`` run again reports the revision the
 change converged to and the current revision states the configuration that
 serves; the observation store (``/admin/query``) holds the update as it entered
 each phase (``log`` events of source ``update``), the main processes' states
 (``process`` events), the epoch replica 0 executes
-(``uniserve_replica_epoch``), every GPU's quota and its reservations
-(``uniserve_gpu_quota_bytes``, ``uniserve_gpu_reserved_bytes``) and the
+(``evoserve_replica_epoch``), every GPU's quota and its reservations
+(``evoserve_gpu_quota_bytes``, ``evoserve_gpu_reserved_bytes``) and the
 prefix cache's counters. The tests print the time of every switch. Each
 test's deployment runs a Storage Server of its own.
 """
@@ -70,11 +70,11 @@ from typing import Any
 
 import httpx
 import pytest
-from uniserve_testing import admin, chat, client, updates
-from uniserve_testing.assets import CHECKPOINTS
-from uniserve_testing.deployments import HOST_CACHE_GIB, Deployments
-from uniserve_testing.packages import Config, merged
-from uniserve_testing.servers import Server
+from evoserve_testing import admin, chat, client, updates
+from evoserve_testing.assets import CHECKPOINTS
+from evoserve_testing.deployments import HOST_CACHE_GIB, Deployments
+from evoserve_testing.packages import Config, merged
+from evoserve_testing.servers import Server
 
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen3")]
 
@@ -407,10 +407,10 @@ def _quotas(server: Server, after: int | None = None) -> list[dict[str, Any]]:
         gpu = (labels["host"], labels["gpu"])
         return quotas.setdefault(gpu, {"limit": None, "reservations": []})
 
-    for sample in admin.gauge(server, "uniserve_gpu_quota_bytes", after=after):
+    for sample in admin.gauge(server, "evoserve_gpu_quota_bytes", after=after):
         quota(sample.labels)["limit"] = int(sample.value)
     for sample in admin.gauge(
-        server, "uniserve_gpu_reserved_bytes", after=after
+        server, "evoserve_gpu_reserved_bytes", after=after
     ):
         quota(sample.labels)["reservations"].append(
             {
@@ -489,7 +489,7 @@ def _counters(server: Server) -> dict[str, float]:
     loaded from the host tier (``host_hits``).
     """  # noqa: D205
     return {
-        name: admin.counter(server, f"uniserve_prefix_cache_{counter}_total")
+        name: admin.counter(server, f"evoserve_prefix_cache_{counter}_total")
         for name, counter in (
             ("queries", "queried_tokens"),
             ("hits", "hit_tokens"),

@@ -47,8 +47,8 @@ use layers::ops::{
 };
 use layers::prelude::*;
 use layers::quantization::Quantization;
-use uniserve::compute::collective::Work;
-use uniserve::mesh::Projection;
+use evoserve::compute::collective::Work;
+use evoserve::mesh::Projection;
 
 use crate::config::{DenoiserConfig, ScheduleConfig, TransformerConfig};
 

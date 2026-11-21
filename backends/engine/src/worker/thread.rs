@@ -1810,7 +1810,7 @@ fn close_pair(
     reference: crate::runner::graphs::Chosen,
 ) {
     let end = crate::probes::now();
-    let function = || uniserve::probe::Function::new(MODEL_FORWARD, false);
+    let function = || evoserve::probe::Function::new(MODEL_FORWARD, false);
     let mut served = registry::Closed::new(function(), start, end, batch.id.0);
     served.tokens = reference.tokens;
     served.candidates = reference.candidates;

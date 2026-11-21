@@ -131,7 +131,7 @@ impl Options {
             transports: settings.nixl_transports,
             mooncake: settings
                 .handoff_transports
-                .contains(&uniserve::kv::Transport::Mooncake),
+                .contains(&evoserve::kv::Transport::Mooncake),
             calibration,
         }
     }
@@ -374,7 +374,7 @@ impl Helpers {
         let sender = self.sender.clone();
         let wake = Arc::clone(&self.wake);
         let spawned = std::thread::Builder::new()
-            .name("uniserve-transfer-helper".into())
+            .name("evoserve-transfer-helper".into())
             .spawn(move || {
                 if let Some(done) = work() {
                     // The main thread ends only with the process, so its
@@ -788,7 +788,7 @@ impl TransferServer {
         &mut self,
         request: u64,
         allocations: &[Allocation],
-        transport: uniserve::kv::Transport,
+        transport: evoserve::kv::Transport,
     ) {
         let mut holds = TaskHolds::new();
         let exposed = allocations

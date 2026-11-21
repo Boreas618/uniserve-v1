@@ -14,9 +14,9 @@
 // and the operands the runner takes. An entry unit includes its call structure's header, then
 // this one, states those differences as a `Product` (`using Runner`, `kOutput`, `runner()`,
 // `rows(call)`, `counts(call)`, `run(...)`) and defines its C entry as
-// `uniserve::trtllm::routed::entry<Product>(call, stream)`.
+// `evoserve::trtllm::routed::entry<Product>(call, stream)`.
 //
-// The build states the shape as definitions (`uniserve_compile.trtllm.shape_definitions`).
+// The build states the shape as definitions (`evoserve_compile.trtllm.shape_definitions`).
 
 #pragma once
 
@@ -32,47 +32,47 @@
 
 #include "flashinfer/trtllm/fused_moe/runner.h"
 
-#include <uniserve_trtllm/cubins.h>
+#include <evoserve_trtllm/cubins.h>
 
-#ifndef UNISERVE_HIDDEN
-#error "UNISERVE_HIDDEN is not defined; the build states the module's shape"
+#ifndef EVOSERVE_HIDDEN
+#error "EVOSERVE_HIDDEN is not defined; the build states the module's shape"
 #endif
-#ifndef UNISERVE_INTERMEDIATE
-#error "UNISERVE_INTERMEDIATE is not defined"
+#ifndef EVOSERVE_INTERMEDIATE
+#error "EVOSERVE_INTERMEDIATE is not defined"
 #endif
-#ifndef UNISERVE_EXPERTS
-#error "UNISERVE_EXPERTS is not defined"
+#ifndef EVOSERVE_EXPERTS
+#error "EVOSERVE_EXPERTS is not defined"
 #endif
-#ifndef UNISERVE_TOP
-#error "UNISERVE_TOP is not defined"
+#ifndef EVOSERVE_TOP
+#error "EVOSERVE_TOP is not defined"
 #endif
-#ifndef UNISERVE_TILE_TOKENS
-#error "UNISERVE_TILE_TOKENS is not defined"
+#ifndef EVOSERVE_TILE_TOKENS
+#error "EVOSERVE_TILE_TOKENS is not defined"
 #endif
-#ifndef UNISERVE_TILE_COLUMNS
-#error "UNISERVE_TILE_COLUMNS is not defined"
+#ifndef EVOSERVE_TILE_COLUMNS
+#error "EVOSERVE_TILE_COLUMNS is not defined"
 #endif
-#ifndef UNISERVE_CLUSTER_ROWS
-#error "UNISERVE_CLUSTER_ROWS is not defined"
+#ifndef EVOSERVE_CLUSTER_ROWS
+#error "EVOSERVE_CLUSTER_ROWS is not defined"
 #endif
-#ifndef UNISERVE_CLUSTER_COLUMNS
-#error "UNISERVE_CLUSTER_COLUMNS is not defined"
+#ifndef EVOSERVE_CLUSTER_COLUMNS
+#error "EVOSERVE_CLUSTER_COLUMNS is not defined"
 #endif
 
-namespace uniserve::trtllm::routed {
+namespace evoserve::trtllm::routed {
 namespace {
 
 namespace btg = batchedGemm::trtllm::gen;
 
-constexpr int32_t kHidden = UNISERVE_HIDDEN;
-constexpr int32_t kIntermediate = UNISERVE_INTERMEDIATE;
-constexpr int32_t kExperts = UNISERVE_EXPERTS;
-constexpr int32_t kTop = UNISERVE_TOP;
+constexpr int32_t kHidden = EVOSERVE_HIDDEN;
+constexpr int32_t kIntermediate = EVOSERVE_INTERMEDIATE;
+constexpr int32_t kExperts = EVOSERVE_EXPERTS;
+constexpr int32_t kTop = EVOSERVE_TOP;
 // The MMA tactic the module's cubins were selected for: the module's constant tile and cluster.
-constexpr int32_t kTileTokens = UNISERVE_TILE_TOKENS;
-constexpr int32_t kTileColumns = UNISERVE_TILE_COLUMNS;
-constexpr int32_t kClusterRows = UNISERVE_CLUSTER_ROWS;
-constexpr int32_t kClusterColumns = UNISERVE_CLUSTER_COLUMNS;
+constexpr int32_t kTileTokens = EVOSERVE_TILE_TOKENS;
+constexpr int32_t kTileColumns = EVOSERVE_TILE_COLUMNS;
+constexpr int32_t kClusterRows = EVOSERVE_CLUSTER_ROWS;
+constexpr int32_t kClusterColumns = EVOSERVE_CLUSTER_COLUMNS;
 
 // The weights' block scales: the module serves the library's variants whose *weight* scales are
 // the plain `[experts, rows, columns/16]` table. The 8x4-tiled variants are a different shard
@@ -233,4 +233,4 @@ int entry(Call* call, void* stream) {
 }
 
 }  // namespace
-}  // namespace uniserve::trtllm::routed
+}  // namespace evoserve::trtllm::routed

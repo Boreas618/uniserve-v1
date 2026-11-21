@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use uniserve::handler::{Failure, Stop};
+use evoserve::handler::{Failure, Stop};
 
 use crate::error::{failure, refusal};
 
@@ -27,7 +27,7 @@ pub(crate) struct StopCriteria {
 impl StopCriteria {
     /// Parses and validates `stop`, `stop_token_ids`, `include_stop_str_in_output`, and
     /// `min_tokens` from `body`.
-    pub(crate) fn parse(body: &Value) -> Result<Self, uniserve::handler::http::Response> {
+    pub(crate) fn parse(body: &Value) -> Result<Self, evoserve::handler::http::Response> {
         let strings = match body.get("stop") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::String(s)) => vec![s.clone()],

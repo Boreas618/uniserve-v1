@@ -1,8 +1,8 @@
 //! The wasmtime backend of the core's registry.
 //!
-//! Every package — the built-in packages (`uniserve-builtins`, which the base builds from its
+//! Every package — the built-in packages (`evoserve-builtins`, which the base builds from its
 //! source as it builds a deployment's root crate) and a deployment's own module — runs through one
-//! WebAssembly path over `uniserve_core::Registry` and `uniserve_core::Handles`. Every base object
+//! WebAssembly path over `evoserve_core::Registry` and `evoserve_core::Handles`. Every base object
 //! a package calls is registered natively as a `#[interface]` implementation in [`Objects`];
 //! `trait Host` and native package execution do not exist.
 
@@ -31,8 +31,8 @@ pub use probes::{
     kernel_function,
 };
 pub use registry::Registry;
-pub use uniserve::abi::{Argument, Level};
-pub use uniserve_core::{Access, Binding, Fault, Handle, Handles, Holder};
+pub use evoserve::abi::{Argument, Level};
+pub use evoserve_core::{Access, Binding, Fault, Handle, Handles, Holder};
 
 /// Wall-clock period of one wasmtime epoch tick, in milliseconds.
 pub const EPOCH_TICK_MS: u64 = 10;
@@ -56,7 +56,7 @@ pub(crate) fn current_epoch_acquire() -> u64 {
 /// Why a call through the registry failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    /// The module's bytes did not compile or link, imported outside `"uniserve"`, or `main` failed.
+    /// The module's bytes did not compile or link, imported outside `"evoserve"`, or `main` failed.
     Load(String),
     /// No implementation of the interface is registered at the key or any path above it.
     Unresolved { interface: String, key: String },
@@ -101,7 +101,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// The process's one wasmtime engine, with fuel metering and epoch interruption enabled.
 ///
-/// Spawns one daemon ticker thread (`uniserve-epoch`) incrementing the engine's epoch every
+/// Spawns one daemon ticker thread (`evoserve-epoch`) incrementing the engine's epoch every
 /// [`EPOCH_TICK_MS`] milliseconds so runaway calls trap within their wall-clock deadline (`W1`).
 ///
 /// # Errors
@@ -121,7 +121,7 @@ pub fn engine() -> Result<&'static wasmtime::Engine> {
             .map_err(|error| format!("this host has no engine for package modules: {error}"))?;
         let ticker = engine.clone();
         let _ = std::thread::Builder::new()
-            .name("uniserve-epoch".to_owned())
+            .name("evoserve-epoch".to_owned())
             .spawn(move || loop {
                 std::thread::sleep(Duration::from_millis(EPOCH_TICK_MS));
                 EPOCH.fetch_add(1, Ordering::Release);

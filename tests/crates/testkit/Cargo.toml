@@ -22,7 +22,7 @@ engine-fakes = [
     "dep:service",
     "dep:storage",
     "dep:storage-server",
-    "dep:uniserve",
+    "dep:evoserve",
     "dep:ops",
     "dep:platform",
     "dep:registry",
@@ -48,8 +48,8 @@ media = { workspace = true, optional = true }
 service = { workspace = true, optional = true }
 storage = { workspace = true, optional = true }
 storage-server = { workspace = true, optional = true }
-# The video pipeline and KV handoff vocabulary (`uniserve::video`, `uniserve::kv`).
-uniserve = { workspace = true, optional = true }
+# The video pipeline and KV handoff vocabulary (`evoserve::video`, `evoserve::kv`).
+evoserve = { workspace = true, optional = true }
 # The kernel a test's generation holds and never launches (`serving::unlaunched_kernel`).
 ops = { workspace = true, optional = true }
 platform = { workspace = true, optional = true }
@@ -76,8 +76,8 @@ arc-swap.workspace = true
 bands.workspace = true
 sha2.workspace = true
 slab.workspace = true
-uniserve.workspace = true
-uniserve-testing.workspace = true
+evoserve.workspace = true
+evoserve-testing.workspace = true
 nn.workspace = true
 # The scheduler's records in a case's output, filtered by `RUST_LOG`: its step trace.
 tracing-subscriber.workspace = true

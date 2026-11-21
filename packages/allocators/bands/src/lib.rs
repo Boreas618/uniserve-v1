@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use uniserve::allocator::{self, Allocator, Demand, Location, Move, Page};
+use evoserve::allocator::{self, Allocator, Demand, Location, Move, Page};
 
 /// The context whose pages fill the arena from its end.
 const HIGH: usize = 0;
@@ -337,7 +337,7 @@ impl Allocator for Bands {
 
 /// Registers the allocator.
 pub fn register() {
-    uniserve::register::allocator(Bands::new());
+    evoserve::register::allocator(Bands::new());
 }
 
 #[cfg(test)]

@@ -728,10 +728,10 @@ pub(crate) struct MainProcess {
     rooms: BTreeMap<u64, Sender<std::result::Result<(), String>>>,
     next_room: u64,
     /// Engine-hosted wasm protocol `Handler` pool (inference pool + isolated `/metrics`/`/admin`
-    /// host), lazily instantiated over `uniserve-builtins` and the deployment's module.
+    /// host), lazily instantiated over `evoserve-builtins` and the deployment's module.
     handlers: Arc<HandlerPool>,
     /// Engine-hosted wasm `Controller` runtime, lazily opened over
-    /// `uniserve-builtins` and the deployment's module when `TuneControllers` arrives.
+    /// `evoserve-builtins` and the deployment's module when `TuneControllers` arrives.
     controller: Arc<std::sync::Mutex<Option<controllers::ControllerHost>>>,
     /// Engine-hosted wasm `Schedule::pick` replica router.
     router: Arc<std::sync::Mutex<router::Router>>,
@@ -895,7 +895,7 @@ impl MainProcess {
     }
 
     /// `HandleBytes`: runs raw connection bytes from the daemon's shared-memory buffer through
-    /// the engine-hosted wasm `Handler` (`uniserve-builtins` + optional deployment module), lowers
+    /// the engine-hosted wasm `Handler` (`evoserve-builtins` + optional deployment module), lowers
     /// compute requests via `ChatEngine`, routes them through the deployment's wasm `Schedule`,
     /// and returns either an immediate wire reply or a [`wire::ComputeTask`] for `Leader::submit`.
     fn handle_bytes(&mut self, front: usize, req: wire::HandleBytes) {
@@ -992,8 +992,8 @@ impl MainProcess {
                         let respond_failed =
                             |host: &mut handlers::HandlerHost,
                              key: &str,
-                             request: &uniserve::request::Request,
-                             failure: uniserve::handler::Failure|
+                             request: &evoserve::request::Request,
+                             failure: evoserve::handler::Failure|
                              -> Result<wire::HandledBytes> {
                                 let response = if request.is_streamed() {
                                     let head = host
@@ -1007,7 +1007,7 @@ impl MainProcess {
                                         .respond(
                                             key,
                                             &request,
-                                            &[uniserve::handler::Output::Failed(failure)],
+                                            &[evoserve::handler::Output::Failed(failure)],
                                         )
                                         .map_err(|err| anyhow::anyhow!("{err}"))?
                                         .bytes;
@@ -1017,7 +1017,7 @@ impl MainProcess {
                                     host.respond(
                                         key,
                                         request,
-                                        &[uniserve::handler::Output::Failed(failure)],
+                                        &[evoserve::handler::Output::Failed(failure)],
                                     )
                                     .map_err(|err| anyhow::anyhow!("{err}"))?
                                     .bytes
@@ -1036,7 +1036,7 @@ impl MainProcess {
                         // which the rest of this path routes, submits and formats alike. The
                         // daemon's engine client names each request as it submits it.
                         let lowered = match request.action() {
-                            Some(uniserve::request::Action::Chat(body)) => chat
+                            Some(evoserve::request::Action::Chat(body)) => chat
                                 .lower_request(
                                     &modules,
                                     body,
@@ -1045,7 +1045,7 @@ impl MainProcess {
                                     fallback_max_logprobs,
                                 )
                                 .map(|lowered| vec![lowered]),
-                            Some(uniserve::request::Action::Completion(body)) => chat
+                            Some(evoserve::request::Action::Completion(body)) => chat
                                 .lower_completion(
                                     &modules,
                                     body,
@@ -1053,7 +1053,7 @@ impl MainProcess {
                                     limits.as_ref(),
                                     fallback_max_logprobs,
                                 ),
-                            _ => Err(uniserve::handler::Failure {
+                            _ => Err(evoserve::handler::Failure {
                                 status: 501,
                                 code: "unsupported_action".to_owned(),
                                 message: "action is not supported on this engine".to_owned(),
@@ -1063,7 +1063,7 @@ impl MainProcess {
                         .and_then(|choices| {
                             // A daemon of an earlier interface computes one choice per response.
                             if choices.len() > 1 && agreed.0 < proto::CHOICES {
-                                return Err(uniserve::handler::Failure {
+                                return Err(evoserve::handler::Failure {
                                     status: 501,
                                     code: "unsupported_action".to_owned(),
                                     message: "this deployment's daemon computes one choice per \
@@ -1209,9 +1209,9 @@ impl MainProcess {
                     }
                 }
                 let respond_fn = |key: &str,
-                                  request: &uniserve::request::Request,
-                                  outputs: &[uniserve::handler::Output]|
-                 -> std::result::Result<uniserve::handler::Response, String> {
+                                  request: &evoserve::request::Request,
+                                  outputs: &[evoserve::handler::Output]|
+                 -> std::result::Result<evoserve::handler::Response, String> {
                     // Check out a pooled `HandlerHost` so concurrent `FormatEvents` RPCs format
                     // tokens in parallel and never contend with `/metrics` scrapes.
                     let mut pooled = handlers
@@ -2004,10 +2004,10 @@ impl MainProcess {
                         controllers::SeriesReadings::from_samples(diffs),
                     );
                     let ctx = controllers::ControllerContext {
-                        trial: Some(uniserve::controller::Trial {
+                        trial: Some(evoserve::controller::Trial {
                             kept: kept_opts.clone(),
-                            since: uniserve::time::Instant::from_nanos(0),
-                            phase: uniserve::controller::TrialPhase::Preparing,
+                            since: evoserve::time::Instant::from_nanos(0),
+                            phase: evoserve::controller::TrialPhase::Preparing,
                         }),
                         now_ns: 1_000_000_000,
                         series,
@@ -2219,12 +2219,12 @@ impl MainProcess {
         let slot = Arc::clone(&self.controller);
         self.work(Box::new(move || {
             let result = (|| -> Result<Option<wire::operated::Reports>> {
-                let options: uniserve::options::Options = uniserve::abi::decode(&req.options)
+                let options: evoserve::options::Options = evoserve::abi::decode(&req.options)
                     .map_err(|error| anyhow::anyhow!("decoding controller options: {error}"))?;
-                let trial: Option<uniserve::controller::Trial> = req
+                let trial: Option<evoserve::controller::Trial> = req
                     .trial
                     .as_deref()
-                    .map(uniserve::abi::decode)
+                    .map(evoserve::abi::decode)
                     .transpose()
                     .map_err(|error| anyhow::anyhow!("decoding controller trial: {error}"))?;
                 let mut series = BTreeMap::new();
@@ -2267,7 +2267,7 @@ impl MainProcess {
                     .map_err(anyhow::Error::msg)?;
                 let (controller, proposed) = match decision {
                     Some((name, next)) => {
-                        let bytes = uniserve::abi::encode(&next)
+                        let bytes = evoserve::abi::encode(&next)
                             .map_err(|error| anyhow::anyhow!("encoding controller options: {error}"))?;
                         (name, Some(bytes))
                     }
@@ -2774,7 +2774,7 @@ impl MainProcess {
     /// Scheduler `scheduler`'s request `request` imports a lend: replies immediately with the
     /// default handoff path without a Storage Server round-trip (push over NIXL when a session
     /// head is present, or read over NIXL otherwise).
-    fn handoff(&mut self, scheduler: usize, request: RequestId, _handoff: uniserve::kv::Handoff) {
+    fn handoff(&mut self, scheduler: usize, request: RequestId, _handoff: evoserve::kv::Handoff) {
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
@@ -2782,9 +2782,9 @@ impl MainProcess {
             return;
         };
         let path = if engine.head.is_some() {
-            uniserve::kv::Path::Push(uniserve::kv::Transport::Nixl)
+            evoserve::kv::Path::Push(evoserve::kv::Transport::Nixl)
         } else {
-            uniserve::kv::Path::Read(uniserve::kv::Transport::Nixl)
+            evoserve::kv::Path::Read(evoserve::kv::Transport::Nixl)
         };
         let _ = inbox.send(crate::scheduler::Message::Path(request, path));
     }

@@ -1,9 +1,9 @@
 //! The daemon: the state-holding OS/supervision process of one node of a deployment
-//! (`uniserve serve`).
+//! (`evoserve serve`).
 //!
 //! Every node runs one daemon; the leader is node rank 0. Every daemon supervises the engine
 //! processes of its node, serves the node's storage server and claims (`supervision`), holds
-//! OS client sockets & shared-memory byte buffers (`connections` over `uniserve_core::Connections`),
+//! OS client sockets & shared-memory byte buffers (`connections` over `evoserve_core::Connections`),
 //! and maintains the observation time-series store (`observation`). All protocol logic (HTTP,
 //! OpenAI, SQL, Dynamo, KV events, OTLP, Prometheus, Processors) executes outside the daemon in
 //! wasm packages (`packages/*`).

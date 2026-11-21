@@ -1,6 +1,6 @@
 """The toolchain description the compile cache reads once per process.
 
-The compile cache runs ``uniserve-compile toolchain --json`` and parses
+The compile cache runs ``evoserve-compile toolchain --json`` and parses
 the object it prints (``Toolchain`` in ``crates/compile/src/environment.rs``),
 then hands the same object back to every compilation in its request; these
 tests state that behaviour from the program's side.
@@ -14,7 +14,7 @@ import re
 import subprocess
 import sys
 
-from uniserve_compile.toolchain import Toolchain
+from evoserve_compile.toolchain import Toolchain
 
 #: The fields the compile cache's `Toolchain` reads, each exactly once.
 FIELDS = {
@@ -34,7 +34,7 @@ FIELDS = {
 def described() -> dict:
     """The description the program prints, as the compile cache runs it."""
     printed = subprocess.run(
-        [sys.executable, "-m", "uniserve_compile", "toolchain", "--json"],
+        [sys.executable, "-m", "evoserve_compile", "toolchain", "--json"],
         capture_output=True,
         text=True,
         check=True,
@@ -52,7 +52,7 @@ def test_the_description_names_this_environment_and_its_compilers():
     # the include directory of a native compilation.
     kernels = description["kernels"]["available"]
     assert re.fullmatch(r"[0-9a-f]{64}", kernels["digest"])
-    assert pathlib.Path(kernels["include"], "uniserve_abi.h").is_file()
+    assert pathlib.Path(kernels["include"], "evoserve_abi.h").is_file()
     # The two Python compilers are distributions this environment locks.
     assert description["triton"] == {
         "available": description["distributions"]["triton"]
@@ -105,7 +105,7 @@ def test_what_the_environment_installs_is_part_of_its_description(
     """
     import sysconfig
 
-    from uniserve_compile import toolchain
+    from evoserve_compile import toolchain
 
     before = toolchain.installed()
     assert re.fullmatch(r"[0-9a-f]{64}", before)

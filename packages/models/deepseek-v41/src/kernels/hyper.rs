@@ -3,10 +3,10 @@
 
 use layers::nn::HyperStreams;
 use layers::ops::TensorExt;
-use uniserve::compute::{self, Arg, Grid, Value};
-use uniserve::kernel::Kernel;
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Result, register};
+use evoserve::compute::{self, Arg, Grid, Value};
+use evoserve::kernel::Kernel;
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Result, register};
 
 use super::{HC_ROPE_QUANT_SM100, Param, device_sms, is_sm100, launch, warps};
 

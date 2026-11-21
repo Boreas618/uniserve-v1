@@ -36,7 +36,7 @@ operator's caller excludes.
 
 import triton
 import triton.language as tl
-from uniserve_kernels import dependent_launch, strided
+from evoserve_kernels import dependent_launch, strided
 
 
 @triton.jit

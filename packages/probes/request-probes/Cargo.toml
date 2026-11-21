@@ -7,7 +7,7 @@ publish = false
 description = "The base's request probes, always attached: time to first token, inter-token latency, end-to-end and queue time, and token counts, under vLLM's metric names."
 
 [dependencies]
-uniserve.workspace = true
+evoserve.workspace = true
 
 [dev-dependencies]
 # The base's side of the probes, which the unit tests close spans through.

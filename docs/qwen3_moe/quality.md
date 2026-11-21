@@ -1,6 +1,6 @@
 # Qwen3-MoE GSM8K quality confirmation
 
-This page specifies how UniServe confirms Qwen3-MoE quality on GSM8K: `uniserve-eval` runs **each cell** on the same checkpoint, sample set and sampling settings twice — once on the existing implementation's tree (`f1de185a2`), once on a candidate build — and accepts the candidate when the accuracy difference lies within the two-sided 95% confidence interval of the difference of two binomial proportions at that sample size. The confirmation covers three cells: the BF16 checkpoint, its ModelOpt NVFP4 export, and the BF16 checkpoint with FP8 KV pages. Each cell is compared with itself; two different cells are not a comparable pair, because they differ in the checkpoint or the KV cache dtype, and the comparison requires both runs to share their recorded provenance.
+This page specifies how EvoServe confirms Qwen3-MoE quality on GSM8K: `evoserve-eval` runs **each cell** on the same checkpoint, sample set and sampling settings twice — once on the existing implementation's tree (`f1de185a2`), once on a candidate build — and accepts the candidate when the accuracy difference lies within the two-sided 95% confidence interval of the difference of two binomial proportions at that sample size. The confirmation covers three cells: the BF16 checkpoint, its ModelOpt NVFP4 export, and the BF16 checkpoint with FP8 KV pages. Each cell is compared with itself; two different cells are not a comparable pair, because they differ in the checkpoint or the KV cache dtype, and the comparison requires both runs to share their recorded provenance.
 
 This page fixes the workload, sample set, request shape, extraction rule and comparison; the evaluator applies the extraction rule and the comparison, and each run states the rest in the profile it is given, which [Running the confirmation](#running-the-confirmation) writes for each cell. Nothing is chosen per run. The [results](#results) are pending.
 
@@ -52,26 +52,26 @@ SE = sqrt(p1 (1 - p1) / n1 + p2 (1 - p2) / n2)
 interval = d ± 1.959963985 * SE
 ```
 
-The factor is the two-sided 95% normal quantile the evaluator computes (Wichura's AS241, `1.959963984540054` at 0.975; `1.959963985` rounded here); the acceptance is `|d| <=` that factor times `SE`, equivalently the interval contains zero. `uniserve-eval compare` prints the report as JSON with both accuracies and counts, `d`, `SE`, the interval, the verdict and both provenances, and exits 0 when accepted, 2 when rejected, and 1 when a bundle is missing or the runs are not comparable.
+The factor is the two-sided 95% normal quantile the evaluator computes (Wichura's AS241, `1.959963984540054` at 0.975; `1.959963985` rounded here); the acceptance is `|d| <=` that factor times `SE`, equivalently the interval contains zero. `evoserve-eval compare` prints the report as JSON with both accuracies and counts, `d`, `SE`, the interval, the verdict and both provenances, and exits 0 when accepted, 2 when rejected, and 1 when a bundle is missing or the runs are not comparable.
 
 ## FP8 KV pages
 
 The FP8 KV cell is the BF16 checkpoint with `kv_cache_config.dtype = float8_e4m3fn`. It is the only cell whose reference names an attention provider, and **the two implementations select their attention kernels differently**, because a provider is a name in the reference implementation's own registry and the candidate resolves its kernel by the call's key:
 
 - **The baseline** (the Python worker's tree) uses `torch`, the only provider that reads per-block FP8 pages at head dimension 128; the automatic selection raises for them, and every native paged provider refuses a per-block FP8 cache. Its reference run states `--set 'attention_backend="torch"'`.
-- **The candidate** reads the planes in its own attention layer, not through a provider: the model package's attention calls the `paged_attention` operator, whose built-in kernel (`packages/kernels/builtin-kernels/src/attention.rs`) borrows the layer's keys and values of the appended context through `uniserve::context::pages`, writes the step's rows into them and attends; it accepts planes that are both E4M3 over a BF16 compute type and requires each E4M3 block's scale, and the model's attention is always that paged operator. The kernel chooses its programs by the cache: trtllm-gen's FMHA kernels for a cache of the queries' own 16-bit type, the package's Triton programs (`kernels/attention/paged_attention.py`) for every other cache, so this cell's calls, over E4M3 planes with their block scales, take the Triton program. The cell therefore names no attention provider on the candidate's side; `torch`, the baseline's, is no kernel of the candidate.
+- **The candidate** reads the planes in its own attention layer, not through a provider: the model package's attention calls the `paged_attention` operator, whose built-in kernel (`packages/kernels/builtin-kernels/src/attention.rs`) borrows the layer's keys and values of the appended context through `evoserve::context::pages`, writes the step's rows into them and attends; it accepts planes that are both E4M3 over a BF16 compute type and requires each E4M3 block's scale, and the model's attention is always that paged operator. The kernel chooses its programs by the cache: trtllm-gen's FMHA kernels for a cache of the queries' own 16-bit type, the package's Triton programs (`kernels/attention/paged_attention.py`) for every other cache, so this cell's calls, over E4M3 planes with their block scales, take the Triton program. The cell therefore names no attention provider on the candidate's side; `torch`, the baseline's, is no kernel of the candidate.
 
 The BF16 and NVFP4 cells name no attention backend, so each implementation selects the provider it has.
 
 ## Running the confirmation
 
-Both sides run the evaluator of this checkout, `tools/eval`; only the server each run starts differs. The reference side is a **second checkout of the baseline tree**, `git worktree add "$HOME/gsm8k-reference" f1de185a2` with its own `uv sync`, so the two implementations never share an environment: the daemon resolves its other processes through `$VIRTUAL_ENV/bin/uniserve`, so each server runs with its own tree's environment. The candidate side installs its root package's release binary into this checkout's environment, and `cmp` proves the installed copy is the build; `--help` does not.
+Both sides run the evaluator of this checkout, `tools/eval`; only the server each run starts differs. The reference side is a **second checkout of the baseline tree**, `git worktree add "$HOME/gsm8k-reference" f1de185a2` with its own `uv sync`, so the two implementations never share an environment: the daemon resolves its other processes through `$VIRTUAL_ENV/bin/evoserve`, so each server runs with its own tree's environment. The candidate side installs its root package's release binary into this checkout's environment, and `cmp` proves the installed copy is the build; `--help` does not.
 
-A cell's point is written at use from the cell's values in [Checkpoint and cells](#checkpoint-and-cells); `cell` below writes it for one side, the server command naming that side's executable and environment. Both sides serve the same options, one directory per cell and side: the candidate serves a package, a crate whose `Cargo.toml` names the cell and states the options under `[package.metadata.uniserve]`, and the reference tree, whose `serve` reads its options from a configuration file (`--config`), the same options as a TOML file of their own, `options.toml`:
+A cell's point is written at use from the cell's values in [Checkpoint and cells](#checkpoint-and-cells); `cell` below writes it for one side, the server command naming that side's executable and environment. Both sides serve the same options, one directory per cell and side: the candidate serves a package, a crate whose `Cargo.toml` names the cell and states the options under `[package.metadata.evoserve]`, and the reference tree, whose `serve` reads its options from a configuration file (`--config`), the same options as a TOML file of their own, `options.toml`:
 
 ```bash
-cargo build --release -p eval        # target/release/uniserve-eval
-EVAL=$PWD/target/release/uniserve-eval
+cargo build --release -p eval        # target/release/evoserve-eval
+EVAL=$PWD/target/release/evoserve-eval
 GSM8K=                               # a local copy of the test split, or empty to download it
 
 # cell NAME CHECKPOINT PRECISION KV_DTYPE SIDE [ATTENTION]: the profile of one cell's run on SIDE
@@ -98,13 +98,13 @@ EOF
   if [ "$5" = reference ]; then
     tree=$REFERENCE
     printf '%s\n' "$options" > "$directory/options.toml"
-    command="\"$tree/.venv/bin/uniserve\", \"serve\", \"--config\", \"$directory/options.toml\""
+    command="\"$tree/.venv/bin/evoserve\", \"serve\", \"--config\", \"$directory/options.toml\""
   else
     mkdir -p "$directory/src"
     printf 'fn main() {}\n' > "$directory/src/main.rs"
-    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2024"\npublish = false\n\n[package.metadata.uniserve]\n%s\n\n[workspace]\n' \
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2024"\npublish = false\n\n[package.metadata.evoserve]\n%s\n\n[workspace]\n' \
       "$1" "$options" > "$directory/Cargo.toml"
-    command="\"$tree/.venv/bin/uniserve\", \"serve\", \"$directory\""
+    command="\"$tree/.venv/bin/evoserve\", \"serve\", \"$directory\""
   fi
   cat <<EOF
 [servers.$1]
@@ -131,8 +131,8 @@ EOF
 
 REFERENCE=$HOME/gsm8k-reference
 cargo build --release
-install -D -m 755 target/release/uniserve .venv/bin/uniserve
-cmp target/release/uniserve .venv/bin/uniserve   # silent: the installed copy is the build
+install -D -m 755 target/release/evoserve .venv/bin/evoserve
+cmp target/release/evoserve .venv/bin/evoserve   # silent: the installed copy is the build
 
 BF16=/workspace/models/Qwen3-30B-A3B
 NVFP4=<local directory of the NVFP4 export>
@@ -171,6 +171,6 @@ The baselines of all three cells are measured on the baseline tree; every candid
 
 The three form counts are what each cell's `summary.json` reports, not a partition of the requests into four buckets: a prediction the extractor cannot parse is still counted under the form that was tried.
 
-The reference of each confirmation is measured again, in the same campaign as the candidate, from the tree that produced these numbers (`f1de185a2`, a descendant of every cell's first-run commit); a historical number is not a denominator, because a run at another commit differs by whatever else changed between the commits. For the record, the three baselines were measured at three commits of the baseline branch, because each cell was first made to run at the commit that fixed its own path: `0b47282ee` (BF16, 1248), `becb9e9a5` (NVFP4, 1233) and `f1de185a2` (FP8 KV, 1250, together with a second BF16 measurement of 1251). The spread across the three BF16 measurements — 1248, 1249, 1251 — is three rows at n = 1319, where the standard error of a proportion near 0.95 is about 0.0061 (about sixteen rows at 95 %), so they are one implementation measured three times, not three implementations. Those three commits do not differ in serving code: `git diff f1de185a2 98596c50a` over `uniserve/` and `uniserve_eval/` is empty — the commits between them change Rust test code only — so all three baselines run the same Python attention path and the same evaluation code, and the commit spread is a record of when each cell was first made to run rather than a difference between the runs. A baseline bundle records its own commit in its `summary.json`; a bundle from another campaign is not a reference unless the cell is measured again there.
+The reference of each confirmation is measured again, in the same campaign as the candidate, from the tree that produced these numbers (`f1de185a2`, a descendant of every cell's first-run commit); a historical number is not a denominator, because a run at another commit differs by whatever else changed between the commits. For the record, the three baselines were measured at three commits of the baseline branch, because each cell was first made to run at the commit that fixed its own path: `0b47282ee` (BF16, 1248), `becb9e9a5` (NVFP4, 1233) and `f1de185a2` (FP8 KV, 1250, together with a second BF16 measurement of 1251). The spread across the three BF16 measurements — 1248, 1249, 1251 — is three rows at n = 1319, where the standard error of a proportion near 0.95 is about 0.0061 (about sixteen rows at 95 %), so they are one implementation measured three times, not three implementations. Those three commits do not differ in serving code: `git diff f1de185a2 98596c50a` over `evoserve/` and `evoserve_eval/` is empty — the commits between them change Rust test code only — so all three baselines run the same Python attention path and the same evaluation code, and the commit spread is a record of when each cell was first made to run rather than a difference between the runs. A baseline bundle records its own commit in its `summary.json`; a bundle from another campaign is not a reference unless the cell is measured again there.
 
-The acceptance test is `uniserve-eval compare`, which computes `|d| ≤ 1.959963985 · sqrt(p1(1−p1)/n1 + p2(1−p2)/n2)` from **both** measured proportions at n = 1319 and confidence 0.95. What is fixed before any candidate result is the formula, that confidence and that n; the width is not a single number, because it depends on the candidate's accuracy as well. Near the baselines it is ±0.0172 against BF16 (about 23 rows) and ±0.0188 against NVFP4 (about 25 rows), and it widens as the candidate's accuracy falls: ±0.0184 at p2 = 0.93 and ±0.0203 at 0.90. A candidate inside the measured interval is accepted; one outside it is a measured regression, not noise, and a rejection argued against the near-baseline figures rather than the measured interval would be wrong.
+The acceptance test is `evoserve-eval compare`, which computes `|d| ≤ 1.959963985 · sqrt(p1(1−p1)/n1 + p2(1−p2)/n2)` from **both** measured proportions at n = 1319 and confidence 0.95. What is fixed before any candidate result is the formula, that confidence and that n; the width is not a single number, because it depends on the candidate's accuracy as well. Near the baselines it is ±0.0172 against BF16 (about 23 rows) and ±0.0188 against NVFP4 (about 25 rows), and it widens as the candidate's accuracy falls: ±0.0184 at p2 = 0.93 and ±0.0203 at 0.90. A candidate inside the measured interval is accepted; one outside it is a measured regression, not noise, and a rejection argued against the near-baseline figures rather than the measured interval would be wrong.

@@ -6,7 +6,7 @@ version = 4
 name = "accept"
 version = "2.0.0"
 dependencies = [
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -39,8 +39,8 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 name = "agreement"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "registry",
- "uniserve",
 ]
 
 [[package]]
@@ -169,8 +169,8 @@ checksum = "7c02d123df017efcdfbd739ef81735b36c5ba83ec3c59c80a9d7ecc718f92e50"
 name = "arrival"
 version = "2.0.0"
 dependencies = [
- "uniserve",
- "uniserve-testing",
+ "evoserve",
+ "evoserve-testing",
 ]
 
 [[package]]
@@ -254,8 +254,8 @@ dependencies = [
 name = "bands"
 version = "2.0.0"
 dependencies = [
- "uniserve",
- "uniserve-testing",
+ "evoserve",
+ "evoserve-testing",
 ]
 
 [[package]]
@@ -371,8 +371,8 @@ name = "builtin-kernels"
 version = "2.0.0"
 dependencies = [
  "accept",
+ "evoserve",
  "layers",
- "uniserve",
 ]
 
 [[package]]
@@ -432,8 +432,8 @@ checksum = "1e748733b7cbc798e1434b6ac524f0c1ff2ab456fe201501e6497c8417a4fc33"
 name = "cache-aware"
 version = "2.0.0"
 dependencies = [
- "uniserve",
- "uniserve-testing",
+ "evoserve",
+ "evoserve-testing",
 ]
 
 [[package]]
@@ -509,6 +509,7 @@ dependencies = [
  "actson",
  "base64 0.22.1",
  "criterion",
+ "evoserve",
  "expect-test",
  "indexmap 2.14.0",
  "itertools 0.14.0",
@@ -521,7 +522,6 @@ dependencies = [
  "serde_with",
  "thiserror 2.0.18",
  "thiserror-ext",
- "uniserve",
 ]
 
 [[package]]
@@ -540,32 +540,32 @@ dependencies = [
 name = "chunk"
 version = "2.0.0"
 dependencies = [
- "uniserve",
- "uniserve-testing",
+ "evoserve",
+ "evoserve-testing",
 ]
 
 [[package]]
 name = "chunked-gated-delta"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "layers",
- "uniserve",
 ]
 
 [[package]]
 name = "chunked-prefill"
 version = "2.0.0"
 dependencies = [
- "uniserve",
- "uniserve-testing",
+ "evoserve",
+ "evoserve-testing",
 ]
 
 [[package]]
 name = "chunked-rms-norm"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "layers",
- "uniserve",
 ]
 
 [[package]]
@@ -1064,6 +1064,8 @@ dependencies = [
  "bytes",
  "clap",
  "compile",
+ "evoserve",
+ "evoserve-core",
  "expect-test",
  "futures",
  "humantime",
@@ -1088,8 +1090,6 @@ dependencies = [
  "toml 1.1.3+spec-1.1.0",
  "tracing",
  "tracing-futures",
- "uniserve",
- "uniserve-core",
  "uuid",
 ]
 
@@ -1182,8 +1182,8 @@ name = "deadline"
 version = "2.0.0"
 dependencies = [
  "arrival",
- "uniserve",
- "uniserve-testing",
+ "evoserve",
+ "evoserve-testing",
 ]
 
 [[package]]
@@ -1191,10 +1191,10 @@ name = "deepseek-v41"
 version = "2.0.0"
 dependencies = [
  "chat",
+ "evoserve",
  "layers",
  "serde",
  "serde_json",
- "uniserve",
 ]
 
 [[package]]
@@ -1273,8 +1273,8 @@ dependencies = [
 name = "disaggregation"
 version = "2.0.0"
 dependencies = [
- "uniserve",
- "uniserve-testing",
+ "evoserve",
+ "evoserve-testing",
 ]
 
 [[package]]
@@ -1352,12 +1352,12 @@ version = "2.0.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "evoserve",
  "kv-events",
  "rmp-serde",
  "serde",
  "serde_bytes",
  "serde_json",
- "uniserve",
  "xxhash-rust",
 ]
 
@@ -1414,6 +1414,8 @@ dependencies = [
  "clap",
  "compile",
  "crossbeam-channel",
+ "evoserve",
+ "evoserve-core",
  "half",
  "image",
  "indexmap 2.14.0",
@@ -1443,8 +1445,6 @@ dependencies = [
  "time",
  "tokenizers",
  "tracing",
- "uniserve",
- "uniserve-core",
  "wat",
 ]
 
@@ -1520,6 +1520,97 @@ dependencies = [
 ]
 
 [[package]]
+name = "evoserve"
+version = "2.0.0"
+dependencies = [
+ "evoserve-core",
+ "evoserve-macros",
+ "float8",
+ "getrandom 0.3.4",
+ "half",
+ "postcard",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "evoserve-builtins"
+version = "2.0.0"
+dependencies = [
+ "arrival",
+ "builtin-kernels",
+ "dynamo",
+ "evoserve",
+ "graph-runner",
+ "http-api",
+ "kv-events",
+ "openai",
+ "qwen3",
+ "qwen36",
+ "qwen4-exp",
+ "request-probes",
+ "slab 2.0.0",
+ "sql-query",
+ "step-probes",
+ "telemetry",
+ "trial",
+]
+
+[[package]]
+name = "evoserve-cli"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "daemon",
+ "engine",
+ "libc",
+ "mimalloc",
+ "platform",
+ "procfs",
+ "proto",
+ "rustix",
+ "serde",
+ "serde_json",
+ "service",
+ "storage",
+ "storage-server",
+ "tempfile",
+ "testkit",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "evoserve-core"
+version = "2.0.0"
+dependencies = [
+ "evoserve-core",
+ "serde",
+ "verus_builtin",
+ "verus_builtin_macros",
+ "vstd",
+]
+
+[[package]]
+name = "evoserve-macros"
+version = "2.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
+name = "evoserve-testing"
+version = "2.0.0"
+dependencies = [
+ "evoserve",
+]
+
+[[package]]
 name = "expect-test"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1533,8 +1624,8 @@ dependencies = [
 name = "f16-weights"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "layers",
- "uniserve",
 ]
 
 [[package]]
@@ -1944,7 +2035,7 @@ checksum = "0cc23270f6e1808e30a928bdc84dea0b9b4136a8bc82338574f23baf47bbd280"
 name = "graph-runner"
 version = "2.0.0"
 dependencies = [
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -2084,13 +2175,13 @@ dependencies = [
 name = "http-api"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
+ "evoserve-core",
  "openai",
  "serde",
  "serde_json",
  "sql-query",
  "telemetry",
- "uniserve",
- "uniserve-core",
 ]
 
 [[package]]
@@ -2533,36 +2624,36 @@ dependencies = [
 name = "kv-events"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "rmp",
  "serde",
  "serde_json",
  "sha2",
- "uniserve",
 ]
 
 [[package]]
 name = "latency"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "registry",
- "uniserve",
 ]
 
 [[package]]
 name = "layers"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "serde",
  "serde_json",
- "uniserve",
 ]
 
 [[package]]
 name = "layout"
 version = "2.0.0"
 dependencies = [
- "uniserve",
- "uniserve-testing",
+ "evoserve",
+ "evoserve-testing",
 ]
 
 [[package]]
@@ -2913,14 +3004,14 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 name = "minimax-h3"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
+ "evoserve-testing",
  "layers",
  "prost",
  "qwen3-vl",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
- "uniserve",
- "uniserve-testing",
 ]
 
 [[package]]
@@ -2948,8 +3039,8 @@ dependencies = [
 name = "mock"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "layers",
- "uniserve",
 ]
 
 [[package]]
@@ -3021,6 +3112,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 name = "nn"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "float8",
  "half",
  "memmap2",
@@ -3034,7 +3126,6 @@ dependencies = [
  "tempfile",
  "tensor",
  "thiserror 2.0.18",
- "uniserve",
 ]
 
 [[package]]
@@ -3254,9 +3345,9 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 name = "openai"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "serde",
  "serde_json",
- "uniserve",
 ]
 
 [[package]]
@@ -3265,6 +3356,7 @@ version = "2.0.0"
 dependencies = [
  "cbindgen",
  "compile",
+ "evoserve",
  "expect-test",
  "half",
  "ops-derive",
@@ -3275,7 +3367,6 @@ dependencies = [
  "tensor",
  "thiserror 2.0.18",
  "tracing",
- "uniserve",
 ]
 
 [[package]]
@@ -3312,7 +3403,7 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 name = "ownership-defects"
 version = "2.0.0"
 dependencies = [
- "uniserve-core",
+ "evoserve-core",
 ]
 
 [[package]]
@@ -3374,8 +3465,8 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 name = "pd-schedule"
 version = "2.0.0"
 dependencies = [
- "uniserve",
- "uniserve-testing",
+ "evoserve",
+ "evoserve-testing",
 ]
 
 [[package]]
@@ -3528,8 +3619,8 @@ dependencies = [
 name = "prefill-share"
 version = "2.0.0"
 dependencies = [
- "uniserve",
- "uniserve-testing",
+ "evoserve",
+ "evoserve-testing",
 ]
 
 [[package]]
@@ -3546,8 +3637,8 @@ dependencies = [
 name = "priority"
 version = "2.0.0"
 dependencies = [
- "uniserve",
- "uniserve-testing",
+ "evoserve",
+ "evoserve-testing",
 ]
 
 [[package]]
@@ -3665,6 +3756,7 @@ version = "2.0.0"
 dependencies = [
  "anyhow",
  "bitflags",
+ "evoserve",
  "humantime",
  "libc",
  "prost",
@@ -3680,7 +3772,6 @@ dependencies = [
  "strum 0.27.2",
  "thiserror 2.0.18",
  "toml 1.1.3+spec-1.1.0",
- "uniserve",
 ]
 
 [[package]]
@@ -3846,9 +3937,9 @@ name = "qwen3"
 version = "2.0.0"
 dependencies = [
  "chat",
+ "evoserve",
  "layers",
  "serde",
- "uniserve",
 ]
 
 [[package]]
@@ -3856,11 +3947,11 @@ name = "qwen3-vl"
 version = "2.0.0"
 dependencies = [
  "chat",
+ "evoserve",
  "layers",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
- "uniserve",
 ]
 
 [[package]]
@@ -3868,10 +3959,10 @@ name = "qwen36"
 version = "2.0.0"
 dependencies = [
  "chat",
+ "evoserve",
  "layers",
  "qwen3-vl",
  "serde",
- "uniserve",
 ]
 
 [[package]]
@@ -3879,10 +3970,10 @@ name = "qwen4-exp"
 version = "2.0.0"
 dependencies = [
  "chat",
+ "evoserve",
  "layers",
  "qwen3-vl",
  "serde",
- "uniserve",
 ]
 
 [[package]]
@@ -3976,8 +4067,8 @@ checksum = "03251193000f4bd3b042892be858ee50e8b3719f2b08e5833ac4353724632430"
 name = "reclaim"
 version = "2.0.0"
 dependencies = [
- "uniserve",
- "uniserve-testing",
+ "evoserve",
+ "evoserve-testing",
 ]
 
 [[package]]
@@ -4086,6 +4177,8 @@ name = "registry"
 version = "2.0.0"
 dependencies = [
  "compile",
+ "evoserve",
+ "evoserve-core",
  "postcard",
  "rustc-demangle",
  "serde",
@@ -4094,8 +4187,6 @@ dependencies = [
  "tempfile",
  "toml 1.1.3+spec-1.1.0",
  "tracing",
- "uniserve",
- "uniserve-core",
  "wasm-encoder 0.261.0",
  "wasmparser 0.261.0",
  "wasmtime",
@@ -4106,17 +4197,17 @@ dependencies = [
 name = "registry-deployment"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "layers",
  "serde_json",
- "uniserve",
 ]
 
 [[package]]
 name = "request-probes"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "registry",
- "uniserve",
 ]
 
 [[package]]
@@ -4554,8 +4645,8 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 name = "shortest-first"
 version = "2.0.0"
 dependencies = [
- "uniserve",
- "uniserve-testing",
+ "evoserve",
+ "evoserve-testing",
 ]
 
 [[package]]
@@ -4584,8 +4675,8 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 name = "slab"
 version = "2.0.0"
 dependencies = [
- "uniserve",
- "uniserve-testing",
+ "evoserve",
+ "evoserve-testing",
 ]
 
 [[package]]
@@ -4639,8 +4730,8 @@ dependencies = [
 name = "speculation"
 version = "2.0.0"
 dependencies = [
- "uniserve",
- "uniserve-testing",
+ "evoserve",
+ "evoserve-testing",
 ]
 
 [[package]]
@@ -4674,9 +4765,9 @@ dependencies = [
 name = "sql-query"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "serde",
  "serde_json",
- "uniserve",
 ]
 
 [[package]]
@@ -4707,8 +4798,8 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 name = "step-probes"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "registry",
- "uniserve",
 ]
 
 [[package]]
@@ -4717,6 +4808,8 @@ version = "2.0.0"
 dependencies = [
  "bitflags",
  "crossbeam-utils",
+ "evoserve",
+ "evoserve-core",
  "libc",
  "rmp-serde",
  "rustix",
@@ -4729,8 +4822,6 @@ dependencies = [
  "thiserror 2.0.18",
  "toml 1.1.3+spec-1.1.0",
  "tracing",
- "uniserve",
- "uniserve-core",
 ]
 
 [[package]]
@@ -4739,6 +4830,8 @@ version = "2.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "evoserve",
+ "evoserve-core",
  "libc",
  "libloading",
  "mooncake_store",
@@ -4757,8 +4850,6 @@ dependencies = [
  "toml 1.1.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
- "uniserve",
- "uniserve-core",
 ]
 
 [[package]]
@@ -4902,9 +4993,9 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 name = "telemetry"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "serde",
  "serde_json",
- "uniserve",
 ]
 
 [[package]]
@@ -4956,6 +5047,8 @@ dependencies = [
  "bands",
  "crossbeam-channel",
  "engine",
+ "evoserve",
+ "evoserve-testing",
  "media",
  "nn",
  "nn-testing",
@@ -4973,8 +5066,6 @@ dependencies = [
  "tempfile",
  "toml 1.1.3+spec-1.1.0",
  "tracing-subscriber",
- "uniserve",
- "uniserve-testing",
  "uuid",
  "wasmtime",
 ]
@@ -4983,7 +5074,7 @@ dependencies = [
 name = "testkit-deployment"
 version = "2.0.0"
 dependencies = [
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -5417,8 +5508,8 @@ dependencies = [
 name = "trial"
 version = "2.0.0"
 dependencies = [
- "uniserve",
- "uniserve-testing",
+ "evoserve",
+ "evoserve-testing",
 ]
 
 [[package]]
@@ -5495,97 +5586,6 @@ name = "unicode_categories"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39ec24b3121d976906ece63c9daad25b85969647682eee313cb5779fdd69e14e"
-
-[[package]]
-name = "uniserve"
-version = "2.0.0"
-dependencies = [
- "float8",
- "getrandom 0.3.4",
- "half",
- "postcard",
- "serde",
- "serde_json",
- "sha2",
- "uniserve-core",
- "uniserve-macros",
-]
-
-[[package]]
-name = "uniserve-builtins"
-version = "2.0.0"
-dependencies = [
- "arrival",
- "builtin-kernels",
- "dynamo",
- "graph-runner",
- "http-api",
- "kv-events",
- "openai",
- "qwen3",
- "qwen36",
- "qwen4-exp",
- "request-probes",
- "slab 2.0.0",
- "sql-query",
- "step-probes",
- "telemetry",
- "trial",
- "uniserve",
-]
-
-[[package]]
-name = "uniserve-cli"
-version = "2.0.0"
-dependencies = [
- "anyhow",
- "clap",
- "daemon",
- "engine",
- "libc",
- "mimalloc",
- "platform",
- "procfs",
- "proto",
- "rustix",
- "serde",
- "serde_json",
- "service",
- "storage",
- "storage-server",
- "tempfile",
- "testkit",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "uniserve-core"
-version = "2.0.0"
-dependencies = [
- "serde",
- "uniserve-core",
- "verus_builtin",
- "verus_builtin_macros",
- "vstd",
-]
-
-[[package]]
-name = "uniserve-macros"
-version = "2.0.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.118",
-]
-
-[[package]]
-name = "uniserve-testing"
-version = "2.0.0"
-dependencies = [
- "uniserve",
-]
 
 [[package]]
 name = "unit-prefix"

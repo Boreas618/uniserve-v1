@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The call structure of `gemm`'s module entry (`uniserve_launch`).
+// The call structure of `gemm`'s module entry (`evoserve_launch`).
 //
 // The package launches the module positionally (`core.rs`, `triton.rs`): the compile base packs
 // the launch's arguments into this structure by the signature the module's `metadata.json`
@@ -11,10 +11,10 @@
 
 #include <cstddef>
 #include <cstdint>
-#include "uniserve_abi.h"
+#include "evoserve_abi.h"
 
-/// The call structure passed to `gemm.cpp`'s `uniserve_launch` entry.
-struct UniserveGemmCall {
+/// The call structure passed to `gemm.cpp`'s `evoserve_launch` entry.
+struct EvoserveGemmCall {
   /// `[m, n]` row-major, the product.
   void *out;
   /// `[m, k]` row-major, the activations.
@@ -44,21 +44,21 @@ struct UniserveGemmCall {
   /// A scalar applied to the product before the epilogue; 1.0 for a plain product.
   float alpha;
   /// The entry's message on a nonzero return.
-  char error[UNISERVE_MESSAGE];
+  char error[EVOSERVE_MESSAGE];
 };
 
-static_assert(sizeof(UniserveGemmCall) == 616, "the package\'s packing of UniserveGemmCall");
-static_assert(offsetof(UniserveGemmCall, out) == 0, "the package\'s packing of UniserveGemmCall");
-static_assert(offsetof(UniserveGemmCall, input) == 8, "the package\'s packing of UniserveGemmCall");
-static_assert(offsetof(UniserveGemmCall, weight) == 16, "the package\'s packing of UniserveGemmCall");
-static_assert(offsetof(UniserveGemmCall, bias) == 24, "the package\'s packing of UniserveGemmCall");
-static_assert(offsetof(UniserveGemmCall, weight_scale) == 32, "the package\'s packing of UniserveGemmCall");
-static_assert(offsetof(UniserveGemmCall, input_scale) == 40, "the package\'s packing of UniserveGemmCall");
-static_assert(offsetof(UniserveGemmCall, m) == 48, "the package\'s packing of UniserveGemmCall");
-static_assert(offsetof(UniserveGemmCall, n) == 56, "the package\'s packing of UniserveGemmCall");
-static_assert(offsetof(UniserveGemmCall, k) == 64, "the package\'s packing of UniserveGemmCall");
-static_assert(offsetof(UniserveGemmCall, input_row_stride) == 72, "the package\'s packing of UniserveGemmCall");
-static_assert(offsetof(UniserveGemmCall, weight_row_stride) == 80, "the package\'s packing of UniserveGemmCall");
-static_assert(offsetof(UniserveGemmCall, out_row_stride) == 88, "the package\'s packing of UniserveGemmCall");
-static_assert(offsetof(UniserveGemmCall, alpha) == 96, "the package\'s packing of UniserveGemmCall");
-static_assert(offsetof(UniserveGemmCall, error) == 100, "the package\'s packing of UniserveGemmCall");
+static_assert(sizeof(EvoserveGemmCall) == 616, "the package\'s packing of EvoserveGemmCall");
+static_assert(offsetof(EvoserveGemmCall, out) == 0, "the package\'s packing of EvoserveGemmCall");
+static_assert(offsetof(EvoserveGemmCall, input) == 8, "the package\'s packing of EvoserveGemmCall");
+static_assert(offsetof(EvoserveGemmCall, weight) == 16, "the package\'s packing of EvoserveGemmCall");
+static_assert(offsetof(EvoserveGemmCall, bias) == 24, "the package\'s packing of EvoserveGemmCall");
+static_assert(offsetof(EvoserveGemmCall, weight_scale) == 32, "the package\'s packing of EvoserveGemmCall");
+static_assert(offsetof(EvoserveGemmCall, input_scale) == 40, "the package\'s packing of EvoserveGemmCall");
+static_assert(offsetof(EvoserveGemmCall, m) == 48, "the package\'s packing of EvoserveGemmCall");
+static_assert(offsetof(EvoserveGemmCall, n) == 56, "the package\'s packing of EvoserveGemmCall");
+static_assert(offsetof(EvoserveGemmCall, k) == 64, "the package\'s packing of EvoserveGemmCall");
+static_assert(offsetof(EvoserveGemmCall, input_row_stride) == 72, "the package\'s packing of EvoserveGemmCall");
+static_assert(offsetof(EvoserveGemmCall, weight_row_stride) == 80, "the package\'s packing of EvoserveGemmCall");
+static_assert(offsetof(EvoserveGemmCall, out_row_stride) == 88, "the package\'s packing of EvoserveGemmCall");
+static_assert(offsetof(EvoserveGemmCall, alpha) == 96, "the package\'s packing of EvoserveGemmCall");
+static_assert(offsetof(EvoserveGemmCall, error) == 100, "the package\'s packing of EvoserveGemmCall");

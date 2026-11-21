@@ -20,9 +20,9 @@
 use layers::nn::{Embedding, RmsNorm};
 use layers::ops::{INDEX_KEYS, IndexSelect, IndexSelectArgs, KvWrite, KvWriteArgs};
 use layers::prelude::*;
-use uniserve::checkpoint::Selection;
-use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value, collective};
-use uniserve::model::Proposal;
+use evoserve::checkpoint::Selection;
+use evoserve::compute::{self, Arg, Constant, File, Grid, Source, Value, collective};
+use evoserve::model::Proposal;
 
 use crate::attention::{Rope, WIN_STRIDE_BF16};
 use crate::config::Config;
@@ -39,7 +39,7 @@ use crate::model::{Head, MARK};
 use crate::moe::Experts;
 
 const DSPARK_PROPOSE_FILES: &[File] =
-    &[uniserve::kernel_file!("dspark_propose.py", "dspark_propose.py")];
+    &[evoserve::kernel_file!("dspark_propose.py", "dspark_propose.py")];
 
 const PREPARE_ENTRIES: Source = Source::Triton {
     files: DSPARK_PROPOSE_FILES,
@@ -550,7 +550,7 @@ impl Dspark {
         drop(key);
 
         let (_, present) = drafter.split();
-        let lent = uniserve::context::pages(present, 0, INDEX_KEYS)?;
+        let lent = evoserve::context::pages(present, 0, INDEX_KEYS)?;
         let (mut draft_plane, draft_tables, draft_slots) = (lent.blocks, lent.tables, lent.slots);
 
         // 2. Quantize `main_x` once and write MXFP8 context keys for all 3 stages.

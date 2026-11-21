@@ -44,7 +44,7 @@ __device__ __forceinline__ int32_t tiles_of(int32_t count, int32_t tile_tokens) 
 }  // namespace
 
 // Grid: `(1, 1, 1)`, Block: `(1024, 1, 1)` (32 warps, 1 warp per token), `pdl = True`.
-extern "C" __global__ void __launch_bounds__(1024) uniserve_topk_sort_bf16(
+extern "C" __global__ void __launch_bounds__(1024) evoserve_topk_sort_bf16(
     const __nv_bfloat16* __restrict__ scores,
     const int32_t* __restrict__ map,
     const int32_t* __restrict__ live,

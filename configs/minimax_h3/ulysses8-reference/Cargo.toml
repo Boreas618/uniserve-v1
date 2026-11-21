@@ -8,35 +8,35 @@ edition = "2024"
 publish = false
 
 # The packages the deployment is composed of: the interface crate and the MiniMax-H3 package,
-# whose model and pipeline serve the checkpoint (`src/main.rs`), each a directory of the UniServe
+# whose model and pipeline serve the checkpoint (`src/main.rs`), each a directory of the EvoServe
 # repository.
 [dependencies]
-uniserve = { path = "../../../sdk/uniserve" }
+evoserve = { path = "../../../sdk/evoserve" }
 minimax-h3 = { path = "../../../packages/models/minimax-h3" }
 
 # The deployment's options.
-[package.metadata.uniserve]
+[package.metadata.evoserve]
 model = "FastVideo/FastVideo-FastH3-Omni-8-Step-V1"
 served_model_name = "MiniMax-H3-OmniRef"
 
-[[package.metadata.uniserve.worker_groups]]
+[[package.metadata.evoserve.worker_groups]]
 id = "model"
 ranks = ["cuda:0-7"]
 queue_depth = 6
 
-[package.metadata.uniserve.worker_groups.blocks.transformer_ref]
+[package.metadata.evoserve.worker_groups.blocks.transformer_ref]
 sequence_parallel = { kind = "ulysses", ulysses_degree = 8, projection = "exchange" }
 
-[package.metadata.uniserve.worker_groups.blocks.text_encoder]
+[package.metadata.evoserve.worker_groups.blocks.text_encoder]
 tensor_parallel_size = 8
 
-[package.metadata.uniserve.worker_groups.blocks.video_decoder]
+[package.metadata.evoserve.worker_groups.blocks.video_decoder]
 distribution = "temporal_units"
 
-[package.metadata.uniserve.worker_groups.blocks.audio_decoder]
+[package.metadata.evoserve.worker_groups.blocks.audio_decoder]
 distribution = "temporal_units"
 
-[package.metadata.uniserve.worker_groups.blocks.latent_encoder]
+[package.metadata.evoserve.worker_groups.blocks.latent_encoder]
 distribution = "temporal_units"
 
 # The media blocks are placed on this group's CUDA ranks: the codecs encode and assemble on
@@ -44,11 +44,11 @@ distribution = "temporal_units"
 # devices only - a rank on `cpu` is refused when the node is launched. `video_codec` takes one
 # unit per rank (it states a temporal-unit distribution); the muxer and the reader serve
 # on one rank, as an ordinary block with a one-rank world.
-[package.metadata.uniserve.worker_groups.blocks.video_codec]
+[package.metadata.evoserve.worker_groups.blocks.video_codec]
 distribution = "temporal_units"
 
-[package.metadata.uniserve.worker_groups.blocks.muxer]
+[package.metadata.evoserve.worker_groups.blocks.muxer]
 ranks = [0]
 
-[package.metadata.uniserve.worker_groups.blocks.media_reader]
+[package.metadata.evoserve.worker_groups.blocks.media_reader]
 ranks = [0]

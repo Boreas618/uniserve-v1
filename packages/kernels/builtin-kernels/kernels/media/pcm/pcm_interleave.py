@@ -28,7 +28,7 @@ arithmetic does not.
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
-from uniserve_kernels import dependent_launch
+from evoserve_kernels import dependent_launch
 
 
 @triton.jit

@@ -7,7 +7,7 @@ publish = false
 description = "A kernel package: the acceptance of a speculative verification (`accept`) as one Triton program, which a deployment registers to cover the base's."
 
 [dependencies]
-uniserve.workspace = true
+evoserve.workspace = true
 
 [lints]
 workspace = true

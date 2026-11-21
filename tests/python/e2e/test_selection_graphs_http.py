@@ -21,9 +21,9 @@ from typing import Any
 
 import pytest
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
-from uniserve_testing import chat
-from uniserve_testing.assets import CHECKPOINTS
-from uniserve_testing.deployments import Deployments
+from evoserve_testing import chat
+from evoserve_testing.assets import CHECKPOINTS
+from evoserve_testing.deployments import Deployments
 
 pytestmark = [
     pytest.mark.e2e,

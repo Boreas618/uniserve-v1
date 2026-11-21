@@ -102,11 +102,11 @@ ENGINE_SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
 )
 
 CONTEXTS_HARNESS_RS = r"""
-use uniserve_core::contexts::{
+use evoserve_core::contexts::{
     BlockKey, BlockState, ContextDecl, Contexts, Input, KeyForm, Kind, Output, Request,
     RequestState, Step, Token,
 };
-use uniserve_core::machine::{Machine, drain};
+use evoserve_core::machine::{Machine, drain};
 
 fn fail(prop: &str, msg: &str) -> ! {
     println!("VIOLATED:{prop}: {msg}");
@@ -1440,7 +1440,7 @@ def run_keep_live_hazard(
             return False, f"FAIL  rust-hazard {label}: core mutation setup error: {exc}"
 
         # 1. Compile mutated `contexts` cleanly with `rustc`.
-        core_rlib = tmp_path / "libuniserve_core.rlib"
+        core_rlib = tmp_path / "libevoserve_core.rlib"
         res_lib = subprocess.run(
             [
                 rustc,
@@ -1448,7 +1448,7 @@ def run_keep_live_hazard(
                 "-C",
                 "panic=abort",
                 "--crate-type=rlib",
-                "--crate-name=uniserve_core",
+                "--crate-name=evoserve_core",
                 "-Awarnings",
                 "-L",
                 f"dependency={deps}",
@@ -1523,7 +1523,7 @@ def run_keep_live_hazard(
                 "-L",
                 f"dependency={tmp_path}",
                 "--extern",
-                f"uniserve_core={core_rlib}",
+                f"evoserve_core={core_rlib}",
                 str(harness_src),
                 "-o",
                 str(harness_bin),

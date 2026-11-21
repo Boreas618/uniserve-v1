@@ -1,7 +1,7 @@
 //! Recurrent token-mixer operators: short causal convolution and gated delta rule.
 
-use uniserve::kernel::{Arg, Op, listed};
-use uniserve::tensor::Tensor;
+use evoserve::kernel::{Arg, Op, listed};
+use evoserve::tensor::Tensor;
 
 /// Depthwise causal 1-D convolution advancing an overwritten context.
 pub struct CausalConv1d;
@@ -34,7 +34,7 @@ impl Op for CausalConv1d {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<CausalConv1dArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<CausalConv1dArgs<'a>> {
         let [x, weight, silu, dilation, past, present, layer, out] = listed(Self::NAME, arguments)?;
         Ok(CausalConv1dArgs {
             x: x.read()?,
@@ -111,7 +111,7 @@ impl Op for GatedDeltaRule {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<GatedDeltaRuleArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<GatedDeltaRuleArgs<'a>> {
         let [
             query,
             key,
@@ -209,7 +209,7 @@ impl Op for GatedDelta {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<GatedDeltaArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<GatedDeltaArgs<'a>> {
         let [
             qkv,
             conv_weight,

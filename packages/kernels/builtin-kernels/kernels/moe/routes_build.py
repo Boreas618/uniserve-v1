@@ -4,11 +4,11 @@ One kernel of the unit a module: `KERNEL` names it and `SHARED` its dynamic
 shared memory, which the launch sizes from the step's shape (`moe.rs`).
 """
 
-from uniserve_compile import cuda
+from evoserve_compile import cuda
 
 #: Each kernel's warps and parameter list, in its order.
 KERNELS = {
-    "uniserve_routes_up_gate_bf16": (
+    "evoserve_routes_up_gate_bf16": (
         8,
         {
             "hidden": "*bf16",
@@ -23,7 +23,7 @@ KERNELS = {
             "held_experts": "i32",
         },
     ),
-    "uniserve_routes_down_bf16": (
+    "evoserve_routes_down_bf16": (
         8,
         {
             "gated": "*bf16",
@@ -39,7 +39,7 @@ KERNELS = {
             "held_experts": "i32",
         },
     ),
-    "uniserve_routes_down_shared_bf16": (
+    "evoserve_routes_down_shared_bf16": (
         8,
         {
             "gated": "*bf16",

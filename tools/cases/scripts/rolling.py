@@ -10,7 +10,7 @@ NAME` moves every replica to the configuration of the change NAME (the base
 configuration with that change alone) one replica at a time: out of the
 upstream (nginx reloaded, connections in flight finish), drained, stopped,
 started, probed and back in. Each replica's window `{"name", "start", "end",
-...}` (wall-clock seconds) is appended to STATE/windows.jsonl for `uniserve-
+...}` (wall-clock seconds) is appended to STATE/windows.jsonl for `evoserve-
 eval check-case --windows`.
 """
 
@@ -25,11 +25,11 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
 CASES = SCRIPTS.parent
-REPO = Path(os.environ.get("UNISERVE_ROOT", SCRIPTS.parents[2]))
+REPO = Path(os.environ.get("EVOSERVE_ROOT", SCRIPTS.parents[2]))
 CASES_WORK = Path(
-    os.environ.get("UNISERVE_CASES_WORK", REPO / "target/agents/cases")
+    os.environ.get("EVOSERVE_CASES_WORK", REPO / "target/agents/cases")
 )
-MODELS_DIR = Path(os.environ.get("UNISERVE_MODELS_DIR", "/workspace/models"))
+MODELS_DIR = Path(os.environ.get("EVOSERVE_MODELS_DIR", "/workspace/models"))
 SITE = {
     "vllm": CASES_WORK / "envs/vllm-0.34.0/lib/python3.12/site-packages",
     "sglang": CASES_WORK / "envs/sglang-0.5.23/lib/python3.12/site-packages",
@@ -50,7 +50,7 @@ DRAIN_S = 300
 
 _hosts = [
     h.strip()
-    for h in os.environ.get("UNISERVE_HOSTS", "").split(",")
+    for h in os.environ.get("EVOSERVE_HOSTS", "").split(",")
     if h.strip()
 ]
 # The host of the serving replicas, nginx and this script; the host change adds

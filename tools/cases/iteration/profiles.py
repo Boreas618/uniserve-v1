@@ -1,4 +1,4 @@
-"""Writes profiles.toml: case 1's points for `uniserve-eval run`.
+"""Writes profiles.toml: case 1's points for `evoserve-eval run`.
 
 The protocol is artifacts/cases/iteration/protocol.md. Run
 `python3 profiles.py <tree>` to write the profile beside this script for the
@@ -6,7 +6,7 @@ export of the tree under test at `<tree>`:
 
 - `iteration`: the protocol's 6-hour continuous run (21,600 s closed loop of 16
   streams on `prompts/chat-tools.jsonl`, greedy, `ignore_eos = false`, max 1,024
-  tokens, Qwen Code 0.28.4 harness editing `uniserve-qwen36`, and the three
+  tokens, Qwen Code 0.28.4 harness editing `evoserve-qwen36`, and the three
   operator wrong changes (a), (b), (c) applied at hours 1, 2 and 3);
 - `slice`: a 360 s setup-verification slice (chat load + harness + wrong (a),
   (b), (c) at 90 s, 160 s, 230 s);
@@ -22,8 +22,8 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-REPO = Path(os.environ.get("UNISERVE_ROOT", HERE.parents[2]))
-ARTIFACTS = Path(os.environ.get("UNISERVE_ARTIFACTS_DIR", REPO / "artifacts"))
+REPO = Path(os.environ.get("EVOSERVE_ROOT", HERE.parents[2]))
+ARTIFACTS = Path(os.environ.get("EVOSERVE_ARTIFACTS_DIR", REPO / "artifacts"))
 PROMPTS = str(ARTIFACTS / "cases/prompts/chat-tools.jsonl")
 
 
@@ -105,10 +105,10 @@ def main() -> None:
         "port = 18791",
         "ready_fd = true",
         f'command = ["{case}/serve.sh", "serve", '
-        f'"{case}/packages/uniserve-qwen36"]',
+        f'"{case}/packages/evoserve-qwen36"]',
         "",
         "[servers.iteration.environment]",
-        f'UNISERVE_TREE = "{tree}"',
+        f'EVOSERVE_TREE = "{tree}"',
         'GPU = "0"',
         "",
     ]

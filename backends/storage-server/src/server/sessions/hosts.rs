@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use storage::client::Wait;
 use storage::protocol::{Priority, Region, Request, Response, Role, Span, TaskStatus};
 use storage::{Client, Error, Result};
-use uniserve::kv::Transport;
+use evoserve::kv::Transport;
 
 use super::Pages;
 use super::polling::{Notice, Notifier};

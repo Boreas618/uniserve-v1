@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The call structure of the routed NVFP4 first product's module entry (`uniserve_launch`).
+// The call structure of the routed NVFP4 first product's module entry (`evoserve_launch`).
 //
 // The package launches the module positionally (`quantized_moe.rs`): the compile base packs the
 // launch's arguments into this structure by the signature the module's `metadata.json` states
@@ -12,14 +12,14 @@
 
 #include <cstddef>
 #include <cstdint>
-#include "uniserve_abi.h"
+#include "evoserve_abi.h"
 
 /// One NVFP4 first-product launch, as the trtllm-gen batched-GEMM entry reads it, declared to it
-/// as `uniserve_gather_gemm_nvfp4_call` (`nvfp4_gate_up.h`).
+/// as `evoserve_gather_gemm_nvfp4_call` (`nvfp4_gate_up.h`).
 ///
 /// Every operand is an NVFP4 encoding of unit tensor scale: the product's alphas carry the
 /// tensor scales, and the gated rows are written encoded for the second product.
-struct uniserve_gather_gemm_nvfp4_call {
+struct evoserve_gather_gemm_nvfp4_call {
   /// `[tokens, hidden / 2]` U8: the tokens' E2M1 codes, two a byte, token-major (the product
   /// gathers each permuted row's token itself).
   const void *hidden;
@@ -72,34 +72,34 @@ struct uniserve_gather_gemm_nvfp4_call {
   /// The element type of `out` (`abi::code`): the bytes of the codes, `u8`.
   int64_t dtype;
   /// NUL-terminated refusal message on nonzero return.
-  char error[UNISERVE_MESSAGE];
+  char error[EVOSERVE_MESSAGE];
 };
 
-static_assert(sizeof(uniserve_gather_gemm_nvfp4_call) == 720, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, hidden) == 0, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, hidden_scale) == 8, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, weights) == 16, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, weight_scales) == 24, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, up_alpha) == 32, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, gate_alpha) == 40, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, tile_to_expert) == 48, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, tile_to_limit) == 56, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, permuted_to_token) == 64, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, num_non_exiting_tiles) == 72, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, total_padded_tokens) == 80, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, out) == 88, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, out_scale) == 96, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, workspace) == 104, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, workspace_bytes) == 112, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, tokens) == 120, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, routes) == 128, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, hidden_size) == 136, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, intermediate) == 144, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, experts) == 152, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, top) == 160, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, tile_m) == 168, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, tile_n) == 176, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, cluster_m) == 184, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, cluster_n) == 192, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, dtype) == 200, "the package's packing of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, error) == 208, "the package's packing of uniserve_gather_gemm_nvfp4_call");
+static_assert(sizeof(evoserve_gather_gemm_nvfp4_call) == 720, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, hidden) == 0, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, hidden_scale) == 8, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, weights) == 16, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, weight_scales) == 24, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, up_alpha) == 32, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, gate_alpha) == 40, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, tile_to_expert) == 48, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, tile_to_limit) == 56, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, permuted_to_token) == 64, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, num_non_exiting_tiles) == 72, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, total_padded_tokens) == 80, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, out) == 88, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, out_scale) == 96, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, workspace) == 104, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, workspace_bytes) == 112, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, tokens) == 120, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, routes) == 128, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, hidden_size) == 136, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, intermediate) == 144, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, experts) == 152, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, top) == 160, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, tile_m) == 168, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, tile_n) == 176, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, cluster_m) == 184, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, cluster_n) == 192, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, dtype) == 200, "the package's packing of evoserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(evoserve_gather_gemm_nvfp4_call, error) == 208, "the package's packing of evoserve_gather_gemm_nvfp4_call");

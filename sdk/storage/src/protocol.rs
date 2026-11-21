@@ -123,7 +123,7 @@
 //! deployment.
 //!
 //! **Program.** The deployment's KV program, a wasm32 module of its policy
-//! package that decides the path of a handoff (`uniserve::kv`). Its head sets it
+//! package that decides the path of a handoff (`evoserve::kv`). Its head sets it
 //! on every Storage Server of the deployment ([`Request::Program`]), and what the
 //! program logged and how its outputs were refused is drained by the head
 //! ([`Request::ProgramRecords`]).
@@ -416,7 +416,7 @@ pub enum Request {
     Expose {
         deployment: String,
         regions: Vec<Region>,
-        transport: uniserve::kv::Transport,
+        transport: evoserve::kv::Transport,
     },
     /// From another host's Transfer Server: the reads of the peer's exposure
     /// `exposure` ended. This host's Transfer Server lets its registrations
@@ -604,7 +604,7 @@ pub enum Request {
     },
     /// From a head: run `program` as its deployment's KV program on this
     /// server from now on, or none. The module must be a KV program
-    /// (`uniserve::kv::KvPolicy`) of this build's program interface.
+    /// (`evoserve::kv::KvPolicy`) of this build's program interface.
     /// The same module with the same name and arguments keeps the running
     /// instance and takes the new period; any other is a new
     /// instance, restored from the state the program saved as `<name>.state`
@@ -721,7 +721,7 @@ pub struct ProgramRecord {
 pub enum ProgramEvent {
     /// A record the program wrote with the `log` crate.
     Log {
-        level: uniserve::kv::Level,
+        level: evoserve::kv::Level,
         text: String,
     },
     /// The instance ended: it panicked, ran past its fuel or memory,
@@ -913,7 +913,7 @@ pub enum Event {
     Register {
         request: u64,
         allocations: Vec<Allocation>,
-        transport: uniserve::kv::Transport,
+        transport: evoserve::kv::Transport,
     },
     /// To the Transfer Server: create device storage of at least `bytes` on
     /// GPU `gpu`, retainable through a POSIX descriptor and addressed by

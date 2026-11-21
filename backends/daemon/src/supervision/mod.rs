@@ -240,7 +240,7 @@ pub struct DaemonOptions {
     /// deployment, so the Storage Server a node starts for it serves with them.
     pub storage: storage::Settings,
     /// The executable image the node's engines run, as its `engine` command
-    /// (`proto::ENGINE_COMMAND`): the running `uniserve`'s own ([`RUNNING_IMAGE`]), so every engine
+    /// (`proto::ENGINE_COMMAND`): the running `evoserve`'s own ([`RUNNING_IMAGE`]), so every engine
     /// a daemon starts runs the build the daemon runs.
     pub image: PathBuf,
 }

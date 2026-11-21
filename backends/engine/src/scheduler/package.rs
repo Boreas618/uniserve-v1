@@ -1,5 +1,5 @@
 //! The schedule a scheduler calls: the implementation of
-//! `uniserve::schedule::Schedule` registered at `"schedule"`, found through a
+//! `evoserve::schedule::Schedule` registered at `"schedule"`, found through a
 //! [`registry::Registry`] of the built-in package `arrival` and the deployment's module, which
 //! covers it at the same key when it registers a schedule of its own.
 //!
@@ -30,12 +30,12 @@ use std::sync::{Arc, Mutex};
 use proto::request::RequestId;
 use registry::{Access, Binding, Module, Objects, Registry};
 use service::lock;
-use uniserve::model::Forward;
-use uniserve::objects::{QueueObject, RequestStoreObject};
-use uniserve::options::Options;
-use uniserve::request::{Request as View, RequestId as ViewId};
-use uniserve::schedule::{Batch, Block, BlockId, Bucket, Budget, Group, Queue, Shortage, Victim};
-use uniserve::time::Instant as Moment;
+use evoserve::model::Forward;
+use evoserve::objects::{QueueObject, RequestStoreObject};
+use evoserve::options::Options;
+use evoserve::request::{Request as View, RequestId as ViewId};
+use evoserve::schedule::{Batch, Block, BlockId, Bucket, Budget, Group, Queue, Shortage, Victim};
+use evoserve::time::Instant as Moment;
 
 use crate::package::{Next, Waiting};
 
@@ -45,7 +45,7 @@ use super::{Request, RequestStatus, Scheduler, monotonic_nanos};
 const INTERFACE: &str = "Schedule";
 const KEY: &str = "schedule";
 
-/// The methods of `Schedule` in their declaration order (`uniserve::schedule`).
+/// The methods of `Schedule` in their declaration order (`evoserve::schedule`).
 const PICK: u32 = 0;
 const PREEMPT: u32 = 1;
 const REJECT: u32 = 2;
@@ -56,7 +56,7 @@ const MEMORY: usize = 256 << 20;
 
 pub use super::types::Fault;
 
-/// The fields of a request record a schedule reads (`uniserve::base::RequestField`, in its
+/// The fields of a request record a schedule reads (`evoserve::base::RequestField`, in its
 /// order): priority, arrival, last output, generated tokens, pending tokens, the positions
 /// whose results landed and those its steps on the device may commit, and whether its admission
 /// is under way.
@@ -263,7 +263,7 @@ impl Schedule {
     /// After a fault of the serving schedule:
     /// - On trial: roll back to the kept schedule.
     /// - Committed: call `Registry::unregister("Schedule", "schedule")` so what the faulted
-    ///   implementation covered (typically `uniserve-builtins` `arrival`) takes over immediately
+    ///   implementation covered (typically `evoserve-builtins` `arrival`) takes over immediately
     ///   without failing any in-flight request. If nothing remained underneath, reload a fresh
     ///   registry instance.
     pub(crate) fn recover(&mut self) -> Result<(), Fault> {
@@ -737,7 +737,7 @@ impl Scheduler {
     pub(super) fn queue(&self) -> (Queue, Stated, Inputs) {
         let groups = self.scheduled_groups();
         let mut inputs = Inputs {
-            options: uniserve::abi::encode(&self.options()).unwrap_or_default(),
+            options: evoserve::abi::encode(&self.options()).unwrap_or_default(),
             ..Inputs::default()
         };
         let mut stated = Stated {
@@ -849,7 +849,7 @@ impl Scheduler {
             return;
         }
 
-        let call = uniserve::model::Forward::named(
+        let call = evoserve::model::Forward::named(
             batch.function.as_ref().to_owned(),
             batch.columns.tokens() as u32,
         );
@@ -907,7 +907,7 @@ impl Scheduler {
         }
     }
 
-    /// The options a schedule reads (`uniserve::options::Options`), as this scheduler holds them.
+    /// The options a schedule reads (`evoserve::options::Options`), as this scheduler holds them.
     fn options(&self) -> Options {
         let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
         Options {
@@ -1088,7 +1088,7 @@ impl Scheduler {
 
 #[cfg(test)]
 mod tests {
-    use uniserve::schedule::Work as Entry;
+    use evoserve::schedule::Work as Entry;
 
     use super::*;
 

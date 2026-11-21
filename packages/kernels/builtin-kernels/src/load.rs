@@ -3,15 +3,15 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use uniserve::checkpoint::{Load, LoadArgs};
-use uniserve::kernel::Kernel;
-use uniserve::tensor::{DType, Tensor};
-use uniserve::tier::{Key, Tier};
-use uniserve::{Error, Result, base, register};
+use evoserve::checkpoint::{Load, LoadArgs};
+use evoserve::kernel::Kernel;
+use evoserve::tensor::{DType, Tensor};
+use evoserve::tier::{Key, Tier};
+use evoserve::{Error, Result, base, register};
 
 /// Default safetensors weight loader registered at `load/safetensors`.
 ///
-/// Reads the checkpoint shard via [`uniserve::checkpoint::Weights::stored`] and delivers it in the
+/// Reads the checkpoint shard via [`evoserve::checkpoint::Weights::stored`] and delivers it in the
 /// element type the model computes with ([`LoadArgs::dtype`]), as `load/dummy` makes it:
 ///
 /// - a floating-point tensor stored in another floating-point type (BF16, F16, F32) is read

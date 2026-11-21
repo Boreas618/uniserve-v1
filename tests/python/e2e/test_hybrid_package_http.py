@@ -47,11 +47,11 @@ from typing import Any
 
 import httpx
 import pytest
-from uniserve_testing import admin, chat, client, packages
-from uniserve_testing.assets import CHECKPOINTS
-from uniserve_testing.deployments import Deployments
-from uniserve_testing.packages import merged
-from uniserve_testing.servers import Server
+from evoserve_testing import admin, chat, client, packages
+from evoserve_testing.assets import CHECKPOINTS
+from evoserve_testing.deployments import Deployments
+from evoserve_testing.packages import merged
+from evoserve_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,
@@ -96,8 +96,8 @@ SPLIT_MAIN = (
 SPECULATIVE = {"speculative_config": {"num_draft_tokens": 3}}
 
 # The verifications that carried drafts, and the drafts they accepted.
-VERIFICATIONS = "uniserve_spec_verify_rows_total"
-ACCEPTED = "uniserve_spec_verify_accepted_tokens_total"
+VERIFICATIONS = "evoserve_spec_verify_rows_total"
+ACCEPTED = "evoserve_spec_verify_accepted_tokens_total"
 
 # The tokens of a block of the KV cache and of the recurrent state's
 # snapshots (`kv_cache_config.block_size`).
@@ -110,8 +110,8 @@ SERVED = "the deployment's model package serves the checkpoint's architecture"
 RELOADED = "the model package trapped and was loaded again"
 
 # The decode replica's import counters.
-IMPORTS = "uniserve_request_imports_total"
-FAILED_IMPORTS = "uniserve_request_import_failures_total"
+IMPORTS = "evoserve_request_imports_total"
+FAILED_IMPORTS = "evoserve_request_import_failures_total"
 
 # How long the scheduler's report may take to count the imports of the
 # requests a case responded, in seconds: thirty report periods.
@@ -125,7 +125,7 @@ def _dependencies(repository: Path, package: str) -> dict[str, Any]:
     package `package` of the tree's ``packages`` directory.
     """  # noqa: D205
     return {
-        "uniserve": {"path": str(repository / "sdk" / "uniserve")},
+        "evoserve": {"path": str(repository / "sdk" / "evoserve")},
         package: {"path": str(packages.package_dir(repository, package))},
     }
 
@@ -467,8 +467,8 @@ def _failed_imports(server: Server, requests: int) -> float:
         busy = sum(
             sample.value
             for name in (
-                "uniserve_scheduler_running_requests",
-                "uniserve_scheduler_waiting_requests",
+                "evoserve_scheduler_running_requests",
+                "evoserve_scheduler_waiting_requests",
             )
             for sample in admin.gauge(server, name)
         )
@@ -513,10 +513,10 @@ def test_a_hybrid_package_is_transferred_without_computing_its_prompt(
         # The decode replica's admissions: the prompt tokens each queried,
         # all but its last, and those its import held.
         queried = admin.counter(
-            server, "uniserve_prefix_cache_queried_tokens_total", replica="1"
+            server, "evoserve_prefix_cache_queried_tokens_total", replica="1"
         )
         held = admin.counter(
-            server, "uniserve_prefix_cache_hit_tokens_total", replica="1"
+            server, "evoserve_prefix_cache_hit_tokens_total", replica="1"
         )
 
     (deployments.directory / "handoff.json").write_text(

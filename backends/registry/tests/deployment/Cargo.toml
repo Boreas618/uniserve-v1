@@ -9,7 +9,7 @@ description = "A deployment the registry's tests build into a module: a model, t
 [dependencies]
 layers.workspace = true
 serde_json.workspace = true
-uniserve.workspace = true
+evoserve.workspace = true
 
 [lints]
 workspace = true

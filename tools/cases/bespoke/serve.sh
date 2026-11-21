@@ -1,7 +1,7 @@
 #!/bin/bash
 # Serves one of case 4's deployments (artifacts/cases/bespoke/protocol.md) on this host:
-# `serve.sh serve <package> [--ready-fd N]`, the `uniserve serve` command of docs/configuration.md,
-# with the executable of the export of the tree under test (UNISERVE_TREE).
+# `serve.sh serve <package> [--ready-fd N]`, the `evoserve serve` command of docs/configuration.md,
+# with the executable of the export of the tree under test (EVOSERVE_TREE).
 #
 # On a fresh start (`--ready-fd`): clears prior state, archives earlier buffer-pool traces to
 # Lustre, measures transfer calibration if the package names one and the host lacks it, sets
@@ -9,13 +9,13 @@
 # Without `--ready-fd`: applies `<package>` as a live update against the running deployment.
 set -uo pipefail
 
-REPO=${UNISERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
-CASES_WORK=${UNISERVE_CASES_WORK:-$REPO/target/agents/cases}
-TOOLS_BIN=${UNISERVE_TOOLS_BIN:-/root/.cargo/bin:/workspace/tools/uv}
-FFMPEG_LIB=${UNISERVE_FFMPEG_LIB:-/workspace/tools/ffmpeg-8.1.2/shared-lib}
+REPO=${EVOSERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
+CASES_WORK=${EVOSERVE_CASES_WORK:-$REPO/target/agents/cases}
+TOOLS_BIN=${EVOSERVE_TOOLS_BIN:-/root/.cargo/bin:/workspace/tools/uv}
+FFMPEG_LIB=${EVOSERVE_FFMPEG_LIB:-/workspace/tools/ffmpeg-8.1.2/shared-lib}
 HUB_CACHE=${HF_HUB_CACHE:-$REPO/target/agents/u8/hf-cache-ac981e}
-TREE=${UNISERVE_TREE:?the export of the tree under test}
-BIN=${UNISERVE_BIN:-$TREE/target/release/uniserve}
+TREE=${EVOSERVE_TREE:?the export of the tree under test}
+BIN=${EVOSERVE_BIN:-$TREE/target/release/evoserve}
 WORK=$CASES_WORK/bespoke
 RUNTIME=/tmp/cases-bespoke-run
 
@@ -46,10 +46,10 @@ run_env() {
 }
 
 if [ $start = 1 ]; then
-  for p in $(pgrep -f 'uniserve|/proc/self/exe' 2>/dev/null || true); do
+  for p in $(pgrep -f 'evoserve|/proc/self/exe' 2>/dev/null || true); do
     grep -qaF "$WORK/state" "/proc/$p/environ" 2>/dev/null && kill -9 "$p" 2>/dev/null || true
   done
-  rm -rf "$WORK/state" "$RUNTIME/uniserve"
+  rm -rf "$WORK/state" "$RUNTIME/evoserve"
   mkdir -p "$WORK/tmp" "$WORK/state" "$WORK/cache" "$RUNTIME"
 
   # Archive previous buffer-pool traces and link a fresh trace directory for this run.

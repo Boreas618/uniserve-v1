@@ -236,7 +236,7 @@ impl Deployment {
         // A short directory under the system's temporary directory keeps the
         // services' Unix socket paths within the kernel's limit.
         let runtime = tempfile::Builder::new()
-            .prefix("uniserve-eval-")
+            .prefix("evoserve-eval-")
             .tempdir()?;
         let mut deployment = Self {
             processes: processes
@@ -350,7 +350,7 @@ impl Deployment {
         let runtime = self
             .runtime
             .as_ref()
-            .map(|runtime| runtime.path().join("uniserve"));
+            .map(|runtime| runtime.path().join("evoserve"));
         deployment_pids(&roots, runtime.as_deref())
     }
 
@@ -365,7 +365,7 @@ impl Deployment {
         let runtime = self
             .runtime
             .as_ref()
-            .map(|runtime| runtime.path().join("uniserve"));
+            .map(|runtime| runtime.path().join("evoserve"));
         move || deployment_pids(&roots, runtime.as_deref())
     }
 
@@ -383,7 +383,7 @@ impl Deployment {
         let Some(runtime) = self.runtime.take() else {
             return Ok(());
         };
-        let services = runtime.path().join("uniserve");
+        let services = runtime.path().join("evoserve");
         let stopped = stop_services(&services);
         if let Some(first) = self.processes.first()
             && let Ok(entries) = std::fs::read_dir(&services)

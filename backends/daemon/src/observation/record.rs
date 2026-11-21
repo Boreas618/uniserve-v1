@@ -149,7 +149,7 @@ impl Recorder {
         for replica in 0..replicas {
             let labels = [("replica".to_owned(), replica.to_string())].into();
             self.set(
-                "uniserve_replica_revision",
+                "evoserve_replica_revision",
                 &labels,
                 revision,
                 revision as f64,
@@ -189,20 +189,20 @@ impl Recorder {
 
         for (name, value) in [
             (
-                "uniserve_scheduler_running_requests",
+                "evoserve_scheduler_running_requests",
                 stats.num_running_reqs as f64,
             ),
             (
-                "uniserve_scheduler_waiting_requests",
+                "evoserve_scheduler_waiting_requests",
                 stats.num_waiting_reqs as f64,
             ),
-            ("uniserve_kv_cache_usage_ratio", stats.prefix_cache_usage),
+            ("evoserve_kv_cache_usage_ratio", stats.prefix_cache_usage),
             (
-                "uniserve_scheduler_queue_wait_max_seconds",
+                "evoserve_scheduler_queue_wait_max_seconds",
                 seconds(stats.max_queue_wait_us),
             ),
             (
-                "uniserve_scheduler_queued_prompt_tokens",
+                "evoserve_scheduler_queued_prompt_tokens",
                 stats.queued_tokens as f64,
             ),
         ] {
@@ -212,13 +212,13 @@ impl Recorder {
             let mut labels = labels.clone();
             labels.insert("tier".to_owned(), tier.to_owned());
             self.set(
-                "uniserve_kv_cache_used_pages",
+                "evoserve_kv_cache_used_pages",
                 &labels,
                 revision,
                 pages.used as f64,
             );
             self.set(
-                "uniserve_kv_cache_pages",
+                "evoserve_kv_cache_pages",
                 &labels,
                 revision,
                 pages.capacity as f64,
@@ -228,74 +228,74 @@ impl Recorder {
         let cache = &stats.prefix_cache_stats;
         for (name, delta) in [
             (
-                "uniserve_scheduler_admitted_requests_total",
+                "evoserve_scheduler_admitted_requests_total",
                 stats.num_admitted_reqs as f64,
             ),
             (
-                "uniserve_scheduler_queue_wait_seconds_total",
+                "evoserve_scheduler_queue_wait_seconds_total",
                 seconds(stats.queue_wait_us_total),
             ),
             (
-                "uniserve_prefix_cache_queried_tokens_total",
+                "evoserve_prefix_cache_queried_tokens_total",
                 cache.base.queries as f64,
             ),
             (
-                "uniserve_prefix_cache_hit_tokens_total",
+                "evoserve_prefix_cache_hit_tokens_total",
                 cache.base.hits as f64,
             ),
             (
-                "uniserve_prefix_cache_host_hit_tokens_total",
+                "evoserve_prefix_cache_host_hit_tokens_total",
                 cache.host_hits as f64,
             ),
-            ("uniserve_request_imports_total", stats.imports as f64),
+            ("evoserve_request_imports_total", stats.imports as f64),
             (
-                "uniserve_request_import_failures_total",
+                "evoserve_request_import_failures_total",
                 stats.failed_imports as f64,
             ),
             (
-                "uniserve_request_imported_blocks_total",
+                "evoserve_request_imported_blocks_total",
                 stats.imported_blocks as f64,
             ),
             (
-                "uniserve_request_resumed_tokens_total",
+                "evoserve_request_resumed_tokens_total",
                 stats.resumed_tokens as f64,
             ),
             (
-                "uniserve_request_recomputed_tokens_total",
+                "evoserve_request_recomputed_tokens_total",
                 stats.recomputed_tokens as f64,
             ),
             (
-                "uniserve_schedule_refusals_total",
+                "evoserve_schedule_refusals_total",
                 stats.schedule_refusals as f64,
             ),
             (
-                "uniserve_scheduler_calls_without_blocks_total",
+                "evoserve_scheduler_calls_without_blocks_total",
                 stats.calls_without_blocks as f64,
             ),
             (
-                "uniserve_scheduler_preempted_requests_total",
+                "evoserve_scheduler_preempted_requests_total",
                 stats.preempted_requests as f64,
             ),
             (
-                "uniserve_kv_cache_evicted_blocks_total",
+                "evoserve_kv_cache_evicted_blocks_total",
                 stats.evicted_blocks as f64,
             ),
             (
-                "uniserve_scheduler_given_up_draft_blocks_total",
+                "evoserve_scheduler_given_up_draft_blocks_total",
                 stats.given_up_draft_blocks as f64,
             ),
             (
-                "uniserve_batch_exec_seconds_total",
+                "evoserve_batch_exec_seconds_total",
                 seconds(stats.worker_exec_us),
             ),
             (
-                "uniserve_batch_roundtrip_seconds_total",
+                "evoserve_batch_roundtrip_seconds_total",
                 seconds(stats.batch_roundtrip_us),
             ),
-            ("uniserve_batches_total", stats.batch_count as f64),
-            ("uniserve_batch_tokens_total", stats.batch_tokens as f64),
+            ("evoserve_batches_total", stats.batch_count as f64),
+            ("evoserve_batch_tokens_total", stats.batch_tokens as f64),
             (
-                "uniserve_numerical_faults_total",
+                "evoserve_numerical_faults_total",
                 stats.numerical_faults as f64,
             ),
         ] {
@@ -304,11 +304,11 @@ impl Recorder {
 
         for (name, batches) in [
             (
-                "uniserve_scheduler_batches_in_flight",
+                "evoserve_scheduler_batches_in_flight",
                 stats.batches_in_flight,
             ),
             (
-                "uniserve_scheduler_peak_batches_in_flight",
+                "evoserve_scheduler_peak_batches_in_flight",
                 stats.peak_batches_in_flight,
             ),
         ] {
@@ -327,28 +327,28 @@ impl Recorder {
         at.insert("domain".to_owned(), domain.domain.clone());
 
         self.set(
-            "uniserve_scheduler_domain_active_credits",
+            "evoserve_scheduler_domain_active_credits",
             &at,
             revision,
             domain.active_credits as f64,
         );
         self.set(
-            "uniserve_scheduler_domain_peak_credits",
+            "evoserve_scheduler_domain_peak_credits",
             &at,
             revision,
             domain.peak_credits as f64,
         );
         for (name, delta) in [
             (
-                "uniserve_scheduler_domain_backpressure_total",
+                "evoserve_scheduler_domain_backpressure_total",
                 domain.backpressure_events,
             ),
             (
-                "uniserve_scheduler_domain_reclaimed_credits_total",
+                "evoserve_scheduler_domain_reclaimed_credits_total",
                 domain.reclaimed_credits,
             ),
             (
-                "uniserve_scheduler_domain_completed_batches_total",
+                "evoserve_scheduler_domain_completed_batches_total",
                 domain.completed_batches,
             ),
         ] {
@@ -362,7 +362,7 @@ impl Recorder {
         ] {
             let labels = with(&at, "status", status);
             self.add(
-                "uniserve_scheduler_domain_calls_total",
+                "evoserve_scheduler_domain_calls_total",
                 &labels,
                 revision,
                 calls as f64,
@@ -376,7 +376,7 @@ impl Recorder {
         ] {
             let labels = with(&at, "phase", phase);
             self.add(
-                "uniserve_scheduler_domain_seconds_total",
+                "evoserve_scheduler_domain_seconds_total",
                 &labels,
                 revision,
                 us as f64 * 1e-6,
@@ -389,75 +389,75 @@ impl Recorder {
 
         for (name, delta) in [
             (
-                "uniserve_attention_launches_total",
+                "evoserve_attention_launches_total",
                 worker.attention_launches as f64,
             ),
             (
-                "uniserve_attention_seconds_total",
+                "evoserve_attention_seconds_total",
                 seconds(worker.attention_us),
             ),
             (
-                "uniserve_graph_captures_total",
+                "evoserve_graph_captures_total",
                 worker.cuda_graph_captures as f64,
             ),
             (
-                "uniserve_graph_replays_total",
+                "evoserve_graph_replays_total",
                 worker.cuda_graph_replays as f64,
             ),
             (
-                "uniserve_graph_misses_total",
+                "evoserve_graph_misses_total",
                 worker.cuda_graph_misses as f64,
             ),
             (
-                "uniserve_graph_fallbacks_total",
+                "evoserve_graph_fallbacks_total",
                 worker.cuda_graph_fallbacks as f64,
             ),
             (
-                "uniserve_graph_unpadded_tokens_total",
+                "evoserve_graph_unpadded_tokens_total",
                 worker.cuda_graph_unpadded_tokens as f64,
             ),
             (
-                "uniserve_graph_padded_tokens_total",
+                "evoserve_graph_padded_tokens_total",
                 worker.cuda_graph_padded_tokens as f64,
             ),
             (
-                "uniserve_decode_token_relay_hits_total",
+                "evoserve_decode_token_relay_hits_total",
                 worker.text_decode_token_relay_hits as f64,
             ),
             (
-                "uniserve_decode_token_relay_misses_total",
+                "evoserve_decode_token_relay_misses_total",
                 worker.text_decode_token_relay_misses as f64,
             ),
             (
-                "uniserve_decode_position_relay_hits_total",
+                "evoserve_decode_position_relay_hits_total",
                 worker.text_decode_position_relay_hits as f64,
             ),
             (
-                "uniserve_decode_position_relay_misses_total",
+                "evoserve_decode_position_relay_misses_total",
                 worker.text_decode_position_relay_misses as f64,
             ),
             (
-                "uniserve_spec_verify_rows_total",
+                "evoserve_spec_verify_rows_total",
                 worker.spec_verify_rows as f64,
             ),
             (
-                "uniserve_spec_verify_draft_tokens_total",
+                "evoserve_spec_verify_draft_tokens_total",
                 worker.spec_verify_draft_tokens as f64,
             ),
             (
-                "uniserve_spec_verify_accepted_tokens_total",
+                "evoserve_spec_verify_accepted_tokens_total",
                 worker.spec_verify_accepted_tokens as f64,
             ),
             (
-                "uniserve_spec_verify_rejected_tokens_total",
+                "evoserve_spec_verify_rejected_tokens_total",
                 worker.spec_verify_rejected_tokens as f64,
             ),
             (
-                "uniserve_spec_verify_committed_tokens_total",
+                "evoserve_spec_verify_committed_tokens_total",
                 worker.spec_verify_committed_tokens as f64,
             ),
             (
-                "uniserve_module_crossings_total",
+                "evoserve_module_crossings_total",
                 worker.module_crossings as f64,
             ),
         ] {
@@ -465,7 +465,7 @@ impl Recorder {
         }
         if worker.spec_verify_rows > 0 {
             self.set(
-                "uniserve_spec_decode_accepted_length",
+                "evoserve_spec_decode_accepted_length",
                 labels,
                 revision,
                 worker.spec_verify_committed_tokens as f64 / worker.spec_verify_rows as f64,
@@ -473,33 +473,33 @@ impl Recorder {
         }
 
         let keyed = [
-            ("uniserve_forwards_total", "mode", &worker.mode_counts, 1.0),
+            ("evoserve_forwards_total", "mode", &worker.mode_counts, 1.0),
             (
-                "uniserve_forward_tokens_total",
+                "evoserve_forward_tokens_total",
                 "mode",
                 &worker.mode_tokens,
                 1.0,
             ),
             (
-                "uniserve_forward_seconds_total",
+                "evoserve_forward_seconds_total",
                 "mode",
                 &worker.mode_us,
                 1e-6,
             ),
             (
-                "uniserve_graph_dispatches_total",
+                "evoserve_graph_dispatches_total",
                 "mode",
                 &worker.cuda_graph_runtime_mode_counts,
                 1.0,
             ),
             (
-                "uniserve_attention_backend_launches_total",
+                "evoserve_attention_backend_launches_total",
                 "backend",
                 &worker.attention_backend_counts,
                 1.0,
             ),
             (
-                "uniserve_spec_verify_path_rows_total",
+                "evoserve_spec_verify_path_rows_total",
                 "path",
                 &worker.spec_verify_path_counts,
                 1.0,
@@ -518,13 +518,13 @@ impl Recorder {
         for (time, &us) in &worker.stream_us {
             let mut at = with(labels, "stream", &time.stream);
             at.insert("state".to_owned(), time.state.clone());
-            self.add("uniserve_stream_seconds_total", &at, revision, seconds(us));
+            self.add("evoserve_stream_seconds_total", &at, revision, seconds(us));
         }
         for (launch, &count) in &worker.kernel_launches {
             let mut at = with(labels, "op", &launch.operator);
             at.insert("kernel".to_owned(), launch.kernel.clone());
             self.add(
-                "uniserve_kernel_launches_total",
+                "evoserve_kernel_launches_total",
                 &at,
                 revision,
                 count as f64,
@@ -544,10 +544,10 @@ impl Recorder {
             if !batch.is_empty() {
                 if let Err(error) =
                     self.store()
-                        .record_counters_batch("uniserve_expert_tokens_total", revision, &batch)
+                        .record_counters_batch("evoserve_expert_tokens_total", revision, &batch)
                 {
                     tracing::warn!(
-                        metric = "uniserve_expert_tokens_total",
+                        metric = "evoserve_expert_tokens_total",
                         %error,
                         "a batch of expert token observations was refused"
                     );
@@ -557,7 +557,7 @@ impl Recorder {
         for (call, &count) in &worker.blocking_calls {
             let mut at = with(labels, "thread", &call.thread);
             at.insert("call".to_owned(), call.call.clone());
-            self.add("uniserve_blocking_calls_total", &at, revision, count as f64);
+            self.add("evoserve_blocking_calls_total", &at, revision, count as f64);
         }
     }
 
@@ -572,14 +572,14 @@ impl Recorder {
             ]
             .into();
             self.set(
-                "uniserve_memory_budget_bytes",
+                "evoserve_memory_budget_bytes",
                 &labels,
                 revision,
                 device.budget as f64,
             );
             for pool in &device.pools {
                 self.set(
-                    "uniserve_memory_mapped_bytes",
+                    "evoserve_memory_mapped_bytes",
                     &with(&labels, "pool", &pool.pool),
                     revision,
                     pool.mapped as f64,
@@ -696,7 +696,7 @@ mod tests {
         let stats = recorder.store().stats();
         let span = Duration::from_secs(60);
         let admitted = stats
-            .series("uniserve_scheduler_admitted_requests_total")
+            .series("evoserve_scheduler_admitted_requests_total")
             .label("replica", "1")
             .label("scheduler", "0")
             .revision(3)
@@ -705,13 +705,13 @@ mod tests {
         assert_eq!(admitted, Some(7.0));
 
         let running = stats
-            .series("uniserve_scheduler_running_requests")
+            .series("evoserve_scheduler_running_requests")
             .window(span)
             .last();
         assert_eq!(running, Some(6.0));
 
         let moved = stats
-            .series("uniserve_request_imports_total")
+            .series("evoserve_request_imports_total")
             .window(span)
             .sum();
         assert_eq!(moved, None);
@@ -760,7 +760,7 @@ mod tests {
         let view = recorder.store().stats();
         let span = Duration::from_secs(60);
         assert_eq!(
-            view.series("uniserve_scheduler_domain_calls_total")
+            view.series("evoserve_scheduler_domain_calls_total")
                 .label("domain", "decode")
                 .label("status", "launched")
                 .window(span)
@@ -768,7 +768,7 @@ mod tests {
             Some(3.0)
         );
         assert_eq!(
-            view.series("uniserve_scheduler_domain_seconds_total")
+            view.series("evoserve_scheduler_domain_seconds_total")
                 .label("phase", "device")
                 .window(span)
                 .sum(),
@@ -784,7 +784,7 @@ mod tests {
             Some(2.0)
         );
         assert_eq!(
-            view.series("uniserve_kernel_launches_total")
+            view.series("evoserve_kernel_launches_total")
                 .label("op", "gemm")
                 .label("kernel", "m128_n256")
                 .window(span)
@@ -792,7 +792,7 @@ mod tests {
             Some(96.0)
         );
         let experts = view
-            .series("uniserve_expert_tokens_total")
+            .series("evoserve_expert_tokens_total")
             .label("layer", "layers.3.mlp.experts")
             .by(span, "expert");
         assert_eq!(experts["0"].sum(), Some(5.0));
@@ -810,7 +810,7 @@ mod tests {
         let span = Duration::from_secs(60);
         for replica in ["0", "1"] {
             assert_eq!(
-                view.series("uniserve_replica_revision")
+                view.series("evoserve_replica_revision")
                     .label("replica", replica)
                     .window(span)
                     .last(),

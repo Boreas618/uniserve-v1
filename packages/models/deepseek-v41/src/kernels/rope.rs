@@ -1,9 +1,9 @@
 //! Rotary head transforms and fused Q/KV normalization, quantization, and window-key commit.
 
-use uniserve::compute::{self, Arg, Constant, Grid, Value};
-use uniserve::kernel::{Kernel, Op, listed};
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result, register};
+use evoserve::compute::{self, Arg, Constant, Grid, Value};
+use evoserve::kernel::{Kernel, Op, listed};
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, register};
 
 use super::kv::{CommitArgs, CommitKernel, Place};
 use super::{HC_ROPE_QUANT_SM100, Param, is_sm100, launch, warps};

@@ -1,5 +1,5 @@
 # The defects of experiment E1 (`specs/ownership.md` Part II §II.11) and how each one fares when it
-# is written as plugin or base code against UniServe's interfaces.
+# is written as plugin or base code against EvoServe's interfaces.
 #
 # Fields of every `[[defect]]`:
 #
@@ -8,8 +8,8 @@
 #   the paper's Table 1 gives them; each fix pull request states the defect's mechanism.
 # - `rule`: the rule of `specs/ownership.md` §4.2 the defect breaks (Conservation, Shares, Terms) or
 #   Decision (§4.4).
-# - `act`: what the code that commits the defect does, in UniServe's terms.
-# - `baseline`: the outcome of that code on UniServe before the ownership work (commit `caef3cf93d`):
+# - `act`: what the code that commits the defect does, in EvoServe's terms.
+# - `baseline`: the outcome of that code on EvoServe before the ownership work (commit `caef3cf93d`):
 #   `silent` (it compiles and its effect happens), `refused` (a check stops it before any effect,
 #   `baseline_by` names the check), or `refused-after-effect` (a check refuses it after the effect
 #   stood). `baseline_evidence` cites the code at that commit.
@@ -25,7 +25,7 @@
 # `summary.md` from this table and the tests' outcomes.
 
 # ---------------------------------------------------------------------------------------------
-# The UniServe audit (`specs/core-audit.md` §4), counted as `specs/ownership.md` Table 1 counts it.
+# The EvoServe audit (`specs/core-audit.md` §4), counted as `specs/ownership.md` Table 1 counts it.
 # ---------------------------------------------------------------------------------------------
 
 [[defect]]

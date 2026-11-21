@@ -5,7 +5,7 @@
 //! model library describes holds a union of such boxes: an even split is a
 //! contiguous span, a position-mod-N share a span of step N, a compressed
 //! index's share a span whose step follows from its stride and N
-//! (`uniserve.distributed.distribution`). Intersections of spans are spans,
+//! (`evoserve.distributed.distribution`). Intersections of spans are spans,
 //! so the region two parts of one logical tensor share is again a box.
 
 use serde::{Deserialize, Serialize};

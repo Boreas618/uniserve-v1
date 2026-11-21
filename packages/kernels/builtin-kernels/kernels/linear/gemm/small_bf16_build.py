@@ -1,6 +1,6 @@
 """Build module for small-M BF16 PDL Tensor-Core GEMM (`small_bf16.cu`)."""
 
-from uniserve_compile import cuda
+from evoserve_compile import cuda
 
 SIGNATURE = {
     "input": "*bf16",
@@ -16,8 +16,8 @@ SIGNATURE = {
 }
 
 KERNELS = {
-    "uniserve_gemm_bf16_m16n8",
-    "uniserve_gemm_bf16_m16n16",
+    "evoserve_gemm_bf16_m16n8",
+    "evoserve_gemm_bf16_m16n16",
 }
 
 

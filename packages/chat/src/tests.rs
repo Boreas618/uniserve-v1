@@ -3,7 +3,7 @@
 //! in the model's formats.
 
 use serde_json::{Value, json};
-use uniserve::processor::{Completion, Messages};
+use evoserve::processor::{Completion, Messages};
 
 use super::{Chat, Formats, ImageMarkup, ReasoningFormat, ToolCallFormat};
 

@@ -15,8 +15,8 @@
 //!
 //! Beside the module the same build makes its device slice ([`Module::slice`]): the program
 //! slice of the module whose criterion is its device-side registrations, built from the same
-//! sources with `--cfg uniserve_slice="device"`, under which the interface crate constructs every
-//! host-side implementation without registering it (`uniserve::register`), so the linker leaves
+//! sources with `--cfg evoserve_slice="device"`, under which the interface crate constructs every
+//! host-side implementation without registering it (`evoserve::register`), so the linker leaves
 //! out every function only host code reaches. Two modules of equal slices compute alike on the
 //! devices: an edit of host code alone changes the module and keeps its slice.
 
@@ -51,7 +51,7 @@ fn build_memory() -> u64 {
 
 /// Cargo `--config` override selecting `getrandom`'s `custom` backend for `wasm32-unknown-unknown`.
 ///
-/// UniServe hosts provide only `uniserve` host functions, never a JavaScript runtime. Without this
+/// EvoServe hosts provide only `evoserve` host functions, never a JavaScript runtime. Without this
 /// setting, crates built outside the workspace (which do not inherit `.cargo/config.toml`) compile
 /// transitive `getrandom` dependencies with the default `wasm_js` backend, pulling `wasm-bindgen`
 /// imports into the module that fail instantiation.
@@ -59,8 +59,8 @@ const WASM_RUSTFLAGS_CONFIG: &str =
     r#"target.wasm32-unknown-unknown.rustflags=["--cfg", "getrandom_backend=\"custom\""]"#;
 
 /// [`WASM_RUSTFLAGS_CONFIG`] with the configuration of a module's device slice,
-/// `uniserve_slice = "device"`, which the interface crate's host-side registrations read.
-const SLICE_RUSTFLAGS_CONFIG: &str = r#"target.wasm32-unknown-unknown.rustflags=["--cfg", "getrandom_backend=\"custom\"", "--cfg", "uniserve_slice=\"device\""]"#;
+/// `evoserve_slice = "device"`, which the interface crate's host-side registrations read.
+const SLICE_RUSTFLAGS_CONFIG: &str = r#"target.wasm32-unknown-unknown.rustflags=["--cfg", "getrandom_backend=\"custom\"", "--cfg", "evoserve_slice=\"device\""]"#;
 
 /// The directory under a module's target directory that cargo builds its device slice in: the
 /// slice's crates are built with another configuration, so they keep a cache of their own
@@ -244,7 +244,7 @@ fn sections_digest(bytes: &[u8]) -> Result<String> {
         .collect())
 }
 
-/// The built-in packages' module (`uniserve-builtins`) of the source tree this crate was compiled
+/// The built-in packages' module (`evoserve-builtins`) of the source tree this crate was compiled
 /// in, built once per process from `packages/builtins` into the tree's `target/builtins`, its
 /// compiled code kept in the tree's `target/packages`: what a test or a tool instantiates when it
 /// serves the tree's built-in packages with no deployment's configuration to name them. A serving
@@ -451,7 +451,7 @@ fn read_no_kernel_source(binary: &Path, packages: &[PathBuf]) -> Result<()> {
         Some(file) => Err(Error::Load(format!(
             "the module's build reads {}, a kernel source: a kernel source is a file its package's \
              `kernels` directory holds, which the base compiles and a kernel names by path \
-             (`uniserve::kernel_file!`), never a part of the module",
+             (`evoserve::kernel_file!`), never a part of the module",
             file.display()
         ))),
         None => Ok(()),

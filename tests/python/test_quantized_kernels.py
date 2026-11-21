@@ -28,9 +28,9 @@ import pytest
 
 torch = pytest.importorskip("torch")
 triton = pytest.importorskip("triton")
-compile_triton = pytest.importorskip("uniserve_compile.triton")
-request_module = pytest.importorskip("uniserve_compile.request")
-toolchain_module = pytest.importorskip("uniserve_compile.toolchain")
+compile_triton = pytest.importorskip("evoserve_compile.triton")
+request_module = pytest.importorskip("evoserve_compile.request")
+toolchain_module = pytest.importorskip("evoserve_compile.toolchain")
 
 from triton.backends.compiler import GPUTarget  # noqa: E402
 from triton.compiler.compiler import ASTSource  # noqa: E402
@@ -65,7 +65,7 @@ JOBS = 4
 FP8_RANGE = 448.0
 NVFP4_RANGE = 6.0 * 448.0
 
-#: The constants' launch types, as ``uniserve::compute::Value::Type`` states
+#: The constants' launch types, as ``evoserve::compute::Value::Type`` states
 #: them.
 I32 = {"type": "i32", "aligned": False}
 I64 = {"type": "i64", "aligned": False}
@@ -123,7 +123,7 @@ def workspace(tmp_path_factory) -> pathlib.Path:
 
 def stage(root: pathlib.Path, files: dict[str, str]) -> pathlib.Path:
     """A source's workspace: each file of the package's ``kernels`` directory
-    at the path the source names it by (``uniserve::kernel_file!``).
+    at the path the source names it by (``evoserve::kernel_file!``).
     """  # noqa: D205
     root.mkdir(parents=True, exist_ok=True)
     for path, file in files.items():
@@ -180,9 +180,9 @@ def program(root, files, module, kernel, constants) -> TritonProgram:
 class NativeModule:
     """A CUDA or CuTe DSL source's module, compiled by a compile job.
 
-    The job is the compile cache's: ``python -m uniserve_compile compile`` in
+    The job is the compile cache's: ``python -m evoserve_compile compile`` in
     the source's workspace, the request on its standard input. The module is
-    the ``module.so`` it writes, launched through its ``uniserve_launch``
+    the ``module.so`` it writes, launched through its ``evoserve_launch``
     entry with the call structure its ``metadata.json`` states, packed as the
     compile base packs it: field after field with C alignment, then the
     message bytes.
@@ -206,7 +206,7 @@ class NativeModule:
         }
         environment = {**os.environ, "MAX_JOBS": str(JOBS)}
         done = subprocess.run(
-            [sys.executable, "-m", "uniserve_compile", "compile"],
+            [sys.executable, "-m", "evoserve_compile", "compile"],
             input=json.dumps(request),
             cwd=package,
             env=environment,
@@ -231,12 +231,12 @@ class NativeModule:
         self.library = ctypes.CDLL(
             str(output / "module.so"), mode=os.RTLD_LAZY | os.RTLD_LOCAL
         )
-        if hasattr(self.library, "uniserve_load"):
+        if hasattr(self.library, "evoserve_load"):
             loaded = LoadCall(str(output).encode())
-            status = self.library.uniserve_load(ctypes.byref(loaded), None)
+            status = self.library.evoserve_load(ctypes.byref(loaded), None)
             assert status == 0, loaded.error.decode()
-        self.library.uniserve_launch.restype = ctypes.c_int32
-        self.library.uniserve_launch.argtypes = [
+        self.library.evoserve_launch.restype = ctypes.c_int32
+        self.library.evoserve_launch.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
         ]
@@ -256,12 +256,12 @@ class NativeModule:
         ]
         call = self.call(*words)
         stream = torch.cuda.current_stream().cuda_stream
-        status = self.library.uniserve_launch(ctypes.byref(call), stream)
+        status = self.library.evoserve_launch(ctypes.byref(call), stream)
         assert status == 0, call.error.decode()
 
 
 class LoadCall(ctypes.Structure):
-    """A native module's load entry's call (``uniserve_load.h``)."""
+    """A native module's load entry's call (``evoserve_load.h``)."""
 
     _fields_ = (("directory", ctypes.c_char_p), ("error", ctypes.c_char * 512))
 
@@ -474,12 +474,12 @@ def fp8_gemm(root, x, x_scale, weight, scale, bias):
         "cuda",
         GEMM,
         {
-            "UNISERVE_INPUT_TYPE": "CUDA_R_8F_E4M3",
-            "UNISERVE_WEIGHT_TYPE": "CUDA_R_8F_E4M3",
-            "UNISERVE_ACCUMULATE_TYPE": "CUBLAS_COMPUTE_32F",
-            "UNISERVE_OUTPUT_TYPE": output,
-            "UNISERVE_KXN": False,
-            "UNISERVE_BIAS": bias is not None,
+            "EVOSERVE_INPUT_TYPE": "CUDA_R_8F_E4M3",
+            "EVOSERVE_WEIGHT_TYPE": "CUDA_R_8F_E4M3",
+            "EVOSERVE_ACCUMULATE_TYPE": "CUBLAS_COMPUTE_32F",
+            "EVOSERVE_OUTPUT_TYPE": output,
+            "EVOSERVE_KXN": False,
+            "EVOSERVE_BIAS": bias is not None,
         },
         f"fp8-gemm-{output}-{int(bias is not None)}",
     )
@@ -875,7 +875,7 @@ GEMM_WORKSPACE = 65536
 
 
 def abi_code(dtype: torch.dtype) -> int:
-    """An element type's number in a call structure (``uniserve_abi.h``)."""
+    """An element type's number in a call structure (``evoserve_abi.h``)."""
     return {
         torch.uint8: 0,
         torch.float16: 3,

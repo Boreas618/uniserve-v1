@@ -12,7 +12,7 @@
 //! `format` when unset). The template is given the tools the model may call. The template
 //! environment's compatibility with Python Jinja lives in `python`.
 
-use uniserve::processor::Refusal;
+use evoserve::processor::Refusal;
 
 use crate::conversation::{
     Content, ContentPart, Function, GenerationPromptMode, Message, Render, Tool, ToolCall,

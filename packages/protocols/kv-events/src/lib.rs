@@ -1,4 +1,4 @@
-//! SGLang KV events [`Probe`](uniserve::probe::Probe) package.
+//! SGLang KV events [`Probe`](evoserve::probe::Probe) package.
 //!
 //! Replaces `crates/engine/src/scheduler/kv/events.rs` (moving ZMQ / tokio / background thread out
 //! of the engine scheduler): tracks block chains, multi-seed holder reference counts, encodes
@@ -11,8 +11,8 @@ use std::collections::{HashMap, VecDeque};
 
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-pub use uniserve::kv::Medium;
-use uniserve::probe::{Function, Probe, Span};
+pub use evoserve::kv::Medium;
+use evoserve::probe::{Function, Probe, Span};
 
 /// Tier bits matching `engine::scheduler::kv`.
 pub const DEVICE: u8 = 1 << 0;
@@ -257,7 +257,7 @@ impl KvEventsProbe {
     /// Configures an outbound endpoint (`host:port`) to push ZMTP 3.0 PUB messages to.
     pub fn set_endpoint(&mut self, endpoint: Option<String>) {
         if let Some(conn) = self.connection.take() {
-            let _ = uniserve::base::connection_close(conn);
+            let _ = evoserve::base::connection_close(conn);
         }
         self.endpoint = endpoint;
     }
@@ -371,11 +371,11 @@ impl KvEventsProbe {
         if let Some(endpoint) = self.endpoint.clone() {
             let conn = match self.connection {
                 Some(c) => Some(c),
-                None => match uniserve::base::connect(&endpoint) {
+                None => match evoserve::base::connect(&endpoint) {
                     Ok(c) => {
                         let mut handshake = zmtp::encode_greeting();
                         handshake.extend_from_slice(&zmtp::encode_ready("PUB"));
-                        let _ = uniserve::base::connection_write(c, &handshake);
+                        let _ = evoserve::base::connection_write(c, &handshake);
                         self.connection = Some(c);
                         Some(c)
                     }
@@ -383,9 +383,9 @@ impl KvEventsProbe {
                 },
             };
             if let Some(c) = conn
-                && uniserve::base::connection_write(c, &wire).is_err()
+                && evoserve::base::connection_write(c, &wire).is_err()
             {
-                let _ = uniserve::base::connection_close(c);
+                let _ = evoserve::base::connection_close(c);
                 self.connection = None;
             }
         }
@@ -460,7 +460,7 @@ impl Probe for KvEventsProbe {
 
 /// Registers the built-in KV events probe.
 pub fn register() {
-    uniserve::register::probe("kv-events", KvEventsProbe::new(0, "kv-events", 1024));
+    evoserve::register::probe("kv-events", KvEventsProbe::new(0, "kv-events", 1024));
 }
 
 #[cfg(test)]

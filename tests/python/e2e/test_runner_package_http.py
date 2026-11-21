@@ -16,7 +16,7 @@ Qwen3-32B (``Qwen3ForCausalLM``, BF16) serves on one GPU as the model package
   greedily, with the twenty most likely tokens at every generated and every
   prompt position, are responded bit for bit alike by both: each step runs
   the same kernels at the same prepared shape, replayed or launched now. The
-  built-in runner's deployment replays graphs (``uniserve_graph_replays_total``
+  built-in runner's deployment replays graphs (``evoserve_graph_replays_total``
   grows) and the eager one replays none.
 - **A runner is replaced at a step boundary under load.** While a closed loop
   of greedy requests runs on the built-in runner, the deployment's ``main``
@@ -57,10 +57,10 @@ from typing import Any
 
 import httpx
 import pytest
-from uniserve_testing import admin, chat
-from uniserve_testing.assets import CHECKPOINTS
-from uniserve_testing.deployments import Deployments
-from uniserve_testing.servers import Server
+from evoserve_testing import admin, chat
+from evoserve_testing.assets import CHECKPOINTS
+from evoserve_testing.deployments import Deployments
+from evoserve_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,
@@ -91,7 +91,7 @@ EAGER = (
     "    qwen3::register();\n"
     "\n"
     "    // Every step executes now: no shape is captured.\n"
-    "    uniserve::register::runner(uniserve::runner::EagerRunner);\n"
+    "    evoserve::register::runner(evoserve::runner::EagerRunner);\n"
     "}\n"
 )
 
@@ -115,7 +115,7 @@ TOP = 20
 UNCOMPARED = ("id", "created")
 
 #: The replays the engine counts, summed over its label sets.
-REPLAYS = "uniserve_graph_replays_total"
+REPLAYS = "evoserve_graph_replays_total"
 
 #: One sample line of ``/metrics``.
 SAMPLE = re.compile(
@@ -129,10 +129,10 @@ UPDATES = {"update_config": {"trial": "15s"}}
 #: The `main` of a deployment whose runner cuts every decode of two rows or
 #: more into two microbatches, and plans the built-in runner's shapes.
 HALVES = """\
-use uniserve::Result;
-use uniserve::model::Batch;
-use uniserve::runner::Runner;
-use uniserve::schedule::{Bucket, Budget};
+use evoserve::Result;
+use evoserve::model::Batch;
+use evoserve::runner::Runner;
+use evoserve::schedule::{Bucket, Budget};
 
 /// The built-in runner, its decodes of two rows or more cut in two.
 struct Halves(graph_runner::BuiltInRunner);
@@ -159,7 +159,7 @@ impl Runner for Halves {
 
 fn main() {
     qwen3::register();
-    uniserve::register::runner(Halves(graph_runner::BuiltInRunner::default()));
+    evoserve::register::runner(Halves(graph_runner::BuiltInRunner::default()));
 }
 """
 
@@ -296,7 +296,7 @@ def dependencies(repository: Path) -> dict[str, Any]:
     Qwen3 package.
     """  # noqa: D205
     return {
-        "uniserve": {"path": str(repository / "sdk" / "uniserve")},
+        "evoserve": {"path": str(repository / "sdk" / "evoserve")},
         "qwen3": {"path": str(repository / "packages" / "models" / "qwen3")},
     }
 
@@ -524,7 +524,7 @@ def test_an_expert_unions_decodes_cut_into_microbatches_compute_its_tokens(
     deployments: Deployments, repository: Path
 ) -> None:
     needs = {
-        "uniserve": {"path": str(repository / "sdk" / "uniserve")},
+        "evoserve": {"path": str(repository / "sdk" / "evoserve")},
         "qwen36": {"path": str(repository / "packages" / "models" / "qwen36")},
         **graph_runner(repository),
     }

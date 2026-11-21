@@ -77,7 +77,7 @@ use crate::common;
 /// The messages of the request interface (`request.proto`).
 #[allow(clippy::all, reason = "code generated from the schema")]
 pub mod wire {
-    include!(concat!(env!("OUT_DIR"), "/uniserve.request.rs"));
+    include!(concat!(env!("OUT_DIR"), "/evoserve.request.rs"));
     pub use crate::common::{GraphOptions, PositionLogprobs, TokenLogprob, VersionRefusal};
 }
 

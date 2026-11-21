@@ -1,6 +1,6 @@
 //! Normal draws matching PyTorch's CPU MT19937 Box-Muller generator.
 
-use uniserve::{Error, Result};
+use evoserve::{Error, Result};
 
 /// 32-bit Mersenne Twister (MT19937).
 pub struct Mt19937 {

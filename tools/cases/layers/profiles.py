@@ -1,10 +1,10 @@
-"""Writes profiles.toml: case 3's points for `uniserve-eval run`.
+"""Writes profiles.toml: case 3's points for `evoserve-eval run`.
 
 The protocol is artifacts/cases/layers/protocol.md.
 
 `python3 profiles.py <tree>` writes the profile beside this script for the
 export of the tree under test at <tree>, whose copy of tools/cases/layers the
-paths name (serve.sh runs that tree's `uniserve`). Points:
+paths name (serve.sh runs that tree's `evoserve`). Points:
 
 - `layers`: the protocol's one continuous run: the load of fixed-512.jsonl as a
   closed loop of 32 streams; the first change at t = 120 s, each change 60 s
@@ -28,8 +28,8 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-REPO = Path(os.environ.get("UNISERVE_ROOT", HERE.parents[2]))
-ARTIFACTS = Path(os.environ.get("UNISERVE_ARTIFACTS_DIR", REPO / "artifacts"))
+REPO = Path(os.environ.get("EVOSERVE_ROOT", HERE.parents[2]))
+ARTIFACTS = Path(os.environ.get("EVOSERVE_ARTIFACTS_DIR", REPO / "artifacts"))
 PROMPTS = str(ARTIFACTS / "cases/prompts/fixed-512.jsonl")
 
 # The changes of the protocol's table, lightest to heaviest: (name, package,
@@ -65,7 +65,7 @@ SLICE = [
 def changes(point: str, layers, tree: Path, through: bool) -> list[str]:
     serve = f"{tree}/tools/cases/layers/serve.sh"
     packages = f"{tree}/tools/cases/layers/packages"
-    raised = f"{tree}/target/raised/release/uniserve"
+    raised = f"{tree}/target/raised/release/evoserve"
     out: list[str] = []
     previous = None
 
@@ -111,14 +111,14 @@ def changes(point: str, layers, tree: Path, through: bool) -> list[str]:
             rollback = [
                 "env",
                 "ROLLBACK_AFTER_S=30",
-                f"UNISERVE_BIN={raised}",
+                f"EVOSERVE_BIN={raised}",
                 serve,
                 "serve",
                 f"{packages}/{package}",
             ]
             commit = [
                 "env",
-                f"UNISERVE_BIN={raised}",
+                f"EVOSERVE_BIN={raised}",
                 serve,
                 "serve",
                 f"{packages}/{package}",
@@ -205,7 +205,7 @@ def main() -> None:
         f'"{tree}/tools/cases/layers/packages/00-start"]',
         "",
         "[servers.layers.environment]",
-        f'UNISERVE_TREE = "{tree}"',
+        f'EVOSERVE_TREE = "{tree}"',
         "",
     ]
     lines += benchmark("slice", SLICE, tree)

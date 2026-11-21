@@ -1,10 +1,10 @@
-# The core of UniServe: the state the base holds and the checks that guard it.
+# The core of EvoServe: the state the base holds and the checks that guard it.
 #
 # Depends only on Verus's verification crates (`vstd`, `verus_builtin`, `verus_builtin_macros`),
 # forbids `unsafe`, starts no thread, reads no clock, opens no file or socket, verifies in place
 # with Verus, and compiles for Linux, macOS and wasm32.
 [package]
-name = "uniserve-core"
+name = "evoserve-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -21,7 +21,7 @@ verus_builtin = "=0.0.0-2026-11-22-0344"
 verus_builtin_macros = "=0.0.0-2026-11-22-0344"
 
 [dev-dependencies]
-uniserve-core = { path = ".", features = ["verification"] }
+evoserve-core = { path = ".", features = ["verification"] }
 
 [lints.rust]
 unsafe_code = "forbid"

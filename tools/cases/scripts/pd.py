@@ -22,15 +22,15 @@ import urllib.request
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
-REPO = Path(os.environ.get("UNISERVE_ROOT", SCRIPTS.parents[2]))
+REPO = Path(os.environ.get("EVOSERVE_ROOT", SCRIPTS.parents[2]))
 CASES_WORK = Path(
-    os.environ.get("UNISERVE_CASES_WORK", REPO / "target/agents/cases")
+    os.environ.get("EVOSERVE_CASES_WORK", REPO / "target/agents/cases")
 )
 ENVS = CASES_WORK / "envs"
 
 _hosts = [
     h.strip()
-    for h in os.environ.get("UNISERVE_HOSTS", "").split(",")
+    for h in os.environ.get("EVOSERVE_HOSTS", "").split(",")
     if h.strip()
 ]
 # The host the deployment's supervisor and proxy run on.

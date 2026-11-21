@@ -1,9 +1,9 @@
 //! Sliding-window and sparse compressed NVFP4/MXFP8 attention kernels.
 
-use uniserve::compute::{self, Arg, Grid, Value};
-use uniserve::kernel::{Kernel, Op, listed};
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Result, register};
+use evoserve::compute::{self, Arg, Grid, Value};
+use evoserve::kernel::{Kernel, Op, listed};
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Result, register};
 
 use super::kv::{Place, SourceRows};
 use super::rope::{RopeHeadsInvQuantArgs, RopeHeadsInvQuantKernel, Rotation};

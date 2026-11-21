@@ -8,11 +8,11 @@
 
 use std::ops::Range;
 
-use uniserve::Result;
-use uniserve::compute::{self, collective};
-use uniserve::kernel::call;
-use uniserve::mesh::{Axis, DeviceMesh};
-use uniserve::tensor::{DType, Tensor};
+use evoserve::Result;
+use evoserve::compute::{self, collective};
+use evoserve::kernel::call;
+use evoserve::mesh::{Axis, DeviceMesh};
+use evoserve::tensor::{DType, Tensor};
 
 use super::experts::{Routes, Stacks};
 use super::layers::{Linear, Mlp, Partial, RowLinear};
@@ -55,7 +55,7 @@ impl Routing {
     /// The base's refusal of the declaration, or an order that is no permutation of the block's
     /// experts.
     pub fn held(&self, mesh: &DeviceMesh, width: usize) -> Result<Held> {
-        let order = uniserve::base::routed(&self.block, self.experts, self.top, width)?;
+        let order = evoserve::base::routed(&self.block, self.experts, self.top, width)?;
         let window = mesh.experts.range(self.experts);
         if order.is_empty() {
             return Ok(Held {
@@ -70,7 +70,7 @@ impl Routing {
             match slots.get_mut(*expert as usize) {
                 Some(entry) if *entry == u32::MAX => *entry = slot as u32,
                 _ => {
-                    return Err(uniserve::Error::new(format!(
+                    return Err(evoserve::Error::new(format!(
                         "the order of {} is no permutation of its {} experts",
                         self.block, self.experts
                     )));
@@ -78,7 +78,7 @@ impl Routing {
             }
         }
         if order.len() != self.experts {
-            return Err(uniserve::Error::new(format!(
+            return Err(evoserve::Error::new(format!(
                 "the order of {} names {} of its {} experts",
                 self.block,
                 order.len(),

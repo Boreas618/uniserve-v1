@@ -4,7 +4,7 @@
 // optional renormalization.
 //
 // The operator `topk_softmax` documents the arithmetic, and the numbers are the
-// ones UniServe's tensor composition defined. One warp owns one token and
+// ones EvoServe's tensor composition defined. One warp owns one token and
 // reproduces that composition's FP32 arithmetic order:
 //
 // - softmax as PyTorch's warp softmax evaluates a row: lane l holds scores
@@ -25,12 +25,12 @@
 // Launches synchronize nothing, so CUDA graphs capture them.
 //
 // The module is a cubin: the kernel's constants define the expert count
-// (`UNISERVE_EXPERTS`) and top-k width (`UNISERVE_TOP`), from which the kernel
+// (`EVOSERVE_EXPERTS`) and top-k width (`EVOSERVE_TOP`), from which the kernel
 // derives the scores' per-lane iteration count (the expert count in whole
 // warps) and the butterfly width (the top-k width rounded up to a power of
-// two), and the warps of a block (`UNISERVE_WARPS`), so the kernel reads its
+// two), and the warps of a block (`EVOSERVE_WARPS`), so the kernel reads its
 // arguments in the launch's order and nothing else. A block of
-// `UNISERVE_WARPS` warps routes as many tokens, which is the grid the launch
+// `EVOSERVE_WARPS` warps routes as many tokens, which is the grid the launch
 // computes.
 
 #include <cuda_bf16.h>
@@ -41,14 +41,14 @@
 #include <climits>
 #include <cstdint>
 
-#if !defined(UNISERVE_EXPERTS) || !defined(UNISERVE_TOP) || !defined(UNISERVE_WARPS)
-#error "the kernel's constants define UNISERVE_EXPERTS, UNISERVE_TOP and UNISERVE_WARPS"
+#if !defined(EVOSERVE_EXPERTS) || !defined(EVOSERVE_TOP) || !defined(EVOSERVE_WARPS)
+#error "the kernel's constants define EVOSERVE_EXPERTS, EVOSERVE_TOP and EVOSERVE_WARPS"
 #endif
 
 namespace {
 
 constexpr int kWarp = 32;
-constexpr int kWarpsPerBlock = UNISERVE_WARPS;
+constexpr int kWarpsPerBlock = EVOSERVE_WARPS;
 
 /// The smallest power of two at or above `top`: the width of the butterfly
 /// that sums `top` picks.
@@ -59,8 +59,8 @@ constexpr int butterfly(int top) {
 }
 
 /// The scores a lane traverses: the expert count in whole warps.
-constexpr int kIterations = (UNISERVE_EXPERTS + kWarp - 1) / kWarp;
-constexpr int kTop = butterfly(UNISERVE_TOP);
+constexpr int kIterations = (EVOSERVE_EXPERTS + kWarp - 1) / kWarp;
+constexpr int kTop = butterfly(EVOSERVE_TOP);
 
 // Storage kinds of the scores.
 constexpr int kFloat = 0;
@@ -94,7 +94,7 @@ __device__ __forceinline__ float ordered_u16_to_f32(uint16_t ord) {
 // the top-k width, the renormalize flag, the two outputs, the logical-to-physical
 // expert map (null for none), the count of live token rows (null: every row is
 // live) and the expert load the live rows' routes add into (null for none).
-extern "C" __global__ void uniserve_topk_softmax(const void* scores, int score_kind,
+extern "C" __global__ void evoserve_topk_softmax(const void* scores, int score_kind,
                                                  int64_t row_stride, int rows, int experts,
                                                  int top, int renormalize, int32_t* ids,
                                                  float* weights, const int32_t* map,
@@ -106,7 +106,7 @@ extern "C" __global__ void uniserve_topk_softmax(const void* scores, int score_k
   // valid-looking ids; a wider top-k would read past the pick arrays. A cubin
   // has no error channel, so a mismatch traps and fails the launch loudly
   // rather than routing wrongly for the rest of the process's life.
-  if (experts != UNISERVE_EXPERTS || top > UNISERVE_TOP) {
+  if (experts != EVOSERVE_EXPERTS || top > EVOSERVE_TOP) {
     __trap();
   }
 
@@ -130,7 +130,7 @@ extern "C" __global__ void uniserve_topk_softmax(const void* scores, int score_k
 
     const int64_t row_off = static_cast<int64_t>(row) * row_stride;
     const bool vec_bf16 =
-        (score_kind == kBFloat16) && (kIterations == 8) && (UNISERVE_EXPERTS == 256) &&
+        (score_kind == kBFloat16) && (kIterations == 8) && (EVOSERVE_EXPERTS == 256) &&
         ((row_stride & 7) == 0) && ((reinterpret_cast<uintptr_t>(scores) & 15) == 0);
     if (vec_bf16) {
       // Pack `(ordered_bf16 << 16) | (0xffff - expert)` into one `uint32_t` so ties break by

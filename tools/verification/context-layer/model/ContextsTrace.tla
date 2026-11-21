@@ -1,6 +1,6 @@
 ---------------------------- MODULE ContextsTrace ----------------------------
 (***************************************************************************)
-(* A run of `uniserve-core`'s `Contexts` machine checked as one behaviour  *)
+(* A run of `evoserve-core`'s `Contexts` machine checked as one behaviour  *)
 (* of `Contexts` (`model/Contexts.tla`) from its initial state.            *)
 (*                                                                         *)
 (* Every accepted `Contexts::take` invokes the unmodified `Contexts.tla`   *)

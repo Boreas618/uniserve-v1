@@ -12,7 +12,7 @@
 //!
 //! Register this standalone probe package in a deployment's `main` via [`register`].
 
-use uniserve::prelude::*;
+use evoserve::prelude::*;
 
 /// Attached to the handler's `respond`: each write of tokens is one observation.
 struct Latency;
@@ -81,7 +81,7 @@ pub fn register() {
 #[cfg(test)]
 mod tests {
     use registry::{Closed, Kind, Sample, close_probe};
-    use uniserve::probe::{Function, Probe};
+    use evoserve::probe::{Function, Probe};
 
     use super::{KernelTime, Latency, QueueLength};
 

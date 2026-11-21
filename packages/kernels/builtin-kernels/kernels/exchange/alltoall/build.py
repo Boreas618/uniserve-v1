@@ -10,7 +10,7 @@ is not whole 16-byte vectors, more than 64 ranks or more than 32 routes per
 token.
 """
 
-from uniserve_compile import cuda
+from evoserve_compile import cuda
 
 
 def compile(request):

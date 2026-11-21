@@ -16,10 +16,10 @@ use std::time::Instant;
 
 use registry::{Closed, Record};
 use service::lock;
-use uniserve::probe::Function;
-use uniserve::request::{Request as View, RequestId as ViewId};
-use uniserve::schedule::{Batch as Computed, Group, Queue, Work};
-use uniserve::time::Instant as At;
+use evoserve::probe::Function;
+use evoserve::request::{Request as View, RequestId as ViewId};
+use evoserve::schedule::{Batch as Computed, Group, Queue, Work};
+use evoserve::time::Instant as At;
 
 use super::Scheduler;
 use super::request::{Request, RequestStatus};

@@ -1,12 +1,12 @@
-//! Behavioral and safety property tests (C1–C3) for `uniserve_core::connections::Connections`,
+//! Behavioral and safety property tests (C1–C3) for `evoserve_core::connections::Connections`,
 //! aligned with `tools/verification/connections/model/Connections.tla` and `ConnectionsSafety.tla`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use uniserve_core::connections::{
+use evoserve_core::connections::{
     ConnId, ConnState, ConnectionFault, Connections, Input, Output, recorded,
 };
-use uniserve_core::machine::{Machine as _, drain, replay};
+use evoserve_core::machine::{Machine as _, drain, replay};
 
 #[test]
 fn c1_inbound_bytes_delivered_in_order_once() {

@@ -1,17 +1,17 @@
-# The `uniserve` executable, the single user-facing CLI entrypoint of a UniServe
+# The `evoserve` executable, the single user-facing CLI entrypoint of an EvoServe
 # deployment: `serve` (node daemon / live updates), `engine` (hidden per-epoch
 # worker process), `storage-server` (node Storage Server), and `stats` (probe
 # series reader).
 
 [package]
-name = "uniserve-cli"
+name = "evoserve-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
 
 [[bin]]
-name = "uniserve"
+name = "evoserve"
 path = "src/main.rs"
 
 [dependencies]
@@ -38,7 +38,7 @@ tracing.workspace = true
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(uniserve_slice, values("device"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(evoserve_slice, values("device"))'] }
 
 [lints.clippy]
 clone_on_ref_ptr = "warn"

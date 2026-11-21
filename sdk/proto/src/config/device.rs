@@ -294,7 +294,7 @@ impl CudaGraphConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct CompileConfig {
     /// Roots searched in this order before the writable root and never written: roots other
-    /// hosts share, or one a release ships prebuilt (`uniserve compile`).
+    /// hosts share, or one a release ships prebuilt (`evoserve compile`).
     pub read_only_roots: Vec<PathBuf>,
     /// The root compile jobs publish into; the deployment's own directory of the user's cache
     /// directory (`deployments/<name>/modules`) when unset.

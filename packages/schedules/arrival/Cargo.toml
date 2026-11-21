@@ -7,11 +7,11 @@ publish = false
 description = "The built-in schedule: first come first served, running requests first, prompts in chunks; in a shortage the least recently read free blocks, then the lowest-priority latest request."
 
 [dependencies]
-uniserve.workspace = true
+evoserve.workspace = true
 
 [dev-dependencies]
 # The base the unit tests serve the schedule's calls from.
-uniserve-testing.workspace = true
+evoserve-testing.workspace = true
 
 [lints]
 workspace = true

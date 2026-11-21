@@ -36,7 +36,7 @@ pub fn anonymous(size: usize) -> io::Result<File> {
     // descriptor.
     let descriptor = unsafe {
         libc::memfd_create(
-            c"uniserve-media".as_ptr(),
+            c"evoserve-media".as_ptr(),
             libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
         )
     };

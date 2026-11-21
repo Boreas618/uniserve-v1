@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use nn::WeightLoader;
 use nn::weights::{Layout, PartBlock, WeightSource};
 use tensor::{DType, Shape, Tensor};
-use uniserve::mesh::Split;
+use evoserve::mesh::Split;
 
 /// Where a model reads its checkpoint's files from: the checkpoint's own directory, each
 /// pipeline component's directory wherever its source put it (an export reads the components it
@@ -181,8 +181,8 @@ pub(super) fn extents(checkpoint: &nn::Checkpoint, name: &str) -> Option<(Vec<us
 /// starts with, every part's name then naming a tensor of that component.
 pub(super) fn staged<'a>(
     checkpoint: &'a nn::Checkpoint,
-    parts: &[uniserve::base::Part],
-) -> Result<(&'a nn::Checkpoint, Vec<uniserve::base::Part>), String> {
+    parts: &[evoserve::base::Part],
+) -> Result<(&'a nn::Checkpoint, Vec<evoserve::base::Part>), String> {
     let (first, _) = parts.first().ok_or("a read of no parts")?;
     if holds_own(checkpoint, first) {
         return Ok((checkpoint, parts.to_vec()));
@@ -275,7 +275,7 @@ pub(super) fn shard(
     name: &str,
     dims: &[usize],
     (axis, split): (u32, Split),
-) -> Result<uniserve::base::Part, String> {
+) -> Result<evoserve::base::Part, String> {
     let extent = dims
         .get(axis as usize)
         .ok_or_else(|| format!("a part of axis {axis} of `{name}`, of extents {dims:?}"))?;
@@ -329,7 +329,7 @@ pub(super) fn read_shard(
 /// and arranged in `layout`.
 pub(super) fn read_select(
     loader: &WeightLoader<'_>,
-    parts: &[uniserve::base::Part],
+    parts: &[evoserve::base::Part],
     pinned: Option<DType>,
     (shape, layout): (&[usize], Layout),
 ) -> Result<Tensor, String> {
@@ -476,7 +476,7 @@ type StoredBlocks = Vec<(String, PartBlock)>;
 /// No parts, a tensor `dims` knows nothing of, a part [`selected`] refuses, or parts whose
 /// axes after the first differ.
 pub(super) fn concatenated(
-    parts: &[uniserve::base::Part],
+    parts: &[evoserve::base::Part],
     dims: impl Fn(&str) -> Option<Vec<usize>>,
 ) -> Result<(Vec<usize>, StoredBlocks), String> {
     let mut extents: Option<Vec<usize>> = None;

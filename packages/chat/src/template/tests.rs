@@ -1,6 +1,6 @@
 //! The renderer's behavior over the messages of a conversation.
 
-use uniserve::processor::Refusal;
+use evoserve::processor::Refusal;
 
 use crate::conversation::{Function, GenerationPromptMode, Message, Render, Tool};
 use expect_test::expect;

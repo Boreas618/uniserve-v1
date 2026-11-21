@@ -19,17 +19,17 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
-#ifndef UNISERVE_BM
-#define UNISERVE_BM 64
+#ifndef EVOSERVE_BM
+#define EVOSERVE_BM 64
 #endif
-#ifndef UNISERVE_STAGES
-#define UNISERVE_STAGES 3
+#ifndef EVOSERVE_STAGES
+#define EVOSERVE_STAGES 3
 #endif
-#ifndef UNISERVE_SPLIT_K
-#define UNISERVE_SPLIT_K 0
+#ifndef EVOSERVE_SPLIT_K
+#define EVOSERVE_SPLIT_K 0
 #endif
 
-#ifdef UNISERVE_KERNEL_BLOCK_LINEAR_TCGEN05
+#ifdef EVOSERVE_KERNEL_BLOCK_LINEAR_TCGEN05
 namespace {
 
 static constexpr uint64_t L2_EVICT_FIRST = 0x12F0000000000000ULL;
@@ -182,9 +182,9 @@ extern "C" __global__ void __launch_bounds__(192, 3) block_linear_tcgen05_sm100(
     int64_t groups,
     int64_t splits,
     int64_t chunk_k) {
-  static constexpr int BM = UNISERVE_BM;
-  static constexpr int STAGES = UNISERVE_STAGES;
-  static constexpr bool SPLIT_K = (UNISERVE_SPLIT_K != 0);
+  static constexpr int BM = EVOSERVE_BM;
+  static constexpr int STAGES = EVOSERVE_STAGES;
+  static constexpr bool SPLIT_K = (EVOSERVE_SPLIT_K != 0);
   static_assert(BM == 8 || BM == 16 || BM == 32 || BM == 64, "BM must be 8, 16, 32, or 64");
 
   static constexpr int ACC_COLS = (BM < 32) ? 32 : BM;
@@ -492,7 +492,7 @@ extern "C" __global__ void __launch_bounds__(192, 3) block_linear_tcgen05_sm100(
 }
 #endif
 
-#ifdef UNISERVE_KERNEL_LINEAR_SUM
+#ifdef EVOSERVE_KERNEL_LINEAR_SUM
 extern "C" __global__ void __launch_bounds__(256) linear_sum_sm100(
     const float* __restrict__ part_ptr,
     __nv_bfloat16* __restrict__ out_ptr,
@@ -519,7 +519,7 @@ extern "C" __global__ void __launch_bounds__(256) linear_sum_sm100(
 }
 #endif
 
-#ifdef UNISERVE_KERNEL_LINEAR_SUM_QUANT
+#ifdef EVOSERVE_KERNEL_LINEAR_SUM_QUANT
 // Fused split-K FP32 partial reduction + BF16 rounding + per-32 MXFP8 E4M3/UE8M0 quantization
 // (bit-exact with `linear_sum_sm100 -> BF16 -> quantize`, eliminating 43 standalone `quantize`
 // launches and the `[M, 2048]` BF16 buffer between `wo_a` and `wo_b`).

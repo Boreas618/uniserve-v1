@@ -13,12 +13,12 @@
 //! A native package's entry receives one `#[repr(C)]` call structure, defined once in its
 //! operator's module and deriving [`Layout`]. The C declarations a package compiles against are
 //! generated from those definitions by cbindgen: one header per operator interface,
-//! `uniserve_<operator>.h`, and `uniserve_abi.h` for what they share, the element-type numbering
-//! ([`ElementType`], rendered as `uniserve_dtype`) and the error buffer ([`MESSAGE`], rendered as
-//! `UNISERVE_MESSAGE`). Each header ends with the size and every field offset of each of its
+//! `evoserve_<operator>.h`, and `evoserve_abi.h` for what they share, the element-type numbering
+//! ([`ElementType`], rendered as `evoserve_dtype`) and the error buffer ([`MESSAGE`], rendered as
+//! `EVOSERVE_MESSAGE`). Each header ends with the size and every field offset of each of its
 //! structures as Rust lays it out, asserted, so a declaration the C compiler lays out otherwise
 //! fails the package's build. The headers are files of the kernel-source library
-//! `uniserve_kernels` (`crates/kernels/python/src/uniserve_kernels/include/`), which the compile
+//! `evoserve_kernels` (`crates/kernels/python/src/evoserve_kernels/include/`), which the compile
 //! environment (`crates/compile/python`) installs, digests into every module's key and passes as
 //! the include directory of every native compilation. `cargo test -p kernels` regenerates them
 //! and compares them with the committed files (`kernels`' `headers`); `UPDATE_EXPECT=1` writes the
@@ -26,8 +26,8 @@
 //!
 //! An enumeration a package reads, in a call field or in a definition its build compiles in, is
 //! rendered with its enumerators named `<ENUMERATION>_<VARIANT>` in capitals: the element type a
-//! key spells `bf16` is `UNISERVE_DTYPE_BF16`, the weight order `nxk` is
-//! `UNISERVE_WEIGHT_ORDER_NXK`. A variant's name is its spelling in a kernel key, so a build module
+//! key spells `bf16` is `EVOSERVE_DTYPE_BF16`, the weight order `nxk` is
+//! `EVOSERVE_WEIGHT_ORDER_NXK`. A variant's name is its spelling in a kernel key, so a build module
 //! spells the enumerator a constant names by that one rule.
 
 use std::ffi::{CStr, c_char};

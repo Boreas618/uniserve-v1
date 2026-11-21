@@ -18,10 +18,10 @@ a prompt.
   deployment is served by the built-in runner
   (``packages/runners/graph-runner``), which captures every shape the base
   prepared, the verifications' among them, and one whose ``main`` registers
-  ``uniserve::runner::EagerRunner``, which captures none and executes every
+  ``evoserve::runner::EagerRunner``, which captures none and executes every
   step. The prompts' greedy responses, with the five most likely tokens at
   every position, are held to each other by vLLM's near-tie rule
-  (:func:`uniserve_testing.chat.assert_logprobs_close`): the two runners
+  (:func:`evoserve_testing.chat.assert_logprobs_close`): the two runners
   compute the same functions over the same rows at other shapes. Both
   deployments' verifications accept drafts, the graph runner's deployment
   replays graphs and the eager one replays none.
@@ -46,11 +46,11 @@ from typing import Any
 
 import httpx
 import pytest
-from uniserve_testing import admin, chat
-from uniserve_testing.assets import CHECKPOINTS
-from uniserve_testing.deployments import Deployments
-from uniserve_testing.packages import package_dir
-from uniserve_testing.servers import Server
+from evoserve_testing import admin, chat
+from evoserve_testing.assets import CHECKPOINTS
+from evoserve_testing.deployments import Deployments
+from evoserve_testing.packages import package_dir
+from evoserve_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,
@@ -86,7 +86,7 @@ OPTIONS: dict[str, Any] = {
 EAGER = (
     "fn main() {\n"
     "    // Every step executes now, verifications and prompts alike.\n"
-    "    uniserve::register::runner(uniserve::runner::EagerRunner);\n"
+    "    evoserve::register::runner(evoserve::runner::EagerRunner);\n"
     "}\n"
 )
 
@@ -110,9 +110,9 @@ TOP = 5
 
 #: The verifications that carried drafts, the drafts they accepted, and the
 #: graphs the engine replayed, each summed over its label sets.
-VERIFICATIONS = "uniserve_spec_verify_rows_total"
-ACCEPTED = "uniserve_spec_verify_accepted_tokens_total"
-REPLAYS = "uniserve_graph_replays_total"
+VERIFICATIONS = "evoserve_spec_verify_rows_total"
+ACCEPTED = "evoserve_spec_verify_accepted_tokens_total"
+REPLAYS = "evoserve_graph_replays_total"
 
 #: The line the scheduler writes the first time it measures a served shape's
 #: step time (``backends/engine/src/scheduler/package.rs``), with the shape's
@@ -154,7 +154,7 @@ def dependencies(repository: Path, *packages: str) -> dict[str, Any]:
     packages `packages` of the tree's ``packages`` directory.
     """  # noqa: D205
     found: dict[str, Any] = {
-        "uniserve": {"path": str(repository / "sdk" / "uniserve")}
+        "evoserve": {"path": str(repository / "sdk" / "evoserve")}
     }
     for package in packages:
         found[package] = {"path": str(package_dir(repository, package))}

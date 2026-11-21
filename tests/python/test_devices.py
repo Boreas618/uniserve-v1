@@ -1,4 +1,4 @@
-"""The GPU leases end-to-end cases hold (``uniserve_testing.devices``)."""
+"""The GPU leases end-to-end cases hold (``evoserve_testing.devices``)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import IO
 
 import pytest
-from uniserve_testing import devices
+from evoserve_testing import devices
 
 pytestmark = pytest.mark.unit
 

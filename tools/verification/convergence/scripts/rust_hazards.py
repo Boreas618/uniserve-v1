@@ -16,7 +16,7 @@ Covers ALL 14 hazards (15 rows) listed in `tools/verification/convergence/script
     - `MC_Revisions  StartNewest`       -> `ServesCurrent`
 
   Convergence engine/storage/daemon environment hazards (coupled with the real
-  compiled `uniserve_core::updater::Updater` + verbatim shipped guard verification
+  compiled `evoserve_core::updater::Updater` + verbatim shipped guard verification
   in `backends/engine/src/`, `backends/daemon/src/`, `core/src/buffer_pool/`):
     - `MC_Generation PerRankSwitch`     -> `OneGeneration`
     - `MC_Generation RollbackPerRank`   -> `NoNewAfterRollback|OneGeneration`
@@ -565,7 +565,7 @@ def compile_core_rlib(
             "-C",
             "panic=abort",
             "--crate-type=rlib",
-            "--crate-name=uniserve_core",
+            "--crate-name=evoserve_core",
             "-Awarnings",
             "-L",
             f"dependency={deps}",
@@ -605,7 +605,7 @@ def compile_harness_bin(
             "-L",
             f"dependency={core_rlib.parent}",
             "--extern",
-            f"uniserve_core={core_rlib}",
+            f"evoserve_core={core_rlib}",
             str(harness_src),
             "-o",
             str(harness_bin),
@@ -651,7 +651,7 @@ def run_case(
                                 f"Mutation mismatch in temp {rel}: expected {mut.count}, found {cur.count(mut.old)}"
                             )
                         target_file.write_text(cur.replace(mut.old, mut.new, mut.count))
-                    core_rlib = tmp_path / "libuniserve_core.rlib"
+                    core_rlib = tmp_path / "libevoserve_core.rlib"
                     res_lib = compile_core_rlib(src_dir, core_rlib, deps_tuple)
                     if res_lib.returncode != 0:
                         return (
@@ -733,7 +733,7 @@ def main() -> int:
             hazards=(),
         )
         shared_hazards.copy_core_subset(dummy_model, base_src)
-        base_rlib = base_path / "libuniserve_core.rlib"
+        base_rlib = base_path / "libevoserve_core.rlib"
         res_base_lib = compile_core_rlib(base_src, base_rlib, deps_tuple)
         if res_base_lib.returncode != 0:
             print(

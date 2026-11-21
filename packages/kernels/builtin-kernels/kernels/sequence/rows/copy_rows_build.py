@@ -1,6 +1,6 @@
 """Build module for direct `copy_rows` and batched `copy_rows_batch` CUDA."""
 
-from uniserve_compile import cuda
+from evoserve_compile import cuda
 
 BATCH_SIGNATURE = {
     **{f"d{i}": "*u8" for i in range(32)},
@@ -31,7 +31,7 @@ def compile(request):
     kernel_name = str(request.field("KERNEL"))
     signature = (
         BATCH_SIGNATURE
-        if kernel_name == "uniserve_copy_rows_batch32_bytes"
+        if kernel_name == "evoserve_copy_rows_batch32_bytes"
         else SINGLE_SIGNATURE
     )
     unit = cuda.Unit(

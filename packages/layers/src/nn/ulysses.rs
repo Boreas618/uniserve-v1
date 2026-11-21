@@ -1,9 +1,9 @@
 //! Sequence-parallel (Ulysses) row sharding and gathering helpers.
 
-use uniserve::Result;
-use uniserve::compute::collective;
-use uniserve::mesh::{Axis, Split};
-use uniserve::tensor::Tensor;
+use evoserve::Result;
+use evoserve::compute::collective;
+use evoserve::mesh::{Axis, Split};
+use evoserve::tensor::Tensor;
 
 use crate::ops::{TensorExt, concat};
 

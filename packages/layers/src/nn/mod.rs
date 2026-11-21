@@ -1,4 +1,4 @@
-//! Neural network layers built over [`crate::ops`] and [`uniserve`].
+//! Neural network layers built over [`crate::ops`] and [`evoserve`].
 
 mod diffusion;
 mod experts;

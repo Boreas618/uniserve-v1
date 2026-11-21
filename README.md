@@ -1,22 +1,22 @@
-# UniServe
+# EvoServe
 
-UniServe is a Rust inference serving system for large language models and video-with-audio diffusion models on NVIDIA Hopper and Blackwell GPUs. No serving process embeds a Python interpreter: Rust owns the control plane, storage, scheduling, CUDA execution, and numerical runtime, while models, protocols, schedules, runners, probes, and controllers run as sandboxed WebAssembly packages.
+EvoServe is a Rust inference serving system for large language models and video-with-audio diffusion models on NVIDIA Hopper and Blackwell GPUs. No serving process embeds a Python interpreter: Rust owns the control plane, storage, scheduling, CUDA execution, and numerical runtime, while models, protocols, schedules, runners, probes, and controllers run as sandboxed WebAssembly packages.
 
 ## Architecture
 
-UniServe is organized into three strict layers linked by a shared SDK ([docs/architecture.md](docs/architecture.md)):
+EvoServe is organized into three strict layers linked by a shared SDK ([docs/architecture.md](docs/architecture.md)):
 
 | Layer | Location | Responsibility |
 | --- | --- | --- |
-| **Verified core** | `core/` (`uniserve-core`) | Pure, `unsafe`-free state machines (`BufferPool`, `DeviceStorage`, `Updater`, `Contexts`, `Scheduler`/`Executor`, `Registry`/`Handles`, `Connections`, `Requests`). Depends only on `vstd`, `verus_builtin`, and `verus_builtin_macros`. |
-| **Cross-layer SDK** | `sdk/` (`uniserve`, `proto`, `service`, `storage`) | Contracts shared across native backends and WebAssembly packages: public package interface (`sdk/uniserve`), Protobuf/IPC schemas (`sdk/proto`), host/framing services (`sdk/service`), and buffer-pool/manifest protocols (`sdk/storage`). |
+| **Verified core** | `core/` (`evoserve-core`) | Pure, `unsafe`-free state machines (`BufferPool`, `DeviceStorage`, `Updater`, `Contexts`, `Scheduler`/`Executor`, `Registry`/`Handles`, `Connections`, `Requests`). Depends only on `vstd`, `verus_builtin`, and `verus_builtin_macros`. |
+| **Cross-layer SDK** | `sdk/` (`evoserve`, `proto`, `service`, `storage`) | Contracts shared across native backends and WebAssembly packages: public package interface (`sdk/evoserve`), Protobuf/IPC schemas (`sdk/proto`), host/framing services (`sdk/service`), and buffer-pool/manifest protocols (`sdk/storage`). |
 | **Native backends** | `backends/` (`daemon`, `engine`, `registry`, `storage-server`, `platform`, `tensor`, `ops`, `kernels`, `nn`, `compile`, `download`, `media`, `processing`) | OS sockets and shared-memory buffers, Storage Server and Transfer Server (CUDA VMM, host tier, NIXL/Mooncake RDMA), CUDA streams/graphs/NCCL, `wasmtime` package runtime (`backends/registry`), kernel compilation cache, checkpoint download, tokenization/parsing, and media codecs. |
-| **WebAssembly packages** | `packages/` (`builtins`, `layers`, `models/*`, `protocols/*`, `schedules/*`, `runners/*`, `probes/*`, `controllers/*`, `kernels/*`) | Every model (`qwen3`, `qwen3-vl`, `qwen36`, `qwen36-mtp`, `qwen4-exp`, `deepseek-v41`, `minimax-h3`), shared neural layers (`packages/layers`), protocol handler (`http-api`, `openai`, `sql-query`, `telemetry`, `dynamo`, `kv-events`, `processors`), schedule (`arrival`, `pd-schedule`, `priority`, …), runner (`graph-runner`), probe (`request-probes`, `step-probes`, `latency`), controller (`chunk`, `layout`, `agreement`), and kernel package (`accept`, `builtin-kernels`), executed on one `wasmtime` path (`uniserve-builtins` + deployment module). |
+| **WebAssembly packages** | `packages/` (`builtins`, `layers`, `models/*`, `protocols/*`, `schedules/*`, `runners/*`, `probes/*`, `controllers/*`, `kernels/*`) | Every model (`qwen3`, `qwen3-vl`, `qwen36`, `qwen36-mtp`, `qwen4-exp`, `deepseek-v41`, `minimax-h3`), shared neural layers (`packages/layers`), protocol handler (`http-api`, `openai`, `sql-query`, `telemetry`, `dynamo`, `kv-events`, `processors`), schedule (`arrival`, `pd-schedule`, `priority`, …), runner (`graph-runner`), probe (`request-probes`, `step-probes`, `latency`), controller (`chunk`, `layout`, `agreement`), and kernel package (`accept`, `builtin-kernels`), executed on one `wasmtime` path (`evoserve-builtins` + deployment module). |
 
-Each node runs two processes from the single `uniserve` binary:
+Each node runs two processes from the single `evoserve` binary:
 
-- **`uniserve serve` (daemon)** — owns listening sockets, shared-memory connection buffers, durable request records, and the Storage Server (`backends/storage-server`). It executes no package code (`wasmtime` is absent from `daemon`) and upgrades in place via `exec` without dropping connections, records, or cached blocks.
-- **`uniserve engine`** — spawned by the daemon per epoch; owns CUDA contexts, communicators, compiled kernels, captured graphs, and the WebAssembly `Registry`. Configuration and code updates launch a new generation or epoch on trial and switch without failing in-flight requests ([docs/admin.md](docs/admin.md)).
+- **`evoserve serve` (daemon)** — owns listening sockets, shared-memory connection buffers, durable request records, and the Storage Server (`backends/storage-server`). It executes no package code (`wasmtime` is absent from `daemon`) and upgrades in place via `exec` without dropping connections, records, or cached blocks.
+- **`evoserve engine`** — spawned by the daemon per epoch; owns CUDA contexts, communicators, compiled kernels, captured graphs, and the WebAssembly `Registry`. Configuration and code updates launch a new generation or epoch on trial and switch without failing in-flight requests ([docs/admin.md](docs/admin.md)).
 
 ## Formal Verification
 
@@ -53,11 +53,11 @@ uv sync --locked --python /usr/bin/python3.12 --extra dev --extra test
 # Add --extra gpu for GPU/FastH3 Python dependencies
 ```
 
-`uv run uniserve ...` builds and runs the `uniserve` binary in `.venv`. Native libraries (NVIDIA driver, NCCL, CUPTI, FFmpeg) are discovered through the standard loader and `pkg-config` paths; see [backends/media/README.md](backends/media/README.md) and [backends/compile/python/README.md](backends/compile/python/README.md) for details.
+`uv run evoserve ...` builds and runs the `evoserve` binary in `.venv`. Native libraries (NVIDIA driver, NCCL, CUPTI, FFmpeg) are discovered through the standard loader and `pkg-config` paths; see [backends/media/README.md](backends/media/README.md) and [backends/compile/python/README.md](backends/compile/python/README.md) for details.
 
 ## Quickstart
 
-A deployment is a Rust package whose `[package.metadata.uniserve]` table in `Cargo.toml` states the model, parallelism, and serving options, and whose `src/main.rs` (optional) registers custom WebAssembly packages ([docs/configuration.md](docs/configuration.md)).
+A deployment is a Rust package whose `[package.metadata.evoserve]` table in `Cargo.toml` states the model, parallelism, and serving options, and whose `src/main.rs` (optional) registers custom WebAssembly packages ([docs/configuration.md](docs/configuration.md)).
 
 ### Serve a chat model
 
@@ -65,12 +65,12 @@ A deployment is a Rust package whose `[package.metadata.uniserve]` table in `Car
 cargo new qwen3 && cd qwen3
 cat >> Cargo.toml <<'TOML'
 
-[package.metadata.uniserve]
+[package.metadata.evoserve]
 model = "Qwen/Qwen3-8B"
 admin_config = { host = "127.0.0.1", port = 8000 }
 TOML
 
-uniserve serve .
+evoserve serve .
 ```
 
 Send a chat completion:
@@ -81,7 +81,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"Qwen/Qwen3-8B","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-To update a running deployment (options, schedules, models, or a new `uniserve` binary), edit the package and run `uniserve serve .` again. The daemon computes the minimal effect (step, generation, epoch, or in-place daemon `exec`), runs a trial, and commits automatically or rolls back on fault ([docs/admin.md](docs/admin.md)).
+To update a running deployment (options, schedules, models, or a new `evoserve` binary), edit the package and run `evoserve serve .` again. The daemon computes the minimal effect (step, generation, epoch, or in-place daemon `exec`), runs a trial, and commits automatically or rolls back on fault ([docs/admin.md](docs/admin.md)).
 
 ### Serve FastH3 video generation
 
@@ -90,7 +90,7 @@ Published multi-GPU layouts live under `configs/minimax_h3/` (see [docs/minimax_
 ```bash
 cp -r configs/minimax_h3/ulysses4 fasth3
 # Set [package] name and admin_config in fasth3/Cargo.toml, then:
-uniserve serve fasth3
+evoserve serve fasth3
 
 curl --fail-with-body --max-time 600 \
   http://127.0.0.1:8000/v1/videos/sync \
@@ -123,33 +123,33 @@ just test-python-gpu                                    # GPU e2e suite (1 xdist
 VERUS_THREADS=16 tools/verification/scripts/verus_core.sh  # In-place Verus verification of core/
 ```
 
-For benchmarking and reproducible quality/resilience evaluation, build `uniserve-eval` ([docs/testing.md](docs/testing.md), [docs/minimax_h3/evaluation.md](docs/minimax_h3/evaluation.md)):
+For benchmarking and reproducible quality/resilience evaluation, build `evoserve-eval` ([docs/testing.md](docs/testing.md), [docs/minimax_h3/evaluation.md](docs/minimax_h3/evaluation.md)):
 
 ```bash
 cargo build --release -p eval
-target/release/uniserve-eval plan --config <profile.toml> <point>
-target/release/uniserve-eval run  --config <profile.toml> <point>
+target/release/evoserve-eval plan --config <profile.toml> <point>
+target/release/evoserve-eval run  --config <profile.toml> <point>
 ```
 
 ## Repository Layout
 
 ```text
-cli/                    `uniserve` CLI entrypoint (`serve`, `engine`, `storage-server`, `stats`)
-core/                   In-place Verus-verified pure state machines (`uniserve-core`, zero unsafe/serde)
+cli/                    `evoserve` CLI entrypoint (`serve`, `engine`, `storage-server`, `stats`)
+core/                   In-place Verus-verified pure state machines (`evoserve-core`, zero unsafe/serde)
 sdk/
-  uniserve/             Public package interface crate (`#[interface]` objects and package traits)
+  evoserve/             Public package interface crate (`#[interface]` objects and package traits)
   proto/                Cross-build Protobuf/IPC schemas and configuration types
   service/              Deployment runtime directories, owner locks, detached starts, and framing
   storage/              Storage Server protocol/client, queue pair, and copy manifests
 backends/
   daemon/               State-holding node daemon: connections, request records, updates, supervision (no wasmtime)
   engine/               Per-epoch main process: schedulers, executor, device workers, wasm Registry hosts
-  registry/             `wasmtime` package runtime (`uniserve-builtins` embedding, fuel/epoch interruption, package builds)
+  registry/             `wasmtime` package runtime (`evoserve-builtins` embedding, fuel/epoch interruption, package builds)
   storage-server/       Multi-tier buffer pool, Storage Server, Transfer Server (NIXL / Mooncake)
   platform/, tensor/, ops/, kernels/, nn/  CUDA driver/VMM/NCCL, tensor runtime, fused ops & built-in kernels
   compile/, download/, media/, processing/ Kernel compile cache, checkpoint fetch, FFmpeg, tokenization/parsing
 packages/
-  builtins/             Precompiled `uniserve-builtins` WebAssembly bundle of built-in packages
+  builtins/             Precompiled `evoserve-builtins` WebAssembly bundle of built-in packages
   layers/               Reusable neural layers linked by model packages
   models/               Model packages (`deepseek-v41`, `minimax-h3`, `qwen3`, `qwen3-vl`, `qwen36`, `qwen36-mtp`, `qwen4-exp`)
   protocols/            Protocol packages (`dynamo`, `http-api`, `kv-events`, `openai`, `processors`, `sql-query`, `telemetry`)
@@ -162,8 +162,8 @@ configs/                Published deployment packages (`minimax_h3/`, `qwen3_moe
 tests/                  Rust test crates (`crates/`), test-only packages (`packages/`), deployments (`deployments/`), and Python suites (`python/`, `support/`)
 tools/
   verification/         TLA+ models, TLAPS proofs, bidirectional TLC↔Rust checkers, Verus verification script
-  eval/                 `uniserve-eval` benchmark and timeline-change evaluator
-  profile/, cases/      Profiling session reader (`uniserve-profile`) and case-study scripts
+  eval/                 `evoserve-eval` benchmark and timeline-change evaluator
+  profile/, cases/      Profiling session reader (`evoserve-profile`) and case-study scripts
 docs/                   User and architecture documentation
 ```
 
@@ -174,7 +174,7 @@ docs/                   User and architecture documentation
 | [docs/architecture.md](docs/architecture.md) | Three-layer architecture, processes, request path, epochs, and transfers |
 | [docs/configuration.md](docs/configuration.md) | Deployment packages, option tree, schedules, runners, handlers, and controllers |
 | [docs/admin.md](docs/admin.md) | Live updates, daemon `exec`, revisions, and `/admin/query` SQL observability |
-| [docs/profiling.md](docs/profiling.md) | Built-in probes, `uniserve stats`, and native/timeline profiling |
+| [docs/profiling.md](docs/profiling.md) | Built-in probes, `evoserve stats`, and native/timeline profiling |
 | [docs/testing.md](docs/testing.md) | Test suites, GPU leasing, sanitizer runs, and fixtures |
 | [docs/expert_parallelism.md](docs/expert_parallelism.md) | Data-parallel attention and expert-parallel MoE serving |
 | [docs/nixl.md](docs/nixl.md), [docs/mooncake.md](docs/mooncake.md) | Multi-host RDMA and Mooncake KV transfer tiers |

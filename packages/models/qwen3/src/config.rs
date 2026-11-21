@@ -74,11 +74,11 @@ impl Config {
     }
 
     /// The model's default compute element type from `config.json` (`bfloat16` when omitted).
-    pub fn dtype(&self) -> uniserve::tensor::DType {
+    pub fn dtype(&self) -> evoserve::tensor::DType {
         match self.torch_dtype.as_deref() {
-            Some("float16" | "f16") => uniserve::tensor::DType::F16,
-            Some("float32" | "f32") => uniserve::tensor::DType::F32,
-            _ => uniserve::tensor::DType::Bf16,
+            Some("float16" | "f16") => evoserve::tensor::DType::F16,
+            Some("float32" | "f32") => evoserve::tensor::DType::F32,
+            _ => evoserve::tensor::DType::Bf16,
         }
     }
 }

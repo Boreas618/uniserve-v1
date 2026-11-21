@@ -328,7 +328,7 @@ __device__ __forceinline__ void scan_slice<float>(
 }
 
 template <typename T>
-__global__ void __launch_bounds__(kThreads) uniserve_all_reduce_argmax_kernel(
+__global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_kernel(
     const T* __restrict__ local_logits,
     uint32_t* __restrict__ out_tok,
     uint64_t* __restrict__ uc_slot0,
@@ -468,7 +468,7 @@ __global__ void __launch_bounds__(kThreads) uniserve_all_reduce_argmax_kernel(
 // round-trip in favor of a single one-way 8-byte `multimem.st` per `(row, split)` plus local L2
 // polling across the `NRanks` fixed lanes of `slot = seq % 3`.
 template <typename T, int NRanks>
-__global__ void __launch_bounds__(kThreads) uniserve_all_reduce_argmax_lamport_kernel(
+__global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_lamport_kernel(
     const T* __restrict__ local_logits,
     uint32_t* __restrict__ out_tok,
     uint64_t* __restrict__ uc_lamport_base,
@@ -659,7 +659,7 @@ __global__ void __launch_bounds__(kThreads) uniserve_all_reduce_argmax_lamport_k
   }
 }
 
-int refuse(uniserve_all_reduce_argmax_call* call, const char* message) {
+int refuse(evoserve_all_reduce_argmax_call* call, const char* message) {
   std::snprintf(call->error, sizeof(call->error), "%s", message);
   return 1;
 }
@@ -682,7 +682,7 @@ int cached_sm_count() {
 
 template <typename T>
 cudaError_t launch_typed(
-    const uniserve_all_reduce_argmax_call* call,
+    const evoserve_all_reduce_argmax_call* call,
     int grid,
     int32_t splits,
     cudaStream_t stream) {
@@ -714,9 +714,9 @@ cudaError_t launch_typed(
     auto* uc_init_flag = reinterpret_cast<uint64_t*>(uc_bytes + kLamportInitFlagOffset);
     auto* lstate = reinterpret_cast<uint64_t*>(local_bytes + kLamportLocalOffset);
     auto kernel = call->ranks == 2
-                      ? uniserve_all_reduce_argmax_lamport_kernel<T, 2>
-                      : (call->ranks == 4 ? uniserve_all_reduce_argmax_lamport_kernel<T, 4>
-                                          : uniserve_all_reduce_argmax_lamport_kernel<T, 8>);
+                      ? evoserve_all_reduce_argmax_lamport_kernel<T, 2>
+                      : (call->ranks == 4 ? evoserve_all_reduce_argmax_lamport_kernel<T, 4>
+                                          : evoserve_all_reduce_argmax_lamport_kernel<T, 8>);
     return cudaLaunchKernelEx(
         &config,
         kernel,
@@ -746,7 +746,7 @@ cudaError_t launch_typed(
 
   return cudaLaunchKernelEx(
       &config,
-      uniserve_all_reduce_argmax_kernel<T>,
+      evoserve_all_reduce_argmax_kernel<T>,
       static_cast<const T*>(call->local_logits),
       static_cast<uint32_t*>(call->out_tok),
       uc_slot0,
@@ -765,7 +765,7 @@ cudaError_t launch_typed(
       splits);
 }
 
-int launch_impl(uniserve_all_reduce_argmax_call* call, void* stream) {
+int launch_impl(evoserve_all_reduce_argmax_call* call, void* stream) {
   call->error[0] = '\0';
   if (call->rows <= 0) {
     return 0;
@@ -806,13 +806,13 @@ int launch_impl(uniserve_all_reduce_argmax_call* call, void* stream) {
   cudaStream_t cs = reinterpret_cast<cudaStream_t>(stream);
   cudaError_t err = cudaSuccess;
   switch (call->dtype) {
-    case UNISERVE_DTYPE_BF16:
+    case EVOSERVE_DTYPE_BF16:
       err = launch_typed<__nv_bfloat16>(call, grid, splits, cs);
       break;
-    case UNISERVE_DTYPE_F16:
+    case EVOSERVE_DTYPE_F16:
       err = launch_typed<__half>(call, grid, splits, cs);
       break;
-    case UNISERVE_DTYPE_F32:
+    case EVOSERVE_DTYPE_F32:
       err = launch_typed<float>(call, grid, splits, cs);
       break;
     default:
@@ -826,7 +826,7 @@ int launch_impl(uniserve_all_reduce_argmax_call* call, void* stream) {
 
 }  // namespace
 
-extern "C" int uniserve_launch(uniserve_all_reduce_argmax_call* call, void* stream) {
+extern "C" int evoserve_launch(evoserve_all_reduce_argmax_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }

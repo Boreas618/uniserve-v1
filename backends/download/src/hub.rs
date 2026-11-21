@@ -448,7 +448,7 @@ impl Hub {
         let client = reqwest::Client::builder()
             .connect_timeout(settings.timeout)
             .read_timeout(settings.timeout)
-            .user_agent(concat!("uniserve-download/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("evoserve-download/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| {
                 Error::invalid(format!(

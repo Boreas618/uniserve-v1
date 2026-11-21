@@ -2,12 +2,12 @@
 
 use std::ops::Range;
 
-use uniserve::checkpoint::Weights;
-use uniserve::context::Context;
-use uniserve::kernel::call;
-use uniserve::mesh::{DeviceMesh, Parallel};
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result};
+use evoserve::checkpoint::Weights;
+use evoserve::context::Context;
+use evoserve::kernel::call;
+use evoserve::mesh::{DeviceMesh, Parallel};
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result};
 
 use super::layers::{Linear, Partial, RowLinear};
 use crate::quantization::Quantization;

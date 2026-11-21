@@ -2,7 +2,7 @@
 # Shared tool discovery for `tools/verification/` shell scripts.
 #
 # Resolves `VERUS`, `TLA_TOOLS`, and `PATH` from environment variables, `PATH`,
-# or an optional sibling tools directory (`${UNISERVE_TOOLS_DIR:-$(dirname "$REPO_ROOT")/tools}`),
+# or an optional sibling tools directory (`${EVOSERVE_TOOLS_DIR:-$(dirname "$REPO_ROOT")/tools}`),
 # avoiding machine-specific hardcoded paths.
 
 _env_root="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}"
@@ -34,7 +34,7 @@ resolve_verus() {
         x86_64|amd64)  verus_arch=x86 ;;
         *)             verus_arch="$arch" ;;
     esac
-    tools_base="${UNISERVE_TOOLS_DIR:-$(dirname "$_env_root")/tools}"
+    tools_base="${EVOSERVE_TOOLS_DIR:-$(dirname "$_env_root")/tools}"
     candidate="$tools_base/verus/verus-${verus_arch}-linux/verus"
     if [[ -x "$candidate" ]]; then
         printf '%s\n' "$candidate"
@@ -50,7 +50,7 @@ resolve_tla_tools() {
         return 0
     fi
     local tools_base candidate
-    tools_base="${UNISERVE_TOOLS_DIR:-$(dirname "$_env_root")/tools}"
+    tools_base="${EVOSERVE_TOOLS_DIR:-$(dirname "$_env_root")/tools}"
     candidate="$tools_base/tla"
     if [[ -d "$candidate" ]]; then
         printf '%s\n' "$candidate"

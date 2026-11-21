@@ -9,7 +9,7 @@
 //! representation.
 
 use tensor::DType;
-use uniserve_core::contexts::{ContextDecl, Kind};
+use evoserve_core::contexts::{ContextDecl, Kind};
 
 use crate::error::{Error, Result};
 
@@ -115,7 +115,7 @@ pub struct ContextLayout {
     /// True when this appended context carries ephemeral step rows rather than pool blocks.
     pub ephemeral: bool,
     /// The inputs after a position its entry depends on, for an appended context of attention
-    /// planes whose model declares it (`uniserve::context::Context::reads_ahead`); zero
+    /// planes whose model declares it (`evoserve::context::Context::reads_ahead`); zero
     /// otherwise.
     pub ahead: u32,
 }

@@ -10,7 +10,7 @@
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use uniserve::processor::{Messages, Refusal};
+use evoserve::processor::{Messages, Refusal};
 
 /// One chat request to render into its prompt (`render`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

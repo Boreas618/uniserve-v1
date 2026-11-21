@@ -11,7 +11,7 @@ chat.workspace = true
 layers.workspace = true
 qwen3-vl = { path = "../qwen3-vl" }
 serde.workspace = true
-uniserve.workspace = true
+evoserve.workspace = true
 
 [lints]
 workspace = true

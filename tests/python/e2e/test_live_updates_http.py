@@ -1,7 +1,7 @@
 """A deployment's lifecycle and live updates through the admin API.
 
 Qwen3 serves on the GPUs each case leases, as the live-update deployment
-(:data:`uniserve_testing.updates.PROFILE`), its daemon serving the
+(:data:`evoserve_testing.updates.PROFILE`), its daemon serving the
 deployment's storage: a case that reads the storage names the runtime
 directory it serves under (the ``runtime`` fixture).
 
@@ -23,8 +23,8 @@ directory it serves under (the ``runtime`` fixture).
 - A target that finds no storage, a lost main process and a fault on trial
   leave the requests in flight whole.
 
-Every change is a package ``uniserve serve`` run again applies
-(:mod:`uniserve_testing.admin`): the options a case changes over the
+Every change is a package ``evoserve serve`` run again applies
+(:mod:`evoserve_testing.admin`): the options a case changes over the
 deployment's current package. What the deployment executes and owns a case
 reads from its observation store (``/admin/query``): the leader's gauges of
 each replica and GPU quota, and the ``log`` events of each update phase.
@@ -58,20 +58,20 @@ from typing import Any
 
 import httpx
 import pytest
-from uniserve_testing import admin, chat, packages, updates
-from uniserve_testing.assets import CHECKPOINTS
-from uniserve_testing.caching import cached_tokens
-from uniserve_testing.deployments import (
+from evoserve_testing import admin, chat, packages, updates
+from evoserve_testing.assets import CHECKPOINTS
+from evoserve_testing.caching import cached_tokens
+from evoserve_testing.deployments import (
     HOST_CACHE_GIB,
     Deployments,
     free_port,
     runtime_directory,
     storage_status,
 )
-from uniserve_testing.devices import Lease
-from uniserve_testing.packages import Config, merged
-from uniserve_testing.servers import Server
-from uniserve_testing.updates import Stream, numbers
+from evoserve_testing.devices import Lease
+from evoserve_testing.packages import Config, merged
+from evoserve_testing.servers import Server
+from evoserve_testing.updates import Stream, numbers
 
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen3")]
 
@@ -146,7 +146,7 @@ TAKEOVER_S = 120
 
 #: How long a standby takes to park, in seconds: it starts as an update's
 #: target does, and the bound is the one a target's preparation has
-#: (:func:`uniserve_testing.admin.wait_for_log`).
+#: (:func:`evoserve_testing.admin.wait_for_log`).
 STANDBY_S = 900
 
 #: How long the copies of a request's blocks to the host tier take to
@@ -160,7 +160,7 @@ GIB = 1 << 30
 
 
 @pytest.fixture
-def runtime(uniserve: Path, tmp_path: Path) -> Iterator[Path]:
+def runtime(evoserve: Path, tmp_path: Path) -> Iterator[Path]:
     """The runtime directory of a case that reads or restarts its Storage
     Server, whose logs the case keeps under ``storage-server``.
     """  # noqa: D205
@@ -202,7 +202,7 @@ def _ask(base_url: str, name: str, prompt: str, tokens: int = 16) -> str:
 
 def _cached(base_url: str, name: str, prompt: str, tokens: int = 1) -> int:
     """The prompt tokens the admission of a request for `prompt` found
-    cached, in any tier (:mod:`uniserve_testing.caching`).
+    cached, in any tier (:mod:`evoserve_testing.caching`).
     """  # noqa: D205
     return cached_tokens(
         chat.complete(base_url, _request(name, prompt, tokens))
@@ -337,7 +337,7 @@ def _held_requests(server: Server) -> int:
     return int(
         sum(
             sample.value
-            for sample in admin.gauge(server, "uniserve_requests_held")
+            for sample in admin.gauge(server, "evoserve_requests_held")
         )
     )
 
@@ -356,7 +356,7 @@ def _reservations(
     last sampled them (in a second that began after the moment `after`,
     when stated).
     """  # noqa: D205
-    return admin.gauge(server, "uniserve_gpu_reserved_bytes", after=after)
+    return admin.gauge(server, "evoserve_gpu_reserved_bytes", after=after)
 
 
 def _bytes_of(
@@ -391,7 +391,7 @@ def _engine_pids(server: Server) -> set[int]:
 def _failed_requests(server: Server) -> float:
     """The requests that ended in an error so far."""
     return admin.counter(
-        server, "uniserve_requests_total", finish_reason="error"
+        server, "evoserve_requests_total", finish_reason="error"
     )
 
 
@@ -427,7 +427,7 @@ def _held_of(listing: dict[str, Any], name: str) -> dict[str, list]:
 
 
 def test_a_deployment_releases_its_storage_and_one_too_large_does_not_come_up(
-    deployments: Deployments, uniserve: Path, runtime: Path
+    deployments: Deployments, evoserve: Path, runtime: Path
 ):
     name = "qwen3-live-storage-owner"
     with _serve(deployments, name, runtime=runtime) as server:
@@ -435,8 +435,8 @@ def test_a_deployment_releases_its_storage_and_one_too_large_does_not_come_up(
 
         # The deployment's Storage Server holds the deployment: its claim and
         # the weights its quota reserves.
-        assert storage_status(uniserve, runtime, name) is not None
-        held = _held_of(updates.listing(uniserve, runtime), name)
+        assert storage_status(evoserve, runtime, name) is not None
+        held = _held_of(updates.listing(evoserve, runtime), name)
         assert held["deployments"], held
         reserved = {
             entry["item"]
@@ -445,14 +445,14 @@ def test_a_deployment_releases_its_storage_and_one_too_large_does_not_come_up(
         }
         assert "weights" in reserved, held
         # The host's available storage, as the Storage Server reads it.
-        (usage,) = admin.gauge(server, "uniserve_host_available_bytes")
+        (usage,) = admin.gauge(server, "evoserve_host_available_bytes")
         available = int(usage.value)
 
         # The daemon serves the deployment's storage on a thread of its own,
         # so its weights and caches are released as it comes down on SIGTERM.
         server.process.send_signal(signal.SIGTERM)
         assert server.process.wait() == 0, "the daemon ended in an error"
-    assert storage_status(uniserve, runtime, name) is None, (
+    assert storage_status(evoserve, runtime, name) is None, (
         "the deployment's storage outlived its daemon"
     )
 
@@ -827,7 +827,7 @@ def _exec_with_a_json_body(server: Server, name: str) -> dict:
             sum(
                 sample.value
                 for sample in admin.gauge(
-                    server, "uniserve_scheduler_running_requests"
+                    server, "evoserve_scheduler_running_requests"
                 )
             )
             >= 1
@@ -855,11 +855,11 @@ def _exec_with_a_json_body(server: Server, name: str) -> dict:
     return restarted
 
 
-def _storage_pid(uniserve: Path, runtime: Path) -> int | None:
+def _storage_pid(evoserve: Path, runtime: Path) -> int | None:
     """The process that serves the Storage Server's socket under `runtime`,
     as its readiness record states it; ``None`` while none responds.
     """  # noqa: D205
-    record = storage_status(uniserve, runtime)
+    record = storage_status(evoserve, runtime)
     return None if record is None else record["pid"]
 
 
@@ -894,7 +894,7 @@ def _held(listing: dict[str, Any]) -> dict[str, Any]:
 
 
 def test_a_storage_setting_of_the_daemons_exec_keeps_the_deployment_serving(
-    deployments: Deployments, uniserve: Path, runtime: Path, tmp_path: Path
+    deployments: Deployments, evoserve: Path, runtime: Path, tmp_path: Path
 ):
     """A storage setting the storage server takes only at its start (its
     trace's directory) is the daemon's exec: the daemon, which serves the
@@ -905,8 +905,8 @@ def test_a_storage_setting_of_the_daemons_exec_keeps_the_deployment_serving(
     with _serve(deployments, name, runtime=runtime) as server:
         prompt = SEA * 40
         _ask(server.base_url, name, prompt)
-        before = _held(updates.listing(uniserve, runtime))
-        storage_pid = _storage_pid(uniserve, runtime)
+        before = _held(updates.listing(evoserve, runtime))
+        storage_pid = _storage_pid(evoserve, runtime)
 
         stream = _streaming(server, name)
         trace = tmp_path / "storage-trace"
@@ -917,10 +917,10 @@ def test_a_storage_setting_of_the_daemons_exec_keeps_the_deployment_serving(
             )
         )
         assert changed["effect"] == "daemon", changed
-        assert _storage_pid(uniserve, runtime) == storage_pid, (
+        assert _storage_pid(evoserve, runtime) == storage_pid, (
             "the storage is served by another process after the exec"
         )
-        assert _held(updates.listing(uniserve, runtime)) == before
+        assert _held(updates.listing(evoserve, runtime)) == before
 
         # The deployment serves throughout: the count goes on, a new
         # request is responded to, and an epoch change maps the weights the
@@ -1061,7 +1061,7 @@ def _wait_for_standby(
     generations.
 
     The leader's gauges state the standby's launch generations once it
-    parked (``uniserve_replica_standby_generation``), which are read every
+    parked (``evoserve_replica_standby_generation``), which are read every
     second.
     """  # noqa: D205
     server.wait_until(
@@ -1399,7 +1399,7 @@ def test_a_request_that_ends_at_once_leaves_its_blocks_in_the_host_tier(
         assert found > 0, found
         # What moved the blocks is on the report beside what computed them.
         copied = admin.counter(
-            server, "uniserve_stream_seconds_total", stream="copy"
+            server, "evoserve_stream_seconds_total", stream="copy"
         )
         print("copy stream:", copied)
         assert copied > 0, copied
@@ -1924,7 +1924,7 @@ def test_a_speculating_deployments_kernel_generation_pairs_its_verifications(
         },
     )
     serving = {
-        "uniserve": {"path": str(packages.package_dir(repository, "uniserve"))},
+        "evoserve": {"path": str(packages.package_dir(repository, "evoserve"))},
         "qwen36": {"path": str(packages.package_dir(repository, "qwen36"))},
     }
     with deployments.serve(

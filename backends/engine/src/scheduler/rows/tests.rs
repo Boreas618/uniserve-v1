@@ -12,7 +12,7 @@ use proto::request::{
 };
 use storage::Key;
 use storage::runtime::{GroupId, OwnerId};
-use uniserve::sampling::commit::{self, COMMIT_FIELDS};
+use evoserve::sampling::commit::{self, COMMIT_FIELDS};
 
 use super::super::tests::{bench, serve_functions};
 use super::super::{Request, RequestStatus, Scheduler};

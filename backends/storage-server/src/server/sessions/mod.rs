@@ -1454,11 +1454,11 @@ impl Sessions {
                                 span.source = Region::Remote {
                                     endpoint: endpoint.clone(),
                                     region: Box::new(span.source),
-                                    transport: uniserve::kv::Transport::Nixl,
+                                    transport: evoserve::kv::Transport::Nixl,
                                 };
                                 Here::Neither
                             }
-                            (None, _) => Here::Source(uniserve::kv::Transport::Nixl),
+                            (None, _) => Here::Source(evoserve::kv::Transport::Nixl),
                         };
                         tasks.entry(at.clone()).or_default().push((span, here));
                     }
@@ -1632,7 +1632,7 @@ fn unit_key(key: &Key, unit: u32) -> Key {
     if unit == 0 {
         return *key;
     }
-    let mut digest = storage::key::Digest::new(b"uniserve block unit");
+    let mut digest = storage::key::Digest::new(b"evoserve block unit");
     digest.bytes(&key.0);
     digest.number(u64::from(unit));
     digest.key()
@@ -1643,7 +1643,7 @@ fn unit_key(key: &Key, unit: u32) -> Key {
 /// that a region of one name on every host stores its blocks under the same
 /// objects.
 fn part_shape(region: &str, rank: u32, bytes: u64) -> PageShape {
-    let mut layout = storage::key::Digest::new(b"uniserve host region");
+    let mut layout = storage::key::Digest::new(b"evoserve host region");
     layout.text(region);
     PageShape {
         layout: layout.key(),

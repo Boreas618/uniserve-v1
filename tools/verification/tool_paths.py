@@ -1,7 +1,7 @@
 """Shared tool-path discovery for `tools/verification/` Python scripts.
 
 Resolves `rustc`, `cargo`, `verus`, and `TLA_TOOLS` from environment variables,
-`PATH`, or `${UNISERVE_TOOLS_DIR:-<repo>/../tools}` with zero machine-specific
+`PATH`, or `${EVOSERVE_TOOLS_DIR:-<repo>/../tools}` with zero machine-specific
 hardcoded paths.
 """
 
@@ -47,7 +47,7 @@ def find_rustc() -> str:
 
 
 def _tools_base(repo: Path = REPO) -> Path:
-    explicit = os.environ.get("UNISERVE_TOOLS_DIR")
+    explicit = os.environ.get("EVOSERVE_TOOLS_DIR")
     if explicit:
         return Path(explicit)
     return repo.parent / "tools"

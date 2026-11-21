@@ -4,9 +4,9 @@
 Generates genuine TLA+ behaviours via `tools/verification/tlc_sim.py`
 (`tla2tools.jar -simulate`):
   - `KvScheduler.tla` (`MC_Step`: 25 traces, depth 35; `MC_Starve`: 25 traces, depth 35)
-    driven against shipped `uniserve_core::scheduler::Scheduler`
+    driven against shipped `evoserve_core::scheduler::Scheduler`
   - `KvExecutor.tla` (`MC_Executor`: 30 traces, depth 40)
-    driven against shipped `uniserve_core::scheduler::Executor`
+    driven against shipped `evoserve_core::scheduler::Executor`
 
 Compiles ONLY `(collections, handles, fault, machine, scheduler)` via
 `rustc --edition=2024 -C panic=abort` against cached `vstd`/`verus_builtin`/
@@ -103,9 +103,9 @@ def parse_scheduler_config_meta(config: str) -> dict[str, Any]:
 
 SCHEDULER_DRIVER_RS = shared_tlc_drive.RUST_JSON_PARSER + r"""
 use std::collections::{BTreeMap, BTreeSet};
-use uniserve_core::fault::{Fault, GroupId, RequestId};
-use uniserve_core::machine::{Machine, drain};
-use uniserve_core::scheduler::{Batch, Budget, Input, Output, Scheduler, Work};
+use evoserve_core::fault::{Fault, GroupId, RequestId};
+use evoserve_core::machine::{Machine, drain};
+use evoserve_core::scheduler::{Batch, Budget, Input, Output, Scheduler, Work};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SnapReq {
@@ -621,8 +621,8 @@ fn main() {
 
 EXECUTOR_DRIVER_RS = shared_tlc_drive.RUST_JSON_PARSER + r"""
 use std::collections::{BTreeMap, BTreeSet};
-use uniserve_core::machine::{Machine, drain};
-use uniserve_core::scheduler::{
+use evoserve_core::machine::{Machine, drain};
+use evoserve_core::scheduler::{
     BatchSeq, Executor, ExecutorInput, ExecutorOutput, Position, StampId, Unit,
 };
 

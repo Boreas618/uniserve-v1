@@ -2,7 +2,7 @@
 //
 // Self-authored Blackwell sm_100a CUDA C++ / inline PTX MXFP4 MoE and fused
 // MXFP8 shared-expert + combine kernels for DeepSeek-V4.1-Flash (compiled to
-// standalone zero-scratch, zero-spill cubins via `uniserve_compile.cuda.cubin`).
+// standalone zero-scratch, zero-spill cubins via `evoserve_compile.cuda.cubin`).
 //
 // Architecture (TP4 Intermediate-Sharded MoE, `E=384/128, I=576, H=5120`):
 //   - `align_and_pack_sm100`: fused 1-CTA route aligner + self-initializing
@@ -353,7 +353,7 @@ __device__ __forceinline__ void align_body(
 // ============================================================================
 // 1. Standalone warp-parallel 256-thread `align_sm100` (fallback path)
 // ============================================================================
-#ifdef UNISERVE_KERNEL_ALIGN
+#ifdef EVOSERVE_KERNEL_ALIGN
 extern "C" __global__ void __launch_bounds__(256) align_sm100(
     const int32_t* __restrict__ routes_ptr,
     int32_t* __restrict__ out_ptr,
@@ -363,7 +363,7 @@ extern "C" __global__ void __launch_bounds__(256) align_sm100(
     int64_t first,
     int64_t held) {
   __shared__ __align__(128) uint8_t s_scratch[7168];
-  align_body<UNISERVE_TOP, UNISERVE_BLOCK_M>(
+  align_body<EVOSERVE_TOP, EVOSERVE_BLOCK_M>(
       s_scratch, routes_ptr, out_ptr, routes, capacity, block_count, first, held);
 }
 #endif
@@ -372,7 +372,7 @@ extern "C" __global__ void __launch_bounds__(256) align_sm100(
 // 1b. Fused `align_and_pack_sm100`: 1-CTA route aligner + self-initializing
 //     one-time UE8M0 scale packer (ZERO separate `ensure_packed` launches!).
 // ============================================================================
-#ifdef UNISERVE_KERNEL_ALIGN_AND_PACK
+#ifdef EVOSERVE_KERNEL_ALIGN_AND_PACK
 extern "C" __global__ void __launch_bounds__(256) align_and_pack_sm100(
     const int32_t* __restrict__ routes_ptr,
     int32_t* __restrict__ out_ptr,
@@ -550,7 +550,7 @@ extern "C" __global__ void __launch_bounds__(256) align_and_pack_sm100(
     __syncthreads();
   }
 
-  align_body<UNISERVE_TOP, UNISERVE_BLOCK_M>(
+  align_body<EVOSERVE_TOP, EVOSERVE_BLOCK_M>(
       s_buf, routes_ptr, out_ptr, routes, capacity, block_count, first, held);
 }
 #endif
@@ -558,7 +558,7 @@ extern "C" __global__ void __launch_bounds__(256) align_and_pack_sm100(
 // ============================================================================
 // 2. Coalesced live-tile E4M3 activation gather (`gather_a_sm100`)
 // ============================================================================
-#ifdef UNISERVE_KERNEL_GATHER_A
+#ifdef EVOSERVE_KERNEL_GATHER_A
 extern "C" __global__ void __launch_bounds__(256) gather_a_sm100(
     const uint8_t* __restrict__ x_codes,
     const uint8_t* __restrict__ x_scales,
@@ -568,8 +568,8 @@ extern "C" __global__ void __launch_bounds__(256) gather_a_sm100(
     int64_t depth,
     int64_t held,
     int64_t capacity) {
-  static constexpr int TOP = UNISERVE_TOP;
-  static constexpr int BLOCK_M = UNISERVE_BLOCK_M;
+  static constexpr int TOP = EVOSERVE_TOP;
+  static constexpr int BLOCK_M = EVOSERVE_BLOCK_M;
 
   const int block = blockIdx.x;
   if (aligned_ptr[held + capacity + block] < 0) {
@@ -617,8 +617,8 @@ extern "C" __global__ void __launch_bounds__(256) gather_a_sm100(
 //    Supports `inter % 64 == 0` (including TP4 `inter = 576` with stacked
 //    `BOX1=64` half tile) and zero local stack/spills.
 // ============================================================================
-#ifdef UNISERVE_KERNEL_EXPERT_UP
-extern "C" __global__ void __launch_bounds__(192, UNISERVE_MIN_CTAS) expert_up_sm100(
+#ifdef EVOSERVE_KERNEL_EXPERT_UP
+extern "C" __global__ void __launch_bounds__(192, EVOSERVE_MIN_CTAS) expert_up_sm100(
     const uint8_t* __restrict__ g_codes_ptr,
     const uint8_t* __restrict__ g_scales_ptr,
     const int32_t* __restrict__ aligned_ptr,
@@ -634,9 +634,9 @@ extern "C" __global__ void __launch_bounds__(192, UNISERVE_MIN_CTAS) expert_up_s
     int64_t held,
     int64_t capacity,
     int64_t num_tiles) {
-  static constexpr int TOP = UNISERVE_TOP;
-  static constexpr int BLOCK_M = UNISERVE_BLOCK_M;
-  static constexpr int STAGES = UNISERVE_STAGES;
+  static constexpr int TOP = EVOSERVE_TOP;
+  static constexpr int BLOCK_M = EVOSERVE_BLOCK_M;
+  static constexpr int STAGES = EVOSERVE_STAGES;
   static constexpr int HALVES = BLOCK_M / 16;
 
   static constexpr uint32_t N_BITS = (BLOCK_M == 32) ? 0x00080000u : 0x00040000u;
@@ -1018,9 +1018,9 @@ extern "C" __global__ void __launch_bounds__(192, UNISERVE_MIN_CTAS) expert_up_s
 // 3b. 7-warp direct-A-load persistent `tcgen05` Expert Up (`SPLIT_K = 1` or
 //     `SPLIT_K > 1` low-BS) — zero `gather_a`, zero stack/spills!
 // ============================================================================
-#if defined(UNISERVE_KERNEL_EXPERT_UP_DIRECT) || defined(UNISERVE_KERNEL_EXPERT_UP_DIRECT_SK)
-#ifdef UNISERVE_KERNEL_EXPERT_UP_DIRECT
-extern "C" __global__ void __launch_bounds__(224, UNISERVE_MIN_CTAS) expert_up_direct_sm100(
+#if defined(EVOSERVE_KERNEL_EXPERT_UP_DIRECT) || defined(EVOSERVE_KERNEL_EXPERT_UP_DIRECT_SK)
+#ifdef EVOSERVE_KERNEL_EXPERT_UP_DIRECT
+extern "C" __global__ void __launch_bounds__(224, EVOSERVE_MIN_CTAS) expert_up_direct_sm100(
     const uint8_t* __restrict__ x_codes_ptr,
     const uint8_t* __restrict__ x_scales_ptr,
     const int32_t* __restrict__ aligned_ptr,
@@ -1039,7 +1039,7 @@ extern "C" __global__ void __launch_bounds__(224, UNISERVE_MIN_CTAS) expert_up_d
   static constexpr int SPLIT_K = 1;
   float* part_ptr = nullptr;
 #else
-extern "C" __global__ void __launch_bounds__(224, UNISERVE_MIN_CTAS) expert_up_direct_sk_sm100(
+extern "C" __global__ void __launch_bounds__(224, EVOSERVE_MIN_CTAS) expert_up_direct_sk_sm100(
     const uint8_t* __restrict__ x_codes_ptr,
     const uint8_t* __restrict__ x_scales_ptr,
     const int32_t* __restrict__ aligned_ptr,
@@ -1052,15 +1052,15 @@ extern "C" __global__ void __launch_bounds__(224, UNISERVE_MIN_CTAS) expert_up_d
     int64_t held,
     int64_t capacity,
     int64_t num_tiles) {
-  static constexpr int SPLIT_K = UNISERVE_SPLIT_K;
+  static constexpr int SPLIT_K = EVOSERVE_SPLIT_K;
   const int32_t* routes_ptr = nullptr;
   uint8_t* h_codes_ptr = nullptr;
   uint8_t* h_scales_ptr = nullptr;
   float limit = 0.0f;
 #endif
-  static constexpr int TOP = UNISERVE_TOP;
-  static constexpr int BLOCK_M = UNISERVE_BLOCK_M;
-  static constexpr int STAGES = UNISERVE_STAGES;
+  static constexpr int TOP = EVOSERVE_TOP;
+  static constexpr int BLOCK_M = EVOSERVE_BLOCK_M;
+  static constexpr int STAGES = EVOSERVE_STAGES;
   static constexpr int HALVES = BLOCK_M / 16;
 
   static constexpr uint32_t N_BITS = (BLOCK_M == 32) ? 0x00080000u : 0x00040000u;
@@ -1517,7 +1517,7 @@ extern "C" __global__ void __launch_bounds__(224, UNISERVE_MIN_CTAS) expert_up_d
 // ============================================================================
 // 3c. Split-K reduction + SwiGLU + per-32 E4M3 quantization for low-BS ExpertUp
 // ============================================================================
-#ifdef UNISERVE_KERNEL_EXPERT_UP_SK_REDUCE
+#ifdef EVOSERVE_KERNEL_EXPERT_UP_SK_REDUCE
 extern "C" __global__ void __launch_bounds__(256) expert_up_sk_reduce_sm100(
     const float* __restrict__ part_ptr,
     const int32_t* __restrict__ aligned_ptr,
@@ -1528,9 +1528,9 @@ extern "C" __global__ void __launch_bounds__(256) expert_up_sk_reduce_sm100(
     float limit,
     int64_t held,
     int64_t capacity) {
-  static constexpr int TOP = UNISERVE_TOP;
-  static constexpr int BLOCK_M = UNISERVE_BLOCK_M;
-  static constexpr int SPLIT_K = UNISERVE_SPLIT_K;
+  static constexpr int TOP = EVOSERVE_TOP;
+  static constexpr int BLOCK_M = EVOSERVE_BLOCK_M;
+  static constexpr int SPLIT_K = EVOSERVE_SPLIT_K;
 
   const int slot = blockIdx.x;
   if (aligned_ptr[held + capacity + (slot / BLOCK_M)] < 0) {
@@ -1584,8 +1584,8 @@ extern "C" __global__ void __launch_bounds__(256) expert_up_sk_reduce_sm100(
 //    race-free dedicated `mb_last` boundary guard on the single last row of the
 //    weight tensor (`total_w_rows - 1`), zero stack/spills!
 // ============================================================================
-#ifdef UNISERVE_KERNEL_EXPERT_DN
-extern "C" __global__ void __launch_bounds__(192, UNISERVE_MIN_CTAS) expert_dn_sm100(
+#ifdef EVOSERVE_KERNEL_EXPERT_DN
+extern "C" __global__ void __launch_bounds__(192, EVOSERVE_MIN_CTAS) expert_dn_sm100(
     const uint8_t* __restrict__ h_codes_ptr,
     const uint8_t* __restrict__ h_scales_ptr,
     const int32_t* __restrict__ aligned_ptr,
@@ -1598,8 +1598,8 @@ extern "C" __global__ void __launch_bounds__(192, UNISERVE_MIN_CTAS) expert_dn_s
     int64_t held,
     int64_t capacity,
     int64_t num_tiles) {
-  static constexpr int BLOCK_M = UNISERVE_BLOCK_M;
-  static constexpr int STAGES = UNISERVE_STAGES;
+  static constexpr int BLOCK_M = EVOSERVE_BLOCK_M;
+  static constexpr int STAGES = EVOSERVE_STAGES;
   static constexpr int HALVES = BLOCK_M / 16;
 
   static constexpr uint32_t N_BITS = (BLOCK_M == 32) ? 0x00080000u : 0x00040000u;
@@ -1970,8 +1970,8 @@ extern "C" __global__ void __launch_bounds__(192, UNISERVE_MIN_CTAS) expert_dn_s
 //      all decode / verify M <= 512: 0.354 ms @ BS=1, 0.567 ms @ BS=128 / 40L!)
 //    Zero stack frame, zero spills!
 // ============================================================================
-#if defined(UNISERVE_KERNEL_SHARED_UP) || defined(UNISERVE_KERNEL_SHARED_UP_SK)
-#ifdef UNISERVE_KERNEL_SHARED_UP
+#if defined(EVOSERVE_KERNEL_SHARED_UP) || defined(EVOSERVE_KERNEL_SHARED_UP_SK)
+#ifdef EVOSERVE_KERNEL_SHARED_UP
 extern "C" __global__ void __launch_bounds__(192, 3) shared_up_swiglu_quant_sm100(
     const uint8_t* __restrict__ a_ptr,
     const uint8_t* __restrict__ a_sc_ptr,
@@ -2006,8 +2006,8 @@ extern "C" __global__ void __launch_bounds__(192, 3) shared_up_sk_sm100(
   uint8_t* h_scales_ptr = nullptr;
   float limit = 0.0f;
 #endif
-  static constexpr int BM = UNISERVE_BM;
-  static constexpr int STAGES = UNISERVE_STAGES;
+  static constexpr int BM = EVOSERVE_BM;
+  static constexpr int STAGES = EVOSERVE_STAGES;
   static constexpr int ACC_COLS = (BM < 32) ? 32 : BM;
   static constexpr int TMEM_COLS = 128;
   static constexpr uint32_t N_BITS = static_cast<uint32_t>(BM / 8) << 17;
@@ -2304,7 +2304,7 @@ extern "C" __global__ void __launch_bounds__(192, 3) shared_up_sk_sm100(
 }
 #endif
 
-#ifdef UNISERVE_KERNEL_SHARED_SWIGLU_REDUCE
+#ifdef EVOSERVE_KERNEL_SHARED_SWIGLU_REDUCE
 extern "C" __global__ void __launch_bounds__(256) shared_swiglu_quant_reduce_sm100(
     const float* __restrict__ part_ptr,
     uint8_t* __restrict__ h_codes_ptr,
@@ -2359,7 +2359,7 @@ extern "C" __global__ void __launch_bounds__(256) shared_swiglu_quant_reduce_sm1
 //    (supports `depth % 64 == 0`, e.g. 576/1152/2304, and `TOP = 6` or `3`).
 //    Zero stack frame, zero spills!
 // ============================================================================
-#ifdef UNISERVE_KERNEL_SHARED_DOWN_COMBINE
+#ifdef EVOSERVE_KERNEL_SHARED_DOWN_COMBINE
 extern "C" __global__ void __launch_bounds__(192, 3) shared_down_combine_sm100(
     const uint8_t* __restrict__ a_ptr,
     const uint8_t* __restrict__ a_sc_ptr,
@@ -2371,9 +2371,9 @@ extern "C" __global__ void __launch_bounds__(192, 3) shared_down_combine_sm100(
     int64_t rows,
     int64_t width,
     int64_t depth) {
-  static constexpr int BM = UNISERVE_BM;
-  static constexpr int STAGES = UNISERVE_STAGES;
-  static constexpr int TOP = UNISERVE_TOP;
+  static constexpr int BM = EVOSERVE_BM;
+  static constexpr int STAGES = EVOSERVE_STAGES;
+  static constexpr int TOP = EVOSERVE_TOP;
   static constexpr int ACC_STRIDE = (BM < 32) ? 32 : BM;
   static constexpr int TMEM_COLS = (BM == 64) ? 256 : 128;
   static constexpr uint32_t N_BITS = static_cast<uint32_t>(BM / 8) << 17;

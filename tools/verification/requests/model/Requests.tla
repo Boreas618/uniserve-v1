@@ -1,6 +1,6 @@
 ------------------------------ MODULE Requests ------------------------------
 (***************************************************************************)
-(* The design model of UniServe's Requests machine                         *)
+(* The design model of EvoServe's Requests machine                         *)
 (* (specs/core.md §2.2, §6.2; specs/design.md §6.4, §8.4, §11).            *)
 (*                                                                         *)
 (* Requests lives in the state-holding daemon: it holds every request's    *)

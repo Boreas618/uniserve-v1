@@ -8,9 +8,9 @@
 //! each chosen expert to the slot the deployment's expert order puts it in, and a rank holds
 //! the slots `first .. first + held`.
 
-use uniserve::checkpoint::{Layout, Rows, Tiles};
-use uniserve::kernel::{Arg, Op, listed};
-use uniserve::tensor::Tensor;
+use evoserve::checkpoint::{Layout, Rows, Tiles};
+use evoserve::kernel::{Arg, Op, listed};
+use evoserve::tensor::Tensor;
 
 /// Each token's `top` experts and their weights, by slot:
 ///
@@ -52,7 +52,7 @@ impl Op for TopkSoftmax {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<TopkSoftmaxArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<TopkSoftmaxArgs<'a>> {
         let [scores, top, renormalize, slots, block, ids, weights] = listed(Self::NAME, arguments)?;
         Ok(TopkSoftmaxArgs {
             scores: scores.read()?,
@@ -132,7 +132,7 @@ impl Op for FusedMoe {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<FusedMoeArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<FusedMoeArgs<'a>> {
         let [
             hidden,
             up_gate,
@@ -223,7 +223,7 @@ impl Op for SparseExperts {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<SparseExpertsArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<SparseExpertsArgs<'a>> {
         let [
             hidden,
             scores,
@@ -293,7 +293,7 @@ impl Op for SharedExpertAdd {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<SharedExpertAddArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<SharedExpertAddArgs<'a>> {
         let [gate, up, router_gate, weight, target] = listed(Self::NAME, arguments)?;
         Ok(SharedExpertAddArgs {
             gate: gate.read()?,
@@ -326,7 +326,7 @@ impl Op for SigmoidGatedAdd {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> uniserve::Result<SigmoidGatedAddArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<SigmoidGatedAddArgs<'a>> {
         let [update, gate, target] = listed(Self::NAME, arguments)?;
         Ok(SigmoidGatedAddArgs {
             update: update.read()?,

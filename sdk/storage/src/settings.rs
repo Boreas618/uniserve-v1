@@ -104,7 +104,7 @@ pub struct ServerSettings {
     /// The transports a handoff's pages may cross hosts by, which the KV program's handoff hook
     /// chooses among: NIXL (`nixl`) and Mooncake Transfer Engine (`mooncake`). Default
     /// `["nixl"]`.
-    pub handoff_transports: Vec<uniserve::kv::Transport>,
+    pub handoff_transports: Vec<evoserve::kv::Transport>,
     /// How long a process the server shot down, or an engine's process it follows, may take
     /// after its exit to leave every GPU whose storage it held, in seconds: past it the
     /// shoot-down fails (the GPU needs a reset) and the requests that waited for it fail.
@@ -130,7 +130,7 @@ impl Default for ServerSettings {
             shoot_down_s: 60,
             directory: None,
             directory_period_ms: 1000,
-            handoff_transports: vec![uniserve::kv::Transport::Nixl],
+            handoff_transports: vec![evoserve::kv::Transport::Nixl],
         }
     }
 }
@@ -309,8 +309,8 @@ mod tests {
             directory: Some("10.0.0.1:7100".parse().unwrap()),
             directory_period_ms: 250,
             handoff_transports: vec![
-                uniserve::kv::Transport::Nixl,
-                uniserve::kv::Transport::Mooncake,
+                evoserve::kv::Transport::Nixl,
+                evoserve::kv::Transport::Mooncake,
             ],
             ..serving.clone()
         };
@@ -322,7 +322,7 @@ mod tests {
                 ..serving.clone()
             },
             ServerSettings {
-                transfer_calibration: Some("/etc/uniserve/calibration.json".into()),
+                transfer_calibration: Some("/etc/evoserve/calibration.json".into()),
                 ..serving.clone()
             },
             ServerSettings {

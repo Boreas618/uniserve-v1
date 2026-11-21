@@ -180,7 +180,7 @@ __device__ __forceinline__ bool has_neg_zero_u4(uint4 v) {
 // residual` in FP32, and finishes with a 1-barrier RMSNorm. Eliminates the local staging copy,
 // GPU-wide arrival barrier, NVSwitch flag round-trip, and second `multimem.ld_reduce` round-trip.
 template <int NRanks>
-__global__ void __launch_bounds__(256) uniserve_ar_add_rms_norm_lamport_narrow_bf16(
+__global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_narrow_bf16(
     const void* __restrict__ src_ptr,
     void* __restrict__ residual_ptr,
     const void* __restrict__ weight_ptr,
@@ -425,7 +425,7 @@ __global__ void __launch_bounds__(256) uniserve_ar_add_rms_norm_lamport_narrow_b
 // ~10K registers/SM (~15% of the SM register file), preserving full Blackwell PDL overlap with
 // adjacent `o_proj`/`down_proj` and `qkv_proj`/`gate_up_proj` GEMMs across BS=1..128.
 // Launched with `gridDim.x` the entry's CTA count, as every kernel of the module.
-extern "C" __global__ void __launch_bounds__(256) uniserve_ar_add_rms_norm_oneshot_narrow_bf16(
+extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_oneshot_narrow_bf16(
     const void* __restrict__ src_ptr,
     void* __restrict__ residual_ptr,
     const void* __restrict__ weight_ptr,
@@ -636,7 +636,7 @@ extern "C" __global__ void __launch_bounds__(256) uniserve_ar_add_rms_norm_onesh
 
 // General wide 1-shot NVSwitch `multimem` BF16 All-Reduce + AddRmsNorm (`bytes <= 2 MiB`,
 // `2048 < hidden <= 8192`, `hidden % 8 == 0`).
-extern "C" __global__ void __launch_bounds__(256) uniserve_ar_add_rms_norm_oneshot_bf16(
+extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_oneshot_bf16(
     const void* __restrict__ src_ptr,
     void* __restrict__ residual_ptr,
     const void* __restrict__ weight_ptr,
@@ -771,7 +771,7 @@ extern "C" __global__ void __launch_bounds__(256) uniserve_ar_add_rms_norm_onesh
 // Fused 2-shot NVSwitch `multimem` BF16 All-Reduce + AddRmsNorm (`2 MiB < bytes <= 24 MiB`,
 // `hidden <= 2048`, `hidden % 8 == 0`): dedicated warp-per-row prefill kernel (8 warps/CTA =
 // 1,024 independent warps, zero CTA barriers during normalization, ~22K regs/SM).
-extern "C" __global__ void __launch_bounds__(256) uniserve_ar_add_rms_norm_twoshot_warp_bf16(
+extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_twoshot_warp_bf16(
     const void* __restrict__ src_ptr,
     void* __restrict__ residual_ptr,
     const void* __restrict__ weight_ptr,
@@ -918,7 +918,7 @@ extern "C" __global__ void __launch_bounds__(256) uniserve_ar_add_rms_norm_twosh
 
 // General wide 2-shot NVSwitch `multimem` BF16 All-Reduce + AddRmsNorm (`2 MiB < bytes <= 24 MiB`,
 // `2048 < hidden <= 8192`, chunked by whole rows by the caller when payloads exceed 24 MiB).
-extern "C" __global__ void __launch_bounds__(256) uniserve_ar_add_rms_norm_twoshot_bf16(
+extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_twoshot_bf16(
     const void* __restrict__ src_ptr,
     void* __restrict__ residual_ptr,
     const void* __restrict__ weight_ptr,
@@ -1106,7 +1106,7 @@ constexpr int64_t kNarrowHidden = 2048;
 // The most CTAs a launch takes, at most one a multiprocessor.
 constexpr int kMaxCtas = 128;
 
-int32_t refuse(uniserve_all_reduce_add_rms_norm_call* call, const char* message) {
+int32_t refuse(evoserve_all_reduce_add_rms_norm_call* call, const char* message) {
   std::snprintf(call->error, sizeof(call->error), "%s", message);
   return 1;
 }
@@ -1149,7 +1149,7 @@ cudaError_t launch_pdl(void (*kernel)(Args...), int grid, cudaStream_t stream, A
   return cudaLaunchKernelEx(&config, kernel, args...);
 }
 
-int32_t launch(uniserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream) {
+int32_t launch(evoserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream) {
   if (call->rows <= 0) {
     return 0;
   }
@@ -1197,9 +1197,9 @@ int32_t launch(uniserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream)
     auto* uc_init_flag = reinterpret_cast<uint64_t*>(uc + kFlagOffset + kLamportInitFlagOffset);
     auto* lstate = reinterpret_cast<uint64_t*>(local + kLamportLocalOffset);
     auto kernel = call->ranks == 2
-                      ? uniserve_ar_add_rms_norm_lamport_narrow_bf16<2>
-                      : (call->ranks == 4 ? uniserve_ar_add_rms_norm_lamport_narrow_bf16<4>
-                                          : uniserve_ar_add_rms_norm_lamport_narrow_bf16<8>);
+                      ? evoserve_ar_add_rms_norm_lamport_narrow_bf16<2>
+                      : (call->ranks == 4 ? evoserve_ar_add_rms_norm_lamport_narrow_bf16<4>
+                                          : evoserve_ar_add_rms_norm_lamport_narrow_bf16<8>);
     cudaError_t status = launch_pdl(
         kernel, lamport_grid, stream, static_cast<const void*>(call->x), call->residual,
         static_cast<const void*>(call->weight), call->out, uc_lamport, mc_lamport, mc_init_flag,
@@ -1215,8 +1215,8 @@ int32_t launch(uniserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream)
     // scheduling and atomic contention on small decode/verify batches while
     // keeping `state_ptr[16]` aligned to `seq * grid`.
     const int oneshot_grid = call->rows < grid ? static_cast<int>(call->rows) : grid;
-    auto kernel = call->hidden <= kNarrowHidden ? uniserve_ar_add_rms_norm_oneshot_narrow_bf16
-                                                : uniserve_ar_add_rms_norm_oneshot_bf16;
+    auto kernel = call->hidden <= kNarrowHidden ? evoserve_ar_add_rms_norm_oneshot_narrow_bf16
+                                                : evoserve_ar_add_rms_norm_oneshot_bf16;
     cudaError_t status = launch_pdl(
         kernel, oneshot_grid, stream, static_cast<const void*>(call->x), call->residual,
         static_cast<const void*>(call->weight), call->out, static_cast<void*>(uc),
@@ -1233,8 +1233,8 @@ int32_t launch(uniserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream)
     const int64_t rows = call->rows - first < chunk_rows ? call->rows - first : chunk_rows;
     const int64_t offset = first * row_bytes;
     auto kernel = call->hidden <= kNarrowHidden && rows >= 2 * grid
-                      ? uniserve_ar_add_rms_norm_twoshot_warp_bf16
-                      : uniserve_ar_add_rms_norm_twoshot_bf16;
+                      ? evoserve_ar_add_rms_norm_twoshot_warp_bf16
+                      : evoserve_ar_add_rms_norm_twoshot_bf16;
     cudaError_t status = launch_pdl(
         kernel, grid, stream, static_cast<const void*>(static_cast<const char*>(call->x) + offset),
         static_cast<void*>(static_cast<char*>(call->residual) + offset),
@@ -1254,7 +1254,7 @@ int32_t launch(uniserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream)
 }  // namespace
 
 /// The module's entry: the launch, and an exception turned into a message.
-extern "C" int32_t uniserve_launch(uniserve_all_reduce_add_rms_norm_call* call, void* stream) {
+extern "C" int32_t evoserve_launch(evoserve_all_reduce_add_rms_norm_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }

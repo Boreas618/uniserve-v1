@@ -123,7 +123,7 @@ pub(crate) struct Request {
     /// Whether the step can form its next token call as far as the request itself goes.
     pub callable: bool,
     /// For a request that imports a lend, how its full pages arrive, as the KV program chose.
-    pub path: Option<uniserve::kv::Path>,
+    pub path: Option<evoserve::kv::Path>,
 }
 
 /// Whether a call of `function` is a device token call on any worker group in `groups`.
@@ -522,7 +522,7 @@ impl Request {
     /// Whether the banned tokens of the request's next row depend on the outcome of its steps in
     /// flight: under the `min_tokens` floor that a verification in flight may or may not have
     /// reached, or with words it bans, which tokens still on the device may complete. The host
-    /// states a row's bans, so such a row waits until the steps land (`uniserve::progress`: a row
+    /// states a row's bans, so such a row waits until the steps land (`evoserve::progress`: a row
     /// whose inputs the host computes is issued once they are known).
     pub(crate) fn bans_await_landing(&self, groups: &[WorkerGroup]) -> bool {
         let Some(request) = self.generation() else {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bidirectional TLC -> Rust cross-check driver for `uniserve-core` machines.
+"""Bidirectional TLC -> Rust cross-check driver for `evoserve-core` machines.
 
 Generates genuine TLA+ behaviours via `tlc_sim.py` (`tla2tools.jar -simulate`),
 compiles a Rust driver directly against the shipped `core/src/` modules,
@@ -276,9 +276,9 @@ impl<'a> JParser<'a> {
 
 REGISTRY_DRIVER_RS = RUST_JSON_PARSER + r"""
 use std::collections::{BTreeMap, BTreeSet};
-use uniserve_core::fault::Fault;
-use uniserve_core::handles::{Access, Handle, Handles};
-use uniserve_core::registry::{Binding, Registry};
+use evoserve_core::fault::Fault;
+use evoserve_core::handles::{Access, Handle, Handles};
+use evoserve_core::registry::{Binding, Registry};
 
 const REG_IFACE: &str = "Op";
 
@@ -637,8 +637,8 @@ fn main() {
 
 REQUESTS_DRIVER_RS = RUST_JSON_PARSER + r"""
 use std::collections::{BTreeMap, BTreeSet};
-use uniserve_core::machine::{Machine, drain};
-use uniserve_core::requests::{Input, Output, RankId, RecordState, Requests, Token};
+use evoserve_core::machine::{Machine, drain};
+use evoserve_core::requests::{Input, Output, RankId, RecordState, Requests, Token};
 
 fn id_map(values: &[String]) -> BTreeMap<String, u64> {
     let mut m = BTreeMap::new();
@@ -978,7 +978,7 @@ def compile_driver(
         hazards=(),
     )
     rust_hazards.copy_core_subset(dummy_model, src_dir)
-    core_rlib = tmp_path / "libuniserve_core.rlib"
+    core_rlib = tmp_path / "libevoserve_core.rlib"
     res_lib = subprocess.run(
         [
             rustc,
@@ -986,7 +986,7 @@ def compile_driver(
             "-C",
             "panic=abort",
             "--crate-type=rlib",
-            "--crate-name=uniserve_core",
+            "--crate-name=evoserve_core",
             # The verification build: a trace states responses the machine did not hand out.
             "--cfg",
             'feature="verification"',
@@ -1025,7 +1025,7 @@ def compile_driver(
             "-L",
             f"dependency={tmp_path}",
             "--extern",
-            f"uniserve_core={core_rlib}",
+            f"evoserve_core={core_rlib}",
             str(drv_rs),
             "-o",
             str(drv_bin),

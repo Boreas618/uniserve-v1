@@ -25,12 +25,12 @@ const KERNELS: &[u8] = include_bytes!("fixtures/kernels.ptx");
 #[test]
 #[ignore = "child helper invoked by writing_a_read_only_shared_block_faults_and_keeps_bytes"]
 fn v1_fault_writer_child() {
-    let Ok(raw_fd_str) = std::env::var("UNISERVE_V1_FD") else {
+    let Ok(raw_fd_str) = std::env::var("EVOSERVE_V1_FD") else {
         return;
     };
     let raw_fd: i32 = raw_fd_str.parse().expect("valid inherited fd");
-    let bytes: usize = std::env::var("UNISERVE_V1_BYTES")
-        .expect("UNISERVE_V1_BYTES")
+    let bytes: usize = std::env::var("EVOSERVE_V1_BYTES")
+        .expect("EVOSERVE_V1_BYTES")
         .parse()
         .expect("valid byte length");
 
@@ -125,8 +125,8 @@ fn writing_a_read_only_shared_block_faults_and_keeps_bytes() {
             "--ignored",
             "--nocapture",
         ])
-        .env("UNISERVE_V1_FD", child_fd.to_string())
-        .env("UNISERVE_V1_BYTES", granularity.to_string())
+        .env("EVOSERVE_V1_FD", child_fd.to_string())
+        .env("EVOSERVE_V1_BYTES", granularity.to_string())
         .status()
         .expect("spawn V1 fault writer child");
     // SAFETY: parent closes its duplicated copy after child exits.

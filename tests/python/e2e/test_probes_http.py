@@ -43,10 +43,10 @@ from typing import Any
 
 import httpx
 import pytest
-from uniserve_testing import admin, chat, packages
-from uniserve_testing.assets import CHECKPOINTS
-from uniserve_testing.deployments import Deployments
-from uniserve_testing.servers import Server
+from evoserve_testing import admin, chat, packages
+from evoserve_testing.assets import CHECKPOINTS
+from evoserve_testing.deployments import Deployments
+from evoserve_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,
@@ -94,7 +94,7 @@ SAMPLE = re.compile(
 
 #: A probe of two functions inside the model's `forward`, by their symbols in
 #: the deployment's module.
-FORWARD_TIME = """use uniserve::prelude::*;
+FORWARD_TIME = """use evoserve::prelude::*;
 
 struct ForwardTime;
 
@@ -128,7 +128,7 @@ def forward_time(directory: Path, repository: Path) -> Path:
         'version = "0.1.0"\n'
         'edition = "2024"\n\n'
         "[dependencies]\n"
-        f'uniserve = {{ path = "{repository / "sdk" / "uniserve"}" }}\n'
+        f'evoserve = {{ path = "{repository / "sdk" / "evoserve"}" }}\n'
     )
     (crate / "src" / "lib.rs").write_text(FORWARD_TIME)
     return crate
@@ -156,7 +156,7 @@ def dependencies(repository: Path, *names: str) -> dict[str, Any]:
     packages `names` of the tree's ``packages`` directory.
     """  # noqa: D205
     stated: dict[str, Any] = {
-        "uniserve": {"path": str(repository / "sdk" / "uniserve")}
+        "evoserve": {"path": str(repository / "sdk" / "evoserve")}
     }
     for name in names:
         stated[name] = {"path": str(packages.package_dir(repository, name))}
@@ -356,7 +356,7 @@ def test_a_probe_is_a_package_attached_and_detached_by_an_update(
                     {
                         k: built_in[k]
                         for k in sorted(built_in)
-                        if not k.startswith("uniserve_")
+                        if not k.startswith("evoserve_")
                     }
                 ),
             )
@@ -375,7 +375,7 @@ def test_a_probe_is_a_package_attached_and_detached_by_an_update(
             lines = [
                 line
                 for line in attached.output.splitlines()
-                if "uniserve: probes:" in line
+                if "evoserve: probes:" in line
             ]
             assert lines, attached.output
             assert "before and after the switch" in attached.output, (

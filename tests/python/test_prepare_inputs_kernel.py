@@ -3,7 +3,7 @@
 Every step's inputs come from the requests' progress on the device: a staged
 row takes its prompt tokens and positions, any other row its next token and
 its proposals, at its length's cache positions, its page table's cache slots
-and its stream's draws (``uniserve::progress``). The draws are the base's
+and its stream's draws (``evoserve::progress``). The draws are the base's
 Philox addressing (``backends/engine/src/batch/philox.rs``), checked here
 against the Random123 known-answer vectors the base's own test states.
 """

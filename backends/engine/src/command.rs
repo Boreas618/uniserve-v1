@@ -1,7 +1,7 @@
-//! The `engine` command of the `uniserve` executable: a node's main process for one epoch.
+//! The `engine` command of the `evoserve` executable: a node's main process for one epoch.
 //!
 //! A node's daemon starts every engine process from its own image (`/proc/self/exe`), as
-//! `uniserve engine --launch FD ... --lifeline FD`: the launch is an inherited descriptor of a
+//! `evoserve engine --launch FD ... --lifeline FD`: the launch is an inherited descriptor of a
 //! sealed file holding the process's [`proto::config::EngineArgs`] (`proto::LAUNCH_OPTION`), and
 //! the lifeline the read end of a pipe whose write end the daemon holds
 //! (`proto::LIFELINE_OPTION`). The process serves until its daemon commands it down, the epoch
@@ -10,7 +10,7 @@
 //! supplies [`proto::ENGINE_RUNTIME_ENV`] in the spawned child environment before execution.
 //!
 //! The engine names no concrete model and holds no hardcoded family list:
-//! checkpoints resolve dynamically from `uniserve-builtins` and the deployment module.
+//! checkpoints resolve dynamically from `evoserve-builtins` and the deployment module.
 
 use anyhow::{Context as _, Result};
 use service::{exit_reason, logging};

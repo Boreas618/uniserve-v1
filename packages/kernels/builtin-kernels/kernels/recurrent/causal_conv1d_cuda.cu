@@ -17,39 +17,39 @@
 #include <cmath>
 #include <cstdint>
 
-#ifndef UNISERVE_DTYPE
-#define UNISERVE_DTYPE 1  // 0 = fp32, 1 = bf16, 2 = fp16
+#ifndef EVOSERVE_DTYPE
+#define EVOSERVE_DTYPE 1  // 0 = fp32, 1 = bf16, 2 = fp16
 #endif
-#ifndef UNISERVE_WIDTH
-#define UNISERVE_WIDTH 4
+#ifndef EVOSERVE_WIDTH
+#define EVOSERVE_WIDTH 4
 #endif
-#ifndef UNISERVE_DILATION
-#define UNISERVE_DILATION 1
+#ifndef EVOSERVE_DILATION
+#define EVOSERVE_DILATION 1
 #endif
-#ifndef UNISERVE_ACTIVATION
-#define UNISERVE_ACTIVATION 1
+#ifndef EVOSERVE_ACTIVATION
+#define EVOSERVE_ACTIVATION 1
 #endif
 
 namespace {
 
-#if UNISERVE_DTYPE == 0
+#if EVOSERVE_DTYPE == 0
 using elem_t = float;
 __device__ __forceinline__ float to_f32(elem_t v) { return v; }
 __device__ __forceinline__ elem_t from_f32(float v) { return v; }
-#elif UNISERVE_DTYPE == 1
+#elif EVOSERVE_DTYPE == 1
 using elem_t = __nv_bfloat16;
 __device__ __forceinline__ float to_f32(elem_t v) { return __bfloat162float(v); }
 __device__ __forceinline__ elem_t from_f32(float v) { return __float2bfloat16(v); }
-#elif UNISERVE_DTYPE == 2
+#elif EVOSERVE_DTYPE == 2
 using elem_t = __half;
 __device__ __forceinline__ float to_f32(elem_t v) { return __half2float(v); }
 __device__ __forceinline__ elem_t from_f32(float v) { return __float2half(v); }
 #endif
 
-constexpr int kWidth = UNISERVE_WIDTH;
-constexpr int kDilation = UNISERVE_DILATION;
+constexpr int kWidth = EVOSERVE_WIDTH;
+constexpr int kDilation = EVOSERVE_DILATION;
 constexpr int kHistory = (kWidth - 1) * kDilation;
-constexpr bool kActivation = (UNISERVE_ACTIVATION != 0);
+constexpr bool kActivation = (EVOSERVE_ACTIVATION != 0);
 
 __device__ __forceinline__ float maybe_silu(float x) {
   if constexpr (kActivation) {
@@ -128,7 +128,7 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
 
   float w[kWidth];
   if (in_bounds) {
-#if UNISERVE_DTYPE == 1
+#if EVOSERVE_DTYPE == 1
     if constexpr (kWidth == 4) {
       const uint2 raw = *reinterpret_cast<const uint2*>(weight_ptr + ch * 4);
       const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
@@ -366,7 +366,7 @@ extern "C" __global__ void causal_conv1d_prefill_out(
 
   const int64_t x_row_stride = static_cast<int64_t>(x_row_stride_i32);
   float w[kWidth];
-#if UNISERVE_DTYPE == 1
+#if EVOSERVE_DTYPE == 1
   if constexpr (kWidth == 4) {
     const uint2 raw = *reinterpret_cast<const uint2*>(weight_ptr + ch * 4);
     const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));

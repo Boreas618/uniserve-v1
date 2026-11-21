@@ -10,9 +10,9 @@
 
 use qwen3_vl::ProcessorConfig;
 use serde_json::{Map, Value, json};
-use uniserve::checkpoint::Checkpoint;
-use uniserve::processor::{Completion, Messages, Processor, Prompt as SdkPrompt, Refusal};
-use uniserve::{Error as SdkError, Result as SdkResult};
+use evoserve::checkpoint::Checkpoint;
+use evoserve::processor::{Completion, Messages, Processor, Prompt as SdkPrompt, Refusal};
+use evoserve::{Error as SdkError, Result as SdkResult};
 
 use super::Vocabulary;
 use super::prompt::present;

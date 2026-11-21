@@ -101,9 +101,9 @@ ENGINE_SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
 
 SCHEDULER_EXECUTOR_HARNESS_RS = r"""
 use std::collections::BTreeMap;
-use uniserve_core::fault::Fault;
-use uniserve_core::machine::{Machine, drain};
-use uniserve_core::scheduler::{
+use evoserve_core::fault::Fault;
+use evoserve_core::machine::{Machine, drain};
+use evoserve_core::scheduler::{
     Batch, BatchSeq, Budget, Executor, ExecutorInput, ExecutorOutput, Input, Output, Position,
     Scheduler, Unit, Work,
 };
@@ -652,7 +652,7 @@ def run_verus_law_case(
                 return False, f"FAIL  rust-hazard {label}: mutation setup error: {exc}"
 
         # Confirm the copy compiles cleanly with rustc.
-        core_rlib = tmp_path / "libuniserve_core.rlib"
+        core_rlib = tmp_path / "libevoserve_core.rlib"
         res_lib = subprocess.run(
             [
                 rustc,
@@ -660,7 +660,7 @@ def run_verus_law_case(
                 "-C",
                 "panic=abort",
                 "--crate-type=rlib",
-                "--crate-name=uniserve_core",
+                "--crate-name=evoserve_core",
                 "-Awarnings",
                 "-L",
                 f"dependency={deps}",

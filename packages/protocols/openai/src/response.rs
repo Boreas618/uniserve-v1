@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use uniserve::handler::{Failure, Output, Stop, Usage, http};
-use uniserve::request::Request;
+use evoserve::handler::{Failure, Output, Stop, Usage, http};
+use evoserve::request::Request;
 #[cfg(target_arch = "wasm32")]
-use uniserve::time::Instant;
+use evoserve::time::Instant;
 
 use crate::error::{document, failure, refusal};
 
@@ -124,12 +124,12 @@ pub(crate) fn wire(
     request: &Request,
     outputs: &[Output],
     response: &http::Response,
-) -> uniserve::handler::Response {
+) -> evoserve::handler::Response {
     if !request.is_streamed() {
-        return uniserve::handler::Response::finished(response.to_http1_bytes());
+        return evoserve::handler::Response::finished(response.to_http1_bytes());
     }
     if outputs.is_empty() {
-        return uniserve::handler::Response::more(response.to_http1_stream_head());
+        return evoserve::handler::Response::more(response.to_http1_stream_head());
     }
     let mut bytes = http::encode_chunk(response.bytes());
     let finished = outputs
@@ -137,23 +137,23 @@ pub(crate) fn wire(
         .any(|output| matches!(output, Output::Done(_) | Output::Failed(_)));
     if finished {
         bytes.extend_from_slice(http::FINAL_CHUNK);
-        return uniserve::handler::Response::finished(bytes);
+        return evoserve::handler::Response::finished(bytes);
     }
-    uniserve::handler::Response::more(bytes)
+    evoserve::handler::Response::more(bytes)
 }
 
 /// The response that fails its request with `failed` and ends it: for a stream whose head went
 /// out (`sse`), an error event, `[DONE]` and the terminal chunk; otherwise the error document.
-pub(crate) fn failed(failed: &Failure, sse: bool) -> uniserve::handler::Response {
+pub(crate) fn failed(failed: &Failure, sse: bool) -> evoserve::handler::Response {
     if !sse {
-        return uniserve::handler::Response::finished(failure(failed).to_http1_bytes());
+        return evoserve::handler::Response::finished(failure(failed).to_http1_bytes());
     }
     let mut body = Vec::new();
     event(&mut body, &document(failed));
     body.extend_from_slice(DONE);
     let mut bytes = http::encode_chunk(&body);
     bytes.extend_from_slice(http::FINAL_CHUNK);
-    uniserve::handler::Response::finished(bytes)
+    evoserve::handler::Response::finished(bytes)
 }
 
 /// The protocol state of type `T` that `request`'s last response kept ([`Request::state`]), or
@@ -168,7 +168,7 @@ pub(crate) fn kept<T: DeserializeOwned + Default>(request: &Request) -> Result<T
     if request.state().is_empty() {
         return Ok(T::default());
     }
-    uniserve::abi::decode(request.state()).map_err(|error| {
+    evoserve::abi::decode(request.state()).map_err(|error| {
         refusal(
             500,
             "server_error",
@@ -181,11 +181,11 @@ pub(crate) fn kept<T: DeserializeOwned + Default>(request: &Request) -> Result<T
 /// for the next step; a state that does not encode fails the request instead (`sse` as for
 /// [`failed`]).
 pub(crate) fn continuing<T: Serialize>(
-    response: uniserve::handler::Response,
+    response: evoserve::handler::Response,
     state: &T,
     sse: bool,
-) -> uniserve::handler::Response {
-    match uniserve::abi::encode(state) {
+) -> evoserve::handler::Response {
+    match evoserve::abi::encode(state) {
         Ok(state) => response.keeping(state),
         Err(error) => failed(
             &refusal(

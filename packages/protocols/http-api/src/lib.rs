@@ -1,7 +1,7 @@
 //! Byte-stream HTTP/1.1 API package.
 //!
 //! Replaces `crates/daemon/src/http/` (`axum`, `hyper`, `tower`, `httparse`) with a pure-Rust
-//! wasm32 [`Handler`](uniserve::handler::Handler) over raw connection bytes:
+//! wasm32 [`Handler`](evoserve::handler::Handler) over raw connection bytes:
 //! - `GET /health`
 //! - `GET /version`
 //! - `GET /metrics` -> [`telemetry::Prometheus`]
@@ -15,8 +15,8 @@ use openai::{Capabilities, ChatCompletions, Models, Videos};
 use serde_json::json;
 use sql_query::SqlQuery;
 use telemetry::Prometheus;
-use uniserve::handler::{Failure, Handler, Output, http};
-use uniserve::request::{Action, Request};
+use evoserve::handler::{Failure, Handler, Output, http};
+use evoserve::request::{Action, Request};
 
 /// Extra field tagging which sub-handler owns a computed request during `respond`.
 const ROUTE_EXTRA: &str = "http_api.route";
@@ -132,7 +132,7 @@ impl HttpApi {
     }
 
     /// Routes one parsed HTTP/1.1 request to either a compute [`Request`] or direct wire reply.
-    pub fn route(&self, req: &http::Request, raw_bytes: &[u8]) -> uniserve::Result<Request> {
+    pub fn route(&self, req: &http::Request, raw_bytes: &[u8]) -> evoserve::Result<Request> {
         if !self.authorized(req) {
             let resp = openai::failure(&Failure {
                 status: 401,
@@ -215,7 +215,7 @@ fn method_not_allowed(req: &http::Request) -> http::Response {
 }
 
 impl Handler for HttpApi {
-    fn accept(&self, bytes: &[u8]) -> uniserve::Result<Option<(usize, Request)>> {
+    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
         if let Some(nl) = bytes.iter().position(|&b| b == b'\n') {
             if nl == 0 || bytes[nl - 1] != b'\r' {
                 return Ok(Some((
@@ -245,9 +245,9 @@ impl Handler for HttpApi {
         Ok(Some((consumed, routed)))
     }
 
-    fn respond(&self, request: &Request, outputs: &[Output]) -> uniserve::handler::Response {
+    fn respond(&self, request: &Request, outputs: &[Output]) -> evoserve::handler::Response {
         if let Some(Action::Reply(bytes)) = request.action() {
-            return uniserve::handler::Response::finished(bytes.clone());
+            return evoserve::handler::Response::finished(bytes.clone());
         }
         match request.extra(ROUTE_EXTRA).as_deref() {
             Some("videos") => Videos.respond(request, outputs),
@@ -258,18 +258,18 @@ impl Handler for HttpApi {
 
 /// Registers the root byte-stream HTTP/1.1 API router.
 pub fn register() {
-    uniserve::register::handler("/", HttpApi::new());
+    evoserve::register::handler("/", HttpApi::new());
 }
 
 #[cfg(test)]
 mod tests {
-    use uniserve::handler::Usage;
-    use uniserve_core::connections::{Connections, Input, Output as ConnOutput, recorded};
-    use uniserve_core::machine::{Machine as _, drain};
+    use evoserve::handler::Usage;
+    use evoserve_core::connections::{Connections, Input, Output as ConnOutput, recorded};
+    use evoserve_core::machine::{Machine as _, drain};
 
     use super::*;
 
-    /// Lightweight end-to-end loopback test driving `HttpApi` over `uniserve_core::Connections`,
+    /// Lightweight end-to-end loopback test driving `HttpApi` over `evoserve_core::Connections`,
     /// verifying partial reads (`AcceptNeedMore`), pipelined HTTP/1.1 requests, daemon `exec`
     /// preservation, engine loss + stale generation rejection + restart, and HTTP/1.1 wire output.
     #[test]

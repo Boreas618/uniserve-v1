@@ -8,7 +8,7 @@ description = "A deployment whose schedule is the package `shortest-first`, whic
 
 [dependencies]
 shortest-first = { path = "../../../packages/schedules/shortest-first" }
-uniserve.workspace = true
+evoserve.workspace = true
 
 [lints]
 workspace = true

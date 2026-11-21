@@ -17,42 +17,42 @@
 #include <cmath>
 #include <cstdint>
 
-#ifndef UNISERVE_DTYPE
-#define UNISERVE_DTYPE 1  // 0 = fp32, 1 = bf16, 2 = fp16
+#ifndef EVOSERVE_DTYPE
+#define EVOSERVE_DTYPE 1  // 0 = fp32, 1 = bf16, 2 = fp16
 #endif
-#ifndef UNISERVE_STATE_DTYPE
-#define UNISERVE_STATE_DTYPE 0  // 0 = fp32, 1 = bf16
+#ifndef EVOSERVE_STATE_DTYPE
+#define EVOSERVE_STATE_DTYPE 0  // 0 = fp32, 1 = bf16
 #endif
-#ifndef UNISERVE_KEY_HEADS
-#define UNISERVE_KEY_HEADS 4
+#ifndef EVOSERVE_KEY_HEADS
+#define EVOSERVE_KEY_HEADS 4
 #endif
-#ifndef UNISERVE_VALUE_HEADS
-#define UNISERVE_VALUE_HEADS 8
+#ifndef EVOSERVE_VALUE_HEADS
+#define EVOSERVE_VALUE_HEADS 8
 #endif
-#ifndef UNISERVE_KEY_DIM
-#define UNISERVE_KEY_DIM 128
+#ifndef EVOSERVE_KEY_DIM
+#define EVOSERVE_KEY_DIM 128
 #endif
-#ifndef UNISERVE_VALUE_DIM
-#define UNISERVE_VALUE_DIM 128
+#ifndef EVOSERVE_VALUE_DIM
+#define EVOSERVE_VALUE_DIM 128
 #endif
-#ifndef UNISERVE_TILE_V
-#define UNISERVE_TILE_V 16
+#ifndef EVOSERVE_TILE_V
+#define EVOSERVE_TILE_V 16
 #endif
-#ifndef UNISERVE_VALUE_ROWS
-#define UNISERVE_VALUE_ROWS 0
+#ifndef EVOSERVE_VALUE_ROWS
+#define EVOSERVE_VALUE_ROWS 0
 #endif
 
 namespace {
 
-#if UNISERVE_DTYPE == 0
+#if EVOSERVE_DTYPE == 0
 using elem_t = float;
 __device__ __forceinline__ float to_f32(elem_t v) { return v; }
 __device__ __forceinline__ elem_t from_f32(float v) { return v; }
-#elif UNISERVE_DTYPE == 1
+#elif EVOSERVE_DTYPE == 1
 using elem_t = __nv_bfloat16;
 __device__ __forceinline__ float to_f32(elem_t v) { return __bfloat162float(v); }
 __device__ __forceinline__ elem_t from_f32(float v) { return __float2bfloat16(v); }
-#elif UNISERVE_DTYPE == 2
+#elif EVOSERVE_DTYPE == 2
 using elem_t = __half;
 __device__ __forceinline__ float to_f32(elem_t v) { return __half2float(v); }
 __device__ __forceinline__ elem_t from_f32(float v) { return __float2half(v); }
@@ -60,7 +60,7 @@ __device__ __forceinline__ elem_t from_f32(float v) { return __float2half(v); }
 
 // Recurrent state storage type in HBM (`float` or `__nv_bfloat16`). All inner-loop recurrence
 // state and arithmetic stay in FP32 registers; conversion occurs strictly at HBM load/store.
-#if UNISERVE_STATE_DTYPE == 0
+#if EVOSERVE_STATE_DTYPE == 0
 using state_t = float;
 __device__ __forceinline__ float state_to_f32(state_t v) { return v; }
 __device__ __forceinline__ state_t f32_to_state(float v) { return v; }
@@ -76,7 +76,7 @@ __device__ __forceinline__ float2 load_state2(const state_t* ptr) {
 __device__ __forceinline__ void store_state2(state_t* ptr, float2 v) {
   *reinterpret_cast<float2*>(ptr) = v;
 }
-#elif UNISERVE_STATE_DTYPE == 1
+#elif EVOSERVE_STATE_DTYPE == 1
 using state_t = __nv_bfloat16;
 __device__ __forceinline__ float state_to_f32(state_t v) { return __bfloat162float(v); }
 __device__ __forceinline__ state_t f32_to_state(float v) { return __float2bfloat16(v); }
@@ -104,12 +104,12 @@ __device__ __forceinline__ void store_state2(state_t* ptr, float2 v) {
 }
 #endif
 
-constexpr int kKeyHeads = UNISERVE_KEY_HEADS;
-constexpr int kValueHeads = UNISERVE_VALUE_HEADS;
-constexpr int kKeyDim = UNISERVE_KEY_DIM;
-constexpr int kValueDim = UNISERVE_VALUE_DIM;
-constexpr int kTileV = UNISERVE_TILE_V;
-constexpr bool kValueRows = (UNISERVE_VALUE_ROWS != 0);
+constexpr int kKeyHeads = EVOSERVE_KEY_HEADS;
+constexpr int kValueHeads = EVOSERVE_VALUE_HEADS;
+constexpr int kKeyDim = EVOSERVE_KEY_DIM;
+constexpr int kValueDim = EVOSERVE_VALUE_DIM;
+constexpr int kTileV = EVOSERVE_TILE_V;
+constexpr bool kValueRows = (EVOSERVE_VALUE_ROWS != 0);
 constexpr int kThreads = 128;  // 4 warps
 constexpr float kL2Eps = 1e-6f;
 constexpr float kSoftplusThreshold = 20.0f;
@@ -262,7 +262,7 @@ extern "C" __global__ void gdn_recurrent_kernel(
 
       float4 q4;
       float4 k4;
-#if UNISERVE_DTYPE == 1
+#if EVOSERVE_DTYPE == 1
       {
         const uint2 rq = *reinterpret_cast<const uint2*>(q_row + k0);
         const float2 q01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rq.x));
@@ -326,7 +326,7 @@ extern "C" __global__ void gdn_recurrent_kernel(
         if (lane == 0) {
           out_ptr[out_base + vi] = from_f32(out_v);
         }
-#if UNISERVE_STATE_DTYPE == 1
+#if EVOSERVE_STATE_DTYPE == 1
         // Match single-token HBM state quantization after every token so multi-token speculative
         // verification (`count > 1`) is bit-for-bit identical to step-by-step decoding (`count == 1`).
         const float2 q01 = __bfloat1622float2(__floats2bfloat162_rn(s[vi].x, s[vi].y));
@@ -531,7 +531,7 @@ extern "C" __global__ void gdn_recurrent_kernel(
           s[ki][vi] = fmaf(sk_val, delta[vi], s[ki][vi]);
           partial_q[vi] = fmaf(sq_val, s[ki][vi], partial_q[vi]);
         }
-#if UNISERVE_STATE_DTYPE == 1
+#if EVOSERVE_STATE_DTYPE == 1
         // Quantize carried state to BF16 after computing this token's output so multi-token
         // verification (`count > 1`) matches single-token decode (`count == 1`) bit-for-bit.
         if constexpr (kVecV == 4) {
@@ -855,7 +855,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_recurrent_norm_kernel(
           s[ki][vi] = updated;
           partial_q[vi] = fmaf(sq_val, updated, partial_q[vi]);
         }
-#if UNISERVE_STATE_DTYPE == 1
+#if EVOSERVE_STATE_DTYPE == 1
         const float2 q0 = __bfloat1622float2(__floats2bfloat162_rn(s[ki][0], s[ki][1]));
         const float2 q1 = __bfloat1622float2(__floats2bfloat162_rn(s[ki][2], s[ki][3]));
         s[ki][0] = q0.x;

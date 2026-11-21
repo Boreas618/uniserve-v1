@@ -37,7 +37,7 @@ use arc_swap::ArcSwap;
 use proto::config::Package;
 use registry::{Budget, Closed, Module, Probes, Runtime, Sample, Unread};
 use service::lock;
-use uniserve::probe::Function;
+use evoserve::probe::Function;
 
 /// The most spans waiting for the probe thread: a probe slower than the calls it observes drops
 /// the spans beyond, counted in the log, and never slows the loop.
@@ -261,10 +261,10 @@ fn runtime(builtins: &Module, deployment: Option<(&Package, &Module)>) -> Option
 
 /// The functions of the host/package interfaces that the engine observes directly by clock.
 fn interface_functions() -> Vec<Function> {
-    use uniserve::handler::Handler;
-    use uniserve::register::Architecture;
-    use uniserve::runner::Runner;
-    use uniserve::schedule::Schedule;
+    use evoserve::handler::Handler;
+    use evoserve::register::Architecture;
+    use evoserve::runner::Runner;
+    use evoserve::schedule::Schedule;
 
     registry::interface_functions::<dyn Schedule>()
         .chain(registry::interface_functions::<dyn Runner>())
@@ -394,7 +394,7 @@ mod tests {
         let names = builtins.functions().expect("builtins lists its functions");
         assert!(
             !names.is_empty(),
-            "uniserve-builtins should expose named model functions"
+            "evoserve-builtins should expose named model functions"
         );
 
         let known: BTreeSet<String> = functions(builtins, None)

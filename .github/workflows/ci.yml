@@ -33,7 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      # The environment is synced without building the project: the `uniserve`
+      # The environment is synced without building the project: the `evoserve`
       # executable's build needs FFmpeg 8.1, which the runner lacks, and the
       # vendored FFmpeg serves builds that run from cargo's target directory
       # alone.

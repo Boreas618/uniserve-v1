@@ -8,7 +8,7 @@ description = "A deployment whose schedule is the package `chunked-prefill`, whi
 
 [dependencies]
 chunked-prefill = { path = "../../../packages/schedules/chunked-prefill" }
-uniserve.workspace = true
+evoserve.workspace = true
 
 [lints]
 workspace = true

@@ -2,13 +2,13 @@
 //
 // PDL-enabled CUDA kernels for Qwen3.6 MTP step preparation and proposal packing.
 //
-// - `uniserve_mtp_prepare`: builds entry-pass `next_ids`, `entry_slots`, `last_idx`,
+// - `evoserve_mtp_prepare`: builds entry-pass `next_ids`, `entry_slots`, `last_idx`,
 //   `chain_offsets`, `chain_queries`, AND precomputes all `drafts - 1` chained steps'
 //   rotary positions, visible KV lengths, and MTP KV write slots in one launch. The entry at a
 //   position embeds the token after it: the row's next input id inside its span, at its last
 //   position the input the base states after the span (`next`, the prompt's next token after a
 //   chunk that does not end the prompt) or else the token the step chose.
-// - `uniserve_mtp_pack_proposal`: packs up to 4 draft token vectors (`[rows] u32`) into
+// - `evoserve_mtp_pack_proposal`: packs up to 4 draft token vectors (`[rows] u32`) into
 //   `Proposal { tokens: [rows, drafts] u32, parents: [rows, drafts] i32 }` in one launch.
 
 #include <cuda_runtime.h>
@@ -59,7 +59,7 @@ __device__ __forceinline__ uint32_t resolve_slot(
 }  // namespace
 
 // Grid: `(rows, 1, 1)`, Block: `(128, 1, 1)` (4 warps).
-extern "C" __global__ void __launch_bounds__(128) uniserve_mtp_prepare(
+extern "C" __global__ void __launch_bounds__(128) evoserve_mtp_prepare(
     const uint32_t* __restrict__ ids,
     const int32_t* __restrict__ positions,
     const uint32_t* __restrict__ offsets,
@@ -217,7 +217,7 @@ extern "C" __global__ void __launch_bounds__(128) uniserve_mtp_prepare(
 // Grid: `(ceil(rows / 64), 1, 1)`, Block: `(64, 1, 1)` (2 warps).
 // Packs `batch_count` (1..4) draft columns starting at `step_base` into `tokens_out` and
 // `parents_out` (`[rows, drafts]`).
-extern "C" __global__ void __launch_bounds__(64) uniserve_mtp_pack_proposal(
+extern "C" __global__ void __launch_bounds__(64) evoserve_mtp_pack_proposal(
     const uint32_t* __restrict__ d0,
     const uint32_t* __restrict__ d1,
     const uint32_t* __restrict__ d2,

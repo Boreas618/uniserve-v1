@@ -30,11 +30,11 @@ use layers::ops::{
     Fp8Quantize, Fp8QuantizeArgs, NVFP4_BLOCK, Nvfp4Gemm, Nvfp4GemmArgs, Nvfp4Quantize,
     Nvfp4QuantizeArgs,
 };
-use uniserve::checkpoint::Layout;
-use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
-use uniserve::kernel::Kernel;
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result, register};
+use evoserve::checkpoint::Layout;
+use evoserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
+use evoserve::kernel::Kernel;
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, register};
 
 use crate::triton::{
     F32_ARG, F32_PTR_UNALIGNED, I32_ARG, I64_ARG, abi_dtype_name, bound, contiguous_strides,
@@ -53,13 +53,13 @@ const FOLD: Source = Source::Triton {
     kernel: "_dynamic_scale_kernel",
 };
 
-const DYNAMIC_SCALE_FILES: &[File] = &[uniserve::kernel_file!(
+const DYNAMIC_SCALE_FILES: &[File] = &[evoserve::kernel_file!(
     "dynamic_scale.py",
     "linear/dynamic_scale/dynamic_scale.py"
 )];
 
 const FP8_QUANTIZE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "fp8_quantize.py",
         "linear/fp8/fp8_quantize.py"
     )],
@@ -68,7 +68,7 @@ const FP8_QUANTIZE: Source = Source::Triton {
 };
 
 const NVFP4_QUANTIZE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "nvfp4_quantize.py",
         "linear/nvfp4/nvfp4_quantize.py"
     )],
@@ -80,18 +80,18 @@ const NVFP4_QUANTIZE: Source = Source::Triton {
 /// structure.
 const NVFP4_GEMM: Source = Source::CuteDsl {
     files: &[
-        uniserve::kernel_file!("build.py", "linear/nvfp4/build.py"),
-        uniserve::kernel_file!("nvfp4_gemm.py", "linear/nvfp4/nvfp4_gemm.py"),
-        uniserve::kernel_file!("entry.cpp", "linear/nvfp4/entry.cpp"),
-        uniserve::kernel_file!("nvfp4_gemm.h", "linear/nvfp4/nvfp4_gemm.h"),
+        evoserve::kernel_file!("build.py", "linear/nvfp4/build.py"),
+        evoserve::kernel_file!("nvfp4_gemm.py", "linear/nvfp4/nvfp4_gemm.py"),
+        evoserve::kernel_file!("entry.cpp", "linear/nvfp4/entry.cpp"),
+        evoserve::kernel_file!("nvfp4_gemm.h", "linear/nvfp4/nvfp4_gemm.h"),
     ],
     module: "build",
 };
 
 const DEQUANT_GEMM: Source = Source::Triton {
     files: &[
-        uniserve::kernel_file!("dequant_gemm.py", "linear/dequant/dequant_gemm.py"),
-        uniserve::kernel_file!("dequant_tile.py", "linear/dequant/dequant_tile.py"),
+        evoserve::kernel_file!("dequant_gemm.py", "linear/dequant/dequant_gemm.py"),
+        evoserve::kernel_file!("dequant_tile.py", "linear/dequant/dequant_tile.py"),
     ],
     module: "dequant_gemm",
     kernel: "_dequant_gemm_kernel",

@@ -19,8 +19,8 @@ clap.workspace = true
 platform.workspace = true
 libc.workspace = true
 mooncake_store.workspace = true
-uniserve.workspace = true
-uniserve-core = { workspace = true, features = ["serde"] }
+evoserve.workspace = true
+evoserve-core = { workspace = true, features = ["serde"] }
 # NIXL's C API library, which the Transfer Server opens at run time (`transfer::nixl`).
 libloading.workspace = true
 rmp-serde.workspace = true
@@ -49,7 +49,7 @@ tracing-subscriber.workspace = true
 [features]
 # The checks of the buffer pool against its design model (`buffer_pool::replay`,
 # `buffer_pool::enumeration`, the `buffer-pool-verify` command): verification, not serving.
-verification = ["uniserve-core/verification"]
+verification = ["evoserve-core/verification"]
 
 # The integration tests' helper executable: the `storage-server` command, which a test's server
 # runs its children and a restart's successor from, and the client processes a test's server
@@ -79,7 +79,7 @@ path = "tests/it/main.rs"
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(uniserve_slice, values("device"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(evoserve_slice, values("device"))'] }
 
 [lints.clippy]
 clone_on_ref_ptr = "warn"

@@ -28,7 +28,7 @@
 // A group is one NVLink domain: every rank's window is peer-mapped, so DeepEP's
 // direct kernels run and its RDMA contexts are never requested.
 
-#include <uniserve_expert_exchange.h>
+#include <evoserve_expert_exchange.h>
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -56,12 +56,12 @@ using deep_ep::topk_idx_t;
 namespace layout = deep_ep::elastic::layout;
 
 // What the kernel's constants fix, as the build states them.
-constexpr int kRanks = UNISERVE_RANKS;
-constexpr int kAttentionRanks = UNISERVE_ATTENTION_RANKS;
-constexpr int kHidden = UNISERVE_HIDDEN;
-constexpr int kTop = UNISERVE_TOP;
-constexpr int kExperts = UNISERVE_EXPERTS;
-constexpr int kMaxTokens = UNISERVE_MAX_TOKENS;
+constexpr int kRanks = EVOSERVE_RANKS;
+constexpr int kAttentionRanks = EVOSERVE_ATTENTION_RANKS;
+constexpr int kHidden = EVOSERVE_HIDDEN;
+constexpr int kTop = EVOSERVE_TOP;
+constexpr int kExperts = EVOSERVE_EXPERTS;
+constexpr int kMaxTokens = EVOSERVE_MAX_TOKENS;
 
 // The rows a rank receives at most, and the vocabulary DeepEP's kernels see: slots
 // for the attention ranks too, which no route names.
@@ -74,10 +74,10 @@ constexpr int kWireExperts = kRanks * kLocalExperts;
 // every multiprocessor of the device for the epilogues (the constant `multiprocessors`), the
 // RDMA queue pairs the kernels address (the constant `queue_pairs`), and the shared memory a
 // block of the target may opt into, in bytes.
-constexpr int kSMs = UNISERVE_EXCHANGE_MULTIPROCESSORS;
-constexpr int kFullSMs = UNISERVE_MULTIPROCESSORS;
-constexpr int kQPs = UNISERVE_QUEUE_PAIRS;
-constexpr int kSharedBytes = UNISERVE_SHARED_MEMORY;
+constexpr int kSMs = EVOSERVE_EXCHANGE_MULTIPROCESSORS;
+constexpr int kFullSMs = EVOSERVE_MULTIPROCESSORS;
+constexpr int kQPs = EVOSERVE_QUEUE_PAIRS;
+constexpr int kSharedBytes = EVOSERVE_SHARED_MEMORY;
 static_assert(kSMs <= kFullSMs, "the exchange runs on the device's multiprocessors");
 
 // DeepEP bounds each wait for a peer by a count of `clock64` cycles, after which it traps. A
@@ -119,22 +119,22 @@ constexpr int kReduceWarps = std::min(kSharedBytes / token_bytes(0, false), 32);
 constexpr int kBarrierThreads = 512;
 constexpr int kCluster = 2 - (kSMs % 2);
 
-#define UNISERVE_DISPATCH                                                                   \
+#define EVOSERVE_DISPATCH                                                                   \
   deep_ep::elastic::dispatch_impl<true, false, false, kSMs, kNotifyWarps, kDispatchWarps,  \
                                   kRanks, kHiddenBytes, 0, kMaxTokens, kWireExperts, kTop, \
                                   1, kQPs, kTimeoutCycles>
-#define UNISERVE_COPY                                                                        \
+#define EVOSERVE_COPY                                                                        \
   deep_ep::elastic::dispatch_copy_epilogue_impl<false, false, kFullSMs, 1, kCopyWarps, 1,   \
                                                 kRanks, kHiddenBytes, 0, kMaxTokens,        \
                                                 kWireExperts, kTop>
-#define UNISERVE_COMBINE                                                                      \
+#define EVOSERVE_COMBINE                                                                      \
   deep_ep::elastic::combine_impl<true, false, true, kSMs, kCombineWarps, kRanks, kHidden,    \
                                  kMaxTokens, kWireExperts, kTop, kQPs, kTimeoutCycles>
-#define UNISERVE_REDUCE                                                                       \
+#define EVOSERVE_REDUCE                                                                       \
   deep_ep::elastic::combine_reduce_epilogue_impl<false, true, kFullSMs, kReduceWarps, 1,     \
                                                  kRanks, kHidden, kMaxTokens, kWireExperts,  \
                                                  kTop>
-#define UNISERVE_BARRIER \
+#define EVOSERVE_BARRIER \
   deep_ep::elastic::barrier_impl<true, 1, kBarrierThreads, 1, kRanks, kTimeoutCycles>
 
 /// A created transport. A plain record: a launch may read it from another load of
@@ -166,7 +166,7 @@ struct Transport {
 };
 
 /// The message buffer every call structure of the header ends with.
-using Message = decltype(uniserve_exchange_lifecycle::error);
+using Message = decltype(evoserve_exchange_lifecycle::error);
 
 int32_t refuse(Message& error, const char* message) {
   std::snprintf(error, sizeof(Message), "%s", message);
@@ -315,8 +315,8 @@ __global__ void received_kernel(int32_t* ids, const topk_idx_t* routes, const in
   }
 }
 
-int32_t open(Transport& transport, const uniserve_exchange_lifecycle* call, Message& error) {
-  const UniserveGroup* group = call->group;
+int32_t open(Transport& transport, const evoserve_exchange_lifecycle* call, Message& error) {
+  const EvoserveGroup* group = call->group;
   transport.rank = static_cast<int32_t>(call->rank);
   transport.device = call->device;
 
@@ -392,7 +392,7 @@ int32_t open(Transport& transport, const uniserve_exchange_lifecycle* call, Mess
   if (group->barrier(group->handle) != 0) {
     return refuse(error, "expert_exchange's ranks did not meet after clearing their storage");
   }
-  cuda = launch(UNISERVE_BARRIER, 1, kBarrierThreads, 0, 1, true, false, cudaStream_t{nullptr},
+  cuda = launch(EVOSERVE_BARRIER, 1, kBarrierThreads, 0, 1, true, false, cudaStream_t{nullptr},
                 transport.dev_comm, transport.window, transport.workspace, 0, transport.rank);
   if (cuda == cudaSuccess) {
     cuda = cudaDeviceSynchronize();
@@ -404,10 +404,10 @@ int32_t open(Transport& transport, const uniserve_exchange_lifecycle* call, Mess
 }
 
 /// Refuses a lifecycle call of another group or shape than the module's; zero for its own.
-int32_t check_shape(uniserve_exchange_lifecycle* call) {
+int32_t check_shape(evoserve_exchange_lifecycle* call) {
   if (call->ranks != kRanks || call->attention_ranks != kAttentionRanks ||
       call->hidden != kHidden || call->top != kTop || call->experts != kExperts ||
-      call->max_tokens != kMaxTokens || call->dtype != UNISERVE_DTYPE_BF16) {
+      call->max_tokens != kMaxTokens || call->dtype != EVOSERVE_DTYPE_BF16) {
     return refuse(call->error,
                   "expert_exchange's deepep module was compiled for another group or another "
                   "shape: its constants fix them");
@@ -417,7 +417,7 @@ int32_t check_shape(uniserve_exchange_lifecycle* call) {
 
 }  // namespace
 
-extern "C" int32_t uniserve_expert_exchange_create(uniserve_exchange_lifecycle* call,
+extern "C" int32_t evoserve_expert_exchange_create(evoserve_exchange_lifecycle* call,
                                                    void* stream) {
   (void)stream;
   if (call == nullptr) {
@@ -445,7 +445,7 @@ extern "C" int32_t uniserve_expert_exchange_create(uniserve_exchange_lifecycle* 
   return 0;
 }
 
-extern "C" int32_t uniserve_expert_exchange_footprint(uniserve_exchange_lifecycle* call,
+extern "C" int32_t evoserve_expert_exchange_footprint(evoserve_exchange_lifecycle* call,
                                                       int64_t* bytes) {
   if (call == nullptr || bytes == nullptr || check_shape(call) != 0) {
     return 1;
@@ -460,13 +460,13 @@ extern "C" int32_t uniserve_expert_exchange_footprint(uniserve_exchange_lifecycl
   return 0;
 }
 
-extern "C" int32_t uniserve_expert_exchange_step(uniserve_exchange_lifecycle* call, void* stream) {
+extern "C" int32_t evoserve_expert_exchange_step(evoserve_exchange_lifecycle* call, void* stream) {
   (void)stream;
   // DeepEP packs what arrives and counts it on the device, so no capacity reaches it.
   return call == nullptr || call->transport == nullptr ? 1 : 0;
 }
 
-extern "C" int32_t uniserve_expert_exchange_suspend(uniserve_exchange_lifecycle* call,
+extern "C" int32_t evoserve_expert_exchange_suspend(evoserve_exchange_lifecycle* call,
                                                     void* stream) {
   (void)stream;
   return call == nullptr ? 1
@@ -475,14 +475,14 @@ extern "C" int32_t uniserve_expert_exchange_suspend(uniserve_exchange_lifecycle*
                                   "its transport does not suspend");
 }
 
-extern "C" int32_t uniserve_expert_exchange_restore(uniserve_exchange_lifecycle* call,
+extern "C" int32_t evoserve_expert_exchange_restore(evoserve_exchange_lifecycle* call,
                                                     void* stream) {
   (void)stream;
   return call == nullptr ? 1
                          : refuse(call->error, "the deepep exchange does not suspend");
 }
 
-extern "C" int32_t uniserve_expert_exchange_release(uniserve_exchange_lifecycle* call,
+extern "C" int32_t evoserve_expert_exchange_release(evoserve_exchange_lifecycle* call,
                                                     void* stream) {
   (void)stream;
   if (call == nullptr || call->transport == nullptr) {
@@ -512,7 +512,7 @@ extern "C" int32_t uniserve_expert_exchange_release(uniserve_exchange_lifecycle*
   return 0;
 }
 
-extern "C" int32_t uniserve_expert_exchange_info(uniserve_exchange_info* call, void* stream) {
+extern "C" int32_t evoserve_expert_exchange_info(evoserve_exchange_info* call, void* stream) {
   (void)stream;
   if (call == nullptr || call->transport == nullptr) {
     return 1;
@@ -528,12 +528,12 @@ extern "C" int32_t uniserve_expert_exchange_info(uniserve_exchange_info* call, v
   call->capacity = kMaxTokens;
   call->hidden = kHidden;
   call->top = kTop;
-  call->dtype = UNISERVE_DTYPE_BF16;
+  call->dtype = EVOSERVE_DTYPE_BF16;
   call->device = transport->device;
   return 0;
 }
 
-extern "C" int32_t uniserve_launch(uniserve_exchange_call* call, void* stream) {
+extern "C" int32_t evoserve_launch(evoserve_exchange_call* call, void* stream) {
   if (call == nullptr || call->transport == nullptr) {
     return 1;
   }
@@ -545,21 +545,21 @@ extern "C" int32_t uniserve_launch(uniserve_exchange_call* call, void* stream) {
   }
   int rank = transport->rank;
   cudaError_t status = cudaSuccess;
-  if (call->mode == UNISERVE_EXCHANGE_DISPATCH) {
+  if (call->mode == EVOSERVE_EXCHANGE_DISPATCH) {
     if (tokens > 0) {
       route_kernel<<<stride_blocks(static_cast<int64_t>(tokens) * kTop), kStrideThreads, 0, raw>>>(
           transport->routes, call->ids, call->live, tokens, kAttentionRanks * kLocalExperts);
     }
     void* no_scales = nullptr;
     status = launch(
-        UNISERVE_DISPATCH, kSMs, kDispatchThreads, kSharedBytes, kCluster, true, false, raw,
+        EVOSERVE_DISPATCH, kSMs, kDispatchThreads, kSharedBytes, kCluster, true, false, raw,
         const_cast<void*>(call->states), static_cast<deep_ep::sf_pack_t*>(no_scales),
         transport->routes, const_cast<float*>(call->weights), static_cast<topk_idx_t*>(nullptr),
         static_cast<int*>(nullptr), transport->rank_sums, transport->expert_sums, transport->slots,
         tokens, 0, 0, transport->dev_comm, transport->window, transport->buffer,
         transport->workspace, transport->mapped_host_workspace, rank);
     if (status == cudaSuccess) {
-      status = launch(UNISERVE_COPY, kFullSMs, kCopyWarps * 32, kSharedBytes, 1, false, true, raw,
+      status = launch(EVOSERVE_COPY, kFullSMs, kCopyWarps * 32, kSharedBytes, 1, false, true, raw,
                       transport->buffer, transport->workspace, transport->rank_sums,
                       transport->expert_sums + 1, transport->states,
                       static_cast<deep_ep::sf_pack_t*>(no_scales), transport->received,
@@ -570,15 +570,15 @@ extern "C" int32_t uniserve_launch(uniserve_exchange_call* call, void* stream) {
     received_kernel<<<stride_blocks(static_cast<int64_t>(kReceived) * kTop), kStrideThreads, 0,
                       raw>>>(transport->ids, transport->received, transport->rank_sums,
                              transport->live, (rank - kAttentionRanks) * kLocalExperts, kExperts);
-  } else if (call->mode == UNISERVE_EXCHANGE_COMBINE) {
-    status = launch(UNISERVE_COMBINE, kSMs, kCombineWarps * 32, kSharedBytes, kCluster, true,
+  } else if (call->mode == EVOSERVE_EXCHANGE_COMBINE) {
+    status = launch(EVOSERVE_COMBINE, kSMs, kCombineWarps * 32, kSharedBytes, kCluster, true,
                     false, raw, static_cast<nv_bfloat16*>(transport->combined),
                     static_cast<float*>(nullptr), transport->metadata, transport->rank_sums,
                     transport->dev_comm, transport->window, transport->buffer,
                     transport->workspace, rank, kReceived);
     if (status == cudaSuccess) {
       void* no_bias = nullptr;
-      status = launch(UNISERVE_REDUCE, kFullSMs, kReduceWarps * 32, kSharedBytes, 1, false, true,
+      status = launch(EVOSERVE_REDUCE, kFullSMs, kReduceWarps * 32, kSharedBytes, 1, false, true,
                       raw, static_cast<nv_bfloat16*>(call->out), static_cast<float*>(nullptr),
                       transport->routes, transport->buffer, no_bias, no_bias, tokens, 0, rank);
     }

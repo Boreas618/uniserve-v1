@@ -1,17 +1,17 @@
 //! Routed FP4 and shared MXFP8 MoE kernels: routing, alignment, packed expert GEMMs, and combine.
 
-use uniserve::compute::{self, Arg, Constant, Grid, Source, Value};
-use uniserve::kernel::Kernel;
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result, register};
+use evoserve::compute::{self, Arg, Constant, Grid, Source, Value};
+use evoserve::kernel::Kernel;
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, register};
 
 use super::{Param, device_sms, is_sm100, launch, warps};
 
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` MXFP4 MoE cubins.
 const MOE_SM100: Source = Source::Cuda {
     files: &[
-        uniserve::kernel_file!("moe_sm100_build.py", "moe_sm100_build.py"),
-        uniserve::kernel_file!("moe_sm100.cu", "moe_sm100.cu"),
+        evoserve::kernel_file!("moe_sm100_build.py", "moe_sm100_build.py"),
+        evoserve::kernel_file!("moe_sm100.cu", "moe_sm100.cu"),
     ],
     module: "moe_sm100_build",
 };

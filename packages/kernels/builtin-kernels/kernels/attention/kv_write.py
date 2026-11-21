@@ -17,7 +17,7 @@ computation and the torch types stay with the operator's Rust side.
 
 import triton
 import triton.language as tl
-from uniserve_kernels import dependent_launch
+from evoserve_kernels import dependent_launch
 
 
 @triton.jit(

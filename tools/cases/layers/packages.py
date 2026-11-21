@@ -23,18 +23,18 @@ PACKAGES = HERE / "packages"
 # packages/<name>/.
 ROOT = "../../../../.."
 
-REPO = Path(os.environ.get("UNISERVE_ROOT", HERE.parents[2]))
+REPO = Path(os.environ.get("EVOSERVE_ROOT", HERE.parents[2]))
 CASES_WORK = Path(
-    os.environ.get("UNISERVE_CASES_WORK", REPO / "target/agents/cases")
+    os.environ.get("EVOSERVE_CASES_WORK", REPO / "target/agents/cases")
 )
-MODELS_DIR = Path(os.environ.get("UNISERVE_MODELS_DIR", "/workspace/models"))
+MODELS_DIR = Path(os.environ.get("EVOSERVE_MODELS_DIR", "/workspace/models"))
 CHECKPOINTS = str(CASES_WORK / "checkpoints")
 RESAVED = f"{CHECKPOINTS}/Qwen3.6-35B-A3B-resaved"
 NVFP4 = f"{CHECKPOINTS}/Qwen3.6-35B-A3B-NVFP4-served"
 
 _hosts = [
     h.strip()
-    for h in os.environ.get("UNISERVE_HOSTS", "").split(",")
+    for h in os.environ.get("EVOSERVE_HOSTS", "").split(",")
     if h.strip()
 ]
 PRIMARY_HOST = os.environ.get("RANK4", _hosts[0] if _hosts else "rank-4")
@@ -243,14 +243,14 @@ def cargo_toml(name: str, what: str, s: dict) -> str:
     # A package that registers nothing has no module: it does not depend on
     # the interface crate, and the base serves what is built in.
     if s["dependencies"]:
-        lines.append(f'uniserve = {{ path = "{ROOT}/sdk/uniserve" }}')
+        lines.append(f'evoserve = {{ path = "{ROOT}/sdk/evoserve" }}')
     lines += [
         f'{k} = {{ path = "{v}" }}'
         for k, v in sorted(s["dependencies"].items())
     ]
     lines += [
         "",
-        "[package.metadata.uniserve]",
+        "[package.metadata.evoserve]",
         f'model_dir = "{s["model_dir"]}"',
         'served_model_name = "Qwen3.6-35B-A3B"',
         "max_model_len = 16384",
@@ -258,15 +258,15 @@ def cargo_toml(name: str, what: str, s: dict) -> str:
         "hosts = [" + ", ".join(f'"{h}"' for h in s["hosts"]) + "]",
         f"data_parallel_size = {len(s['groups'])}",
         "",
-        "[package.metadata.uniserve.admin_config]",
+        "[package.metadata.evoserve.admin_config]",
         'host = "127.0.0.1"',
         "port = 18793",
         "join = 29712",
         "",
-        "[package.metadata.uniserve.scheduler_config]",
+        "[package.metadata.evoserve.scheduler_config]",
         f"chunked_prefill_size = {s['chunked_prefill_size']}",
         "",
-        "[package.metadata.uniserve.update_config]",
+        "[package.metadata.evoserve.update_config]",
         "# A change is committed or rolled back 30 s after its switch ended:",
         "# a rollback interrupts its command then (serve.sh), and a commit is",
         "# the trial's own end, 35 s after the switch.",
@@ -277,14 +277,14 @@ def cargo_toml(name: str, what: str, s: dict) -> str:
     if s["state_interval"] is not None:
         lines += [
             "",
-            "[package.metadata.uniserve.kv_cache_config]",
+            "[package.metadata.evoserve.kv_cache_config]",
             "# The decoded tokens between two checkpoints of a request's",
             "# recurrent state (256 unless stated).",
             f"state_interval = {s['state_interval']}",
         ]
     lines += [
         "",
-        "[package.metadata.uniserve.storage_config]",
+        "[package.metadata.evoserve.storage_config]",
         "# Each host's own transfer calibration, measured there by serve.sh.",
         "transfer_calibration = "
         '"/var/tmp/cases-layers/transfer-calibration.json"',
@@ -296,12 +296,12 @@ def cargo_toml(name: str, what: str, s: dict) -> str:
     for i, g in enumerate(s["groups"]):
         lines += [
             "",
-            "[[package.metadata.uniserve.worker_groups]]",
+            "[[package.metadata.evoserve.worker_groups]]",
             f'id = "model-{i}"',
             f'ranks = ["{g["ranks"]}"]',
             "queue_depth = 2",
         ]
-        lines += ["", "[package.metadata.uniserve.worker_groups.blocks.model]"]
+        lines += ["", "[package.metadata.evoserve.worker_groups.blocks.model]"]
         if g["tp"] > 1:
             lines.append(f"tensor_parallel_size = {g['tp']}")
     lines += ["", "[workspace]", ""]
@@ -323,7 +323,7 @@ def write(name: str, what: str, s: dict) -> None:
 
 
 MOE_FORWARD = """
-/// The routed experts' block (`uniserve::nn::SparseMoe`'s mathematics), its
+/// The routed experts' block (`evoserve::nn::SparseMoe`'s mathematics), its
 /// shared expert computed
 /// before the routed experts and added to their sum by its gate.
 pub struct SparseMoe {
@@ -345,7 +345,7 @@ impl SparseMoe {
         let update = self.shared_expert.forward(x)?;
         let gate = self.shared_expert_gate.forward(x)?;
         let mut routed = self.experts.forward(x)?;
-        use uniserve::ops::{SigmoidGatedAdd, SigmoidGatedAddArgs};
+        use evoserve::ops::{SigmoidGatedAdd, SigmoidGatedAddArgs};
         call::<SigmoidGatedAdd>(SigmoidGatedAddArgs {
             update: &update,
             gate: &gate,
@@ -371,23 +371,23 @@ def model_copy(name: str) -> None:
         'edition = "2024"\npublish = false\n\n'
         f'[dependencies]\nqwen3-vl = {{ path = "{ROOT}/packages/qwen3-vl" }}\n'
         'serde = { version = "1", features = ["derive"] }\n'
-        f'uniserve = {{ path = "{ROOT}/sdk/uniserve" }}\n'
+        f'evoserve = {{ path = "{ROOT}/sdk/evoserve" }}\n'
     )
     moe = directory / "src" / "moe.rs"
     text = moe.read_text()
-    old = "use uniserve::nn::{Linear, Mlp, Moe, Routing, SparseMoe};"
+    old = "use evoserve::nn::{Linear, Mlp, Moe, Routing, SparseMoe};"
     assert old in text, (
-        "packages/qwen36/src/moe.rs imports SparseMoe from uniserve::nn"
+        "packages/qwen36/src/moe.rs imports SparseMoe from evoserve::nn"
     )
     moe.write_text(
-        text.replace(old, "use uniserve::nn::{Linear, Mlp, Moe, Routing};")
+        text.replace(old, "use evoserve::nn::{Linear, Mlp, Moe, Routing};")
         + MOE_FORWARD
     )
     model = directory / "src" / "model.rs"
     text = model.read_text()
     old = "Rotary, SparseMoe, sample,"
     assert old in text, (
-        "packages/qwen36/src/model.rs imports SparseMoe from uniserve::nn"
+        "packages/qwen36/src/model.rs imports SparseMoe from evoserve::nn"
     )
     text = text.replace(old, "Rotary, sample,").replace(
         "    mlp: SparseMoe,", "    mlp: crate::moe::SparseMoe,"

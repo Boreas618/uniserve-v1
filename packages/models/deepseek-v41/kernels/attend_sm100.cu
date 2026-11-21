@@ -75,8 +75,8 @@ __device__ __forceinline__ float dsv41_yarn_freq(
       __fmul_rn(__fdiv_rn(freq, factor), __fsub_rn(1.0f, smooth)), __fmul_rn(freq, smooth));
 }
 
-#if defined(UNISERVE_KERNEL_ATTEND) || defined(UNISERVE_KERNEL_ATTEND_H32) || \
-    defined(UNISERVE_KERNEL_ATTEND_G4) || defined(UNISERVE_KERNEL_DSPARK_ATTEND_INV_QUANT)
+#if defined(EVOSERVE_KERNEL_ATTEND) || defined(EVOSERVE_KERNEL_ATTEND_H32) || \
+    defined(EVOSERVE_KERNEL_ATTEND_G4) || defined(EVOSERVE_KERNEL_DSPARK_ATTEND_INV_QUANT)
 
 constexpr float kLog2e = 1.44269504088896340736f;
 constexpr float kLn2 = 0.69314718055994530942f;
@@ -314,14 +314,14 @@ __device__ __forceinline__ void epilogue_inv_rope_quant_chunk(
   }
 }
 
-#endif  // UNISERVE_KERNEL_ATTEND || UNISERVE_KERNEL_ATTEND_H32
+#endif  // EVOSERVE_KERNEL_ATTEND || EVOSERVE_KERNEL_ATTEND_H32
 
 }  // namespace
 
 // ============================================================================
 // 1. 16-head/CTA `dsv41_attend_cuda` (optimal at BS=1 and non-32-head shapes)
 // ============================================================================
-#ifdef UNISERVE_KERNEL_ATTEND
+#ifdef EVOSERVE_KERNEL_ATTEND
 extern "C" __global__ void __launch_bounds__(128, 2) dsv41_attend_cuda(
     const __nv_bfloat16* __restrict__ q_ptr,
     const int32_t* __restrict__ list_ptr,
@@ -795,13 +795,13 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_attend_cuda(
     asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 128;" : : "r"(tmem));
   }
 }
-#endif  // UNISERVE_KERNEL_ATTEND
+#endif  // EVOSERVE_KERNEL_ATTEND
 
 // ============================================================================
 // 2. 32-head/CTA persistent `dsv41_attend_h32_cuda` (8-warp, 2 CTAs/SM,
 //    single-shot 32-head P@V + persistent TMEM O_acc + fused inv_rope + quant)
 // ============================================================================
-#ifdef UNISERVE_KERNEL_ATTEND_H32
+#ifdef EVOSERVE_KERNEL_ATTEND_H32
 extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h32_cuda(
     const __nv_bfloat16* __restrict__ q_ptr,
     const int32_t* __restrict__ list_ptr,
@@ -1302,7 +1302,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h32_cuda(
     asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 256;" : : "r"(tmem));
   }
 }
-#endif  // UNISERVE_KERNEL_ATTEND_H32
+#endif  // EVOSERVE_KERNEL_ATTEND_H32
 
 // ============================================================================
 // 2b. 4-Token Request-Grouped Warp-Specialized Coalesced Sparse Attention
@@ -1318,7 +1318,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h32_cuda(
 //       with MMA (`warp 4`) and 4 consumer warps (`warps 0..3`, padded `s_sc[32][68]`,
 //       `ex2.approx`, direct `O_acc` accumulation when `alpha == 1`).
 // ============================================================================
-#ifdef UNISERVE_KERNEL_ATTEND_G4
+#ifdef EVOSERVE_KERNEL_ATTEND_G4
 extern "C" __global__ void __launch_bounds__(288, 1) dsv41_attend_g4_cuda(
     const __nv_bfloat16* __restrict__ q_ptr,
     const int32_t* __restrict__ list_ptr,
@@ -2021,12 +2021,12 @@ extern "C" __global__ void __launch_bounds__(288, 1) dsv41_attend_g4_cuda(
     asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;" : : "r"(tmem));
   }
 }
-#endif  // UNISERVE_KERNEL_ATTEND_G4
+#endif  // EVOSERVE_KERNEL_ATTEND_G4
 
 // ============================================================================
 // 3. Split-K Attention Reduction -> BF16 (`dsv41_attend_reduce_cuda`)
 // ============================================================================
-#ifdef UNISERVE_KERNEL_ATTEND_REDUCE
+#ifdef EVOSERVE_KERNEL_ATTEND_REDUCE
 extern "C" __global__ void __launch_bounds__(256) dsv41_attend_reduce_cuda(
     const float* __restrict__ partial_ptr,
     const float* __restrict__ sink_ptr,
@@ -2080,13 +2080,13 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_attend_reduce_cuda(
   __nv_bfloat16* out = out_ptr + (token * DSV41_HEADS + head) * DSV41_DIM;
   *reinterpret_cast<__nv_bfloat162*>(&out[c0]) = __floats2bfloat162_rn(v0 * inv, v1 * inv);
 }
-#endif  // UNISERVE_KERNEL_ATTEND_REDUCE
+#endif  // EVOSERVE_KERNEL_ATTEND_REDUCE
 
 // ============================================================================
 // 4. Fused Split-K Attention Reduction + Inverse RoPE + Per-32 MXFP8 Quant
 //    Grid: [tokens, HEADS, 1], Block: 64 threads (8 channels/thread -> 4 threads = 32 ch)
 // ============================================================================
-#ifdef UNISERVE_KERNEL_ATTEND_REDUCE_INV_QUANT
+#ifdef EVOSERVE_KERNEL_ATTEND_REDUCE_INV_QUANT
 extern "C" __global__ void __launch_bounds__(64) dsv41_attend_reduce_inv_quant_cuda(
     const float* __restrict__ partial_ptr,
     const float* __restrict__ sink_ptr,
@@ -2201,13 +2201,13 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_attend_reduce_inv_quant_c
     scales_ptr[head_g * 16 + (tid >> 2)] = exp_code;
   }
 }
-#endif  // UNISERVE_KERNEL_ATTEND_REDUCE_INV_QUANT
+#endif  // EVOSERVE_KERNEL_ATTEND_REDUCE_INV_QUANT
 
 // ============================================================================
 // 5. DSpark Non-Causal Block Attention + Fused Inverse-RoPE + MXFP8 Quant
 //    (`dspark_attend_inv_quant_sm100`, 4 warps, 128 TMEM cols, 2 CTAs/SM)
 // ============================================================================
-#ifdef UNISERVE_KERNEL_DSPARK_ATTEND_INV_QUANT
+#ifdef EVOSERVE_KERNEL_DSPARK_ATTEND_INV_QUANT
 extern "C" __global__ void __launch_bounds__(128, 2) dspark_attend_inv_quant_sm100(
     const __nv_bfloat16* __restrict__ q_ptr,
     const uint8_t* __restrict__ bk_codes_ptr,
@@ -2567,4 +2567,4 @@ extern "C" __global__ void __launch_bounds__(128, 2) dspark_attend_inv_quant_sm1
     asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 128;" : : "r"(tmem));
   }
 }
-#endif  // UNISERVE_KERNEL_DSPARK_ATTEND_INV_QUANT
+#endif  // EVOSERVE_KERNEL_DSPARK_ATTEND_INV_QUANT

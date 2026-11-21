@@ -9,11 +9,11 @@ description = "Deadlines by priority: a waiting request is rejected once its wai
 [dependencies]
 # The built-in schedule, which picks and preempts for this one.
 arrival.workspace = true
-uniserve.workspace = true
+evoserve.workspace = true
 
 [dev-dependencies]
 # The base the unit tests answer the schedule's calls from.
-uniserve-testing.workspace = true
+evoserve-testing.workspace = true
 
 [lints]
 workspace = true

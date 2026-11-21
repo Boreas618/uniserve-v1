@@ -8,7 +8,7 @@ description = "A deployment whose schedule is the package `cache-aware`, which t
 
 [dependencies]
 cache-aware = { path = "../../../packages/schedules/cache-aware" }
-uniserve.workspace = true
+evoserve.workspace = true
 
 [lints]
 workspace = true

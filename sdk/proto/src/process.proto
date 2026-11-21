@@ -1,7 +1,7 @@
 // The process interface: how daemons and engine processes start, stop and
 // supervise the processes of a deployment.
 //
-// Every node runs one daemon (`uniserve serve`). The leader (node rank 0)
+// Every node runs one daemon (`evoserve serve`). The leader (node rank 0)
 // accepts two kinds of peers on its process socket: the other nodes'
 // daemons, which join it, and the engine processes, which ask it to start
 // their workers on any node. The leader serves an engine's requests for its
@@ -20,7 +20,7 @@
 
 syntax = "proto3";
 
-package uniserve.process;
+package evoserve.process;
 
 import "common.proto";
 
@@ -106,7 +106,7 @@ message Welcome {
 message Refusal {
   oneof reason {
     // The peer speaks no version of the engine interface the daemon speaks.
-    uniserve.common.VersionRefusal version = 1;
+    evoserve.common.VersionRefusal version = 1;
     // The peer is not one the socket it reached serves: an engine on the
     // members' address, a joining node on a process socket, or no peer at all.
     Unserved unserved = 2;
@@ -557,7 +557,7 @@ message Prepare {
   // The options the generation's graphs are captured for; the serving
   // generation's when absent. A generation of other options captures every
   // bucket of the shapes they give the runners.
-  optional uniserve.common.GraphOptions graphs = 5;
+  optional evoserve.common.GraphOptions graphs = 5;
 }
 
 message Switch {

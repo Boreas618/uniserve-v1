@@ -1,4 +1,4 @@
-//! `uniserve-profile`: reads a deployment's timeline and the captures of
+//! `evoserve-profile`: reads a deployment's timeline and the captures of
 //! external profilers (`docs/profiling.md`).
 
 use std::path::PathBuf;
@@ -12,7 +12,7 @@ use profile::{calls, nsys, timeline};
 
 #[derive(Parser)]
 #[command(
-    name = "uniserve-profile",
+    name = "evoserve-profile",
     about = "Reads a deployment's timeline and external profilers' captures"
 )]
 struct Cli {
@@ -54,7 +54,7 @@ enum Command {
     Trace {
         capture: PathBuf,
         /// The NVTX name prefix of the ranges whose calls are inspected.
-        #[arg(long, default_value = "uniserve.")]
+        #[arg(long, default_value = "evoserve.")]
         scope: String,
         /// The rules whose hints are kept (repeat to keep more); all by default.
         #[arg(long, value_parser = nsys::RULES)]

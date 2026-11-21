@@ -35,11 +35,11 @@ use layers::ops::{
     PagedAttention, PagedAttentionArgs, QkNormRopeArgs, RopeKvStage, RopeKvStageArgs,
     StagedAttention, StagedAttentionArgs, VALUES, activation,
 };
-use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
-use uniserve::context::{self, Pages};
-use uniserve::kernel::Kernel;
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result, kernel_file, register};
+use evoserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
+use evoserve::context::{self, Pages};
+use evoserve::kernel::Kernel;
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, kernel_file, register};
 
 use crate::triton::{
     F32_ARG, F32_PTR_UNALIGNED, I32_ARG, I32_PTR, I32_PTR_UNALIGNED, I64_ARG, abi_dtype_name,
@@ -182,7 +182,7 @@ const INDEXED_WARPS: i64 = 4;
 /// which bounds its rows for a wide head so that the tile stays in registers.
 const INDEXED_TILE_ELEMENTS: usize = 8192;
 
-/// The phase of a trtllm-gen call, as `paged_attention.h` numbers it (`uniserve_phase`).
+/// The phase of a trtllm-gen call, as `paged_attention.h` numbers it (`evoserve_phase`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
     /// Packed query rows with their offsets: the context kernels.
@@ -1383,7 +1383,7 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             let v_stride = a.value.strides()[0];
             let module = compute::module(
                 FUSED_ATTENTION,
-                &[("KERNEL", Value::Text("uniserve_rope_kv_stage_bf16"))],
+                &[("KERNEL", Value::Text("evoserve_rope_kv_stage_bf16"))],
             )?;
             let Pages {
                 blocks: ref mut key_blocks,
@@ -1573,7 +1573,7 @@ impl Kernel<GatedScatter> for BuiltinGatedScatter {
             };
             let module = compute::module(
                 FUSED_ATTENTION,
-                &[("KERNEL", Value::Text("uniserve_gated_scatter_bf16"))],
+                &[("KERNEL", Value::Text("evoserve_gated_scatter_bf16"))],
             )?;
             let gate_stride = a.gate.strides()[0];
             compute::launch(

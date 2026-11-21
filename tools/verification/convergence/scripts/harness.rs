@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use uniserve_core::machine::Machine;
-use uniserve_core::updater::{
+use evoserve_core::machine::Machine;
+use evoserve_core::updater::{
     EffectReply, EngineCommand, EngineEvent, EngineReport, EpochPlan, EpochRecord, EpochStatus,
     Failure, FailureKind, Input, KeepPrevious, Node, Output, Scope, Stage, TargetLaunch,
     UpdateForm, UpdateSpec, Updater,

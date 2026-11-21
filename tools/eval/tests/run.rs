@@ -1,4 +1,4 @@
-//! `uniserve-eval run` over its public command line, against a stand-in of the
+//! `evoserve-eval run` over its public command line, against a stand-in of the
 //! OpenAI chat completions API served in this process, and a stand-in of a
 //! deployment's admin socket (`/admin/policy`, `/admin/query`).
 //!
@@ -133,15 +133,15 @@ async fn query(State(admin): State<Arc<Admin>>, body: Bytes) -> Response {
             (8.0, 4, 0.75)
         };
         return axum::Json(json!([
-            {"name": "uniserve_requests_total", "labels": {"finish_reason": "length", "replica": "0"},
+            {"name": "evoserve_requests_total", "labels": {"finish_reason": "length", "replica": "0"},
              "total": requests, "count": null, "sum": null},
-            {"name": "uniserve_ttft_seconds", "labels": {},
+            {"name": "evoserve_ttft_seconds", "labels": {},
              "total": 0.1, "count": count, "sum": sum},
         ]))
         .into_response();
     }
     axum::Json(json!([
-        {"time": now_ns(), "name": "uniserve_requests_total",
+        {"time": now_ns(), "name": "evoserve_requests_total",
          "labels": {"finish_reason": "length", "replica": "0"}, "value": 3.0, "revision": 2},
     ]))
     .into_response()
@@ -232,7 +232,7 @@ fn a_text_point_measures_every_row_and_writes_its_bundle() {
     let config = profile(directory.path(), serve(), &rows);
     let output = directory.path().join("results");
 
-    let status = Command::new(env!("CARGO_BIN_EXE_uniserve-eval"))
+    let status = Command::new(env!("CARGO_BIN_EXE_evoserve-eval"))
         .args(["run", "--config"])
         .arg(&config)
         .arg("text-standin")
@@ -245,7 +245,7 @@ fn a_text_point_measures_every_row_and_writes_its_bundle() {
     let summary = std::fs::read_to_string(bundle.join("summary.json")).unwrap_or_default();
     assert!(
         status.success(),
-        "uniserve-eval run exited with {status}: {summary}"
+        "evoserve-eval run exited with {status}: {summary}"
     );
 
     let records: Vec<Value> = std::fs::read_to_string(bundle.join("requests.jsonl"))
@@ -301,7 +301,7 @@ fn a_timeline_point_changes_and_observes_the_deployment_through_its_admin_socket
         format!(
             "#!/bin/bash\nif [ \"$3\" = --ready-fd ]; then printf '%s\\n' \"$RECORD\" >&\"$4\"; \
              exec sleep 600; fi\nprintf '%s\\n' \"$2\" >> {applied}\n\
-             echo 'uniserve: revision 2 converged (effect step, 0.1 s)'\n",
+             echo 'evoserve: revision 2 converged (effect step, 0.1 s)'\n",
             applied = applied.display()
         ),
     )
@@ -358,7 +358,7 @@ command = ["true"]
     std::fs::write(&config, text).expect("the profile is written");
     let output = directory.path().join("results");
 
-    let status = Command::new(env!("CARGO_BIN_EXE_uniserve-eval"))
+    let status = Command::new(env!("CARGO_BIN_EXE_evoserve-eval"))
         .args(["run", "--config"])
         .arg(&config)
         .arg("timeline-standin")
@@ -372,7 +372,7 @@ command = ["true"]
     let timeline = std::fs::read_to_string(bundle.join("timeline.json")).unwrap_or_default();
     assert!(
         status.success(),
-        "uniserve-eval run exited with {status}: {summary} {timeline}"
+        "evoserve-eval run exited with {status}: {summary} {timeline}"
     );
 
     assert_eq!(
@@ -407,9 +407,9 @@ command = ["true"]
     assert_eq!(
         observed["counter_deltas"],
         json!({
-            r#"uniserve_requests_total{finish_reason="length",replica="0"}"#: 3.0,
-            "uniserve_ttft_seconds_count": 2.0,
-            "uniserve_ttft_seconds_sum": 0.5,
+            r#"evoserve_requests_total{finish_reason="length",replica="0"}"#: 3.0,
+            "evoserve_ttft_seconds_count": 2.0,
+            "evoserve_ttft_seconds_sum": 0.5,
         }),
         "{summary}"
     );
@@ -420,7 +420,7 @@ command = ["true"]
         .collect();
     assert_eq!(buckets.len(), 1);
     assert_eq!(buckets[0]["origin"], origin.as_str());
-    assert_eq!(buckets[0]["name"], "uniserve_requests_total");
+    assert_eq!(buckets[0]["name"], "evoserve_requests_total");
 }
 
 /// A shifting timeline load sends, in each interval of its mixes, only the
@@ -481,7 +481,7 @@ request_rate = 20.0
     )
     .expect("the profile is written");
     let output = directory.path().join("results");
-    let status = Command::new(env!("CARGO_BIN_EXE_uniserve-eval"))
+    let status = Command::new(env!("CARGO_BIN_EXE_evoserve-eval"))
         .args(["run", "--config"])
         .arg(&config)
         .arg("shifting")
@@ -494,7 +494,7 @@ request_rate = 20.0
     let summary = std::fs::read_to_string(bundle.join("summary.json")).unwrap_or_default();
     assert!(
         status.success(),
-        "uniserve-eval run exited with {status}: {summary}"
+        "evoserve-eval run exited with {status}: {summary}"
     );
 
     let timeline: Value = serde_json::from_str(
@@ -595,7 +595,7 @@ load = {{ num_prompts = 1, request_rate = inf, max_concurrency = 2, warmup_reque
     )
     .expect("the profile is written");
     let output = directory.path().join("results");
-    Command::new(env!("CARGO_BIN_EXE_uniserve-eval"))
+    Command::new(env!("CARGO_BIN_EXE_evoserve-eval"))
         .args(["run", "--config"])
         .arg(&config)
         .arg("refused")

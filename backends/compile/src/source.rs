@@ -3,7 +3,7 @@
 //!
 //! A source is static data of its package: the text of its files, compiled into the package with
 //! `include_str!`, and the names its toolchain enters it by. Each kind of [`Source`] is one
-//! compiler of the compile environment (`python/src/uniserve_compile`): Triton, the CuTe DSL and
+//! compiler of the compile environment (`python/src/evoserve_compile`): Triton, the CuTe DSL and
 //! nvcc. The constants are what the package's `launch` computed from its arguments, such as the
 //! element type and the tile of a row; everything a compilation bakes in is a constant, and
 //! nothing about one launch is.

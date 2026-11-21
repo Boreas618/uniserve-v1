@@ -41,7 +41,7 @@ fn a_follower_joins_the_first_host() {
     )
     .unwrap();
     let _follower = Follower(
-        Command::new(env!("CARGO_BIN_EXE_uniserve"))
+        Command::new(env!("CARGO_BIN_EXE_evoserve"))
             .arg("serve")
             .arg(&package)
             // The follower creates its instance directory in the user's runtime directory, which
@@ -66,9 +66,9 @@ fn a_follower_joins_the_first_host() {
             socket: directory.path().join("leader.sock"),
             join_timeout: JOIN_TIMEOUT,
             storage: Default::default(),
-            // The `uniserve` executable the follower runs: the leader starts its engines as its
+            // The `evoserve` executable the follower runs: the leader starts its engines as its
             // `engine` command, as a daemon of it starts them from its own image.
-            image: env!("CARGO_BIN_EXE_uniserve").into(),
+            image: env!("CARGO_BIN_EXE_evoserve").into(),
         },
         Some(join),
     )

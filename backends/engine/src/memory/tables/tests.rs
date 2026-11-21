@@ -905,7 +905,7 @@ fn a_rank_keeps_the_run_of_a_block_in_its_own_region() {
             owner: OwnerId(9),
         },
         push: false,
-        transport: storage::runtime::transport_code(uniserve::kv::Transport::Nixl),
+        transport: storage::runtime::transport_code(evoserve::kv::Transport::Nixl),
         trace: 0,
     };
     let short = Completion::Imported {

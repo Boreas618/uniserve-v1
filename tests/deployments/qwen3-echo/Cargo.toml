@@ -10,7 +10,7 @@ description = "A deployment of the dense Qwen3 package with API endpoints of its
 openai = { path = "../../../packages/protocols/openai" }
 qwen3 = { path = "../../../packages/models/qwen3" }
 serde_json.workspace = true
-uniserve.workspace = true
+evoserve.workspace = true
 
 [lints]
 workspace = true

@@ -17,7 +17,7 @@ use registry::Argument;
 use serde::Deserialize;
 use tensor::Tensor;
 
-/// A source as a package's module encodes it (`uniserve::compute::Source`).
+/// A source as a package's module encodes it (`evoserve::compute::Source`).
 #[derive(Deserialize)]
 enum Encoded {
     Triton {
@@ -35,7 +35,7 @@ enum Encoded {
     },
 }
 
-/// A file of a source as a package's module encodes it (`uniserve::compute::File`).
+/// A file of a source as a package's module encodes it (`evoserve::compute::File`).
 #[derive(Deserialize)]
 struct EncodedFile {
     path: String,
@@ -43,7 +43,7 @@ struct EncodedFile {
     file: String,
 }
 
-/// A constant's value as a package's module encodes it (`uniserve::compute::Value`).
+/// A constant's value as a package's module encodes it (`evoserve::compute::Value`).
 #[derive(Deserialize)]
 enum EncodedValue {
     Integer(i64),
@@ -75,7 +75,7 @@ fn named_files(files: Vec<EncodedFile>) -> Vec<NamedFile> {
 /// generation's kernel sources do not hold, a module the generation did not load).
 pub(crate) fn module(message: &[u8]) -> Result<Module, String> {
     let (source, constants): (Encoded, Vec<(String, EncodedValue)>) =
-        uniserve::abi::decode(message).map_err(|error| error.to_string())?;
+        evoserve::abi::decode(message).map_err(|error| error.to_string())?;
 
     let source = match source {
         Encoded::Triton {
@@ -214,13 +214,13 @@ mod tests {
         ));
         let _guard = context.enter();
 
-        const NAMED: &[uniserve::compute::File] = &[uniserve::compute::File {
+        const NAMED: &[evoserve::compute::File] = &[evoserve::compute::File {
             path: "dyn_add.py",
             package: "kernels",
             file: "element/dyn_add.py",
         }];
-        let payload = uniserve::abi::encode(&(
-            uniserve::compute::Source::Triton {
+        let payload = evoserve::abi::encode(&(
+            evoserve::compute::Source::Triton {
                 files: NAMED,
                 module: "dyn_add",
                 kernel: "add_kernel",
@@ -228,12 +228,12 @@ mod tests {
             vec![
                 (
                     "x_ptr",
-                    uniserve::compute::Value::Type {
+                    evoserve::compute::Value::Type {
                         name: "*bf16",
                         aligned: true,
                     },
                 ),
-                ("BLOCK", uniserve::compute::Value::Integer(64)),
+                ("BLOCK", evoserve::compute::Value::Integer(64)),
             ],
         ))
         .unwrap();

@@ -1,4 +1,4 @@
-//! The `uniserve storage-server` command: the operator's commands against the storage server a
+//! The `evoserve storage-server` command: the operator's commands against the storage server a
 //! deployment's state-holding process serves on one node, and the server's children.
 //!
 //! The server itself is a thread of the deployment's daemon ([`crate::Storage`]), which runs its

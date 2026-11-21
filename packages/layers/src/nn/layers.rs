@@ -1,14 +1,14 @@
 //! Core neural network layers with explicit weight shape declarations.
 
-use uniserve::Result;
+use evoserve::Result;
 use std::ops::Range;
 
-use uniserve::checkpoint::{Selection, Weights};
-use uniserve::compute::collective;
-use uniserve::context::Context;
-use uniserve::kernel::call;
-use uniserve::mesh::{Axis, DeviceMesh, Parallel, Projection, Split};
-use uniserve::tensor::{DType, Tensor};
+use evoserve::checkpoint::{Selection, Weights};
+use evoserve::compute::collective;
+use evoserve::context::Context;
+use evoserve::kernel::call;
+use evoserve::mesh::{Axis, DeviceMesh, Parallel, Projection, Split};
+use evoserve::tensor::{DType, Tensor};
 
 use super::quantized::{Share, Weight};
 use crate::ops::{
@@ -317,7 +317,7 @@ impl Linear {
 /// The shard of a [`Linear`]'s weight `parallel` states, which splits no contraction.
 fn whole_rows(parallel: Parallel) -> Result<Parallel> {
     match parallel {
-        Parallel::Row(split) if split.parts > 1 => Err(uniserve::Error::new(format!(
+        Parallel::Row(split) if split.parts > 1 => Err(evoserve::Error::new(format!(
             "a linear map whose contraction is split over {} ranks outputs a partial sum: a \
              RowLinear",
             split.parts
@@ -481,7 +481,7 @@ impl Pipeline {
             || share == 0
             || (1..stages).any(|stage| attention(stage) != attention(0))
         {
-            return Err(uniserve::Error::new(format!(
+            return Err(evoserve::Error::new(format!(
                 "a pipeline of {stages} stages over {layers} decoder layers: every stage holds as \
                  many layers, and as many attention layers, as every other"
             )));
@@ -632,7 +632,7 @@ impl Heads {
     pub fn split(self, split: Split) -> Result<Self> {
         let parts = split.parts.max(1) as usize;
         if !self.heads.is_multiple_of(parts) || !self.kv_heads.is_multiple_of(parts) {
-            return Err(uniserve::Error::new(format!(
+            return Err(evoserve::Error::new(format!(
                 "a tensor split of {parts} does not divide {} query and {} key/value heads",
                 self.heads, self.kv_heads
             )));
@@ -975,7 +975,7 @@ impl Head {
         let ranks = split.parts as usize;
         let rank = split.index as usize;
         if ranks > 1 && rows.len() != vocabulary.div_ceil(ranks) {
-            return Err(uniserve::Error::new(format!(
+            return Err(evoserve::Error::new(format!(
                 "a head of {vocabulary} rows over {ranks} ranks leaves rank {} a shorter shard",
                 split.index
             )));

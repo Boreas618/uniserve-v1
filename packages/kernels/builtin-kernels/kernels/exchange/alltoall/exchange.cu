@@ -30,7 +30,7 @@
 // `combined`: a rank writes it for layer `L + 1` only after that layer's dispatch
 // saw every peer, and a peer dispatches only after it finished reading layer `L`.
 
-#include <uniserve_expert_exchange.h>
+#include <evoserve_expert_exchange.h>
 
 #include <cuda.h>
 #include <cuda/atomic>
@@ -55,10 +55,10 @@ constexpr int kMaxBlocks = 256;
 /// is not an activation.
 __host__ __device__ int64_t row_bytes(int64_t dtype, int64_t hidden) {
   switch (dtype) {
-    case UNISERVE_DTYPE_F16:
-    case UNISERVE_DTYPE_BF16:
+    case EVOSERVE_DTYPE_F16:
+    case EVOSERVE_DTYPE_BF16:
       return 2 * hidden;
-    case UNISERVE_DTYPE_F32:
+    case EVOSERVE_DTYPE_F32:
       return 4 * hidden;
     default:
       return -1;
@@ -154,7 +154,7 @@ Peers peers_of(const Transport& transport) {
 
 /// Writes `message` into an entry's error buffer and returns its status.
 int32_t refuse(char* error, const char* message) {
-  std::snprintf(error, UNISERVE_MESSAGE, "%s", message);
+  std::snprintf(error, EVOSERVE_MESSAGE, "%s", message);
   return 1;
 }
 
@@ -162,7 +162,7 @@ int32_t refuse(char* error, const char* message) {
 int32_t driver_refusal(char* error, const char* what, CUresult status) {
   const char* name = nullptr;
   cuGetErrorName(status, &name);
-  std::snprintf(error, UNISERVE_MESSAGE, "expert_exchange: %s failed: %s", what,
+  std::snprintf(error, EVOSERVE_MESSAGE, "expert_exchange: %s failed: %s", what,
                 name ? name : "unknown");
   return 1;
 }
@@ -200,7 +200,7 @@ struct Shared {
 /// so it serves ranks on any host of the domain. Where the driver has no fabric, a
 /// file descriptor serves the ranks of one process, which is what a main process
 /// is. The ranks must all take the same kind, so each states what it could do.
-int32_t map_storage(Transport& transport, const UniserveGroup* group, char* error) {
+int32_t map_storage(Transport& transport, const EvoserveGroup* group, char* error) {
   const int ranks = transport.ranks;
   CUresult status = CUDA_SUCCESS;
 
@@ -622,7 +622,7 @@ int blocks_of(int64_t rows) {
 }
 
 /// Refuses a lifecycle call whose shape the transport cannot hold; zero for one it can.
-int32_t check_shape(uniserve_exchange_lifecycle* call) {
+int32_t check_shape(evoserve_exchange_lifecycle* call) {
   const int64_t row = row_bytes(call->dtype, call->hidden);
   if (row <= 0 || row % 16 != 0 || call->hidden <= 0 || call->top <= 0 || call->max_tokens <= 0) {
     return refuse(call->error,
@@ -640,7 +640,7 @@ int32_t check_shape(uniserve_exchange_lifecycle* call) {
 
 }  // namespace
 
-extern "C" int32_t uniserve_expert_exchange_create(uniserve_exchange_lifecycle* call,
+extern "C" int32_t evoserve_expert_exchange_create(evoserve_exchange_lifecycle* call,
                                                    void* stream) {
   (void)stream;
   if (call == nullptr) {
@@ -681,7 +681,7 @@ extern "C" int32_t uniserve_expert_exchange_create(uniserve_exchange_lifecycle* 
   return 0;
 }
 
-extern "C" int32_t uniserve_expert_exchange_footprint(uniserve_exchange_lifecycle* call,
+extern "C" int32_t evoserve_expert_exchange_footprint(evoserve_exchange_lifecycle* call,
                                                       int64_t* bytes) {
   if (call == nullptr || bytes == nullptr || check_shape(call) != 0) {
     return 1;
@@ -699,7 +699,7 @@ extern "C" int32_t uniserve_expert_exchange_footprint(uniserve_exchange_lifecycl
   return 0;
 }
 
-extern "C" int32_t uniserve_expert_exchange_step(uniserve_exchange_lifecycle* call, void* stream) {
+extern "C" int32_t evoserve_expert_exchange_step(evoserve_exchange_lifecycle* call, void* stream) {
   if (call == nullptr || call->transport == nullptr) {
     return 1;
   }
@@ -722,7 +722,7 @@ extern "C" int32_t uniserve_expert_exchange_step(uniserve_exchange_lifecycle* ca
   return 0;
 }
 
-extern "C" int32_t uniserve_expert_exchange_suspend(uniserve_exchange_lifecycle* call,
+extern "C" int32_t evoserve_expert_exchange_suspend(evoserve_exchange_lifecycle* call,
                                                     void* stream) {
   (void)stream;
   if (call == nullptr || call->transport == nullptr) {
@@ -740,7 +740,7 @@ extern "C" int32_t uniserve_expert_exchange_suspend(uniserve_exchange_lifecycle*
              : refuse(call->error, "expert_exchange's ranks did not meet after suspending");
 }
 
-extern "C" int32_t uniserve_expert_exchange_restore(uniserve_exchange_lifecycle* call,
+extern "C" int32_t evoserve_expert_exchange_restore(evoserve_exchange_lifecycle* call,
                                                     void* stream) {
   (void)stream;
   if (call == nullptr || call->transport == nullptr || call->group == nullptr) {
@@ -753,7 +753,7 @@ extern "C" int32_t uniserve_expert_exchange_restore(uniserve_exchange_lifecycle*
   return map_storage(*transport, call->group, call->error);
 }
 
-extern "C" int32_t uniserve_expert_exchange_release(uniserve_exchange_lifecycle* call,
+extern "C" int32_t evoserve_expert_exchange_release(evoserve_exchange_lifecycle* call,
                                                     void* stream) {
   (void)stream;
   if (call == nullptr || call->transport == nullptr) {
@@ -774,7 +774,7 @@ extern "C" int32_t uniserve_expert_exchange_release(uniserve_exchange_lifecycle*
   return 0;
 }
 
-extern "C" int32_t uniserve_expert_exchange_info(uniserve_exchange_info* call, void* stream) {
+extern "C" int32_t evoserve_expert_exchange_info(evoserve_exchange_info* call, void* stream) {
   (void)stream;
   if (call == nullptr || call->transport == nullptr) {
     return 1;
@@ -796,7 +796,7 @@ extern "C" int32_t uniserve_expert_exchange_info(uniserve_exchange_info* call, v
   return 0;
 }
 
-extern "C" int32_t uniserve_launch(uniserve_exchange_call* call, void* stream) {
+extern "C" int32_t evoserve_launch(evoserve_exchange_call* call, void* stream) {
   if (call == nullptr || call->transport == nullptr) {
     return 1;
   }
@@ -811,7 +811,7 @@ extern "C" int32_t uniserve_launch(uniserve_exchange_call* call, void* stream) {
   auto* raw = reinterpret_cast<cudaStream_t>(stream);
   const Peers peers = peers_of(*transport);
   const int blocks = blocks_of(call->tokens);
-  if (call->mode == UNISERVE_EXCHANGE_DISPATCH) {
+  if (call->mode == EVOSERVE_EXCHANGE_DISPATCH) {
     const DispatchParams params{peers,
                                 transport->layout,
                                 static_cast<const char*>(call->states),
@@ -827,7 +827,7 @@ extern "C" int32_t uniserve_launch(uniserve_exchange_call* call, void* stream) {
     dispatch_kernel<<<blocks, kThreads, 0, raw>>>(params);
     vacate_kernel<<<64, kThreads, 0, raw>>>(peers, transport->layout, transport->rank,
                                             transport->ranks, transport->top, transport->experts);
-  } else if (call->mode == UNISERVE_EXCHANGE_COMBINE) {
+  } else if (call->mode == EVOSERVE_EXCHANGE_COMBINE) {
     const CombineParams params{peers,
                                transport->layout,
                                call->out,
@@ -840,10 +840,10 @@ extern "C" int32_t uniserve_launch(uniserve_exchange_call* call, void* stream) {
                                transport->row,
                                transport->hidden};
     switch (transport->dtype) {
-      case UNISERVE_DTYPE_BF16:
+      case EVOSERVE_DTYPE_BF16:
         combine_kernel<__nv_bfloat16><<<blocks, kThreads, 0, raw>>>(params);
         break;
-      case UNISERVE_DTYPE_F16:
+      case EVOSERVE_DTYPE_F16:
         combine_kernel<__half><<<blocks, kThreads, 0, raw>>>(params);
         break;
       default:

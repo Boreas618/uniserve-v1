@@ -3,7 +3,7 @@
 //! crate encodes); the readers' agreement with the libraries whose behaviour
 //! they implement is tested against checked-in fixtures in `tests/read.rs`.
 //! Tests that decode media run in the `ffmpeg` build, which decodes in-process
-//! (as the `uniserve-media` child does); without it the readers hand media to
+//! (as the `evoserve-media` child does); without it the readers hand media to
 //! the child.
 
 #[cfg(feature = "ffmpeg")]

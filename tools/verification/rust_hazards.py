@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rust-side hazard verification runner for `uniserve-core` (and daemon/engine adapters).
+"""Rust-side hazard verification runner for `evoserve-core` (and daemon/engine adapters).
 
 For each model, this runner:
 1. Copies the shipped Rust source files into a temporary directory (never touching
@@ -57,14 +57,14 @@ class HazardSpec:
 
 @dataclasses.dataclass(frozen=True)
 class ModelSpec:
-    """Rust-side hazard verification spec for one `uniserve-core` model."""
+    """Rust-side hazard verification spec for one `evoserve-core` model."""
 
     name: str
     # Module filenames under core/src/ needed to compile the minimal lib.rs.
     core_modules: tuple[str, ...]
     # Extra top-level files/dirs under core/src/ (e.g. "updater", "buffer_pool").
     core_dirs: tuple[str, ...]
-    # Rust safety harness source compiled as an executable linking `uniserve_core`.
+    # Rust safety harness source compiled as an executable linking `evoserve_core`.
     harness_rs: str
     hazards: tuple[HazardSpec, ...]
 
@@ -177,7 +177,7 @@ def find_compatible_verus_deps(explicit: Path | None) -> tuple[Path, Path, Path,
                             return deps, v, b, m
     raise RuntimeError(
         "Could not locate compatible compiled vstd/verus_builtin/verus_builtin_macros rlibs. "
-        "Run `cargo check -p uniserve-core` first or pass --deps-dir."
+        "Run `cargo check -p evoserve-core` first or pass --deps-dir."
     )
 
 
@@ -250,7 +250,7 @@ def build_and_run_case(
             except Exception as exc:
                 return False, f"FAIL  rust-hazard {label}: mutation setup error: {exc}"
 
-        core_rlib = tmp_path / "libuniserve_core.rlib"
+        core_rlib = tmp_path / "libevoserve_core.rlib"
         res_lib = subprocess.run(
             [
                 rustc,
@@ -258,7 +258,7 @@ def build_and_run_case(
                 "-C",
                 "panic=abort",
                 "--crate-type=rlib",
-                "--crate-name=uniserve_core",
+                "--crate-name=evoserve_core",
                 # The verification build: a trace states responses the machine did not hand out.
                 "--cfg",
                 'feature="verification"',
@@ -300,7 +300,7 @@ def build_and_run_case(
                 "-L",
                 f"dependency={tmp_path}",
                 "--extern",
-                f"uniserve_core={core_rlib}",
+                f"evoserve_core={core_rlib}",
                 str(harness_src),
                 "-o",
                 str(harness_bin),
@@ -348,9 +348,9 @@ def build_and_run_case(
 # ===========================================================================
 
 REGISTRY_HARNESS_RS = r"""
-use uniserve_core::fault::Fault;
-use uniserve_core::handles::{Access, Handles};
-use uniserve_core::registry::{Binding, Registry};
+use evoserve_core::fault::Fault;
+use evoserve_core::handles::{Access, Handles};
+use evoserve_core::registry::{Binding, Registry};
 
 fn fail(prop: &str, msg: &str) -> ! {
     println!("VIOLATED:{prop}: {msg}");
@@ -674,8 +674,8 @@ REGISTRY_MODEL = ModelSpec(
 
 REQUESTS_HARNESS_RS = r"""
 use std::collections::BTreeMap;
-use uniserve_core::machine::{Machine, drain};
-use uniserve_core::requests::{Input, Output, RecordState, Requests};
+use evoserve_core::machine::{Machine, drain};
+use evoserve_core::requests::{Input, Output, RecordState, Requests};
 
 fn fail(prop: &str, msg: &str) -> ! {
     println!("VIOLATED:{prop}: {msg}");
@@ -1073,7 +1073,7 @@ def run_model(model: ModelSpec, deps_tuple: tuple[Path, Path, Path, Path], worke
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Run Rust-side hazard checks for uniserve-core models.")
+    ap = argparse.ArgumentParser(description="Run Rust-side hazard checks for evoserve-core models.")
     ap.add_argument("model", choices=sorted(MODELS.keys()) + ["all"])
     ap.add_argument("--deps-dir", type=Path, default=None)
     ap.add_argument("--workers", type=int, default=8)

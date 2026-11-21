@@ -260,7 +260,7 @@ pub struct Config {
     pub package: Option<proto::config::Package>,
     /// The built-in packages the engines serve beside the deployment's
     /// (`proto::config::EngineConfig::builtins`), set by the base when it reads the package and
-    /// never stated: `packages/builtins` of the UniServe source tree the executable was built
+    /// never stated: `packages/builtins` of the EvoServe source tree the executable was built
     /// from, and the digest of its source. Another digest, an edit of a built-in model, layer or
     /// kernel, is a kernel generation, as another digest of the deployment's package is. None
     /// for a configuration no package was read for: its engines run the built-in packages their
@@ -308,7 +308,7 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[reload(by = groups_effect)]
     pub worker_groups: Option<Vec<proto::config::WorkerGroupConfig>>,
-    /// The deployment's nodes, by host name, the leader first: each node runs `uniserve serve`
+    /// The deployment's nodes, by host name, the leader first: each node runs `evoserve serve`
     /// with the same package, finds itself in the list by its own host name (`uname -n`), and
     /// joins the leader at `admin_config.join` of the first host. Empty, the deployment is one
     /// node on whichever host serves it.
@@ -677,7 +677,7 @@ pub fn served_model_name(config: &Config) -> &str {
 pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
     anyhow::ensure!(
         states_model(config),
-        "the package names no model: set `model` or `model_dir` in its `[package.metadata.uniserve]`"
+        "the package names no model: set `model` or `model_dir` in its `[package.metadata.evoserve]`"
     );
     // Every scheduler binds the KV events' endpoints offset by its number from the first's.
     let events = &config.kv_events_config;

@@ -1,15 +1,15 @@
 //! Token history, top-k, and scatter built-in kernels.
 
 use layers::ops::{IndexPut, IndexPutArgs, TopK, TopKArgs};
-use uniserve::compute::{Arg, Constant, Grid, Source, Value};
-use uniserve::kernel::Kernel;
-use uniserve::tensor::{DType, Tensor};
-use uniserve::{Error, Result, compute, register};
+use evoserve::compute::{Arg, Constant, Grid, Source, Value};
+use evoserve::kernel::Kernel;
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, compute, register};
 
 use crate::triton::{I32_ARG, I32_PTR_UNALIGNED, I64_ARG, U32_ARG, ptr_unaligned};
 
 const TOP_K_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!(
+    files: &[evoserve::kernel_file!(
         "top_k.py",
         "linear/sampler/top_k.py"
     )],
@@ -18,7 +18,7 @@ const TOP_K_SOURCE: Source = Source::Triton {
 };
 
 const ROWS_SOURCE: Source = Source::Triton {
-    files: &[uniserve::kernel_file!("rows.py", "sequence/rows/rows.py")],
+    files: &[evoserve::kernel_file!("rows.py", "sequence/rows/rows.py")],
     module: "rows",
     kernel: "_rows_kernel",
 };

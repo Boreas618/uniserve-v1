@@ -1,6 +1,6 @@
 # tensor
 
-The tensor library of [UniServe](../../README.md): n-dimensional arrays of one element type on a device, their views, the operations on them, a CPU backend, and an open interface through which every other device is implemented outside this repository.
+The tensor library of [EvoServe](../../README.md): n-dimensional arrays of one element type on a device, their views, the operations on them, a CPU backend, and an open interface through which every other device is implemented outside this repository.
 
 The crate serves inference only. A tensor is a value: it records no computation graph, and there are no gradients, variables or random initializers.
 
@@ -66,7 +66,7 @@ The crate builds for Linux on x86_64 and aarch64 with the default features of it
 
 The CPU backend multiplies `F32` and `F64` matrices with [`gemm`](https://crates.io/crates/gemm). `F16` and `BF16` products are computed in `F32` on every target: the operands are widened, which is exact, the product accumulates in `F32` and is rounded to the 16-bit type once. `gemm`'s `f16` feature is not enabled because its half-precision kernels do not keep that contract: they round the running sums into `F16` after each block of the inner dimension, and on aarch64 CPUs with FP16 arithmetic they accumulate in `F16` (they also do not compile in unoptimized aarch64 builds).
 
-The crate is the workspace member `crates/tensor` of UniServe and takes the workspace's edition, lints and the versions of the element-type crates `half` and `float8`; it depends on no other member.
+The crate is the workspace member `crates/tensor` of EvoServe and takes the workspace's edition, lints and the versions of the element-type crates `half` and `float8`; it depends on no other member.
 
 ```sh
 cargo build -p tensor
@@ -108,6 +108,6 @@ fn configure() -> tensor::Result<()> {
 
 This crate is derived from `candle-core` of [huggingface/candle](https://github.com/huggingface/candle), imported at upstream commit `cfcbd7186d13271843ce7eb41d25659bd0835850`. Candle is licensed under either of the MIT license or the Apache License, Version 2.0, at your option; this crate is distributed under the same terms, unlike the rest of the workspace, and both license texts, with the upstream copyright notices, are kept beside this README (`LICENSE-MIT`, `LICENSE-APACHE`).
 
-The first commit of the crate's history is that import with only the crate renamed and its manifest made standalone. Every later change is UniServe's own and is not proposed upstream. Relative to the import, the crate keeps the tensor, its views and operations and the CPU backend; the device backends other than the CPU are replaced by the open backend interface; and training support (backpropagation, variables, random initialization), custom operators, `safetensors` support, the quantized formats, the `pickle` and `npy` readers, the streaming module and the vendor BLAS features are not part of it.
+The first commit of the crate's history is that import with only the crate renamed and its manifest made standalone. Every later change is EvoServe's own and is not proposed upstream. Relative to the import, the crate keeps the tensor, its views and operations and the CPU backend; the device backends other than the CPU are replaced by the open backend interface; and training support (backpropagation, variables, random initialization), custom operators, `safetensors` support, the quantized formats, the `pickle` and `npy` readers, the streaming module and the vendor BLAS features are not part of it.
 
 "Candle" names the upstream project only; this crate is not candle and is not endorsed by its authors.

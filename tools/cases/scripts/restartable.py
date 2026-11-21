@@ -8,7 +8,7 @@ it; it exits when the server exits on its own. `change STATE EDIT apply|revert`
 applies or reverts one edit by restart: it stops the server, edits the source
 file or the arguments, waits for the new server's `/health` and a probe
 request's first token, and appends the marked window `{"name", "start", "end",
-...}` (wall-clock seconds) to STATE/windows.jsonl, which `uniserve-eval check-
+...}` (wall-clock seconds) to STATE/windows.jsonl, which `evoserve-eval check-
 case --windows` reads.
 """
 
@@ -22,9 +22,9 @@ import urllib.request
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
-REPO = Path(os.environ.get("UNISERVE_ROOT", SCRIPTS.parents[2]))
+REPO = Path(os.environ.get("EVOSERVE_ROOT", SCRIPTS.parents[2]))
 CASES_WORK = Path(
-    os.environ.get("UNISERVE_CASES_WORK", REPO / "target/agents/cases")
+    os.environ.get("EVOSERVE_CASES_WORK", REPO / "target/agents/cases")
 )
 SITE = {
     "vllm": CASES_WORK / "envs/vllm-0.34.0/lib/python3.12/site-packages",

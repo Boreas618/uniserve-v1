@@ -10,9 +10,9 @@ publish = false
 [dependencies]
 graph-runner = { path = "../../../../../packages/runners/graph-runner" }
 qwen36 = { path = "../../../../../packages/models/qwen36" }
-uniserve = { path = "../../../../../sdk/uniserve" }
+evoserve = { path = "../../../../../sdk/evoserve" }
 
-[package.metadata.uniserve]
+[package.metadata.evoserve]
 model_dir = "/workspace/models/Qwen3.6-35B-A3B"
 served_model_name = "Qwen3.6-35B-A3B"
 max_model_len = 4096
@@ -20,11 +20,11 @@ mem_fraction_static = 0.85
 max_running_requests = 256
 data_parallel_size = 2
 
-[package.metadata.uniserve.admin_config]
+[package.metadata.evoserve.admin_config]
 host = "127.0.0.1"
 port = 18801
 
-[package.metadata.uniserve.moe_config]
+[package.metadata.evoserve.moe_config]
 expert_parallel = true
 
 [workspace]

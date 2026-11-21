@@ -11,38 +11,38 @@ root = "."
 host = "127.0.0.1"
 port = 18801
 ready_fd = true
-command = ["${UNISERVE_ROOT}/target/release/uniserve", "serve", "${UNISERVE_ROOT}/tools/cases/microbatches/packages/whole"]
+command = ["${EVOSERVE_ROOT}/target/release/evoserve", "serve", "${EVOSERVE_ROOT}/tools/cases/microbatches/packages/whole"]
 
 [servers.whole.environment]
 CUDA_VISIBLE_DEVICES = "${GPUS:-0,1}"
 MAX_JOBS = "16"
 CARGO_BUILD_JOBS = "24"
 PATH = "${PATH}"
-XDG_STATE_HOME = "${UNISERVE_MICROBATCHES_WORK}/whole/state"
-XDG_CACHE_HOME = "${UNISERVE_MICROBATCHES_WORK}/cache"
-TMPDIR = "${UNISERVE_MICROBATCHES_WORK}/whole/tmp"
+XDG_STATE_HOME = "${EVOSERVE_MICROBATCHES_WORK}/whole/state"
+XDG_CACHE_HOME = "${EVOSERVE_MICROBATCHES_WORK}/cache"
+TMPDIR = "${EVOSERVE_MICROBATCHES_WORK}/whole/tmp"
 
 [servers.split]
 host = "127.0.0.1"
 port = 18802
 ready_fd = true
-command = ["${UNISERVE_ROOT}/target/release/uniserve", "serve", "${UNISERVE_ROOT}/tools/cases/microbatches/packages/split"]
+command = ["${EVOSERVE_ROOT}/target/release/evoserve", "serve", "${EVOSERVE_ROOT}/tools/cases/microbatches/packages/split"]
 
 [servers.split.environment]
 CUDA_VISIBLE_DEVICES = "${GPUS:-0,1}"
 MAX_JOBS = "16"
 CARGO_BUILD_JOBS = "24"
 PATH = "${PATH}"
-XDG_STATE_HOME = "${UNISERVE_MICROBATCHES_WORK}/split/state"
-XDG_CACHE_HOME = "${UNISERVE_MICROBATCHES_WORK}/cache"
-TMPDIR = "${UNISERVE_MICROBATCHES_WORK}/split/tmp"
+XDG_STATE_HOME = "${EVOSERVE_MICROBATCHES_WORK}/split/state"
+XDG_CACHE_HOME = "${EVOSERVE_MICROBATCHES_WORK}/cache"
+TMPDIR = "${EVOSERVE_MICROBATCHES_WORK}/split/tmp"
 
 [benchmarks.c64-whole]
 server = "whole"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${UNISERVE_MICROBATCHES_WORK}/prompts.jsonl"
+dataset_path = "${EVOSERVE_MICROBATCHES_WORK}/prompts.jsonl"
 
 [benchmarks.c64-whole.load]
 num_prompts = 1024
@@ -72,7 +72,7 @@ server = "split"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${UNISERVE_MICROBATCHES_WORK}/prompts.jsonl"
+dataset_path = "${EVOSERVE_MICROBATCHES_WORK}/prompts.jsonl"
 
 [benchmarks.c64-split.load]
 num_prompts = 1024
@@ -102,7 +102,7 @@ server = "whole"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${UNISERVE_MICROBATCHES_WORK}/prompts.jsonl"
+dataset_path = "${EVOSERVE_MICROBATCHES_WORK}/prompts.jsonl"
 
 [benchmarks.c256-whole.load]
 num_prompts = 1024
@@ -132,7 +132,7 @@ server = "split"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${UNISERVE_MICROBATCHES_WORK}/prompts.jsonl"
+dataset_path = "${EVOSERVE_MICROBATCHES_WORK}/prompts.jsonl"
 
 [benchmarks.c256-split.load]
 num_prompts = 1024

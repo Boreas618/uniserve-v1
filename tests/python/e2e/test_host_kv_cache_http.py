@@ -6,7 +6,7 @@ committed under its key, and the scheduler's write policy stores it to the
 host tier: a host block of the deployment's buffer pool, which the daemon serves
 on a thread of its own, so it outlives the engine process. The second
 response pins the blocks on the device, and the prompt tokens it states as
-cached are the prompt's reuse limit (:mod:`uniserve_testing.caching`). The
+cached are the prompt's reuse limit (:mod:`evoserve_testing.caching`). The
 next engine's admission finds every one of them in the buffer pool: it
 reuses as many tokens as the second response did, and both compute the last
 tokens over the same cached keys and values, so they decode the same greedy
@@ -30,17 +30,17 @@ import os
 import signal
 
 import pytest
-from uniserve_testing import admin, chat, updates
-from uniserve_testing.assets import CHECKPOINTS
-from uniserve_testing.caching import cached_tokens
-from uniserve_testing.deployments import Deployments
-from uniserve_testing.packages import merged
-from uniserve_testing.servers import Server
+from evoserve_testing import admin, chat, updates
+from evoserve_testing.assets import CHECKPOINTS
+from evoserve_testing.caching import cached_tokens
+from evoserve_testing.deployments import Deployments
+from evoserve_testing.packages import merged
+from evoserve_testing.servers import Server
 
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen3")]
 
 #: The deployment each case starts, and the model name it serves: the
-#: live-update profile (:data:`uniserve_testing.updates.PROFILE`), whose few
+#: live-update profile (:data:`evoserve_testing.updates.PROFILE`), whose few
 #: graphs start an epoch's engine in about a minute and whose device cache
 #: leaves room for an epoch change's target beside the serving engine.
 SERVED_MODEL = "qwen3-host-kv-cache"

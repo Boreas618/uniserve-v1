@@ -32,10 +32,10 @@ CONNECTIONS_DRIVER_RS = (
     shared_tlc_drive.RUST_JSON_PARSER
     + r"""
 use std::collections::{BTreeMap, BTreeSet};
-use uniserve_core::connections::{
+use evoserve_core::connections::{
     AcceptFlight, ConnId, ConnState, Connections, Input, ListenerId, Output, recorded,
 };
-use uniserve_core::machine::{Machine, drain};
+use evoserve_core::machine::{Machine, drain};
 
 fn parse_bytes(arr: &[JVal], byte_ids: &BTreeMap<String, u8>) -> Vec<u8> {
     arr.iter()

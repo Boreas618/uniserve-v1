@@ -1,6 +1,6 @@
 #!/bin/bash
 # Serves case 5's deployment (artifacts/cases/memory/protocol.md) on rank-0, the leader, and rank-4:
-# `serve.sh serve <package> [--ready-fd N]`, the `uniserve serve` command of
+# `serve.sh serve <package> [--ready-fd N]`, the `evoserve serve` command of
 # docs/configuration.md on both hosts.
 #
 # The first run (no daemon of the deployment on the leader) starts it fresh: it clears both hosts'
@@ -12,25 +12,25 @@
 # run of the name), and then runs the update on this host, ending with its status. An update
 # refused because another one is in flight (the `chunk` controller's) is submitted again.
 #
-# The executable is the one built in the export of the tree under test (UNISERVE_TREE). Every
+# The executable is the one built in the export of the tree under test (EVOSERVE_TREE). Every
 # process it starts carries TMPDIR under target/agents/cases/, so the serial runner stops what a
 # point leaves on its GPUs.
 set -uo pipefail
 
-REPO=${UNISERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
-CASES_WORK=${UNISERVE_CASES_WORK:-$REPO/target/agents/cases}
-TOOLS_BIN=${UNISERVE_TOOLS_BIN:-/root/.cargo/bin:/workspace/tools/uv}
-TREE=${UNISERVE_TREE:?the export of the tree under test}
-BIN=${UNISERVE_BIN:-$TREE/target/release/uniserve}
+REPO=${EVOSERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
+CASES_WORK=${EVOSERVE_CASES_WORK:-$REPO/target/agents/cases}
+TOOLS_BIN=${EVOSERVE_TOOLS_BIN:-/root/.cargo/bin:/workspace/tools/uv}
+TREE=${EVOSERVE_TREE:?the export of the tree under test}
+BIN=${EVOSERVE_BIN:-$TREE/target/release/evoserve}
 WORK=$CASES_WORK/memory
-if [ -n "${UNISERVE_HOSTS:-}" ]; then
-  IFS=',' read -r _primary _secondary <<< "$UNISERVE_HOSTS"
+if [ -n "${EVOSERVE_HOSTS:-}" ]; then
+  IFS=',' read -r _primary _secondary <<< "$EVOSERVE_HOSTS"
   RANK4=${RANK4:-$_primary}
 fi
-PEER=${UNISERVE_PEER:-${RANK4:-rank-4}}
+PEER=${EVOSERVE_PEER:-${RANK4:-rank-4}}
 NAME=memory
 CALIBRATION=/var/tmp/cases-memory/transfer-calibration.json
-MOONCAKE_MASTER=${UNISERVE_MOONCAKE_MASTER:-/workspace/uniserve-v1/artifacts/native/mooncake-0.3.13.post1/bin/mooncake_master}
+MOONCAKE_MASTER=${EVOSERVE_MOONCAKE_MASTER:-/workspace/uniserve-v1/artifacts/native/mooncake-0.3.13.post1/bin/mooncake_master}
 
 [ "${1:-}" = serve ] && [ -n "${2:-}" ] || { echo "usage: serve.sh serve <package> [--ready-fd N]" >&2; exit 2; }
 package=$(realpath "$2")
@@ -93,7 +93,7 @@ done
 if [ $start = 1 ]; then
   for h in "$host" "$PEER"; do
     ssh -n "$h" "pkill -TERM -f '^$BIN serve .*/tools/cases/memory/'; sleep 5; \
-      for p in \$(pgrep -f 'uniserve|/proc/self/exe'); do grep -qaF $WORK/state /proc/\$p/environ 2>/dev/null && kill -9 \$p; done; true"
+      for p in \$(pgrep -f 'evoserve|/proc/self/exe'); do grep -qaF $WORK/state /proc/\$p/environ 2>/dev/null && kill -9 \$p; done; true"
   done
 fi
 
@@ -104,7 +104,7 @@ if ! serving "$host"; then
   # shared file system.
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   for h in "$host" "$PEER"; do
-    ssh -n "$h" "rm -rf $WORK/state/$h /tmp/cases-memory-run/uniserve; mkdir -p $WORK/tmp/$h /tmp/cases-memory-run; \
+    ssh -n "$h" "rm -rf $WORK/state/$h /tmp/cases-memory-run/evoserve; mkdir -p $WORK/tmp/$h /tmp/cases-memory-run; \
       cd /var/tmp/cases-memory 2>/dev/null && for run in \$(ls traces 2>/dev/null); do \
         mkdir -p $WORK/traces/\$run/$h && cp -r traces/\$run/. $WORK/traces/\$run/$h/ && rm -rf traces/\$run; done; \
       mkdir -p /var/tmp/cases-memory/traces/$stamp && ln -sfn /var/tmp/cases-memory/traces/$stamp /var/tmp/cases-memory/trace"
@@ -142,8 +142,8 @@ for attempt in $(seq 1 30); do
     # The trial begins at the phase `trial` of an update the engines prepare; a change that takes
     # effect in place (a `step` effect) prints no phase and is on trial from its submission.
     waited=0
-    while kill -0 $command 2>/dev/null && ! grep -q '^uniserve: trial' "$log"; do
-      if grep -q '^uniserve: updating' "$log" && ! grep -q '^uniserve: preparing' "$log"; then
+    while kill -0 $command 2>/dev/null && ! grep -q '^evoserve: trial' "$log"; do
+      if grep -q '^evoserve: updating' "$log" && ! grep -q '^evoserve: preparing' "$log"; then
         waited=$((waited + 1))
         [ $waited -ge 10 ] && break
       fi
@@ -165,7 +165,7 @@ for attempt in $(seq 1 30); do
   if [ -n "${ROLLBACK_AFTER_S:-}" ]; then
     # An interrupted command ends without the revision's record: the change rolled back unless the
     # command reported it converged first.
-    grep -qE '^uniserve: revision [0-9]+ converged' "$log" && status=1 || status=0
+    grep -qE '^evoserve: revision [0-9]+ converged' "$log" && status=1 || status=0
   fi
   rm -f "$log"
   exit $status

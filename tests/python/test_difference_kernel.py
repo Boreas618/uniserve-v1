@@ -1,7 +1,7 @@
 """The ``difference`` primitive's kernel on a GPU (``packages/kernels/builtin-kernels``).
 
 The base's comparison of an update's two sides measures each pair of a compared call's written
-tensors with it (``uniserve::primitives::Difference``): ``out[0]`` is the largest
+tensors with it (``evoserve::primitives::Difference``): ``out[0]`` is the largest
 ``|candidate - reference|`` over the positions where they disagree, two NaN agreeing, NaN where a
 disagreeing pair differs by NaN; ``out[1]`` is the largest ``|reference|`` over the reference's
 finite elements. These tests launch the Triton program as the package does, contiguous operands

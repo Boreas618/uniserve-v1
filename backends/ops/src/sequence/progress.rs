@@ -1,4 +1,4 @@
-//! A step's inputs from the requests' progress on the device (`uniserve::progress`).
+//! A step's inputs from the requests' progress on the device (`evoserve::progress`).
 //!
 //! What a request has computed and what it continues from lives on the device, one row of each
 //! table a request slot: its length, and the tokens its next step holds (the token it continues
@@ -12,7 +12,7 @@
 use crate::Op;
 use crate::operand::Operand;
 
-/// The arguments of `prepare_inputs`, in the order of `uniserve::progress::PrepareArgs`.
+/// The arguments of `prepare_inputs`, in the order of `evoserve::progress::PrepareArgs`.
 #[derive(Clone, ops::Args)]
 #[listed]
 pub struct PrepareArgs {

@@ -38,9 +38,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from uniserve_testing import chat
-from uniserve_testing.assets import CHECKPOINTS
-from uniserve_testing.deployments import Deployments
+from evoserve_testing import chat
+from evoserve_testing.assets import CHECKPOINTS
+from evoserve_testing.deployments import Deployments
 
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen4_exp")]
 
@@ -131,7 +131,7 @@ def _dependencies(repository: Path) -> dict[str, Any]:
     Qwen3.8 Flash Next package.
     """  # noqa: D205
     return {
-        "uniserve": {"path": str(repository / "sdk" / "uniserve")},
+        "evoserve": {"path": str(repository / "sdk" / "evoserve")},
         "qwen4-exp": {
             "path": str(repository / "packages" / "models" / "qwen4-exp")
         },

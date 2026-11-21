@@ -1,4 +1,4 @@
-//! Defects of the UniServe audit (`specs/core-audit.md` §4) that the rules make unwritable.
+//! Defects of the EvoServe audit (`specs/core-audit.md` §4) that the rules make unwritable.
 //!
 //! Each item is one finding, numbered as the audit numbers it; its doctests are the defect,
 //! which does not compile, and the same code without the defect, which compiles and runs.
@@ -12,7 +12,7 @@
 /// therefore means forging one, whose fields are private (E0451):
 ///
 /// ```compile_fail,E0451
-/// use uniserve_core::connections::Delivered;
+/// use evoserve_core::connections::Delivered;
 ///
 /// fn start_response(_: Delivered) {}
 ///
@@ -24,9 +24,9 @@
 /// handler's commit, refused or not: the report consumed the call (E0382).
 ///
 /// ```compile_fail,E0382
-/// use uniserve_core::Machine;
-/// use uniserve_core::connections::{Connections, Input, Output};
-/// use uniserve_core::machine::drain;
+/// use evoserve_core::Machine;
+/// use evoserve_core::connections::{Connections, Input, Output};
+/// use evoserve_core::machine::drain;
 ///
 /// fn consume(_: &[u8]) {}
 ///
@@ -48,9 +48,9 @@
 /// answers a call of an engine lost before the answer arrived is refused, and yields none.
 ///
 /// ```
-/// use uniserve_core::Machine;
-/// use uniserve_core::connections::{Connections, Input, Output};
-/// use uniserve_core::machine::drain;
+/// use evoserve_core::Machine;
+/// use evoserve_core::connections::{Connections, Input, Output};
+/// use evoserve_core::machine::drain;
 ///
 /// let mut machine = Connections::new([0]);
 /// machine.take(Input::Take { listener: 0 });
@@ -79,5 +79,5 @@
 /// assert_eq!(machine.rx_off(1), 0);
 /// ```
 ///
-/// [`Delivered`]: uniserve_core::connections::Delivered
+/// [`Delivered`]: evoserve_core::connections::Delivered
 pub mod u12 {}

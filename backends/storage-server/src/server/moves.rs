@@ -187,7 +187,7 @@ impl Server {
             if to_host {
                 let bytes = self.moves.active[&number].items[index].bytes;
                 let gpu = self.moves.active[&number].items[index].gpu;
-                match crate::memory::shared_memory("uniserve-weights", bytes, None, true) {
+                match crate::memory::shared_memory("evoserve-weights", bytes, None, true) {
                     Ok(descriptor) => {
                         let target = self.add_storage(
                             StorageRecord {

@@ -12,7 +12,7 @@ use nn::{Tensor, TokenBatch};
 pub const PAGE_TOKENS: u32 = 64;
 
 /// Bytes of the kernel workspace a test lends a forward's appended context
-/// (`uniserve::context::Pages::workspace`): what a profile run's attention kernels carve their
+/// (`evoserve::context::Pages::workspace`): what a profile run's attention kernels carve their
 /// scratch from, as the rank's cache reserves it for a deployment.
 pub const WORKSPACE_BYTES: usize = 1 << 20;
 

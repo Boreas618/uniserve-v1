@@ -8,7 +8,7 @@ description = "A deployment whose schedule is the package `disaggregation`, whic
 
 [dependencies]
 disaggregation = { path = "../../../packages/schedules/disaggregation" }
-uniserve.workspace = true
+evoserve.workspace = true
 
 [lints]
 workspace = true

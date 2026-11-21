@@ -61,7 +61,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 name = "arrival"
 version = "2.0.0"
 dependencies = [
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -152,7 +152,7 @@ checksum = "1e748733b7cbc798e1434b6ac524f0c1ff2ab456fe201501e6497c8417a4fc33"
 name = "cache-aware"
 version = "2.0.0"
 dependencies = [
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -187,7 +187,7 @@ dependencies = [
  "serde_with",
  "thiserror",
  "thiserror-ext",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -207,14 +207,14 @@ name = "chunked-gated-delta"
 version = "2.0.0"
 dependencies = [
  "layers",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
 name = "chunked-prefill"
 version = "2.0.0"
 dependencies = [
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -222,7 +222,7 @@ name = "chunked-rms-norm"
 version = "2.0.0"
 dependencies = [
  "layers",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -316,7 +316,7 @@ name = "deadline"
 version = "2.0.0"
 dependencies = [
  "arrival",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -327,7 +327,7 @@ dependencies = [
  "layers",
  "serde",
  "serde_json",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -335,7 +335,7 @@ name = "deepseek-v41-flash"
 version = "2.0.0"
 dependencies = [
  "deepseek-v41",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -343,7 +343,7 @@ name = "deployment-cache-aware"
 version = "2.0.0"
 dependencies = [
  "cache-aware",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -351,7 +351,7 @@ name = "deployment-chunked-prefill"
 version = "2.0.0"
 dependencies = [
  "chunked-prefill",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -359,7 +359,7 @@ name = "deployment-deadline"
 version = "2.0.0"
 dependencies = [
  "deadline",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -367,7 +367,7 @@ name = "deployment-disaggregation"
 version = "2.0.0"
 dependencies = [
  "disaggregation",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -375,7 +375,7 @@ name = "deployment-minimax-h3"
 version = "2.0.0"
 dependencies = [
  "minimax-h3",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -383,7 +383,7 @@ name = "deployment-prefill-share"
 version = "2.0.0"
 dependencies = [
  "prefill-share",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -391,7 +391,7 @@ name = "deployment-priority"
 version = "2.0.0"
 dependencies = [
  "priority",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -399,7 +399,7 @@ name = "deployment-qwen3"
 version = "2.0.0"
 dependencies = [
  "qwen3",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -408,7 +408,7 @@ version = "2.0.0"
 dependencies = [
  "chunked-rms-norm",
  "qwen3",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -418,7 +418,7 @@ dependencies = [
  "openai",
  "qwen3",
  "serde_json",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -427,7 +427,7 @@ version = "2.0.0"
 dependencies = [
  "mock",
  "qwen3",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -435,7 +435,7 @@ name = "deployment-qwen3-successor"
 version = "2.0.0"
 dependencies = [
  "qwen3",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -443,7 +443,7 @@ name = "deployment-qwen3-trap"
 version = "2.0.0"
 dependencies = [
  "qwen3",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -451,7 +451,7 @@ name = "deployment-qwen36"
 version = "2.0.0"
 dependencies = [
  "qwen36",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -460,7 +460,7 @@ version = "2.0.0"
 dependencies = [
  "chunked-gated-delta",
  "qwen36",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -469,7 +469,7 @@ version = "2.0.0"
 dependencies = [
  "f16-weights",
  "qwen36",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -478,7 +478,7 @@ version = "2.0.0"
 dependencies = [
  "mock",
  "qwen36",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -486,7 +486,7 @@ name = "deployment-qwen36-mtp"
 version = "2.0.0"
 dependencies = [
  "qwen36",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -494,7 +494,7 @@ name = "deployment-qwen36-trap"
 version = "2.0.0"
 dependencies = [
  "qwen36",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -502,7 +502,7 @@ name = "deployment-qwen4-exp"
 version = "2.0.0"
 dependencies = [
  "qwen4-exp",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -510,7 +510,7 @@ name = "deployment-reclaim"
 version = "2.0.0"
 dependencies = [
  "reclaim",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -518,7 +518,7 @@ name = "deployment-shortest-first"
 version = "2.0.0"
 dependencies = [
  "shortest-first",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -526,7 +526,7 @@ name = "deployment-speculation"
 version = "2.0.0"
 dependencies = [
  "speculation",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -553,7 +553,7 @@ dependencies = [
 name = "disaggregation"
 version = "2.0.0"
 dependencies = [
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -600,7 +600,7 @@ name = "f16-weights"
 version = "2.0.0"
 dependencies = [
  "layers",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -884,7 +884,7 @@ version = "2.0.0"
 dependencies = [
  "serde",
  "serde_json",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -958,7 +958,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -966,7 +966,7 @@ name = "mock"
 version = "2.0.0"
 dependencies = [
  "layers",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -1065,7 +1065,7 @@ version = "2.0.0"
 dependencies = [
  "serde",
  "serde_json",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -1131,14 +1131,14 @@ checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 name = "prefill-share"
 version = "2.0.0"
 dependencies = [
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
 name = "priority"
 version = "2.0.0"
 dependencies = [
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -1189,7 +1189,7 @@ dependencies = [
  "chat",
  "layers",
  "serde",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -1201,7 +1201,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -1212,7 +1212,7 @@ dependencies = [
  "layers",
  "qwen3-vl",
  "serde",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -1223,7 +1223,7 @@ dependencies = [
  "layers",
  "qwen3-vl",
  "serde",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -1236,7 +1236,7 @@ checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 name = "reclaim"
 version = "2.0.0"
 dependencies = [
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -1458,7 +1458,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 name = "shortest-first"
 version = "2.0.0"
 dependencies = [
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -1488,7 +1488,7 @@ dependencies = [
 name = "speculation"
 version = "2.0.0"
 dependencies = [
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -1653,7 +1653,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
 
 [[package]]
-name = "uniserve"
+name = "evoserve"
 version = "2.0.0"
 dependencies = [
  "float8",
@@ -1663,12 +1663,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "uniserve-core",
- "uniserve-macros",
+ "evoserve-core",
+ "evoserve-macros",
 ]
 
 [[package]]
-name = "uniserve-core"
+name = "evoserve-core"
 version = "2.0.0"
 dependencies = [
  "verus_builtin",
@@ -1677,7 +1677,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "uniserve-macros"
+name = "evoserve-macros"
 version = "2.0.0"
 dependencies = [
  "proc-macro2",

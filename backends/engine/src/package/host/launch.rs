@@ -2,14 +2,14 @@
 //! `RequestStore`), update-comparison hooks, and runtime-backed step operations for [`TensorHost`].
 //!
 //! Contract between Wasm `Kernel` operators and native core step operations:
-//! - Operator resolution (`uniserve::call`) always resolves through registered WebAssembly `Kernel`
-//!   implementations (`uniserve-builtins` or the deployment module). Pure compute kernels compile
+//! - Operator resolution (`evoserve::call`) always resolves through registered WebAssembly `Kernel`
+//!   implementations (`evoserve-builtins` or the deployment module). Pure compute kernels compile
 //!   and launch device modules directly via `Device::compile_module` and `Module::launch`.
 //! - The step's tensors that live outside Wasm linear memory (contexts' fields and pages, live
 //!   rows, expert load, the sampling record, token history) are lent by the `Device` and `Tensor`
 //!   methods that name them.
 //! - Every tensor handle read or written through `Device`, `Tensor`, or `Module` is
-//!   verified through `uniserve_core::Handles::borrow` (enforcing handle existence, interface
+//!   verified through `evoserve_core::Handles::borrow` (enforcing handle existence, interface
 //!   identity, read/write access rights, and non-aliasing) before native execution runs.
 
 use std::sync::{Arc, Mutex};
@@ -22,10 +22,10 @@ use registry::{
 };
 use service::lock;
 use tensor::{DType, Device, Shape, Tensor};
-use uniserve::checkpoint::Layout;
-use uniserve::interface::Interface;
-use uniserve::mesh::{Axis, DeviceMesh, Split};
-use uniserve::objects::{
+use evoserve::checkpoint::Layout;
+use evoserve::interface::Interface;
+use evoserve::mesh::{Axis, DeviceMesh, Split};
+use evoserve::objects::{
     CheckpointObject, DeviceObject, GraphObject, ModuleObject, RequestStoreObject, TensorObject,
 };
 
@@ -341,7 +341,7 @@ impl TensorHost {
         name: &str,
         (axis, split): (u32, Split),
         dtype: DType,
-        layout: uniserve::checkpoint::Layout,
+        layout: evoserve::checkpoint::Layout,
     ) -> Result<u32, String> {
         if self.files.load_format() == "dummy" {
             return Err(format!(
@@ -362,7 +362,7 @@ impl TensorHost {
         handles: &mut Handles<ObjectEntry>,
         read: StoredRead,
         (shape, dtype): (Option<&[usize]>, DType),
-        layout: uniserve::checkpoint::Layout,
+        layout: evoserve::checkpoint::Layout,
     ) -> Result<u32, String> {
         let tensor = self.load_read(&read, (shape, dtype), layout)?;
         Ok(adopt_slot(handles, Slot::Bound(tensor), Access::Read))
@@ -371,9 +371,9 @@ impl TensorHost {
     fn checkpoint_select(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
-        parts: &[uniserve::base::Part],
+        parts: &[evoserve::base::Part],
         (shape, dtype): (&[usize], DType),
-        layout: uniserve::checkpoint::Layout,
+        layout: evoserve::checkpoint::Layout,
     ) -> Result<u32, String> {
         if self.files.load_format() == "dummy" {
             return Err("load_format = \"dummy\" does not read checkpoint shards".to_owned());
@@ -842,7 +842,7 @@ impl TensorHost {
     }
 
     /// Lends field `name` of layer `layer` of the appended context whose present half is
-    /// `present` for the step in progress (`uniserve::context::Pages`): the layer's entries of the
+    /// `present` for the step in progress (`evoserve::context::Pages`): the layer's entries of the
     /// field over the pool's blocks (written in place), each block's scale when the pool keeps
     /// the field in E4M3 and its written flag when the pool publishes it by block (handle zero
     /// otherwise), the rows' block tables, lengths, span offsets and query counts, the slot each
@@ -1628,7 +1628,7 @@ impl InterfaceBackend for CheckpointBackend {
         _handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> uniserve::Result<Vec<u8>> {
+    ) -> evoserve::Result<Vec<u8>> {
         let mut host = lock(&self.0);
         match method {
             0 => {
@@ -1648,11 +1648,11 @@ impl InterfaceBackend for CheckpointBackend {
             }
             3 => {
                 let (parts, shape, element, layout): (
-                    Vec<uniserve::base::Part>,
+                    Vec<evoserve::base::Part>,
                     Vec<u64>,
                     u32,
                     Layout,
-                ) = uniserve::abi::decode(input)?;
+                ) = evoserve::abi::decode(input)?;
                 let shape: Vec<usize> = shape.into_iter().map(|extent| extent as usize).collect();
                 reply(dtype(element).and_then(|dtype| {
                     host.checkpoint_select(handles, &parts, (&shape, dtype), layout)
@@ -1665,7 +1665,7 @@ impl InterfaceBackend for CheckpointBackend {
             5 => ok_reply(&host.checkpoint_format()),
             6 => ok_reply(&host.quantization),
             7 => ok_reply(&host.drafts),
-            other => Err(uniserve::interface::unknown(self.interface(), other)),
+            other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
 }
@@ -1699,7 +1699,7 @@ impl InterfaceBackend for TensorBackend {
         handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> std::result::Result<uniserve::Result<Vec<u8>>, Fault> {
+    ) -> std::result::Result<evoserve::Result<Vec<u8>>, Fault> {
         match method {
             5 => {
                 let (from,): (u32,) =
@@ -1771,17 +1771,17 @@ impl InterfaceBackend for TensorBackend {
         handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> uniserve::Result<Vec<u8>> {
+    ) -> evoserve::Result<Vec<u8>> {
         let mut host = lock(&self.0);
         match method {
             0 => reply(host.tensor_shape(handles, handle)),
             1 => reply(host.tensor_dtype(handles, handle)),
             2 => {
-                let (shape,): (Vec<u64>,) = uniserve::abi::decode(input)?;
+                let (shape,): (Vec<u64>,) = evoserve::abi::decode(input)?;
                 reply(host.tensor_reshape(handles, handle, &shape))
             }
             3 => {
-                let (axis, start, len): (u32, u64, u64) = uniserve::abi::decode(input)?;
+                let (axis, start, len): (u32, u64, u64) = evoserve::abi::decode(input)?;
                 reply(host.tensor_narrow(handles, handle, axis, start, len))
             }
             4 => {
@@ -1789,36 +1789,36 @@ impl InterfaceBackend for TensorBackend {
                 ok_reply(&())
             }
             5 => {
-                let (from,): (u32,) = uniserve::abi::decode(input)?;
+                let (from,): (u32,) = evoserve::abi::decode(input)?;
                 reply(host.copy(handles, handle, from))
             }
             6 => {
-                let (axis,): (u32,) = uniserve::abi::decode(input)?;
+                let (axis,): (u32,) = evoserve::abi::decode(input)?;
                 reply(axis_of(axis).and_then(|axis| host.all_reduce(handles, axis, handle)))
             }
             7 => {
-                let (axis, send): (u32, u32) = uniserve::abi::decode(input)?;
+                let (axis, send): (u32, u32) = evoserve::abi::decode(input)?;
                 reply(axis_of(axis).and_then(|axis| host.all_gather(handles, axis, send, handle)))
             }
             8 => {
-                let (axis, send): (u32, u32) = uniserve::abi::decode(input)?;
+                let (axis, send): (u32, u32) = evoserve::abi::decode(input)?;
                 reply(axis_of(axis).and_then(|axis| host.all_to_all(handles, axis, send, handle)))
             }
             9 => {
-                let (axis, send): (u32, u32) = uniserve::abi::decode(input)?;
+                let (axis, send): (u32, u32) = evoserve::abi::decode(input)?;
                 reply(
                     axis_of(axis)
                         .and_then(|axis| host.start_all_to_all(handles, axis, send, handle)),
                 )
             }
             10 => {
-                let (axis, own, first, count): (u32, u64, u64, u64) = uniserve::abi::decode(input)?;
+                let (axis, own, first, count): (u32, u64, u64, u64) = evoserve::abi::decode(input)?;
                 reply(axis_of(axis).and_then(|axis| {
                     host.start_gather_rows(handles, axis, handle, own, (first, count))
                 }))
             }
             11 => {
-                let (axis, root): (u32, u32) = uniserve::abi::decode(input)?;
+                let (axis, root): (u32, u32) = evoserve::abi::decode(input)?;
                 reply(axis_of(axis).and_then(|axis| host.broadcast(handles, axis, handle, root)))
             }
             12 => {
@@ -1828,19 +1828,19 @@ impl InterfaceBackend for TensorBackend {
             13 => reply(host.tensor_strides(handles, handle)),
             14 => reply(host.tensor_offset(handles, handle)),
             15 => {
-                let (first, second): (u32, u32) = uniserve::abi::decode(input)?;
+                let (first, second): (u32, u32) = evoserve::abi::decode(input)?;
                 reply(host.tensor_transpose(handles, handle, first, second))
             }
             16 => {
-                let (dims,): (Vec<u32>,) = uniserve::abi::decode(input)?;
+                let (dims,): (Vec<u32>,) = evoserve::abi::decode(input)?;
                 reply(host.tensor_permute(handles, handle, &dims))
             }
             17 => {
-                let (shape,): (Vec<u64>,) = uniserve::abi::decode(input)?;
+                let (shape,): (Vec<u64>,) = evoserve::abi::decode(input)?;
                 reply(host.tensor_broadcast_as(handles, handle, &shape))
             }
             18 => {
-                let (element,): (u32,) = uniserve::abi::decode(input)?;
+                let (element,): (u32,) = evoserve::abi::decode(input)?;
                 reply(host.tensor_view_as(handles, handle, element))
             }
             19 => reply(host.tensor_read_bytes(handles, handle)),
@@ -1849,18 +1849,18 @@ impl InterfaceBackend for TensorBackend {
                 reply(host.context_pages(handles, handle, layer, name))
             }
             21 => {
-                let (axis, ids, weights): (u32, u32, u32) = uniserve::abi::decode(input)?;
+                let (axis, ids, weights): (u32, u32, u32) = evoserve::abi::decode(input)?;
                 reply(
                     axis_of(axis)
                         .and_then(|axis| host.dispatch(handles, axis, (handle, ids, weights))),
                 )
             }
             22 => {
-                let (axis, sums): (u32, u32) = uniserve::abi::decode(input)?;
+                let (axis, sums): (u32, u32) = evoserve::abi::decode(input)?;
                 reply(axis_of(axis).and_then(|axis| host.combine(handles, axis, (sums, handle))))
             }
             23 => reply(host.content_fields(handles, handle)),
-            other => Err(uniserve::interface::unknown(self.interface(), other)),
+            other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
 }
@@ -1885,11 +1885,11 @@ impl InterfaceBackend for DeviceBackend {
         _handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> uniserve::Result<Vec<u8>> {
+    ) -> evoserve::Result<Vec<u8>> {
         let mut host = lock(&self.0);
         match method {
             0 | 1 => {
-                let (shape, element): (Vec<u64>, u32) = uniserve::abi::decode(input)?;
+                let (shape, element): (Vec<u64>, u32) = evoserve::abi::decode(input)?;
                 reply(host.tensor_temporary(handles, &shape, element))
             }
             2 => {
@@ -1906,7 +1906,7 @@ impl InterfaceBackend for DeviceBackend {
                 ok_reply(&host.routed(block))
             }
             5 => {
-                let (axis, work): (u32, u32) = uniserve::abi::decode(input)?;
+                let (axis, work): (u32, u32) = evoserve::abi::decode(input)?;
                 reply(axis_of(axis).and_then(|axis| host.wait(axis, work)))
             }
             6 => reply(crate::modules::kernels::properties()),
@@ -1916,13 +1916,13 @@ impl InterfaceBackend for DeviceBackend {
                 ok_reply(&host.expert_load(handles, block))
             }
             9 => {
-                let (axis,): (u32,) = uniserve::abi::decode(input)?;
+                let (axis,): (u32,) = evoserve::abi::decode(input)?;
                 reply(host.multicast(handles, axis))
             }
             10 => ok_reply(&host.sampling(handles)),
             11 => reply(host.token_history(handles)),
             12 => reply(host.accept_rates(handles)),
-            other => Err(uniserve::interface::unknown(self.interface(), other)),
+            other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
 }
@@ -1956,18 +1956,18 @@ impl InterfaceBackend for ModuleBackend {
         handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> std::result::Result<uniserve::Result<Vec<u8>>, Fault> {
+    ) -> std::result::Result<evoserve::Result<Vec<u8>>, Fault> {
         match method {
             0 => {
                 let (grid, arguments): ([u64; 3], Vec<Argument>) =
-                    uniserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                    evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
                 check_operator_arguments(handles, &arguments)?;
                 let mut host = lock(&self.0);
                 Ok(reply(host.launch_module(handles, handle, grid, &arguments)))
             }
             1 => {
                 let (axis, grid, arguments): (u32, [u64; 3], Vec<Argument>) =
-                    uniserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                    evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
                 check_operator_arguments(handles, &arguments)?;
                 let mut host = lock(&self.0);
                 Ok(reply(host.launch_along(
@@ -1987,19 +1987,19 @@ impl InterfaceBackend for ModuleBackend {
         handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> uniserve::Result<Vec<u8>> {
+    ) -> evoserve::Result<Vec<u8>> {
         let mut host = lock(&self.0);
         match method {
             0 => {
-                let (grid, arguments): ([u64; 3], Vec<Argument>) = uniserve::abi::decode(input)?;
+                let (grid, arguments): ([u64; 3], Vec<Argument>) = evoserve::abi::decode(input)?;
                 reply(host.launch_module(handles, handle, grid, &arguments))
             }
             1 => {
                 let (axis, grid, arguments): (u32, [u64; 3], Vec<Argument>) =
-                    uniserve::abi::decode(input)?;
+                    evoserve::abi::decode(input)?;
                 reply(host.launch_along(handles, (handle, axis), grid, &arguments))
             }
-            other => Err(uniserve::interface::unknown(self.interface(), other)),
+            other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
 }
@@ -2024,10 +2024,10 @@ impl InterfaceBackend for GraphBackend {
         _handle: Handle,
         method: u32,
         _input: &[u8],
-    ) -> uniserve::Result<Vec<u8>> {
+    ) -> evoserve::Result<Vec<u8>> {
         match method {
             0 => ok_reply(&()),
-            other => Err(uniserve::interface::unknown(self.interface(), other)),
+            other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
 }

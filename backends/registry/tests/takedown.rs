@@ -23,34 +23,34 @@ const DATA: &str = r#"
     (data (i32.const 56) "\00\00")
 "#;
 
-/// A module of this base's ABI whose `main` is `main` and whose `uniserve_invoke` is `invoke`.
+/// A module of this base's ABI whose `main` is `main` and whose `evoserve_invoke` is `invoke`.
 fn module(main: &str, invoke: &str) -> Module {
     let text = format!(
         r#"(module
-            (@custom "uniserve_abi" "{identity}")
-            (import "uniserve" "register"
+            (@custom "evoserve_abi" "{identity}")
+            (import "evoserve" "register"
                 (func $register (param i32 i32 i32 i32 i32 i32) (result i32)))
-            (import "uniserve" "call"
+            (import "evoserve" "call"
                 (func $call (param i32 i32 i32 i32 i32) (result i32)))
             (memory (export "memory") 1)
             {DATA}
-            (func (export "uniserve_alloc") (param i32) (result i32) i32.const 1024)
-            (func (export "uniserve_free") (param i32 i32))
-            (func (export "uniserve_invoke")
+            (func (export "evoserve_alloc") (param i32) (result i32) i32.const 1024)
+            (func (export "evoserve_free") (param i32 i32))
+            (func (export "evoserve_invoke")
                 (param $dispatch i32) (param $entry i32) (param $method i32)
                 (param $input i32) (param $len i32) (result i64)
                 {invoke})
             (func (export "main") (param i32 i32) (result i32)
                 {main}
                 i32.const 0))"#,
-        identity = uniserve::abi::IDENTITY
+        identity = evoserve::abi::IDENTITY
     );
     Module::new(&wat::parse_str(text).expect("the module parses")).expect("the module compiles")
 }
 
-/// The reply at `pointer` of `len` bytes, packed as `uniserve_invoke` returns it.
+/// The reply at `pointer` of `len` bytes, packed as `evoserve_invoke` returns it.
 fn reply(pointer: u32, len: u32) -> String {
-    format!("i64.const {}", uniserve::abi::pack(pointer, len))
+    format!("i64.const {}", evoserve::abi::pack(pointer, len))
 }
 
 /// The built-in packages' module: the model `m` (entry 1), which launches `k`, and the kernel `k`

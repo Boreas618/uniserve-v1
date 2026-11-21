@@ -26,7 +26,7 @@ constexpr uint32_t kTokenValueMask = 0x7FFFFFFFu;
 
 }  // namespace
 
-extern "C" __global__ void __launch_bounds__(256) uniserve_verify_commit(
+extern "C" __global__ void __launch_bounds__(256) evoserve_verify_commit(
     const int32_t* __restrict__ columns,
     const uint32_t* __restrict__ commit_mask,
     const uint32_t* __restrict__ firsts,

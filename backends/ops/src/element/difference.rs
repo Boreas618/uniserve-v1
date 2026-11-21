@@ -1,5 +1,5 @@
 //! `difference`: what the comparison of an update's two sides measures a pair of tensors with
-//! (`uniserve::primitives::Difference`, whose kernel a package registers).
+//! (`evoserve::primitives::Difference`, whose kernel a package registers).
 //!
 //! ```text
 //! out[0] = max |candidate[i] − reference[i]|   over the positions where they disagree

@@ -6,7 +6,7 @@ version = 4
 name = "chunk"
 version = "2.0.0"
 dependencies = [
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -74,7 +74,7 @@ checksum = "6b947ae49db0d222b1dbc6b113ce7248a3fc3a6ca21b696717bfc000ba4484d8"
 name = "pd-schedule"
 version = "2.0.0"
 dependencies = [
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -157,7 +157,7 @@ version = "0.1.0"
 dependencies = [
  "chunk",
  "pd-schedule",
- "uniserve",
+ "evoserve",
 ]
 
 [[package]]
@@ -209,18 +209,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
 
 [[package]]
-name = "uniserve"
+name = "evoserve"
 version = "2.0.0"
 dependencies = [
  "postcard",
  "serde",
  "serde_json",
- "uniserve-core",
- "uniserve-macros",
+ "evoserve-core",
+ "evoserve-macros",
 ]
 
 [[package]]
-name = "uniserve-core"
+name = "evoserve-core"
 version = "2.0.0"
 dependencies = [
  "verus_builtin",
@@ -229,7 +229,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "uniserve-macros"
+name = "evoserve-macros"
 version = "2.0.0"
 dependencies = [
  "proc-macro2",

@@ -12,7 +12,7 @@
 //! - **Out.** The hit a request's prefix finds and the requests to the buffer pool that hold it
 //!   (`Pin`, `Load`, `Clone`, `Prefetch`, `Allocate`, `Release`, `Commit`, `Store`, `Victims`,
 //!   `List`), which the scheduler submits; the units each region has available to allocations;
-//!   the pages a handoff's KV program decides over ([`uniserve::kv::Handoff`]).
+//!   the pages a handoff's KV program decides over ([`evoserve::kv::Handoff`]).
 //!
 //! Nothing here touches the queue pair, waits, or reads another scheduler's state: every
 //! decision is a function of the state below and of what the call states, so a [`Kv`] is built

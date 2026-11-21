@@ -1,6 +1,6 @@
 """Build module for fused verification commit CUDA kernel (`verify_commit`)."""
 
-from uniserve_compile import cuda
+from evoserve_compile import cuda
 
 SIGNATURE = {
     "columns": "*i32",
@@ -52,7 +52,7 @@ def compile(request):
         request,
         unit,
         cuda.Kernel(
-            name="uniserve_verify_commit",
+            name="evoserve_verify_commit",
             warps=8,
             signature=SIGNATURE,
             shared=0,
