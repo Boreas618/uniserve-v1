@@ -35,7 +35,7 @@ impl Schedule for CacheAware {
         let mut requests = budget.requests;
         let mut free: Vec<u32> = groups.iter().map(Group::free).collect();
         // The requests each group computes, counting those admitted this step.
-        let mut load: Vec<usize> = groups.iter().map(|group| group.running().count()).collect();
+        let mut load: Vec<usize> = groups.iter().map(Group::load).collect();
 
         for request in queue.running() {
             let Some(group) = request.group().filter(|&group| group < batches.len()) else {

@@ -330,26 +330,11 @@ impl Revisions {
         let record = self.record(number)?;
         let mut files = BTreeMap::new();
         super::collect(&path.join(SOURCE), &path.join(SOURCE), &mut files)?;
-        let mut source = record.source.clone();
-        // Only backfill kernel sources and built-in packages for legacy revisions recorded before
-        // `builtins` existed in revision metadata.
-        let builtins = match record.builtins.clone() {
-            Some(recorded) => recorded,
-            None => {
-                if source.kernels.is_empty()
-                    && !source.directory.as_os_str().is_empty()
-                    && source.directory.join(super::MANIFEST).is_file()
-                {
-                    source.kernels = super::source(&source.directory)
-                        .with_context(|| format!("reading revision {number}'s kernel sources"))?
-                        .kernels;
-                }
-                let current =
-                    super::builtins().context("reading this image's built-in packages")?;
-                self.serve_with(number, &current)?;
-                current
-            }
-        };
+        let source = record.source.clone();
+        let builtins = record
+            .builtins
+            .clone()
+            .with_context(|| format!("revision {number} records no built-in package snapshot"))?;
         let mut package = Package::from_files(files, source)
             .with_context(|| format!("reading revision {number}'s package"))?;
         package.config.builtins = Some(builtins);

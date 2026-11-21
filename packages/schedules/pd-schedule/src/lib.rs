@@ -201,7 +201,7 @@ impl Schedule for Disaggregated {
 
         let mut tokens = budget.tokens;
         let mut requests = budget.requests;
-        let mut load: Vec<usize> = groups.iter().map(|group| group.running().count()).collect();
+        let mut load: Vec<usize> = groups.iter().map(Group::load).collect();
 
         // Running requests in the order they were last served, the one that waited longest for
         // its last token (or, still in its prompt, since it arrived) first, so that no running

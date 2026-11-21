@@ -99,11 +99,7 @@ impl Schedule for Arrival {
         // Then the admissions, each with its first chunk; the base admits until the first it
         // cannot place.
         let mut free: Vec<u32> = queue.groups().iter().map(Group::free).collect();
-        let mut load: Vec<usize> = queue
-            .groups()
-            .iter()
-            .map(|group| group.running().count())
-            .collect();
+        let mut load: Vec<usize> = queue.groups().iter().map(Group::load).collect();
         for request in queue.waiting().filter(|request| request.pending() > 0) {
             let Some(group) = self.least_loaded(&free, &load, request.pending()) else {
                 break;

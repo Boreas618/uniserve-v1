@@ -38,6 +38,9 @@ use crate::memory::context::{self, state_layers};
 use crate::memory::pool::{Blocks, CacheLayout, KvCacheConfig, KvCacheMemory};
 use crate::runner::model::StateViews;
 
+/// Multiprocessor count of the meta profile fixture's virtual device.
+const PROFILE_MULTIPROCESSORS: u32 = 148;
+
 /// Request slots of the recurrent state's buffers.
 const SLOTS: usize = 8;
 
@@ -432,7 +435,7 @@ fn exchange(
         attention: 0,
         rank_rows,
         step_rows: rank_rows,
-        multiprocessors: 148,
+        multiprocessors: PROFILE_MULTIPROCESSORS,
         experts: routed.experts,
         states: meta((rows, hidden), dtype),
         ids: meta((rows, top), DType::U32),

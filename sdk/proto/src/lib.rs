@@ -326,6 +326,22 @@ envelopes!(
     request::wire::MediaPart,
 );
 
+/// Default host address an admin listener binds when none is configured.
+pub const DEFAULT_ADMIN_HOST: &str = "127.0.0.1";
+
+/// Environment settings inherited by every engine process the daemon spawns, before CUDA or NCCL
+/// initializes in the child:
+///
+/// - `CUDA_MODULE_LOADING=EAGER`: avoids lazy context synchronization during concurrent collectives.
+/// - `NCCL_RUNTIME_CONNECT=0`: connects peers up front before device storage is reserved.
+/// - `NCCL_GRAPH_REGISTER=0`: routes captured collectives through NCCL buffers so graph-pool
+///   sleep/wake remapping stays valid.
+pub const ENGINE_RUNTIME_ENV: [(&str, &str); 3] = [
+    ("CUDA_MODULE_LOADING", "EAGER"),
+    ("NCCL_RUNTIME_CONNECT", "0"),
+    ("NCCL_GRAPH_REGISTER", "0"),
+];
+
 /// The command of the `uniserve` executable that serves an engine process: a node's daemon starts
 /// every engine as this command of its own image, followed by the engine's launch
 /// ([`LAUNCH_OPTION`]) and its lifeline ([`LIFELINE_OPTION`]).

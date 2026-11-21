@@ -6,7 +6,7 @@ use uniserve::tensor::{DType, Tensor};
 use uniserve::{Result, register};
 
 use super::kv::{Place, SourceRows};
-use super::{DEVICE_SMS, LINEAR_PROGRAMS, Param, launch, warps};
+use super::{Param, device_sms, is_sm100, launch, warps};
 
 /// Blackwell `sm_100a` CUDA C++ 128K radix top-k kernels (`Source::Cuda`).
 const RADIX_TOPK_CUDA: Source = Source::Cuda {
@@ -129,12 +129,15 @@ impl Kernel<IndexScoreFull> for IndexScoreFullKernel {
         let page_size = a.src_plane.shape()[1];
         let pitch = a.place.tables.width();
 
+        let sms = device_sms()?;
+        let wave = 2 * sms;
+
         // Dispatch Blackwell `sm_100a` persistent 7-warp STAGES=4 hardware 2D-TMA
         // (`16U4_ALIGN16B`, `SWIZZLE_128B`, `L2_EVICT_LAST`) `tcgen05` Level-1 indexer on all
         // Decode/Verify batches (`<= 4` query tokens per request, packing `4 x 32 = 128` heads
-        // per CTA). Wave-exact `splits` matches the `304`-CTA (2 CTAs/SM) persistent wave count
-        // across BS=1..128 without oversplitting small per-CTA slab runs.
-        if heads == 32
+        // per CTA).
+        if is_sm100()?
+            && heads == 32
             && index == 128
             && page_size == 64
             && matches!(a.source.ratio, 1 | 2)
@@ -143,18 +146,8 @@ impl Kernel<IndexScoreFull> for IndexScoreFullKernel {
             && tokens <= 4 * requests
         {
             let active_reqs = a.q_count.div_ceil(4).clamp(1, requests.max(1));
-            let splits = if active_reqs >= 96 {
-                7
-            } else if active_reqs >= 24 {
-                9
-            } else if active_reqs >= 16 {
-                19
-            } else if active_reqs >= 8 {
-                38
-            } else {
-                (2 * DEVICE_SMS / active_reqs).clamp(19, 2 * DEVICE_SMS)
-            };
-            let grid_blocks = (requests * splits).clamp(1, 2 * DEVICE_SMS);
+            let splits = (wave / active_reqs).clamp(4.min(wave), wave);
+            let grid_blocks = (requests * splits).clamp(1, wave);
             let total_plane_rows = a.src_plane.len() * page_size;
             let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 128], DType::U8);
             let module = compute::module(
@@ -202,7 +195,7 @@ impl Kernel<IndexScoreFull> for IndexScoreFullKernel {
 
         let [page, lanes] = a.place.constants(a.src_plane);
         let sizes = a.place.sizes(a.src_plane);
-        let splits = (LINEAR_PROGRAMS / a.q_count.max(1)).clamp(1, 32);
+        let splits = (wave / a.q_count.max(1)).clamp(1, 32);
 
         let mut params = vec![
             Param::Read("q_codes_ptr", a.q_codes),
@@ -558,19 +551,10 @@ impl Kernel<IndexScoreFullBlkmax> for IndexScoreFullBlkmaxKernel {
         let pitch = a.place.tables.width();
         let max_blocks = a.blk_max.width();
 
+        let wave = 2 * device_sms()?;
         let active_reqs = a.q_count.div_ceil(4).clamp(1, requests.max(1));
-        let splits = if active_reqs >= 96 {
-            7
-        } else if active_reqs >= 24 {
-            9
-        } else if active_reqs >= 16 {
-            19
-        } else if active_reqs >= 8 {
-            38
-        } else {
-            (2 * DEVICE_SMS / active_reqs).clamp(19, 2 * DEVICE_SMS)
-        };
-        let grid_blocks = (requests * splits).clamp(1, 2 * DEVICE_SMS);
+        let splits = (wave / active_reqs).clamp(4.min(wave), wave);
+        let grid_blocks = (requests * splits).clamp(1, wave);
         let total_plane_rows = a.src_plane.len() * page_size;
         let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 128], DType::U8);
         let module = compute::module(
@@ -1046,12 +1030,16 @@ impl Kernel<IndexScoreCandidates> for IndexScoreCandidatesKernel {
         let page_size = a.src_plane.shape()[1];
         let pitch = a.place.tables.width();
 
+        let sms = device_sms()?;
+        let sm100 = is_sm100()?;
+
         // Dispatch Blackwell `sm_100a` 4-token request-grouped Level-2 candidate indexer
         // (`dsv41_index_score_cand_g4_sm100`, 2 CTAs/SM, `M=128 x N=128 x K=128`) on mid/high-BS
         // verify batches (`tokens >= 48`): deduplicates candidate blocks across each 4-token group
-        // for 1.60x-1.98x speedup with bit-exact parity. Low-BS (`tokens < 48`) keeps the 4-CTA/SM
-        // per-token kernel (`dsv41_index_score_cand_sm100`).
-        if heads == 32
+        // with bit-exact parity. Low-BS (`tokens < 48`) keeps the 4-CTA/SM per-token kernel
+        // (`dsv41_index_score_cand_sm100`).
+        if sm100
+            && heads == 32
             && index == 128
             && a.block_size == 8
             && a.source.ratio == 1
@@ -1066,8 +1054,8 @@ impl Kernel<IndexScoreCandidates> for IndexScoreCandidatesKernel {
                 requests
             }
             .max(1);
-            let splits = (2 * DEVICE_SMS / num_groups).clamp(1, 32);
-            let grid_blocks = (num_groups * splits).clamp(1, 2 * DEVICE_SMS);
+            let splits = (2 * sms / num_groups).clamp(1, 32);
+            let grid_blocks = (num_groups * splits).clamp(1, 2 * sms);
             let module = compute::module(
                 INDEX_SCORE_SM100,
                 &[
@@ -1110,26 +1098,15 @@ impl Kernel<IndexScoreCandidates> for IndexScoreCandidatesKernel {
             );
         }
 
-        // Dispatch Blackwell `sm_100a` persistent `608`-CTA (`4 CTAs/SM`) `tcgen05` Level-2
-        // candidate indexer (`M=128 x N=32 x K=128`, `tcgen05.ld.x32`, early `acc_empty` release).
+        // Dispatch Blackwell `sm_100a` persistent (`4 CTAs/SM`) `tcgen05` Level-2 candidate
+        // indexer (`M=128 x N=32 x K=128`, `tcgen05.ld.x32`, early `acc_empty` release).
         // Choosing a power-of-two `splits` in `2..=64` divides the 128 candidate slabs evenly and
-        // saturates all 608 resident CTA slots with zero tail waves across BS=1..128.
-        if heads == 32 && index == 128 {
-            let max_ctas = 4 * DEVICE_SMS;
+        // saturates resident CTA slots without tail waves.
+        if sm100 && heads == 32 && index == 128 {
+            let max_ctas = 4 * sms;
             let target_splits = (2 * max_ctas) / tokens.max(1);
-            let splits = if target_splits >= 64 {
-                64
-            } else if target_splits >= 32 {
-                32
-            } else if target_splits >= 16 {
-                16
-            } else if target_splits >= 8 {
-                8
-            } else if target_splits >= 4 {
-                4
-            } else {
-                2
-            };
+            let splits =
+                (1usize << (usize::BITS - 1 - target_splits.max(2).leading_zeros())).clamp(2, 64);
             let grid_blocks = (tokens * splits).clamp(1, max_ctas);
             let module = compute::module(
                 INDEX_SCORE_SM100,
@@ -1175,7 +1152,7 @@ impl Kernel<IndexScoreCandidates> for IndexScoreCandidatesKernel {
 
         let [page, lanes] = a.place.constants(a.src_plane);
         let sizes = a.place.sizes(a.src_plane);
-        let splits = (LINEAR_PROGRAMS / tokens.max(1)).clamp(1, 16);
+        let splits = (2 * sms / tokens.max(1)).clamp(1, 16);
 
         let mut params = vec![
             Param::Read("q_codes_ptr", a.q_codes),

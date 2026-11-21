@@ -8,7 +8,7 @@ use uniserve::kernel::Kernel;
 use uniserve::tensor::{DType, Tensor};
 use uniserve::{Result, register};
 
-use super::{DEVICE_SMS, HC_ROPE_QUANT_SM100, Param, launch, warps};
+use super::{HC_ROPE_QUANT_SM100, Param, device_sms, is_sm100, launch, warps};
 
 operator! {
     /// Fused hyper-connection mix and Sinkhorn weights: computes `mixes = (x · weightᵀ) ·
@@ -29,7 +29,6 @@ operator! {
 struct HcSpreadKernel;
 
 const MIX_DEPTH: usize = 32;
-const MIX_PROGRAMS: usize = 2 * DEVICE_SMS;
 
 
 impl Kernel<HcSpread> for HcSpreadKernel {
@@ -42,8 +41,11 @@ impl Kernel<HcSpread> for HcSpreadKernel {
             return Ok(());
         }
 
+        let sms = device_sms()?;
+        let sm100 = is_sm100()?;
         let padded = mixes.next_power_of_two().max(16);
-        let sm100_hc_shape = hc == 4
+        let sm100_hc_shape = sm100
+            && hc == 4
             && mixes == 24
             && padded == 32
             && width.is_multiple_of(128)
@@ -51,7 +53,9 @@ impl Kernel<HcSpread> for HcSpreadKernel {
             && a.weight.dtype() == DType::F32;
 
         let (runs, partial) = if sm100_hc_shape && tokens <= 16 {
-            let (bt, target_runs) = (4usize, 80usize);
+            let bt = 4usize;
+            let tiles = tokens.div_ceil(bt);
+            let target_runs = (sms / 2).div_ceil(tiles).clamp(1, (width / 128).max(1));
             let chunk = width.div_ceil(target_runs).div_ceil(128) * 128;
             let runs = width.div_ceil(chunk);
             let mut partial = Tensor::temporary(&[runs, tokens, padded + 1], DType::F32);
@@ -73,16 +77,14 @@ impl Kernel<HcSpread> for HcSpreadKernel {
             compute::launch(
                 &module,
                 Grid {
-                    blocks: [tokens.div_ceil(bt), runs, 1],
+                    blocks: [tiles, runs, 1],
                 },
                 &mut args,
             )?;
             (runs, partial)
         } else if sm100_hc_shape {
-            // Blackwell `sm_100a` `tcgen05` BF16 2-split exact-FP32 `hc_mix` + fused `sq_sum`
-            // (`BM = 64`, `K_SLAB = 128`, `STAGES = 2`, 3 CTAs/SM): 1.5x-3.4x faster across
-            // BS=8..128 (`tokens >= 17`) with `dot_rel <= 1.5e-6`, `sq_rel <= 1e-7`.
-            let target_runs = if tokens <= 128 { 80usize } else { 32usize };
+            let tiles = tokens.div_ceil(64);
+            let target_runs = (sms / 2).div_ceil(tiles).clamp(1, (width / 128).max(1));
             let chunk = width.div_ceil(target_runs).div_ceil(128) * 128;
             let runs = width.div_ceil(chunk);
             let mut partial = Tensor::temporary(&[runs, tokens, padded + 1], DType::F32);
@@ -101,7 +103,7 @@ impl Kernel<HcSpread> for HcSpreadKernel {
             compute::launch(
                 &module,
                 Grid {
-                    blocks: [tokens.div_ceil(64), runs, 1],
+                    blocks: [tiles, runs, 1],
                 },
                 &mut args,
             )?;
@@ -112,7 +114,7 @@ impl Kernel<HcSpread> for HcSpreadKernel {
                 _ => (128, 8),
             };
             let tiles = tokens.div_ceil(block_t);
-            let runs = MIX_PROGRAMS.div_ceil(tiles).clamp(1, (width / 256).max(1));
+            let runs = (2 * sms).div_ceil(tiles).clamp(1, (width / 256).max(1));
             let chunk = width.div_ceil(runs).div_ceil(MIX_DEPTH) * MIX_DEPTH;
             let runs = width.div_ceil(chunk);
             let mut partial = Tensor::temporary(&[runs, tokens, padded + 1], DType::F32);
@@ -146,7 +148,8 @@ impl Kernel<HcSpread> for HcSpreadKernel {
             ("MIXES", Value::from(mixes)),
             ("PADDED", Value::from(padded)),
         ];
-        if hc == 4
+        if sm100
+            && hc == 4
             && mixes == 24
             && padded == 32
             && a.iterations >= 1
@@ -226,8 +229,11 @@ impl Kernel<HcSpreadBf16> for HcSpreadBf16Kernel {
             return Ok(());
         }
 
+        let sms = device_sms()?;
+        let sm100 = is_sm100()?;
         let padded = mixes.next_power_of_two().max(16);
-        let sm100_bf16w = hc == 4
+        let sm100_bf16w = sm100
+            && hc == 4
             && mixes == 24
             && padded == 32
             && width.is_multiple_of(128)
@@ -235,13 +241,8 @@ impl Kernel<HcSpreadBf16> for HcSpreadBf16Kernel {
             && a.weight.dtype() == DType::Bf16;
 
         let (runs, partial) = if sm100_bf16w {
-            let target_runs = if tokens <= 64 {
-                80usize
-            } else if tokens <= 128 {
-                40usize
-            } else {
-                32usize
-            };
+            let tiles = tokens.div_ceil(64);
+            let target_runs = (sms / 2).div_ceil(tiles).clamp(1, (width / 128).max(1));
             let chunk = width.div_ceil(target_runs).div_ceil(128) * 128;
             let runs = width.div_ceil(chunk);
             let mut partial = Tensor::temporary(&[runs, tokens, padded + 1], DType::F32);
@@ -260,7 +261,7 @@ impl Kernel<HcSpreadBf16> for HcSpreadBf16Kernel {
             compute::launch(
                 &module,
                 Grid {
-                    blocks: [tokens.div_ceil(64), runs, 1],
+                    blocks: [tiles, runs, 1],
                 },
                 &mut args,
             )?;
@@ -271,7 +272,7 @@ impl Kernel<HcSpreadBf16> for HcSpreadBf16Kernel {
                 _ => (128, 8),
             };
             let tiles = tokens.div_ceil(block_t);
-            let runs = MIX_PROGRAMS.div_ceil(tiles).clamp(1, (width / 256).max(1));
+            let runs = (2 * sms).div_ceil(tiles).clamp(1, (width / 256).max(1));
             let chunk = width.div_ceil(runs).div_ceil(MIX_DEPTH) * MIX_DEPTH;
             let runs = width.div_ceil(chunk);
             let mut partial = Tensor::temporary(&[runs, tokens, padded + 1], DType::F32);
@@ -297,7 +298,8 @@ impl Kernel<HcSpreadBf16> for HcSpreadBf16Kernel {
             (runs, partial)
         };
 
-        if hc == 4
+        if sm100
+            && hc == 4
             && mixes == 24
             && padded == 32
             && a.iterations >= 1
@@ -438,7 +440,9 @@ impl Kernel<HcPost> for HcPostKernel {
             return Ok(());
         }
 
-        if a.f.dtype() == DType::Bf16
+        let sm100 = is_sm100()?;
+        if sm100
+            && a.f.dtype() == DType::Bf16
             && hc == 4
             && dim.is_multiple_of(1024)
             && a.residual.dtype() == DType::Bf16
@@ -465,7 +469,8 @@ impl Kernel<HcPost> for HcPostKernel {
             );
         }
 
-        if a.f.dtype() == DType::F32
+        if sm100
+            && a.f.dtype() == DType::F32
             && hc == 4
             && dim.is_multiple_of(1024)
             && a.residual.dtype() == DType::Bf16

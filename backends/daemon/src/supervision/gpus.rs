@@ -248,12 +248,13 @@ fn set_lock(file: &File, gpu: u32, kind: libc::c_int) -> io::Result<bool> {
 }
 
 /// The node ordinal of the GPU a launch names by `ordinal`: the ordinal itself, or, when the
-/// daemon's environment narrows the devices it sees (`CUDA_VISIBLE_DEVICES`), the device that
-/// entry names.
+/// daemon's environment narrows the devices it sees (`CUDA_VISIBLE_DEVICES`), the physical device
+/// ordinal that entry names (by integer index or `GPU-<uuid>` resolved through NVIDIA procfs).
 ///
 /// # Errors
 ///
-/// Fails when the variable lists no such entry, or names it otherwise than by an ordinal.
+/// Fails when the variable lists no such entry, or names a device whose physical ordinal cannot be
+/// resolved.
 pub(crate) fn physical(ordinal: u32) -> Result<u32, String> {
     let Ok(visible) = std::env::var("CUDA_VISIBLE_DEVICES") else {
         return Ok(ordinal);
@@ -265,12 +266,47 @@ pub(crate) fn physical(ordinal: u32) -> Result<u32, String> {
         .ok_or_else(|| {
             format!("CUDA_VISIBLE_DEVICES ({visible}) lists no device of ordinal {ordinal}")
         })?;
-    entry.parse().map_err(|_| {
-        format!(
-            "CUDA_VISIBLE_DEVICES names device {entry} otherwise than by its ordinal, which the \
-             node's GPU registration names GPUs by"
-        )
-    })
+    if let Ok(index) = entry.parse::<u32>() {
+        return Ok(index);
+    }
+    if entry.starts_with("GPU-") {
+        if let Some(minor) = nvidia_minor_for_uuid(Path::new("/proc/driver/nvidia/gpus"), entry) {
+            return Ok(minor);
+        }
+    }
+    Err(format!(
+        "CUDA_VISIBLE_DEVICES names device {entry}, which is neither an integer ordinal nor a \
+         resolvable NVIDIA GPU UUID"
+    ))
+}
+
+/// Resolves a `GPU-<uuid>` (full or prefix match) to its NVIDIA `Device Minor` ordinal under
+/// `gpus_dir` (`/proc/driver/nvidia/gpus`).
+fn nvidia_minor_for_uuid(gpus_dir: &Path, uuid: &str) -> Option<u32> {
+    let entries = std::fs::read_dir(gpus_dir).ok()?;
+    for entry in entries.flatten() {
+        let info = std::fs::read_to_string(entry.path().join("information")).ok()?;
+        if let Some(minor) = parse_nvidia_info_minor(&info, uuid) {
+            return Some(minor);
+        }
+    }
+    None
+}
+
+/// Parses one `/proc/driver/nvidia/gpus/*/information` file and returns `Device Minor` when its
+/// `GPU UUID` matches `uuid` (exact or prefix, matching CUDA's UUID matching rule).
+fn parse_nvidia_info_minor(info: &str, uuid: &str) -> Option<u32> {
+    let mut found_uuid = None;
+    let mut minor = None;
+    for line in info.lines() {
+        if let Some(rest) = line.strip_prefix("GPU UUID:") {
+            found_uuid = Some(rest.trim());
+        } else if let Some(rest) = line.strip_prefix("Device Minor:") {
+            minor = rest.trim().parse::<u32>().ok();
+        }
+    }
+    let found = found_uuid?;
+    (found == uuid || found.starts_with(uuid)).then_some(minor?)
 }
 
 #[cfg(test)]

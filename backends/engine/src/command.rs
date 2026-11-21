@@ -6,8 +6,8 @@
 //! the lifeline the read end of a pipe whose write end the daemon holds
 //! (`proto::LIFELINE_OPTION`). The process serves until its daemon commands it down, the epoch
 //! fails, or the daemon is gone ([`follow_lifeline`]); the error it ends with, a panic's
-//! included, is its exit reason for its daemon (`service::exit_reason`). The process states the
-//! settings its CUDA and NCCL libraries read at initialization itself ([`RUNTIME_SETTINGS`]).
+//! included, is its exit reason for its daemon (`service::exit_reason`). The supervising daemon
+//! supplies [`proto::ENGINE_RUNTIME_ENV`] in the spawned child environment before execution.
 //!
 //! The engine names no concrete model and holds no hardcoded family list:
 //! checkpoints resolve dynamically from `uniserve-builtins` and the deployment module.
@@ -32,16 +32,15 @@ pub struct Args {
 /// Serves the engine process `args` describes, logging at `levels`, until its daemon commands it
 /// down.
 ///
-/// Call it first in the process, before any thread exists: it states the process's runtime
-/// settings in its environment and takes its exit reason file. The error the process ends with is
-/// stated as its exit reason, which its daemon's exit report carries: much of the start (the
-/// launch, the families) fails before the process dials its daemon or starts its log.
+/// Call it first in the process, before any thread exists: it takes its exit reason file. The
+/// error the process ends with is stated as its exit reason, which its daemon's exit report
+/// carries: much of the start (the launch, the families) fails before the process dials its daemon
+/// or starts its log.
 ///
 /// # Errors
 ///
 /// When the launch cannot be read or the epoch fails ([`crate::run`]).
 pub fn run(args: &Args, levels: &logging::Levels) -> Result<()> {
-    runtime_settings();
     exit_reason::take();
     let ended = serve(args, levels);
     if let Err(error) = &ended {
@@ -63,34 +62,6 @@ fn serve(args: &Args, levels: &logging::Levels) -> Result<()> {
     // After the log's panic report, which it keeps.
     exit_reason::report_panics();
     crate::run(launch)
-}
-
-/// Settings this process's CUDA and NCCL libraries read from the process environment when they
-/// initialize, stated by the process itself before either initializes.
-///
-/// - `CUDA_MODULE_LOADING=EAGER`: lazy module loading synchronizes the context when a kernel is
-///   first used, which can deadlock against a collective another stream is waiting in for a peer.
-/// - `NCCL_RUNTIME_CONNECT=0`: deferred peer handshakes would allocate connection buffers after the
-///   process reserved its device storage.
-/// - `NCCL_GRAPH_REGISTER=0`: a collective captured in a graph registers its buffers, which lie in
-///   the rank's graph pool, with its peers, which map that storage themselves. A sleep, and a
-///   standby that parks with its storage suspended, give the graph pool's storage back and map new
-///   storage at the same addresses when they wake, which the peers' mappings do not follow: every
-///   collective after the wake would move data through storage no rank reads. Unregistered, a
-///   captured collective copies through NCCL's own buffers, which stay mapped.
-const RUNTIME_SETTINGS: [(&str, &str); 3] = [
-    ("CUDA_MODULE_LOADING", "EAGER"),
-    ("NCCL_RUNTIME_CONNECT", "0"),
-    ("NCCL_GRAPH_REGISTER", "0"),
-];
-
-/// States [`RUNTIME_SETTINGS`] in this process's environment, before any thread starts
-/// ([`run`]'s caller obligation).
-fn runtime_settings() {
-    for (name, value) in RUNTIME_SETTINGS {
-        // SAFETY: no other thread exists yet to read the environment (`run`'s caller obligation).
-        unsafe { std::env::set_var(name, value) };
-    }
 }
 
 /// The launch the daemon passed at the inherited descriptor `descriptor`, read whole; the

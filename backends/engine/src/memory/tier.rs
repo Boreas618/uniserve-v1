@@ -127,51 +127,10 @@ impl TierBackend for HostMemoryTier {
     }
 }
 
-/// Native mirror of `packages/mock::Filled` (`Tier: "mock"`): reports every key present and fills
-/// destination blocks deterministically from `(seed, key)` so a deployment registering `mock`
-/// skips prompt prefill and begins decode immediately.
-pub struct MockTier {
-    seed: u64,
-}
-
-impl MockTier {
-    /// Creates a deterministic mock tier seeded with `seed`.
-    pub const fn new(seed: u64) -> Self {
-        Self { seed }
-    }
-}
-
-impl TierBackend for MockTier {
-    fn name(&self) -> &str {
-        "mock"
-    }
-
-    fn holds(&self, _key: &Key) -> bool {
-        true
-    }
-
-    fn get(&self, key: &Key, dst: &mut [u8]) -> Result<()> {
-        let mut state = self.seed ^ u64::from_le_bytes(key.0[0..8].try_into().unwrap_or([0; 8]));
-        for byte in dst.iter_mut() {
-            // SplitMix64 step for fast, deterministic non-zero mock block fill.
-            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            *byte = (z ^ (z >> 31)) as u8;
-        }
-        Ok(())
-    }
-
-    fn put(&self, _key: &Key, _src: &[u8]) -> Result<()> {
-        Ok(())
-    }
-}
-
 /// Ordered registry of active [`TierBackend`] registrations.
 ///
 /// Lookups consult registrations from most-recently registered (highest precedence, e.g., a
-/// deployment package's `"mock"` tier) down to built-in native tiers (`"host"`), matching
+/// deployment package's custom tier) down to built-in native tiers (`"host"`), matching
 /// the architecture documentation precedence rules.
 #[derive(Default, Clone)]
 pub struct TierRegistry {
@@ -243,9 +202,39 @@ impl TierRegistry {
 mod tests {
     use super::*;
 
+    struct TestOverlayTier {
+        seed: u64,
+    }
+
+    impl TierBackend for TestOverlayTier {
+        fn name(&self) -> &str {
+            "mock"
+        }
+
+        fn holds(&self, _key: &Key) -> bool {
+            true
+        }
+
+        fn get(&self, key: &Key, dst: &mut [u8]) -> Result<()> {
+            let mut state =
+                self.seed ^ u64::from_le_bytes(key.0[0..8].try_into().unwrap_or([0; 8]));
+            for byte in dst.iter_mut() {
+                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                *byte = (z ^ (z >> 31)) as u8;
+            }
+            Ok(())
+        }
+
+        fn put(&self, _key: &Key, _src: &[u8]) -> Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
-    fn host_and_mock_tier_registrations_both_satisfy_tier_contract() {
-        // Dual registration check (§5.4): both native `host` and `mock` tiers.
+    fn host_and_overlay_tier_registrations_both_satisfy_tier_contract() {
         let mut reg = TierRegistry::with_host(4096);
         let k1 = Key([1u8; 32]);
         let k2 = Key([2u8; 32]);
@@ -260,8 +249,7 @@ mod tests {
         assert_eq!(buf, [0xAB; 64]);
         assert!(!reg.get(&k2, &mut buf).unwrap());
 
-        // Registering `mock` overlays every miss without touching the base or host tier.
-        reg.register(Arc::new(MockTier::new(42)));
+        reg.register(Arc::new(TestOverlayTier { seed: 42 }));
         assert_eq!(reg.names(), vec!["mock", "host"]);
         assert!(reg.holds(&k2));
 
@@ -271,10 +259,9 @@ mod tests {
         assert!(reg.get(&k2, &mut mock_b).unwrap());
         assert_eq!(
             mock_a, mock_b,
-            "mock tier fill is deterministic per (seed, key)"
+            "overlay tier fill is deterministic per (seed, key)"
         );
 
-        // Unregistering `mock` restores `host` seamlessly.
         assert!(reg.unregister("mock"));
         assert!(!reg.holds(&k2));
         assert!(reg.holds(&k1));

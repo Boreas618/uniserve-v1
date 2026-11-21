@@ -103,12 +103,17 @@ pub(super) const HC_ROPE_QUANT_SM100: Source = Source::Cuda {
     module: "hc_rope_quant_sm100_build",
 };
 
-/// The streaming multiprocessors of the device the deployment serves on (a GB200's), which a
-/// launch of few output tiles splits its depth to fill.
-pub(super) const DEVICE_SMS: usize = 152;
+/// Multiprocessor count of the active device, queried from its runtime properties.
+pub(super) fn device_sms() -> Result<usize> {
+    Ok(usize::try_from(compute::properties()?.multiprocessors)
+        .unwrap_or(1)
+        .max(1))
+}
 
-/// The programs a product of few rows aims at: twice the device's multiprocessors.
-pub(super) const LINEAR_PROGRAMS: usize = 2 * DEVICE_SMS;
+/// Whether the active device supports Blackwell (`sm_100+`) `tcgen05` kernels.
+pub(super) fn is_sm100() -> Result<bool> {
+    Ok(compute::properties()?.capability >= (10, 0))
+}
 
 /// The programs, each the function of its operator's name in a module of that name: one source,
 /// the file named for each.

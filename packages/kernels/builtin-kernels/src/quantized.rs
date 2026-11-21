@@ -687,9 +687,9 @@ impl Packing {
 
 /// A weight-only program's tile for a product of `rows` activation rows: `(rows, warps, pipeline
 /// stages)`, chosen from the extents a bucket fixes, never from data, so every replay of a
-/// captured bucket launches the programs its capture compiled. A product of at most sixteen rows
-/// (a decode step's) takes sixteen-row tiles, a wider one 32-row tiles, each [`DEQUANT_BLOCK_N`]
-/// output columns: the fastest of a sweep over Qwen3.6-35B-A3B's projections on a GB200.
+/// captured bucket launches the programs its capture compiled. Small row counts (`<= 16`) use a
+/// single 16-row MMA tile; wider batches use 32-row tiles across [`DEQUANT_BLOCK_N`] output
+/// columns to amortize weight dequantization over more activations.
 pub(crate) const fn dequant_tile(rows: usize) -> (usize, i64, i64) {
     if rows <= 16 { (16, 4, 3) } else { (32, 4, 3) }
 }

@@ -100,7 +100,7 @@ impl Schedule for Disaggregation {
         let mut tokens = budget.tokens;
         let mut requests = budget.requests;
         let mut free: Vec<u32> = groups.iter().map(Group::free).collect();
-        let mut load: Vec<usize> = groups.iter().map(|group| group.running().count()).collect();
+        let mut load: Vec<usize> = groups.iter().map(Group::load).collect();
 
         // Decodes first: on a decode group they stay; on a prefill group they move to the
         // decode group computing the fewest requests.

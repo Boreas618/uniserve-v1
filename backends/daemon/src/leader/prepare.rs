@@ -211,10 +211,6 @@ fn create_lifeline() -> io::Result<(OwnedFd, OwnedFd)> {
 }
 
 fn download_executable() -> PathBuf {
-    if let Some(path) = std::env::var_os("UNISERVE_DOWNLOAD_BIN").filter(|value| !value.is_empty())
-    {
-        return PathBuf::from(path);
-    }
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("uniserve-download")))

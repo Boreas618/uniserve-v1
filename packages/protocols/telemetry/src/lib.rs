@@ -163,10 +163,10 @@ impl OtlpProbe {
         }
     }
 
-    /// Creates an OTLP probe configured from `UNISERVE_OTLP_ENDPOINT` /
-    /// `OTEL_EXPORTER_OTLP_ENDPOINT`, staying idle when neither is set.
-    pub fn from_env() -> Self {
-        Self::new(OtlpConfig::from_env())
+    /// Creates an OTLP probe configured from deployment options (`telemetry.otlp.*`), staying
+    /// idle when no collector endpoint is set.
+    pub fn from_options(options: &uniserve::options::Options) -> Self {
+        Self::new(OtlpConfig::from_options(options))
     }
 
     /// Updates or clears the active OTLP exporter configuration.
@@ -266,12 +266,11 @@ impl Probe for OtlpProbe {
 
 /// Registers the Prometheus `/metrics` handler and the OTLP push probe.
 ///
-/// The built-in `telemetry.otlp` probe reads [`OtlpConfig::from_env`] at registration time and
-/// remains disabled when no collector endpoint is configured; deployment packages that want a
-/// fixed collector override the `"telemetry.otlp"` key with `OtlpProbe::new(Some(config))`.
+/// The built-in `telemetry.otlp` probe starts idle until a deployment package overrides the
+/// `"telemetry.otlp"` key with [`OtlpProbe::new`] or [`OtlpProbe::from_options`].
 pub fn register() {
     uniserve::register::handler("/metrics", Prometheus);
-    uniserve::register::probe("telemetry.otlp", OtlpProbe::from_env());
+    uniserve::register::probe("telemetry.otlp", OtlpProbe::new(None));
 }
 
 #[cfg(test)]
@@ -477,5 +476,25 @@ mod tests {
         assert!(probe.config().is_some());
         assert!(probe.enabled(&pick));
         assert!(!probe.enabled(&other));
+
+        let opts = uniserve::options::Options {
+            model: "m".to_owned(),
+            max_model_len: 1024,
+            max_num_batched_tokens: 1024,
+            max_running_requests: 1,
+            chunked_prefill_size: 1024,
+            tensor_parallel_size: 1,
+            data_parallel_size: 1,
+            extra: BTreeMap::from([
+                ("telemetry.otlp.endpoint".to_owned(), "http://collector:4318".to_owned()),
+                ("telemetry.otlp.deployment".to_owned(), "staging".to_owned()),
+                ("telemetry.otlp.period_ms".to_owned(), "2500".to_owned()),
+            ]),
+        };
+        let from_opts = OtlpConfig::from_options(&opts).expect("config from options");
+        assert_eq!(from_opts.address, "collector:4318");
+        assert_eq!(from_opts.deployment, "staging");
+        assert_eq!(from_opts.period_ns, 2_500_000_000);
+        assert!(OtlpProbe::from_options(&opts).enabled(&pick));
     }
 }

@@ -205,16 +205,44 @@ mod tests {
     use uniserve_core::contexts::Kind;
 
     use super::*;
-    use crate::memory::tier::MockTier;
+    use crate::memory::tier::TierBackend;
+
+    /// Deterministic test double that satisfies every prefix lookup without backing storage.
+    struct SyntheticHitTier {
+        seed: u64,
+    }
+
+    impl TierBackend for SyntheticHitTier {
+        fn name(&self) -> &str {
+            "synthetic"
+        }
+
+        fn holds(&self, _key: &Key) -> bool {
+            true
+        }
+
+        fn get(&self, key: &Key, dst: &mut [u8]) -> Result<()> {
+            let mut state = self.seed ^ u64::from_le_bytes(key.0[0..8].try_into().unwrap());
+            for byte in dst.iter_mut() {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *byte = (state >> 56) as u8;
+            }
+            Ok(())
+        }
+
+        fn put(&self, _key: &Key, _src: &[u8]) -> Result<()> {
+            Ok(())
+        }
+    }
 
     #[test]
-    fn mock_tier_skips_prefill_and_starts_decode_directly() {
+    fn synthetic_tier_skips_prefill_and_starts_decode_directly() {
         let decls = vec![
             ContextDecl::new("kv", Kind::Append, 0, false),
             ContextDecl::new("recurrent", Kind::Overwrite, 0, false),
         ];
         let mut tiers = TierRegistry::with_host(1 << 20);
-        tiers.register(Arc::new(MockTier::new(42)));
+        tiers.register(Arc::new(SyntheticHitTier { seed: 42 }));
 
         let mut mgr = ContextManager::new(4, 32, decls, vec![32], 32, tiers);
         mgr.enable_trace();

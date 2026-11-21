@@ -125,10 +125,6 @@ pub fn program(levels: &service::logging::Levels) -> anyhow::Result<Program> {
 /// Fails when a child fails, or the running server cannot be reached or refuses the
 /// operator's request.
 pub fn run(args: Args, levels: &service::logging::Levels) -> anyhow::Result<()> {
-    for (name, value) in crate::transfer::mooncake::ENVIRONMENT {
-        // SAFETY: the caller has started no thread, so none reads the environment meanwhile.
-        unsafe { std::env::set_var(name, value) };
-    }
     match args.command {
         Command::Child { channel } => {
             // SAFETY: the server that started this process made the channel and placed it at

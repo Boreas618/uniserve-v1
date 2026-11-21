@@ -58,21 +58,20 @@ impl OtlpConfig {
         })
     }
 
-    /// Reads OTLP configuration from `UNISERVE_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT`.
-    /// Returns `None` when neither environment variable is set (including unconfigured wasm
-    /// sandboxes where environment reads are empty).
-    pub fn from_env() -> Option<Self> {
-        let endpoint = std::env::var("UNISERVE_OTLP_ENDPOINT")
-            .or_else(|_| std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT"))
-            .ok()?;
-        let deployment =
-            std::env::var("UNISERVE_DEPLOYMENT").unwrap_or_else(|_| "default".to_owned());
-        let period_ns = std::env::var("UNISERVE_OTLP_PERIOD_MS")
-            .ok()
+    /// Reads OTLP configuration from deployment options (`telemetry.otlp.endpoint`,
+    /// `telemetry.otlp.deployment`, `telemetry.otlp.period_ms`). Returns `None` when no collector
+    /// endpoint is configured.
+    pub fn from_options(options: &uniserve::options::Options) -> Option<Self> {
+        let endpoint = options.extra("telemetry.otlp.endpoint")?;
+        let deployment = options
+            .extra("telemetry.otlp.deployment")
+            .unwrap_or("default");
+        let period_ns = options
+            .extra("telemetry.otlp.period_ms")
             .and_then(|value| value.parse::<u64>().ok())
             .map(|ms| ms.saturating_mul(1_000_000))
             .unwrap_or(Self::DEFAULT_PERIOD_NS);
-        Self::parse_endpoint(&endpoint, deployment, period_ns)
+        Self::parse_endpoint(endpoint, deployment, period_ns)
     }
 }
 

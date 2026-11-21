@@ -419,8 +419,12 @@ fn greedy_sample(logits: &Tensor, record: &Sampling, tokens: &mut Tensor) -> Res
         other => return Err(Error::new(format!("sample: {} logits", other.name()))),
     };
     let (extras, extra_tokens) = extras(record);
-    // Sixteen warps stream a large batch; thirty-two hold a few rows' memory parallelism.
-    let warps: i64 = if rows <= 32 { 32 } else { 16 };
+    // Use 32 warps per row when row count is well below SM capacity to saturate memory bandwidth,
+    // and 16 warps once enough rows run concurrently to fill the device's multiprocessors.
+    let sms = usize::try_from(compute::properties()?.multiprocessors)
+        .unwrap_or(1)
+        .max(1);
+    let warps: i64 = if rows * 4 < sms { 32 } else { 16 };
     let module = compute::module(
         GREEDY_SAMPLE,
         &[
