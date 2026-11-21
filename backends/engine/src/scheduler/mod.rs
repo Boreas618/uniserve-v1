@@ -699,6 +699,7 @@ impl Scheduler {
         self.config.prefetch_timeout_per_ki_token = tuning.prefetch_timeout_per_ki_token;
         self.config.lease = tuning.lease;
         self.kv.configure_events(&tuning.kv_events);
+        let mut queue_depth_changed = false;
         for group in &mut self.groups {
             if let Some(kv) = group.capacity.kv_cache.as_mut() {
                 kv.boundary_interval = tuning.boundary_interval;
@@ -711,6 +712,7 @@ impl Scheduler {
                 continue;
             }
             group.config.queue_depth = depth.get();
+            queue_depth_changed = true;
             let calls = group.capacity.buckets.iter().map(|shape| shape.rows).max();
             let window = crate::memory::division::call_window(
                 depth.get(),
@@ -719,6 +721,10 @@ impl Scheduler {
             if let Ok(window) = window {
                 group.capacity.call_window = u32::try_from(window).unwrap_or(u32::MAX);
             }
+        }
+        if queue_depth_changed {
+            self.core
+                .reset_ceilings(&self.groups, self.ceilings.tokens, self.ceilings.rows);
         }
     }
 

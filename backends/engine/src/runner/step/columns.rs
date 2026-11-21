@@ -1807,10 +1807,13 @@ pub(crate) fn fill_verification(
         &aligned_buf
     };
 
+    // Pass `progress: true` so `fill` accepts `-1` placeholders in `expanded.input_ids` for
+    // overlapped `queue_depth > 1` verification batches whose tokens live in device slot state
+    // (populated below into `Column::Progress` and `Column::StagedIds = NOT_STAGED`).
     let rows_of_tokens = Bucket::step(
         bucket.function.clone(),
         crate::batch::StepMode {
-            progress: false,
+            progress: true,
             verifies: false,
             ..bucket.mode
         },
@@ -1960,10 +1963,10 @@ pub(crate) fn fill_verification(
             _ => None,
         };
 
-        let computed = match (own, scratch) {
-            (Some(_), None) => stride_q,
-            _ => real_len,
-        };
+        // Respect the scheduler's `real_len` (which may be < `stride_q`, e.g. near `max_tokens`
+        // under overlapped `queue_depth > 1`) so `prepare_inputs`, `accept`, `slot_commit`, and
+        // `verification_output_from_slices` agree on the exact verifiable token count.
+        let computed = real_len;
         write_u32(block, queries_off, index, computed as u32);
         let table_row = match scratch {
             Some(spans) => spans.get(index).map_or(0, |span| span.start),
@@ -2334,5 +2337,54 @@ mod tests {
         );
 
         assert!(fill_rates(&[1.0, 1.5, 0.0]).is_err());
+    }
+
+    /// Overlapped `queue_depth > 1` verification rows may carry `-1` device-held token ids and
+    /// fewer than `drafts + 1` tokens (for example near `max_tokens`); `fill_verification` must
+    /// accept `-1` placeholders and state `real_len` in both `Queries` and `Progress.count`.
+    #[test]
+    fn partial_overlapped_verification_preserves_real_len_and_accepts_device_ids() {
+        const DRAFTS: u32 = 3;
+        let bucket = Bucket::verify(1, DRAFTS, false);
+        let layout = Layout::of([&bucket], DRAFTS, (0, 0)).unwrap();
+        let mut block = vec![0; layout.bytes() as usize];
+        let columns = Columns {
+            rows: Rows {
+                calls: vec![Row {
+                    slot: 1,
+                    function: Cow::Borrowed("verify"),
+                    cache_group: 0,
+                    rows: 0..1,
+                }],
+                positions: vec![95],
+                cache_positions: vec![95],
+                seq_lens: vec![96],
+                query_offsets: vec![0, 1],
+                logits_rows: vec![0],
+            },
+            input_ids: vec![-1],
+            slots: vec![1],
+            parameters: vec![0.0; PARAMETER_COLUMNS as usize],
+            draws: vec![DrawAddress::default()],
+            commit: crate::batch::columns::inert_commit(1),
+            ..Columns::default()
+        };
+        let expanded = token_rows(&columns, DRAFTS as usize);
+        fill_verification(
+            &layout,
+            4,
+            128,
+            &columns,
+            &expanded,
+            &bucket,
+            (&[NO_SLOT], None),
+            &mut block,
+        )
+        .unwrap();
+
+        assert_eq!(read(&layout, &mut block, Column::Queries, 1), [1]);
+        let progress = read(&layout, &mut block, Column::Progress, PROGRESS_FIELDS);
+        assert_eq!(progress[2], 1, "Progress.count must equal real_len");
+        assert_eq!(progress[3], DRAFTS + 1, "Progress.extent must equal stride_q");
     }
 }

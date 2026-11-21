@@ -27,7 +27,11 @@ use super::package;
 pub(super) struct CoreDriver {
     scheduler: CoreScheduler,
     requests: Requests,
+    queue_depth: usize,
     max_in_flight: usize,
+    /// Deferred `(num_groups, max_tokens, max_calls, max_queue_depth)` ceiling update waiting for
+    /// in-flight batches to drain before rebuilding `CoreScheduler`.
+    pending_ceilings: Option<(u32, u32, usize, u32)>,
     /// Maps each active `BatchId` submitted to `CoreScheduler` to its core group index so
     /// `SchedInput::Finished` matches launched token batches 1-to-1.
     launched_batches: HashMap<BatchId, u32>,
@@ -63,7 +67,9 @@ impl CoreDriver {
         Self {
             scheduler,
             requests,
+            queue_depth: max_queue_depth as usize,
             max_in_flight,
+            pending_ceilings: None,
             launched_batches: HashMap::new(),
             active_sched: HashMap::new(),
             active_reqs: HashMap::new(),
@@ -71,11 +77,31 @@ impl CoreDriver {
         }
     }
 
-    /// Updates `CoreScheduler`'s budget ceilings when a generation reshape changes captured buckets.
-    pub(super) fn reset_ceilings(&mut self, groups: &[WorkerGroup], max_tokens: u32, max_calls: usize) {
-        if !self.launched_batches.is_empty() {
-            return;
+    /// Current `CoreScheduler` queue-depth ceiling.
+    pub(super) fn queue_depth(&self) -> usize {
+        self.queue_depth
+    }
+
+    /// Applies `(num_groups, max_tokens, max_calls, max_queue_depth)` when no batches are in flight.
+    fn apply_ceilings(&mut self, (num_groups, max_tokens, max_calls, max_queue_depth): (u32, u32, usize, u32)) {
+        let budget = CoreBudget {
+            tokens: max_tokens.max(1),
+            requests: u32::try_from(max_calls).unwrap_or(u32::MAX).max(1),
+            queue_depth: max_queue_depth.max(1),
+        };
+        self.scheduler = CoreScheduler::new(num_groups.max(1), budget, u32::MAX);
+        self.queue_depth = max_queue_depth.max(1) as usize;
+        self.max_in_flight = self.queue_depth.max(2);
+        if self.active_reqs.is_empty() {
+            self.requests = Requests::new([0], self.max_in_flight);
         }
+        self.active_sched.clear();
+    }
+
+    /// Updates `CoreScheduler`'s budget ceilings (including `queue_depth`) when a generation
+    /// reshape or step-level `Tune` changes limits; if batches are currently in flight, applies
+    /// the new ceilings as soon as they finish.
+    pub(super) fn reset_ceilings(&mut self, groups: &[WorkerGroup], max_tokens: u32, max_calls: usize) {
         let num_groups = u32::try_from(groups.len()).unwrap_or(1).max(1);
         let max_queue_depth = groups
             .iter()
@@ -83,13 +109,13 @@ impl CoreDriver {
             .max()
             .unwrap_or(1)
             .max(1);
-        let budget = CoreBudget {
-            tokens: max_tokens.max(1),
-            requests: u32::try_from(max_calls).unwrap_or(u32::MAX).max(1),
-            queue_depth: max_queue_depth,
-        };
-        self.scheduler = CoreScheduler::new(num_groups, budget, u32::MAX);
-        self.active_sched.clear();
+        let target = (num_groups, max_tokens, max_calls, max_queue_depth);
+        if self.launched_batches.is_empty() {
+            self.pending_ceilings = None;
+            self.apply_ceilings(target);
+        } else {
+            self.pending_ceilings = Some(target);
+        }
     }
 
     /// Registers a newly arrived generation request in `CoreRequests` and `CoreScheduler`.
@@ -273,6 +299,11 @@ impl CoreDriver {
                     self.active_sched.remove(&RequestId(req));
                 }
             }
+        }
+        if self.launched_batches.is_empty()
+            && let Some(target) = self.pending_ceilings.take()
+        {
+            self.apply_ceilings(target);
         }
     }
 
