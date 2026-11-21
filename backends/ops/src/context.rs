@@ -768,6 +768,10 @@ pub(crate) struct State {
     /// The input copies of this forward, as `(buffer offset, device address, bytes)`: the
     /// host-to-device copies made while the stream was being captured, or under a meta context.
     pub(crate) input_copies: Vec<(u64, u64, u64)>,
+
+    /// The order of a cut step's parts while they compute ([`crate::microbatch`]); `None`
+    /// outside one.
+    pub(crate) order: Option<crate::microbatch::Order>,
 }
 
 /// One entry in a recorded launch table: `(operator, key, module path, shadow bytes,
@@ -1301,6 +1305,11 @@ impl Context {
         self.state().breaks = taker;
     }
 
+    /// Where the context's forwards take their memory.
+    pub(crate) fn allocator(&self) -> &Arc<Allocator> {
+        &self.allocator
+    }
+
     /// Whether this is a meta context: one with no stream, which launches and copies nothing.
     pub(crate) fn is_meta(&self) -> bool {
         self.device.is_none()
@@ -1377,6 +1386,7 @@ impl State {
             input_cursor: 0,
             input_peak: 0,
             input_copies: Vec::new(),
+            order: None,
         }
     }
 }
@@ -1958,6 +1968,7 @@ impl Session {
 /// The break taker of a capture: ends the segment being captured on this thread and begins the
 /// next, keeping the break's host work.
 fn take_break(work: HostWork) -> Result<()> {
+    crate::microbatch::refuse_break()?;
     SESSION.with(|session| match session.borrow_mut().as_mut() {
         Some(session) => session.broken(work).map_err(Error::Platform),
         None => Err(Error::Break(

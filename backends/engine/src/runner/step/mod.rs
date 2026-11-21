@@ -187,6 +187,7 @@ use self::execute::{at_capacity, check_cache, check_state, refuse_drawn_rows, st
 pub(crate) mod content;
 pub(crate) mod experts;
 mod output;
+mod parts;
 mod readback;
 mod slots;
 pub(crate) mod wiring;
@@ -208,7 +209,8 @@ use uniserve::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
 
 use self::columns::{Column, Layout, Refusal};
 use self::content::ContentState;
-use self::experts::{Member, Regions};
+use self::experts::{Agreed, Member, Regions};
+use self::parts::Step;
 use self::readback::{Pending, Readback};
 use self::slots::Slots;
 use crate::error::Waker;
@@ -990,12 +992,12 @@ impl StepRunner {
             ));
         }
 
-        self.buckets = Policy::plan_expert_buckets(
+        self.buckets = experts::union_buckets(&Policy::plan_expert_buckets(
             (self.model.builtins(), self.model.module().as_ref()),
             &self.config.buckets,
             member.capacity(),
             member.beside(),
-        )?;
+        )?)?;
         self.policy = Arc::new(Mutex::new(Policy::new(
             (self.model.builtins(), self.model.module().as_ref()),
             self.buckets.iter(),
@@ -1130,12 +1132,12 @@ impl StepRunner {
                     member.capacity()
                 )));
             }
-            buckets = Policy::plan_expert_buckets(
+            buckets = experts::union_buckets(&Policy::plan_expert_buckets(
                 (model.builtins(), model.module().as_ref()),
                 &config.buckets,
                 member.capacity(),
                 member.beside(),
-            )?;
+            )?)?;
         }
 
         let stream = if device { self.stream.as_ref() } else { None };
@@ -1749,7 +1751,7 @@ impl StepRunner {
                 batch.id.0
             ))
         })?;
-        let Some(capacity) = member.join(batch)? else {
+        let Some(agreed) = member.join(batch)? else {
             return Ok(BatchOutput::default());
         };
 
@@ -1764,9 +1766,9 @@ impl StepRunner {
                     batch.id.0
                 ))
             })?;
-        let bucket = at_capacity(&self.graphs, &join_bucket, capacity)?;
+        let bucket = at_capacity(&self.graphs, &join_bucket, agreed)?;
         if let Some(stream) = &self.stream {
-            member.write(capacity, stream)?;
+            member.write(agreed.capacity, stream)?;
         }
 
         self.paired.set(false);

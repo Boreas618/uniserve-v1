@@ -43,7 +43,9 @@ use tensor::{DType, Tensor};
 use crate::Operand;
 use crate::backend as storage;
 use crate::context::{self, Context};
+use crate::microbatch::{self, Collective};
 use crate::moe::ExchangeArgs;
+use crate::moe::exchange::Mode;
 use crate::{Error, Result};
 
 pub use crate::base::Meet;
@@ -173,7 +175,7 @@ pub fn issue(launch: impl FnOnce() -> Result<()>) -> Result<()> {
     };
     let group = group(&context, "a collective kernel")?;
     meet(&group, stream)?;
-    launch()?;
+    microbatch::ordered(Collective::Single, launch)?;
     wait_unless_captured(stream)
 }
 
@@ -199,14 +201,16 @@ pub fn all_reduce(x: &Tensor) -> Result<()> {
     meet(&group, stream)?;
     let bytes = byte_count(&x, count, "all_reduce")?;
 
-    group.communicator().all_reduce(
-        stream,
-        range(&x, bytes),
-        range(&x, bytes),
-        count,
-        dtype,
-        ReduceOp::Sum,
-    )?;
+    microbatch::ordered(Collective::Single, || {
+        Ok(group.communicator().all_reduce(
+            stream,
+            range(&x, bytes),
+            range(&x, bytes),
+            count,
+            dtype,
+            ReduceOp::Sum,
+        )?)
+    })?;
     wait_unless_captured(stream)
 }
 
@@ -226,13 +230,15 @@ pub fn all_gather(send: &Tensor, recv: &Tensor) -> Result<()> {
     };
     let group = group(&context, "all_gather")?;
     meet(&group, stream)?;
-    group.communicator().all_gather(
-        stream,
+    let (sent, received) = (
         range(&send, byte_count(&send, count, "all_gather")?),
         range(&recv, byte_count(&recv, gathered, "all_gather")?),
-        count,
-        dtype,
-    )?;
+    );
+    microbatch::ordered(Collective::Single, || {
+        Ok(group
+            .communicator()
+            .all_gather(stream, sent, received, count, dtype)?)
+    })?;
     wait_unless_captured(stream)
 }
 
@@ -253,7 +259,9 @@ pub fn all_to_all(send: &Tensor, recv: &Tensor) -> Result<()> {
     };
     let group = group(&context, "all_to_all")?;
     meet(&group, stream)?;
-    group.all_to_all(&send, &recv, exchange, stream)
+    microbatch::ordered(Collective::Single, || {
+        group.all_to_all(&send, &recv, exchange, stream)
+    })
 }
 
 /// Starts [`all_to_all`] beside the context's stream, which goes on at once.
@@ -266,6 +274,7 @@ pub fn all_to_all(send: &Tensor, recv: &Tensor) -> Result<()> {
 ///
 /// As [`all_to_all`].
 pub fn start_all_to_all(send: &Tensor, recv: &Tensor) -> Result<usize> {
+    microbatch::refuse_started("all_to_all")?;
     let (context, ranks) = member("all_to_all")?;
     let (send, recv) = (buffer(send, "all_to_all")?, buffer(recv, "all_to_all")?);
     let exchange = exchange(&send, &recv, ranks)?;
@@ -298,6 +307,7 @@ pub fn start_gather_rows(
     first: u64,
     count: u64,
 ) -> Result<usize> {
+    microbatch::refuse_started("gather_rows")?;
     let (context, ranks) = member("gather_rows")?;
     let gathered = buffer(gathered, "gather_rows")?;
     let (_, dtype) = elements(&gathered, &gathered, "gather_rows")?;
@@ -371,14 +381,16 @@ pub fn broadcast(x: &Tensor, root: u64) -> Result<Tensor> {
     meet(&group, stream)?;
     let bytes = byte_count(&operand, count, "broadcast")?;
 
-    group.communicator().broadcast(
-        stream,
-        range(&operand, bytes),
-        range(&operand, bytes),
-        count,
-        dtype,
-        nccl_rank(root),
-    )?;
+    microbatch::ordered(Collective::Single, || {
+        Ok(group.communicator().broadcast(
+            stream,
+            range(&operand, bytes),
+            range(&operand, bytes),
+            count,
+            dtype,
+            nccl_rank(root),
+        )?)
+    })?;
     wait_unless_captured(stream)?;
     Ok(result)
 }
@@ -464,7 +476,14 @@ pub fn expert_exchange(args: ExchangeArgs) -> Result<()> {
         }
     }
 
-    crate::moe::exchange::launch(&ExchangeArgs { transport, ..args })?;
+    // A dispatch lends its part the transport's regions until its combine returns them.
+    let collective = match args.mode {
+        Mode::Dispatch => Collective::Dispatch,
+        Mode::Combine => Collective::Combine,
+    };
+    microbatch::ordered(collective, || {
+        crate::moe::exchange::launch(&ExchangeArgs { transport, ..args })
+    })?;
     settle()
 }
 

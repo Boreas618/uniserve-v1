@@ -208,6 +208,13 @@ driver_table! {
         Handle, *mut sys::CUstreamCaptureStatus, *mut u64, *mut Handle, *mut *const Handle,
         *mut *const sys::CUgraphEdgeData, *mut usize,
     );
+    stream_update_capture_dependencies = "cuStreamUpdateCaptureDependencies_v2": fn(
+        Handle, *mut Handle, *const sys::CUgraphEdgeData, usize, u32,
+    );
+    graph_add_empty_node = "cuGraphAddEmptyNode": fn(*mut Handle, Handle, *const Handle, usize);
+    graph_add_dependencies = "cuGraphAddDependencies_v2": fn(
+        Handle, *const Handle, *const Handle, *const sys::CUgraphEdgeData, usize,
+    );
     graph_destroy = "cuGraphDestroy": fn(Handle);
     graph_get_nodes = "cuGraphGetNodes": fn(Handle, *mut Handle, *mut usize);
     graph_node_get_type = "cuGraphNodeGetType": fn(Handle, *mut sys::CUgraphNodeType);

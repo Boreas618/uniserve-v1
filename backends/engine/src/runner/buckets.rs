@@ -83,6 +83,14 @@ impl Bucket {
         bucket
     }
 
+    /// This bucket, its steps cut into `microbatches` parts.
+    #[must_use]
+    pub(crate) fn in_parts(&self, microbatches: u32) -> Self {
+        let mut bucket = self.clone();
+        bucket.microbatches = microbatches;
+        bucket
+    }
+
     /// Whether this bucket is a non-speculative progress (decode) bucket.
     pub fn is_decode(&self) -> bool {
         self.mode.progress && !self.mode.verifies

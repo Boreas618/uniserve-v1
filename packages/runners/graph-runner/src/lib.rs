@@ -7,6 +7,17 @@
 //! captured shape that holds it. A deployment covers it by registering its own runner at the key
 //! `runner`: another choice of shapes (`GraphRunner::new`), or a runner that executes every step
 //! (`EagerRunner`).
+//!
+//! ## Microbatches
+//!
+//! A member of an expert union exchanges every expert layer's routes with the other members. The
+//! runner cuts an expert-union decode or verification shape of at least [`SPLIT_ROWS`] rows (the
+//! package's parameter, [`register_split`]) into two microbatches
+//! (`uniserve::schedule::Bucket::microbatches`), which the base runs interleaved so that one
+//! part's exchange overlaps the other's computation; every other shape runs whole. A small batch
+//! is not cut: halving it leaves too little computation to hide an exchange behind, and each
+//! part's kernels run at half the rows. The default is the threshold of vLLM's dual-batch overlap
+//! for a batch of decodes (`dbo_decode_token_threshold`, 32).
 
 use std::collections::BTreeSet;
 
@@ -20,6 +31,22 @@ use uniserve::schedule::{Bucket, Budget};
 /// dense small batches kept exact, then strides of eight up to 128.
 pub fn default_decode_rows() -> Vec<u32> {
     (1..=32).chain((40..=128).step_by(8)).collect()
+}
+
+/// The fewest rows of an expert-union decode or verification shape the built-in runner cuts into
+/// two microbatches when the deployment registers it without a parameter ([`register`]).
+pub const SPLIT_ROWS: u32 = 32;
+
+/// The microbatches the built-in runner gives each shape of an expert union: two for a shape whose
+/// rows continue from device progress (a decode or a verification) of at least `split_rows`
+/// rows, one for every other.
+fn microbatches(bucket: &Bucket, split_rows: u32) -> u32 {
+    let progress = bucket.flags & Bucket::PROGRESS != 0;
+    if progress && bucket.capacity > 0 && bucket.requests >= split_rows.max(2) {
+        2
+    } else {
+        1
+    }
 }
 
 /// Default prefill token sizes when `cuda_graph_config.prefill_token_sizes` is omitted:
@@ -45,11 +72,17 @@ pub fn prefill_row_buckets(rows: u32) -> Vec<u32> {
     buckets
 }
 
-/// Plans buckets for `functions` within `limits` using `opts`.
+/// Plans buckets for `functions` within `limits` using `opts`, an expert union's decode and
+/// verification shapes of at least `split_rows` rows cut into two microbatches.
 ///
 /// When `functions` is empty, defaults to the standard causal-LM functions (`["verify", "prefill"]`
 /// when speculating with `opts.drafts > 0`, otherwise `["decode", "prefill"]`).
-pub fn plan_buckets(functions: &[&str], limits: &Budget, opts: &RunnerOptions) -> Vec<Bucket> {
+pub fn plan_buckets(
+    functions: &[&str],
+    limits: &Budget,
+    opts: &RunnerOptions,
+    split_rows: u32,
+) -> Vec<Bucket> {
     let defaults: &[&str] = if opts.drafts > 0 {
         &["verify", "prefill"]
     } else {
@@ -135,11 +168,15 @@ pub fn plan_buckets(functions: &[&str], limits: &Budget, opts: &RunnerOptions) -
         }
     }
 
-    if opts.expert_capacity > 0 {
-        expand_expert_classes(&base, opts.expert_capacity, opts.expert_beside)
-    } else {
-        dedup_buckets(base)
+    if opts.expert_capacity == 0 {
+        return dedup_buckets(base);
     }
+
+    let mut classes = expand_expert_classes(&base, opts.expert_capacity, opts.expert_beside);
+    for bucket in &mut classes {
+        bucket.microbatches = microbatches(bucket, split_rows);
+    }
+    classes
 }
 
 /// Expands `buckets` (plus the `"expert_join"` bucket) across the expert-union step capacity
@@ -208,14 +245,33 @@ fn dedup_buckets(buckets: Vec<Bucket>) -> Vec<Bucket> {
 /// The built-in CUDA graph runner: plans shapes using the built-in ladder and expert capacity
 /// classes, captures every prepared shape during `warm_up`, and replays the smallest captured
 /// shape that holds each step.
-#[derive(Default)]
 pub struct BuiltInRunner {
     inner: GraphRunner,
+    /// The fewest rows of an expert-union decode or verification shape cut into two
+    /// microbatches.
+    split_rows: u32,
+}
+
+impl Default for BuiltInRunner {
+    fn default() -> Self {
+        Self::splitting(SPLIT_ROWS)
+    }
+}
+
+impl BuiltInRunner {
+    /// The built-in runner, cutting every expert-union decode or verification shape of at least
+    /// `split_rows` rows into two microbatches; `u32::MAX` cuts none.
+    pub fn splitting(split_rows: u32) -> Self {
+        Self {
+            inner: GraphRunner::default(),
+            split_rows,
+        }
+    }
 }
 
 impl Runner for BuiltInRunner {
     fn buckets(&self, functions: &[&str], limits: &Budget) -> Vec<Bucket> {
-        plan_buckets(functions, limits, &options())
+        plan_buckets(functions, limits, &options(), self.split_rows)
     }
 
     fn warm_up(&mut self, prepared: &[Bucket]) -> Result<Vec<Bucket>> {
@@ -227,9 +283,16 @@ impl Runner for BuiltInRunner {
     }
 }
 
-/// Registers the built-in runner at the key `runner`.
+/// Registers the built-in runner at the key `runner`, cutting expert-union decode and
+/// verification shapes of at least [`SPLIT_ROWS`] rows into two microbatches.
 pub fn register() {
     register::runner(BuiltInRunner::default());
+}
+
+/// Registers the built-in runner at the key `runner`, cutting expert-union decode and
+/// verification shapes of at least `split_rows` rows into two microbatches; `u32::MAX` cuts none.
+pub fn register_split(split_rows: u32) {
+    register::runner(BuiltInRunner::splitting(split_rows));
 }
 
 #[cfg(test)]
@@ -250,6 +313,7 @@ mod tests {
             &["decode", "prefill"],
             &limits(8, 64),
             &RunnerOptions::default(),
+            SPLIT_ROWS,
         );
         let decode_rows: Vec<u32> = planned
             .iter()
@@ -274,7 +338,7 @@ mod tests {
             drafts: 3,
             ..RunnerOptions::default()
         };
-        let planned = plan_buckets(&["verify", "prefill"], &limits(16, 1024), &opts);
+        let planned = plan_buckets(&["verify", "prefill"], &limits(16, 1024), &opts, SPLIT_ROWS);
         let verify: Vec<(u32, u32)> = planned
             .iter()
             .filter(|b| b.function.as_ref() == "verify")
@@ -292,7 +356,7 @@ mod tests {
             expert_beside: 128,
             ..RunnerOptions::default()
         };
-        let planned = plan_buckets(&["decode", "prefill"], &limits(16, 1024), &opts);
+        let planned = plan_buckets(&["decode", "prefill"], &limits(16, 1024), &opts, SPLIT_ROWS);
         let join_caps: BTreeSet<u32> = planned
             .iter()
             .filter(|b| b.function.as_ref() == "expert_join")

@@ -30,6 +30,17 @@
 //! that holds the agreed capacity. The transport reads the exact capacity from device memory,
 //! where [`Member::write`] puts it ahead of the step's first launch.
 //!
+//! ## Microbatches
+//!
+//! A member whose step is cut into parts (`Bucket::microbatches`, `super::parts`) launches every
+//! exchange once a part, so every member of the step must cut it alike. The members agree the
+//! step's parts with its capacity: a member with tokens states the parts its bucket asks for, a
+//! member that joins states none, and the step is cut when every member with tokens asks for
+//! the same count, and runs whole otherwise ([`step_parts`]). Each member then replays its
+//! bucket at the agreed parts, which the runner captured beside the runner's own count
+//! ([`union_buckets`]): a bucket the runner cuts is also captured whole, and the join
+//! bucket at each count a bucket of the union is cut into.
+//!
 //! ## The exchange
 //!
 //! The base owns the transport (`ops::moe::exchange`). A member creates it once, collectively
@@ -58,6 +69,7 @@ use tensor::Tensor;
 
 use crate::error::{Error, Result};
 use crate::parallel::HostGroup;
+use crate::runner::buckets::{Bucket, Buckets};
 
 /// What submits a join batch to the worker of every other member of the union.
 pub(crate) type JoinHook = Arc<dyn Fn(Batch) -> Result<()> + Send + Sync>;
@@ -120,7 +132,8 @@ pub(crate) struct Member {
     join: JoinHook,
     /// The steps the union has agreed: the number of the next one.
     round: u64,
-    /// The members' token counts of the step being agreed, four bytes a member.
+    /// The members' token counts and asked parts of the step being agreed, [`RECORD`] bytes a
+    /// member.
     records: Vec<u8>,
     /// The regions an exchange reads, in the order `TransportShape::regions` states them:
     /// states, ids, weights, combined and live.
@@ -191,7 +204,7 @@ impl Member {
         });
 
         Ok(Self {
-            records: vec![0; 4 * group.size()],
+            records: vec![0; RECORD * group.size()],
             group,
             shape,
             join,
@@ -307,8 +320,10 @@ impl Member {
         }
     }
 
-    /// Enters the union's next step with `tokens` tokens of this member's own, and returns the
-    /// step's capacity once every member has entered: the most tokens any member sends.
+    /// Enters the union's next step with `tokens` tokens of this member's own, in a bucket whose
+    /// steps are cut into `parts` parts, and returns the step's capacity and parts once every
+    /// member has entered: the most tokens any member sends, and the parts every member cuts the
+    /// step into ([`step_parts`]).
     ///
     /// The member first asks the others to join, with a batch of the group, phase, kernel and
     /// policy generations and configuration revision of `step`, the step's own batch, numbered by
@@ -316,12 +331,13 @@ impl Member {
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] for no token or more than the transport holds; what the hook or the
-    /// host group fails with; [`Error::Invariant`] for a step no member sends a token in.
-    pub(crate) fn enter(&mut self, tokens: u32, step: &Batch) -> Result<u32> {
-        if tokens == 0 || tokens > self.shape.max_tokens {
+    /// [`Error::Invalid`] for no token, more than the transport holds, or no part; what the hook
+    /// or the host group fails with; [`Error::Invariant`] for a step no member sends a token in.
+    pub(crate) fn enter(&mut self, tokens: u32, parts: u32, step: &Batch) -> Result<Agreed> {
+        if tokens == 0 || tokens > self.shape.max_tokens || parts == 0 {
             return Err(Error::Invalid(format!(
-                "a step of {tokens} tokens in a union whose members send at most {}",
+                "a step of {tokens} tokens in {parts} parts in a union whose members send at \
+                 most {}",
                 self.shape.max_tokens
             )));
         }
@@ -340,17 +356,17 @@ impl Member {
             media: Vec::new(),
             new_slots: Vec::new(),
         })?;
-        self.agree(tokens)
+        self.agree(tokens, parts)
     }
 
     /// Takes part in the step the join batch `batch` asks for, with no token of this member's
-    /// own: the step's capacity, or `None` for a step the member already took part in.
+    /// own: the step's capacity and parts, or `None` for a step the member already took part in.
     ///
     /// # Errors
     ///
     /// [`Error::Invariant`] for a step past the union's next one; what the host group fails
     /// with.
-    pub(crate) fn join(&mut self, batch: &Batch) -> Result<Option<u32>> {
+    pub(crate) fn join(&mut self, batch: &Batch) -> Result<Option<Agreed>> {
         let asked = batch.id.0;
         if asked < self.round {
             return Ok(None);
@@ -361,7 +377,7 @@ impl Member {
                 self.round
             )));
         }
-        self.agree(0).map(Some)
+        self.agree(0, 0).map(Some)
     }
 
     /// Writes `capacity`, the agreed rows a member of the step, on `stream`, ahead of the
@@ -378,19 +394,27 @@ impl Member {
             .map_err(|error| Error::Invalid(format!("writing the step's capacity: {error}")))
     }
 
-    /// Gathers the members' token counts of the next step, and closes it.
-    fn agree(&mut self, tokens: u32) -> Result<u32> {
-        self.group
-            .all_gather_fixed(&tokens.to_le_bytes(), &mut self.records)?;
+    /// Gathers the members' token counts and asked parts of the next step, and closes it.
+    fn agree(&mut self, tokens: u32, parts: u32) -> Result<Agreed> {
+        let mut record = [0; RECORD];
+        record[..4].copy_from_slice(&tokens.to_le_bytes());
+        record[4..].copy_from_slice(&parts.to_le_bytes());
+        self.group.all_gather_fixed(&record, &mut self.records)?;
 
-        let capacity = self
+        let entered: Vec<(u32, u32)> = self
             .records
-            .as_chunks::<4>()
+            .as_chunks::<RECORD>()
             .0
             .iter()
-            .map(|record| u32::from_le_bytes(*record))
-            .max()
-            .unwrap_or(0);
+            .map(|record| {
+                let [t0, t1, t2, t3, p0, p1, p2, p3] = *record;
+                (
+                    u32::from_le_bytes([t0, t1, t2, t3]),
+                    u32::from_le_bytes([p0, p1, p2, p3]),
+                )
+            })
+            .collect();
+        let capacity = entered.iter().map(|(tokens, _)| *tokens).max().unwrap_or(0);
         if capacity == 0 || capacity > self.shape.max_tokens {
             return Err(Error::Invariant(format!(
                 "expert step {} was agreed at {capacity} rows a member, and a member sends \
@@ -400,7 +424,98 @@ impl Member {
         }
 
         self.round += 1;
-        Ok(capacity)
+        Ok(Agreed {
+            capacity,
+            parts: step_parts(&entered),
+        })
+    }
+}
+
+/// The bytes one member states of a step it enters: its tokens and the parts its bucket asks
+/// for, four bytes each.
+const RECORD: usize = 8;
+
+/// The buckets a member of an expert union captures, from those its runner planned at their
+/// capacity classes (`planned`): each of them, a bucket the runner cuts into parts also whole,
+/// and the join bucket at every count a bucket of the union is cut into, so the member replays
+/// its bucket at whatever parts the members agree ([`step_parts`]). The added buckets are the
+/// base's, as the join is: they follow the steps the runner's own buckets serve.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for a shape the runner cuts into other counts at other capacity classes: a
+/// member states the parts it asks for before the step's class is agreed.
+pub(crate) fn union_buckets(planned: &Buckets) -> Result<Buckets> {
+    let mut asked: std::collections::BTreeMap<Bucket, u32> = std::collections::BTreeMap::new();
+    for bucket in planned.iter() {
+        let shape = bucket.at_capacity(0).in_parts(1);
+        match asked.insert(shape, bucket.microbatches) {
+            Some(other) if other != bucket.microbatches => {
+                return Err(Error::Invalid(format!(
+                    "the runner cuts bucket {bucket} into {} parts at one capacity class and \
+                     into {other} at another, and a member of an expert union asks for its \
+                     parts before the class is agreed",
+                    bucket.microbatches
+                )));
+            }
+            _ => {}
+        }
+    }
+
+    let counts: std::collections::BTreeSet<u32> = planned
+        .iter()
+        .map(|bucket| bucket.microbatches)
+        .filter(|parts| *parts > 1)
+        .collect();
+    let mut buckets: Vec<Bucket> = planned.iter().cloned().collect();
+    for bucket in planned.iter() {
+        if bucket.microbatches > 1 {
+            buckets.push(bucket.in_parts(1));
+        }
+        if bucket.is_expert_join() {
+            buckets.extend(counts.iter().map(|&parts| bucket.in_parts(parts)));
+        }
+    }
+    Ok(Buckets::new(buckets))
+}
+
+/// The parts the runner cuts a step of `bucket`'s shape into: the most any captured bucket of
+/// the shape states, at any capacity class, since a bucket the runner cuts is captured whole
+/// too ([`union_buckets`]).
+pub(crate) fn asked_parts(buckets: &Buckets, bucket: &Bucket) -> u32 {
+    let shape = bucket.at_capacity(0).in_parts(1);
+    buckets
+        .iter()
+        .filter(|held| held.at_capacity(0).in_parts(1) == shape)
+        .map(|held| held.microbatches)
+        .max()
+        .unwrap_or(1)
+}
+
+/// What the members of a union agreed of one step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Agreed {
+    /// The most rows any member sends: the capacity the step's class holds.
+    pub(crate) capacity: u32,
+    /// The parts every member cuts the step into.
+    pub(crate) parts: u32,
+}
+
+/// The parts every member cuts a step into, from each member's `(tokens, parts)`: the count the
+/// members with tokens all ask for, or one when they ask for different counts. A member without
+/// tokens joins the step and asks for none (zero), and follows the others.
+pub(crate) fn step_parts(entered: &[(u32, u32)]) -> u32 {
+    let mut asked = entered
+        .iter()
+        .filter(|(tokens, _)| *tokens > 0)
+        .map(|(_, parts)| *parts);
+    let Some(first) = asked.next() else {
+        return 1;
+    };
+
+    match asked.all(|parts| parts == first) {
+        true => first.max(1),
+        false => 1,
     }
 }
 

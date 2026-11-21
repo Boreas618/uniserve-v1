@@ -481,7 +481,8 @@ pub struct Allocator {
     blocks: Mutex<Blocks>,
 }
 
-/// The free blocks below `top`, indexed twice: by size for allocation and by offset for merging.
+/// The block state of a region: `top`, `reached` and `peak`, the free blocks below `top`, and the
+/// parts of a cut step while they compute.
 #[derive(Debug, Default)]
 struct Blocks {
     /// How many resets the region has seen; a block names the reset it was allocated under.
@@ -494,11 +495,42 @@ struct Blocks {
     reached: u64,
     /// The furthest `top` reached under any reset.
     peak: u64,
+    /// The free blocks any allocation may take.
+    free: FreeList,
+    /// The parts of a cut step whose blocks are kept apart while they compute
+    /// ([`Allocator::begin_parts`]); `None` outside one.
+    parts: Option<Parts>,
+}
+
+/// Free blocks indexed twice: by size for allocation and by offset for merging.
+#[derive(Debug, Default)]
+struct FreeList {
     /// `(bytes, offset)` of every free block, so the first entry at or above a size is the
     /// smallest block that holds it at the lowest address.
     by_size: BTreeSet<(u64, u64)>,
     /// `offset -> bytes` of the same blocks, so a freed block finds its neighbours.
     by_offset: BTreeMap<u64, u64>,
+}
+
+/// The blocks of a cut step's parts while they compute (`crate::microbatch`).
+///
+/// The parts' launches run beside each other on the device, ordered only where the step orders
+/// them, so a block one part's tensor gave back may still be read by that part's launches when
+/// another part's would write it. Each part therefore takes again only the blocks it gave back
+/// itself, whose readers its own launches precede; a block freed before the parts began is free
+/// to any of them, since every part's launches follow everything the step issued before them.
+#[derive(Debug, Default)]
+struct Parts {
+    /// The part whose forward is being computed.
+    current: usize,
+    /// The blocks each part gave back, which that part alone takes again.
+    free: Vec<FreeList>,
+    /// The part each block given out since the parts began was given to, by offset.
+    owners: BTreeMap<u64, usize>,
+    /// `(offset, bytes)` of the blocks given back while the parts compute that no part takes
+    /// again before they end: a block given out before them, which any part may read, and one a
+    /// part gave back while another part computes.
+    held: Vec<(u64, u64)>,
 }
 
 impl Allocator {
@@ -533,15 +565,16 @@ impl Allocator {
     pub fn allocate(&self, bytes: u64) -> Result<(u64, u64)> {
         let needed = rounded(bytes);
         let mut blocks = self.lock();
+        let blocks = &mut *blocks;
 
-        // The smallest free block that holds the request, lowest address first.
-        if let Some(&(size, offset)) = blocks.by_size.range((needed, 0)..).next() {
-            blocks.remove(offset, size);
-            if size > needed {
-                // The rest of the block has no free neighbour: the block was free as a whole,
-                // so what surrounded it is in use.
-                blocks.insert(offset + needed, size - needed);
-            }
+        // The smallest free block that holds the request, lowest address first: among the
+        // blocks the computing part gave back, then among those free to every part.
+        let own = blocks
+            .parts
+            .as_mut()
+            .and_then(|parts| parts.free[parts.current].take(needed));
+        if let Some(offset) = own.or_else(|| blocks.free.take(needed)) {
+            blocks.give_out(offset);
             return Ok((self.base + offset, blocks.resets));
         }
 
@@ -557,6 +590,7 @@ impl Allocator {
         blocks.top = end;
         blocks.reached = blocks.reached.max(end);
         blocks.peak = blocks.peak.max(end);
+        blocks.give_out(offset);
         Ok((self.base + offset, blocks.resets))
     }
 
@@ -585,50 +619,43 @@ impl Allocator {
             })?;
 
         // What was given back between `top` and the block stays available to later tensors.
-        // No free block ends at `top`, so this one has no free neighbour to merge with.
+        // No free block ends at `top`, so this one has no free neighbour to merge with. `top`
+        // lies below `reached` only once a block at the top was given back to the common list,
+        // which happens outside a cut step's parts alone, so every part may take it.
         let top = blocks.top;
         if offset > top {
-            blocks.insert(top, offset - top);
+            blocks.free.insert(top, offset - top);
         }
 
         blocks.top = end;
         blocks.reached = end;
         blocks.peak = blocks.peak.max(end);
+        blocks.give_out(offset);
         Ok((self.base + offset, blocks.resets))
     }
 
     /// Returns the block [`Allocator::allocate`] gave for `bytes` at `address` under `reset`.
     ///
     /// A block of an earlier reset is no longer part of the region's state: the forward that
-    /// follows a reset starts from an empty region whatever its predecessor's tensors do.
+    /// follows a reset starts from an empty region whatever its predecessor's tensors do. While a
+    /// cut step's parts compute, a block goes back to the part it was given to when that part is
+    /// computing, and is held until the parts end otherwise ([`Allocator::begin_parts`]).
     pub fn free(&self, address: u64, bytes: u64, reset: u64) {
         let mut blocks = self.lock();
         if reset != blocks.resets {
             return;
         }
 
-        let mut offset = address - self.base;
-        let mut size = rounded(bytes);
-
-        // Merge with the free block that ends where this one starts.
-        if let Some((&left, &left_size)) = blocks.by_offset.range(..offset).next_back()
-            && left + left_size == offset
-        {
-            blocks.remove(left, left_size);
-            offset = left;
-            size += left_size;
-        }
-
-        // Merge with the free block that starts where this one ends.
-        if let Some(&right_size) = blocks.by_offset.get(&(offset + size)) {
-            blocks.remove(offset + size, right_size);
-            size += right_size;
-        }
-
-        if offset + size == blocks.top {
-            blocks.top = offset;
-        } else {
-            blocks.insert(offset, size);
+        let offset = address - self.base;
+        let size = rounded(bytes);
+        match blocks.parts.as_mut() {
+            Some(parts) => match parts.owners.remove(&offset) {
+                Some(owner) if owner == parts.current => {
+                    parts.free[owner].give(offset, size);
+                }
+                _ => parts.held.push((offset, size)),
+            },
+            None => blocks.give_back(offset, size),
         }
     }
 
@@ -638,8 +665,50 @@ impl Allocator {
         blocks.resets += 1;
         blocks.top = 0;
         blocks.reached = 0;
-        blocks.by_size.clear();
-        blocks.by_offset.clear();
+        blocks.free = FreeList::default();
+        blocks.parts = None;
+    }
+
+    /// Begins the computation of a cut step's `parts` parts, part 0 first: until
+    /// [`Allocator::end_parts`], each part takes again only the blocks it gave back itself
+    /// (module documentation of `crate::microbatch`), and part [`Allocator::enter_part`] names
+    /// takes the blocks allocated meanwhile.
+    pub(crate) fn begin_parts(&self, parts: usize) {
+        let mut blocks = self.lock();
+        blocks.parts = Some(Parts {
+            current: 0,
+            free: std::iter::repeat_with(FreeList::default)
+                .take(parts)
+                .collect(),
+            owners: BTreeMap::new(),
+            held: Vec::new(),
+        });
+    }
+
+    /// Makes `part` the part whose forward is being computed.
+    pub(crate) fn enter_part(&self, part: usize) {
+        if let Some(parts) = self.lock().parts.as_mut() {
+            parts.current = part.min(parts.free.len().saturating_sub(1));
+        }
+    }
+
+    /// Ends the parts' computation: every block a part gave back, and every block held while
+    /// they computed, is free to every allocation again, since what the step issues from here on
+    /// follows every part.
+    pub(crate) fn end_parts(&self) {
+        let mut blocks = self.lock();
+        let Some(parts) = blocks.parts.take() else {
+            return;
+        };
+
+        let freed = parts
+            .free
+            .into_iter()
+            .flat_map(|list| list.by_offset.into_iter())
+            .chain(parts.held);
+        for (offset, size) in freed {
+            blocks.give_back(offset, size);
+        }
     }
 
     /// The furthest byte of the region any forward reached.
@@ -663,6 +732,26 @@ impl Allocator {
 }
 
 impl Blocks {
+    /// Records the block at `offset` as the computing part's, while a cut step's parts compute.
+    fn give_out(&mut self, offset: u64) {
+        if let Some(parts) = self.parts.as_mut() {
+            parts.owners.insert(offset, parts.current);
+        }
+    }
+
+    /// Returns `size` bytes at `offset` to the common free blocks, merged with their free
+    /// neighbours, lowering `top` when the merged block ends there.
+    fn give_back(&mut self, offset: u64, size: u64) {
+        let (offset, size) = self.free.merged(offset, size);
+        if offset + size == self.top {
+            self.top = offset;
+        } else {
+            self.free.insert(offset, size);
+        }
+    }
+}
+
+impl FreeList {
     fn insert(&mut self, offset: u64, bytes: u64) {
         self.by_size.insert((bytes, offset));
         self.by_offset.insert(offset, bytes);
@@ -671,6 +760,46 @@ impl Blocks {
     fn remove(&mut self, offset: u64, bytes: u64) {
         self.by_size.remove(&(bytes, offset));
         self.by_offset.remove(&offset);
+    }
+
+    /// Takes the smallest free block that holds `needed` bytes, lowest address first, leaving the
+    /// rest of it free: its offset, or `None` when no free block holds them.
+    fn take(&mut self, needed: u64) -> Option<u64> {
+        let &(size, offset) = self.by_size.range((needed, 0)..).next()?;
+
+        self.remove(offset, size);
+        if size > needed {
+            // The rest of the block has no free neighbour: the block was free as a whole, so
+            // what surrounded it is in use.
+            self.insert(offset + needed, size - needed);
+        }
+        Some(offset)
+    }
+
+    /// Removes the free neighbours of `size` bytes at `offset` and returns the block they make
+    /// together, which the caller inserts or drops.
+    fn merged(&mut self, mut offset: u64, mut size: u64) -> (u64, u64) {
+        // Merge with the free block that ends where this one starts.
+        if let Some((&left, &left_size)) = self.by_offset.range(..offset).next_back()
+            && left + left_size == offset
+        {
+            self.remove(left, left_size);
+            offset = left;
+            size += left_size;
+        }
+
+        // Merge with the free block that starts where this one ends.
+        if let Some(&right_size) = self.by_offset.get(&(offset + size)) {
+            self.remove(offset + size, right_size);
+            size += right_size;
+        }
+        (offset, size)
+    }
+
+    /// Returns `size` bytes at `offset`, merged with their free neighbours.
+    fn give(&mut self, offset: u64, size: u64) {
+        let (offset, size) = self.merged(offset, size);
+        self.insert(offset, size);
     }
 }
 

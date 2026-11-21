@@ -59,7 +59,8 @@ pub use context::{DeviceGuard, PrimaryContext, profiler_start, profiler_stop};
 pub use device::{DeviceAttribute, DeviceId, DevicePtr, DeviceRange, DeviceUuid, MemoryInfo};
 pub use error::{Error, Result};
 pub use graph::{
-    Capture, CaptureMode, Graph, GraphExec, GraphNode, GraphNodeKind, Retarget, open_captures,
+    Capture, CaptureMode, CaptureNode, Graph, GraphExec, GraphNode, GraphNodeKind, Retarget, fence,
+    open_captures, resume,
 };
 pub use kernel::launch::{
     Cluster, ClusterScheduling, Function, FunctionAttribute, LaunchConfig, ParamInfo,
