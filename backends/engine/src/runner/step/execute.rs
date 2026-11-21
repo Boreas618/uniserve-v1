@@ -85,15 +85,31 @@ impl StepRunner {
         // slots its tokens write and the padding of the columns.
         let base = self.choose(batch)?;
 
-        // A refused call writes nothing and fails alone; the others are served.
+        // A refused call writes nothing and fails alone; the others are served. Its rows are laid
+        // out on no request slot (`columns::without_writes`): the cache slots the device computes
+        // for a decode's or a verification's rows come from their slot's table, which nulling
+        // the staged slots alone would leave them writing through.
         let (mapping, refused) = self.slot_mapping(batch, tables)?;
+        let inert;
+        let laid = match refused.is_empty() {
+            true => batch,
+            false => {
+                let columns = columns::without_writes(&batch.columns, &refused)
+                    .map_err(|error| Error::Invalid(format!("batch {}: {error}", batch.id.0)))?;
+                inert = Batch {
+                    columns,
+                    ..batch.clone()
+                };
+                &inert
+            }
+        };
         // When no expert union needs a second staging pass over `self.inputs`, write columns
         // directly into the pinned `InputBuffer` slot, saving host memcpy on wide steps.
         let direct = self.union.is_none();
         let masks = if direct {
-            self.prepare_direct_inputs(batch, &base, tables, &mapping)?
+            self.prepare_direct_inputs(laid, &base, tables, &mapping)?
         } else {
-            self.fill_inputs(batch, &base, tables, &mapping, None)?
+            self.fill_inputs(laid, &base, tables, &mapping, None)?
         };
         let images = self.content_copies(batch, tables)?;
 
@@ -110,8 +126,9 @@ impl StepRunner {
             self.place_content(batch, &images)?;
         }
 
+        // A refused call's slot is restored from no checkpoint: its rows read no live block.
         if let Some(hook) = self.page_work.as_mut() {
-            hook(PageWork::BeforeReplay(batch, tables))?;
+            hook(PageWork::BeforeReplay(laid, tables))?;
         }
 
         // A member of an expert union agrees the step with the other members, which blocks
