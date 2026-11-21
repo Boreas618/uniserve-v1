@@ -16,7 +16,41 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use engine::memory::tier::{HostMemoryTier, MockTier, TierBackend as _, TierRegistry};
+use engine::memory::tier::{HostMemoryTier, TierBackend, TierRegistry};
+
+/// Test-only overlay tier satisfying every key deterministically without production backing.
+struct TestOverlayTier {
+    seed: u64,
+}
+
+impl TestOverlayTier {
+    fn new(seed: u64) -> Self {
+        Self { seed }
+    }
+}
+
+impl TierBackend for TestOverlayTier {
+    fn name(&self) -> &str {
+        "mock"
+    }
+
+    fn holds(&self, _key: &Key) -> bool {
+        true
+    }
+
+    fn get(&self, key: &Key, dst: &mut [u8]) -> engine::worker::Result<()> {
+        let mut state = self.seed ^ u64::from_le_bytes(key.0[0..8].try_into().unwrap());
+        for byte in dst.iter_mut() {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *byte = (state >> 56) as u8;
+        }
+        Ok(())
+    }
+
+    fn put(&self, _key: &Key, _src: &[u8]) -> engine::worker::Result<()> {
+        Ok(())
+    }
+}
 use engine::scheduler::step_loop::{
     AcceptOp, ArgmaxSample, ExactAccept, FixedSample, NextCall, SampleOp, ScriptedAccept, StepLoop,
     StepModel, StepOutputs,
@@ -128,7 +162,7 @@ fn load_interface_supports_safetensors_and_dummy_with_unregister() {
 #[test]
 fn tier_interface_runs_both_host_and_mock_registrations() {
     let host = HostMemoryTier::new(1024);
-    let mock = MockTier::new(42);
+    let mock = TestOverlayTier::new(42);
     let key = Key([7u8; 32]);
 
     // Host tier misses before put, hits after put with exact bytes.
@@ -151,7 +185,7 @@ fn tier_interface_runs_both_host_and_mock_registrations() {
 
     // In TierRegistry, `mock` covers misses while `host` remains underneath.
     let mut tiers = TierRegistry::with_host(1024);
-    tiers.register(Arc::new(MockTier::new(42)));
+    tiers.register(Arc::new(TestOverlayTier::new(42)));
     assert_eq!(tiers.names(), vec!["mock", "host"]);
     assert!(tiers.holds(&unseen));
     assert!(tiers.unregister("mock"));
@@ -247,7 +281,7 @@ fn sample_and_accept_interfaces_run_both_builtin_and_mock_registrations() {
         drafts: vec![10, 20, 30, 40],
     };
     let mut tiers = TierRegistry::with_host(4096);
-    tiers.register(Arc::new(MockTier::new(42)));
+    tiers.register(Arc::new(TestOverlayTier::new(42)));
 
     let mut loop_ = StepLoop::new(
         1,

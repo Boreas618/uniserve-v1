@@ -358,24 +358,19 @@ impl Router {
             request: id,
             ..Inputs::default()
         };
-        let mut placeholder = u64::MAX;
         let mut running = Vec::new();
         let mut groups = Vec::with_capacity(slots.len());
         for (index, slot) in slots.iter().enumerate() {
             let mut held_here = Vec::new();
-            for _ in 0..slot.running {
-                inputs.fields.insert(placeholder, Fields::default());
-                held_here.push(View::new(ViewId(placeholder), Some(index)));
-                running.push(View::new(ViewId(placeholder), Some(index)));
-                placeholder -= 1;
-            }
+            let mut load = u32::try_from(slot.running).unwrap_or(u32::MAX);
             if held == Some(index) {
                 held_here.push(View::new(ViewId(id), Some(index)));
+                load = load.saturating_add(1);
             }
             let free = slot
                 .free
                 .map_or(u32::MAX, |free| u32::try_from(free).unwrap_or(u32::MAX));
-            groups.push(Group::new(index, free, held_here));
+            groups.push(Group::with_load(index, free, load, held_here));
         }
         inputs.fields.insert(id, fields);
 

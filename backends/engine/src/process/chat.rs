@@ -383,8 +383,9 @@ impl ChatEngine {
     /// at `checkpoint_dir`, beside its model packages' processors, which open as their
     /// generations' requests arrive.
     ///
-    /// Missing files degrade gracefully so synthetic/dummy checkpoints without `tokenizer.json`
-    /// can still serve direct `prompt_token_ids` requests without failing startup.
+    /// Checkpoints that serve only pre-tokenized `prompt_token_ids` requests may omit
+    /// `tokenizer.json`; when `tokenizer.json` is present and unreadable, the load error is
+    /// recorded and surfaced to text-tokenizing callers.
     pub(super) fn load(
         checkpoint_dir: &Path,
         configured_max_model_len: u32,
@@ -396,12 +397,12 @@ impl ChatEngine {
             .map(String::into_bytes)
             .unwrap_or_default();
 
-        // Load tokenizer if `tokenizer.json` is present.
+        // Load tokenizer when `tokenizer.json` is present in the checkpoint.
         let (tokenizer, tokenizer_error) = if checkpoint_dir.join("tokenizer.json").exists() {
             match LoadedTokenizer::load(checkpoint_dir, tokenizer_config_text.as_deref()) {
                 Ok(tok) => (Some(tok), None),
                 Err(err) => {
-                    tracing::warn!(error = %err, "failed to load checkpoint tokenizer");
+                    tracing::error!(error = %err, "failed to load checkpoint tokenizer");
                     (None, Some(err))
                 }
             }

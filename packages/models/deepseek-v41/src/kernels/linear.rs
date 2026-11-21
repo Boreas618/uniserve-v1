@@ -5,7 +5,7 @@ use uniserve::kernel::Kernel;
 use uniserve::tensor::{DType, Tensor};
 use uniserve::{Error, Result, register};
 
-use super::{DEVICE_SMS, HC_ROPE_QUANT_SM100, LINEAR_PROGRAMS, Param, launch, warps};
+use super::{HC_ROPE_QUANT_SM100, Param, device_sms, is_sm100, launch, warps};
 
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` dense MXFP8 GEMM cubins.
 const BLOCK_LINEAR_SM100: Source = Source::Cuda {
@@ -35,7 +35,7 @@ impl Kernel<Quantize> for QuantizeKernel {
             return Ok(());
         }
 
-        if rows >= 64 && width.is_multiple_of(32) && a.x.dtype() == DType::Bf16 {
+        if is_sm100()? && rows >= 64 && width.is_multiple_of(32) && a.x.dtype() == DType::Bf16 {
             let n_u4 = rows * (width / 8);
             let module = compute::module(
                 HC_ROPE_QUANT_SM100,
@@ -109,6 +109,9 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
             )));
         }
 
+        let sms = device_sms()?;
+        let sm100 = is_sm100()?;
+
         // Self-authored Blackwell `sm_100a` `tcgen05` MXFP8 dense and fused grouped linear
         // (`block_linear_sm100.cu`): runs all groups in one persistent launch with zero weight
         // scale pre-packing and zero `swizzle_a_scale` overhead.
@@ -119,7 +122,8 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
             } else {
                 0usize
             };
-        if w_scale_block_n == 32
+        if sm100
+            && w_scale_block_n == 32
             && columns.is_multiple_of(128)
             && depth.is_multiple_of(128)
             && a.out.dtype() == DType::Bf16
@@ -138,13 +142,9 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
             };
             let base_tiles = a.groups * (columns / 128) * rows.div_ceil(bm);
             let max_sp = (depth / 512).max(1);
-            let target_ctas = if a.groups > 1 {
-                DEVICE_SMS
-            } else {
-                2 * DEVICE_SMS
-            };
+            let target_ctas = if a.groups > 1 { sms } else { 2 * sms };
             let raw_sp = target_ctas / base_tiles.max(1);
-            let splits_req = if base_tiles >= 128 {
+            let splits_req = if base_tiles >= sms {
                 1usize
             } else if raw_sp >= 8 && max_sp >= 8 {
                 8usize
@@ -160,7 +160,7 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
                 _ => depth.div_ceil(splits_req).div_ceil(128) * 128,
             };
             let splits = depth.div_ceil(chunk_k);
-            let grid_blocks = (base_tiles * splits).clamp(1, 3 * DEVICE_SMS);
+            let grid_blocks = (base_tiles * splits).clamp(1, 3 * sms);
             let a_pitch = a.codes.width();
             let s_pitch = a.a_scale.width();
             let out_pitch = a.out.width();
@@ -284,7 +284,7 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
         let splits = match splits {
             0 => {
                 let programs = columns.div_ceil(block_n) * rows.div_ceil(tile) * a.groups;
-                LINEAR_PROGRAMS
+                (2 * sms)
                     .div_ceil(programs)
                     .clamp(1, (depth / LINEAR_CHUNK).max(1))
             }
@@ -389,10 +389,11 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
         } else {
             64usize
         };
+        let sms = device_sms()?;
         let stages = 3i64;
         let base_tiles = a.groups * (columns / 128) * rows.div_ceil(bm);
         let max_sp = (depth / 512).max(1);
-        let raw_sp = DEVICE_SMS / base_tiles.max(1);
+        let raw_sp = sms / base_tiles.max(1);
         let splits_req = if raw_sp >= 8 && max_sp >= 8 {
             8usize
         } else if raw_sp >= 4 && max_sp >= 4 {
@@ -407,7 +408,7 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
             _ => depth.div_ceil(splits_req).div_ceil(128) * 128,
         };
         let splits = depth.div_ceil(chunk_k);
-        if splits <= 1 {
+        if !is_sm100()? || splits <= 1 {
             let mut tmp = Tensor::temporary(&[rows, a.groups * columns], DType::Bf16);
             BlockLinearKernel.launch(BlockLinearArgs {
                 codes: a.codes,
@@ -424,7 +425,7 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
             });
         }
 
-        let grid_blocks = (base_tiles * splits).clamp(1, 2 * DEVICE_SMS);
+        let grid_blocks = (base_tiles * splits).clamp(1, 2 * sms);
         let a_pitch = a.codes.width();
         let s_pitch = a.a_scale.width();
         let out_pitch = a.out_codes.width();
@@ -535,8 +536,9 @@ impl Kernel<Bf16Linear> for Bf16LinearKernel {
                 65..=255 => (64, 128, 4, 3),
                 _ => (128, 128, 8, 3),
             };
+            let sms = device_sms()?;
             let programs = columns.div_ceil(block_n) * rows.div_ceil(tile);
-            let auto_splits = LINEAR_PROGRAMS
+            let auto_splits = (2 * sms)
                 .div_ceil(programs)
                 .clamp(1, (depth / LINEAR_CHUNK).max(1));
             (tile, block_n, block_k, warp_count, stages, auto_splits)
@@ -616,7 +618,8 @@ impl Kernel<SwigluQuant> for SwigluQuantKernel {
         if rows == 0 {
             return Ok(());
         }
-        if rows >= 192
+        if is_sm100()?
+            && rows >= 192
             && width.is_multiple_of(32)
             && a.x.dtype() == DType::Bf16
             && a.codes.dtype() == DType::Fp8

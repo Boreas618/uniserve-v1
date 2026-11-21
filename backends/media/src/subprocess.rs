@@ -1828,15 +1828,10 @@ pub(crate) fn shared_client() -> &'static SupervisedClient {
 }
 
 fn discover_executable() -> PathBuf {
-    std::env::var_os("UNISERVE_MEDIA_BIN")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(|dir| dir.join("uniserve-media")))
-                .filter(|path| path.is_file())
-        })
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("uniserve-media")))
+        .filter(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from("uniserve-media"))
 }
 

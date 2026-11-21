@@ -474,7 +474,7 @@ pub struct AdminConfig {
 impl Default for AdminConfig {
     fn default() -> Self {
         Self {
-            host: "127.0.0.1".to_owned(),
+            host: proto::DEFAULT_ADMIN_HOST.to_owned(),
             port: 0,
             uds: None,
             join: JOIN_PORT,

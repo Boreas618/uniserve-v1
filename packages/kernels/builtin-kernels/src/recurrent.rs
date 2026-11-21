@@ -486,13 +486,16 @@ impl Kernel<GatedDeltaRule> for BuiltinGatedDeltaRule {
         let (token_blocks, _) = token_blocks(NAME, (&field.token_blocks, &field.blocks), tokens)?;
 
         if key_dim == 128 && value_dim.is_multiple_of(32) {
-            // The value tile sizes the grid so a small step still covers every multiprocessor.
+            // Size TILE_V in {32, 16, 8} so the grid `(value_dim / tile) * rows * value_heads`
+            // covers the device's multiprocessors without over-splitting wide batches.
+            let sms = usize::try_from(compute::properties()?.multiprocessors)
+        .unwrap_or(1)
+        .max(1);
             let pairs = rows * value_heads;
-            let tile = match pairs {
-                0..=16 => 8,
-                17..=64 => 16,
-                _ => 32,
-            };
+            let tile = [32_usize, 16, 8]
+                .into_iter()
+                .find(|&t| value_dim.is_multiple_of(t) && (value_dim / t) * pairs >= sms)
+                .unwrap_or(8);
             let module = compute::module(
                 RULE_CUDA,
                 &[
@@ -704,20 +707,21 @@ fn chunked_rule(
     if chunk_slots * value_heads <= CHUNK_STATE_SLOTS {
         let mut chunk_states =
             Tensor::temporary(&[chunk_slots, value_heads, key_dim, value_dim], dtype);
-        // Stage two's value block keeps enough CTAs in flight: by the heads alone on a long step,
-        // whose padded rows exit at once, by heads and requests on a shorter one.
-        let active_heads = if tokens >= 4096 {
+        // Size stage two's value block so active CTAs cover the device's multiprocessors: by heads
+        // alone on long single-sequence steps, and by heads * rows on shorter batched steps.
+        let sms = usize::try_from(compute::properties()?.multiprocessors)
+        .unwrap_or(1)
+        .max(1);
+        let active_heads = if tokens >= CHUNK * 64 {
             value_heads
         } else {
             value_heads * rows
         };
-        let state_block = if active_heads <= 8 && value_dim.is_multiple_of(16) {
-            value_dim.min(16)
-        } else if active_heads <= 32 && value_dim.is_multiple_of(32) {
-            value_dim.min(32)
-        } else {
-            value_dim.min(64)
-        };
+        let state_block = [64_usize, 32, 16]
+            .into_iter()
+            .find(|&b| value_dim.is_multiple_of(b) && (value_dim / b) * active_heads >= sms)
+            .unwrap_or(16)
+            .min(value_dim);
         let state = compute::module(
             rule_program("_gdn_chunk_state_kernel"),
             &[

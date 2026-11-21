@@ -317,6 +317,7 @@ impl Supervisor {
             .map_err(|error| format!("creating the process's exit reason file: {error}"))?;
         let mut command = Command::new(&self.image);
         command.arg(proto::ENGINE_COMMAND);
+        command.envs(proto::ENGINE_RUNTIME_ENV);
         crate::engine::launch::inherit(&mut command, launch);
         ::service::exit_reason::inherit(&mut command, &reason);
         command.args(::service::logging::arguments());

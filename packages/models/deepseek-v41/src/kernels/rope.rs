@@ -6,7 +6,7 @@ use uniserve::tensor::{DType, Tensor};
 use uniserve::{Error, Result, register};
 
 use super::kv::{CommitArgs, CommitKernel, Place};
-use super::{HC_ROPE_QUANT_SM100, Param, launch, warps};
+use super::{HC_ROPE_QUANT_SM100, Param, is_sm100, launch, warps};
 
 /// The rotation a layer's programs turn its rows by.
 #[derive(Clone, Copy)]
@@ -196,7 +196,8 @@ impl Kernel<RopeHeads> for RopeHeadsKernel {
         }
 
         let rope_dim = 2 * a.rotation.freq.len();
-        if !a.quantize
+        if is_sm100()?
+            && !a.quantize
             && rope_dim == 64
             && dim >= rope_dim
             && dim.is_multiple_of(2)
@@ -304,7 +305,8 @@ impl Kernel<RopeHeadsIndex> for RopeHeadsIndexKernel {
         if tokens == 0 {
             return Ok(());
         }
-        if tokens >= 192
+        if is_sm100()?
+            && tokens >= 192
             && heads == 32
             && dim == 128
             && a.rotation.freq.len() == 32
@@ -567,7 +569,8 @@ impl Kernel<SplitQKvNormCommit> for SplitQKvNormCommitKernel {
         }
         let q_dim = a.qr_codes.width();
         let kv_dim = a.q_kv.width().saturating_sub(q_dim);
-        if q_dim == 1280
+        if is_sm100()?
+            && q_dim == 1280
             && kv_dim == 512
             && a.rotation.freq.len() == 32
             && a.q_kv.dtype() == DType::Bf16

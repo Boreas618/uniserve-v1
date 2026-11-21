@@ -5,7 +5,7 @@ use uniserve::kernel::Kernel;
 use uniserve::tensor::{DType, Tensor};
 use uniserve::{Error, Result, register};
 
-use super::{DEVICE_SMS, Param, launch, warps};
+use super::{Param, device_sms, is_sm100, launch, warps};
 
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` MXFP4 MoE cubins.
 const MOE_SM100: Source = Source::Cuda {
@@ -28,7 +28,8 @@ fn launch_moe_cuda(
 
 /// Whether the self-authored Blackwell `sm_100a` `tcgen05` MoE kernels serve this expert layout.
 pub fn supports_sm100_moe(held: usize, hidden: usize, intermediate: usize, tile: usize) -> bool {
-    held <= 512
+    is_sm100().unwrap_or(false)
+        && held <= 512
         && hidden.is_multiple_of(256)
         && intermediate >= 128
         && intermediate.is_multiple_of(64)
@@ -145,7 +146,7 @@ impl Kernel<Align> for AlignKernel {
             return Ok(());
         }
         let grouping = Grouping::new(routes, a.held);
-        if a.held <= 512 && matches!(grouping.tile, 16 | 32) {
+        if is_sm100()? && a.held <= 512 && matches!(grouping.tile, 16 | 32) {
             return launch_moe_cuda(
                 &[
                     ("kernel", Value::Text("align_sm100")),
@@ -362,10 +363,11 @@ fn launch_sm100_expert_up_packed(
     let depth = codes.width();
     let held = up_gate.len();
     let n_tiles = width.div_ceil(128);
+    let sms = device_sms()?;
     let (stages, min_ctas, max_ctas) = if grouping.tile == 32 {
-        (4, 1, DEVICE_SMS)
+        (4, 1, sms)
     } else {
-        (3, 2, 2 * DEVICE_SMS)
+        (3, 2, 2 * sms)
     };
 
     if tokens <= 8 && grouping.tile == 16 && depth >= 256 {
@@ -515,10 +517,11 @@ fn launch_sm100_expert_down_packed(
 ) -> Result<()> {
     let (width, depth) = (out.width(), h_codes.width());
     let held = down.len();
+    let sms = device_sms()?;
     let (stages, min_ctas, max_ctas) = if grouping.tile == 32 {
-        (4, 1, DEVICE_SMS)
+        (4, 1, sms)
     } else {
-        (3, 2, 2 * DEVICE_SMS)
+        (3, 2, 2 * sms)
     };
     let grid_blocks = (grouping.tiles * (width / 256)).clamp(1, max_ctas);
     let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 256], DType::U8);
@@ -730,7 +733,7 @@ impl Kernel<SharedUpSwigluQuant> for SharedUpSwigluQuantKernel {
         let depth = a.codes.width();
         let inter = a.h_codes.width();
         let n_tiles = inter / 64;
-        let max_ctas = 3 * DEVICE_SMS;
+        let max_ctas = 3 * device_sms()?;
 
         if rows <= 512 && depth >= 256 {
             let bm = if rows <= 8 {
@@ -845,7 +848,7 @@ impl Kernel<SharedDownCombine> for SharedDownCombineKernel {
         };
         let n_tiles = width / 128;
         let tiles_m = rows.div_ceil(bm);
-        let grid_blocks = (n_tiles * tiles_m).clamp(1, 3 * DEVICE_SMS);
+        let grid_blocks = (n_tiles * tiles_m).clamp(1, 3 * device_sms()?);
         let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 256], DType::U8);
 
         launch_moe_cuda(

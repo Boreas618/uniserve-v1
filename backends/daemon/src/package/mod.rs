@@ -844,8 +844,9 @@ fn seed_lock(root: &Path) -> anyhow::Result<()> {
     }
 
     let held_path = tree.join(LOCKFILE);
-    let held =
-        read_lock(&held_path)?.with_context(|| format!("{} is missing", held_path.display()))?;
+    let Some(held) = read_lock(&held_path)? else {
+        return Ok(());
+    };
     let lock_path = root.join(LOCKFILE);
     let mut lock = read_lock(&lock_path)?.unwrap_or_default();
 
@@ -855,12 +856,17 @@ fn seed_lock(root: &Path) -> anyhow::Result<()> {
         qualified_packages(&lock).with_context(|| format!("reading {}", lock_path.display()))?;
     let mut listed: BTreeSet<(String, String, String)> =
         packages.iter().map(lock_identity).collect();
+    let mut added = 0usize;
     for package in
         qualified_packages(&held).with_context(|| format!("reading {}", held_path.display()))?
     {
         if package.contains_key("source") && listed.insert(lock_identity(&package)) {
             packages.push(package);
+            added += 1;
         }
+    }
+    if added == 0 && lock_path.exists() {
+        return Ok(());
     }
 
     if !lock.contains_key("version") {

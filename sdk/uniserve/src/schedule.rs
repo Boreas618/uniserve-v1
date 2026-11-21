@@ -220,13 +220,32 @@ impl Queue {
 pub struct Group {
     pub(crate) id: GroupId,
     pub(crate) free: u32,
+    pub(crate) load: u32,
     pub(crate) running: Vec<Request>,
 }
 
 impl Group {
     /// Group `id`, with room for `free` more positions, computing `running`.
     pub fn new(id: GroupId, free: u32, running: Vec<Request>) -> Self {
-        Self { id, free, running }
+        let load = u32::try_from(running.len()).unwrap_or(u32::MAX);
+        Self {
+            id,
+            free,
+            load,
+            running,
+        }
+    }
+
+    /// Group `id`, with room for `free` more positions, an explicit active-request `load`, and the
+    /// materialized `running` request views (used by routing snapshots that report load without
+    /// enumerating unrelated requests).
+    pub fn with_load(id: GroupId, free: u32, load: u32, running: Vec<Request>) -> Self {
+        Self {
+            id,
+            free,
+            load,
+            running,
+        }
     }
 
     /// The group's index.
@@ -237,6 +256,11 @@ impl Group {
     /// The positions the group's free device memory still holds.
     pub fn free(&self) -> u32 {
         self.free
+    }
+
+    /// Active requests currently assigned to this group.
+    pub fn load(&self) -> usize {
+        self.load as usize
     }
 
     /// The requests whose private contexts the group holds.

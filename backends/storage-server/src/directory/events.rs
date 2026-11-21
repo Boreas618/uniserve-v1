@@ -174,8 +174,6 @@ impl Store {
 struct Wire {
     #[serde(default)]
     event_type: Option<String>,
-    #[serde(default, rename = "type")]
-    legacy: Option<String>,
     #[serde(default)]
     object_key: Option<String>,
     #[serde(default)]
@@ -195,9 +193,9 @@ pub(crate) fn decode(payload: &[u8]) -> Result<Vec<ObjectEvent>, String> {
     let decoded = events
         .into_iter()
         .filter_map(|event| {
-            let stored = match (event.event_type.as_deref(), event.legacy.as_deref()) {
-                (Some("stored"), _) | (None, Some("BlockStored")) => true,
-                (Some("removed"), _) | (None, Some("BlockRemoved")) => false,
+            let stored = match event.event_type.as_deref() {
+                Some("stored") => true,
+                Some("removed") => false,
                 _ => return None,
             };
             let object_key = event.object_key?;

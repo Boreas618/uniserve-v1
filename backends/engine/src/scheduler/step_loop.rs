@@ -612,7 +612,34 @@ mod tests {
     use uniserve_core::contexts::Kind;
 
     use super::*;
-    use crate::memory::tier::MockTier;
+    use crate::memory::tier::TierBackend;
+
+    struct SyntheticHitTier {
+        seed: u64,
+    }
+
+    impl TierBackend for SyntheticHitTier {
+        fn name(&self) -> &str {
+            "synthetic"
+        }
+
+        fn holds(&self, _key: &uniserve_core::Key) -> bool {
+            true
+        }
+
+        fn get(&self, key: &uniserve_core::Key, dst: &mut [u8]) -> Result<()> {
+            let mut state = self.seed ^ u64::from_le_bytes(key.0[0..8].try_into().unwrap());
+            for byte in dst.iter_mut() {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *byte = (state >> 56) as u8;
+            }
+            Ok(())
+        }
+
+        fn put(&self, _key: &uniserve_core::Key, _src: &[u8]) -> Result<()> {
+            Ok(())
+        }
+    }
 
     /// Speculative causal model calling `sample` and `accept` operators directly.
     struct SpeculativeModel {
@@ -689,7 +716,7 @@ mod tests {
         };
         let mut tiers = TierRegistry::with_host(1 << 20);
         // `Tier: mock` skips prefill so step 1 starts speculative decode directly!
-        tiers.register(Arc::new(MockTier::new(42)));
+        tiers.register(Arc::new(SyntheticHitTier { seed: 42 }));
 
         let mut loop_ = StepLoop::new(
             1,

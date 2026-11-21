@@ -7,7 +7,7 @@ use uniserve::{Result, register};
 
 use super::kv::{Place, SourceRows};
 use super::rope::{RopeHeadsInvQuantArgs, RopeHeadsInvQuantKernel, Rotation};
-use super::{ATTEND_SM100, DEVICE_SMS, LINEAR_PROGRAMS, Param, launch, warps};
+use super::{ATTEND_SM100, Param, device_sms, is_sm100, launch, warps};
 
 /// The arguments of [`Attend`].
 pub struct AttendArgs<'a> {
@@ -128,10 +128,16 @@ impl Kernel<Attend> for AttendKernel {
             None => (0, 1, 0),
         };
 
+        let sms = device_sms()?;
+
         // Dispatch Blackwell `sm_100a` `tcgen05.mma.cta_group::1.kind::f16` + hardware `F2FP`
         // NVFP4/MXFP8 attention: 16-head/CTA for low-BS (`tokens <= 8`) or non-32-head shapes,
         // and 32-head/CTA single-CTA persistent (`2x` fewer KV loads/dequants) for `tokens >= 9`.
-        if dim == 512 && heads.is_multiple_of(16) && (topk == 0 || topk.is_multiple_of(64)) {
+        if is_sm100()?
+            && dim == 512
+            && heads.is_multiple_of(16)
+            && (topk == 0 || topk.is_multiple_of(64))
+        {
             let requests = a.place.offsets.len() - 1;
             let width = a.win_plane.width();
             let page_size = a.win_plane.shape()[1];
@@ -169,7 +175,7 @@ impl Kernel<Attend> for AttendKernel {
                 "attend_cuda"
             };
             let grid_blocks = if use_h32 {
-                [(tokens * parts).min(2 * DEVICE_SMS), 1, 1]
+                [(tokens * parts).min(2 * sms), 1, 1]
             } else {
                 [tokens, heads / 16, parts]
             };
@@ -244,7 +250,7 @@ impl Kernel<Attend> for AttendKernel {
         let blocks = (a.positions + topk) / ATTEND_BLOCK;
         let parts = match tokens >= 128 {
             true => 1,
-            false => LINEAR_PROGRAMS
+            false => (2 * sms)
                 .div_ceil(programs)
                 .clamp(1, ATTEND_PARTS.min(blocks.max(1))),
         };
@@ -448,35 +454,21 @@ impl Kernel<AttendInvQuant> for AttendInvQuantKernel {
         };
         let rope_dim = 2 * a.rotation.freq.len();
 
-        if dim == 512
+        if is_sm100()?
+            && dim == 512
             && heads.is_multiple_of(16)
             && rope_dim == 64
             && a.query.dtype() == DType::Bf16
             && (topk == 0 || topk.is_multiple_of(64))
         {
+            let sms = device_sms()?;
             let requests = a.place.offsets.len() - 1;
             let width = a.win_plane.width();
             let page_size = a.win_plane.shape()[1];
             let pitch = a.place.tables.width();
-            // `attend_g4_cuda` (1 CTA/SM, 221 KB SMEM) regresses vs 2-CTA/SM `attend_cuda`
-            // across BS=8..128 when 4 verification tokens have moderate top-512 union blowup;
-            // keep `attend_cuda` / `attend_h32_cuda` with fused inv-RoPE + MXFP8 quant.
-            let use_g4 = false;
             let use_h32 = heads == 32 && tokens >= 9;
             let parts = if topk == 0 {
                 1
-            } else if use_g4 {
-                if tokens <= 32 {
-                    10
-                } else if tokens <= 64 {
-                    8
-                } else if tokens <= 128 {
-                    4
-                } else if tokens <= 256 {
-                    2
-                } else {
-                    1
-                }
             } else if use_h32 {
                 if tokens <= 32 {
                     4
@@ -497,17 +489,13 @@ impl Kernel<AttendInvQuant> for AttendInvQuantKernel {
                 1
             };
             let list_arg = if topk == 0 { a.place.positions } else { a.list };
-            let kernel_name = if use_g4 {
-                "attend_g4_cuda"
-            } else if use_h32 {
+            let kernel_name = if use_h32 {
                 "attend_h32_cuda"
             } else {
                 "attend_cuda"
             };
-            let grid_blocks = if use_g4 {
-                [(tokens.div_ceil(4) * parts).min(DEVICE_SMS), 1, 1]
-            } else if use_h32 {
-                [(tokens * parts).min(2 * DEVICE_SMS), 1, 1]
+            let grid_blocks = if use_h32 {
+                [(tokens * parts).min(2 * sms), 1, 1]
             } else {
                 [tokens, heads / 16, parts]
             };

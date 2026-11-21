@@ -151,7 +151,13 @@ impl Program {
             .chain(entry.iter().map(OsString::as_os_str))
             .map(c_string)
             .collect::<io::Result<Vec<_>>>()?;
-        let environment = std::env::vars_os()
+        let mut env_pairs: std::collections::BTreeMap<OsString, OsString> =
+            std::env::vars_os().collect();
+        for (name, value) in crate::transfer::mooncake::ENVIRONMENT {
+            env_pairs.insert(OsString::from(name), OsString::from(value));
+        }
+        let environment = env_pairs
+            .into_iter()
             .map(|(name, value)| {
                 let mut pair = name;
                 pair.push("=");
