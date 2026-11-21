@@ -358,8 +358,9 @@ impl KvCacheMemory {
     }
 
     /// Attention group `group` as a forward is lent it ([`Blocks`]): every layer's planes over
-    /// the group's blocks, a block being a unit, with `tables`, the rows' blocks gathered from
-    /// [`Self::page_table`] (`[rows, width]` U32), and the attention workspace.
+    /// the group's blocks, a block being a unit, with `tables`, the group's pooled table
+    /// ([`Self::page_table`], `[slots + 1, width]` U32) a step gathers its rows of, their
+    /// writable bits ([`Self::writable_table`]), and the attention workspace.
     ///
     /// The planes are over the cache's memory: they are used only while the cache lives.
     ///
@@ -368,7 +369,9 @@ impl KvCacheMemory {
     /// A group that is no attention group of the cache.
     pub fn lend(&self, group: usize, tables: Tensor) -> Result<Blocks> {
         let layout = self.attention(group)?;
-        self.planes.blocks(layout, tables, self.workspace()?)
+        let writable = self.writable_table(group)?;
+        self.planes
+            .blocks(layout, (tables, writable), self.workspace()?)
     }
 
     /// The cache as the rank reports it to the engine: its layout, units, plane runs and

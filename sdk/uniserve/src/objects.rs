@@ -76,7 +76,7 @@ pub trait TensorObject: Send {
     /// Raw little-endian element bytes of a host-resident tensor.
     fn read_bytes(&self) -> Result<Vec<u8>>;
     /// The field `name` of layer `layer` of the appended context whose present half this is:
-    /// its nine lent tensors (`context::Pages`), and the positions one block holds and the
+    /// its ten lent tensors (`context::Pages`), and the positions one block holds and the
     /// step's span.
     fn context_pages(&mut self, layer: u64, name: &str) -> Result<(Vec<u32>, Vec<u64>)>;
     /// Dispatches this tensor's rows, `[tokens, hidden]`, with their routes `ids` and `weights`

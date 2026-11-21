@@ -332,7 +332,9 @@ impl<const N: usize> Lending<N> {
 
 /// `uniserve::context::Pages`: the field's entries, its block scales and written flags
 /// (writable), the rows' tables, lengths, span offsets and query counts and the tokens' slots
-/// (read-only), and the kernel workspace (writable).
+/// (read-only), the kernel workspace (writable), and the writable bits of the rows' tables
+/// (read-only), by which a kernel that places a token itself writes only a block the step
+/// may write.
 ///
 /// The entries, scales and flags are each one tensor over every block of the pool, shared
 /// blocks included, lent writable whole: a kernel writes a token's entry at the slot
@@ -340,7 +342,7 @@ impl<const N: usize> Lending<N> {
 /// no per-block access. Which blocks a write reaches is bounded by the slots the base computes
 /// (read-only here) and by the kernel; the only device-level protection of shared blocks is
 /// the pool's read-only mapping of the value plane (`memory::pool::planes`).
-pub(crate) const PAGES: Lending<9> = Lending {
+pub(crate) const PAGES: Lending<10> = Lending {
     access: [
         Access::Write,
         Access::Write,
@@ -351,6 +353,7 @@ pub(crate) const PAGES: Lending<9> = Lending {
         Access::Read,
         Access::Read,
         Access::Write,
+        Access::Read,
     ],
 };
 
@@ -1572,6 +1575,7 @@ mod tests {
         };
         let blocks = crate::memory::pool::Blocks {
             tables: meta(&[rows, 1], DType::U32),
+            writable: meta(&[rows, 1], DType::U32),
             block_size: 4,
             planes: [
                 meta(&[1, 2, 4, 1, 8], DType::BF16),
@@ -1613,10 +1617,10 @@ mod tests {
             call(&mut objects, (present, TENSOR), 20, &(0u64, "keys"))
                 .unwrap()
                 .unwrap();
-        let [entries, _, _, tables, lengths, _, _, slots, _] = lent[..] else {
-            panic!("a field of an appended context is nine tensors, not {lent:?}");
+        let [entries, _, _, tables, lengths, _, _, slots, _, writable] = lent[..] else {
+            panic!("a field of an appended context is ten tensors, not {lent:?}");
         };
-        for control in [tables, lengths, slots] {
+        for control in [tables, lengths, slots, writable] {
             let written: Result<Result<(), String>, _> =
                 call(&mut objects, (control, TENSOR), 5, &(entries,));
             assert_eq!(written.unwrap_err(), registry::Fault::ReadOnly(control));

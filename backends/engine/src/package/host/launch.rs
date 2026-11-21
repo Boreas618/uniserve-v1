@@ -846,8 +846,8 @@ impl TensorHost {
     /// field over the pool's blocks (written in place), each block's scale when the pool keeps
     /// the field in E4M3 and its written flag when the pool publishes it by block (handle zero
     /// otherwise), the rows' block tables, lengths, span offsets and query counts, the slot each
-    /// token writes and the kernel workspace; with the positions one block holds and the step's
-    /// span.
+    /// token writes, the kernel workspace and the writable bits of the rows' tables; with the
+    /// positions one block holds and the step's span.
     ///
     /// The field is the one the model declared under `name`: the pool keeps a context's first two
     /// fields as its two planes and a third as its index keys (`memory::context::PageField`).
@@ -903,11 +903,12 @@ impl TensorHost {
             batch.query_offsets.clone(),
             batch.queries.clone(),
             batch.slot_mapping.clone(),
+            pages.writable.clone(),
         ];
         let (workspace, slots) = (pages.workspace.clone(), batch.slot_mapping.clone());
         let ratio = pages.block_size as usize / lent.0.dims().get(1).copied().unwrap_or(1).max(1);
 
-        let [tables, lengths, offsets, queries, slot_mapping] = columns;
+        let [tables, lengths, offsets, queries, slot_mapping, writable] = columns;
         let tensors = [
             Some(lent.0),
             scales,
@@ -918,6 +919,7 @@ impl TensorHost {
             Some(queries),
             Some(slot_mapping),
             Some(workspace),
+            Some(writable),
         ];
         let lent = PAGES.lend(tensors, |tensor, access| {
             lend_slot(handles, Slot::Bound(tensor), access)

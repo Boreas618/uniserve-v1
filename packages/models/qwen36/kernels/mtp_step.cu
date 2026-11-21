@@ -30,8 +30,13 @@ __device__ __forceinline__ int32_t warp_max_i32(int32_t v) {
   return v;
 }
 
+// The draft group's cache slot of position `kv_pos` of a row whose table is `table`, or no slot:
+// a position past the table, an entry naming no unit, and an entry whose writable bit is clear
+// (`writable`, the base's bits of the same row: a shared block, or one committed or replicated)
+// write nothing, so a draft never writes a block the step may only read.
 __device__ __forceinline__ uint32_t resolve_slot(
     const uint32_t* __restrict__ table,
+    const uint32_t* __restrict__ writable,
     int32_t kv_pos,
     int32_t page,
     int32_t max_pages,
@@ -45,7 +50,7 @@ __device__ __forceinline__ uint32_t resolve_slot(
     return kNoSlot;
   }
   const uint32_t unit = table[pg];
-  if (unit == 0u) {
+  if (unit == 0u || writable[pg] == 0u) {
     return kNoSlot;
   }
   return static_cast<uint32_t>(static_cast<int64_t>(unit) * page + off);
@@ -61,6 +66,7 @@ extern "C" __global__ void __launch_bounds__(128) uniserve_mtp_prepare(
     const uint32_t* __restrict__ lengths,
     const uint32_t* __restrict__ queries,
     const uint32_t* __restrict__ tables,
+    const uint32_t* __restrict__ writable,
     const uint32_t* __restrict__ chosen,
     const uint32_t* __restrict__ commit,
     const uint32_t* __restrict__ next,
@@ -109,6 +115,7 @@ extern "C" __global__ void __launch_bounds__(128) uniserve_mtp_prepare(
   const bool is_real = (q > 0) && (seq_len >= q) && (count > 0);
   const int32_t kv_start = is_real ? (seq_len - q) : 0;
   const uint32_t* table = tables + static_cast<int64_t>(row) * max_pages;
+  const uint32_t* row_writable = writable + static_cast<int64_t>(row) * max_pages;
 
   __shared__ int32_t s_max[4];
 
@@ -126,7 +133,7 @@ extern "C" __global__ void __launch_bounds__(128) uniserve_mtp_prepare(
       }
       const bool stands = (c != 0u);
       const bool write_this = is_real && stands && (j < q);
-      const uint32_t slot = resolve_slot(table, kv_start + j, page, max_pages, write_this);
+      const uint32_t slot = resolve_slot(table, row_writable, kv_start + j, page, max_pages, write_this);
       next_ids[pos] = is_real ? comm : 0u;
       entry_slots[pos] = slot;
       if (stands && j > local_max) {
@@ -162,7 +169,7 @@ extern "C" __global__ void __launch_bounds__(128) uniserve_mtp_prepare(
       if (nxt > vocab_cap) {
         nxt = vocab_cap;
       }
-      const uint32_t slot = resolve_slot(table, kv_start + j, page, max_pages, is_real);
+      const uint32_t slot = resolve_slot(table, row_writable, kv_start + j, page, max_pages, is_real);
       next_ids[pos] = is_real ? nxt : 0u;
       entry_slots[pos] = slot;
     }
@@ -183,7 +190,7 @@ extern "C" __global__ void __launch_bounds__(128) uniserve_mtp_prepare(
       const int32_t kv_pos = last_kv + step;
       const int64_t step_row = static_cast<int64_t>(s) * rows + row;
       chain_lens[step_row] = is_real ? static_cast<uint32_t>(kv_pos + 1) : 0u;
-      chain_slots[step_row] = resolve_slot(table, kv_pos, page, max_pages, is_real);
+      chain_slots[step_row] = resolve_slot(table, row_writable, kv_pos, page, max_pages, is_real);
 
       for (int32_t axis = 0; axis < pos_axes; ++axis) {
         const int32_t base = is_real ? positions[static_cast<int64_t>(axis) * tokens + last_tok] : 0;

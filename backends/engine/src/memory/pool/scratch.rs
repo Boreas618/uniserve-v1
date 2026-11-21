@@ -374,6 +374,9 @@ impl ScratchPages {
         };
 
         Ok(Blocks {
+            // The set's pages are the paired forward's own: every page an entry names is one it
+            // writes, so the table is its own writable bits.
+            writable: tables.clone(),
             tables,
             block_size: tokens,
             planes: [value(0)?, value(1)?],
