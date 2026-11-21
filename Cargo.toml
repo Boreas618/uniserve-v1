@@ -63,6 +63,7 @@ members = [
     "packages/schedules/arrival",
     "packages/schedules/cache-aware",
     "packages/schedules/chunked-prefill",
+    "packages/schedules/deadline",
     "packages/schedules/disaggregation",
     "packages/schedules/pd-schedule",
     "packages/schedules/prefill-share",

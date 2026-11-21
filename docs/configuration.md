@@ -118,6 +118,7 @@ The scheduler holds every value a schedule returns to the interface before it us
 | `shortest-first` | Admission and order | Waiting requests admitted by the fewest pending tokens first |
 | `priority` | Fairness and priority | Running and waiting requests by `priority()`, then fewest `generated()`, then arrival; admission stops at the first that fits nowhere |
 | `chunked-prefill` | Chunked prefill | Decodes first, then each prompt at most `chunked_prefill_size` tokens a step |
+| `deadline` | Rejection by deadline | `register(deadlines)`, a deadline per priority: a waiting request of a bounded priority is rejected once its wait plus its estimated prefill (its pending tokens in chunks of `chunked_prefill_size`, each at the step time the base measured for the smallest prefill bucket that holds it) exceeds its priority's deadline; requests of other priorities are never rejected; `pick` and `preempt` are the built-in schedule's |
 | `prefill-share` | The share of prefill and decode in a step | Decodes first, then prompts within the stated share of `budget.tokens` |
 | `cache-aware` | Routing | Each waiting request to the group with the largest `group.hit(request)`, then the most free positions, then the fewest requests |
 | `disaggregation` | Prefill and decode disaggregation and its ratio | Requests without a token on the first groups, the others on the rest, as many groups of each as the smoothed demand of each asks, at least one of each with two groups or more |
