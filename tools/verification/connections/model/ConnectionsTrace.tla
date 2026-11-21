@@ -98,6 +98,8 @@ Act(m) ==
       [] m.act = "DaemonExecStartRefused" -> ~ENABLED DaemonExecStart /\ Same
       [] m.act = "DaemonExecFinish" -> DaemonExecFinish
       [] m.act = "DaemonExecFinishRefused" -> ~ENABLED DaemonExecFinish /\ Same
+      [] m.act = "DaemonExecCancel" -> DaemonExecCancel
+      [] m.act = "DaemonExecCancelRefused" -> ~ENABLED DaemonExecCancel /\ Same
       [] m.act = "LoseEngine" -> LoseEngine
       [] m.act = "LoseEngineRefused" -> ~ENABLED LoseEngine /\ Same
       [] m.act = "RestartEngine" -> RestartEngine

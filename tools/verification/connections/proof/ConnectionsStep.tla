@@ -234,6 +234,12 @@ LEMMA StepDaemonExecFinish ==
   BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
          DaemonExecFinish, engineVars
 
+LEMMA StepDaemonExecCancel ==
+  ASSUME IndInv, DaemonExecCancel
+  PROVE  IndInv'
+  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
+         DaemonExecCancel, engineVars
+
 LEMMA StepLoseEngine ==
   ASSUME IndInv, LoseEngine
   PROVE  IndInv'
@@ -274,8 +280,9 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
     BY <1>9, StepWriteError
   <1>10. CASE \E c \in Conns : CloseConn(c)
     BY <1>10, StepCloseConn
-  <1>11. CASE DaemonExecStart \/ DaemonExecFinish \/ LoseEngine \/ RestartEngine
-    BY <1>11, StepDaemonExecStart, StepDaemonExecFinish, StepLoseEngine, StepRestartEngine
+  <1>11. CASE DaemonExecStart \/ DaemonExecFinish \/ DaemonExecCancel \/ LoseEngine \/ RestartEngine
+    BY <1>11, StepDaemonExecStart, StepDaemonExecFinish, StepDaemonExecCancel, StepLoseEngine,
+       StepRestartEngine
   <1>12. CASE \E c \in Conns : HazardStaleAcceptCommit(c)
     BY <1>12, StepHazardStale
   <1>13. CASE UNCHANGED vars
@@ -328,8 +335,8 @@ LEMMA NextSurvival ==
     BY <1>9, PrefixSelf DEF IndInv, TypeOK, WriteError, SurvivalAction
   <1>10. CASE \E c \in Conns : CloseConn(c)
     BY <1>10, PrefixSelf DEF IndInv, TypeOK, CloseConn, SurvivalAction
-  <1>11. CASE DaemonExecStart \/ DaemonExecFinish \/ LoseEngine \/ RestartEngine
-    BY <1>11, PrefixSelf DEF IndInv, TypeOK, DaemonExecStart, DaemonExecFinish,
+  <1>11. CASE DaemonExecStart \/ DaemonExecFinish \/ DaemonExecCancel \/ LoseEngine \/ RestartEngine
+    BY <1>11, PrefixSelf DEF IndInv, TypeOK, DaemonExecStart, DaemonExecFinish, DaemonExecCancel,
                              LoseEngine, RestartEngine, daemonVars, engineVars, SurvivalAction
   <1>12. CASE \E c \in Conns : HazardStaleAcceptCommit(c)
     BY <1>12 DEF HazardStaleAcceptCommit

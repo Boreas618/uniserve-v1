@@ -33,7 +33,7 @@ CONNECTIONS_DRIVER_RS = (
     + r"""
 use std::collections::{BTreeMap, BTreeSet};
 use uniserve_core::connections::{
-    AcceptFlight, ConnId, ConnState, Connections, Input, ListenerId, Output,
+    AcceptFlight, ConnId, ConnState, Connections, Input, ListenerId, Output, recorded,
 };
 use uniserve_core::machine::{Machine, drain};
 
@@ -245,11 +245,11 @@ fn main() {
                 "Take" => {
                     let listener = *listener_ids.get(args[0].as_str()).unwrap();
                     m.take(Input::Take { listener });
-                    vec![]
+                    vec![recorded::grant(listener)]
                 }
                 "Untake" => {
                     let listener = *listener_ids.get(args[0].as_str()).unwrap();
-                    m.take(Input::Untake { listener });
+                    m.take(recorded::untake(listener));
                     vec![]
                 }
                 "StopIntake" => {
@@ -263,8 +263,8 @@ fn main() {
                 "Accept" => {
                     let listener = *listener_ids.get(args[0].as_str()).unwrap();
                     let connection = *conn_ids.get(args[1].as_str()).unwrap();
-                    m.take(Input::Accept { listener, connection });
-                    vec![Output::Accepted { listener, connection }]
+                    m.take(recorded::accept(listener, connection));
+                    vec![recorded::accepted(listener, connection)]
                 }
                 "Connect" => {
                     let c_str = args[0].as_str();
@@ -274,7 +274,7 @@ fn main() {
                         connection,
                         address: address.clone(),
                     });
-                    vec![Output::Connect { connection, address }]
+                    vec![recorded::dial(connection, address)]
                 }
                 "SocketRead" => {
                     let connection = *conn_ids.get(args[0].as_str()).unwrap();
@@ -286,18 +286,27 @@ fn main() {
                     vec![]
                 }
                 "AcceptStart" => {
-                    let connection = *conn_ids.get(args[0].as_str()).unwrap();
+                    let c_str = args[0].as_str();
+                    let connection = *conn_ids.get(c_str).unwrap();
                     let len = args[1].as_usize();
+                    let generation = prev_st.get("engineGen").as_u64();
+                    let offset = prev_st.get("rxOff").tla_fn_get(c_str).as_usize();
+                    let prev_rx = parse_bytes(
+                        prev_st.get("rxBuf").tla_fn_get(c_str).as_arr(),
+                        &byte_ids,
+                    );
                     m.take(Input::AcceptStart { connection, len });
-                    vec![]
+                    vec![recorded::call(
+                        connection,
+                        generation,
+                        offset,
+                        prev_rx[offset..offset + len].to_vec(),
+                    )]
                 }
                 "AcceptNeedMore" => {
                     let connection = *conn_ids.get(args[0].as_str()).unwrap();
                     let generation = prev_st.get("engineGen").as_u64();
-                    m.take(Input::AcceptNeedMore {
-                        connection,
-                        generation,
-                    });
+                    m.take(recorded::need_more(connection, generation));
                     vec![]
                 }
                 "AcceptCommit" => {
@@ -312,16 +321,8 @@ fn main() {
                         &byte_ids,
                     );
                     let chunk = prev_rx[offset..offset + consumed].to_vec();
-                    m.take(Input::AcceptCommit {
-                        connection,
-                        generation,
-                        consumed,
-                    });
-                    vec![Output::Delivered {
-                        connection,
-                        offset,
-                        bytes: chunk,
-                    }]
+                    m.take(recorded::commit(connection, generation, consumed));
+                    vec![recorded::delivered(connection, offset, chunk)]
                 }
                 "HandlerRespond" => {
                     let c_str = args[0].as_str();
@@ -334,11 +335,7 @@ fn main() {
                         generation,
                         bytes: vec![b],
                     });
-                    vec![Output::Write {
-                        connection,
-                        offset,
-                        bytes: vec![b],
-                    }]
+                    vec![recorded::write(connection, offset, vec![b])]
                 }
                 "SocketWrite" => {
                     let c_str = args[0].as_str();
@@ -350,7 +347,7 @@ fn main() {
                         &byte_ids,
                     );
                     let chunk = prev_tx[offset..offset + count].to_vec();
-                    m.take(Input::Written { connection, count });
+                    m.take(recorded::written(connection, offset, count));
                     vec![Output::Flushed {
                         connection,
                         offset,
@@ -359,23 +356,28 @@ fn main() {
                 }
                 "WriteError" => {
                     let connection = *conn_ids.get(args[0].as_str()).unwrap();
-                    m.take(Input::WriteError { connection });
-                    vec![Output::Close { connection }]
+                    m.take(recorded::write_error(connection));
+                    vec![recorded::close(connection)]
                 }
                 "CloseConn" => {
                     let connection = *conn_ids.get(args[0].as_str()).unwrap();
                     m.take(Input::Close { connection });
-                    vec![Output::Close { connection }]
+                    vec![recorded::close(connection)]
                 }
                 "DaemonExecStart" => {
                     let exec_count = post_st.get("execCount").as_u64();
                     m.take(Input::DaemonExecStart);
-                    vec![Output::ExecStarted { exec_count }]
+                    vec![recorded::handover(exec_count)]
                 }
-                "DaemonExecFinish" => {
+                "DaemonExecFinish" | "DaemonExecCancel" => {
                     let exec_count = post_st.get("execCount").as_u64();
-                    m.take(Input::DaemonExecFinish);
-                    let mut exp = vec![Output::ExecFinished { exec_count }];
+                    let mut exp = if act == "DaemonExecFinish" {
+                        m.take(recorded::exec_finish(exec_count));
+                        vec![Output::ExecFinished { exec_count }]
+                    } else {
+                        m.take(recorded::exec_cancel(exec_count));
+                        vec![Output::ExecCancelled { exec_count }]
+                    };
                     for (cid, c_str) in &conn_by_id {
                         let st_name = post_st.get("cstate").tla_fn_get(c_str).as_str();
                         if st_name == "open" {
@@ -385,11 +387,7 @@ fn main() {
                                 &byte_ids,
                             );
                             if tx_off < tx_buf.len() {
-                                exp.push(Output::Write {
-                                    connection: *cid,
-                                    offset: tx_off,
-                                    bytes: tx_buf[tx_off..].to_vec(),
-                                });
+                                exp.push(recorded::write(*cid, tx_off, tx_buf[tx_off..].to_vec()));
                             }
                         }
                     }
@@ -413,13 +411,11 @@ fn main() {
 
             for out in &got_out {
                 match out {
-                    Output::Delivered {
-                        connection, bytes, ..
-                    } => {
+                    Output::Delivered(delivered) => {
                         obs_delivered
-                            .entry(*connection)
+                            .entry(delivered.connection())
                             .or_default()
-                            .extend_from_slice(bytes);
+                            .extend_from_slice(delivered.bytes());
                     }
                     Output::Flushed {
                         connection, bytes, ..

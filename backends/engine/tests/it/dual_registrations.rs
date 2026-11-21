@@ -55,7 +55,7 @@ use registry::{Budget as WasmBudget, Objects, Registry as WasmRegistry};
 use tensor::{DType, Tensor};
 use uniserve_core::Key;
 use uniserve_core::Machine as _;
-use uniserve_core::connections::{Connections, Input as ConnInput};
+use uniserve_core::connections::{Connections, Input as ConnInput, recorded};
 use uniserve_core::contexts::{ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput};
 use uniserve_core::device_storage::{DeviceStorage, Input as DsInput};
 use uniserve_core::registry::Registry as CoreRegistry;
@@ -348,10 +348,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
 fn os_independent_core_machines_compose_without_platform_handles() {
     let mut conns = Connections::new([0]);
     conns.take(ConnInput::Take { listener: 0 });
-    conns.take(ConnInput::Accept {
-        listener: 0,
-        connection: 1,
-    });
+    conns.take(recorded::accept(0, 1));
     conns.take(ConnInput::Read {
         connection: 1,
         bytes: b"POST /v1/chat/completions".to_vec(),

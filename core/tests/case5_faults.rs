@@ -7,7 +7,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use uniserve_core::connections::{Connections, Input as ConnInput, Output as ConnOutput};
+use uniserve_core::connections::{
+    Connections, Input as ConnInput, Output as ConnOutput, recorded,
+};
 use uniserve_core::contexts::{ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput};
 use uniserve_core::device_storage::{
     DeviceStorage, GetMode, Input as DsInput, Output as DsOutput, ProcIdentity, Refusal,
@@ -342,10 +344,7 @@ fn case5_fault_injection_preserves_contexts_requests_connections_and_executor() 
     // 3. Connections survive daemon exec + engine loss, rejecting stale engine commits.
     let mut conns = Connections::new([1]);
     conns.take(ConnInput::Take { listener: 1 });
-    conns.take(ConnInput::Accept {
-        listener: 1,
-        connection: 1,
-    });
+    conns.take(recorded::accept(1, 1));
     conns.take(ConnInput::Read {
         connection: 1,
         bytes: b"POST /v1/chat".to_vec(),
@@ -356,16 +355,12 @@ fn case5_fault_injection_preserves_contexts_requests_connections_and_executor() 
     });
     conns.take(ConnInput::StopIntake);
     conns.take(ConnInput::DaemonExecStart);
-    conns.take(ConnInput::DaemonExecFinish);
+    conns.take(recorded::exec_finish(1));
     conns.take(ConnInput::LoseEngine);
     conns.take(ConnInput::RestartEngine);
     while conns.next().is_some() {}
     // Stale generation commit (gen 0 after restart advanced generation to 1) is rejected (C1).
-    conns.take(ConnInput::AcceptCommit {
-        connection: 1,
-        generation: 0,
-        consumed: 4,
-    });
+    conns.take(recorded::commit(1, 0, 4));
     assert!(matches!(conns.next(), Some(ConnOutput::Fault(_))));
     assert!(conns.invariants_hold());
 

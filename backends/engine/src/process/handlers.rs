@@ -1,8 +1,8 @@
 //! Engine-hosted WebAssembly protocol [`Handler`](uniserve::handler::Handler) runtime.
 //!
 //! The daemon never executes package code (`wasmtime` is absent from `daemon`). Instead, the
-//! daemon accepts OS sockets, buffers raw bytes in shared memory (`Connections` + `ShmBuffer`),
-//! and forwards unread bytes to the engine's [`HandlerHost`], which runs `uniserve-builtins`
+//! daemon accepts OS sockets, buffers raw bytes in its `Connections` machine, and forwards each
+//! handler call's unread bytes to the engine's [`HandlerHost`], which runs `uniserve-builtins`
 //! (`packages/http-api`, `packages/openai`, `packages/sql-query`, `packages/telemetry`,
 //! `packages/dynamo`) layered under any deployment-supplied protocol package through the single
 //! wasm32 [`registry::Registry`].

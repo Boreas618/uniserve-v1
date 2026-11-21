@@ -75,6 +75,7 @@ uniserve.workspace = true
 uniserve-core = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
+uniserve-core = { workspace = true, features = ["serde", "verification"] }
 # SGLang's block hashes, which the KV events' test computes as SGLang does.
 sha2.workspace = true
 # What the unit and integration tests serve from: a Storage Server on a thread of the test's

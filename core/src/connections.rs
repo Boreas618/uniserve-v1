@@ -17,8 +17,13 @@
 //!   written to the OS socket in exact order (`written[c] == tx_buf[c][..tx_off[c]]`). A write
 //!   error while unwritten bytes remain closes the connection instead of silently dropping bytes.
 //! - **C3 (survival across daemon `exec` and engine loss):** neither daemon `exec`
-//!   (`DaemonExecStart`/`DaemonExecFinish`) nor engine loss (`LoseEngine`/`RestartEngine`) drops
-//!   listeners, open connections, or received/queued bytes.
+//!   (`DaemonExecStart`, then `DaemonExecFinish` in the next image or `DaemonExecCancel` in this
+//!   one when the exec does not replace it) nor engine loss (`LoseEngine`/`RestartEngine`) drops
+//!   listeners, open connections, or received/queued bytes. The image that goes on with the
+//!   machine after a handover (either one) is asked to write every queued byte from the offset
+//!   the machine committed, and [`Connections::restore`] reproduces in the next image every
+//!   listener, live connection with its offsets and buffered bytes, closed connection identity,
+//!   and counter [`Connections::snapshot`] handed over.
 //! - **C4 (no taken connection outside the handover):** the OS backend takes a connection from a
 //!   listener's backlog only under a take the machine granted (`Take`), which the connection's
 //!   `Accept` or an `Untake` settles; an exec's first transition stops the intake
@@ -26,6 +31,126 @@
 //!   intake is stopped and no take is outstanding. So every connection the kernel handed this
 //!   image is a connection of the handover's snapshot, and every later one waits in the
 //!   backlog of the listener the next image inherits (`execing ==> !intake_open && taking == 0`).
+//!
+//! # Only the machine permits a connection's effects
+//!
+//! Every effect on a connection leaves the machine as an output only it constructs (its fields
+//! are private and it has no public constructor) and that is not `Clone`: a take from a backlog
+//! ([`Grant`]), serving an accepted socket ([`Accepted`]), handing bytes to a handler
+//! ([`Call`]), acting on committed request bytes ([`Delivered`]), writing bytes ([`Write`]),
+//! closing ([`Close`]) and handing the machine to the next image ([`Handover`]). Every input that
+//! answers one is made by consuming it ([`Grant::accepted`], [`Call::commit`], [`Write::wrote`],
+//! [`Handover::failed`], ...), so the OS backend cannot act on a commit the machine refused,
+//! report a write it was not handed, or report one twice. The machine still checks each response
+//! (a recorded trace may replay one out of order) and refuses, counts
+//! ([`Connections::refusals`]) and ignores what answers nothing it asked for.
+//!
+//! A backend that writes bytes the machine did not hand it does not compile:
+//!
+//! ```compile_fail,E0451
+//! use uniserve_core::connections::Write;
+//! let forged = Write { connection: 1, offset: 0, bytes: b"forged".to_vec() };
+//! ```
+//!
+//! Nor does one that reports a write it was not handed:
+//!
+//! ```compile_fail,E0451
+//! use uniserve_core::connections::{Input, Written};
+//! let reported = Input::Written(Written { connection: 1, offset: 0, count: 6 });
+//! ```
+//!
+//! Nor one that acts on request bytes the machine did not commit:
+//!
+//! ```compile_fail,E0451
+//! use uniserve_core::connections::Delivered;
+//! let committed = Delivered { connection: 1, offset: 0, bytes: Vec::new() };
+//! ```
+//!
+//! Nor one that writes a handed write twice:
+//!
+//! ```compile_fail,E0382
+//! use uniserve_core::Machine;
+//! use uniserve_core::connections::{Connections, Input, Output, Write};
+//!
+//! fn send(_: Write) {}
+//!
+//! let mut machine = Connections::new([0]);
+//! machine.take(Input::Connect { connection: 1, address: "peer:80".to_owned() });
+//! machine.take(Input::Respond { connection: 1, generation: 0, bytes: b"hi".to_vec() });
+//! while let Some(output) = machine.next() {
+//!     if let Output::Write(write) = output {
+//!         send(write);
+//!         send(write);
+//!     }
+//! }
+//! ```
+//!
+//! What the types allow, the same calls in their right order, through the one loop that joins a
+//! machine and its backend ([`crate::machine::run`]):
+//!
+//! ```
+//! use std::collections::VecDeque;
+//! use uniserve_core::connections::{ConnState, Connections, Input, Output};
+//! use uniserve_core::machine::{Backend, run};
+//!
+//! /// A backend over one client: it takes the client's connection, reads its request, answers
+//! /// the handler's call by consuming the whole request, responds, and reports each write.
+//! struct Socket {
+//!     events: VecDeque<Input>,
+//!     sent: Vec<u8>,
+//! }
+//!
+//! impl Backend<Connections> for Socket {
+//!     fn perform(&mut self, output: Output) {
+//!         match output {
+//!             Output::Grant(grant) => self.events.push_back(grant.accepted(1)),
+//!             Output::Accepted(accepted) => {
+//!                 let connection = accepted.connection();
+//!                 self.events.push_back(Input::Read { connection, bytes: b"ping".to_vec() });
+//!                 self.events.push_back(Input::AcceptStart { connection, len: 4 });
+//!             }
+//!             // The handler's answer; a real backend calls `Handler::accept` in the engine.
+//!             Output::Call(call) => {
+//!                 let consumed = call.bytes().len();
+//!                 self.events.push_back(call.commit(consumed));
+//!             }
+//!             Output::Delivered(delivered) => self.events.push_back(Input::Respond {
+//!                 connection: delivered.connection(),
+//!                 generation: 0,
+//!                 bytes: b"pong".to_vec(),
+//!             }),
+//!             // The socket writes the bytes; their report consumes the write.
+//!             Output::Write(write) => {
+//!                 self.sent.extend_from_slice(write.bytes());
+//!                 let count = write.bytes().len();
+//!                 let (written, rest) = write.wrote(count);
+//!                 assert!(rest.is_none());
+//!                 self.events.push_back(written);
+//!             }
+//!             Output::Flushed { connection, .. } => {
+//!                 self.events.push_back(Input::Close { connection });
+//!             }
+//!             Output::Fault(fault) => panic!("{fault}"),
+//!             _ => {}
+//!         }
+//!     }
+//!
+//!     fn wait(&mut self) -> Option<Input> {
+//!         self.events.pop_front()
+//!     }
+//! }
+//!
+//! let mut machine = Connections::new([0]);
+//! let mut socket = Socket {
+//!     events: VecDeque::from([Input::Take { listener: 0 }]),
+//!     sent: Vec::new(),
+//! };
+//! run(&mut machine, &mut socket);
+//!
+//! assert_eq!(socket.sent, b"pong");
+//! assert_eq!(machine.state(1), ConnState::Closed);
+//! assert_eq!(machine.refusals(), 0);
+//! ```
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -110,11 +235,17 @@ pub enum ConnectionFault {
         requested: usize,
         available: usize,
     },
+    /// `Written` answered a write at another offset than the committed `tx_off`.
+    WriteOffsetMismatch {
+        connection: ConnId,
+        expected: usize,
+        found: usize,
+    },
     /// `WriteError` reported when no unwritten bytes were pending.
     NothingPendingToWrite(ConnId),
     /// `DaemonExecStart` while already execing.
     AlreadyExecing,
-    /// `DaemonExecFinish` while not execing.
+    /// `DaemonExecFinish` or `DaemonExecCancel` while not execing.
     NotExecing,
     /// `Take` while the intake is stopped for an exec.
     IntakeStopped,
@@ -131,125 +262,178 @@ pub enum ConnectionFault {
 }
 
 /// Every input that drives [`Connections`], matching the actions of `Connections.tla`.
+///
+/// An input that answers an output is made only by consuming that output: a take's settlement by
+/// [`Grant::accepted`] or [`Grant::untaken`], a handler call's result by [`Call::need_more`] or
+/// [`Call::commit`], a socket write's progress by [`Write::wrote`] or [`Write::failed`], a failed
+/// exec by [`Handover::failed`], and the next image's adoption by [`Resumed::finished`]. The
+/// other inputs are what the OS backend and the engine observe (bytes read, a peer that closed,
+/// response bytes a handler returned, an engine that was lost or attached) and what the daemon
+/// asks (a take, an accept call, an exec), each checked against the machine's state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Input {
     /// The OS backend asks to take one connection from listener `l`'s backlog (`Take(l)`): it
-    /// takes it only once the take is granted, and settles the take with the connection's
-    /// `Accept` or with `Untake` when it took none.
+    /// takes it only once the machine answers with a [`Grant`], which settles with the
+    /// connection's `Accept` or with `Untake` when it took none.
     Take { listener: ListenerId },
-    /// A granted take that took no connection (`Untake(l)`).
-    Untake { listener: ListenerId },
+    /// A granted take that took no connection (`Untake(l)`), from [`Grant::untaken`].
+    Untake(Untaken),
     /// The exec's first transition (`StopIntake`): no take is granted from here on, so a client
     /// that connects waits in its listener's backlog.
     StopIntake,
     /// An exec that did not happen gives the listeners back to this image (`ResumeIntake`).
     ResumeIntake,
-    /// OS listener accepted an inbound connection under a granted take (`Accept(l, c)`).
-    Accept {
-        listener: ListenerId,
-        connection: ConnId,
-    },
+    /// OS listener accepted an inbound connection under a granted take (`Accept(l, c)`), from
+    /// [`Grant::accepted`].
+    Accept(Accepting),
     /// Outbound connection dialed by a package (`Connect(c)`).
     Connect {
         connection: ConnId,
         address: String,
     },
-    /// OS socket delivered inbound bytes into the daemon's shared-memory receive buffer
-    /// (`SocketRead(c, b)`).
+    /// OS socket delivered inbound bytes into the daemon's receive buffer (`SocketRead(c, b)`).
     Read {
         connection: ConnId,
         bytes: Vec<u8>,
     },
-    /// Engine begins calling `Handler::accept` on the next `len` unread bytes (`AcceptStart(c, n)`).
+    /// Engine begins calling `Handler::accept` on the next `len` unread bytes (`AcceptStart(c, n)`):
+    /// answered by a [`Call`] that hands over those bytes.
     AcceptStart {
         connection: ConnId,
         len: usize,
     },
-    /// Engine reports `Handler::accept` returned `Ok(None)` and needs more bytes
-    /// (`AcceptNeedMore(c)`).
-    AcceptNeedMore {
-        connection: ConnId,
-        generation: EngineGen,
-    },
-    /// Engine reports `Handler::accept` consumed `consumed` bytes from the front of the in-flight
-    /// slice (`AcceptCommit(c)`).
-    AcceptCommit {
-        connection: ConnId,
-        generation: EngineGen,
-        consumed: usize,
-    },
-    /// Engine appends outbound bytes produced by `Handler::respond` to the daemon's shared-memory
-    /// send buffer (`HandlerRespond(c, b)`).
+    /// `Handler::accept` returned `Ok(None)` and needs more bytes (`AcceptNeedMore(c)`), from
+    /// [`Call::need_more`].
+    AcceptNeedMore(NeedMore),
+    /// `Handler::accept` consumed bytes from the front of the call's slice (`AcceptCommit(c)`),
+    /// from [`Call::commit`].
+    AcceptCommit(Commit),
+    /// Engine appends outbound bytes produced by `Handler::respond` to the daemon's send buffer
+    /// (`HandlerRespond(c, b)`).
     Respond {
         connection: ConnId,
         generation: EngineGen,
         bytes: Vec<u8>,
     },
-    /// OS socket flushed `count` bytes from the front of the pending send buffer
-    /// (`SocketWrite(c, k)`).
-    Written {
-        connection: ConnId,
-        count: usize,
-    },
-    /// OS socket write failed while pending outbound bytes remained (`WriteError(c)`).
-    WriteError {
-        connection: ConnId,
-    },
+    /// OS socket wrote bytes from the front of a [`Write`] (`SocketWrite(c, k)`), from
+    /// [`Write::wrote`].
+    Written(Written),
+    /// OS socket write of a [`Write`] failed (`WriteError(c)`), from [`Write::failed`].
+    WriteError(WriteFailed),
     /// Connection closed by peer or handler (`CloseConn(c)`).
     Close {
         connection: ConnId,
     },
-    /// Daemon begins in-place `exec` handover (`DaemonExecStart`).
+    /// Daemon begins in-place `exec` handover (`DaemonExecStart`): answered by a [`Handover`].
     DaemonExecStart,
-    /// New daemon image finishes adopting preserved descriptors and buffers (`DaemonExecFinish`).
-    DaemonExecFinish,
+    /// New daemon image finishes adopting preserved descriptors and buffers (`DaemonExecFinish`),
+    /// from [`Resumed::finished`].
+    DaemonExecFinish(Finishing),
+    /// An exec whose handover began did not replace this image, which goes on with the machine
+    /// it handed over (`DaemonExecCancel`), from [`Handover::failed`]; its intake stays stopped
+    /// until `ResumeIntake`.
+    DaemonExecCancel(Cancelled),
     /// Engine process crashed or disconnected (`LoseEngine`).
     LoseEngine,
     /// Replacement engine process attached (`RestartEngine`).
     RestartEngine,
 }
 
-/// Every command or observation produced by [`Connections`].
+/// A granted take's settlement without a connection; only [`Grant::untaken`] makes one.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Untaken {
+    listener: ListenerId,
+}
+
+/// A connection taken under a granted take; only [`Grant::accepted`] makes one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Accepting {
+    listener: ListenerId,
+    connection: ConnId,
+}
+
+/// A handler call that needs more bytes; only [`Call::need_more`] makes one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NeedMore {
+    connection: ConnId,
+    generation: EngineGen,
+}
+
+/// A handler call that consumed `consumed` bytes; only [`Call::commit`] makes one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commit {
+    connection: ConnId,
+    generation: EngineGen,
+    consumed: usize,
+}
+
+/// Bytes a socket wrote from a [`Write`]; only [`Write::wrote`] makes one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Written {
+    connection: ConnId,
+    offset: usize,
+    count: usize,
+}
+
+/// A [`Write`] the socket failed; only [`Write::failed`] makes one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteFailed {
+    connection: ConnId,
+}
+
+/// The next image adopted a handover; only [`Resumed::finished`] makes one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finishing {
+    exec_count: u64,
+}
+
+/// A handover whose exec did not happen; only [`Handover::failed`] makes one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cancelled {
+    exec_count: u64,
+}
+
+/// Every command or observation produced by [`Connections`].
+///
+/// An output that permits an effect is a value only the machine constructs (its fields are
+/// private and it has no public constructor) and is not `Clone`: the OS backend takes a
+/// connection only under a [`Grant`], serves a socket only for an [`Accepted`] connection,
+/// dials only for a [`Dial`], hands bytes to a handler only from a [`Call`], acts on consumed
+/// request bytes only for a [`Delivered`] commit, writes bytes only from a [`Write`], closes only
+/// for a [`Close`], and hands the machine to a next image only under a [`Handover`]. Records
+/// (`Flushed`, `ExecFinished`, `ExecCancelled`, `EngineLost`, `EngineRestarted`, `Fault`) permit
+/// nothing.
+#[derive(Debug, PartialEq, Eq)]
 pub enum Output {
-    /// A listener accepted `connection`.
-    Accepted {
-        listener: ListenerId,
-        connection: ConnId,
-    },
-    /// Asks the OS backend to dial `address` for `connection`.
-    Connect {
-        connection: ConnId,
-        address: String,
-    },
-    /// C1 commit record: `bytes` at `offset` were committed to `Handler::accept`.
-    Delivered {
-        connection: ConnId,
-        offset: usize,
-        bytes: Vec<u8>,
-    },
-    /// Asks the OS backend to write `bytes` (starting at `offset` in `tx_buf`) to `connection`.
-    Write {
-        connection: ConnId,
-        offset: usize,
-        bytes: Vec<u8>,
-    },
+    /// A take from a listener's backlog the machine granted.
+    Grant(Grant),
+    /// A listener accepted `connection`: the OS backend serves its socket.
+    Accepted(Accepted),
+    /// Asks the OS backend to dial an address for a connection.
+    Connect(Dial),
+    /// Hands the unread bytes of a connection to `Handler::accept`.
+    Call(Call),
+    /// C1 commit record: bytes at an offset were committed to `Handler::accept`, and what the
+    /// handler decided for them may take effect.
+    Delivered(Delivered),
+    /// Asks the OS backend to write bytes (starting at an offset in `tx_buf`) to a connection.
+    Write(Write),
     /// C2 flush record: `bytes` at `offset` were written out to the OS socket.
     Flushed {
         connection: ConnId,
         offset: usize,
         bytes: Vec<u8>,
     },
-    /// Asks the OS backend to close `connection`.
-    Close {
-        connection: ConnId,
-    },
-    /// Daemon entered `exec` handover.
-    ExecStarted {
-        exec_count: u64,
-    },
+    /// Asks the OS backend to close a connection.
+    Close(Close),
+    /// Daemon entered `exec` handover: the machine may be handed to the next image.
+    Handover(Handover),
     /// Daemon completed `exec` handover.
     ExecFinished {
+        exec_count: u64,
+    },
+    /// The `exec` handover was cancelled: this image goes on with the machine.
+    ExecCancelled {
         exec_count: u64,
     },
     /// Engine process was lost; in-flight accepts cleared, buffers preserved.
@@ -262,6 +446,198 @@ pub enum Output {
     },
     /// Input was refused without mutating state.
     Fault(ConnectionFault),
+}
+
+/// A take of one connection from a listener's backlog; settling it consumes it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Grant {
+    listener: ListenerId,
+}
+
+/// A connection the machine accepted, whose socket the OS backend serves.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Accepted {
+    listener: ListenerId,
+    connection: ConnId,
+}
+
+/// A dial the machine asks of the OS backend.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Dial {
+    connection: ConnId,
+    address: String,
+}
+
+/// A `Handler::accept` call over a connection's unread bytes; answering it consumes it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Call {
+    connection: ConnId,
+    generation: EngineGen,
+    offset: usize,
+    bytes: Vec<u8>,
+}
+
+/// Request bytes the machine committed to `Handler::accept`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Delivered {
+    connection: ConnId,
+    offset: usize,
+    bytes: Vec<u8>,
+}
+
+/// Bytes the OS backend writes to a connection's socket; reporting progress consumes it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Write {
+    connection: ConnId,
+    offset: usize,
+    bytes: Vec<u8>,
+}
+
+/// A connection the OS backend closes.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Close {
+    connection: ConnId,
+}
+
+/// The machine held for an exec's handover; reporting the exec's failure consumes it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Handover {
+    exec_count: u64,
+}
+
+/// A machine the next image restored from a handover ([`Connections::restore`]); reporting its
+/// adoption consumes it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Resumed {
+    exec_count: u64,
+}
+
+// The specification views of the inputs and outputs whose fields only this module reaches: the
+// public specifications name them through these, so they read the same everywhere.
+
+impl Untaken {
+    pub closed spec fn spec_listener(&self) -> ListenerId {
+        self.listener
+    }
+}
+
+impl Accepting {
+    pub closed spec fn spec_listener(&self) -> ListenerId {
+        self.listener
+    }
+
+    pub closed spec fn spec_connection(&self) -> ConnId {
+        self.connection
+    }
+}
+
+impl NeedMore {
+    pub closed spec fn spec_connection(&self) -> ConnId {
+        self.connection
+    }
+
+    pub closed spec fn spec_generation(&self) -> EngineGen {
+        self.generation
+    }
+}
+
+impl Commit {
+    pub closed spec fn spec_connection(&self) -> ConnId {
+        self.connection
+    }
+
+    pub closed spec fn spec_generation(&self) -> EngineGen {
+        self.generation
+    }
+
+    pub closed spec fn spec_consumed(&self) -> usize {
+        self.consumed
+    }
+}
+
+impl Written {
+    pub closed spec fn spec_connection(&self) -> ConnId {
+        self.connection
+    }
+
+    pub closed spec fn spec_offset(&self) -> usize {
+        self.offset
+    }
+
+    pub closed spec fn spec_count(&self) -> usize {
+        self.count
+    }
+}
+
+impl WriteFailed {
+    pub closed spec fn spec_connection(&self) -> ConnId {
+        self.connection
+    }
+}
+
+impl Finishing {
+    pub closed spec fn spec_exec_count(&self) -> u64 {
+        self.exec_count
+    }
+}
+
+impl Cancelled {
+    pub closed spec fn spec_exec_count(&self) -> u64 {
+        self.exec_count
+    }
+}
+
+impl Write {
+    pub closed spec fn spec_connection(&self) -> ConnId {
+        self.connection
+    }
+
+    pub closed spec fn spec_offset(&self) -> usize {
+        self.offset
+    }
+
+    pub closed spec fn spec_bytes(&self) -> Seq<u8> {
+        self.bytes@
+    }
+}
+
+impl Output {
+    pub closed spec fn spec_grant(listener: ListenerId) -> Output {
+        Output::Grant(Grant { listener })
+    }
+
+    pub closed spec fn spec_accepted(listener: ListenerId, connection: ConnId) -> Output {
+        Output::Accepted(Accepted { listener, connection })
+    }
+
+    pub closed spec fn spec_dial(connection: ConnId, address: String) -> Output {
+        Output::Connect(Dial { connection, address })
+    }
+
+    pub closed spec fn spec_call(
+        connection: ConnId,
+        generation: EngineGen,
+        offset: usize,
+        bytes: Vec<u8>,
+    ) -> Output {
+        Output::Call(Call { connection, generation, offset, bytes })
+    }
+
+    pub closed spec fn spec_delivered(connection: ConnId, offset: usize, bytes: Vec<u8>) -> Output {
+        Output::Delivered(Delivered { connection, offset, bytes })
+    }
+
+    pub closed spec fn spec_write(connection: ConnId, offset: usize, bytes: Vec<u8>) -> Output {
+        Output::Write(Write { connection, offset, bytes })
+    }
+
+    pub closed spec fn spec_close(connection: ConnId) -> Output {
+        Output::Close(Close { connection })
+    }
+
+    pub closed spec fn spec_handover(exec_count: u64) -> Output {
+        Output::Handover(Handover { exec_count })
+    }
 }
 
 /// Per-connection daemon-held durable state for a live (`ConnState::Open`) connection.
@@ -1263,6 +1639,78 @@ fn range_insert(ranges: &mut Vec<(ConnId, ConnId)>, id: ConnId)
     }
 }
 
+/// Whether `r` is a well-formed closed-identity range set (`ranges_wf`), as one handed across an
+/// exec must be before the next image adopts it.
+fn ranges_check(r: &Vec<(ConnId, ConnId)>) -> (ok: bool)
+    ensures
+        ok == ranges_wf(r@),
+{
+    let n = r.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            n == r@.len(),
+            i <= n,
+            forall|k: int| 0 <= k < i ==> (#[trigger] r@[k]).0 <= r@[k].1,
+            forall|k: int|
+                0 <= k < i && k + 1 < n ==> ((#[trigger] r@[k]).1 as int) + 1 < (r@[k + 1].0 as int),
+        decreases n - i,
+    {
+        let (lo, hi) = r[i];
+        if lo > hi {
+            proof {
+                assert(!((r@[i as int]).0 <= r@[i as int].1));
+            }
+            return false;
+        }
+        if i + 1 < n {
+            let next_lo = r[i + 1].0;
+            if hi == u64::MAX || hi + 1 >= next_lo {
+                proof {
+                    assert(!(((r@[i as int]).1 as int) + 1 < (r@[i as int + 1].0 as int)));
+                }
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The live connections and closed identity ranges as [`Connections::snapshot`] hands them over
+/// from a machine that keeps `inv` ([`lemma_inv_hands_over`]): live connections sorted by
+/// identity, each open with offsets that fit `usize` and outside every closed range, and the
+/// closed ranges well-formed.
+spec fn spec_handed_over(
+    entries: Seq<(ConnId, ConnectionRecord)>,
+    closed: Seq<(ConnId, ConnId)>,
+) -> bool {
+    &&& conns_sorted(entries)
+    &&& ranges_wf(closed)
+    &&& forall|i: int| 0 <= i < entries.len() ==> {
+        let r = (#[trigger] entries[i]).1;
+        &&& r.state == ConnState::Open
+        &&& (r.rx_off as int) + r.rx_buf@.len() <= usize::MAX as int
+        &&& (r.tx_off as int) + r.tx_buf@.len() <= usize::MAX as int
+        &&& !ranges_contains(closed, entries[i].0)
+    }
+}
+
+/// Extending a sorted prefix by its next entry inserts that entry into the prefix's map.
+proof fn lemma_conns_prefix_map(s: Seq<(ConnId, ConnectionRecord)>, j: int)
+    requires
+        conns_sorted(s),
+        0 <= j < s.len(),
+    ensures
+        conns_to_map(s.subrange(0, j + 1)) =~= conns_to_map(s.subrange(0, j)).insert(s[j].0, s[j].1),
+{
+    let old_e = s.subrange(0, j);
+    let new_e = s.subrange(0, j + 1);
+    assert(conns_sorted(old_e));
+    assert(new_e =~= old_e.insert(j, (s[j].0, s[j].1)));
+    lemma_conns_insert_map(old_e, new_e, j, s[j].0, s[j].1);
+}
+
 fn flight_search(entries: &Vec<(ConnId, AcceptFlight)>, id: ConnId) -> (res: Result<usize, usize>)
     requires
         flights_sorted(entries@),
@@ -1647,8 +2095,8 @@ ghost struct GhostClosedRecord {
     tx_off: usize,
 }
 
-/// The `Connections` core state machine.
-#[derive(Clone)]
+/// The `Connections` core state machine. It is not `Clone`: a copy would hold a copy of every
+/// permit it queued.
 pub struct Connections {
     listeners: Vec<ListenerId>,
     /// Live (`ConnState::Open`) connections only, sorted by `ConnId`.
@@ -1670,6 +2118,9 @@ pub struct Connections {
     accept_flight: Vec<(ConnId, AcceptFlight)>,
 
     outputs: FifoQueue<Output>,
+    /// Inputs refused without a state change, the responses that answer nothing the machine
+    /// asked for among them.
+    refused: u64,
 
     /// Ghost-only committed inbound prefixes for live connections (`0` runtime bytes).
     ghost_rx_delivered: Ghost<Map<ConnId, Seq<u8>>>,
@@ -1780,6 +2231,10 @@ impl Connections {
         self.loss_count
     }
 
+    pub closed spec fn spec_refusals(&self) -> u64 {
+        self.refused
+    }
+
     /// Active in-flight `Handler::accept` record (`acceptFlight[c]` in `Connections.tla`).
     pub closed spec fn spec_flight(&self, c: ConnId) -> Option<AcceptFlight> {
         if flights_to_map(self.accept_flight@).dom().contains(c) {
@@ -1814,9 +2269,11 @@ impl Connections {
         &&& forall|c: ConnId|
             !(conns_to_map(self.connections@).dom().contains(c)
                 && #[trigger] ranges_contains(self.closed_ranges@, c))
+        // A closed connection's ghost history, when its image kept one (one restored from a
+        // handover has none: its bytes left the handed-over image with it).
         &&& forall|c: ConnId|
             self.ghost_closed@.dom().contains(c)
-                <==> #[trigger] ranges_contains(self.closed_ranges@, c)
+                ==> #[trigger] ranges_contains(self.closed_ranges@, c)
         &&& forall|c: ConnId| self.ghost_closed@.dom().contains(c) ==> {
             let g = #[trigger] self.ghost_closed@[c];
             (g.rx_off as int) <= g.rx_buf.len() && (g.tx_off as int) <= g.tx_buf.len()
@@ -1933,7 +2390,8 @@ impl Connections {
         &&& post.spec_tx_buf(connection) == pre.spec_tx_buf(connection)
         &&& post.spec_tx_off(connection) == pre.spec_tx_off(connection)
         &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
-        &&& post.spec_outputs() == pre.spec_outputs().push(Output::Accepted { listener, connection })
+        &&& post.spec_outputs()
+            == pre.spec_outputs().push(Output::spec_accepted(listener, connection))
     }
 
     /// `Connect(c)` in `Connections.tla`.
@@ -1955,7 +2413,8 @@ impl Connections {
         &&& post.spec_tx_buf(connection) == pre.spec_tx_buf(connection)
         &&& post.spec_tx_off(connection) == pre.spec_tx_off(connection)
         &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
-        &&& post.spec_outputs() == pre.spec_outputs().push(Output::Connect { connection, address })
+        &&& post.spec_outputs()
+            == pre.spec_outputs().push(Output::spec_dial(connection, address))
     }
 
     /// `SocketRead(c, bytes)` in `Connections.tla`.
@@ -2004,7 +2463,16 @@ impl Connections {
             len,
         })
         &&& forall|c: ConnId| c != connection ==> post.spec_flight(c) == pre.spec_flight(c)
-        &&& post.spec_outputs() == pre.spec_outputs()
+        &&& exists|bytes: Vec<u8>|
+            bytes@ == pre.spec_rx_buf(connection).subrange(
+                pre.spec_rx_off(connection) as int,
+                pre.spec_rx_off(connection) as int + len as int,
+            ) && post.spec_outputs() == pre.spec_outputs().push(Output::spec_call(
+                connection,
+                pre.spec_engine_gen(),
+                pre.spec_rx_off(connection),
+                bytes,
+            ))
     }
 
     /// `AcceptNeedMore(c)` in `Connections.tla`.
@@ -2066,11 +2534,8 @@ impl Connections {
             &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
             &&& exists|chunk: Vec<u8>|
                 chunk@ == pre.spec_rx_buf(connection).subrange(off as int, off as int + consumed as int)
-                && post.spec_outputs() == pre.spec_outputs().push(Output::Delivered {
-                    connection,
-                    offset: off,
-                    bytes: chunk,
-                })
+                && post.spec_outputs()
+                    == pre.spec_outputs().push(Output::spec_delivered(connection, off, chunk))
         }
     }
 
@@ -2100,11 +2565,11 @@ impl Connections {
             &&& post.spec_tx_buf(connection) == pre.spec_tx_buf(connection) + bytes@
             &&& post.spec_tx_off(connection) == pre.spec_tx_off(connection)
             &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
-            &&& post.spec_outputs() == pre.spec_outputs().push(Output::Write {
+            &&& post.spec_outputs() == pre.spec_outputs().push(Output::spec_write(
                 connection,
-                offset: pre.spec_tx_buf(connection).len() as usize,
+                pre.spec_tx_buf(connection).len() as usize,
                 bytes,
-            })
+            ))
         }
     }
 
@@ -2113,11 +2578,13 @@ impl Connections {
         pre: Connections,
         post: Connections,
         connection: ConnId,
+        offset: usize,
         count: usize,
     ) -> bool {
         let off = pre.spec_tx_off(connection);
         &&& !pre.spec_execing()
         &&& pre.spec_cstate(connection) == ConnState::Open
+        &&& offset == off
         &&& count >= 1
         &&& off as int + count as int <= pre.spec_tx_buf(connection).len()
         &&& post.spec_listeners() == pre.spec_listeners()
@@ -2162,7 +2629,7 @@ impl Connections {
         &&& post.spec_tx_buf(connection) == pre.spec_tx_buf(connection)
         &&& post.spec_tx_off(connection) == pre.spec_tx_off(connection)
         &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
-        &&& post.spec_outputs() == pre.spec_outputs().push(Output::Close { connection })
+        &&& post.spec_outputs() == pre.spec_outputs().push(Output::spec_close(connection))
     }
 
     /// `CloseConn(c)` in `Connections.tla`.
@@ -2187,7 +2654,7 @@ impl Connections {
         &&& post.spec_tx_buf(connection) == pre.spec_tx_buf(connection)
         &&& post.spec_tx_off(connection) == pre.spec_tx_off(connection)
         &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
-        &&& post.spec_outputs() == pre.spec_outputs().push(Output::Close { connection })
+        &&& post.spec_outputs() == pre.spec_outputs().push(Output::spec_close(connection))
     }
 
     /// `Take(l)` (C4): a take from listener `l`'s backlog, granted while the intake is open.
@@ -2202,7 +2669,7 @@ impl Connections {
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
         &&& Self::spec_engine_unchanged(pre, post)
-        &&& post.spec_outputs() == pre.spec_outputs()
+        &&& post.spec_outputs() == pre.spec_outputs().push(Output::spec_grant(listener))
     }
 
     /// `Untake(l)` (C4): a granted take that took no connection is settled.
@@ -2255,35 +2722,76 @@ impl Connections {
         &&& post.spec_exec_count() == next_cnt
         &&& Self::spec_durable_unchanged(pre, post)
         &&& Self::spec_engine_unchanged(pre, post)
-        &&& post.spec_outputs() == pre.spec_outputs().push(Output::ExecStarted { exec_count: next_cnt })
+        &&& post.spec_outputs()
+            == pre.spec_outputs().push(Output::spec_handover(next_cnt))
+    }
+
+    /// The outputs an image queues once it goes on with the machine after an exec's handover:
+    /// `first`, then one `Write` per open connection of exactly its unwritten bytes, from the
+    /// offset the machine committed. The OS backend's writers stopped at the handover having
+    /// reported every byte they wrote, so the backend writes each pending byte exactly once.
+    pub open spec fn spec_resumed_writes(pre: Connections, post: Connections, first: Output) -> bool {
+        &&& post.spec_outputs().len() > pre.spec_outputs().len()
+        &&& post.spec_outputs().subrange(0, pre.spec_outputs().len() as int) == pre.spec_outputs()
+        &&& post.spec_outputs()[pre.spec_outputs().len() as int] == first
+        &&& forall|k: int| pre.spec_outputs().len() + 1 <= k < post.spec_outputs().len() ==>
+            match #[trigger] post.spec_outputs()[k] {
+                Output::Write(write) =>
+                    pre.spec_cstate(write.spec_connection()) == ConnState::Open
+                    && write.spec_offset() == pre.spec_tx_off(write.spec_connection())
+                    && write.spec_bytes() == pre.spec_tx_buf(write.spec_connection()).subrange(
+                        write.spec_offset() as int,
+                        pre.spec_tx_buf(write.spec_connection()).len() as int,
+                    )
+                    && write.spec_bytes().len() > 0,
+                _ => false,
+            }
     }
 
     /// `DaemonExecFinish` in `Connections.tla` (C3: preserves every listener, conn, and buffer,
     /// then prompts the OS backend to resume any pending outbound writes).
-    pub open spec fn spec_daemon_exec_finish(pre: Connections, post: Connections) -> bool {
+    pub open spec fn spec_daemon_exec_finish(
+        pre: Connections,
+        post: Connections,
+        exec_count: u64,
+    ) -> bool {
         &&& pre.spec_execing()
+        &&& exec_count == pre.spec_exec_count()
         &&& !post.spec_execing()
         &&& post.spec_intake_open()
         &&& post.spec_taking() == 0
         &&& post.spec_exec_count() == pre.spec_exec_count()
         &&& Self::spec_durable_unchanged(pre, post)
         &&& Self::spec_engine_unchanged(pre, post)
-        &&& post.spec_outputs().len() > pre.spec_outputs().len()
-        &&& post.spec_outputs().subrange(0, pre.spec_outputs().len() as int) == pre.spec_outputs()
-        &&& post.spec_outputs()[pre.spec_outputs().len() as int]
-            == (Output::ExecFinished { exec_count: pre.spec_exec_count() })
-        &&& forall|k: int| pre.spec_outputs().len() + 1 <= k < post.spec_outputs().len() ==>
-            match #[trigger] post.spec_outputs()[k] {
-                Output::Write { connection, offset, bytes } =>
-                    pre.spec_cstate(connection) == ConnState::Open
-                    && offset == pre.spec_tx_off(connection)
-                    && bytes@ == pre.spec_tx_buf(connection).subrange(
-                        offset as int,
-                        pre.spec_tx_buf(connection).len() as int,
-                    )
-                    && bytes@.len() > 0,
-                _ => false,
-            }
+        &&& Self::spec_resumed_writes(
+            pre,
+            post,
+            Output::ExecFinished { exec_count: pre.spec_exec_count() },
+        )
+    }
+
+    /// `DaemonExecCancel` in `Connections.tla`: an exec whose handover began did not replace this
+    /// image, which goes on with the machine it handed over (C3: preserves every listener,
+    /// conn, and buffer). Its intake stays stopped (C4) until `ResumeIntake` gives the listeners
+    /// back, and its OS backend, whose writers stopped at the handover, is prompted to resume
+    /// every pending outbound write.
+    pub open spec fn spec_daemon_exec_cancel(
+        pre: Connections,
+        post: Connections,
+        exec_count: u64,
+    ) -> bool {
+        &&& pre.spec_execing()
+        &&& exec_count == pre.spec_exec_count()
+        &&& !post.spec_execing()
+        &&& Self::spec_intake_unchanged(pre, post)
+        &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_durable_unchanged(pre, post)
+        &&& Self::spec_engine_unchanged(pre, post)
+        &&& Self::spec_resumed_writes(
+            pre,
+            post,
+            Output::ExecCancelled { exec_count: pre.spec_exec_count() },
+        )
     }
 
     /// `LoseEngine` in `Connections.tla` (C3: drops accept_flight, preserves all daemon buffers).
@@ -2317,41 +2825,61 @@ impl Connections {
     /// Stuttering fault refusal: leaves ALL daemon and engine state untouched and emits one `Output::Fault`.
     pub open spec fn spec_stutter_fault(pre: Connections, post: Connections) -> bool {
         &&& Self::spec_all_state_unchanged(pre, post)
+        &&& post.spec_refusals() == spec_sat_inc_u64(pre.spec_refusals())
         &&& exists|f: ConnectionFault| post.spec_outputs() == pre.spec_outputs().push(Output::Fault(f))
     }
 
     /// 1-to-1 `Next` relation of `Connections.tla` (plus stuttering on refused `Output::Fault`).
-    pub open spec fn spec_next(pre: Connections, post: Connections, input: Input) -> bool {
+    pub closed spec fn spec_next(pre: Connections, post: Connections, input: Input) -> bool {
         Self::spec_stutter_fault(pre, post)
         || match input {
             Input::Take { listener } => Self::spec_take(pre, post, listener),
-            Input::Untake { .. } => Self::spec_untake(pre, post),
+            Input::Untake(_) => Self::spec_untake(pre, post),
             Input::StopIntake => Self::spec_stop_intake(pre, post),
             Input::ResumeIntake => Self::spec_resume_intake(pre, post),
-            Input::Accept { listener, connection } =>
-                Self::spec_accept(pre, post, listener, connection),
+            Input::Accept(accepting) =>
+                Self::spec_accept(pre, post, accepting.spec_listener(), accepting.spec_connection()),
             Input::Connect { connection, address } =>
                 Self::spec_connect(pre, post, connection, address),
             Input::Read { connection, bytes } =>
                 Self::spec_socket_read(pre, post, connection, bytes@),
             Input::AcceptStart { connection, len } =>
                 Self::spec_accept_start(pre, post, connection, len),
-            Input::AcceptNeedMore { connection, generation } =>
-                Self::spec_accept_need_more(pre, post, connection, generation),
-            Input::AcceptCommit { connection, generation, consumed } =>
-                Self::spec_accept_commit(pre, post, connection, generation, consumed),
+            Input::AcceptNeedMore(answer) =>
+                Self::spec_accept_need_more(
+                    pre,
+                    post,
+                    answer.spec_connection(),
+                    answer.spec_generation(),
+                ),
+            Input::AcceptCommit(commit) =>
+                Self::spec_accept_commit(
+                    pre,
+                    post,
+                    commit.spec_connection(),
+                    commit.spec_generation(),
+                    commit.spec_consumed(),
+                ),
             Input::Respond { connection, generation, bytes } =>
                 Self::spec_handler_respond(pre, post, connection, generation, bytes),
-            Input::Written { connection, count } =>
-                Self::spec_socket_write(pre, post, connection, count),
-            Input::WriteError { connection } =>
-                Self::spec_write_error(pre, post, connection),
+            Input::Written(written) =>
+                Self::spec_socket_write(
+                    pre,
+                    post,
+                    written.spec_connection(),
+                    written.spec_offset(),
+                    written.spec_count(),
+                ),
+            Input::WriteError(failed) =>
+                Self::spec_write_error(pre, post, failed.spec_connection()),
             Input::Close { connection } =>
                 Self::spec_close_conn(pre, post, connection),
             Input::DaemonExecStart =>
                 Self::spec_daemon_exec_start(pre, post),
-            Input::DaemonExecFinish =>
-                Self::spec_daemon_exec_finish(pre, post),
+            Input::DaemonExecFinish(finishing) =>
+                Self::spec_daemon_exec_finish(pre, post, finishing.spec_exec_count()),
+            Input::DaemonExecCancel(cancelled) =>
+                Self::spec_daemon_exec_cancel(pre, post, cancelled.spec_exec_count()),
             Input::LoseEngine =>
                 Self::spec_lose_engine(pre, post),
             Input::RestartEngine =>
@@ -2420,6 +2948,7 @@ impl Connections {
             loss_count: 0,
             accept_flight: Vec::new(),
             outputs: FifoQueue::new(),
+            refused: 0,
             ghost_rx_delivered: Ghost(Map::empty()),
             ghost_tx_written: Ghost(Map::empty()),
             ghost_closed: Ghost(Map::empty()),
@@ -2440,10 +2969,19 @@ impl Connections {
         res
     }
 
-    /// Verified core restoration helper used by [`Connections::restore`].
+    /// Verified core restoration helper used by [`Connections::restore`]: the machine of the
+    /// next image, in the middle of the exec's handover (`execing`, intake stopped, no take or
+    /// accept outstanding, no output queued), with `listeners`, the live connections `entries`,
+    /// the closed identity ranges `closed`, and the counters. When the parts are what
+    /// [`Connections::snapshot`] hands over from a machine that keeps `inv`
+    /// ([`lemma_inv_hands_over`]), the restored machine holds exactly those live connections,
+    /// each with its offsets and buffered bytes, and exactly those closed identities; parts that
+    /// are not are restored to the nearest state that keeps `inv`.
+    #[verifier::rlimit(100)]
     fn restore_entries(
         listeners: Vec<ListenerId>,
         entries: Vec<(ConnId, ConnectionRecord)>,
+        closed: Vec<(ConnId, ConnId)>,
         exec_count: u64,
         engine_alive: bool,
         engine_gen: EngineGen,
@@ -2452,11 +2990,19 @@ impl Connections {
         ensures
             res.inv(),
             res.spec_execing(),
+            !res.spec_intake_open(),
+            res.spec_taking() == 0,
             res.spec_listeners() =~= listeners@.to_set(),
             res.spec_exec_count() == exec_count,
             res.spec_engine_alive() == engine_alive,
             res.spec_engine_gen() == engine_gen,
             res.spec_loss_count() == loss_count,
+            forall|c: ConnId| res.spec_flight(c).is_none(),
+            res.spec_outputs() =~= Seq::<Output>::empty(),
+            spec_handed_over(entries@, closed@) ==> {
+                &&& conns_to_map(res.connections@) =~= conns_to_map(entries@)
+                &&& res.closed_ranges@ =~= closed@
+            },
     {
         let mut sorted_listeners: Vec<ListenerId> = Vec::with_capacity(listeners.len());
         let mut i: usize = 0;
@@ -2497,21 +3043,38 @@ impl Connections {
             assert(listeners@.subrange(0, listeners@.len() as int) =~= listeners@);
         }
 
+        // The closed identities first: a well-formed range set is adopted as it is, and a live
+        // connection inside one of its ranges is not restored (identities are never reused).
+        let ghost closed_given = closed@;
+        let closed_ranges: Vec<(ConnId, ConnId)> = if ranges_check(&closed) {
+            closed
+        } else {
+            Vec::new()
+        };
+        let ghost closed_view = closed_ranges@;
+        proof {
+            if !ranges_wf(closed_given) {
+                assert forall|c: ConnId| !#[trigger] ranges_contains(closed_view, c) by {
+                    lemma_ranges_empty_absent(closed_view, c);
+                };
+            }
+        }
+        // A closed connection's history is ghost, and the image that closed it kept it.
+        let ghost_closed: Ghost<Map<ConnId, GhostClosedRecord>> = Ghost(Map::empty());
+
         let mut sorted_conns: Vec<(ConnId, ConnectionRecord)> = Vec::with_capacity(entries.len());
-        let mut closed_ranges: Vec<(ConnId, ConnId)> = Vec::new();
         let mut ghost_rx_delivered: Ghost<Map<ConnId, Seq<u8>>> = Ghost(Map::empty());
         let mut ghost_tx_written: Ghost<Map<ConnId, Seq<u8>>> = Ghost(Map::empty());
-        let mut ghost_closed: Ghost<Map<ConnId, GhostClosedRecord>> = Ghost(Map::empty());
+        let ghost handed = spec_handed_over(entries@, closed_given);
+        let ghost given = entries@;
 
         proof {
             assert forall|c: ConnId| !conns_to_map(sorted_conns@).dom().contains(c) by {
                 lemma_conns_map_absent(sorted_conns@, c);
             };
-            assert forall|c: ConnId| !#[trigger] ranges_contains(closed_ranges@, c) by {
-                lemma_ranges_empty_absent(closed_ranges@, c);
-            };
             assert(ghost_rx_delivered@.dom() =~= conns_to_map(sorted_conns@).dom());
             assert(ghost_tx_written@.dom() =~= conns_to_map(sorted_conns@).dom());
+            assert(sorted_conns@ =~= given.subrange(0, 0));
         }
 
         let mut entries = entries;
@@ -2521,13 +3084,18 @@ impl Connections {
             invariant
                 j <= n,
                 entries@.len() == n,
+                given.len() == n,
+                forall|k: int| j <= k < n ==> entries@[k] == given[k],
+                handed == spec_handed_over(given, closed_given),
+                handed ==> closed_view == closed_given,
+                closed_view == closed_ranges@,
                 conns_sorted(sorted_conns@),
                 ranges_wf(closed_ranges@),
                 forall|c: ConnId|
                     !(conns_to_map(sorted_conns@).dom().contains(c)
                         && ranges_contains(closed_ranges@, c)),
                 forall|c: ConnId|
-                    ghost_closed@.dom().contains(c) <==> ranges_contains(closed_ranges@, c),
+                    ghost_closed@.dom().contains(c) ==> ranges_contains(closed_ranges@, c),
                 forall|c: ConnId| ghost_closed@.dom().contains(c) ==> {
                     let g = #[trigger] ghost_closed@[c];
                     (g.rx_off as int) <= g.rx_buf.len() && (g.tx_off as int) <= g.tx_buf.len()
@@ -2545,66 +3113,68 @@ impl Connections {
                     &&& (r.rx_off as int) + r.rx_buf@.len() <= usize::MAX as int
                     &&& (r.tx_off as int) + r.tx_buf@.len() <= usize::MAX as int
                 },
+                handed ==> conns_to_map(sorted_conns@) =~= conns_to_map(given.subrange(0, j as int)),
             decreases n - j,
         {
             let (cid, mut rec) = vec_replace(&mut entries, j, (0u64, ConnectionRecord::default()));
-            if matches!(rec.state, ConnState::Open) {
-                if range_contains(&closed_ranges, cid).is_err() {
-                    let max_rx_off = usize::MAX - rec.rx_buf.len();
-                    if rec.rx_off > max_rx_off {
-                        rec.rx_off = max_rx_off;
-                    }
-                    let max_tx_off = usize::MAX - rec.tx_buf.len();
-                    if rec.tx_off > max_tx_off {
-                        rec.tx_off = max_tx_off;
-                    }
-                    let ghost prev_conns = sorted_conns@;
-                    let ghost rx_prefix = Seq::new(rec.rx_off as nat, |_idx: int| 0u8);
-                    let ghost tx_prefix = Seq::new(rec.tx_off as nat, |_idx: int| 0u8);
-                    conn_upsert(&mut sorted_conns, cid, rec);
-                    ghost_rx_delivered = Ghost(ghost_rx_delivered@.insert(cid, rx_prefix));
-                    ghost_tx_written = Ghost(ghost_tx_written@.insert(cid, tx_prefix));
-                    proof {
-                        assert(ghost_rx_delivered@.dom() =~= conns_to_map(sorted_conns@).dom());
-                        assert(ghost_tx_written@.dom() =~= conns_to_map(sorted_conns@).dom());
-                        assert forall|k: int| 0 <= k < sorted_conns@.len() implies {
-                            let id = (#[trigger] sorted_conns@[k]).0;
-                            let r = sorted_conns@[k].1;
-                            &&& r.state == ConnState::Open
-                            &&& ghost_rx_delivered@.dom().contains(id)
-                            &&& ghost_rx_delivered@[id].len() == r.rx_off as int
-                            &&& ghost_tx_written@.dom().contains(id)
-                            &&& ghost_tx_written@[id].len() == r.tx_off as int
-                            &&& (r.rx_off as int) + r.rx_buf@.len() <= usize::MAX as int
-                            &&& (r.tx_off as int) + r.tx_buf@.len() <= usize::MAX as int
-                        } by {
-                            lemma_conns_map_at(sorted_conns@, k);
-                            let id = sorted_conns@[k].0;
-                            if id != cid {
-                                lemma_conns_dom_index(prev_conns, id);
-                                let old_k = choose|old_k: int|
-                                    0 <= old_k < prev_conns.len() && prev_conns[old_k].0 == id;
-                                lemma_conns_map_at(prev_conns, old_k);
-                                assert(prev_conns[old_k].0 == id);
-                            }
-                        };
+            proof {
+                assert((cid, rec) == given[j as int]);
+                if handed {
+                    assert(given[j as int].1.state == ConnState::Open);
+                    assert(!ranges_contains(closed_given, given[j as int].0));
+                    lemma_conns_prefix_map(given, j as int);
+                }
+            }
+            if matches!(rec.state, ConnState::Open) && range_contains(&closed_ranges, cid).is_err() {
+                let max_rx_off = usize::MAX - rec.rx_buf.len();
+                if rec.rx_off > max_rx_off {
+                    rec.rx_off = max_rx_off;
+                }
+                let max_tx_off = usize::MAX - rec.tx_buf.len();
+                if rec.tx_off > max_tx_off {
+                    rec.tx_off = max_tx_off;
+                }
+                proof {
+                    if handed {
+                        assert(rec == given[j as int].1);
                     }
                 }
-            } else if matches!(rec.state, ConnState::Closed) {
-                if conn_search(&sorted_conns, cid).is_err() {
-                    let ghost rx_off = rec.rx_off;
-                    let ghost tx_off = rec.tx_off;
-                    let ghost g_rec = GhostClosedRecord {
-                        rx_buf: Seq::new(rx_off as nat, |_idx: int| 0u8) + rec.rx_buf@,
-                        rx_off,
-                        tx_buf: Seq::new(tx_off as nat, |_idx: int| 0u8) + rec.tx_buf@,
-                        tx_off,
+                let ghost prev_conns = sorted_conns@;
+                let ghost rx_prefix = Seq::new(rec.rx_off as nat, |_idx: int| 0u8);
+                let ghost tx_prefix = Seq::new(rec.tx_off as nat, |_idx: int| 0u8);
+                conn_upsert(&mut sorted_conns, cid, rec);
+                ghost_rx_delivered = Ghost(ghost_rx_delivered@.insert(cid, rx_prefix));
+                ghost_tx_written = Ghost(ghost_tx_written@.insert(cid, tx_prefix));
+                proof {
+                    assert(ghost_rx_delivered@.dom() =~= conns_to_map(sorted_conns@).dom());
+                    assert(ghost_tx_written@.dom() =~= conns_to_map(sorted_conns@).dom());
+                    assert forall|k: int| 0 <= k < sorted_conns@.len() implies {
+                        let id = (#[trigger] sorted_conns@[k]).0;
+                        let r = sorted_conns@[k].1;
+                        &&& r.state == ConnState::Open
+                        &&& ghost_rx_delivered@.dom().contains(id)
+                        &&& ghost_rx_delivered@[id].len() == r.rx_off as int
+                        &&& ghost_tx_written@.dom().contains(id)
+                        &&& ghost_tx_written@[id].len() == r.tx_off as int
+                        &&& (r.rx_off as int) + r.rx_buf@.len() <= usize::MAX as int
+                        &&& (r.tx_off as int) + r.tx_buf@.len() <= usize::MAX as int
+                    } by {
+                        lemma_conns_map_at(sorted_conns@, k);
+                        let id = sorted_conns@[k].0;
+                        if id != cid {
+                            lemma_conns_dom_index(prev_conns, id);
+                            let old_k = choose|old_k: int|
+                                0 <= old_k < prev_conns.len() && prev_conns[old_k].0 == id;
+                            lemma_conns_map_at(prev_conns, old_k);
+                            assert(prev_conns[old_k].0 == id);
+                        }
                     };
-                    range_insert(&mut closed_ranges, cid);
-                    ghost_closed = Ghost(ghost_closed@.insert(cid, g_rec));
                 }
             }
             j += 1;
+        }
+        proof {
+            assert(given.subrange(0, n as int) =~= given);
         }
 
         let res = Self {
@@ -2620,6 +3190,7 @@ impl Connections {
             loss_count,
             accept_flight: Vec::new(),
             outputs: FifoQueue::new(),
+            refused: 0,
             ghost_rx_delivered,
             ghost_tx_written,
             ghost_closed,
@@ -2880,6 +3451,15 @@ impl Connections {
         self.loss_count
     }
 
+    /// Number of inputs refused so far (each answered by one [`Output::Fault`] and no state
+    /// change), among them every response that answers nothing the machine asked for.
+    pub fn refusals(&self) -> (res: u64)
+        ensures
+            res == self.spec_refusals(),
+    {
+        self.refused
+    }
+
     /// Current in-flight `Handler::accept` record for `connection`, if any.
     pub fn accept_flight(&self, connection: ConnId) -> (res: Option<AcceptFlight>)
         requires
@@ -3024,6 +3604,7 @@ impl Connections {
     {
         let ghost f = fault;
         self.outputs.push_back(Output::Fault(fault));
+        self.refused = self.refused.saturating_add(1);
         proof {
             assert(Self::spec_all_state_unchanged(*old(self), *self));
             assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Fault(f)));
@@ -3066,10 +3647,10 @@ impl Connections {
         conn_upsert(&mut self.connections, connection, rec);
         self.ghost_rx_delivered = Ghost(self.ghost_rx_delivered@.insert(connection, Seq::empty()));
         self.ghost_tx_written = Ghost(self.ghost_tx_written@.insert(connection, Seq::empty()));
-        self.outputs.push_back(Output::Accepted {
+        self.outputs.push_back(Output::Accepted(Accepted {
             listener,
             connection,
-        });
+        }));
         proof {
             assert(self.ghost_rx_delivered@.dom() =~= conns_to_map(self.connections@).dom());
             assert(self.ghost_tx_written@.dom() =~= conns_to_map(self.connections@).dom());
@@ -3111,7 +3692,8 @@ impl Connections {
             };
             assert(self.spec_rx_buf(connection) =~= Seq::empty());
             assert(self.spec_tx_buf(connection) =~= Seq::empty());
-            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Accepted { listener, connection }));
+            assert(self.spec_outputs()
+                =~= old(self).spec_outputs().push(Output::Accepted(Accepted { listener, connection })));
             assert(Self::spec_accept(*old(self), *self, listener, connection));
         }
     }
@@ -3143,10 +3725,10 @@ impl Connections {
         self.ghost_rx_delivered = Ghost(self.ghost_rx_delivered@.insert(connection, Seq::empty()));
         self.ghost_tx_written = Ghost(self.ghost_tx_written@.insert(connection, Seq::empty()));
         let ghost addr_ghost = address;
-        self.outputs.push_back(Output::Connect {
+        self.outputs.push_back(Output::Connect(Dial {
             connection,
             address,
-        });
+        }));
         proof {
             assert(self.ghost_rx_delivered@.dom() =~= conns_to_map(self.connections@).dom());
             assert(self.ghost_tx_written@.dom() =~= conns_to_map(self.connections@).dom());
@@ -3188,7 +3770,10 @@ impl Connections {
             };
             assert(self.spec_rx_buf(connection) =~= Seq::empty());
             assert(self.spec_tx_buf(connection) =~= Seq::empty());
-            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Connect { connection, address: addr_ghost }));
+            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Connect(Dial {
+                connection,
+                address: addr_ghost,
+            })));
             assert(Self::spec_connect(*old(self), *self, connection, addr_ghost));
         }
     }
@@ -3311,6 +3896,36 @@ impl Connections {
         flight_upsert(&mut self.accept_flight, connection, flight);
         proof {
             old(self).lemma_inv_conn_at(idx as int);
+            lemma_conns_map_at(self.connections@, idx as int);
+        }
+        let bytes = clone_bytes(vstd::slice::slice_subrange(
+            self.connections[idx].1.rx_buf.as_slice(),
+            0,
+            len,
+        ));
+        let ghost bytes_val = bytes;
+        self.outputs.push_back(Output::Call(Call {
+            connection,
+            generation: self.engine_gen,
+            offset: rx_off,
+            bytes,
+        }));
+        proof {
+            let pre_del = spec_stream(old(self).ghost_rx_delivered@, connection);
+            let unread = self.connections@[idx as int].1.rx_buf@;
+            assert(pre_del.len() == rx_off as int);
+            assert((pre_del + unread).subrange(rx_off as int, rx_off as int + len as int)
+                =~= unread.subrange(0, len as int));
+            assert(bytes_val@ =~= old(self).spec_rx_buf(connection).subrange(
+                rx_off as int,
+                rx_off as int + len as int,
+            ));
+            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Call(Call {
+                connection,
+                generation: old(self).engine_gen,
+                offset: rx_off,
+                bytes: bytes_val,
+            })));
             assert forall|i: int| 0 <= i < self.accept_flight@.len() implies {
                 let cid = (#[trigger] self.accept_flight@[i]).0;
                 let fl = self.accept_flight@[i].1;
@@ -3478,11 +4093,11 @@ impl Connections {
         let ghost chunk_ghost = chunk;
         self.connections.set(c_idx, entry);
         self.ghost_rx_delivered = Ghost(self.ghost_rx_delivered@.insert(connection, old_del + chunk_ghost@));
-        self.outputs.push_back(Output::Delivered {
+        self.outputs.push_back(Output::Delivered(Delivered {
             connection,
             offset: flight.off,
             bytes: chunk,
-        });
+        }));
         proof {
             assert(new_rec.state == ConnState::Open);
             assert(chunk_ghost@ =~= old_rec.rx_buf@.subrange(0, consumed as int));
@@ -3532,11 +4147,11 @@ impl Connections {
                 flight.off as int,
                 flight.off as int + consumed as int,
             ));
-            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Delivered {
+            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Delivered(Delivered {
                 connection,
                 offset: flight.off,
                 bytes: chunk_ghost,
-            }));
+            })));
             assert(Self::spec_accept_commit(*old(self), *self, connection, generation, consumed));
         }
     }
@@ -3594,11 +4209,11 @@ impl Connections {
         self.connections.set(c_idx, entry);
         let ghost bytes_ghost = bytes@;
         let ghost bytes_val = bytes;
-        self.outputs.push_back(Output::Write {
+        self.outputs.push_back(Output::Write(Write {
             connection,
             offset,
             bytes,
-        });
+        }));
         proof {
             assert(new_rec.state == ConnState::Open);
             assert(new_rec.rx_buf@ =~= old_rec.rx_buf@);
@@ -3638,22 +4253,22 @@ impl Connections {
             assert(pre_wr + (old_rec.tx_buf@ + bytes_ghost) =~= (pre_wr + old_rec.tx_buf@) + bytes_ghost);
             assert(self.spec_tx_buf(connection) =~= old(self).spec_tx_buf(connection) + bytes_ghost);
             assert(offset as int == old(self).spec_tx_buf(connection).len());
-            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Write {
+            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Write(Write {
                 connection,
                 offset,
                 bytes: bytes_val,
-            }));
+            })));
             assert(Self::spec_handler_respond(*old(self), *self, connection, generation, bytes_val));
         }
     }
 
-    fn handle_written(&mut self, connection: ConnId, count: usize)
+    fn handle_written(&mut self, connection: ConnId, offset: usize, count: usize)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
             Self::spec_stutter_fault(*old(self), *final(self))
-                || Self::spec_socket_write(*old(self), *final(self), connection, count),
+                || Self::spec_socket_write(*old(self), *final(self), connection, offset, count),
     {
         if self.execing {
             self.fault(ConnectionFault::ExecInProgress);
@@ -3663,7 +4278,17 @@ impl Connections {
             self.fault(ConnectionFault::ConnectionNotOpen(connection));
             return;
         };
-        let offset = self.connections[c_idx].1.tx_off;
+        let committed = self.connections[c_idx].1.tx_off;
+        // The report answers the write the machine handed at its committed offset: one of an
+        // earlier handing, already reported, or of bytes never handed, is refused.
+        if offset != committed {
+            self.fault(ConnectionFault::WriteOffsetMismatch {
+                connection,
+                expected: committed,
+                found: offset,
+            });
+            return;
+        }
         let pending = self.connections[c_idx].1.tx_buf.len();
         if count == 0 || count > pending {
             self.fault(ConnectionFault::WriteExceedsBuffer {
@@ -3737,7 +4362,7 @@ impl Connections {
                 offset,
                 bytes: chunk_ghost,
             }));
-            assert(Self::spec_socket_write(*old(self), *self, connection, count));
+            assert(Self::spec_socket_write(*old(self), *self, connection, offset, count));
         }
     }
 
@@ -3779,7 +4404,7 @@ impl Connections {
         self.ghost_tx_written = Ghost(self.ghost_tx_written@.remove(connection));
         self.ghost_closed = Ghost(self.ghost_closed@.insert(connection, closed_hist));
         flight_remove(&mut self.accept_flight, connection);
-        self.outputs.push_back(Output::Close { connection });
+        self.outputs.push_back(Output::Close(Close { connection }));
         proof {
             assert(self.ghost_rx_delivered@.dom() =~= conns_to_map(self.connections@).dom());
             assert(self.ghost_tx_written@.dom() =~= conns_to_map(self.connections@).dom());
@@ -3828,7 +4453,8 @@ impl Connections {
             assert(self.spec_rx_off(connection) == old(self).spec_rx_off(connection));
             assert(self.spec_tx_buf(connection) =~= old(self).spec_tx_buf(connection));
             assert(self.spec_tx_off(connection) == old(self).spec_tx_off(connection));
-            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Close { connection }));
+            assert(self.spec_outputs()
+                =~= old(self).spec_outputs().push(Output::Close(Close { connection })));
             assert(Self::spec_write_error(*old(self), *self, connection));
         }
     }
@@ -3866,7 +4492,7 @@ impl Connections {
         self.ghost_tx_written = Ghost(self.ghost_tx_written@.remove(connection));
         self.ghost_closed = Ghost(self.ghost_closed@.insert(connection, closed_hist));
         flight_remove(&mut self.accept_flight, connection);
-        self.outputs.push_back(Output::Close { connection });
+        self.outputs.push_back(Output::Close(Close { connection }));
         proof {
             assert(self.ghost_rx_delivered@.dom() =~= conns_to_map(self.connections@).dom());
             assert(self.ghost_tx_written@.dom() =~= conns_to_map(self.connections@).dom());
@@ -3915,7 +4541,8 @@ impl Connections {
             assert(self.spec_rx_off(connection) == old(self).spec_rx_off(connection));
             assert(self.spec_tx_buf(connection) =~= old(self).spec_tx_buf(connection));
             assert(self.spec_tx_off(connection) == old(self).spec_tx_off(connection));
-            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Close { connection }));
+            assert(self.spec_outputs()
+                =~= old(self).spec_outputs().push(Output::Close(Close { connection })));
             assert(Self::spec_close_conn(*old(self), *self, connection));
         }
     }
@@ -3941,6 +4568,7 @@ impl Connections {
             return;
         }
         self.taking = self.taking + 1;
+        self.outputs.push_back(Output::Grant(Grant { listener }));
     }
 
     fn handle_untake(&mut self)
@@ -4008,33 +4636,75 @@ impl Connections {
         // C3: preserve every listener, connection, rx_buf/rx_off, and tx_buf/tx_off verbatim.
         self.execing = true;
         self.exec_count = self.exec_count.saturating_add(1);
-        self.outputs.push_back(Output::ExecStarted {
+        self.outputs.push_back(Output::Handover(Handover {
             exec_count: self.exec_count,
-        });
+        }));
     }
 
-    fn handle_daemon_exec_finish(&mut self)
+    fn handle_daemon_exec_finish(&mut self, exec_count: u64)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
             Self::spec_stutter_fault(*old(self), *final(self))
-                || Self::spec_daemon_exec_finish(*old(self), *final(self)),
+                || Self::spec_daemon_exec_finish(*old(self), *final(self), exec_count),
     {
-        if !self.execing {
+        if !self.execing || exec_count != self.exec_count {
             self.fault(ConnectionFault::NotExecing);
             return;
         }
         self.execing = false;
         // The image that goes on with the deployment takes from its inherited listeners.
         self.intake_open = true;
-        let ghost pre_out_len = old(self).outputs.view().len();
-        self.outputs.push_back(Output::ExecFinished {
-            exec_count: self.exec_count,
-        });
+        self.push_resumed_writes(Output::ExecFinished { exec_count });
+    }
 
-        // Prompt the resumed daemon's OS backend to resume flushing any unwritten outbound bytes,
-        // in ascending `ConnId` order.
+    fn handle_daemon_exec_cancel(&mut self, exec_count: u64)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_daemon_exec_cancel(*old(self), *final(self), exec_count),
+    {
+        if !self.execing || exec_count != self.exec_count {
+            self.fault(ConnectionFault::NotExecing);
+            return;
+        }
+        // The intake stays stopped: the exec's stop gives the listeners back (`ResumeIntake`).
+        self.execing = false;
+        self.push_resumed_writes(Output::ExecCancelled { exec_count });
+    }
+
+    /// Queues `first`, then a `Write` of every open connection's unwritten bytes in ascending
+    /// `ConnId` order, changing nothing else ([`Self::spec_resumed_writes`]): what the image that
+    /// goes on with the machine after an exec's handover asks of its OS backend.
+    fn push_resumed_writes(&mut self, first: Output)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).listeners@ =~= old(self).listeners@,
+            final(self).connections@ =~= old(self).connections@,
+            final(self).closed_ranges@ =~= old(self).closed_ranges@,
+            final(self).ghost_rx_delivered@ =~= old(self).ghost_rx_delivered@,
+            final(self).ghost_tx_written@ =~= old(self).ghost_tx_written@,
+            final(self).ghost_closed@ =~= old(self).ghost_closed@,
+            final(self).execing == old(self).execing,
+            final(self).exec_count == old(self).exec_count,
+            final(self).intake_open == old(self).intake_open,
+            final(self).taking == old(self).taking,
+            final(self).engine_alive == old(self).engine_alive,
+            final(self).engine_gen == old(self).engine_gen,
+            final(self).loss_count == old(self).loss_count,
+            final(self).accept_flight@ =~= old(self).accept_flight@,
+            final(self).refused == old(self).refused,
+            Self::spec_resumed_writes(*old(self), *final(self), first),
+    {
+        let ghost pre_out_len = old(self).outputs.view().len();
+        let ghost first_val = first;
+        self.outputs.push_back(first);
+
         let n = self.connections.len();
         let mut i: usize = 0;
         while i < n
@@ -4042,8 +4712,10 @@ impl Connections {
                 i <= n,
                 n == self.connections@.len(),
                 self.inv(),
-                !self.execing,
+                self.execing == old(self).execing,
                 self.exec_count == old(self).exec_count,
+                self.intake_open == old(self).intake_open,
+                self.taking == old(self).taking,
                 self.listeners@ =~= old(self).listeners@,
                 self.connections@ =~= old(self).connections@,
                 self.closed_ranges@ =~= old(self).closed_ranges@,
@@ -4054,21 +4726,21 @@ impl Connections {
                 self.engine_gen == old(self).engine_gen,
                 self.loss_count == old(self).loss_count,
                 self.accept_flight@ =~= old(self).accept_flight@,
+                self.refused == old(self).refused,
                 pre_out_len == old(self).outputs.view().len(),
                 self.outputs.view().len() > pre_out_len,
                 self.outputs.view().subrange(0, pre_out_len as int) =~= old(self).outputs.view(),
-                self.outputs.view()[pre_out_len as int]
-                    == (Output::ExecFinished { exec_count: old(self).exec_count }),
+                self.outputs.view()[pre_out_len as int] == first_val,
                 forall|k: int| pre_out_len + 1 <= k < self.outputs.view().len() ==>
                     match #[trigger] self.outputs.view()[k] {
-                        Output::Write { connection, offset, bytes } =>
-                            old(self).spec_cstate(connection) == ConnState::Open
-                            && offset == old(self).spec_tx_off(connection)
-                            && bytes@ =~= old(self).spec_tx_buf(connection).subrange(
-                                offset as int,
-                                old(self).spec_tx_buf(connection).len() as int,
+                        Output::Write(write) =>
+                            old(self).spec_cstate(write.connection) == ConnState::Open
+                            && write.offset == old(self).spec_tx_off(write.connection)
+                            && write.bytes@ =~= old(self).spec_tx_buf(write.connection).subrange(
+                                write.offset as int,
+                                old(self).spec_tx_buf(write.connection).len() as int,
                             )
-                            && bytes@.len() > 0,
+                            && write.bytes@.len() > 0,
                         _ => false,
                     },
             decreases n - i,
@@ -4082,22 +4754,22 @@ impl Connections {
                     self.lemma_inv_conn_at(i as int);
                 }
                 let ghost prev_outs = self.outputs.view();
-                self.outputs.push_back(Output::Write {
+                self.outputs.push_back(Output::Write(Write {
                     connection: cid,
                     offset: tx_off,
                     bytes,
-                });
+                }));
                 proof {
                     assert forall|k: int| pre_out_len + 1 <= k < self.outputs.view().len() implies
                         match #[trigger] self.outputs.view()[k] {
-                            Output::Write { connection, offset, bytes } =>
-                                old(self).spec_cstate(connection) == ConnState::Open
-                                && offset == old(self).spec_tx_off(connection)
-                                && bytes@ =~= old(self).spec_tx_buf(connection).subrange(
-                                    offset as int,
-                                    old(self).spec_tx_buf(connection).len() as int,
+                            Output::Write(write) =>
+                                old(self).spec_cstate(write.connection) == ConnState::Open
+                                && write.offset == old(self).spec_tx_off(write.connection)
+                                && write.bytes@ =~= old(self).spec_tx_buf(write.connection).subrange(
+                                    write.offset as int,
+                                    old(self).spec_tx_buf(write.connection).len() as int,
                                 )
-                                && bytes@.len() > 0,
+                                && write.bytes@.len() > 0,
                             _ => false,
                         }
                     by {
@@ -4187,38 +4859,37 @@ impl Machine for Connections {
     fn take(&mut self, input: Self::Input) {
         match input {
             Input::Take { listener } => self.handle_take(listener),
-            Input::Untake { .. } => self.handle_untake(),
+            Input::Untake(_) => self.handle_untake(),
             Input::StopIntake => self.handle_stop_intake(),
             Input::ResumeIntake => self.handle_resume_intake(),
-            Input::Accept {
-                listener,
-                connection,
-            } => self.handle_accept(listener, connection),
+            Input::Accept(accepting) => {
+                self.handle_accept(accepting.listener, accepting.connection)
+            },
             Input::Connect {
                 connection,
                 address,
             } => self.handle_connect(connection, address),
             Input::Read { connection, bytes } => self.handle_read(connection, bytes),
             Input::AcceptStart { connection, len } => self.handle_accept_start(connection, len),
-            Input::AcceptNeedMore {
-                connection,
-                generation,
-            } => self.handle_accept_need_more(connection, generation),
-            Input::AcceptCommit {
-                connection,
-                generation,
-                consumed,
-            } => self.handle_accept_commit(connection, generation, consumed),
+            Input::AcceptNeedMore(answer) => {
+                self.handle_accept_need_more(answer.connection, answer.generation)
+            },
+            Input::AcceptCommit(commit) => {
+                self.handle_accept_commit(commit.connection, commit.generation, commit.consumed)
+            },
             Input::Respond {
                 connection,
                 generation,
                 bytes,
             } => self.handle_respond(connection, generation, bytes),
-            Input::Written { connection, count } => self.handle_written(connection, count),
-            Input::WriteError { connection } => self.handle_write_error(connection),
+            Input::Written(written) => {
+                self.handle_written(written.connection, written.offset, written.count)
+            },
+            Input::WriteError(failed) => self.handle_write_error(failed.connection),
             Input::Close { connection } => self.handle_close(connection),
             Input::DaemonExecStart => self.handle_daemon_exec_start(),
-            Input::DaemonExecFinish => self.handle_daemon_exec_finish(),
+            Input::DaemonExecFinish(finishing) => self.handle_daemon_exec_finish(finishing.exec_count),
+            Input::DaemonExecCancel(cancelled) => self.handle_daemon_exec_cancel(cancelled.exec_count),
             Input::LoseEngine => self.handle_lose_engine(),
             Input::RestartEngine => self.handle_restart_engine(),
         }
@@ -4294,7 +4965,7 @@ pub open spec fn spec_model_init(m: ConnectionsModel) -> bool {
 }
 
 /// Model transition coupling `Connections::spec_next` with `delivered` and `written` accumulation.
-pub open spec fn spec_model_next(
+pub closed spec fn spec_model_next(
     pre: ConnectionsModel,
     post: ConnectionsModel,
     input: Input,
@@ -4306,8 +4977,16 @@ pub open spec fn spec_model_next(
         post.delivered == pre.delivered && post.written == pre.written
     } else {
         match input {
-            Input::AcceptCommit { connection, generation, consumed } => {
-                &&& Connections::spec_accept_commit(pre.state, post.state, connection, generation, consumed)
+            Input::AcceptCommit(commit) => {
+                let connection = commit.spec_connection();
+                let consumed = commit.spec_consumed();
+                &&& Connections::spec_accept_commit(
+                    pre.state,
+                    post.state,
+                    connection,
+                    commit.spec_generation(),
+                    consumed,
+                )
                 &&& {
                     let off = pre.state.spec_rx_off(connection) as int;
                     let chunk = pre.state.spec_rx_buf(connection).subrange(off, off + consumed as int);
@@ -4318,8 +4997,16 @@ pub open spec fn spec_model_next(
                 }
                 &&& post.written == pre.written
             }
-            Input::Written { connection, count } => {
-                &&& Connections::spec_socket_write(pre.state, post.state, connection, count)
+            Input::Written(written) => {
+                let connection = written.spec_connection();
+                let count = written.spec_count();
+                &&& Connections::spec_socket_write(
+                    pre.state,
+                    post.state,
+                    connection,
+                    written.spec_offset(),
+                    count,
+                )
                 &&& post.delivered == pre.delivered
                 &&& {
                     let off = pre.state.spec_tx_off(connection) as int;
@@ -4375,6 +5062,41 @@ proof fn lemma_concat_subrange(buf: Seq<u8>, off: int, n: int)
 {
 }
 
+/// The connection whose durable state an input may change, when it changes one connection's
+/// only; `None` for an input that changes no connection's buffers or state.
+spec fn spec_touched(input: Input) -> Option<ConnId> {
+    match input {
+        Input::Accept(accepting) => Some(accepting.connection),
+        Input::Connect { connection, .. } => Some(connection),
+        Input::Read { connection, .. } => Some(connection),
+        Input::AcceptCommit(commit) => Some(commit.connection),
+        Input::Respond { connection, .. } => Some(connection),
+        Input::Written(written) => Some(written.connection),
+        Input::WriteError(failed) => Some(failed.connection),
+        Input::Close { connection } => Some(connection),
+        _ => None,
+    }
+}
+
+/// Every connection but the one an accepted input touches keeps its durable state.
+proof fn lemma_untouched_unchanged(pre: Connections, post: Connections, input: Input, c: ConnId)
+    requires
+        Connections::spec_next(pre, post, input),
+        !Connections::spec_stutter_fault(pre, post),
+        spec_touched(input) != Some(c),
+    ensures
+        Connections::spec_conn_unchanged(pre, post, c),
+{
+    match input {
+        Input::Take { .. } | Input::Untake(_) | Input::StopIntake | Input::ResumeIntake => {},
+        Input::Accept(_) | Input::Connect { .. } | Input::Read { .. } => {},
+        Input::AcceptStart { .. } | Input::AcceptNeedMore(_) | Input::AcceptCommit(_) => {},
+        Input::Respond { .. } | Input::Written(_) | Input::WriteError(_) | Input::Close { .. } => {},
+        Input::DaemonExecStart | Input::DaemonExecFinish(_) | Input::DaemonExecCancel(_) => {},
+        Input::LoseEngine | Input::RestartEngine => {},
+    }
+}
+
 /// Direct C3 survival theorem on every `Connections::spec_next` step (`C3_Survival`).
 pub proof fn lemma_conn_step_c3_survival(pre: Connections, post: Connections, input: Input)
     requires
@@ -4394,46 +5116,21 @@ pub proof fn lemma_conn_step_c3_survival(pre: Connections, post: Connections, in
         assert(tx0.subrange(0, tx0.len() as int) =~= tx0);
         if Connections::spec_stutter_fault(pre, post) {
             assert(Connections::spec_conn_unchanged(pre, post, c));
+        } else if spec_touched(input) != Some(c) {
+            lemma_untouched_unchanged(pre, post, input, c);
         } else {
             match input {
-                Input::Accept { connection,.. }
-                | Input::Connect { connection,.. }
-                | Input::AcceptCommit { connection,.. }
-                | Input::Written { connection,.. }
-                | Input::WriteError { connection }
-                | Input::Close { connection } => {
-                    if c != connection {
-                        assert(Connections::spec_conn_unchanged(pre, post, c));
-                    }
-                }
                 Input::Read { connection, bytes } => {
-                    if c == connection {
-                        assert((rx0 + bytes@).subrange(0, rx0.len() as int) =~= rx0);
-                    } else {
-                        assert(Connections::spec_conn_unchanged(pre, post, c));
-                    }
+                    assert((rx0 + bytes@).subrange(0, rx0.len() as int) =~= rx0);
                 }
-                Input::Respond { connection, bytes,.. } => {
+                Input::Respond { connection, bytes, .. } => {
                     if bytes@.len() == 0 {
                         assert(Connections::spec_conn_unchanged(pre, post, c));
-                    } else if c == connection {
-                        assert((tx0 + bytes@).subrange(0, tx0.len() as int) =~= tx0);
                     } else {
-                        assert(Connections::spec_conn_unchanged(pre, post, c));
+                        assert((tx0 + bytes@).subrange(0, tx0.len() as int) =~= tx0);
                     }
                 }
-                Input::AcceptStart {.. }
-                | Input::AcceptNeedMore {.. }
-                | Input::DaemonExecStart
-                | Input::DaemonExecFinish
-                | Input::LoseEngine
-                | Input::RestartEngine
-                | Input::Take {.. }
-                | Input::Untake {.. }
-                | Input::StopIntake
-                | Input::ResumeIntake => {
-                    assert(Connections::spec_conn_unchanged(pre, post, c));
-                }
+                _ => {}
             }
         }
     };
@@ -4476,58 +5173,38 @@ pub proof fn lemma_conn_next_preserves_inv(
         assert(spec_stream(pre.delivered, c) == pre.state.spec_delivered(c));
         if Connections::spec_stutter_fault(pre.state, post.state) {
             assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
+        } else if spec_touched(input) != Some(c) {
+            lemma_untouched_unchanged(pre.state, post.state, input, c);
+            match input {
+                Input::AcceptCommit(_) | Input::Written(_) => {
+                    assert(spec_stream(post.delivered, c) == spec_stream(pre.delivered, c));
+                }
+                _ => {}
+            }
         } else {
             match input {
-                Input::AcceptCommit { connection, consumed,.. } => {
-                    if c == connection {
-                        let off = pre.state.spec_rx_off(c) as int;
-                        let chunk = pre.state.spec_rx_buf(c).subrange(off, off + consumed as int);
-                        lemma_concat_subrange(pre.state.spec_rx_buf(c), off, consumed as int);
-                        assert(post.delivered.dom().contains(c));
-                        assert(spec_stream(post.delivered, c) =~= spec_stream(pre.delivered, c) + chunk);
-                        assert(post.state.spec_delivered(c)
-                            =~= pre.state.spec_rx_buf(c).subrange(0, off + consumed as int));
-                        assert(spec_stream(post.delivered, c) =~= post.state.spec_delivered(c));
-                    } else {
-                        assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
-                        assert(spec_stream(post.delivered, c) == spec_stream(pre.delivered, c));
-                    }
+                Input::AcceptCommit(commit) => {
+                    let consumed = commit.consumed;
+                    let off = pre.state.spec_rx_off(c) as int;
+                    let chunk = pre.state.spec_rx_buf(c).subrange(off, off + consumed as int);
+                    lemma_concat_subrange(pre.state.spec_rx_buf(c), off, consumed as int);
+                    assert(post.delivered.dom().contains(c));
+                    assert(spec_stream(post.delivered, c) =~= spec_stream(pre.delivered, c) + chunk);
+                    assert(post.state.spec_delivered(c)
+                        =~= pre.state.spec_rx_buf(c).subrange(0, off + consumed as int));
+                    assert(spec_stream(post.delivered, c) =~= post.state.spec_delivered(c));
                 }
                 Input::Read { connection, bytes } => {
-                    if c == connection {
-                        let off = pre.state.spec_rx_off(c) as int;
-                        assert((pre.state.spec_rx_buf(c) + bytes@).subrange(0, off)
-                            =~= pre.state.spec_rx_buf(c).subrange(0, off));
-                    } else {
+                    let off = pre.state.spec_rx_off(c) as int;
+                    assert((pre.state.spec_rx_buf(c) + bytes@).subrange(0, off)
+                        =~= pre.state.spec_rx_buf(c).subrange(0, off));
+                }
+                Input::Respond { bytes, .. } => {
+                    if bytes@.len() == 0 {
                         assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
                     }
                 }
-                Input::Accept { connection,.. }
-                | Input::Connect { connection,.. }
-                | Input::Written { connection,.. }
-                | Input::WriteError { connection }
-                | Input::Close { connection } => {
-                    if c != connection {
-                        assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
-                    }
-                }
-                Input::Respond { connection, bytes,.. } => {
-                    if bytes@.len() == 0 || c != connection {
-                        assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
-                    }
-                }
-                Input::AcceptStart {.. }
-                | Input::AcceptNeedMore {.. }
-                | Input::DaemonExecStart
-                | Input::DaemonExecFinish
-                | Input::LoseEngine
-                | Input::RestartEngine
-                | Input::Take {.. }
-                | Input::Untake {.. }
-                | Input::StopIntake
-                | Input::ResumeIntake => {
-                    assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
-                }
+                _ => {}
             }
         }
     };
@@ -4536,56 +5213,37 @@ pub proof fn lemma_conn_next_preserves_inv(
         assert(spec_stream(pre.written, c) == pre.state.spec_written(c));
         if Connections::spec_stutter_fault(pre.state, post.state) {
             assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
+        } else if spec_touched(input) != Some(c) {
+            lemma_untouched_unchanged(pre.state, post.state, input, c);
+            match input {
+                Input::AcceptCommit(_) | Input::Written(_) => {
+                    assert(spec_stream(post.written, c) == spec_stream(pre.written, c));
+                }
+                _ => {}
+            }
         } else {
             match input {
-                Input::Written { connection, count } => {
-                    if c == connection {
-                        let off = pre.state.spec_tx_off(c) as int;
-                        let chunk = pre.state.spec_tx_buf(c).subrange(off, off + count as int);
-                        lemma_concat_subrange(pre.state.spec_tx_buf(c), off, count as int);
-                        assert(post.written.dom().contains(c));
-                        assert(spec_stream(post.written, c) =~= spec_stream(pre.written, c) + chunk);
-                        assert(post.state.spec_written(c)
-                            =~= pre.state.spec_tx_buf(c).subrange(0, off + count as int));
-                        assert(spec_stream(post.written, c) =~= post.state.spec_written(c));
-                    } else {
-                        assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
-                        assert(spec_stream(post.written, c) == spec_stream(pre.written, c));
-                    }
+                Input::Written(written) => {
+                    let count = written.count;
+                    let off = pre.state.spec_tx_off(c) as int;
+                    let chunk = pre.state.spec_tx_buf(c).subrange(off, off + count as int);
+                    lemma_concat_subrange(pre.state.spec_tx_buf(c), off, count as int);
+                    assert(post.written.dom().contains(c));
+                    assert(spec_stream(post.written, c) =~= spec_stream(pre.written, c) + chunk);
+                    assert(post.state.spec_written(c)
+                        =~= pre.state.spec_tx_buf(c).subrange(0, off + count as int));
+                    assert(spec_stream(post.written, c) =~= post.state.spec_written(c));
                 }
-                Input::Respond { connection, bytes,.. } => {
+                Input::Respond { bytes, .. } => {
                     if bytes@.len() == 0 {
                         assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
-                    } else if c == connection {
+                    } else {
                         let off = pre.state.spec_tx_off(c) as int;
                         assert((pre.state.spec_tx_buf(c) + bytes@).subrange(0, off)
                             =~= pre.state.spec_tx_buf(c).subrange(0, off));
-                    } else {
-                        assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
                     }
                 }
-                Input::Accept { connection,.. }
-                | Input::Connect { connection,.. }
-                | Input::Read { connection,.. }
-                | Input::AcceptCommit { connection,.. }
-                | Input::WriteError { connection }
-                | Input::Close { connection } => {
-                    if c != connection {
-                        assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
-                    }
-                }
-                Input::AcceptStart {.. }
-                | Input::AcceptNeedMore {.. }
-                | Input::DaemonExecStart
-                | Input::DaemonExecFinish
-                | Input::LoseEngine
-                | Input::RestartEngine
-                | Input::Take {.. }
-                | Input::Untake {.. }
-                | Input::StopIntake
-                | Input::ResumeIntake => {
-                    assert(Connections::spec_conn_unchanged(pre.state, post.state, c));
-                }
+                _ => {}
             }
         }
     };
@@ -4635,6 +5293,29 @@ pub proof fn lemma_conn_no_take_while_execing(pre: Connections, post: Connection
 {
 }
 
+/// C3 theorem across the process boundary: what [`Connections::snapshot`] hands over from a
+/// machine that keeps `inv` (its live connections and closed identity ranges, which it copies)
+/// is a handover `restore_entries` reproduces exactly (`spec_handed_over`), so the next image's
+/// machine holds every live connection with its offsets and buffered bytes and every closed
+/// identity of the image that executed it.
+proof fn lemma_inv_hands_over(m: Connections)
+    requires
+        m.inv(),
+    ensures
+        spec_handed_over(m.connections@, m.closed_ranges@),
+{
+    assert forall|i: int| 0 <= i < m.connections@.len() implies {
+        let r = (#[trigger] m.connections@[i]).1;
+        &&& r.state == ConnState::Open
+        &&& (r.rx_off as int) + r.rx_buf@.len() <= usize::MAX as int
+        &&& (r.tx_off as int) + r.tx_buf@.len() <= usize::MAX as int
+        &&& !ranges_contains(m.closed_ranges@, m.connections@[i].0)
+    } by {
+        m.lemma_inv_conn_at(i);
+        lemma_conns_map_at(m.connections@, i);
+    };
+}
+
 } // verus!
 
 // ---------------------------------------------------------------------------
@@ -4655,6 +5336,7 @@ impl fmt::Debug for Connections {
 .field("loss_count", &self.loss_count)
 .field("accept_flight", &self.accept_flight)
 .field("outputs", &self.outputs)
+.field("refused", &self.refused)
 .finish()
     }
 }
@@ -4671,6 +5353,7 @@ impl PartialEq for Connections {
             && self.loss_count == other.loss_count
             && self.accept_flight == other.accept_flight
             && self.outputs == other.outputs
+            && self.refused == other.refused
     }
 }
 
@@ -4720,6 +5403,14 @@ impl fmt::Display for ConnectionFault {
             } => write!(
                 f,
                 "socket write on connection {connection} reported {requested} bytes with only {available} pending"
+            ),
+            Self::WriteOffsetMismatch {
+                connection,
+                expected,
+                found,
+            } => write!(
+                f,
+                "socket write on connection {connection} answered offset {found}, expected {expected}"
             ),
             Self::NothingPendingToWrite(id) => {
                 write!(f, "write error on connection {id} with no pending bytes")
@@ -4803,6 +5494,10 @@ impl IntoIterator for ListenerSet {
 pub struct HandoffSnapshot {
     pub listeners: Vec<ListenerId>,
     pub connections: BTreeMap<ConnId, ConnectionRecord>,
+    /// Coalesced inclusive ranges `[lo, hi]` of closed connection identities, which the next
+    /// image never reuses.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    pub closed: Vec<(ConnId, ConnId)>,
     pub exec_count: u64,
     pub engine_alive: bool,
     pub engine_gen: EngineGen,
@@ -4816,11 +5511,16 @@ impl Connections {
         Self::from_listeners(listeners.into_iter().collect())
     }
 
-    /// Captures the daemon's durable state for an in-place `exec` handover.
-    pub fn snapshot(&self) -> HandoffSnapshot {
+    /// The daemon's durable state for the next image of the exec `handover` holds: the
+    /// listeners, every live connection with its offsets and unconsumed/unwritten bytes, the
+    /// closed connection identities, and the exec, engine and loss counters. Only a machine
+    /// held for a handover is handed over.
+    pub fn snapshot(&self, handover: &Handover) -> HandoffSnapshot {
+        debug_assert_eq!(handover.exec_count, self.exec_count);
         HandoffSnapshot {
             listeners: self.listeners.clone(),
             connections: self.connections.iter().cloned().collect(),
+            closed: self.closed_ranges.clone(),
             exec_count: self.exec_count,
             engine_alive: self.engine_alive,
             engine_gen: self.engine_gen,
@@ -4828,17 +5528,381 @@ impl Connections {
         }
     }
 
-    /// Restores the machine in the new daemon image during `exec` handover (`execing = true`),
-    /// ready for [`Input::DaemonExecFinish`].
-    pub fn restore(snapshot: HandoffSnapshot) -> Self {
-        Self::restore_entries(
+    /// Restores the machine in the new daemon image during `exec` handover (`execing = true`,
+    /// intake stopped), beside the [`Resumed`] whose [`Resumed::finished`] reports the image's
+    /// adoption of the handed descriptors ([`Input::DaemonExecFinish`]). Restoring a
+    /// [`Self::snapshot`] of a machine yields that machine's listeners, live connections with
+    /// their offsets and buffered bytes, closed identities and counters exactly
+    /// (`restore_entries`, `lemma_inv_hands_over`); no accept is in flight and no output queued.
+    pub fn restore(snapshot: HandoffSnapshot) -> (Self, Resumed) {
+        let exec_count = snapshot.exec_count;
+        let machine = Self::restore_entries(
             snapshot.listeners,
             snapshot.connections.into_iter().collect(),
+            snapshot.closed,
             snapshot.exec_count,
             snapshot.engine_alive,
             snapshot.engine_gen,
             snapshot.loss_count,
-        )
+        );
+        (machine, Resumed { exec_count })
+    }
+}
+
+impl Grant {
+    /// The listener whose backlog the take is from.
+    pub fn listener(&self) -> ListenerId {
+        self.listener
+    }
+
+    /// The OS backend took `connection` (an identity it never used) under this take.
+    pub fn accepted(self, connection: ConnId) -> Input {
+        Input::Accept(Accepting {
+            listener: self.listener,
+            connection,
+        })
+    }
+
+    /// The OS backend took no connection under this take.
+    pub fn untaken(self) -> Input {
+        Input::Untake(Untaken {
+            listener: self.listener,
+        })
+    }
+}
+
+impl Accepted {
+    pub fn listener(&self) -> ListenerId {
+        self.listener
+    }
+
+    pub fn connection(&self) -> ConnId {
+        self.connection
+    }
+}
+
+impl Dial {
+    pub fn connection(&self) -> ConnId {
+        self.connection
+    }
+
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+}
+
+impl Call {
+    pub fn connection(&self) -> ConnId {
+        self.connection
+    }
+
+    /// The engine generation the call runs under.
+    pub fn generation(&self) -> EngineGen {
+        self.generation
+    }
+
+    /// The cumulative offset of the call's first byte in the connection's receive stream.
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    /// The unread bytes the call hands to `Handler::accept`.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// `Handler::accept` needs more bytes: the call consumed none.
+    pub fn need_more(self) -> Input {
+        Input::AcceptNeedMore(NeedMore {
+            connection: self.connection,
+            generation: self.generation,
+        })
+    }
+
+    /// `Handler::accept` consumed `consumed` bytes from the front of the call's bytes.
+    pub fn commit(self, consumed: usize) -> Input {
+        Input::AcceptCommit(Commit {
+            connection: self.connection,
+            generation: self.generation,
+            consumed,
+        })
+    }
+}
+
+impl Delivered {
+    pub fn connection(&self) -> ConnId {
+        self.connection
+    }
+
+    /// The cumulative offset of the committed bytes in the connection's receive stream.
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Write {
+    pub fn connection(&self) -> ConnId {
+        self.connection
+    }
+
+    /// The cumulative offset of the write's first byte in the connection's send stream.
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The socket wrote the first `count` bytes of this write (at most its bytes): the report of
+    /// them, and the write of the bytes it left, if any, which the OS backend goes on with.
+    pub fn wrote(self, count: usize) -> (Input, Option<Write>) {
+        let count = count.min(self.bytes.len());
+        let written = Input::Written(Written {
+            connection: self.connection,
+            offset: self.offset,
+            count,
+        });
+        let rest = (count < self.bytes.len()).then(|| Write {
+            connection: self.connection,
+            offset: self.offset + count,
+            bytes: self.bytes[count..].to_vec(),
+        });
+        (written, rest)
+    }
+
+    /// The socket failed to write this write's bytes.
+    pub fn failed(self) -> Input {
+        Input::WriteError(WriteFailed {
+            connection: self.connection,
+        })
+    }
+}
+
+impl Close {
+    pub fn connection(&self) -> ConnId {
+        self.connection
+    }
+}
+
+impl Handover {
+    /// The exec this handover is of, counted from the deployment's first image.
+    pub fn exec_count(&self) -> u64 {
+        self.exec_count
+    }
+
+    /// The exec did not replace this image, which goes on with the machine it handed over.
+    pub fn failed(self) -> Input {
+        Input::DaemonExecCancel(Cancelled {
+            exec_count: self.exec_count,
+        })
+    }
+}
+
+impl Resumed {
+    /// The exec this machine was handed over by.
+    pub fn exec_count(&self) -> u64 {
+        self.exec_count
+    }
+
+    /// The next image adopted every descriptor the handover named and goes on with the machine.
+    pub fn finished(self) -> Input {
+        Input::DaemonExecFinish(Finishing {
+            exec_count: self.exec_count,
+        })
+    }
+}
+
+// What a response states, for the traces that record it; none of these makes one.
+
+impl Untaken {
+    pub fn listener(&self) -> ListenerId {
+        self.listener
+    }
+}
+
+impl Accepting {
+    pub fn listener(&self) -> ListenerId {
+        self.listener
+    }
+
+    pub fn connection(&self) -> ConnId {
+        self.connection
+    }
+}
+
+impl NeedMore {
+    pub fn connection(&self) -> ConnId {
+        self.connection
+    }
+
+    pub fn generation(&self) -> EngineGen {
+        self.generation
+    }
+}
+
+impl Commit {
+    pub fn connection(&self) -> ConnId {
+        self.connection
+    }
+
+    pub fn generation(&self) -> EngineGen {
+        self.generation
+    }
+
+    pub fn consumed(&self) -> usize {
+        self.consumed
+    }
+}
+
+impl Written {
+    pub fn connection(&self) -> ConnId {
+        self.connection
+    }
+
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
+}
+
+impl WriteFailed {
+    pub fn connection(&self) -> ConnId {
+        self.connection
+    }
+}
+
+impl Finishing {
+    pub fn exec_count(&self) -> u64 {
+        self.exec_count
+    }
+}
+
+impl Cancelled {
+    pub fn exec_count(&self) -> u64 {
+        self.exec_count
+    }
+}
+
+/// Inputs and outputs as a recorded trace states them, for replaying traces and checking them
+/// against the model. Verification builds only: a serving backend obtains every response by
+/// consuming the output it answers, and every permit from the machine.
+#[cfg(any(test, feature = "verification"))]
+pub mod recorded {
+    use super::*;
+
+    pub fn untake(listener: ListenerId) -> Input {
+        Input::Untake(Untaken { listener })
+    }
+
+    pub fn accept(listener: ListenerId, connection: ConnId) -> Input {
+        Input::Accept(Accepting {
+            listener,
+            connection,
+        })
+    }
+
+    pub fn need_more(connection: ConnId, generation: EngineGen) -> Input {
+        Input::AcceptNeedMore(NeedMore {
+            connection,
+            generation,
+        })
+    }
+
+    pub fn commit(connection: ConnId, generation: EngineGen, consumed: usize) -> Input {
+        Input::AcceptCommit(Commit {
+            connection,
+            generation,
+            consumed,
+        })
+    }
+
+    pub fn written(connection: ConnId, offset: usize, count: usize) -> Input {
+        Input::Written(Written {
+            connection,
+            offset,
+            count,
+        })
+    }
+
+    pub fn write_error(connection: ConnId) -> Input {
+        Input::WriteError(WriteFailed { connection })
+    }
+
+    pub fn exec_finish(exec_count: u64) -> Input {
+        Input::DaemonExecFinish(Finishing { exec_count })
+    }
+
+    pub fn exec_cancel(exec_count: u64) -> Input {
+        Input::DaemonExecCancel(Cancelled { exec_count })
+    }
+
+    pub fn grant(listener: ListenerId) -> Output {
+        Output::Grant(Grant { listener })
+    }
+
+    pub fn accepted(listener: ListenerId, connection: ConnId) -> Output {
+        Output::Accepted(Accepted {
+            listener,
+            connection,
+        })
+    }
+
+    pub fn dial(connection: ConnId, address: String) -> Output {
+        Output::Connect(Dial {
+            connection,
+            address,
+        })
+    }
+
+    pub fn call(
+        connection: ConnId,
+        generation: EngineGen,
+        offset: usize,
+        bytes: Vec<u8>,
+    ) -> Output {
+        Output::Call(Call {
+            connection,
+            generation,
+            offset,
+            bytes,
+        })
+    }
+
+    pub fn delivered(connection: ConnId, offset: usize, bytes: Vec<u8>) -> Output {
+        Output::Delivered(Delivered {
+            connection,
+            offset,
+            bytes,
+        })
+    }
+
+    pub fn write(connection: ConnId, offset: usize, bytes: Vec<u8>) -> Output {
+        Output::Write(Write {
+            connection,
+            offset,
+            bytes,
+        })
+    }
+
+    pub fn close(connection: ConnId) -> Output {
+        Output::Close(Close { connection })
+    }
+
+    pub fn handover(exec_count: u64) -> Output {
+        Output::Handover(Handover { exec_count })
+    }
+
+    /// The handover permit of `exec_count`, for snapshotting a machine a trace replays.
+    pub fn handover_permit(exec_count: u64) -> Handover {
+        Handover { exec_count }
     }
 }
 
@@ -4847,23 +5911,232 @@ mod tests {
     use super::*;
     use crate::machine::{drain, replay};
 
+    /// The one output `machine` queued.
+    fn only(machine: &mut Connections) -> Output {
+        let mut outputs = drain(machine);
+        assert_eq!(outputs.len(), 1, "one output, got {outputs:?}");
+        outputs.pop().unwrap()
+    }
+
+    /// Accepts `connection` from `listener`'s backlog through the take's grant.
+    fn open(machine: &mut Connections, listener: ListenerId, connection: ConnId) {
+        machine.take(Input::Take { listener });
+        let Output::Grant(grant) = only(machine) else {
+            panic!("a take is answered with a grant");
+        };
+        machine.take(grant.accepted(connection));
+        let _ = drain(machine);
+    }
+
+    /// The handover of an exec, held once the intake stopped.
+    fn hand_over(machine: &mut Connections) -> Handover {
+        machine.take(Input::StopIntake);
+        machine.take(Input::DaemonExecStart);
+        let Output::Handover(handover) = only(machine) else {
+            panic!("an exec's start is answered with a handover");
+        };
+        handover
+    }
+
+    /// An exec whose handover began and did not replace the image gives the image its machine
+    /// back: every connection, offset and buffered byte as it was, the queued response bytes
+    /// handed to the writers again from the committed offset, reading and committing allowed
+    /// again, and the intake back once the exec's stop resumes it.
+    #[test]
+    fn an_exec_that_does_not_happen_gives_the_machine_back() {
+        let mut machine = Connections::new([1]);
+        open(&mut machine, 1, 5);
+        machine.take(Input::Read {
+            connection: 5,
+            bytes: b"GET / HTTP/1.1\r\n".to_vec(),
+        });
+        machine.take(Input::Respond {
+            connection: 5,
+            generation: 0,
+            bytes: b"HTTP/1.1 200 OK\r\n\r\nbody".to_vec(),
+        });
+        let Output::Write(write) = only(&mut machine) else {
+            panic!("a response is answered with a write");
+        };
+        // The socket wrote the response's head before the exec stopped its writer.
+        let (written, rest) = write.wrote(19);
+        machine.take(written);
+        let _ = drain(&mut machine);
+        assert!(rest.is_some());
+
+        let handover = hand_over(&mut machine);
+        // While the handover holds the machine nothing reads or writes: the next image would
+        // resume from what the handover states.
+        machine.take(Input::Read {
+            connection: 5,
+            bytes: b"host: x\r\n\r\n".to_vec(),
+        });
+        assert_eq!(
+            drain(&mut machine),
+            vec![Output::Fault(ConnectionFault::ExecInProgress)]
+        );
+
+        machine.take(handover.failed());
+        assert_eq!(
+            drain(&mut machine),
+            vec![
+                Output::ExecCancelled { exec_count: 1 },
+                recorded::write(5, 19, b"body".to_vec()),
+            ]
+        );
+        assert!(!machine.execing());
+        assert_eq!(machine.unread(5), b"GET / HTTP/1.1\r\n");
+        assert_eq!(machine.tx_off(5), 19);
+
+        // Bytes that waited in the socket meanwhile are read now.
+        machine.take(Input::Read {
+            connection: 5,
+            bytes: b"host: x\r\n\r\n".to_vec(),
+        });
+        assert!(drain(&mut machine).is_empty());
+        assert_eq!(machine.unread(5), b"GET / HTTP/1.1\r\nhost: x\r\n\r\n");
+
+        // The intake stays stopped until the exec's stop gives the listeners back.
+        machine.take(Input::Take { listener: 1 });
+        assert_eq!(
+            drain(&mut machine),
+            vec![Output::Fault(ConnectionFault::IntakeStopped)]
+        );
+        machine.take(Input::ResumeIntake);
+        machine.take(Input::Take { listener: 1 });
+        assert_eq!(drain(&mut machine), vec![recorded::grant(1)]);
+
+        // A cancellation of the handover already cancelled answers nothing.
+        let refused = machine.refusals();
+        machine.take(recorded::exec_cancel(1));
+        assert_eq!(
+            drain(&mut machine),
+            vec![Output::Fault(ConnectionFault::NotExecing)]
+        );
+        assert_eq!(machine.refusals(), refused + 1);
+        assert!(machine.invariants_hold());
+    }
+
+    /// The next image's machine holds what the handover handed over: every listener, every live
+    /// connection with its offsets and buffered bytes, every closed identity (never reused), and
+    /// the counters.
+    #[test]
+    fn restore_reproduces_the_handed_over_machine() {
+        let mut machine = Connections::new([1, 2]);
+        for connection in 1..=4 {
+            open(&mut machine, 1, connection);
+        }
+        machine.take(Input::Close { connection: 2 });
+        machine.take(Input::Close { connection: 3 });
+        machine.take(Input::Read {
+            connection: 1,
+            bytes: b"abcdef".to_vec(),
+        });
+        machine.take(Input::AcceptStart {
+            connection: 1,
+            len: 6,
+        });
+        let _ = drain(&mut machine);
+        machine.take(recorded::commit(1, 0, 2));
+        machine.take(Input::Respond {
+            connection: 4,
+            generation: 0,
+            bytes: b"xyz".to_vec(),
+        });
+        machine.take(recorded::written(4, 0, 1));
+        machine.take(Input::LoseEngine);
+        machine.take(Input::RestartEngine);
+        let _ = drain(&mut machine);
+
+        let handover = hand_over(&mut machine);
+        let (mut resumed, adopted) = Connections::restore(machine.snapshot(&handover));
+        assert_eq!(adopted.exec_count(), handover.exec_count());
+        assert!(resumed.execing());
+        assert_eq!(resumed.listeners(), machine.listeners());
+        assert_eq!(resumed.open_connections(), machine.open_connections());
+        for connection in 0..=5 {
+            assert_eq!(resumed.state(connection), machine.state(connection));
+            assert_eq!(resumed.rx_off(connection), machine.rx_off(connection));
+            assert_eq!(resumed.unread(connection), machine.unread(connection));
+            assert_eq!(resumed.tx_off(connection), machine.tx_off(connection));
+            assert_eq!(
+                resumed.pending_write(connection),
+                machine.pending_write(connection)
+            );
+        }
+        assert_eq!(resumed.exec_count(), machine.exec_count());
+        assert_eq!(resumed.engine_alive(), machine.engine_alive());
+        assert_eq!(resumed.engine_gen(), machine.engine_gen());
+        assert_eq!(resumed.loss_count(), machine.loss_count());
+        assert!(resumed.invariants_hold());
+
+        resumed.take(adopted.finished());
+        let _ = drain(&mut resumed);
+        // A closed identity stays closed in the next image.
+        resumed.take(Input::Take { listener: 1 });
+        resumed.take(recorded::accept(1, 3));
+        assert_eq!(
+            drain(&mut resumed),
+            vec![
+                recorded::grant(1),
+                Output::Fault(ConnectionFault::ConnectionAlreadyUsed(3)),
+            ]
+        );
+    }
+
+    /// A response that answers nothing the machine asked for (a write report replayed, one at an
+    /// offset it never handed, a commit with no call outstanding) is refused, counted, and
+    /// changes nothing.
+    #[test]
+    fn a_response_the_machine_did_not_ask_for_changes_nothing() {
+        let mut machine = Connections::new([1]);
+        open(&mut machine, 1, 1);
+        machine.take(Input::Respond {
+            connection: 1,
+            generation: 0,
+            bytes: b"0123456789".to_vec(),
+        });
+        let Output::Write(write) = only(&mut machine) else {
+            panic!("a response is answered with a write");
+        };
+        let (written, _rest) = write.wrote(4);
+        machine.take(written.clone());
+        let _ = drain(&mut machine);
+        assert_eq!(machine.tx_off(1), 4);
+
+        // The same report again, a report at an offset never handed, and a commit no call asked
+        // for.
+        for response in [
+            written,
+            recorded::written(1, 7, 1),
+            recorded::commit(1, 0, 1),
+        ] {
+            machine.take(response);
+        }
+        let refused = drain(&mut machine);
+        assert_eq!(refused.len(), 3);
+        assert!(
+            refused
+                .iter()
+                .all(|output| matches!(output, Output::Fault(_)))
+        );
+        assert_eq!(machine.refusals(), 3);
+        assert_eq!(machine.tx_off(1), 4);
+        assert_eq!(machine.pending_write(1), b"456789");
+        assert!(machine.invariants_hold());
+    }
+
     /// C1: inbound bytes are delivered to `Handler::accept` in order, exactly once, even when
     /// partial reads trigger `AcceptNeedMore` before a full request completes.
     #[test]
     fn c1_inbound_bytes_delivered_in_order_once() {
         let mut machine = Connections::new([1]);
         machine.take(Input::Take { listener: 1 });
-        machine.take(Input::Accept {
-            listener: 1,
-            connection: 10,
-        });
-        assert_eq!(
-            drain(&mut machine),
-            vec![Output::Accepted {
-                listener: 1,
-                connection: 10,
-            }]
-        );
+        let Output::Grant(grant) = only(&mut machine) else {
+            panic!("a take is answered with a grant");
+        };
+        machine.take(grant.accepted(10));
+        assert_eq!(drain(&mut machine), vec![recorded::accepted(1, 10)]);
 
         // Partial HTTP request arrives.
         machine.take(Input::Read {
@@ -4874,10 +6147,11 @@ mod tests {
             connection: 10,
             len: 7,
         });
-        machine.take(Input::AcceptNeedMore {
-            connection: 10,
-            generation: 0,
-        });
+        let Output::Call(call) = only(&mut machine) else {
+            panic!("an accept start is answered with a call");
+        };
+        assert_eq!(call.bytes(), b"GET /he");
+        machine.take(call.need_more());
         assert!(drain(&mut machine).is_empty());
         assert_eq!(machine.rx_off(10), 0);
         assert_eq!(machine.unread(10), b"GET /he");
@@ -4892,18 +6166,17 @@ mod tests {
             connection: 10,
             len: 31,
         });
-        machine.take(Input::AcceptCommit {
-            connection: 10,
-            generation: 0,
-            consumed: 24,
-        });
+        let Output::Call(call) = only(&mut machine) else {
+            panic!("an accept start is answered with a call");
+        };
+        machine.take(call.commit(24));
         assert_eq!(
             drain(&mut machine),
-            vec![Output::Delivered {
-                connection: 10,
-                offset: 0,
-                bytes: b"GET /health HTTP/1.1\r\n\r\n".to_vec(),
-            }]
+            vec![recorded::delivered(
+                10,
+                0,
+                b"GET /health HTTP/1.1\r\n\r\n".to_vec()
+            )]
         );
         assert_eq!(machine.rx_off(10), 24);
         assert_eq!(machine.rx_buf(10), b"GET /v1");
@@ -4922,10 +6195,7 @@ mod tests {
         });
         assert_eq!(
             drain(&mut machine),
-            vec![Output::Connect {
-                connection: 7,
-                address: "127.0.0.1:2379".to_owned(),
-            }]
+            vec![recorded::dial(7, "127.0.0.1:2379".to_owned())]
         );
 
         machine.take(Input::Respond {
@@ -4935,18 +6205,15 @@ mod tests {
         });
         assert_eq!(
             drain(&mut machine),
-            vec![Output::Write {
-                connection: 7,
-                offset: 0,
-                bytes: b"HTTP/1.1 200 OK\r\n\r\nhello".to_vec(),
-            }]
+            vec![recorded::write(
+                7,
+                0,
+                b"HTTP/1.1 200 OK\r\n\r\nhello".to_vec()
+            )]
         );
 
         // Partial OS socket write flushes only the prefix and drains it from runtime `tx_buf`.
-        machine.take(Input::Written {
-            connection: 7,
-            count: 19,
-        });
+        machine.take(recorded::written(7, 0, 19));
         assert_eq!(
             drain(&mut machine),
             vec![Output::Flushed {
@@ -4960,8 +6227,8 @@ mod tests {
         assert_eq!(machine.pending_write(7), b"hello");
 
         // Write error on the remaining 5 bytes must close and evict the connection.
-        machine.take(Input::WriteError { connection: 7 });
-        assert_eq!(drain(&mut machine), vec![Output::Close { connection: 7 }]);
+        machine.take(recorded::write_error(7));
+        assert_eq!(drain(&mut machine), vec![recorded::close(7)]);
         assert_eq!(machine.state(7), ConnState::Closed);
         assert_eq!(machine.live_count(), 0);
         assert!(machine.pending_write(7).is_empty());
@@ -4974,10 +6241,7 @@ mod tests {
     fn c3_daemon_exec_preserves_listeners_connections_and_buffers() {
         let mut machine = Connections::new([1, 2]);
         machine.take(Input::Take { listener: 1 });
-        machine.take(Input::Accept {
-            listener: 1,
-            connection: 42,
-        });
+        machine.take(recorded::accept(1, 42));
         machine.take(Input::Read {
             connection: 42,
             bytes: b"POST /v1/chat/completions".to_vec(),
@@ -4992,10 +6256,12 @@ mod tests {
         machine.take(Input::StopIntake);
 
         machine.take(Input::DaemonExecStart);
-        assert_eq!(
-            drain(&mut machine),
-            vec![Output::ExecStarted { exec_count: 1 }]
-        );
+        let mut started = drain(&mut machine);
+        let Some(Output::Handover(handover)) = started.pop() else {
+            panic!("an exec's start is answered with a handover");
+        };
+        assert!(started.is_empty());
+        assert_eq!(handover.exec_count(), 1);
 
         // Operations while execing are refused without mutating state.
         machine.take(Input::Read {
@@ -5009,19 +6275,15 @@ mod tests {
         assert_eq!(machine.rx_buf(42), b"POST /v1/chat/completions");
 
         // Snapshot and restore in the new daemon image.
-        let snapshot = machine.snapshot();
-        let mut resumed = Connections::restore(snapshot);
+        let snapshot = machine.snapshot(&handover);
+        let (mut resumed, adopted) = Connections::restore(snapshot);
         assert!(resumed.execing());
-        resumed.take(Input::DaemonExecFinish);
+        resumed.take(adopted.finished());
         assert_eq!(
             drain(&mut resumed),
             vec![
                 Output::ExecFinished { exec_count: 1 },
-                Output::Write {
-                    connection: 42,
-                    offset: 0,
-                    bytes: b"HTTP/1.1 200 OK\r\n\r\n".to_vec(),
-                },
+                recorded::write(42, 0, b"HTTP/1.1 200 OK\r\n\r\n".to_vec()),
             ]
         );
         assert_eq!(resumed.listeners(), &BTreeSet::from([1, 2]));
@@ -5038,10 +6300,7 @@ mod tests {
     fn c3_engine_loss_preserves_bytes_and_rejects_stale_generation() {
         let mut machine = Connections::new([1]);
         machine.take(Input::Take { listener: 1 });
-        machine.take(Input::Accept {
-            listener: 1,
-            connection: 9,
-        });
+        machine.take(recorded::accept(1, 9));
         machine.take(Input::Read {
             connection: 9,
             bytes: b"abcdef".to_vec(),
@@ -5050,11 +6309,7 @@ mod tests {
             connection: 9,
             len: 3,
         });
-        machine.take(Input::AcceptCommit {
-            connection: 9,
-            generation: 0,
-            consumed: 3,
-        });
+        machine.take(recorded::commit(9, 0, 3));
         // Start a second accept that is in flight when the engine dies.
         machine.take(Input::AcceptStart {
             connection: 9,
@@ -5075,11 +6330,7 @@ mod tests {
         assert_eq!(machine.unread(9), b"def");
 
         // Stale commit while dead is rejected.
-        machine.take(Input::AcceptCommit {
-            connection: 9,
-            generation: 0,
-            consumed: 3,
-        });
+        machine.take(recorded::commit(9, 0, 3));
         assert_eq!(
             drain(&mut machine),
             vec![Output::Fault(ConnectionFault::EngineNotAlive)]
@@ -5097,13 +6348,13 @@ mod tests {
             connection: 9,
             len: 3,
         });
+        assert_eq!(
+            drain(&mut machine),
+            vec![recorded::call(9, 1, 3, b"def".to_vec())]
+        );
 
         // Stale commit and stale respond from generation 0 are refused; state is untouched.
-        machine.take(Input::AcceptCommit {
-            connection: 9,
-            generation: 0,
-            consumed: 3,
-        });
+        machine.take(recorded::commit(9, 0, 3));
         machine.take(Input::Respond {
             connection: 9,
             generation: 0,
@@ -5128,18 +6379,10 @@ mod tests {
         assert!(machine.tx_buf(9).is_empty());
 
         // Generation 1 commits cleanly.
-        machine.take(Input::AcceptCommit {
-            connection: 9,
-            generation: 1,
-            consumed: 3,
-        });
+        machine.take(recorded::commit(9, 1, 3));
         assert_eq!(
             drain(&mut machine),
-            vec![Output::Delivered {
-                connection: 9,
-                offset: 3,
-                bytes: b"def".to_vec(),
-            }]
+            vec![recorded::delivered(9, 3, b"def".to_vec())]
         );
         assert_eq!(machine.rx_off(9), 6);
         assert!(machine.unread(9).is_empty());
@@ -5163,15 +6406,9 @@ mod tests {
 
         let inputs = vec![
             Input::Take { listener: 1 },
-            Input::Accept {
-                listener: 1,
-                connection: 1,
-            },
+            recorded::accept(1, 1),
             Input::Take { listener: 2 },
-            Input::Accept {
-                listener: 2,
-                connection: 2,
-            },
+            recorded::accept(2, 2),
             Input::Read {
                 connection: 1,
                 bytes: b"part1-".to_vec(),
@@ -5182,12 +6419,8 @@ mod tests {
             },
             Input::StopIntake,
             Input::DaemonExecStart,
-            Input::DaemonExecFinish,
-            Input::AcceptCommit {
-                connection: 1,
-                generation: 0,
-                consumed: 4,
-            },
+            recorded::exec_finish(1),
+            recorded::commit(1, 0, 4),
             Input::Read {
                 connection: 1,
                 bytes: b"part2".to_vec(),
@@ -5197,35 +6430,20 @@ mod tests {
                 generation: 0,
                 bytes: b"resp1".to_vec(),
             },
-            Input::Written {
-                connection: 1,
-                count: 2,
-            },
+            recorded::written(1, 0, 2),
             Input::AcceptStart {
                 connection: 1,
                 len: 7,
             },
             Input::LoseEngine,
-            Input::AcceptCommit {
-                connection: 1,
-                generation: 0,
-                consumed: 7,
-            },
+            recorded::commit(1, 0, 7),
             Input::RestartEngine,
             Input::AcceptStart {
                 connection: 1,
                 len: 7,
             },
-            Input::AcceptCommit {
-                connection: 1,
-                generation: 0,
-                consumed: 7,
-            },
-            Input::AcceptCommit {
-                connection: 1,
-                generation: 1,
-                consumed: 7,
-            },
+            recorded::commit(1, 0, 7),
+            recorded::commit(1, 1, 7),
             Input::Respond {
                 connection: 1,
                 generation: 1,
@@ -5233,17 +6451,14 @@ mod tests {
             },
             Input::StopIntake,
             Input::DaemonExecStart,
-            Input::DaemonExecFinish,
-            Input::Written {
-                connection: 1,
-                count: 9,
-            },
+            recorded::exec_finish(2),
+            recorded::written(1, 2, 9),
             Input::Respond {
                 connection: 2,
                 generation: 1,
                 bytes: b"boom".to_vec(),
             },
-            Input::WriteError { connection: 2 },
+            recorded::write_error(2),
             Input::Close { connection: 1 },
         ];
 
@@ -5292,13 +6507,11 @@ mod tests {
 
             for out in &outputs {
                 match out {
-                    Output::Delivered {
-                        connection, bytes,..
-                    } => {
+                    Output::Delivered(delivered) => {
                         obs_delivered
-.entry(*connection)
-.or_default()
-.extend_from_slice(bytes);
+                            .entry(delivered.connection())
+                            .or_default()
+                            .extend_from_slice(delivered.bytes());
                     }
                     Output::Flushed {
                         connection, bytes,..
@@ -5385,10 +6598,7 @@ mod tests {
 
         // 1. Keep one long-lived connection open across many pipelined commits/writes.
         machine.take(Input::Take { listener: 1 });
-        machine.take(Input::Accept {
-            listener: 1,
-            connection: 1,
-        });
+        machine.take(recorded::accept(1, 1));
         let _ = drain(&mut machine);
 
         for round in 0..64usize {
@@ -5406,11 +6616,7 @@ mod tests {
             });
             // Commit everything except the trailing 16-byte pipelined marker.
             let to_commit = unread_len - tail_marker.len();
-            machine.take(Input::AcceptCommit {
-                connection: 1,
-                generation: 0,
-                consumed: to_commit,
-            });
+            machine.take(recorded::commit(1, 0, to_commit));
             let _ = drain(&mut machine);
             assert_eq!(machine.rx_buf(1).len(), tail_marker.len());
             assert_eq!(machine.unread(1), &tail_marker);
@@ -5423,10 +6629,7 @@ mod tests {
             });
             let pending = machine.pending_write(1).len();
             let to_flush = if round == 0 { pending - 8 } else { pending };
-            machine.take(Input::Written {
-                connection: 1,
-                count: to_flush,
-            });
+            machine.take(recorded::written(1, machine.tx_off(1), to_flush));
             let _ = drain(&mut machine);
             let expected_pending = if round == 0 { 8 } else { 0 };
             assert_eq!(machine.tx_buf(1).len(), expected_pending);
@@ -5434,7 +6637,7 @@ mod tests {
         }
 
         // Snapshot during live traffic holds only connection 1 and its 16-byte unread tail.
-        let snap_live = machine.snapshot();
+        let snap_live = machine.snapshot(&recorded::handover_permit(machine.exec_count()));
         assert_eq!(snap_live.connections.len(), 1);
         assert_eq!(snap_live.connections[&1].rx_buf.len(), 16);
         assert_eq!(snap_live.connections[&1].tx_buf.len(), 0);
@@ -5450,10 +6653,7 @@ mod tests {
         // 2. Open, transfer 4 KiB each direction, and close 1,000 more connections (IDs 2..=1001).
         for cid in 2u64..=1001 {
             machine.take(Input::Take { listener: 1 });
-            machine.take(Input::Accept {
-                listener: 1,
-                connection: cid,
-            });
+            machine.take(recorded::accept(1, cid));
             machine.take(Input::Read {
                 connection: cid,
                 bytes: req_payload.clone(),
@@ -5462,11 +6662,7 @@ mod tests {
                 connection: cid,
                 len: req_payload.len(),
             });
-            machine.take(Input::AcceptCommit {
-                connection: cid,
-                generation: 0,
-                consumed: req_payload.len(),
-            });
+            machine.take(recorded::commit(cid, 0, req_payload.len()));
             assert!(machine.rx_buf(cid).is_empty());
             assert_eq!(machine.connections[0].1.rx_buf.capacity(), 0);
 
@@ -5475,10 +6671,7 @@ mod tests {
                 generation: 0,
                 bytes: resp_payload.clone(),
             });
-            machine.take(Input::Written {
-                connection: cid,
-                count: resp_payload.len(),
-            });
+            machine.take(recorded::written(cid, machine.tx_off(cid), resp_payload.len()));
             assert!(machine.tx_buf(cid).is_empty());
             assert_eq!(machine.connections[0].1.tx_buf.capacity(), 0);
 
@@ -5491,20 +6684,25 @@ mod tests {
         assert_eq!(machine.live_count(), 0);
         assert!(machine.open_connections().is_empty());
         assert_eq!(machine.closed_ranges, vec![(1, 1001)]);
-        assert!(machine.snapshot().connections.is_empty());
+        assert!(
+            machine
+                .snapshot(&recorded::handover_permit(machine.exec_count()))
+                .connections
+                .is_empty()
+        );
         assert!(machine.invariants_hold());
 
         // Closed IDs still report `Closed` and refuse reuse (`ConnectionAlreadyUsed`).
         for cid in [1u64, 500, 1001] {
             assert_eq!(machine.state(cid), ConnState::Closed);
             machine.take(Input::Take { listener: 1 });
-            machine.take(Input::Accept {
-                listener: 1,
-                connection: cid,
-            });
+            machine.take(recorded::accept(1, cid));
             assert_eq!(
                 drain(&mut machine),
-                vec![Output::Fault(ConnectionFault::ConnectionAlreadyUsed(cid))]
+                vec![
+                    recorded::grant(1),
+                    Output::Fault(ConnectionFault::ConnectionAlreadyUsed(cid)),
+                ]
             );
         }
         assert_eq!(machine.state(1002), ConnState::Unused);
