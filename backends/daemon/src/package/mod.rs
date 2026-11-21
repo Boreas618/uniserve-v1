@@ -614,17 +614,65 @@ pub(crate) fn uniserve_version() -> String {
     )
 }
 
-/// cargo: the one the process's environment names (`CARGO`), else rustup's in the user's home,
-/// else the one on the `PATH`.
-pub(crate) fn cargo() -> PathBuf {
-    std::env::var_os("CARGO")
-        .map(PathBuf::from)
-        .or_else(|| {
-            let home = std::env::var_os("HOME")?;
-            Some(PathBuf::from(home).join(".cargo/bin/cargo"))
-        })
-        .filter(|cargo| cargo.exists())
-        .unwrap_or_else(|| PathBuf::from("cargo"))
+/// The wall-clock limit of resolving a package's path packages (`cargo metadata`), which reads
+/// manifests and the local registry index alone.
+const METADATA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The memory limit of resolving a package's path packages.
+const METADATA_MEMORY: u64 = 4 << 30;
+
+/// `cargo metadata --offline` of the package in `directory`, whose workspace's lockfile is
+/// `lockfile`: cargo's response.
+///
+/// The daemon runs no program a package names (it is the root of trust that checks what every
+/// engine sends, so no package code runs in it), and cargo and rustup read
+/// programs from a package's files: `build.rustc-wrapper` and the like from the cargo
+/// configuration of the working directory and its parents, and a toolchain `path` from its
+/// `rust-toolchain.toml`. cargo therefore runs in a scratch directory of its own, whose parents
+/// hold no package, with the toolchain channel the package pins read by the base
+/// ([`compile::cargo`]); and it runs as a toolchain child ([`compile::child`]), within time and
+/// memory limits, writing nothing but the lockfile.
+fn metadata(directory: &Path, lockfile: &Path) -> anyhow::Result<Vec<u8>> {
+    let manifest = directory.join(MANIFEST);
+    // cargo writes the lockfile in place, so a workspace that has none gets an empty one first,
+    // which cargo reads as recording nothing.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lockfile)
+        .with_context(|| format!("creating {}", lockfile.display()))?;
+    let resolved = compile::cargo::child(directory, METADATA_TIMEOUT, METADATA_MEMORY)
+        .map_err(|error| anyhow::anyhow!(error))
+        .with_context(|| format!("resolving {}", manifest.display()))?
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--offline",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .stdout(compile::child::Sink::Capture)
+        .stderr(compile::child::Sink::Capture)
+        .writable_file(lockfile)
+        .run()
+        .context("running cargo metadata")?;
+    match resolved.outcome {
+        compile::child::Outcome::Exited(status) if status.success() => Ok(resolved.stdout),
+        compile::child::Outcome::Exited(_) => bail!(
+            "cargo metadata: {}",
+            String::from_utf8_lossy(&resolved.stderr).trim()
+        ),
+        compile::child::Outcome::TimedOut { limit, .. } => bail!(
+            "cargo metadata ran past its {} s limit, and every process of it was killed",
+            limit.as_secs()
+        ),
+        compile::child::Outcome::MemoryExceeded { observed, limit } => bail!(
+            "cargo metadata held {observed} bytes against its limit of {limit}, and every \
+             process of it was killed"
+        ),
+    }
 }
 
 /// Cached result of `cargo metadata --offline` for a root package directory: its workspace root,
@@ -731,27 +779,11 @@ fn resolve_path_graph(directory: &Path, base: &Path) -> anyhow::Result<(PathBuf,
         return Ok(hit);
     }
 
-    seed_lock(&workspace_root(base))?;
-    let output = Command::new(cargo())
-        .current_dir(directory)
-        .args([
-            "metadata",
-            "--format-version",
-            "1",
-            "--offline",
-            "--manifest-path",
-        ])
-        .arg(directory.join(MANIFEST))
-        .output()
-        .context("running cargo metadata")?;
-    if !output.status.success() {
-        bail!(
-            "cargo metadata: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
+    let root = workspace_root(base);
+    seed_lock(&root)?;
+    let response = metadata(directory, &root.join(LOCKFILE))?;
     let metadata: Metadata =
-        serde_json::from_slice(&output.stdout).context("reading cargo metadata's response")?;
+        serde_json::from_slice(&response).context("reading cargo metadata's response")?;
     let resolve = metadata
         .resolve
         .context("cargo metadata resolved no dependencies")?;
@@ -1296,22 +1328,8 @@ mod tests {
         let copy =
             service::module_source(&builtins.digest, Path::new(&builtins.directory)).unwrap();
         assert_ne!(copy, Path::new(&builtins.directory));
-        let loaded = Command::new(cargo())
-            .args([
-                "metadata",
-                "--format-version",
-                "1",
-                "--offline",
-                "--manifest-path",
-            ])
-            .arg(copy.join(MANIFEST))
-            .output()
-            .unwrap();
-        assert!(
-            loaded.status.success(),
-            "{}",
-            String::from_utf8_lossy(&loaded.stderr)
-        );
+        let lockfile = workspace_root(&copy).join(LOCKFILE);
+        metadata(&copy, &lockfile).unwrap();
     }
 
     /// A file of a package's `kernels` directory is a kernel source: digested apart, under the
@@ -1362,6 +1380,78 @@ mod tests {
                 .digest
         };
         assert_eq!(digest(&first), digest(&second));
+    }
+
+    /// The daemon runs no program a package names while it reads the package: neither the
+    /// `build.rustc-wrapper` its `.cargo/config.toml` names, which cargo runs
+    /// from a working directory under the package, nor the cargo of a toolchain its
+    /// `rust-toolchain.toml` names by `path`, which rustup runs; a toolchain named by a path is
+    /// refused.
+    #[test]
+    fn reading_a_package_runs_no_program_the_package_names() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let interface = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/uniserve");
+        let package = |extra: &[(&str, &str)]| {
+            let directory = tempfile::tempdir().unwrap();
+            let ran = directory.path().join("ran");
+            let program = format!(
+                "#!/bin/sh\necho \"$0 $*\" >> {}\nexec \"$@\"\n",
+                ran.display()
+            );
+            let toolchain = format!(
+                "[toolchain]\npath = \"{}\"\n",
+                directory.path().join("toolchain").display()
+            );
+            let mut files = vec![
+                ("wrapper.sh", program.as_str()),
+                ("toolchain/bin/cargo", program.as_str()),
+                ("toolchain/bin/rustc", program.as_str()),
+            ];
+            files.extend(extra.iter().map(|&(name, text)| match text {
+                "<toolchain path>" => (name, toolchain.as_str()),
+                text => (name, text),
+            }));
+            write_package(
+                directory.path(),
+                "d",
+                &format!(
+                    "model = \"m\"\n[dependencies]\nuniserve = {{ path = \"{}\" }}\n",
+                    interface.display()
+                ),
+                &files,
+            );
+            for name in ["wrapper.sh", "toolchain/bin/cargo", "toolchain/bin/rustc"] {
+                let path = directory.path().join(name);
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            (directory, ran)
+        };
+
+        let (wrapped, ran) = package(&[(
+            ".cargo/config.toml",
+            "[build]\nrustc-wrapper = \"./wrapper.sh\"\n",
+        )]);
+        let read = Package::read(&wrapped.path().to_string_lossy());
+        assert!(read.is_ok(), "{read:?}");
+        assert!(
+            !ran.exists(),
+            "the package's wrapper ran during the read: {}",
+            std::fs::read_to_string(&ran).unwrap_or_default()
+        );
+
+        let (pinned, ran) = package(&[("rust-toolchain.toml", "<toolchain path>")]);
+        let refused = Package::read(&pinned.path().to_string_lossy())
+            .expect_err("a toolchain named by a path is refused");
+        assert!(
+            format!("{refused:#}").contains("never a path"),
+            "{refused:#}"
+        );
+        assert!(
+            !ran.exists(),
+            "the package's cargo ran during the read: {}",
+            std::fs::read_to_string(&ran).unwrap_or_default()
+        );
     }
 
     /// The deployment's options are not its module's source: a package that depends on the

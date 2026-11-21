@@ -1055,6 +1055,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "clap",
+ "compile",
  "expect-test",
  "futures",
  "humantime",

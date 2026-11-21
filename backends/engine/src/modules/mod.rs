@@ -32,6 +32,11 @@ fn cache_io(path: impl Into<PathBuf>, source: io::Error) -> nn::Error {
 /// The cached `.wasm` artifact of the package of `digest`, keyed by the digest and the SDK's ABI
 /// identity (`uniserve::abi::IDENTITY`), when `digest` is a non-empty hex digest: no process
 /// reads a module another SDK's build left.
+///
+/// The artifact is named by the digest of the source it was built from, which its bytes cannot
+/// be checked against without building again, so it is sealed ([`compile::seal`]) by the base
+/// process that built it, or installed it from another engine's build: a reader takes the bytes
+/// and the slice beside them only once their seals verify, and builds otherwise.
 fn cached_wasm_path(cache: &Path, digest: &str) -> Option<PathBuf> {
     if !digest.is_empty() && digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         Some(
@@ -51,44 +56,56 @@ fn slice_path(wasm: &Path) -> PathBuf {
     wasm.with_extension("slice")
 }
 
+/// What the cached artifact `wasm` is sealed as: the module of the source its name states.
+fn wasm_context(wasm: &Path) -> String {
+    format!(
+        "module {}",
+        wasm.file_name().unwrap_or_default().to_string_lossy()
+    )
+}
+
+/// What the device slice beside the cached artifact `wasm` is sealed as.
+fn slice_context(wasm: &Path) -> String {
+    format!(
+        "device slice {}",
+        wasm.file_name().unwrap_or_default().to_string_lossy()
+    )
+}
+
+/// The bytes of the cached artifact `wasm`, when a base process sealed them.
+fn sealed_wasm(wasm: &Path) -> Option<Vec<u8>> {
+    compile::seal::read_file(wasm, &wasm_context(wasm)).ok()
+}
+
+/// The device slice the build recorded beside the cached artifact `wasm`, when a base process
+/// sealed one there.
+fn sealed_slice(wasm: &Path) -> Option<String> {
+    let path = slice_path(wasm);
+    compile::seal::read_file(&path, &slice_context(wasm))
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(|slice| slice.trim().to_owned())
+}
+
 /// `module` with the device slice its build recorded beside the cached artifact `wasm`, when one
 /// is recorded; a slice is only ever recorded by the build that made the module, from the same
 /// sources.
 fn recorded(module: Module, wasm: &Path) -> Module {
-    match fs::read_to_string(slice_path(wasm)) {
-        Ok(slice) => module.with_slice(slice.trim()),
-        Err(_) => module,
+    match sealed_slice(wasm) {
+        Some(slice) => module.with_slice(&slice),
+        None => module,
     }
 }
 
-/// Writes `module`'s artifact to the cache path `wasm`, with the digest of its device slice
-/// beside it when it is known; the slice is written first, so an artifact a reader finds has its
-/// slice recorded whenever its build knew it.
+/// Writes `module`'s artifact to the cache path `wasm`, sealed, with the digest of its device
+/// slice beside it when it is known; the slice is written first, so an artifact a reader finds
+/// has its slice recorded whenever its build knew it.
 fn keep(wasm: &Path, module: &Module) {
     if let Some(slice) = module.slice() {
-        let _ = write_atomic(&slice_path(wasm), slice.as_bytes());
+        let _ =
+            compile::seal::write_file(&slice_path(wasm), slice.as_bytes(), &slice_context(wasm));
     }
-    let _ = write_atomic(wasm, module.bytes());
-}
-
-/// Writes `bytes` to `destination` atomically via a PID-scoped sibling temp file.
-fn write_atomic(destination: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let extension = destination
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or_default();
-    let tmp = destination.with_extension(format!("{extension}.tmp.{}", std::process::id()));
-    fs::write(&tmp, bytes)?;
-    match fs::rename(&tmp, destination) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = fs::remove_file(&tmp);
-            Err(error)
-        }
-    }
+    let _ = compile::seal::write_file(wasm, module.bytes(), &wasm_context(wasm));
 }
 
 /// Synchronizes a multi-node source copy (`src_root` = `$XDG_CACHE_HOME/uniserve/sources/<digest>`)
@@ -306,6 +323,10 @@ fn lock_package_build(cache: &Path, key: &str) -> nn::Result<fs::File> {
 
 /// Resolves the buildable source directory for `package` under the package's build lock, syncing
 /// multi-node source snapshots into a per-package staging root to preserve Cargo rlib mtimes.
+///
+/// A node's copy of the source is built from only as the daemon that wrote it sealed it
+/// ([`compile::seal::source_copy`]), held shared against the daemon's writes while it is
+/// verified and staged: a copy no daemon wrote, or one changed since, fails the build.
 fn resolve_source_dir(
     package: &proto::config::Package,
     cache: &Path,
@@ -316,6 +337,20 @@ fn resolve_source_dir(
         .map_err(|source| cache_io("$XDG_CACHE_HOME", source))?;
     let rel_pkg = pkg_dir.strip_prefix("/").unwrap_or(pkg_dir);
     if source_copy.join(rel_pkg).is_dir() {
+        let _held = compile::seal::hold_tree(&source_copy, false)
+            .map_err(|source| cache_io(&source_copy, source))?;
+        compile::seal::verify_tree(
+            &source_copy,
+            &compile::seal::source_copy(&package.digest),
+            compile::seal::Trust::Host,
+        )
+        .map_err(|unverified| {
+            refused(format!(
+                "this node's copy of the source of digest {} is not the one its daemon kept: \
+                 {unverified}",
+                package.digest
+            ))
+        })?;
         let stage_root = cache.join("staging").join(key);
         sync_staging(&source_copy, &stage_root, rel_pkg)
             .map_err(|source| cache_io(&stage_root, source))
@@ -366,7 +401,7 @@ pub(crate) fn module(package: &proto::config::Package) -> nn::Result<Module> {
     // Fast path: reuse a previously compiled `.wasm` artifact for this exact source digest
     // without invoking Cargo or contending on the build lock.
     if let Some(path) = &wasm_cache
-        && let Ok(bytes) = fs::read(path)
+        && let Some(bytes) = sealed_wasm(path)
     {
         let module = recorded(Module::cached(&bytes, &cache).map_err(refused)?, path);
         let mut modules = lock(MODULES.get_or_init(Mutex::default));
@@ -381,7 +416,7 @@ pub(crate) fn module(package: &proto::config::Package) -> nn::Result<Module> {
     let lock_file = lock_package_build(&cache, &key)?;
 
     if let Some(path) = &wasm_cache
-        && let Ok(bytes) = fs::read(path)
+        && let Some(bytes) = sealed_wasm(path)
     {
         let module = recorded(Module::cached(&bytes, &cache).map_err(refused)?, path);
         let mut modules = lock(MODULES.get_or_init(Mutex::default));
@@ -498,20 +533,14 @@ pub(crate) fn slice(package: Option<&proto::config::Package>) -> nn::Result<Opti
         .map_err(|source| cache_io("$XDG_CACHE_HOME", source))?
         .join("packages");
     let wasm_cache = cached_wasm_path(&cache, &package.digest);
-    if let Some(path) = &wasm_cache
-        && let Ok(text) = fs::read_to_string(slice_path(path))
-    {
-        let digest = text.trim().to_owned();
+    if let Some(digest) = wasm_cache.as_deref().and_then(sealed_slice) {
         record_slice(package, &digest);
         return Ok(Some(digest));
     }
 
     let key = package_key(package);
     let lock_file = lock_package_build(&cache, &key)?;
-    if let Some(path) = &wasm_cache
-        && let Ok(text) = fs::read_to_string(slice_path(path))
-    {
-        let digest = text.trim().to_owned();
+    if let Some(digest) = wasm_cache.as_deref().and_then(sealed_slice) {
         record_slice(package, &digest);
         return Ok(Some(digest));
     }
@@ -520,7 +549,8 @@ pub(crate) fn slice(package: Option<&proto::config::Package>) -> nn::Result<Opti
     let target = cache.join("targets").join(&key);
     let digest = Module::build_slice(&directory, &target, &cache).map_err(refused)?;
     if let Some(path) = &wasm_cache {
-        let _ = write_atomic(&slice_path(path), digest.as_bytes());
+        let _ =
+            compile::seal::write_file(&slice_path(path), digest.as_bytes(), &slice_context(path));
     }
     drop(lock_file);
     record_slice(package, &digest);
@@ -598,6 +628,66 @@ pub(crate) fn computes_alike(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The module of a package is the bytes a base process built from its source and sealed
+    /// under its digest: bytes and a slice another writer placed under that name are no module of
+    /// the package, whose build then runs (and here fails, the package's directory being none),
+    /// while the bytes the base kept read back with their slice.
+    #[test]
+    fn a_wasm_named_by_a_source_digest_is_the_packages_module_only_as_sealed() {
+        use sha2::Digest as _;
+
+        // A digest no other package of the user's cache is of.
+        let digest: String = sha2::Sha256::digest(format!(
+            "{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ))
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+        let package = proto::config::Package {
+            directory: "/nonexistent/deployment".to_owned(),
+            digest,
+            kernels: proto::config::Kernels::new(),
+        };
+        let named = cached_wasm_path(
+            &service::cache_directory().unwrap().join("packages"),
+            &package.digest,
+        )
+        .unwrap();
+        let module_of = |name: &str| {
+            wat::parse_str(format!(
+                r#"(module (@custom "uniserve_abi" "{}") (func (export "{name}")))"#,
+                uniserve::abi::IDENTITY
+            ))
+            .unwrap()
+        };
+
+        fs::create_dir_all(named.parent().unwrap()).unwrap();
+        fs::write(&named, module_of("planted")).unwrap();
+        fs::write(slice_path(&named), "planted-slice").unwrap();
+        let refused = module(&package).expect_err("the planted bytes are no module of it");
+        assert!(
+            refused.to_string().contains("/nonexistent/deployment"),
+            "{refused}"
+        );
+
+        let kept = Module::new(&module_of("kept"))
+            .unwrap()
+            .with_slice("kept-slice");
+        keep(&named, &kept);
+        let loaded = module(&package).expect("the kept bytes are the package's module");
+        assert!(loaded.same_bytes(&kept));
+        assert_eq!(loaded.slice(), Some("kept-slice"));
+
+        for path in [named.clone(), slice_path(&named)] {
+            let _ = fs::remove_file(&path);
+            let mut record = path.into_os_string();
+            record.push(".seal");
+            let _ = fs::remove_file(record);
+        }
+    }
 
     #[test]
     fn sync_staging_preserves_unchanged_dependencies_and_prunes_removed_root_files() {
