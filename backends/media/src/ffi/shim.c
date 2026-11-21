@@ -24,8 +24,10 @@
  *   global headers when the container asks for them.
  *
  * Every input is read through a custom I/O context over memory or a file
- * descriptor, and a demuxer's request to open another file or URL is refused:
- * media never makes the process read anything but its own bytes.
+ * descriptor, through the demuxers its caller names and no other, and a
+ * demuxer's request to open another file or URL is refused: media never makes
+ * the process read anything but its own bytes, nor reach a demuxer it was not
+ * written for.
  *
  * Every call that reads media runs against a deadline its caller states: the
  * input's reads, FFmpeg's interrupt callback and the call's own demux and
@@ -423,12 +425,15 @@ static int refuse_nested_open(struct AVFormatContext *context, AVIOContext **pb,
 }
 
 /* Opens an input read through `read` and `seek` over `opaque`, through the
- * demuxers `formats` names (all of them when NULL), with FFmpeg's interrupt
- * callback checking `deadline`. The context keeps `opaque` and `deadline`,
- * which must outlive it. */
+ * demuxers `formats` names (FFmpeg's names, comma-separated), with FFmpeg's
+ * interrupt callback checking `deadline`. The context keeps `opaque` and
+ * `deadline`, which must outlive it. */
 static int open_input(void *opaque, int (*read)(void *, uint8_t *, int),
                       int64_t (*seek)(void *, int64_t, int), AVFormatContext **input,
                       const char *formats, const int64_t *deadline) {
+    if (!formats || !*formats) {
+        return fail("an encoded media stream is opened without naming its demuxers");
+    }
     uint8_t *io_buffer = av_malloc(IO_BLOCK);
     if (!io_buffer) {
         return fail("out of memory allocating a demuxer I/O buffer");
@@ -447,14 +452,12 @@ static int open_input(void *opaque, int (*read)(void *, uint8_t *, int),
     context->pb = io;
     context->flags |= AVFMT_FLAG_CUSTOM_IO;
     context->io_open = refuse_nested_open;
-    if (formats) {
-        context->format_whitelist = av_strdup(formats);
-        if (!context->format_whitelist) {
-            avformat_free_context(context);
-            av_freep(&io->buffer);
-            avio_context_free(&io);
-            return fail("out of memory naming a demuxer whitelist");
-        }
+    context->format_whitelist = av_strdup(formats);
+    if (!context->format_whitelist) {
+        avformat_free_context(context);
+        av_freep(&io->buffer);
+        avio_context_free(&io);
+        return fail("out of memory naming a demuxer whitelist");
     }
     context->interrupt_callback.callback = deadline_passed;
     context->interrupt_callback.opaque = (void *)deadline;
@@ -1071,7 +1074,7 @@ static int first_video_stream(AVFormatContext *input) {
 }
 
 int usv_mux_open(const uint8_t *first_unit, size_t first_size,
-                 const uint8_t *audio_template, size_t audio_size,
+                 const uint8_t *audio_template, size_t audio_size, const char *formats,
                  int64_t timeout_ms, UsvMuxer **muxer_out) {
     int64_t deadline = deadline_after(timeout_ms);
     UsvMuxer *muxer = calloc(1, sizeof(UsvMuxer));
@@ -1085,7 +1088,7 @@ int usv_mux_open(const uint8_t *first_unit, size_t first_size,
     if (code != USV_OK) {
         goto fail;
     }
-    code = open_input_memory(first_unit, first_size, &unit, &reader, NULL, deadline);
+    code = open_input_memory(first_unit, first_size, &unit, &reader, formats, deadline);
     if (code != USV_OK) {
         goto fail;
     }
@@ -1100,7 +1103,7 @@ int usv_mux_open(const uint8_t *first_unit, size_t first_size,
     }
     close_input(&unit);
 
-    code = open_input_memory(audio_template, audio_size, &track, &reader, NULL, deadline);
+    code = open_input_memory(audio_template, audio_size, &track, &reader, formats, deadline);
     if (code != USV_OK) {
         goto fail;
     }
@@ -1194,11 +1197,11 @@ static int mux_stream(UsvMuxer *muxer, AVFormatContext *input, int index,
     return code;
 }
 
-int usv_mux_append(UsvMuxer *muxer, const uint8_t *unit, size_t size,
-                   int64_t offset, int64_t timeout_ms, int64_t *next) {
+int usv_mux_append(UsvMuxer *muxer, const uint8_t *unit, size_t size, int64_t offset,
+                   const char *formats, int64_t timeout_ms, int64_t *next) {
     MemoryReader reader;
     AVFormatContext *input = NULL;
-    int code = open_input_memory(unit, size, &input, &reader, NULL, deadline_after(timeout_ms));
+    int code = open_input_memory(unit, size, &input, &reader, formats, deadline_after(timeout_ms));
     if (code != USV_OK) {
         return code;
     }
@@ -1226,11 +1229,11 @@ int usv_mux_append(UsvMuxer *muxer, const uint8_t *unit, size_t size,
     return code;
 }
 
-int usv_mux_finish(UsvMuxer *muxer, const uint8_t *audio, size_t size,
+int usv_mux_finish(UsvMuxer *muxer, const uint8_t *audio, size_t size, const char *formats,
                    int64_t timeout_ms, uint8_t **data, size_t *out_size) {
     MemoryReader reader;
     AVFormatContext *input = NULL;
-    int code = open_input_memory(audio, size, &input, &reader, NULL, deadline_after(timeout_ms));
+    int code = open_input_memory(audio, size, &input, &reader, formats, deadline_after(timeout_ms));
     if (code != USV_OK) {
         return code;
     }
@@ -1273,9 +1276,16 @@ void usv_mux_close(UsvMuxer *muxer) {
 /* Appends one converted chunk of every output channel to that channel's
  * plane. The decoder hands out frames, so a stream's samples arrive in frame
  * order; appending each channel on its own turns that into the plane-major
- * layout the caller reads, whatever the frames' sizes are. */
+ * layout the caller reads, whatever the frames' sizes are. A track that would
+ * hold more than `max_samples` samples per channel fails as invalid media
+ * before its planes grow past it. */
 static int append_channel_planes(Buffer *planes, int channels,
-                                 uint8_t **converted, int samples) {
+                                 uint8_t **converted, int samples, int64_t max_samples) {
+    int64_t held = (int64_t)(planes[0].size / sizeof(float));
+    if (samples > max_samples - held) {
+        return fail_invalid("an audio track decodes to more than %lld samples per channel",
+                            (long long)max_samples);
+    }
     for (int channel = 0; channel < channels; channel++) {
         if (buffer_append(&planes[channel], converted[channel],
                           (size_t)samples * sizeof(float)) != USV_OK) {
@@ -1285,17 +1295,20 @@ static int append_channel_planes(Buffer *planes, int channels,
     return USV_OK;
 }
 
-/* Decodes the first audio stream of `data` to planar float at the stream's
- * declared rate and channel layout: the output is the decoder context's rate
- * and layout (from the stream's codecpar), and every decoded frame is
- * converted from that frame's own rate, format and layout. The distinction
- * matters for HE-AAC, whose frames decode at twice the declared rate while
- * the track keeps the declared one. */
-int usv_decode_audio(const uint8_t *data, size_t size, int64_t timeout_ms, int *rate,
-                     int *channels, float **planar, int64_t *samples) {
+/* Decodes the first audio stream of `data`, read through the demuxers
+ * `formats` names, to planar float at the stream's declared rate and channel
+ * layout: the output is the decoder context's rate and layout (from the
+ * stream's codecpar), and every decoded frame is converted from that frame's
+ * own rate, format and layout. The distinction matters for HE-AAC, whose
+ * frames decode at twice the declared rate while the track keeps the declared
+ * one. A track of more than `max_samples` samples per channel is refused as
+ * invalid. */
+int usv_decode_audio(const uint8_t *data, size_t size, const char *formats,
+                     int64_t max_samples, int64_t timeout_ms, int *rate, int *channels,
+                     float **planar, int64_t *samples) {
     MemoryReader reader;
     AVFormatContext *input = NULL;
-    int code = open_input_memory(data, size, &input, &reader, NULL, deadline_after(timeout_ms));
+    int code = open_input_memory(data, size, &input, &reader, formats, deadline_after(timeout_ms));
     if (code != USV_OK) {
         return code;
     }
@@ -1435,12 +1448,15 @@ int usv_decode_audio(const uint8_t *data, size_t size, int64_t timeout_ms, int *
                 code = fail_averror("converting decoded audio", converted);
                 goto done;
             }
-            if (converted > 0 &&
-                append_channel_planes(channel_planes, out_channels, planes,
-                                      converted) != USV_OK) {
+            /* The planes' failure keeps its own code: a track past the
+             * bound is invalid media, not a codec failure. */
+            int appended = converted > 0 ? append_channel_planes(channel_planes, out_channels,
+                                                                 planes, converted, max_samples)
+                                         : USV_OK;
+            if (appended != USV_OK) {
                 av_freep(&planes[0]);
                 av_freep(&planes);
-                code = USV_ERROR;
+                code = appended;
                 goto done;
             }
             av_freep(&planes[0]);
@@ -1484,12 +1500,15 @@ int usv_decode_audio(const uint8_t *data, size_t size, int64_t timeout_ms, int *
                 code = fail_averror("converting a flushed audio frame", converted);
                 goto done;
             }
-            if (converted > 0 &&
-                append_channel_planes(channel_planes, out_channels, planes,
-                                      converted) != USV_OK) {
+            /* The planes' failure keeps its own code: a track past the
+             * bound is invalid media, not a codec failure. */
+            int appended = converted > 0 ? append_channel_planes(channel_planes, out_channels,
+                                                                 planes, converted, max_samples)
+                                         : USV_OK;
+            if (appended != USV_OK) {
                 av_freep(&planes[0]);
                 av_freep(&planes);
-                code = USV_ERROR;
+                code = appended;
                 goto done;
             }
             av_freep(&planes[0]);
@@ -1516,12 +1535,15 @@ int usv_decode_audio(const uint8_t *data, size_t size, int64_t timeout_ms, int *
                 code = fail_averror("flushing the audio converter", converted);
                 goto done;
             }
-            if (converted > 0 &&
-                append_channel_planes(channel_planes, out_channels, planes,
-                                      converted) != USV_OK) {
+            /* The planes' failure keeps its own code: a track past the
+             * bound is invalid media, not a codec failure. */
+            int appended = converted > 0 ? append_channel_planes(channel_planes, out_channels,
+                                                                 planes, converted, max_samples)
+                                         : USV_OK;
+            if (appended != USV_OK) {
                 av_freep(&planes[0]);
                 av_freep(&planes);
-                code = USV_ERROR;
+                code = appended;
                 goto done;
             }
             av_freep(&planes[0]);
@@ -2031,15 +2053,15 @@ static int video_reader_decode(VideoReader *reader, AVPacket *packet) {
     }
 }
 
-/* Decodes the clip of the reference video the descriptor `fd` reads into
- * `rgb24`: `frames` RGB24 frames of `width` x `height`, frame-major, of the
- * video resampled to `frame_rate` frames per second with its first
- * `start_frame` resampled frames skipped, within `timeout_ms`. `size` is the
- * buffer's length and must hold exactly the clip. `decoded` receives the clip
- * frames the video produced, fewer than `frames` when it ends first. The
- * descriptor's offset is not moved. */
-int usv_decode_video(int fd, int frame_rate, int start_frame, int frames, int width,
-                     int height, int64_t timeout_ms, uint8_t *rgb24, size_t size,
+/* Decodes the clip of the reference video the descriptor `fd` reads, through
+ * the demuxers `formats` names, into `rgb24`: `frames` RGB24 frames of
+ * `width` x `height`, frame-major, of the video resampled to `frame_rate`
+ * frames per second with its first `start_frame` resampled frames skipped,
+ * within `timeout_ms`. `size` is the buffer's length and must hold exactly
+ * the clip. `decoded` receives the clip frames the video produced, fewer than
+ * `frames` when it ends first. The descriptor's offset is not moved. */
+int usv_decode_video(int fd, const char *formats, int frame_rate, int start_frame, int frames,
+                     int width, int height, int64_t timeout_ms, uint8_t *rgb24, size_t size,
                      int *decoded) {
     *decoded = 0;
     if (frame_rate <= 0 || start_frame < 0 || frames <= 0 || width <= 0 || height <= 0) {
@@ -2060,7 +2082,7 @@ int usv_decode_video(int fd, int frame_rate, int start_frame, int frames, int wi
     reader.rgb24 = rgb24;
     reader.last_pts = AV_NOPTS_VALUE;
 
-    int code = open_input_file(fd, &reader.input, &reader.file, NULL, deadline_after(timeout_ms));
+    int code = open_input_file(fd, &reader.input, &reader.file, formats, deadline_after(timeout_ms));
     if (code != USV_OK) {
         return code;
     }

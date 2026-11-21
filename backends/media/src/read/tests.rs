@@ -164,6 +164,53 @@ fn audio_refuses_a_track_at_another_rate_or_with_fewer_samples() {
     ));
 }
 
+/// The samples of [`synthetic_wav`] in a Sun AU file: a container FFmpeg reads, but none of the
+/// demuxers audio tracks are read through.
+#[cfg(feature = "ffmpeg")]
+fn synthetic_au(rate: u32, samples: usize) -> Vec<u8> {
+    let data_bytes = u32::try_from(samples * 4).expect("a small track");
+    let mut au = Vec::with_capacity(24 + data_bytes as usize);
+    // Magic, data offset, data size, encoding 3 (16-bit linear PCM), rate and channels,
+    // big-endian, then the big-endian samples.
+    au.extend_from_slice(b".snd");
+    for field in [24, data_bytes, 3, rate, 2] {
+        au.extend_from_slice(&field.to_be_bytes());
+    }
+    for sample in 0..samples {
+        let value = ((sample % 64) as i16 - 32) * 512;
+        au.extend_from_slice(&value.to_be_bytes());
+        au.extend_from_slice(&(-value).to_be_bytes());
+    }
+    au
+}
+
+/// An audio track in a container outside the demuxers audio is read through is refused, though
+/// FFmpeg could read it; the same samples in a WAV are read.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn audio_is_read_only_through_its_demuxers() {
+    use crate::probe::decoded_track;
+
+    let wav = decoded_track(&synthetic_wav(44_100, 1_000)).expect("a WAV track decodes");
+    assert_eq!((wav.rate, wav.channels, wav.samples), (44_100, 2, 1_000));
+
+    let au = synthetic_au(44_100, 1_000);
+    assert!(decoded_track(&au).is_err());
+    let mut out = vec![0.0f32; AUDIO.samples * 2];
+    assert!(read_audio(&au, &AUDIO, &mut out).is_err());
+}
+
+/// A track that decodes to more samples per channel than the reader holds is refused as invalid
+/// media.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn an_audio_track_past_the_sample_bound_is_refused() {
+    let samples = usize::try_from(crate::probe::readable::AUDIO_SAMPLES).unwrap() + 1;
+    let long = synthetic_wav(48_000, samples);
+    let decoded = crate::probe::decoded_track(&long);
+    assert!(matches!(decoded, Err(Error::Invalid(_))), "{decoded:?}");
+}
+
 #[cfg(feature = "ffmpeg")]
 #[test]
 fn reference_videos_refuse_a_clip_the_video_does_not_hold() {

@@ -36,6 +36,7 @@ use std::os::unix::fs::FileExt as _;
 
 #[cfg(feature = "ffmpeg")]
 use crate::ffi;
+use crate::limits::elements;
 use crate::{Error, Result};
 
 #[cfg(test)]
@@ -139,26 +140,17 @@ struct Rgb24 {
     pixels: Vec<u8>,
 }
 
-/// A clip's bytes per frame and in total, checked against the address space.
+/// A clip's bytes per frame and in total, checked against [`crate::limits::OUTPUT_BYTES`].
 ///
-/// A clip comes from a peer, so an extent the host cannot address must fail the
-/// request rather than overflow the arithmetic that sizes its buffers.
+/// A clip comes from a peer, so an extent beyond what one media operation may hold must fail
+/// the request rather than overflow the arithmetic that sizes its buffers or allocate it.
 fn clip_bytes(clip: &VideoClip) -> Result<(usize, usize)> {
-    let frame = (clip.resolution.0 as usize)
-        .checked_mul(clip.resolution.1 as usize)
-        .and_then(|area| area.checked_mul(3))
-        .ok_or_else(|| {
-            Error::Invalid(format!(
-                "a reference video's clip of {}x{} frames exceeds the host's address space",
-                clip.resolution.0, clip.resolution.1
-            ))
-        })?;
-    let total = frame.checked_mul(clip.frames as usize).ok_or_else(|| {
-        Error::Invalid(format!(
-            "a reference video's clip of {} frames of {}x{} exceeds the host's address space",
-            clip.frames, clip.resolution.0, clip.resolution.1
-        ))
-    })?;
+    let (width, height) = (clip.resolution.0 as usize, clip.resolution.1 as usize);
+    let frame = elements::<u8>("a reference video's frame", &[width, height, 3])?;
+    let total = elements::<u8>(
+        "a reference video's clip",
+        &[clip.frames as usize, width, height, 3],
+    )?;
     Ok((frame, total))
 }
 
@@ -208,15 +200,10 @@ fn decode_rgb(encoded: &[u8]) -> Result<Rgb24> {
 /// [`crate::Error::Codec`] when decoding fails.
 pub fn read_image(encoded: &[u8], transform: &ImageTransform, out: &mut [u8]) -> Result<()> {
     let (left, top, width, height) = transform.window;
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|pixels| pixels.checked_mul(3))
-        .ok_or_else(|| {
-            Error::Invalid(format!(
-                "a condition image's window of {}x{} exceeds the host's address space",
-                width, height
-            ))
-        })?;
+    let expected = elements::<u8>(
+        "a condition image's window",
+        &[width as usize, height as usize, 3],
+    )?;
     if out.len() != expected {
         return Err(Error::Invalid(
             "a condition image's rows disagree with its transform".to_owned(),

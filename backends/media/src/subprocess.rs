@@ -40,6 +40,8 @@ use service::{Connection, Message};
 #[cfg(feature = "ffmpeg")]
 use crate::codec;
 use crate::codec::Rgb24Frames;
+#[cfg(feature = "ffmpeg")]
+use crate::limits::elements;
 use crate::limits::{CALL_CPU, CALL_DEADLINE, CALL_GRACE, CHILD_ADDRESS_SPACE};
 #[cfg(feature = "ffmpeg")]
 use crate::mux::Container;
@@ -639,13 +641,13 @@ impl Service {
                 resized,
                 window,
             } => {
+                let out_bytes = elements::<u8>(
+                    "an image window",
+                    &[window.2 as usize, window.3 as usize, 3],
+                )?;
                 let mapped = map_optional_payload(bytes, descriptors)?;
                 let slice = mapped.as_ref().map_or(&[][..], |media| media.bytes());
                 let transform = ImageTransform { resized, window };
-                let out_bytes = (window.2 as usize)
-                    .checked_mul(window.3 as usize)
-                    .and_then(|pixels| pixels.checked_mul(3))
-                    .ok_or_else(|| Error::invalid("image output extent overflows usize"))?;
                 let mut rgb = vec![0_u8; out_bytes];
                 read::read_image(slice, &transform, &mut rgb)?;
                 media_reply(&rgb)
@@ -667,9 +669,7 @@ impl Service {
                     samples,
                     rate,
                 };
-                let out_samples = samples
-                    .checked_mul(2)
-                    .ok_or_else(|| Error::invalid("audio output extent overflows usize"))?;
+                let out_samples = elements::<f32>("a stereo audio track", &[samples, 2])?;
                 let mut pcm = vec![0.0_f32; out_samples];
                 read::read_audio(slice, &transform, &mut pcm)?;
                 let mut raw = Vec::with_capacity(pcm.len() * size_of::<f32>());
@@ -701,11 +701,15 @@ impl Service {
                     vae_frames,
                     start_frame,
                 };
-                let out_bytes = (frames as usize)
-                    .checked_mul(resolution.0 as usize)
-                    .and_then(|value| value.checked_mul(resolution.1 as usize))
-                    .and_then(|value| value.checked_mul(3))
-                    .ok_or_else(|| Error::invalid("video output extent overflows usize"))?;
+                let out_bytes = elements::<u8>(
+                    "a video clip",
+                    &[
+                        frames as usize,
+                        resolution.0 as usize,
+                        resolution.1 as usize,
+                        3,
+                    ],
+                )?;
                 let mut pixels = vec![0_u8; out_bytes];
                 read::read_video(&file, &clip, &mut pixels)?;
                 media_reply(&pixels)

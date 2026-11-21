@@ -8,10 +8,34 @@
 
 use std::time::Duration;
 
+use crate::{Error, Result};
+
 /// The most bytes one media operation holds in one buffer: a resampled raster, the intermediate
 /// pass and the filter bank it is computed with, a decoded clip or track. A reference video's
 /// clip at the largest resolution and duration a deployment serves stays well inside it.
 pub const OUTPUT_BYTES: usize = 4 << 30;
+
+/// The number of `T` elements of the buffer `what` whose extents are `factors`.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] when the product overflows or the buffer exceeds [`OUTPUT_BYTES`].
+pub(crate) fn elements<T>(what: &str, factors: &[usize]) -> Result<usize> {
+    factors
+        .iter()
+        .try_fold(1usize, |product, &factor| product.checked_mul(factor))
+        .filter(|&count| {
+            count
+                .checked_mul(size_of::<T>())
+                .is_some_and(|bytes| bytes <= OUTPUT_BYTES)
+        })
+        .ok_or_else(|| {
+            Error::Invalid(format!(
+                "{what} of extents {factors:?} exceeds the {OUTPUT_BYTES} bytes one media \
+                 operation may hold"
+            ))
+        })
+}
 
 /// The longest one call to the `uniserve-media` child runs: the child stops reading and decoding
 /// media at this deadline and fails the call, and the parent ends (kills and reaps) a child that

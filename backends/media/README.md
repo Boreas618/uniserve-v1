@@ -28,6 +28,8 @@ The output encoders are declared once, in `codec::VIDEO_ENCODER` and `codec::AUD
 
 `read::read_video` decodes a reference video's clip through the linked libraries: its first video stream that is not cover art, put upright by its display matrix, resampled to the model's frame rate with FFmpeg's `fps` filter, its first `start_frame` resampled frames skipped, and every kept frame scaled with LANCZOS to the clip's resolution and converted to RGB24. These are the frames FFmpeg's command-line tool produces from the file with `-vf fps=R,trim=start_frame=S,scale=W:H:flags=lanczos,setsar=1 -pix_fmt rgb24`. The file is read through its descriptor without moving its offset, and a demuxer's request to open another file or URL is refused for every input the crate reads.
 
+Every input is opened through the demuxers its kind is read through (`probe::readable`) and no other: a reference video through `VIDEO_DEMUXERS`, an audio track through `AUDIO_DEMUXERS` and `VIDEO_DEMUXERS` (a reference video's soundtrack is read too), and the encoded units and tracks being assembled through the ISO-BMFF demuxer. A decoded audio track is refused as invalid past `readable::AUDIO_SAMPLES` samples per channel, and the buffers the readers and resamplers allocate are bounded by `limits::OUTPUT_BYTES`.
+
 ## Tests
 
 `cargo test -p media` needs nothing beyond the build: the encoder, muxing and MP4 output tests read their output back through the crate's own probe and decoders (`tests/codec.rs`), the readers' and resamplers' refusals use media the tests make, and the comparisons with the libraries whose behaviour the readers and resamplers implement read checked-in fixtures (`tests/read.rs`, `tests/resample.rs`).
