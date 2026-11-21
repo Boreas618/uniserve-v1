@@ -550,7 +550,6 @@ impl EngineConfig {
         } = self;
         let MoeConfig {
             expert_parallel,
-            microbatches: _,
             beside_rows,
             expert_order: _,
         } = moe;
@@ -627,12 +626,10 @@ impl EngineConfig {
         }
     }
 
-    /// Takes from `target` the values a kernel generation moves the serving engines to
-    /// (`moe_config.microbatches`, and the graph options: the buckets, `max_logprobs`,
-    /// `speculative_config.num_draft_tokens`, `package` and `builtins`): what a relaunch and a
-    /// standby start from once the generation committed.
+    /// Takes from `target` the values a kernel generation moves the serving engines to (the graph
+    /// options: the buckets, `max_logprobs`, `speculative_config.num_draft_tokens`, `package` and
+    /// `builtins`): what a relaunch and a standby start from once the generation committed.
     pub fn take_generation(&mut self, target: &EngineConfig) {
-        self.moe.microbatches = target.moe.microbatches;
         self.cuda_graph.clone_from(&target.cuda_graph);
         self.max_logprobs = target.max_logprobs;
         self.speculative.num_draft_tokens = target.speculative.num_draft_tokens;
@@ -1299,7 +1296,6 @@ mod tests {
     fn take_generation_syncs_all_graph_options_including_packages() {
         let mut serving = sample_engine();
         let mut target = serving.clone();
-        target.moe.microbatches = NonZeroU32::new(4).unwrap();
         target.max_logprobs = 16;
         target.speculative.num_draft_tokens = 3;
         target.builtins.directory = "/tmp/new-builtins".to_owned();
@@ -1312,7 +1308,6 @@ mod tests {
 
         serving.take_generation(&target);
 
-        assert_eq!(serving.moe.microbatches, target.moe.microbatches);
         assert_eq!(serving.graph_options(), target.graph_options());
     }
 }

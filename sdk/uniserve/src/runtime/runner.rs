@@ -139,12 +139,14 @@ impl GraphRunner {
     }
 }
 
-/// Whether two buckets are one shape, whatever step time either states.
+/// Whether two buckets are one shape, whatever step time either states: the parts a step is cut
+/// into are part of it.
 fn same_shape(one: &Bucket, other: &Bucket) -> bool {
     one.function == other.function
         && one.tokens == other.tokens
         && one.requests == other.requests
         && one.capacity == other.capacity
+        && one.microbatches == other.microbatches
 }
 
 /// Default capability flags inferred by a runner package from its own function names.
@@ -190,6 +192,7 @@ impl Runner for GraphRunner {
                     micros: 0,
                     capacity: 0,
                     flags,
+                    microbatches: 1,
                 });
                 match requests.checked_mul(2) {
                     Some(next) if next <= limits.requests => requests = next,
@@ -282,6 +285,7 @@ impl Runner for EagerRunner {
                 micros: 0,
                 capacity,
                 flags: function_flags(function),
+                microbatches: 1,
             })
             .collect()
     }

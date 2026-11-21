@@ -82,8 +82,8 @@ fn mode_flags(mode: crate::batch::StepMode) -> u8 {
     flags
 }
 
-/// `bucket` as the runner reads it: its function at its tokens, rows, and expert capacity class;
-/// `None` for a host or media bucket or an auxiliary join bucket.
+/// `bucket` as the runner reads it: its function at its tokens, rows, expert capacity class and
+/// microbatches; `None` for a host or media bucket or an auxiliary join bucket.
 pub(crate) fn shape(bucket: &Bucket) -> Option<Shape> {
     if bucket.extent != crate::batch::Extent::None
         || bucket.mode.host
@@ -99,6 +99,7 @@ pub(crate) fn shape(bucket: &Bucket) -> Option<Shape> {
         micros: 0,
         capacity: bucket.capacity,
         flags: mode_flags(bucket.mode),
+        microbatches: bucket.microbatches,
     })
 }
 
@@ -118,18 +119,22 @@ pub(crate) fn batch_shape(shape: &crate::batch::Shape) -> Option<Shape> {
         micros: 0,
         capacity: 0,
         flags: mode_flags(shape.mode),
+        microbatches: 1,
     })
 }
 
-/// Whether two shapes are one prepared/captured shape, including expert capacity class.
+/// Whether two shapes are one prepared/captured shape, including expert capacity class and the
+/// microbatches a step of it is cut into.
 pub(crate) fn same(one: &Shape, other: &Shape) -> bool {
     one.function == other.function
         && one.tokens == other.tokens
         && one.requests == other.requests
         && one.capacity == other.capacity
+        && one.microbatches == other.microbatches
 }
 
-/// Whether two shapes serve the same batch geometry (ignoring expert capacity class and micros).
+/// Whether two shapes serve the same batch geometry (ignoring expert capacity class,
+/// microbatches and micros).
 fn same_batch(one: &Shape, other: &Shape) -> bool {
     one.function == other.function && one.tokens == other.tokens && one.requests == other.requests
 }
@@ -216,9 +221,9 @@ impl InterfaceBackend for RunnerBackend {
                     .any(|prepared| same(prepared, &bucket))
                 {
                     return reply::<u32>(Err(format!(
-                        "the runner captures `{}` at {} tokens and {} requests, a shape the base \
-                         did not prepare",
-                        bucket.function, bucket.tokens, bucket.requests
+                        "the runner captures `{}` at {} tokens and {} requests in {} \
+                         microbatches, a shape the base did not prepare",
+                        bucket.function, bucket.tokens, bucket.requests, bucket.microbatches
                     )));
                 }
                 if !state
@@ -471,9 +476,9 @@ impl Policy {
             for shape in served {
                 if !prepared.iter().any(|known| same(known, &shape)) {
                     return Err(refused(format!(
-                        "`warm_up` returns `{}` at {} tokens and {} requests, a shape the base \
-                         did not prepare",
-                        shape.function, shape.tokens, shape.requests
+                        "`warm_up` returns `{}` at {} tokens and {} requests in {} microbatches, \
+                         a shape the base did not prepare",
+                        shape.function, shape.tokens, shape.requests, shape.microbatches
                     )));
                 }
                 if !state.served.iter().any(|known| same(known, &shape)) {
@@ -590,6 +595,7 @@ mod tests {
             micros: 0,
             capacity: 0,
             flags: Shape::PROGRESS | Shape::VERIFY,
+            microbatches: 1,
         };
         assert_eq!(decisions.of("verify", 7).unwrap(), Decision::Replay(shape));
     }

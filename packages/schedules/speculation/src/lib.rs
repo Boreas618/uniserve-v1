@@ -430,6 +430,7 @@ mod tests {
             micros,
             capacity: 0,
             flags: Bucket::PROGRESS | Bucket::VERIFY,
+            microbatches: 1,
         };
         let measured = Budget {
             buckets: vec![verify(4, 100), verify(16, 400)],

@@ -124,6 +124,21 @@ pub struct Bucket {
     /// ingest step.
     #[serde(default)]
     pub flags: u8,
+    /// How many parts the base cuts a step of this shape into and runs interleaved, so that one
+    /// part's computation overlaps another's exchange between devices; `1` runs it whole.
+    ///
+    /// It is part of the shape: a graph captured at two parts is another graph than the one
+    /// captured whole. The base cuts only a shape whose rows continue from device progress
+    /// ([`Self::PROGRESS`]), into parts of consecutive rows, each of at least one row; the
+    /// members of an expert union cut a step only when every member with rows of its own asks
+    /// for the same count, and otherwise run it whole.
+    #[serde(default = "whole")]
+    pub microbatches: u32,
+}
+
+/// The parts of a step that is not cut ([`Bucket::microbatches`]).
+const fn whole() -> u32 {
+    1
 }
 
 impl Bucket {
@@ -400,6 +415,7 @@ mod tests {
             micros: 0,
             capacity: 0,
             flags: 0,
+            microbatches: 1,
         }
     }
 
