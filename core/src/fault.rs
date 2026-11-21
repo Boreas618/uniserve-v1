@@ -39,6 +39,10 @@ pub enum Fault {
     /// One call names an object twice and writes it.
     Aliased(Handle),
 
+    /// The handle table holds as many handles as it can number: the package made or was lent
+    /// another while every number names an object.
+    Full,
+
     /// The package attempted to register an implementation after `main` returned.
     Sealed { interface: String, key: String },
 
@@ -93,6 +97,7 @@ impl fmt::Display for Fault {
             ),
             Self::ReadOnly(handle) => write!(formatter, "Fault::ReadOnly({handle})"),
             Self::Aliased(handle) => write!(formatter, "Fault::Aliased({handle})"),
+            Self::Full => formatter.write_str("Fault::Full"),
             Self::Sealed { interface, key } => {
                 write!(formatter, "Fault::Sealed({interface} at `{key}`)")
             }

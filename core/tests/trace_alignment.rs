@@ -905,6 +905,9 @@ impl RegistryDriver {
 
 #[test]
 fn export_registry_traces() {
+    // Slot 1 at generation 1: bits 0..20 hold the slot's number, bits 20..32 its generation.
+    const REUSED: Handle = (1 << 20) | 1;
+
     // Positive 1: full Handles lifecycle across 2 instances, shared/writable objects, interfaces,
     // derivation, downgrade, borrowing, aliasing refusal, release, end_call cleanup, slot reuse.
     let handles_trace = {
@@ -920,7 +923,9 @@ fn export_registry_traces() {
                     ("o_buf", "Tensor"),
                     ("o_queue", "Queue"),
                 ]),
-                handles: vec![1, 2, 3, 4],
+                // The four slots' first numbers, and slot 1's number at its next generation,
+                // which the owned weight's slot is given again under once it is released.
+                handles: vec![1, 2, 3, 4, REUSED],
                 paths: vec!["op"],
                 reg_ids: vec!["r1"],
                 init_reg: "r1",
@@ -1020,10 +1025,16 @@ fn export_registry_traces() {
             drv.base_call1("i1", "Tensor", h_weight, Access::Read),
             Ok("o_weight")
         );
-        // Release owned handle and verify slot reuse.
+        // Release owned handle and verify slot reuse: the slot is given again under a new
+        // number, and the released number names nothing.
         assert_eq!(drv.release("i1", h_weight), Some("o_weight"));
         assert_eq!(drv.release("i1", h_weight), None);
         let h_reused = drv.adopt("i1", "o_buf", Access::Write);
+        assert_eq!(h_reused, REUSED);
+        assert!(matches!(
+            drv.base_call1("i1", "Tensor", h_weight, Access::Read),
+            Err(Fault::NoHandle(_))
+        ));
         assert_eq!(drv.downgrade("i1", h_reused), Ok(()));
         assert_eq!(drv.release("i1", h_reused), Some("o_buf"));
         drv.end_call("i1");

@@ -40,7 +40,7 @@ pub use connections::Connections;
 pub use contexts::Contexts;
 pub use device_storage::DeviceStorage;
 pub use fault::Fault;
-pub use handles::{Access, Handle, Handles};
+pub use handles::{Access, Handle, Handles, Holder, Passed};
 pub use key::Key;
 pub use machine::{Backend, Machine};
 pub use registry::{Binding, Registry};
