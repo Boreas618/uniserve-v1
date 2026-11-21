@@ -1142,7 +1142,7 @@ mod tests {
             2
         ];
         let layout = CacheLayout::hybrid(4, 2, 1, 4, PrefixCacheDtype::Float8E4m3Fn, &state)
-            .and_then(|layout| layout.with_appended("mtp", 1, 1, 4))
+            .and_then(|layout| layout.with_appended("mtp", 1, 1, 4, 0))
             .expect("a hybrid layout with a secondary appended group");
 
         KvCacheConfig {

@@ -389,7 +389,7 @@ impl ShapeHost {
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         contexts: &[(String, uniserve::context::Context)],
-    ) -> ([u32; 7], Vec<(String, u32, u32)>) {
+    ) -> ([u32; 8], Vec<(String, u32, u32)>) {
         self.opening = false;
         let inputs = [
             lend_meta(
@@ -412,6 +412,12 @@ impl ShapeHost {
                 MetaTensor::contiguous(vec![2], DType::U32),
                 Access::Read,
             ),
+            lend_meta(
+                handles,
+                MetaTensor::contiguous(vec![1], DType::U32),
+                Access::Read,
+            ),
+            // The input after the one row's tokens.
             lend_meta(
                 handles,
                 MetaTensor::contiguous(vec![1], DType::U32),

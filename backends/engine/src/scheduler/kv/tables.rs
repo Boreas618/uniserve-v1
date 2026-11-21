@@ -459,8 +459,10 @@ impl Kv {
     }
 
     /// Per cache class, the key of every complete block of a token request's `token_ids`
-    /// (SD §4.3): `Request::keys`. A draft block's key covers the token after it. A request
-    /// without keys has one empty chain per class.
+    /// (SD §4.3): `Request::keys`. A block of a class whose entries read inputs ahead of their
+    /// positions (`ContextPolicy::ahead`, a drafter's entry embedding the token after it) is
+    /// keyed over those inputs too, once the request holds them. A request without keys has one
+    /// empty chain per class.
     pub(crate) fn keys_of(&self, request: &Request, groups: &[WorkerGroup]) -> Vec<Vec<Key>> {
         let mut keys = vec![Vec::new(); shapes(request, groups).len()];
         self.chain(request, &mut keys, groups);
@@ -468,23 +470,25 @@ impl Kv {
     }
 
     /// Extends each chain of `keys` over the complete blocks of the request's tokens it does not
-    /// cover yet, up to the tokens its keys may name ([`Kv::keyed_tokens`]).
+    /// cover yet, up to the tokens its keys may name ([`Kv::keyed_tokens`]). A block of a class
+    /// that reads `ahead` inputs ahead covers its tokens and the `ahead` after it, so its chain
+    /// names it once those are known.
     fn chain(&self, request: &Request, keys: &mut [Vec<Key>], groups: &[WorkerGroup]) {
         if !keyed(request) {
             return;
         }
         let tokens = &request.token_ids;
-        let keyed = (self.keyed_tokens(request) as usize).min(tokens.len());
+        let keyed = self.keyed_tokens(request) as usize;
         let shapes = shapes(request, groups).iter().zip(keys.iter_mut());
-        for (class, (&(_, block), chain)) in (0u32..).zip(shapes) {
-            let block = block as usize;
-            let complete = keyed / block.max(1);
+        for (class, (&(policy, block), chain)) in (0u32..).zip(shapes) {
+            let (block, ahead) = ((block as usize).max(1), policy.ahead as usize);
+            let complete = (tokens.len().saturating_sub(ahead) / block).min(keyed / block);
             let mut parent = match chain.last() {
                 Some(key) => *key,
                 None => self.root(request, class),
             };
             for index in chain.len()..complete {
-                let Some(covered) = tokens.get(index * block..(index + 1) * block) else {
+                let Some(covered) = tokens.get(index * block..(index + 1) * block + ahead) else {
                     break;
                 };
                 parent = page_key(&parent, class, 0, covered);
@@ -602,8 +606,10 @@ impl Kv {
     }
 
     /// The key of a request's partial last block of class `class` when its tokens end at `end`
-    /// (SD §4.3 "A tail"): the key of `token_ids[full * block..end]` after its complete blocks.
-    /// `None` past the tokens its keys may name ([`Kv::keyed_tokens`]).
+    /// (SD §4.3 "A tail"): the key of `token_ids[full * block..end]` after its complete blocks,
+    /// and of the inputs after `end` the class's entries read ahead (`ContextPolicy::ahead`).
+    /// `None` past the tokens its keys may name ([`Kv::keyed_tokens`]), and where the request
+    /// does not hold the inputs ahead yet.
     pub(super) fn tail_key(
         &self,
         request: &Request,
@@ -613,7 +619,7 @@ impl Kv {
         if end > self.keyed_tokens(request) {
             return None;
         }
-        let &(_, block) = shapes(request, groups).get(class)?;
+        let &(policy, block) = shapes(request, groups).get(class)?;
         let full = end / block;
         let parent = match full.checked_sub(1) {
             Some(last) => *request.keys.get(class)?.get(last as usize)?,
@@ -621,7 +627,7 @@ impl Kv {
         };
         let tokens = request
             .token_ids
-            .get((full * block) as usize..end as usize)?;
+            .get((full * block) as usize..end.checked_add(policy.ahead)? as usize)?;
         Some(page_key(&parent, u32::try_from(class).ok()?, 0, tokens))
     }
 

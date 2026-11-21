@@ -1753,7 +1753,7 @@ mod tests {
 
         let layout = CacheLayout::dense(16, 4, 1, 8, PrefixCacheDtype::BFloat16)
             .with_index_keys(keys)?
-            .with_appended("mtp", 1, 1, 8)?;
+            .with_appended("mtp", 1, 1, 8, 0)?;
         let spanned = layout.group(1).unwrap().clone();
         assert_eq!(layout.group_span(&spanned), 4);
         let planes = Planes::meta(Arc::new(layout), 8)?;

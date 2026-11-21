@@ -542,7 +542,7 @@ impl Policy {
                 &(
                     Forward::named(function.to_owned(), tokens),
                     batch,
-                    [0u32; 7],
+                    [0u32; 8],
                     requests,
                 ),
             )

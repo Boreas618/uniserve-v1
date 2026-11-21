@@ -637,7 +637,8 @@ impl CacheLayout {
     }
 
     /// Adds a secondary appended attention-plane context (such as an embedded MTP or DSpark KV
-    /// context) to the pool before the state group.
+    /// context) to the pool before the state group, whose entries also depend on the `ahead`
+    /// inputs after their position (`ContextPolicy::ahead`).
     ///
     /// When `layers < self.columns`, each layer spans `span = span_of(self.columns, layers)`
     /// columns of a unit so a single unit stores `first.block_size * span` logical positions
@@ -649,6 +650,7 @@ impl CacheLayout {
         layers: u32,
         kv_heads: u32,
         head_dim: u32,
+        ahead: u32,
     ) -> Result<Self> {
         let first = self
             .groups
@@ -677,7 +679,7 @@ impl CacheLayout {
             .max()
             .map_or(0, |id| id + 1);
         let added = GroupLayout {
-            policy: ContextPolicy::append(),
+            policy: ContextPolicy::append().reading_ahead(ahead),
             block_size: first.block_size * span,
             units_per_page: 1,
             layers: (0..layers).map(|layer| format!("{name}.{layer}")).collect(),
@@ -1073,7 +1075,7 @@ mod tests {
         let hybrid = || CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &state());
         let unit_bytes = hybrid()?.unit_bytes;
 
-        let added = hybrid()?.with_appended("mtp", 1, 2, 256)?;
+        let added = hybrid()?.with_appended("mtp", 1, 2, 256, 0)?;
         assert_eq!(added.columns, 10);
         assert_eq!(added.unit_bytes, unit_bytes);
         assert_eq!(added.attention_groups(), 2);
@@ -1085,11 +1087,11 @@ mod tests {
         assert_eq!(mtp.layer_ids, vec![40]);
 
         // Two layers lie over four columns each; more layers than columns lie over none.
-        let two = hybrid()?.with_appended("mtp", 2, 2, 256)?;
+        let two = hybrid()?.with_appended("mtp", 2, 2, 256, 0)?;
         assert_eq!(two.group_span(&two.groups[1]), 4);
-        assert!(hybrid()?.with_appended("mtp", 11, 2, 256).is_err());
+        assert!(hybrid()?.with_appended("mtp", 11, 2, 256, 0).is_err());
         // Secondary appended contexts store the heads the cache's planes hold.
-        assert!(hybrid()?.with_appended("mtp", 1, 4, 256).is_err());
+        assert!(hybrid()?.with_appended("mtp", 1, 4, 256, 0).is_err());
         Ok(())
     }
 
@@ -1175,9 +1177,9 @@ mod tests {
 
         let keyed_first = hybrid()?
             .with_index_keys(KEYS)?
-            .with_appended("mtp", 1, 2, 256)?;
+            .with_appended("mtp", 1, 2, 256, 0)?;
         let appended_first = hybrid()?
-            .with_appended("mtp", 1, 2, 256)?
+            .with_appended("mtp", 1, 2, 256, 0)?
             .with_index_keys(KEYS)?;
         assert_eq!(keyed_first, appended_first);
 
@@ -1242,7 +1244,7 @@ mod tests {
     #[test]
     fn a_token_capacity_counts_the_attention_pages_alone() -> Result<()> {
         let layout = CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &state())?
-            .with_appended("mtp", 1, 2, 256)?;
+            .with_appended("mtp", 1, 2, 256, 0)?;
 
         // 640 tokens are 10 primary pages (64 tokens each) plus 1 spanned mtp page (512 tokens).
         assert_eq!(layout.token_units(640), 11);

@@ -61,6 +61,7 @@ pub fn batch(
         token_blocks: None,
         parents: None,
         draws: None,
+        next_ids: None,
         accept_rates: None,
     }
 }

@@ -93,6 +93,12 @@ pub struct Batch<'step, S = ()> {
     /// The tokens of the step whose next token is chosen: each request's last, and every
     /// position a verification step checks.
     pub logits: &'step Tensor,
+    /// The input after each request's tokens of the step where the request already holds it
+    /// (`[rows]` U32): the prompt token after a chunk of a prompt that does not end it, which a
+    /// context that reads ahead of its positions ([`Context::reads_ahead`]) embeds at the
+    /// chunk's last position. `u32::MAX` where the token the step chooses comes next: a prompt's
+    /// last chunk, a decode, a verification.
+    pub next: &'step Tensor,
     /// The step's Philox uniform draws (`[2, tokens]` F32): row 0 for sampling, row 1 for
     /// verification acceptance.
     pub draws: &'step Tensor,
@@ -119,6 +125,7 @@ impl<S> Batch<'_, S> {
             positions: self.positions,
             offsets: self.offsets,
             logits: self.logits,
+            next: self.next,
             draws: self.draws,
             sampling: self.sampling,
             requests: self.requests,
