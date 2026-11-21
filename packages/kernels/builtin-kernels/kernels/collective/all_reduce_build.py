@@ -1,0 +1,38 @@
+"""The build module of `all_reduce`'s NVSwitch multicast module.
+
+One unit, the 1-shot and 2-shot `multimem` kernels and their C entry, compiled
+into a native module whose entry launches the appropriate kernel on the
+device's multiprocessors (`all_reduce.cu`). The module takes no constant: one
+object serves every call.
+"""
+
+import json
+
+from uniserve_compile import cuda
+
+
+def compile(request):
+    unit = cuda.Unit(
+        source=request.package / "all_reduce.cu",
+        standard="c++17",
+    )
+    cuda.native(request, [unit])
+    metadata = {
+        "name": "uniserve_launch",
+        "signature": {
+            "x": "*u8",
+            "unicast": "*u8",
+            "multicast": "*u8",
+            "local": "*u8",
+            "region_bytes": "i64",
+            "local_bytes": "i64",
+            "rank": "i64",
+            "ranks": "i64",
+            "count": "i64",
+            "dtype": "i64",
+        },
+        "error_bytes": 512,
+    }
+    (request.output / "metadata.json").write_text(
+        json.dumps(metadata, indent=2)
+    )

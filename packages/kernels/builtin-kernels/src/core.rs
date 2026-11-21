@@ -1,12 +1,12 @@
 //! Core transformer and causal-LM built-in kernels compiled into `uniserve-builtins`.
 
 use layers::ops::{
-    ActAndMul, ActAndMulArgs, Add, AddArgs, AddRmsNorm, AddRmsNormArgs, AllReduceAddRmsNorm,
-    AllReduceAddRmsNormArgs, Cat, CatArgs, Contiguous, ContiguousArgs, Embedding, EmbeddingArgs,
-    GatedRmsNorm, GatedRmsNormArgs, Gemm, GemmArgs, IndexSelect, IndexSelectArgs, InvFreq,
-    InvFreqArgs, LocalArgmax, LocalArgmaxArgs, Mxfp8Gemm, Mxfp8GemmArgs, QkNormRope,
-    QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs, RmsNorm, RmsNormArgs, Rotary, RotaryArgs,
-    SiluAndMul, SiluAndMulArgs, VocabUnpad, VocabUnpadArgs,
+    ActAndMul, ActAndMulArgs, Add, AddArgs, AddRmsNorm, AddRmsNormArgs, AllReduce, AllReduceArgs,
+    AllReduceAddRmsNorm, AllReduceAddRmsNormArgs, Cat, CatArgs, Contiguous, ContiguousArgs,
+    Embedding, EmbeddingArgs, GatedRmsNorm, GatedRmsNormArgs, Gemm, GemmArgs, IndexSelect,
+    IndexSelectArgs, InvFreq, InvFreqArgs, LocalArgmax, LocalArgmaxArgs, Mxfp8Gemm, Mxfp8GemmArgs,
+    QkNormRope, QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs, RmsNorm, RmsNormArgs, Rotary,
+    RotaryArgs, SiluAndMul, SiluAndMulArgs, VocabUnpad, VocabUnpadArgs,
 };
 use uniserve::compute::{Arg, Constant, File, Grid, Source, Value, collective};
 use uniserve::kernel::Kernel;
@@ -113,6 +113,15 @@ const MXFP8_GEMM_SOURCE: Source = Source::Cuda {
         uniserve::kernel_file!("build.py", "linear/mxfp8/build.py"),
         uniserve::kernel_file!("mxfp8_gemm.cu", "linear/mxfp8/mxfp8_gemm.cu"),
         uniserve::kernel_file!("mxfp8_gemm.h", "linear/mxfp8/mxfp8_gemm.h"),
+    ],
+    module: "build",
+};
+
+const ALL_REDUCE_SOURCE: Source = Source::Cuda {
+    files: &[
+        uniserve::kernel_file!("build.py", "collective/all_reduce_build.py"),
+        uniserve::kernel_file!("all_reduce.cu", "collective/all_reduce.cu"),
+        uniserve::kernel_file!("all_reduce.h", "collective/all_reduce.h"),
     ],
     module: "build",
 };
@@ -453,6 +462,53 @@ impl Kernel<AddRmsNorm> for BuiltinAddRmsNorm {
                 Arg::from(a.eps),
             ],
         )
+    }
+}
+
+/// `all_reduce` (`collective/all_reduce.cu`): in-place sum over an axis's ranks through the axis's
+/// lent NVSwitch multicast window when supported (SM90+, aligned BF16 or FP32 buffers), falling
+/// back to `collective::all_reduce` (`ncclAllReduce`) otherwise.
+struct BuiltinAllReduce;
+impl Kernel<AllReduce> for BuiltinAllReduce {
+    fn launch(&self, a: AllReduceArgs<'_>) -> Result<()> {
+        let axis = Axis::of(a.axis as u32)
+            .ok_or_else(|| Error::new(format!("all_reduce: unknown axis {}", a.axis)))?;
+        let count: usize = a.x.shape().iter().product();
+        if count == 0 {
+            return Ok(());
+        }
+        let dtype_code = match a.x.dtype() {
+            DType::Bf16 if count.is_multiple_of(8) => Some(4_usize), // UNISERVE_DTYPE_BF16
+            DType::F32 if count.is_multiple_of(4) => Some(5_usize),  // UNISERVE_DTYPE_F32
+            _ => None,
+        };
+        let sm_ok = compute::properties()
+            .map(|p| p.capability >= (9, 0))
+            .unwrap_or(false);
+        match collective::multicast(axis)?.filter(|_| sm_ok && dtype_code.is_some()) {
+            Some(mut window) => {
+                let program = compute::module(ALL_REDUCE_SOURCE, &[])?;
+                let (region, local) = (window.unicast.len(), window.local.len());
+                collective::launch(
+                    axis,
+                    &program,
+                    Grid::linear(1),
+                    &mut [
+                        Arg::Write(a.x),
+                        Arg::Write(&mut window.unicast),
+                        Arg::Write(&mut window.multicast),
+                        Arg::Write(&mut window.local),
+                        Arg::from(region),
+                        Arg::from(local),
+                        Arg::from(window.rank),
+                        Arg::from(window.ranks),
+                        Arg::from(count),
+                        Arg::from(dtype_code.unwrap_or(0)),
+                    ],
+                )
+            }
+            None => collective::all_reduce(axis, a.x),
+        }
     }
 }
 
@@ -866,6 +922,7 @@ pub(crate) fn register() {
     register::kernel::<IndexSelect>("", BuiltinIndexSelect);
     register::kernel::<RmsNorm>("", BuiltinRmsNorm);
     register::kernel::<AddRmsNorm>("", BuiltinAddRmsNorm);
+    register::kernel::<AllReduce>("", BuiltinAllReduce);
     register::kernel::<AllReduceAddRmsNorm>("", BuiltinAllReduceAddRmsNorm);
     register::kernel::<SiluAndMul>("", BuiltinSiluAndMul);
     register::kernel::<InvFreq>("", BuiltinInvFreq);

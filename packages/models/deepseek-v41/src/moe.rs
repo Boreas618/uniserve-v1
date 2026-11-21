@@ -20,7 +20,6 @@ use std::ops::Range;
 
 use layers::prelude::*;
 use uniserve::checkpoint::Selection;
-use uniserve::compute::collective;
 
 use crate::config::Config;
 use crate::kernels::{
@@ -441,7 +440,10 @@ impl Experts {
             drop((products, routes, shared));
         }
         if self.reduces {
-            collective::all_reduce(Axis::Tensor, &mut out)?;
+            call::<layers::ops::AllReduce>(layers::ops::AllReduceArgs {
+                axis: Axis::Tensor.code() as usize,
+                x: &mut out,
+            })?;
         }
         Ok(out)
     }
