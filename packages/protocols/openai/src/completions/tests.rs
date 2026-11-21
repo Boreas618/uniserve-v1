@@ -501,3 +501,61 @@ fn several_choices_interleave_in_a_stream_and_merge_in_a_document() {
     }
     assert_eq!(document["usage"]["total_tokens"], 10);
 }
+
+/// A completion with stop strings answers each choice from its own earlier steps, which the
+/// base hands back with the request: a stop string the choices' step texts complete together
+/// ends that choice before it, and the document lists every choice once all of them ended.
+#[test]
+fn stop_strings_across_steps_end_each_choice_before_them() {
+    let mut request = accept(&json!({
+        "model": MODEL,
+        "prompt": "hi",
+        "n": 2,
+        "stop": ["END"],
+    }));
+    assert!(request.is_streamed(), "stop criteria are read step by step");
+    let mut respond = |outputs: &[Output]| {
+        let response = Completions.respond(&request, outputs);
+        request.keep(response.state.clone());
+        response
+    };
+
+    let head = respond(&[]);
+    assert!(
+        !head.finished && head.bytes.is_empty(),
+        "a document waits for its end"
+    );
+
+    let first = respond(&[
+        Output::Choice(0),
+        prompt(vec![1, 2]),
+        Output::Text("say EN".to_owned()),
+        tokens(vec![3, 4]),
+        Output::Choice(1),
+        prompt(vec![1, 2]),
+        Output::Text("other".to_owned()),
+        tokens(vec![5]),
+    ]);
+    assert!(!first.finished && first.bytes.is_empty());
+
+    let ended = respond(&[
+        Output::Choice(0),
+        Output::Text("D more".to_owned()),
+        tokens(vec![6, 7]),
+        Output::Choice(1),
+        Output::Text(" END".to_owned()),
+        tokens(vec![8]),
+    ]);
+    assert!(ended.finished);
+    assert!(ended.state.is_empty(), "a finished response keeps nothing");
+
+    let document = json_body(&ended.bytes);
+    let choices = document["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 2);
+    assert_eq!(choices[0]["text"], "say ");
+    assert_eq!(choices[1]["text"], "other ");
+    for choice in choices {
+        assert_eq!(choice["finish_reason"], "stop");
+        assert_eq!(choice["stop_reason"], "END");
+    }
+}

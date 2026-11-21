@@ -13,8 +13,8 @@
 //! the metadata of a step whose tokens belong to the reasoning is left out with the reasoning,
 //! and a document with reasoning carries no token metadata at all.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,8 +25,8 @@ use uniserve::request::Request;
 
 use crate::error::{document, failure, refusal};
 use crate::response::{
-    CompletionUsage, DONE, UNLIKELY_LOGPROB, event, now_nanos, response_id, stop_reason,
-    stream_head, wire,
+    CompletionUsage, DONE, UNLIKELY_LOGPROB, continuing, event, kept, now_nanos, response_id,
+    stop_reason, stream_head, wire,
 };
 use crate::stop::{
     StopCriteria, TextStopBuffer, cut_at_stop, find_stop_string, match_stop_token,
@@ -114,8 +114,10 @@ impl Fields {
     }
 }
 
-/// Per-request incremental state for requests with active protocol stop conditions.
-#[derive(Default)]
+/// Per-request incremental state for requests with active protocol stop conditions: the
+/// request's protocol state, which each response keeps ([`Response::state`]) and the next reads
+/// back ([`Request::state`]), so the base, not this handler's instance, holds it between steps.
+#[derive(Default, Serialize, Deserialize)]
 struct ChatStopState {
     prompt_tokens: u32,
     cached_tokens: u32,
@@ -129,11 +131,6 @@ struct ChatStopState {
     content: String,
     /// Accumulated reasoning text for non-streaming stop-string matching.
     reasoning: String,
-}
-
-fn stop_states() -> &'static Mutex<HashMap<String, ChatStopState>> {
-    static STATES: OnceLock<Mutex<HashMap<String, ChatStopState>>> = OnceLock::new();
-    STATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 impl ChatCompletions {
@@ -244,6 +241,9 @@ impl ChatCompletions {
         http::Response::new(200).body(body)
     }
 
+    /// Responds to one step of a request with active stop criteria, continuing from the
+    /// [`ChatStopState`] its last response kept and keeping the updated state until the
+    /// response finishes.
     fn respond_with_stop(
         &self,
         request: &Request,
@@ -252,17 +252,23 @@ impl ChatCompletions {
     ) -> Response {
         let is_sse = fields.is_sse(request);
         if outputs.is_empty() {
-            return if is_sse {
+            let head = if is_sse {
                 Response::more(stream_head().to_http1_stream_head())
             } else {
                 Response::more(Vec::new())
             };
+            return head.keeping(request.state().to_vec());
         }
 
-        let mut states = stop_states()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let state = states.entry(fields.id.clone()).or_default();
+        // A state this handler cannot read fails the request as a failed step would.
+        let (mut state, outputs) = match kept::<ChatStopState>(request) {
+            Ok(state) => (state, Cow::Borrowed(outputs)),
+            Err(failure) => (
+                ChatStopState::default(),
+                Cow::Owned(vec![Output::Failed(failure)]),
+            ),
+        };
+        let outputs = outputs.as_ref();
 
         if !is_sse {
             let mut matched: Option<Stop> = None;
@@ -339,7 +345,7 @@ impl ChatCompletions {
             }
 
             if let Some(stop) = matched {
-                let mut acc = states.remove(&fields.id).unwrap_or_default();
+                let mut acc = state;
                 let mut rebuilt = Vec::new();
                 for output in acc.outputs {
                     match output {
@@ -372,10 +378,9 @@ impl ChatCompletions {
             }
 
             if terminal {
-                let acc = states.remove(&fields.id).unwrap_or_default();
-                return Response::finished(completion(fields, &acc.outputs).to_http1_bytes());
+                return Response::finished(completion(fields, &state.outputs).to_http1_bytes());
             }
-            return Response::more(Vec::new());
+            return continuing(Response::more(Vec::new()), &state, is_sse);
         }
 
         // SSE streaming with active stop criteria.
@@ -483,22 +488,19 @@ impl ChatCompletions {
         }
 
         if let Some(stop) = matched {
-            let acc = states.remove(&fields.id).unwrap_or_default();
             let usage = Usage {
-                prompt_tokens: acc.prompt_tokens,
-                completion_tokens: acc.generated_tokens,
-                cached_tokens: acc.cached_tokens,
+                prompt_tokens: state.prompt_tokens,
+                completion_tokens: state.generated_tokens,
+                cached_tokens: state.cached_tokens,
             };
             filtered.push(Output::Finished {
                 reason: "stop".to_owned(),
                 stop: Some(stop),
-                tool_calls: acc.tool_calls,
+                tool_calls: state.tool_calls,
                 usage: usage.clone(),
             });
             filtered.push(Output::Done(usage));
             ended = true;
-        } else if ended {
-            states.remove(&fields.id);
         }
 
         let mut body = Vec::new();
@@ -517,11 +519,9 @@ impl ChatCompletions {
         let mut bytes = http::encode_chunk(&body);
         if ended {
             bytes.extend_from_slice(http::FINAL_CHUNK);
+            return Response::finished(bytes);
         }
-        Response {
-            bytes,
-            finished: ended,
-        }
+        continuing(Response::more(bytes), &state, is_sse)
     }
 }
 
@@ -1145,6 +1145,14 @@ mod tests {
         ]
     }
 
+    /// Responds to one step of `request` as the base does: the request holds the state its last
+    /// response kept, and keeps the one this response states.
+    fn step(request: &mut Request, outputs: &[Output]) -> Response {
+        let response = ChatCompletions.respond(request, outputs);
+        request.keep(response.state.clone());
+        response
+    }
+
     fn http_json_body(wire: &[u8]) -> Value {
         let split = wire
             .windows(4)
@@ -1232,7 +1240,7 @@ mod tests {
         })
         .to_string()
         .into_bytes();
-        let req = ChatCompletions
+        let mut req = ChatCompletions
             .accept_http_with(
                 &http::Request::new("POST", "/v1/chat/completions", Vec::new(), body),
                 &served,
@@ -1241,12 +1249,12 @@ mod tests {
             .expect("accept stop stream");
         assert!(req.is_streamed());
 
-        let head = ChatCompletions.respond(&req, &[]);
+        let head = step(&mut req, &[]);
         assert!(!head.finished);
 
         // Partial prefix "EN" is held back while "hel" is emitted.
-        let step1 = ChatCompletions.respond(
-            &req,
+        let step1 = step(
+            &mut req,
             &[
                 Output::Prompt {
                     token_ids: vec![1, 2],
@@ -1270,8 +1278,8 @@ mod tests {
         assert!(!s1.contains("EN"), "{s1}");
 
         // Completing "D!" matches "END" and ends the stream immediately.
-        let step2 = ChatCompletions.respond(
-            &req,
+        let step2 = step(
+            &mut req,
             &[
                 Output::Text("D!".to_owned()),
                 Output::Tokens {
@@ -1291,5 +1299,125 @@ mod tests {
             !s2.contains("\"content\":"),
             "stop string excluded from content delta by default: {s2}"
         );
+    }
+
+    /// Each request's stop state is its own, whatever identifier its client states: two
+    /// requests that state one `x-request-id` answer each with its own text, and a request's
+    /// steps continue from what its own earlier steps kept.
+    #[test]
+    fn requests_of_one_request_id_keep_their_own_stop_state() {
+        let served = vec!["qwen3-test".to_owned()];
+        let body = serde_json::json!({
+            "model": "qwen3-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop": ["ZZZ"],
+        })
+        .to_string()
+        .into_bytes();
+        let headers = vec![("x-request-id".to_owned(), "shared".to_owned())];
+        let request = |now_ns| {
+            ChatCompletions
+                .accept_http_with(
+                    &http::Request::new(
+                        "POST",
+                        "/v1/chat/completions",
+                        headers.clone(),
+                        body.clone(),
+                    ),
+                    &served,
+                    now_ns,
+                )
+                .expect("accept")
+        };
+        let mut first = request(1_700_000_000_000_000_000);
+        let mut second = request(1_700_000_000_000_000_001);
+
+        let pending = step(&mut first, &[Output::Text("first's ".to_owned())]);
+        assert!(!pending.finished);
+        assert!(pending.bytes.is_empty(), "a document waits for its end");
+
+        let done = step(&mut second, &finished_outputs("second's"));
+        assert!(done.finished);
+        let document = http_json_body(&done.bytes);
+        assert_eq!(document["choices"][0]["message"]["content"], "second's");
+
+        let done = step(&mut first, &finished_outputs("end"));
+        assert!(done.finished);
+        let document = http_json_body(&done.bytes);
+        assert_eq!(document["id"], "chatcmpl-shared");
+        assert_eq!(document["choices"][0]["message"]["content"], "first's end");
+    }
+
+    /// A stop string the steps' texts complete together ends the document at it: the text
+    /// before it, `stop` as the reason and the string as the stop.
+    #[test]
+    fn a_stop_string_across_steps_ends_the_document_before_it() {
+        let served = vec!["qwen3-test".to_owned()];
+        let body = serde_json::json!({
+            "model": "qwen3-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop": ["END"],
+        })
+        .to_string()
+        .into_bytes();
+        let mut req = ChatCompletions
+            .accept_http_with(
+                &http::Request::new("POST", "/v1/chat/completions", Vec::new(), body),
+                &served,
+                1_700_000_000_000_000_000,
+            )
+            .expect("accept");
+        let tokens = |ids: Vec<u32>| Output::Tokens {
+            ids,
+            logprobs: None,
+            reasoning: false,
+            offset: 0,
+        };
+
+        let first = step(
+            &mut req,
+            &[Output::Text("hello EN".to_owned()), tokens(vec![1, 2])],
+        );
+        assert!(!first.finished);
+
+        let done = step(
+            &mut req,
+            &[Output::Text("D world".to_owned()), tokens(vec![3, 4])],
+        );
+        assert!(done.finished);
+        let document = http_json_body(&done.bytes);
+        let choice = &document["choices"][0];
+        assert_eq!(choice["message"]["content"], "hello ");
+        assert_eq!(choice["finish_reason"], "stop");
+        assert_eq!(choice["stop_reason"], "END");
+        assert_eq!(document["usage"]["completion_tokens"], 4);
+    }
+
+    /// A step whose request holds a state this handler cannot read fails the response rather
+    /// than continue from it.
+    #[test]
+    fn a_state_that_does_not_decode_fails_the_response() {
+        let served = vec!["qwen3-test".to_owned()];
+        let body = serde_json::json!({
+            "model": "qwen3-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop": ["END"],
+        })
+        .to_string()
+        .into_bytes();
+        let mut req = ChatCompletions
+            .accept_http_with(
+                &http::Request::new("POST", "/v1/chat/completions", Vec::new(), body),
+                &served,
+                1_700_000_000_000_000_000,
+            )
+            .expect("accept");
+        req.keep(vec![0xff; 3]);
+
+        let response = step(&mut req, &[Output::Text("hello".to_owned())]);
+        assert!(response.finished);
+        let text = String::from_utf8(response.bytes).expect("UTF-8 response");
+        assert!(text.starts_with("HTTP/1.1 500 "), "{text}");
+        assert!(text.contains("protocol state"), "{text}");
     }
 }

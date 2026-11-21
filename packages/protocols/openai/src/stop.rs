@@ -226,7 +226,8 @@ pub(crate) fn match_stop_token(
 
 /// Incremental text-buffer filter for one streamed field (`content` or `reasoning`): holds back
 /// trailing partial stop-string prefixes until a stop matches, is ruled out, or the choice ends.
-#[derive(Default)]
+/// It is part of a request's protocol state, which the base holds between the handler's calls.
+#[derive(Default, Serialize, Deserialize)]
 pub(crate) struct TextStopBuffer {
     pending: String,
 }

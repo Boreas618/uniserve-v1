@@ -198,6 +198,10 @@ impl From<&StoredLogprob> for TokenLogprob {
 /// its raw HTTP body via `Request::accepted()`, the processor's statement of the prompt is one flag
 /// (`reasoning`), and `prompt_ids` is populated only when the caller requested `return_token_ids`
 /// (and cleared once streamed `Output::Prompt` has been emitted).
+///
+/// `handler_request` also holds the protocol state the handler's last `respond` kept
+/// (`Request::state`), so each call continues from the request's own earlier calls whichever
+/// handler instance, or engine process, serves it.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct ChatFormatSession {
     pub(super) handler_key: String,
@@ -1598,6 +1602,9 @@ impl ChatEngine {
                     batch.failed = true;
                 }
                 let reply = respond_fn(&session.handler_key, &session.handler_request, &outputs)?;
+                // The handler's next call, on whichever instance serves it, reads back what this
+                // one kept: the session holds the request's protocol state between calls.
+                session.handler_request.keep(reply.state);
                 batch.response.extend_from_slice(&reply.bytes);
                 if reply.finished {
                     batch.finished = true;
@@ -1622,6 +1629,7 @@ impl ChatEngine {
             }
             outputs.push(Output::Done(usage));
             let reply = respond_fn(&session.handler_key, &session.handler_request, &outputs)?;
+            session.handler_request.keep(reply.state);
             batch.response.extend_from_slice(&reply.bytes);
             batch.finished = true;
             batch.failed = outputs
@@ -3953,6 +3961,68 @@ mod tests {
         assert_eq!(document["choices"][0]["text"], "hi");
         assert_eq!(document["choices"][0]["finish_reason"], "length");
         assert_eq!(document["usage"]["completion_tokens"], ids.len());
+    }
+
+    /// Each step of a response is formatted by whichever pooled handler instance is free, and
+    /// its session crosses the daemon between steps: a stop string the steps' tokens complete
+    /// one at a time still cuts the chat document at it, the stop state traveling with the
+    /// request rather than staying in an instance.
+    #[test]
+    fn stop_state_travels_with_the_request_across_handler_instances() {
+        let dir = fixture_checkpoint(false, None);
+        let engine = engine(dir.path(), 0);
+        let tok = engine.tokenizer.as_ref().unwrap();
+        let mut hosts = [openai_host(), openai_host()];
+
+        let body = json!({
+            "model": "qwen3-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_completion_tokens": 8,
+            "stop": " wor",
+            "chat_template_kwargs": {"enable_thinking": false}
+        })
+        .to_string();
+        let wire = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let crate::handlers::AcceptedFrame::Compute { key, request, .. } =
+            hosts[0].accept(wire.as_bytes()).unwrap()
+        else {
+            panic!("expected a Compute frame for /v1/chat/completions");
+        };
+        let lowered = engine
+            .lower_request(&modules(), body.as_bytes(), RequestId(1), None, 20)
+            .unwrap();
+        let prompt = lowered.generation.prompt_token_ids.len();
+        let session = ChatFormatSession::new(key, request, &lowered, 1, 1_000);
+        let mut encoded = service::msgpack::encode(&session).unwrap();
+
+        let ids = tok.encode("hello world", false).unwrap();
+        assert!(ids.len() >= 2, "the text arrives over several steps");
+        let mut response = Vec::new();
+        let mut finished = false;
+        for (call, event) in generated(0, prompt, &ids, FinishReason::MaxTokens)
+            .into_iter()
+            .enumerate()
+        {
+            let mut session: ChatFormatSession = service::msgpack::decode(&encoded).unwrap();
+            let formatted = format(&engine, &mut hosts[call % 2], &mut session, vec![event]);
+            encoded = service::msgpack::encode(&session).unwrap();
+            response.extend_from_slice(&formatted.response);
+            if formatted.finished {
+                finished = true;
+                break;
+            }
+        }
+
+        assert!(finished, "the stop string ends the response");
+        let document = json_document(&response);
+        let choice = &document["choices"][0];
+        assert_eq!(choice["message"]["content"], "hello");
+        assert_eq!(choice["finish_reason"], "stop");
+        assert_eq!(choice["stop_reason"], " wor");
     }
 
     /// A streamed completion's first event is its first tokens' chunk, the last chunk carries

@@ -1,15 +1,19 @@
 //! What OpenAI's generation endpoints share of their responses: the response's identifier and
-//! creation time, the `usage` document, a stop's `stop_reason`, server-sent events, and the
-//! HTTP framing of a response streamed step by step.
+//! creation time, the `usage` document, a stop's `stop_reason`, server-sent events, the HTTP
+//! framing of a response streamed step by step, and the protocol state a response keeps between
+//! its steps.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
-use uniserve::handler::{Output, Stop, Usage, http};
+use uniserve::handler::{Failure, Output, Stop, Usage, http};
 use uniserve::request::Request;
 #[cfg(target_arch = "wasm32")]
 use uniserve::time::Instant;
+
+use crate::error::{document, failure, refusal};
 
 /// Monotonic per-instance sequence mixed with the wall-clock timestamp so generated response IDs
 /// stay unique even when multiple requests arrive within the same nanosecond.
@@ -133,6 +137,63 @@ pub(crate) fn wire(
         .any(|output| matches!(output, Output::Done(_) | Output::Failed(_)));
     if finished {
         bytes.extend_from_slice(http::FINAL_CHUNK);
+        return uniserve::handler::Response::finished(bytes);
     }
-    uniserve::handler::Response { bytes, finished }
+    uniserve::handler::Response::more(bytes)
+}
+
+/// The response that fails its request with `failed` and ends it: for a stream whose head went
+/// out (`sse`), an error event, `[DONE]` and the terminal chunk; otherwise the error document.
+pub(crate) fn failed(failed: &Failure, sse: bool) -> uniserve::handler::Response {
+    if !sse {
+        return uniserve::handler::Response::finished(failure(failed).to_http1_bytes());
+    }
+    let mut body = Vec::new();
+    event(&mut body, &document(failed));
+    body.extend_from_slice(DONE);
+    let mut bytes = http::encode_chunk(&body);
+    bytes.extend_from_slice(http::FINAL_CHUNK);
+    uniserve::handler::Response::finished(bytes)
+}
+
+/// The protocol state of type `T` that `request`'s last response kept ([`Request::state`]), or
+/// `T::default()` before its first response.
+///
+/// # Errors
+///
+/// State that does not decode as `T` (state another handler, or another build of this one, kept
+/// before it took the request over) is a server error: the response fails rather than continue
+/// from a state it cannot read.
+pub(crate) fn kept<T: DeserializeOwned + Default>(request: &Request) -> Result<T, Failure> {
+    if request.state().is_empty() {
+        return Ok(T::default());
+    }
+    uniserve::abi::decode(request.state()).map_err(|error| {
+        refusal(
+            500,
+            "server_error",
+            format!("the response's protocol state does not decode: {error}"),
+        )
+    })
+}
+
+/// `response`, which goes on with further steps, keeping `state` as its request's protocol state
+/// for the next step; a state that does not encode fails the request instead (`sse` as for
+/// [`failed`]).
+pub(crate) fn continuing<T: Serialize>(
+    response: uniserve::handler::Response,
+    state: &T,
+    sse: bool,
+) -> uniserve::handler::Response {
+    match uniserve::abi::encode(state) {
+        Ok(state) => response.keeping(state),
+        Err(error) => failed(
+            &refusal(
+                500,
+                "server_error",
+                format!("encoding the response's protocol state: {error}"),
+            ),
+            sse,
+        ),
+    }
 }

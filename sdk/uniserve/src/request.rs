@@ -125,6 +125,11 @@ pub struct Request {
     /// The extra fields the handler that accepted the request stored with it.
     #[serde(default)]
     pub(crate) extras: Vec<(String, String)>,
+    /// The protocol state the handler's last response kept ([`Response::state`]).
+    ///
+    /// [`Response::state`]: crate::handler::Response::state
+    #[serde(default)]
+    pub(crate) state: Vec<u8>,
     /// Lazily populated immutable metadata (`priority`, `arrived_at`, `prompt`), omitted on the
     /// wire to preserve identical postcard/JSON layout.
     #[serde(skip)]
@@ -139,6 +144,7 @@ impl PartialEq for Request {
             && self.streamed == other.streamed
             && self.background == other.background
             && self.extras == other.extras
+            && self.state == other.state
     }
 }
 
@@ -152,6 +158,7 @@ impl Request {
             streamed: false,
             background: false,
             extras: Vec::new(),
+            state: Vec::new(),
             cached: ImmutableFields::default(),
         }
     }
@@ -236,6 +243,23 @@ impl Request {
     pub fn with_extra(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.extras.push((name.into(), value.into()));
         self
+    }
+
+    /// The request as its handler's next call sees it: with `state`, what the handler's last
+    /// response kept ([`Response::state`]). The base, which holds the request between the
+    /// handler's calls, keeps it so.
+    ///
+    /// [`Response::state`]: crate::handler::Response::state
+    pub fn keep(&mut self, state: Vec<u8>) {
+        self.state = state;
+    }
+
+    /// The protocol state the handler's last response for this request kept
+    /// ([`Response::state`]); empty before its first response.
+    ///
+    /// [`Response::state`]: crate::handler::Response::state
+    pub fn state(&self) -> &[u8] {
+        &self.state
     }
 
     /// What the handler asked of the base; `None` for a request the base already records.

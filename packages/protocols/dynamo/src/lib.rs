@@ -174,9 +174,10 @@ impl Handler for DynamoHandler {
                 wire_bytes.extend_from_slice(&plane::encode_two_part(&sentinel, &[]));
             }
         }
-        uniserve::handler::Response {
-            bytes: wire_bytes,
-            finished,
+        if finished {
+            uniserve::handler::Response::finished(wire_bytes)
+        } else {
+            uniserve::handler::Response::more(wire_bytes)
         }
     }
 }

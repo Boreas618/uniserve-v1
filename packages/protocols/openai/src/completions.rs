@@ -19,8 +19,7 @@
 //! candidates (the token itself first), with each token's offset among the listed tokens' texts;
 //! an echoed prompt's first position, which nothing precedes, lists no log probability.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, OnceLock};
+use std::collections::BTreeMap;
 
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
@@ -32,8 +31,8 @@ use uniserve::request::Request;
 
 use crate::error::{document, failure, refusal};
 use crate::response::{
-    CompletionUsage, DONE, UNLIKELY_LOGPROB, event, now_nanos, response_id, stop_reason,
-    stream_head, wire,
+    CompletionUsage, DONE, UNLIKELY_LOGPROB, continuing, event, failed, kept, now_nanos,
+    response_id, stop_reason, stream_head, wire,
 };
 use crate::stop::{
     StopCriteria, TextStopBuffer, cut_at_stop, find_stop_string, match_stop_token,
@@ -141,7 +140,7 @@ impl Fields {
 }
 
 /// Per-choice incremental state for completions with active stop criteria.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct ChoiceStopState {
     prompt_tokens: u32,
     cached_tokens: u32,
@@ -156,16 +155,13 @@ struct ChoiceStopState {
     matched: Option<Stop>,
 }
 
-/// Per-request incremental state for completions with active stop criteria.
-#[derive(Default)]
+/// Per-request incremental state for completions with active stop criteria: the request's
+/// protocol state, which each response keeps ([`Response::state`]) and the next reads back
+/// ([`Request::state`]), so the base, not this handler's instance, holds it between steps.
+#[derive(Default, Serialize, Deserialize)]
 struct CompletionStopState {
     choices: BTreeMap<u32, ChoiceStopState>,
     current_choice: u32,
-}
-
-fn completion_stop_states() -> &'static Mutex<HashMap<String, CompletionStopState>> {
-    static STATES: OnceLock<Mutex<HashMap<String, CompletionStopState>>> = OnceLock::new();
-    STATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 impl Completions {
@@ -321,6 +317,9 @@ impl Completions {
         http::Response::new(200).body(body)
     }
 
+    /// Responds to one step of a request with active stop criteria, continuing from the
+    /// [`CompletionStopState`] its last response kept and keeping the updated state until the
+    /// response finishes.
     fn respond_with_stop(
         &self,
         request: &Request,
@@ -329,33 +328,24 @@ impl Completions {
     ) -> Response {
         let is_sse = fields.is_sse(request);
         if outputs.is_empty() {
-            return if is_sse {
+            let head = if is_sse {
                 Response::more(stream_head().to_http1_stream_head())
             } else {
                 Response::more(Vec::new())
             };
+            return head.keeping(request.state().to_vec());
         }
 
-        let mut states = completion_stop_states()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let state = states.entry(fields.id.clone()).or_default();
-
-        if let Some(failed) = outputs.iter().find_map(|o| match o {
+        if let Some(failure) = outputs.iter().find_map(|o| match o {
             Output::Failed(f) => Some(f),
             _ => None,
         }) {
-            states.remove(&fields.id);
-            if !is_sse {
-                return Response::finished(failure(failed).to_http1_bytes());
-            }
-            let mut body = Vec::new();
-            event(&mut body, &document(failed));
-            body.extend_from_slice(DONE);
-            let mut bytes = http::encode_chunk(&body);
-            bytes.extend_from_slice(http::FINAL_CHUNK);
-            return Response::finished(bytes);
+            return failed(failure, is_sse);
         }
+        let mut state = match kept::<CompletionStopState>(request) {
+            Ok(state) => state,
+            Err(failure) => return failed(&failure, is_sse),
+        };
 
         let total_choices = fields.total_choices.max(1) as usize;
         let all_stopped = |state: &CompletionStopState| {
@@ -414,8 +404,9 @@ impl Completions {
                                     choice.matched = Some(stop);
                                     choice.stopped = true;
                                 } else {
-                                    choice.generated_tokens = before
-                                        .saturating_add(u32::try_from(ids.len()).unwrap_or(u32::MAX));
+                                    choice.generated_tokens = before.saturating_add(
+                                        u32::try_from(ids.len()).unwrap_or(u32::MAX),
+                                    );
                                 }
                                 choice.outputs.push(other.clone());
                             }
@@ -439,8 +430,8 @@ impl Completions {
                 }
             }
 
-            if engine_done || all_stopped(state) {
-                let acc = states.remove(&fields.id).unwrap_or_default();
+            if engine_done || all_stopped(&state) {
+                let acc = state;
                 let usage = total_usage(&acc);
                 let mut rebuilt = Vec::new();
                 for (index, mut choice) in acc.choices {
@@ -472,7 +463,7 @@ impl Completions {
                 rebuilt.push(Output::Done(usage));
                 return Response::finished(completion(fields, &rebuilt).to_http1_bytes());
             }
-            return Response::more(Vec::new());
+            return continuing(Response::more(Vec::new()), &state, is_sse);
         }
 
         // SSE streaming with active stop criteria.
@@ -541,8 +532,8 @@ impl Completions {
                             let before = choice.generated_tokens;
                             if let Some((stop, kept)) = match_stop_token(before, ids, &fields.stop)
                             {
-                                choice.generated_tokens = before
-                                    .saturating_add(u32::try_from(kept).unwrap_or(u32::MAX));
+                                choice.generated_tokens =
+                                    before.saturating_add(u32::try_from(kept).unwrap_or(u32::MAX));
                                 if !fields.stop.include_stop {
                                     choice.text_buf.clear();
                                 }
@@ -583,21 +574,18 @@ impl Completions {
             }
         }
 
-        let ended = engine_done || all_stopped(state);
+        let ended = engine_done || all_stopped(&state);
         if ended {
-            let acc = states.remove(&fields.id).unwrap_or_default();
-            filtered.push(Output::Done(total_usage(&acc)));
+            filtered.push(Output::Done(total_usage(&state)));
         }
 
         let http_resp = self.respond_http(request, &filtered);
         let mut bytes = http::encode_chunk(http_resp.bytes());
         if ended {
             bytes.extend_from_slice(http::FINAL_CHUNK);
+            return Response::finished(bytes);
         }
-        Response {
-            bytes,
-            finished: ended,
-        }
+        continuing(Response::more(bytes), &state, is_sse)
     }
 }
 
