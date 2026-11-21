@@ -1117,6 +1117,160 @@ proof fn lemma_carve_run_set(
 }
 
 /// The memory blocks are taken from, on one tier and in one layout.
+/// Whether `s` is a well-formed run list of region `region_id` in `[lo, hi)`: every run of
+/// that region, non-empty and inside the span, and the runs ascending, disjoint and
+/// non-adjacent.
+pub(crate) fn runs_well_formed(s: &Vec<Run>, region_id: u8, lo: u32, hi: u32) -> (res: bool)
+    ensures
+        res ==> runs_wf(s@, region_id, lo, hi),
+{
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant
+            0 <= i <= s@.len(),
+            forall|k: int| 0 <= k < i ==> (#[trigger] s@[k]).wf(region_id, lo, hi),
+            forall|a: int, b: int|
+                #![trigger s@[a], s@[b]]
+                0 <= a < b < i ==> s@[a].end_spec() < s@[b].first as int,
+        decreases s@.len() - i,
+    {
+        let run = s[i];
+        if run.region != region_id || run.count == 0 || run.first < lo
+            || run.first as u64 + run.count as u64 > hi as u64
+        {
+            return false;
+        }
+        if i > 0 && s[i - 1].first as u64 + s[i - 1].count as u64 >= run.first as u64 {
+            return false;
+        }
+        proof {
+            assert forall|a: int, b: int|
+                #![trigger s@[a], s@[b]]
+                0 <= a < b < i + 1 implies s@[a].end_spec() < s@[b].first as int
+            by {
+                if b == i as int && a < i - 1 {
+                    assert(s@[a].end_spec() < s@[i - 1].first as int);
+                    assert(s@[i - 1].wf(region_id, lo, hi));
+                }
+            };
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// Whether a run of `s` shares a unit with `[first, first + count)`, by a binary search of the
+/// ascending ends of `s`'s runs: `s` is ascending, disjoint, and of non-empty runs.
+pub(crate) fn runs_overlap(s: &Vec<Run>, first: u32, count: u32) -> (res: bool)
+    requires
+        forall|k: int| 0 <= k < s@.len() ==> (#[trigger] s@[k]).count > 0,
+        forall|a: int, b: int|
+            #![trigger s@[a], s@[b]]
+            0 <= a < b < s@.len() ==> s@[a].end_spec() < s@[b].first as int,
+    ensures
+        !res ==> unit_interval(first as int, count as int).disjoint(runs_unit_set(s@)),
+{
+    // `lo` is the first run that ends past `first`: every run before it ends at or before it.
+    let mut lo: usize = 0;
+    let mut hi: usize = s.len();
+    while lo < hi
+        invariant
+            0 <= lo <= hi <= s@.len(),
+            forall|k: int| 0 <= k < s@.len() ==> (#[trigger] s@[k]).count > 0,
+            forall|a: int, b: int|
+                #![trigger s@[a], s@[b]]
+                0 <= a < b < s@.len() ==> s@[a].end_spec() < s@[b].first as int,
+            forall|k: int| 0 <= k < lo ==> (#[trigger] s@[k]).end_spec() <= first as int,
+            forall|k: int| hi <= k < s@.len() ==> (#[trigger] s@[k]).end_spec() > first as int,
+        decreases hi - lo,
+    {
+        let mid = lo + (hi - lo) / 2;
+        if s[mid].first as u64 + s[mid].count as u64 <= first as u64 {
+            proof {
+                assert forall|k: int| 0 <= k < mid + 1 implies (#[trigger] s@[k]).end_spec() <= first as int by {
+                    if k < mid {
+                        assert(s@[k].end_spec() < s@[mid as int].first as int);
+                    }
+                };
+            }
+            lo = mid + 1;
+        } else {
+            proof {
+                assert forall|k: int| mid <= k < s@.len() implies (#[trigger] s@[k]).end_spec() > first as int by {
+                    if k > mid {
+                        assert(s@[mid as int].end_spec() < s@[k].first as int);
+                    }
+                };
+            }
+            hi = mid;
+        }
+    }
+    if lo < s.len() && (s[lo].first as u64) < first as u64 + count as u64 {
+        return true;
+    }
+    proof {
+        assert forall|u: int|
+            !(unit_interval(first as int, count as int).contains(u) && runs_unit_set(s@).contains(u))
+        by {
+            if unit_interval(first as int, count as int).contains(u) && runs_unit_set(s@).contains(u) {
+                let k = choose|k: int| 0 <= k < s@.len() && (#[trigger] s@[k]).first as int <= u < s@[k].end_spec();
+                if k < lo {
+                    assert(s@[k].end_spec() <= first as int);
+                } else if k > lo {
+                    assert(s@[lo as int].end_spec() < s@[k].first as int);
+                }
+            }
+        };
+    }
+    false
+}
+
+/// The units of a well-formed run list of region `region_id` in `[lo, hi)`.
+pub(crate) fn runs_total(s: &Vec<Run>, Ghost(region_id): Ghost<u8>, Ghost(lo): Ghost<u32>, Ghost(hi): Ghost<u32>) -> (res: u32)
+    requires
+        runs_wf(s@, region_id, lo, hi),
+        lo <= hi,
+    ensures
+        res as int == runs_sum(s@),
+{
+    let mut sum: u32 = 0;
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant
+            lo <= hi,
+            runs_wf(s@, region_id, lo, hi),
+            0 <= i <= s@.len(),
+            sum as int == runs_sum(s@.subrange(0, i as int)),
+            sum as int <= hi as int - lo as int,
+        decreases s@.len() - i,
+    {
+        let ghost prefix = s@.subrange(0, i as int);
+        let ghost next_prefix = s@.subrange(0, (i + 1) as int);
+        proof {
+            assert(next_prefix.drop_last() =~= prefix);
+            assert(next_prefix.last() == s@[i as int]);
+            assert(runs_wf(next_prefix, region_id, lo, hi)) by {
+                assert forall|a: int| 0 <= a < next_prefix.len() implies (#[trigger] next_prefix[a]).wf(region_id, lo, hi) by {
+                    assert(next_prefix[a] == s@[a]);
+                };
+                assert forall|a: int, b: int|
+                    #![trigger next_prefix[a], next_prefix[b]]
+                    0 <= a < b < next_prefix.len() implies next_prefix[a].end_spec() < next_prefix[b].first as int
+                by {
+                    assert(next_prefix[a] == s@[a] && next_prefix[b] == s@[b]);
+                };
+            };
+            lemma_runs_sum_bounds(next_prefix, region_id, lo, hi);
+        }
+        sum = sum + s[i].count;
+        i = i + 1;
+    }
+    proof {
+        assert(s@.subrange(0, s@.len() as int) =~= s@);
+    }
+    sum
+}
+
 #[derive(Debug)]
 pub(crate) struct Region {
     /// This region's index in `BufferPool::regions`.
@@ -1363,9 +1517,16 @@ impl Region {
         res
     }
 
-    /// Reconstructs a region from raw parts (for image loading), rebuilding cached counts.
+    /// The region an image states, numbered `id`, with the counts the pool derives from its
+    /// holders (`evictable`, `retiring`, and the installed orders' units) zero.
+    ///
+    /// `None` unless the image's runs make a region: its free and its outside runs are each
+    /// well formed in its span (runs of region `id`, non-empty, inside the span, ascending,
+    /// disjoint and non-adjacent), no free run shares a unit with an outside run, its units and
+    /// the outside runs fill the span, its free units are among its units, and no queue pair
+    /// has two eviction orders in it.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_image_parts(
+    pub(crate) fn from_image(
         id: u8,
         name: String,
         tier: Medium,
@@ -1374,35 +1535,115 @@ impl Region {
         part_bytes: u64,
         memory: Option<u8>,
         closed: bool,
-        free_raw: Vec<Run>,
-        outside_raw: Vec<Run>,
+        free: Vec<Run>,
+        outside: Vec<Run>,
         units: u32,
         span: (u32, u32),
         returned: Vec<u32>,
         orders: Vec<((u32, u16), Vec<Key>)>,
-    ) -> Self {
-        let mut free_units: u32 = 0;
+    ) -> (res: Option<Self>)
+        ensures
+            match res {
+                Some(region) => {
+                    &&& region.wf(id)
+                    &&& region.id == id
+                    &&& region.name == name
+                    &&& region.tier == tier
+                    &&& region.space == space
+                    &&& region.unit_bytes == unit_bytes
+                    &&& region.part_bytes == part_bytes
+                    &&& region.memory == memory
+                    &&& region.closed == closed
+                    &&& region.free@ == free@
+                    &&& region.outside@ == outside@
+                    &&& region.units == units
+                    &&& region.span == span
+                    &&& region.returned@ == returned@
+                    &&& region.orders@ == orders@
+                },
+                None => true,
+            },
+    {
+        if span.0 > span.1 {
+            return None;
+        }
+        if !runs_well_formed(&free, id, span.0, span.1) || !runs_well_formed(&outside, id, span.0, span.1) {
+            return None;
+        }
+        // No free unit lies outside the region.
         let mut i: usize = 0;
-        while i < free_raw.len()
+        while i < free.len()
             invariant
-                0 <= i <= free_raw@.len(),
-            decreases free_raw@.len() - i,
+                0 <= i <= free@.len(),
+                runs_wf(free@, id, span.0, span.1),
+                runs_wf(outside@, id, span.0, span.1),
+                forall|k: int| 0 <= k < i ==> (#[trigger] free@[k]).unit_set().disjoint(runs_unit_set(outside@)),
+            decreases free@.len() - i,
         {
-            free_units = sat_add_u32(free_units, free_raw[i].count);
+            if runs_overlap(&outside, free[i].first, free[i].count) {
+                return None;
+            }
             i = i + 1;
+        }
+        proof {
+            assert forall|u: int| !(runs_unit_set(free@).contains(u) && runs_unit_set(outside@).contains(u)) by {
+                if runs_unit_set(free@).contains(u) && runs_unit_set(outside@).contains(u) {
+                    let k = choose|k: int| 0 <= k < free@.len() && (#[trigger] free@[k]).first as int <= u < free@[k].end_spec();
+                    assert(free@[k].unit_set().contains(u));
+                }
+            };
+        }
+        let free_units = runs_total(&free, Ghost(id), Ghost(span.0), Ghost(span.1));
+        let outside_units = runs_total(&outside, Ghost(id), Ghost(span.0), Ghost(span.1));
+        if units as u64 + outside_units as u64 != (span.1 - span.0) as u64 || free_units > units {
+            return None;
+        }
+        // One eviction order per queue pair.
+        let mut a: usize = 0;
+        while a < orders.len()
+            invariant
+                0 <= a <= orders@.len(),
+                forall|x: int, y: int|
+                    #![trigger orders@[x], orders@[y]]
+                    0 <= x < y < orders@.len() && x < a ==> orders@[x].0 != orders@[y].0,
+            decreases orders@.len() - a,
+        {
+            let mut b: usize = a + 1;
+            while b < orders.len()
+                invariant
+                    a < orders@.len(),
+                    a + 1 <= b <= orders@.len(),
+                    forall|x: int, y: int|
+                        #![trigger orders@[x], orders@[y]]
+                        0 <= x < y < orders@.len() && x < a ==> orders@[x].0 != orders@[y].0,
+                    forall|y: int| a < y < b ==> orders@[a as int].0 != (#[trigger] orders@[y]).0,
+                decreases orders@.len() - b,
+            {
+                if orders[a].0 == orders[b].0 {
+                    return None;
+                }
+                b = b + 1;
+            }
+            a = a + 1;
         }
         let mut installed: Vec<((u32, u16), Vec<Key>, u32)> = Vec::with_capacity(orders.len());
         let mut j: usize = 0;
         while j < orders.len()
             invariant
                 0 <= j <= orders@.len(),
+                installed@.len() == j as int,
+                forall|k: int| 0 <= k < j as int ==> {
+                    &&& (#[trigger] installed@[k]).0 == orders@[k].0
+                    &&& keys_strictly_sorted(installed@[k].1@)
+                    &&& installed@[k].1@.to_set() =~= orders@[k].1@.to_set()
+                },
             decreases orders@.len() - j,
         {
             let sorted = sort_dedup_keys(orders[j].1.as_slice());
             installed.push((orders[j].0, sorted, 0));
             j = j + 1;
         }
-        Self {
+        Some(Self {
             id,
             name,
             tier,
@@ -1411,8 +1652,8 @@ impl Region {
             part_bytes,
             memory,
             closed,
-            free: free_raw,
-            outside: outside_raw,
+            free,
+            outside,
             units,
             span,
             returned,
@@ -1421,7 +1662,7 @@ impl Region {
             evictable: 0,
             retiring: 0,
             installed,
-        }
+        })
     }
 
     /// The units in the region.
@@ -1587,6 +1828,7 @@ impl Region {
             old(self).wf(old(self).id),
         ensures
             final(self).wf(old(self).id),
+            final(self).state() == old(self).state(),
             final(self).free@ =~= old(self).free@,
             final(self).outside@ =~= old(self).outside@,
             final(self).span == old(self).span,
@@ -1805,6 +2047,7 @@ impl Region {
             old(self).wf(old(self).id),
         ensures
             final(self).wf(old(self).id),
+            final(self).state() == old(self).state(),
             final(self).free@ =~= old(self).free@,
             final(self).outside@ =~= old(self).outside@,
             final(self).units == old(self).units,
@@ -1821,6 +2064,7 @@ impl Region {
         while i < self.installed.len()
             invariant
                 self.wf(self.id),
+                self.state() == old(self).state(),
                 0 <= i <= self.installed@.len(),
                 self.free@ =~= old(self).free@,
                 self.outside@ =~= old(self).outside@,
@@ -1849,6 +2093,7 @@ impl Region {
             old(self).wf(old(self).id),
         ensures
             final(self).wf(old(self).id),
+            final(self).state() == old(self).state(),
             final(self).free@ =~= old(self).free@,
             final(self).outside@ =~= old(self).outside@,
             final(self).units == old(self).units,

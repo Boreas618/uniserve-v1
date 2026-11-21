@@ -629,6 +629,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::image::same_state(*old(self), *final(self)),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -640,6 +641,7 @@ impl BufferPool {
         while i < scanned.len()
             invariant
                 self.inv(),
+                super::image::same_state(*old(self), *self),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
