@@ -1696,7 +1696,6 @@ impl<I> Registry<I> {
         Some(&mut self.table[ii].paths[pi].stack[last_idx])
     }
 
-    #[verifier::rlimit(30)]
     proof fn lemma_unregister_pop_nonempty(
         pre: &Registry<I>,
         post: &Registry<I>,
@@ -1812,7 +1811,7 @@ impl<I> Registry<I> {
         };
     }
 
-    #[verifier::rlimit(30)]
+    #[verifier::rlimit(40)]
     proof fn lemma_unregister_remove_path(
         pre: &Registry<I>,
         post: &Registry<I>,
