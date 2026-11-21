@@ -72,54 +72,78 @@ impl std::fmt::Debug for Module {
 }
 
 impl Module {
-    /// Compiles the module `bytes` and verifies it imports only from `"uniserve"` (no WASI, W1).
+    /// Compiles the module `bytes` once they are verified to import only from `"uniserve"` (no
+    /// WASI, W1) and to speak this base's SDK.
     ///
     /// # Errors
     ///
-    /// [`Error::Load`] for invalid bytes or any import outside `"uniserve"`.
+    /// [`Error::Load`] for invalid bytes, any import outside `"uniserve"`, or another SDK's ABI.
     pub fn new(bytes: &[u8]) -> Result<Self> {
+        checked(bytes)?;
         let module = wasmtime::Module::new(crate::engine()?, bytes)
             .map_err(|error| Error::Load(format!("the bytes do not compile: {error}")))?;
 
-        Self::checked(module, bytes, None)
+        Ok(Self::from_compiled(module, bytes, None))
     }
 
-    /// The module `bytes` as [`Module::new`] compiles it, its machine code kept in the directory
-    /// of compiled code of `cache`, the base's package cache (the target directory its builds of
-    /// root crates share, [`Module::build`]): a process that compiles the same bytes under the
-    /// same engine configuration reads the code another compiled
-    /// ([`wasmtime::Module::deserialize_file`]) instead of compiling it again, which is what a new
-    /// epoch's start otherwise spends compiling its built-in packages' and its deployment's
-    /// modules. The code is named by the digest of the bytes and the engine's compatibility hash,
-    /// and written whole under another name before it is renamed into place, so a reader never
-    /// maps a partial file; a file wasmtime refuses to read (another wasmtime's, a damaged one) is
-    /// compiled again and replaced. A directory that cannot be written leaves the module compiled
-    /// in memory, as `new` compiles it.
+    /// The module `bytes` as [`Module::new`] checks and compiles it, its machine code kept in the
+    /// directory of compiled code of `cache`, the base's package cache: a process that loads the
+    /// same bytes under the same engine configuration reads the code another compiled instead of
+    /// compiling it again, which is what a new epoch's start otherwise spends compiling its
+    /// built-in packages' and its deployment's modules.
+    ///
+    /// The code is native code the engine runs, so it is read only as the base sealed it
+    /// ([`compile::seal`]): a base process that compiled the bytes writes the code with the
+    /// digest of its content, bound to its name (the digest of the bytes and the engine's
+    /// compatibility hash, which changes with wasmtime's version and its configuration) and
+    /// tagged under the user's sealing key, which no toolchain child (a deployment's build
+    /// script, a compile job) can read or forge. The reader verifies the content of the very file
+    /// wasmtime then maps. Code that does not verify (another writer's, a damaged file, code
+    /// renamed from another module's name) is never deserialized: the bytes are compiled again
+    /// and the code replaced. A directory that cannot be written leaves the module compiled in
+    /// memory, as `new` compiles it. The bytes are checked (W1, the SDK's ABI) before any code is
+    /// read or kept.
     ///
     /// # Errors
     ///
     /// As [`Module::new`].
     pub fn cached(bytes: &[u8], cache: &Path) -> Result<Self> {
+        checked(bytes)?;
         let engine = crate::engine()?;
-        let directory = cache.join(COMPILED);
-        let directory = directory.as_path();
-        let path = directory.join(compiled_name(engine, bytes));
+        let name = compiled_name(engine, bytes);
+        let path = cache.join(COMPILED).join(&name);
+        let context = format!("wasmtime code {name}");
 
-        let read = match path.exists() {
-            // SAFETY: the file is code this engine configuration compiled and serialized
-            // (`Module::serialize`), written whole and renamed into the user's cache directory,
-            // which also holds the deployment's native modules the process loads as code; wasmtime
-            // checks its header and compatibility before it maps it, and it is never written in
-            // place, so its pages do not change while mapped.
-            true => unsafe { wasmtime::Module::deserialize_file(engine, &path) }.ok(),
-            false => None,
+        let read = match compile::seal::open_file(&path, &context) {
+            // SAFETY: the open file's content is code a base process of this user compiled from
+            // these bytes under this engine configuration and serialized (`Module::serialize`):
+            // its seal, the digest of that content bound to the bytes' digest and the engine's
+            // compatibility hash and tagged under the user's sealing key, verified over this
+            // file, and no base process writes a sealed file in place, so the pages wasmtime maps
+            // are the ones verified.
+            Ok(file) => unsafe { wasmtime::Module::deserialize_open_file(engine, file) }.ok(),
+            Err(compile::seal::Refused::Unsealed(_)) => None,
+            Err(refused) => {
+                tracing::warn!(
+                    %refused,
+                    "a module's compiled code is not the base's; the module is compiled again"
+                );
+                None
+            }
         };
         let module = match read {
             Some(module) => module,
             None => {
                 let module = wasmtime::Module::new(engine, bytes)
                     .map_err(|error| Error::Load(format!("the bytes do not compile: {error}")))?;
-                if let Err(error) = write_compiled(&module, directory, &path) {
+                let kept = module
+                    .serialize()
+                    .map_err(|error| error.to_string())
+                    .and_then(|code| {
+                        compile::seal::write_file(&path, &code, &context)
+                            .map_err(|error| error.to_string())
+                    });
+                if let Err(error) = kept {
                     tracing::warn!(
                         path = %path.display(),
                         %error,
@@ -130,47 +154,19 @@ impl Module {
             }
         };
 
-        Self::checked(module, bytes, Some(Arc::from(cache)))
+        Ok(Self::from_compiled(module, bytes, Some(Arc::from(cache))))
     }
 
-    /// The module `module` compiled from `bytes`, once it imports only from `"uniserve"` (W1).
-    fn checked(
-        module: wasmtime::Module,
-        bytes: &[u8],
-        compiled: Option<Arc<Path>>,
-    ) -> Result<Self> {
-        // A module speaks the encodings of the SDK it was built against: only one of this base's
-        // SDK reads and writes what this base does.
-        let built = identity(bytes)?;
-        if built.as_deref() != Some(abi::IDENTITY) {
-            return Err(Error::Load(format!(
-                "the module was built against the SDK of ABI identity {}, and this base speaks \
-                 {}: build it again from the base's SDK",
-                built.as_deref().unwrap_or("none"),
-                abi::IDENTITY
-            )));
-        }
-
-        // W1: a package module may reach the host ONLY through `uniserve` imports (never WASI).
-        for import in module.imports() {
-            if import.module() != abi::IMPORTS {
-                return Err(Error::Load(format!(
-                    "the module imports `{}::{}`, which is forbidden (only `{}` imports are allowed)",
-                    import.module(),
-                    import.name(),
-                    abi::IMPORTS
-                )));
-            }
-        }
-
-        Ok(Self {
+    /// The module `module`, compiled from `bytes` that [`checked`] accepted.
+    fn from_compiled(module: wasmtime::Module, bytes: &[u8], compiled: Option<Arc<Path>>) -> Self {
+        Self {
             module,
             bytes: bytes.into(),
             compiled,
             registrations: Arc::new(OnceLock::new()),
             kernels: Arc::from(Vec::new()),
             slice: None,
-        })
+        }
     }
 
     /// The digest of the module's device slice: the module built with only its device-side
@@ -953,6 +949,49 @@ fn fault_trap(caller: &mut Caller<'_, StoreState>, fault: Fault) -> wasmtime::Er
     wasmtime::Error::msg(message)
 }
 
+/// Checks the module `bytes` before anything compiles, reads or keeps code of them: they speak
+/// the encodings of this base's SDK (a module speaks those of the SDK it was built against, and
+/// only one of this base's SDK reads and writes what this base does), and they import only from
+/// `"uniserve"` (W1), as the bytes themselves state it.
+///
+/// # Errors
+///
+/// [`Error::Load`] for bytes that do not parse, another SDK's ABI identity, or an import
+/// outside `"uniserve"`.
+fn checked(bytes: &[u8]) -> Result<()> {
+    let built = identity(bytes)?;
+    if built.as_deref() != Some(abi::IDENTITY) {
+        return Err(Error::Load(format!(
+            "the module was built against the SDK of ABI identity {}, and this base speaks \
+             {}: build it again from the base's SDK",
+            built.as_deref().unwrap_or("none"),
+            abi::IDENTITY
+        )));
+    }
+
+    let malformed = |error: wasmparser::BinaryReaderError| {
+        Error::Load(format!("the module does not parse: {error}"))
+    };
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        let wasmparser::Payload::ImportSection(section) = payload.map_err(malformed)? else {
+            continue;
+        };
+        for import in section.into_imports() {
+            let import = import.map_err(malformed)?;
+            if import.module != abi::IMPORTS {
+                return Err(Error::Load(format!(
+                    "the module imports `{}::{}`, which is forbidden (only `{}` imports are \
+                     allowed)",
+                    import.module,
+                    import.name,
+                    abi::IMPORTS
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The ABI identity of the SDK `bytes` was built against: its custom section
 /// [`abi::IDENTITY_SECTION`] as text, `None` for a module that holds none.
 ///
@@ -1522,62 +1561,65 @@ fn compiled_name(engine: &wasmtime::Engine, bytes: &[u8]) -> String {
     format!("{digest}-{:016x}.cwasm", compatibility.finish())
 }
 
-/// Writes `module`'s compiled code to `path` in `directory`: whole under a name of this process
-/// beside it, then renamed over `path`.
-fn write_compiled(
-    module: &wasmtime::Module,
-    directory: &Path,
-    path: &Path,
-) -> std::result::Result<(), String> {
-    let code = module
-        .serialize()
-        .map_err(|error| format!("serializing the code: {error}"))?;
-    std::fs::create_dir_all(directory)
-        .map_err(|error| format!("creating {}: {error}", directory.display()))?;
-    let staged = path.with_extension(format!("{}.part", std::process::id()));
-    std::fs::write(&staged, &code)
-        .map_err(|error| format!("writing {}: {error}", staged.display()))?;
-    std::fs::rename(&staged, path).map_err(|error| {
-        let _ = std::fs::remove_file(&staged);
-        format!("renaming {} into place: {error}", staged.display())
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A module whose code a package cache keeps is read back from it, and a kept file wasmtime
-    /// refuses (damaged, or another engine's) is compiled again and replaced, so a cache never
-    /// fails a load.
+    /// A module whose code a package cache keeps is read back from it; a kept file that is not
+    /// the code the base sealed for these bytes (damaged, or another module's code renamed to
+    /// their name) is refused before it is deserialized, and the bytes compiled again and their
+    /// code replaced, so a cache never fails a load nor runs another module's code.
     #[test]
-    fn a_cached_module_keeps_its_code_and_replaces_a_file_it_cannot_read() {
+    fn a_cached_module_runs_only_the_code_sealed_for_its_bytes() {
         let cache = tempfile::tempdir().unwrap();
-        let wat_src = format!(
-            r#"(module (@custom "uniserve_abi" "{}") (func (export "f")))"#,
-            abi::IDENTITY
-        );
-        let bytes = wat::parse_str(&wat_src).unwrap();
-        let kept = |module: &Module| module.module.get_export("f").is_some();
+        let module = |name: &str| {
+            wat::parse_str(format!(
+                r#"(module (@custom "uniserve_abi" "{}") (func (export "{name}")))"#,
+                abi::IDENTITY
+            ))
+            .unwrap()
+        };
+        let (bytes, other) = (module("f"), module("g"));
+        let exports = |module: &Module, name: &str| module.module.get_export(name).is_some();
+        let compiled = |cache: &Path| -> Vec<PathBuf> {
+            let mut files: Vec<_> = std::fs::read_dir(cache.join(COMPILED))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.extension()
+                        .is_some_and(|extension| extension == "cwasm")
+                })
+                .collect();
+            files.sort();
+            files
+        };
 
         let first = Module::cached(&bytes, cache.path()).unwrap();
-        let files: Vec<_> = std::fs::read_dir(cache.path().join(COMPILED))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect();
+        let files = compiled(cache.path());
         assert_eq!(files.len(), 1, "{files:?}");
-        assert!(kept(&first));
+        assert!(exports(&first, "f"));
+        assert!(exports(&Module::cached(&bytes, cache.path()).unwrap(), "f"));
 
-        let read = Module::cached(&bytes, cache.path()).unwrap();
-        assert!(kept(&read));
+        // Another module's code, its record beside it, renamed to the first module's name.
+        let elsewhere = tempfile::tempdir().unwrap();
+        Module::cached(&other, elsewhere.path()).unwrap();
+        let planted = compiled(elsewhere.path()).remove(0);
+        let record = |path: &Path| {
+            path.with_file_name(format!(
+                "{}.seal",
+                path.file_name().unwrap().to_string_lossy()
+            ))
+        };
+        std::fs::rename(&planted, &files[0]).unwrap();
+        std::fs::rename(record(&planted), record(&files[0])).unwrap();
+        let loaded = Module::cached(&bytes, cache.path()).unwrap();
+        assert!(exports(&loaded, "f") && !exports(&loaded, "g"));
 
-        // The damaged file replaces the kept one as every writer of the cache does, by a rename:
-        // the modules read before still map the code they read.
+        // A damaged file under the name.
         let damaged = cache.path().join("damaged");
         std::fs::write(&damaged, b"not compiled code").unwrap();
         std::fs::rename(&damaged, &files[0]).unwrap();
-        let compiled = Module::cached(&bytes, cache.path()).unwrap();
-        assert!(kept(&compiled));
+        assert!(exports(&Module::cached(&bytes, cache.path()).unwrap(), "f"));
         assert_ne!(std::fs::read(&files[0]).unwrap(), b"not compiled code");
     }
 

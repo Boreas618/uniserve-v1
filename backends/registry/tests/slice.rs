@@ -156,7 +156,8 @@ fn build(name: &str, items: &[&str], main: &str) -> Module {
             }
         }
     }
-    Module::build(&directory, &target).expect("the crate builds")
+    let cache = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("slice-packages");
+    Module::build(&directory, &target, &cache).expect("the crate builds")
 }
 
 const BOTH: &str = "    register::kernel::<Twice>(\"\", Copying);\n    register::schedule(First);";
