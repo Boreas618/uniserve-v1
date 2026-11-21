@@ -987,6 +987,39 @@ mod allocator_tests {
     }
 
     #[test]
+    fn a_part_of_a_cut_step_takes_again_only_the_blocks_it_gave_back() {
+        let allocator = Allocator::new(BASE, 1 << 20);
+        let (before, reset) = allocator.allocate(1024).unwrap();
+        allocator.free(before, 1024, reset);
+
+        allocator.begin_parts(2);
+        // A block given back before the parts serves any of them.
+        let (first, _) = allocator.allocate(1024).unwrap();
+        assert_eq!(first, before);
+        let (scratch, _) = allocator.allocate(4096).unwrap();
+        let (kept, _) = allocator.allocate(256).unwrap();
+        allocator.free(scratch, 4096, reset);
+        // The part takes its own block again.
+        assert_eq!(allocator.allocate(4096).unwrap().0, scratch);
+        let (given, _) = allocator.allocate(512).unwrap();
+        allocator.free(given, 512, reset);
+
+        allocator.enter_part(1);
+        // Part 1 takes neither the block part 0 gave back nor one part 0 gives back while part 1
+        // computes, whose readers part 0's launches may still be.
+        let (second, _) = allocator.allocate(512).unwrap();
+        assert_ne!(second, given);
+        allocator.free(kept, 256, reset);
+        assert_ne!(allocator.allocate(256).unwrap().0, kept);
+
+        // Once the parts end, every block they gave back is free again: the held block and the
+        // one part 0 kept for itself lie side by side, and serve one block as large as both.
+        allocator.end_parts();
+        assert_eq!(given, kept + 256);
+        assert_eq!(allocator.allocate(768).unwrap().0, kept);
+    }
+
+    #[test]
     fn an_allocation_beyond_the_region_is_refused_with_what_is_in_use() {
         let allocator = Allocator::new(BASE, 1024);
         allocator.allocate(768).unwrap();

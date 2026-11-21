@@ -184,3 +184,50 @@ fn cat<'a>(parts: impl Iterator<Item = Option<&'a Tensor>>) -> Result<Option<Ten
 
     Ok(Some(Tensor::cat(&tensors, 0)?))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every row in exactly one part, the parts in row order, each of at least one row.
+    fn assert_covers(rows: u32, parts: &[Range<u32>]) {
+        let mut next = 0;
+        for part in parts {
+            assert_eq!(part.start, next, "{parts:?} of {rows} rows");
+            assert!(!part.is_empty(), "{parts:?} of {rows} rows");
+            next = part.end;
+        }
+        assert_eq!(next, rows, "{parts:?} of {rows} rows");
+    }
+
+    #[test]
+    fn a_step_is_cut_into_consecutive_parts_that_hold_each_row_once() {
+        for rows in 1..=130 {
+            for parts in 1..=rows.min(5) {
+                let cut = split(rows, parts).unwrap();
+
+                assert_eq!(cut.len(), parts as usize);
+                assert_covers(rows, &cut);
+                // The parts differ by one row at most, the longer ones first.
+                let lengths: Vec<u32> = cut.iter().map(|part| part.len() as u32).collect();
+                assert!(
+                    lengths.windows(2).all(|pair| pair[0] >= pair[1]),
+                    "{lengths:?}"
+                );
+                assert!(lengths[0] - lengths[lengths.len() - 1] <= 1, "{lengths:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_decode_of_even_rows_is_cut_in_halves() {
+        assert_eq!(split(64, 2).unwrap(), vec![0..32, 32..64]);
+        assert_eq!(split(33, 2).unwrap(), vec![0..17, 17..33]);
+    }
+
+    #[test]
+    fn a_step_is_not_cut_into_more_parts_than_rows_or_none() {
+        assert!(split(1, 2).is_err());
+        assert!(split(8, 0).is_err());
+    }
+}

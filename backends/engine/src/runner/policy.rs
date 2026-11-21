@@ -619,4 +619,54 @@ mod tests {
 
         assert!(buckets.iter().all(|bucket| policy.serves(&bucket.shape())));
     }
+
+    #[test]
+    fn a_shape_cut_into_microbatches_is_replayed_with_its_parts() {
+        let cut = Bucket::decode(8, true).in_parts(2);
+        let buckets = [Bucket::decode(1, true), cut.clone()];
+        let mut policy = Policy::new((builtins(), None), buckets.iter()).unwrap();
+
+        // The parts are part of the shape: the same rows run whole are no shape the base
+        // prepared, and the runner captured none of them.
+        assert!(policy.captures(&cut));
+        assert!(!policy.captures(&Bucket::decode(8, true)));
+
+        let requests: Vec<_> = (1..=8).map(proto::request::RequestId).collect();
+        let decisions = policy.run("decode", 8, &requests, 4).unwrap();
+        let shape = Shape {
+            function: "decode".into(),
+            tokens: 8,
+            requests: 8,
+            micros: 0,
+            capacity: 0,
+            flags: Shape::PROGRESS,
+            microbatches: 2,
+        };
+        assert_eq!(decisions.of("decode", 4).unwrap(), Decision::Replay(shape));
+    }
+
+    #[test]
+    fn a_capture_of_a_shape_cut_otherwise_than_prepared_is_refused() {
+        let prepared = shape(&Bucket::decode(8, true).in_parts(2)).unwrap();
+        let state = Arc::new(Mutex::new(State {
+            prepared: vec![prepared.clone()],
+            ..State::default()
+        }));
+        let mut backend = RunnerBackend(Arc::clone(&state));
+        let mut handles = Handles::new();
+        // `capture(&mut self, bucket: &[u8])`, as the runner package calls it.
+        let capture =
+            |shape: &Shape| uniserve::abi::encode(&(uniserve::abi::encode(shape).unwrap(),));
+
+        let whole = Shape {
+            microbatches: 1,
+            ..prepared.clone()
+        };
+        let refused = backend.call(&mut handles, 0, 0, &capture(&whole).unwrap());
+        assert!(refused.is_err(), "{refused:?}");
+
+        let captured = backend.call(&mut handles, 0, 0, &capture(&prepared).unwrap());
+        assert!(captured.is_ok(), "{captured:?}");
+        assert_eq!(lock(&state).captured, vec![prepared]);
+    }
 }

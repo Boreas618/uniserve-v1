@@ -14,8 +14,8 @@ use platform::{
     DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Error, Event, EventFlags, FunctionAttribute,
     HandleType, Interleave, L2Promotion, LaunchConfig, Library, Nvml, OobFill, PeerMapping,
     PinnedBuffer, Pitched, PitchedBatch, PrimaryContext, Protection, SegmentedMapping,
-    ShareableHandle, SourceOrder, Stream, Swizzle, TensorMap, TensorMapSpec, WaitValue,
-    memcpy_async, memset_2d_d8, memset_d8, memset_d32, reclaim,
+    ShareableHandle, SourceOrder, Stream, Swizzle, TensorMap, TensorMapSpec, WaitValue, fence,
+    memcpy_async, memset_2d_d8, memset_d8, memset_d32, reclaim, resume,
 };
 
 pub(crate) const DEVICE: DeviceId = DeviceId(0);
@@ -552,6 +552,52 @@ fn graph_executables_launch_on_another_stream() {
     }
     stream.synchronize().unwrap();
     assert_eq!(read(&host), vec![7; 256]);
+}
+
+/// Work captured on one stream from one point forms two branches of the graph, which an edge
+/// between their points orders: here a point of the branch captured second precedes a point of
+/// the branch captured first, so the first branch's copy reads the second branch's fill on every
+/// launch.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn an_edge_orders_a_branch_captured_later_before_one_captured_earlier() {
+    let _driver = exclusive_driver();
+    let stream = Stream::new(DEVICE).unwrap();
+    let device = DeviceAllocation::linear(DEVICE, 256).unwrap();
+    let host = PinnedBuffer::new(DEVICE, 64).unwrap();
+    let (written, copied) = (device.address(), device.address() + 128);
+
+    let capture = Capture::begin(&stream, CaptureMode::Relaxed).unwrap();
+    // SAFETY: every range lies inside the allocation and the pinned buffer, which outlive the
+    // launches' synchronization below.
+    unsafe { memset_d8(written, 1, 64, &stream) }.unwrap();
+    let fork = fence(&stream, &[]).unwrap();
+
+    // The branch captured first copies the written bytes, behind its gate.
+    resume(&stream, &[fork]).unwrap();
+    let gate = fence(&stream, &[]).unwrap();
+    // SAFETY: as above.
+    unsafe { memcpy_async(copied, written, 64, &stream) }.unwrap();
+    let first = fence(&stream, &[]).unwrap();
+
+    // The branch captured second fills them again, and precedes the first branch's gate.
+    resume(&stream, &[fork]).unwrap();
+    // SAFETY: as above.
+    unsafe { memset_d8(written, 2, 64, &stream) }.unwrap();
+    let second = fence(&stream, &[]).unwrap();
+    second.precede(&gate).unwrap();
+
+    // The capture goes on behind both branches.
+    resume(&stream, &[first, second]).unwrap();
+    // SAFETY: as above.
+    unsafe { memcpy_async(host.address(), copied, 64, &stream) }.unwrap();
+    let graph = capture.end().unwrap().instantiate().unwrap();
+
+    for _ in 0..16 {
+        graph.launch(&stream).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(read(&host), vec![2; 64]);
+    }
 }
 
 #[test]
