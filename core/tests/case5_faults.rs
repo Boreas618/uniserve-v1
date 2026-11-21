@@ -17,7 +17,7 @@ use uniserve_core::device_storage::{
 };
 use uniserve_core::handles::{Access, Handles};
 use uniserve_core::registry::{Binding, Registry};
-use uniserve_core::requests::{Input as ReqInput, Requests};
+use uniserve_core::requests::{Input as ReqInput, Requests, Stop};
 use uniserve_core::scheduler::{
     Batch, Budget, Executor, ExecutorInput, ExecutorOutput, Input as SchedInput,
     Output as SchedOutput, Pick, Scheduler, Work,
@@ -345,6 +345,12 @@ fn case5_fault_injection_preserves_contexts_requests_connections_and_executor() 
         request: 1,
         prompt: vec![10, 20],
         seed: 7,
+        stop: Stop {
+            max_tokens: u32::MAX,
+            min_tokens: 0,
+            eos: Vec::new(),
+            ignore_eos: false,
+        },
     });
     reqs.take(ReqInput::Mount { request: 1 });
     reqs.take(ReqInput::Launch {

@@ -59,7 +59,7 @@ use uniserve_core::connections::{Connections, Input as ConnInput, recorded};
 use uniserve_core::contexts::{ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput};
 use uniserve_core::device_storage::{DeviceStorage, Input as DsInput};
 use uniserve_core::registry::Registry as CoreRegistry;
-use uniserve_core::requests::{Input as ReqInput, Requests};
+use uniserve_core::requests::{Input as ReqInput, Requests, Stop};
 use uniserve_core::scheduler::{
     Batch, Budget, Executor, ExecutorInput, Input as SchedInput, Output as SchedOutput, Scheduler,
     Work,
@@ -231,6 +231,12 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
         request: 1,
         prompt: prompt.clone(),
         seed: 42,
+        stop: Stop {
+            max_tokens: u32::MAX,
+            min_tokens: 0,
+            eos: Vec::new(),
+            ignore_eos: false,
+        },
     });
     reqs.take(ReqInput::Mount { request: 1 });
     while reqs.next().is_some() {}
@@ -372,6 +378,12 @@ fn os_independent_core_machines_compose_without_platform_handles() {
         request: 1,
         prompt: vec![1, 2, 3, 4],
         seed: 7,
+        stop: Stop {
+            max_tokens: u32::MAX,
+            min_tokens: 0,
+            eos: Vec::new(),
+            ignore_eos: false,
+        },
     });
     assert!(reqs.check().is_ok());
 

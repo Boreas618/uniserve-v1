@@ -8,7 +8,7 @@ kind = "safety"
 statement = """A token enters a request's record only from a step launched by the scheduler \
 for that request that completed on every rank."""
 formulas = ["Q1_TokenFromCompletedStep"]
-violated_by = ["PartialRankCommit", "UnlaunchedToken", "WrongRequestToken"]
+violated_by = ["PartialRankCommit", "UnlaunchedToken", "WrongRequestToken", "RecordBeforeContext"]
 status = "proved"
 assumes = ["Design", "Sizes"]
 proof = "proof/RequestsStep.tla"
@@ -19,7 +19,8 @@ id = "Q2"
 file = "RequestsSafety.tla"
 name = "Append-only committed tokens"
 kind = "safety"
-statement = "Committed tokens in a request's record only ever grow by appending at the end."
+statement = """While a record exists, its prompt, seed and stop facts are immutable and its \
+committed tokens only ever grow by appending at the end."""
 formulas = ["Q2_TokensAppendOnly"]
 violated_by = ["OverwriteToken", "TruncateTokensOnLoss"]
 status = "proved"
@@ -52,6 +53,21 @@ fairness a replacement engine resumes and finishes every running request."""
 formulas = ["Q4_ResumableAfterLoss", "RequestsFinish", "EngineRecovers"]
 violated_by = ["DropSeedOnLoss", "DropBlocksOnLoss", "KeepStepOnLoss", "TruncateTokensOnLoss"]
 status = "proved_safety_checked_liveness"
+assumes = ["Design", "Sizes"]
+proof = "proof/RequestsStep.tla"
+configurations = ["MC_Decode", "MC_Loss", "MC_MultiReq"]
+
+[[property]]
+id = "Q5"
+file = "RequestsSafety.tla"
+name = "A record ends exactly once"
+kind = "safety"
+statement = """A record ends exactly once, by a stop fact its protocol package stated, by \
+`Discard`, or by its final step: a running record holds no committed token that meets a stop \
+fact, an ended record never runs again, and only an ended record is forgotten."""
+formulas = ["Q5_RunningMeetsNoStop", "Q5_EndsOnce"]
+violated_by = ["IgnoreStop", "ForgetRunning"]
+status = "proved"
 assumes = ["Design", "Sizes"]
 proof = "proof/RequestsStep.tla"
 configurations = ["MC_Decode", "MC_Loss", "MC_MultiReq"]

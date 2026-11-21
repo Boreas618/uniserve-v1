@@ -11,6 +11,14 @@ MCPromptLen == [q \in MCRequests |-> 2]
 MCMaxGen == 2
 MCMaxLosses == 1
 
+\* Stop facts symmetric in the tokens: every token ends the record from the second on, none
+\* does, or the length bound alone ends it at the first token.
+MCStopChoices == {
+    [max |-> 2, min |-> 2, eos |-> MCTokens, ignore |-> FALSE],
+    [max |-> 2, min |-> 0, eos |-> {}, ignore |-> FALSE],
+    [max |-> 1, min |-> 0, eos |-> MCTokens, ignore |-> TRUE]
+}
+
 ASSUME Sizes
 
 Sym == Permutations(MCRanks) \cup Permutations(MCTokens)

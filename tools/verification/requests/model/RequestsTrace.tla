@@ -22,6 +22,7 @@ View ==
     [rstate |-> rstate,
      prompt |-> prompt,
      seed |-> seed,
+     stopOf |-> stopOf,
      recTokens |-> recTokens,
      recPos |-> recPos,
      durablePos |-> durablePos,
@@ -38,11 +39,20 @@ TraceInit == Init /\ k = 1 /\ View = Start
 Same == UNCHANGED vars
 
 Act(m) ==
-    CASE m.act = "Admit" -> Admit(m.q, m.prompt, m.s)
+    CASE m.act = "Admit" -> Admit(m.q, m.prompt, m.s, m.stop)
       [] m.act = "AdmitRefused" ->
             (IF m.q \notin Requests \/ Len(m.prompt) = 0 \/ Len(m.prompt) # PromptLen[m.q]
              THEN TRUE
-             ELSE ~ENABLED Admit(m.q, m.prompt, m.s)) /\ Same
+             ELSE ~ENABLED Admit(m.q, m.prompt, m.s, m.stop)) /\ Same
+      [] m.act = "Mapped" -> Mapped(m.q, m.n)
+      [] m.act = "MappedRefused" ->
+            (IF m.q \notin Requests THEN TRUE ELSE ~ENABLED Mapped(m.q, m.n)) /\ Same
+      [] m.act = "Discard" -> Discard(m.q)
+      [] m.act = "DiscardRefused" ->
+            (IF m.q \notin Requests THEN TRUE ELSE ~ENABLED Discard(m.q)) /\ Same
+      [] m.act = "Forget" -> Forget(m.q)
+      [] m.act = "ForgetRefused" ->
+            (IF m.q \notin Requests THEN TRUE ELSE ~ENABLED Forget(m.q)) /\ Same
       [] m.act = "Mount" -> Mount(m.q)
       [] m.act = "MountRefused" ->
             (IF m.q \notin Requests THEN TRUE ELSE ~ENABLED Mount(m.q)) /\ Same

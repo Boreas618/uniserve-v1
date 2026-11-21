@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use proto::request::RequestId;
 use uniserve_core::Machine as _;
-use uniserve_core::requests::{Input as ReqInput, Requests};
+use uniserve_core::requests::{Input as ReqInput, RecordState, Requests, Stop};
 use uniserve_core::scheduler::{
     Batch as CoreBatch, Budget as CoreBudget, Input as SchedInput, Launch as CoreLaunch,
     Output as SchedOutput, Pick as CorePick, Scheduler as CoreScheduler, Work as CoreWork,
@@ -144,19 +144,28 @@ impl CoreDriver {
         if prompt.is_empty() {
             return;
         }
-        // If this request id was retired earlier in the same `Requests` instance, recycle cleanly
-        // when no other request is active; otherwise skip re-admitting a duplicate id.
-        if self.requests.get(id.0).is_some() {
-            if self.active_reqs.is_empty() {
-                self.requests = Requests::new([0], self.max_in_flight);
-            } else {
-                return;
+        // A record of this id that ended leaves before the id is admitted again; a running one is
+        // a duplicate arrival.
+        match self.requests.get(id.0).map(|record| record.state) {
+            Some(RecordState::Running) => return,
+            Some(RecordState::Done) => {
+                self.requests.take(ReqInput::Forget { request: id.0 });
+                self.drain_requests();
             }
+            None => {}
         }
+        // The native request table still applies this request's stop rules until the scheduler
+        // runs on `Serving`; the shadow record states no stop fact of its own.
         self.requests.take(ReqInput::Admit {
             request: id.0,
             prompt: prompt.to_vec(),
             seed,
+            stop: Stop {
+                max_tokens: u32::MAX,
+                min_tokens: 0,
+                eos: Vec::new(),
+                ignore_eos: false,
+            },
         });
         self.drain_requests();
         self.requests.take(ReqInput::Mount { request: id.0 });
@@ -174,7 +183,8 @@ impl CoreDriver {
         }
     }
 
-    /// Advances `CoreRequests` across prompt prefix blocks reused from cache upon admission.
+    /// Commits in `CoreRequests` the prompt prefix blocks reused from cache upon admission: the
+    /// record reaches them with no step (`Mapped`).
     pub(super) fn on_admitted(&mut self, id: RequestId, cached_tokens: u32) {
         let cached = cached_tokens as usize;
         if cached == 0 {
@@ -186,26 +196,9 @@ impl CoreDriver {
         if rec.computed() >= cached || cached >= rec.total_len() || rec.in_flight() > 0 {
             return;
         }
-        let advance = cached - rec.computed();
-        self.requests.take(ReqInput::Launch {
+        self.requests.take(ReqInput::Mapped {
             request: id.0,
-            bound: advance,
-        });
-        self.drain_requests();
-        self.requests.take(ReqInput::RankFinish {
-            request: id.0,
-            rank: 0,
-        });
-        self.drain_requests();
-        self.requests.take(ReqInput::ContextCommit {
-            request: id.0,
-            committed: advance,
-        });
-        self.drain_requests();
-        self.requests.take(ReqInput::RecordCommitTokens {
-            request: id.0,
-            tokens: Vec::new(),
-            named_outputs: BTreeMap::new(),
+            prefix: cached,
         });
         self.drain_requests();
     }
@@ -417,8 +410,8 @@ impl CoreDriver {
     }
 
     /// Retires a request from `CoreScheduler` and `CoreRequests` upon completion, cancellation,
-    /// preemption, or requeue, recycling retired `RecordMap` entries once idle so memory stays
-    /// O(active) over unbounded uptime.
+    /// preemption, or requeue; its ended record is forgotten, so memory stays O(active) over
+    /// unbounded uptime.
     pub(super) fn on_discard(&mut self, id: RequestId) {
         if self.active_sched.remove(&id).is_some() {
             self.scheduler.take(SchedInput::Dropped { request: id.0 });
@@ -429,8 +422,9 @@ impl CoreDriver {
             self.drain_requests();
         }
         self.in_flight_steps.remove(&id);
-        if self.active_reqs.is_empty() && self.requests.records().len() >= 256 {
-            self.requests = Requests::new([0], self.max_in_flight);
+        if self.requests.get(id.0).is_some() {
+            self.requests.take(ReqInput::Forget { request: id.0 });
+            self.drain_requests();
         }
     }
 

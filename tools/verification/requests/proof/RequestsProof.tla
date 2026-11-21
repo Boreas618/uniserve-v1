@@ -27,9 +27,11 @@ LEMMA InitInv == Init => IndInv
   <1> SUFFICES ASSUME Init PROVE IndInv
     OBVIOUS
   <1>1. TypeOK
-    BY Assumptions DEF Init, TypeOK, Sizes, ReqStates, StepRecs, NoStep
+    BY Assumptions DEF Init, TypeOK, Sizes, ReqStates, StepRecs, NoStep, StopRecs, NoStop
   <1>2. Q1_TokenFromCompletedStep /\ Q3_PositionCommitted /\ Q4_ResumableAfterLoss
-    BY DEF Init, Q1_TokenFromCompletedStep, Q3_PositionCommitted, Q4_ResumableAfterLoss
+        /\ Q5_RunningMeetsNoStop
+    BY DEF Init, Q1_TokenFromCompletedStep, Q3_PositionCommitted, Q4_ResumableAfterLoss,
+           Q5_RunningMeetsNoStop
   <1>3. StepInv /\ RecordInv
     BY DEF Init, StepInv, RecordInv, NoStep
   <1> QED

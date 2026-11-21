@@ -14,6 +14,7 @@ Sizes ==
     /\ \A q \in Requests : PromptLen[q] >= 1
     /\ MaxGen \in Nat /\ MaxGen >= 1
     /\ MaxLosses \in Nat
+    /\ StopChoices \subseteq StopRecs
     /\ NONE \notin Requests
     /\ NONE \notin Seeds
     /\ NONE \notin Tokens
@@ -42,6 +43,7 @@ RecordInv ==
         /\ (rstate[q] = "new" =>
                 /\ prompt[q] = <<>>
                 /\ seed[q] = NONE
+                /\ stopOf[q] = NoStop
                 /\ recTokens[q] = <<>>
                 /\ tokenOrigin[q] = <<>>
                 /\ recPos[q] = 0
@@ -55,6 +57,7 @@ IndInv ==
     /\ Q1_TokenFromCompletedStep
     /\ Q3_PositionCommitted
     /\ Q4_ResumableAfterLoss
+    /\ Q5_RunningMeetsNoStop
     /\ StepInv
     /\ RecordInv
 =============================================================================

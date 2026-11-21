@@ -12,22 +12,24 @@ parts=${*:-design hazards witnesses liveness verus trace bidirectional rust-haza
 mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
-safety="Q1_TokenFromCompletedStep Q3_PositionCommitted Q4_ResumableAfterLoss"
+safety="Q1_TokenFromCompletedStep Q3_PositionCommitted Q4_ResumableAfterLoss Q5_RunningMeetsNoStop"
 
 hazards="
 MC_Decode PartialRankCommit Q1_TokenFromCompletedStep
 MC_Decode UnlaunchedToken Q1_TokenFromCompletedStep
 MC_MultiReq WrongRequestToken Q1_TokenFromCompletedStep
 MC_Decode OverwriteToken Q2_TokensAppendOnly
-MC_Decode RecordBeforeContext Q3_PositionCommitted
+MC_Decode RecordBeforeContext Q1_TokenFromCompletedStep|Q3_PositionCommitted
 MC_Loss DropSeedOnLoss Q4_ResumableAfterLoss
 MC_Loss DropBlocksOnLoss Q3_PositionCommitted|Q4_ResumableAfterLoss
 MC_Loss KeepStepOnLoss Q4_ResumableAfterLoss
 MC_Loss TruncateTokensOnLoss Q2_TokensAppendOnly|Q4_ResumableAfterLoss
+MC_Decode IgnoreStop Q5_RunningMeetsNoStop
+MC_Decode ForgetRunning Q5_EndsOnce
 "
 
 witnesses="
-MC_Decode NoAdmitted NoMounted NoLaunched NoRankDone NoCtxCommitted NoPosCommitted NoTokenCommitted NoRequestDone
+MC_Decode NoAdmitted NoMounted NoLaunched NoRankDone NoCtxCommitted NoPosCommitted NoTokenCommitted NoRequestDone NoStopped NoMapped NoDiscarded NoForgotten
 MC_Loss NoEngineLost NoEngineRestarted NoResumedAfterLoss NoTokenAfterLoss NoDoneAfterLoss
 "
 
