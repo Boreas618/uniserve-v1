@@ -9,7 +9,12 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::fd::AsRawFd as _;
 use std::ptr;
 
+use crate::limits::CALL_DEADLINE;
 use crate::{Error, Result};
+
+/// The deadline, in milliseconds, of every shim call that reads media but states none of its
+/// own: [`CALL_DEADLINE`], after which the shim stops reading and decoding and fails the call.
+const CALL_TIMEOUT_MS: i64 = CALL_DEADLINE.as_millis() as i64;
 
 /// An encoder as the shim's `UsvEncoder` lays it out.
 #[repr(C)]
@@ -151,6 +156,7 @@ unsafe extern "C" {
         first_size: usize,
         audio_template: *const u8,
         audio_size: usize,
+        timeout_ms: i64,
         muxer: *mut *mut Muxer,
     ) -> c_int;
     fn usv_mux_append(
@@ -158,12 +164,14 @@ unsafe extern "C" {
         unit: *const u8,
         size: usize,
         offset: i64,
+        timeout_ms: i64,
         next: *mut i64,
     ) -> c_int;
     fn usv_mux_finish(
         muxer: *mut Muxer,
         audio: *const u8,
         size: usize,
+        timeout_ms: i64,
         data: *mut *mut u8,
         out_size: *mut usize,
     ) -> c_int;
@@ -171,6 +179,7 @@ unsafe extern "C" {
     fn usv_decode_audio(
         data: *const u8,
         size: usize,
+        timeout_ms: i64,
         rate: *mut c_int,
         channels: *mut c_int,
         planar: *mut *mut f32,
@@ -183,6 +192,7 @@ unsafe extern "C" {
         frames: c_int,
         width: c_int,
         height: c_int,
+        timeout_ms: i64,
         rgb24: *mut u8,
         size: usize,
         decoded: *mut c_int,
@@ -333,6 +343,7 @@ impl OpenMuxer {
                 first_unit.len(),
                 audio_template.as_ptr(),
                 audio_template.len(),
+                CALL_TIMEOUT_MS,
                 &mut pointer,
             )
         };
@@ -346,8 +357,16 @@ impl OpenMuxer {
         let mut next = offset;
         // SAFETY: `self.pointer` is an open assembly and `unit` outlives the
         // call; the shim writes the next decode time into `next`.
-        let code =
-            unsafe { usv_mux_append(self.pointer, unit.as_ptr(), unit.len(), offset, &mut next) };
+        let code = unsafe {
+            usv_mux_append(
+                self.pointer,
+                unit.as_ptr(),
+                unit.len(),
+                offset,
+                CALL_TIMEOUT_MS,
+                &mut next,
+            )
+        };
         check(code)?;
         Ok(next)
     }
@@ -363,6 +382,7 @@ impl OpenMuxer {
                 self.pointer,
                 audio.as_ptr(),
                 audio.len(),
+                CALL_TIMEOUT_MS,
                 &mut data,
                 &mut size,
             )
@@ -405,6 +425,7 @@ pub(crate) fn decode_audio(data: &[u8]) -> Result<DecodedAudio> {
         usv_decode_audio(
             data.as_ptr(),
             data.len(),
+            CALL_TIMEOUT_MS,
             &mut rate,
             &mut channels,
             &mut planar,
@@ -525,6 +546,7 @@ pub(crate) fn decode_video(
             int(frames, "frame count")?,
             int(resolution.0, "width")?,
             int(resolution.1, "height")?,
+            CALL_TIMEOUT_MS,
             rgb24.as_mut_ptr(),
             rgb24.len(),
             &mut decoded,

@@ -27,6 +27,11 @@
  * descriptor, and a demuxer's request to open another file or URL is refused:
  * media never makes the process read anything but its own bytes.
  *
+ * Every call that reads media runs against a deadline its caller states: the
+ * input's reads, FFmpeg's interrupt callback and the call's own demux and
+ * decode loops stop once it has passed, so a call on hostile media ends in
+ * time with a failure rather than running on.
+ *
  * A nonzero failure code leaves a message in a thread-local buffer that
  * `usv_error` returns; `USV_INVALID` marks a failure of the media rather than
  * of the codec (a unit without video, a track without audio).
@@ -260,16 +265,53 @@ static void close_output_memory(AVFormatContext **output) {
     *output = NULL;
 }
 
+/* ---- deadlines ----------------------------------------------------------- */
+
+/* The deadline `timeout_ms` from now, in microseconds of
+ * `av_gettime_relative`; a timeout too long to be a point in time is none. */
+static int64_t deadline_after(int64_t timeout_ms) {
+    int64_t now = av_gettime_relative();
+    if (timeout_ms <= 0) {
+        return now;
+    }
+    if (timeout_ms > (INT64_MAX - now) / 1000) {
+        return INT64_MAX;
+    }
+    return now + timeout_ms * 1000;
+}
+
+/* Whether `deadline` has passed. */
+static int past(const int64_t *deadline) {
+    return av_gettime_relative() > *deadline;
+}
+
+/* FFmpeg's interrupt callback over a deadline (`opaque` points at it):
+ * nonzero once it has passed. */
+static int deadline_passed(void *opaque) {
+    return past(opaque);
+}
+
+/* The failure of a call whose deadline passed. */
+static int fail_deadline(const char *work) {
+    return fail("%s ran past its deadline", work);
+}
+
 /* ---- AVIO over memory and over a file ------------------------------------ */
 
+/* Both readers carry their call's deadline: a read after it fails with
+ * AVERROR_EXIT, which ends any demuxer loop that keeps reading. */
 typedef struct {
     const uint8_t *data;
     size_t size;
     size_t position;
+    int64_t deadline;
 } MemoryReader;
 
 static int read_packet(void *opaque, uint8_t *target, int size) {
     MemoryReader *reader = opaque;
+    if (past(&reader->deadline)) {
+        return AVERROR_EXIT;
+    }
     size_t available = reader->size - reader->position;
     size_t take = (size_t)size < available ? (size_t)size : available;
     if (take == 0) {
@@ -313,10 +355,14 @@ typedef struct {
     int fd;
     int64_t size;
     int64_t position;
+    int64_t deadline;
 } FileReader;
 
 static int read_file(void *opaque, uint8_t *target, int size) {
     FileReader *reader = opaque;
+    if (past(&reader->deadline)) {
+        return AVERROR_EXIT;
+    }
     if (reader->position >= reader->size) {
         return AVERROR_EOF;
     }
@@ -377,12 +423,12 @@ static int refuse_nested_open(struct AVFormatContext *context, AVIOContext **pb,
 }
 
 /* Opens an input read through `read` and `seek` over `opaque`, through the
- * demuxers `formats` names (all of them when NULL), with `interrupt` checked
- * during blocking reads (none when NULL). The context keeps `opaque`, which
- * must outlive it. */
+ * demuxers `formats` names (all of them when NULL), with FFmpeg's interrupt
+ * callback checking `deadline`. The context keeps `opaque` and `deadline`,
+ * which must outlive it. */
 static int open_input(void *opaque, int (*read)(void *, uint8_t *, int),
                       int64_t (*seek)(void *, int64_t, int), AVFormatContext **input,
-                      const char *formats, const AVIOInterruptCB *interrupt) {
+                      const char *formats, const int64_t *deadline) {
     uint8_t *io_buffer = av_malloc(IO_BLOCK);
     if (!io_buffer) {
         return fail("out of memory allocating a demuxer I/O buffer");
@@ -410,9 +456,8 @@ static int open_input(void *opaque, int (*read)(void *, uint8_t *, int),
             return fail("out of memory naming a demuxer whitelist");
         }
     }
-    if (interrupt) {
-        context->interrupt_callback = *interrupt;
-    }
+    context->interrupt_callback.callback = deadline_passed;
+    context->interrupt_callback.opaque = (void *)deadline;
 
     int code = avformat_open_input(&context, NULL, NULL, NULL);
     if (code < 0) {
@@ -430,27 +475,23 @@ static int open_input(void *opaque, int (*read)(void *, uint8_t *, int),
     return USV_OK;
 }
 
-/* Opens an input over `data` through the demuxers `formats` names; see
- * `open_input`. The reader keeps the pointer, so `data` must outlive the
- * context. */
-static int open_input_memory_with(const uint8_t *data, size_t size,
-                                  AVFormatContext **input, MemoryReader *reader,
-                                  const char *formats,
-                                  const AVIOInterruptCB *interrupt) {
+/* Opens an input over `data` through the demuxers `formats` names, read
+ * until `deadline`; see `open_input`. The reader keeps the pointer, so `data`
+ * must outlive the context. */
+static int open_input_memory(const uint8_t *data, size_t size,
+                             AVFormatContext **input, MemoryReader *reader,
+                             const char *formats, int64_t deadline) {
     reader->data = data;
     reader->size = size;
     reader->position = 0;
-    return open_input(reader, read_packet, seek_memory, input, formats, interrupt);
+    reader->deadline = deadline;
+    return open_input(reader, read_packet, seek_memory, input, formats, &reader->deadline);
 }
 
-/* Opens an input over `data` through any demuxer. */
-static int open_input_memory(const uint8_t *data, size_t size,
-                             AVFormatContext **input, MemoryReader *reader) {
-    return open_input_memory_with(data, size, input, reader, NULL, NULL);
-}
-
-/* Opens an input over the whole file `fd` reads, through any demuxer. */
-static int open_input_file(int fd, AVFormatContext **input, FileReader *reader) {
+/* Opens an input over the whole file `fd` reads, through the demuxers
+ * `formats` names, read until `deadline`. */
+static int open_input_file(int fd, AVFormatContext **input, FileReader *reader,
+                           const char *formats, int64_t deadline) {
     struct stat facts;
     if (fstat(fd, &facts) != 0) {
         return fail("reading a media file's size: %s", strerror(errno));
@@ -458,7 +499,8 @@ static int open_input_file(int fd, AVFormatContext **input, FileReader *reader) 
     reader->fd = fd;
     reader->size = (int64_t)facts.st_size;
     reader->position = 0;
-    return open_input(reader, read_file, seek_file, input, NULL, NULL);
+    reader->deadline = deadline;
+    return open_input(reader, read_file, seek_file, input, formats, &reader->deadline);
 }
 
 static void close_input(AVFormatContext **input) {
@@ -1030,7 +1072,8 @@ static int first_video_stream(AVFormatContext *input) {
 
 int usv_mux_open(const uint8_t *first_unit, size_t first_size,
                  const uint8_t *audio_template, size_t audio_size,
-                 UsvMuxer **muxer_out) {
+                 int64_t timeout_ms, UsvMuxer **muxer_out) {
+    int64_t deadline = deadline_after(timeout_ms);
     UsvMuxer *muxer = calloc(1, sizeof(UsvMuxer));
     if (!muxer) {
         return fail("out of memory allocating an MP4 assembly");
@@ -1042,7 +1085,7 @@ int usv_mux_open(const uint8_t *first_unit, size_t first_size,
     if (code != USV_OK) {
         goto fail;
     }
-    code = open_input_memory(first_unit, first_size, &unit, &reader);
+    code = open_input_memory(first_unit, first_size, &unit, &reader, NULL, deadline);
     if (code != USV_OK) {
         goto fail;
     }
@@ -1057,7 +1100,7 @@ int usv_mux_open(const uint8_t *first_unit, size_t first_size,
     }
     close_input(&unit);
 
-    code = open_input_memory(audio_template, audio_size, &track, &reader);
+    code = open_input_memory(audio_template, audio_size, &track, &reader, NULL, deadline);
     if (code != USV_OK) {
         goto fail;
     }
@@ -1092,10 +1135,11 @@ fail:
 }
 
 /* Copies every packet of `input`'s stream `index` into `target`, shifted by
- * `offset` in the stream's time base. A zero packet duration counts one tick.
- * Returns the decode time after the last packet. */
+ * `offset` in the stream's time base, until `deadline`. A zero packet
+ * duration counts one tick. Returns the decode time after the last packet. */
 static int mux_stream(UsvMuxer *muxer, AVFormatContext *input, int index,
-                      AVStream *target, int64_t offset, int64_t *last) {
+                      AVStream *target, int64_t offset, int64_t *last,
+                      const int64_t *deadline) {
     AVPacket *packet = av_packet_alloc();
     if (!packet) {
         return fail("out of memory allocating a packet");
@@ -1103,6 +1147,10 @@ static int mux_stream(UsvMuxer *muxer, AVFormatContext *input, int index,
     int64_t end = offset;
     int code = USV_OK;
     for (;;) {
+        if (past(deadline)) {
+            code = fail_deadline("muxing an encoded stream");
+            break;
+        }
         int status = av_read_frame(input, packet);
         if (status == AVERROR_EOF) {
             break;
@@ -1147,10 +1195,10 @@ static int mux_stream(UsvMuxer *muxer, AVFormatContext *input, int index,
 }
 
 int usv_mux_append(UsvMuxer *muxer, const uint8_t *unit, size_t size,
-                   int64_t offset, int64_t *next) {
+                   int64_t offset, int64_t timeout_ms, int64_t *next) {
     MemoryReader reader;
     AVFormatContext *input = NULL;
-    int code = open_input_memory(unit, size, &input, &reader);
+    int code = open_input_memory(unit, size, &input, &reader, NULL, deadline_after(timeout_ms));
     if (code != USV_OK) {
         return code;
     }
@@ -1173,16 +1221,16 @@ int usv_mux_append(UsvMuxer *muxer, const uint8_t *unit, size_t size,
             "an encoded media unit is %dx%d, the request's resolution is %dx%d",
             width, height, expected_width, expected_height);
     }
-    code = mux_stream(muxer, input, index, muxer->video, offset, next);
+    code = mux_stream(muxer, input, index, muxer->video, offset, next, &reader.deadline);
     close_input(&input);
     return code;
 }
 
 int usv_mux_finish(UsvMuxer *muxer, const uint8_t *audio, size_t size,
-                   uint8_t **data, size_t *out_size) {
+                   int64_t timeout_ms, uint8_t **data, size_t *out_size) {
     MemoryReader reader;
     AVFormatContext *input = NULL;
-    int code = open_input_memory(audio, size, &input, &reader);
+    int code = open_input_memory(audio, size, &input, &reader, NULL, deadline_after(timeout_ms));
     if (code != USV_OK) {
         return code;
     }
@@ -1191,7 +1239,7 @@ int usv_mux_finish(UsvMuxer *muxer, const uint8_t *audio, size_t size,
         close_input(&input);
         return fail_invalid("an encoded audio track has no audio");
     }
-    code = mux_stream(muxer, input, index, muxer->audio, 0, NULL);
+    code = mux_stream(muxer, input, index, muxer->audio, 0, NULL, &reader.deadline);
     close_input(&input);
     if (code != USV_OK) {
         return code;
@@ -1243,11 +1291,11 @@ static int append_channel_planes(Buffer *planes, int channels,
  * converted from that frame's own rate, format and layout. The distinction
  * matters for HE-AAC, whose frames decode at twice the declared rate while
  * the track keeps the declared one. */
-int usv_decode_audio(const uint8_t *data, size_t size, int *rate, int *channels,
-                     float **planar, int64_t *samples) {
+int usv_decode_audio(const uint8_t *data, size_t size, int64_t timeout_ms, int *rate,
+                     int *channels, float **planar, int64_t *samples) {
     MemoryReader reader;
     AVFormatContext *input = NULL;
-    int code = open_input_memory(data, size, &input, &reader);
+    int code = open_input_memory(data, size, &input, &reader, NULL, deadline_after(timeout_ms));
     if (code != USV_OK) {
         return code;
     }
@@ -1310,6 +1358,10 @@ int usv_decode_audio(const uint8_t *data, size_t size, int *rate, int *channels,
     }
 
     for (;;) {
+        if (past(&reader.deadline)) {
+            code = fail_deadline("decoding an audio stream");
+            goto done;
+        }
         int status = av_read_frame(input, packet);
         if (status == AVERROR_EOF) {
             break;
@@ -1402,6 +1454,10 @@ int usv_decode_audio(const uint8_t *data, size_t size, int *rate, int *channels,
      * converter is reused. */
     avcodec_send_packet(context, NULL);
     for (;;) {
+        if (past(&reader.deadline)) {
+            code = fail_deadline("flushing an audio decoder");
+            goto done;
+        }
         int status = avcodec_receive_frame(context, frame);
         if (status == AVERROR_EOF || status == AVERROR(EAGAIN)) {
             break;
@@ -1555,13 +1611,6 @@ typedef struct {
     int64_t audio_duration;
 } UsvProbe;
 
-/* Interrupts a blocking read once the probe's deadline, in microseconds of
- * `av_gettime_relative`, has passed. */
-static int probe_deadline_passed(void *opaque) {
-    const int64_t *deadline = opaque;
-    return av_gettime_relative() > *deadline;
-}
-
 /* Copies `text` into `target` of `capacity` bytes, truncated and terminated. */
 static void copy_name(char *target, size_t capacity, const char *text) {
     snprintf(target, capacity, "%s", text ? text : "");
@@ -1578,11 +1627,10 @@ static void copy_name(char *target, size_t capacity, const char *text) {
 int usv_probe_media(const uint8_t *data, size_t size, const char *formats,
                     int64_t timeout_ms, UsvProbe *probe) {
     memset(probe, 0, sizeof(*probe));
-    int64_t deadline = av_gettime_relative() + timeout_ms * 1000;
-    AVIOInterruptCB interrupt = {probe_deadline_passed, &deadline};
     MemoryReader reader;
     AVFormatContext *input = NULL;
-    int code = open_input_memory_with(data, size, &input, &reader, formats, &interrupt);
+    int code = open_input_memory(data, size, &input, &reader, formats,
+                                 deadline_after(timeout_ms));
     if (code != USV_OK) {
         return code;
     }
@@ -1635,6 +1683,11 @@ int usv_probe_media(const uint8_t *data, size_t size, const char *formats,
             return fail("out of memory allocating a demuxer packet");
         }
         for (;;) {
+            if (past(&reader.deadline)) {
+                av_packet_free(&packet);
+                close_input(&input);
+                return fail_deadline("counting the media's packets");
+            }
             int status = av_read_frame(input, packet);
             if (status == AVERROR_EOF) {
                 break;
@@ -1981,12 +2034,13 @@ static int video_reader_decode(VideoReader *reader, AVPacket *packet) {
 /* Decodes the clip of the reference video the descriptor `fd` reads into
  * `rgb24`: `frames` RGB24 frames of `width` x `height`, frame-major, of the
  * video resampled to `frame_rate` frames per second with its first
- * `start_frame` resampled frames skipped. `size` is the buffer's length and
- * must hold exactly the clip. `decoded` receives the clip frames the video
- * produced, fewer than `frames` when it ends first. The descriptor's offset
- * is not moved. */
+ * `start_frame` resampled frames skipped, within `timeout_ms`. `size` is the
+ * buffer's length and must hold exactly the clip. `decoded` receives the clip
+ * frames the video produced, fewer than `frames` when it ends first. The
+ * descriptor's offset is not moved. */
 int usv_decode_video(int fd, int frame_rate, int start_frame, int frames, int width,
-                     int height, uint8_t *rgb24, size_t size, int *decoded) {
+                     int height, int64_t timeout_ms, uint8_t *rgb24, size_t size,
+                     int *decoded) {
     *decoded = 0;
     if (frame_rate <= 0 || start_frame < 0 || frames <= 0 || width <= 0 || height <= 0) {
         return fail_invalid("a reference video's clip needs a positive rate, extent and frames");
@@ -2006,7 +2060,7 @@ int usv_decode_video(int fd, int frame_rate, int start_frame, int frames, int wi
     reader.rgb24 = rgb24;
     reader.last_pts = AV_NOPTS_VALUE;
 
-    int code = open_input_file(fd, &reader.input, &reader.file);
+    int code = open_input_file(fd, &reader.input, &reader.file, NULL, deadline_after(timeout_ms));
     if (code != USV_OK) {
         return code;
     }
@@ -2051,6 +2105,10 @@ int usv_decode_video(int fd, int frame_rate, int start_frame, int frames, int wi
                                        stream->time_base);
 
     while (reader.decoded < reader.frames) {
+        if (past(&reader.file.deadline)) {
+            video_reader_free(&reader);
+            return fail_deadline("decoding a reference video");
+        }
         int status = av_read_frame(reader.input, reader.packet);
         if (status == AVERROR_EOF) {
             break;

@@ -210,7 +210,7 @@ fn supervised_client_auto_restarts_after_unexpected_child_crash() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    // The next stateless call transparently respawns a fresh `uniserve-media` child and succeeds.
+    // The next call finds the child gone before it sends anything and spawns a fresh one.
     client.ping().expect("ping after crash recovery");
     client
         .require_codecs()
