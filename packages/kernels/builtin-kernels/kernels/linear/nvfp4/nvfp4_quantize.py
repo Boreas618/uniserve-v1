@@ -18,17 +18,19 @@ Triton's conversion to ``float8e4nv`` is the saturating round-to-nearest-even
 pair of values to two E2M1 codes packed into one byte, the lower column in the
 lower nibble.
 
-The block scales are written in the 128x4 swizzle the block-scaled tensor cores
-read (``checkpoint::Layout::Swizzled``): rows padded to a multiple of 128 and
-scale columns to a multiple of 4, entry ``(r, c)`` of the padded matrix at
+The block scales are written in one of two layouts (``SWIZZLED``): the 128x4
+swizzle the block-scaled tensor cores read (``checkpoint::Layout::Swizzled``),
+rows padded to a multiple of 128 and scale columns to a multiple of 4, entry
+``(r, c)`` of the padded matrix at
 
 ```text
 c mod 4 + (c / 4) · 512 + (r mod 32) · 16 + ((r mod 128) / 32) · 4
         + (r / 128) · 128 · padded columns
 ```
 
-The padding entries are zeros and part of the tensor the operator writes, so
-this launch writes them too.
+whose padding entries are zeros and part of the tensor the operator writes, so
+this launch writes them too; or row-major, ``[rows, columns / 16]`` without
+padding, the layout a routed product that gathers its rows reads them in.
 
 The kernel body imports nothing but Triton.
 """
@@ -97,6 +99,7 @@ def _nvfp4_quantize_kernel(
     x_row_stride,
     COLUMNS: tl.constexpr,  # noqa: N803
     BLOCK: tl.constexpr,  # noqa: N803
+    SWIZZLED: tl.constexpr,  # noqa: N803
     PADDED_COLUMNS: tl.constexpr,  # noqa: N803
     PADDED_TILE: tl.constexpr,  # noqa: N803
 ):
@@ -105,7 +108,8 @@ def _nvfp4_quantize_kernel(
     ``x`` is ``[rows, COLUMNS]`` with unit column stride and rows
     ``x_row_stride`` apart, ``values`` ``[rows, COLUMNS / 2]`` contiguous bytes
     and ``scales`` the swizzled ``[cdiv(rows, 128) · 128, PADDED_COLUMNS]``
-    bytes. ``BLOCK`` is a multiple of sixteen; a block past ``COLUMNS`` is
+    bytes when ``SWIZZLED``, the row-major ``[rows, COLUMNS / 16]`` ones
+    otherwise. ``BLOCK`` is a multiple of sixteen; a block past ``COLUMNS`` is
     masked whole, since ``COLUMNS`` is whole blocks.
     """
     row = tl.program_id(0).to(tl.int64)
@@ -144,30 +148,32 @@ def _nvfp4_quantize_kernel(
     )
 
     groups = chunk * (BLOCK // GROUP) + tl.arange(0, BLOCK // GROUP)
+    if SWIZZLED:
+        destination = swizzled(row, groups, PADDED_COLUMNS)
+    else:
+        destination = row * (COLUMNS // GROUP) + groups
     tl.store(
-        scales_ptr + swizzled(row, groups, PADDED_COLUMNS),
-        scale_bytes,
-        mask=groups < COLUMNS // GROUP,
+        scales_ptr + destination, scale_bytes, mask=groups < COLUMNS // GROUP
     )
-
-    # The padding, zeros: the last chunk of a row writes the row's padding
-    # columns, and the padding rows are spread over every program, a whole
-    # padded row each.
-    if chunk == chunks - 1:
-        extra = COLUMNS // GROUP + tl.arange(0, TILE_COLUMNS)
-        tl.store(
-            scales_ptr + swizzled(row, extra, PADDED_COLUMNS),
-            tl.zeros([TILE_COLUMNS], tl.uint8),
-            mask=extra < PADDED_COLUMNS,
-        )
-    padded_rows = tl.cdiv(rows, TILE_ROWS) * TILE_ROWS
-    programs = tl.num_programs(0) * chunks
-    padding = tl.arange(0, PADDED_TILE)
-    padding_row = rows + row * chunks + chunk
-    while padding_row < padded_rows:
-        tl.store(
-            scales_ptr + swizzled(padding_row, padding, PADDED_COLUMNS),
-            tl.zeros([PADDED_TILE], tl.uint8),
-            mask=padding < PADDED_COLUMNS,
-        )
-        padding_row += programs
+    if SWIZZLED:
+        # The swizzle's padding, zeros: the last chunk of a row writes the row's
+        # padding columns, and the padding rows are spread over every program, a
+        # whole padded row each.
+        if chunk == chunks - 1:
+            extra = COLUMNS // GROUP + tl.arange(0, TILE_COLUMNS)
+            tl.store(
+                scales_ptr + swizzled(row, extra, PADDED_COLUMNS),
+                tl.zeros([TILE_COLUMNS], tl.uint8),
+                mask=extra < PADDED_COLUMNS,
+            )
+        padded_rows = tl.cdiv(rows, TILE_ROWS) * TILE_ROWS
+        programs = tl.num_programs(0) * chunks
+        padding = tl.arange(0, PADDED_TILE)
+        padding_row = rows + row * chunks + chunk
+        while padding_row < padded_rows:
+            tl.store(
+                scales_ptr + swizzled(padding_row, padding, PADDED_COLUMNS),
+                tl.zeros([PADDED_TILE], tl.uint8),
+                mask=padding < PADDED_COLUMNS,
+            )
+            padding_row += programs

@@ -1,0 +1,581 @@
+//! The routed experts' sum over quantized stacks (`layers::ops::quantized`): `nvfp4_fused_moe`,
+//! over NVFP4 stacks with NVFP4-encoded activations, and `dequant_fused_moe`, over weight-only
+//! NVFP4 and FP8-block stacks with 16-bit activations.
+//!
+//! Both run `fused_moe`'s routed pipeline (`moe`): the step's routes sorted into tiles of one held
+//! expert each ([`sort`]), a gated first product and a second product over the tiles, and each
+//! token's weighted sum of its routes ([`combine`]). The sort reads the live count, so the rows
+//! past it are never computed, and gives a route whose slot this rank does not hold no row, so it
+//! adds nothing. What differs is the products, which read the stacks encoded:
+//!
+//! - `nvfp4_fused_moe` is FlashInfer's trtllm-gen FP4 MoE: the tokens are encoded once under
+//!   `hidden_scale` (`nvfp4_quantize`'s program, block scales row-major for the gathering first
+//!   product), the first product (`moe/nvfp4_gate_up.cu`) multiplies the codes of both operands
+//!   and its epilogue applies the activation and writes the gated rows' NVFP4 encoding under
+//!   `gated_scale`, and the second product (`moe/nvfp4_down.cu`) multiplies those codes with the
+//!   down stack's into BF16 rows. The tensor scales enter as per-expert alphas a small program
+//!   derives on the device (`moe/nvfp4_alphas.py`), so a scale measured in the same step needs no
+//!   host read and every launch is the same in a captured graph.
+//! - `dequant_fused_moe` runs both products as one Triton program over the sort's tiles
+//!   (`moe/dequant_experts.py`), which decodes each expert's weight tile by tile in registers with
+//!   the weight-only products' helpers (`linear/dequant/dequant_tile.py`) and accumulates in FP32.
+
+use layers::ops::{
+    DequantFusedMoe, DequantFusedMoeArgs, NVFP4_BLOCK, Nvfp4FusedMoe, Nvfp4FusedMoeArgs, activation,
+};
+use uniserve::checkpoint::Layout;
+use uniserve::compute::{self, Arg, Constant, Grid, Source, Value};
+use uniserve::kernel::Kernel;
+use uniserve::tensor::{DType, Tensor};
+use uniserve::{Error, Result, register};
+
+use crate::moe::{
+    GEMM_WORKSPACE, Sorted, TILE_COLUMNS, TILE_TOKENS, cluster, combine, sort, token_tile,
+};
+use crate::quantized::{
+    DEQUANT_BLOCK_N, Packing, dequant_tile, encode_nvfp4, matrix, pointer, require_dense,
+    require_half, require_scale, require_unbound,
+};
+use crate::triton::{
+    F32_PTR_UNALIGNED, I32_ARG, activation_name, bound, extent, fill, native_dtype_code,
+    row_stride,
+};
+
+const NVFP4_ALPHAS: Source = Source::Triton {
+    files: &[uniserve::kernel_file!(
+        "nvfp4_alphas.py",
+        "moe/nvfp4_alphas.py"
+    )],
+    module: "nvfp4_alphas",
+    kernel: "_nvfp4_alphas_kernel",
+};
+
+const NVFP4_GATE_UP: Source = Source::Cuda {
+    files: &[
+        uniserve::kernel_file!("build.py", "moe/nvfp4_gate_up_build.py"),
+        uniserve::kernel_file!("nvfp4_options.py", "moe/nvfp4_options.py"),
+        uniserve::kernel_file!("nvfp4_gate_up.cu", "moe/nvfp4_gate_up.cu"),
+        uniserve::kernel_file!("nvfp4_gate_up.h", "moe/nvfp4_gate_up.h"),
+        uniserve::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
+    ],
+    module: "build",
+};
+
+const NVFP4_DOWN: Source = Source::Cuda {
+    files: &[
+        uniserve::kernel_file!("build.py", "moe/nvfp4_down_build.py"),
+        uniserve::kernel_file!("nvfp4_options.py", "moe/nvfp4_options.py"),
+        uniserve::kernel_file!("nvfp4_down.cu", "moe/nvfp4_down.cu"),
+        uniserve::kernel_file!("nvfp4_down.h", "moe/nvfp4_down.h"),
+        uniserve::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
+    ],
+    module: "build",
+};
+
+const DEQUANT_EXPERTS: Source = Source::Triton {
+    files: &[
+        uniserve::kernel_file!("dequant_experts.py", "moe/dequant_experts.py"),
+        uniserve::kernel_file!("dequant_tile.py", "linear/dequant/dequant_tile.py"),
+        uniserve::kernel_file!("act_and_mul.py", "element/activation/act_and_mul.py"),
+    ],
+    module: "dequant_experts",
+    kernel: "_dequant_experts_kernel",
+};
+
+/// The experts one alphas program covers.
+const ALPHAS_BLOCK: usize = 256;
+
+/// The sort's tiles a weight-only product runs, which are its programs' rows: the two row tiles
+/// of the dense weight-only product ([`dequant_tile`]), sixteen rows for a decode step's
+/// handful of routes an expert and thirty-two for more.
+const DEQUANT_TILES: [usize; 2] = [16, 32];
+
+pub(crate) fn register() {
+    register::kernel::<Nvfp4FusedMoe>("", Nvfp4Experts);
+    register::kernel::<DequantFusedMoe>("", DequantExperts);
+}
+
+/// The routing every routed experts' sum reads (`FusedMoe`'s arguments), checked against the
+/// `tokens` hidden rows and the `held` experts of the stacks.
+struct Routing<'a> {
+    ids: &'a Tensor,
+    weights: &'a Tensor,
+    live: &'a Tensor,
+    experts: usize,
+    first: usize,
+    held: usize,
+}
+
+impl Routing<'_> {
+    /// The routes of a token, refusing routing other than `[tokens, top]` U32 slots with their
+    /// weights, a `[1]` U32 live count or none, and a slot window inside the block's slots.
+    fn top(&self, operator: &str, tokens: usize) -> Result<usize> {
+        let top = self.ids.width();
+        require_dense(operator, "ids", self.ids, &[tokens, top], &[DType::U32])?;
+        require_dense(
+            operator,
+            "weights",
+            self.weights,
+            &[tokens, top],
+            &[DType::F32, DType::Bf16, DType::F16],
+        )?;
+        if self.live.is_bound() {
+            require_dense(operator, "live", self.live, &[1], &[DType::U32])?;
+        }
+        if self.held == 0 || self.first + self.held > self.experts {
+            return Err(Error::new(format!(
+                "{operator}: the stacks hold {} experts from slot {} of a block of {} slots",
+                self.held, self.first, self.experts
+            )));
+        }
+        Ok(top)
+    }
+
+    /// The step's routes sorted into tiles of `tile` rows.
+    fn sort(&self, tile: usize) -> Result<Sorted> {
+        sort(
+            self.ids,
+            self.weights,
+            self.live,
+            (self.experts, self.first, self.held),
+            tile,
+        )
+    }
+}
+
+/// The `[held, rows, columns]` extents of an expert stack.
+fn stack(operator: &str, what: &str, tensor: &Tensor) -> Result<[usize; 3]> {
+    match tensor.shape()[..] {
+        [held, rows, columns] => Ok([held, rows, columns]),
+        ref other => Err(Error::new(format!(
+            "{operator}: {what} is {other:?}, not a [held, rows, columns] stack"
+        ))),
+    }
+}
+
+/// `nvfp4_fused_moe`: the alphas, the tokens' encoding, the sort, trtllm-gen's two routed
+/// block-scaled products and the combine.
+struct Nvfp4Experts;
+
+impl Kernel<Nvfp4FusedMoe> for Nvfp4Experts {
+    fn launch(&self, a: Nvfp4FusedMoeArgs<'_>) -> Result<()> {
+        const NAME: &str = "nvfp4_fused_moe";
+
+        // The second product writes BF16 rows (the library's E2M1 second products are BF16-output
+        // kernels), which the combine sums into an output of their type.
+        if a.hidden.dtype() != DType::Bf16 {
+            return Err(Error::new(format!(
+                "{NAME}: hidden is {}; the NVFP4 products serve bf16 rows",
+                a.hidden.dtype().name()
+            )));
+        }
+        let (tokens, hidden) = matrix(NAME, "hidden", a.hidden)?;
+        let [held, gated, _] = stack(NAME, "up_gate", a.up_gate)?;
+        let width = gated / 2;
+
+        // The products tile both stacks' rows (`2 · width` and `hidden`) by the MMA's 128 weight
+        // rows, and contract whole 128x4 scale atoms (64 elements) of `hidden` and `width`.
+        if !(2 * width).is_multiple_of(TILE_COLUMNS) || !hidden.is_multiple_of(TILE_COLUMNS) {
+            return Err(Error::new(format!(
+                "{NAME}: experts of {width} columns over {hidden} features; both stacks' rows \
+                 (2 · width and hidden) are whole {TILE_COLUMNS}-row tiles"
+            )));
+        }
+        let blocks = |rows: usize, columns: usize| [held, rows, columns / NVFP4_BLOCK];
+        require_dense(
+            NAME,
+            "up_gate",
+            a.up_gate,
+            &[held, 2 * width, hidden / 2],
+            &[DType::U8],
+        )?;
+        require_dense(
+            NAME,
+            "up_gate_scales",
+            a.up_gate_scales,
+            &Nvfp4FusedMoe::UP_GATE_SCALES.extents(&blocks(2 * width, hidden)),
+            &[DType::U8, DType::Fp8],
+        )?;
+        require_dense(
+            NAME,
+            "up_gate_scale",
+            a.up_gate_scale,
+            &[2, held],
+            &[DType::F32],
+        )?;
+        require_dense(
+            NAME,
+            "down",
+            a.down,
+            &[held, hidden, width / 2],
+            &[DType::U8],
+        )?;
+        require_dense(
+            NAME,
+            "down_scales",
+            a.down_scales,
+            &Nvfp4FusedMoe::DOWN_SCALES.extents(&blocks(hidden, width)),
+            &[DType::U8, DType::Fp8],
+        )?;
+        require_dense(NAME, "down_scale", a.down_scale, &[held], &[DType::F32])?;
+        require_scale(NAME, "hidden_scale", a.hidden_scale)?;
+        require_scale(NAME, "gated_scale", a.gated_scale)?;
+
+        let routing = Routing {
+            ids: a.ids,
+            weights: a.weights,
+            live: a.live,
+            experts: a.experts,
+            first: a.first,
+            held,
+        };
+        let top = routing.top(NAME, tokens)?;
+        require_dense(NAME, "out", a.out, &[tokens, hidden], &[DType::Bf16])?;
+        let activation = match a.activation {
+            activation::SILU | activation::GELU_TANH => activation_name(a.activation)?,
+            other => {
+                return Err(Error::new(format!(
+                    "{NAME}: the products' epilogues gate with silu or gelu_tanh, not {}",
+                    activation_name(other)?
+                )));
+            }
+        };
+        // A step of no rows writes nothing; a token with no routes gets zeros, since the output
+        // is written whole.
+        if tokens == 0 {
+            return Ok(());
+        }
+        if top == 0 {
+            return fill(a.out, 0.0);
+        }
+
+        // The tensor scales as the products multiply them, derived on the device.
+        let mut up_alpha = Tensor::temporary(&[held], DType::F32);
+        let mut gate_alpha = Tensor::temporary(&[held], DType::F32);
+        let mut down_alpha = Tensor::temporary(&[held], DType::F32);
+        let alphas = compute::module(
+            NVFP4_ALPHAS,
+            &[
+                ("hidden_scale_ptr", pointer(a.hidden_scale)),
+                ("gated_scale_ptr", pointer(a.gated_scale)),
+                ("up_gate_scale_ptr", pointer(a.up_gate_scale)),
+                ("down_scale_ptr", pointer(a.down_scale)),
+                ("up_ptr", pointer(&up_alpha)),
+                ("gate_ptr", pointer(&gate_alpha)),
+                ("down_ptr", pointer(&down_alpha)),
+                ("held", I32_ARG),
+                ("BLOCK", Value::from(ALPHAS_BLOCK)),
+                ("num_warps", Value::Integer(4)),
+            ],
+        )?;
+        compute::launch(
+            &alphas,
+            Grid::linear(held.div_ceil(ALPHAS_BLOCK)),
+            &mut [
+                Arg::Read(a.hidden_scale),
+                Arg::Read(a.gated_scale),
+                Arg::Read(a.up_gate_scale),
+                Arg::Read(a.down_scale),
+                Arg::Write(&mut up_alpha),
+                Arg::Write(&mut gate_alpha),
+                Arg::Write(&mut down_alpha),
+                Arg::from(held),
+            ],
+        )?;
+
+        // The tokens' encoding, block scales row-major: the first product gathers each permuted
+        // row's token, codes and scales alike.
+        let mut x_values = Tensor::temporary(&[tokens, hidden / 2], DType::U8);
+        let mut x_scales = Tensor::temporary(&[tokens, hidden / NVFP4_BLOCK], DType::U8);
+        encode_nvfp4(
+            a.hidden,
+            a.hidden_scale,
+            &mut x_values,
+            &mut x_scales,
+            Layout::ROW_MAJOR,
+        )?;
+
+        // The tile is FlashInfer's for the step's extents; the library holds NVFP4 kernels of
+        // every tile in clusters of one, and of two where the extents fill them.
+        let tile = token_tile(tokens * top, held, &TILE_TOKENS);
+        let (cluster_rows, cluster_columns) = cluster(tile, (width, hidden));
+        let Sorted {
+            rows,
+            tile_to_expert,
+            tile_to_limit,
+            expanded_to_permuted,
+            permuted_to_token,
+            padded,
+            working,
+            ..
+        } = routing.sort(tile)?;
+
+        let constants = |gated: bool| -> Vec<Constant> {
+            let mut constants: Vec<Constant> = vec![
+                ("hidden", Value::from(hidden)),
+                ("intermediate", Value::from(width)),
+                ("experts", Value::from(held)),
+                ("top", Value::from(top)),
+                ("tile", Value::from(vec![tile as i64, TILE_COLUMNS as i64])),
+                (
+                    "cluster",
+                    Value::from(vec![cluster_rows as i64, cluster_columns as i64]),
+                ),
+            ];
+            if gated {
+                constants.push(("activation", Value::Text(activation)));
+            }
+            constants
+        };
+        // The extents and the tactic both products' calls end with.
+        let tactic = || {
+            [
+                Arg::from(tokens),
+                Arg::from(rows),
+                Arg::from(hidden),
+                Arg::from(width),
+                Arg::from(held),
+                Arg::from(top),
+                Arg::from(tile),
+                Arg::from(TILE_COLUMNS),
+                Arg::from(cluster_rows),
+                Arg::from(cluster_columns),
+            ]
+        };
+
+        // The gated rows, encoded by the first product's epilogue. Their block scales are in the
+        // 8x4 or the 128x4 tiles of the token tile's second product; the 128x4 extents of the
+        // permuted rows hold either, since the rows are whole tiles.
+        let mut gated = Tensor::temporary(&[rows, width / 2], DType::U8);
+        let mut gated_scales = Tensor::temporary(
+            &Nvfp4FusedMoe::DOWN_SCALES.extents(&[rows, width / NVFP4_BLOCK]),
+            DType::U8,
+        );
+        let mut workspace = Tensor::temporary(&[GEMM_WORKSPACE], DType::U8);
+        let gate_up = compute::module(NVFP4_GATE_UP, &constants(true))?;
+        let mut arguments = vec![
+            Arg::Read(&x_values),
+            Arg::Read(&x_scales),
+            Arg::Read(a.up_gate),
+            Arg::Read(a.up_gate_scales),
+            Arg::Read(&up_alpha),
+            Arg::Read(&gate_alpha),
+            Arg::Read(&tile_to_expert),
+            Arg::Read(&tile_to_limit),
+            Arg::Read(&permuted_to_token),
+            Arg::Read(&working),
+            Arg::Read(&padded),
+            Arg::Write(&mut gated),
+            Arg::Write(&mut gated_scales),
+            Arg::Write(&mut workspace),
+            Arg::from(GEMM_WORKSPACE),
+        ];
+        arguments.extend(tactic());
+        arguments.push(Arg::from(native_dtype_code(DType::U8)));
+        compute::launch(&gate_up, Grid::linear(1), &mut arguments)?;
+        drop((x_values, x_scales, up_alpha, gate_alpha, permuted_to_token));
+
+        let mut products = Tensor::temporary(&[rows, hidden], DType::Bf16);
+        let down = compute::module(NVFP4_DOWN, &constants(false))?;
+        let mut arguments = vec![
+            Arg::Read(&gated),
+            Arg::Read(&gated_scales),
+            Arg::Read(a.down),
+            Arg::Read(a.down_scales),
+            Arg::Read(&down_alpha),
+            Arg::Read(&tile_to_expert),
+            Arg::Read(&tile_to_limit),
+            Arg::Read(&working),
+            Arg::Read(&padded),
+            Arg::Write(&mut products),
+            Arg::Write(&mut workspace),
+            Arg::from(GEMM_WORKSPACE),
+        ];
+        arguments.extend(tactic());
+        arguments.push(Arg::from(native_dtype_code(DType::Bf16)));
+        compute::launch(&down, Grid::linear(1), &mut arguments)?;
+        drop((gated, gated_scales, down_alpha, workspace));
+        drop((tile_to_expert, tile_to_limit, padded, working));
+
+        combine(&products, &expanded_to_permuted, a.weights, a.out)
+    }
+}
+
+/// `dequant_fused_moe`: the sort, the weight-only program's gated first product and second
+/// product over the sort's tiles, and the combine.
+struct DequantExperts;
+
+impl Kernel<DequantFusedMoe> for DequantExperts {
+    fn launch(&self, a: DequantFusedMoeArgs<'_>) -> Result<()> {
+        const NAME: &str = "dequant_fused_moe";
+
+        require_half(NAME, "hidden", a.hidden)?;
+        let (tokens, hidden) = matrix(NAME, "hidden", a.hidden)?;
+        let dtype = a.hidden.dtype();
+        let [held, gated, _] = stack(NAME, "up_gate", a.up_gate)?;
+        let width = gated / 2;
+
+        // Both stacks are one encoding, the element type of their values (`DequantGemm`'s).
+        let blocks = (a.block_rows, a.block_columns);
+        let packing = Packing::of(NAME, a.up_gate.dtype(), blocks)?;
+        if Packing::of(NAME, a.down.dtype(), blocks)? != packing {
+            return Err(Error::new(format!(
+                "{NAME}: up_gate is {} and down {}; a block's stacks are one encoding",
+                a.up_gate.dtype().name(),
+                a.down.dtype().name()
+            )));
+        }
+        packing.require(
+            NAME,
+            ("up_gate", a.up_gate, a.up_gate_scales),
+            &[held],
+            (2 * width, hidden),
+        )?;
+        packing.require(
+            NAME,
+            ("down", a.down, a.down_scales),
+            &[held],
+            (hidden, width),
+        )?;
+        match packing {
+            Packing::Nvfp4 => {
+                require_dense(
+                    NAME,
+                    "up_gate_scale",
+                    a.up_gate_scale,
+                    &[2, held],
+                    &[DType::F32],
+                )?;
+                require_dense(NAME, "down_scale", a.down_scale, &[held], &[DType::F32])?;
+            }
+            Packing::Fp8Blocks { .. } => {
+                require_unbound(NAME, "up_gate_scale", a.up_gate_scale)?;
+                require_unbound(NAME, "down_scale", a.down_scale)?;
+            }
+        }
+
+        let routing = Routing {
+            ids: a.ids,
+            weights: a.weights,
+            live: a.live,
+            experts: a.experts,
+            first: a.first,
+            held,
+        };
+        let top = routing.top(NAME, tokens)?;
+        require_dense(NAME, "out", a.out, &[tokens, hidden], &[dtype])?;
+        let activation = activation_name(a.activation)?;
+        // A step of no rows writes nothing; a token with no routes gets zeros, since the output
+        // is written whole.
+        if tokens == 0 {
+            return Ok(());
+        }
+        if top == 0 {
+            return fill(a.out, 0.0);
+        }
+
+        let tile = token_tile(tokens * top, held, &DEQUANT_TILES);
+        let sorted = routing.sort(tile)?;
+        let products = Products {
+            packing,
+            activation,
+            sorted: &sorted,
+            tile,
+        };
+
+        // The first product reads the tokens' rows through the sort's map of each permuted row's
+        // token; the second reads the gated permuted rows in place.
+        let mut gated = Tensor::temporary(&[sorted.rows, width], dtype);
+        products.launch(
+            (a.hidden, (a.up_gate, a.up_gate_scales, a.up_gate_scale)),
+            (true, width, hidden),
+            &mut gated,
+        )?;
+        let mut routes = Tensor::temporary(&[sorted.rows, hidden], dtype);
+        products.launch(
+            (&gated, (a.down, a.down_scales, a.down_scale)),
+            (false, hidden, width),
+            &mut routes,
+        )?;
+        drop(gated);
+
+        combine(&routes, &sorted.expanded_to_permuted, a.weights, a.out)
+    }
+}
+
+/// The weight-only program's launches over one step's sorted tiles.
+struct Products<'a> {
+    packing: Packing,
+    activation: &'static str,
+    sorted: &'a Sorted,
+    tile: usize,
+}
+
+impl Products<'_> {
+    /// One product: `out` (`[permuted rows, n]`) of the rows of `x` against the stack `values`
+    /// with its block `scales` and tensor `scale`, over `k` elements, gated (the first product,
+    /// whose stack holds `2 · n` rows an expert and whose rows are gathered by token) or not.
+    fn launch(
+        &self,
+        (x, (values, scales, scale)): (&Tensor, (&Tensor, &Tensor, &Tensor)),
+        (gated, n, k): (bool, usize, usize),
+        out: &mut Tensor,
+    ) -> Result<()> {
+        let Sorted {
+            rows,
+            tile_to_expert,
+            tile_to_limit,
+            permuted_to_token,
+            working,
+            ..
+        } = self.sorted;
+        let held = values.shape()[0];
+        let (_, warps, stages) = dequant_tile(self.tile);
+        let (block_k, block_rows) = self.packing.step();
+        let constants: [Constant; 22] = [
+            ("x_ptr", pointer(x)),
+            ("values_ptr", pointer(values)),
+            ("scales_ptr", self.packing.scales_pointer()),
+            ("tensor_scales_ptr", F32_PTR_UNALIGNED),
+            ("tile_to_expert_ptr", pointer(tile_to_expert)),
+            ("tile_to_limit_ptr", pointer(tile_to_limit)),
+            ("permuted_to_token_ptr", pointer(permuted_to_token)),
+            ("working_ptr", pointer(working)),
+            ("out_ptr", pointer(out)),
+            ("width", extent(n)),
+            ("k", extent(k)),
+            ("held", I32_ARG),
+            ("x_row_stride", extent(row_stride(x))),
+            ("PACKING", Value::Text(self.packing.name())),
+            ("GATED", Value::Bool(gated)),
+            ("ACTIVATION", Value::Text(self.activation)),
+            ("BLOCK_M", Value::from(self.tile)),
+            ("BLOCK_N", Value::from(DEQUANT_BLOCK_N)),
+            ("BLOCK_K", Value::from(block_k)),
+            ("BLOCK_ROWS", Value::from(block_rows)),
+            ("num_warps", Value::Integer(warps)),
+            ("num_stages", Value::Integer(stages)),
+        ];
+        let program = compute::module(DEQUANT_EXPERTS, &constants)?;
+        let x_stride = row_stride(x);
+        compute::launch(
+            &program,
+            Grid::new([rows / self.tile, n.div_ceil(DEQUANT_BLOCK_N), 1]),
+            &mut [
+                Arg::Read(x),
+                Arg::Read(values),
+                Arg::Read(scales),
+                bound(scale),
+                Arg::Read(tile_to_expert),
+                Arg::Read(tile_to_limit),
+                Arg::Read(permuted_to_token),
+                Arg::Read(working),
+                Arg::Write(out),
+                Arg::from(n),
+                Arg::from(k),
+                Arg::from(held),
+                Arg::from(x_stride),
+            ],
+        )
+    }
+}
