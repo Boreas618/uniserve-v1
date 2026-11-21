@@ -87,6 +87,7 @@ members = [
     "tests/crates/testkit/tests/deployment",
     "tests/crates/nn-testing",
     "tests/crates/uniserve-testing",
+    "tests/ownership",
     "tests/packages/chunked-gated-delta",
     "tests/packages/chunked-rms-norm",
     "tests/packages/f16-weights",
