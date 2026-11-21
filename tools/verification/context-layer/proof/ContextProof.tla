@@ -490,7 +490,7 @@ LEMMA SumBoundsNat ==
   <1>3. NI!FiniteNatInductiveDefConclusion(f, 0, Def, 0, Len(s))
     <2>1. HIDE DEF Def, f
     <2> QED BY ONLY <1>1, <1>2, NI!FiniteNatInductiveDef
-  <1>4. \A v \in Nat, i \in (0 + 1) .. Len(s) : Def(v, i) \in Nat
+  <1>4. \A v \in Nat, i \in 1 .. Len(s) : Def(v, i) \in Nat
     <2> SUFFICES ASSUME NEW v \in Nat, NEW i \in 1 .. Len(s) PROVE v + s[i].bound \in Nat
       OBVIOUS
     <2>1. s[i] \in StepRec
@@ -502,15 +502,33 @@ LEMMA SumBoundsNat ==
   <1>5. SumBounds(s) = f[Len(s)]
     BY DEF SumBounds, Def
   <1> HIDE DEF Def, f
-  <1>6. f \in [0 .. Len(s) -> Nat]
-    <2>1. 0 \in Nat
-      OBVIOUS
+  <1>6. f = [i \in 0 .. Len(s) |-> IF i = 0 THEN 0 ELSE Def(f[i - 1], i)]
+    BY ONLY <1>3 DEF NI!FiniteNatInductiveDefConclusion
+  <1> DEFINE P(k) == k <= Len(s) => f[k] \in Nat
+  <1>7. P(0)
+    <2>1. 0 \in 0 .. Len(s)
+      BY <1>1
+    <2>2. f[0] = 0
+      BY ONLY <1>6, <2>1
     <2> QED
-      BY ONLY <1>1, <1>3, <1>4, <2>1, NI!FiniteNatInductiveDefType, Isa
-  <1>7. Len(s) \in 0 .. Len(s)
-    BY <1>1
+      BY <2>2
+  <1>8. \A k \in Nat : P(k) => P(k + 1)
+    <2> SUFFICES ASSUME NEW k \in Nat, P(k), k + 1 <= Len(s)
+                 PROVE  f[k + 1] \in Nat
+      OBVIOUS
+    <2>1. k <= Len(s) /\ k + 1 \in 0 .. Len(s) /\ k + 1 # 0 /\ k + 1 \in 1 .. Len(s) /\ (k + 1) - 1 = k
+      BY <1>1
+    <2>2. f[k] \in Nat
+      BY <2>1
+    <2>3. f[k + 1] = Def(f[k], k + 1)
+      BY ONLY <1>6, <2>1
+    <2> QED
+      BY ONLY <1>4, <2>1, <2>2, <2>3
+  <1>9. HIDE DEF P
+  <1>10. \A k \in Nat : P(k)
+    BY ONLY <1>7, <1>8, NI!NatInduction
   <1> QED
-    BY ONLY <1>5, <1>6, <1>7
+    BY <1>1, <1>5, <1>10 DEF P
 
 LEMMA SumBoundsExt ==
   ASSUME NEW s1 \in Seq(StepRec), NEW s2 \in Seq(StepRec),
@@ -540,7 +558,19 @@ LEMMA SumBoundsExt ==
     <2>2. \A i \in 0 .. n0 :
             (IF i = 0 THEN 0 ELSE f2[i - 1] + s2[i].bound)
             = (IF i = 0 THEN 0 ELSE f2[i - 1] + s1[i].bound)
-      BY <1>1
+      <3> HIDE DEF f1, f2
+      <3> TAKE i \in 0 .. n0
+      <3>1. CASE i = 0
+        BY <3>1
+      <3>2. CASE i # 0
+        <4>1. i \in 1 .. Len(s1)
+          BY <1>1, <3>2
+        <4>2. s2[i].bound = s1[i].bound
+          BY <4>1
+        <4> QED
+          BY <3>2, <4>2
+      <3> QED
+        BY <3>1, <3>2
     <2> QED
       BY <2>1, <2>2 DEF NI!FiniteNatInductiveDefConclusion, Def1
   <1>5. SumBounds(s1) = f1[n0] /\ SumBounds(s2) = f2[n0]
@@ -1076,7 +1106,7 @@ LEMMA RanStepBounds ==
             /\ Prefix(steps[r][j].out, Len(rec[r])) = rec[r]
         BY <3>1 DEF P
       <3>3. steps[r][j] \in StepRec /\ steps[r][j].out \in Seq(Vocab) /\ Len(steps[r][j].out) \in Nat
-            /\ steps[r][j].m \in Nat /\ steps[r][j].top \in Nat
+            /\ steps[r][j].base \in Nat /\ steps[r][j].m \in Nat /\ steps[r][j].top \in Nat
             /\ SumBounds(SubSeq(steps[r], 1, j)) \in Nat
         BY <1>1, <3>1, ElementOfSeq, LenProperties, SumBoundsPrefixLe, Assumptions DEF StepRec, Sizes
       <3>4. s.base = steps[r][j].m /\ s.top = s.base + s.bound /\ s.base < s.m /\ s.m <= s.top
@@ -1207,6 +1237,33 @@ LEMMA PartialBlockReserved ==
     BY <1>1 DEF Reads
   <1>6. tab[r][c][k] # None
     BY <1>3, <1>4, <1>5 DEF RetainedInv
+  <1> QED
+    BY <1>1, <1>6 DEF ReqInv
+
+LEMMA PartialBlockReservedPrime ==
+  ASSUME TypeInv', ReqInv', RetainedInv', NEW r \in Running',
+         NEW c \in Appended, NEW k \in StepIndices(n'[r], n'[r])
+  PROVE  tab'[r][c][k] # None /\ bstate'[tab'[r][c][k]] = "private"
+  <1>1. r \in Requests /\ phase'[r] = "running" /\ n'[r] \in Nat
+        /\ B \in Nat /\ B >= 1 /\ k \in Indices /\ k \in Nat /\ k >= 1
+        /\ (k - 1) * B < n'[r] /\ k * B > n'[r]
+        /\ Window[c] \in Nat
+    BY Assumptions DEF Running, TypeInv, Sizes, StepIndices, Indices, Appended
+  <1>2. (k - 1) * B \in Nat /\ k * B \in Nat /\ k * B = (k - 1) * B + B
+    BY <1>1, MulSub1
+  <1>3. n'[r] >= 1 /\ n'[r] \in 1 .. n'[r]
+    BY <1>1, <1>2
+  <1>4. BlockOf(n'[r]) = k
+    <2>1. n'[r] - (k - 1) * B \in Slots
+      BY <1>1, <1>2 DEF Slots
+    <2>2. (k - 1) * B + (n'[r] - (k - 1) * B) = n'[r]
+      BY <1>1, <1>2
+    <2> QED
+      BY <1>1, <2>1, <2>2, BlockSlotUnique
+  <1>5. Reads(r, c, n[r])'
+    BY <1>1 DEF Reads
+  <1>6. tab'[r][c][k] # None
+    BY <1>3, <1>4, <1>5 DEF RetainedInv, Reads
   <1> QED
     BY <1>1, <1>6 DEF ReqInv
 

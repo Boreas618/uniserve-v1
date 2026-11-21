@@ -76,7 +76,16 @@ LEMMA ReleaseAllPreserves ==
             /\ live' \in [Requests -> [Contexts -> Blocks \cup {None}]]
             /\ steps' \in [Requests -> Seq(StepRec)]
             /\ (\A x \in Requests : Len(steps'[x]) <= MaxInFlight)
-        BY <1>1, <2>2, EmptySeq
+        <4>1. <<>> \in Seq(StepRec) /\ Len(<<>>) = 0 /\ 0 <= MaxInFlight
+          BY EmptySeq, Assumptions DEF Sizes
+        <4>2. tab' \in [Requests -> [Contexts -> [Indices -> Blocks \cup {None}]]]
+              /\ live' \in [Requests -> [Contexts -> Blocks \cup {None}]]
+          BY <1>1, <2>2 DEF TypeInv
+        <4>3. steps' \in [Requests -> Seq(StepRec)]
+              /\ (\A x \in Requests : Len(steps'[x]) <= MaxInFlight)
+          BY <1>1, <4>1 DEF TypeInv
+        <4> QED
+          BY ONLY <4>2, <4>3
       <3>2. phase' \in [Requests -> {"waiting", "running", "done"}]
             /\ (\A x \in Requests : phase'[x] # "done" => Len(rec'[x]) <= MaxLen)
             /\ n' \in [Requests -> 0 .. MaxLen]
@@ -218,11 +227,22 @@ LEMMA ReleaseAllPreserves ==
                         /\ \A c \in Overwritten :
                               bval'[live'[x][c]][1] = StateAt(ver', c, DevRec(x)', DevN(x)')
       BY DEF ContentInv
+    <2>1b. x \in Requests /\ x \notin R /\ x \in Running
+      BY <1>1 DEF Running
+    <2>1c. ver' = ver
+      <3>1. ~(ver' > ver)
+        BY <2>1b DEF Running
+      <3> QED
+        BY <3>1, Assumptions DEF TypeInv, Sizes
+    <2>1a. x \in Requests /\ x \notin R /\ x \in Running /\ ver' = ver
+           /\ n'[x] = n[x] /\ rec'[x] = rec[x] /\ tab'[x] = tab[x] /\ live'[x] = live[x]
+           /\ steps'[x] = steps[x] /\ DevN(x)' = DevN(x) /\ DevRec(x)' = DevRec(x)
+      BY <1>1, <2>1b, <2>1c DEF DevN, DevRec, LastRan, Ran
     <2>1. x \in Requests /\ x \notin R /\ x \in Running /\ ver' = ver
           /\ n'[x] = n[x] /\ rec'[x] = rec[x] /\ tab'[x] = tab[x] /\ live'[x] = live[x]
           /\ steps'[x] = steps[x] /\ DevN(x)' = DevN(x) /\ DevRec(x)' = DevRec(x)
           /\ DevN(x) \in 0 .. MaxLen
-      BY <1>1, RanStepBounds DEF Running, DevN, DevRec, LastRan, Ran
+      BY <2>1a, RanStepBounds
     <2>2. \A b \in Blocks : Holds(x, b) => bval'[b] = bval[b]
       <3> SUFFICES ASSUME NEW b \in Blocks, Holds(x, b) PROVE bval'[b] = bval[b]
         OBVIOUS
@@ -347,14 +367,12 @@ THEOREM StepPreempt ==
         /\ UNCHANGED <<rec, grp, ver, faults, moves, ever>>
     <2>1. "PreemptStep" \notin Hazards
       BY ONLY Assumptions DEF Design
-    <2>2. DOMAIN phase = Requests /\ DOMAIN n = Requests /\ DOMAIN steps = Requests
-      BY <1>1 DEF TypeInv
-    <2>3. [phase EXCEPT ![r] = "waiting"] = [x \in Requests |-> IF x \in {r} THEN "waiting" ELSE phase[x]]
+    <2>2. [phase EXCEPT ![r] = "waiting"] = [x \in Requests |-> IF x \in {r} THEN "waiting" ELSE phase[x]]
           /\ [n EXCEPT ![r] = 0] = [x \in Requests |-> IF x \in {r} THEN 0 ELSE n[x]]
           /\ (steps[r] = <<>> => steps = [x \in Requests |-> IF x \in {r} THEN <<>> ELSE steps[x]])
-      BY <2>2
+      BY <1>1 DEF TypeInv
     <2> QED
-      BY <2>1, <2>3 DEF Preempt
+      BY <2>1, <2>2 DEF Preempt
   <1>3. /\ {r} \in SUBSET Requests
         /\ "waiting" \in {"waiting", "done"}
         /\ \A x \in {r} : phase[x] = "running"
@@ -422,15 +440,20 @@ THEOREM StepReplace ==
         /\ n' = [r \in Requests |-> IF r \in R THEN 0 ELSE n[r]]
         /\ steps' = [r \in Requests |-> IF r \in R THEN <<>> ELSE steps[r]]
         /\ UNCHANGED <<rec, grp, faults, moves, preempts, ever>>
-    <2>1. DOMAIN steps = Requests
-      BY <1>1 DEF TypeInv
-    <2>2. (\A r \in Requests : steps[r] = <<>>) =>
+    <2>1. (\A r \in Requests : steps[r] = <<>>) =>
             steps = [r \in Requests |-> IF r \in R THEN <<>> ELSE steps[r]]
-      BY <2>1
+      BY <1>1 DEF TypeInv
     <2> QED
-      BY <2>2 DEF Replace
+      BY <2>1 DEF Replace
+  <1>3. /\ \A x \in R : phase[x] = "running"
+        /\ ver' \in ver .. MaxVersions
+        /\ ver' > ver => R = {x \in Requests : phase[x] = "running"}
+        /\ faults' \in 0 .. MaxFaults
+        /\ moves' \in 0 .. MaxMoves
+        /\ preempts' \in 0 .. MaxPreempts
+    BY <1>1, <1>2, Assumptions DEF TypeInv, Sizes
   <1> QED
-    BY <1>1, <1>2, ReleaseAllPreserves DEF TypeInv
+    BY <1>2, <1>3, ReleaseAllPreserves
 
 -----------------------------------------------------------------------------
 (* Reclaim(b)                                                              *)
@@ -691,7 +714,12 @@ THEOREM StepFault ==
       <3>1. PICK r \in kept, c \in Appended, k \in Indices : tab[r][c][k] = b /\ (k - 1) * B + j > n[r]
         OBVIOUS
       <3>2. k * B > n[r]
-        BY <3>1, MulSub1 DEF Slots, Indices
+        <4>1. r \in Requests /\ n[r] \in Nat /\ k \in Nat /\ k >= 1 /\ B \in Nat /\ j \in Nat /\ j <= B
+          BY <3>1, Assumptions DEF TypeInv, Sizes, Indices, Slots
+        <4>2. (k - 1) * B \in Nat /\ k * B \in Nat /\ k * B = (k - 1) * B + B
+          BY ONLY <4>1, MulSub1
+        <4> QED
+          BY ONLY <3>1, <4>1, <4>2
       <3>3. bstate[b] = "private" /\ Holds(r, b)
         BY <3>1, <3>2 DEF ReqInv, Holds, Appended
       <3> QED
@@ -869,12 +897,12 @@ THEOREM StepFault ==
         <4>1. phase' \in [Requests -> {"waiting", "running", "done"}]
               /\ (\A x \in Requests : phase'[x] # "done" => Len(rec'[x]) <= MaxLen)
           BY <1>1 DEF TypeInv
-        <4>2a. 0 \in 0 .. MaxLen
-          BY ONLY Assumptions DEF Sizes
+        <4>2a. 0 \in 0 .. MaxLen /\ <<>> \in Seq(StepRec) /\ Len(<<>>) = 0 /\ 0 <= MaxInFlight
+          BY EmptySeq, Assumptions DEF Sizes
         <4>2. n' \in [Requests -> 0 .. MaxLen]
               /\ steps' \in [Requests -> Seq(StepRec)]
               /\ (\A x \in Requests : Len(steps'[x]) <= MaxInFlight)
-          BY <1>1, <4>2a, EmptySeq DEF TypeInv
+          BY <1>1, <4>2a DEF TypeInv
         <4>3. faults' \in 0 .. MaxFaults
           <5>1. faults < MaxFaults /\ faults' = faults + 1
             BY ONLY <1>1
@@ -1058,7 +1086,7 @@ THEOREM StepFault ==
       BY <1>1b, EmptySeq DEF Running
     <2>2. \A c \in Appended, k \in StepIndices(n'[x], Upper(x)') :
             tab'[x][c][k] # None /\ bstate'[tab'[x][c][k]] = "private"
-      BY <1>5, <1>7, <1>8, <2>1, PartialBlockReserved
+      BY <1>5, <1>7, <1>8, <2>1, PartialBlockReservedPrime
     <2> QED
       BY <2>1, <2>2
   <1>10. ContentInv'
@@ -1077,13 +1105,18 @@ THEOREM StepFault ==
       <3>2. x \notin invalid /\ phase[x] = "running" /\ x \in Running /\ n'[x] = n[x]
         BY <1>1, <3>1 DEF Running
       <3>3. steps'[x] = <<>> /\ DevN(x)' = n[x] /\ DevRec(x)' = rec[x]
-        BY <1>1, <1>1b, <1>5, <1>9, <3>1, <3>2, RanPrefix
+        <4>1. steps'[x] = <<>> /\ Len(steps'[x]) = 0 /\ Ran(x)' = {} /\ LastRan(x)' = 0
+          BY <1>1b, <3>1, EmptySeq DEF Ran, LastRan
+        <4> QED
+          BY <1>1, <3>2, <4>1 DEF DevN, DevRec
       <3> QED
         BY <1>1, <3>1, <3>2, <3>3 DEF TypeInv
     <2>2. CASE x \in kept
-      <3>1. n[x] <= DevN(x) /\ Prefix(DevRec(x), Len(rec[x])) = rec[x]
-            /\ DevRec(x) \in Seq(Vocab) /\ n[x] < Len(rec[x])
-        BY <2>1, RanStepBounds DEF ReqInv, Running
+      <3>1. DevN(x) \in 0 .. MaxLen /\ n[x] <= DevN(x)
+            /\ Prefix(DevRec(x), Len(rec[x])) = rec[x]
+            /\ DevRec(x) \in Seq(Vocab) /\ Len(rec[x]) \in Nat /\ Len(DevRec(x)) \in Nat
+            /\ n[x] < Len(rec[x]) /\ Len(rec[x]) <= Len(DevRec(x))
+        BY <2>1, RanStepBounds, LenProperties DEF ReqInv, Running
       <3>2. \A c \in Appended, i \in 1 .. n[x] :
               tab'[x][c][BlockOf(i)] # None =>
                 bval'[tab'[x][c][BlockOf(i)]][SlotOf(i)] = PosContent(ver, c, rec[x], i)
@@ -1116,7 +1149,14 @@ THEOREM StepFault ==
         <4>5. bval[b][j] = PosContent(ver, c, DevRec(x), i)
           BY <2>1, <4>0, <4>2 DEF ContentInv
         <4>6. DevRec(x)[i] = rec[x][i] /\ Prefix(DevRec(x), i) = Prefix(rec[x], i)
-          BY <2>1, <3>1, <4>0, LenProperties, RanStepBounds, PrefixAgree
+          <5>1. Prefix(rec[x], Len(rec[x])) = rec[x]
+            BY <2>1, PrefixFull
+          <5>2. Prefix(DevRec(x), Len(rec[x])) = Prefix(rec[x], Len(rec[x]))
+            BY <3>1, <5>1
+          <5>3. i \in 1 .. Len(rec[x])
+            BY <4>0
+          <5> QED
+            BY <2>1, <3>1, <4>0, <5>2, <5>3, PrefixAgree
         <4> QED
           BY <4>4, <4>5, <4>6 DEF PosContent
       <3>3. \A c \in Overwritten : bval'[live[x][c]][1] = StateAt(ver, c, rec[x], n[x])
@@ -1686,7 +1726,7 @@ THEOREM StepMove ==
           BY <1>1, <2>1, EmptySeq, SumBoundsEmpty DEF Upper
         <4>2. \A c \in Appended, k \in StepIndices(n'[r], Upper(r)') :
                 tab'[r][c][k] # None /\ bstate'[tab'[r][c][k]] = "private"
-          BY <2>6, <2>8, <2>9, <3>1, <4>1, PartialBlockReserved
+          BY <2>6, <2>8, <2>9, <3>1, <4>1, PartialBlockReservedPrime
         <4> QED
           BY <3>1, <4>1, <4>2
       <3>2. CASE x # r
@@ -1698,9 +1738,11 @@ THEOREM StepMove ==
           <5> SUFFICES ASSUME NEW c \in Appended, NEW k \in StepIndices(n[x], Upper(x))
                        PROVE  tab[x][c][k] # None /\ bstate'[tab[x][c][k]] = "private"
             OBVIOUS
+          <5>1a. tab[x][c][k] # None /\ bstate[tab[x][c][k]] = "private"
+            BY <4>1 DEF StepInv
           <5>1. tab[x][c][k] # None /\ tab[x][c][k] \in Blocks /\ Holds(x, tab[x][c][k])
                 /\ bstate[tab[x][c][k]] = "private"
-            BY <4>1 DEF StepInv, StepIndices, Holds, Appended, Running
+            BY <4>1, <5>1a DEF StepIndices, Holds, Appended, Running, TypeInv
           <5> QED
             BY <3>2, <4>1, <5>1, <2>3, <2>5 DEF Running
         <4> QED

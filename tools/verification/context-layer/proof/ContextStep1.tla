@@ -493,7 +493,7 @@ THEOREM StepAdmit ==
         BY <1>1, <1>2, <1>3, EmptySeq, SumBoundsEmpty DEF Upper
       <3>2. \A c \in Appended, k \in StepIndices(n'[r], Upper(r)') :
               tab'[r][c][k] # None /\ bstate'[tab'[r][c][k]] = "private"
-        BY <1>8, <1>10, <1>11, <2>1, <3>1, PartialBlockReserved
+        BY <1>8, <1>10, <1>11, <2>1, <3>1, PartialBlockReservedPrime
       <3> QED
         BY <2>1, <3>1, <3>2
     <2>2. CASE x # r
@@ -525,7 +525,10 @@ THEOREM StepAdmit ==
       BY DEF ContentInv
     <2>1. CASE x = r
       <3>1. steps'[r] = <<>> /\ LastRan(r)' = 0 /\ DevN(r)' = d /\ DevRec(r)' = rec[r] /\ ver' = ver
-        BY <1>1, <1>2, <1>8, <1>12, <2>1, RanPrefix
+        <4>1. steps'[r] = <<>> /\ Len(steps'[r]) = 0 /\ Ran(r)' = {} /\ LastRan(r)' = 0
+          BY <1>1, <1>2, EmptySeq DEF Ran, LastRan
+        <4> QED
+          BY <1>1, <1>2, <4>1 DEF DevN, DevRec
       <3>2. \A c \in Appended, i \in 1 .. d :
               tab'[r][c][BlockOf(i)] # None =>
                 bval'[tab'[r][c][BlockOf(i)]][SlotOf(i)] = PosContent(ver, c, rec[r], i)
@@ -856,10 +859,17 @@ THEOREM StepPick ==
   <1> DEFINE t == [c \in Contexts |-> [i \in Indices |->
                      IF <<c, i>> \in need THEN f[<<c, i>>] ELSE tab[r][c][i]]]
              st == Picked(k, t)
-  <1>4. /\ SumBounds(steps[r]) \in Nat /\ Upper(r) \in Nat /\ n[r] <= Upper(r)
-        /\ Upper(r) < top /\ top <= MaxLen
+  <1>4. /\ n[r] \in Nat /\ SumBounds(steps[r]) \in Nat /\ Upper(r) \in Nat /\ n[r] <= Upper(r)
+        /\ k \in Nat /\ k >= 1 /\ Upper(r) < top /\ top <= MaxLen
         /\ Len(steps[r]) \in Nat /\ Len(steps[r]) + 1 <= MaxInFlight
-    BY <1>1, <1>2, UpperProps, LenProperties
+    <2>1. n[r] \in Nat /\ SumBounds(steps[r]) \in Nat /\ Upper(r) \in Nat /\ n[r] <= Upper(r)
+      BY UpperProps DEF TypeInv
+    <2>2. k \in Nat /\ k >= 1 /\ top <= MaxLen
+      BY <1>2, Assumptions DEF Sizes
+    <2>3. Len(steps[r]) \in Nat /\ Len(steps[r]) + 1 <= MaxInFlight
+      BY <1>1, LenProperties, Assumptions DEF TypeInv, Sizes
+    <2> QED
+      BY ONLY <2>1, <2>2, <2>3
   <1>5. \A b \in Blocks : (\E x \in need : f[x] = b) => bstate[b] = "free"
     BY <1>3 DEF FreeBlocks
   <1>6. \A x \in need :
@@ -886,7 +896,12 @@ THEOREM StepPick ==
     <2>2. x[2] \in Indices /\ (x[2] - 1) * B < top /\ x[2] * B > Upper(r)
       BY <2>1 DEF StepIndices
     <2>3. (x[2] - 1) * B \in Nat /\ x[2] * B \in Nat /\ x[2] * B > n[r]
-      BY <1>4, <2>2, MulSub1 DEF Indices
+      <3>1. x[2] \in Nat /\ x[2] >= 1 /\ B \in Nat
+        BY <2>2, Assumptions DEF Indices, Sizes
+      <3>2. (x[2] - 1) * B \in Nat /\ x[2] * B \in Nat
+        BY ONLY <3>1, MulSub1
+      <3> QED
+        BY ONLY <1>4, <2>2, <3>2
     <2>4. (x[2] - 1) * B >= Upper(r)
       <3> SUFFICES ASSUME (x[2] - 1) * B < Upper(r) PROVE FALSE
         BY <1>4, <2>3
@@ -932,7 +947,15 @@ THEOREM StepPick ==
           /\ Len(steps'[r]) = Len(steps[r]) + 1
           /\ (\A j \in 1 .. Len(steps[r]) : steps'[r][j] = steps[r][j])
           /\ steps'[r][Len(steps[r]) + 1] = st
-      BY <1>3, <2>2, AppendProperties
+      <3>1. steps'[r] = Append(steps[r], st) /\ steps[r] \in Seq(StepRec) /\ Len(steps[r]) \in Nat /\ st \in StepRec
+        BY <1>3, <1>4, <2>2
+      <3>2. Append(steps[r], st) \in Seq(StepRec)
+            /\ Len(Append(steps[r], st)) = Len(steps[r]) + 1
+            /\ \A j \in 1 .. (Len(steps[r]) + 1) :
+                 Append(steps[r], st)[j] = IF j <= Len(steps[r]) THEN steps[r][j] ELSE st
+        BY ONLY <3>1, AppendProperties
+      <3> QED
+        BY ONLY <3>1, <3>2
     <2>4. SumBounds(steps'[r]) = SumBounds(steps[r]) + k /\ Upper(r)' = top
       <3>1. SumBounds(Append(steps[r], st)) = SumBounds(steps[r]) + st.bound
         BY <2>2, SumBoundsAppend
@@ -943,8 +966,10 @@ THEOREM StepPick ==
     <2>5. Ran(r)' = Ran(r)
       <3>1. ~st.fwd
         BY DEF Picked
+      <3>2. \A j \in 1 .. Len(steps'[r]) : j \in 1 .. Len(steps[r]) \/ j = Len(steps[r]) + 1
+        BY <1>4, <2>3
       <3> QED
-        BY <1>4, <2>3, <3>1 DEF Ran
+        BY <1>4, <2>3, <3>1, <3>2 DEF Ran
     <2>6. LastRan(r)' = LastRan(r)
       BY <2>5 DEF LastRan
     <2>7. DevN(r)' = DevN(r) /\ DevRec(r)' = DevRec(r)
@@ -1164,8 +1189,8 @@ THEOREM StepPick ==
                             j < i, steps'[r][i].fwd
                      PROVE  steps'[r][j].fwd
           OBVIOUS
-        <4>1. ~st.fwd
-          BY DEF Picked
+        <4>1. ~st.fwd /\ i # Len(steps[r]) + 1
+          BY <1>7a DEF Picked
         <4>2. i \in 1 .. Len(steps[r]) /\ j \in 1 .. Len(steps[r])
           BY <1>4, <1>7a, <4>1
         <4> QED
@@ -1208,10 +1233,13 @@ THEOREM StepPick ==
                                          s.out[p] = NextToken(Prefix(s.out, p - 1))
           OBVIOUS
         <4>1. CASE j <= Len(steps[r])
+          <5>1a. j \in 1 .. Len(steps[r]) /\ j \in 0 .. Len(steps[r])
+                 /\ (j # 1 => j - 1 \in 1 .. Len(steps[r]))
+            BY <1>4, <1>7a, <4>1
           <5>1. j \in 1 .. Len(steps[r]) /\ j \in 0 .. Len(steps[r])
                 /\ steps'[r][j] = steps[r][j]
                 /\ (j # 1 => j - 1 \in 1 .. Len(steps[r]) /\ steps'[r][j - 1] = steps[r][j - 1])
-            BY <1>4, <1>7a, <4>1
+            BY <1>7a, <5>1a
           <5>2. SubSeq(steps'[r], 1, j) = SubSeq(steps[r], 1, j)
             BY <1>7a, <5>1, SubSeqAppendPrefix
           <5>3. \A c \in Appended, idx \in StepIndices(n[r], n[r] + SumBounds(SubSeq(steps[r], 1, j))) :
@@ -1224,11 +1252,12 @@ THEOREM StepPick ==
                   /\ SumBounds(SubSeq(steps[r], 1, j)) <= SumBounds(steps[r])
               BY <5>1, SumBoundsPrefixLe
             <6>2. idx \in StepIndices(n[r], Upper(r))
-              <7>1. n[r] + SumBounds(SubSeq(steps[r], 1, j)) \in Nat
+              <7>1. n[r] \in Nat /\ Upper(r) \in Nat /\ n[r] <= n[r]
+                    /\ n[r] + SumBounds(SubSeq(steps[r], 1, j)) \in Nat
                     /\ n[r] + SumBounds(SubSeq(steps[r], 1, j)) <= Upper(r)
                 BY <1>4, <6>1 DEF Upper
               <7> QED
-                BY <1>4, <7>1, StepIndicesMono
+                BY <7>1, StepIndicesMono
             <6>3. tab[r][c][idx] # None /\ steps[r][j].blk[c][idx] = tab[r][c][idx]
               BY <1>1, <5>1, <6>2 DEF StepInv
             <6>4. <<c, idx>> \notin need /\ tab'[r][c][idx] = tab[r][c][idx]
@@ -1668,8 +1697,11 @@ THEOREM StepForward ==
       <3> SUFFICES ASSUME NEW c \in Appended, NEW k \in StepIndices(base, top)
                    PROVE  s.blk[c][k] = tab[r][c][k] /\ tab[r][c][k] # None /\ bstate[tab[r][c][k]] = "private"
         OBVIOUS
-      <3>1. SumBounds(SubSeq(steps[r], 1, i)) \in Nat
-        BY <2>2, SumBoundsPrefixLe
+      <3>1. n[r] \in Nat /\ base \in Nat /\ top \in Nat
+            /\ SumBounds(SubSeq(steps[r], 1, i)) \in Nat
+            /\ n[r] + SumBounds(SubSeq(steps[r], 1, i)) \in Nat
+            /\ Upper(r) \in Nat
+        BY <2>2, <2>3, SumBoundsPrefixLe DEF TypeInv
       <3>2. k \in StepIndices(n[r], n[r] + SumBounds(SubSeq(steps[r], 1, i)))
             /\ k \in StepIndices(n[r], Upper(r))
         BY <2>2, <2>3, <2>4, <3>1, StepIndicesMono
@@ -1780,8 +1812,12 @@ THEOREM StepForward ==
         /\ Prefix(out, m) = Prefix(inputs, m)
         /\ \A p \in (L + 1) .. Len(out) : out[p] = NextToken(Prefix(out, p - 1))
     <2>1. CASE top < L
+      <3>0a. top \in Nat /\ L \in Nat
+        BY <1>2, Assumptions DEF Sizes
+      <3>0. top \in Nat /\ L \in Nat /\ ~(top > L)
+        BY ONLY <2>1, <3>0a
       <3>1. inputs = Prefix(dev, top) /\ m = top /\ out = dev
-        BY <1>2, <2>1
+        BY <2>1, <3>0
       <3>2. inputs \in Seq(Vocab) /\ Len(inputs) = top
         BY <1>2, <2>1, <3>1, PrefixProps
       <3>3. Prefix(out, L) = dev /\ Prefix(out, m) = Prefix(inputs, m)
@@ -1797,7 +1833,13 @@ THEOREM StepForward ==
         BY <1>2, <3>1, PrefixFull, AppendIsConcat
       <3>3. out \in Seq(Vocab) /\ Len(out) = L + 1
             /\ (\A p \in 1 .. L : out[p] = dev[p]) /\ out[L + 1] = v
-        BY <1>2, <3>2, AppendProperties
+        <4>1. dev \in Seq(Vocab) /\ L = Len(dev) /\ L \in Nat /\ v \in Vocab /\ out = Append(dev, v)
+          BY <1>2, <3>2
+        <4>2. Append(dev, v) \in Seq(Vocab) /\ Len(Append(dev, v)) = L + 1
+              /\ \A p \in 1 .. (L + 1) : Append(dev, v)[p] = IF p <= L THEN dev[p] ELSE v
+          BY ONLY <4>1, AppendProperties
+        <4> QED
+          BY ONLY <4>1, <4>2
       <3>4. Prefix(out, L) = dev
         <4>1. Prefix(out, L) \in Seq(Vocab) /\ Len(Prefix(out, L)) = L
               /\ \A p \in 1 .. L : Prefix(out, L)[p] = out[p]
@@ -1859,7 +1901,16 @@ THEOREM StepForward ==
       <3> DEFINE pref == Prefix(inputs, m)
                  v == NextToken(pref)
       <3>5. pref \in Seq(Vocab) /\ Len(pref) = m /\ v \in Vocab /\ out = Append(pref, v)
-        BY <2>3, <3>2, <3>4, PrefixProps, AppendIsConcat
+        <4>1. pref \in Seq(Vocab) /\ Len(pref) = m
+          BY <3>2, <3>4, PrefixProps
+        <4>2. v \in Vocab
+          BY <4>1, Assumptions DEF Design
+        <4>3. ~(top < L) /\ out = pref \o <<v>>
+          BY <1>2, <2>3
+        <4>4. Append(pref, v) = pref \o <<v>>
+          BY ONLY <4>1, <4>2, AppendIsConcat
+        <4> QED
+          BY ONLY <4>1, <4>2, <4>3, <4>4
       <3>6. out \in Seq(Vocab) /\ Len(out) = m + 1
             /\ (\A p \in 1 .. m : out[p] = pref[p]) /\ out[m + 1] = v
         BY <3>4, <3>5, AppendProperties
@@ -1867,8 +1918,10 @@ THEOREM StepForward ==
         <4>1. Prefix(out, m) \in Seq(Vocab) /\ Len(Prefix(out, m)) = m
               /\ \A p \in 1 .. m : Prefix(out, m)[p] = out[p]
           BY <3>4, <3>6, PrefixProps
+        <4>1a. \A p \in 1 .. m : Prefix(out, m)[p] = pref[p]
+          BY <3>6, <4>1
         <4>2. Prefix(out, m) = pref
-          BY <3>5, <3>6, <4>1, SeqEqual
+          BY ONLY <3>5, <4>1, <4>1a, SeqEqual
         <4>3. Prefix(out, L) = Prefix(inputs, L)
           BY <1>2, <3>2, <3>4, <3>6, <4>2, PrefixAgree
         <4> QED
@@ -1881,12 +1934,16 @@ THEOREM StepForward ==
           BY <3>4, <3>6, <3>7, <4>1
         <4>2. CASE p <= m
           <5> DEFINE j == p - L
-          <5>1. j \in 1 .. a /\ L + j = p /\ L + j - 1 = p - 1 /\ p - 1 \in Nat /\ p - 1 <= m
+          <5>1. j \in 1 .. a /\ L + j = p /\ L + j - 1 = p - 1 /\ p \in 1 .. m
+                /\ p - 1 \in Nat /\ p - 1 <= m
             BY <1>2, <3>3, <3>4, <4>2
           <5>2. inputs[p] = NextToken(Prefix(inputs, p - 1))
             BY <3>3, <5>1
           <5>3. out[p] = inputs[p] /\ Prefix(out, p - 1) = Prefix(inputs, p - 1)
-            BY <3>2, <3>4, <3>6, <3>7, <5>1, PrefixAgree
+            <6>1. Prefix(out, m) = Prefix(inputs, m) /\ m <= Len(out) /\ m <= Len(inputs)
+              BY <3>2, <3>4, <3>6, <3>7
+            <6> QED
+              BY ONLY <3>2, <3>4, <3>6, <5>1, <6>1, PrefixAgree
           <5> QED
             BY <5>2, <5>3
         <4> QED
@@ -1914,7 +1971,12 @@ THEOREM StepForward ==
       BY <1>2, <1>4 DEF StepRec
     <2>2. steps'[r] \in Seq(StepRec) /\ Len(steps'[r]) = Len(steps[r])
           /\ \A j \in 1 .. Len(steps[r]) : steps'[r][j] = IF j = i THEN s2 ELSE steps[r][j]
-      BY <1>2, <1>3a, <2>1, ExceptSeq
+      <3>0. steps[r] \in Seq(StepRec) /\ i \in 1 .. Len(steps[r]) /\ s2 \in StepRec
+        BY <1>2, <2>1
+      <3>1. steps'[r] = [steps[r] EXCEPT ![i] = s2]
+        BY <1>3a
+      <3> QED
+        BY ONLY <3>0, <3>1, ExceptSeq
     <2>3. \A x \in Requests : x # r => steps'[x] = steps[x]
       BY <1>3a
     <2>4. SumBounds(steps'[r]) = SumBounds(steps[r]) /\ Upper(r)' = Upper(r)
@@ -1938,20 +2000,29 @@ THEOREM StepForward ==
             /\ \A q \in 1 .. j : SubSeq(steps[r], 1, j)[q] = steps[r][q]
         BY <3>1, SubSeqPrefixProps
       <3>4. \A q \in 1 .. j : SubSeq(steps'[r], 1, j)[q].bound = SubSeq(steps[r], 1, j)[q].bound
-        BY <1>2, <2>1, <2>2, <3>2, <3>3
+        <4> TAKE q \in 1 .. j
+        <4>1. q \in 1 .. Len(steps[r])
+          BY <1>2
+        <4> QED
+          BY <2>1, <2>2, <3>2, <3>3, <4>1
       <3> QED
         BY <3>2, <3>3, <3>4, SumBoundsExt
     <2>6. Ran(r)' = 1 .. i /\ LastRan(r)' = i /\ DevN(r)' = m /\ DevRec(r)' = out
       <3>1. \A j \in 1 .. Len(steps[r]) : steps[r][j].fwd <=> j <= LastRan(r)
         BY <1>1, RanPrefix
       <3>2. Ran(r)' = 1 .. i
-        BY <1>2, <2>1, <2>2, <3>1 DEF Ran
-      <3>3. i \in Nat /\ i >= 1 /\ (1 .. i) # {}
+        <4>1. \A j \in 1 .. Len(steps[r]) : steps'[r][j].fwd <=> j <= i
+          BY <1>2, <2>1, <2>2, <3>1
+        <4> QED
+          BY <1>2, <2>2, <4>1 DEF Ran
+      <3>3. i \in Nat /\ i >= 1 /\ i # 0 /\ 1 \in 1 .. i /\ (1 .. i) # {}
         BY <1>2
       <3>4. LastRan(r)' = i
         BY <3>2, <3>3, MaxInterval DEF LastRan
+      <3>5. steps'[r][i] = s2
+        BY <1>2, <2>2
       <3> QED
-        BY <1>2, <2>1, <2>2, <3>2, <3>3, <3>4 DEF DevN, DevRec
+        BY ONLY <2>1, <3>2, <3>3, <3>4, <3>5 DEF DevN, DevRec
     <2> QED
       BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6
   (* Every write targets a private block held exclusively by r. *)
@@ -2145,7 +2216,14 @@ THEOREM StepForward ==
                         /\ bstate'[b] = "shared" => ValidKey(bkey[b])' /\ bval'[b] = KeyContent(bkey'[b])
       BY DEF BlockInv
     <2>1. bstate[b] # "private" => bval'[b] = bval[b]
-      BY <1>0f, <1>3a, <1>5 DEF FcnInv
+      <3> SUFFICES ASSUME bstate[b] # "private" PROVE bval'[b] = bval[b]
+        OBVIOUS
+      <3>1. \A j \in Slots : target(b, j) = {}
+        BY <1>5
+      <3>2. bval'[b] = [j \in Slots |-> bval[b][j]]
+        BY <1>3a, <3>1
+      <3> QED
+        BY <1>0f, <3>2 DEF FcnInv
     <2> QED
       BY <1>1, <2>1 DEF BlockInv, ValidKey, ValidKeyAt
   <1>11. ReqInv'
@@ -2206,11 +2284,25 @@ THEOREM StepForward ==
                                            st.out[p] = NextToken(Prefix(st.out, p - 1))
       BY DEF StepInv
     <2>1. CASE x = r
+      <3>0. \A c \in Appended, k \in StepIndices(n'[r], Upper(r)') :
+              tab'[r][c][k] # None /\ bstate'[tab'[r][c][k]] = "private"
+        <4>1. n'[r] = n[r] /\ Upper(r)' = Upper(r) /\ tab'[r] = tab[r] /\ bstate' = bstate /\ r \in Running
+          BY <1>1, <1>4a
+        <4> QED
+          BY <4>1 DEF StepInv
       <3>1. \A i0, j \in 1 .. Len(steps'[r]) : (j < i0 /\ steps'[r][i0].fwd) => steps'[r][j].fwd
+        <4> SUFFICES ASSUME NEW i0 \in 1 .. Len(steps'[r]), NEW j \in 1 .. Len(steps'[r]),
+                            j < i0, steps'[r][i0].fwd
+                     PROVE  steps'[r][j].fwd
+          OBVIOUS
         <4>1. \A q \in 1 .. Len(steps'[r]) : steps'[r][q].fwd <=> q <= i
           BY <1>2, <1>4a DEF Ran
+        <4>1a. i \in Nat /\ Len(steps'[r]) \in Nat
+          BY <1>2, <1>4a
+        <4>2. i \in Nat /\ i0 \in Nat /\ j \in Nat /\ i0 <= i /\ j <= i
+          BY <4>1, <4>1a
         <4> QED
-          BY <1>2, <1>4a, <4>1
+          BY <4>1, <4>2
       <3>2. \A j \in 1 .. Len(steps'[r]) :
               /\ \A c \in Appended, k \in StepIndices(n[r], n[r] + SumBounds(SubSeq(steps'[r], 1, j))) :
                     steps'[r][j].blk[c][k] = tab[r][c][k]
@@ -2281,13 +2373,19 @@ THEOREM StepForward ==
             <6> QED
               BY <1>2, <4>1, <6>1
           <5>3. (steps[r][j].fwd /\ j # 1) => j - 1 \in 1 .. Len(steps[r]) /\ steps'[r][j - 1] = steps[r][j - 1]
-            BY <1>2, <1>4a, <4>1, <5>2
+            <6> SUFFICES ASSUME steps[r][j].fwd, j # 1
+                         PROVE  j - 1 \in 1 .. Len(steps[r]) /\ steps'[r][j - 1] = steps[r][j - 1]
+              OBVIOUS
+            <6>1. j - 1 \in 1 .. Len(steps[r]) /\ j - 1 # i
+              BY <1>2, <4>1, <5>2
+            <6> QED
+              BY <1>4a, <6>1
           <5> QED
             BY <1>1, <4>1, <4>2, <5>1, <5>3 DEF StepInv
         <4> QED
           BY <4>3, <4>4
       <3> QED
-        BY <1>1, <1>4a, <2>1, <3>1, <3>2 DEF StepInv
+        BY ONLY <1>1, <2>1, <3>0, <3>1, <3>2
     <2>2. CASE x # r
       <3>1. x \in Running /\ steps'[x] = steps[x] /\ Upper(x)' = Upper(x)
         BY <1>1, <1>4a, <2>2 DEF Running, Upper
@@ -2322,7 +2420,12 @@ THEOREM StepForward ==
           <5>4. bval[tab[r][c][BlockOf(pos)]][SlotOf(pos)] = PosContent(ver, c, dev, pos)
             BY <1>1, <5>1 DEF ContentInv
           <5>5. out[pos] = dev[pos] /\ Prefix(out, pos) = Prefix(dev, pos)
-            BY <1>2, <1>4, <5>1, PrefixAgree
+            <6>1. Prefix(dev, L) = dev
+              BY <1>2, PrefixFull
+            <6>2. Prefix(out, L) = Prefix(dev, L) /\ pos \in 1 .. L
+              BY <1>4, <5>1, <6>1
+            <6> QED
+              BY <1>2, <1>4, <5>1, <6>2, PrefixAgree
           <5> QED
             BY <5>3, <5>4, <5>5 DEF PosContent
         <4>2. CASE ~(pos <= base)
@@ -2346,9 +2449,14 @@ THEOREM StepForward ==
       <3> QED
         BY <1>1, <2>1, <3>1, <3>2, <3>3
     <2>2. CASE x # r
+      <3>0. x \in Running /\ x \in Requests /\ n'[x] = n[x] /\ rec'[x] = rec[x] /\ steps'[x] = steps[x]
+        BY <1>1, <1>4a, <2>2 DEF Running
+      <3>1a. x \in Running /\ x \in Requests /\ steps'[x] = steps[x]
+             /\ DevN(x)' = DevN(x) /\ DevRec(x)' = DevRec(x)
+        BY ONLY <3>0 DEF DevN, DevRec, LastRan, Ran
       <3>1. x \in Running /\ x \in Requests /\ steps'[x] = steps[x]
             /\ DevN(x)' = DevN(x) /\ DevRec(x)' = DevRec(x) /\ DevN(x) \in 0 .. MaxLen
-        BY <1>1, <1>4a, <2>2, RanStepBounds DEF Running, DevN, DevRec, LastRan, Ran
+        BY <3>1a, RanStepBounds
       <3>2. \A b \in Blocks : Holds(x, b) => bval'[b] = bval[b]
         <4> SUFFICES ASSUME NEW b \in Blocks, Holds(x, b) PROVE bval'[b] = bval[b]
           OBVIOUS

@@ -149,7 +149,8 @@ THEOREM StepCommit ==
         /\ s.base = n[r] /\ n[r] \in Nat /\ s.bound \in Nat /\ s.bound >= 1
         /\ s.top = n[r] + s.bound /\ s.base < s.top /\ s.top <= Upper(r) /\ s.top <= MaxLen
         /\ s.inputs \in Seq(Vocab) /\ Len(s.inputs) = s.top
-        /\ s.base < m /\ m <= s.top /\ m <= MaxLen /\ m \in 0 .. MaxLen /\ m \in Nat
+        /\ s.base < m /\ n[r] < m /\ m <= s.top /\ m <= MaxLen /\ m \in 0 .. MaxLen /\ m \in Nat
+        /\ Upper(r) \in Nat /\ Upper(r) <= MaxLen
         /\ reserved \in Nat /\ m <= reserved /\ reserved <= Upper(r) /\ reserved <= MaxLen
         /\ LastRan(r) \in 1 .. Len(steps[r])
         /\ DevN(r) \in 0 .. MaxLen /\ DevRec(r) \in Seq(Vocab) /\ m <= DevN(r)
@@ -208,7 +209,7 @@ THEOREM StepCommit ==
         BY <2>2 DEF DevRec, DevN
       <3>4. m <= DevN(r)
         <4>1. CASE LastRan(r) = 1
-          BY <2>1, <3>3, <4>1
+          BY <2>1, <2>2, <3>3, <4>1
         <4>2. CASE LastRan(r) > 1
           <5> DEFINE Q(q) == q \in 1 .. LastRan(r) => m <= steps[r][q].m
           <5>1. Q(0)
@@ -291,7 +292,14 @@ THEOREM StepCommit ==
       <3>2. r2[i] = s.inputs[i] /\ Prefix(r2, i) = Prefix(s.inputs, i)
         BY <2>2, <3>1, PrefixAgree
       <3>3. DevRec(r)[i] = r2[i] /\ Prefix(DevRec(r), i) = Prefix(r2, i)
-        BY <2>2, <2>4, <3>1, PrefixAgree
+        <4>1. Prefix(r2, Len(r2)) = r2
+          BY <2>2, PrefixFull
+        <4>2. Prefix(DevRec(r), Len(r2)) = Prefix(r2, Len(r2))
+          BY <2>4, <4>1
+        <4>3. i \in 1 .. Len(r2)
+          BY <3>1
+        <4> QED
+          BY <2>2, <2>4, <3>1, <4>2, <4>3, PrefixAgree
       <3> QED
         BY <3>2, <3>3
     <2>7. ~done => /\ Len(r2) <= MaxLen /\ m < MaxLen
@@ -322,7 +330,7 @@ THEOREM StepCommit ==
         <4> QED
           BY <3>1, <3>3, <4>1, <4>2
       <3>4. CASE LastRan(r) > 1
-        <4>1. LastRan(r) - 1 \in Nat /\ LastRan(r) - 1 >= 1 /\ Ran(r)' # {}
+        <4>1. LastRan(r) - 1 \in Nat /\ LastRan(r) - 1 >= 1 /\ 1 \in Ran(r)' /\ Ran(r)' # {}
           BY <2>2, <3>2, <3>4
         <4>2. LastRan(r)' = LastRan(r) - 1
           BY <3>2, <4>1, MaxInterval DEF LastRan
@@ -1063,7 +1071,16 @@ THEOREM StepCommit ==
             /\ live' \in [Requests -> [Contexts -> Blocks \cup {None}]]
             /\ steps' \in [Requests -> Seq(StepRec)]
             /\ \A x \in Requests : Len(steps'[x]) <= MaxInFlight
-        BY <1>1, <1>3a, <1>4, <3>2, EmptySeq
+        <4>1. <<>> \in Seq(StepRec) /\ Len(<<>>) = 0 /\ 0 <= MaxInFlight
+          BY EmptySeq, Assumptions DEF Sizes
+        <4>2. tab' \in [Requests -> [Contexts -> [Indices -> Blocks \cup {None}]]]
+              /\ live' \in [Requests -> [Contexts -> Blocks \cup {None}]]
+          BY <1>1, <1>3a, <3>2 DEF TypeInv
+        <4>3. steps' \in [Requests -> Seq(StepRec)]
+              /\ \A x \in Requests : Len(steps'[x]) <= MaxInFlight
+          BY <1>1, <1>3a, <1>4, <4>1 DEF TypeInv
+        <4> QED
+          BY ONLY <4>2, <4>3
       <3>4. /\ bstate' \in [Blocks -> {"free", "private", "shared"}]
             /\ DOMAIN bkey' = Blocks /\ DOMAIN bval' = Blocks
             /\ \A b \in Blocks : DOMAIN bval'[b] = Slots
@@ -1277,7 +1294,12 @@ THEOREM StepCommit ==
               <7> SUFFICES ASSUME k * B > m PROVE bstate[b] = "private"
                 OBVIOUS
               <7>1. k * B \in Nat /\ m \in Nat /\ n[r] \in Nat /\ k * B > n[r]
-                BY <1>4, Assumptions, MulNonNeg DEF Sizes, Indices, TypeInv
+                <8>1. k \in Nat /\ B \in Nat
+                  BY ONLY <4>1, Assumptions DEF Sizes, Indices
+                <8>2. k * B \in Nat
+                  BY ONLY <8>1, MulNonNeg
+                <8> QED
+                  BY <1>4, <8>2
               <7> QED
                 BY <1>1, <4>2, <7>1 DEF ReqInv
             <6> QED
@@ -1362,7 +1384,7 @@ THEOREM StepCommit ==
           <5>1. k \in Indices /\ (k - 1) * B < reserved /\ k * B > m
             BY DEF StepIndices
           <5>2. k \in StepIndices(n[r], Upper(r))
-            BY <1>4, StepIndicesMono DEF Upper
+            BY <1>4, StepIndicesMono
           <5> QED
             BY <5>1, <5>2
         <4> DEFINE b == tab[r][c][k]
@@ -1464,13 +1486,18 @@ THEOREM StepCommit ==
             BY <1>1, <1>4, <5>1, SumBoundsTailPrefix
           <5>4. k \in StepIndices(m, reserved)
                 /\ k \in StepIndices(n[r], n[r] + SumBounds(SubSeq(steps[r], 1, j + 1)))
-            <6>1. m + SumBounds(SubSeq(rest, 1, j)) \in Nat
+            <6>1. n[r] \in Nat /\ m \in Nat /\ reserved \in Nat /\ n[r] <= m /\ m <= m
+                  /\ m + SumBounds(SubSeq(rest, 1, j)) \in Nat
                   /\ m + SumBounds(SubSeq(rest, 1, j)) <= reserved
                   /\ n[r] + SumBounds(SubSeq(steps[r], 1, j + 1)) \in Nat
                   /\ m + SumBounds(SubSeq(rest, 1, j)) <= n[r] + SumBounds(SubSeq(steps[r], 1, j + 1))
               BY <1>4, <5>2, <5>3 DEF reserved
+            <6>2. k \in StepIndices(m, reserved)
+              BY <6>1, StepIndicesMono
+            <6>3. k \in StepIndices(n[r], n[r] + SumBounds(SubSeq(steps[r], 1, j + 1)))
+              BY <6>1, StepIndicesMono
             <6> QED
-              BY <1>4, <6>1, StepIndicesMono
+              BY ONLY <6>2, <6>3
           <5>5. steps[r][j + 1].blk[c][k] = tab[r][c][k]
             BY <1>1, <4>1, <5>4 DEF StepInv
           <5> QED
@@ -1499,9 +1526,11 @@ THEOREM StepCommit ==
         <4> SUFFICES ASSUME NEW c \in Appended, NEW k \in StepIndices(n[x], Upper(x))
                      PROVE  tab[x][c][k] # None /\ bstate'[tab[x][c][k]] = "private"
           OBVIOUS
+        <4>1a. tab[x][c][k] # None /\ bstate[tab[x][c][k]] = "private"
+          BY <3>1 DEF StepInv
         <4>1. tab[x][c][k] # None /\ tab[x][c][k] \in Blocks /\ bstate[tab[x][c][k]] = "private"
               /\ Holds(x, tab[x][c][k])
-          BY <3>1 DEF StepInv, StepIndices, Holds, Appended, Running
+          BY <3>1, <4>1a DEF StepIndices, Holds, Appended, Running, TypeInv
         <4>2. ~Holds(r, tab[x][c][k])
           BY <2>2, <3>1, <4>1 DEF PrivUnique, Running
         <4> QED
@@ -1586,8 +1615,10 @@ THEOREM StepCommit ==
               BY <4>2, <5>1, <1>5
             <6>3. c2 = c /\ k2 = k
               BY <4>2, <5>1, <6>1, <6>2 DEF PrivUnique
+            <6>4. i > written /\ DevN(r) \in Nat /\ i <= DevN(r) /\ DevN(r) <= written /\ written \in Nat
+              BY <1>4, <4>1, <4>2, <6>1, <6>3
             <6> QED
-              BY <1>4, <4>2, <6>1, <6>3
+              BY ONLY <4>1, <6>4
           <5>4. bval'[b][j] = bval[b][j]
             BY <1>3a, <4>2, <5>1, <5>2, <5>3
           <5> QED
@@ -1710,7 +1741,7 @@ THEOREM StepCommit ==
         <4>2. (k - 1) * B < reserved
           BY ONLY <1>4, <3>1, <3>2, <4>0b
         <4> QED
-          BY <4>1, <4>2
+          BY <1>1, <1>4, <4>0, <4>0b, <4>1, <4>2, Assumptions DEF Design
       <3>5. t[c][k] = IF dup(c, k) THEN TheBlock(g, pubKey(c, k)) ELSE tab[r][c][k]
         BY <3>2, <3>4, AppendedDisjointOverwritten DEF t, Appended
       <3>6. CASE dup(c, k)
