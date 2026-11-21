@@ -374,10 +374,29 @@ fn verification_output_from_slices(
         let last = offset(row + 1).min(tokens_total);
         let real_len = last.saturating_sub(first).min(stride_q);
         let slot_base = index * stride_q;
+        // A verification of `real_len` tokens holds `real_len - 1` drafts, so it accepts at most
+        // `real_len` tokens. A longer agreed length is no acceptance of this row: the device
+        // commit advanced the slot past the tokens it verified, so the call fails as an
+        // invariant violation rather than completing with the tokens the row holds.
+        let accepted = (agreed[index] as usize).saturating_add(1);
+        if accepted > real_len {
+            tracing::error!(
+                call = index,
+                agreed = agreed[index],
+                tokens = real_len,
+                "a verification agreed past the drafts its row holds"
+            );
+            output.push(CallOutput {
+                status: CallStatus::Error,
+                error_code: Some(ErrorCode::InvariantViolation),
+                ..performed()
+            });
+            continue;
+        }
+
         // Check every token of the verification for sampling faults (matching `calls_output`
         // semantics where a fault on any token fails the call) while collecting only the accepted
         // prefix (`agreed + 1` tokens).
-        let accepted = agreed[index] as usize + 1;
         entry.tokens.reserve(accepted.min(real_len));
         entry.token_logprobs.reserve(accepted.min(real_len));
 
@@ -493,5 +512,66 @@ pub(crate) fn refuse(calls: &mut [CallOutput], refused: &[Refusal]) {
                 ..performed()
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::*;
+    use crate::batch::{Row, Rows};
+
+    /// A verification of one draft stands at most that draft: an agreed length past it (here 5,
+    /// with the device's positions advanced by 6) fails the call as an invariant violation,
+    /// reporting no token and no position, instead of completing with the tokens the row holds.
+    #[test]
+    fn an_agreed_length_past_the_rows_drafts_fails_the_call() {
+        const DRAFTS: u32 = 1;
+        let bucket = Bucket::verify(1, DRAFTS, true);
+        let columns = Columns {
+            rows: Rows {
+                calls: vec![Row {
+                    slot: 1,
+                    function: Cow::Borrowed("verify"),
+                    cache_group: 0,
+                    rows: 0..1,
+                }],
+                positions: vec![10, 11],
+                cache_positions: vec![10, 11],
+                seq_lens: vec![12],
+                query_offsets: vec![0, 2],
+                logits_rows: vec![0],
+            },
+            slots: vec![1],
+            ..Columns::default()
+        };
+        let slices = |logical: &'static [i32]| OutputSlices {
+            tokens: &[7, 8],
+            logprobs: &[0.0, 0.0],
+            ranks: &[1, 1],
+            logical,
+            sampling: logical,
+            top_values: &[],
+            top_ids: &[],
+            valid: None,
+            prompt: None,
+            prompt_values: &[],
+            prompt_ids: &[],
+        };
+
+        let past = slices(&[16]);
+        let calls = verification_output_from_slices(&columns, &bucket, 32, 0, &past, &[5]).unwrap();
+        assert_eq!(calls[0].status, CallStatus::Error);
+        assert_eq!(calls[0].error_code, Some(ErrorCode::InvariantViolation));
+        assert!(calls[0].tokens.is_empty());
+        assert_eq!(calls[0].cache_computed_len, 0);
+
+        // The draft standing is the most the row accepts.
+        let stood = slices(&[12]);
+        let calls = verification_output_from_slices(&columns, &bucket, 32, 0, &stood, &[1]).unwrap();
+        assert_eq!(calls[0].status, CallStatus::Ok);
+        assert_eq!(calls[0].tokens, [7, 8]);
+        assert_eq!(calls[0].cache_computed_len, 12);
     }
 }
