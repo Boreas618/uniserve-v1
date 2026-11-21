@@ -1449,8 +1449,8 @@ impl Server {
         };
         let total = u64::from(limit) * bytes;
         self.admit_host(total)?;
-        let descriptor =
-            memory::shared_memory("uniserve-host-region", total, numa_node).map_err(resource)?;
+        let descriptor = memory::shared_memory("uniserve-host-region", total, numa_node, false)
+            .map_err(resource)?;
         let storage = self.next_storage;
         self.next_storage += 1;
         self.storages.insert(

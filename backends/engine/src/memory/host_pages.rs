@@ -7,6 +7,12 @@
 //! region, one page a unit, and the media memory its parts of the encoder and latent regions;
 //! each maps it here, writable and registered for device copies, and addresses its units
 //! through it. The buffer pool decides which units hold what; the rank copies.
+//!
+//! The mapping is writable over every unit, the units of published blocks among them: the rank
+//! stores into the units the pool hands it through the same registration it loads published
+//! blocks through, and a device's copies write a registered range whatever the mapping allows.
+//! The pool's accounting, not memory protection, keeps a published unit unwritten
+//! (`storage-server`'s `server::sessions`, which states what read-only units would take).
 
 use std::sync::Arc;
 
