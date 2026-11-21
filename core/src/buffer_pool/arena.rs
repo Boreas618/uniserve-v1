@@ -1,0 +1,7674 @@
+//! The arena ledger: where every page of one owner's arenas lies, what holds each byte, and the
+//! checks that keep a wrong allocator from costing more than room.
+//!
+//! An **arena** is memory mapped once (a GPU's, or a scheduler's share of a host's); a **page** is
+//! what a kernel reads from one starting address; a **move** copies a page elsewhere and repoints
+//! it (`evoserve::allocator`). The `Allocator` package chooses offsets and moves and holds no
+//! memory. [`Arenas`] is the machine that holds the arenas of one owner, the queue pair whose
+//! allocator answers for them: per arena, every held range ([`Held`]) as one of
+//!
+//! - [`Hold::Live`]: a page of a block, read by its holders and written by the block's writers;
+//! - [`Hold::Retired`]: bytes a page left, which steps may still read, waiting for the stamps of
+//!   their retirement ([`Retirement`]);
+//! - [`Hold::Moving`]: the destination of a move in flight ([`Flight`]), written by its copy.
+//!
+//! # What is proved
+//!
+//! The steps are stated over the abstraction `ArenasView` (every field, and every output queued
+//! and not yet taken), and [`Machine::take`] is proved, in Verus, to be a step of `spec_take`
+//! that keeps `spec_inv`:
+//!
+//! | Property | Statement | Where |
+//! | --- | --- | --- |
+//! | I1 | The held ranges of an arena are pairwise apart, inside it, each at a multiple of its alignment | `spec_arenas_wf`, in the invariant and every step |
+//! | I2 | A retired range returns to free only on an `Advance` that reaches its retirement's stamps, and then a `Deallocate` names it; every such range is returned | `freed_ok`, `deallocated`, `spec_frees` |
+//! | I3 | A `Move` carries the stamps of every batch stated to write the owner's pages; a move's destination becomes its block's page only when it ends well, its source then retired under the end's stamps; a failed move frees its destination and keeps its source; a release while it moves retires both once it ends | `emitted_one`, `turn`, `end_ok` |
+//! | One holder | A live range is one block's, and turns into another hold only by its block's release or its move's end; it never becomes another block's | `turn`, `kept_one` |
+//! | Deferred release | A step places ranges only in bytes no range held before it meets, so the bytes of a page are reused only after the stamps of every step that writes or reads it | `fresh_one` with I2 |
+//! | Outputs | Every `Place` names live pages of its block; every `Deallocate` names free bytes; a question is the one open | `emitted_one` |
+//! | Refusals | An offset that breaks I1 is refused and counted, and changes no range: the allocator's mistake costs room, never a page | `spec_counts`, `kept_one` |
+//! | Unasked | An answer to no open question, or the end of no move in flight, changes nothing but the refusal count | `unasked`, `ignored` |
+//!
+//! The invariant also keeps every retired range's retirement and every moving range's move in
+//! the ledger, so that no range is held for ever. The same rules are modelled in TLA+ as the arena
+//! section of the buffer pool's model (`tools/verification/buffer-pool/model/Arena.tla`).
+//!
+//! # A question at a time, and the shortage episode
+//!
+//! One question is open per owner. A step's demands are asked as `allocate` ([`Allocate`]), or
+//! wait in order behind the open question. A block (a run of consecutive demands of one block) is
+//! placed whole or not at all: its pages are checked one by one against what the arenas hold, what
+//! the answer already accepted or undid, and the block's other pages; a block with an offset
+//! missing or refused is undone, and its pages, never published, are deallocated at once. When a
+//! required block finds no room, the ledger asks `migrate(unplaced)` ([`Migrate`]), performs the
+//! moves it accepts, waits for them to end and their sources to return, and asks `allocate` again;
+//! a block still unplaced then is a [`Shortage`]. At the end of every step of the owner's session
+//! with no question open, the ledger asks `migrate(&[])` for the moves the allocator wants on its
+//! own.
+//!
+//! # Only the ledger makes effects, and a response is made by consuming what it answers
+//!
+//! Every output is a value only this module constructs: its fields are private, it has no public
+//! constructor and it is not `Clone`. A question is answered only by consuming it
+//! ([`Allocate::answer`], [`Migrate::answer`]), and a move's end is reported only by consuming
+//! the move ([`Move::finished`]). The ledger still checks every response against what it asked,
+//! refuses and counts ([`Arenas::refusals`]) what answers nothing, and changes nothing for it.
+//!
+//! A backend that places a page itself does not compile:
+//!
+//! ```compile_fail,E0451
+//! use evoserve_core::buffer_pool::arena::Place;
+//! let forged = Place { block: 1, pages: Vec::new() };
+//! ```
+//!
+//! Nor does one that answers in place of the allocator, or reports a move it was not handed:
+//!
+//! ```compile_fail,E0451
+//! use evoserve_core::buffer_pool::arena::{Answered, Input};
+//! let forged = Input::Answered(Answered { id: 0, offsets: vec![Some(0)] });
+//! ```
+//!
+//! ```compile_fail,E0451
+//! use evoserve_core::buffer_pool::arena::{Finished, Input};
+//! let forged = Input::Finished(Finished { id: 0, ok: true, after: Vec::new() });
+//! ```
+//!
+//! Nor one that answers a question twice:
+//!
+//! ```compile_fail,E0382
+//! use evoserve_core::Machine;
+//! use evoserve_core::buffer_pool::arena::{Arenas, Demand, Input, Output};
+//! use evoserve_core::storage::{GroupId, Medium, OwnerId};
+//!
+//! let mut arenas = Arenas::new((1, 0), &vec![(0, Medium::Device, 1 << 20)]).unwrap();
+//! let demand = Demand {
+//!     block: 1, owner: OwnerId(1), context: 0, position: 64, arena: 0,
+//!     bytes: 4096, align: 4096, optional: false, copy_of: None,
+//! };
+//! arenas.take(Input::Step { stamp: (1, GroupId(0), 1), demands: vec![demand] });
+//! let Some(Output::Allocate(question)) = arenas.next() else { return };
+//! let first = question.answer(vec![Some(0)]);
+//! let second = question.answer(vec![Some(4096)]);
+//! ```
+//!
+//! Nor one that carries a placement out twice:
+//!
+//! ```compile_fail,E0382
+//! use evoserve_core::Machine;
+//! use evoserve_core::buffer_pool::arena::{Arenas, Demand, Input, Output, Place};
+//! use evoserve_core::storage::{GroupId, Medium, OwnerId};
+//!
+//! fn write_tables(_: Place) {}
+//!
+//! let mut arenas = Arenas::new((1, 0), &vec![(0, Medium::Device, 1 << 20)]).unwrap();
+//! let demand = Demand {
+//!     block: 1, owner: OwnerId(1), context: 0, position: 64, arena: 0,
+//!     bytes: 4096, align: 4096, optional: false, copy_of: None,
+//! };
+//! arenas.take(Input::Step { stamp: (1, GroupId(0), 1), demands: vec![demand] });
+//! let Some(Output::Allocate(question)) = arenas.next() else { return };
+//! arenas.take(question.answer(vec![Some(0)]));
+//! while let Some(output) = arenas.next() {
+//!     if let Output::Place(place) = output {
+//!         write_tables(place);
+//!         write_tables(place);
+//!     }
+//! }
+//! ```
+//!
+//! What the types allow, the same calls in their right order, through the one loop that joins a
+//! machine and its backend ([`crate::machine::run`]):
+//!
+//! ```
+//! use std::collections::VecDeque;
+//! use evoserve_core::buffer_pool::arena::{Arenas, Demand, Input, Output, Page};
+//! use evoserve_core::machine::{Backend, run};
+//! use evoserve_core::storage::{GroupId, Medium, OwnerId};
+//!
+//! /// A backend whose allocator places pages one after another, and whose workers write each
+//! /// placement into the tables.
+//! struct Workers {
+//!     events: VecDeque<Input>,
+//!     next: u64,
+//!     tables: Vec<(usize, Vec<Page>)>,
+//! }
+//!
+//! impl Backend<Arenas> for Workers {
+//!     fn perform(&mut self, output: Output) {
+//!         match output {
+//!             // The allocator's answer; a real backend calls `Allocator::allocate` in its instance.
+//!             Output::Allocate(question) => {
+//!                 let offsets = question
+//!                     .demands()
+//!                     .iter()
+//!                     .map(|demand| {
+//!                         let offset = self.next.div_ceil(demand.align) * demand.align;
+//!                         self.next = offset + demand.bytes;
+//!                         Some(offset)
+//!                     })
+//!                     .collect();
+//!                 self.events.push_back(question.answer(offsets));
+//!             }
+//!             Output::Migrate(question) => self.events.push_back(question.answer(Vec::new())),
+//!             // The workers write the block's pages into the tables before the next batch.
+//!             Output::Place(place) => self.tables.push((place.block(), place.pages().to_vec())),
+//!             other => panic!("{other:?}"),
+//!         }
+//!     }
+//!
+//!     fn wait(&mut self) -> Option<Input> {
+//!         self.events.pop_front()
+//!     }
+//! }
+//!
+//! let page = |block, bytes| Demand {
+//!     block, owner: OwnerId(1), context: 0, position: 64, arena: 0,
+//!     bytes, align: 4096, optional: false, copy_of: None,
+//! };
+//! let mut arenas = Arenas::new((1, 0), &vec![(0, Medium::Device, 1 << 20)]).unwrap();
+//! let mut workers = Workers {
+//!     events: VecDeque::from([Input::Step {
+//!         stamp: (1, GroupId(0), 1),
+//!         demands: vec![page(1, 4096), page(1, 4096), page(2, 8192)],
+//!     }]),
+//!     next: 0,
+//!     tables: Vec::new(),
+//! };
+//! run(&mut arenas, &mut workers);
+//!
+//! assert_eq!(workers.tables.len(), 2);
+//! assert_eq!(workers.tables[1].1, [Page { arena: 0, offset: 8192, bytes: 8192 }]);
+//! assert_eq!(arenas.refusals(), 0);
+//! ```
+//!
+//! # How the buffer pool composes it
+//!
+//! The ledger is self-contained: it uses nothing of [`super::BufferPool`], and the pool's request
+//! handlers do not use it yet. The pool holds one [`Arenas`] per queue pair that owns arenas and
+//! turns its inputs into the ledger's:
+//!
+//! | `BufferPool` input | Ledger input |
+//! | --- | --- |
+//! | `Admit { client, open }` | [`Arenas::new`] for each scheduler queue pair of the session: the device arena of each of its groups and its share of the host arena |
+//! | Queue-pair `Grow` of a step | [`Input::Step`]: the step's batch stamp and the demands derived from the classes' page shapes |
+//! | The engine's answer to a held `Allocate` or `Migrate` | [`Allocate::answer`], [`Migrate::answer`] |
+//! | A worker's end of a held `Move` | [`Move::finished`] |
+//! | `Release`, `Evict`, `Detach`, and the drop of a block's last reference | [`Input::Release`] with the block's pages and the stamps of the batches that may read them |
+//! | `Advance { client, group, completed }` | [`Input::Advance`] to every owner's ledger (a shared page's readers may be of another session); a closed session's groups advance to `u64::MAX` |
+//! | A new allocator instance of the queue pair | [`Input::Instance`] |
+//!
+//! Its outputs: [`Output::Place`] becomes the pool's placement completion for the block's owner
+//! table; [`Output::Repointed`] repoints the pool's record of the block's pages; [`Output::Allocate`],
+//! [`Output::Migrate`], [`Output::Move`], [`Output::Deallocate`], [`Output::Shortage`] and
+//! [`Output::Refused`] leave through the pool to its backend as they are. A quota change of an arena
+//! (`Resize`) is the pool's to add with the rewiring: an arena may grow at any time, and shrink
+//! only once no range reaches past its new end.
+
+use vstd::prelude::*;
+
+use crate::collections::FifoQueue;
+use crate::machine::Machine;
+use crate::storage::{GroupId, Medium, OwnerId};
+
+use super::{BlockId, ClientId, QueueId};
+
+verus! {
+
+// ---------------------------------------------------------------------------------------------
+// Plain data: pages, places, demands and holds
+// ---------------------------------------------------------------------------------------------
+
+/// A batch stamp across sessions: a worker group, by its session's client and its number in the
+/// session, and the sequence number of one of its batches. A stamp is reached once the group's
+/// `completed` word is at least the sequence; a sequence of 0 is reached from the start.
+pub type Stamp = (ClientId, GroupId, u64);
+
+/// A page's place: its arena and its bytes there. A `Page` is plain data that grants nothing: an
+/// allocator states places with it, and only the arena's ledger decides what a place holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Page {
+    /// The number of the arena, host-wide.
+    pub arena: u32,
+    /// The byte the page starts at.
+    pub offset: u64,
+    /// The page's bytes.
+    pub bytes: u64,
+}
+
+/// Where a page's bytes are, or go: a place in an arena, or a tier by its number among the tiers
+/// the deployment registered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Location {
+    Page(Page),
+    Tier(u32),
+}
+
+/// A page a step needs, or a copy the base may keep: the allocator's `Demand`, with the block it
+/// is a page of.
+///
+/// The ledger reads `block`, `arena`, `bytes`, `align` and `optional`; it carries `owner`,
+/// `context`, `position` and `copy_of` to the allocator untouched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Demand {
+    /// The page set the page belongs to. The demands of one block are listed one after another,
+    /// and a block is placed whole or not at all.
+    pub block: BlockId,
+    /// The request whose context grows, or whose page the copy duplicates.
+    pub owner: OwnerId,
+    /// The context, as its index in the model's declaration.
+    pub context: u32,
+    /// The position after the page's last one.
+    pub position: u32,
+    /// The arena the page goes in.
+    pub arena: u32,
+    /// The page's bytes; a page of no bytes cannot be placed.
+    pub bytes: u64,
+    /// The alignment its kernel reads it at: the offset must be a multiple of it, and 0 cannot be
+    /// placed.
+    pub align: u64,
+    /// Whether the base may go without the page: a copy kept only for later reuse.
+    pub optional: bool,
+    /// What the page copies: `None` for bytes a step computes, else where they are now.
+    pub copy_of: Option<Location>,
+}
+
+/// What a held range of an arena is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    /// A page of the block, which its holders read and the block's writers write.
+    Live(BlockId),
+    /// Bytes a page left, which steps may still read: they return to the arena once every stamp
+    /// of the retirement `retirement` is reached.
+    Retired { retirement: u64 },
+    /// The destination of the move `move_id`, which its copy writes and nothing reads yet.
+    Moving { move_id: u64 },
+}
+
+/// One held range of an arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held {
+    pub offset: u64,
+    pub bytes: u64,
+    /// The alignment it was placed at; its offset is a multiple of it.
+    pub align: u64,
+    pub hold: Hold,
+}
+
+/// The stamps the bytes of retired ranges wait for, under one number.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Retirement {
+    pub id: u64,
+    /// Every batch that may read or write the ranges: they return once all are reached.
+    pub readers: Vec<Stamp>,
+}
+
+/// A move in flight: the copy of a block's page to `to`, which ends with [`Move::finished`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct Flight {
+    pub id: u64,
+    pub block: BlockId,
+    /// The page's place, which stays the block's until the move ends.
+    pub from: Page,
+    pub to: Location,
+    /// The alignment of the page.
+    pub align: u64,
+    /// The readers' stamps of a release of the block while the page moves: the source and the
+    /// destination are retired under them when the move ends.
+    pub released: Option<Vec<Stamp>>,
+}
+
+/// The question the owner's allocator is answering, or the episode it is in.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Question {
+    /// No question is open.
+    Idle,
+    /// `allocate(demands)` is asked; `second` when it is asked again after migrating.
+    Allocate { id: u64, demands: Vec<Demand>, second: bool },
+    /// `migrate(unplaced)` is asked; with none unplaced, at a step's end.
+    Migrate { id: u64, unplaced: Vec<Demand> },
+    /// The moves `migrate(unplaced)` answered are in flight, or their sources wait for their
+    /// readers: once none is left, `allocate(unplaced)` is asked again.
+    Waiting { unplaced: Vec<Demand>, flights: Vec<u64>, retirements: Vec<u64> },
+}
+
+/// One arena: memory mapped once, a GPU's or a host's share, whose bytes its owner's allocator
+/// places.
+#[derive(Debug)]
+pub struct Arena {
+    index: u32,
+    medium: Medium,
+    bytes: u64,
+    /// The queue pair whose allocator answers for the arena.
+    owner: QueueId,
+    /// Every range a live page, a retired page or a move's destination holds, by offset.
+    held: Vec<Held>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// I1: held ranges are apart, inside their arena, and aligned
+// ---------------------------------------------------------------------------------------------
+
+/// The byte after a held range's last.
+pub open spec fn held_end(h: Held) -> int {
+    h.offset as int + h.bytes as int
+}
+
+/// The range `h` and the bytes `[offset, offset + bytes)` share no byte.
+pub open spec fn apart(h: Held, offset: int, bytes: int) -> bool {
+    held_end(h) <= offset || offset + bytes <= h.offset as int
+}
+
+/// Ranges in order of offset, each ending at or before the next starts, none empty: pairwise
+/// apart.
+pub open spec fn ordered(s: Seq<Held>) -> bool {
+    &&& forall|i: int| 0 <= i < s.len() ==> (#[trigger] s[i]).bytes > 0
+    &&& forall|i: int, j: int|
+        #![trigger s[i], s[j]]
+        0 <= i < j < s.len() ==> held_end(s[i]) <= s[j].offset as int
+}
+
+/// One range lies inside an arena of `bytes` at a multiple of its alignment.
+pub open spec fn within(h: Held, bytes: u64) -> bool {
+    &&& held_end(h) <= bytes as int
+    &&& h.align > 0
+    &&& h.offset % h.align == 0
+}
+
+/// Every range lies inside an arena of `bytes` at a multiple of its alignment.
+pub open spec fn bounded(s: Seq<Held>, bytes: u64) -> bool {
+    forall|i: int| 0 <= i < s.len() ==> within(#[trigger] s[i], bytes)
+}
+
+/// I1 of one arena: its held ranges are pairwise apart, inside it, and aligned.
+pub open spec fn arena_wf(s: Seq<Held>, bytes: u64) -> bool {
+    ordered(s) && bounded(s, bytes)
+}
+
+/// No range of `s` meets the bytes `[offset, offset + bytes)`.
+pub open spec fn free_in(s: Seq<Held>, offset: int, bytes: int) -> bool {
+    forall|i: int| 0 <= i < s.len() ==> apart(#[trigger] s[i], offset, bytes)
+}
+
+/// Every range of `s` is apart from every range of `t`.
+pub open spec fn apart_all(s: Seq<Held>, t: Seq<Held>) -> bool {
+    forall|i: int, j: int|
+        #![trigger s[i], t[j]]
+        0 <= i < s.len() && 0 <= j < t.len() ==> apart(s[i], t[j].offset as int, t[j].bytes as int)
+}
+
+/// The page of the range `h` of arena `index`.
+pub open spec fn page_of(index: u32, h: Held) -> Page {
+    Page { arena: index, offset: h.offset, bytes: h.bytes }
+}
+
+proof fn lemma_ordered_before(s: Seq<Held>, i: int, j: int)
+    requires
+        ordered(s),
+        0 <= i < j < s.len(),
+    ensures
+        s[i].offset < s[j].offset,
+        held_end(s[i]) <= s[j].offset as int,
+        apart(s[i], s[j].offset as int, s[j].bytes as int),
+        apart(s[j], s[i].offset as int, s[i].bytes as int),
+{
+    assert(s[i].bytes > 0);
+    assert(s[j].bytes > 0);
+}
+
+/// Two ranges of an ordered sequence at one offset are one range.
+proof fn lemma_ordered_unique(s: Seq<Held>, i: int, j: int)
+    requires
+        ordered(s),
+        0 <= i < s.len(),
+        0 <= j < s.len(),
+        s[i].offset == s[j].offset,
+    ensures
+        i == j,
+{
+    if i < j {
+        lemma_ordered_before(s, i, j);
+    } else if j < i {
+        lemma_ordered_before(s, j, i);
+    }
+}
+
+/// A sequence whose every range is one of `s` or of `t` lies within `bytes` when they do.
+proof fn lemma_bounded_cover(u: Seq<Held>, s: Seq<Held>, t: Seq<Held>, bytes: u64)
+    requires
+        bounded(s, bytes),
+        bounded(t, bytes),
+        forall|x: Held| u.contains(x) ==> s.contains(x) || t.contains(x),
+    ensures
+        bounded(u, bytes),
+{
+    assert forall|i: int| 0 <= i < u.len() implies within(#[trigger] u[i], bytes) by {
+        assert(u.contains(u[i]));
+        if s.contains(u[i]) {
+            let k = choose|k: int| 0 <= k < s.len() && s[k] == u[i];
+            assert(within(s[k], bytes));
+        } else {
+            let k = choose|k: int| 0 <= k < t.len() && t[k] == u[i];
+            assert(within(t[k], bytes));
+        }
+    };
+}
+
+/// Bytes free in `s` and `t` are free in a sequence whose every range is one of theirs.
+proof fn lemma_free_cover(u: Seq<Held>, s: Seq<Held>, t: Seq<Held>, offset: int, bytes: int)
+    requires
+        free_in(s, offset, bytes),
+        free_in(t, offset, bytes),
+        forall|x: Held| u.contains(x) ==> s.contains(x) || t.contains(x),
+    ensures
+        free_in(u, offset, bytes),
+{
+    assert forall|i: int| 0 <= i < u.len() implies apart(#[trigger] u[i], offset, bytes) by {
+        assert(u.contains(u[i]));
+        if s.contains(u[i]) {
+            let k = choose|k: int| 0 <= k < s.len() && s[k] == u[i];
+            assert(apart(s[k], offset, bytes));
+        } else {
+            let k = choose|k: int| 0 <= k < t.len() && t[k] == u[i];
+            assert(apart(t[k], offset, bytes));
+        }
+    };
+}
+
+/// The first range at or after `offset`: every range before it starts before `offset`.
+fn lower(s: &Vec<Held>, offset: u64) -> (idx: usize)
+    requires
+        ordered(s@),
+    ensures
+        idx <= s@.len(),
+        forall|k: int| 0 <= k < idx ==> (#[trigger] s@[k]).offset < offset,
+        forall|k: int| idx <= k < s@.len() ==> (#[trigger] s@[k]).offset >= offset,
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = s.len();
+    while lo < hi
+        invariant
+            0 <= lo <= hi <= s@.len(),
+            ordered(s@),
+            forall|k: int| 0 <= k < lo ==> (#[trigger] s@[k]).offset < offset,
+            forall|k: int| hi <= k < s@.len() ==> (#[trigger] s@[k]).offset >= offset,
+        decreases hi - lo,
+    {
+        let mid = lo + (hi - lo) / 2;
+        if s[mid].offset < offset {
+            proof {
+                assert forall|k: int| 0 <= k < mid + 1 implies (#[trigger] s@[k]).offset < offset by {
+                    if k < mid {
+                        lemma_ordered_before(s@, k, mid as int);
+                    }
+                };
+            }
+            lo = mid + 1;
+        } else {
+            proof {
+                assert forall|k: int| mid <= k < s@.len() implies (#[trigger] s@[k]).offset >= offset by {
+                    if k > mid {
+                        lemma_ordered_before(s@, mid as int, k);
+                    }
+                };
+            }
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// Whether the bytes `[offset, offset + bytes)` meet no range of `s`.
+fn fits(s: &Vec<Held>, offset: u64, bytes: u64) -> (ok: bool)
+    requires
+        ordered(s@),
+        bytes > 0,
+    ensures
+        ok <==> free_in(s@, offset as int, bytes as int),
+{
+    let idx = lower(s, offset);
+    // The range before `idx` starts before `offset`, so it must end by it; the range at `idx`
+    // starts at or after `offset`, so the bytes must end by its start.
+    let left = idx == 0 || s[idx - 1].bytes <= offset - s[idx - 1].offset;
+    let right = idx == s.len() || (offset as u128) + (bytes as u128) <= s[idx].offset as u128;
+    proof {
+        let v = s@;
+        if left && right {
+            assert forall|k: int| 0 <= k < v.len() implies apart(#[trigger] v[k], offset as int, bytes as int) by {
+                if k < idx as int - 1 {
+                    lemma_ordered_before(v, k, idx as int - 1);
+                } else if k > idx as int {
+                    lemma_ordered_before(v, idx as int, k);
+                }
+            };
+        }
+        if !left {
+            assert(!apart(v[idx as int - 1], offset as int, bytes as int));
+        }
+        if !right {
+            assert(v[idx as int].bytes > 0);
+            assert(!apart(v[idx as int], offset as int, bytes as int));
+        }
+    }
+    left && right
+}
+
+/// The index of the range that starts at `offset`, if one does.
+fn find(s: &Vec<Held>, offset: u64) -> (res: Option<usize>)
+    requires
+        ordered(s@),
+    ensures
+        match res {
+            Some(i) => i < s@.len() && s@[i as int].offset == offset,
+            None => forall|k: int| 0 <= k < s@.len() ==> (#[trigger] s@[k]).offset != offset,
+        },
+{
+    let idx = lower(s, offset);
+    if idx < s.len() && s[idx].offset == offset {
+        Some(idx)
+    } else {
+        proof {
+            assert forall|k: int| 0 <= k < s@.len() implies (#[trigger] s@[k]).offset != offset by {
+                if k > idx as int {
+                    lemma_ordered_before(s@, idx as int, k);
+                }
+            };
+        }
+        None
+    }
+}
+
+proof fn lemma_contains_insert(s: Seq<Held>, idx: int, e: Held, x: Held)
+    requires
+        0 <= idx <= s.len(),
+    ensures
+        s.insert(idx, e).contains(x) <==> (s.contains(x) || x == e),
+{
+    s.insert_ensures(idx, e);
+    let t = s.insert(idx, e);
+    if t.contains(x) {
+        let k = choose|k: int| 0 <= k < t.len() && t[k] == x;
+        if k < idx {
+            assert(s[k] == x);
+        } else if k > idx {
+            assert(t[(k - 1) + 1] == s[k - 1]);
+            assert(s[k - 1] == x);
+        }
+    }
+    if s.contains(x) {
+        let k = choose|k: int| 0 <= k < s.len() && s[k] == x;
+        if k < idx {
+            assert(t[k] == x);
+        } else {
+            assert(t[k + 1] == x);
+        }
+    }
+    if x == e {
+        assert(t[idx] == x);
+    }
+}
+
+/// Inserts `e`, whose bytes meet no range of `s`, at its place in order.
+fn insert(s: &mut Vec<Held>, e: Held)
+    requires
+        ordered(old(s)@),
+        e.bytes > 0,
+        free_in(old(s)@, e.offset as int, e.bytes as int),
+    ensures
+        ordered(final(s)@),
+        final(s)@.len() == old(s)@.len() + 1,
+        forall|x: Held| final(s)@.contains(x) <==> (old(s)@.contains(x) || x == e),
+{
+    let idx = lower(s, e.offset);
+    let ghost pre = s@;
+    s.insert(idx, e);
+    proof {
+        let t = s@;
+        pre.insert_ensures(idx as int, e);
+        assert(t == pre.insert(idx as int, e));
+        assert forall|i: int| 0 <= i < t.len() implies (#[trigger] t[i]).bytes > 0 by {
+            if i < idx as int {
+                assert(t[i] == pre[i]);
+            } else if i > idx as int {
+                assert(t[(i - 1) + 1] == pre[i - 1]);
+            }
+        };
+        assert forall|i: int, j: int|
+            #![trigger t[i], t[j]]
+            0 <= i < j < t.len() implies held_end(t[i]) <= t[j].offset as int by {
+            if j < idx as int {
+                assert(t[i] == pre[i] && t[j] == pre[j]);
+            } else if j == idx as int {
+                // `pre[i]` starts before `e` and is apart from it.
+                assert(t[i] == pre[i]);
+                assert(apart(pre[i], e.offset as int, e.bytes as int));
+            } else if i == idx as int {
+                assert(t[(j - 1) + 1] == pre[j - 1]);
+                assert(apart(pre[j - 1], e.offset as int, e.bytes as int));
+                assert(pre[j - 1].offset >= e.offset);
+                assert(pre[j - 1].bytes > 0);
+            } else if i < idx as int {
+                assert(t[i] == pre[i]);
+                assert(t[(j - 1) + 1] == pre[j - 1]);
+                lemma_ordered_before(pre, i, j - 1);
+            } else {
+                assert(t[(i - 1) + 1] == pre[i - 1]);
+                assert(t[(j - 1) + 1] == pre[j - 1]);
+                lemma_ordered_before(pre, i - 1, j - 1);
+            }
+        };
+        assert forall|x: Held| t.contains(x) <==> (pre.contains(x) || x == e) by {
+            lemma_contains_insert(pre, idx as int, e, x);
+        };
+    }
+}
+
+/// Merges two ordered sequences whose ranges are pairwise apart into one ordered sequence of
+/// their ranges.
+fn merge(a: &Vec<Held>, b: &Vec<Held>) -> (m: Vec<Held>)
+    requires
+        ordered(a@),
+        ordered(b@),
+        apart_all(a@, b@),
+    ensures
+        ordered(m@),
+        forall|x: Held| m@.contains(x) <==> (a@.contains(x) || b@.contains(x)),
+{
+    let mut m: Vec<Held> = Vec::new();
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    while i < a.len() || j < b.len()
+        invariant
+            i <= a@.len(),
+            j <= b@.len(),
+            ordered(a@),
+            ordered(b@),
+            apart_all(a@, b@),
+            ordered(m@),
+            forall|x: Held|
+                m@.contains(x) <==> (a@.subrange(0, i as int).contains(x) || b@.subrange(0, j as int).contains(x)),
+            forall|k: int| 0 <= k < m@.len() ==> {
+                &&& (i < a@.len() ==> held_end(#[trigger] m@[k]) <= a@[i as int].offset as int)
+                &&& (j < b@.len() ==> held_end(m@[k]) <= b@[j as int].offset as int)
+            },
+        decreases a@.len() + b@.len() - i - j,
+    {
+        let take_a = j >= b.len() || (i < a.len() && a[i].offset < b[j].offset);
+        let ghost pre_m = m@;
+        let e = if take_a { a[i] } else { b[j] };
+        proof {
+            // `e` ends before the next candidate of both sequences.
+            if take_a {
+                assert(a@[i as int].bytes > 0);
+                if i + 1 < a@.len() {
+                    lemma_ordered_before(a@, i as int, i as int + 1);
+                }
+                if j < b@.len() {
+                    assert(apart(a@[i as int], b@[j as int].offset as int, b@[j as int].bytes as int));
+                    assert(b@[j as int].bytes > 0);
+                }
+            } else {
+                assert(b@[j as int].bytes > 0);
+                if j + 1 < b@.len() {
+                    lemma_ordered_before(b@, j as int, j as int + 1);
+                }
+                if i < a@.len() {
+                    assert(apart(a@[i as int], b@[j as int].offset as int, b@[j as int].bytes as int));
+                    assert(a@[i as int].bytes > 0);
+                }
+            }
+        }
+        m.push(e);
+        if take_a {
+            proof {
+                assert(a@.subrange(0, i as int + 1) =~= a@.subrange(0, i as int).push(a@[i as int]));
+                assert forall|x: Held| m@.contains(x) <==> (a@.subrange(0, i as int + 1).contains(x) || b@.subrange(0, j as int).contains(x)) by {
+                    vstd::seq_lib::lemma_seq_contains_after_push(pre_m, e, x);
+                    vstd::seq_lib::lemma_seq_contains_after_push(a@.subrange(0, i as int), a@[i as int], x);
+                };
+                assert forall|k: int| 0 <= k < m@.len() implies {
+                    &&& (i + 1 < a@.len() ==> held_end(#[trigger] m@[k]) <= a@[i as int + 1].offset as int)
+                    &&& (j < b@.len() ==> held_end(m@[k]) <= b@[j as int].offset as int)
+                } by {
+                    if k < pre_m.len() {
+                        assert(m@[k] == pre_m[k]);
+                        if i + 1 < a@.len() {
+                            lemma_ordered_before(a@, i as int, i as int + 1);
+                        }
+                    }
+                };
+            }
+            i = i + 1;
+        } else {
+            proof {
+                assert(b@.subrange(0, j as int + 1) =~= b@.subrange(0, j as int).push(b@[j as int]));
+                assert forall|x: Held| m@.contains(x) <==> (a@.subrange(0, i as int).contains(x) || b@.subrange(0, j as int + 1).contains(x)) by {
+                    vstd::seq_lib::lemma_seq_contains_after_push(pre_m, e, x);
+                    vstd::seq_lib::lemma_seq_contains_after_push(b@.subrange(0, j as int), b@[j as int], x);
+                };
+                assert forall|k: int| 0 <= k < m@.len() implies {
+                    &&& (i < a@.len() ==> held_end(#[trigger] m@[k]) <= a@[i as int].offset as int)
+                    &&& (j + 1 < b@.len() ==> held_end(m@[k]) <= b@[j as int + 1].offset as int)
+                } by {
+                    if k < pre_m.len() {
+                        assert(m@[k] == pre_m[k]);
+                        if j + 1 < b@.len() {
+                            lemma_ordered_before(b@, j as int, j as int + 1);
+                        }
+                    }
+                };
+            }
+            j = j + 1;
+        }
+    }
+    proof {
+        assert(a@.subrange(0, i as int) =~= a@);
+        assert(b@.subrange(0, j as int) =~= b@);
+    }
+    m
+}
+
+/// Whether `h` is retired under one of the retirements `due`.
+pub open spec fn is_due(h: Hold, due: Seq<u64>) -> bool {
+    match h {
+        Hold::Retired { retirement } => due.contains(retirement),
+        _ => false,
+    }
+}
+
+fn contains_id(s: &Vec<u64>, x: u64) -> (found: bool)
+    ensures
+        found <==> s@.contains(x),
+{
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant
+            0 <= i <= s@.len(),
+            forall|k: int| 0 <= k < i ==> s@[k] != x,
+        decreases s@.len() - i,
+    {
+        if s[i] == x {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// A range of an ordered sequence is free in any sequence of its other ranges.
+proof fn lemma_free_without(s: Seq<Held>, t: Seq<Held>, x: Held)
+    requires
+        ordered(s),
+        s.contains(x),
+        forall|y: Held| t.contains(y) ==> s.contains(y) && y.offset != x.offset,
+    ensures
+        free_in(t, x.offset as int, x.bytes as int),
+{
+    let i = choose|i: int| 0 <= i < s.len() && s[i] == x;
+    assert forall|k: int| 0 <= k < t.len() implies apart(#[trigger] t[k], x.offset as int, x.bytes as int) by {
+        assert(t.contains(t[k]));
+        let j = choose|j: int| 0 <= j < s.len() && s[j] == t[k];
+        if j < i {
+            lemma_ordered_before(s, j, i);
+        } else if i < j {
+            lemma_ordered_before(s, i, j);
+        }
+    };
+}
+
+/// The ranges of `s` that are not retired under `due`, in order; the pages of those that are
+/// pushed to `freed`.
+fn compact(s: &Vec<Held>, due: &Vec<u64>, index: u32, freed: &mut Vec<Page>) -> (t: Vec<Held>)
+    requires
+        ordered(s@),
+    ensures
+        ordered(t@),
+        forall|x: Held| t@.contains(x) <==> (s@.contains(x) && !is_due(x.hold, due@)),
+        forall|x: Held| s@.contains(x) && is_due(x.hold, due@) ==> {
+            &&& final(freed)@.contains(page_of(index, x))
+            &&& free_in(t@, x.offset as int, x.bytes as int)
+        },
+        forall|p: Page| #[trigger] final(freed)@.contains(p) ==> old(freed)@.contains(p)
+            || exists|x: Held| s@.contains(x) && is_due(x.hold, due@) && p == page_of(index, x),
+        forall|p: Page| old(freed)@.contains(p) ==> final(freed)@.contains(p),
+{
+    let mut t: Vec<Held> = Vec::new();
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant
+            0 <= i <= s@.len(),
+            ordered(s@),
+            ordered(t@),
+            forall|x: Held| t@.contains(x) <==> (s@.subrange(0, i as int).contains(x) && !is_due(x.hold, due@)),
+            forall|k: int| 0 <= k < t@.len() && i < s@.len() ==> held_end(#[trigger] t@[k]) <= s@[i as int].offset as int,
+            forall|x: Held| s@.subrange(0, i as int).contains(x) && is_due(x.hold, due@) ==> freed@.contains(page_of(index, x)),
+            forall|p: Page| #[trigger] freed@.contains(p) ==> old(freed)@.contains(p)
+                || exists|x: Held| s@.contains(x) && is_due(x.hold, due@) && p == page_of(index, x),
+            forall|p: Page| old(freed)@.contains(p) ==> freed@.contains(p),
+        decreases s@.len() - i,
+    {
+        let e = s[i];
+        let gone = match e.hold {
+            Hold::Retired { retirement } => contains_id(due, retirement),
+            _ => false,
+        };
+        let ghost pre_t = t@;
+        let ghost pre_freed = freed@;
+        proof {
+            assert(s@.subrange(0, i as int + 1) =~= s@.subrange(0, i as int).push(e));
+            assert(s@.contains(e));
+        }
+        if gone {
+            freed.push(page_of_exec(index, e));
+            proof {
+                assert forall|x: Held| t@.contains(x) <==> (s@.subrange(0, i as int + 1).contains(x) && !is_due(x.hold, due@)) by {
+                    vstd::seq_lib::lemma_seq_contains_after_push(s@.subrange(0, i as int), e, x);
+                };
+                assert forall|x: Held| s@.subrange(0, i as int + 1).contains(x) && is_due(x.hold, due@) implies freed@.contains(page_of(index, x)) by {
+                    vstd::seq_lib::lemma_seq_contains_after_push(s@.subrange(0, i as int), e, x);
+                    vstd::seq_lib::lemma_seq_contains_after_push(pre_freed, page_of(index, e), page_of(index, x));
+                };
+                assert forall|p: Page| #[trigger] freed@.contains(p) implies old(freed)@.contains(p)
+                    || exists|x: Held| s@.contains(x) && is_due(x.hold, due@) && p == page_of(index, x) by {
+                    vstd::seq_lib::lemma_seq_contains_after_push(pre_freed, page_of(index, e), p);
+                };
+                assert forall|p: Page| old(freed)@.contains(p) implies freed@.contains(p) by {
+                    vstd::seq_lib::lemma_seq_contains_after_push(pre_freed, page_of(index, e), p);
+                };
+                assert forall|k: int| 0 <= k < t@.len() && i + 1 < s@.len() implies held_end(#[trigger] t@[k]) <= s@[i as int + 1].offset as int by {
+                    lemma_ordered_before(s@, i as int, i as int + 1);
+                };
+            }
+        } else {
+            t.push(e);
+            proof {
+                assert forall|x: Held| t@.contains(x) <==> (s@.subrange(0, i as int + 1).contains(x) && !is_due(x.hold, due@)) by {
+                    vstd::seq_lib::lemma_seq_contains_after_push(s@.subrange(0, i as int), e, x);
+                    vstd::seq_lib::lemma_seq_contains_after_push(pre_t, e, x);
+                };
+                assert forall|x: Held| s@.subrange(0, i as int + 1).contains(x) && is_due(x.hold, due@) implies freed@.contains(page_of(index, x)) by {
+                    vstd::seq_lib::lemma_seq_contains_after_push(s@.subrange(0, i as int), e, x);
+                };
+                assert(s@[i as int].bytes > 0);
+                assert forall|k: int| 0 <= k < t@.len() && i + 1 < s@.len() implies held_end(#[trigger] t@[k]) <= s@[i as int + 1].offset as int by {
+                    lemma_ordered_before(s@, i as int, i as int + 1);
+                    if k < pre_t.len() {
+                        assert(t@[k] == pre_t[k]);
+                    }
+                };
+                assert forall|a: int, b: int|
+                    #![trigger t@[a], t@[b]]
+                    0 <= a < b < t@.len() implies held_end(t@[a]) <= t@[b].offset as int by {
+                    if b < pre_t.len() {
+                        assert(t@[a] == pre_t[a] && t@[b] == pre_t[b]);
+                    } else {
+                        assert(t@[a] == pre_t[a]);
+                    }
+                };
+            }
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(s@.subrange(0, i as int) =~= s@);
+        assert forall|x: Held| s@.contains(x) && is_due(x.hold, due@) implies free_in(t@, x.offset as int, x.bytes as int) by {
+            assert forall|y: Held| t@.contains(y) implies s@.contains(y) && y.offset != x.offset by {
+                let a = choose|a: int| 0 <= a < s@.len() && s@[a] == x;
+                let b = choose|b: int| 0 <= b < s@.len() && s@[b] == y;
+                if y.offset == x.offset {
+                    lemma_ordered_unique(s@, a, b);
+                }
+            };
+            lemma_free_without(s@, t@, x);
+        };
+    }
+    t
+}
+
+/// Distinct positions of an ordered sequence hold distinct ranges.
+proof fn lemma_ordered_distinct(s: Seq<Held>, i: int, j: int)
+    requires
+        ordered(s),
+        0 <= i < s.len(),
+        0 <= j < s.len(),
+        i != j,
+    ensures
+        s[i] != s[j],
+        s[i].offset != s[j].offset,
+{
+    if i < j {
+        lemma_ordered_before(s, i, j);
+    } else {
+        lemma_ordered_before(s, j, i);
+    }
+}
+
+/// Gives the range at `k` the hold `hold`, at its place.
+fn set_hold(s: &mut Vec<Held>, k: usize, hold: Hold)
+    requires
+        ordered(old(s)@),
+        k < old(s)@.len(),
+    ensures
+        final(s)@ == old(s)@.update(
+            k as int,
+            Held { offset: old(s)@[k as int].offset, bytes: old(s)@[k as int].bytes, align: old(s)@[k as int].align, hold },
+        ),
+        ordered(final(s)@),
+        forall|bytes: u64| bounded(old(s)@, bytes) ==> bounded(final(s)@, bytes),
+        forall|x: Held| #[trigger] final(s)@.contains(x) <==> ((old(s)@.contains(x) && x != old(s)@[k as int]) || x == final(s)@[k as int]),
+{
+    let e = s[k];
+    let ghost pre = s@;
+    s.set(k, Held { offset: e.offset, bytes: e.bytes, align: e.align, hold });
+    proof {
+        let t = s@;
+        assert forall|i: int, j: int| #![trigger t[i], t[j]] 0 <= i < j < t.len() implies held_end(t[i]) <= t[j].offset as int by {
+            lemma_ordered_before(pre, i, j);
+        };
+        assert forall|bytes: u64| bounded(pre, bytes) implies bounded(t, bytes) by {
+            assert forall|i: int| 0 <= i < t.len() implies within(#[trigger] t[i], bytes) by {
+                assert(within(pre[i], bytes));
+            };
+        };
+        assert forall|x: Held| #[trigger] t.contains(x) <==> ((pre.contains(x) && x != pre[k as int]) || x == t[k as int]) by {
+            if t.contains(x) {
+                let i = choose|i: int| 0 <= i < t.len() && t[i] == x;
+                if i != k as int {
+                    assert(pre[i] == x);
+                    lemma_ordered_distinct(pre, i, k as int);
+                }
+            }
+            if pre.contains(x) && x != pre[k as int] {
+                let i = choose|i: int| 0 <= i < pre.len() && pre[i] == x;
+                assert(t[i] == x);
+            }
+            if x == t[k as int] {
+                assert(t.contains(t[k as int]));
+            }
+        };
+    }
+}
+
+/// Takes the range at `k` out; its bytes are free in what is left.
+fn remove_at(s: &mut Vec<Held>, k: usize) -> (gone: Held)
+    requires
+        ordered(old(s)@),
+        k < old(s)@.len(),
+    ensures
+        gone == old(s)@[k as int],
+        ordered(final(s)@),
+        forall|bytes: u64| bounded(old(s)@, bytes) ==> bounded(final(s)@, bytes),
+        forall|x: Held| #[trigger] final(s)@.contains(x) <==> (old(s)@.contains(x) && x != gone),
+        free_in(final(s)@, gone.offset as int, gone.bytes as int),
+{
+    let ghost pre = s@;
+    let gone = s.remove(k);
+    proof {
+        let t = s@;
+        pre.remove_ensures(k as int);
+        assert(t == pre.remove(k as int));
+        assert forall|i: int| 0 <= i < t.len() implies (#[trigger] t[i]).bytes > 0 by {
+            if i < k as int {
+                assert(t[i] == pre[i]);
+            } else {
+                assert(t[i] == pre[i + 1]);
+            }
+        };
+        assert forall|i: int, j: int| #![trigger t[i], t[j]] 0 <= i < j < t.len() implies held_end(t[i]) <= t[j].offset as int by {
+            let pi = if i < k as int { i } else { i + 1 };
+            let pj = if j < k as int { j } else { j + 1 };
+            assert(t[i] == pre[pi] && t[j] == pre[pj]);
+            lemma_ordered_before(pre, pi, pj);
+        };
+        assert forall|bytes: u64| bounded(pre, bytes) implies bounded(t, bytes) by {
+            assert forall|i: int| 0 <= i < t.len() implies within(#[trigger] t[i], bytes) by {
+                if i < k as int {
+                    assert(t[i] == pre[i]);
+                } else {
+                    assert(t[i] == pre[i + 1]);
+                }
+            };
+        };
+        assert forall|x: Held| #[trigger] t.contains(x) <==> (pre.contains(x) && x != gone) by {
+            if t.contains(x) {
+                let i = choose|i: int| 0 <= i < t.len() && t[i] == x;
+                let pi = if i < k as int { i } else { i + 1 };
+                assert(pre[pi] == x);
+                lemma_ordered_distinct(pre, pi, k as int);
+            }
+            if pre.contains(x) && x != gone {
+                let i = choose|i: int| 0 <= i < pre.len() && pre[i] == x;
+                if i < k as int {
+                    assert(t[i] == x);
+                } else {
+                    assert(i != k as int);
+                    assert(t[i - 1] == x);
+                }
+            }
+        };
+        assert forall|y: Held| t.contains(y) implies pre.contains(y) && y.offset != gone.offset by {
+            let i = choose|i: int| 0 <= i < t.len() && t[i] == y;
+            let pi = if i < k as int { i } else { i + 1 };
+            assert(pre[pi] == y);
+            lemma_ordered_distinct(pre, pi, k as int);
+        };
+        assert(pre.contains(gone));
+        lemma_free_without(pre, t, gone);
+    }
+    gone
+}
+
+/// Appends `src` to `dst`.
+fn append_stamps(dst: &mut Vec<Stamp>, src: &Vec<Stamp>)
+    ensures
+        final(dst)@ == old(dst)@ + src@,
+{
+    let ghost start = dst@;
+    let mut i: usize = 0;
+    while i < src.len()
+        invariant
+            0 <= i <= src@.len(),
+            dst@ == start + src@.subrange(0, i as int),
+        decreases src@.len() - i,
+    {
+        dst.push(src[i]);
+        proof {
+            assert(src@.subrange(0, i as int + 1) =~= src@.subrange(0, i as int).push(src@[i as int]));
+            assert(dst@ =~= start + src@.subrange(0, i as int + 1));
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(src@.subrange(0, i as int) =~= src@);
+    }
+}
+
+/// Removes the first `id` from `ids`; whether there was one.
+fn remove_id(ids: &mut Vec<u64>, id: u64) -> (found: bool) {
+    let mut i: usize = 0;
+    while i < ids.len()
+        decreases ids@.len() - i,
+    {
+        if ids[i] == id {
+            ids.remove(i);
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// Whether the bytes `[offset, offset + bytes)` are apart from every candidate of `run` in the
+/// arena at position `p`.
+fn run_apart(run: &Vec<(usize, Held)>, p: usize, offset: u64, bytes: u64) -> (ok: bool)
+    ensures
+        ok == forall|j: int| 0 <= j < run@.len() && (#[trigger] run@[j]).0 == p ==> apart(run@[j].1, offset as int, bytes as int),
+{
+    let mut j: usize = 0;
+    while j < run.len()
+        invariant
+            0 <= j <= run@.len(),
+            forall|k: int| 0 <= k < j && (#[trigger] run@[k]).0 == p ==> apart(run@[k].1, offset as int, bytes as int),
+        decreases run@.len() - j,
+    {
+        let (q, e) = run[j];
+        if q == p {
+            let apart_now = (e.offset as u128) + (e.bytes as u128) <= offset as u128 || (offset as u128) + (bytes as u128)
+                <= e.offset as u128;
+            if !apart_now {
+                return false;
+            }
+        }
+        j = j + 1;
+    }
+    true
+}
+
+/// Stages the candidates of `run` into `target`, each in its arena's sequence.
+fn stage(target: &mut Vec<Vec<Held>>, run: &Vec<(usize, Held)>)
+    requires
+        forall|p: int| 0 <= p < old(target)@.len() ==> ordered(#[trigger] old(target)@[p]@),
+        forall|j: int| 0 <= j < run@.len() ==> {
+            &&& (#[trigger] run@[j]).0 < old(target)@.len()
+            &&& run@[j].1.bytes > 0
+            &&& free_in(old(target)@[run@[j].0 as int]@, run@[j].1.offset as int, run@[j].1.bytes as int)
+        },
+        forall|j: int, k: int|
+            #![trigger run@[j], run@[k]]
+            0 <= j < run@.len() && 0 <= k < run@.len() && j != k && run@[j].0 == run@[k].0 ==> apart(
+                run@[j].1,
+                run@[k].1.offset as int,
+                run@[k].1.bytes as int,
+            ),
+    ensures
+        staged_run(old(target)@, final(target)@, run@),
+{
+    let ghost t0 = target@;
+    let mut k: usize = 0;
+    while k < run.len()
+        invariant
+            0 <= k <= run@.len(),
+            target@.len() == t0.len(),
+            t0 == old(target)@,
+            forall|j: int| 0 <= j < run@.len() ==> (#[trigger] run@[j]).0 < t0.len() && run@[j].1.bytes > 0,
+            forall|j: int, l: int|
+                #![trigger run@[j], run@[l]]
+                0 <= j < run@.len() && 0 <= l < run@.len() && j != l && run@[j].0 == run@[l].0 ==> apart(
+                    run@[j].1,
+                    run@[l].1.offset as int,
+                    run@[l].1.bytes as int,
+                ),
+            forall|p: int| 0 <= p < target@.len() ==> ordered(#[trigger] target@[p]@),
+            forall|p: int, x: Held|
+                0 <= p < target@.len() ==> (#[trigger] target@[p]@.contains(x) <==> (t0[p]@.contains(x) || exists|j: int|
+                    0 <= j < k && run@[j].0 == p && (#[trigger] run@[j]).1 == x)),
+            forall|j: int|
+                k <= j < run@.len() ==> free_in(target@[(#[trigger] run@[j]).0 as int]@, run@[j].1.offset as int, run@[j].1.bytes as int),
+        decreases run@.len() - k,
+    {
+        let (p, e) = run[k];
+        let ghost before = target@;
+        insert(&mut target[p], e);
+        proof {
+            let after = target@;
+            assert forall|q: int| 0 <= q < after.len() && q != p implies after[q] == before[q] by {};
+            assert forall|q: int, x: Held|
+                0 <= q < after.len() implies (#[trigger] after[q]@.contains(x) <==> (t0[q]@.contains(x) || exists|j: int|
+                    0 <= j < k + 1 && run@[j].0 == q && (#[trigger] run@[j]).1 == x)) by {
+                if q == p as int {
+                    if x == e {
+                        assert(run@[k as int].1 == x);
+                    }
+                    if exists|j: int| 0 <= j < k + 1 && run@[j].0 == q && (#[trigger] run@[j]).1 == x {
+                        let j = choose|j: int| 0 <= j < k + 1 && run@[j].0 == q && (#[trigger] run@[j]).1 == x;
+                        if j < k {
+                            assert(exists|jj: int| 0 <= jj < k && run@[jj].0 == q && (#[trigger] run@[jj]).1 == x);
+                        }
+                    }
+                } else {
+                    if exists|j: int| 0 <= j < k + 1 && run@[j].0 == q && (#[trigger] run@[j]).1 == x {
+                        let j = choose|j: int| 0 <= j < k + 1 && run@[j].0 == q && (#[trigger] run@[j]).1 == x;
+                        assert(j != k);
+                    }
+                }
+            };
+            assert forall|j: int| k + 1 <= j < run@.len() implies free_in(after[(#[trigger] run@[j]).0 as int]@, run@[j].1.offset as int, run@[j].1.bytes as int) by {
+                let q = run@[j].0 as int;
+                assert(free_in(before[q]@, run@[j].1.offset as int, run@[j].1.bytes as int));
+                if q == p as int {
+                    assert(apart(e, run@[j].1.offset as int, run@[j].1.bytes as int));
+                    assert forall|i: int| 0 <= i < after[q]@.len() implies apart(#[trigger] after[q]@[i], run@[j].1.offset as int, run@[j].1.bytes as int) by {
+                        let y = after[q]@[i];
+                        assert(after[q]@.contains(y));
+                        if before[q]@.contains(y) {
+                            let r = choose|r: int| 0 <= r < before[q]@.len() && before[q]@[r] == y;
+                            assert(apart(before[q]@[r], run@[j].1.offset as int, run@[j].1.bytes as int));
+                        }
+                    };
+                }
+            };
+        }
+        k = k + 1;
+    }
+}
+
+fn page_of_exec(index: u32, h: Held) -> (p: Page)
+    ensures
+        p == page_of(index, h),
+{
+    Page { arena: index, offset: h.offset, bytes: h.bytes }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Effects and responses: values only this module constructs
+// ---------------------------------------------------------------------------------------------
+
+/// The question `allocate(demands)`, put to the owner's allocator. Answering it consumes it
+/// ([`Allocate::answer`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Allocate {
+    id: u64,
+    owner: QueueId,
+    demands: Vec<Demand>,
+    /// Every place the owner's arenas hold, for an allocator instance that answers its first
+    /// question and knows nothing of them.
+    held: Option<Vec<Page>>,
+}
+
+/// The question `migrate(unplaced)`, put to the owner's allocator. Answering it consumes it
+/// ([`Migrate::answer`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Migrate {
+    id: u64,
+    owner: QueueId,
+    unplaced: Vec<Demand>,
+}
+
+/// The pages of a block that its readers and writers address from now on: the workers write
+/// them into the tables before the next batch.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Place {
+    block: BlockId,
+    pages: Vec<Page>,
+}
+
+/// A copy of a block's page to `to`, then the repointing of its tables; reporting its end
+/// consumes it ([`Move::finished`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Move {
+    id: u64,
+    block: BlockId,
+    page: Page,
+    to: Location,
+    /// The stamps of every batch stated to write the owner's pages when the move was accepted:
+    /// the copy starts after them.
+    after: Vec<Stamp>,
+}
+
+/// A moved page's block reads its page at `to` from now on: the composing pool repoints its
+/// records of the block (the workers repointed their tables when they carried the move out).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Repointed {
+    block: BlockId,
+    from: Page,
+    to: Location,
+}
+
+/// Places that are free again, which the owner's allocator learns through `deallocate`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Deallocate {
+    owner: QueueId,
+    pages: Vec<Page>,
+}
+
+/// Required pages the allocator found no room for after migrating: the engine asks
+/// `Schedule::preempt` what gives way.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Shortage {
+    owner: QueueId,
+    unplaced: Vec<Demand>,
+}
+
+/// Values the ledger refused in one step: offsets and moves that break its invariants, and
+/// answers or reports of nothing it asked for (`evoserve_allocator_refusals_total`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refused {
+    count: u64,
+}
+
+/// What the ledger asks to be done.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Output {
+    Allocate(Allocate),
+    Migrate(Migrate),
+    Place(Place),
+    Move(Move),
+    Repointed(Repointed),
+    Deallocate(Deallocate),
+    Shortage(Shortage),
+    Refused(Refused),
+}
+
+/// The allocator's offsets for the demands of a question, as it returned them. Only
+/// [`Allocate::answer`] constructs one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Answered {
+    id: u64,
+    offsets: Vec<Option<u64>>,
+}
+
+/// The allocator's moves for a question, as it returned them. Only [`Migrate::answer`]
+/// constructs one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Migrated {
+    id: u64,
+    moves: Vec<(Page, Location)>,
+}
+
+/// The end of a move. Only [`Move::finished`] constructs one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Finished {
+    id: u64,
+    ok: bool,
+    /// The stamps of the last batches launched with the page's old place: its readers.
+    after: Vec<Stamp>,
+}
+
+/// What reaches the ledger.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Input {
+    /// A step of the owner's groups: the stamp its batch carries, which writes the owner's pages,
+    /// and the pages it needs.
+    Step { stamp: Stamp, demands: Vec<Demand> },
+    /// The allocator's offsets ([`Allocate::answer`]).
+    Answered(Answered),
+    /// The allocator's moves ([`Migrate::answer`]).
+    Migrated(Migrated),
+    /// A move ended ([`Move::finished`]).
+    Finished(Finished),
+    /// The block gives up its pages `pages`: `after` holds the stamps of every batch that may
+    /// read or write them.
+    Release { block: BlockId, pages: Vec<Page>, after: Vec<Stamp> },
+    /// What a group's workers wrote into its `completed` word.
+    Advance { client: ClientId, group: GroupId, completed: u64 },
+    /// A new allocator instance answers the owner's questions from now on.
+    Instance,
+}
+
+impl Allocate {
+    pub closed spec fn spec_id(&self) -> u64 {
+        self.id
+    }
+
+    pub closed spec fn spec_demands(&self) -> Seq<Demand> {
+        self.demands@
+    }
+}
+
+impl Migrate {
+    pub closed spec fn spec_id(&self) -> u64 {
+        self.id
+    }
+
+    pub closed spec fn spec_unplaced(&self) -> Seq<Demand> {
+        self.unplaced@
+    }
+}
+
+impl Place {
+    pub closed spec fn spec_block(&self) -> BlockId {
+        self.block
+    }
+
+    pub closed spec fn spec_pages(&self) -> Seq<Page> {
+        self.pages@
+    }
+}
+
+impl Move {
+    pub closed spec fn spec_id(&self) -> u64 {
+        self.id
+    }
+
+    pub closed spec fn spec_block(&self) -> BlockId {
+        self.block
+    }
+
+    pub closed spec fn spec_page(&self) -> Page {
+        self.page
+    }
+
+    pub closed spec fn spec_to(&self) -> Location {
+        self.to
+    }
+
+    pub closed spec fn spec_after(&self) -> Seq<Stamp> {
+        self.after@
+    }
+}
+
+impl Repointed {
+    pub closed spec fn spec_block(&self) -> BlockId {
+        self.block
+    }
+
+    pub closed spec fn spec_from(&self) -> Page {
+        self.from
+    }
+
+    pub closed spec fn spec_to(&self) -> Location {
+        self.to
+    }
+}
+
+impl Deallocate {
+    pub closed spec fn spec_pages(&self) -> Seq<Page> {
+        self.pages@
+    }
+}
+
+impl Refused {
+    pub closed spec fn spec_count(&self) -> u64 {
+        self.count
+    }
+}
+
+impl Answered {
+    pub closed spec fn spec_id(&self) -> u64 {
+        self.id
+    }
+
+    pub closed spec fn spec_offsets(&self) -> Seq<Option<u64>> {
+        self.offsets@
+    }
+}
+
+impl Migrated {
+    pub closed spec fn spec_id(&self) -> u64 {
+        self.id
+    }
+
+    pub closed spec fn spec_moves(&self) -> Seq<(Page, Location)> {
+        self.moves@
+    }
+}
+
+impl Finished {
+    pub closed spec fn spec_id(&self) -> u64 {
+        self.id
+    }
+
+    pub closed spec fn spec_ok(&self) -> bool {
+        self.ok
+    }
+
+    pub closed spec fn spec_after(&self) -> Seq<Stamp> {
+        self.after@
+    }
+}
+
+impl Output {
+    /// The notice of `count` refusals.
+    pub closed spec fn spec_refused(count: u64) -> Output {
+        Output::Refused(Refused { count })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The ledger of one owner's arenas, and its abstraction
+// ---------------------------------------------------------------------------------------------
+
+/// The arenas one owner's allocator answers for: what every byte of them holds, the question
+/// the allocator is answering, the moves in flight, and the outputs not yet taken.
+#[derive(Debug)]
+pub struct Arenas {
+    owner: QueueId,
+    arenas: Vec<Arena>,
+    /// Per group, the last batch its workers ended; a group not listed has ended none.
+    completed: Vec<Stamp>,
+    /// Per group, the last batch stated to write the owner's pages.
+    writers: Vec<Stamp>,
+    retirements: Vec<Retirement>,
+    flights: Vec<Flight>,
+    question: Question,
+    /// Demands that wait, in order, for the open question to close.
+    pending: FifoQueue<Vec<Demand>>,
+    /// Whether the next question goes to an allocator instance that has answered none.
+    fresh: bool,
+    /// The number of the next question, move or retirement.
+    next_id: u64,
+    refusals: u64,
+    outputs: FifoQueue<Output>,
+}
+
+/// One arena as the abstraction states it.
+pub ghost struct ArenaView {
+    pub index: u32,
+    pub medium: Medium,
+    pub bytes: u64,
+    pub owner: QueueId,
+    pub held: Seq<Held>,
+}
+
+/// The abstraction of [`Arenas`] that its steps are stated over: every field of the ledger, and
+/// every output queued and not yet taken.
+pub ghost struct ArenasView {
+    pub owner: QueueId,
+    pub arenas: Seq<ArenaView>,
+    pub completed: Seq<Stamp>,
+    pub writers: Seq<Stamp>,
+    pub retirements: Seq<Retirement>,
+    pub flights: Seq<Flight>,
+    pub question: Question,
+    pub pending: Seq<Vec<Demand>>,
+    pub fresh: bool,
+    pub next_id: u64,
+    pub refusals: u64,
+    pub outputs: Seq<Output>,
+}
+
+impl Arena {
+    pub closed spec fn view(&self) -> ArenaView {
+        ArenaView {
+            index: self.index,
+            medium: self.medium,
+            bytes: self.bytes,
+            owner: self.owner,
+            held: self.held@,
+        }
+    }
+
+    /// The arena's number, host-wide.
+    pub fn index(&self) -> (index: u32)
+        ensures
+            index == self.view().index,
+    {
+        self.index
+    }
+
+    pub fn medium(&self) -> (medium: Medium)
+        ensures
+            medium == self.view().medium,
+    {
+        self.medium
+    }
+
+    /// The arena's bytes.
+    pub fn bytes(&self) -> (bytes: u64)
+        ensures
+            bytes == self.view().bytes,
+    {
+        self.bytes
+    }
+
+    /// The queue pair whose allocator answers for the arena.
+    pub fn owner(&self) -> (owner: QueueId)
+        ensures
+            owner == self.view().owner,
+    {
+        self.owner
+    }
+
+    /// Every held range, in order of offset.
+    pub fn held(&self) -> (held: &[Held])
+        ensures
+            held@ == self.view().held,
+    {
+        self.held.as_slice()
+    }
+}
+
+/// `x` raised by one, saturating.
+pub open spec fn spec_inc(x: u64) -> u64 {
+    if x < u64::MAX { (x + 1) as u64 } else { x }
+}
+
+/// Arena position `a` is the arena numbered `index`.
+pub open spec fn at_arena(v: ArenasView, a: int, index: u32) -> bool {
+    0 <= a < v.arenas.len() && v.arenas[a].index == index
+}
+
+/// The arena numbered `p.arena` holds a range at the page's offset, of its bytes, as `hold`.
+pub open spec fn holds(v: ArenasView, p: Page, hold: Hold) -> bool {
+    exists|a: int, k: int|
+        #![trigger v.arenas[a].held[k]]
+        at_arena(v, a, p.arena) && 0 <= k < v.arenas[a].held.len() && v.arenas[a].held[k].offset
+            == p.offset && v.arenas[a].held[k].bytes == p.bytes && v.arenas[a].held[k].hold == hold
+}
+
+/// No range of the arena numbered `p.arena` meets the page's bytes.
+pub open spec fn free_page(v: ArenasView, p: Page) -> bool {
+    forall|a: int| #[trigger] at_arena(v, a, p.arena) ==> free_in(v.arenas[a].held, p.offset as int, p.bytes as int)
+}
+
+/// The stamp `s` is reached in the table of sequences `table`.
+pub open spec fn reached(s: Stamp, table: Seq<Stamp>) -> bool {
+    s.2 == 0 || exists|i: int|
+        0 <= i < table.len() && (#[trigger] table[i]).0 == s.0 && table[i].1 == s.1 && table[i].2 >= s.2
+}
+
+/// Every stamp of `readers` is reached in `table`.
+pub open spec fn all_reached(readers: Seq<Stamp>, table: Seq<Stamp>) -> bool {
+    forall|k: int| 0 <= k < readers.len() ==> reached(#[trigger] readers[k], table)
+}
+
+/// `post` is the table `pre` with the group `(client, group)` raised to `seq`: a stamp is reached
+/// in `post` exactly when it is in `pre`, or it is of that group and at most `seq`.
+pub open spec fn raised(pre: Seq<Stamp>, post: Seq<Stamp>, client: ClientId, group: GroupId, seq: u64) -> bool {
+    forall|s: Stamp| reached(s, post) <==> (reached(s, pre) || (s.0 == client && s.1 == group && s.2 <= seq))
+}
+
+/// The retirement `r` waits for exactly `readers`.
+pub open spec fn retired_with(v: ArenasView, r: u64, readers: Seq<Stamp>) -> bool {
+    exists|i: int| 0 <= i < v.retirements.len() && (#[trigger] v.retirements[i]).id == r && v.retirements[i].readers@ == readers
+}
+
+/// Every stamp the retirement `r` waits for is reached in `table`.
+pub open spec fn readers_ended(v: ArenasView, r: u64, table: Seq<Stamp>) -> bool {
+    exists|i: int|
+        0 <= i < v.retirements.len() && (#[trigger] v.retirements[i]).id == r && all_reached(v.retirements[i].readers@, table)
+}
+
+/// The page is the source of a move in flight.
+pub open spec fn moving_from(v: ArenasView, p: Page) -> bool {
+    exists|j: int| 0 <= j < v.flights.len() && (#[trigger] v.flights[j]).from == p
+}
+
+/// The stamps a move's source and destination wait for once it ends: its readers, and those of a
+/// release of its block while it moved.
+pub open spec fn finish_readers(f: Finished, fl: Flight) -> Seq<Stamp> {
+    match fl.released {
+        Some(rs) => f.spec_after() + rs@,
+        None => f.spec_after(),
+    }
+}
+
+pub open spec fn question_below(q: Question, n: u64) -> bool {
+    match q {
+        Question::Allocate { id, .. } => id < n,
+        Question::Migrate { id, .. } => id < n,
+        _ => true,
+    }
+}
+
+pub open spec fn is_idle(q: Question) -> bool {
+    match q {
+        Question::Idle => true,
+        _ => false,
+    }
+}
+
+pub open spec fn is_answered(input: Input) -> bool {
+    match input {
+        Input::Answered(_) => true,
+        _ => false,
+    }
+}
+
+pub open spec fn is_migrated(input: Input) -> bool {
+    match input {
+        Input::Migrated(_) => true,
+        _ => false,
+    }
+}
+
+pub open spec fn is_advance(input: Input) -> bool {
+    match input {
+        Input::Advance { .. } => true,
+        _ => false,
+    }
+}
+
+/// I1 of every arena, and arenas of one owner under distinct numbers.
+pub open spec fn spec_arenas_wf(v: ArenasView) -> bool {
+    &&& forall|a: int| 0 <= a < v.arenas.len() ==> {
+        &&& arena_wf((#[trigger] v.arenas[a]).held, v.arenas[a].bytes)
+        &&& v.arenas[a].owner == v.owner
+    }
+    &&& forall|a: int, b: int|
+        #![trigger v.arenas[a], v.arenas[b]]
+        0 <= a < v.arenas.len() && 0 <= b < v.arenas.len() && a != b ==> v.arenas[a].index != v.arenas[b].index
+}
+
+/// Numbers are issued once: every question, move and retirement has its own.
+pub open spec fn spec_ids_wf(v: ArenasView) -> bool {
+    &&& forall|i: int| 0 <= i < v.retirements.len() ==> (#[trigger] v.retirements[i]).id < v.next_id
+    &&& forall|j: int| 0 <= j < v.flights.len() ==> (#[trigger] v.flights[j]).id < v.next_id
+    &&& forall|i: int, k: int|
+        #![trigger v.retirements[i], v.retirements[k]]
+        0 <= i < v.retirements.len() && 0 <= k < v.retirements.len() && i != k ==> v.retirements[i].id != v.retirements[k].id
+    &&& forall|j: int, k: int|
+        #![trigger v.flights[j], v.flights[k]]
+        0 <= j < v.flights.len() && 0 <= k < v.flights.len() && j != k ==> v.flights[j].id != v.flights[k].id
+            && v.flights[j].from != v.flights[k].from
+    &&& forall|i: int, j: int|
+        #![trigger v.retirements[i], v.flights[j]]
+        0 <= i < v.retirements.len() && 0 <= j < v.flights.len() ==> v.retirements[i].id != v.flights[j].id
+    &&& question_below(v.question, v.next_id)
+}
+
+/// A move's source is its block's live page, and its destination in an arena is held for it.
+pub open spec fn spec_flights_wf(v: ArenasView) -> bool {
+    forall|j: int| 0 <= j < v.flights.len() ==> {
+        &&& holds(v, (#[trigger] v.flights[j]).from, Hold::Live(v.flights[j].block))
+        &&& match v.flights[j].to {
+            Location::Page(q) => holds(v, q, Hold::Moving { move_id: v.flights[j].id }),
+            Location::Tier(_) => true,
+        }
+    }
+}
+
+/// A retired range waits for a retirement that exists, and a moving range is the destination of
+/// a move in flight: neither is held for ever.
+pub open spec fn spec_holds_wf(v: ArenasView) -> bool {
+    forall|a: int, k: int|
+        #![trigger v.arenas[a].held[k]]
+        0 <= a < v.arenas.len() && 0 <= k < v.arenas[a].held.len() ==> match v.arenas[a].held[k].hold {
+            Hold::Retired { retirement } => exists|i: int|
+                0 <= i < v.retirements.len() && (#[trigger] v.retirements[i]).id == retirement,
+            Hold::Moving { move_id } => exists|j: int|
+                0 <= j < v.flights.len() && (#[trigger] v.flights[j]).id == move_id && v.flights[j].to
+                    == Location::Page(page_of(v.arenas[a].index, v.arenas[a].held[k])),
+            Hold::Live(_) => true,
+        }
+}
+
+/// The ledger's invariant over its abstraction.
+pub open spec fn spec_inv(v: ArenasView) -> bool {
+    &&& spec_arenas_wf(v)
+    &&& spec_ids_wf(v)
+    &&& spec_flights_wf(v)
+    &&& spec_holds_wf(v)
+    &&& (is_idle(v.question) ==> v.pending.len() == 0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The step relation
+// ---------------------------------------------------------------------------------------------
+
+/// The retirements a step keeps and adds: a retirement goes only on an `Advance` that reaches
+/// its readers, and a new one has a new number, or the number of the move whose end makes it.
+pub open spec fn spec_records(pre: ArenasView, post: ArenasView, input: Input) -> bool {
+    &&& forall|i: int| 0 <= i < pre.retirements.len() ==> {
+        ||| post.retirements.contains(#[trigger] pre.retirements[i])
+        ||| (is_advance(input) && all_reached(pre.retirements[i].readers@, post.completed))
+    }
+    &&& forall|k: int| 0 <= k < post.retirements.len() ==> {
+        ||| pre.retirements.contains(#[trigger] post.retirements[k])
+        ||| post.retirements[k].id >= pre.next_id
+        ||| match input {
+            Input::Finished(f) => post.retirements[k].id == f.spec_id(),
+            _ => false,
+        }
+    }
+}
+
+/// A release of its block while it moves marks a move; the move otherwise stays as it was.
+pub open spec fn marked(f0: Flight, f1: Flight, block: BlockId, pages: Seq<Page>, after: Seq<Stamp>) -> bool {
+    &&& f1.id == f0.id
+    &&& f1.block == f0.block
+    &&& f0.block == block
+    &&& f1.from == f0.from
+    &&& f1.to == f0.to
+    &&& f1.align == f0.align
+    &&& f0.released.is_none()
+    &&& match f1.released {
+        Some(rs) => rs@ == after,
+        None => false,
+    }
+    &&& pages.contains(f0.from)
+}
+
+/// The moves a step keeps, adds, ends and marks.
+pub open spec fn spec_flights(pre: ArenasView, post: ArenasView, input: Input) -> bool {
+    match input {
+        Input::Migrated(_) => {
+            &&& forall|i: int| 0 <= i < pre.flights.len() ==> post.flights.contains(#[trigger] pre.flights[i])
+            &&& forall|k: int| 0 <= k < post.flights.len() ==> pre.flights.contains(#[trigger] post.flights[k]) || (
+            post.flights[k].id >= pre.next_id && post.flights[k].released.is_none())
+        },
+        Input::Finished(f) => {
+            &&& forall|k: int| 0 <= k < post.flights.len() ==> pre.flights.contains(#[trigger] post.flights[k])
+                && post.flights[k].id != f.spec_id()
+            &&& forall|i: int| 0 <= i < pre.flights.len() && (#[trigger] pre.flights[i]).id != f.spec_id()
+                ==> post.flights.contains(pre.flights[i])
+        },
+        Input::Release { block, pages, after } => {
+            &&& post.flights.len() == pre.flights.len()
+            &&& forall|i: int| 0 <= i < pre.flights.len() ==> #[trigger] post.flights[i] == pre.flights[i] || marked(
+                pre.flights[i],
+                post.flights[i],
+                block,
+                pages@,
+                after@,
+            )
+        },
+        _ => post.flights == pre.flights,
+    }
+}
+
+/// What a step leaves as it was, or only lets grow.
+pub open spec fn spec_frame(pre: ArenasView, post: ArenasView, input: Input) -> bool {
+    &&& post.owner == pre.owner
+    &&& post.arenas.len() == pre.arenas.len()
+    &&& forall|a: int| 0 <= a < pre.arenas.len() ==> {
+        &&& (#[trigger] post.arenas[a]).index == pre.arenas[a].index
+        &&& post.arenas[a].medium == pre.arenas[a].medium
+        &&& post.arenas[a].bytes == pre.arenas[a].bytes
+        &&& post.arenas[a].owner == pre.arenas[a].owner
+    }
+    &&& super::seq_extends(pre.outputs, post.outputs)
+    &&& pre.refusals <= post.refusals
+    &&& pre.next_id <= post.next_id
+    &&& match input {
+        Input::Advance { client, group, completed } => raised(pre.completed, post.completed, client, group, completed),
+        _ => post.completed == pre.completed,
+    }
+    &&& match input {
+        Input::Step { stamp, .. } => raised(pre.writers, post.writers, stamp.0, stamp.1, stamp.2),
+        _ => post.writers == pre.writers,
+    }
+    &&& spec_records(pre, post, input)
+    &&& spec_flights(pre, post, input)
+}
+
+/// The holds a range may turn into, at its place, by `input`: a live page is retired by its
+/// block's release (unless it is moving) or by the end of its move; a move's destination becomes
+/// the block's page only when the move ends well (and its block is not released).
+pub open spec fn turn(pre: ArenasView, post: ArenasView, input: Input, p: Page, from: Hold, to: Hold) -> bool {
+    match input {
+        Input::Release { block, pages, after } => {
+            &&& from == Hold::Live(block)
+            &&& pages@.contains(p)
+            &&& !moving_from(pre, p)
+            &&& match to {
+                Hold::Retired { retirement } => retired_with(post, retirement, after@),
+                _ => false,
+            }
+        },
+        Input::Finished(f) => exists|j: int|
+            0 <= j < pre.flights.len() && (#[trigger] pre.flights[j]).id == f.spec_id() && turn_by(
+                post,
+                f,
+                pre.flights[j],
+                p,
+                from,
+                to,
+            ),
+        _ => false,
+    }
+}
+
+/// The holds the end `f` of the move `fl` turns its source and destination into.
+pub open spec fn turn_by(post: ArenasView, f: Finished, fl: Flight, p: Page, from: Hold, to: Hold) -> bool {
+    let retired = to == Hold::Retired { retirement: fl.id } && retired_with(post, fl.id, finish_readers(f, fl));
+    ||| (fl.from == p && from == Hold::Live(fl.block) && (f.spec_ok() || fl.released.is_some()) && retired)
+    ||| (fl.to == Location::Page(p) && from == Hold::Moving { move_id: fl.id } && f.spec_ok()
+        && fl.released.is_none() && to == Hold::Live(fl.block))
+    ||| (fl.to == Location::Page(p) && from == Hold::Moving { move_id: fl.id } && f.spec_ok()
+        && fl.released.is_some() && retired)
+}
+
+/// I2 and I3: a retired range returns only on an `Advance` that reaches its readers; a move's
+/// destination returns only when the move fails.
+pub open spec fn freed_ok(pre: ArenasView, post: ArenasView, input: Input, from: Hold) -> bool {
+    match input {
+        Input::Advance { .. } => match from {
+            Hold::Retired { retirement } => readers_ended(pre, retirement, post.completed),
+            _ => false,
+        },
+        Input::Finished(f) => !f.spec_ok() && from == Hold::Moving { move_id: f.spec_id() },
+        _ => false,
+    }
+}
+
+/// A `Deallocate` the step queued names the page.
+pub open spec fn deallocated(pre: ArenasView, post: ArenasView, p: Page) -> bool {
+    exists|k: int|
+        pre.outputs.len() <= k < post.outputs.len() && match #[trigger] post.outputs[k] {
+            Output::Deallocate(d) => d.spec_pages().contains(p),
+            _ => false,
+        }
+}
+
+/// What became of one range `e` the arena at position `a` held before the step: it is held as it
+/// was, or its hold turned as `turn` allows, or its bytes are free, as `freed_ok` allows, and a
+/// `Deallocate` names it.
+pub open spec fn kept_one(pre: ArenasView, post: ArenasView, input: Input, a: int, e: Held) -> bool {
+    let held = post.arenas[a].held;
+    let p = page_of(pre.arenas[a].index, e);
+    ||| held.contains(e)
+    ||| exists|k: int|
+        0 <= k < held.len() && (#[trigger] held[k]).offset == e.offset && held[k].bytes == e.bytes
+            && held[k].align == e.align && held[k].hold != e.hold && turn(pre, post, input, p, e.hold, held[k].hold)
+    ||| (free_in(held, e.offset as int, e.bytes as int) && freed_ok(pre, post, input, e.hold) && deallocated(
+        pre,
+        post,
+        p,
+    ))
+}
+
+pub open spec fn spec_kept(pre: ArenasView, post: ArenasView, input: Input) -> bool {
+    forall|a: int, i: int|
+        #![trigger pre.arenas[a].held[i]]
+        0 <= a < pre.arenas.len() && 0 <= i < pre.arenas[a].held.len() ==> kept_one(pre, post, input, a, pre.arenas[a].held[i])
+}
+
+/// Some range of `s` starts at `offset`.
+pub open spec fn starts_in(s: Seq<Held>, offset: u64) -> bool {
+    exists|i: int| 0 <= i < s.len() && (#[trigger] s[i]).offset == offset
+}
+
+/// A range the step placed: in bytes no range held before the step meets (so bytes a page left
+/// are reused only once its readers ended), as the open question's answer: a live page of an
+/// asked demand, or the destination of a new move.
+pub open spec fn fresh_one(pre: ArenasView, post: ArenasView, input: Input, a: int, x: Held) -> bool {
+    &&& free_in(pre.arenas[a].held, x.offset as int, x.bytes as int)
+    &&& match x.hold {
+        Hold::Live(b) => match input {
+            Input::Answered(ans) => match pre.question {
+                Question::Allocate { id, demands, .. } => id == ans.spec_id() && exists|d: int|
+                    0 <= d < demands@.len() && (#[trigger] demands@[d]).block == b && demands@[d].arena
+                        == pre.arenas[a].index && demands@[d].bytes == x.bytes && demands@[d].align == x.align,
+                _ => false,
+            },
+            _ => false,
+        },
+        Hold::Moving { move_id } => match input {
+            Input::Migrated(mig) => match pre.question {
+                Question::Migrate { id, .. } => id == mig.spec_id() && move_id >= pre.next_id && exists|j: int|
+                    0 <= j < post.flights.len() && (#[trigger] post.flights[j]).id == move_id && post.flights[j].to
+                        == Location::Page(page_of(pre.arenas[a].index, x)),
+                _ => false,
+            },
+            _ => false,
+        },
+        Hold::Retired { .. } => false,
+    }
+}
+
+pub open spec fn spec_fresh(pre: ArenasView, post: ArenasView, input: Input) -> bool {
+    forall|a: int, k: int|
+        #![trigger post.arenas[a].held[k]]
+        0 <= a < post.arenas.len() && 0 <= k < post.arenas[a].held.len() && !starts_in(
+            pre.arenas[a].held,
+            post.arenas[a].held[k].offset,
+        ) ==> fresh_one(pre, post, input, a, post.arenas[a].held[k])
+}
+
+/// What one output the step queued states of the ledger after it.
+pub open spec fn emitted_one(pre: ArenasView, post: ArenasView, input: Input, o: Output) -> bool {
+    match o {
+        Output::Allocate(q) => pre.next_id <= q.spec_id() < post.next_id && match post.question {
+            Question::Allocate { id, demands, .. } => id == q.spec_id() && demands@ == q.spec_demands(),
+            _ => false,
+        },
+        Output::Migrate(q) => pre.next_id <= q.spec_id() < post.next_id && match post.question {
+            Question::Migrate { id, unplaced } => id == q.spec_id() && unplaced@ == q.spec_unplaced(),
+            _ => false,
+        },
+        Output::Place(pl) => is_answered(input) && forall|j: int|
+            0 <= j < pl.spec_pages().len() ==> holds(post, #[trigger] pl.spec_pages()[j], Hold::Live(pl.spec_block())),
+        Output::Move(m) => {
+            &&& is_migrated(input)
+            &&& pre.next_id <= m.spec_id()
+            &&& m.spec_after() == post.writers
+            &&& holds(post, m.spec_page(), Hold::Live(m.spec_block()))
+            &&& exists|j: int|
+                0 <= j < post.flights.len() && (#[trigger] post.flights[j]).id == m.spec_id() && post.flights[j].block
+                    == m.spec_block() && post.flights[j].from == m.spec_page() && post.flights[j].to == m.spec_to()
+                    && post.flights[j].released.is_none()
+            &&& match m.spec_to() {
+                Location::Page(q) => holds(post, q, Hold::Moving { move_id: m.spec_id() }),
+                Location::Tier(_) => true,
+            }
+        },
+        Output::Repointed(r) => match input {
+            Input::Finished(f) => f.spec_ok() && exists|j: int|
+                0 <= j < pre.flights.len() && (#[trigger] pre.flights[j]).id == f.spec_id()
+                    && pre.flights[j].released.is_none() && pre.flights[j].block == r.spec_block()
+                    && pre.flights[j].from == r.spec_from() && pre.flights[j].to == r.spec_to(),
+            _ => false,
+        },
+        Output::Deallocate(d) => forall|j: int|
+            0 <= j < d.spec_pages().len() ==> free_page(post, #[trigger] d.spec_pages()[j]) && (is_answered(input)
+                || !free_page(pre, d.spec_pages()[j])),
+        Output::Shortage(_) => post.next_id == u64::MAX || match input {
+            Input::Answered(ans) => match pre.question {
+                Question::Allocate { id, second, .. } => id == ans.spec_id() && second,
+                _ => false,
+            },
+            _ => false,
+        },
+        Output::Refused(r) => r.spec_count() > 0,
+    }
+}
+
+pub open spec fn spec_emitted(pre: ArenasView, post: ArenasView, input: Input) -> bool {
+    forall|k: int| pre.outputs.len() <= k < post.outputs.len() ==> emitted_one(pre, post, input, #[trigger] post.outputs[k])
+}
+
+/// I3 at a move's end: the source is retired under its readers when the move ended well (or its
+/// block was released), and is the block's page otherwise; the destination is the block's page
+/// when the move ended well (unreleased), is free when it failed.
+pub open spec fn end_ok(post: ArenasView, f: Finished, fl: Flight) -> bool {
+    let readers = finish_readers(f, fl);
+    &&& forall|k: int| 0 <= k < post.flights.len() ==> (#[trigger] post.flights[k]).id != fl.id
+    &&& if f.spec_ok() || fl.released.is_some() {
+        holds(post, fl.from, Hold::Retired { retirement: fl.id }) && retired_with(post, fl.id, readers)
+    } else {
+        holds(post, fl.from, Hold::Live(fl.block))
+    }
+    &&& match fl.to {
+        Location::Page(q) => if !f.spec_ok() {
+            free_page(post, q)
+        } else if fl.released.is_none() {
+            holds(post, q, Hold::Live(fl.block))
+        } else {
+            holds(post, q, Hold::Retired { retirement: fl.id }) && retired_with(post, fl.id, readers)
+        },
+        Location::Tier(_) => true,
+    }
+}
+
+pub open spec fn spec_ends(pre: ArenasView, post: ArenasView, input: Input) -> bool {
+    match input {
+        Input::Finished(f) => forall|j: int|
+            0 <= j < pre.flights.len() && (#[trigger] pre.flights[j]).id == f.spec_id() ==> end_ok(post, f, pre.flights[j]),
+        _ => true,
+    }
+}
+
+/// I2's other half: an `Advance` frees every retired range whose readers it reached.
+pub open spec fn spec_frees(pre: ArenasView, post: ArenasView, input: Input) -> bool {
+    match input {
+        Input::Advance { .. } => forall|a: int, i: int|
+            #![trigger pre.arenas[a].held[i]]
+            0 <= a < pre.arenas.len() && 0 <= i < pre.arenas[a].held.len() ==> match pre.arenas[a].held[i].hold {
+                Hold::Retired { retirement } => readers_ended(pre, retirement, post.completed) ==> free_in(
+                    post.arenas[a].held,
+                    pre.arenas[a].held[i].offset as int,
+                    pre.arenas[a].held[i].bytes as int,
+                ),
+                _ => true,
+            },
+        _ => true,
+    }
+}
+
+/// An offset that breaks I1 against what the arena held: the demand names no arena, or the page
+/// would be empty, reach past the arena, sit off its alignment, or meet a held range.
+pub open spec fn breaks(pre: ArenasView, d: Demand, offset: Option<u64>) -> bool {
+    match offset {
+        Some(o) => !exists|a: int| {
+            &&& #[trigger] at_arena(pre, a, d.arena)
+            &&& d.bytes > 0
+            &&& within(Held { offset: o, bytes: d.bytes, align: d.align, hold: Hold::Live(d.block) }, pre.arenas[a].bytes)
+            &&& free_in(pre.arenas[a].held, o as int, d.bytes as int)
+        },
+        None => false,
+    }
+}
+
+/// An offset that breaks I1 is refused and counted: it costs room, never a page.
+pub open spec fn spec_counts(pre: ArenasView, post: ArenasView, input: Input) -> bool {
+    match input {
+        Input::Answered(ans) => match pre.question {
+            Question::Allocate { id, demands, .. } => (id == ans.spec_id() && exists|i: int|
+                0 <= i < demands@.len() && i < ans.spec_offsets().len() && breaks(pre, #[trigger] demands@[i], ans.spec_offsets()[i]))
+                ==> (post.refusals > pre.refusals || pre.refusals == u64::MAX),
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+/// An answer or a report of nothing the ledger asked for.
+pub open spec fn unasked(pre: ArenasView, input: Input) -> bool {
+    match input {
+        Input::Answered(ans) => match pre.question {
+            Question::Allocate { id, .. } => id != ans.spec_id(),
+            _ => true,
+        },
+        Input::Migrated(mig) => match pre.question {
+            Question::Migrate { id, .. } => id != mig.spec_id(),
+            _ => true,
+        },
+        Input::Finished(f) => forall|j: int| 0 <= j < pre.flights.len() ==> (#[trigger] pre.flights[j]).id != f.spec_id(),
+        _ => false,
+    }
+}
+
+/// The ledger as it was, with one refusal counted and noticed.
+pub open spec fn ignored(pre: ArenasView, post: ArenasView) -> bool {
+    post == ArenasView { refusals: spec_inc(pre.refusals), outputs: pre.outputs.push(Output::spec_refused(1)), ..pre }
+}
+
+/// One step of the ledger for `input`, from `pre` to `post`.
+pub open spec fn spec_take(pre: ArenasView, post: ArenasView, input: Input) -> bool {
+    &&& spec_frame(pre, post, input)
+    &&& spec_arenas_wf(post)
+    &&& spec_kept(pre, post, input)
+    &&& spec_fresh(pre, post, input)
+    &&& spec_emitted(pre, post, input)
+    &&& spec_ends(pre, post, input)
+    &&& spec_frees(pre, post, input)
+    &&& spec_counts(pre, post, input)
+    &&& (unasked(pre, input) ==> ignored(pre, post))
+}
+
+/// A step that leaves every arena as it was keeps every range and places none.
+proof fn lemma_held_unchanged(pre: ArenasView, post: ArenasView, input: Input)
+    requires
+        post.arenas == pre.arenas,
+    ensures
+        spec_kept(pre, post, input),
+        spec_fresh(pre, post, input),
+{
+    assert forall|a: int, i: int|
+        #![trigger pre.arenas[a].held[i]]
+        0 <= a < pre.arenas.len() && 0 <= i < pre.arenas[a].held.len() implies kept_one(
+        pre,
+        post,
+        input,
+        a,
+        pre.arenas[a].held[i],
+    ) by {
+        assert(post.arenas[a].held[i] == pre.arenas[a].held[i]);
+        assert(post.arenas[a].held.contains(pre.arenas[a].held[i]));
+    };
+    assert forall|a: int, k: int|
+        #![trigger post.arenas[a].held[k]]
+        0 <= a < post.arenas.len() && 0 <= k < post.arenas[a].held.len() implies starts_in(
+        pre.arenas[a].held,
+        post.arenas[a].held[k].offset,
+    ) by {
+        assert(pre.arenas[a].held[k].offset == post.arenas[a].held[k].offset);
+    };
+}
+
+/// Two ledgers with the same arenas state the same holds and the same I1.
+proof fn lemma_same_arenas(pre: ArenasView, post: ArenasView)
+    requires
+        post.arenas == pre.arenas,
+        post.owner == pre.owner,
+        spec_arenas_wf(pre),
+    ensures
+        spec_arenas_wf(post),
+        forall|p: Page, h: Hold| holds(pre, p, h) ==> #[trigger] holds(post, p, h),
+{
+    assert forall|p: Page, h: Hold| holds(pre, p, h) implies #[trigger] holds(post, p, h) by {
+        let (a, k) = choose|a: int, k: int|
+            #![trigger pre.arenas[a].held[k]]
+            at_arena(pre, a, p.arena) && 0 <= k < pre.arenas[a].held.len() && pre.arenas[a].held[k].offset == p.offset
+                && pre.arenas[a].held[k].bytes == p.bytes && pre.arenas[a].held[k].hold == h;
+        assert(post.arenas[a].held[k] == pre.arenas[a].held[k]);
+        assert(at_arena(post, a, p.arena));
+    };
+}
+
+/// The arena numbered `index` is at one position at most.
+proof fn lemma_arena_unique(v: ArenasView, a: int, b: int, index: u32)
+    requires
+        spec_arenas_wf(v),
+        at_arena(v, a, index),
+        at_arena(v, b, index),
+    ensures
+        a == b,
+{
+    if a != b {
+        assert(v.arenas[a].index != v.arenas[b].index);
+    }
+}
+
+fn position(arenas: &Vec<Arena>, index: u32) -> (res: Option<usize>)
+    ensures
+        match res {
+            Some(a) => a < arenas@.len() && arenas@[a as int].index == index,
+            None => forall|a: int| 0 <= a < arenas@.len() ==> (#[trigger] arenas@[a]).index != index,
+        },
+{
+    let mut a: usize = 0;
+    while a < arenas.len()
+        invariant
+            0 <= a <= arenas@.len(),
+            forall|b: int| 0 <= b < a ==> (#[trigger] arenas@[b]).index != index,
+        decreases arenas@.len() - a,
+    {
+        if arenas[a].index == index {
+            return Some(a);
+        }
+        a = a + 1;
+    }
+    None
+}
+
+fn copy_stamps(s: &Vec<Stamp>) -> (t: Vec<Stamp>)
+    ensures
+        t@ == s@,
+{
+    let mut t: Vec<Stamp> = Vec::new();
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant
+            0 <= i <= s@.len(),
+            t@ == s@.subrange(0, i as int),
+        decreases s@.len() - i,
+    {
+        t.push(s[i]);
+        proof {
+            assert(s@.subrange(0, i as int + 1) =~= s@.subrange(0, i as int).push(s@[i as int]));
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(s@.subrange(0, i as int) =~= s@);
+    }
+    t
+}
+
+fn copy_demands(s: &Vec<Demand>) -> (t: Vec<Demand>)
+    ensures
+        t@ == s@,
+{
+    let mut t: Vec<Demand> = Vec::new();
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant
+            0 <= i <= s@.len(),
+            t@ == s@.subrange(0, i as int),
+        decreases s@.len() - i,
+    {
+        t.push(s[i]);
+        proof {
+            assert(s@.subrange(0, i as int + 1) =~= s@.subrange(0, i as int).push(s@[i as int]));
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(s@.subrange(0, i as int) =~= s@);
+    }
+    t
+}
+
+/// Raises the group `(client, group)` of `table` to `seq`; whether its sequence grew.
+fn raise(table: &mut Vec<Stamp>, client: ClientId, group: GroupId, seq: u64) -> (grew: bool)
+    ensures
+        raised(old(table)@, final(table)@, client, group, seq),
+{
+    let ghost pre = table@;
+    let mut i: usize = 0;
+    while i < table.len()
+        invariant
+            0 <= i <= table@.len(),
+            table@ == pre,
+            pre == old(table)@,
+            forall|k: int| 0 <= k < i ==> !((#[trigger] table@[k]).0 == client && table@[k].1 == group),
+        decreases table@.len() - i,
+    {
+        if table[i].0 == client && table[i].1.0 == group.0 {
+            proof {
+                assert(table@[i as int].1 == group);
+            }
+            if table[i].2 < seq {
+                table.set(i, (client, group, seq));
+                proof {
+                    let post = table@;
+                    assert forall|s: Stamp| reached(s, post) <==> (reached(s, pre) || (s.0 == client && s.1 == group
+                        && s.2 <= seq)) by {
+                        if s.2 != 0 {
+                            if reached(s, post) {
+                                let j = choose|j: int|
+                                    0 <= j < post.len() && (#[trigger] post[j]).0 == s.0 && post[j].1 == s.1 && post[j].2 >= s.2;
+                                if j != i {
+                                    assert(pre[j] == post[j]);
+                                }
+                            }
+                            if reached(s, pre) {
+                                let j = choose|j: int|
+                                    0 <= j < pre.len() && (#[trigger] pre[j]).0 == s.0 && pre[j].1 == s.1 && pre[j].2 >= s.2;
+                                if j != i {
+                                    assert(pre[j] == post[j]);
+                                } else {
+                                    assert(post[j].2 >= s.2);
+                                }
+                            }
+                            if s.0 == client && s.1 == group && s.2 <= seq {
+                                assert(post[i as int].0 == s.0 && post[i as int].1 == s.1 && post[i as int].2 >= s.2);
+                            }
+                        }
+                    };
+                }
+                return true;
+            }
+            proof {
+                assert forall|s: Stamp| reached(s, pre) <==> (reached(s, pre) || (s.0 == client && s.1 == group && s.2
+                    <= seq)) by {
+                    if s.0 == client && s.1 == group && s.2 <= seq && s.2 != 0 {
+                        assert(pre[i as int].0 == s.0 && pre[i as int].1 == s.1 && pre[i as int].2 >= s.2);
+                    }
+                };
+            }
+            return false;
+        }
+        i = i + 1;
+    }
+    table.push((client, group, seq));
+    proof {
+        let post = table@;
+        assert forall|s: Stamp| reached(s, post) <==> (reached(s, pre) || (s.0 == client && s.1 == group && s.2
+            <= seq)) by {
+            if s.2 != 0 {
+                if reached(s, post) {
+                    let j = choose|j: int|
+                        0 <= j < post.len() && (#[trigger] post[j]).0 == s.0 && post[j].1 == s.1 && post[j].2 >= s.2;
+                    if j < pre.len() {
+                        assert(pre[j] == post[j]);
+                    }
+                }
+                if reached(s, pre) {
+                    let j = choose|j: int|
+                        0 <= j < pre.len() && (#[trigger] pre[j]).0 == s.0 && pre[j].1 == s.1 && pre[j].2 >= s.2;
+                    assert(post[j] == pre[j]);
+                }
+                if s.0 == client && s.1 == group && s.2 <= seq {
+                    assert(post[pre.len() as int] == (client, group, seq));
+                }
+            }
+        };
+    }
+    true
+}
+
+/// Whether the stamp is reached in `table`.
+fn reached_exec(s: Stamp, table: &Vec<Stamp>) -> (yes: bool)
+    ensures
+        yes == reached(s, table@),
+{
+    if s.2 == 0 {
+        return true;
+    }
+    let mut i: usize = 0;
+    while i < table.len()
+        invariant
+            0 <= i <= table@.len(),
+            forall|k: int| 0 <= k < i ==> !((#[trigger] table@[k]).0 == s.0 && table@[k].1 == s.1 && table@[k].2 >= s.2),
+        decreases table@.len() - i,
+    {
+        if table[i].0 == s.0 && table[i].1.0 == s.1.0 && table[i].2 >= s.2 {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// Whether every stamp of `readers` is reached in `table`.
+fn all_reached_exec(readers: &Vec<Stamp>, table: &Vec<Stamp>) -> (yes: bool)
+    ensures
+        yes == all_reached(readers@, table@),
+{
+    let mut k: usize = 0;
+    while k < readers.len()
+        invariant
+            0 <= k <= readers@.len(),
+            forall|j: int| 0 <= j < k ==> reached(#[trigger] readers@[j], table@),
+        decreases readers@.len() - k,
+    {
+        if !reached_exec(readers[k], table) {
+            return false;
+        }
+        k = k + 1;
+    }
+    true
+}
+
+fn hold_is_live(h: Hold, block: BlockId) -> (yes: bool)
+    ensures
+        yes == (h == Hold::Live(block)),
+{
+    match h {
+        Hold::Live(b) => b == block,
+        _ => false,
+    }
+}
+
+fn page_eq(p: Page, q: Page) -> (yes: bool)
+    ensures
+        yes == (p == q),
+{
+    p.arena == q.arena && p.offset == q.offset && p.bytes == q.bytes
+}
+
+/// `post` is `pre` with `allocate(demands)` asked under `pre`'s next number: the question is open
+/// and its one output queued (the waiting demands are stated apart).
+pub open spec fn asked_allocate(pre: ArenasView, post: ArenasView, demands: Seq<Demand>, second: bool) -> bool {
+    &&& post == (ArenasView {
+        question: post.question,
+        next_id: (pre.next_id + 1) as u64,
+        fresh: false,
+        outputs: post.outputs,
+        pending: post.pending,
+        ..pre
+    })
+    &&& pre.next_id < u64::MAX
+    &&& match post.question {
+        Question::Allocate { id, demands: d, second: s } => id == pre.next_id && d@ == demands && s == second,
+        _ => false,
+    }
+    &&& post.outputs.len() == pre.outputs.len() + 1
+    &&& super::seq_extends(pre.outputs, post.outputs)
+    &&& match post.outputs.last() {
+        Output::Allocate(q) => q.spec_id() == pre.next_id && q.spec_demands() == demands,
+        _ => false,
+    }
+}
+
+/// `post` is `pre` with `migrate(unplaced)` asked under `pre`'s next number.
+pub open spec fn asked_migrate(pre: ArenasView, post: ArenasView, unplaced: Seq<Demand>) -> bool {
+    &&& post == (ArenasView { question: post.question, next_id: (pre.next_id + 1) as u64, outputs: post.outputs, ..pre })
+    &&& pre.next_id < u64::MAX
+    &&& match post.question {
+        Question::Migrate { id, unplaced: u } => id == pre.next_id && u@ == unplaced,
+        _ => false,
+    }
+    &&& post.outputs.len() == pre.outputs.len() + 1
+    &&& super::seq_extends(pre.outputs, post.outputs)
+    &&& match post.outputs.last() {
+        Output::Migrate(q) => q.spec_id() == pre.next_id && q.spec_unplaced() == unplaced,
+        _ => false,
+    }
+}
+
+/// Whether the shortage episode waits for nothing more: its moves ended and their sources'
+/// retirements are gone.
+pub open spec fn settled(v: ArenasView) -> bool {
+    match v.question {
+        Question::Waiting { flights, retirements, .. } => flights@.len() == 0 && forall|k: int, i: int|
+            0 <= k < retirements@.len() && 0 <= i < v.retirements.len() ==> (#[trigger] v.retirements[i]).id
+                != #[trigger] retirements@[k],
+        _ => false,
+    }
+}
+
+/// The ledger once numbers ran out: no question is open, nothing waits, and every demand that
+/// would have been asked is reported short.
+pub open spec fn exhausted(pre: ArenasView, post: ArenasView) -> bool {
+    &&& post == (ArenasView { question: Question::Idle, pending: Seq::empty(), outputs: post.outputs, ..pre })
+    &&& pre.next_id == u64::MAX
+    &&& super::seq_extends(pre.outputs, post.outputs)
+    &&& forall|k: int| pre.outputs.len() <= k < post.outputs.len() ==> match #[trigger] post.outputs[k] {
+        Output::Shortage(_) => true,
+        _ => false,
+    }
+}
+
+/// The demands the shortage episode asks for again.
+pub open spec fn waiting_demands(q: Question) -> Seq<Demand> {
+    match q {
+        Question::Waiting { unplaced, .. } => unplaced@,
+        _ => Seq::empty(),
+    }
+}
+
+impl Arenas {
+    pub closed spec fn view(&self) -> ArenasView {
+        ArenasView {
+            owner: self.owner,
+            arenas: Seq::new(self.arenas@.len(), |a: int| self.arenas@[a].view()),
+            completed: self.completed@,
+            writers: self.writers@,
+            retirements: self.retirements@,
+            flights: self.flights@,
+            question: self.question,
+            pending: self.pending.view(),
+            fresh: self.fresh,
+            next_id: self.next_id,
+            refusals: self.refusals,
+            outputs: self.outputs.view(),
+        }
+    }
+
+    /// The invariant of the ledger: [`spec_inv`] of its abstraction, and well-formed queues.
+    pub closed spec fn wf(&self) -> bool {
+        &&& spec_inv(self.view())
+        &&& self.outputs.wf()
+        &&& self.pending.wf()
+    }
+
+    /// The ledger of `owner`'s arenas, each `(index, medium, bytes)`, all free: `None` when two
+    /// share a number or one is not a device's or a host's.
+    pub fn new(owner: QueueId, arenas: &Vec<(u32, Medium, u64)>) -> (res: Option<Arenas>)
+        ensures
+            match res {
+                Some(m) => m.wf() && m.view().owner == owner && m.view().arenas.len() == arenas@.len(),
+                None => true,
+            },
+    {
+        let mut out: Vec<Arena> = Vec::new();
+        let mut i: usize = 0;
+        while i < arenas.len()
+            invariant
+                0 <= i <= arenas@.len(),
+                out@.len() == i,
+                forall|a: int| 0 <= a < out@.len() ==> (#[trigger] out@[a]).held@.len() == 0 && out@[a].owner == owner,
+                forall|a: int, b: int|
+                    #![trigger out@[a], out@[b]]
+                    0 <= a < out@.len() && 0 <= b < out@.len() && a != b ==> out@[a].index != out@[b].index,
+            decreases arenas@.len() - i,
+        {
+            let (index, medium, bytes) = arenas[i];
+            let kind = match medium {
+                Medium::Device => true,
+                Medium::Host => true,
+                Medium::Remote => false,
+            };
+            if !kind {
+                return None;
+            }
+            if position(&out, index).is_some() {
+                return None;
+            }
+            out.push(Arena { index, medium, bytes, owner, held: Vec::new() });
+            i = i + 1;
+        }
+        let m = Arenas {
+            owner,
+            arenas: out,
+            completed: Vec::new(),
+            writers: Vec::new(),
+            retirements: Vec::new(),
+            flights: Vec::new(),
+            question: Question::Idle,
+            pending: FifoQueue::new(),
+            fresh: true,
+            next_id: 0,
+            refusals: 0,
+            outputs: FifoQueue::new(),
+        };
+        proof {
+            let v = m.view();
+            assert forall|a: int, b: int|
+                #![trigger v.arenas[a], v.arenas[b]]
+                0 <= a < v.arenas.len() && 0 <= b < v.arenas.len() && a != b implies v.arenas[a].index != v.arenas[b].index by {
+                assert(v.arenas[a] == m.arenas@[a].view());
+                assert(v.arenas[b] == m.arenas@[b].view());
+            };
+            assert forall|a: int| 0 <= a < v.arenas.len() implies {
+                &&& arena_wf((#[trigger] v.arenas[a]).held, v.arenas[a].bytes)
+                &&& v.arenas[a].owner == v.owner
+            } by {
+                assert(v.arenas[a] == m.arenas@[a].view());
+            };
+        }
+        Some(m)
+    }
+
+    /// The queue pair whose allocator answers for these arenas.
+    pub fn owner(&self) -> (owner: QueueId)
+        ensures
+            owner == self.view().owner,
+    {
+        self.owner
+    }
+
+    /// The arenas, in the order they were stated.
+    pub fn arenas(&self) -> (arenas: &[Arena])
+        ensures
+            arenas@.len() == self.view().arenas.len(),
+            forall|a: int| 0 <= a < arenas@.len() ==> (#[trigger] arenas@[a]).view() == self.view().arenas[a],
+    {
+        self.arenas.as_slice()
+    }
+
+    /// The values refused so far.
+    pub fn refusals(&self) -> (refusals: u64)
+        ensures
+            refusals == self.view().refusals,
+    {
+        self.refusals
+    }
+
+    /// The moves in flight.
+    pub fn flights(&self) -> (flights: &[Flight])
+        ensures
+            flights@ == self.view().flights,
+    {
+        self.flights.as_slice()
+    }
+
+    /// The question the owner's allocator is answering.
+    pub fn question(&self) -> (question: &Question)
+        ensures
+            *question == self.view().question,
+    {
+        &self.question
+    }
+
+    /// Counts `count` refusals and queues their notice.
+    fn refuse(&mut self, count: u64)
+        requires
+            old(self).outputs.wf(),
+            count > 0,
+        ensures
+            final(self).outputs.wf(),
+            final(self).pending == old(self).pending,
+            final(self).view() == (ArenasView {
+                refusals: if old(self).refusals as int + count as int <= u64::MAX as int {
+                    (old(self).refusals + count) as u64
+                } else {
+                    u64::MAX
+                },
+                outputs: old(self).view().outputs.push(Output::spec_refused(count)),
+                ..old(self).view()
+            }),
+    {
+        self.refusals = if self.refusals <= u64::MAX - count { self.refusals + count } else { u64::MAX };
+        self.outputs.push_back(Output::Refused(Refused { count }));
+    }
+
+    /// Every place the arenas hold, for an allocator instance that knows none of them.
+    fn snapshot(&self) -> Vec<Page> {
+        let mut pages: Vec<Page> = Vec::new();
+        let mut a: usize = 0;
+        while a < self.arenas.len()
+            decreases self.arenas@.len() - a,
+        {
+            let mut k: usize = 0;
+            while k < self.arenas[a].held.len()
+                invariant
+                    a < self.arenas@.len(),
+                decreases self.arenas@[a as int].held@.len() - k,
+            {
+                pages.push(page_of_exec(self.arenas[a].index, self.arenas[a].held[k]));
+                k = k + 1;
+            }
+            a = a + 1;
+        }
+        pages
+    }
+
+    /// Asks `allocate(demands)` under the next number, and reports them short once numbers ran
+    /// out.
+    fn ask(&mut self, demands: Vec<Demand>, second: bool)
+        requires
+            old(self).outputs.wf(),
+            old(self).pending.wf(),
+        ensures
+            final(self).outputs.wf(),
+            final(self).pending.wf(),
+            old(self).next_id < u64::MAX ==> asked_allocate(old(self).view(), final(self).view(), demands@, second)
+                && final(self).view().pending == old(self).view().pending,
+            old(self).next_id == u64::MAX ==> exhausted(old(self).view(), final(self).view()),
+    {
+        if self.next_id == u64::MAX {
+            self.shorten(demands);
+            return;
+        }
+        let id = self.next_id;
+        let held = if self.fresh { Some(self.snapshot()) } else { None };
+        self.question = Question::Allocate { id, demands: copy_demands(&demands), second };
+        self.next_id = id + 1;
+        self.fresh = false;
+        self.outputs.push_back(Output::Allocate(Allocate { id, owner: self.owner, demands, held }));
+    }
+
+
+    /// Reports `demands` and every waiting demand short, and closes the question: numbers ran out.
+    fn shorten(&mut self, demands: Vec<Demand>)
+        requires
+            old(self).outputs.wf(),
+            old(self).pending.wf(),
+        ensures
+            final(self).outputs.wf(),
+            final(self).pending.wf(),
+            old(self).next_id == u64::MAX ==> exhausted(old(self).view(), final(self).view()),
+    {
+        let ghost pre = self.view();
+        self.outputs.push_back(Output::Shortage(Shortage { owner: self.owner, unplaced: demands }));
+        self.question = Question::Idle;
+        while !self.pending.is_empty()
+            invariant
+                self.outputs.wf(),
+                self.pending.wf(),
+                self.view() == (ArenasView { question: Question::Idle, pending: self.view().pending, outputs: self.view().outputs, ..pre }),
+                super::seq_extends(pre.outputs, self.view().outputs),
+                forall|k: int| pre.outputs.len() <= k < self.view().outputs.len() ==> match #[trigger] self.view().outputs[k] {
+                    Output::Shortage(_) => true,
+                    _ => false,
+                },
+            decreases self.pending.view().len(),
+        {
+            if let Some(waiting) = self.pending.pop_front() {
+                self.outputs.push_back(Output::Shortage(Shortage { owner: self.owner, unplaced: waiting }));
+            }
+        }
+        proof {
+            assert(self.view().pending =~= Seq::empty());
+        }
+    }
+}
+
+/// The invariant holds of a ledger whose arenas, retirements and moves are those of one that
+/// holds it, whose question is numbered below its next number, and that waits for nothing while
+/// idle.
+proof fn lemma_inv_kept(pre: ArenasView, post: ArenasView)
+    requires
+        spec_inv(pre),
+        post.owner == pre.owner,
+        post.arenas == pre.arenas,
+        post.retirements == pre.retirements,
+        post.flights == pre.flights,
+        pre.next_id <= post.next_id,
+        question_below(post.question, post.next_id),
+        is_idle(post.question) ==> post.pending.len() == 0,
+    ensures
+        spec_inv(post),
+{
+    assert forall|i: int| 0 <= i < post.retirements.len() implies (#[trigger] post.retirements[i]).id < post.next_id by {
+        assert(pre.retirements[i].id < pre.next_id);
+    };
+    assert forall|j: int| 0 <= j < post.flights.len() implies (#[trigger] post.flights[j]).id < post.next_id by {
+        assert(pre.flights[j].id < pre.next_id);
+    };
+}
+
+/// The ledger's invariant but its question's holds of a ledger whose arenas, retirements and
+/// moves are those of one that holds the invariant.
+proof fn lemma_ledger_kept(pre: ArenasView, post: ArenasView)
+    requires
+        spec_inv(pre),
+        post.owner == pre.owner,
+        post.arenas == pre.arenas,
+        post.retirements == pre.retirements,
+        post.flights == pre.flights,
+        pre.next_id <= post.next_id,
+        question_below(post.question, post.next_id),
+    ensures
+        spec_arenas_wf(post),
+        spec_ids_wf(post),
+        spec_flights_wf(post),
+        spec_holds_wf(post),
+{
+    assert forall|i: int| 0 <= i < post.retirements.len() implies (#[trigger] post.retirements[i]).id < post.next_id by {
+        assert(pre.retirements[i].id < pre.next_id);
+    };
+    assert forall|j: int| 0 <= j < post.flights.len() implies (#[trigger] post.flights[j]).id < post.next_id by {
+        assert(pre.flights[j].id < pre.next_id);
+    };
+}
+
+/// A step that keeps every retirement keeps the retirements as `spec_records` states.
+proof fn lemma_records_same(pre: ArenasView, post: ArenasView, input: Input)
+    requires
+        post.retirements == pre.retirements,
+    ensures
+        spec_records(pre, post, input),
+{
+    assert forall|i: int| 0 <= i < pre.retirements.len() implies post.retirements.contains(
+        #[trigger] pre.retirements[i],
+    ) by {
+        assert(post.retirements[i] == pre.retirements[i]);
+    };
+    assert forall|k: int| 0 <= k < post.retirements.len() implies pre.retirements.contains(
+        #[trigger] post.retirements[k],
+    ) by {
+        assert(post.retirements[k] == pre.retirements[k]);
+    };
+}
+
+/// Ranges at the places of the ranges of an arena that keeps I1 keep it.
+proof fn lemma_same_places(s: Seq<Held>, t: Seq<Held>, bytes: u64)
+    requires
+        arena_wf(s, bytes),
+        t.len() == s.len(),
+        forall|k: int|
+            0 <= k < s.len() ==> (#[trigger] t[k]).offset == s[k].offset && t[k].bytes == s[k].bytes && t[k].align
+                == s[k].align,
+    ensures
+        arena_wf(t, bytes),
+{
+    assert forall|i: int, j: int| #![trigger t[i], t[j]] 0 <= i < j < t.len() implies held_end(t[i]) <= t[j].offset as int by {
+        assert(held_end(s[i]) <= s[j].offset as int);
+    };
+    assert forall|i: int| 0 <= i < t.len() implies within(#[trigger] t[i], bytes) && t[i].bytes > 0 by {
+        assert(within(s[i], bytes) && s[i].bytes > 0);
+    };
+}
+
+/// The range a page names in an arena that keeps I1 is the one at its offset.
+proof fn lemma_holds_at(v: ArenasView, p: Page, h: Hold, a: int, k: int)
+    requires
+        spec_arenas_wf(v),
+        holds(v, p, h),
+        at_arena(v, a, p.arena),
+        0 <= k < v.arenas[a].held.len(),
+        v.arenas[a].held[k].offset == p.offset,
+    ensures
+        v.arenas[a].held[k].bytes == p.bytes,
+        v.arenas[a].held[k].hold == h,
+{
+    let (b, j) = choose|b: int, j: int|
+        #![trigger v.arenas[b].held[j]]
+        at_arena(v, b, p.arena) && 0 <= j < v.arenas[b].held.len() && v.arenas[b].held[j].offset == p.offset
+            && v.arenas[b].held[j].bytes == p.bytes && v.arenas[b].held[j].hold == h;
+    lemma_arena_unique(v, a, b, p.arena);
+    assert(arena_wf(v.arenas[a].held, v.arenas[a].bytes));
+    lemma_ordered_unique(v.arenas[a].held, j, k);
+}
+
+/// The range `x` at position `(a, k)` is the live page of `block` the arena held there before,
+/// retired under `rid` by a release that names it while it does not move.
+pub open spec fn retired_here(pre: ArenasView, a: int, k: int, x: Held, block: BlockId, pages: Seq<Page>, rid: u64) -> bool {
+    let e = pre.arenas[a].held[k];
+    &&& x.offset == e.offset
+    &&& x.bytes == e.bytes
+    &&& x.align == e.align
+    &&& e.hold == Hold::Live(block)
+    &&& x.hold == Hold::Retired { retirement: rid }
+    &&& pages.contains(page_of(pre.arenas[a].index, e))
+    &&& !moving_from(pre, page_of(pre.arenas[a].index, e))
+}
+
+/// The ledger partway through a release of `block`'s `pages` under the retirement `rid`.
+pub open spec fn released(
+    pre: ArenasView,
+    cur: ArenasView,
+    block: BlockId,
+    pages: Seq<Page>,
+    after: Seq<Stamp>,
+    rid: u64,
+) -> bool {
+    &&& cur == (ArenasView {
+        arenas: cur.arenas,
+        retirements: cur.retirements,
+        flights: cur.flights,
+        next_id: (rid + 1) as u64,
+        ..pre
+    })
+    &&& cur.retirements.len() == pre.retirements.len() + 1
+    &&& forall|i: int| 0 <= i < pre.retirements.len() ==> #[trigger] cur.retirements[i] == pre.retirements[i]
+    &&& cur.retirements.last().id == rid
+    &&& cur.retirements.last().readers@ == after
+    &&& cur.arenas.len() == pre.arenas.len()
+    &&& forall|a: int| 0 <= a < pre.arenas.len() ==> {
+        &&& (#[trigger] cur.arenas[a]).index == pre.arenas[a].index
+        &&& cur.arenas[a].medium == pre.arenas[a].medium
+        &&& cur.arenas[a].bytes == pre.arenas[a].bytes
+        &&& cur.arenas[a].owner == pre.arenas[a].owner
+        &&& cur.arenas[a].held.len() == pre.arenas[a].held.len()
+    }
+    &&& forall|a: int, k: int|
+        #![trigger cur.arenas[a].held[k]]
+        0 <= a < pre.arenas.len() && 0 <= k < pre.arenas[a].held.len() ==> cur.arenas[a].held[k]
+            == pre.arenas[a].held[k] || retired_here(pre, a, k, cur.arenas[a].held[k], block, pages, rid)
+    &&& cur.flights.len() == pre.flights.len()
+    &&& forall|j: int| 0 <= j < pre.flights.len() ==> #[trigger] cur.flights[j] == pre.flights[j] || marked(
+        pre.flights[j],
+        cur.flights[j],
+        block,
+        pages,
+        after,
+    )
+}
+
+/// Marking the move from a released page keeps the release's progress.
+proof fn lemma_released_mark(
+    pre: ArenasView,
+    cur: ArenasView,
+    next: ArenasView,
+    block: BlockId,
+    pages: Seq<Page>,
+    after: Seq<Stamp>,
+    rid: u64,
+    j: int,
+)
+    requires
+        released(pre, cur, block, pages, after, rid),
+        0 <= j < pre.flights.len(),
+        cur.flights[j] == pre.flights[j],
+        pre.flights[j].released.is_none(),
+        pre.flights[j].block == block,
+        pages.contains(pre.flights[j].from),
+        next == (ArenasView { flights: next.flights, ..cur }),
+        next.flights.len() == cur.flights.len(),
+        forall|jj: int| 0 <= jj < cur.flights.len() && jj != j ==> #[trigger] next.flights[jj] == cur.flights[jj],
+        next.flights[j].id == cur.flights[j].id,
+        next.flights[j].block == cur.flights[j].block,
+        next.flights[j].from == cur.flights[j].from,
+        next.flights[j].to == cur.flights[j].to,
+        next.flights[j].align == cur.flights[j].align,
+        match next.flights[j].released {
+            Some(rs) => rs@ == after,
+            None => false,
+        },
+    ensures
+        released(pre, next, block, pages, after, rid),
+{
+    assert(marked(pre.flights[j], next.flights[j], block, pages, after));
+    assert forall|jj: int| 0 <= jj < pre.flights.len() implies #[trigger] next.flights[jj] == pre.flights[jj] || marked(
+        pre.flights[jj],
+        next.flights[jj],
+        block,
+        pages,
+        after,
+    ) by {
+        if jj != j {
+            assert(next.flights[jj] == cur.flights[jj]);
+        }
+    };
+}
+
+/// Retiring a released live page keeps the release's progress.
+proof fn lemma_released_set(
+    pre: ArenasView,
+    cur: ArenasView,
+    next: ArenasView,
+    block: BlockId,
+    pages: Seq<Page>,
+    after: Seq<Stamp>,
+    rid: u64,
+    a: int,
+    k: int,
+)
+    requires
+        released(pre, cur, block, pages, after, rid),
+        0 <= a < pre.arenas.len(),
+        0 <= k < pre.arenas[a].held.len(),
+        cur.arenas[a].held[k] == pre.arenas[a].held[k],
+        pre.arenas[a].held[k].hold == Hold::Live(block),
+        pages.contains(page_of(pre.arenas[a].index, pre.arenas[a].held[k])),
+        !moving_from(pre, page_of(pre.arenas[a].index, pre.arenas[a].held[k])),
+        next == (ArenasView { arenas: next.arenas, ..cur }),
+        next.arenas.len() == cur.arenas.len(),
+        forall|b: int| 0 <= b < cur.arenas.len() && b != a ==> #[trigger] next.arenas[b] == cur.arenas[b],
+        next.arenas[a] == (ArenaView {
+            held: cur.arenas[a].held.update(
+                k,
+                Held {
+                    offset: pre.arenas[a].held[k].offset,
+                    bytes: pre.arenas[a].held[k].bytes,
+                    align: pre.arenas[a].held[k].align,
+                    hold: Hold::Retired { retirement: rid },
+                },
+            ),
+            ..cur.arenas[a]
+        }),
+    ensures
+        released(pre, next, block, pages, after, rid),
+{
+    assert forall|b: int, kk: int|
+        #![trigger next.arenas[b].held[kk]]
+        0 <= b < pre.arenas.len() && 0 <= kk < pre.arenas[b].held.len() implies next.arenas[b].held[kk]
+        == pre.arenas[b].held[kk] || retired_here(pre, b, kk, next.arenas[b].held[kk], block, pages, rid) by {
+        if b != a {
+            assert(next.arenas[b] == cur.arenas[b]);
+            assert(cur.arenas[b].held[kk] == pre.arenas[b].held[kk] || retired_here(pre, b, kk, cur.arenas[b].held[kk], block, pages, rid));
+        } else if kk != k {
+            assert(next.arenas[b].held[kk] == cur.arenas[b].held[kk]);
+            assert(cur.arenas[b].held[kk] == pre.arenas[b].held[kk] || retired_here(pre, b, kk, cur.arenas[b].held[kk], block, pages, rid));
+        }
+    };
+    assert forall|b: int| 0 <= b < pre.arenas.len() implies {
+        &&& (#[trigger] next.arenas[b]).index == pre.arenas[b].index
+        &&& next.arenas[b].medium == pre.arenas[b].medium
+        &&& next.arenas[b].bytes == pre.arenas[b].bytes
+        &&& next.arenas[b].owner == pre.arenas[b].owner
+        &&& next.arenas[b].held.len() == pre.arenas[b].held.len()
+    } by {
+        if b != a {
+            assert(next.arenas[b] == cur.arenas[b]);
+        }
+    };
+}
+
+/// `post` holds the arenas, retirements and moves `done` holds.
+pub open spec fn same_ledger(done: ArenasView, post: ArenasView) -> bool {
+    &&& post.arenas == done.arenas
+    &&& post.retirements == done.retirements
+    &&& post.flights == done.flights
+}
+
+/// I1 after a release: every range is at a place the arena held.
+proof fn lemma_release_wf(
+    pre: ArenasView,
+    done: ArenasView,
+    post: ArenasView,
+    block: BlockId,
+    pages: Seq<Page>,
+    after: Seq<Stamp>,
+    rid: u64,
+)
+    requires
+        spec_arenas_wf(pre),
+        released(pre, done, block, pages, after, rid),
+        same_ledger(done, post),
+        post.owner == pre.owner,
+    ensures
+        spec_arenas_wf(post),
+{
+    assert forall|a: int| 0 <= a < post.arenas.len() implies {
+        &&& arena_wf((#[trigger] post.arenas[a]).held, post.arenas[a].bytes)
+        &&& post.arenas[a].owner == post.owner
+    } by {
+        assert(arena_wf(pre.arenas[a].held, pre.arenas[a].bytes));
+        assert forall|k: int| 0 <= k < pre.arenas[a].held.len() implies (#[trigger] post.arenas[a].held[k]).offset
+            == pre.arenas[a].held[k].offset && post.arenas[a].held[k].bytes == pre.arenas[a].held[k].bytes
+            && post.arenas[a].held[k].align == pre.arenas[a].held[k].align by {
+            assert(post.arenas[a].held[k] == pre.arenas[a].held[k] || retired_here(pre, a, k, post.arenas[a].held[k], block, pages, rid));
+        };
+        lemma_same_places(pre.arenas[a].held, post.arenas[a].held, pre.arenas[a].bytes);
+    };
+    assert forall|a: int, b: int|
+        #![trigger post.arenas[a], post.arenas[b]]
+        0 <= a < post.arenas.len() && 0 <= b < post.arenas.len() && a != b implies post.arenas[a].index
+        != post.arenas[b].index by {
+        assert(pre.arenas[a].index != pre.arenas[b].index);
+    };
+}
+
+/// What a release does to each range: kept, or a released live page retired at its place.
+proof fn lemma_release_kept(
+    pre: ArenasView,
+    done: ArenasView,
+    post: ArenasView,
+    block: BlockId,
+    pages: Vec<Page>,
+    after: Vec<Stamp>,
+    rid: u64,
+)
+    requires
+        released(pre, done, block, pages@, after@, rid),
+        same_ledger(done, post),
+    ensures
+        spec_kept(pre, post, Input::Release { block, pages, after }),
+        spec_fresh(pre, post, Input::Release { block, pages, after }),
+{
+    let input = Input::Release { block, pages, after };
+    let last = pre.retirements.len() as int;
+    assert(post.retirements[last].id == rid && post.retirements[last].readers@ == after@);
+    assert(retired_with(post, rid, after@));
+    assert forall|a: int, i: int|
+        #![trigger pre.arenas[a].held[i]]
+        0 <= a < pre.arenas.len() && 0 <= i < pre.arenas[a].held.len() implies kept_one(
+        pre,
+        post,
+        input,
+        a,
+        pre.arenas[a].held[i],
+    ) by {
+        let e = pre.arenas[a].held[i];
+        let x = post.arenas[a].held[i];
+        if x == e {
+            assert(post.arenas[a].held.contains(e));
+        } else {
+            assert(retired_here(pre, a, i, x, block, pages@, rid));
+            assert(turn(pre, post, input, page_of(pre.arenas[a].index, e), e.hold, x.hold));
+        }
+    };
+    assert forall|a: int, k: int|
+        #![trigger post.arenas[a].held[k]]
+        0 <= a < post.arenas.len() && 0 <= k < post.arenas[a].held.len() implies starts_in(
+        pre.arenas[a].held,
+        post.arenas[a].held[k].offset,
+    ) by {
+        assert(post.arenas[a].held[k] == pre.arenas[a].held[k] || retired_here(pre, a, k, post.arenas[a].held[k], block, pages@, rid));
+        assert(pre.arenas[a].held[k].offset == post.arenas[a].held[k].offset);
+    };
+}
+
+/// A release's retirement is numbered apart from every other number.
+proof fn lemma_release_ids(
+    pre: ArenasView,
+    done: ArenasView,
+    post: ArenasView,
+    block: BlockId,
+    pages: Vec<Page>,
+    after: Vec<Stamp>,
+    rid: u64,
+)
+    requires
+        spec_ids_wf(pre),
+        released(pre, done, block, pages@, after@, rid),
+        same_ledger(done, post),
+        rid == pre.next_id,
+        post.next_id == (rid + 1) as u64,
+        rid < u64::MAX,
+        post.question == pre.question,
+    ensures
+        spec_ids_wf(post),
+        spec_records(pre, post, Input::Release { block, pages, after }),
+{
+    let last = pre.retirements.len() as int;
+    assert(post.retirements[last].id == rid);
+    assert forall|i: int| 0 <= i < pre.retirements.len() implies post.retirements.contains(
+        #[trigger] pre.retirements[i],
+    ) by {
+        assert(post.retirements[i] == pre.retirements[i]);
+    };
+    assert forall|k: int| 0 <= k < post.retirements.len() implies {
+        ||| pre.retirements.contains(#[trigger] post.retirements[k])
+        ||| post.retirements[k].id >= pre.next_id
+    } by {
+        if k < last {
+            assert(post.retirements[k] == pre.retirements[k]);
+        }
+    };
+    assert forall|i: int| 0 <= i < post.retirements.len() implies (#[trigger] post.retirements[i]).id < post.next_id by {
+        if i < last {
+            assert(post.retirements[i] == pre.retirements[i]);
+        }
+    };
+    assert forall|i: int, k: int|
+        #![trigger post.retirements[i], post.retirements[k]]
+        0 <= i < post.retirements.len() && 0 <= k < post.retirements.len() && i != k implies post.retirements[i].id
+        != post.retirements[k].id by {
+        if i < last && k < last {
+            assert(post.retirements[i] == pre.retirements[i] && post.retirements[k] == pre.retirements[k]);
+        } else if i < last {
+            assert(post.retirements[i] == pre.retirements[i]);
+        } else if k < last {
+            assert(post.retirements[k] == pre.retirements[k]);
+        }
+    };
+    assert forall|j: int| 0 <= j < post.flights.len() implies (#[trigger] post.flights[j]).id < post.next_id by {
+        assert(post.flights[j] == pre.flights[j] || marked(pre.flights[j], post.flights[j], block, pages@, after@));
+        assert(pre.flights[j].id < pre.next_id);
+    };
+    assert forall|j: int, k: int|
+        #![trigger post.flights[j], post.flights[k]]
+        0 <= j < post.flights.len() && 0 <= k < post.flights.len() && j != k implies post.flights[j].id
+        != post.flights[k].id && post.flights[j].from != post.flights[k].from by {
+        assert(post.flights[j] == pre.flights[j] || marked(pre.flights[j], post.flights[j], block, pages@, after@));
+        assert(post.flights[k] == pre.flights[k] || marked(pre.flights[k], post.flights[k], block, pages@, after@));
+        assert(pre.flights[j].id != pre.flights[k].id && pre.flights[j].from != pre.flights[k].from);
+    };
+    assert forall|i: int, j: int|
+        #![trigger post.retirements[i], post.flights[j]]
+        0 <= i < post.retirements.len() && 0 <= j < post.flights.len() implies post.retirements[i].id
+        != post.flights[j].id by {
+        assert(post.flights[j] == pre.flights[j] || marked(pre.flights[j], post.flights[j], block, pages@, after@));
+        assert(pre.flights[j].id < pre.next_id);
+        if i < last {
+            assert(post.retirements[i] == pre.retirements[i]);
+            assert(pre.retirements[i].id != pre.flights[j].id);
+        }
+    };
+}
+
+/// After a release, a move's source and destination are held for it, a retired range waits for a
+/// retirement, and a moving range for its move.
+proof fn lemma_release_moves(
+    pre: ArenasView,
+    done: ArenasView,
+    post: ArenasView,
+    block: BlockId,
+    pages: Seq<Page>,
+    after: Seq<Stamp>,
+    rid: u64,
+)
+    requires
+        spec_flights_wf(pre),
+        spec_holds_wf(pre),
+        released(pre, done, block, pages, after, rid),
+        same_ledger(done, post),
+    ensures
+        spec_flights_wf(post),
+        spec_holds_wf(post),
+{
+    let last = pre.retirements.len() as int;
+    assert forall|j: int| 0 <= j < post.flights.len() implies {
+        &&& holds(post, (#[trigger] post.flights[j]).from, Hold::Live(post.flights[j].block))
+        &&& match post.flights[j].to {
+            Location::Page(q) => holds(post, q, Hold::Moving { move_id: post.flights[j].id }),
+            Location::Tier(_) => true,
+        }
+    } by {
+        let fl = pre.flights[j];
+        assert(post.flights[j] == fl || marked(fl, post.flights[j], block, pages, after));
+        assert(post.flights[j].from == fl.from && post.flights[j].block == fl.block && post.flights[j].to == fl.to
+            && post.flights[j].id == fl.id);
+        assert(holds(pre, fl.from, Hold::Live(fl.block)));
+        let (a, k) = choose|a: int, k: int|
+            #![trigger pre.arenas[a].held[k]]
+            at_arena(pre, a, fl.from.arena) && 0 <= k < pre.arenas[a].held.len() && pre.arenas[a].held[k].offset
+                == fl.from.offset && pre.arenas[a].held[k].bytes == fl.from.bytes && pre.arenas[a].held[k].hold
+                == Hold::Live(fl.block);
+        assert(page_of(pre.arenas[a].index, pre.arenas[a].held[k]) == fl.from);
+        assert(moving_from(pre, fl.from));
+        assert(post.arenas[a].held[k] == pre.arenas[a].held[k] || retired_here(pre, a, k, post.arenas[a].held[k], block, pages, rid));
+        assert(post.arenas[a].held[k] == pre.arenas[a].held[k]);
+        assert(at_arena(post, a, fl.from.arena));
+        match fl.to {
+            Location::Page(q) => {
+                assert(holds(pre, q, Hold::Moving { move_id: fl.id }));
+                let (b, m) = choose|b: int, m: int|
+                    #![trigger pre.arenas[b].held[m]]
+                    at_arena(pre, b, q.arena) && 0 <= m < pre.arenas[b].held.len() && pre.arenas[b].held[m].offset
+                        == q.offset && pre.arenas[b].held[m].bytes == q.bytes && pre.arenas[b].held[m].hold
+                        == Hold::Moving { move_id: fl.id };
+                assert(post.arenas[b].held[m] == pre.arenas[b].held[m] || retired_here(pre, b, m, post.arenas[b].held[m], block, pages, rid));
+                assert(post.arenas[b].held[m] == pre.arenas[b].held[m]);
+                assert(at_arena(post, b, q.arena));
+            },
+            Location::Tier(_) => {},
+        }
+    };
+    assert forall|a: int, k: int|
+        #![trigger post.arenas[a].held[k]]
+        0 <= a < post.arenas.len() && 0 <= k < post.arenas[a].held.len() implies match post.arenas[a].held[k].hold {
+        Hold::Retired { retirement } => exists|i: int|
+            0 <= i < post.retirements.len() && (#[trigger] post.retirements[i]).id == retirement,
+        Hold::Moving { move_id } => exists|j: int|
+            0 <= j < post.flights.len() && (#[trigger] post.flights[j]).id == move_id && post.flights[j].to
+                == Location::Page(page_of(post.arenas[a].index, post.arenas[a].held[k])),
+        Hold::Live(_) => true,
+    } by {
+        let x = post.arenas[a].held[k];
+        if x == pre.arenas[a].held[k] {
+            match x.hold {
+                Hold::Retired { retirement } => {
+                    let i = choose|i: int| 0 <= i < pre.retirements.len() && (#[trigger] pre.retirements[i]).id == retirement;
+                    assert(post.retirements[i] == pre.retirements[i]);
+                },
+                Hold::Moving { move_id } => {
+                    let j = choose|j: int|
+                        0 <= j < pre.flights.len() && (#[trigger] pre.flights[j]).id == move_id && pre.flights[j].to
+                            == Location::Page(page_of(pre.arenas[a].index, pre.arenas[a].held[k]));
+                    assert(post.flights[j] == pre.flights[j] || marked(pre.flights[j], post.flights[j], block, pages, after));
+                    assert(post.flights[j].id == pre.flights[j].id && post.flights[j].to == pre.flights[j].to);
+                },
+                Hold::Live(_) => {},
+            }
+        } else {
+            assert(retired_here(pre, a, k, x, block, pages, rid));
+            assert(post.retirements[last].id == rid);
+        }
+    };
+}
+
+/// A release that ran to its end is a step of the ledger, and keeps its invariant.
+proof fn lemma_release_done(
+    pre: ArenasView,
+    done: ArenasView,
+    post: ArenasView,
+    block: BlockId,
+    pages: Vec<Page>,
+    after: Vec<Stamp>,
+    rid: u64,
+)
+    requires
+        spec_inv(pre),
+        released(pre, done, block, pages@, after@, rid),
+        rid == pre.next_id,
+        rid < u64::MAX,
+        post == (ArenasView { refusals: post.refusals, outputs: post.outputs, ..done }),
+        done.refusals <= post.refusals,
+        super::seq_extends(done.outputs, post.outputs),
+        forall|k: int| done.outputs.len() <= k < post.outputs.len() ==> match #[trigger] post.outputs[k] {
+            Output::Refused(r) => r.spec_count() > 0,
+            _ => false,
+        },
+    ensures
+        spec_inv(post),
+        spec_take(pre, post, Input::Release { block, pages, after }),
+{
+    let input = Input::Release { block, pages, after };
+    lemma_release_wf(pre, done, post, block, pages@, after@, rid);
+    lemma_release_kept(pre, done, post, block, pages, after, rid);
+    lemma_release_ids(pre, done, post, block, pages, after, rid);
+    lemma_release_moves(pre, done, post, block, pages@, after@, rid);
+    assert forall|k: int| pre.outputs.len() <= k < post.outputs.len() implies emitted_one(
+        pre,
+        post,
+        input,
+        #[trigger] post.outputs[k],
+    ) by {
+        match post.outputs[k] {
+            Output::Refused(r) => {},
+            _ => {},
+        }
+    };
+}
+
+/// The arena at position `b` of `cur` is the one of `pre` without its ranges retired under `due`.
+pub open spec fn compacted_arena(pre: ArenasView, cur: ArenasView, b: int, due: Seq<u64>) -> bool {
+    &&& cur.arenas[b].index == pre.arenas[b].index
+    &&& cur.arenas[b].medium == pre.arenas[b].medium
+    &&& cur.arenas[b].bytes == pre.arenas[b].bytes
+    &&& cur.arenas[b].owner == pre.arenas[b].owner
+    &&& arena_wf(cur.arenas[b].held, cur.arenas[b].bytes)
+    &&& forall|x: Held| #[trigger] cur.arenas[b].held.contains(x) <==> (pre.arenas[b].held.contains(x) && !is_due(x.hold, due))
+    &&& forall|x: Held|
+        #![trigger pre.arenas[b].held.contains(x)]
+        pre.arenas[b].held.contains(x) && is_due(x.hold, due) ==> free_in(cur.arenas[b].held, x.offset as int, x.bytes as int)
+}
+
+/// `due` numbers exactly the retirements of `pre` whose readers `s0`'s completed words reach, and
+/// `s0` is `pre` with the group's completed word raised.
+pub open spec fn advanced_due(
+    pre: ArenasView,
+    s0: ArenasView,
+    due: Seq<u64>,
+    client: ClientId,
+    group: GroupId,
+    completed: u64,
+) -> bool {
+    &&& s0 == (ArenasView { completed: s0.completed, ..pre })
+    &&& raised(pre.completed, s0.completed, client, group, completed)
+    &&& forall|r: u64| #[trigger] due.contains(r) <==> exists|k: int|
+        0 <= k < pre.retirements.len() && (#[trigger] pre.retirements[k]).id == r && all_reached(
+            pre.retirements[k].readers@,
+            s0.completed,
+        )
+}
+
+/// Every arena of `s1` is `pre`'s without its ranges retired under `due`.
+pub open spec fn advanced_arenas(pre: ArenasView, s1: ArenasView, due: Seq<u64>) -> bool {
+    &&& s1.arenas.len() == pre.arenas.len()
+    &&& forall|b: int| 0 <= b < pre.arenas.len() ==> compacted_arena(pre, s1, b, due)
+}
+
+/// The retirements of `s1` are `pre`'s but those numbered in `due`, under distinct numbers.
+pub open spec fn advanced_records(pre: ArenasView, s1: ArenasView, due: Seq<u64>) -> bool {
+    &&& forall|x: Retirement| #[trigger] s1.retirements.contains(x) <==> (pre.retirements.contains(x) && !due.contains(x.id))
+    &&& forall|m: int, n: int|
+        #![trigger s1.retirements[m], s1.retirements[n]]
+        0 <= m < s1.retirements.len() && 0 <= n < s1.retirements.len() && m != n ==> s1.retirements[m].id
+            != s1.retirements[n].id
+}
+
+/// The page is the page of a range of `pre` retired under `due`.
+pub open spec fn taken(pre: ArenasView, due: Seq<u64>, p: Page) -> bool {
+    exists|b: int, x: Held|
+        #![trigger pre.arenas[b].held.contains(x)]
+        0 <= b < pre.arenas.len() && pre.arenas[b].held.contains(x) && is_due(x.hold, due) && p == page_of(
+            pre.arenas[b].index,
+            x,
+        )
+}
+
+/// The outputs of `s1` after `pre`'s are a `Deallocate` of the pages of ranges retired under `due`,
+/// and every such page is in one.
+pub open spec fn advanced_outputs(pre: ArenasView, s1: ArenasView, due: Seq<u64>) -> bool {
+    &&& super::seq_extends(pre.outputs, s1.outputs)
+    &&& forall|k: int| pre.outputs.len() <= k < s1.outputs.len() ==> match #[trigger] s1.outputs[k] {
+        Output::Deallocate(d) => forall|j: int| 0 <= j < d.spec_pages().len() ==> taken(pre, due, #[trigger] d.spec_pages()[j]),
+        _ => false,
+    }
+    &&& forall|b: int, x: Held|
+        0 <= b < pre.arenas.len() && #[trigger] pre.arenas[b].held.contains(x) && is_due(x.hold, due) ==> deallocated(
+            pre,
+            s1,
+            page_of(pre.arenas[b].index, x),
+        )
+}
+
+/// The ledger `s1` after an `Advance` raised `pre`'s completed words (into `s0`) and returned the
+/// ranges of the retirements `due`, those whose readers it reached.
+pub open spec fn advanced(
+    pre: ArenasView,
+    s0: ArenasView,
+    s1: ArenasView,
+    due: Seq<u64>,
+    client: ClientId,
+    group: GroupId,
+    completed: u64,
+) -> bool {
+    &&& advanced_due(pre, s0, due, client, group, completed)
+    &&& s1 == (ArenasView { arenas: s1.arenas, retirements: s1.retirements, outputs: s1.outputs, ..s0 })
+    &&& advanced_arenas(pre, s1, due)
+    &&& advanced_records(pre, s1, due)
+    &&& advanced_outputs(pre, s1, due)
+}
+
+/// The ledger after an `Advance` took the due ranges out of its arenas (`sc`), dropped the due
+/// retirements (`sr`), and queued the `Deallocate` of the pages it took out, if any (`s1`).
+proof fn lemma_advance_freed(
+    pre: ArenasView,
+    s0: ArenasView,
+    sc: ArenasView,
+    sr: ArenasView,
+    s1: ArenasView,
+    due: Seq<u64>,
+    pages: Seq<Page>,
+    client: ClientId,
+    group: GroupId,
+    completed: u64,
+)
+    requires
+        advanced_due(pre, s0, due, client, group, completed),
+        sc == (ArenasView { arenas: sc.arenas, ..s0 }),
+        advanced_arenas(s0, sc, due),
+        forall|p: Page| #[trigger] pages.contains(p) ==> exists|b: int, x: Held|
+            0 <= b < s0.arenas.len() && s0.arenas[b].held.contains(x) && is_due(x.hold, due) && p == page_of(
+                s0.arenas[b].index,
+                x,
+            ),
+        forall|b: int, x: Held|
+            0 <= b < s0.arenas.len() && s0.arenas[b].held.contains(x) && is_due(x.hold, due) ==> #[trigger] pages.contains(
+                page_of(s0.arenas[b].index, x),
+            ),
+        sr == (ArenasView { retirements: sr.retirements, ..sc }),
+        advanced_records(sc, sr, due),
+        s1 == (ArenasView { outputs: s1.outputs, ..sr }),
+        pages.len() == 0 ==> s1.outputs == sr.outputs,
+        pages.len() > 0 ==> s1.outputs == sr.outputs.push(s1.outputs.last()) && match s1.outputs.last() {
+            Output::Deallocate(d) => d.spec_pages() == pages,
+            _ => false,
+        },
+    ensures
+        advanced(pre, s0, s1, due, client, group, completed),
+{
+    assert(s0.arenas == pre.arenas);
+    assert(sc.retirements == pre.retirements);
+    assert forall|b: int| 0 <= b < pre.arenas.len() implies compacted_arena(pre, s1, b, due) by {
+        assert(compacted_arena(s0, sc, b, due));
+        assert(s0.arenas[b] == pre.arenas[b]);
+        assert(s1.arenas[b] == sc.arenas[b]);
+    };
+    assert forall|k: int| pre.outputs.len() <= k < s1.outputs.len() implies match #[trigger] s1.outputs[k] {
+        Output::Deallocate(d) => forall|j: int| 0 <= j < d.spec_pages().len() ==> taken(pre, due, #[trigger] d.spec_pages()[j]),
+        _ => false,
+    } by {
+        assert(pages.len() > 0);
+        assert(k == pre.outputs.len());
+        assert(s1.outputs[k] == s1.outputs.last());
+        match s1.outputs[k] {
+            Output::Deallocate(d) => {
+                assert(d.spec_pages() == pages);
+                assert forall|j: int| 0 <= j < d.spec_pages().len() implies taken(pre, due, #[trigger] d.spec_pages()[j]) by {
+                    let p = pages[j];
+                    assert(pages.contains(p));
+                    let (b, x) = choose|b: int, x: Held|
+                        0 <= b < s0.arenas.len() && s0.arenas[b].held.contains(x) && is_due(x.hold, due) && p == page_of(
+                            s0.arenas[b].index,
+                            x,
+                        );
+                    assert(pre.arenas[b].held.contains(x));
+                    assert(d.spec_pages()[j] == page_of(pre.arenas[b].index, x));
+                };
+            },
+            _ => {},
+        }
+    };
+    assert forall|b: int, x: Held|
+        0 <= b < pre.arenas.len() && #[trigger] pre.arenas[b].held.contains(x) && is_due(x.hold, due) implies deallocated(
+        pre,
+        s1,
+        page_of(pre.arenas[b].index, x),
+    ) by {
+        assert(s0.arenas[b].held.contains(x));
+        assert(pages.contains(page_of(s0.arenas[b].index, x)));
+        let k = pre.outputs.len() as int;
+        assert(s1.outputs[k] == s1.outputs.last());
+    };
+}
+
+/// Bytes of a range of an arena that keeps I1 are not free in it.
+proof fn lemma_held_not_free(s: Seq<Held>, x: Held)
+    requires
+        ordered(s),
+        s.contains(x),
+    ensures
+        !free_in(s, x.offset as int, x.bytes as int),
+{
+    let i = choose|i: int| 0 <= i < s.len() && s[i] == x;
+    assert(s[i].bytes > 0);
+    assert(!apart(s[i], x.offset as int, x.bytes as int));
+}
+
+/// I1 after an `Advance`: its arenas keep a subset of their ranges.
+proof fn lemma_advance_wf(pre: ArenasView, s1: ArenasView, post: ArenasView, due: Seq<u64>)
+    requires
+        spec_arenas_wf(pre),
+        advanced_arenas(pre, s1, due),
+        post.arenas == s1.arenas,
+        post.owner == pre.owner,
+    ensures
+        spec_arenas_wf(post),
+{
+    assert forall|a: int| 0 <= a < post.arenas.len() implies {
+        &&& arena_wf((#[trigger] post.arenas[a]).held, post.arenas[a].bytes)
+        &&& post.arenas[a].owner == post.owner
+    } by {
+        assert(compacted_arena(pre, s1, a, due));
+        assert(post.arenas[a] == s1.arenas[a]);
+    };
+    assert forall|a: int, b: int|
+        #![trigger post.arenas[a], post.arenas[b]]
+        0 <= a < post.arenas.len() && 0 <= b < post.arenas.len() && a != b implies post.arenas[a].index
+        != post.arenas[b].index by {
+        assert(compacted_arena(pre, s1, a, due) && compacted_arena(pre, s1, b, due));
+        assert(post.arenas[a] == s1.arenas[a] && post.arenas[b] == s1.arenas[b]);
+        assert(pre.arenas[a].index != pre.arenas[b].index);
+    };
+}
+
+/// What an `Advance` does to each range: kept, or retired under a due retirement and returned
+/// (I2), and every due one is returned.
+proof fn lemma_advance_kept(
+    pre: ArenasView,
+    s0: ArenasView,
+    s1: ArenasView,
+    post: ArenasView,
+    client: ClientId,
+    group: GroupId,
+    completed: u64,
+    due: Seq<u64>,
+)
+    requires
+        advanced_due(pre, s0, due, client, group, completed),
+        advanced_arenas(pre, s1, due),
+        advanced_outputs(pre, s1, due),
+        post.arenas == s1.arenas,
+        post.completed == s0.completed,
+        super::seq_extends(s1.outputs, post.outputs),
+    ensures
+        spec_kept(pre, post, Input::Advance { client, group, completed }),
+        spec_fresh(pre, post, Input::Advance { client, group, completed }),
+        spec_frees(pre, post, Input::Advance { client, group, completed }),
+{
+    let input = Input::Advance { client, group, completed };
+    assert forall|a: int, i: int|
+        #![trigger pre.arenas[a].held[i]]
+        0 <= a < pre.arenas.len() && 0 <= i < pre.arenas[a].held.len() implies kept_one(
+        pre,
+        post,
+        input,
+        a,
+        pre.arenas[a].held[i],
+    ) by {
+        let e = pre.arenas[a].held[i];
+        assert(compacted_arena(pre, s1, a, due));
+        assert(pre.arenas[a].held.contains(e));
+        if is_due(e.hold, due) {
+            let r = match e.hold {
+                Hold::Retired { retirement } => retirement,
+                _ => 0,
+            };
+            assert(due.contains(r));
+            assert(readers_ended(pre, r, post.completed));
+            assert(deallocated(pre, s1, page_of(pre.arenas[a].index, e)));
+            let k = choose|k: int|
+                pre.outputs.len() <= k < s1.outputs.len() && match #[trigger] s1.outputs[k] {
+                    Output::Deallocate(d) => d.spec_pages().contains(page_of(pre.arenas[a].index, e)),
+                    _ => false,
+                };
+            assert(post.outputs[k] == s1.outputs[k]);
+        } else {
+            assert(post.arenas[a].held.contains(e));
+        }
+    };
+    assert forall|a: int, k: int|
+        #![trigger post.arenas[a].held[k]]
+        0 <= a < post.arenas.len() && 0 <= k < post.arenas[a].held.len() implies starts_in(
+        pre.arenas[a].held,
+        post.arenas[a].held[k].offset,
+    ) by {
+        assert(compacted_arena(pre, s1, a, due));
+        assert(post.arenas[a].held.contains(post.arenas[a].held[k]));
+        let i = choose|i: int| 0 <= i < pre.arenas[a].held.len() && pre.arenas[a].held[i] == post.arenas[a].held[k];
+        assert(pre.arenas[a].held[i].offset == post.arenas[a].held[k].offset);
+    };
+    assert forall|a: int, i: int|
+        #![trigger pre.arenas[a].held[i]]
+        0 <= a < pre.arenas.len() && 0 <= i < pre.arenas[a].held.len() implies match pre.arenas[a].held[i].hold {
+        Hold::Retired { retirement } => readers_ended(pre, retirement, post.completed) ==> free_in(
+            post.arenas[a].held,
+            pre.arenas[a].held[i].offset as int,
+            pre.arenas[a].held[i].bytes as int,
+        ),
+        _ => true,
+    } by {
+        let e = pre.arenas[a].held[i];
+        assert(compacted_arena(pre, s1, a, due));
+        assert(pre.arenas[a].held.contains(e));
+        match e.hold {
+            Hold::Retired { retirement } => {
+                if readers_ended(pre, retirement, post.completed) {
+                    let k = choose|k: int|
+                        0 <= k < pre.retirements.len() && (#[trigger] pre.retirements[k]).id == retirement && all_reached(
+                            pre.retirements[k].readers@,
+                            post.completed,
+                        );
+                    assert(due.contains(retirement));
+                }
+            },
+            _ => {},
+        }
+    };
+}
+
+/// An `Advance` drops only retirements whose readers it reached, and keeps the numbers apart.
+proof fn lemma_advance_records(
+    pre: ArenasView,
+    s0: ArenasView,
+    s1: ArenasView,
+    post: ArenasView,
+    client: ClientId,
+    group: GroupId,
+    completed: u64,
+    due: Seq<u64>,
+)
+    requires
+        spec_ids_wf(pre),
+        advanced_due(pre, s0, due, client, group, completed),
+        advanced_records(pre, s1, due),
+        post.retirements == s1.retirements,
+        post.flights == pre.flights,
+        post.completed == s0.completed,
+        pre.next_id <= post.next_id,
+        question_below(post.question, post.next_id),
+    ensures
+        spec_ids_wf(post),
+        spec_records(pre, post, Input::Advance { client, group, completed }),
+{
+    assert forall|i: int| 0 <= i < pre.retirements.len() implies {
+        ||| post.retirements.contains(#[trigger] pre.retirements[i])
+        ||| all_reached(pre.retirements[i].readers@, post.completed)
+    } by {
+        assert(pre.retirements.contains(pre.retirements[i]));
+        if due.contains(pre.retirements[i].id) {
+            let k = choose|k: int|
+                0 <= k < pre.retirements.len() && (#[trigger] pre.retirements[k]).id == pre.retirements[i].id
+                    && all_reached(pre.retirements[k].readers@, s0.completed);
+            if k != i {
+                assert(pre.retirements[k].id != pre.retirements[i].id);
+            }
+        }
+    };
+    assert forall|k: int| 0 <= k < post.retirements.len() implies pre.retirements.contains(
+        #[trigger] post.retirements[k],
+    ) by {
+        assert(post.retirements.contains(post.retirements[k]));
+    };
+    assert forall|i: int| 0 <= i < post.retirements.len() implies (#[trigger] post.retirements[i]).id < post.next_id by {
+        assert(post.retirements.contains(post.retirements[i]));
+        let k = choose|k: int| 0 <= k < pre.retirements.len() && pre.retirements[k] == post.retirements[i];
+        assert(pre.retirements[k].id < pre.next_id);
+    };
+    assert forall|j: int| 0 <= j < post.flights.len() implies (#[trigger] post.flights[j]).id < post.next_id by {
+        assert(pre.flights[j].id < pre.next_id);
+    };
+    assert forall|i: int, j: int|
+        #![trigger post.retirements[i], post.flights[j]]
+        0 <= i < post.retirements.len() && 0 <= j < post.flights.len() implies post.retirements[i].id
+        != post.flights[j].id by {
+        assert(post.retirements.contains(post.retirements[i]));
+        let k = choose|k: int| 0 <= k < pre.retirements.len() && pre.retirements[k] == post.retirements[i];
+        assert(pre.retirements[k].id != pre.flights[j].id);
+    };
+}
+
+/// After an `Advance`, a move's source and destination are still held for it, a retired range
+/// still waits for its retirement, and a moving range for its move.
+proof fn lemma_advance_moves(pre: ArenasView, s1: ArenasView, post: ArenasView, due: Seq<u64>)
+    requires
+        spec_flights_wf(pre),
+        spec_holds_wf(pre),
+        advanced_arenas(pre, s1, due),
+        advanced_records(pre, s1, due),
+        post.arenas == s1.arenas,
+        post.retirements == s1.retirements,
+        post.flights == pre.flights,
+    ensures
+        spec_flights_wf(post),
+        spec_holds_wf(post),
+{
+    assert forall|j: int| 0 <= j < post.flights.len() implies {
+        &&& holds(post, (#[trigger] post.flights[j]).from, Hold::Live(post.flights[j].block))
+        &&& match post.flights[j].to {
+            Location::Page(q) => holds(post, q, Hold::Moving { move_id: post.flights[j].id }),
+            Location::Tier(_) => true,
+        }
+    } by {
+        let fl = pre.flights[j];
+        assert(holds(pre, fl.from, Hold::Live(fl.block)));
+        let (a, k) = choose|a: int, k: int|
+            #![trigger pre.arenas[a].held[k]]
+            at_arena(pre, a, fl.from.arena) && 0 <= k < pre.arenas[a].held.len() && pre.arenas[a].held[k].offset
+                == fl.from.offset && pre.arenas[a].held[k].bytes == fl.from.bytes && pre.arenas[a].held[k].hold
+                == Hold::Live(fl.block);
+        assert(compacted_arena(pre, s1, a, due));
+        assert(pre.arenas[a].held.contains(pre.arenas[a].held[k]));
+        assert(post.arenas[a].held.contains(pre.arenas[a].held[k]));
+        let m = choose|m: int| 0 <= m < post.arenas[a].held.len() && post.arenas[a].held[m] == pre.arenas[a].held[k];
+        assert(at_arena(post, a, fl.from.arena));
+        assert(post.arenas[a].held[m].offset == fl.from.offset);
+        match fl.to {
+            Location::Page(q) => {
+                assert(holds(pre, q, Hold::Moving { move_id: fl.id }));
+                let (b, n) = choose|b: int, n: int|
+                    #![trigger pre.arenas[b].held[n]]
+                    at_arena(pre, b, q.arena) && 0 <= n < pre.arenas[b].held.len() && pre.arenas[b].held[n].offset
+                        == q.offset && pre.arenas[b].held[n].bytes == q.bytes && pre.arenas[b].held[n].hold
+                        == Hold::Moving { move_id: fl.id };
+                assert(compacted_arena(pre, s1, b, due));
+                assert(pre.arenas[b].held.contains(pre.arenas[b].held[n]));
+                assert(post.arenas[b].held.contains(pre.arenas[b].held[n]));
+                let o = choose|o: int| 0 <= o < post.arenas[b].held.len() && post.arenas[b].held[o] == pre.arenas[b].held[n];
+                assert(at_arena(post, b, q.arena));
+                assert(post.arenas[b].held[o].offset == q.offset);
+            },
+            Location::Tier(_) => {},
+        }
+    };
+    assert forall|a: int, k: int|
+        #![trigger post.arenas[a].held[k]]
+        0 <= a < post.arenas.len() && 0 <= k < post.arenas[a].held.len() implies match post.arenas[a].held[k].hold {
+        Hold::Retired { retirement } => exists|i: int|
+            0 <= i < post.retirements.len() && (#[trigger] post.retirements[i]).id == retirement,
+        Hold::Moving { move_id } => exists|j: int|
+            0 <= j < post.flights.len() && (#[trigger] post.flights[j]).id == move_id && post.flights[j].to
+                == Location::Page(page_of(post.arenas[a].index, post.arenas[a].held[k])),
+        Hold::Live(_) => true,
+    } by {
+        let x = post.arenas[a].held[k];
+        assert(compacted_arena(pre, s1, a, due));
+        assert(post.arenas[a].held.contains(x));
+        let i = choose|i: int| 0 <= i < pre.arenas[a].held.len() && pre.arenas[a].held[i] == x;
+        match x.hold {
+            Hold::Retired { retirement } => {
+                let r = choose|r: int| 0 <= r < pre.retirements.len() && (#[trigger] pre.retirements[r]).id == retirement;
+                assert(!due.contains(retirement));
+                assert(pre.retirements.contains(pre.retirements[r]));
+                assert(post.retirements.contains(pre.retirements[r]));
+                let m = choose|m: int| 0 <= m < post.retirements.len() && post.retirements[m] == pre.retirements[r];
+                assert(post.retirements[m].id == retirement);
+            },
+            Hold::Moving { move_id } => {
+                assert(pre.arenas[a].held[i].hold == Hold::Moving { move_id });
+            },
+            Hold::Live(_) => {},
+        }
+    };
+}
+
+/// The outputs of an `Advance`: the `Deallocate` of what it returned, then at most one question.
+proof fn lemma_advance_emitted(
+    pre: ArenasView,
+    s1: ArenasView,
+    s2: ArenasView,
+    post: ArenasView,
+    client: ClientId,
+    group: GroupId,
+    completed: u64,
+    due: Seq<u64>,
+)
+    requires
+        spec_arenas_wf(pre),
+        advanced_arenas(pre, s1, due),
+        advanced_outputs(pre, s1, due),
+        pre.next_id <= s1.next_id,
+        post.owner == pre.owner,
+        !settled(s1) ==> s2 == s1,
+        settled(s1) && s1.next_id < u64::MAX ==> asked_allocate(s1, s2, waiting_demands(s1.question), true)
+            && s2.pending == s1.pending,
+        settled(s1) && s1.next_id == u64::MAX ==> exhausted(s1, s2),
+        post == s2 || (is_idle(s2.question) && s2.next_id < u64::MAX && asked_migrate(s2, post, Seq::empty())),
+    ensures
+        spec_emitted(pre, post, Input::Advance { client, group, completed }),
+{
+    let input = Input::Advance { client, group, completed };
+    assert(post.arenas == s1.arenas);
+    assert forall|k: int| pre.outputs.len() <= k < post.outputs.len() implies emitted_one(
+        pre,
+        post,
+        input,
+        #[trigger] post.outputs[k],
+    ) by {
+        if k < s1.outputs.len() {
+            assert(post.outputs[k] == s1.outputs[k]);
+            match s1.outputs[k] {
+                Output::Deallocate(d) => {
+                    assert forall|j: int| 0 <= j < d.spec_pages().len() implies free_page(post, #[trigger] d.spec_pages()[j])
+                        && !free_page(pre, d.spec_pages()[j]) by {
+                        let p = d.spec_pages()[j];
+                        let (b, x) = choose|b: int, x: Held|
+                            0 <= b < pre.arenas.len() && pre.arenas[b].held.contains(x) && is_due(x.hold, due) && p
+                                == page_of(pre.arenas[b].index, x);
+                        assert(compacted_arena(pre, s1, b, due));
+                        assert forall|c: int| #[trigger] at_arena(post, c, p.arena) implies free_in(
+                            post.arenas[c].held,
+                            p.offset as int,
+                            p.bytes as int,
+                        ) by {
+                            assert(at_arena(post, b, p.arena));
+                            assert(spec_arenas_wf(post)) by {
+                                lemma_advance_wf(pre, s1, post, due);
+                            };
+                            lemma_arena_unique(post, b, c, p.arena);
+                        };
+                        assert(arena_wf(pre.arenas[b].held, pre.arenas[b].bytes));
+                        lemma_held_not_free(pre.arenas[b].held, x);
+                        assert(at_arena(pre, b, p.arena));
+                    };
+                },
+                _ => {},
+            }
+        } else if settled(s1) && k < s2.outputs.len() {
+            if s1.next_id < u64::MAX {
+                assert(k == s1.outputs.len());
+                assert(s2.outputs[k] == s2.outputs.last());
+                assert(post.outputs[k] == s2.outputs[k]);
+                if post != s2 {
+                    assert(!is_idle(s2.question));
+                }
+            } else {
+                assert(post.outputs[k] == s2.outputs[k]);
+                assert(s2.next_id == u64::MAX);
+            }
+        } else {
+            assert(post != s2);
+            assert(k == s2.outputs.len());
+            assert(post.outputs[k] == post.outputs.last());
+        }
+    };
+}
+
+/// An `Advance` is a step of the ledger, and keeps its invariant.
+proof fn lemma_advance_done(
+    pre: ArenasView,
+    s0: ArenasView,
+    s1: ArenasView,
+    s2: ArenasView,
+    post: ArenasView,
+    client: ClientId,
+    group: GroupId,
+    completed: u64,
+    due: Seq<u64>,
+)
+    requires
+        spec_inv(pre),
+        advanced(pre, s0, s1, due, client, group, completed),
+        !settled(s1) ==> s2 == s1,
+        settled(s1) && s1.next_id < u64::MAX ==> asked_allocate(s1, s2, waiting_demands(s1.question), true)
+            && s2.pending == s1.pending,
+        settled(s1) && s1.next_id == u64::MAX ==> exhausted(s1, s2),
+        post == s2 || (is_idle(s2.question) && s2.next_id < u64::MAX && asked_migrate(s2, post, Seq::empty())),
+    ensures
+        spec_inv(post),
+        spec_take(pre, post, Input::Advance { client, group, completed }),
+{
+    // The questions leave the arenas, the retirements and the moves as `s1` holds them.
+    assert(post.arenas == s1.arenas && post.retirements == s1.retirements && post.flights == s1.flights
+        && post.completed == s1.completed && post.writers == s1.writers && post.owner == s1.owner);
+    assert(super::seq_extends(s1.outputs, post.outputs));
+    assert(s1.next_id <= post.next_id);
+    assert(s1.flights == pre.flights);
+    assert forall|i: int| 0 <= i < pre.outputs.len() implies #[trigger] post.outputs[i] == pre.outputs[i] by {
+        assert(post.outputs[i] == s1.outputs[i]);
+    };
+    assert forall|a: int| 0 <= a < pre.arenas.len() implies {
+        &&& (#[trigger] post.arenas[a]).index == pre.arenas[a].index
+        &&& post.arenas[a].medium == pre.arenas[a].medium
+        &&& post.arenas[a].bytes == pre.arenas[a].bytes
+        &&& post.arenas[a].owner == pre.arenas[a].owner
+    } by {
+        assert(compacted_arena(pre, s1, a, due));
+    };
+    assert(post.writers == pre.writers);
+    assert(post.completed == s0.completed);
+    lemma_advance_wf(pre, s1, post, due);
+    lemma_advance_kept(pre, s0, s1, post, client, group, completed, due);
+    lemma_advance_records(pre, s0, s1, post, client, group, completed, due);
+    lemma_advance_moves(pre, s1, post, due);
+    lemma_advance_emitted(pre, s1, s2, post, client, group, completed, due);
+}
+
+/// Whether the move's end retires its source: it ended well, or its block was released.
+pub open spec fn retires(f: Finished, fl: Flight) -> bool {
+    f.spec_ok() || fl.released.is_some()
+}
+
+pub open spec fn is_page(l: Location) -> bool {
+    match l {
+        Location::Page(_) => true,
+        Location::Tier(_) => false,
+    }
+}
+
+pub open spec fn page_in(l: Location) -> Page {
+    match l {
+        Location::Page(q) => q,
+        Location::Tier(_) => Page { arena: 0, offset: 0, bytes: 0 },
+    }
+}
+
+/// The source's range once the move ended.
+pub open spec fn source_after(f: Finished, fl: Flight, src: Held) -> Held {
+    Held {
+        hold: if retires(f, fl) { Hold::Retired { retirement: fl.id } } else { Hold::Live(fl.block) },
+        ..src
+    }
+}
+
+/// The destination's range once the move ended well.
+pub open spec fn destination_after(fl: Flight, dst: Held) -> Held {
+    Held {
+        hold: if fl.released.is_none() { Hold::Live(fl.block) } else { Hold::Retired { retirement: fl.id } },
+        ..dst
+    }
+}
+
+/// The ranges of the arena at `b` once the move ended: every other range as it was, the source
+/// with its new hold, and the destination with its new hold when the move ended well.
+pub open spec fn kept_by_end(
+    pre: ArenasView,
+    b: int,
+    x: Held,
+    f: Finished,
+    fl: Flight,
+    sa: int,
+    src: Held,
+    da: int,
+    dst: Held,
+) -> bool {
+    ||| (pre.arenas[b].held.contains(x) && !(b == sa && x == src) && !(is_page(fl.to) && b == da && x == dst))
+    ||| (b == sa && x == source_after(f, fl, src))
+    ||| (is_page(fl.to) && b == da && f.spec_ok() && x == destination_after(fl, dst))
+}
+
+/// The ledger `s1` once the move `fl` (the `j`-th) ended by `f`: its source at `src` in the arena
+/// at `sa`, its destination, if in an arena, at `dst` in the arena at `da`.
+pub open spec fn move_ended(
+    pre: ArenasView,
+    s1: ArenasView,
+    f: Finished,
+    fl: Flight,
+    j: int,
+    sa: int,
+    src: Held,
+    da: int,
+    dst: Held,
+) -> bool {
+    &&& 0 <= j < pre.flights.len()
+    &&& pre.flights[j] == fl
+    &&& fl.id == f.spec_id()
+    &&& s1 == (ArenasView {
+        arenas: s1.arenas,
+        retirements: s1.retirements,
+        flights: s1.flights,
+        outputs: s1.outputs,
+        ..pre
+    })
+    &&& s1.flights == pre.flights.remove(j)
+    &&& retires(f, fl) ==> {
+        &&& s1.retirements.len() == pre.retirements.len() + 1
+        &&& forall|i: int| 0 <= i < pre.retirements.len() ==> #[trigger] s1.retirements[i] == pre.retirements[i]
+        &&& s1.retirements.last().id == fl.id
+        &&& s1.retirements.last().readers@ == finish_readers(f, fl)
+    }
+    &&& !retires(f, fl) ==> s1.retirements == pre.retirements
+    &&& s1.arenas.len() == pre.arenas.len()
+    &&& forall|b: int| 0 <= b < pre.arenas.len() ==> {
+        &&& (#[trigger] s1.arenas[b]).index == pre.arenas[b].index
+        &&& s1.arenas[b].medium == pre.arenas[b].medium
+        &&& s1.arenas[b].bytes == pre.arenas[b].bytes
+        &&& s1.arenas[b].owner == pre.arenas[b].owner
+        &&& arena_wf(s1.arenas[b].held, s1.arenas[b].bytes)
+    }
+    &&& at_arena(pre, sa, fl.from.arena)
+    &&& pre.arenas[sa].held.contains(src)
+    &&& src.offset == fl.from.offset
+    &&& src.bytes == fl.from.bytes
+    &&& src.hold == Hold::Live(fl.block)
+    &&& is_page(fl.to) ==> {
+        &&& at_arena(pre, da, page_in(fl.to).arena)
+        &&& pre.arenas[da].held.contains(dst)
+        &&& dst.offset == page_in(fl.to).offset
+        &&& dst.bytes == page_in(fl.to).bytes
+        &&& dst.hold == Hold::Moving { move_id: fl.id }
+    }
+    &&& forall|b: int, x: Held|
+        0 <= b < pre.arenas.len() ==> (#[trigger] s1.arenas[b].held.contains(x) <==> kept_by_end(
+            pre,
+            b,
+            x,
+            f,
+            fl,
+            sa,
+            src,
+            da,
+            dst,
+        ))
+    &&& (is_page(fl.to) && !f.spec_ok()) ==> free_in(s1.arenas[da].held, dst.offset as int, dst.bytes as int)
+    &&& super::seq_extends(pre.outputs, s1.outputs)
+    &&& forall|k: int| pre.outputs.len() <= k < s1.outputs.len() ==> match #[trigger] s1.outputs[k] {
+        Output::Deallocate(d) => is_page(fl.to) && !f.spec_ok() && d.spec_pages() == seq![page_in(fl.to)],
+        Output::Repointed(r) => f.spec_ok() && fl.released.is_none() && r.spec_block() == fl.block && r.spec_from()
+            == fl.from && r.spec_to() == fl.to,
+        _ => false,
+    }
+    &&& (is_page(fl.to) && !f.spec_ok()) ==> deallocated(pre, s1, page_in(fl.to))
+}
+
+/// I1 once a move ended.
+proof fn lemma_end_wf(pre: ArenasView, s1: ArenasView, post: ArenasView, f: Finished, fl: Flight, j: int, sa: int, src: Held, da: int, dst: Held)
+    requires
+        spec_arenas_wf(pre),
+        move_ended(pre, s1, f, fl, j, sa, src, da, dst),
+        post.arenas == s1.arenas,
+        post.owner == pre.owner,
+    ensures
+        spec_arenas_wf(post),
+{
+    assert forall|a: int, b: int|
+        #![trigger post.arenas[a], post.arenas[b]]
+        0 <= a < post.arenas.len() && 0 <= b < post.arenas.len() && a != b implies post.arenas[a].index
+        != post.arenas[b].index by {
+        assert(pre.arenas[a].index != pre.arenas[b].index);
+        assert(post.arenas[a] == s1.arenas[a] && post.arenas[b] == s1.arenas[b]);
+    };
+    assert forall|a: int| 0 <= a < post.arenas.len() implies {
+        &&& arena_wf((#[trigger] post.arenas[a]).held, post.arenas[a].bytes)
+        &&& post.arenas[a].owner == post.owner
+    } by {
+        assert(post.arenas[a] == s1.arenas[a]);
+    };
+}
+
+/// What a move's end does to each range (I3): its source and destination turn, or the failed
+/// destination is freed and deallocated; every other range is kept.
+proof fn lemma_end_ranges(pre: ArenasView, s1: ArenasView, post: ArenasView, f: Finished, fl: Flight, j: int, sa: int, src: Held, da: int, dst: Held)
+    requires
+        move_ended(pre, s1, f, fl, j, sa, src, da, dst),
+        post.arenas == s1.arenas,
+        post.retirements == s1.retirements,
+        super::seq_extends(s1.outputs, post.outputs),
+    ensures
+        spec_kept(pre, post, Input::Finished(f)),
+{
+    let input = Input::Finished(f);
+    let readers = finish_readers(f, fl);
+    if retires(f, fl) {
+        let last = pre.retirements.len() as int;
+        assert(post.retirements[last] == s1.retirements.last());
+        assert(retired_with(post, fl.id, readers));
+    }
+    // Each range of `pre`.
+    assert forall|a: int, i: int|
+        #![trigger pre.arenas[a].held[i]]
+        0 <= a < pre.arenas.len() && 0 <= i < pre.arenas[a].held.len() implies kept_one(
+        pre,
+        post,
+        input,
+        a,
+        pre.arenas[a].held[i],
+    ) by {
+        let e = pre.arenas[a].held[i];
+        assert(pre.arenas[a].held.contains(e));
+        let p = page_of(pre.arenas[a].index, e);
+        if e == src && a == sa {
+            let x = source_after(f, fl, src);
+            assert(s1.arenas[a].held.contains(x) <==> kept_by_end(pre, a, x, f, fl, sa, src, da, dst));
+            if retires(f, fl) {
+                let k = choose|k: int| 0 <= k < post.arenas[a].held.len() && post.arenas[a].held[k] == x;
+                assert(p == fl.from);
+                assert(turn_by(post, f, fl, p, e.hold, x.hold));
+                assert(turn(pre, post, input, p, e.hold, post.arenas[a].held[k].hold));
+            } else {
+                assert(x == e);
+            }
+        } else if is_page(fl.to) && e == dst && a == da {
+            if f.spec_ok() {
+                let x = destination_after(fl, dst);
+                assert(s1.arenas[a].held.contains(x) <==> kept_by_end(pre, a, x, f, fl, sa, src, da, dst));
+                let k = choose|k: int| 0 <= k < post.arenas[a].held.len() && post.arenas[a].held[k] == x;
+                assert(p == page_in(fl.to));
+                assert(fl.to == Location::Page(p));
+                assert(turn_by(post, f, fl, p, e.hold, x.hold));
+                assert(turn(pre, post, input, p, e.hold, post.arenas[a].held[k].hold));
+            } else {
+                assert(p == page_in(fl.to));
+                assert(free_in(post.arenas[a].held, e.offset as int, e.bytes as int));
+                assert(deallocated(pre, s1, p));
+                let k = choose|k: int|
+                    pre.outputs.len() <= k < s1.outputs.len() && match #[trigger] s1.outputs[k] {
+                        Output::Deallocate(d) => d.spec_pages().contains(p),
+                        _ => false,
+                    };
+                assert(post.outputs[k] == s1.outputs[k]);
+            }
+        } else {
+            // Neither the source nor the destination: the arena keeps it.
+            assert(kept_by_end(pre, a, e, f, fl, sa, src, da, dst));
+            assert(post.arenas[a].held.contains(e));
+        }
+    };
+}
+
+/// A move's end places nothing: every range is at a place held before.
+proof fn lemma_end_fresh(pre: ArenasView, s1: ArenasView, post: ArenasView, f: Finished, fl: Flight, j: int, sa: int, src: Held, da: int, dst: Held)
+    requires
+        move_ended(pre, s1, f, fl, j, sa, src, da, dst),
+        post.arenas == s1.arenas,
+    ensures
+        spec_fresh(pre, post, Input::Finished(f)),
+{
+    assert forall|a: int, k: int|
+        #![trigger post.arenas[a].held[k]]
+        0 <= a < post.arenas.len() && 0 <= k < post.arenas[a].held.len() implies starts_in(
+        pre.arenas[a].held,
+        post.arenas[a].held[k].offset,
+    ) by {
+        let x = post.arenas[a].held[k];
+        assert(post.arenas[a].held.contains(x));
+        assert(kept_by_end(pre, a, x, f, fl, sa, src, da, dst));
+        if pre.arenas[a].held.contains(x) {
+            let i = choose|i: int| 0 <= i < pre.arenas[a].held.len() && pre.arenas[a].held[i] == x;
+            assert(pre.arenas[a].held[i].offset == x.offset);
+        } else if a == sa && x == source_after(f, fl, src) {
+            let i = choose|i: int| 0 <= i < pre.arenas[a].held.len() && pre.arenas[a].held[i] == src;
+            assert(pre.arenas[a].held[i].offset == x.offset);
+        } else {
+            let i = choose|i: int| 0 <= i < pre.arenas[a].held.len() && pre.arenas[a].held[i] == dst;
+            assert(pre.arenas[a].held[i].offset == x.offset);
+        }
+    };
+}
+
+/// I3's musts at a move's end, as `end_ok` states them.
+proof fn lemma_end_musts(pre: ArenasView, s1: ArenasView, post: ArenasView, f: Finished, fl: Flight, j: int, sa: int, src: Held, da: int, dst: Held)
+    requires
+        spec_arenas_wf(pre),
+        spec_ids_wf(pre),
+        move_ended(pre, s1, f, fl, j, sa, src, da, dst),
+        post.arenas == s1.arenas,
+        post.retirements == s1.retirements,
+        post.flights == s1.flights,
+    ensures
+        spec_ends(pre, post, Input::Finished(f)),
+{
+    let input = Input::Finished(f);
+    let readers = finish_readers(f, fl);
+    if retires(f, fl) {
+        let last = pre.retirements.len() as int;
+        assert(post.retirements[last] == s1.retirements.last());
+        assert(retired_with(post, fl.id, readers));
+    }
+    // I3's musts.
+    assert forall|jj: int| 0 <= jj < pre.flights.len() && (#[trigger] pre.flights[jj]).id == f.spec_id() implies end_ok(
+        post,
+        f,
+        pre.flights[jj],
+    ) by {
+        if jj != j {
+            assert(pre.flights[jj].id != pre.flights[j].id);
+        }
+        assert forall|k: int| 0 <= k < post.flights.len() implies (#[trigger] post.flights[k]).id != fl.id by {
+            let kk = if k < j { k } else { k + 1 };
+            assert(post.flights[k] == pre.flights[kk]);
+            assert(pre.flights[kk].id != pre.flights[j].id);
+        };
+        let x = source_after(f, fl, src);
+        assert(s1.arenas[sa].held.contains(x) <==> kept_by_end(pre, sa, x, f, fl, sa, src, da, dst));
+        let k = choose|k: int| 0 <= k < post.arenas[sa].held.len() && post.arenas[sa].held[k] == x;
+        assert(holds(post, fl.from, x.hold));
+        if is_page(fl.to) {
+            let q = page_in(fl.to);
+            assert(fl.to == Location::Page(q));
+            if f.spec_ok() {
+                let y = destination_after(fl, dst);
+                assert(s1.arenas[da].held.contains(y) <==> kept_by_end(pre, da, y, f, fl, sa, src, da, dst));
+                let m = choose|m: int| 0 <= m < post.arenas[da].held.len() && post.arenas[da].held[m] == y;
+                assert(holds(post, q, y.hold));
+            } else {
+                assert forall|c: int| #[trigger] at_arena(post, c, q.arena) implies free_in(
+                    post.arenas[c].held,
+                    q.offset as int,
+                    q.bytes as int,
+                ) by {
+                    assert(at_arena(pre, c, q.arena));
+                    lemma_arena_unique(pre, c, da, q.arena);
+                };
+            }
+        }
+    };
+}
+
+/// Numbers once a move ended: its retirement takes the move's number.
+#[verifier::rlimit(30)]
+proof fn lemma_end_ids(pre: ArenasView, s1: ArenasView, post: ArenasView, f: Finished, fl: Flight, j: int, sa: int, src: Held, da: int, dst: Held)
+    requires
+        spec_ids_wf(pre),
+        move_ended(pre, s1, f, fl, j, sa, src, da, dst),
+        post.retirements == s1.retirements,
+        post.flights == s1.flights,
+        pre.next_id <= post.next_id,
+        question_below(post.question, post.next_id),
+    ensures
+        spec_ids_wf(post),
+        spec_records(pre, post, Input::Finished(f)),
+        spec_flights(pre, post, Input::Finished(f)),
+{
+    let last = pre.retirements.len() as int;
+    assert(fl.id < pre.next_id);
+    assert forall|k: int| 0 <= k < post.flights.len() implies pre.flights.contains(#[trigger] post.flights[k])
+        && post.flights[k].id != f.spec_id() by {
+        let kk = if k < j { k } else { k + 1 };
+        assert(post.flights[k] == pre.flights[kk]);
+        assert(pre.flights[kk].id != pre.flights[j].id);
+    };
+    assert forall|i: int| 0 <= i < pre.flights.len() && (#[trigger] pre.flights[i]).id != f.spec_id() implies post.flights.contains(
+        pre.flights[i],
+    ) by {
+        assert(i != j);
+        let k = if i < j { i } else { i - 1 };
+        assert(post.flights[k] == pre.flights[i]);
+    };
+    assert forall|i: int| 0 <= i < pre.retirements.len() implies post.retirements.contains(#[trigger] pre.retirements[i]) by {
+        assert(post.retirements[i] == pre.retirements[i]);
+    };
+    assert forall|k: int| 0 <= k < post.retirements.len() implies pre.retirements.contains(#[trigger] post.retirements[k])
+        || post.retirements[k].id == f.spec_id() by {
+        if k < pre.retirements.len() {
+            assert(post.retirements[k] == pre.retirements[k]);
+        }
+    };
+    assert forall|i: int| 0 <= i < post.retirements.len() implies (#[trigger] post.retirements[i]).id < post.next_id by {
+        if i < last {
+            assert(post.retirements[i] == pre.retirements[i]);
+        }
+    };
+    assert forall|i: int, k: int|
+        #![trigger post.retirements[i], post.retirements[k]]
+        0 <= i < post.retirements.len() && 0 <= k < post.retirements.len() && i != k implies post.retirements[i].id
+        != post.retirements[k].id by {
+        if i < last && k < last {
+            assert(post.retirements[i] == pre.retirements[i] && post.retirements[k] == pre.retirements[k]);
+        } else if i < last {
+            assert(post.retirements[i] == pre.retirements[i]);
+            assert(pre.retirements[i].id != pre.flights[j].id);
+        } else if k < last {
+            assert(post.retirements[k] == pre.retirements[k]);
+            assert(pre.retirements[k].id != pre.flights[j].id);
+        }
+    };
+    assert forall|jj: int| 0 <= jj < post.flights.len() implies (#[trigger] post.flights[jj]).id < post.next_id by {
+        let kk = if jj < j { jj } else { jj + 1 };
+        assert(post.flights[jj] == pre.flights[kk]);
+    };
+    assert forall|a: int, b: int|
+        #![trigger post.flights[a], post.flights[b]]
+        0 <= a < post.flights.len() && 0 <= b < post.flights.len() && a != b implies post.flights[a].id
+        != post.flights[b].id && post.flights[a].from != post.flights[b].from by {
+        let ka = if a < j { a } else { a + 1 };
+        let kb = if b < j { b } else { b + 1 };
+        assert(post.flights[a] == pre.flights[ka] && post.flights[b] == pre.flights[kb]);
+    };
+    assert forall|i: int, jj: int|
+        #![trigger post.retirements[i], post.flights[jj]]
+        0 <= i < post.retirements.len() && 0 <= jj < post.flights.len() implies post.retirements[i].id
+        != post.flights[jj].id by {
+        let kk = if jj < j { jj } else { jj + 1 };
+        assert(post.flights[jj] == pre.flights[kk]);
+        if i < last {
+            assert(post.retirements[i] == pre.retirements[i]);
+        } else {
+            assert(pre.flights[kk].id != pre.flights[j].id);
+        }
+    };
+}
+
+/// Once a move ended, every other move's source and destination are held for it.
+proof fn lemma_end_flights(pre: ArenasView, s1: ArenasView, post: ArenasView, f: Finished, fl: Flight, j: int, sa: int, src: Held, da: int, dst: Held)
+    requires
+        spec_ids_wf(pre),
+        spec_flights_wf(pre),
+        move_ended(pre, s1, f, fl, j, sa, src, da, dst),
+        post.arenas == s1.arenas,
+        post.flights == s1.flights,
+    ensures
+        spec_flights_wf(post),
+{
+    assert forall|jj: int| 0 <= jj < post.flights.len() implies {
+        &&& holds(post, (#[trigger] post.flights[jj]).from, Hold::Live(post.flights[jj].block))
+        &&& match post.flights[jj].to {
+            Location::Page(q) => holds(post, q, Hold::Moving { move_id: post.flights[jj].id }),
+            Location::Tier(_) => true,
+        }
+    } by {
+        let kk = if jj < j { jj } else { jj + 1 };
+        let g = pre.flights[kk];
+        assert(post.flights[jj] == g);
+        assert(kk != j);
+        assert(g.id != fl.id && g.from != fl.from);
+        assert(holds(pre, g.from, Hold::Live(g.block)));
+        let (a, k) = choose|a: int, k: int|
+            #![trigger pre.arenas[a].held[k]]
+            at_arena(pre, a, g.from.arena) && 0 <= k < pre.arenas[a].held.len() && pre.arenas[a].held[k].offset
+                == g.from.offset && pre.arenas[a].held[k].bytes == g.from.bytes && pre.arenas[a].held[k].hold
+                == Hold::Live(g.block);
+        let e = pre.arenas[a].held[k];
+        assert(pre.arenas[a].held.contains(e));
+        // `e` is neither the ended move's source (another page) nor its destination (moving).
+        if e == src && a == sa {
+            assert(page_of(pre.arenas[a].index, e) == g.from);
+            assert(fl.from == g.from);
+        }
+        if a == sa && e == src {
+            assert(false);
+        }
+        assert(kept_by_end(pre, a, e, f, fl, sa, src, da, dst));
+        assert(post.arenas[a].held.contains(e));
+        let m = choose|m: int| 0 <= m < post.arenas[a].held.len() && post.arenas[a].held[m] == e;
+        assert(at_arena(post, a, g.from.arena));
+        match g.to {
+            Location::Page(q) => {
+                assert(holds(pre, q, Hold::Moving { move_id: g.id }));
+                let (b, n) = choose|b: int, n: int|
+                    #![trigger pre.arenas[b].held[n]]
+                    at_arena(pre, b, q.arena) && 0 <= n < pre.arenas[b].held.len() && pre.arenas[b].held[n].offset
+                        == q.offset && pre.arenas[b].held[n].bytes == q.bytes && pre.arenas[b].held[n].hold
+                        == Hold::Moving { move_id: g.id };
+                let d = pre.arenas[b].held[n];
+                assert(pre.arenas[b].held.contains(d));
+                assert(kept_by_end(pre, b, d, f, fl, sa, src, da, dst));
+                assert(post.arenas[b].held.contains(d));
+                let o = choose|o: int| 0 <= o < post.arenas[b].held.len() && post.arenas[b].held[o] == d;
+                assert(at_arena(post, b, q.arena));
+            },
+            Location::Tier(_) => {},
+        }
+    };
+}
+
+/// Once a move ended, a retired range waits for a retirement, and a moving range for its move.
+proof fn lemma_end_holds(pre: ArenasView, s1: ArenasView, post: ArenasView, f: Finished, fl: Flight, j: int, sa: int, src: Held, da: int, dst: Held)
+    requires
+        spec_arenas_wf(pre),
+        spec_holds_wf(pre),
+        move_ended(pre, s1, f, fl, j, sa, src, da, dst),
+        post.arenas == s1.arenas,
+        post.retirements == s1.retirements,
+        post.flights == s1.flights,
+    ensures
+        spec_holds_wf(post),
+{
+    let last = pre.retirements.len() as int;
+    assert forall|a: int, k: int|
+        #![trigger post.arenas[a].held[k]]
+        0 <= a < post.arenas.len() && 0 <= k < post.arenas[a].held.len() implies match post.arenas[a].held[k].hold {
+        Hold::Retired { retirement } => exists|i: int|
+            0 <= i < post.retirements.len() && (#[trigger] post.retirements[i]).id == retirement,
+        Hold::Moving { move_id } => exists|jj: int|
+            0 <= jj < post.flights.len() && (#[trigger] post.flights[jj]).id == move_id && post.flights[jj].to
+                == Location::Page(page_of(post.arenas[a].index, post.arenas[a].held[k])),
+        Hold::Live(_) => true,
+    } by {
+        let x = post.arenas[a].held[k];
+        assert(post.arenas[a].held.contains(x));
+        assert(kept_by_end(pre, a, x, f, fl, sa, src, da, dst));
+        if pre.arenas[a].held.contains(x) && !(a == sa && x == src) && !(is_page(fl.to) && a == da && x == dst) {
+            let i = choose|i: int| 0 <= i < pre.arenas[a].held.len() && pre.arenas[a].held[i] == x;
+            match x.hold {
+                Hold::Retired { retirement } => {
+                    let r = choose|r: int| 0 <= r < pre.retirements.len() && (#[trigger] pre.retirements[r]).id == retirement;
+                    assert(post.retirements[r] == pre.retirements[r]);
+                },
+                Hold::Moving { move_id } => {
+                    let g = choose|g: int|
+                        0 <= g < pre.flights.len() && (#[trigger] pre.flights[g]).id == move_id && pre.flights[g].to
+                            == Location::Page(page_of(pre.arenas[a].index, pre.arenas[a].held[i]));
+                    if g == j {
+                        // The ended move's destination is `dst`, at its own place.
+                        assert(is_page(fl.to));
+                        assert(page_in(fl.to) == page_of(pre.arenas[a].index, x));
+                        assert(at_arena(pre, a, page_in(fl.to).arena));
+                        lemma_arena_unique(pre, a, da, page_in(fl.to).arena);
+                        let n = choose|n: int| 0 <= n < pre.arenas[da].held.len() && pre.arenas[da].held[n] == dst;
+                        lemma_ordered_unique(pre.arenas[da].held, i, n);
+                        assert(false);
+                    }
+                    let kk = if g < j { g } else { g - 1 };
+                    assert(post.flights[kk] == pre.flights[g]);
+                },
+                Hold::Live(_) => {},
+            }
+        } else if a == sa && x == source_after(f, fl, src) {
+            if retires(f, fl) {
+                assert(post.retirements[last].id == fl.id);
+            }
+        } else {
+            if fl.released.is_some() {
+                assert(post.retirements[last].id == fl.id);
+            }
+        }
+    };
+}
+
+/// The outputs of a move's end: the `Deallocate` of a failed move's destination, the `Repointed`
+/// of a move that ended well, then at most one question.
+proof fn lemma_end_emitted(
+    pre: ArenasView,
+    s1: ArenasView,
+    s2: ArenasView,
+    s3: ArenasView,
+    post: ArenasView,
+    f: Finished,
+    fl: Flight,
+    j: int,
+    sa: int,
+    src: Held,
+    da: int,
+    dst: Held,
+)
+    requires
+        spec_inv(pre),
+        move_ended(pre, s1, f, fl, j, sa, src, da, dst),
+        s2 == (ArenasView { question: s2.question, ..s1 }),
+        is_idle(s2.question) == is_idle(s1.question),
+        s3 == s2,
+        !settled(s3) ==> post == s3,
+        settled(s3) && s3.next_id < u64::MAX ==> asked_allocate(s3, post, waiting_demands(s3.question), true)
+            && post.pending == s3.pending,
+        settled(s3) && s3.next_id == u64::MAX ==> exhausted(s3, post),
+    ensures
+        spec_emitted(pre, post, Input::Finished(f)),
+{
+    let input = Input::Finished(f);
+    assert(post.arenas == s1.arenas);
+    assert forall|k: int| pre.outputs.len() <= k < post.outputs.len() implies emitted_one(
+        pre,
+        post,
+        input,
+        #[trigger] post.outputs[k],
+    ) by {
+        if k < s1.outputs.len() {
+            assert(post.outputs[k] == s1.outputs[k]);
+            match s1.outputs[k] {
+                Output::Deallocate(d) => {
+                    let q = page_in(fl.to);
+                    assert(d.spec_pages() == seq![q]);
+                    assert forall|i: int| 0 <= i < d.spec_pages().len() implies free_page(post, #[trigger] d.spec_pages()[i])
+                        && (is_answered(input) || !free_page(pre, d.spec_pages()[i])) by {
+                        assert(d.spec_pages()[i] == q);
+                        assert forall|c: int| #[trigger] at_arena(post, c, q.arena) implies free_in(
+                            post.arenas[c].held,
+                            q.offset as int,
+                            q.bytes as int,
+                        ) by {
+                            assert(at_arena(pre, c, q.arena));
+                            lemma_arena_unique(pre, c, da, q.arena);
+                        };
+                        assert(arena_wf(pre.arenas[da].held, pre.arenas[da].bytes));
+                        lemma_held_not_free(pre.arenas[da].held, dst);
+                        assert(at_arena(pre, da, q.arena));
+                    };
+                },
+                Output::Repointed(r) => {
+                    assert(pre.flights[j].id == f.spec_id());
+                },
+                _ => {},
+            }
+        } else if settled(s3) && s3.next_id < u64::MAX {
+            assert(k == s3.outputs.len());
+            assert(post.outputs[k] == post.outputs.last());
+        } else {
+            assert(post.next_id == u64::MAX);
+        }
+    };
+}
+
+/// A move's end is a step of the ledger, and keeps its invariant.
+proof fn lemma_end_done(
+    pre: ArenasView,
+    s1: ArenasView,
+    s2: ArenasView,
+    post: ArenasView,
+    f: Finished,
+    fl: Flight,
+    j: int,
+    sa: int,
+    src: Held,
+    da: int,
+    dst: Held,
+)
+    requires
+        spec_inv(pre),
+        move_ended(pre, s1, f, fl, j, sa, src, da, dst),
+        s2 == (ArenasView { question: s2.question, ..s1 }),
+        is_idle(s2.question) == is_idle(s1.question),
+        question_below(s2.question, s2.next_id),
+        !settled(s2) ==> post == s2,
+        settled(s2) && s2.next_id < u64::MAX ==> asked_allocate(s2, post, waiting_demands(s2.question), true)
+            && post.pending == s2.pending,
+        settled(s2) && s2.next_id == u64::MAX ==> exhausted(s2, post),
+    ensures
+        spec_inv(post),
+        spec_take(pre, post, Input::Finished(f)),
+{
+    assert(post.arenas == s1.arenas && post.retirements == s1.retirements && post.flights == s1.flights
+        && post.completed == pre.completed && post.writers == pre.writers && post.owner == pre.owner);
+    assert(super::seq_extends(s1.outputs, post.outputs));
+    assert forall|i: int| 0 <= i < pre.outputs.len() implies #[trigger] post.outputs[i] == pre.outputs[i] by {
+        assert(post.outputs[i] == s1.outputs[i]);
+    };
+    assert(question_below(post.question, post.next_id));
+    lemma_end_wf(pre, s1, post, f, fl, j, sa, src, da, dst);
+    lemma_end_ranges(pre, s1, post, f, fl, j, sa, src, da, dst);
+    lemma_end_fresh(pre, s1, post, f, fl, j, sa, src, da, dst);
+    lemma_end_musts(pre, s1, post, f, fl, j, sa, src, da, dst);
+    lemma_end_ids(pre, s1, post, f, fl, j, sa, src, da, dst);
+    lemma_end_flights(pre, s1, post, f, fl, j, sa, src, da, dst);
+    lemma_end_holds(pre, s1, post, f, fl, j, sa, src, da, dst);
+    lemma_end_emitted(pre, s1, s2, s2, post, f, fl, j, sa, src, da, dst);
+    assert(!unasked(pre, Input::Finished(f)));
+}
+
+/// The ledger after the steps of a move's end: the move gone (`v0`), its source's new hold and
+/// retirement (`v1`), its destination's new hold or its removal (`v2`), and its outputs (`s1`).
+proof fn lemma_end_state(
+    pre: ArenasView,
+    v0: ArenasView,
+    v1: ArenasView,
+    v2: ArenasView,
+    s1: ArenasView,
+    f: Finished,
+    fl: Flight,
+    j: int,
+    sa: int,
+    src: Held,
+    da: int,
+    dst: Held,
+    dealloc: Seq<Page>,
+)
+    requires
+        spec_inv(pre),
+        0 <= j < pre.flights.len(),
+        pre.flights[j] == fl,
+        fl.id == f.spec_id(),
+        v0 == (ArenasView { flights: pre.flights.remove(j), ..pre }),
+        at_arena(pre, sa, fl.from.arena),
+        pre.arenas[sa].held.contains(src),
+        src.offset == fl.from.offset,
+        src.bytes == fl.from.bytes,
+        src.hold == Hold::Live(fl.block),
+        // The source.
+        v1 == (ArenasView { arenas: v1.arenas, retirements: v1.retirements, ..v0 }),
+        retires(f, fl) ==> {
+            &&& v1.retirements.len() == v0.retirements.len() + 1
+            &&& forall|i: int| 0 <= i < v0.retirements.len() ==> #[trigger] v1.retirements[i] == v0.retirements[i]
+            &&& v1.retirements.last().id == fl.id
+            &&& v1.retirements.last().readers@ == finish_readers(f, fl)
+        },
+        !retires(f, fl) ==> v1 == v0,
+        v1.arenas.len() == pre.arenas.len(),
+        forall|b: int| 0 <= b < pre.arenas.len() && b != sa ==> #[trigger] v1.arenas[b] == pre.arenas[b],
+        v1.arenas[sa].index == pre.arenas[sa].index,
+        v1.arenas[sa].medium == pre.arenas[sa].medium,
+        v1.arenas[sa].bytes == pre.arenas[sa].bytes,
+        v1.arenas[sa].owner == pre.arenas[sa].owner,
+        arena_wf(v1.arenas[sa].held, v1.arenas[sa].bytes),
+        forall|x: Held| #[trigger] v1.arenas[sa].held.contains(x) <==> ((pre.arenas[sa].held.contains(x) && x != src) || x
+            == source_after(f, fl, src)),
+        // The destination.
+        is_page(fl.to) ==> {
+            &&& at_arena(pre, da, page_in(fl.to).arena)
+            &&& pre.arenas[da].held.contains(dst)
+            &&& v1.arenas[da].held.contains(dst)
+            &&& dst.offset == page_in(fl.to).offset
+            &&& dst.bytes == page_in(fl.to).bytes
+            &&& dst.hold == Hold::Moving { move_id: fl.id }
+        },
+        v2 == (ArenasView { arenas: v2.arenas, ..v1 }),
+        !is_page(fl.to) ==> v2.arenas == v1.arenas,
+        is_page(fl.to) ==> {
+            &&& v2.arenas.len() == v1.arenas.len()
+            &&& forall|b: int| 0 <= b < pre.arenas.len() && b != da ==> #[trigger] v2.arenas[b] == v1.arenas[b]
+            &&& v2.arenas[da].index == v1.arenas[da].index
+            &&& v2.arenas[da].medium == v1.arenas[da].medium
+            &&& v2.arenas[da].bytes == v1.arenas[da].bytes
+            &&& v2.arenas[da].owner == v1.arenas[da].owner
+            &&& arena_wf(v2.arenas[da].held, v2.arenas[da].bytes)
+            &&& f.spec_ok() ==> forall|x: Held| #[trigger] v2.arenas[da].held.contains(x) <==> ((v1.arenas[da].held.contains(x)
+                && x != dst) || x == destination_after(fl, dst))
+            &&& !f.spec_ok() ==> forall|x: Held| #[trigger] v2.arenas[da].held.contains(x) <==> (v1.arenas[da].held.contains(x)
+                && x != dst)
+            &&& !f.spec_ok() ==> free_in(v2.arenas[da].held, dst.offset as int, dst.bytes as int)
+        },
+        // The outputs.
+        dealloc == (if is_page(fl.to) && !f.spec_ok() { seq![page_in(fl.to)] } else { Seq::<Page>::empty() }),
+        s1 == (ArenasView { outputs: s1.outputs, ..v2 }),
+        super::seq_extends(v2.outputs, s1.outputs),
+        forall|k: int| v2.outputs.len() <= k < s1.outputs.len() ==> match #[trigger] s1.outputs[k] {
+            Output::Deallocate(d) => d.spec_pages() == dealloc && dealloc.len() > 0,
+            Output::Repointed(r) => f.spec_ok() && fl.released.is_none() && r.spec_block() == fl.block && r.spec_from()
+                == fl.from && r.spec_to() == fl.to,
+            _ => false,
+        },
+        dealloc.len() > 0 ==> match s1.outputs[v2.outputs.len() as int] {
+            Output::Deallocate(d) => d.spec_pages() == dealloc,
+            _ => false,
+        } && v2.outputs.len() < s1.outputs.len(),
+    ensures
+        move_ended(pre, s1, f, fl, j, sa, src, da, dst),
+{
+    assert(s1.flights == pre.flights.remove(j));
+    assert(s1.arenas == v2.arenas);
+    assert(s1.retirements == v1.retirements);
+    assert(v0.retirements == pre.retirements);
+    // Every arena keeps I1, and its number and size.
+    assert forall|b: int| 0 <= b < pre.arenas.len() implies {
+        &&& (#[trigger] s1.arenas[b]).index == pre.arenas[b].index
+        &&& s1.arenas[b].medium == pre.arenas[b].medium
+        &&& s1.arenas[b].bytes == pre.arenas[b].bytes
+        &&& s1.arenas[b].owner == pre.arenas[b].owner
+        &&& arena_wf(s1.arenas[b].held, s1.arenas[b].bytes)
+    } by {
+        assert(arena_wf(pre.arenas[b].held, pre.arenas[b].bytes));
+        if b != sa {
+            assert(v1.arenas[b] == pre.arenas[b]);
+        }
+        if is_page(fl.to) && b != da {
+            assert(v2.arenas[b] == v1.arenas[b]);
+        }
+    };
+    // Every range, as `kept_by_end` states it.
+    assert forall|b: int, x: Held| 0 <= b < pre.arenas.len() implies (#[trigger] s1.arenas[b].held.contains(x) <==> kept_by_end(
+        pre,
+        b,
+        x,
+        f,
+        fl,
+        sa,
+        src,
+        da,
+        dst,
+    )) by {
+        let sa_ = source_after(f, fl, src);
+        // The source's new range is not the destination: their holds differ.
+        assert(sa_ != dst || !is_page(fl.to));
+        // `v1`'s arena `b` against `pre`'s.
+        let in1 = v1.arenas[b].held.contains(x);
+        if b == sa {
+            assert(in1 <==> ((pre.arenas[sa].held.contains(x) && x != src) || x == sa_));
+        } else {
+            assert(v1.arenas[b] == pre.arenas[b]);
+        }
+        if is_page(fl.to) {
+            if b == da {
+                if f.spec_ok() {
+                    assert(s1.arenas[b].held.contains(x) <==> ((in1 && x != dst) || x == destination_after(fl, dst)));
+                } else {
+                    assert(s1.arenas[b].held.contains(x) <==> (in1 && x != dst));
+                }
+                if b == sa {
+                    // One arena holds both: the source's new range is kept with the destination's.
+                    if x == sa_ {
+                        assert(x != dst);
+                    }
+                } else {
+                    // The destination is not the source's range of another arena.
+                    assert(in1 <==> pre.arenas[b].held.contains(x));
+                }
+            } else {
+                assert(v2.arenas[b] == v1.arenas[b]);
+            }
+        } else {
+            assert(v2.arenas == v1.arenas);
+        }
+        if b == sa && x == sa_ && !retires(f, fl) {
+            assert(sa_ == src);
+        }
+    };
+    // The outputs.
+    if is_page(fl.to) && !f.spec_ok() {
+        let k = v2.outputs.len() as int;
+        assert(v2.outputs == pre.outputs);
+        match s1.outputs[k] {
+            Output::Deallocate(d) => {
+                assert(d.spec_pages() == seq![page_in(fl.to)]);
+                assert(d.spec_pages()[0] == page_in(fl.to));
+                assert(d.spec_pages().contains(page_in(fl.to)));
+            },
+            _ => {},
+        }
+        assert(deallocated(pre, s1, page_in(fl.to)));
+    }
+    assert(v2.outputs == pre.outputs);
+    assert forall|k: int| pre.outputs.len() <= k < s1.outputs.len() implies match #[trigger] s1.outputs[k] {
+        Output::Deallocate(d) => is_page(fl.to) && !f.spec_ok() && d.spec_pages() == seq![page_in(fl.to)],
+        Output::Repointed(r) => f.spec_ok() && fl.released.is_none() && r.spec_block() == fl.block && r.spec_from()
+            == fl.from && r.spec_to() == fl.to,
+        _ => false,
+    } by {
+        match s1.outputs[k] {
+            Output::Deallocate(d) => {
+                assert(d.spec_pages() == dealloc && dealloc.len() > 0);
+            },
+            _ => {},
+        }
+    };
+}
+
+/// An answer or a report the ledger did not ask for, refused: the step of `ignored`.
+proof fn lemma_ignored(pre: ArenasView, post: ArenasView, input: Input)
+    requires
+        spec_inv(pre),
+        unasked(pre, input),
+        post == (ArenasView { refusals: spec_inc(pre.refusals), outputs: pre.outputs.push(Output::spec_refused(1)), ..pre }),
+    ensures
+        spec_inv(post),
+        spec_take(pre, post, input),
+{
+    lemma_held_unchanged(pre, post, input);
+    lemma_records_same(pre, post, input);
+    lemma_inv_kept(pre, post);
+    assert(post.arenas == pre.arenas);
+    assert forall|k: int| pre.outputs.len() <= k < post.outputs.len() implies emitted_one(
+        pre,
+        post,
+        input,
+        #[trigger] post.outputs[k],
+    ) by {
+        assert(k == pre.outputs.len());
+        assert(post.outputs[k] == Output::spec_refused(1));
+    };
+    match input {
+        Input::Finished(f) => {
+            assert forall|j: int| 0 <= j < pre.flights.len() && (#[trigger] pre.flights[j]).id == f.spec_id() implies end_ok(
+                post,
+                f,
+                pre.flights[j],
+            ) by {
+                assert(false);
+            };
+        },
+        Input::Answered(ans) => {},
+        _ => {},
+    }
+}
+
+/// The ledger's invariant but its question's: what holds while an answer is taken apart.
+pub open spec fn spec_ledger_wf(v: ArenasView) -> bool {
+    &&& spec_arenas_wf(v)
+    &&& spec_ids_wf(v)
+    &&& spec_flights_wf(v)
+    &&& spec_holds_wf(v)
+}
+
+/// A move's output, as `emitted_one` states it of the ledger `v` after the step.
+pub open spec fn move_out(pre: ArenasView, v: ArenasView, m: Move) -> bool {
+    &&& pre.next_id <= m.spec_id()
+    &&& m.spec_after() == v.writers
+    &&& holds(v, m.spec_page(), Hold::Live(m.spec_block()))
+    &&& exists|j: int|
+        0 <= j < v.flights.len() && (#[trigger] v.flights[j]).id == m.spec_id() && v.flights[j].block == m.spec_block()
+            && v.flights[j].from == m.spec_page() && v.flights[j].to == m.spec_to() && v.flights[j].released.is_none()
+    &&& match m.spec_to() {
+        Location::Page(q) => holds(v, q, Hold::Moving { move_id: m.spec_id() }),
+        Location::Tier(_) => true,
+    }
+}
+
+/// The ledger `cur` partway through the moves answering the question of `pre`: the question
+/// taken out, and moves added, each with its new destination range, its flight and its output.
+pub open spec fn migrating(pre: ArenasView, cur: ArenasView) -> bool {
+    &&& cur == (ArenasView {
+        arenas: cur.arenas,
+        flights: cur.flights,
+        outputs: cur.outputs,
+        next_id: cur.next_id,
+        question: Question::Idle,
+        ..pre
+    })
+    &&& pre.next_id <= cur.next_id
+    &&& spec_ledger_wf(cur)
+    &&& cur.arenas.len() == pre.arenas.len()
+    &&& forall|b: int| 0 <= b < pre.arenas.len() ==> {
+        &&& (#[trigger] cur.arenas[b]).index == pre.arenas[b].index
+        &&& cur.arenas[b].medium == pre.arenas[b].medium
+        &&& cur.arenas[b].bytes == pre.arenas[b].bytes
+        &&& cur.arenas[b].owner == pre.arenas[b].owner
+    }
+    &&& forall|b: int, x: Held| 0 <= b < pre.arenas.len() && pre.arenas[b].held.contains(x) ==> #[trigger] cur.arenas[b].held.contains(x)
+    &&& forall|b: int, k: int|
+        #![trigger cur.arenas[b].held[k]]
+        0 <= b < cur.arenas.len() && 0 <= k < cur.arenas[b].held.len() && !starts_in(
+            pre.arenas[b].held,
+            cur.arenas[b].held[k].offset,
+        ) ==> {
+            &&& free_in(pre.arenas[b].held, cur.arenas[b].held[k].offset as int, cur.arenas[b].held[k].bytes as int)
+            &&& match cur.arenas[b].held[k].hold {
+                Hold::Moving { move_id } => move_id >= pre.next_id && exists|j: int|
+                    0 <= j < cur.flights.len() && (#[trigger] cur.flights[j]).id == move_id && cur.flights[j].to
+                        == Location::Page(page_of(pre.arenas[b].index, cur.arenas[b].held[k])),
+                _ => false,
+            }
+        }
+    &&& cur.flights.len() >= pre.flights.len()
+    &&& forall|j: int| 0 <= j < pre.flights.len() ==> #[trigger] cur.flights[j] == pre.flights[j]
+    &&& forall|j: int|
+        pre.flights.len() <= j < cur.flights.len() ==> (#[trigger] cur.flights[j]).id >= pre.next_id
+            && cur.flights[j].released.is_none()
+    &&& super::seq_extends(pre.outputs, cur.outputs)
+    &&& forall|k: int| pre.outputs.len() <= k < cur.outputs.len() ==> match #[trigger] cur.outputs[k] {
+        Output::Move(m) => move_out(pre, cur, m),
+        _ => false,
+    }
+}
+
+/// Holds grow with the ranges an arena holds.
+proof fn lemma_holds_grow(v: ArenasView, w: ArenasView, p: Page, h: Hold)
+    requires
+        holds(v, p, h),
+        w.arenas.len() == v.arenas.len(),
+        forall|b: int| 0 <= b < v.arenas.len() ==> (#[trigger] w.arenas[b]).index == v.arenas[b].index,
+        forall|b: int, x: Held| 0 <= b < v.arenas.len() && v.arenas[b].held.contains(x) ==> #[trigger] w.arenas[b].held.contains(x),
+    ensures
+        holds(w, p, h),
+{
+    let (a, k) = choose|a: int, k: int|
+        #![trigger v.arenas[a].held[k]]
+        at_arena(v, a, p.arena) && 0 <= k < v.arenas[a].held.len() && v.arenas[a].held[k].offset == p.offset
+            && v.arenas[a].held[k].bytes == p.bytes && v.arenas[a].held[k].hold == h;
+    assert(v.arenas[a].held.contains(v.arenas[a].held[k]));
+    assert(w.arenas[a].held.contains(v.arenas[a].held[k]));
+    let m = choose|m: int| 0 <= m < w.arenas[a].held.len() && w.arenas[a].held[m] == v.arenas[a].held[k];
+    assert(at_arena(w, a, p.arena));
+}
+
+/// The range a move holds at its destination in an arena.
+pub open spec fn moving_range(to: Location, align: u64, fid: u64) -> Held {
+    Held { offset: page_in(to).offset, bytes: page_in(to).bytes, align, hold: Hold::Moving { move_id: fid } }
+}
+
+/// `c1` is `c0` with one more move under the number `fid`: from the live page `page` of `block`
+/// to `to`, its destination range inserted when `to` is in an arena (at position `qa`), its
+/// flight and its output added.
+pub open spec fn move_step(
+    c0: ArenasView,
+    c1: ArenasView,
+    page: Page,
+    to: Location,
+    block: BlockId,
+    align: u64,
+    qa: int,
+    fid: u64,
+) -> bool {
+    &&& fid == c0.next_id
+    &&& fid < u64::MAX
+    &&& holds(c0, page, Hold::Live(block))
+    &&& !moving_from(c0, page)
+    &&& align > 0
+    &&& is_page(to) ==> {
+        &&& at_arena(c0, qa, page_in(to).arena)
+        &&& page_in(to).bytes == page.bytes
+        &&& page_in(to).bytes > 0
+        &&& within(moving_range(to, align, fid), c0.arenas[qa].bytes)
+        &&& free_in(c0.arenas[qa].held, page_in(to).offset as int, page_in(to).bytes as int)
+    }
+    &&& c1 == (ArenasView {
+        arenas: c1.arenas,
+        flights: c0.flights.push(c1.flights.last()),
+        outputs: c0.outputs.push(c1.outputs.last()),
+        next_id: (fid + 1) as u64,
+        ..c0
+    })
+    &&& c1.flights.last() == (Flight { id: fid, block, from: page, to, align, released: None })
+    &&& match c1.outputs.last() {
+        Output::Move(m) => m.spec_id() == fid && m.spec_block() == block && m.spec_page() == page && m.spec_to() == to
+            && m.spec_after() == c0.writers,
+        _ => false,
+    }
+    &&& c1.arenas.len() == c0.arenas.len()
+    &&& !is_page(to) ==> c1.arenas == c0.arenas
+    &&& is_page(to) ==> {
+        &&& forall|b: int| 0 <= b < c0.arenas.len() && b != qa ==> #[trigger] c1.arenas[b] == c0.arenas[b]
+        &&& c1.arenas[qa].index == c0.arenas[qa].index
+        &&& c1.arenas[qa].medium == c0.arenas[qa].medium
+        &&& c1.arenas[qa].bytes == c0.arenas[qa].bytes
+        &&& c1.arenas[qa].owner == c0.arenas[qa].owner
+        &&& ordered(c1.arenas[qa].held)
+        &&& forall|x: Held| #[trigger] c1.arenas[qa].held.contains(x) <==> (c0.arenas[qa].held.contains(x) || x
+            == moving_range(to, align, fid))
+    }
+}
+
+/// Every range of `c0` is held in `c1` at the same arena: holds grow.
+pub open spec fn grows(c0: ArenasView, c1: ArenasView) -> bool {
+    &&& c1.arenas.len() == c0.arenas.len()
+    &&& forall|b: int| 0 <= b < c0.arenas.len() ==> (#[trigger] c1.arenas[b]).index == c0.arenas[b].index
+    &&& forall|b: int, x: Held| 0 <= b < c0.arenas.len() && c0.arenas[b].held.contains(x) ==> #[trigger] c1.arenas[b].held.contains(x)
+}
+
+/// A move's step keeps I1 and grows the ranges, adding its destination range.
+proof fn lemma_move_arenas(c0: ArenasView, c1: ArenasView, page: Page, to: Location, block: BlockId, align: u64, qa: int, fid: u64)
+    requires
+        spec_arenas_wf(c0),
+        move_step(c0, c1, page, to, block, align, qa, fid),
+    ensures
+        spec_arenas_wf(c1),
+        grows(c0, c1),
+        forall|b: int, x: Held| #![trigger c1.arenas[b].held.contains(x)]
+            0 <= b < c1.arenas.len() && c1.arenas[b].held.contains(x) ==> c0.arenas[b].held.contains(x) || (is_page(to)
+                && b == qa && x == moving_range(to, align, fid)),
+        is_page(to) ==> holds(c1, page_in(to), Hold::Moving { move_id: fid }),
+{
+    let n = moving_range(to, align, fid);
+    assert forall|b: int, x: Held| 0 <= b < c0.arenas.len() && c0.arenas[b].held.contains(x) implies #[trigger] c1.arenas[b].held.contains(x) by {
+        if is_page(to) && b != qa {
+            assert(c1.arenas[b] == c0.arenas[b]);
+        }
+    };
+    assert forall|b: int| 0 <= b < c0.arenas.len() implies (#[trigger] c1.arenas[b]).index == c0.arenas[b].index by {
+        if is_page(to) && b != qa {
+            assert(c1.arenas[b] == c0.arenas[b]);
+        }
+    };
+    assert forall|b: int, x: Held|
+        #![trigger c1.arenas[b].held.contains(x)]
+        0 <= b < c1.arenas.len() && c1.arenas[b].held.contains(x) implies c0.arenas[b].held.contains(x) || (is_page(to)
+        && b == qa && x == n) by {
+        if is_page(to) && b != qa {
+            assert(c1.arenas[b] == c0.arenas[b]);
+        }
+    };
+    assert forall|b: int| 0 <= b < c1.arenas.len() implies {
+        &&& arena_wf((#[trigger] c1.arenas[b]).held, c1.arenas[b].bytes)
+        &&& c1.arenas[b].owner == c1.owner
+    } by {
+        assert(arena_wf(c0.arenas[b].held, c0.arenas[b].bytes));
+        if is_page(to) {
+            if b == qa {
+                assert forall|y: Held| c1.arenas[b].held.contains(y) implies c0.arenas[b].held.contains(y) || seq![n].contains(y) by {
+                    if y == n {
+                        assert(seq![n][0] == n);
+                    }
+                };
+                assert(bounded(seq![n], c0.arenas[b].bytes)) by {
+                    assert forall|i: int| 0 <= i < seq![n].len() implies within(#[trigger] seq![n][i], c0.arenas[b].bytes) by {
+                        assert(seq![n][i] == n);
+                    };
+                };
+                lemma_bounded_cover(c1.arenas[b].held, c0.arenas[b].held, seq![n], c0.arenas[b].bytes);
+            } else {
+                assert(c1.arenas[b] == c0.arenas[b]);
+            }
+        }
+    };
+    assert forall|a: int, b: int|
+        #![trigger c1.arenas[a], c1.arenas[b]]
+        0 <= a < c1.arenas.len() && 0 <= b < c1.arenas.len() && a != b implies c1.arenas[a].index != c1.arenas[b].index by {
+        assert(c0.arenas[a].index != c0.arenas[b].index);
+    };
+    if is_page(to) {
+        let q = page_in(to);
+        assert(c1.arenas[qa].held.contains(n));
+        let m = choose|m: int| 0 <= m < c1.arenas[qa].held.len() && c1.arenas[qa].held[m] == n;
+        assert(at_arena(c1, qa, q.arena));
+    }
+}
+
+/// A move's step issues its number once.
+proof fn lemma_move_ids(c0: ArenasView, c1: ArenasView, page: Page, to: Location, block: BlockId, align: u64, qa: int, fid: u64)
+    requires
+        spec_ids_wf(c0),
+        move_step(c0, c1, page, to, block, align, qa, fid),
+    ensures
+        spec_ids_wf(c1),
+{
+    let last = c0.flights.len() as int;
+    assert(c1.flights[last] == c1.flights.last());
+    assert forall|i: int| 0 <= i < c1.retirements.len() implies (#[trigger] c1.retirements[i]).id < c1.next_id by {
+        assert(c0.retirements[i].id < c0.next_id);
+    };
+    assert forall|j: int| 0 <= j < c1.flights.len() implies (#[trigger] c1.flights[j]).id < c1.next_id by {
+        if j < last {
+            assert(c0.flights[j].id < c0.next_id);
+        }
+    };
+    assert forall|j: int, k: int|
+        #![trigger c1.flights[j], c1.flights[k]]
+        0 <= j < c1.flights.len() && 0 <= k < c1.flights.len() && j != k implies c1.flights[j].id != c1.flights[k].id
+        && c1.flights[j].from != c1.flights[k].from by {
+        if j < last && k < last {
+            assert(c0.flights[j].id != c0.flights[k].id && c0.flights[j].from != c0.flights[k].from);
+        } else if j < last {
+            assert(c0.flights[j].id < c0.next_id);
+            assert(c0.flights[j].from != page);
+        } else {
+            assert(c0.flights[k].id < c0.next_id);
+            assert(c0.flights[k].from != page);
+        }
+    };
+    assert forall|i: int, j: int|
+        #![trigger c1.retirements[i], c1.flights[j]]
+        0 <= i < c1.retirements.len() && 0 <= j < c1.flights.len() implies c1.retirements[i].id != c1.flights[j].id by {
+        if j < last {
+            assert(c0.retirements[i].id != c0.flights[j].id);
+        } else {
+            assert(c0.retirements[i].id < c0.next_id);
+        }
+    };
+}
+
+/// After a move's step, every move's source and destination are held for it.
+proof fn lemma_move_flights(c0: ArenasView, c1: ArenasView, page: Page, to: Location, block: BlockId, align: u64, qa: int, fid: u64)
+    requires
+        spec_flights_wf(c0),
+        move_step(c0, c1, page, to, block, align, qa, fid),
+        grows(c0, c1),
+        is_page(to) ==> holds(c1, page_in(to), Hold::Moving { move_id: fid }),
+    ensures
+        spec_flights_wf(c1),
+{
+    let last = c0.flights.len() as int;
+    assert(c1.flights[last] == c1.flights.last());
+    assert forall|j: int| 0 <= j < c1.flights.len() implies {
+        &&& holds(c1, (#[trigger] c1.flights[j]).from, Hold::Live(c1.flights[j].block))
+        &&& match c1.flights[j].to {
+            Location::Page(q) => holds(c1, q, Hold::Moving { move_id: c1.flights[j].id }),
+            Location::Tier(_) => true,
+        }
+    } by {
+        if j < last {
+            let g = c0.flights[j];
+            assert(c1.flights[j] == g);
+            lemma_holds_grow(c0, c1, g.from, Hold::Live(g.block));
+            match g.to {
+                Location::Page(q) => {
+                    lemma_holds_grow(c0, c1, q, Hold::Moving { move_id: g.id });
+                },
+                Location::Tier(_) => {},
+            }
+        } else {
+            lemma_holds_grow(c0, c1, page, Hold::Live(block));
+        }
+    };
+}
+
+/// After a move's step, a retired range waits for a retirement and a moving range for its move.
+proof fn lemma_move_holds(c0: ArenasView, c1: ArenasView, page: Page, to: Location, block: BlockId, align: u64, qa: int, fid: u64)
+    requires
+        spec_holds_wf(c0),
+        move_step(c0, c1, page, to, block, align, qa, fid),
+        forall|b: int, x: Held| #![trigger c1.arenas[b].held.contains(x)]
+            0 <= b < c1.arenas.len() && c1.arenas[b].held.contains(x) ==> c0.arenas[b].held.contains(x) || (is_page(to)
+                && b == qa && x == moving_range(to, align, fid)),
+        grows(c0, c1),
+    ensures
+        spec_holds_wf(c1),
+{
+    let last = c0.flights.len() as int;
+    assert(c1.flights[last] == c1.flights.last());
+    assert forall|b: int, k: int|
+        #![trigger c1.arenas[b].held[k]]
+        0 <= b < c1.arenas.len() && 0 <= k < c1.arenas[b].held.len() implies match c1.arenas[b].held[k].hold {
+        Hold::Retired { retirement } => exists|i: int|
+            0 <= i < c1.retirements.len() && (#[trigger] c1.retirements[i]).id == retirement,
+        Hold::Moving { move_id } => exists|j: int|
+            0 <= j < c1.flights.len() && (#[trigger] c1.flights[j]).id == move_id && c1.flights[j].to
+                == Location::Page(page_of(c1.arenas[b].index, c1.arenas[b].held[k])),
+        Hold::Live(_) => true,
+    } by {
+        let x = c1.arenas[b].held[k];
+        assert(c1.arenas[b].held.contains(x));
+        if is_page(to) && b == qa && x == moving_range(to, align, fid) {
+            assert(c1.arenas[b].index == page_in(to).arena);
+            assert(page_of(c1.arenas[b].index, x) == page_in(to));
+            assert(to == Location::Page(page_in(to)));
+            assert(c1.flights[last].to == Location::Page(page_of(c1.arenas[b].index, x)));
+        } else {
+            assert(c0.arenas[b].held.contains(x));
+            let i = choose|i: int| 0 <= i < c0.arenas[b].held.len() && c0.arenas[b].held[i] == x;
+            match x.hold {
+                Hold::Retired { retirement } => {
+                    let r = choose|r: int| 0 <= r < c0.retirements.len() && (#[trigger] c0.retirements[r]).id == retirement;
+                    assert(c1.retirements[r] == c0.retirements[r]);
+                },
+                Hold::Moving { move_id } => {
+                    let j = choose|j: int|
+                        0 <= j < c0.flights.len() && (#[trigger] c0.flights[j]).id == move_id && c0.flights[j].to
+                            == Location::Page(page_of(c0.arenas[b].index, c0.arenas[b].held[i]));
+                    assert(c1.flights[j] == c0.flights[j]);
+                },
+                _ => {},
+            }
+        }
+    };
+}
+
+/// A move's step keeps what the answer's progress states against `pre`.
+proof fn lemma_move_progress(
+    pre: ArenasView,
+    c0: ArenasView,
+    c1: ArenasView,
+    page: Page,
+    to: Location,
+    block: BlockId,
+    align: u64,
+    qa: int,
+    fid: u64,
+)
+    requires
+        migrating(pre, c0),
+        move_step(c0, c1, page, to, block, align, qa, fid),
+        grows(c0, c1),
+        forall|b: int, x: Held| #![trigger c1.arenas[b].held.contains(x)]
+            0 <= b < c1.arenas.len() && c1.arenas[b].held.contains(x) ==> c0.arenas[b].held.contains(x) || (is_page(to)
+                && b == qa && x == moving_range(to, align, fid)),
+        is_page(to) ==> holds(c1, page_in(to), Hold::Moving { move_id: fid }),
+    ensures
+        forall|b: int, x: Held| 0 <= b < pre.arenas.len() && pre.arenas[b].held.contains(x) ==> #[trigger] c1.arenas[b].held.contains(x),
+        forall|b: int, k: int|
+            #![trigger c1.arenas[b].held[k]]
+            0 <= b < c1.arenas.len() && 0 <= k < c1.arenas[b].held.len() && !starts_in(
+                pre.arenas[b].held,
+                c1.arenas[b].held[k].offset,
+            ) ==> {
+                &&& free_in(pre.arenas[b].held, c1.arenas[b].held[k].offset as int, c1.arenas[b].held[k].bytes as int)
+                &&& match c1.arenas[b].held[k].hold {
+                    Hold::Moving { move_id } => move_id >= pre.next_id && exists|j: int|
+                        0 <= j < c1.flights.len() && (#[trigger] c1.flights[j]).id == move_id && c1.flights[j].to
+                            == Location::Page(page_of(pre.arenas[b].index, c1.arenas[b].held[k])),
+                    _ => false,
+                }
+            },
+        forall|j: int| 0 <= j < pre.flights.len() ==> #[trigger] c1.flights[j] == pre.flights[j],
+        forall|j: int|
+            pre.flights.len() <= j < c1.flights.len() ==> (#[trigger] c1.flights[j]).id >= pre.next_id
+                && c1.flights[j].released.is_none(),
+        super::seq_extends(pre.outputs, c1.outputs),
+        forall|k: int| pre.outputs.len() <= k < c1.outputs.len() ==> match #[trigger] c1.outputs[k] {
+            Output::Move(m) => move_out(pre, c1, m),
+            _ => false,
+        },
+{
+    let n = moving_range(to, align, fid);
+    let last = c0.flights.len() as int;
+    assert(c1.flights[last] == c1.flights.last());
+    assert forall|b: int, x: Held| 0 <= b < pre.arenas.len() && pre.arenas[b].held.contains(x) implies #[trigger] c1.arenas[b].held.contains(x) by {
+        assert(c0.arenas[b].held.contains(x));
+    };
+    assert forall|b: int, k: int|
+        #![trigger c1.arenas[b].held[k]]
+        0 <= b < c1.arenas.len() && 0 <= k < c1.arenas[b].held.len() && !starts_in(pre.arenas[b].held, c1.arenas[b].held[k].offset)
+        implies {
+        &&& free_in(pre.arenas[b].held, c1.arenas[b].held[k].offset as int, c1.arenas[b].held[k].bytes as int)
+        &&& match c1.arenas[b].held[k].hold {
+            Hold::Moving { move_id } => move_id >= pre.next_id && exists|j: int|
+                0 <= j < c1.flights.len() && (#[trigger] c1.flights[j]).id == move_id && c1.flights[j].to
+                    == Location::Page(page_of(pre.arenas[b].index, c1.arenas[b].held[k])),
+            _ => false,
+        }
+    } by {
+        let x = c1.arenas[b].held[k];
+        assert(c1.arenas[b].held.contains(x));
+        if is_page(to) && b == qa && x == n {
+            // `n` is free in `c0`, which holds every range of `pre`.
+            assert forall|i: int| 0 <= i < pre.arenas[b].held.len() implies apart(#[trigger] pre.arenas[b].held[i], n.offset as int, n.bytes as int) by {
+                assert(pre.arenas[b].held.contains(pre.arenas[b].held[i]));
+                assert(c0.arenas[b].held.contains(pre.arenas[b].held[i]));
+                let m = choose|m: int| 0 <= m < c0.arenas[b].held.len() && c0.arenas[b].held[m] == pre.arenas[b].held[i];
+                assert(apart(c0.arenas[b].held[m], n.offset as int, n.bytes as int));
+            };
+            assert(c1.flights[last].to == Location::Page(page_of(pre.arenas[b].index, x)));
+        } else {
+            assert(c0.arenas[b].held.contains(x));
+            let i = choose|i: int| 0 <= i < c0.arenas[b].held.len() && c0.arenas[b].held[i] == x;
+            match x.hold {
+                Hold::Moving { move_id } => {
+                    let j = choose|j: int|
+                        0 <= j < c0.flights.len() && (#[trigger] c0.flights[j]).id == move_id && c0.flights[j].to
+                            == Location::Page(page_of(pre.arenas[b].index, c0.arenas[b].held[i]));
+                    assert(c1.flights[j] == c0.flights[j]);
+                },
+                _ => {},
+            }
+        }
+    };
+    assert forall|j: int| 0 <= j < pre.flights.len() implies #[trigger] c1.flights[j] == pre.flights[j] by {
+        assert(c1.flights[j] == c0.flights[j]);
+    };
+    assert forall|j: int| pre.flights.len() <= j < c1.flights.len() implies (#[trigger] c1.flights[j]).id >= pre.next_id
+        && c1.flights[j].released.is_none() by {
+        if j < last {
+            assert(c1.flights[j] == c0.flights[j]);
+        }
+    };
+    assert forall|i: int| 0 <= i < pre.outputs.len() implies #[trigger] c1.outputs[i] == pre.outputs[i] by {
+        assert(c1.outputs[i] == c0.outputs[i]);
+    };
+    assert forall|k: int| pre.outputs.len() <= k < c1.outputs.len() implies match #[trigger] c1.outputs[k] {
+        Output::Move(m) => move_out(pre, c1, m),
+        _ => false,
+    } by {
+        if k < c0.outputs.len() {
+            assert(c1.outputs[k] == c0.outputs[k]);
+            match c0.outputs[k] {
+                Output::Move(m) => {
+                    assert(move_out(pre, c0, m));
+                    lemma_holds_grow(c0, c1, m.spec_page(), Hold::Live(m.spec_block()));
+                    match m.spec_to() {
+                        Location::Page(q) => {
+                            lemma_holds_grow(c0, c1, q, Hold::Moving { move_id: m.spec_id() });
+                        },
+                        Location::Tier(_) => {},
+                    }
+                    let j = choose|j: int|
+                        0 <= j < c0.flights.len() && (#[trigger] c0.flights[j]).id == m.spec_id() && c0.flights[j].block
+                            == m.spec_block() && c0.flights[j].from == m.spec_page() && c0.flights[j].to == m.spec_to()
+                            && c0.flights[j].released.is_none();
+                    assert(c1.flights[j] == c0.flights[j]);
+                },
+                _ => {},
+            }
+        } else {
+            assert(c1.outputs[k] == c1.outputs.last());
+            assert(c1.flights[last].id == fid);
+            lemma_holds_grow(c0, c1, page, Hold::Live(block));
+        }
+    };
+}
+
+/// One accepted move keeps the progress of the answer: its destination range inserted, its flight
+/// and its output added under the number `fid`.
+proof fn lemma_move_started(
+    pre: ArenasView,
+    c0: ArenasView,
+    c1: ArenasView,
+    page: Page,
+    to: Location,
+    block: BlockId,
+    align: u64,
+    qa: int,
+    fid: u64,
+)
+    requires
+        migrating(pre, c0),
+        move_step(c0, c1, page, to, block, align, qa, fid),
+    ensures
+        migrating(pre, c1),
+{
+    lemma_move_arenas(c0, c1, page, to, block, align, qa, fid);
+    lemma_move_ids(c0, c1, page, to, block, align, qa, fid);
+    lemma_move_flights(c0, c1, page, to, block, align, qa, fid);
+    lemma_move_holds(c0, c1, page, to, block, align, qa, fid);
+    lemma_move_progress(pre, c0, c1, page, to, block, align, qa, fid);
+    assert forall|b: int| 0 <= b < pre.arenas.len() implies {
+        &&& (#[trigger] c1.arenas[b]).index == pre.arenas[b].index
+        &&& c1.arenas[b].medium == pre.arenas[b].medium
+        &&& c1.arenas[b].bytes == pre.arenas[b].bytes
+        &&& c1.arenas[b].owner == pre.arenas[b].owner
+    } by {
+        if is_page(to) && b != qa {
+            assert(c1.arenas[b] == c0.arenas[b]);
+        }
+    };
+}
+
+/// The moves of an answered `migrate` question are a step of the ledger, and keep its invariant.
+proof fn lemma_migrated_done(pre: ArenasView, c: ArenasView, s1: ArenasView, post: ArenasView, mig: Migrated, unplaced: Seq<Demand>)
+    requires
+        spec_inv(pre),
+        match pre.question {
+            Question::Migrate { id, unplaced: u } => id == mig.spec_id() && u@ == unplaced,
+            _ => false,
+        },
+        migrating(pre, c),
+        s1 == (ArenasView { refusals: s1.refusals, outputs: s1.outputs, ..c }),
+        c.refusals <= s1.refusals,
+        super::seq_extends(c.outputs, s1.outputs),
+        forall|k: int| c.outputs.len() <= k < s1.outputs.len() ==> match #[trigger] s1.outputs[k] {
+            Output::Refused(r) => r.spec_count() > 0,
+            _ => false,
+        },
+        // The question, closed or turned into the episode's wait.
+        post.arenas == s1.arenas,
+        post.retirements == s1.retirements,
+        post.flights == s1.flights,
+        post.completed == s1.completed,
+        post.writers == s1.writers,
+        post.owner == s1.owner,
+        s1.refusals <= post.refusals,
+        s1.next_id <= post.next_id,
+        super::seq_extends(s1.outputs, post.outputs),
+        question_below(post.question, post.next_id),
+        is_idle(post.question) ==> post.pending.len() == 0,
+        forall|k: int| s1.outputs.len() <= k < post.outputs.len() ==> emitted_one(pre, post, Input::Migrated(mig), #[trigger] post.outputs[k]),
+    ensures
+        spec_inv(post),
+        spec_take(pre, post, Input::Migrated(mig)),
+{
+    let input = Input::Migrated(mig);
+    assert(post.arenas == c.arenas && post.flights == c.flights && post.retirements == pre.retirements);
+    assert(spec_ledger_wf(c));
+    assert forall|i: int| 0 <= i < pre.outputs.len() implies #[trigger] post.outputs[i] == pre.outputs[i] by {
+        assert(post.outputs[i] == s1.outputs[i]);
+        assert(s1.outputs[i] == c.outputs[i]);
+    };
+    // Numbers below the next one.
+    assert forall|i: int| 0 <= i < post.retirements.len() implies (#[trigger] post.retirements[i]).id < post.next_id by {
+        assert(c.retirements[i].id < c.next_id);
+    };
+    assert forall|j: int| 0 <= j < post.flights.len() implies (#[trigger] post.flights[j]).id < post.next_id by {
+        assert(c.flights[j].id < c.next_id);
+    };
+    lemma_records_same(pre, post, input);
+    // Every range kept.
+    assert forall|a: int, i: int|
+        #![trigger pre.arenas[a].held[i]]
+        0 <= a < pre.arenas.len() && 0 <= i < pre.arenas[a].held.len() implies kept_one(
+        pre,
+        post,
+        input,
+        a,
+        pre.arenas[a].held[i],
+    ) by {
+        assert(pre.arenas[a].held.contains(pre.arenas[a].held[i]));
+    };
+    // Ranges placed: moving destinations of new moves.
+    assert forall|a: int, k: int|
+        #![trigger post.arenas[a].held[k]]
+        0 <= a < post.arenas.len() && 0 <= k < post.arenas[a].held.len() && !starts_in(pre.arenas[a].held, post.arenas[a].held[k].offset)
+        implies fresh_one(pre, post, input, a, post.arenas[a].held[k]) by {
+        assert(c.arenas[a].held[k] == post.arenas[a].held[k]);
+    };
+    // The flights the moves added.
+    assert forall|i: int| 0 <= i < pre.flights.len() implies post.flights.contains(#[trigger] pre.flights[i]) by {
+        assert(post.flights[i] == pre.flights[i]);
+    };
+    assert forall|k: int| 0 <= k < post.flights.len() implies pre.flights.contains(#[trigger] post.flights[k]) || (
+    post.flights[k].id >= pre.next_id && post.flights[k].released.is_none()) by {
+        if k < pre.flights.len() {
+            assert(post.flights[k] == pre.flights[k]);
+        }
+    };
+    // Outputs.
+    assert forall|k: int| pre.outputs.len() <= k < post.outputs.len() implies emitted_one(pre, post, input, #[trigger] post.outputs[k]) by {
+        if k < c.outputs.len() {
+            assert(post.outputs[k] == c.outputs[k]);
+            match c.outputs[k] {
+                Output::Move(m) => {
+                    assert(move_out(pre, c, m));
+                },
+                _ => {},
+            }
+        } else if k < s1.outputs.len() {
+            assert(post.outputs[k] == s1.outputs[k]);
+        }
+    };
+}
+
+/// The range `x` of the arena at position `p` is a live page of a demand of `demands`.
+pub open spec fn of_demand(v: ArenasView, p: int, x: Held, demands: Seq<Demand>) -> bool {
+    exists|d: int|
+        0 <= d < demands.len() && x.hold == Hold::Live((#[trigger] demands[d]).block) && demands[d].arena
+            == v.arenas[p].index && demands[d].bytes == x.bytes && demands[d].align == x.align
+}
+
+/// What an answer has staged so far, per arena: the ranges it accepted (`temp`) and those of
+/// blocks it could not place whole (`undone`), each ordered and inside the arena, apart from each
+/// other and from what the arena holds; every accepted range a live page of a demand.
+pub open spec fn staged(v: ArenasView, temp: Seq<Vec<Held>>, undone: Seq<Vec<Held>>, demands: Seq<Demand>) -> bool {
+    &&& temp.len() == v.arenas.len()
+    &&& undone.len() == v.arenas.len()
+    &&& forall|p: int|
+        #![trigger temp[p]@]
+        #![trigger undone[p]@]
+        0 <= p < v.arenas.len() ==> {
+        &&& ordered(temp[p]@)
+        &&& ordered(undone[p]@)
+        &&& bounded(temp[p]@, v.arenas[p].bytes)
+        &&& bounded(undone[p]@, v.arenas[p].bytes)
+        &&& apart_all(v.arenas[p].held, temp[p]@)
+        &&& apart_all(v.arenas[p].held, undone[p]@)
+        &&& apart_all(temp[p]@, undone[p]@)
+    }
+    &&& forall|p: int, x: Held| 0 <= p < v.arenas.len() && (#[trigger] temp[p]@.contains(x)) ==> of_demand(v, p, x, demands)
+}
+
+/// The page is held in `temp` as a live page of `block`.
+pub open spec fn staged_page(v: ArenasView, temp: Seq<Vec<Held>>, page: Page, block: BlockId) -> bool {
+    exists|p: int, x: Held|
+        #![trigger temp[p]@.contains(x)]
+        0 <= p < temp.len() && at_arena(v, p, page.arena) && temp[p]@.contains(x) && x.offset == page.offset && x.bytes
+            == page.bytes && x.hold == Hold::Live(block)
+}
+
+/// Every page of every `Place` the answer made so far is staged.
+pub open spec fn placed_staged(v: ArenasView, temp: Seq<Vec<Held>>, placed: Seq<Place>) -> bool {
+    forall|q: int, j: int|
+        0 <= q < placed.len() && 0 <= j < placed[q].spec_pages().len() ==> staged_page(
+            v,
+            temp,
+            #[trigger] placed[q].spec_pages()[j],
+            placed[q].spec_block(),
+        )
+}
+
+/// A candidate range of the run of `block`: at position `p`, inside its arena at its alignment,
+/// free in what the arena holds and in what the answer staged, a live page of a demand.
+pub open spec fn candidate_ok(
+    v: ArenasView,
+    temp: Seq<Vec<Held>>,
+    undone: Seq<Vec<Held>>,
+    demands: Seq<Demand>,
+    block: BlockId,
+    c: (usize, Held),
+) -> bool {
+    let (p, e) = c;
+    &&& p < v.arenas.len()
+    &&& e.bytes > 0
+    &&& within(e, v.arenas[p as int].bytes)
+    &&& free_in(v.arenas[p as int].held, e.offset as int, e.bytes as int)
+    &&& free_in(temp[p as int]@, e.offset as int, e.bytes as int)
+    &&& free_in(undone[p as int]@, e.offset as int, e.bytes as int)
+    &&& e.hold == Hold::Live(block)
+    &&& of_demand(v, p as int, e, demands)
+}
+
+/// The candidates of a run, each ok and apart from the others in its arena.
+pub open spec fn run_ok(
+    v: ArenasView,
+    temp: Seq<Vec<Held>>,
+    undone: Seq<Vec<Held>>,
+    demands: Seq<Demand>,
+    block: BlockId,
+    run: Seq<(usize, Held)>,
+) -> bool {
+    &&& forall|j: int| 0 <= j < run.len() ==> candidate_ok(v, temp, undone, demands, block, #[trigger] run[j])
+    &&& forall|j: int, k: int|
+        #![trigger run[j], run[k]]
+        0 <= j < run.len() && 0 <= k < run.len() && j != k && run[j].0 == run[k].0 ==> apart(
+            run[j].1,
+            run[k].1.offset as int,
+            run[k].1.bytes as int,
+        )
+}
+
+/// Some offset of the first `n` demands breaks I1 against what the arenas hold.
+pub open spec fn some_broken(v: ArenasView, demands: Seq<Demand>, offsets: Seq<Option<u64>>, n: int) -> bool {
+    exists|i: int| 0 <= i < n && i < demands.len() && i < offsets.len() && breaks(v, #[trigger] demands[i], offsets[i])
+}
+
+/// The page is the page of a range the answer undid.
+pub open spec fn undone_page(v: ArenasView, undone: Seq<Vec<Held>>, page: Page) -> bool {
+    exists|p: int, x: Held|
+        #![trigger undone[p]@.contains(x)]
+        0 <= p < undone.len() && p < v.arenas.len() && undone[p]@.contains(x) && page == page_of(v.arenas[p].index, x)
+}
+
+/// Staging a run's candidates into `target` (the accepted or the undone ranges) adds exactly them.
+pub open spec fn staged_run(t0: Seq<Vec<Held>>, t1: Seq<Vec<Held>>, run: Seq<(usize, Held)>) -> bool {
+    &&& t1.len() == t0.len()
+    &&& forall|p: int| 0 <= p < t1.len() ==> ordered(#[trigger] t1[p]@)
+    &&& forall|p: int, x: Held|
+        0 <= p < t1.len() ==> (#[trigger] t1[p]@.contains(x) <==> (t0[p]@.contains(x) || exists|j: int|
+            0 <= j < run.len() && run[j].0 == p && (#[trigger] run[j]).1 == x))
+}
+
+/// Staging a run into the accepted ranges keeps what the answer staged, and stages its pages.
+proof fn lemma_stage_accepted(
+    v: ArenasView,
+    temp0: Seq<Vec<Held>>,
+    temp1: Seq<Vec<Held>>,
+    undone: Seq<Vec<Held>>,
+    demands: Seq<Demand>,
+    block: BlockId,
+    run: Seq<(usize, Held)>,
+    placed: Seq<Place>,
+)
+    requires
+        staged(v, temp0, undone, demands),
+        run_ok(v, temp0, undone, demands, block, run),
+        staged_run(temp0, temp1, run),
+        placed_staged(v, temp0, placed),
+    ensures
+        staged(v, temp1, undone, demands),
+        placed_staged(v, temp1, placed),
+        forall|j: int| 0 <= j < run.len() ==> staged_page(v, temp1, page_of(v.arenas[run[j].0 as int].index, #[trigger] run[j].1), block),
+{
+    assert forall|p: int| 0 <= p < v.arenas.len() implies {
+        &&& ordered(#[trigger] temp1[p]@)
+        &&& ordered(undone[p]@)
+        &&& bounded(temp1[p]@, v.arenas[p].bytes)
+        &&& bounded(undone[p]@, v.arenas[p].bytes)
+        &&& apart_all(v.arenas[p].held, temp1[p]@)
+        &&& apart_all(v.arenas[p].held, undone[p]@)
+        &&& apart_all(temp1[p]@, undone[p]@)
+    } by {
+        assert(ordered(temp0[p]@));
+        assert forall|i: int| 0 <= i < temp1[p]@.len() implies within(#[trigger] temp1[p]@[i], v.arenas[p].bytes) by {
+            let x = temp1[p]@[i];
+            assert(temp1[p]@.contains(x));
+            if temp0[p]@.contains(x) {
+                let k = choose|k: int| 0 <= k < temp0[p]@.len() && temp0[p]@[k] == x;
+                assert(within(temp0[p]@[k], v.arenas[p].bytes));
+            } else {
+                let j = choose|j: int| 0 <= j < run.len() && run[j].0 == p && (#[trigger] run[j]).1 == x;
+                assert(candidate_ok(v, temp0, undone, demands, block, run[j]));
+            }
+        };
+        assert forall|a: int, b: int|
+            #![trigger v.arenas[p].held[a], temp1[p]@[b]]
+            0 <= a < v.arenas[p].held.len() && 0 <= b < temp1[p]@.len() implies apart(
+            v.arenas[p].held[a],
+            temp1[p]@[b].offset as int,
+            temp1[p]@[b].bytes as int,
+        ) by {
+            let x = temp1[p]@[b];
+            assert(temp1[p]@.contains(x));
+            if temp0[p]@.contains(x) {
+                let k = choose|k: int| 0 <= k < temp0[p]@.len() && temp0[p]@[k] == x;
+                assert(apart(v.arenas[p].held[a], temp0[p]@[k].offset as int, temp0[p]@[k].bytes as int));
+            } else {
+                let j = choose|j: int| 0 <= j < run.len() && run[j].0 == p && (#[trigger] run[j]).1 == x;
+                assert(candidate_ok(v, temp0, undone, demands, block, run[j]));
+                assert(apart(v.arenas[p].held[a], x.offset as int, x.bytes as int));
+            }
+        };
+        assert forall|a: int, b: int|
+            #![trigger temp1[p]@[a], undone[p]@[b]]
+            0 <= a < temp1[p]@.len() && 0 <= b < undone[p]@.len() implies apart(
+            temp1[p]@[a],
+            undone[p]@[b].offset as int,
+            undone[p]@[b].bytes as int,
+        ) by {
+            let x = temp1[p]@[a];
+            assert(temp1[p]@.contains(x));
+            if temp0[p]@.contains(x) {
+                let k = choose|k: int| 0 <= k < temp0[p]@.len() && temp0[p]@[k] == x;
+                assert(apart(temp0[p]@[k], undone[p]@[b].offset as int, undone[p]@[b].bytes as int));
+            } else {
+                let j = choose|j: int| 0 <= j < run.len() && run[j].0 == p && (#[trigger] run[j]).1 == x;
+                assert(candidate_ok(v, temp0, undone, demands, block, run[j]));
+                assert(apart(undone[p]@[b], x.offset as int, x.bytes as int));
+            }
+        };
+    };
+    assert forall|p: int, x: Held| 0 <= p < v.arenas.len() && (#[trigger] temp1[p]@.contains(x)) implies of_demand(v, p, x, demands) by {
+        if !temp0[p]@.contains(x) {
+            let j = choose|j: int| 0 <= j < run.len() && run[j].0 == p && (#[trigger] run[j]).1 == x;
+            assert(candidate_ok(v, temp0, undone, demands, block, run[j]));
+        }
+    };
+    assert forall|q: int, j: int|
+        0 <= q < placed.len() && 0 <= j < placed[q].spec_pages().len() implies staged_page(
+        v,
+        temp1,
+        #[trigger] placed[q].spec_pages()[j],
+        placed[q].spec_block(),
+    ) by {
+        let page = placed[q].spec_pages()[j];
+        let (p, x) = choose|p: int, x: Held|
+            #![trigger temp0[p]@.contains(x)]
+            0 <= p < temp0.len() && at_arena(v, p, page.arena) && temp0[p]@.contains(x) && x.offset == page.offset
+                && x.bytes == page.bytes && x.hold == Hold::Live(placed[q].spec_block());
+        assert(temp1[p]@.contains(x));
+    };
+    assert forall|j: int| 0 <= j < run.len() implies staged_page(v, temp1, page_of(v.arenas[run[j].0 as int].index, #[trigger] run[j].1), block) by {
+        let p = run[j].0 as int;
+        assert(candidate_ok(v, temp0, undone, demands, block, run[j]));
+        assert(temp1[p]@.contains(run[j].1));
+        assert(at_arena(v, p, page_of(v.arenas[p].index, run[j].1).arena));
+    };
+}
+
+/// Staging a run into the undone ranges keeps what the answer staged.
+proof fn lemma_stage_undone(
+    v: ArenasView,
+    temp: Seq<Vec<Held>>,
+    undone0: Seq<Vec<Held>>,
+    undone1: Seq<Vec<Held>>,
+    demands: Seq<Demand>,
+    block: BlockId,
+    run: Seq<(usize, Held)>,
+)
+    requires
+        staged(v, temp, undone0, demands),
+        run_ok(v, temp, undone0, demands, block, run),
+        staged_run(undone0, undone1, run),
+    ensures
+        staged(v, temp, undone1, demands),
+{
+    assert forall|p: int| 0 <= p < v.arenas.len() implies {
+        &&& ordered(#[trigger] temp[p]@)
+        &&& ordered(undone1[p]@)
+        &&& bounded(temp[p]@, v.arenas[p].bytes)
+        &&& bounded(undone1[p]@, v.arenas[p].bytes)
+        &&& apart_all(v.arenas[p].held, temp[p]@)
+        &&& apart_all(v.arenas[p].held, undone1[p]@)
+        &&& apart_all(temp[p]@, undone1[p]@)
+    } by {
+        assert(ordered(temp[p]@));
+        assert forall|i: int| 0 <= i < undone1[p]@.len() implies within(#[trigger] undone1[p]@[i], v.arenas[p].bytes) by {
+            let x = undone1[p]@[i];
+            assert(undone1[p]@.contains(x));
+            if undone0[p]@.contains(x) {
+                let k = choose|k: int| 0 <= k < undone0[p]@.len() && undone0[p]@[k] == x;
+                assert(within(undone0[p]@[k], v.arenas[p].bytes));
+            } else {
+                let j = choose|j: int| 0 <= j < run.len() && run[j].0 == p && (#[trigger] run[j]).1 == x;
+                assert(candidate_ok(v, temp, undone0, demands, block, run[j]));
+            }
+        };
+        assert forall|a: int, b: int|
+            #![trigger v.arenas[p].held[a], undone1[p]@[b]]
+            0 <= a < v.arenas[p].held.len() && 0 <= b < undone1[p]@.len() implies apart(
+            v.arenas[p].held[a],
+            undone1[p]@[b].offset as int,
+            undone1[p]@[b].bytes as int,
+        ) by {
+            let x = undone1[p]@[b];
+            assert(undone1[p]@.contains(x));
+            if undone0[p]@.contains(x) {
+                let k = choose|k: int| 0 <= k < undone0[p]@.len() && undone0[p]@[k] == x;
+                assert(apart(v.arenas[p].held[a], undone0[p]@[k].offset as int, undone0[p]@[k].bytes as int));
+            } else {
+                let j = choose|j: int| 0 <= j < run.len() && run[j].0 == p && (#[trigger] run[j]).1 == x;
+                assert(candidate_ok(v, temp, undone0, demands, block, run[j]));
+                assert(apart(v.arenas[p].held[a], x.offset as int, x.bytes as int));
+            }
+        };
+        assert forall|a: int, b: int|
+            #![trigger temp[p]@[a], undone1[p]@[b]]
+            0 <= a < temp[p]@.len() && 0 <= b < undone1[p]@.len() implies apart(
+            temp[p]@[a],
+            undone1[p]@[b].offset as int,
+            undone1[p]@[b].bytes as int,
+        ) by {
+            let x = undone1[p]@[b];
+            assert(undone1[p]@.contains(x));
+            if undone0[p]@.contains(x) {
+                let k = choose|k: int| 0 <= k < undone0[p]@.len() && undone0[p]@[k] == x;
+                assert(apart(temp[p]@[a], undone0[p]@[k].offset as int, undone0[p]@[k].bytes as int));
+            } else {
+                let j = choose|j: int| 0 <= j < run.len() && run[j].0 == p && (#[trigger] run[j]).1 == x;
+                assert(candidate_ok(v, temp, undone0, demands, block, run[j]));
+                assert(apart(temp[p]@[a], x.offset as int, x.bytes as int));
+            }
+        };
+    };
+}
+
+/// The ledger `m` once the answer's accepted ranges are merged into the arenas of `pre`.
+pub open spec fn merged(pre: ArenasView, m: ArenasView, temp: Seq<Vec<Held>>) -> bool {
+    &&& m.arenas.len() == pre.arenas.len()
+    &&& forall|b: int| 0 <= b < pre.arenas.len() ==> {
+        &&& (#[trigger] m.arenas[b]).index == pre.arenas[b].index
+        &&& m.arenas[b].medium == pre.arenas[b].medium
+        &&& m.arenas[b].bytes == pre.arenas[b].bytes
+        &&& m.arenas[b].owner == pre.arenas[b].owner
+        &&& arena_wf(m.arenas[b].held, m.arenas[b].bytes)
+    }
+    &&& forall|b: int, x: Held|
+        0 <= b < pre.arenas.len() ==> (#[trigger] m.arenas[b].held.contains(x) <==> (pre.arenas[b].held.contains(x)
+            || temp[b]@.contains(x)))
+}
+
+/// An answered `allocate` question is a step of the ledger, and keeps its invariant.
+proof fn lemma_answered_done(
+    pre: ArenasView,
+    m: ArenasView,
+    o: ArenasView,
+    post: ArenasView,
+    ans: Answered,
+    demands: Seq<Demand>,
+    second: bool,
+    temp: Seq<Vec<Held>>,
+    undone: Seq<Vec<Held>>,
+    refused: u64,
+)
+    requires
+        spec_inv(pre),
+        match pre.question {
+            Question::Allocate { id, demands: d, second: s } => id == ans.spec_id() && d@ == demands && s == second,
+            _ => false,
+        },
+        staged(pre, temp, undone, demands),
+        some_broken(pre, demands, ans.spec_offsets(), demands.len() as int) ==> refused > 0,
+        m == (ArenasView { arenas: m.arenas, question: Question::Idle, ..pre }),
+        merged(pre, m, temp),
+        o == (ArenasView { refusals: o.refusals, outputs: o.outputs, ..m }),
+        refused > 0 ==> (o.refusals > pre.refusals || pre.refusals == u64::MAX),
+        pre.refusals <= o.refusals,
+        super::seq_extends(m.outputs, o.outputs),
+        forall|k: int| m.outputs.len() <= k < o.outputs.len() ==> match #[trigger] o.outputs[k] {
+            Output::Place(pl) => forall|j: int| 0 <= j < pl.spec_pages().len() ==> staged_page(pre, temp, #[trigger] pl.spec_pages()[j], pl.spec_block()),
+            Output::Deallocate(d) => forall|j: int| 0 <= j < d.spec_pages().len() ==> undone_page(pre, undone, #[trigger] d.spec_pages()[j]),
+            Output::Refused(r) => r.spec_count() > 0,
+            _ => false,
+        },
+        // The question: closed, or the episode goes on with `migrate`, or it ends short.
+        post.arenas == o.arenas,
+        post.retirements == o.retirements,
+        post.flights == o.flights,
+        post.completed == o.completed,
+        post.writers == o.writers,
+        post.owner == o.owner,
+        o.refusals <= post.refusals,
+        o.next_id <= post.next_id,
+        super::seq_extends(o.outputs, post.outputs),
+        question_below(post.question, post.next_id),
+        is_idle(post.question) ==> post.pending.len() == 0,
+        forall|k: int| o.outputs.len() <= k < post.outputs.len() ==> emitted_one(pre, post, Input::Answered(ans), #[trigger] post.outputs[k]),
+    ensures
+        spec_inv(post),
+        spec_take(pre, post, Input::Answered(ans)),
+{
+    let input = Input::Answered(ans);
+    assert(post.retirements == pre.retirements && post.flights == pre.flights);
+    assert forall|i: int| 0 <= i < pre.outputs.len() implies #[trigger] post.outputs[i] == pre.outputs[i] by {
+        assert(post.outputs[i] == o.outputs[i]);
+        assert(o.outputs[i] == m.outputs[i]);
+    };
+    assert forall|b: int| 0 <= b < pre.arenas.len() implies {
+        &&& (#[trigger] post.arenas[b]).index == pre.arenas[b].index
+        &&& post.arenas[b].medium == pre.arenas[b].medium
+        &&& post.arenas[b].bytes == pre.arenas[b].bytes
+        &&& post.arenas[b].owner == pre.arenas[b].owner
+    } by {
+        assert(post.arenas[b] == m.arenas[b]);
+    };
+    // I1.
+    assert forall|a: int| 0 <= a < post.arenas.len() implies {
+        &&& arena_wf((#[trigger] post.arenas[a]).held, post.arenas[a].bytes)
+        &&& post.arenas[a].owner == post.owner
+    } by {
+        assert(post.arenas[a] == m.arenas[a]);
+    };
+    assert forall|a: int, b: int|
+        #![trigger post.arenas[a], post.arenas[b]]
+        0 <= a < post.arenas.len() && 0 <= b < post.arenas.len() && a != b implies post.arenas[a].index
+        != post.arenas[b].index by {
+        assert(pre.arenas[a].index != pre.arenas[b].index);
+    };
+    // Every range kept; every placed range a live page of an asked demand, in free bytes.
+    assert forall|a: int, i: int|
+        #![trigger pre.arenas[a].held[i]]
+        0 <= a < pre.arenas.len() && 0 <= i < pre.arenas[a].held.len() implies kept_one(pre, post, input, a, pre.arenas[a].held[i]) by {
+        assert(pre.arenas[a].held.contains(pre.arenas[a].held[i]));
+        assert(m.arenas[a].held.contains(pre.arenas[a].held[i]));
+    };
+    assert forall|a: int, k: int|
+        #![trigger post.arenas[a].held[k]]
+        0 <= a < post.arenas.len() && 0 <= k < post.arenas[a].held.len() && !starts_in(pre.arenas[a].held, post.arenas[a].held[k].offset)
+        implies fresh_one(pre, post, input, a, post.arenas[a].held[k]) by {
+        let x = post.arenas[a].held[k];
+        assert(m.arenas[a].held.contains(x));
+        if pre.arenas[a].held.contains(x) {
+            let i = choose|i: int| 0 <= i < pre.arenas[a].held.len() && pre.arenas[a].held[i] == x;
+            assert(pre.arenas[a].held[i].offset == x.offset);
+        }
+        assert(temp[a]@.contains(x));
+        let t = choose|t: int| 0 <= t < temp[a]@.len() && temp[a]@[t] == x;
+        assert forall|i: int| 0 <= i < pre.arenas[a].held.len() implies apart(#[trigger] pre.arenas[a].held[i], x.offset as int, x.bytes as int) by {
+            assert(apart(pre.arenas[a].held[i], temp[a]@[t].offset as int, temp[a]@[t].bytes as int));
+        };
+        assert(of_demand(pre, a, x, demands));
+    };
+    // The invariant.
+    assert forall|p: Page, h: Hold| holds(pre, p, h) implies #[trigger] holds(post, p, h) by {
+        let (a, k) = choose|a: int, k: int|
+            #![trigger pre.arenas[a].held[k]]
+            at_arena(pre, a, p.arena) && 0 <= k < pre.arenas[a].held.len() && pre.arenas[a].held[k].offset == p.offset
+                && pre.arenas[a].held[k].bytes == p.bytes && pre.arenas[a].held[k].hold == h;
+        assert(pre.arenas[a].held.contains(pre.arenas[a].held[k]));
+        assert(post.arenas[a].held.contains(pre.arenas[a].held[k]));
+        let n = choose|n: int| 0 <= n < post.arenas[a].held.len() && post.arenas[a].held[n] == pre.arenas[a].held[k];
+        assert(at_arena(post, a, p.arena));
+    };
+    assert forall|j: int| 0 <= j < post.flights.len() implies {
+        &&& holds(post, (#[trigger] post.flights[j]).from, Hold::Live(post.flights[j].block))
+        &&& match post.flights[j].to {
+            Location::Page(q) => holds(post, q, Hold::Moving { move_id: post.flights[j].id }),
+            Location::Tier(_) => true,
+        }
+    } by {
+        assert(holds(pre, pre.flights[j].from, Hold::Live(pre.flights[j].block)));
+        match pre.flights[j].to {
+            Location::Page(q) => {
+                assert(holds(pre, q, Hold::Moving { move_id: pre.flights[j].id }));
+            },
+            Location::Tier(_) => {},
+        }
+    };
+    assert forall|a: int, k: int|
+        #![trigger post.arenas[a].held[k]]
+        0 <= a < post.arenas.len() && 0 <= k < post.arenas[a].held.len() implies match post.arenas[a].held[k].hold {
+        Hold::Retired { retirement } => exists|i: int|
+            0 <= i < post.retirements.len() && (#[trigger] post.retirements[i]).id == retirement,
+        Hold::Moving { move_id } => exists|j: int|
+            0 <= j < post.flights.len() && (#[trigger] post.flights[j]).id == move_id && post.flights[j].to
+                == Location::Page(page_of(post.arenas[a].index, post.arenas[a].held[k])),
+        Hold::Live(_) => true,
+    } by {
+        let x = post.arenas[a].held[k];
+        assert(m.arenas[a].held.contains(x));
+        if pre.arenas[a].held.contains(x) {
+            let i = choose|i: int| 0 <= i < pre.arenas[a].held.len() && pre.arenas[a].held[i] == x;
+            assert(pre.arenas[a].held[i] == x);
+        } else {
+            assert(temp[a]@.contains(x));
+            assert(of_demand(pre, a, x, demands));
+        }
+    };
+    assert forall|i: int| 0 <= i < post.retirements.len() implies (#[trigger] post.retirements[i]).id < post.next_id by {
+        assert(pre.retirements[i].id < pre.next_id);
+    };
+    assert forall|j: int| 0 <= j < post.flights.len() implies (#[trigger] post.flights[j]).id < post.next_id by {
+        assert(pre.flights[j].id < pre.next_id);
+    };
+    lemma_records_same(pre, post, input);
+    // The outputs.
+    assert forall|k: int| pre.outputs.len() <= k < post.outputs.len() implies emitted_one(pre, post, input, #[trigger] post.outputs[k]) by {
+        if k < o.outputs.len() {
+            assert(post.outputs[k] == o.outputs[k]);
+            match o.outputs[k] {
+                Output::Place(pl) => {
+                    assert forall|j: int| 0 <= j < pl.spec_pages().len() implies holds(post, #[trigger] pl.spec_pages()[j], Hold::Live(pl.spec_block())) by {
+                        let page = pl.spec_pages()[j];
+                        assert(staged_page(pre, temp, page, pl.spec_block()));
+                        let (p, x) = choose|p: int, x: Held|
+                            #![trigger temp[p]@.contains(x)]
+                            0 <= p < temp.len() && at_arena(pre, p, page.arena) && temp[p]@.contains(x) && x.offset
+                                == page.offset && x.bytes == page.bytes && x.hold == Hold::Live(pl.spec_block());
+                        assert(post.arenas[p].held.contains(x));
+                        let n = choose|n: int| 0 <= n < post.arenas[p].held.len() && post.arenas[p].held[n] == x;
+                        assert(at_arena(post, p, page.arena));
+                    };
+                },
+                Output::Deallocate(d) => {
+                    assert forall|j: int| 0 <= j < d.spec_pages().len() implies free_page(post, #[trigger] d.spec_pages()[j]) by {
+                        let page = d.spec_pages()[j];
+                        assert(undone_page(pre, undone, page));
+                        let (p, x) = choose|p: int, x: Held|
+                            #![trigger undone[p]@.contains(x)]
+                            0 <= p < undone.len() && p < pre.arenas.len() && undone[p]@.contains(x) && page == page_of(pre.arenas[p].index, x);
+                        let u = choose|u: int| 0 <= u < undone[p]@.len() && undone[p]@[u] == x;
+                        assert forall|c: int| #[trigger] at_arena(post, c, page.arena) implies free_in(
+                            post.arenas[c].held,
+                            page.offset as int,
+                            page.bytes as int,
+                        ) by {
+                            assert(at_arena(pre, c, page.arena));
+                            assert(at_arena(pre, p, page.arena));
+                            lemma_arena_unique(pre, c, p, page.arena);
+                            assert(ordered(undone[p]@));
+                            assert(apart_all(pre.arenas[p].held, undone[p]@));
+                            assert(apart_all(temp[p]@, undone[p]@));
+                            assert forall|i: int| 0 <= i < post.arenas[c].held.len() implies apart(#[trigger] post.arenas[c].held[i], page.offset as int, page.bytes as int) by {
+                                let y = post.arenas[c].held[i];
+                                assert(m.arenas[c].held.contains(y));
+                                if pre.arenas[c].held.contains(y) {
+                                    let r = choose|r: int| 0 <= r < pre.arenas[c].held.len() && pre.arenas[c].held[r] == y;
+                                    assert(apart(pre.arenas[c].held[r], undone[p]@[u].offset as int, undone[p]@[u].bytes as int));
+                                } else {
+                                    let r = choose|r: int| 0 <= r < temp[c]@.len() && temp[c]@[r] == y;
+                                    assert(apart(temp[c]@[r], undone[p]@[u].offset as int, undone[p]@[u].bytes as int));
+                                }
+                            };
+                        };
+                    };
+                },
+                _ => {},
+            }
+        }
+    };
+    // Counted refusals.
+    if some_broken(pre, demands, ans.spec_offsets(), demands.len() as int) {
+        assert(refused > 0);
+    }
+}
+
+impl Arenas {
+    /// Asks `migrate(unplaced)` under the next number, and reports them short once numbers ran
+    /// out.
+    fn ask_migrate(&mut self, unplaced: Vec<Demand>)
+        requires
+            old(self).outputs.wf(),
+            old(self).pending.wf(),
+        ensures
+            final(self).outputs.wf(),
+            final(self).pending.wf(),
+            old(self).next_id < u64::MAX ==> asked_migrate(old(self).view(), final(self).view(), unplaced@),
+            old(self).next_id == u64::MAX ==> exhausted(old(self).view(), final(self).view()),
+    {
+        if self.next_id == u64::MAX {
+            self.shorten(unplaced);
+            return;
+        }
+        let id = self.next_id;
+        self.question = Question::Migrate { id, unplaced: copy_demands(&unplaced) };
+        self.next_id = id + 1;
+        self.outputs.push_back(Output::Migrate(Migrate { id, owner: self.owner, unplaced }));
+    }
+
+    /// Closes the open question, and asks for the demands that waited first, if any.
+    fn finish_question(&mut self)
+        requires
+            old(self).outputs.wf(),
+            old(self).pending.wf(),
+        ensures
+            final(self).outputs.wf(),
+            final(self).pending.wf(),
+            old(self).view().pending.len() == 0 ==> final(self).view() == (ArenasView {
+                question: Question::Idle,
+                ..old(self).view()
+            }),
+            old(self).view().pending.len() > 0 && old(self).next_id < u64::MAX ==> {
+                &&& asked_allocate(old(self).view(), final(self).view(), old(self).view().pending[0]@, false)
+                &&& final(self).view().pending == old(self).view().pending.subrange(
+                    1,
+                    old(self).view().pending.len() as int,
+                )
+            },
+            old(self).view().pending.len() > 0 && old(self).next_id == u64::MAX ==> exhausted(
+                old(self).view(),
+                final(self).view(),
+            ),
+    {
+        let ghost pre = self.view();
+        self.question = Question::Idle;
+        if let Some(demands) = self.pending.pop_front() {
+            let ghost mid = self.view();
+            self.ask(demands, false);
+            proof {
+                assert(mid == (ArenasView {
+                    question: Question::Idle,
+                    pending: pre.pending.subrange(1, pre.pending.len() as int),
+                    ..pre
+                }));
+            }
+        } else {
+            proof {
+                assert(self.view().pending =~= pre.pending);
+            }
+        }
+    }
+
+    /// Whether no retirement numbered in `ids` is left.
+    fn none_retired(&self, ids: &Vec<u64>) -> (none: bool)
+        ensures
+            none == forall|k: int, i: int|
+                0 <= k < ids@.len() && 0 <= i < self.retirements@.len() ==> (#[trigger] self.retirements@[i]).id
+                    != #[trigger] ids@[k],
+    {
+        let mut k: usize = 0;
+        while k < ids.len()
+            invariant
+                0 <= k <= ids@.len(),
+                forall|kk: int, i: int|
+                    0 <= kk < k && 0 <= i < self.retirements@.len() ==> (#[trigger] self.retirements@[i]).id
+                        != #[trigger] ids@[kk],
+            decreases ids@.len() - k,
+        {
+            let mut i: usize = 0;
+            while i < self.retirements.len()
+                invariant
+                    0 <= k < ids@.len(),
+                    0 <= i <= self.retirements@.len(),
+                    forall|kk: int, ii: int|
+                        0 <= kk < k && 0 <= ii < self.retirements@.len() ==> (#[trigger] self.retirements@[ii]).id
+                            != #[trigger] ids@[kk],
+                    forall|ii: int| 0 <= ii < i ==> (#[trigger] self.retirements@[ii]).id != ids@[k as int],
+                decreases self.retirements@.len() - i,
+            {
+                if self.retirements[i].id == ids[k] {
+                    return false;
+                }
+                i = i + 1;
+            }
+            k = k + 1;
+        }
+        true
+    }
+
+    /// Asks `allocate` again for the demands of a shortage episode that waits for nothing more.
+    fn check_waiting(&mut self)
+        requires
+            old(self).outputs.wf(),
+            old(self).pending.wf(),
+        ensures
+            final(self).outputs.wf(),
+            final(self).pending.wf(),
+            !settled(old(self).view()) ==> final(self).view() == old(self).view(),
+            settled(old(self).view()) && old(self).next_id < u64::MAX ==> asked_allocate(
+                old(self).view(),
+                final(self).view(),
+                waiting_demands(old(self).view().question),
+                true,
+            ) && final(self).view().pending == old(self).view().pending,
+            settled(old(self).view()) && old(self).next_id == u64::MAX ==> exhausted(old(self).view(), final(self).view()),
+    {
+        let ghost pre = self.view();
+        let ready = match &self.question {
+            Question::Waiting { flights, retirements, .. } => flights.len() == 0 && self.none_retired(retirements),
+            _ => false,
+        };
+        if !ready {
+            return;
+        }
+        let mut question = Question::Idle;
+        core::mem::swap(&mut self.question, &mut question);
+        if let Question::Waiting { unplaced, .. } = question {
+            let ghost mid = self.view();
+            self.ask(unplaced, true);
+            proof {
+                assert(mid == (ArenasView { question: Question::Idle, ..pre }));
+            }
+        }
+    }
+
+    /// The move in flight from `p`, if any.
+    fn flight_from(&self, p: Page) -> (res: Option<usize>)
+        ensures
+            match res {
+                Some(j) => j < self.flights@.len() && self.flights@[j as int].from == p,
+                None => !moving_from(self.view(), p),
+            },
+    {
+        let mut j: usize = 0;
+        while j < self.flights.len()
+            invariant
+                0 <= j <= self.flights@.len(),
+                forall|k: int| 0 <= k < j ==> (#[trigger] self.flights@[k]).from != p,
+            decreases self.flights@.len() - j,
+        {
+            if page_eq(self.flights[j].from, p) {
+                return Some(j);
+            }
+            j = j + 1;
+        }
+        None
+    }
+
+    /// The move in flight numbered `id`, if any.
+    fn flight_index(&self, id: u64) -> (res: Option<usize>)
+        ensures
+            match res {
+                Some(j) => j < self.flights@.len() && self.flights@[j as int].id == id,
+                None => forall|k: int| 0 <= k < self.flights@.len() ==> (#[trigger] self.flights@[k]).id != id,
+            },
+    {
+        let mut j: usize = 0;
+        while j < self.flights.len()
+            invariant
+                0 <= j <= self.flights@.len(),
+                forall|k: int| 0 <= k < j ==> (#[trigger] self.flights@[k]).id != id,
+            decreases self.flights@.len() - j,
+        {
+            if self.flights[j].id == id {
+                return Some(j);
+            }
+            j = j + 1;
+        }
+        None
+    }
+
+    /// A step of the owner's groups: its batch stamp writes the owner's pages; its demands are
+    /// asked now, or once the open question closes.
+    fn step(&mut self, stamp: Stamp, demands: Vec<Demand>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_take(old(self).view(), final(self).view(), Input::Step { stamp, demands }),
+    {
+        let ghost pre = self.view();
+        let ghost input = Input::Step { stamp, demands };
+        raise(&mut self.writers, stamp.0, stamp.1, stamp.2);
+        let ghost mid = self.view();
+        if demands.len() > 0 {
+            let idle = match self.question {
+                Question::Idle => true,
+                _ => false,
+            };
+            if idle {
+                self.ask(demands, false);
+            } else {
+                self.pending.push_back(demands);
+            }
+        }
+        proof {
+            let post = self.view();
+            assert(post.arenas == pre.arenas);
+            lemma_held_unchanged(pre, post, input);
+            lemma_records_same(pre, post, input);
+            lemma_inv_kept(pre, post);
+            assert forall|k: int| pre.outputs.len() <= k < post.outputs.len() implies emitted_one(
+                pre,
+                post,
+                input,
+                #[trigger] post.outputs[k],
+            ) by {
+                if mid.next_id == u64::MAX {
+                    assert(post.next_id == u64::MAX);
+                } else {
+                    assert(k == pre.outputs.len());
+                    assert(post.outputs[k] == post.outputs.last());
+                }
+            };
+        }
+    }
+
+    /// The block gives up `pages`: each that is its live page is retired under `after`, or, while
+    /// it moves, waits for its move's end marked with `after`; any other is refused.
+    fn release(&mut self, block: BlockId, pages: Vec<Page>, after: Vec<Stamp>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_take(old(self).view(), final(self).view(), Input::Release { block, pages, after }),
+    {
+        let ghost pre = self.view();
+        let ghost input = Input::Release { block, pages, after };
+        if self.next_id == u64::MAX {
+            // Numbers ran out: the pages stay live, and the release is refused.
+            if pages.len() > 0 {
+                self.refuse(pages.len() as u64);
+            }
+            proof {
+                let post = self.view();
+                assert(post.arenas == pre.arenas);
+                lemma_held_unchanged(pre, post, input);
+                lemma_records_same(pre, post, input);
+                lemma_inv_kept(pre, post);
+            }
+            return;
+        }
+        let rid = self.next_id;
+        let readers = copy_stamps(&after);
+        self.retirements.push(Retirement { id: rid, readers });
+        self.next_id = rid + 1;
+        let mut refused: u64 = 0;
+        let mut i: usize = 0;
+        while i < pages.len()
+            invariant
+                0 <= i <= pages@.len(),
+                pre == old(self).view(),
+                spec_inv(pre),
+                rid == pre.next_id,
+                rid < u64::MAX,
+                self.outputs.wf(),
+                self.pending.wf(),
+                released(pre, self.view(), block, pages@, after@, rid),
+            decreases pages@.len() - i,
+        {
+            let p = pages[i];
+            let mut ok = false;
+            let ghost cur = self.view();
+            if let Some(a) = position(&self.arenas, p.arena) {
+                if let Some(k) = find(&self.arenas[a].held, p.offset) {
+                    let e = self.arenas[a].held[k];
+                    if e.bytes == p.bytes && hold_is_live(e.hold, block) {
+                        proof {
+                            assert(cur.arenas[a as int].held[k as int] == e);
+                            // A live range is still the one the arena held before the step.
+                            assert(cur.arenas[a as int].held[k as int] == pre.arenas[a as int].held[k as int]);
+                            assert(p == page_of(pre.arenas[a as int].index, e));
+                        }
+                        match self.flight_from(p) {
+                            Some(j) => {
+                                if self.flights[j].released.is_none() {
+                                    proof {
+                                        let fl = pre.flights[j as int];
+                                        assert(cur.flights[j as int] == fl);
+                                        // The move's block is the block whose live page `p` is.
+                                        assert(spec_flights_wf(pre));
+                                        assert(holds(pre, fl.from, Hold::Live(fl.block)));
+                                        lemma_holds_at(pre, fl.from, Hold::Live(fl.block), a as int, k as int);
+                                        assert(pages@[i as int] == p);
+                                    }
+                                    self.flights[j].released = Some(copy_stamps(&after));
+                                    ok = true;
+                                    proof {
+                                        lemma_released_mark(pre, cur, self.view(), block, pages@, after@, rid, j as int);
+                                    }
+                                }
+                            },
+                            None => {
+                                let r = Held { offset: e.offset, bytes: e.bytes, align: e.align, hold: Hold::Retired { retirement: rid } };
+                                self.arenas[a].held.set(k, r);
+                                ok = true;
+                                proof {
+                                    assert(pages@[i as int] == p);
+                                    // Marking keeps every move's source: none moves from `p`.
+                                    if moving_from(pre, p) {
+                                        let jj = choose|jj: int| 0 <= jj < pre.flights.len() && (#[trigger] pre.flights[jj]).from == p;
+                                        assert(cur.flights[jj] == pre.flights[jj] || marked(pre.flights[jj], cur.flights[jj], block, pages@, after@));
+                                        assert(cur.flights[jj].from == p);
+                                        assert(moving_from(cur, p));
+                                    }
+                                    assert(!moving_from(pre, p));
+                                    lemma_released_set(pre, cur, self.view(), block, pages@, after@, rid, a as int, k as int);
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+            if !ok {
+                refused = if refused < u64::MAX { refused + 1 } else { refused };
+            }
+            i = i + 1;
+        }
+        let ghost done = self.view();
+        if refused > 0 {
+            self.refuse(refused);
+        }
+        proof {
+            lemma_release_done(pre, done, self.view(), block, pages, after, rid);
+        }
+    }
+
+    /// The numbers of the retirements whose readers all ended.
+    fn due_retirements(&self) -> (due: Vec<u64>)
+        ensures
+            forall|r: u64| #[trigger] due@.contains(r) <==> exists|k: int|
+                0 <= k < self.view().retirements.len() && (#[trigger] self.view().retirements[k]).id == r && all_reached(
+                    self.view().retirements[k].readers@,
+                    self.view().completed,
+                ),
+    {
+        let mut due: Vec<u64> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.retirements.len()
+            invariant
+                0 <= i <= self.retirements@.len(),
+                forall|r: u64| #[trigger] due@.contains(r) <==> exists|k: int|
+                    0 <= k < i && (#[trigger] self.retirements@[k]).id == r && all_reached(
+                        self.retirements@[k].readers@,
+                        self.completed@,
+                    ),
+            decreases self.retirements@.len() - i,
+        {
+            let ghost before = due@;
+            if all_reached_exec(&self.retirements[i].readers, &self.completed) {
+                due.push(self.retirements[i].id);
+            }
+            proof {
+                assert forall|r: u64| #[trigger] due@.contains(r) <==> exists|k: int|
+                    0 <= k < i + 1 && (#[trigger] self.retirements@[k]).id == r && all_reached(
+                        self.retirements@[k].readers@,
+                        self.completed@,
+                    ) by {
+                    if due@.len() > before.len() {
+                        vstd::seq_lib::lemma_seq_contains_after_push(before, self.retirements@[i as int].id, r);
+                    }
+                    if due@.contains(r) && !before.contains(r) {
+                        assert(self.retirements@[i as int].id == r);
+                    }
+                };
+            }
+            i = i + 1;
+        }
+        due
+    }
+
+    /// Takes the ranges retired under `due` out of every arena; returns their pages.
+    fn compact_all(&mut self, due: &Vec<u64>) -> (freed: Vec<Page>)
+        requires
+            spec_arenas_wf(old(self).view()),
+            old(self).outputs.wf(),
+            old(self).pending.wf(),
+        ensures
+            final(self).outputs.wf(),
+            final(self).pending.wf(),
+            final(self).view() == (ArenasView { arenas: final(self).view().arenas, ..old(self).view() }),
+            advanced_arenas(old(self).view(), final(self).view(), due@),
+            forall|p: Page| #[trigger] freed@.contains(p) ==> exists|b: int, x: Held|
+                0 <= b < old(self).view().arenas.len() && old(self).view().arenas[b].held.contains(x) && is_due(
+                    x.hold,
+                    due@,
+                ) && p == page_of(old(self).view().arenas[b].index, x),
+            forall|b: int, x: Held|
+                0 <= b < old(self).view().arenas.len() && old(self).view().arenas[b].held.contains(x) && is_due(x.hold, due@)
+                    ==> #[trigger] freed@.contains(page_of(old(self).view().arenas[b].index, x)),
+    {
+        let ghost pre = self.view();
+        let mut freed: Vec<Page> = Vec::new();
+        let mut a: usize = 0;
+        while a < self.arenas.len()
+            invariant
+                0 <= a <= self.arenas@.len(),
+                pre == old(self).view(),
+                spec_arenas_wf(pre),
+                self.outputs.wf(),
+                self.pending.wf(),
+                self.view() == (ArenasView { arenas: self.view().arenas, ..pre }),
+                self.view().arenas.len() == pre.arenas.len(),
+                forall|b: int| a <= b < pre.arenas.len() ==> #[trigger] self.view().arenas[b] == pre.arenas[b],
+                forall|b: int| 0 <= b < a ==> compacted_arena(pre, self.view(), b, due@),
+                forall|p: Page| #[trigger] freed@.contains(p) ==> exists|b: int, x: Held|
+                    0 <= b < a && pre.arenas[b].held.contains(x) && is_due(x.hold, due@) && p == page_of(
+                        pre.arenas[b].index,
+                        x,
+                    ),
+                forall|b: int, x: Held|
+                    0 <= b < a && pre.arenas[b].held.contains(x) && is_due(x.hold, due@) ==> #[trigger] freed@.contains(
+                        page_of(pre.arenas[b].index, x),
+                    ),
+            decreases self.arenas@.len() - a,
+        {
+            let ghost cur = self.view();
+            let ghost before = freed@;
+            proof {
+                assert(cur.arenas[a as int] == pre.arenas[a as int]);
+                assert(arena_wf(pre.arenas[a as int].held, pre.arenas[a as int].bytes));
+            }
+            let index = self.arenas[a].index;
+            let t = compact(&self.arenas[a].held, due, index, &mut freed);
+            let ghost kept = t@;
+            proof {
+                lemma_bounded_cover(kept, pre.arenas[a as int].held, pre.arenas[a as int].held, pre.arenas[a as int].bytes);
+            }
+            self.arenas[a].held = t;
+            proof {
+                let next = self.view();
+                assert(next.arenas[a as int].held == kept);
+                assert(compacted_arena(pre, next, a as int, due@));
+                assert forall|b: int| a + 1 <= b < pre.arenas.len() implies #[trigger] next.arenas[b] == pre.arenas[b] by {
+                    assert(next.arenas[b] == cur.arenas[b]);
+                };
+                assert forall|b: int| 0 <= b < a + 1 implies compacted_arena(pre, next, b, due@) by {
+                    if b < a {
+                        assert(next.arenas[b] == cur.arenas[b]);
+                        assert(compacted_arena(pre, cur, b, due@));
+                    } else {
+                        assert(b == a as int);
+                    }
+                };
+                assert forall|p: Page| #[trigger] freed@.contains(p) implies exists|b: int, x: Held|
+                    0 <= b < a + 1 && pre.arenas[b].held.contains(x) && is_due(x.hold, due@) && p == page_of(
+                        pre.arenas[b].index,
+                        x,
+                    ) by {
+                    if before.contains(p) {
+                        let (b, x) = choose|b: int, x: Held|
+                            0 <= b < a && pre.arenas[b].held.contains(x) && is_due(x.hold, due@) && p == page_of(
+                                pre.arenas[b].index,
+                                x,
+                            );
+                        assert(0 <= b < a + 1 && pre.arenas[b].held.contains(x));
+                    } else {
+                        let x = choose|x: Held| pre.arenas[a as int].held.contains(x) && is_due(x.hold, due@) && p == page_of(index, x);
+                        assert(pre.arenas[a as int].held.contains(x) && p == page_of(pre.arenas[a as int].index, x));
+                    }
+                };
+            }
+            a = a + 1;
+        }
+        freed
+    }
+
+    /// Drops the retirements numbered in `due`; the others stay, in order.
+    fn drop_retirements(&mut self, due: &Vec<u64>)
+        requires
+            old(self).outputs.wf(),
+            old(self).pending.wf(),
+            forall|m: int, n: int|
+                #![trigger old(self).view().retirements[m], old(self).view().retirements[n]]
+                0 <= m < old(self).view().retirements.len() && 0 <= n < old(self).view().retirements.len() && m != n
+                    ==> old(self).view().retirements[m].id != old(self).view().retirements[n].id,
+        ensures
+            final(self).outputs.wf(),
+            final(self).pending.wf(),
+            final(self).view() == (ArenasView { retirements: final(self).view().retirements, ..old(self).view() }),
+            advanced_records(old(self).view(), final(self).view(), due@),
+    {
+        let ghost pre = self.view();
+        let mut rest: Vec<Retirement> = Vec::new();
+        core::mem::swap(&mut self.retirements, &mut rest);
+        let ghost records = rest@;
+        while rest.len() > 0
+            invariant
+                records == pre.retirements,
+                pre == old(self).view(),
+                forall|m: int, n: int|
+                    #![trigger records[m], records[n]]
+                    0 <= m < records.len() && 0 <= n < records.len() && m != n ==> records[m].id != records[n].id,
+                self.outputs.wf(),
+                self.pending.wf(),
+                self.view() == (ArenasView { retirements: self.view().retirements, ..pre }),
+                rest@.len() <= records.len(),
+                rest@ == records.subrange(records.len() - rest@.len(), records.len() as int),
+                forall|x: Retirement| #[trigger] self.retirements@.contains(x) <==> records.subrange(
+                    0,
+                    records.len() - rest@.len(),
+                ).contains(x) && !due@.contains(x.id),
+                forall|m: int, n: int|
+                    #![trigger self.retirements@[m], self.retirements@[n]]
+                    0 <= m < self.retirements@.len() && 0 <= n < self.retirements@.len() && m != n ==> self.retirements@[m].id
+                        != self.retirements@[n].id,
+            decreases rest@.len(),
+        {
+            let ghost consumed = records.len() - rest@.len();
+            let ghost kept = self.retirements@;
+            let r = rest.remove(0);
+            proof {
+                assert(r == records[consumed]);
+                assert(records.subrange(0, consumed + 1) =~= records.subrange(0, consumed).push(r));
+                assert(rest@ =~= records.subrange(records.len() - rest@.len(), records.len() as int));
+            }
+            if !contains_id(due, r.id) {
+                proof {
+                    assert forall|m: int| 0 <= m < kept.len() implies (#[trigger] kept[m]).id != r.id by {
+                        assert(kept.contains(kept[m]));
+                        let j = choose|j: int| 0 <= j < consumed && records.subrange(0, consumed)[j] == kept[m];
+                        assert(records.subrange(0, consumed)[j] == records[j]);
+                    };
+                }
+                self.retirements.push(r);
+                proof {
+                    assert forall|x: Retirement| #[trigger] self.retirements@.contains(x) <==> records.subrange(
+                        0,
+                        consumed + 1,
+                    ).contains(x) && !due@.contains(x.id) by {
+                        vstd::seq_lib::lemma_seq_contains_after_push(kept, records[consumed], x);
+                        vstd::seq_lib::lemma_seq_contains_after_push(records.subrange(0, consumed), records[consumed], x);
+                    };
+                }
+            } else {
+                proof {
+                    assert forall|x: Retirement| #[trigger] self.retirements@.contains(x) <==> records.subrange(
+                        0,
+                        consumed + 1,
+                    ).contains(x) && !due@.contains(x.id) by {
+                        vstd::seq_lib::lemma_seq_contains_after_push(records.subrange(0, consumed), records[consumed], x);
+                    };
+                }
+            }
+        }
+        proof {
+            assert(records.subrange(0, records.len() as int) =~= records);
+        }
+    }
+
+    /// A group's workers ended its batches up to `completed`. Every retirement whose readers are
+    /// now all reached returns its ranges, which the allocator learns; a shortage episode that
+    /// waits for nothing more asks again; and when a step of the owner's session ended and no
+    /// question is open, the allocator is asked for the moves it wants (`migrate(&[])`).
+    fn advance(&mut self, client: ClientId, group: GroupId, completed: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_take(old(self).view(), final(self).view(), Input::Advance { client, group, completed }),
+    {
+        let ghost pre = self.view();
+        let grew = raise(&mut self.completed, client, group, completed);
+        let ghost s0 = self.view();
+        let due = self.due_retirements();
+        proof {
+            assert(s0 == (ArenasView { completed: s0.completed, ..pre }));
+            assert(s0.retirements == pre.retirements);
+            assert forall|r: u64| #[trigger] due@.contains(r) <==> exists|k: int|
+                0 <= k < pre.retirements.len() && (#[trigger] pre.retirements[k]).id == r && all_reached(
+                    pre.retirements[k].readers@,
+                    s0.completed,
+                ) by {
+                if due@.contains(r) {
+                    let k = choose|k: int|
+                        0 <= k < s0.retirements.len() && (#[trigger] s0.retirements[k]).id == r && all_reached(
+                            s0.retirements[k].readers@,
+                            s0.completed,
+                        );
+                    assert(pre.retirements[k] == s0.retirements[k]);
+                }
+                if exists|k: int|
+                    0 <= k < pre.retirements.len() && (#[trigger] pre.retirements[k]).id == r && all_reached(
+                        pre.retirements[k].readers@,
+                        s0.completed,
+                    ) {
+                    let k = choose|k: int|
+                        0 <= k < pre.retirements.len() && (#[trigger] pre.retirements[k]).id == r && all_reached(
+                            pre.retirements[k].readers@,
+                            s0.completed,
+                        );
+                    assert(s0.retirements[k] == pre.retirements[k]);
+                }
+            };
+            assert(advanced_due(pre, s0, due@, client, group, completed));
+        }
+        if due.len() > 0 {
+            let freed = self.compact_all(&due);
+            let ghost sc = self.view();
+            self.drop_retirements(&due);
+            let ghost sr = self.view();
+            let ghost pages = freed@;
+            if freed.len() > 0 {
+                self.outputs.push_back(Output::Deallocate(Deallocate { owner: self.owner, pages: freed }));
+            }
+            proof {
+                lemma_advance_freed(pre, s0, sc, sr, self.view(), due@, pages, client, group, completed);
+            }
+        } else {
+            proof {
+                let s1 = self.view();
+                assert forall|b: int| 0 <= b < pre.arenas.len() implies compacted_arena(pre, s1, b, due@) by {
+                    assert(s1.arenas[b] == pre.arenas[b]);
+                    assert forall|x: Held| #[trigger] s1.arenas[b].held.contains(x) <==> (pre.arenas[b].held.contains(x)
+                        && !is_due(x.hold, due@)) by {
+                        if is_due(x.hold, due@) {
+                            assert(due@.len() == 0);
+                        }
+                    };
+                };
+                assert forall|x: Retirement| #[trigger] s1.retirements.contains(x) <==> (pre.retirements.contains(x)
+                    && !due@.contains(x.id)) by {};
+            }
+        }
+        let ghost s1 = self.view();
+        proof {
+            assert(advanced(pre, s0, s1, due@, client, group, completed));
+        }
+        self.check_waiting();
+        let ghost s2 = self.view();
+        let idle = match self.question {
+            Question::Idle => true,
+            _ => false,
+        };
+        if grew && client == self.owner.0 && idle && self.next_id < u64::MAX {
+            self.ask_migrate(Vec::new());
+        }
+        proof {
+            lemma_advance_done(pre, s0, s1, s2, self.view(), client, group, completed, due@);
+        }
+    }
+
+    /// The move `id` of a shortage episode ended: the episode no longer waits for it, and waits for
+    /// the retirement of its source when the move retired it.
+    fn note_moved(&mut self, id: u64, retired: bool)
+        requires
+            old(self).outputs.wf(),
+            old(self).pending.wf(),
+        ensures
+            final(self).outputs.wf(),
+            final(self).pending.wf(),
+            final(self).view() == (ArenasView { question: final(self).view().question, ..old(self).view() }),
+            is_idle(final(self).view().question) == is_idle(old(self).view().question),
+            question_below(old(self).view().question, old(self).view().next_id) ==> question_below(
+                final(self).view().question,
+                final(self).view().next_id,
+            ),
+    {
+        let mut question = Question::Idle;
+        core::mem::swap(&mut self.question, &mut question);
+        let question = match question {
+            Question::Waiting { unplaced, flights, retirements } => {
+                let mut flights = flights;
+                let mut retirements = retirements;
+                if remove_id(&mut flights, id) && retired {
+                    retirements.push(id);
+                }
+                Question::Waiting { unplaced, flights, retirements }
+            },
+            other => other,
+        };
+        self.question = question;
+    }
+
+    /// The position of the range the arenas hold at the page `p` as `hold`.
+    fn locate(&self, p: Page, Ghost(hold): Ghost<Hold>) -> (res: (usize, usize))
+        requires
+            spec_arenas_wf(self.view()),
+            holds(self.view(), p, hold),
+        ensures
+            at_arena(self.view(), res.0 as int, p.arena),
+            res.1 < self.view().arenas[res.0 as int].held.len(),
+            self.view().arenas[res.0 as int].held[res.1 as int].offset == p.offset,
+            self.view().arenas[res.0 as int].held[res.1 as int].bytes == p.bytes,
+            self.view().arenas[res.0 as int].held[res.1 as int].hold == hold,
+    {
+        let ghost v = self.view();
+        let ghost w = choose|a: int, k: int|
+            #![trigger v.arenas[a].held[k]]
+            at_arena(v, a, p.arena) && 0 <= k < v.arenas[a].held.len() && v.arenas[a].held[k].offset == p.offset
+                && v.arenas[a].held[k].bytes == p.bytes && v.arenas[a].held[k].hold == hold;
+        let a = match position(&self.arenas, p.arena) {
+            Some(a) => a,
+            None => {
+                proof {
+                    assert(self.arenas@[w.0].view() == v.arenas[w.0]);
+                    assert(false);
+                }
+                return (0, 0);
+            },
+        };
+        proof {
+            assert(self.arenas@[a as int].view() == v.arenas[a as int]);
+            lemma_arena_unique(v, w.0, a as int, p.arena);
+            assert(arena_wf(v.arenas[a as int].held, v.arenas[a as int].bytes));
+        }
+        let k = match find(&self.arenas[a].held, p.offset) {
+            Some(k) => k,
+            None => {
+                proof {
+                    assert(v.arenas[w.0].held[w.1].offset == p.offset);
+                    assert(false);
+                }
+                return (0, 0);
+            },
+        };
+        proof {
+            lemma_ordered_unique(v.arenas[a as int].held, k as int, w.1);
+        }
+        (a, k)
+    }
+
+    /// The places of a move's source, and of its destination when in an arena (else the
+    /// source's again), which the invariant holds for a move in flight.
+    fn end_places(&self, fl: &Flight) -> (res: (usize, usize, usize, usize))
+        requires
+            spec_arenas_wf(self.view()),
+            holds(self.view(), fl.from, Hold::Live(fl.block)),
+            is_page(fl.to) ==> holds(self.view(), page_in(fl.to), Hold::Moving { move_id: fl.id }),
+        ensures
+            at_arena(self.view(), res.0 as int, fl.from.arena),
+            res.1 < self.view().arenas[res.0 as int].held.len(),
+            self.view().arenas[res.0 as int].held[res.1 as int].offset == fl.from.offset,
+            self.view().arenas[res.0 as int].held[res.1 as int].bytes == fl.from.bytes,
+            self.view().arenas[res.0 as int].held[res.1 as int].hold == Hold::Live(fl.block),
+            is_page(fl.to) ==> {
+                &&& at_arena(self.view(), res.2 as int, page_in(fl.to).arena)
+                &&& res.3 < self.view().arenas[res.2 as int].held.len()
+                &&& self.view().arenas[res.2 as int].held[res.3 as int].offset == page_in(fl.to).offset
+                &&& self.view().arenas[res.2 as int].held[res.3 as int].bytes == page_in(fl.to).bytes
+                &&& self.view().arenas[res.2 as int].held[res.3 as int].hold == Hold::Moving { move_id: fl.id }
+            },
+            !is_page(fl.to) ==> res.2 == res.0 && res.3 == res.1,
+    {
+        let (sa, sk) = self.locate(fl.from, Ghost(Hold::Live(fl.block)));
+        match fl.to {
+            Location::Page(q) => {
+                let (da, dk) = self.locate(q, Ghost(Hold::Moving { move_id: fl.id }));
+                (sa, sk, da, dk)
+            },
+            Location::Tier(_) => (sa, sk, sa, sk),
+        }
+    }
+
+    /// A move ended: `ok` when its copy and the workers' repointing of its block's tables
+    /// succeeded, `after` the stamps of the last batches that read the page at its old place.
+    ///
+    /// When it ended well, the destination becomes the block's page and the source is retired
+    /// under `after`; when it failed, the destination is free again and the source stays the
+    /// block's page. A move whose block was released meanwhile retires both under `after` and the
+    /// release's stamps (I3).
+    #[verifier::rlimit(30)]
+    fn finished(&mut self, fin: Finished)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_take(old(self).view(), final(self).view(), Input::Finished(fin)),
+    {
+        let ghost pre = self.view();
+        let ghost input = Input::Finished(fin);
+        let j = match self.flight_index(fin.id) {
+            Some(j) => j,
+            None => {
+                self.refuse(1);
+                proof {
+                    lemma_ignored(pre, self.view(), input);
+                }
+                return;
+            },
+        };
+        let fl = self.flights.remove(j);
+        let ghost v0 = self.view();
+        proof {
+            assert(fl == pre.flights[j as int]);
+            assert(holds(pre, fl.from, Hold::Live(fl.block)));
+            assert(v0.arenas == pre.arenas);
+            lemma_same_arenas(pre, v0);
+        }
+        let retire = fin.ok || fl.released.is_some();
+        // The source and the destination, located before anything changes.
+        proof {
+            match fl.to {
+                Location::Page(q) => {
+                    assert(holds(pre, q, Hold::Moving { move_id: fl.id }));
+                },
+                Location::Tier(_) => {},
+            }
+        }
+        let (sa, sk, da, dk) = self.end_places(&fl);
+        let ghost src = self.arenas@[sa as int].held@[sk as int];
+        let ghost dst = self.arenas@[da as int].held@[dk as int];
+        proof {
+            assert(pre.arenas[sa as int].held[sk as int] == src);
+            assert(pre.arenas[sa as int].held.contains(src));
+            if is_page(fl.to) {
+                assert(pre.arenas[da as int].held[dk as int] == dst);
+                assert(pre.arenas[da as int].held.contains(dst));
+            }
+        }
+        if retire {
+            let mut readers = copy_stamps(&fin.after);
+            if let Some(rs) = &fl.released {
+                append_stamps(&mut readers, rs);
+            }
+            self.retirements.push(Retirement { id: fl.id, readers });
+            set_hold(&mut self.arenas[sa].held, sk, Hold::Retired { retirement: fl.id });
+        }
+        let ghost v1 = self.view();
+        let mut pages: Vec<Page> = Vec::new();
+        match fl.to {
+            Location::Page(q) => {
+                proof {
+                    // The destination is not the source: their holds differ.
+                    assert(v1.arenas[da as int].held[dk as int] == dst);
+                    assert(v1.arenas[da as int].held.contains(dst));
+                }
+                if !fin.ok {
+                    remove_at(&mut self.arenas[da].held, dk);
+                    pages.push(q);
+                } else if fl.released.is_none() {
+                    set_hold(&mut self.arenas[da].held, dk, Hold::Live(fl.block));
+                } else {
+                    set_hold(&mut self.arenas[da].held, dk, Hold::Retired { retirement: fl.id });
+                }
+            },
+            Location::Tier(_) => {},
+        }
+        let ghost v2 = self.view();
+        let ghost dealloc = pages@;
+        if pages.len() > 0 {
+            self.outputs.push_back(Output::Deallocate(Deallocate { owner: self.owner, pages }));
+        }
+        if fin.ok && fl.released.is_none() {
+            self.outputs.push_back(Output::Repointed(Repointed { block: fl.block, from: fl.from, to: fl.to }));
+        }
+        let ghost s1 = self.view();
+        proof {
+            lemma_end_state(pre, v0, v1, v2, s1, fin, fl, j as int, sa as int, src, da as int, dst, dealloc);
+        }
+        self.note_moved(fl.id, retire);
+        let ghost s2 = self.view();
+        self.check_waiting();
+        proof {
+            lemma_end_done(pre, s1, s2, self.view(), fin, fl, j as int, sa as int, src, da as int, dst);
+        }
+    }
+
+    /// Checks a move the allocator answered: from a live page that is not moving, to a tier, or
+    /// to free bytes of an arena at the page's alignment. Returns the page's block, its alignment
+    /// and the destination's arena, or `None` for a move the ledger refuses.
+    fn check_move(&self, page: Page, to: Location) -> (res: Option<(BlockId, u64, usize)>)
+        requires
+            spec_arenas_wf(self.view()),
+        ensures
+            match res {
+                Some((block, align, qa)) => {
+                    &&& holds(self.view(), page, Hold::Live(block))
+                    &&& !moving_from(self.view(), page)
+                    &&& align > 0
+                    &&& is_page(to) ==> {
+                        &&& at_arena(self.view(), qa as int, page_in(to).arena)
+                        &&& page_in(to).bytes == page.bytes
+                        &&& page_in(to).bytes > 0
+                        &&& within(
+                            Held {
+                                offset: page_in(to).offset,
+                                bytes: page_in(to).bytes,
+                                align,
+                                hold: Hold::Moving { move_id: self.view().next_id },
+                            },
+                            self.view().arenas[qa as int].bytes,
+                        )
+                        &&& free_in(self.view().arenas[qa as int].held, page_in(to).offset as int, page_in(to).bytes as int)
+                    }
+                },
+                None => true,
+            },
+    {
+        let ghost v = self.view();
+        let a = match position(&self.arenas, page.arena) {
+            Some(a) => a,
+            None => return None,
+        };
+        proof {
+            assert(self.arenas@[a as int].view() == v.arenas[a as int]);
+            assert(arena_wf(v.arenas[a as int].held, v.arenas[a as int].bytes));
+        }
+        let k = match find(&self.arenas[a].held, page.offset) {
+            Some(k) => k,
+            None => return None,
+        };
+        let e = self.arenas[a].held[k];
+        if e.bytes != page.bytes {
+            return None;
+        }
+        let block = match e.hold {
+            Hold::Live(b) => b,
+            _ => return None,
+        };
+        if self.flight_from(page).is_some() {
+            return None;
+        }
+        proof {
+            assert(v.arenas[a as int].held[k as int] == e);
+            assert(at_arena(v, a as int, page.arena));
+            assert(holds(v, page, Hold::Live(block)));
+            assert(within(e, v.arenas[a as int].bytes));
+        }
+        match to {
+            Location::Tier(_) => Some((block, e.align, 0)),
+            Location::Page(q) => {
+                let qa = match position(&self.arenas, q.arena) {
+                    Some(qa) => qa,
+                    None => return None,
+                };
+                proof {
+                    assert(self.arenas@[qa as int].view() == v.arenas[qa as int]);
+                    assert(arena_wf(v.arenas[qa as int].held, v.arenas[qa as int].bytes));
+                }
+                let bytes = self.arenas[qa].bytes;
+                if q.bytes != page.bytes || q.bytes > bytes || q.offset > bytes - q.bytes || q.offset % e.align != 0 {
+                    return None;
+                }
+                if !fits(&self.arenas[qa].held, q.offset, q.bytes) {
+                    return None;
+                }
+                Some((block, e.align, qa))
+            },
+        }
+    }
+
+    /// The moves the allocator answered to `migrate`: each one the ledger accepts holds its
+    /// destination for it and leaves as a `Move`; the others are refused. With pages unplaced, the
+    /// shortage episode waits for the moves to end and their sources to return before it asks
+    /// `allocate` again; otherwise the question closes.
+    fn migrated(&mut self, mig: Migrated)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_take(old(self).view(), final(self).view(), Input::Migrated(mig)),
+    {
+        let ghost pre = self.view();
+        let ghost input = Input::Migrated(mig);
+        let asked = match &self.question {
+            Question::Migrate { id, .. } => *id == mig.id,
+            _ => false,
+        };
+        if !asked {
+            self.refuse(1);
+            proof {
+                lemma_ignored(pre, self.view(), input);
+            }
+            return;
+        }
+        let mut question = Question::Idle;
+        core::mem::swap(&mut self.question, &mut question);
+        let unplaced = match question {
+            Question::Migrate { unplaced, .. } => unplaced,
+            _ => Vec::new(),
+        };
+        let ghost u = unplaced@;
+        proof {
+            let c = self.view();
+            assert(c.arenas == pre.arenas);
+            lemma_ledger_kept(pre, c);
+            assert(spec_ledger_wf(c));
+            assert forall|b: int, k: int|
+                #![trigger c.arenas[b].held[k]]
+                0 <= b < c.arenas.len() && 0 <= k < c.arenas[b].held.len() implies starts_in(
+                pre.arenas[b].held,
+                c.arenas[b].held[k].offset,
+            ) by {
+                assert(pre.arenas[b].held[k] == c.arenas[b].held[k]);
+            };
+            assert forall|b: int, x: Held| 0 <= b < pre.arenas.len() && pre.arenas[b].held.contains(x) implies #[trigger] c.arenas[b].held.contains(x) by {};
+            assert(migrating(pre, c));
+        }
+        let mut accepted: Vec<u64> = Vec::new();
+        let mut refused: u64 = 0;
+        let mut i: usize = 0;
+        while i < mig.moves.len()
+            invariant
+                0 <= i <= mig.moves@.len(),
+                self.outputs.wf(),
+                self.pending.wf(),
+                migrating(pre, self.view()),
+            decreases mig.moves@.len() - i,
+        {
+            let (page, to) = mig.moves[i];
+            let ghost c0 = self.view();
+            // A move needs a number: once they ran out, every move is refused.
+            let checked = if self.next_id < u64::MAX { self.check_move(page, to) } else { None };
+            match checked {
+                Some((block, align, qa)) => {
+                    let fid = self.next_id;
+                    match to {
+                        Location::Page(q) => {
+                            insert(
+                                &mut self.arenas[qa].held,
+                                Held { offset: q.offset, bytes: q.bytes, align, hold: Hold::Moving { move_id: fid } },
+                            );
+                        },
+                        Location::Tier(_) => {},
+                    }
+                    self.next_id = fid + 1;
+                    self.flights.push(Flight { id: fid, block, from: page, to, align, released: None });
+                    let after = copy_stamps(&self.writers);
+                    self.outputs.push_back(Output::Move(Move { id: fid, block, page, to, after }));
+                    accepted.push(fid);
+                    proof {
+                        lemma_move_started(pre, c0, self.view(), page, to, block, align, qa as int, fid);
+                    }
+                },
+                None => {
+                    refused = if refused < u64::MAX { refused + 1 } else { refused };
+                },
+            }
+            i = i + 1;
+        }
+        let ghost c = self.view();
+        if refused > 0 {
+            self.refuse(refused);
+        }
+        let ghost s1 = self.view();
+        if unplaced.len() == 0 {
+            self.finish_question();
+        } else {
+            self.question = Question::Waiting { unplaced, flights: accepted, retirements: Vec::new() };
+            let ghost s2 = self.view();
+            self.check_waiting();
+            proof {
+                assert(!is_idle(s2.question));
+                assert(question_below(s2.question, s2.next_id));
+            }
+        }
+        proof {
+            let post = self.view();
+            assert(s1.question == Question::Idle);
+            assert forall|k: int| s1.outputs.len() <= k < post.outputs.len() implies emitted_one(pre, post, input, #[trigger] post.outputs[k]) by {
+                if post.next_id != u64::MAX {
+                    assert(k == s1.outputs.len());
+                    assert(post.outputs[k] == post.outputs.last());
+                }
+            };
+            lemma_migrated_done(pre, c, s1, post, mig, u);
+        }
+    }
+
+    /// Checks the offset `o` the allocator chose for the `i`-th demand against I1: inside its
+    /// arena at its alignment, apart from every range the arena holds, from every range the
+    /// answer staged, and from the run's other candidates. The candidate, or `None` to refuse.
+    fn candidate(
+        &self,
+        temp: &Vec<Vec<Held>>,
+        undone: &Vec<Vec<Held>>,
+        run: &Vec<(usize, Held)>,
+        demands: &Vec<Demand>,
+        i: usize,
+        o: u64,
+    ) -> (res: Option<(usize, Held)>)
+        requires
+            spec_arenas_wf(self.view()),
+            staged(self.view(), temp@, undone@, demands@),
+            i < demands@.len(),
+        ensures
+            match res {
+                Some(c) => {
+                    &&& candidate_ok(self.view(), temp@, undone@, demands@, demands@[i as int].block, c)
+                    &&& c.1.offset == o
+                    &&& forall|j: int| 0 <= j < run@.len() && (#[trigger] run@[j]).0 == c.0 ==> apart(run@[j].1, c.1.offset as int, c.1.bytes as int)
+                },
+                None => true,
+            },
+            breaks(self.view(), demands@[i as int], Some(o)) ==> res.is_none(),
+    {
+        let ghost v = self.view();
+        let d = demands[i];
+        let p = match position(&self.arenas, d.arena) {
+            Some(p) => p,
+            None => return None,
+        };
+        proof {
+            assert(self.arenas@[p as int].view() == v.arenas[p as int]);
+            assert(arena_wf(v.arenas[p as int].held, v.arenas[p as int].bytes));
+            assert(ordered(temp@[p as int]@) && ordered(undone@[p as int]@));
+        }
+        let bytes = self.arenas[p].bytes;
+        if d.bytes == 0 || d.align == 0 || d.bytes > bytes || o > bytes - d.bytes || o % d.align != 0 {
+            return None;
+        }
+        if !fits(&self.arenas[p].held, o, d.bytes) || !fits(&temp[p], o, d.bytes) || !fits(&undone[p], o, d.bytes) {
+            return None;
+        }
+        if !run_apart(run, p, o, d.bytes) {
+            return None;
+        }
+        let e = Held { offset: o, bytes: d.bytes, align: d.align, hold: Hold::Live(d.block) };
+        proof {
+            assert(of_demand(v, p as int, e, demands@));
+            assert(within(e, v.arenas[p as int].bytes));
+            assert(at_arena(v, p as int, d.arena));
+            assert(free_in(v.arenas[p as int].held, o as int, d.bytes as int));
+            assert(!breaks(v, d, Some(o)));
+        }
+        Some((p, e))
+    }
+
+    /// Takes the allocator's offsets for `demands` apart, a run of one block's demands at a
+    /// time: a run whose every offset is a candidate is staged as accepted and makes a `Place`; a
+    /// run with an offset missing or refused is staged as undone, and its demands, when one is
+    /// required, are unplaced. Returns the accepted and undone ranges per arena, the `Place`s,
+    /// the unplaced demands and the count of refused offsets.
+    fn take_answer(&self, demands: &Vec<Demand>, offsets: &Vec<Option<u64>>) -> (res: (
+        Vec<Vec<Held>>,
+        Vec<Vec<Held>>,
+        Vec<Place>,
+        Vec<Demand>,
+        u64,
+    ))
+        requires
+            spec_arenas_wf(self.view()),
+        ensures
+            staged(self.view(), res.0@, res.1@, demands@),
+            placed_staged(self.view(), res.0@, res.2@),
+            some_broken(self.view(), demands@, offsets@, demands@.len() as int) ==> res.4 > 0,
+    {
+        let ghost v = self.view();
+        let mut temp: Vec<Vec<Held>> = Vec::new();
+        let mut undone: Vec<Vec<Held>> = Vec::new();
+        let mut a: usize = 0;
+        while a < self.arenas.len()
+            invariant
+                0 <= a <= self.arenas@.len(),
+                v == self.view(),
+                temp@.len() == a,
+                undone@.len() == a,
+                forall|p: int| 0 <= p < a ==> (#[trigger] temp@[p])@.len() == 0 && undone@[p]@.len() == 0,
+            decreases self.arenas@.len() - a,
+        {
+            temp.push(Vec::new());
+            undone.push(Vec::new());
+            a = a + 1;
+        }
+        proof {
+            assert forall|p: int| 0 <= p < v.arenas.len() implies {
+                &&& ordered(#[trigger] temp@[p]@)
+                &&& ordered(undone@[p]@)
+                &&& bounded(temp@[p]@, v.arenas[p].bytes)
+                &&& bounded(undone@[p]@, v.arenas[p].bytes)
+                &&& apart_all(v.arenas[p].held, temp@[p]@)
+                &&& apart_all(v.arenas[p].held, undone@[p]@)
+                &&& apart_all(temp@[p]@, undone@[p]@)
+            } by {
+                assert(temp@[p]@.len() == 0 && undone@[p]@.len() == 0);
+            };
+            assert forall|p: int, x: Held| 0 <= p < v.arenas.len() && (#[trigger] temp@[p]@.contains(x)) implies of_demand(v, p, x, demands@) by {
+                assert(temp@[p]@.len() == 0);
+            };
+        }
+        let mut placed: Vec<Place> = Vec::new();
+        let mut unplaced: Vec<Demand> = Vec::new();
+        let mut refused: u64 = 0;
+        let mut i: usize = 0;
+        while i < demands.len()
+            invariant
+                0 <= i <= demands@.len(),
+                v == self.view(),
+                spec_arenas_wf(v),
+                staged(v, temp@, undone@, demands@),
+                placed_staged(v, temp@, placed@),
+                some_broken(v, demands@, offsets@, i as int) ==> refused > 0,
+            decreases demands@.len() - i,
+        {
+            let start = i;
+            let block = demands[i].block;
+            let mut run: Vec<(usize, Held)> = Vec::new();
+            let mut whole = true;
+            let mut required = false;
+            while i < demands.len() && demands[i].block == block
+                invariant
+                    start <= i <= demands@.len(),
+                    v == self.view(),
+                    spec_arenas_wf(v),
+                    staged(v, temp@, undone@, demands@),
+                    placed_staged(v, temp@, placed@),
+                    run_ok(v, temp@, undone@, demands@, block, run@),
+                    some_broken(v, demands@, offsets@, i as int) ==> refused > 0,
+                decreases demands@.len() - i,
+            {
+                if !demands[i].optional {
+                    required = true;
+                }
+                let offset = if i < offsets.len() { offsets[i] } else { None };
+                let ghost run0 = run@;
+                match offset {
+                    None => {
+                        whole = false;
+                    },
+                    Some(o) => {
+                        match self.candidate(&temp, &undone, &run, demands, i, o) {
+                            Some(c) => {
+                                run.push(c);
+                                proof {
+                                    assert(demands@[i as int].block == block);
+                                    assert forall|j: int, k: int|
+                                        #![trigger run@[j], run@[k]]
+                                        0 <= j < run@.len() && 0 <= k < run@.len() && j != k && run@[j].0 == run@[k].0
+                                        implies apart(run@[j].1, run@[k].1.offset as int, run@[k].1.bytes as int) by {
+                                        if j == run0.len() {
+                                            assert(candidate_ok(v, temp@, undone@, demands@, block, run@[k]));
+                                            assert(apart(run@[k].1, run@[j].1.offset as int, run@[j].1.bytes as int));
+                                        } else if k == run0.len() {
+                                            assert(run@[j] == run0[j]);
+                                        } else {
+                                            assert(run@[j] == run0[j] && run@[k] == run0[k]);
+                                        }
+                                    };
+                                    assert forall|j: int| 0 <= j < run@.len() implies candidate_ok(v, temp@, undone@, demands@, block, #[trigger] run@[j]) by {
+                                        if j < run0.len() {
+                                            assert(run@[j] == run0[j]);
+                                        }
+                                    };
+                                }
+                            },
+                            None => {
+                                whole = false;
+                                refused = if refused < u64::MAX { refused + 1 } else { refused };
+                            },
+                        }
+                    },
+                }
+                proof {
+                    if some_broken(v, demands@, offsets@, i as int + 1) {
+                        let b = choose|b: int|
+                            0 <= b < i + 1 && b < demands@.len() && b < offsets@.len() && breaks(v, #[trigger] demands@[b], offsets@[b]);
+                        if b < i {
+                            assert(some_broken(v, demands@, offsets@, i as int));
+                        }
+                    }
+                }
+                i = i + 1;
+            }
+            let ghost temp0 = temp@;
+            let ghost undone0 = undone@;
+            if whole {
+                stage(&mut temp, &run);
+                proof {
+                    lemma_stage_accepted(v, temp0, temp@, undone@, demands@, block, run@, placed@);
+                }
+                let mut pages: Vec<Page> = Vec::new();
+                let mut k: usize = 0;
+                while k < run.len()
+                    invariant
+                        0 <= k <= run@.len(),
+                        v == self.view(),
+                        pages@.len() == k,
+                        forall|j: int| 0 <= j < run@.len() ==> (#[trigger] run@[j]).0 < v.arenas.len(),
+                        forall|j: int| 0 <= j < k ==> #[trigger] pages@[j] == page_of(v.arenas[run@[j].0 as int].index, run@[j].1),
+                    decreases run@.len() - k,
+                {
+                    let (p, e) = run[k];
+                    pages.push(page_of_exec(self.arenas[p].index, e));
+                    proof {
+                        assert(self.arenas@[p as int].view() == v.arenas[p as int]);
+                    }
+                    k = k + 1;
+                }
+                let ghost placed0 = placed@;
+                placed.push(Place { block, pages });
+                proof {
+                    assert forall|q: int, j: int|
+                        0 <= q < placed@.len() && 0 <= j < placed@[q].spec_pages().len() implies staged_page(
+                        v,
+                        temp@,
+                        #[trigger] placed@[q].spec_pages()[j],
+                        placed@[q].spec_block(),
+                    ) by {
+                        if q < placed0.len() {
+                            assert(placed@[q] == placed0[q]);
+                        } else {
+                            assert(placed@[q].spec_pages()[j] == page_of(v.arenas[run@[j].0 as int].index, run@[j].1));
+                        }
+                    };
+                }
+            } else {
+                stage(&mut undone, &run);
+                proof {
+                    lemma_stage_undone(v, temp@, undone0, undone@, demands@, block, run@);
+                }
+                if required {
+                    let mut k: usize = start;
+                    while k < i
+                        invariant
+                            start <= k <= i <= demands@.len(),
+                        decreases i - k,
+                    {
+                        unplaced.push(demands[k]);
+                        k = k + 1;
+                    }
+                }
+            }
+        }
+        // Offsets past the demands answer nothing asked: each one given is refused.
+        let mut x: usize = demands.len();
+        while x < offsets.len()
+            invariant
+                some_broken(v, demands@, offsets@, demands@.len() as int) ==> refused > 0,
+            decreases offsets@.len() - x,
+        {
+            if offsets[x].is_some() {
+                refused = if refused < u64::MAX { refused + 1 } else { refused };
+            }
+            x = x + 1;
+        }
+        (temp, undone, placed, unplaced, refused)
+    }
+
+    /// The allocator's offsets for an `allocate` question. Each offset is checked against I1; a
+    /// block whose every page found a place is placed (`Place`), the others' pages are undone
+    /// (`Deallocate`). Required pages left without a place make the episode ask
+    /// `migrate(unplaced)` after a first question, and end in `Shortage` after a second.
+    fn answered(&mut self, ans: Answered)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_take(old(self).view(), final(self).view(), Input::Answered(ans)),
+    {
+        let ghost pre = self.view();
+        let ghost input = Input::Answered(ans);
+        let asked = match &self.question {
+            Question::Allocate { id, .. } => *id == ans.id,
+            _ => false,
+        };
+        if !asked {
+            self.refuse(1);
+            proof {
+                lemma_ignored(pre, self.view(), input);
+            }
+            return;
+        }
+        let (temp, undone, placed, unplaced, refused) = match &self.question {
+            Question::Allocate { demands, .. } => self.take_answer(demands, &ans.offsets),
+            _ => (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0),
+        };
+        let ghost demands = match pre.question {
+            Question::Allocate { demands, .. } => demands@,
+            _ => Seq::empty(),
+        };
+        let mut question = Question::Idle;
+        core::mem::swap(&mut self.question, &mut question);
+        let second = match question {
+            Question::Allocate { second, .. } => second,
+            _ => false,
+        };
+        // The accepted ranges join their arenas.
+        let mut p: usize = 0;
+        while p < self.arenas.len()
+            invariant
+                0 <= p <= self.arenas@.len(),
+                spec_inv(pre),
+                staged(pre, temp@, undone@, demands),
+                self.outputs.wf(),
+                self.pending.wf(),
+                self.view() == (ArenasView { arenas: self.view().arenas, question: Question::Idle, ..pre }),
+                self.view().arenas.len() == pre.arenas.len(),
+                forall|b: int| p <= b < pre.arenas.len() ==> #[trigger] self.view().arenas[b] == pre.arenas[b],
+                forall|b: int| 0 <= b < pre.arenas.len() ==> {
+                    &&& (#[trigger] self.view().arenas[b]).index == pre.arenas[b].index
+                    &&& self.view().arenas[b].medium == pre.arenas[b].medium
+                    &&& self.view().arenas[b].bytes == pre.arenas[b].bytes
+                    &&& self.view().arenas[b].owner == pre.arenas[b].owner
+                },
+                forall|b: int| 0 <= b < p ==> arena_wf((#[trigger] self.view().arenas[b]).held, pre.arenas[b].bytes),
+                forall|b: int, x: Held|
+                    0 <= b < p ==> (#[trigger] self.view().arenas[b].held.contains(x) <==> (pre.arenas[b].held.contains(x)
+                        || temp@[b]@.contains(x))),
+            decreases self.arenas@.len() - p,
+        {
+            let ghost cur = self.view();
+            proof {
+                assert(cur.arenas[p as int] == pre.arenas[p as int]);
+                assert(arena_wf(pre.arenas[p as int].held, pre.arenas[p as int].bytes));
+            }
+            let m = merge(&self.arenas[p].held, &temp[p]);
+            let ghost mv = m@;
+            proof {
+                lemma_bounded_cover(mv, pre.arenas[p as int].held, temp@[p as int]@, pre.arenas[p as int].bytes);
+            }
+            self.arenas[p].held = m;
+            proof {
+                let next = self.view();
+                assert(next.arenas[p as int].held == mv);
+                assert forall|b: int| 0 <= b < pre.arenas.len() && b != p implies #[trigger] next.arenas[b] == cur.arenas[b] by {};
+            }
+            p = p + 1;
+        }
+        let ghost m = self.view();
+        proof {
+            assert(merged(pre, m, temp@));
+        }
+        // The outputs: the blocks placed, the pages undone, the offsets refused.
+        let mut rest = placed;
+        let ghost all = rest@;
+        while rest.len() > 0
+            invariant
+                self.outputs.wf(),
+                self.pending.wf(),
+                self.view() == (ArenasView { outputs: self.view().outputs, ..m }),
+                super::seq_extends(m.outputs, self.view().outputs),
+                placed_staged(pre, temp@, all),
+                rest@.len() <= all.len(),
+                rest@ == all.subrange(all.len() - rest@.len(), all.len() as int),
+                forall|k: int| m.outputs.len() <= k < self.view().outputs.len() ==> match #[trigger] self.view().outputs[k] {
+                    Output::Place(pl) => forall|j: int| 0 <= j < pl.spec_pages().len() ==> staged_page(pre, temp@, #[trigger] pl.spec_pages()[j], pl.spec_block()),
+                    _ => false,
+                },
+            decreases rest@.len(),
+        {
+            let ghost q = all.len() - rest@.len();
+            let pl = rest.remove(0);
+            proof {
+                assert(pl == all[q]);
+                assert(rest@ =~= all.subrange(all.len() - rest@.len(), all.len() as int));
+            }
+            self.outputs.push_back(Output::Place(pl));
+        }
+        let ghost ob = self.view();
+        let mut pages: Vec<Page> = Vec::new();
+        let mut b: usize = 0;
+        while b < undone.len()
+            invariant
+                0 <= b <= undone@.len(),
+                undone@.len() == m.arenas.len(),
+                self.view() == ob,
+                self.outputs.wf(),
+                self.pending.wf(),
+                self.arenas@.len() == m.arenas.len(),
+                forall|a: int| 0 <= a < m.arenas.len() ==> (#[trigger] self.arenas@[a]).view() == m.arenas[a],
+                m.arenas.len() == pre.arenas.len(),
+                forall|a: int| 0 <= a < pre.arenas.len() ==> (#[trigger] m.arenas[a]).index == pre.arenas[a].index,
+                forall|j: int| 0 <= j < pages@.len() ==> undone_page(pre, undone@, #[trigger] pages@[j]),
+            decreases undone@.len() - b,
+        {
+            let mut k: usize = 0;
+            while k < undone[b].len()
+                invariant
+                    0 <= b < undone@.len(),
+                    0 <= k <= undone@[b as int]@.len(),
+                    undone@.len() == m.arenas.len(),
+                    self.arenas@.len() == m.arenas.len(),
+                    forall|a: int| 0 <= a < m.arenas.len() ==> (#[trigger] self.arenas@[a]).view() == m.arenas[a],
+                    m.arenas.len() == pre.arenas.len(),
+                    forall|a: int| 0 <= a < pre.arenas.len() ==> (#[trigger] m.arenas[a]).index == pre.arenas[a].index,
+                    forall|j: int| 0 <= j < pages@.len() ==> undone_page(pre, undone@, #[trigger] pages@[j]),
+                decreases undone@[b as int]@.len() - k,
+            {
+                let x = undone[b][k];
+                let page = page_of_exec(self.arenas[b].index, x);
+                proof {
+                    assert(self.arenas@[b as int].view() == m.arenas[b as int]);
+                    assert(undone@[b as int]@.contains(x));
+                    assert(undone_page(pre, undone@, page));
+                }
+                pages.push(page);
+                k = k + 1;
+            }
+            b = b + 1;
+        }
+        let ghost o0 = self.view();
+        proof {
+            assert(o0 == ob);
+        }
+        let ghost dealloc = pages@;
+        if pages.len() > 0 {
+            self.outputs.push_back(Output::Deallocate(Deallocate { owner: self.owner, pages }));
+        }
+        if refused > 0 {
+            self.refuse(refused);
+        }
+        let ghost o = self.view();
+        proof {
+            assert forall|k: int| m.outputs.len() <= k < o.outputs.len() implies match #[trigger] o.outputs[k] {
+                Output::Place(pl) => forall|j: int| 0 <= j < pl.spec_pages().len() ==> staged_page(pre, temp@, #[trigger] pl.spec_pages()[j], pl.spec_block()),
+                Output::Deallocate(d) => forall|j: int| 0 <= j < d.spec_pages().len() ==> undone_page(pre, undone@, #[trigger] d.spec_pages()[j]),
+                Output::Refused(r) => r.spec_count() > 0,
+                _ => false,
+            } by {
+                if k < o0.outputs.len() {
+                    assert(o.outputs[k] == o0.outputs[k]);
+                }
+            };
+        }
+        // The question: closed, the episode's `migrate`, or its end short.
+        if unplaced.len() == 0 {
+            self.finish_question();
+        } else if !second {
+            self.ask_migrate(unplaced);
+        } else {
+            self.outputs.push_back(Output::Shortage(Shortage { owner: self.owner, unplaced }));
+            let ghost o1 = self.view();
+            self.finish_question();
+            proof {
+                assert(o1.outputs.last() == self.view().outputs[o.outputs.len() as int]);
+            }
+        }
+        proof {
+            let post = self.view();
+            assert forall|k: int| o.outputs.len() <= k < post.outputs.len() implies emitted_one(pre, post, input, #[trigger] post.outputs[k]) by {
+                if post.next_id != u64::MAX {
+                    if k == o.outputs.len() + 1 {
+                        assert(post.outputs[k] == post.outputs.last());
+                    }
+                }
+            };
+            lemma_answered_done(pre, m, o, post, ans, demands, second, temp@, undone@, refused);
+        }
+    }
+
+    /// A new allocator instance answers from now on: the next question carries every held place.
+    fn instance(&mut self)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_take(old(self).view(), final(self).view(), Input::Instance),
+    {
+        let ghost pre = self.view();
+        self.fresh = true;
+        proof {
+            let post = self.view();
+            lemma_held_unchanged(pre, post, Input::Instance);
+            lemma_records_same(pre, post, Input::Instance);
+            lemma_inv_kept(pre, post);
+        }
+    }
+}
+
+impl Machine for Arenas {
+    type Input = Input;
+    type Output = Output;
+
+    open spec fn inv(&self) -> bool {
+        self.wf()
+    }
+
+    /// The step relation over the abstraction [`ArenasView`], outputs included: [`spec_take`].
+    open spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
+        spec_take(pre.view(), post.view(), input)
+    }
+
+    fn take(&mut self, input: Input) {
+        match input {
+            Input::Step { stamp, demands } => self.step(stamp, demands),
+            Input::Answered(answer) => self.answered(answer),
+            Input::Migrated(moves) => self.migrated(moves),
+            Input::Finished(end) => self.finished(end),
+            Input::Release { block, pages, after } => self.release(block, pages, after),
+            Input::Advance { client, group, completed } => self.advance(client, group, completed),
+            Input::Instance => self.instance(),
+        }
+    }
+
+    fn next(&mut self) -> Option<Output> {
+        let ghost pre = self.view();
+        let output = self.outputs.pop_front();
+        proof {
+            lemma_inv_kept(pre, self.view());
+        }
+        output
+    }
+}
+
+} // verus!
+
+// What an output states, and the responses made by consuming it. None of these constructs an
+// effect, or a response other than the one its output answers.
+
+impl Allocate {
+    /// The question's number, which its answer carries.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The queue pair whose allocator answers.
+    pub fn owner(&self) -> QueueId {
+        self.owner
+    }
+
+    /// The pages asked for, in order: one block's demands after another.
+    pub fn demands(&self) -> &[Demand] {
+        &self.demands
+    }
+
+    /// Every place the owner's arenas hold, for an allocator instance that has answered no
+    /// question yet; `None` otherwise.
+    pub fn held(&self) -> Option<&[Page]> {
+        self.held.as_deref()
+    }
+
+    /// The allocator's offsets for the demands, in their order (`None` where it found no room or
+    /// leaves an optional page out), as an input of the ledger.
+    pub fn answer(self, offsets: Vec<Option<u64>>) -> Input {
+        Input::Answered(Answered {
+            id: self.id,
+            offsets,
+        })
+    }
+}
+
+impl Migrate {
+    /// The question's number, which its answer carries.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The queue pair whose allocator answers.
+    pub fn owner(&self) -> QueueId {
+        self.owner
+    }
+
+    /// The required pages `allocate` left without room; none at a step's end.
+    pub fn unplaced(&self) -> &[Demand] {
+        &self.unplaced
+    }
+
+    /// The pages the allocator moves, each to its new place, in the order the base moves them,
+    /// as an input of the ledger.
+    pub fn answer(self, moves: Vec<(Page, Location)>) -> Input {
+        Input::Migrated(Migrated { id: self.id, moves })
+    }
+}
+
+impl Place {
+    /// The block the pages are of.
+    pub fn block(&self) -> BlockId {
+        self.block
+    }
+
+    /// The block's pages, in the order of its demands.
+    pub fn pages(&self) -> &[Page] {
+        &self.pages
+    }
+}
+
+impl Move {
+    /// The move's number, which its end carries.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The block whose page moves.
+    pub fn block(&self) -> BlockId {
+        self.block
+    }
+
+    /// The page's place now.
+    pub fn page(&self) -> Page {
+        self.page
+    }
+
+    /// Where the page goes.
+    pub fn to(&self) -> Location {
+        self.to
+    }
+
+    /// The stamps of every batch stated to write the owner's pages when the move was accepted:
+    /// the copy starts after them.
+    pub fn after(&self) -> &[Stamp] {
+        &self.after
+    }
+
+    /// The copy and the repointing of the block's tables ended (`ok` when both succeeded);
+    /// `after` holds the stamps of the last batches launched with the page's old place. An input
+    /// of the ledger.
+    pub fn finished(self, ok: bool, after: Vec<Stamp>) -> Input {
+        Input::Finished(Finished {
+            id: self.id,
+            ok,
+            after,
+        })
+    }
+}
+
+impl Repointed {
+    /// The block whose page moved.
+    pub fn block(&self) -> BlockId {
+        self.block
+    }
+
+    /// The page's old place.
+    pub fn from(&self) -> Page {
+        self.from
+    }
+
+    /// The page's new place.
+    pub fn to(&self) -> Location {
+        self.to
+    }
+}
+
+impl Deallocate {
+    /// The queue pair whose allocator learns it.
+    pub fn owner(&self) -> QueueId {
+        self.owner
+    }
+
+    /// The places free again.
+    pub fn pages(&self) -> &[Page] {
+        &self.pages
+    }
+}
+
+impl Shortage {
+    /// The queue pair whose schedule is asked what gives way.
+    pub fn owner(&self) -> QueueId {
+        self.owner
+    }
+
+    /// The required pages left without room.
+    pub fn unplaced(&self) -> &[Demand] {
+        &self.unplaced
+    }
+}
+
+impl Refused {
+    /// The values refused in the step.
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+}
+
+impl Answered {
+    /// The number of the question answered.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn offsets(&self) -> &[Option<u64>] {
+        &self.offsets
+    }
+}
+
+impl Migrated {
+    /// The number of the question answered.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn moves(&self) -> &[(Page, Location)] {
+        &self.moves
+    }
+}
+
+impl Finished {
+    /// The number of the move that ended.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn ok(&self) -> bool {
+        self.ok
+    }
+
+    pub fn after(&self) -> &[Stamp] {
+        &self.after
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,617 @@
+//! The arena ledger driven the way a backend drives it: steps that ask for pages, an allocator
+//! that answers, workers that carry placements and moves out, and groups whose batches end.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use super::*;
+use crate::machine::drain;
+
+const OWNER: QueueId = (1, 0);
+const GROUP: GroupId = GroupId(0);
+const DEVICE: u32 = 0;
+const HOST: u32 = 1;
+
+fn stamp(seq: u64) -> Stamp {
+    (OWNER.0, GROUP, seq)
+}
+
+fn demand(block: BlockId, arena: u32, bytes: u64, align: u64) -> Demand {
+    Demand {
+        block,
+        owner: OwnerId(block as u64),
+        context: 0,
+        position: 64,
+        arena,
+        bytes,
+        align,
+        optional: false,
+        copy_of: None,
+    }
+}
+
+fn ledger(device: u64, host: u64) -> Arenas {
+    Arenas::new(
+        OWNER,
+        &vec![(DEVICE, Medium::Device, device), (HOST, Medium::Host, host)],
+    )
+    .expect("two arenas under distinct numbers")
+}
+
+/// What the arenas hold, arena by arena.
+fn held(arenas: &Arenas) -> Vec<Vec<Held>> {
+    arenas
+        .arenas()
+        .iter()
+        .map(|arena| arena.held().to_vec())
+        .collect()
+}
+
+/// I1 as a reader of the ledger sees it: every arena's ranges in order, apart, inside it and
+/// aligned.
+fn assert_apart(arenas: &Arenas) {
+    for arena in arenas.arenas() {
+        let mut end = 0;
+        for range in arena.held() {
+            assert!(range.offset >= end, "{range:?} meets the range before it");
+            assert!(range.bytes > 0 && range.offset % range.align == 0);
+            end = range.offset + range.bytes;
+            assert!(end <= arena.bytes(), "{range:?} reaches past the arena");
+        }
+    }
+}
+
+/// The hold of the range at `page`, if the arenas hold one there.
+fn hold_at(arenas: &Arenas, page: Page) -> Option<Hold> {
+    arenas
+        .arenas()
+        .iter()
+        .find(|arena| arena.index() == page.arena)?
+        .held()
+        .iter()
+        .find(|range| range.offset == page.offset && range.bytes == page.bytes)
+        .map(|range| range.hold)
+}
+
+/// Places `demands` as one step at the offsets given, and returns the outputs of the answer.
+fn place(
+    arenas: &mut Arenas,
+    seq: u64,
+    demands: Vec<Demand>,
+    offsets: Vec<Option<u64>>,
+) -> Vec<Output> {
+    arenas.take(Input::Step {
+        stamp: stamp(seq),
+        demands,
+    });
+    let Some(Output::Allocate(question)) = arenas.next() else {
+        panic!("a step's demands are asked");
+    };
+    arenas.take(question.answer(offsets));
+    drain(arenas)
+}
+
+#[test]
+fn an_answer_or_a_report_the_ledger_did_not_ask_for_changes_nothing() {
+    let mut arenas = ledger(1 << 20, 1 << 20);
+    arenas.take(Input::Step {
+        stamp: stamp(1),
+        demands: vec![demand(1, DEVICE, 4096, 4096)],
+    });
+    let Some(Output::Allocate(question)) = arenas.next() else {
+        panic!("a step's demands are asked");
+    };
+    let asked = question.id();
+    arenas.take(question.answer(vec![Some(0)]));
+    assert!(matches!(drain(&mut arenas)[..], [Output::Place(_)]));
+    let before = held(&arenas);
+
+    // A replayed answer to the closed question, an answer to a question never put, moves for no
+    // `migrate`, and the end of a move never handed out: each is refused and changes nothing.
+    let unasked = [
+        Input::Answered(Answered {
+            id: asked,
+            offsets: vec![Some(8192)],
+        }),
+        Input::Answered(Answered {
+            id: asked + 100,
+            offsets: vec![Some(8192)],
+        }),
+        Input::Migrated(Migrated {
+            id: asked,
+            moves: vec![(
+                Page {
+                    arena: DEVICE,
+                    offset: 0,
+                    bytes: 4096,
+                },
+                Location::Tier(0),
+            )],
+        }),
+        Input::Finished(Finished {
+            id: 77,
+            ok: true,
+            after: vec![stamp(1)],
+        }),
+    ];
+    for (count, input) in unasked.into_iter().enumerate() {
+        arenas.take(input);
+        let outputs = drain(&mut arenas);
+        assert!(
+            matches!(&outputs[..], [Output::Refused(refused)] if refused.count() == 1),
+            "{outputs:?}"
+        );
+        assert_eq!(arenas.refusals(), count as u64 + 1);
+        assert_eq!(held(&arenas), before);
+        assert!(arenas.flights().is_empty());
+        assert_eq!(*arenas.question(), Question::Idle);
+    }
+}
+
+#[test]
+fn bytes_a_page_left_wait_for_its_readers() {
+    let mut arenas = ledger(1 << 20, 1 << 20);
+    let page = Page {
+        arena: DEVICE,
+        offset: 0,
+        bytes: 4096,
+    };
+    place(
+        &mut arenas,
+        1,
+        vec![demand(1, DEVICE, 4096, 4096)],
+        vec![Some(0)],
+    );
+
+    // The block gives its page up while the batch of step 5 may still read it.
+    arenas.take(Input::Release {
+        block: 1,
+        pages: vec![page],
+        after: vec![stamp(5)],
+    });
+    assert!(drain(&mut arenas).is_empty());
+    assert!(matches!(hold_at(&arenas, page), Some(Hold::Retired { .. })));
+
+    // Until then its bytes are no one's to place: the offset is refused, the block undone.
+    let outputs = place(
+        &mut arenas,
+        2,
+        vec![demand(2, DEVICE, 4096, 4096)],
+        vec![Some(0)],
+    );
+    assert!(
+        outputs
+            .iter()
+            .any(|output| matches!(output, Output::Refused(_)))
+    );
+    assert!(
+        !outputs
+            .iter()
+            .any(|output| matches!(output, Output::Place(_)))
+    );
+    let Some(Output::Migrate(question)) = outputs
+        .into_iter()
+        .find(|output| matches!(output, Output::Migrate(_)))
+    else {
+        panic!("a required block without room asks for moves");
+    };
+    arenas.take(question.answer(Vec::new()));
+    let Some(Output::Allocate(again)) = arenas.next() else {
+        panic!("with nothing to move, the episode asks again");
+    };
+    arenas.take(again.answer(vec![None]));
+    assert!(matches!(drain(&mut arenas)[..], [Output::Shortage(_)]));
+
+    // A batch before step 5 ends: still held. Step 5 ends: returned, and the allocator learns it.
+    arenas.take(Input::Advance {
+        client: OWNER.0,
+        group: GROUP,
+        completed: 4,
+    });
+    assert!(
+        !drain(&mut arenas)
+            .iter()
+            .any(|output| matches!(output, Output::Deallocate(_)))
+    );
+    assert!(matches!(hold_at(&arenas, page), Some(Hold::Retired { .. })));
+    arenas.take(Input::Advance {
+        client: OWNER.0,
+        group: GROUP,
+        completed: 5,
+    });
+    let outputs = drain(&mut arenas);
+    let freed: Vec<&Deallocate> = outputs
+        .iter()
+        .filter_map(|output| match output {
+            Output::Deallocate(freed) => Some(freed),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(freed.len(), 1);
+    assert_eq!(freed[0].pages(), [page]);
+    assert_eq!(hold_at(&arenas, page), None);
+    assert_apart(&arenas);
+}
+
+#[test]
+fn a_move_repoints_its_block_only_when_it_ends_well() {
+    let mut arenas = ledger(1 << 20, 1 << 20);
+    let device = Page {
+        arena: DEVICE,
+        offset: 0,
+        bytes: 8192,
+    };
+    let host = Page {
+        arena: HOST,
+        offset: 16384,
+        bytes: 8192,
+    };
+    place(
+        &mut arenas,
+        1,
+        vec![demand(1, DEVICE, 8192, 4096)],
+        vec![Some(0)],
+    );
+    arenas.take(Input::Step {
+        stamp: stamp(3),
+        demands: Vec::new(),
+    });
+
+    // At a step's end the allocator moves the page to the host.
+    arenas.take(Input::Advance {
+        client: OWNER.0,
+        group: GROUP,
+        completed: 1,
+    });
+    let Some(Output::Migrate(question)) = arenas.next() else {
+        panic!("a step's end asks for moves");
+    };
+    assert!(question.unplaced().is_empty());
+    arenas.take(question.answer(vec![(device, Location::Page(host))]));
+    let Some(Output::Move(mv)) = arenas.next() else {
+        panic!("an accepted move leaves as a move");
+    };
+    // I3: the copy waits for every batch stated to write the owner's pages.
+    assert_eq!(mv.after(), [stamp(3)]);
+    assert_eq!(hold_at(&arenas, device), Some(Hold::Live(1)));
+    assert!(matches!(hold_at(&arenas, host), Some(Hold::Moving { .. })));
+
+    // It ends well: the block's page is the host's, the device's waits for its readers.
+    arenas.take(mv.finished(true, vec![stamp(4)]));
+    let outputs = drain(&mut arenas);
+    assert!(
+        matches!(&outputs[..], [Output::Repointed(moved)] if moved.from() == device && moved.to() == Location::Page(host))
+    );
+    assert_eq!(hold_at(&arenas, host), Some(Hold::Live(1)));
+    assert!(matches!(
+        hold_at(&arenas, device),
+        Some(Hold::Retired { .. })
+    ));
+    arenas.take(Input::Advance {
+        client: OWNER.0,
+        group: GROUP,
+        completed: 4,
+    });
+    let outputs = drain(&mut arenas);
+    assert!(
+        outputs
+            .iter()
+            .any(|output| matches!(output, Output::Deallocate(freed) if freed.pages() == [device]))
+    );
+    assert_eq!(hold_at(&arenas, device), None);
+
+    // A move back that fails frees its destination and keeps the block's page where it was.
+    let Some(Output::Migrate(question)) = outputs
+        .into_iter()
+        .find(|output| matches!(output, Output::Migrate(_)))
+    else {
+        panic!("a step's end asks for moves");
+    };
+    arenas.take(question.answer(vec![(host, Location::Page(device))]));
+    let Some(Output::Move(mv)) = arenas.next() else {
+        panic!("an accepted move leaves as a move");
+    };
+    arenas.take(mv.finished(false, vec![stamp(5)]));
+    let outputs = drain(&mut arenas);
+    assert!(matches!(&outputs[..], [Output::Deallocate(freed)] if freed.pages() == [device]));
+    assert_eq!(hold_at(&arenas, host), Some(Hold::Live(1)));
+    assert_eq!(hold_at(&arenas, device), None);
+    assert_eq!(arenas.refusals(), 0);
+    assert_apart(&arenas);
+}
+
+/// A first-fit allocator over the free ranges of each arena.
+struct FirstFit {
+    free: BTreeMap<u32, Vec<(u64, u64)>>,
+    calls: u64,
+    /// Whether, on every other call, every seventh page is sent onto the page before it, and the
+    /// place it should have used given back to its own records.
+    errs: bool,
+}
+
+impl FirstFit {
+    fn new(arenas: &Arenas, errs: bool) -> Self {
+        let free = arenas
+            .arenas()
+            .iter()
+            .map(|arena| (arena.index(), vec![(0, arena.bytes())]))
+            .collect();
+        Self {
+            free,
+            calls: 0,
+            errs,
+        }
+    }
+
+    fn take(&mut self, arena: u32, bytes: u64, align: u64) -> Option<u64> {
+        let free = self.free.get_mut(&arena)?;
+        let index = free.iter().position(|&(start, length)| {
+            let at = start.div_ceil(align) * align;
+            at + bytes <= start + length
+        })?;
+        let (start, length) = free.remove(index);
+        let at = start.div_ceil(align) * align;
+        if at + bytes < start + length {
+            free.insert(index, (at + bytes, start + length - at - bytes));
+        }
+        if at > start {
+            free.insert(index, (start, at - start));
+        }
+        Some(at)
+    }
+
+    fn give(&mut self, page: Page) {
+        let free = self
+            .free
+            .get_mut(&page.arena)
+            .expect("an arena of the owner");
+        free.push((page.offset, page.bytes));
+        free.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (start, length) in free.drain(..) {
+            match merged.last_mut() {
+                Some(last) if last.0 + last.1 == start => last.1 += length,
+                _ => merged.push((start, length)),
+            }
+        }
+        *free = merged;
+    }
+
+    fn allocate(&mut self, demands: &[Demand]) -> Vec<Option<u64>> {
+        self.calls += 1;
+        let offsets: Vec<Option<u64>> = demands
+            .iter()
+            .map(|demand| self.take(demand.arena, demand.bytes, demand.align))
+            .collect();
+        if !self.errs || self.calls.is_multiple_of(2) {
+            return offsets;
+        }
+        let mut last = None;
+        let mut chosen = Vec::new();
+        for (index, (offset, demand)) in offsets.into_iter().zip(demands).enumerate() {
+            match (offset, last) {
+                (Some(offset), Some(previous)) if index % 7 == 6 => {
+                    self.give(Page {
+                        arena: demand.arena,
+                        offset,
+                        bytes: demand.bytes,
+                    });
+                    chosen.push(Some(previous));
+                }
+                _ => {
+                    last = offset.or(last);
+                    chosen.push(offset);
+                }
+            }
+        }
+        chosen
+    }
+}
+
+/// One request of the workload: a recurrent state page, then one block of two KV pages a step
+/// until it has `blocks`.
+struct Running {
+    blocks: usize,
+    state: Option<BlockId>,
+    kv: Vec<BlockId>,
+    /// The block asked for and not placed yet.
+    asked: Option<BlockId>,
+}
+
+/// Drives the ledger through a workload with `allocator`: every step asks for the next block of
+/// each running request, admits waiting requests while fewer than six run, ends the requests
+/// that have their blocks, and ends its batch. A shortage preempts the request admitted last.
+/// Checks I1 after every input and that every `Place` names its block's live pages; returns the
+/// steps taken once every request ended.
+fn replay(arenas: &mut Arenas, allocator: &mut FirstFit, requests: &[usize]) -> u64 {
+    let mut waiting: VecDeque<usize> = (0..requests.len()).collect();
+    let mut running: Vec<(usize, Running)> = Vec::new();
+    let mut pages: BTreeMap<BlockId, Vec<Page>> = BTreeMap::new();
+    let mut owners: BTreeMap<BlockId, usize> = BTreeMap::new();
+    let mut next_block: BlockId = 1;
+    let mut events: VecDeque<Input> = VecDeque::new();
+
+    for step in 1..10_000u64 {
+        while running.len() < 6 {
+            let Some(request) = waiting.pop_front() else {
+                break;
+            };
+            running.push((
+                request,
+                Running {
+                    blocks: requests[request],
+                    state: None,
+                    kv: Vec::new(),
+                    asked: None,
+                },
+            ));
+        }
+        // The pages of this step: a new request's state page, then its next KV block.
+        let mut demands = Vec::new();
+        for (request, run) in &mut running {
+            if run.asked.is_some() || (run.state.is_some() && run.kv.len() == run.blocks) {
+                continue;
+            }
+            let block = next_block;
+            next_block += 1;
+            owners.insert(block, *request);
+            run.asked = Some(block);
+            if run.state.is_none() {
+                demands.push(demand(block, DEVICE, 64 << 10, 64 << 10));
+            } else {
+                demands.push(demand(block, DEVICE, 16 << 10, 16 << 10));
+                demands.push(demand(block, DEVICE, 16 << 10, 16 << 10));
+            }
+        }
+        events.push_back(Input::Step {
+            stamp: stamp(step),
+            demands,
+        });
+
+        while let Some(input) = events.pop_front() {
+            arenas.take(input);
+            assert_apart(arenas);
+            for output in drain(arenas) {
+                match output {
+                    Output::Allocate(question) => {
+                        let offsets = allocator.allocate(question.demands());
+                        events.push_back(question.answer(offsets));
+                    }
+                    Output::Migrate(question) => events.push_back(question.answer(Vec::new())),
+                    Output::Place(placed) => {
+                        // The workers write the pages; each is its block's live page.
+                        for page in placed.pages() {
+                            assert_eq!(hold_at(arenas, *page), Some(Hold::Live(placed.block())));
+                        }
+                        let request = owners[&placed.block()];
+                        pages.insert(placed.block(), placed.pages().to_vec());
+                        match running.iter_mut().find(|(r, _)| *r == request) {
+                            Some((_, run)) if run.asked == Some(placed.block()) => {
+                                run.asked = None;
+                                if run.state.is_none() {
+                                    run.state = Some(placed.block());
+                                } else {
+                                    run.kv.push(placed.block());
+                                }
+                            }
+                            // A block of a request that gave way meanwhile goes at once.
+                            _ => events.push_back(Input::Release {
+                                block: placed.block(),
+                                pages: pages.remove(&placed.block()).expect("just placed"),
+                                after: vec![stamp(step)],
+                            }),
+                        }
+                    }
+                    Output::Deallocate(freed) => {
+                        for page in freed.pages() {
+                            allocator.give(*page);
+                        }
+                    }
+                    Output::Shortage(short) => {
+                        // The blocks short are asked again at the next step.
+                        for unplaced in short.unplaced() {
+                            let request = owners[&unplaced.block];
+                            if let Some((_, run)) = running.iter_mut().find(|(r, _)| *r == request)
+                            {
+                                if run.asked == Some(unplaced.block) {
+                                    run.asked = None;
+                                }
+                            }
+                        }
+                        // The request admitted last gives way, and waits again first.
+                        let (request, run) = running.pop().expect("a request asked");
+                        for block in run.state.into_iter().chain(run.kv) {
+                            events.push_back(Input::Release {
+                                block,
+                                pages: pages.remove(&block).expect("a placed block"),
+                                after: vec![stamp(step)],
+                            });
+                        }
+                        waiting.push_front(request);
+                    }
+                    Output::Refused(_) => {}
+                    Output::Move(_) | Output::Repointed(_) => panic!("the allocator moves nothing"),
+                }
+            }
+        }
+
+        // Requests with all their blocks end.
+        let (done, kept): (Vec<_>, Vec<_>) = running
+            .into_iter()
+            .partition(|(_, run)| run.state.is_some() && run.kv.len() == run.blocks);
+        running = kept;
+        for (_, run) in done {
+            for block in run.state.into_iter().chain(run.kv) {
+                events.push_back(Input::Release {
+                    block,
+                    pages: pages.remove(&block).expect("a placed block"),
+                    after: vec![stamp(step)],
+                });
+            }
+        }
+        events.push_back(Input::Advance {
+            client: OWNER.0,
+            group: GROUP,
+            completed: step,
+        });
+        while let Some(input) = events.pop_front() {
+            arenas.take(input);
+            assert_apart(arenas);
+            for output in drain(arenas) {
+                match output {
+                    Output::Deallocate(freed) => {
+                        for page in freed.pages() {
+                            allocator.give(*page);
+                        }
+                    }
+                    Output::Migrate(question) => events.push_back(question.answer(Vec::new())),
+                    Output::Allocate(question) => {
+                        let offsets = allocator.allocate(question.demands());
+                        events.push_back(question.answer(offsets));
+                    }
+                    Output::Refused(_) => {}
+                    other => panic!("{other:?} after a step's end"),
+                }
+            }
+        }
+        if waiting.is_empty() && running.is_empty() {
+            assert!(pages.is_empty(), "every block was given up");
+            return step;
+        }
+    }
+    panic!("the workload makes no progress");
+}
+
+/// 40 requests of 2 to 9 blocks, from a fixed linear congruential sequence.
+fn workload() -> Vec<usize> {
+    let mut state: u64 = 20261129;
+    (0..40)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            2 + ((state >> 33) % 8) as usize
+        })
+        .collect()
+}
+
+#[test]
+fn a_right_allocator_places_every_page() {
+    let mut arenas = ledger(2 << 20, 1 << 20);
+    let mut allocator = FirstFit::new(&arenas, false);
+    let steps = replay(&mut arenas, &mut allocator, &workload());
+    println!("steps {steps}, refusals {}", arenas.refusals());
+    assert_eq!(arenas.refusals(), 0);
+}
+
+/// An allocator that, on every other call, sends every seventh page onto the page before it and
+/// gives the place it should have used back to its own records, as an allocator with a wrong
+/// offset computation would: the ledger refuses those offsets, the block is asked for again,
+/// every request ends, and no two held ranges ever meet (checked after every input).
+#[test]
+fn a_wrong_allocator_costs_room_and_never_a_page() {
+    let mut arenas = ledger(2 << 20, 1 << 20);
+    let mut allocator = FirstFit::new(&arenas, true);
+    let steps = replay(&mut arenas, &mut allocator, &workload());
+    println!("steps {steps}, refusals {}", arenas.refusals());
+    assert!(arenas.refusals() > 0);
+}
