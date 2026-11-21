@@ -1,0 +1,125 @@
+//! The supervised `uniserve-media` client's bounds on a child that does not answer, in the build
+//! every serving binary links (no `ffmpeg` feature): `/bin/sh` stand-ins play the child.
+
+#![cfg(test)]
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use media::limits::{CALL_CPU, CALL_GRACE, CHILD_ADDRESS_SPACE};
+use media::subprocess::SupervisedClient;
+
+/// Writes an executable stand-in for `uniserve-media` that takes its channel and never answers (a
+/// decode that does not end), recording its pid and its resource limits at each spawn.
+fn hung_child(directory: &Path) -> PathBuf {
+    let script = directory.join("uniserve-media");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho $$ >> '{pids}'\ncat /proc/$$/limits > '{limits}'\nexec sleep 60\n",
+            pids = directory.join("pids").display(),
+            limits = directory.join("limits").display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+fn spawned(directory: &Path) -> Vec<u32> {
+    std::fs::read_to_string(directory.join("pids"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect()
+}
+
+/// Whether process `pid` is gone, reaped included: a zombie still has its `/proc` entry.
+fn reaped(pid: u32) -> bool {
+    !Path::new("/proc").join(pid.to_string()).exists()
+}
+
+/// A call its child does not answer fails once its deadline (the probe's 100 ms) and the grace
+/// have passed: the child is killed and reaped before the call returns, and the request is not
+/// sent again. A call that waited behind it then runs on a fresh child and ends the same way.
+#[test]
+fn an_unanswered_call_ends_its_child_at_the_deadline() {
+    let directory = tempfile::tempdir().unwrap();
+    let client = Arc::new(SupervisedClient::with_executable(hung_child(
+        directory.path(),
+    )));
+    let timeout = Duration::from_millis(100);
+    let bound = timeout + CALL_GRACE + Duration::from_secs(2);
+
+    let probe = |client: &Arc<SupervisedClient>| {
+        let (done, result) = mpsc::channel();
+        let probing = Arc::clone(client);
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let outcome = probing.probe_container(b"not a container", &["mov"], timeout);
+            let _ = done.send((outcome.is_err(), started.elapsed()));
+        });
+        result
+    };
+    let first = probe(&client);
+    let started = Instant::now();
+    while spawned(directory.path()).is_empty() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no child started"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Queued behind the first call, on the client's one child.
+    let second = probe(&client);
+
+    let (failed, elapsed) = first.recv_timeout(bound).expect("the first call ended");
+    assert!(failed);
+    assert!(elapsed >= timeout + CALL_GRACE, "{elapsed:?}");
+    let first_child = spawned(directory.path())[0];
+    assert!(reaped(first_child), "the unanswering child is reaped");
+
+    let (failed, _) = second
+        .recv_timeout(bound)
+        .expect("the queued call ran once the first one ended");
+    assert!(failed);
+    let children = spawned(directory.path());
+    assert_eq!(
+        children.len(),
+        2,
+        "one child per call: no request is sent again"
+    );
+    assert!(children.iter().all(|&pid| reaped(pid)));
+}
+
+/// The child runs within its address-space limit and starts within its per-call CPU limit.
+#[test]
+fn the_child_runs_within_its_resource_limits() {
+    let directory = tempfile::tempdir().unwrap();
+    let client = SupervisedClient::with_executable(hung_child(directory.path()));
+    assert!(
+        client
+            .probe_container(b"", &["mov"], Duration::from_millis(10))
+            .is_err()
+    );
+    let limits = std::fs::read_to_string(directory.path().join("limits")).unwrap();
+    // `/proc/<pid>/limits`: name, soft limit, hard limit, units.
+    let limit = |name: &str| -> Vec<String> {
+        let line = limits
+            .lines()
+            .find(|line| line.starts_with(name))
+            .unwrap_or_else(|| panic!("{name} in {limits}"));
+        line[name.len()..]
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect()
+    };
+    let space = limit("Max address space");
+    assert_eq!(space[0], CHILD_ADDRESS_SPACE.to_string());
+    assert_eq!(space[1], CHILD_ADDRESS_SPACE.to_string());
+    let cpu = limit("Max cpu time");
+    assert_eq!(cpu[0], CALL_CPU.as_secs().to_string());
+}

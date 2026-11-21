@@ -11,6 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
 use clap::Parser as _;
+use media::limits::CALL_CPU;
 use media::subprocess::{Service, follow_lifeline, take_inherited_fd};
 use service::{Connection, exit_reason, logging};
 use tracing::level_filters::LevelFilter;
@@ -75,7 +76,9 @@ fn run() -> Result<(), String> {
     let connection = Connection::new(UnixStream::from(channel))
         .map_err(|error| format!("initializing media socket connection: {error}"))?;
 
+    // This process is the service's: each request runs within its own CPU-time limit.
     Service::new()
+        .cpu_per_call(CALL_CPU)
         .serve(connection, Some(stop_fd.as_fd()))
         .map_err(|error| format!("serving media requests: {error}"))
 }
