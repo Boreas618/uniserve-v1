@@ -11,12 +11,23 @@
 //! rearrange it, and the resources drawn from every quota stay within it (Rule 1).
 //!
 //! Every interaction is a loan ([`Input::Lend`]): what (share, whole, right to rearrange), to whom
-//! ([`Holder`]), until when ([`Term`]). A loan ends only by its borrower's return
-//! ([`Loan::returned`], or [`Loan::rearranged`] for a decision's answer). The core's own actions
-//! on what it holds whole are draw and free (Rule 1), commit (written content becomes readable),
-//! publish (the whole becomes shares of agreed content), reclaim (every share back to the whole),
-//! and mounting and unmounting an implementation at a mount point, which needs the whole of it:
-//! every decision in progress holds a share of its mount point.
+//! ([`Holder`]), until when ([`Term`]). A loan ends only in two ways (Rule 3): its borrower's
+//! return ([`Loan::returned`], or [`Loan::rearranged`] for a decision's answer), or evidence that
+//! the borrower has ended, which only the lender's side constructs ([`Watch::exited`] from a local
+//! process's exit status, [`Fence::revoked`] from a completed revocation, [`Watch::expired`] for
+//! a plugin call that ended without an answer). A timeout ([`Watch::timed_out`]) is a report: it
+//! ends nothing and asks for the borrower to be fenced ([`Fence`]).
+//!
+//! Two transitions follow from a borrower's end without return. A loan of the whole that ends this
+//! way leaves the content undefined, from which it can only be rewritten or recomputed (lent whole
+//! again) or freed: it can be neither committed nor published. A decision whose term expires makes
+//! its mount point fall back to the implementation it covered, as soon as no decision holds a share
+//! of it.
+//!
+//! The core's own actions on what it holds whole are draw and free (Rule 1), commit (written
+//! content becomes readable), publish (the whole becomes shares of agreed content), reclaim (every
+//! share back to the whole), and mounting and unmounting an implementation at a mount point, which
+//! needs the whole of it: every decision in progress holds a share of its mount point.
 //!
 //! Every transition is proved in place with Verus to keep the invariant and to perform exactly the
 //! step of [`machine::step`], whose closed forms are in [`model`]; each single-fragment step is a
@@ -24,12 +35,13 @@
 //!
 //! # Only the ledger permits a loan's effects
 //!
-//! A [`Loan`] is a value only the ledger constructs (its fields are private and it has no public
-//! constructor) and is not `Clone`. A borrower acts only under a loan it was handed
-//! ([`Loan::act`]) and answers it only by consuming it, so it cannot report the end of a loan it
-//! was not handed, nor end one twice. The ledger still checks every answer against its tables (a
-//! replayed trace may present one out of order, or after the loan ended) and refuses what answers
-//! nothing ([`Refusal`]).
+//! A [`Loan`], a [`Watch`] and a [`Fence`] are values only the ledger constructs (their fields are
+//! private and they have no public constructor) and are not `Clone`. A borrower acts only under a
+//! loan it was handed ([`Loan::act`]) and answers it only by consuming it, and the lender's side
+//! reports a borrower's end only by consuming the watch or fence of that loan, so nobody can end a
+//! loan they were not handed, nor end one twice. The ledger still checks every answer against its
+//! tables (a replayed trace may present one out of order, or after the loan ended) and refuses
+//! what answers nothing ([`Refusal`]).
 //!
 //! A backend that forges a loan does not compile:
 //!
@@ -43,6 +55,13 @@
 //! ```compile_fail,E0451
 //! use evoserve_core::ledger::{Input, Return};
 //! let reported = Input::Return(Return { generation: 0 });
+//! ```
+//!
+//! Nor one that makes up evidence of a borrower's end, for instance from a timeout:
+//!
+//! ```compile_fail,E0451
+//! use evoserve_core::ledger::{Evidence, Input};
+//! let ended = Input::End(Evidence { generation: 0, status: Some(0) });
 //! ```
 //!
 //! Nor one that returns a loan twice:
@@ -131,7 +150,10 @@ pub mod machine;
 pub mod model;
 
 pub use algebra::{Element, WHOLE};
-pub use machine::{Action, Input, Ledger, Loan, Output, Rearrangement, Refusal, Return};
+pub use machine::{
+    Action, Evidence, Expiry, Fence, Input, Ledger, Loan, Output, Rearrangement, Refusal, Return,
+    Timeout, Watch,
+};
 pub use model::{
     Access, Content, Fragment, Generation, Holder, Kind, Quota, QuotaId, Record, ResourceId, Term,
 };
