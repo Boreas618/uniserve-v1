@@ -68,6 +68,15 @@ const STATE_BYTES: usize = 32 * size_of::<u64>();
 /// family as large as this module's own (2 + 2 + 24 + 2 MiB), rounded up to a power of two. The
 /// kernels divide it as their protocol needs; the base never reads it.
 const LENT_BYTES: usize = 32 * 1024 * 1024;
+/// Byte offsets inside the single shared 64 MiB [`MulticastBuffer`] backing one local
+/// communicator. Every region is 2 MiB-aligned to satisfy NVSwitch multicast granularity and keep
+/// unicast/multicast allocations to one object instead of five separate driver round-trips.
+const BUF1A_OFFSET: u64 = 0;
+const BUF1B_OFFSET: u64 = ONESHOT_SLOT_BYTES as u64;
+const BUF2_OFFSET: u64 = BUF1B_OFFSET + ONESHOT_SLOT_BYTES as u64;
+const FLAG_OFFSET: u64 = BUF2_OFFSET + TWOSHOT_MAX_BYTES as u64;
+const LENT_OFFSET: u64 = FLAG_OFFSET + FLAG_BYTES as u64;
+const REGION_BYTES: usize = LENT_OFFSET as usize + LENT_BYTES;
 /// The rank's own zeroed memory lent beside it: the counters a kernel family's barriers keep
 /// across its launches, a 128-byte cache line each.
 const LOCAL_BYTES: usize = 4096;
@@ -224,67 +233,148 @@ impl MulticastBuffer {
             )?;
         }
 
-        for (&device, &dev_handle) in devices.iter().zip(&dev_handles) {
-            let context = PrimaryContext::retain(device)?;
-            let _guard = context.enter()?;
-            let alloc_prop =
-                sys::CUmemAllocationProp::device(dev_handle, sys::CU_MEM_HANDLE_TYPE_NONE);
-            let mut phys_handle = 0u64;
-            driver.check(
-                // SAFETY: driver creates a `bytes`-sized physical allocation on `device`.
-                unsafe { (driver.mem_create)(&mut phys_handle, bytes, &alloc_prop, 0) },
-                "cuMemCreate",
-            )?;
+        // Create per-device physical allocations in parallel across all devices, bind them onto
+        // the shared multicast object, and map + zero each device's unicast/multicast views in
+        // parallel so setup latency scales as 1 GPU instead of N GPUs serially.
+        let created: Vec<Result<(PrimaryContext, i32, u64)>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = devices
+                .iter()
+                .zip(&dev_handles)
+                .map(|(&device, &dev_handle)| {
+                    scope.spawn(move || -> Result<(PrimaryContext, i32, u64)> {
+                        let context = PrimaryContext::retain(device)?;
+                        let _guard = context.enter()?;
+                        let alloc_prop = sys::CUmemAllocationProp::device(
+                            dev_handle,
+                            sys::CU_MEM_HANDLE_TYPE_NONE,
+                        );
+                        let mut phys_handle = 0u64;
+                        driver.check(
+                            // SAFETY: driver creates a `bytes`-sized physical allocation on `device`.
+                            unsafe {
+                                (driver.mem_create)(&mut phys_handle, bytes, &alloc_prop, 0)
+                            },
+                            "cuMemCreate",
+                        )?;
+                        Ok((context, dev_handle, phys_handle))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .map_err(|_| Error::invalid("multicast allocation thread panicked"))?
+                })
+                .collect()
+        });
 
-            if let Err(err) = driver.check(
-                // SAFETY: all devices were added above; `bytes` meets granularity.
-                unsafe { (api.bind_mem)(buffer.mc_handle, 0, phys_handle, 0, bytes, 0) },
-                "cuMulticastBindMem",
-            ) {
-                // SAFETY: `phys_handle` was never bound and belongs solely to this frame.
-                let _ = unsafe { (driver.mem_release)(phys_handle) };
+        let mut phys_allocs = Vec::with_capacity(devices.len());
+        let mut first_err = None;
+        for outcome in created {
+            match outcome {
+                Ok(entry) => phys_allocs.push(entry),
+                Err(err) if first_err.is_none() => first_err = Some(err),
+                Err(_) => {}
+            }
+        }
+        if let Some(err) = first_err {
+            for (context, _, phys_handle) in phys_allocs {
+                let _ = in_context(context.raw(), |driver| {
+                    // SAFETY: `phys_handle` was never bound and belongs solely to this frame.
+                    let _ = unsafe { (driver.mem_release)(phys_handle) };
+                    Ok(())
+                });
+            }
+            return Err(err);
+        }
+
+        let mut remaining = phys_allocs.into_iter();
+        while let Some((context, dev_handle, phys_handle)) = remaining.next() {
+            let bind_result = in_context(context.raw(), |driver| {
+                driver.check(
+                    // SAFETY: all devices were added above; `bytes` meets granularity.
+                    unsafe { (api.bind_mem)(buffer.mc_handle, 0, phys_handle, 0, bytes, 0) },
+                    "cuMulticastBindMem",
+                )
+            });
+            if let Err(err) = bind_result {
+                let _ = in_context(context.raw(), |driver| {
+                    // SAFETY: `phys_handle` was never bound and belongs solely to this frame.
+                    let _ = unsafe { (driver.mem_release)(phys_handle) };
+                    Ok(())
+                });
+                for (ctx, _, ph) in remaining {
+                    let _ = in_context(ctx.raw(), |driver| {
+                        // SAFETY: `ph` was never bound and belongs solely to this frame.
+                        let _ = unsafe { (driver.mem_release)(ph) };
+                        Ok(())
+                    });
+                }
                 return Err(err);
             }
-
-            // Push the bound slice immediately so `Drop` unbinds and releases
-            // `phys_handle` (and any mappings recorded below) if any subsequent
-            // reservation, mapping, or zero-fill step returns an error.
-            let slice_idx = buffer.slices.len();
             buffer.slices.push(DeviceSlice {
-                context: context.clone(),
+                context,
                 dev_handle,
                 phys_handle,
                 uc_addr: 0,
                 mc_addr: 0,
             });
+        }
 
-            let access =
-                sys::CUmemAccessDesc::device(dev_handle, sys::CU_MEM_ACCESS_FLAGS_PROT_READWRITE);
+        let mc_handle = buffer.mc_handle;
+        let mapped: Vec<Result<()>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = buffer
+                .slices
+                .iter_mut()
+                .zip(devices.iter().copied())
+                .map(|(slice, device)| {
+                    scope.spawn(move || -> Result<()> {
+                        let _guard = slice.context.enter()?;
+                        let access = sys::CUmemAccessDesc::device(
+                            slice.dev_handle,
+                            sys::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+                        );
+                        let uc_addr = reserve_addresses(driver, bytes, gran)?;
+                        if let Err(err) =
+                            map_and_grant(driver, uc_addr, bytes, slice.phys_handle, &access)
+                        {
+                            // SAFETY: `uc_addr` was reserved above and is unmapped on failure.
+                            let _ = unsafe { (driver.mem_address_free)(uc_addr, bytes) };
+                            return Err(err);
+                        }
+                        slice.uc_addr = uc_addr;
 
-            // Map unicast view of this device's backing storage.
-            let uc_addr = reserve_addresses(driver, bytes, gran)?;
-            if let Err(err) = map_and_grant(driver, uc_addr, bytes, phys_handle, &access) {
-                // SAFETY: `uc_addr` was reserved above and is unmapped on failure.
-                let _ = unsafe { (driver.mem_address_free)(uc_addr, bytes) };
-                return Err(err);
-            }
-            buffer.slices[slice_idx].uc_addr = uc_addr;
+                        let mc_addr = reserve_addresses(driver, bytes, gran)?;
+                        if let Err(err) =
+                            map_and_grant(driver, mc_addr, bytes, mc_handle, &access)
+                        {
+                            // SAFETY: `mc_addr` was reserved above and is unmapped on failure.
+                            let _ = unsafe { (driver.mem_address_free)(mc_addr, bytes) };
+                            return Err(err);
+                        }
+                        slice.mc_addr = mc_addr;
 
-            // Map multicast view onto the same device.
-            let mc_addr = reserve_addresses(driver, bytes, gran)?;
-            if let Err(err) = map_and_grant(driver, mc_addr, bytes, buffer.mc_handle, &access) {
-                // SAFETY: `mc_addr` was reserved above and is unmapped on failure.
-                let _ = unsafe { (driver.mem_address_free)(mc_addr, bytes) };
-                return Err(err);
-            }
-            buffer.slices[slice_idx].mc_addr = mc_addr;
-
-            // Zero backing storage synchronously on this device before publishing the
-            // group so hardware barriers start cleanly at zero on every rank.
-            let stream = Stream::new(device)?;
-            // SAFETY: `uc_addr` is mapped read-write for `bytes` bytes on `device`.
-            unsafe { memset_d8(uc_addr, 0, bytes, &stream)? };
-            stream.synchronize()?;
+                        let stream = Stream::new(device)?;
+                        // SAFETY: `uc_addr` is mapped read-write for `bytes` bytes on `device`.
+                        unsafe { memset_d8(uc_addr, 0, bytes, &stream)? };
+                        stream.synchronize()?;
+                        Ok(())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .map_err(|_| Error::invalid("multicast mapping thread panicked"))?
+                })
+                .collect()
+        });
+        for outcome in mapped {
+            outcome?;
         }
 
         Ok(buffer)
@@ -365,14 +455,11 @@ impl Drop for MulticastBuffer {
     }
 }
 
-/// Shared NVSwitch multicast backing windows for one local communicator: the all-reduce's own,
-/// and the region it lends the kernels of packages ([`MulticastWindow`]).
+/// Shared NVSwitch multicast backing region for one local communicator: holds the all-reduce
+/// windows (`buf1a`, `buf1b`, `buf2`, `flag`) and the lent kernel window (`LENT_OFFSET`) inside a
+/// single `cuMulticastCreate` object.
 struct MulticastGroup {
-    buf1a: MulticastBuffer,
-    buf1b: MulticastBuffer,
-    buf2: MulticastBuffer,
-    flag: MulticastBuffer,
-    lent: MulticastBuffer,
+    region: MulticastBuffer,
 }
 
 /// Embedded `multicast_sm100.ptx` targets architecture-specific `sm_100a`,
@@ -408,18 +495,8 @@ impl MulticastGroup {
 
         let api = MulticastApi::get()?;
         let driver = driver().ok()?;
-        let buf1a = MulticastBuffer::create(api, driver, devices, ONESHOT_SLOT_BYTES).ok()?;
-        let buf1b = MulticastBuffer::create(api, driver, devices, ONESHOT_SLOT_BYTES).ok()?;
-        let buf2 = MulticastBuffer::create(api, driver, devices, TWOSHOT_MAX_BYTES).ok()?;
-        let flag = MulticastBuffer::create(api, driver, devices, FLAG_BYTES).ok()?;
-        let lent = MulticastBuffer::create(api, driver, devices, LENT_BYTES).ok()?;
-        Some(Arc::new(Self {
-            buf1a,
-            buf1b,
-            buf2,
-            flag,
-            lent,
-        }))
+        let region = MulticastBuffer::create(api, driver, devices, REGION_BYTES).ok()?;
+        Some(Arc::new(Self { region }))
     }
 }
 
@@ -539,11 +616,11 @@ impl MulticastRank {
 
     /// The multicast memory this rank lends ([`MulticastWindow`]).
     pub(super) fn window(&self) -> MulticastWindow {
-        let slice = &self.group.lent.slices[self.rank];
+        let slice = &self.group.region.slices[self.rank];
         MulticastWindow {
-            unicast: slice.uc_addr,
-            multicast: slice.mc_addr,
-            bytes: self.group.lent.bytes,
+            unicast: slice.uc_addr + LENT_OFFSET,
+            multicast: slice.mc_addr + LENT_OFFSET,
+            bytes: LENT_BYTES,
             local: self.local.address(),
             local_bytes: LOCAL_BYTES,
         }
@@ -580,16 +657,17 @@ impl MulticastRank {
         let mut config = LaunchConfig::new([self.ctas, 1, 1], [BLOCK_THREADS, 1, 1]);
         config.pdl = true;
 
+        let slice = &self.group.region.slices[self.rank];
         if bytes <= ONESHOT_MAX_BYTES {
             let mut src_arg = src;
             let mut dst_arg = dst;
             let mut n_elems_arg = count as i64;
-            let mut uc0 = self.group.buf1a.slices[self.rank].uc_addr;
-            let mut uc1 = self.group.buf1b.slices[self.rank].uc_addr;
-            let mut mc0 = self.group.buf1a.slices[self.rank].mc_addr;
-            let mut mc1 = self.group.buf1b.slices[self.rank].mc_addr;
-            let mut mc_flag = self.group.flag.slices[self.rank].mc_addr;
-            let mut uc_flag = self.group.flag.slices[self.rank].uc_addr;
+            let mut uc0 = slice.uc_addr + BUF1A_OFFSET;
+            let mut uc1 = slice.uc_addr + BUF1B_OFFSET;
+            let mut mc0 = slice.mc_addr + BUF1A_OFFSET;
+            let mut mc1 = slice.mc_addr + BUF1B_OFFSET;
+            let mut mc_flag = slice.mc_addr + FLAG_OFFSET;
+            let mut uc_flag = slice.uc_addr + FLAG_OFFSET;
             let mut state = self.state1.address();
 
             let mut params: [*mut c_void; 11] = [
@@ -632,12 +710,10 @@ impl MulticastRank {
                 let byte_offset = (offset_elems * elem_bytes) as u64;
                 let mut src_arg = src + byte_offset;
                 let mut dst_arg = dst + byte_offset;
-                let mut uc = self.group.buf2.slices[self.rank].uc_addr;
-                let mut mc = self.group.buf2.slices[self.rank].mc_addr;
-                let mut mc_flag =
-                    self.group.flag.slices[self.rank].mc_addr + TWOSHOT_FLAG_OFFSET_BYTES;
-                let mut uc_flag =
-                    self.group.flag.slices[self.rank].uc_addr + TWOSHOT_FLAG_OFFSET_BYTES;
+                let mut uc = slice.uc_addr + BUF2_OFFSET;
+                let mut mc = slice.mc_addr + BUF2_OFFSET;
+                let mut mc_flag = slice.mc_addr + FLAG_OFFSET + TWOSHOT_FLAG_OFFSET_BYTES;
+                let mut uc_flag = slice.uc_addr + FLAG_OFFSET + TWOSHOT_FLAG_OFFSET_BYTES;
                 let mut state = self.state2.address();
                 let mut rank_arg = self.rank as i64;
                 let mut n_elems_arg = this_elems as i64;

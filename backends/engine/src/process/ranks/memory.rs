@@ -121,9 +121,8 @@ impl ModelRunner {
         let served = self.launch.devices.len().max(1) as u64;
         let reach = 1 + self.peers(device)?.len() as u64;
         let total = device
-            .memory_info()
-            .with_context(|| format!("reading device {}'s bytes", device.0))?
-            .total;
+            .total_memory()
+            .with_context(|| format!("reading device {}'s bytes", device.0))?;
 
         Ok(segment_bytes(granularity, total, (served, reach)))
     }

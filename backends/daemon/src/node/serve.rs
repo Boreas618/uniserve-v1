@@ -57,6 +57,7 @@ struct LiveDeployment {
     leader: Arc<Leader>,
     daemon: Arc<Mutex<Option<Daemon>>>,
     stated: Stated,
+    status_stop: CancellationToken,
 }
 
 /// Registry of in-flight compute response tasks that can pause at a clean event boundary and
@@ -104,15 +105,16 @@ impl ActiveStreams {
                 replies.push(reply_rx);
             }
         }
-        let mut handed = Vec::new();
-        for reply_rx in replies {
-            if let Ok(Ok(Some(stream))) =
-                tokio::time::timeout(Duration::from_secs(5), reply_rx).await
-            {
-                handed.push(stream);
-            }
-        }
-        handed
+        let results = futures::future::join_all(
+            replies
+                .into_iter()
+                .map(|reply_rx| tokio::time::timeout(Duration::from_millis(500), reply_rx)),
+        )
+        .await;
+        results
+            .into_iter()
+            .filter_map(|outcome| outcome.ok()?.ok()?)
+            .collect()
     }
 }
 
@@ -729,6 +731,7 @@ impl Node {
             leader: Arc::clone(&live.leader),
             daemon: Arc::clone(&live.daemon),
             stated: live.stated.clone(),
+            status_stop: live.status_stop.clone(),
         })
     }
 
@@ -966,7 +969,8 @@ impl Node {
         }
         let name = leader.served_model_name().to_string();
         let daemon = Arc::new(Mutex::new(daemon));
-        status::watch(&leader, self.recorder.clone(), &token);
+        let status_stop = token.child_token();
+        status::watch(&leader, self.recorder.clone(), &status_stop);
         leader.spawn_room_maker(&token);
         self.recorder
             .store()
@@ -975,6 +979,7 @@ impl Node {
             leader: Arc::clone(&leader),
             daemon: Arc::clone(&daemon),
             stated,
+            status_stop,
         })));
         // Bridge daemon OS sockets (`ConnectionManager`) to the serving engine's wasm `HandlerHost`
         // over `EngineOp::HandleBytes` + `Leader::submit_routed` + `EngineOp::FormatEvents` so the

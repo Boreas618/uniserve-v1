@@ -616,7 +616,7 @@ impl ConnectionManager {
                 .collect()
         };
         let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(50),
             futures::future::join_all(waiters),
         )
         .await;
