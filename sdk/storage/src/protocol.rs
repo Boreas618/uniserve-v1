@@ -123,10 +123,10 @@
 //! deployment.
 //!
 //! **Program.** The deployment's KV program, a wasm32 module of its policy
-//! package that decides how KV moves (`uniserve::kv`). Its head sets it on
-//! every Storage Server of the deployment ([`Request::Program`]), and what the
-//! program logged and how its outputs were refused or skipped is drained by the
-//! head ([`Request::ProgramRecords`]).
+//! package that decides the path of a handoff (`uniserve::kv`). Its head sets it
+//! on every Storage Server of the deployment ([`Request::Program`]), and what the
+//! program logged and how its outputs were refused is drained by the head
+//! ([`Request::ProgramRecords`]).
 //!
 //! A span's source may lie on another host ([`Region::Remote`]): the
 //! destination host's Transfer Server READs it through NIXL. A span's
@@ -606,7 +606,7 @@ pub enum Request {
     /// server from now on, or none. The module must be a KV program
     /// (`uniserve::kv::KvPolicy`) of this build's program interface.
     /// The same module with the same name and arguments keeps the running
-    /// instance and takes the new period and hooks; any other is a new
+    /// instance and takes the new period; any other is a new
     /// instance, restored from the state the program saved as `<name>.state`
     /// in [`KvProgram::state`] when it was saved under the same arguments and
     /// decodes as the program's type, and created from its arguments otherwise.
@@ -682,12 +682,8 @@ pub struct KvProgram {
     pub module: Vec<u8>,
     /// The package's `args` table for it, which its `new` reads.
     pub args: serde_json::Value,
-    /// How often the program's periodic work runs, in milliseconds: the
-    /// tiering hook on the node that runs it, and the save of the program's
-    /// state on every node.
+    /// How often the program's state is saved on every node, in milliseconds.
     pub period_ms: u64,
-    /// Whether this server steps the tiering hook: the leader's node does.
-    pub tiering: bool,
     /// The directory the program's state is saved in, as `<name>.state`
     /// (`{"args": ..., "state": ...}`): the node's `program-state/` of the
     /// deployment.
@@ -732,11 +728,9 @@ pub enum ProgramEvent {
     /// trapped or broke the call convention. The default rules take over
     /// until the head sets a program again.
     Ended { reason: String },
-    /// An output the server did not take, at the hook named `handoff` or
-    /// `tiering`, and why; the default rule decided instead.
+    /// An output the server did not take, at the hook named `handoff`, and
+    /// why; the default rule decided instead.
     Refused { hook: String, reason: String },
-    /// A move of the tiering hook the server cannot carry out, and why.
-    Skipped { reason: String },
 }
 
 impl Request {

@@ -328,7 +328,7 @@ pub fn processor<P: Processor>(architecture: &str) {
     }
 }
 
-/// Registers the deployment's KV movement policy.
+/// Registers the deployment's KV handoff policy.
 pub fn kv(policy: impl KvPolicy + 'static) {
     host(policy, |policy| {
         interface::register::<dyn KvPolicy>("kv", Box::new(policy));

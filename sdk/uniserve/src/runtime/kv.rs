@@ -1,21 +1,14 @@
-//! KV movement policy interface: handoff path selection and periodic
-//! cluster tiering.
+//! KV handoff policy interface: the path of a prefill-to-decode handoff.
 //!
 //! A deployment's KV policy implements [`KvPolicy`] and registers it via
-//! [`crate::register::kv`]. Every Storage Server hosts the deployment's module through the
-//! unified `registry` runtime and invokes it at two hooks:
-//!
-//! - **handoff**, on the decode side's Storage Server for each prefill-to-decode handoff:
-//!   whether full pages are pushed, read from the prefill replica, or pulled by key from a tier
-//!   ([`Path`]), and over which [`Transport`];
-//! - **tiering**, every period on the leader node's Storage Server over the cluster
-//!   [`Directory`]: which pages to move, copy, prefetch, or demote ([`Move`]).
+//! [`crate::register::kv`]. The decode side's Storage Server hosts the deployment's module
+//! through the unified `registry` runtime and asks it, for each prefill-to-decode handoff,
+//! whether the full pages are pushed, read from the prefill replica, or pulled by key from a tier
+//! ([`Path`]), and over which [`Transport`]. Where a page lies within the arenas of one host, and
+//! which pages move between them, is the allocator's ([`crate::allocator`]).
 //!
 //! A policy's state is persisted across restarts and module replacements via [`KvPolicy::save`]
 //! and [`KvPolicy::restore`] as JSON bytes.
-
-use std::fmt;
-use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 pub use uniserve_core::storage::Medium;
@@ -23,7 +16,6 @@ pub use uniserve_core::storage::Medium;
 pub use crate::abi::Level;
 pub use crate::base::log;
 use crate::interface;
-use crate::time::Instant;
 
 mod serde_medium {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -46,21 +38,6 @@ mod serde_medium {
         deserializer: D,
     ) -> Result<Medium, D::Error> {
         Wire::deserialize(deserializer)
-    }
-}
-
-/// A page's content key: the digest of the chain of pages before it, its cache group, its
-/// modality and its tokens, rooted at the group's seed and the request's isolation key. Two
-/// pages with one key hold the same KV.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Key(pub [u8; 32]);
-
-impl fmt::Debug for Key {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in &self.0[..6] {
-            write!(formatter, "{byte:02x}")?;
-        }
-        Ok(())
     }
 }
 
@@ -112,81 +89,9 @@ pub enum Path {
     Pull(#[serde(with = "serde_medium")] Medium),
 }
 
-/// The input of [`KvPolicy::tiering`]: the step's instant and the cluster directory.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Tiering {
-    pub time: Instant,
-    pub directory: Directory,
-}
-
-/// The cluster directory: which pages each node of the deployment holds on each of its tiers, as
-/// the nodes last reported them, and which pages Mooncake Store holds, as its master's object
-/// events stated them. It may lag the pages' authoritative state on their nodes and in the
-/// store, which costs only reuse: a page a move names that is gone is skipped.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Directory {
-    /// Every node that reported, the node of the Storage Server that steps the hook first.
-    pub nodes: Vec<Node>,
-    /// The pages Mooncake Store holds; empty when the directory subscribes to no master's
-    /// events (`kv_cache_config.mooncake.events`).
-    #[serde(default)]
-    pub store: Vec<Key>,
-}
-
-/// One node of the directory.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Node {
-    /// The node's host name.
-    pub name: String,
-    /// What it holds on its device and host tiers.
-    pub tiers: Vec<Holding>,
-}
-
-/// The pages one tier of a node holds.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Holding {
-    #[serde(with = "serde_medium")]
-    pub tier: Medium,
-    /// The keys it holds, least recently used first.
-    pub keys: Vec<Key>,
-    /// The pages it can hold.
-    pub capacity: u64,
-}
-
-/// One KV action of [`KvPolicy::tiering`]: the page `key` goes from one place to another, and
-/// stays at its source when `copy`. A move to a lower tier of the same node is a demotion; a
-/// copy toward the replica a waiting request will run on is a prefetch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Move {
-    pub key: Key,
-    pub from: Location,
-    pub to: Location,
-    pub copy: bool,
-}
-
-/// A place a page is held: a node, by its index in [`Directory::nodes`], and a tier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Location {
-    pub node: usize,
-    #[serde(with = "serde_medium")]
-    pub tier: Medium,
-}
-
-impl Hash for Location {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.node.hash(state);
-        let tag: u8 = match self.tier {
-            Medium::Device => 0,
-            Medium::Host => 1,
-            Medium::Remote => 2,
-        };
-        tag.hash(state);
-    }
-}
-
-/// The KV movement policy interface hosted by every Storage Server through the unified registry.
+/// The KV handoff policy interface hosted by every Storage Server through the unified registry.
 ///
-/// Method declaration order defines the ABI dispatch indices (`0..=4`).
+/// Method declaration order defines the ABI dispatch indices (`0..=3`).
 #[interface]
 pub trait KvPolicy {
     /// Initializes the policy from the deployment's JSON arguments bytes.
@@ -198,9 +103,6 @@ pub trait KvPolicy {
 
     /// Chooses how the full pages of `handoff` reach the decode replica.
     fn handoff(&mut self, handoff: &Handoff) -> Path;
-
-    /// Chooses page movements across the cluster directory for one tiering period.
-    fn tiering(&mut self, tiering: &Tiering) -> Vec<Move>;
 
     /// Serializes the policy's state as JSON bytes for persistence across restarts and module
     /// replacements.
