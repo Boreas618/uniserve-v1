@@ -893,7 +893,14 @@ impl Replica {
     /// Restarts the committed epoch while the caller owns its replacement
     /// lock: the engine starts from the arguments this replica keeps, whose
     /// launch file states the epoch's module set.
-    pub(crate) async fn recover(self: &Arc<Self>) -> anyhow::Result<Arc<EngineClient>> {
+    ///
+    /// `relaunches` are the generations the failure domain's rules took for the domain's
+    /// engines, each host's in the world's order, at which the world starts and which the rules
+    /// are told of once it serves ([`Standbys::relaunched`]); `None` starts it at fresh numbers.
+    pub(crate) async fn recover(
+        self: &Arc<Self>,
+        relaunches: Option<Vec<(String, u64)>>,
+    ) -> anyhow::Result<Arc<EngineClient>> {
         let control = Arc::clone(
             self.control
                 .get()
@@ -908,10 +915,28 @@ impl Replica {
             self.recorder.clone(),
             self.ordinal,
         );
+        let numbers: Option<Vec<u64>> = relaunches.as_ref().map(|relaunches| {
+            relaunches
+                .iter()
+                .map(|(_, generation)| *generation)
+                .collect()
+        });
         let client = Arc::new(
-            tokio::task::spawn_blocking(move || control.start(args, LaunchNumbers::Auto, sink))
-                .await??,
+            tokio::task::spawn_blocking(move || {
+                let numbers = numbers
+                    .as_deref()
+                    .map_or(LaunchNumbers::Auto, LaunchNumbers::Exact);
+                control.start(args, numbers, sink)
+            })
+            .await??,
         );
+        if let Some(relaunches) = &relaunches
+            && let Some(standbys) = service::lock(&self.domain).as_mut()
+        {
+            for (host, generation) in relaunches {
+                standbys.relaunched(host, *generation);
+            }
+        }
         self.reload_adapters(&client).await;
         self.hold
             .set_target(HoldTarget::Engine(Arc::clone(&client)));
@@ -982,16 +1007,79 @@ impl Replica {
         domain
     }
 
-    /// Applies the rules' `actions` that end standby processes.
+    /// Applies the rules' `actions` that end standby processes: a `Terminate` ends the standby
+    /// world, whose client shuts its engines down as it is dropped.
     fn end_standby_world(&self, actions: &[Action]) {
         let ends = actions
             .iter()
-            .any(|action| matches!(action, Action::Terminate { .. } | Action::Stop { .. }));
+            .any(|action| matches!(action, Action::Terminate { .. }));
         if ends && let Some(standby) = service::lock(&self.standby).take() {
             info!(
                 generations = ?standby.generations,
                 "the failure domain's standby epoch is ended"
             );
+        }
+    }
+
+    /// Applies the actions of a replacement round of the rules that end engines, and returns the
+    /// round's relaunches: each host and the generation its serving engine starts again at, in
+    /// the domain's order, which is its world's.
+    ///
+    /// A `Terminate` ends the standby world ([`Self::end_standby_world`]). A `Stop` names a
+    /// serving generation the round replaces, which the daemon's supervision stops: the wait ends
+    /// with its report that the generation's processes ended, or with why the stop failed, which
+    /// is logged; the round goes on either way, since the generation serves nothing more and the
+    /// Storage Server ends its writes as the next engine claims its storage. A `Relaunch` is the
+    /// caller's to start.
+    async fn apply_ends(&self, actions: &[Action]) -> Vec<(String, u64)> {
+        self.end_standby_world(actions);
+        for action in actions {
+            if let Action::Stop {
+                host,
+                group,
+                generation,
+            } = action
+            {
+                self.stop_generation(host, group, *generation).await;
+            }
+        }
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Relaunch {
+                    host, generation, ..
+                } => Some((host.clone(), *generation)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Has the daemon's supervision stop launch `generation` of `group` on `host`, and waits for
+    /// its report that the launch's processes ended.
+    async fn stop_generation(&self, host: &str, group: &str, generation: u64) {
+        let Some(control) = self.control() else {
+            warn!(
+                host,
+                generation, "no engine control stops the generation the failure domain replaces"
+            );
+            return;
+        };
+        let processes = control.processes().clone();
+        let stopping = group.to_owned();
+        match tokio::task::spawn_blocking(move || processes.stop(&stopping, generation)).await {
+            Ok(Ok(())) => info!(
+                host,
+                generation, "the generation the failure domain replaces was stopped"
+            ),
+            Ok(Err(error)) => warn!(
+                host,
+                generation, "the generation the failure domain replaces was not stopped: {error:#}"
+            ),
+            Err(error) => warn!(
+                host,
+                generation,
+                "the stop of the generation the failure domain replaces did not complete: {error}"
+            ),
         }
     }
 
@@ -1287,40 +1375,109 @@ impl Replica {
         self.end_standby_world(&actions);
     }
 
-    /// Promotes the parked standby in place if this replica has one, returning the client
-    /// that now serves.
-    pub(crate) async fn promote_standby(self: &Arc<Self>) -> Option<Arc<EngineClient>> {
+    /// Replaces the serving engine this replica lost as its failure domain's rules decide, and
+    /// applies every action they return.
+    ///
+    /// A domain whose every member keeps a parked standby promotes them all in place; once each
+    /// serves, the rules stop the generation the promotion replaced, and the daemon's supervision
+    /// stops it ([`Self::promote`]). A domain that cannot, and one whose promotion fails, is
+    /// replaced by a relaunch: the rules take its next generations from the deployment's one
+    /// allocator, end its standbys and stop its other members' serving engines, and the domain
+    /// starts again at those generations ([`Self::recover`]). A replica whose engine no rules
+    /// cover starts again at fresh ones.
+    async fn replace_lost(self: &Arc<Self>) -> Replacement {
         let starting = self.standby_starting.lock().await;
         let failure = proto::admin::Failure::new(
             proto::admin::FailureKind::ProcessExit,
             "the serving engine ended".to_owned(),
         );
-        let promotions: Vec<(String, u64)> = {
+        let control = self.control();
+        let actions = {
             let mut domain = service::lock(&self.domain);
-            let standbys = domain.as_mut()?;
-            let host = standbys
-                .domains()
-                .first()
-                .and_then(|members| members.first().map(|process| process.host.clone()))?;
-            standbys
-                .failed(&host, &failure)
-                .into_iter()
-                .filter_map(|action| match action {
-                    Action::Promote { host, generation } => Some((host, generation)),
-                    _ => None,
+            domain
+                .as_mut()
+                .and_then(|standbys| {
+                    let host = standbys.domains().first()?.first()?.host.clone();
+                    let actions = standbys.failed(&host, &failure);
+                    Some(match &control {
+                        Some(control) => allocate(standbys, control, actions),
+                        None => actions,
+                    })
                 })
-                .collect()
+                .unwrap_or_default()
         };
-        if promotions.is_empty() {
+        if actions.is_empty() {
+            // No rules cover the engine, or they replace nothing: the standby beside it is of no
+            // use to the engine that starts next at fresh numbers.
             let dropped = service::lock(&self.standby).take();
             drop(dropped);
             *service::lock(&self.domain) = None;
-            return None;
+            return Replacement::Relaunch(None);
         }
-        let standby = service::lock(&self.standby).take()?;
+        let promotions: Vec<(String, u64)> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Promote { host, generation } => Some((host.clone(), *generation)),
+                _ => None,
+            })
+            .collect();
+        if promotions.is_empty() {
+            // A member keeps no parked standby: the whole domain is relaunched, no member
+            // promoted.
+            drop(starting);
+            return relaunch(self.apply_ends(&actions).await);
+        }
+
+        let standby = service::lock(&self.standby).take();
         self.hold.set_target(HoldTarget::Holding);
         drop(starting);
-        let updater = self.updates.upgrade()?;
+        let promoted = match standby {
+            Some(standby) => self.promote(standby, &promotions).await,
+            None => Err("the replica holds no standby client to promote".to_owned()),
+        };
+        match promoted {
+            Ok(client) => Replacement::Promoted(client),
+            Err(error) => {
+                warn!("the standby could not be promoted: {error}; the domain is relaunched");
+                let actions = match service::lock(&self.domain).as_mut() {
+                    Some(standbys) => {
+                        let failed = promotions
+                            .iter()
+                            .flat_map(|(host, _)| standbys.promote_failed(host))
+                            .collect();
+                        match &control {
+                            Some(control) => allocate(standbys, control, failed),
+                            None => failed,
+                        }
+                    }
+                    None => Vec::new(),
+                };
+                relaunch(self.apply_ends(&actions).await)
+            }
+        }
+    }
+
+    /// Promotes the parked standby `standby` in place, every member of `promotions` on its host
+    /// at its generation, and returns its client once it serves, with the generation it replaced
+    /// stopped as the rules then decide.
+    ///
+    /// The requests leave the hold for the promoted standby before that stop, so serving does not
+    /// wait for it; the requests the replaced engine still held migrate once its client proved
+    /// its process gone. The next standby starts after the stop.
+    ///
+    /// # Errors
+    ///
+    /// Fails, with why, when the standby cannot be promoted or does not come to serve; the
+    /// standby is dropped then, which ends it.
+    async fn promote(
+        self: &Arc<Self>,
+        standby: Standby,
+        promotions: &[(String, u64)],
+    ) -> Result<Arc<EngineClient>, String> {
+        let updater = self
+            .updates
+            .upgrade()
+            .ok_or("the deployment's updater is gone")?;
         let placed = crate::config::engine_config(&service::lock(&self.config))
             .and_then(|config| first_ranks(&config))
             .and_then(|ranks| {
@@ -1328,68 +1485,49 @@ impl Replica {
                     .iter()
                     .map(|(host, generation)| Ok((host, *generation, first_rank(&ranks, host)?)))
                     .collect::<anyhow::Result<Vec<_>>>()
-            });
-        let placed = match placed {
-            Ok(placed) => placed,
-            Err(error) => {
-                warn!(
-                    generations = ?standby.generations,
-                    "the standby cannot be promoted, its world placing no rank: {error:#}; the \
-                     engine is relaunched"
-                );
-                *service::lock(&self.domain) = None;
-                return None;
-            }
-        };
+            })
+            .map_err(|error| format!("its world places no rank: {error:#}"))?;
         for (host, generation, rank) in placed {
             updater.promote(host, crate::engine::control::ENGINE_GROUP, rank, generation);
         }
-        match standby.client.await_serving().await {
-            Ok(()) => {
-                if let Some(standbys) = service::lock(&self.domain).as_mut() {
-                    for (host, generation) in &promotions {
-                        standbys.promoted(host, *generation);
-                    }
-                }
-                let served = service::lock(&self.served).clone();
-                if let Some(served) = served {
-                    let tuning = proto::config::Tuning::of(&served.engine_config, served.revision);
-                    if let Err(error) = standby.client.operate(EngineOp::Tune(tuning)).await {
-                        warn!(%error, "the promoted standby keeps its launch's step values");
-                    }
-                    if !standby.program.serves(&served.engine_config)
-                        && let Err(error) = standby
-                            .client
-                            .operate(EngineOp::ApplyProgram(Program::of(&served.engine_config)))
-                            .await
-                    {
-                        warn!(%error, "the promoted standby keeps its launch's host programs");
-                    }
-                }
-                *service::lock(&self.domain) = None;
-                self.hold
-                    .set_target(HoldTarget::Engine(Arc::clone(&standby.client)));
-                info!(
-                    generations = ?standby.generations,
-                    "the failure domain's standby epoch was promoted"
-                );
-                self.start_standby();
-                Some(standby.client)
+        standby
+            .client
+            .await_serving()
+            .await
+            .map_err(|error| error.to_string())?;
+
+        let replaced: Vec<Action> = match service::lock(&self.domain).as_mut() {
+            Some(standbys) => promotions
+                .iter()
+                .flat_map(|(host, generation)| standbys.promoted(host, *generation))
+                .collect(),
+            None => Vec::new(),
+        };
+        let served = service::lock(&self.served).clone();
+        if let Some(served) = served {
+            let tuning = proto::config::Tuning::of(&served.engine_config, served.revision);
+            if let Err(error) = standby.client.operate(EngineOp::Tune(tuning)).await {
+                warn!(%error, "the promoted standby keeps its launch's step values");
             }
-            Err(error) => {
-                if let Some(standbys) = service::lock(&self.domain).as_mut() {
-                    for (host, _) in &promotions {
-                        standbys.promote_failed(host);
-                    }
-                }
-                *service::lock(&self.domain) = None;
-                warn!(
-                    generations = ?standby.generations,
-                    "the standby could not be promoted: {error}; the engine is relaunched"
-                );
-                None
+            if !standby.program.serves(&served.engine_config)
+                && let Err(error) = standby
+                    .client
+                    .operate(EngineOp::ApplyProgram(Program::of(&served.engine_config)))
+                    .await
+            {
+                warn!(%error, "the promoted standby keeps its launch's host programs");
             }
         }
+        *service::lock(&self.domain) = None;
+        self.hold
+            .set_target(HoldTarget::Engine(Arc::clone(&standby.client)));
+        info!(
+            generations = ?standby.generations,
+            "the failure domain's standby epoch was promoted"
+        );
+        self.apply_ends(&replaced).await;
+        self.start_standby();
+        Ok(standby.client)
     }
 
     /// Ends the parked standby this replica keeps, if it has one.
@@ -1427,7 +1565,7 @@ impl Replica {
     ) -> anyhow::Result<Arc<EngineClient>> {
         let prev_config = std::mem::replace(&mut *service::lock(&self.config), target);
         let prev_served = std::mem::replace(&mut *service::lock(&self.served), Some(args));
-        match self.recover().await {
+        match self.recover(None).await {
             Ok(client) => {
                 self.monitor();
                 Ok(client)
@@ -1638,15 +1776,22 @@ impl Replica {
                 tracing::info!(%reason, "the engine ended under an epoch update, which owns it");
                 return;
             }
-            if self.serves_serving_epoch()
-                && let Some(promoted) = self.promote_standby().await
-            {
-                tracing::info!(%reason, "the standby promoted in place; it serves");
-                client = Arc::downgrade(&promoted);
-                continue;
-            }
+            // The failure domain's rules decide the replacement of an epoch that serves; an epoch
+            // being prepared or on trial keeps no standby, and starts again at fresh numbers.
+            let relaunches = if self.serves_serving_epoch() {
+                match self.replace_lost().await {
+                    Replacement::Promoted(promoted) => {
+                        tracing::info!(%reason, "the standby promoted in place; it serves");
+                        client = Arc::downgrade(&promoted);
+                        continue;
+                    }
+                    Replacement::Relaunch(relaunches) => relaunches,
+                }
+            } else {
+                None
+            };
             tracing::error!(%reason, "the engine was lost; starting another");
-            match self.recover().await {
+            match self.recover(relaunches).await {
                 Ok(relaunched) => {
                     client = Arc::downgrade(&relaunched);
                 }
@@ -1680,6 +1825,39 @@ impl Replica {
             }
         }
     }
+}
+
+/// How a replica's failure domain replaces the serving engine the replica lost
+/// ([`Replica::replace_lost`]).
+enum Replacement {
+    /// The domain's parked standby was promoted in place and serves.
+    Promoted(Arc<EngineClient>),
+    /// The domain's engines start again: each host at the generation the rules took for it, in
+    /// the world's order, or every host at a fresh number when no rules took any.
+    Relaunch(Option<Vec<(String, u64)>>),
+}
+
+/// The relaunch of a replacement round whose relaunches are `relaunches`: at their generations,
+/// or at fresh numbers when the round took none.
+fn relaunch(relaunches: Vec<(String, u64)>) -> Replacement {
+    Replacement::Relaunch((!relaunches.is_empty()).then_some(relaunches))
+}
+
+/// The actions of a round of `standbys` once its generations are taken: each `Allocate` among
+/// `actions` takes a number from the deployment's one allocator, `control`, which the rules
+/// record, and gives way to what the round goes on with once its last number is recorded
+/// ([`Standbys::allocated`]).
+fn allocate(standbys: &mut Standbys, control: &EngineControl, actions: Vec<Action>) -> Vec<Action> {
+    let mut round = Vec::with_capacity(actions.len());
+    for action in actions {
+        match action {
+            Action::Allocate { host, .. } => {
+                round.extend(standbys.allocated(&host, control.launch_number()));
+            }
+            action => round.push(action),
+        }
+    }
+    round
 }
 
 /// Whether a replica keeps a standby: the deployment reserved room for one,
