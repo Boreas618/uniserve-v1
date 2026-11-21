@@ -3,13 +3,59 @@
 //! share, and nothing else changes.
 //!
 //! The buffer pool is the ledger of KV blocks on the serving path: every block an engine
-//! allocates, releases, publishes, loads, evicts or lends is a request on its queue pair. Test
-//! names start with the defect's identifier in KVGuard's Table 1 (arXiv:2611.06138).
+//! allocates, releases, publishes, loads, evicts or lends is a request on its queue pair. The
+//! context machine is the core's ledger of a request's positions, not yet on the serving path;
+//! its tests establish the part of a pending defect's expected outcome the core already builds.
+//! Test names start with the defect's identifier in KVGuard's Table 1 (arXiv:2611.06138).
 
 mod support;
 
-use support::{KV, Pool, key};
+use support::{KV, Pool, context_state, key, step};
+use uniserve_core::contexts::{ContextDecl, Contexts, Input as ContextInput, Kind, Output};
 use uniserve_core::storage::{Cause, Completion, Medium, OwnerId, Request};
+
+/// B5: a resumable request grows past its maximum length, taking positions beyond its table.
+/// The context machine reserves a request's positions only within its length: a step past it
+/// is refused and changes nothing.
+#[test]
+fn b05_positions_past_a_request_s_length_are_refused() {
+    let declarations = vec![ContextDecl::new("kv", Kind::Append, 0, false)];
+    let mut machine = Contexts::new(2, 4, 4, 2, declarations, vec![8], 8);
+    step(
+        &mut machine,
+        ContextInput::AddRequest {
+            home: 0,
+            prompt: vec![1, 2, 3],
+        },
+    );
+    step(&mut machine, ContextInput::Admit { request: 0 });
+    let picked = step(
+        &mut machine,
+        ContextInput::Pick {
+            request: 0,
+            bound: 4,
+        },
+    );
+    assert!(
+        matches!(picked.as_slice(), [Output::Picked { top: 4, .. }]),
+        "{picked:?}"
+    );
+    let before = context_state(&machine);
+
+    let past = step(
+        &mut machine,
+        ContextInput::Pick {
+            request: 0,
+            bound: 1,
+        },
+    );
+    assert!(
+        matches!(past.as_slice(), [Output::Rejected { .. }]),
+        "{past:?}"
+    );
+
+    assert_eq!(context_state(&machine), before);
+}
 
 fn refused(cause: Cause) -> Option<Completion> {
     Some(Completion::Refused { cause })
