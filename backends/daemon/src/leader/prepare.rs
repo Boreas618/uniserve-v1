@@ -53,6 +53,8 @@ enum DownloadRequest {
         files: Option<Vec<String>>,
         #[serde(default)]
         cache_only: bool,
+        #[serde(default)]
+        pinned: bool,
     },
 }
 
@@ -104,6 +106,9 @@ enum Lookup {
     Cached,
     /// Through the child's sources, fetching what the cache lacks.
     Fetched,
+    /// As a pinned Hub release (`hf://<owner>/<name>@<revision>`), fetching what the cache lacks:
+    /// the child refuses anything else, a local path included.
+    Pinned,
 }
 
 /// Supervised handle to a `uniserve-download` child process over a Unix socketpair, lifeline pipe,
@@ -199,6 +204,7 @@ impl DownloadClient {
             locator: locator.to_owned(),
             files: None,
             cache_only: lookup == Lookup::Cached,
+            pinned: lookup == Lookup::Pinned,
         };
         if let Err(error) = self.connection.deliver(&request) {
             return Err(self.transport_error(locator, "sending request", error));
@@ -423,6 +429,9 @@ fn resolve_checkpoint_dir(
 
 /// Resolves the pinned base release (`hf://<owner>/<name>@<revision>`) of a layered video
 /// pipeline export such as FastH3 OmniRef (`fastvideo_inference.json`'s `base_model_revision`).
+///
+/// The pin is resolved as a Hub release alone: a checkpoint's own metadata never names a local
+/// directory the deployment then reads.
 fn resolve_pipeline_base(
     dir: &Path,
     download: &mut Option<DownloadClient>,
@@ -441,7 +450,12 @@ fn resolve_pipeline_base(
     else {
         return Ok(None);
     };
-    resolve_checkpoint_dir(Some(pin), None, download, cancel)
+    let client = match download {
+        Some(client) => client,
+        None => download.insert(DownloadClient::spawn()?),
+    };
+    client
+        .resolve_checkpoint(pin, Lookup::Pinned, cancel)
         .with_context(|| format!("resolving pinned base release `{pin}` of {}", dir.display()))
 }
 
@@ -721,6 +735,7 @@ mod tests {
             locator: "Qwen/Qwen3-8B".to_owned(),
             files: None,
             cache_only: true,
+            pinned: false,
         };
         client.deliver(&request).unwrap();
         assert_eq!(server.recv_next::<DownloadRequest>().unwrap(), request);
