@@ -270,18 +270,78 @@ pub(crate) fn installed(
     }
 }
 
+/// Deterministic 64-bit FNV-1a hex key for a package's root directory, giving each distinct
+/// package its own build lock, staging root, and Cargo target directory so `builtins` and a
+/// deployment package compile concurrently without contending on one lock.
+fn package_key(package: &proto::config::Package) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in package.directory.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Acquires the cross-process build lock for the package identified by `key` under `cache`.
+fn lock_package_build(cache: &Path, key: &str) -> nn::Result<fs::File> {
+    let locks = cache.join("locks");
+    fs::create_dir_all(&locks).map_err(|source| cache_io(&locks, source))?;
+    let lock_path = locks.join(format!("{key}.build.lock"));
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|source| cache_io(&lock_path, source))?;
+    lock_file
+        .lock()
+        .map_err(|source| cache_io(&lock_path, source))?;
+    Ok(lock_file)
+}
+
+/// Resolves the buildable source directory for `package` under the package's build lock, syncing
+/// multi-node source snapshots into a per-package staging root to preserve Cargo rlib mtimes.
+fn resolve_source_dir(
+    package: &proto::config::Package,
+    cache: &Path,
+    key: &str,
+) -> nn::Result<PathBuf> {
+    let pkg_dir = Path::new(&package.directory);
+    let source_copy = service::source_copy(&package.digest)
+        .map_err(|source| cache_io("$XDG_CACHE_HOME", source))?;
+    let rel_pkg = pkg_dir.strip_prefix("/").unwrap_or(pkg_dir);
+    if source_copy.join(rel_pkg).is_dir() {
+        let stage_root = cache.join("staging").join(key);
+        sync_staging(&source_copy, &stage_root, rel_pkg)
+            .map_err(|source| cache_io(&stage_root, source))
+    } else {
+        service::module_source(&package.digest, pkg_dir)
+            .map_err(|source| cache_io("$XDG_CACHE_HOME", source))
+    }
+}
+
+/// Updates the in-process cached [`Module`] for `package` with its computed device slice `digest`.
+fn record_slice(package: &proto::config::Package, digest: &str) {
+    let mut modules = lock(MODULES.get_or_init(Mutex::default));
+    let key = kept(package);
+    if let Some(existing) = modules.get(&key) {
+        let updated = existing.clone().with_slice(digest);
+        modules.insert(key, updated);
+    }
+}
+
 /// The module built from the root package `package`, a deployment's or the built-in packages',
 /// compiled once per process for each digest of its source, so an edit in the same directory
 /// builds and loads again. A generation's built-in packages' module and its deployment's module
 /// are both built here from its configuration, so a registry layers the two of one generation.
 ///
 /// Compiled `.wasm` binaries are cached by source digest under `$XDG_CACHE_HOME/uniserve/packages/wasm/`,
-/// each with the digest of its device slice (`registry::Module::slice`, which the build makes
-/// beside the module from the same sources), and their machine code beside them
-/// (`registry::Module::cached`), so a new process neither
-/// builds nor compiles a module an earlier one loaded; multi-node source snapshots are synced into
-/// a single content-preserving staging root under a build lock so Cargo compiles only changed
-/// crates and sibling engines reuse the cached `.wasm`.
+/// and their machine code beside them (`registry::Module::cached`), so a new process neither
+/// builds nor compiles a module an earlier one loaded. The device slice (`registry::Module::slice`)
+/// is read from disk when cached and built on demand in [`slice`] only when an update compares
+/// two differing source digests. Each distinct package builds under its own lock, staging root,
+/// and Cargo target directory so `builtins` and a deployment package build concurrently.
 ///
 /// # Errors
 ///
@@ -310,20 +370,11 @@ pub(crate) fn module(package: &proto::config::Package) -> nn::Result<Module> {
         return Ok(module);
     }
 
-    // Serialize Cargo builds across processes sharing `$XDG_CACHE_HOME/uniserve/packages` so
-    // concurrent multi-replica starts build once and let siblings hit the `.wasm` cache.
+    // Serialize Cargo builds of the same package across processes while allowing distinct
+    // packages (`builtins` and a deployment root crate) to compile in parallel.
     fs::create_dir_all(&cache).map_err(|source| cache_io(&cache, source))?;
-    let lock_path = cache.join(".build.lock");
-    let lock_file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|source| cache_io(&lock_path, source))?;
-    lock_file
-        .lock()
-        .map_err(|source| cache_io(&lock_path, source))?;
+    let key = package_key(package);
+    let lock_file = lock_package_build(&cache, &key)?;
 
     if let Some(path) = &wasm_cache
         && let Ok(bytes) = fs::read(path)
@@ -334,21 +385,11 @@ pub(crate) fn module(package: &proto::config::Package) -> nn::Result<Module> {
         return Ok(module);
     }
 
-    let pkg_dir = Path::new(&package.directory);
-    let source_copy = service::source_copy(&package.digest)
-        .map_err(|source| cache_io("$XDG_CACHE_HOME", source))?;
-    let rel_pkg = pkg_dir.strip_prefix("/").unwrap_or(pkg_dir);
-    let directory = if source_copy.join(rel_pkg).is_dir() {
-        let stage_root = cache.join("staging");
-        sync_staging(&source_copy, &stage_root, rel_pkg)
-            .map_err(|source| cache_io(&stage_root, source))?
-    } else {
-        service::module_source(&package.digest, pkg_dir)
-            .map_err(|source| cache_io("$XDG_CACHE_HOME", source))?
-    };
-
-    let module = Module::build(&directory, &cache).map_err(refused)?;
+    let directory = resolve_source_dir(package, &cache, &key)?;
+    let target = cache.join("targets").join(&key);
+    let mut module = Module::build_module(&directory, &target, &cache).map_err(refused)?;
     if let Some(path) = &wasm_cache {
+        module = recorded(module, path);
         keep(path, &module);
     }
     drop(lock_file);
@@ -434,17 +475,52 @@ pub(crate) fn kernels(package: Option<&proto::config::Package>) -> nn::Result<BT
 }
 
 /// The digest of the device slice of `package`'s module (`registry::Module::slice`): the empty
-/// digest for no package, which computes nothing on the devices, and `None` for a module whose
-/// build recorded no slice, which compares as computing otherwise than every module.
+/// digest for no package, which computes nothing on the devices. Built on demand and persisted
+/// beside the cached `.wasm` artifact when not already recorded in memory or on disk.
 ///
 /// # Errors
 ///
 /// A crate that does not build, or a module that does not compile.
 pub(crate) fn slice(package: Option<&proto::config::Package>) -> nn::Result<Option<String>> {
-    match package {
-        Some(package) => Ok(module(package)?.slice().map(str::to_owned)),
-        None => Ok(Some(String::new())),
+    let Some(package) = package else {
+        return Ok(Some(String::new()));
+    };
+    let loaded = module(package)?;
+    if let Some(slice) = loaded.slice() {
+        return Ok(Some(slice.to_owned()));
     }
+
+    let cache = service::cache_directory()
+        .map_err(|source| cache_io("$XDG_CACHE_HOME", source))?
+        .join("packages");
+    let wasm_cache = cached_wasm_path(&cache, &package.digest);
+    if let Some(path) = &wasm_cache
+        && let Ok(text) = fs::read_to_string(slice_path(path))
+    {
+        let digest = text.trim().to_owned();
+        record_slice(package, &digest);
+        return Ok(Some(digest));
+    }
+
+    let key = package_key(package);
+    let lock_file = lock_package_build(&cache, &key)?;
+    if let Some(path) = &wasm_cache
+        && let Ok(text) = fs::read_to_string(slice_path(path))
+    {
+        let digest = text.trim().to_owned();
+        record_slice(package, &digest);
+        return Ok(Some(digest));
+    }
+
+    let directory = resolve_source_dir(package, &cache, &key)?;
+    let target = cache.join("targets").join(&key);
+    let digest = Module::build_slice(&directory, &target, &cache).map_err(refused)?;
+    if let Some(path) = &wasm_cache {
+        let _ = write_atomic(&slice_path(path), digest.as_bytes());
+    }
+    drop(lock_file);
+    record_slice(package, &digest);
+    Ok(Some(digest))
 }
 
 /// Whether a generation of the packages `target` (the built-in packages and the deployment's)
@@ -461,13 +537,25 @@ pub(crate) fn computes_alike(
     serving: (&proto::config::Package, Option<&proto::config::Package>),
     target: (&proto::config::Package, Option<&proto::config::Package>),
 ) -> nn::Result<bool> {
-    let alike = |serving, target| -> nn::Result<bool> {
+    // Check device probe attachments first before spending any time building a device slice.
+    if crate::probes::device(serving.0, serving.1) != crate::probes::device(target.0, target.1) {
+        return Ok(false);
+    }
+    let alike = |serving: Option<&proto::config::Package>,
+                 target: Option<&proto::config::Package>|
+     -> nn::Result<bool> {
+        match (serving, target) {
+            (None, None) => return Ok(true),
+            // Identical non-empty source digests necessarily compile to identical device slices.
+            (Some(s), Some(t)) if !s.digest.is_empty() && s.digest == t.digest => {
+                return Ok(true);
+            }
+            _ => {}
+        }
         let serving = slice(serving)?;
         Ok(serving.is_some() && serving == slice(target)?)
     };
-    Ok(alike(Some(serving.0), Some(target.0))?
-        && alike(serving.1, target.1)?
-        && crate::probes::device(serving.0, serving.1) == crate::probes::device(target.0, target.1))
+    Ok(alike(Some(serving.0), Some(target.0))? && alike(serving.1, target.1)?)
 }
 
 #[cfg(test)]

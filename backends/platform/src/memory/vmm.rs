@@ -538,6 +538,51 @@ impl PhysicalAllocation {
 
 /// The bytes of segments this process created and keeps the creating
 /// handles of, by device ordinal: NVML attributes them to this process
+/// Allocates `bytes` bytes of physical memory on `device` (must be a non-zero multiple of the
+/// device's allocation granularity), exports a shareable POSIX file descriptor, and releases
+/// the creator's local handle so NVML attributes the backing allocation to no process.
+///
+/// The exported POSIX file descriptor keeps the physical allocation alive until imported and/or
+/// retained by the Storage Server.
+///
+/// # Errors
+///
+/// Fails when `bytes` is zero or the CUDA driver refuses allocation or export.
+pub fn create_descriptor(device: DeviceId, bytes: usize) -> Result<OwnedFd> {
+    if bytes == 0 {
+        return Err(Error::invalid("a physical allocation cannot be empty"));
+    }
+    let context = PrimaryContext::retain(device)?;
+    let _guard = context.enter()?;
+    let properties = sys::CUmemAllocationProp::device(
+        device.handle()?,
+        sys::CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+    );
+    let driver = driver()?;
+    let mut handle = 0;
+    driver.check(
+        // SAFETY: the driver reads `properties` and writes the created handle into `handle`.
+        unsafe { (driver.mem_create)(&mut handle, bytes, &properties, 0) },
+        "cuMemCreate",
+    )?;
+    let exported = ShareableHandle::export(handle, HandleType::Descriptor);
+    // Release the creator's handle unconditionally: the exported POSIX descriptor holds its own
+    // driver reference, and NVML attributes the allocation to no process.
+    // SAFETY: `handle` is this function's own reference from `cuMemCreate`.
+    let release = driver.check(unsafe { (driver.mem_release)(handle) }, "cuMemRelease");
+    match exported? {
+        ShareableHandle::Descriptor(descriptor) => {
+            release?;
+            Ok(descriptor)
+        }
+        ShareableHandle::Fabric(_) => Err(Error::invalid(
+            "a descriptor export returned a fabric handle",
+        )),
+    }
+}
+
+/// The bytes of segments this process created and keeps the creating
+/// handles of, by device ordinal: NVML attributes them to this process
 /// although a Storage Server retains them.
 static CREATED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 

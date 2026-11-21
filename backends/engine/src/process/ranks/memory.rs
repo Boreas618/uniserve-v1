@@ -40,7 +40,7 @@ use crate::memory::context;
 use crate::memory::division;
 use crate::memory::pool::segments::{self, PlaneSegment};
 use crate::memory::pool::{ATTENTION_WORKSPACE_BYTES, CacheLayout, KvCacheConfig};
-use crate::memory::room::{self, RoomAsk};
+use crate::memory::room;
 use crate::parallel::HostGroup;
 use crate::runner::step::{StepConfig, StepRunner};
 use anyhow::{Context as _, Result, bail};
@@ -342,21 +342,18 @@ impl ModelRunner {
         self.divide_unreserved(unreserved, granularity, host, model, layout, regions)
     }
 
-    /// Asks `room` for room in the rank's GPU's quota when what the quota leaves the rank now
-    /// holds less than its division takes at the fewest ([`room::fewest`]): the fixed
-    /// `regions`, every request slot, and the cache's planes for every unit the rank numbers with
-    /// its first segment. A rank that starts beside a serving epoch which holds the quota asks
-    /// here, before it divides, and the serving epoch gives the room back from its KV cache.
-    /// Nothing is asked when the quota holds the fewest bytes already.
+    /// Computes whether the rank's GPU quota holds less than its division requires at the fewest
+    /// ([`room::fewest`]), returning `Some((gpu_uuid, wanted_bytes))` when the serving epoch must
+    /// make room and `None` when the quota already holds enough.
     ///
     /// # Errors
     ///
-    /// The quota, the device or NVML that cannot be read, or the room that was not made.
+    /// The quota, the device or NVML that cannot be read.
     #[expect(
         clippy::too_many_arguments,
         reason = "division room check takes each owner's figure explicitly without bundling unrelated state"
     )]
-    pub(crate) fn ask_division_room(
+    pub(crate) fn division_room_needed(
         &self,
         client: &StorageClient,
         device: DeviceId,
@@ -364,8 +361,7 @@ impl ModelRunner {
         layout: &Arc<CacheLayout>,
         regions: &[(&'static str, u64)],
         tables: u64,
-        room: &dyn RoomAsk,
-    ) -> Result<()> {
+    ) -> Result<Option<([u8; 16], u64)>> {
         let granularity = self.segment_granularity(device)?;
         let (share, _) = self.fractions()?;
         let nvml = platform::Nvml::init().context("opening NVML")?;
@@ -385,7 +381,7 @@ impl ModelRunner {
             .min(own);
         let fewest = self.fewest_bytes(alone, granularity, model, layout, regions)?;
         if now >= fewest || now >= alone {
-            return Ok(());
+            return Ok(None);
         }
 
         // Compute the absolute room the serving epoch must leave so `division::unreserved` reaches
@@ -403,12 +399,7 @@ impl ModelRunner {
             lacking,
             "the GPU's quota holds less than the rank's division takes: it asks for room"
         );
-        room.ask(&[(gpu, wanted)]).map_err(|reason| {
-            anyhow::anyhow!(
-                "the rank's division takes {fewest} bytes of its GPU's quota at the fewest, \
-                 which holds {now} beside the epochs that serve, and no room was made: {reason}"
-            )
-        })
+        Ok(Some((gpu, wanted)))
     }
 
     /// The fewest bytes the rank's division takes of what the quota leaves now
