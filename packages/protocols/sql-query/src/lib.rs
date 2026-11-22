@@ -977,6 +977,27 @@ mod tests {
         }
     }
 
+    /// `GROUP BY` an integer groups by the projection's column of that ordinal, as
+    /// docs/admin.md's statements do (`GROUP BY 1`), not by the constant.
+    #[test]
+    fn group_by_an_ordinal_groups_by_that_column() {
+        let snap = sample_snapshot();
+        let rows = execute(
+            "SELECT labels['replica'] AS replica, sum(value) AS total FROM stats \
+             WHERE name = 'evoserve_requests_total' GROUP BY 1 ORDER BY 1",
+            &snap,
+        )
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                json!({"replica": "0", "total": 3.0}),
+                json!({"replica": "1", "total": 5.0}),
+            ]
+        );
+        assert!(execute("SELECT name FROM stats GROUP BY 2", &snap).is_err());
+    }
+
     /// A grouped statement over a table read in many scans' worth of rows answers what it answers
     /// over the rows at once: each group's aggregates fold its rows as they are read.
     #[test]
