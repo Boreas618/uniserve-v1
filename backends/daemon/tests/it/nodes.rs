@@ -134,6 +134,39 @@ fn the_members_processes_end_with_the_leader() {
     assert!(!process.runs(), "a member's process outlived the leader");
 }
 
+/// A node whose daemon the leader lost takes the proof of its processes' end with it: its daemon
+/// may run on (a partition) or may have ended them, which the leader cannot tell, so a later stop
+/// of a launch that ran there is not replied to as proven. A launch on the leader's own node
+/// still stops with its proof.
+#[test]
+fn a_stop_of_a_launch_on_a_lost_node_proves_no_end() {
+    let mut deployment = Deployment::start();
+    let mut engine = Engine::connect(&deployment.address);
+    engine.start(sleeper("member", "group", 1, 3));
+    let on_leader = engine.start(sleeper("leader", "other", 0, 4));
+
+    // The member's daemon goes; the leader learns of it as its connection fails, and fails what
+    // it would forward there from then on.
+    drop(deployment.member.take());
+    let refused = engine.request(request::Kind::Spawn(sleeper("member", "group", 1, 5)));
+    assert!(
+        !refused.error.is_empty(),
+        "a spawn on the lost node started: {refused:?}"
+    );
+
+    let stopped = engine.request(request::Kind::Stop(proto::process::Stop {
+        group: "group".into(),
+        generation: Some(3),
+    }));
+    assert!(
+        stopped.error.contains("whether they ended is unknown"),
+        "the stop of a launch on the lost node was replied to as proven: {stopped:?}"
+    );
+
+    engine.stop("other");
+    assert!(!on_leader.runs());
+}
+
 #[test]
 fn a_node_joins_a_running_deployment_and_the_next_engine_runs_processes_there() {
     let directory = tempfile::tempdir().unwrap();
