@@ -68,9 +68,7 @@ pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
     // runtime, so `FD_CLOEXEC` is set while this process is still single-threaded.
     let ready = args
         .ready_fd
-        // SAFETY: the caller passed this descriptor for the readiness record; nothing else in this
-        // process owns it, and no thread has started yet.
-        .map(|fd| unsafe { service::ReadyFd::inherit(fd) })
+        .map(service::ReadyFd::inherit)
         .transpose()
         .context("taking the readiness descriptor")?;
     run_daemon(log, |shutdown| daemon::serve(package, ready, shutdown))
@@ -93,11 +91,7 @@ where
 fn update(stream: UnixStream, name: &str, address: &str, digest: Option<&str>) -> Result<ExitCode> {
     // The command's end before the change converged is its rollback, so an interrupt ends it
     // however it was started: a shell starts a command in the background with SIGINT ignored.
-    for signal in [libc::SIGINT, libc::SIGTERM] {
-        // SAFETY: restoring a signal's default action touches no memory of this process, and no
-        // thread of it has started.
-        unsafe { libc::signal(signal, libc::SIG_DFL) };
-    }
+    service::default_stop_signals();
     let image = std::env::current_exe().context("finding this command's executable")?;
     let submit = Submit::Package {
         address: address.to_owned(),

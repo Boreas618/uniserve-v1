@@ -420,10 +420,6 @@ reason = "allocates and launches on devices through the raw API of `platform` (`
 crates = ["tensor"]
 reason = "the SIMD intrinsics of its CPU kernels (`cpu/`) and raw strided views of host storage (`cpu_backend/`)"
 
-[[workspace.metadata.rules.pending.unsafe]]
-crates = ["evoserve-cli"]
-reason = "defines NVTX's injection symbol, takes its readiness descriptor and restores signal dispositions itself (`main.rs`, `serve.rs`)"
-
 [[workspace.metadata.rules.pending.wrappers]]
 crates = ["engine"]
 reason = "reaches devices itself, until the parts of it that perform outputs are backends"
@@ -431,10 +427,6 @@ reason = "reaches devices itself, until the parts of it that perform outputs are
 [[workspace.metadata.rules.pending.wrappers]]
 crates = ["ops"]
 reason = "allocates and launches on devices through the raw API of `platform`"
-
-[[workspace.metadata.rules.pending.wrappers]]
-crates = ["evoserve-cli"]
-reason = "defines NVTX's injection symbol as the CUPTI entry of `platform`"
 
 [[workspace.metadata.rules.pending.disallowed]]
 crates = ["engine", "daemon"]

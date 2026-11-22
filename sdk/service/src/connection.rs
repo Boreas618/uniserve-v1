@@ -863,9 +863,17 @@ impl Listener {
 impl AsRawFd for Listener {
     /// The descriptor that becomes readable when a connection waits.
     fn as_raw_fd(&self) -> RawFd {
+        self.as_fd().as_raw_fd()
+    }
+}
+
+impl AsFd for Listener {
+    /// The descriptor that becomes readable when a connection waits, for as long as the listener
+    /// is borrowed.
+    fn as_fd(&self) -> BorrowedFd<'_> {
         match &self.socket {
-            Listening::Unix(listener, _) => listener.as_raw_fd(),
-            Listening::Tcp(listener) => listener.as_raw_fd(),
+            Listening::Unix(listener, _) => listener.as_fd(),
+            Listening::Tcp(listener) => listener.as_fd(),
         }
     }
 }

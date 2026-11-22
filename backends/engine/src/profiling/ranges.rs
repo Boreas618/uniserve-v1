@@ -8,8 +8,8 @@
 //! as the launch's `profiling_config.nvtx_ranges` states, set as the start instruments the
 //! devices, and the step values change it while the process serves ([`set_enabled`]).
 //!
-//! NVTX reaches a tool through its injection when the process makes its first NVTX call: the
-//! `evoserve` executable registers the CUPTI the process loads as NVTX's static injection
+//! NVTX reaches a tool through its injection when the process makes its first NVTX call:
+//! `platform` registers the CUPTI the process loads as NVTX's static injection
 //! ([`platform::cupti::initialize_nvtx_injection`]), which a profiler that names its own injection
 //! library (Nsight Systems) overrides, so that profiler records the ranges.
 
