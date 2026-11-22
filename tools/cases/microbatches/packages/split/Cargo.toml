@@ -1,6 +1,6 @@
 # The decode throughput measurement of expert-union microbatches (tools/cases/microbatches/measure.sh):
 # Qwen3.6-35B-A3B as two schedulers of one GPU each whose experts are split across both, the built-in
-# runner cutting each decode of `graph_runner::SPLIT_ROWS` rows or more into two microbatches.
+# runner cutting each decode of 32 rows or more into two microbatches (`register_split(32)`).
 [package]
 name = "microbatches-split"
 version = "0.1.0"
