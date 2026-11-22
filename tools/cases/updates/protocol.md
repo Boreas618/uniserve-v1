@@ -71,6 +71,7 @@ For a window `[a, b]`:
 - **Reference** (`reference_client_gap_ms`): the client gap over the window's reference window.
 - **Window** (`window_ms`): `b − a`: the scheduler's revision from its start to its convergence; the kernel's switch phase; the time from the operator's interrupt to the rolled-back state.
 - **Command** (`command_ms`): what the operator waits: a scheduler command's whole life (reading the package, the daemon's comparison, building or installing the module, the swap, the convergence); the kernel command from its start to its `trial` line (preparation and switch); for the kernel's rollback, its window.
+- **Command gap** (`command_client_gap_ms`): the client gap over that command interval, which shows what the update's preparation (reading the package, building, compiling and capturing beside serving) costs the streams outside the switch itself. (Added after the third scheduler slice, before any formal point: in it the longest gaps of the run, 141 ms and 286 ms, fell while a command read its package, outside the swap's window.)
 
 Each metric is reported per kind and per side (switch, rollback) over the point's 20 cycles as median, p90 (linear interpolation between order statistics) and max, with the steady-state distribution of the run's arrival gaps outside every cycle's span (from 1 s before its first command to 1 s after its end): p50, p99, p99.9 and max. The downtime of an update is its client gap; a client gap no longer than its reference is indistinguishable from steady serving at this load.
 
