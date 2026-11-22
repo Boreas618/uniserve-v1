@@ -1648,6 +1648,8 @@ fn read_frames(
     engine: u64,
 ) {
     let mut artifact_transfer: Option<MediaReceiver> = None;
+    // The leading parts of each response that arrives in parts, by the command it answers.
+    let mut response_parts: HashMap<u64, Vec<u8>> = HashMap::new();
     let ended = loop {
         let (message, descriptors) = match reader.recv_next_with::<wire::FromEngine>() {
             Ok(received) => received,
@@ -1660,6 +1662,7 @@ fn read_frames(
             message.kind,
             descriptors,
             &mut artifact_transfer,
+            &mut response_parts,
             shared,
             stats,
         ) {
@@ -1683,10 +1686,18 @@ fn handle_frame(
     kind: Option<from_engine::Kind>,
     descriptors: Vec<std::os::fd::OwnedFd>,
     artifact_transfer: &mut Option<MediaReceiver>,
+    response_parts: &mut HashMap<u64, Vec<u8>>,
     shared: &Shared,
     stats: &StatsSink,
 ) -> Result<(), String> {
     match kind {
+        Some(from_engine::Kind::ResponsePart(part)) => {
+            response_parts
+                .entry(part.id)
+                .or_default()
+                .extend_from_slice(&part.data);
+            Ok(())
+        }
         Some(from_engine::Kind::ArtifactPart(part)) => {
             append_artifact_part(artifact_transfer, &part)
         }
@@ -1706,7 +1717,14 @@ fn handle_frame(
             Ok(())
         }
         Some(from_engine::Kind::State(state)) => apply_announced_state(shared, state),
-        Some(from_engine::Kind::Operated(operated)) => {
+        Some(from_engine::Kind::Operated(mut operated)) => {
+            // A response that arrived in parts is its parts, then the rest the `Operated` holds.
+            if let Some(mut response) = response_parts.remove(&operated.id)
+                && let Some(wire::operated::Reports::HandledBytes(handled)) = &mut operated.reports
+            {
+                response.append(&mut handled.response);
+                handled.response = response;
+            }
             deliver_operated(shared, operated);
             Ok(())
         }
@@ -2799,6 +2817,78 @@ mod tests {
             })
             .collect();
         assert_eq!(sequence, ["0", "1", "2"]);
+    }
+
+    /// A response longer than a message arrives as its parts, then the `Operated` holding the
+    /// rest: the command is answered with the whole response, its parts in order.
+    #[tokio::test]
+    async fn a_response_in_parts_answers_its_command_whole() {
+        let supervision = Supervision::serve(|_| Ok(()));
+        let (client, mut engine) = linked(supervised(7, &supervision));
+        let answering = std::thread::spawn(move || {
+            let (frame, _) = engine.recv_next_with::<wire::ToEngine>().unwrap();
+            let Some(to_engine::Kind::Engine(wire::EngineCommand {
+                kind: Some(wire::engine_command::Kind::HandleBytes(handle)),
+            })) = frame.kind
+            else {
+                panic!("the engine receives HandleBytes, not {frame:?}");
+            };
+            for data in [&b"first "[..], b"second "] {
+                let part = wire::ResponsePart {
+                    id: handle.id,
+                    data: data.to_vec(),
+                };
+                engine
+                    .deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::ResponsePart(part)),
+                    })
+                    .unwrap();
+            }
+            let handled = wire::HandledBytes {
+                response: b"rest".to_vec(),
+                consumed: 3,
+                ..wire::HandledBytes::default()
+            };
+            engine
+                .deliver(&wire::FromEngine {
+                    kind: Some(from_engine::Kind::Operated(wire::Operated {
+                        id: handle.id,
+                        error: String::new(),
+                        reports: Some(wire::operated::Reports::HandledBytes(handled)),
+                    })),
+                })
+                .unwrap();
+            engine
+        });
+        let answered = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.operate(EngineOp::HandleBytes {
+                connection: 1,
+                input: b"GET /health HTTP/1.1\r\n\r\n".to_vec(),
+                models: Vec::new(),
+                capabilities: Vec::new(),
+                stats_json: Vec::new(),
+                events_json: Vec::new(),
+                slots: Vec::new(),
+                is_admin: false,
+                api_key: None,
+                max_request_body: 0,
+                max_request_head: 0,
+                store: None,
+            }),
+        )
+        .await
+        .expect("the engine answers")
+        .expect("the command is answered");
+        assert!(
+            matches!(
+                &answered,
+                EngineReply::HandledBytes { response, consumed: 3, .. }
+                    if response.as_slice() == b"first second rest"
+            ),
+            "{answered:?}"
+        );
+        answering.join().unwrap();
     }
 
     /// An engine's report of what it serves leaves out none of what the request interface

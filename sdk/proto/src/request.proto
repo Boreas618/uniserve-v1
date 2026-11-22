@@ -91,6 +91,9 @@ message FromEngine {
     Operated operated = 12;
     // TCP artifact bytes, sent contiguously before their Artifact event.
     MediaPart artifact_part = 10;
+    // The leading bytes of a `HandledBytes` response longer than a message,
+    // sent contiguously before the `Operated` that carries the rest.
+    ResponsePart response_part = 13;
     // The main process's counters for the frontend's `/metrics`.
     Metrics metrics = 11;
   }
@@ -655,6 +658,17 @@ message FetchResponse {
   // Why the rows could not be read, when they could not; the handler's read
   // fails with it.
   string error = 4;
+}
+
+// NAME-PENDING: `ResponsePart`.
+// A part of the response bytes of the `HandledBytes` that answers command
+// `id`: a response longer than `proto::FETCH_MAX_BYTES` crosses as parts of
+// that size, in order, then the `Operated` whose `HandledBytes.response` is
+// the rest. Sent on a connection whose agreed version is `proto::FETCH` or
+// later.
+message ResponsePart {
+  uint64 id = 1;
+  bytes data = 2;
 }
 
 // Raw client connection bytes handed from the daemon's shared-memory buffer to
