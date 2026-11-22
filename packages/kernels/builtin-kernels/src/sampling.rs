@@ -541,16 +541,68 @@ fn matrix(logits: &Tensor) -> Result<(usize, usize)> {
     }
 }
 
-/// The extra tokens' columns, and the tensor the launch reads for them: a step that counts none
-/// passes the slots in their place, which the program never dereferences.
-fn extras(record: &Sampling) -> (usize, &Tensor) {
-    match record.extras.is_bound() {
+/// The tokens each row's penalties count besides its slot's, as the launch reads them: a strided
+/// step's history (the stride, and its token ids and parents: each row's proposed tokens on its
+/// path to its row's root), or else the extra tokens' columns and the tensor of them. A step that
+/// counts neither passes the slots in their place, which the program never dereferences.
+struct Counted<'a> {
+    extras: usize,
+    extra_tokens: &'a Tensor,
+    stride: usize,
+    inputs: &'a Tensor,
+    parents: &'a Tensor,
+}
+
+/// What `record`'s `rows` rows count besides their slots' ([`Counted`]): a strided step's history
+/// when the record lends one, which then stands in for the extra tokens.
+///
+/// # Errors
+///
+/// A history that is not `[requests, stride]` U32 ids and I32 parents, contiguous, of one token a
+/// row of the step.
+fn counted(record: &Sampling, rows: usize) -> Result<Counted<'_>> {
+    let slots = &record.slots;
+    if record.parents.is_bound() {
+        let (inputs, parents) = (&record.inputs, &record.parents);
+        let shape = parents.shape();
+        let row_major = |tensor: &Tensor| tensor.strides() == [shape[1], 1];
+        let held = matches!(shape[..], [requests, stride] if requests * stride == rows)
+            && inputs.shape() == shape
+            && inputs.dtype() == DType::U32
+            && parents.dtype() == DType::I32
+            && row_major(inputs)
+            && row_major(parents);
+        if !held {
+            return Err(Error::new(format!(
+                "sample: a history of {} {:?} ids and {} {shape:?} parents, where {rows} rows \
+                 read contiguous U32 ids and I32 parents of [requests, stride]",
+                inputs.dtype().name(),
+                inputs.shape(),
+                parents.dtype().name(),
+            )));
+        }
+        return Ok(Counted {
+            extras: 0,
+            extra_tokens: slots,
+            stride: shape[1],
+            inputs,
+            parents,
+        });
+    }
+    let (extras, extra_tokens) = match record.extras.is_bound() {
         true => (
             record.extras.shape().get(1).copied().unwrap_or(0),
             &record.extras,
         ),
-        false => (0, &record.slots),
-    }
+        false => (0, slots),
+    };
+    Ok(Counted {
+        extras,
+        extra_tokens,
+        stride: 0,
+        inputs: slots,
+        parents: slots,
+    })
 }
 
 /// The largest shaped logit of every row, written into `tokens`: one fused pass over each row.
@@ -562,7 +614,7 @@ fn greedy_sample(logits: &Tensor, record: &Sampling, tokens: &mut Tensor) -> Res
         DType::F16 => "fp16",
         other => return Err(Error::new(format!("sample: {} logits", other.name()))),
     };
-    let (extras, extra_tokens) = extras(record);
+    let counted = counted(record, rows)?;
     // Use 32 warps per row when row count is well below SM capacity to saturate memory bandwidth,
     // and 16 warps once enough rows run concurrently to fill the device's multiprocessors.
     let sms = usize::try_from(compute::properties()?.multiprocessors)
@@ -579,7 +631,8 @@ fn greedy_sample(logits: &Tensor, record: &Sampling, tokens: &mut Tensor) -> Res
                     aligned: false,
                 },
             ),
-            ("extras", Value::Integer(extras as i64)),
+            ("extras", Value::Integer(counted.extras as i64)),
+            ("history", Value::Integer(counted.stride as i64)),
             ("warps", Value::Integer(warps)),
         ],
     )?;
@@ -591,7 +644,9 @@ fn greedy_sample(logits: &Tensor, record: &Sampling, tokens: &mut Tensor) -> Res
             Arg::Read(&record.counts),
             Arg::Read(&record.slots),
             Arg::Read(&record.parameters),
-            Arg::Read(extra_tokens),
+            Arg::Read(counted.extra_tokens),
+            Arg::Read(counted.inputs),
+            Arg::Read(counted.parents),
             Arg::Read(&record.bias),
             Arg::Read(&record.adjustments),
             Arg::Read(&record.bans),
@@ -606,7 +661,7 @@ fn greedy_sample(logits: &Tensor, record: &Sampling, tokens: &mut Tensor) -> Res
 /// its temperature.
 fn logits_shape(logits: &Tensor, record: &Sampling) -> Result<Tensor> {
     let (rows, vocabulary) = matrix(logits)?;
-    let (extras, extra_tokens) = extras(record);
+    let counted = counted(record, rows)?;
     let block = lanes(vocabulary);
     let module = compute::module(
         LOGITS_SHAPE,
@@ -616,6 +671,8 @@ fn logits_shape(logits: &Tensor, record: &Sampling) -> Result<Tensor> {
             ("slots_ptr", INDICES),
             ("parameters_ptr", FP32),
             ("extras_ptr", INDICES),
+            ("history_ids_ptr", INDICES),
+            ("history_parents_ptr", INDICES),
             ("bias_ptr", FP32),
             ("adjustments_ptr", INDICES),
             ("bans_ptr", INDICES),
@@ -625,7 +682,8 @@ fn logits_shape(logits: &Tensor, record: &Sampling) -> Result<Tensor> {
             ("divide", I32),
             ("BLOCK", Value::from(block)),
             ("STEP", Value::from(block)),
-            ("EXTRAS", Value::from(extras)),
+            ("EXTRAS", Value::from(counted.extras)),
+            ("HISTORY", Value::from(counted.stride)),
             ("DIVIDE", Value::Bool(true)),
             ("PDL", Value::Bool(false)),
             ("num_warps", Value::Integer(4)),
@@ -640,7 +698,9 @@ fn logits_shape(logits: &Tensor, record: &Sampling) -> Result<Tensor> {
             Arg::Read(&record.counts),
             Arg::Read(&record.slots),
             Arg::Read(&record.parameters),
-            Arg::Read(extra_tokens),
+            Arg::Read(counted.extra_tokens),
+            Arg::Read(counted.inputs),
+            Arg::Read(counted.parents),
             Arg::Read(&record.bias),
             Arg::Read(&record.adjustments),
             Arg::Read(&record.bans),

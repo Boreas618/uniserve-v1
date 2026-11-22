@@ -15,6 +15,7 @@ def compile(request):
         raw_dtype["type"] if isinstance(raw_dtype, dict) else str(raw_dtype)
     ).lstrip("*")
     extras = int(request.field("extras"))
+    history = int(request.field("history"))
     warps = int(request.field("warps"))
     if dtype_name not in DTYPE_CODES:
         raise SystemExit(f"unsupported greedy_sample dtype {dtype_name!r}")
@@ -26,6 +27,7 @@ def compile(request):
         definitions={
             "EVOSERVE_LOGITS_DTYPE": dtype_code,
             "EVOSERVE_EXTRAS": extras,
+            "EVOSERVE_HISTORY": history,
             "EVOSERVE_WARPS": warps,
         },
     )
@@ -35,6 +37,8 @@ def compile(request):
         "slots": "*i32",
         "parameters": "*fp32",
         "extras": "*i32",
+        "history_ids": "*i32",
+        "history_parents": "*i32",
         "bias": "*fp32",
         "adjustments": "*i32",
         "bans": "*i32",
